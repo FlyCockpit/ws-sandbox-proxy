@@ -1188,6 +1188,14 @@ describe("phone header (one row, one menu)", () => {
     await user.click(screen.getByRole("menuitem", { name: enTerminal.header.selectText }));
     const box = (await screen.findByLabelText(enTerminal.selectText.label)) as HTMLElement;
     expect(box.textContent).toBe("hello world");
+    // Inline, the box is nested in the page scroller: its vertical scroll chains to the
+    // page, so it is not a standalone overscroll pane (docs/design/shell-rules.md § Shell
+    // rules) and only the horizontal strip contains. The vertical containment is gated on
+    // the pane mark, so it is off while the mark is.
+    expect(box.hasAttribute("data-overscroll-pane")).toBe(false);
+    expect(box.className.split(/\s+/)).toContain("overscroll-x-contain");
+    expect(box.className.split(/\s+/)).not.toContain("overscroll-contain");
+    expect(box.className.split(/\s+/)).toContain("data-[overscroll-pane]:overscroll-contain");
     installClipboard();
     // Nothing selected: says so, copies nothing.
     window.getSelection()?.removeAllRanges();
@@ -1289,15 +1297,24 @@ describe("phone header (one row, one menu)", () => {
     renderPhone();
     const { user } = await attach();
     const section = document.querySelector("[data-terminal-status]") as HTMLElement;
+    const view = document.querySelector("[data-terminal-view]") as HTMLElement;
     expect(section.hasAttribute("data-terminal-maximized")).toBe(false);
+    // Inline the terminal is a nested scroll box: it chains to the page scroller and
+    // carries no standalone-pane mark, so the pane-gated containment does not apply.
+    expect(view.hasAttribute("data-overscroll-pane")).toBe(false);
+    expect(view.className.split(/\s+/)).not.toContain("overscroll-contain");
     await user.click(screen.getByRole("button", { name: enTerminal.header.maximize }));
     expect(section.hasAttribute("data-terminal-maximized")).toBe(true);
     expect(section.className).toContain("fixed");
     expect(section.className).toContain("inset-0");
+    // Maximized it is a standalone pane over the viewport, marked so its containment applies.
+    expect(view.hasAttribute("data-overscroll-pane")).toBe(true);
+    expect(view.className.split(/\s+/)).toContain("data-[overscroll-pane]:overscroll-contain");
     const restore = screen.getByRole("button", { name: enTerminal.header.restore });
     expect(restore.getAttribute("aria-pressed")).toBe("true");
     await user.click(restore);
     expect(section.hasAttribute("data-terminal-maximized")).toBe(false);
+    expect(view.hasAttribute("data-overscroll-pane")).toBe(false);
   });
 
   it("maximized with the phone keyboard up, the panel ends at the keyboard and the key row stays inside it", async () => {

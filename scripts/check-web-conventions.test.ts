@@ -1,6 +1,7 @@
 /**
- * Fixtures for scripts/check-web-conventions.ts (G8 shell, G9 theme, G10 text size). Run by
- * the check-agent-rules self-test (`pnpm policy:checks:self-test`), or alone:
+ * Fixtures for scripts/check-web-conventions.ts (G8 shell, G9 theme, G10 text size, G11
+ * overscroll chaining). Run by the check-agent-rules self-test
+ * (`pnpm policy:checks:self-test`), or alone:
  * node --test scripts/check-web-conventions.test.ts
  */
 import assert from "node:assert/strict";
@@ -268,6 +269,226 @@ describe("scanWebSource G9: surfaces follow the app theme", () => {
       'const q = "(prefers-color-scheme: dark)";',
       "apps/web/src/components/theme-provider.test.tsx",
     );
+  });
+});
+
+describe("scanWebSource G11: nested scroll boxes chain to the page", () => {
+  it("rejects vertical overscroll containment on a nested scroll box", () => {
+    for (const token of [
+      "overscroll-contain",
+      "overscroll-y-contain",
+      "overscroll-none",
+      "overscroll-y-none",
+      "md:overscroll-contain",
+      "!overscroll-contain",
+      "overscroll-contain!",
+      "max-md:overscroll-y-none",
+      "[overscroll-behavior:contain]",
+      "[overscroll-behavior-y:none]",
+    ])
+      rejects("G11", `<div className="max-h-[20rem] overflow-y-auto ${token}" />`);
+    rejects("G11", '<div className={cn("overflow-y-auto", compact && "overscroll-contain")} />');
+    rejects(
+      "G11",
+      'const COMMAND_PRE_CLASS = "max-h-[20rem] overflow-y-auto overscroll-y-contain";\n<pre className={COMMAND_PRE_CLASS} />',
+    );
+    rejects("G11", '<Code preClassName="overflow-y-auto overscroll-contain" />');
+    rejects(
+      "G11",
+      'import { cva } from "class-variance-authority"; const v = cva("overflow-y-auto", { variants: { size: { sm: "overscroll-contain" } } });',
+    );
+    rejects(
+      "G11",
+      '/** A long command scrolls inside its box. */\nconst COMMAND_PRE_CLASS = "overflow-y-auto overscroll-y-contain";',
+    );
+    // The same rule through a React inline style: camelCase keys, vertical axis only.
+    rejects("G11", '<div style={{ overscrollBehavior: "contain" }} />');
+    rejects("G11", '<div style={{ overscrollBehaviorY: "none" }} />');
+    rejects("G11", 'const s = { overscrollBehavior: "contain" };\n<div style={{ ...s }} />');
+  });
+  it("reads the two-value axis as <x> <y>, the same order as overflow", () => {
+    const css = "apps/web/src/index.css";
+    // Two values: the LAST one is the vertical axis.
+    rejects("G11", '<div className="overflow-y-auto [overscroll-behavior:auto_contain]" />');
+    rejects("G11", '<div className="overflow-y-auto [overscroll-behavior:auto_none]" />');
+    rejects("G11", '<div style={{ overscrollBehavior: "auto contain" }} />');
+    rejects("G11", '<div style={{ overscrollBehavior: "auto none" }} />');
+    assert.equal(scanWebCss(css, ".pane { overscroll-behavior: auto contain; }")[0]?.rule, "G11");
+    // …and the FIRST is horizontal: containment there chains vertically and passes.
+    accepts('<div className="overflow-y-auto [overscroll-behavior:contain_auto]" />');
+    accepts('<div className="overflow-y-auto [overscroll-behavior:none_auto]" />');
+    accepts('<div style={{ overscrollBehavior: "contain auto" }} />');
+    assert.equal(scanWebCss(css, ".pane { overscroll-behavior: contain auto; }").length, 0);
+    // A single value sets both axes.
+    rejects("G11", '<div className="overflow-y-auto [overscroll-behavior:contain]" />');
+    accepts('<div className="overflow-y-auto [overscroll-behavior-x:contain]" />');
+    assert.equal(
+      scanWebCss(css, ".pane { overscroll-behavior: contain auto !important; }").length,
+      0,
+    );
+    assert.equal(
+      scanWebCss(css, ".pane { overscroll-behavior: auto contain !important; }")[0]?.rule,
+      "G11",
+    );
+  });
+  it("exempts a pane only when the mark is unconditional, and accepts containment gated on it", () => {
+    // A pane's containment hangs off the mark, so it applies exactly while the mark is on.
+    accepts(
+      '<div data-overscroll-pane={fullscreen ? "" : undefined} className="overflow-y-auto data-[overscroll-pane]:overscroll-contain" />',
+    );
+    accepts(
+      '<div data-overscroll-pane={pane ? "" : undefined} className="overflow-y-auto [&[data-overscroll-pane]]:overscroll-contain" />',
+    );
+    // The gate holds at any other variant, and after it.
+    accepts('<div className="overflow-y-auto md:data-[overscroll-pane]:overscroll-contain" />');
+    accepts('<div className="overflow-y-auto data-[overscroll-pane]:md:overscroll-contain" />');
+    // A variant naming any other data attribute, or a pane value, gates nothing.
+    rejects(
+      "G11",
+      '<div className="overflow-y-auto data-[overscroll-pane=false]:overscroll-contain" />',
+    );
+    rejects(
+      "G11",
+      '<div className="overflow-y-auto data-[overscroll-panes]:overscroll-contain" />',
+    );
+    // A conditional mark excuses nothing: an ungated utility is still a trap.
+    rejects(
+      "G11",
+      '<div data-overscroll-pane={fullscreen ? "" : undefined} className="overflow-y-auto overscroll-contain" />',
+    );
+    rejects(
+      "G11",
+      '<div data-overscroll-pane={pane ? "" : undefined} className="overflow-y-auto overscroll-y-contain" />',
+    );
+    rejects(
+      "G11",
+      'const on = open; <div data-overscroll-pane={on} className="overflow-y-auto overscroll-contain" />',
+    );
+    rejects(
+      "G11",
+      'const P = "h-full overflow-y-auto overscroll-contain";\n<div data-overscroll-pane={fullscreen ? "" : undefined} className={P} />',
+    );
+    // A pane that always is one still contains: its mark is unconditional.
+    accepts('<div data-overscroll-pane="" className="overflow-y-auto overscroll-contain" />');
+    accepts('<aside data-overscroll-pane className="overflow-y-auto overscroll-contain" />');
+    accepts('<div data-overscroll-pane={""} className="overflow-y-auto overscroll-contain" />');
+    rejects(
+      "G11",
+      '<div data-overscroll-pane={false} className="overflow-y-auto overscroll-contain" />',
+    );
+    // Another data variant is not the pane mark, so it gates nothing.
+    rejects("G11", '<div className="overflow-y-auto data-[other]:overscroll-contain" />');
+  });
+  it("rejects the CSS declaration outside the page shells and marked panes", () => {
+    const css = "apps/web/src/index.css";
+    for (const source of [
+      ".pane { overscroll-behavior: contain; }",
+      ".pane { overscroll-behavior: none; }",
+      ".pane { overscroll-behavior-y: contain; }",
+      ".pane { overscroll-behavior: contain none; }",
+      "@layer base { .pane { overscroll-behavior-y: none; } }",
+      ".pane { @apply overflow-y-auto overscroll-contain; }",
+    ])
+      assert.equal(scanWebCss(css, source)[0]?.rule, "G11", source);
+    for (const source of [
+      "html { overscroll-behavior: none; }",
+      "@layer base { html, body { overscroll-behavior: none; } }",
+      "main { overscroll-behavior-y: contain; }",
+      "#main-content { overscroll-behavior: contain; }",
+      "[data-overscroll-pane] { overscroll-behavior: contain; }",
+      ".pane { overscroll-behavior-x: contain; }",
+      ".pane { overscroll-behavior: auto; }",
+      "[data-overscroll-pane] { @apply overscroll-contain; }",
+    ])
+      assert.equal(scanWebCss(css, source).length, 0, source);
+    // One selector of a list styling a nested box fails it: `main, .pane` also styles `.pane`.
+    for (const source of [
+      ".pane, [data-overscroll-pane] { overscroll-behavior: contain; }",
+      "main, .pane { overscroll-behavior: contain; }",
+      "#main-content, .pane { overscroll-behavior-y: none; }",
+    ])
+      assert.equal(scanWebCss(css, source)[0]?.rule, "G11", source);
+  });
+  it("gates a pane's CSS on the mark: a rule on the pane element alone is not the page scroll", () => {
+    const css = "apps/web/src/index.css";
+    assert.equal(
+      scanWebCss(css, "[data-overscroll-pane] { overscroll-behavior: contain; }").length,
+      0,
+    );
+    assert.equal(
+      scanWebCss(css, ".pane,[data-overscroll-pane] { overscroll-behavior-y: contain; }")[0]?.rule,
+      "G11",
+    );
+  });
+  it("accepts a standalone viewport pane, the page shells and the modal overlays", () => {
+    accepts('<div data-overscroll-pane="" className="overflow-y-auto overscroll-contain" />');
+    accepts(
+      '<aside data-overscroll-pane className="h-[100cqh] overflow-y-auto overscroll-contain" />',
+    );
+    accepts(
+      'const PANE = "data-[overscroll-pane]:overscroll-contain";\n<div data-overscroll-pane={fullscreen ? "" : undefined} className={cn({ online: true }, PANE)} />',
+    );
+    accepts('<main className="min-h-0 overflow-y-auto overflow-x-clip overscroll-contain" />');
+    accepts('<div id="main-content" className="overflow-y-auto overscroll-contain" />');
+    accepts(
+      '<main id="main-content" className="overflow-y-auto overscroll-contain" />',
+      "apps/web/src/components/app-shell.tsx",
+    );
+    accepts(
+      '<div className="overflow-y-auto overscroll-contain" />',
+      "packages/ui/src/components/dialog.tsx",
+    );
+    for (const modal of ["alert-dialog", "sheet", "drawer", "responsive-dialog"])
+      accepts(
+        '<div className="overflow-y-auto overscroll-contain" />',
+        `packages/ui/src/components/${modal}.tsx`,
+      );
+    // Horizontally scrolling strips (code, tabs, wide tables) keep containment.
+    for (const token of [
+      "overscroll-x-contain",
+      "overscroll-x-none",
+      "[overscroll-behavior-x:contain]",
+    ])
+      accepts(`<div className="max-w-full overflow-x-auto overflow-y-hidden ${token}" />`);
+    accepts('<div className="max-h-[20rem] overflow-y-auto md:overscroll-auto" />');
+    accepts('<div style={{ overscrollBehaviorX: "contain" }} />');
+    accepts('<div style={{ overscrollBehavior: "auto" }} />');
+    accepts('<div data-overscroll-pane="" style={{ overscrollBehaviorY: "contain" }} />');
+  });
+  it("settles a shared class constant at the string, and only for the elements that use it", () => {
+    const pane = 'const PANE_CLASS = "h-full overflow-y-auto overscroll-contain";';
+    // The same constant on a marked pane and nowhere else is that pane's own class.
+    accepts(`${pane}\n<div data-overscroll-pane="" className={PANE_CLASS} />`);
+    // …on a nested box too, it is a trap, reported once for the constant.
+    const findings = scanWebSource(
+      FILE,
+      `${pane}\nconst both = (<><aside data-overscroll-pane="" className={PANE_CLASS} /><div className={PANE_CLASS} /></>);`,
+    );
+    assert.deepEqual(
+      findings.map((f) => [f.rule, f.line]),
+      [["G11", 1]],
+    );
+  });
+  it("does not treat a pane attribute that never reaches the DOM as an exemption", () => {
+    rejects(
+      "G11",
+      '<div data-overscroll-pane={false} className="overflow-y-auto overscroll-contain" />',
+    );
+    rejects(
+      "G11",
+      '<div data-overscroll-pane={null} className="overflow-y-auto overscroll-contain" />',
+    );
+    rejects(
+      "G11",
+      'const marked = false; <div data-overscroll-pane={undefined} className="overflow-y-auto overscroll-contain" />',
+    );
+  });
+  it("reports the fix in the message", () => {
+    const [finding] = scanWebSource(FILE, '<div className="overflow-y-auto overscroll-contain" />');
+    assert.equal(finding?.rule, "G11");
+    assert.match(finding?.message ?? "", /remove vertical overscroll containment/);
+    assert.match(finding?.message ?? "", /data-overscroll-pane/);
+    assert.match(finding?.message ?? "", /docs\/design\/shell-rules\.md § Shell rules/);
   });
 });
 

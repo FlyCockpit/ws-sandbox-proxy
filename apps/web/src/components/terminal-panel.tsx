@@ -510,10 +510,17 @@ export function TerminalPanel({
             role="region"
             aria-label={t(hostId ? "terminal:host.regionLabel" : "terminal:regionLabel")}
             data-terminal-view=""
+            // Maximized is a standalone pane over the whole viewport (fixed inset-0), so it
+            // contains overscroll. Inline, the box sits inside the page scroller and its scroll
+            // chains to the page. The containment hangs off the pane mark itself, so it is on
+            // exactly while this element is a standalone pane
+            // (docs/design/shell-rules.md § Shell rules).
+            data-overscroll-pane={fullscreen ? "" : undefined}
             className={cn(
+              "data-[overscroll-pane]:overscroll-contain",
               // Pinch on the terminal is text size, never page zoom (one finger scrolls).
               fullscreen ? "h-full min-h-0" : "h-[min(28rem,50svh)] min-h-40",
-              "w-full min-w-0 touch-pan-x touch-pan-y overflow-hidden overscroll-contain rounded-md border bg-black p-1",
+              "w-full min-w-0 touch-pan-x touch-pan-y overflow-hidden rounded-md border bg-black p-1",
               keyboardInset > 0 && "[&_textarea]:scroll-mb-16",
             )}
           />
@@ -530,6 +537,7 @@ export function TerminalPanel({
           {selectText !== null ? (
             <SelectTextOverlay
               text={selectText}
+              pane={fullscreen}
               onDone={() => {
                 setSelectText(null);
                 terminal.focus();

@@ -306,8 +306,13 @@ export function queuedCommandCopyReason(
   if (refusal === "tooLarge") return refusal;
   return refusal === null && isQueuedHostCommandWrapper(command) ? null : "unsafe";
 }
-/** A long or multi-line command scrolls inside its box: every line can be reviewed. */
-const COMMAND_PRE_CLASS = "max-h-[min(20rem,40svh)] overflow-y-auto overscroll-y-contain";
+/**
+ * A long or multi-line command scrolls inside its box: every line can be
+ * reviewed. No vertical overscroll containment: the box is nested in the page
+ * scroller, so reaching its end chains the scroll to the page
+ * (docs/design/shell-rules.md § Shell rules).
+ */
+const COMMAND_PRE_CLASS = "max-h-[min(20rem,40svh)] overflow-y-auto";
 const QUEUED_COMMANDS_BUSY_MS = 5_000;
 const QUEUED_COMMANDS_IDLE_BASE_MS = 15_000;
 const QUEUED_COMMANDS_IDLE_MAX_MS = 60_000;
