@@ -1,6 +1,6 @@
 //! Proxy mode tests: the smuggling / framing vector table,
 //! the method allowlist against a reflecting upstream, per-entry
-//! handles and connection binding, revocation, response leakage, the
+//! handles each served on its own upstream, revocation, response leakage, the
 //! upstream address rules, and a sentinel check that the value never
 //! appears in logs, Debug output or the guest-visible stream.
 
@@ -828,44 +828,65 @@ fn expect_continue_is_answered_by_the_proxy_and_stripped() {
     );
 }
 
-/// Two proxied entries with different upstream authorities.
-/// Alternating handles on one keep-alive connection → the second request is
-/// 400 and the connection closes; the A upstream never sees B's value and B
-/// sees nothing; separate connections per handle both work.
+/// Two proxied entries with different upstream authorities, alternating
+/// handles on one keep-alive connection (a client holds one connection to
+/// the shared gateway address for all its logins): every request reaches
+/// its own upstream with its own header, and no value ever crosses. A
+/// handle switch opens a fresh upstream and shuts the other login's down;
+/// the same handle reuses its live one.
 #[test]
-fn a_connection_is_bound_to_its_first_handle() {
+fn a_reused_connection_serves_each_requests_own_handle() {
     let f = Fixture::new(Mode::Fixed);
     let mut stream = TcpStream::connect(f.addr()).unwrap();
-    stream.write_all(&f.get(0, "/one")).unwrap();
-    assert_eq!(read_response(&mut stream).0, 200);
-    stream.write_all(&f.get(0, "/two")).unwrap();
-    assert_eq!(
-        read_response(&mut stream).0,
-        200,
-        "keep-alive on the same handle"
-    );
-    stream.write_all(&f.get(1, "/three")).unwrap();
-    let (code, guest) = read_response(&mut stream);
-    assert_eq!(code, 400);
-    assert_clean(&guest);
-    assert!(closed(&mut stream));
+    for round in 0..2 {
+        stream.write_all(&f.get(0, &format!("/a{round}"))).unwrap();
+        assert_eq!(read_response(&mut stream).0, 200, "A round {round}");
+        stream.write_all(&f.get(1, &format!("/b{round}"))).unwrap();
+        assert_eq!(read_response(&mut stream).0, 200, "B round {round}");
+    }
     let a = f.a.received();
-    assert!(!contains(&a, SECRET_B), "B's value on A's socket");
-    assert_eq!(String::from_utf8_lossy(&a).matches("GET /v1/").count(), 2);
-    assert!(f.b.received().is_empty());
+    let b = f.b.received();
+    // Each upstream saw only its own host, and only its own value.
+    assert!(
+        contains(&a, b"Host: api-a.example.test\r\n"),
+        "{}",
+        String::from_utf8_lossy(&a)
+    );
+    assert!(!contains(&a, b"api-b.example.test") && !contains(&a, SECRET_B));
+    assert!(
+        contains(&b, b"Host: api-b.example.test\r\n"),
+        "{}",
+        String::from_utf8_lossy(&b)
+    );
+    assert!(!contains(&b, b"api-a.example.test") && !contains(&b, SECRET));
+    assert_eq!(String::from_utf8_lossy(&a).matches("GET /v1/a").count(), 2);
+    assert_eq!(String::from_utf8_lossy(&b).matches("GET /v1/b").count(), 2);
+
+    // One connect per handle switch (A,B,A,B), the same handle then
+    // reused its live upstream, and each switch shut the other login's
+    // socket down.
+    stream.write_all(&f.get(0, "/a2")).unwrap();
+    assert_eq!(read_response(&mut stream).0, 200);
+    stream.write_all(&f.get(0, "/a3")).unwrap();
+    assert_eq!(read_response(&mut stream).0, 200, "same-handle keep-alive");
     assert_eq!(
         f.connector
             .connects
             .load(std::sync::atomic::Ordering::SeqCst),
-        1
+        5,
+        "a switch never reuses the other login's upstream; the same login's is reused"
     );
-
-    // Separate connections per handle both work.
-    assert_eq!(exchange(f.addr(), &f.get(1, "/b")).0, 200);
-    assert_eq!(exchange(f.addr(), &f.get(0, "/a")).0, 200);
-    let b = f.b.received();
-    assert!(contains(&b, SECRET_B) && !contains(&b, SECRET));
-    assert!(contains(&b, b"Host: api-b.example.test\r\n"));
+    wait_for(
+        "a switched-away upstream socket outlived the switch",
+        Duration::from_secs(2),
+        || f.a.closed() == 2 && f.b.closed() == 2,
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&f.a.received())
+            .matches("GET /v1/a")
+            .count(),
+        4
+    );
 }
 
 #[test]
@@ -886,6 +907,87 @@ fn revocation_is_403_and_closes_bound_connections() {
     assert_eq!(f.hub.listen_addr(SANDBOX), Some(addr));
     assert_eq!(exchange(addr, &f.get(0, "/x")).0, 403);
     assert_eq!(exchange(addr, &f.get(1, "/x")).0, 403);
+}
+
+/// A connection that served two logins is closed when either of them is
+/// revoked, even after it switched away: its live upstream socket (the
+/// login that stayed) is shut down with it.
+#[test]
+fn revoking_the_earlier_login_closes_a_connection_that_switched_away() {
+    let f = Fixture::new(Mode::Fixed);
+    let mut stream = TcpStream::connect(f.addr()).unwrap();
+    stream.write_all(&f.get(0, "/a")).unwrap();
+    assert_eq!(read_response(&mut stream).0, 200);
+    stream.write_all(&f.get(1, "/b")).unwrap();
+    assert_eq!(read_response(&mut stream).0, 200);
+    assert_eq!(f.a.closed(), 1, "the switch shut A's socket down");
+
+    f.hub.revoke_lease("lease-1");
+    assert!(
+        closed(&mut stream),
+        "a connection that has used the revoked lease is closed"
+    );
+    wait_for(
+        "the live upstream socket outlived the revocation of an earlier login",
+        Duration::from_secs(2),
+        || f.b.closed() == 1,
+    );
+    assert_eq!(f.hub.handle_count(SANDBOX), 0);
+}
+
+/// Every refusal (here: an unknown handle pipelined after a valid request,
+/// and one carrying a body) closes the connection without reading what
+/// follows: the pipelined follow-up is never forwarded, and the leftover
+/// body bytes are never interpreted.
+#[test]
+fn a_refused_request_closes_before_pipelined_bytes_are_read() {
+    let f = Fixture::new(Mode::Fixed);
+    // A valid request, then an unknown handle whose body carries framing
+    // bytes, then a valid follow-up — all written before any response is
+    // read (pipelined).
+    let mut stream = TcpStream::connect(f.addr()).unwrap();
+    stream.write_all(&f.get(0, "/first")).unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /c/{}0123456789abcdef HTTP/1.1\r\nHost: gw\r\nContent-Length: 29\r\n\r\nGET {} HTTP/1.1\r\nHost: gw\r\n\r\n",
+                SAMPLE_HANDLE,
+                f.path(0, "/smuggled")
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    stream.write_all(&f.get(0, "/second")).unwrap();
+
+    let (code, guest) = read_response(&mut stream);
+    assert_eq!(code, 200);
+    assert!(guest.ends_with(b"\r\n\r\nok"));
+    // The unknown handle is refused (403) with `Connection: close`; the
+    // body and the follow-up after it are discarded unread.
+    let (code, guest) = read_response(&mut stream);
+    assert_eq!(code, 403);
+    assert!(contains(&guest, b"Connection: close"));
+    assert_clean(&guest);
+    assert!(
+        closed(&mut stream),
+        "the connection closes instead of reading what follows"
+    );
+
+    // Nothing but the first request reached the upstream.
+    let until = Instant::now() + Duration::from_secs(2);
+    while f.a.requests() < 1 {
+        assert!(Instant::now() < until, "the first request never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let received = f.a.received();
+    let seen = String::from_utf8_lossy(&received);
+    assert_eq!(seen.matches("GET /v1/").count(), 1, "{seen}");
+    assert!(
+        !seen.contains("/smuggled") && !seen.contains("/second"),
+        "{seen}"
+    );
+    assert!(f.b.received().is_empty());
 }
 
 /// After the last proxy login is freed, re-attaching one (a new

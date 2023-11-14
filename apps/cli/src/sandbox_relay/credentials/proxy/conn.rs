@@ -2,24 +2,30 @@
 //!
 //! Per request, in order: head (≤ 32 KiB) → method allowlist (inside
 //! [`http::parse_request`], before anything else) → strict validation →
-//! rate limit → handle lookup → connection binding → readiness (no value
-//! copied) → upstream socket (first request only, registered for shutdown
-//! at revocation) → re-framed request head with the injected header, built
-//! and written under the mapping's revocation fence → body → response
-//! re-framed with the credential header (and any header echoing the value)
-//! removed. Every read and write of a request, framing lines included, runs
-//! under the request clock: the absolute deadline, revocation and stop are
-//! checked before each socket read, and both sockets' timeouts are capped
-//! by the time left. Every guest write of a request goes through a
-//! [`WatchedSocket`] on the connection's watch, which re-checks the deadline
-//! and cancellation before each raw write (partial writes included), and
-//! the watch owns the guest socket, so the hub's watchdog cuts it shortly
-//! past the deadline whatever the worker is blocked in. The upstream
-//! socket is re-validated against the node's egress ceiling before each
-//! keep-alive reuse and periodically while relaying (the hub's enforcer and
-//! watchdog cover it too). Every refusal
-//! answers a fixed response and closes the connection, so no leftover
-//! pipelined bytes are ever interpreted after an error.
+//! rate limit → handle lookup (every request: a kept-alive connection may
+//! name a different login each time) → lease registration → readiness (no
+//! value copied) → upstream socket for this request's mapping, replacing
+//! the previous login's (socket and watch shut down before the new host is
+//! contacted, so one upstream is live at a time and one login's value is
+//! never written on another login's upstream connection) → re-framed
+//! request head with the injected header, built and written under the
+//! mapping's revocation fence → body → response re-framed with the
+//! credential header (and any header echoing the value) removed. Every read
+//! and write of a request, framing lines included, runs under the request
+//! clock: the absolute deadline, revocation and stop are checked before
+//! each socket read, and both sockets' timeouts are capped by the time
+//! left. Every guest write of a request goes through a [`WatchedSocket`] on
+//! the connection's watch, which re-checks the deadline and cancellation
+//! before each raw write (partial writes included), and the watch owns the
+//! guest socket, so the hub's watchdog cuts it shortly past the deadline
+//! whatever the worker is blocked in. A login switch installs a fresh watch
+//! for the new mapping and shuts the old one down, so the hub's registry,
+//! deadline watchdog and egress enforcer only ever track the live upstream
+//! socket. The upstream socket is re-validated against the node's egress
+//! ceiling before each keep-alive reuse and periodically while relaying
+//! (the hub's enforcer and watchdog cover it too). Every refusal answers a
+//! fixed response and closes the connection, so no leftover pipelined
+//! bytes are ever interpreted after an error.
 
 use std::cell::Cell;
 use std::io::{self, Write};
@@ -212,11 +218,12 @@ pub(super) fn serve(
         return;
     };
     let mut input = Input::new(stream);
-    let mut bound: Option<(String, Arc<Mapping>)> = None;
     let mut upstream: Option<(Upstream, TcpStream)> = None;
     let mut watch: Option<Arc<Watch>> = None;
     // The guest side of every request's writes, under the watch's clock.
     let mut guest_out: Option<WatchedSocket> = None;
+    // The mapping the live upstream socket and watch belong to.
+    let mut serving: Option<Arc<Mapping>> = None;
     loop {
         if let Some(watch) = &watch {
             // Keep-alive idle: no request deadline runs.
@@ -252,41 +259,54 @@ pub(super) fn serve(
             return refuse(&mut guest, Status::TooManyRequests);
         }
 
-        // --- handle and connection binding -----------------------------
+        // --- handle lookup (per request) -----------------------------------
+        // A kept-alive connection may name a different login on every
+        // request (a client reuses one connection to the gateway address
+        // for all of them): each request is looked up, checked and served
+        // on its own login's upstream.
         let Some(mapping) = proxy.lookup(&head.handle) else {
             return refuse(&mut guest, Status::Forbidden);
         };
-        match &bound {
-            Some((handle, _)) if *handle != head.handle => {
-                return refuse(&mut guest, Status::BadRequest);
-            }
-            Some((_, first)) if !Arc::ptr_eq(first, &mapping) => {
-                return refuse(&mut guest, Status::BadRequest);
-            }
-            Some(_) => {}
-            None => {
-                proxy.bind_conn(conn_id, &mapping.lease_id);
-                bound = Some((head.handle.clone(), mapping.clone()));
-            }
-        }
+        // The connection has now used this lease: revoking it closes the
+        // connection even after it switched to another login.
+        proxy.use_lease(conn_id, &mapping.lease_id);
         match mapping.ready() {
             Ok(()) => {}
             Err(Unready::Revoked) => return refuse(&mut guest, Status::Forbidden),
             Err(Unready::Pending) => return refuse(&mut guest, Status::Unavailable),
             Err(Unready::Invalid) => return refuse_invalid(&mut guest, &mapping),
         }
+        // Another login's request never rides the previous login's upstream
+        // socket: it is shut down and dropped, with its watch, before the
+        // new host is contacted. One upstream is live at a time.
+        if serving
+            .as_ref()
+            .is_some_and(|served| !Arc::ptr_eq(served, &mapping))
+        {
+            if let Some((_, ctl)) = upstream.take() {
+                let _ = ctl.shutdown(std::net::Shutdown::Both);
+            }
+            if let Some(old) = watch.take() {
+                old.shutdown();
+            }
+            guest_out = None;
+            serving = None;
+        }
 
-        // --- upstream socket (one per guest connection) -----------------------
+        // --- upstream socket (one per login in flight) -------------------------
         // The watch is registered before the connect: revocation, the
         // deadline watchdog and the egress enforcer reach the socket from
-        // its first byte, TLS handshake included.
+        // its first byte, TLS handshake included. A connection that
+        // switched logins installs a fresh watch here: the old one was shut
+        // down with its socket above, and its cancellation answered for the
+        // previous login's mapping.
         if watch.is_none() {
             let (Ok(owned), Ok(writer)) = (guest.try_clone(), guest.try_clone()) else {
                 return refuse(&mut guest, Status::Unavailable);
             };
-            let (bound, owner) = (mapping.clone(), Arc::downgrade(proxy));
+            let (current, owner) = (mapping.clone(), Arc::downgrade(proxy));
             let created = Watch::new(Box::new(move || {
-                bound.is_revoked() || owner.upgrade().is_none_or(|p| p.stopped())
+                current.is_revoked() || owner.upgrade().is_none_or(|p| p.stopped())
             }));
             // The watch owns both endpoints: the watchdog reaches the guest
             // socket too.
@@ -334,7 +354,10 @@ pub(super) fn serve(
                     Ok((Input::new(stream), ctl))
                 });
             match connected {
-                Ok(pair) => upstream = Some(pair),
+                Ok(pair) => {
+                    upstream = Some(pair);
+                    serving = Some(mapping.clone());
+                }
                 Err(error) => {
                     tracing::debug!(reason = error.as_str(), "credential proxy upstream refused");
                     // A socket the watchdog cut at the deadline fails
@@ -357,6 +380,12 @@ pub(super) fn serve(
         let Some((up, up_ctl)) = upstream.as_mut() else {
             return;
         };
+        // The live upstream belongs to exactly this request's login.
+        debug_assert!(
+            serving
+                .as_ref()
+                .is_some_and(|served| Arc::ptr_eq(served, &mapping))
+        );
         let clock = Clock {
             deadline,
             mapping: &mapping,

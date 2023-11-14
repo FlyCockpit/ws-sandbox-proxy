@@ -6,14 +6,18 @@
 //! format}`; the guest sees only `baseUrlEnv = http://<gw>:<port>/c/<handle>`
 //! (and an optional placeholder). The proxy listens on the sandbox's bridge
 //! gateway, parses each request strictly ([`http`]), checks the method
-//! allowlist first, binds the guest connection and its single
-//! upstream socket to the first handle it names, and injects the
-//! header as a [`ValidatedHeaderValue`] built immediately before
-//! serialization, only on a TLS connection to the definition's upstream.
+//! allowlist first, looks the handle up per request (a kept-alive
+//! connection may name a different login each time; its upstream socket and
+//! watch belong to one login at a time and are replaced on a login switch),
+//! and injects the header as a [`ValidatedHeaderValue`] built immediately
+//! before serialization, only on a TLS connection to the definition's
+//! upstream.
 //!
 //! Revocation (free, `credential.revoke`, stop, kill, expiry, teardown)
 //! removes the handles, zeroes the values and shuts down every guest
-//! connection bound to them **and its upstream socket**. Every install,
+//! connection that has used them **and its upstream socket** (a connection
+//! is remembered for every lease it named, so it is cut even after it
+//! switched to another login). Every install,
 //! restore or env insert carries an [`Authority`] taken before its bundle
 //! wait and lands only if the lease was not revoked since
 //! ([`LeaseRevocations`], shared with the service's env), atomically with
@@ -31,7 +35,7 @@ mod conn;
 pub mod http;
 pub mod upstream;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -346,11 +350,13 @@ impl Mapping {
 
 /// A guest connection and the watch over its upstream socket (the live
 /// upstream registry: peer address, deadline, binding), for shutdown at
-/// revocation, at the deadline and on an egress ceiling change.
+/// revocation, at the deadline and on an egress ceiling change. A kept-alive
+/// connection may serve several logins over its life, so it remembers every
+/// lease it has named: revoking any of them closes it.
 struct ConnEntry {
     stream: TcpStream,
     watch: Option<Arc<Watch>>,
-    lease_id: Option<String>,
+    lease_ids: HashSet<String>,
 }
 
 /// One proxy-enabled sandbox: its listener, handles and live connections.
@@ -386,9 +392,12 @@ impl SandboxProxy {
         true
     }
 
-    fn bind_conn(&self, conn_id: u64, lease_id: &str) {
+    /// Records that a guest connection named a handle of `lease_id` (a
+    /// connection may serve several logins over its life: a set, never
+    /// overwritten), so revoking the lease closes it.
+    fn use_lease(&self, conn_id: u64, lease_id: &str) {
         if let Some(entry) = lock(&self.conns).get_mut(&conn_id) {
-            entry.lease_id = Some(lease_id.to_owned());
+            entry.lease_ids.insert(lease_id.to_owned());
         }
     }
 
@@ -405,7 +414,7 @@ impl SandboxProxy {
 
     fn shutdown_conns(&self, lease: Option<&str>) {
         for entry in lock(&self.conns).values() {
-            if lease.is_none() || entry.lease_id.as_deref() == lease {
+            if lease.is_none_or(|lease| entry.lease_ids.contains(lease)) {
                 let _ = entry.stream.shutdown(std::net::Shutdown::Both);
                 if let Some(watch) = &entry.watch {
                     watch.shutdown();
@@ -766,7 +775,7 @@ impl ProxyHub {
                 }
             });
             drop(table);
-            // Connections bound to the lease (also ones whose mapping a
+            // Connections that have used the lease (also ones whose mapping a
             // restore already dropped) close with their upstream sockets.
             proxy.shutdown_conns(Some(lease_id));
             for mapping in removed.iter() {
@@ -1056,7 +1065,7 @@ impl AcceptLoop {
                 ConnEntry {
                     stream: clone,
                     watch: None,
-                    lease_id: None,
+                    lease_ids: HashSet::new(),
                 },
             );
         }
