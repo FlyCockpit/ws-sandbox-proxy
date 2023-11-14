@@ -389,3 +389,79 @@ it("an empty body reset token follows BA's query-token choice under the lock", a
     { getSession: noSession },
   );
 });
+
+describe("passwordWriteLockAcquiredAt (reset-link fence)", () => {
+  it("is undefined outside any lock and before the lock transaction grants it", async () => {
+    const { passwordWriteLockAcquiredAt } = await import("./password-write-lock");
+    expect(passwordWriteLockAcquiredAt()).toBeUndefined();
+    await withPasswordWriteLock(
+      "/reset-password",
+      post("/reset-password", { token: "tk" }),
+      async () => {
+        expect(passwordWriteLockAcquiredAt()).toBeInstanceOf(Date);
+        return ok();
+      },
+      { getSession: noSession },
+    );
+  });
+
+  it("is fresh per request and later than a previous request's grant", async () => {
+    const { passwordWriteLockAcquiredAt } = await import("./password-write-lock");
+    const seen: number[] = [];
+    for (let i = 0; i < 2; i += 1)
+      await withPasswordWriteLock(
+        "/reset-password",
+        post("/reset-password", { token: "tk" }),
+        async () => {
+          seen.push(passwordWriteLockAcquiredAt()!.getTime());
+          return ok();
+        },
+        { getSession: noSession },
+      );
+    expect(seen[1]).toBeGreaterThanOrEqual(seen[0]!);
+  });
+
+  it("is retained after the held flag lapses (26 s) while the transaction stays open", async () => {
+    const { assertPasswordWriteLocked, passwordWriteLockAcquiredAt } = await import(
+      "./password-write-lock"
+    );
+    await withPasswordWriteLock(
+      "/reset-password",
+      post("/reset-password", { token: "tk" }),
+      async () => {
+        const granted = passwordWriteLockAcquiredAt()!;
+        expect(() => assertPasswordWriteLocked("u1")).not.toThrow();
+        const clock = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 26_000);
+        try {
+          // The lapse ends the held window and refuses further writes...
+          expect(passwordWriteLockHeld()).toBe(false);
+          expect(() => assertPasswordWriteLocked("u1")).toThrow(/password-write lock/);
+          // ...but the fence survives, so links from before the grant still die.
+          expect(passwordWriteLockAcquiredAt()).toBe(granted);
+        } finally {
+          clock.mockRestore();
+        }
+        return ok();
+      },
+      { getSession: noSession },
+    );
+    // The ALS store persists for the whole handler, then the request is done.
+    expect(passwordWriteLockAcquiredAt()).toBeUndefined();
+  });
+
+  it("stays undefined when the lock transaction expires before granting", async () => {
+    const { passwordWriteLockAcquiredAt } = await import("./password-write-lock");
+    db.$transaction.mockImplementationOnce(async () => {
+      throw new Error("Transaction already closed");
+    });
+    await expect(
+      withPasswordWriteLock(
+        "/reset-password",
+        post("/reset-password", { token: "tk" }),
+        async () => ok(),
+        { getSession: noSession },
+      ),
+    ).rejects.toThrow("Transaction already closed");
+    expect(passwordWriteLockAcquiredAt()).toBeUndefined();
+  });
+});

@@ -91,6 +91,8 @@ export async function withCredentialTransaction<T>(
 
 const REVOCATION_ATTEMPTS = 3;
 const TWO_FACTOR_CHALLENGE_BATCH = 100;
+/** The verification-row identifier prefix Better-Auth mails password-reset links under. */
+const RESET_LINK_PREFIX = `reset-password:`;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
@@ -217,6 +219,68 @@ export async function revokeCredentialsAfterPasswordChange(
         }
         // Never log the error object/message: query parameters can hold secrets.
         console.error("[auth] SECURITY: password credential revocation failed", {
+          userId,
+          errorClass: error instanceof Error ? error.constructor.name : typeof error,
+        });
+        throw error;
+      }
+    }
+  };
+  if (scope) await run();
+  else await withAuthorityChange({ ownerId: userId }, run);
+}
+
+/**
+ * Delete every still-unspent password-reset link mailed to `userId`, on every
+ * successful password change. A change leaves no session for an old link's
+ * bearer to use, but the link itself would still reset the password again —
+ * so it must die with the change, whether or not other sessions end. Fenced by
+ * `createdAtLte` (the password-write lock's acquisition time, see
+ * password-write-lock.ts): a link requested while this change ran was minted
+ * under the NEW password's authority and stays usable. With no fence (a write
+ * that never took the lock) every link is revoked, as the reset adapter does.
+ *
+ * Links-only and separate from {@link revokeCredentialsAfterPasswordChange}:
+ * that sweep always ends sessions, machine credentials and OAuth grants, which
+ * a "keep other sessions" change must not; and its retry budget must stay
+ * independent, so links still die when the main sweep exhausts its retries.
+ * Lock order: password-write (held by the handler) -> this existing owner row
+ * lock. Failure logs SECURITY and rethrows (post-commit, the change stays
+ * successful); the idempotent transaction is retried like the main sweep's.
+ */
+export async function revokePasswordResetLinks(
+  userId: string,
+  { createdAtLte }: { createdAtLte?: Date } = {},
+): Promise<void> {
+  const scope = credentialTransaction.getStore();
+  if (scope && !scope.holds.has(userId))
+    scope.holds.set(userId, holdAuthorityChange({ ownerId: userId }));
+  const run = async () => {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const sweep = async (tx: CredentialTransactionClient) => {
+          // The owner/credential-setup row lock, taken after the password-write
+          // lock the handler already holds (global order) and before the
+          // write, matching every other credential sweep here.
+          await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${userId} FOR NO KEY UPDATE`;
+          await tx.verification.deleteMany({
+            where: {
+              value: userId,
+              identifier: { startsWith: RESET_LINK_PREFIX },
+              ...(createdAtLte ? { createdAt: { lte: createdAtLte } } : {}),
+            },
+          });
+        };
+        if (scope) await sweep(scope.tx);
+        else await withLockSlot(() => prisma.$transaction(sweep));
+        return;
+      } catch (error) {
+        if (!scope && attempt + 1 < REVOCATION_ATTEMPTS) {
+          await sleep(attempt === 0 ? 100 : 400);
+          continue;
+        }
+        // Never log the error object/message: query parameters can hold secrets.
+        console.error("[auth] SECURITY: password reset link revocation failed", {
           userId,
           errorClass: error instanceof Error ? error.constructor.name : typeof error,
         });

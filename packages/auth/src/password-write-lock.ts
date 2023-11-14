@@ -77,6 +77,13 @@ type HeldLock = {
   path: string;
   held: boolean;
   expiresAt: number;
+  /**
+   * App-clock time the advisory lock was granted. Retained after the held
+   * flag lapses (and after the request finishes) as the fence for revoking
+   * password-reset links: links created at or before it predate this change,
+   * while a link requested concurrently, after the lock was taken, survives.
+   */
+  acquiredAt: Date | undefined;
   /** Answers true only while the lock transaction is still open (and so still holds the lock). */
   probe: () => Promise<boolean>;
   /** A password write passed the before hook and its after hook has not confirmed it yet. */
@@ -156,6 +163,7 @@ export async function withPasswordWriteLock(
         path,
         held: false,
         expiresAt: performance.now() + HELD_FOR_MS,
+        acquiredAt: undefined,
         probe: async () => false,
         unconfirmedWrites: 0,
         quarantined: false,
@@ -196,6 +204,7 @@ export async function withPasswordWriteLock(
                 SELECT pg_try_advisory_xact_lock(hashtext(${key})) AS locked`;
               return again?.locked === true;
             };
+            lock.acquiredAt = new Date();
             lock.held = true;
             lapse = setTimeout(() => {
               lock.held = false;
@@ -224,6 +233,21 @@ export async function withPasswordWriteLock(
 export function passwordWriteLockHeld(): boolean {
   const lock = heldFor.getStore();
   return lock?.held === true && performance.now() < lock.expiresAt;
+}
+
+/**
+ * When this request's password-write lock was granted, whenever it is still
+ * held. The held flag may lapse (a long hash verification, a slow write), but
+ * the request still owns its lock's window: a password-reset link created at
+ * or before the grant predates this change, so the change must revoke it; a
+ * link requested later (by someone recovering the account in parallel) was
+ * minted under the new password's authority and must survive. Outside any
+ * password-write lock there is no window to fence with — callers treat that as
+ * "revoke every link" (fail closed), matching the reset adapter's unconditional
+ * sweep.
+ */
+export function passwordWriteLockAcquiredAt(): Date | undefined {
+  return heldFor.getStore()?.acquiredAt;
 }
 
 /**

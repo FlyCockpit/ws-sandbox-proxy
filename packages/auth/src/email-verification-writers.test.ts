@@ -77,7 +77,13 @@ const reviewed: Record<string, string> = {
   // now dispatch their locale lookup + SMTP send through ./email-dispatch.ts in the
   // background (response timing must not reveal account existence); the callbacks are
   // no longer async and no mailbox proof input, writer or provider is added.
-  "packages/auth/src/index.ts": "4f6d7f75b642bd911a3adb1383150710bab1158a27d4c6e9f0fb15d8554c6ab8",
+  // Reviewed 12-26 (reset-link-backport): every successful /change-password now also
+  // revokes that account's still-unspent mailed reset links (revokePasswordResetLinks,
+  // fenced by the password-write lock's acquisition time); mailbox proof unchanged.
+  // Reviewed 12-26 (links-sweep isolation): the links sweep's exhaustion no longer
+  // starves the main credential sweep — its error is rethrown after both post-commit
+  // sweeps and the guard's flag clear have run.
+  "packages/auth/src/index.ts": "da792bc9b0ecb25100513de99f027540dfc6cb80fcc6b4a3b05b7e2abd7e8ab3",
   // Refusals only: no Better Auth create with emailVerified=true, no update carrying email,
   // no emailVerified write outside /verify-email. Writes nothing.
   // Activation: only mediates BA verify-email proof writes under PW -> owner,

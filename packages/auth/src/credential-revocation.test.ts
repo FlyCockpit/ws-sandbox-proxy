@@ -8,9 +8,11 @@ vi.mock("@wssp/db", async () => {
 const { default: prisma } = await import("@wssp/db");
 const { authorityTicket, onAuthorityCommitted } = await import("@wssp/db/authority");
 const { onAuthSessionsRevoked } = await import("@wssp/db/session-revocation");
-const { passwordChangeRevocationTarget, revokeCredentialsAfterPasswordChange } = await import(
-  "./credential-revocation"
-);
+const {
+  passwordChangeRevocationTarget,
+  revokeCredentialsAfterPasswordChange,
+  revokePasswordResetLinks,
+} = await import("./credential-revocation");
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -176,6 +178,115 @@ describe("standing credential revocation", () => {
       errorClass: "Error",
     });
     expect(JSON.stringify(log.mock.calls)).not.toContain(error.message);
+  });
+});
+
+describe("reset link revocation", () => {
+  const linkWhere = (fence?: Date) => ({
+    value: "owner",
+    identifier: { startsWith: `reset-password:` },
+    ...(fence ? { createdAt: { lte: fence } } : {}),
+  });
+
+  it("deletes the owner's reset links under the owner lock, fenced by createdAtLte", async () => {
+    const fence = new Date("2026-01-01T00:00:00.000Z");
+    await revokePasswordResetLinks("owner", { createdAtLte: fence });
+    expect(prisma.$transaction).toHaveBeenCalledOnce();
+    expect(prisma.verification.deleteMany).toHaveBeenCalledExactlyOnceWith({
+      where: linkWhere(fence),
+    });
+    // Links only: no session or standing-credential writes.
+    expect(prisma.session.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.sdkKey.updateMany).not.toHaveBeenCalled();
+    expect(prisma.mcpGrant.updateMany).not.toHaveBeenCalled();
+    expect(prisma.hostToken.updateMany).not.toHaveBeenCalled();
+    expect(prisma.oauthAccessToken.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.deviceCode.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("without a fence deletes every reset link (unconstrained, like the reset adapter)", async () => {
+    await revokePasswordResetLinks("owner");
+    expect(prisma.verification.deleteMany).toHaveBeenCalledExactlyOnceWith({
+      where: linkWhere(),
+    });
+  });
+
+  it("runs inside an existing credential transaction without nesting another", async () => {
+    const { withCredentialTransaction } = await import("./credential-revocation");
+    const before = vi.mocked(prisma.$transaction).mock.calls.length;
+    await withCredentialTransaction(prisma, async () => {
+      await revokePasswordResetLinks("owner", { createdAtLte: new Date() });
+      // Exactly the reuse transaction itself: the sweep joined it (ALS scope).
+      expect(vi.mocked(prisma.$transaction).mock.calls.length).toBe(before + 1);
+    });
+  });
+
+  it("retries a transient failure against the same fence", async () => {
+    const fence = new Date("2026-01-01T00:00:00.000Z");
+    // The first attempt runs the sweep, then the transaction rejects at commit.
+    vi.mocked(prisma.$transaction).mockImplementationOnce(async (work) => {
+      await (work as (tx: unknown) => Promise<unknown>)(prisma);
+      throw new Error("temporary failure");
+    });
+    const pending = revokePasswordResetLinks("owner", { createdAtLte: fence });
+    await vi.runAllTimersAsync();
+    await pending;
+    expect(prisma.$transaction).toHaveBeenCalledTimes(2);
+    expect(prisma.verification.deleteMany).toHaveBeenCalledTimes(2);
+    for (const call of vi.mocked(prisma.verification.deleteMany).mock.calls)
+      expect(call[0]?.where).toEqual(linkWhere(fence));
+  });
+
+  it("logs SECURITY without query details and rethrows after three failures", async () => {
+    const error = new Error("private query parameters");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.mocked(prisma.$transaction)
+      .mockRejectedValueOnce(error)
+      .mockRejectedValueOnce(error)
+      .mockRejectedValueOnce(error);
+    const pending = expect(
+      revokePasswordResetLinks("owner", { createdAtLte: new Date() }),
+    ).rejects.toBe(error);
+    await Promise.all([pending, vi.runAllTimersAsync()]);
+    expect(prisma.$transaction).toHaveBeenCalledTimes(3);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("SECURITY"), {
+      userId: "owner",
+      errorClass: "Error",
+    });
+    expect(JSON.stringify(log.mock.calls)).not.toContain(error.message);
+  });
+
+  it("waits for the same shared slots as password writes", async () => {
+    const { tryAcquireSlots, releaseSlots } = await import("./lock-slots");
+    expect(tryAcquireSlots(2)).toBe(true);
+    const pending = revokePasswordResetLinks("owner", { createdAtLte: new Date() });
+    await Promise.resolve();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    releaseSlots(2);
+    await pending;
+    expect(prisma.$transaction).toHaveBeenCalledOnce();
+  });
+
+  it("invalidates the owner's authority tickets and settles them after commit", async () => {
+    const before = authorityTicket({ ownerId: "owner", credentialId: "key" });
+    const seen = vi.fn();
+    const off = onAuthorityCommitted(seen);
+    let inFlight: (() => boolean) | undefined;
+    vi.mocked(prisma.$transaction).mockImplementationOnce(async (work) => {
+      inFlight = authorityTicket({ ownerId: "owner", credentialId: "key" });
+      expect(before()).toBe(false);
+      expect(inFlight()).toBe(false);
+      return typeof work === "function" ? work(prisma) : Promise.all(work);
+    });
+    try {
+      await revokePasswordResetLinks("owner", { createdAtLte: new Date() });
+      await Promise.resolve();
+      expect(before()).toBe(false);
+      expect(inFlight?.()).toBe(false);
+      expect(seen).toHaveBeenCalledWith({ kind: "scoped", ownerId: "owner" });
+    } finally {
+      off();
+    }
   });
 });
 
