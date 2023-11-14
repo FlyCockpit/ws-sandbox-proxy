@@ -64,6 +64,11 @@ overrides:
   # ^0.28.17 || ^0.29.0 peer range. Multiple copies split @better-auth/core's
   # plugin types. Kysely is used only transitively through better-auth here.
   kysely: 0.29.8
+  # CVE-2026-139877 / GHSA-f763-mv98-7rv9 require mysql2 >=3.25.0. Prisma 7.10.1
+  # pins exactly 3.24.4 (MySQL introspection only; this stack is PostgreSQL) and
+  # better-auth's ^3.0.0 range admits the patch, so lift the single copy.
+  # Remove when prisma requires >=3.25.0 itself.
+  mysql2@>=3 <3.25.0: ">=3.25.0 <4"
   # Prisma Studio's chart dependencies permit lodash below the patched floor.
   lodash@<4.18.0: ">=4.18.0" # GHSA-r5fr-rjxr-66jc (code injection via _.template)
   # The current generator/ICO parents still request old sharp releases.
