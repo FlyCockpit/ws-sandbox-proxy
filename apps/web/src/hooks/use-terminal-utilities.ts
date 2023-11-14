@@ -1,4 +1,12 @@
-import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 import {
   applyModifiers,
@@ -30,7 +38,16 @@ export function useTerminalLatches({
   const latchesRef = useRef<Latches>(NO_LATCHES);
   const tappedAt = useRef<Record<ModifierName, number>>({ ctrl: 0, alt: 0 });
   const cursorRef = useRef(applicationCursorKeys);
-  cursorRef.current = applicationCursorKeys;
+  // Sync after every commit, before paint or input: the filter below reads the
+  // DECCKM state at key time, and a render-time write is one React compiler
+  // violation (an effect still sees the value committed for it).
+  useLayoutEffect(() => {
+    cursorRef.current = applicationCursorKeys;
+  });
+
+  // The effect reads the DECCKM state through an event, so it only re-runs
+  // when the filter itself must be reinstalled, never when the mode flips.
+  const readCursor = useEffectEvent(applicationCursorKeys);
 
   const update = useCallback((next: Latches) => {
     latchesRef.current = next;
@@ -41,7 +58,7 @@ export function useTerminalLatches({
     setKeyFilter((data) => {
       const current = latchesRef.current;
       if (current.ctrl === "off" && current.alt === "off") return data;
-      const result = applyModifiers(data, latchedModifiers(current), cursorRef.current());
+      const result = applyModifiers(data, latchedModifiers(current), readCursor());
       if (result.used) update(consumeLatches(current));
       return result.data;
     });
@@ -98,11 +115,16 @@ export function useTerminalPinch(
   },
 ) {
   const handlers = useRef({ currentSize, onPreview, onCommit });
-  handlers.current = { currentSize, onPreview, onCommit };
+  // Sync after every commit, before paint or touch: a pinch that lands right
+  // after a prop-changing render must read the new callbacks (a render-time
+  // write is one React compiler violation).
+  useLayoutEffect(() => {
+    handlers.current = { currentSize, onPreview, onCommit };
+  });
 
   useEffect(() => {
     const element = ref.current;
-    if (!element || !enabled) return;
+    if (!element || !enabled) return () => {};
     let pinch: { d0: number; s0: number; last: number } | null = null;
     const distance = (touches: TouchList) => {
       const [a, b] = [touches[0], touches[1]];
@@ -141,15 +163,17 @@ export function useTerminalPinch(
     element.addEventListener("touchmove", move, capture);
     element.addEventListener("touchend", end, true);
     element.addEventListener("touchcancel", end, true);
-    for (const type of ["gesturestart", "gesturechange", "gestureend"])
-      element.addEventListener(type, gesture, { passive: false });
+    element.addEventListener("gesturestart", gesture, { passive: false });
+    element.addEventListener("gesturechange", gesture, { passive: false });
+    element.addEventListener("gestureend", gesture, { passive: false });
     return () => {
       element.removeEventListener("touchstart", start, capture);
       element.removeEventListener("touchmove", move, capture);
       element.removeEventListener("touchend", end, true);
       element.removeEventListener("touchcancel", end, true);
-      for (const type of ["gesturestart", "gesturechange", "gestureend"])
-        element.removeEventListener(type, gesture);
+      element.removeEventListener("gesturestart", gesture);
+      element.removeEventListener("gesturechange", gesture);
+      element.removeEventListener("gestureend", gesture);
     };
   }, [ref, enabled]);
 }

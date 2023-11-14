@@ -7,6 +7,7 @@ import enCommon from "@wssp/locales/src/en-US/common.json";
 import es from "@wssp/locales/src/es-MX/agents.json";
 import esCommon from "@wssp/locales/src/es-MX/common.json";
 import { createInstance } from "i18next";
+import { renderToString } from "react-dom/server";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, expect, it, vi } from "vitest";
 
@@ -70,10 +71,7 @@ afterEach(() => {
   vi.clearAllMocks();
   window.history.replaceState(null, "", "/");
 });
-async function mount(
-  lang = "en-US",
-  search: Record<string, unknown> = { client_id: "client", scope: "sandboxes:read", sig: "signed" },
-) {
+async function createI18n(lang = "en-US") {
   const i18n = createInstance();
   await i18n.init({
     lng: lang,
@@ -82,6 +80,13 @@ async function mount(
       "es-MX": { agents: es, common: esCommon },
     },
   });
+  return i18n;
+}
+async function mount(
+  lang = "en-US",
+  search: Record<string, unknown> = { client_id: "client", scope: "sandboxes:read", sig: "signed" },
+) {
+  const i18n = await createI18n(lang);
   const client = new QueryClient();
   client.setQueryData(["private"], "retained");
   render(
@@ -156,6 +161,27 @@ it("keeps the signed raw query, including repeated ba_param values, across login
   expect(screen.getByRole("link", { name: en.login.signIn }).getAttribute("data-redirect")).toBe(
     `/en-US/mcp-login${raw}`,
   );
+});
+it("starts the sign-in redirect empty on the server like the browser's first paint", async () => {
+  const raw =
+    "?client_id=client&scope=sandboxes%3Aread&ba_param=client_id&ba_param=scope&sig=signed";
+  window.history.replaceState(null, "", `/en-US/mcp-login${raw}`);
+  const html = renderToString(
+    <QueryClientProvider client={new QueryClient()}>
+      <I18nextProvider i18n={await createI18n()}>
+        <McpLoginPage
+          lang="en-US"
+          search={{ client_id: "client", scope: "sandboxes:read", sig: "signed" }}
+        />
+      </I18nextProvider>
+    </QueryClientProvider>,
+  );
+  // The link is there, but the raw query only fills in after hydration:
+  // the server markup must not depend on the address bar, so both sides
+  // start without a redirect instead of disagreeing about one.
+  expect(html).toContain('href="/$lang/login"');
+  expect(html).toContain(en.login.signIn);
+  expect(html).not.toContain("data-redirect");
 });
 it("keeps Continue framed and focused while excluding other actions until it fails", async () => {
   fake.authenticated = true;
