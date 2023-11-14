@@ -19,10 +19,7 @@ import { parseServerData } from "../response-parse";
  */
 
 export type WebhookVerificationErrorCode =
-  | "missing_header"
-  | "timestamp_out_of_tolerance"
-  | "invalid_signature"
-  | "malformed_payload";
+  "missing_header" | "timestamp_out_of_tolerance" | "invalid_signature" | "malformed_payload";
 
 export class WebhookVerificationError extends Error {
   readonly code: WebhookVerificationErrorCode;
