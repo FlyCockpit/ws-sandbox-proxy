@@ -23,6 +23,13 @@ const BOOTSTRAP_EMAIL_NOT_ALLOWED = "BOOTSTRAP_EMAIL_NOT_ALLOWED";
 const BOOTSTRAP_EMAIL_TAKEN = "BOOTSTRAP_EMAIL_TAKEN";
 
 /**
+ * Error code the web reset-password page shows as a retryable form error on a
+ * first-admin SETUP_KEY link whose address an account already uses: the link
+ * is still spendable for another address, so it is not a dead link.
+ */
+const SETUP_EMAIL_TAKEN = "SETUP_EMAIL_TAKEN";
+
+/**
  * `data.code` of the NOT_FOUND the claim answers while SETUP_KEY is unset. The
  * web page treats it as a dead link too; a bare NOT_FOUND (an unknown procedure
  * during a version skew, a proxy 404) stays an ordinary error.
@@ -157,6 +164,13 @@ export const setupRouter = {
         throw new ORPCError(SETUP_LINK_INVALID, {
           status: 400,
           message: "This setup link has expired, was replaced, or was already used.",
+        });
+      }
+      if (result.kind === "email_taken") {
+        throw new ORPCError(SETUP_EMAIL_TAKEN, {
+          status: 409,
+          message:
+            "An account with that email already exists. This setup link cannot create the first administrator.",
         });
       }
       if (result.kind !== "claimed") {

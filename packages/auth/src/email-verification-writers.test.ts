@@ -73,7 +73,11 @@ const reviewed: Record<string, string> = {
   // Reviewed 12-06 (rel11-wssp): updates pinned Better Auth version comment to 1.7.29; mailbox proof unchanged.
   // Reviewed 12-07 (issuer-wssp-1207): passes resolveTwoFactorIssuer(resolveAppName()) to twoFactor({ issuer, totpOptions }), enforces it on /two-factor/enable, and attaches the deployment logo `image` parameter via withTwoFactorTotpImage in hooks.after; mailbox proof unchanged.
   // Reviewed 12-10 (names-wssp-1210): refuses names with control/direction characters (sign-up and update-user before-hook, user create/update database hooks) and cleans OAuth client names in the Prisma extension; mailbox proof configuration and writers unchanged.
-  "packages/auth/src/index.ts": "bf722dea9a34687c73d436dffe45c9144434d1893a65e0e2247c3d55b3b01355",
+  // Reviewed 12-25 (tpl-audit-backport): sendResetPassword and sendVerificationEmail
+  // now dispatch their locale lookup + SMTP send through ./email-dispatch.ts in the
+  // background (response timing must not reveal account existence); the callbacks are
+  // no longer async and no mailbox proof input, writer or provider is added.
+  "packages/auth/src/index.ts": "4f6d7f75b642bd911a3adb1383150710bab1158a27d4c6e9f0fb15d8554c6ab8",
   // Refusals only: no Better Auth create with emailVerified=true, no update carrying email,
   // no emailVerified write outside /verify-email. Writes nothing.
   // Activation: only mediates BA verify-email proof writes under PW -> owner,
@@ -127,8 +131,9 @@ const reviewed: Record<string, string> = {
   // administrator exists under lockAdminGovernance, and never for an existing
   // account. Reviewed 12-06 (boot-wssp-1206).
   // Reviewed 12-07 (flake-wssp-1207): adds 5-minute unclaimed `[bootstrap]` notice reminder with SHARE lock on `"user"` and immediate scrub on claim/activation/expiry/shutdown; emailVerified write path unchanged.
+  // Reviewed 12-25 (setup-email-taken): claimFirstAdmin's result splits `email_taken` out of `invalid_token` (pre-check and Prisma P2002 both map to it) so the setup page can show a distinct retryable 409; the emailVerified write path is unchanged.
   "packages/api/src/lib/admin-bootstrap.ts":
-    "bfc814fdb432c72129d68504d72ca3dab7ebb633bd979a1a765b85b8439ce89b",
+    "65312f87c4a1a2480258043b2f63cbd0171d9cb73a278a4c65d75db438443daf",
 };
 function unsafeProofWriters(source: string, reviewedDigest?: string) {
   if (/emailVerified|changeEmail|socialProviders/.test(source) && digest(source) !== reviewedDigest)

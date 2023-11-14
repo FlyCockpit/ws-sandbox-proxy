@@ -652,13 +652,17 @@ export async function bootstrapFirstAdmin(
 export type ClaimFirstAdminResult =
   | { kind: "claimed"; userId: string }
   | { kind: "invalid_token" }
+  | { kind: "email_taken" }
   | { kind: "password_too_short" | "password_too_long" };
 
 /**
  * Spend a setup link: create the first admin (email verified) with its
  * password. Refused (`invalid_token`) for an unknown, expired or replaced
- * link, once an administrator exists, and when the address has been taken
- * since the link was issued.
+ * link, and once an administrator exists (the link dies then, as in
+ * `claimBootstrapAdmin`). Refused (`email_taken`, without burning the link or
+ * promoting the existing account) when the address has been taken since the
+ * link was issued — reachable because sign-up stays open to non-admin users
+ * until an administrator exists.
  *
  * The password is checked against Better-Auth's length policy and hashed with
  * Better-Auth's own hasher, then written as the credential account Better-Auth
@@ -704,8 +708,11 @@ export async function claimFirstAdmin({
       });
       if (!link) return { kind: "invalid_token" };
       const email = link.value;
-      if ((await hasActiveAdministrator(tx)) || (await emailTaken(tx, email))) {
+      if (await hasActiveAdministrator(tx)) {
         return { kind: "invalid_token" };
+      }
+      if (await emailTaken(tx, email)) {
+        return { kind: "email_taken" };
       }
       const user = await tx.user.create({
         data: { email, name: bootstrapAdminName(email), emailVerified: true, role: "admin" },
@@ -730,7 +737,7 @@ export async function claimFirstAdmin({
     return result;
   } catch (err) {
     // A sign-up for the same address committed after the check above.
-    if (isPrismaUniqueViolation(err)) return { kind: "invalid_token" };
+    if (isPrismaUniqueViolation(err)) return { kind: "email_taken" };
     throw err;
   }
 }

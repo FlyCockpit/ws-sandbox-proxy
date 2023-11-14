@@ -42,7 +42,10 @@ function AppShellLayout() {
       >
         <Outlet />
       </AppShellFrame>
-      {import.meta.env.DEV && (
+      {/* Opt-in in dev: set VITE_DEVTOOLS=1 (apps/web/.env.local). Off by
+          default so the dev frame stays clean and the devtools bundles stay
+          out of the client module graph unless explicitly asked for. */}
+      {import.meta.env.DEV && import.meta.env.VITE_DEVTOOLS === "1" && (
         <>
           <TanStackRouterDevtools position="bottom-left" />
           <ReactQueryDevtools position="bottom" buttonPosition="bottom-right" />

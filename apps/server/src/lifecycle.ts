@@ -84,6 +84,12 @@ export function createServerLifecycle() {
   let stopTunnels: (() => Promise<void>) | undefined;
   let stopTemplateBuilds: (() => Promise<void>) | undefined;
   let readinessTimer: ReturnType<typeof setTimeout> | undefined;
+  // Optional pre-listen step (registered at most once): runs after the
+  // dependency pings succeed, before the heartbeat/worker/listener start.
+  let beforeListenStep: (() => Promise<void> | void) | undefined;
+  // Drain steps run inside the shutdown Promise.all so they finish before
+  // shared clients (Prisma, Redis) are disconnected.
+  const drainSteps: (() => Promise<void> | void)[] = [];
   startup.signal.addEventListener("abort", () => clearTimeout(readinessTimer), { once: true });
 
   function requireRunning() {
@@ -149,6 +155,18 @@ export function createServerLifecycle() {
               // The audit closes `connects.dispose()` just queued: bounded by
               // CONNECT_AUDIT_DRAIN_MS, then given up and logged; never rejects.
               sandboxRelaySessionManager.connectAudit.drain(),
+              // Registered drain steps (background auth emails): awaited here
+              // so they settle before the shared clients disconnect below.
+              ...drainSteps.map((step) =>
+                Promise.resolve()
+                  .then(step)
+                  .catch((error: unknown) => {
+                    console.error(
+                      "[server] Drain step failed:",
+                      safeErrorLog(error, "server_drain_step_failed"),
+                    );
+                  }),
+              ),
             ]);
           } finally {
             // Host sockets stay up for the drains' in-flight sends, then close
@@ -238,6 +256,26 @@ export function createServerLifecycle() {
   });
   return {
     signal: startup.signal,
+    /**
+     * Register the single pre-listen step: it runs inside start() after the
+     * Postgres/Redis readiness pings succeed and requireRunning() holds, so
+     * database-backed boot work (password-pepper sync, bootstrap token
+     * issuance) never races a database that is still starting. Startup fails
+     * (step="before_listen") if the step throws, before anything listens.
+     * A second registration is a programming error and throws.
+     */
+    beforeListen(step: () => Promise<void> | void) {
+      if (beforeListenStep) throw new Error("beforeListen already registered.");
+      beforeListenStep = step;
+    },
+    /**
+     * Register a drain step (e.g. background auth-email dispatch): it is
+     * awaited inside shutdown's drain Promise.all, so in-flight work settles
+     * (bounded by the step itself) before Prisma/Redis disconnect.
+     */
+    onDrain(step: () => Promise<void> | void) {
+      drainSteps.push(step);
+    },
     isShuttingDown: () => startup.signal.aborted,
     isWorkerReady: () => !startup.signal.aborted && (runtime?.isReady() ?? false),
     onShutdown: (callback: () => void) => {
@@ -276,6 +314,14 @@ export function createServerLifecycle() {
         await waitForDependency("Postgres", () => prisma.$queryRaw`SELECT 1`);
         await waitForDependency("Redis", () => redisConnection.ping());
         requireRunning();
+        // Pre-listen boot work (password-pepper sync, bootstrap token
+        // issuance) needs the dependencies above ready and must complete
+        // before the first request can arrive.
+        if (beforeListenStep) {
+          step = "before_listen";
+          await beforeListenStep();
+          requireRunning();
+        }
         instanceHeartbeat = startInstanceHeartbeat({ role: "server" });
         step = "host_memory_reservations";
         await initializeHostMemoryReservations();

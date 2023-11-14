@@ -43,6 +43,12 @@ export const Route = createFileRoute("/$lang/_app/reset-password")({
   component: ResetPasswordPage,
 });
 
+/** `data.code` of an oRPC error, mirroring the helper in `./setup.tsx`. */
+function errorCodeOf(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || !("code" in error)) return undefined;
+  return typeof error.code === "string" ? error.code : undefined;
+}
+
 function ResetPasswordPage() {
   markAnonymousOnlyRoute();
   const { lang } = Route.useParams();
@@ -188,6 +194,12 @@ function ResetPasswordForm({
       if (isSetupLinkInvalid(err)) {
         toast.error(t("auth:resetPassword.setup.invalidTitle"));
         onTokenRejected();
+        return false;
+      }
+      // The address an account already uses: the link stays spendable, so keep
+      // the form (no onTokenRejected) and say so instead of blaming the link.
+      if (errorCodeOf(err) === "SETUP_EMAIL_TAKEN") {
+        setRetryableError(t("auth:bootstrapSetup.emailTaken"));
         return false;
       }
       setRetryableError(friendly(err));

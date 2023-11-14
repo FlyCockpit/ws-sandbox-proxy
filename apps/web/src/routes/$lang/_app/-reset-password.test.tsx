@@ -298,4 +298,19 @@ describe.each([
     expect(fx.navigate).not.toHaveBeenCalled();
     expect(fx.invalidate).not.toHaveBeenCalled();
   });
+  it("keeps the setup form and says the email is taken instead of killing the link", async () => {
+    fx.setup = true;
+    fx.claim.mockRejectedValueOnce(
+      Object.assign(new Error("conflict"), { code: "SETUP_EMAIL_TAKEN" }),
+    );
+    render(<Page />);
+    submit(messages, messages.resetPassword.setup.submit);
+    expect((await screen.findByRole("alert")).textContent).toBe(messages.bootstrapSetup.emailTaken);
+    // The link is still spendable: no dead-link card, no rejection of the token.
+    expect(screen.queryByText(messages.resetPassword.setup.invalidTitle)).toBeNull();
+    expect(screen.getByLabelText(messages.resetPassword.newPasswordLabel)).toBeTruthy();
+    expect(fx.navigate).not.toHaveBeenCalled();
+    expect(fx.invalidate).not.toHaveBeenCalled();
+    expect(fx.toastError).not.toHaveBeenCalled();
+  });
 });

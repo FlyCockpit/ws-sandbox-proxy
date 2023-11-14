@@ -69,7 +69,7 @@ it("a sign-up that takes the address mid-claim wins the unique email; the claim 
   });
   gate.release();
 
-  expect(await claim).toEqual({ kind: "invalid_token" });
+  expect(await claim).toEqual({ kind: "email_taken" });
   // Rolled back as a whole: the account is untouched and has no password.
   expect(
     await db.inspect.user.findMany({

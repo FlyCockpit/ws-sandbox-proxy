@@ -104,6 +104,15 @@ describe("setup.claimFirstAdmin", () => {
     expect(audits()[0]).toMatchObject({ outcome: "invalid_token" });
   });
 
+  it("answers SETUP_EMAIL_TAKEN with 409 for an address an account already uses", async () => {
+    claimFirstAdmin.mockResolvedValue({ kind: "email_taken" });
+    await expect(client.claimFirstAdmin(input)).rejects.toSatisfy(
+      (error) =>
+        error instanceof ORPCError && error.code === "SETUP_EMAIL_TAKEN" && error.status === 409,
+    );
+    expect(audits()[0]).toMatchObject({ event: "setup.first_admin_claim", outcome: "email_taken" });
+  });
+
   it("answers BAD_REQUEST for a password outside the policy", async () => {
     claimFirstAdmin.mockResolvedValue({ kind: "password_too_short" });
     await expect(client.claimFirstAdmin(input)).rejects.toSatisfy(

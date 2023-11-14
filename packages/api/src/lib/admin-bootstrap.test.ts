@@ -253,19 +253,23 @@ describe("claimFirstAdmin", () => {
     links({ id: "v1" }, { value: EMAIL });
     adminExists(false);
     db.user.findUnique.mockResolvedValueOnce({ id: "signed-up" });
-    expect((await claim()).kind).toBe("invalid_token");
+    expect(await claim()).toEqual({ kind: "email_taken" });
     expect(db.user.create).not.toHaveBeenCalled();
+    expect(db.account.create).not.toHaveBeenCalled();
+    // Fixable from the operator's side: the link is not dead, so it is not purged
+    // (unlike an existing administrator, which closes the link for good).
+    expect(db.verification.deleteMany).not.toHaveBeenCalled();
     expect(db.user.findUnique).toHaveBeenCalledWith({
       where: { email: EMAIL },
       select: { id: true },
     });
   });
 
-  it("treats a sign-up that wins the unique email mid-claim as a dead link", async () => {
+  it("treats a sign-up that wins the unique email mid-claim as email_taken", async () => {
     links({ id: "v1" }, { value: EMAIL });
     adminExists(false);
     db.user.create.mockRejectedValueOnce(Object.assign(new Error("unique"), { code: "P2002" }));
-    expect((await claim()).kind).toBe("invalid_token");
+    expect((await claim()).kind).toBe("email_taken");
     expect(db.account.create).not.toHaveBeenCalled();
   });
 

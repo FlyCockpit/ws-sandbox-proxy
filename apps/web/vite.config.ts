@@ -238,7 +238,19 @@ export default defineConfig(({ mode }) => {
 
   return {
     envDir,
-    plugins: [tailwindcss(), tanstackStart(), react(), pwaPlugins, generateSWAfterClientBuild],
+    plugins: [
+      tailwindcss(),
+      // Keep co-located route tests (`-*.test.tsx` inside src/routes) out of
+      // the route tree. Files with the `-` ignore prefix are already excluded;
+      // this also covers anything else ending in `.test.`. Passed as a STRING:
+      // router-generator builds `new RegExp(pattern, "g")` from it directly.
+      tanstackStart({
+        router: { routeFileIgnorePattern: "\\.test\\." },
+      }),
+      react(),
+      pwaPlugins,
+      generateSWAfterClientBuild,
+    ],
     define: {
       __APP_VERSION__: JSON.stringify(buildVersion),
     },

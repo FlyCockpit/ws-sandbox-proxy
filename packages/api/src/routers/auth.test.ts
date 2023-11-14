@@ -4,7 +4,12 @@ import type { MockInstance } from "vitest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Context } from "../context";
-import { authRouter, verifyEmailTransportBudgetKey } from "./auth";
+import {
+  authRouter,
+  resetVerifyEmailTransportCacheForTests,
+  verifyEmailTransportBudgetKey,
+  verifyEmailTransportCached,
+} from "./auth";
 
 vi.mock("@wssp/db", async () => {
   const { createMockPrisma } = await import("@wssp/api/test/mock-prisma");
@@ -92,6 +97,10 @@ function buildContext(
 describe("authRouter", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // The transport verdict cache is module state: without this reset one
+    // test's cached ok (true or false) would answer every later test for the
+    // next 60s of wall clock.
+    resetVerifyEmailTransportCacheForTests();
     budget.keys.length = 0;
     budget.errorQueue.length = 0;
   });
@@ -222,6 +231,12 @@ describe("authRouter", () => {
       // must never reach SMTP.
       expect(verifyTransportMock).not.toHaveBeenCalled();
       expect(budget.keys).toEqual(["ip:198.51.100.9"]);
+      // A refused call must not populate the transport cache either: the next
+      // caller still triggers a real probe (which here reaches the mock and
+      // resolves true — any cached verdict would have short-circuited it).
+      verifyTransportMock.mockResolvedValue(true);
+      await expect(verifyEmailTransportCached()).resolves.toBe(true);
+      expect(verifyTransportMock).toHaveBeenCalledOnce();
     });
 
     it("surfaces the fail-closed SERVICE_UNAVAILABLE mode without touching SMTP", async () => {
@@ -236,6 +251,90 @@ describe("authRouter", () => {
         return true;
       });
       expect(verifyTransportMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("verifyEmailTransportCached", () => {
+    function deferred(): { promise: Promise<boolean>; resolve: (ok: boolean) => void } {
+      let resolve!: (ok: boolean) => void;
+      const promise = new Promise<boolean>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    }
+
+    it("collapses concurrent callers into ONE SMTP handshake", async () => {
+      const first = deferred();
+      verifyTransportMock.mockReturnValue(first.promise);
+
+      // Distinct IPs: only the cache may deduplicate these calls — never a
+      // shared rate-limit bucket.
+      const clients = Array.from({ length: 5 }, (_, i) =>
+        createRouterClient(authRouter, {
+          context: buildContext(null, `198.51.100.${i + 1}`),
+        }),
+      );
+      const calls = clients.map((client) => client.verifyEmailTransport());
+
+      first.resolve(true);
+      await expect(Promise.all(calls)).resolves.toEqual([
+        { ok: true },
+        { ok: true },
+        { ok: true },
+        { ok: true },
+        { ok: true },
+      ]);
+      expect(verifyTransportMock).toHaveBeenCalledOnce();
+      // Each caller still paid its own budget point: the cache shares the
+      // probe, never the rate limit.
+      expect(budget.keys).toHaveLength(5);
+    });
+
+    it("serves the cached verdict — including ok=false — within the 60s TTL", async () => {
+      verifyTransportMock.mockResolvedValue(false);
+      const client = createRouterClient(authRouter, {
+        context: buildContext(null, "198.51.100.2"),
+      });
+
+      await expect(client.verifyEmailTransport()).resolves.toEqual({ ok: false });
+      await expect(client.verifyEmailTransport()).resolves.toEqual({ ok: false });
+      await expect(client.verifyEmailTransport()).resolves.toEqual({ ok: false });
+
+      // A false verdict is cached too: an unreachable host would otherwise be
+      // re-probed on every call, which is the traffic the cache exists to bound.
+      expect(verifyTransportMock).toHaveBeenCalledOnce();
+    });
+
+    it("probes again once 60s have elapsed and caches the fresh verdict", async () => {
+      verifyTransportMock.mockResolvedValueOnce(true);
+      const client = createRouterClient(authRouter, {
+        context: buildContext(null, "198.51.100.3"),
+      });
+
+      await expect(client.verifyEmailTransport()).resolves.toEqual({ ok: true });
+      expect(verifyTransportMock).toHaveBeenCalledOnce();
+
+      verifyTransportMock.mockResolvedValueOnce(false);
+      await expect(verifyEmailTransportCached(Date.now() + 60_001)).resolves.toBe(false);
+      expect(verifyTransportMock).toHaveBeenCalledTimes(2);
+
+      // The fresh probe replaced the cached verdict.
+      await expect(client.verifyEmailTransport()).resolves.toEqual({ ok: false });
+      expect(verifyTransportMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("never caches a rejection — the next caller gets a real probe", async () => {
+      verifyTransportMock.mockRejectedValueOnce(new Error("smtp exploded"));
+      verifyTransportMock.mockResolvedValueOnce(true);
+      const client = createRouterClient(authRouter, {
+        context: buildContext(null, "198.51.100.4"),
+      });
+
+      await expect(verifyEmailTransportCached()).rejects.toThrow("smtp exploded");
+      expect(verifyTransportMock).toHaveBeenCalledOnce();
+
+      await expect(client.verifyEmailTransport()).resolves.toEqual({ ok: true });
+      expect(verifyTransportMock).toHaveBeenCalledTimes(2);
     });
   });
 

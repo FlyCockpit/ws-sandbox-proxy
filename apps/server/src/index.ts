@@ -9,6 +9,7 @@ import {
 import { templateBuildsConfig } from "@wssp/api/template-builds/config";
 import { loadWebhookConfig } from "@wssp/api/webhooks/config";
 import { passwordPepper } from "@wssp/auth";
+import { drainAuthEmails } from "@wssp/auth/email-dispatch";
 import { PasswordPepperKeyError, syncPasswordPepper } from "@wssp/auth/password-pepper-store";
 import prisma from "@wssp/db";
 import { hasActiveAdministrator } from "@wssp/db/admin-governance";
@@ -31,6 +32,9 @@ deploymentEgressBlocklist();
 
 const lifecycle = createServerLifecycle();
 lifecycle.onShutdown(() => stopBootstrapNoticeReminder());
+// Background auth emails (password resets, address verification) must settle
+// — or give up, bounded — before the shared Prisma/Redis clients disconnect.
+lifecycle.onDrain(() => drainAuthEmails());
 export const app = await createApp(lifecycle);
 
 const sandboxRelayWebsocket = {
@@ -45,36 +49,43 @@ const sandboxRelayWebsocket = {
   }),
 };
 
-try {
-  await syncPasswordPepper(prisma, passwordPepper);
-} catch (error) {
-  // The lifecycle's fatal handlers log only a sanitized error class. This
-  // refusal carries key fingerprints and the recovery steps (never a secret),
-  // so print it whole before exiting.
-  if (error instanceof PasswordPepperKeyError) {
-    console.error(`[server] ${error.message}`);
-    process.exit(1);
-  }
-  throw error;
-}
-
-// First-admin bootstrap: when no active administrator exists, issue a
-// short-lived one-time token (stored as SHA-256 digest only), print it under
-// `[bootstrap]` for the browser `/setup` flow, and re-print that same notice
-// every 5 minutes while no admin exists and the token is unexpired.
+// Pre-listen boot work runs inside lifecycle.start(), after the Postgres and
+// Redis readiness pings succeed. A cold container may reach these lines while
+// the database is still starting, and top-level awaits here would crash boot
+// before the lifecycle ever retried a dependency. A step failure fails boot
+// (step="before_listen") before anything listens.
 let bootstrapTokenIssued = false;
-try {
-  const bootstrapResult = await issueBootstrapTokenIfNeeded({
-    signal: lifecycle.signal,
-    warn: (message) => console.warn(message),
-  });
-  bootstrapTokenIssued = bootstrapResult.kind === "issued";
-} catch (err) {
-  const errLabel = err instanceof Error ? err.name : typeof err;
-  console.error(
-    `[bootstrap] Could not initialize first-admin setup token (${errLabel}); restart once the database is reachable.`,
-  );
-}
+lifecycle.beforeListen(async () => {
+  try {
+    await syncPasswordPepper(prisma, passwordPepper);
+  } catch (error) {
+    // The lifecycle's fatal handlers log only a sanitized error class. This
+    // refusal carries key fingerprints and the recovery steps (never a secret),
+    // so print it whole before exiting.
+    if (error instanceof PasswordPepperKeyError) {
+      console.error(`[server] ${error.message}`);
+      process.exit(1);
+    }
+    throw error;
+  }
+
+  // First-admin bootstrap: when no active administrator exists, issue a
+  // short-lived one-time token (stored as SHA-256 digest only), print it under
+  // `[bootstrap]` for the browser `/setup` flow, and re-print that same notice
+  // every 5 minutes while no admin exists and the token is unexpired.
+  try {
+    const bootstrapResult = await issueBootstrapTokenIfNeeded({
+      signal: lifecycle.signal,
+      warn: (message) => console.warn(message),
+    });
+    bootstrapTokenIssued = bootstrapResult.kind === "issued";
+  } catch (err) {
+    const errLabel = err instanceof Error ? err.name : typeof err;
+    console.error(
+      `[bootstrap] Could not initialize first-admin setup token (${errLabel}); restart once the database is reachable.`,
+    );
+  }
+});
 
 await lifecycle.start(
   () =>
