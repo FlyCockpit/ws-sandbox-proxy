@@ -87,6 +87,13 @@ pub struct GuardStatus {
     /// Quarantine reason code (`unsupported_packet_path:<what>`, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quarantined: Option<String>,
+    /// Last (or current) quarantine with its duration; absent while this
+    /// guard process has never quarantined. The installed guard is a copy of
+    /// the running daemon binary, so writer and reader move together;
+    /// `serde(default)` keeps an older installed guard's status (without
+    /// this field) readable during the upgrade window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_quarantine: Option<crate::guard::last_quarantine::LastQuarantine>,
     /// Machine reason codes, never free text.
     #[serde(default)]
     pub reasons: Vec<String>,
@@ -523,6 +530,7 @@ impl FakeGuardProbe {
             generation: 1,
             ok: true,
             quarantined: None,
+            last_quarantine: None,
             reasons: Vec::new(),
             sources: GuardSources {
                 root: GuardSourceStatus {

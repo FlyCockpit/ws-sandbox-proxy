@@ -1015,6 +1015,13 @@ pub fn check(inputs: &PathInputs<'_>) -> Result<PathReport, String> {
         };
         match reason {
             Some(reason) => {
+                // One line per pass per excluded bridge: the pass re-logs
+                // while the shape persists, so a correlation window always
+                // has the shape on record (create/teardown races are the
+                // suspected quarantine triggers on prod hosts).
+                crate::diagnostic::warn(format_args!(
+                    "sandbox bridge excluded: bridge={bridge} reason={reason}"
+                ));
                 report.excluded.push(ExcludedBridge {
                     bridge: bridge.clone(),
                     reason,

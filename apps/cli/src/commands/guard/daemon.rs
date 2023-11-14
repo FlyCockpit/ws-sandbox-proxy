@@ -89,6 +89,10 @@ struct PersistedSource {
     content: PolicyContent,
 }
 
+/// Last (or current) quarantine, as `wssp host guard status` reports it.
+/// One record, not a log: the journald log carries the per-event detail.
+pub(super) use sandbox_runtime::guard::last_quarantine::LastQuarantine;
+
 struct Published {
     status: GuardStatus,
     policy: PolicyAnswer,
@@ -858,6 +862,22 @@ pub(super) struct Daemon {
     lease_ns: Option<u64>,
     monitor_failed: Option<&'static str>,
     quarantine_reason: Option<String>,
+    /// Total quarantine episodes since this guard process started (each entry
+    /// into quarantine, not the repeated passes that hold it; a reason change
+    /// during one continuous cut re-logs the entry line for evidence but does
+    /// not count a second quarantine).
+    quarantines_total: u64,
+    /// When the most recent quarantine began (kept after recovery so the
+    /// status can report how long ago the last cut happened).
+    quarantine_started_at: Option<Instant>,
+    /// Reason of the most recent quarantine (survives recovery, unlike
+    /// `quarantine_reason`, which is the CURRENT quarantine only).
+    last_quarantine_reason: Option<String>,
+    /// True while no quarantine holds (the last one was lifted by a healthy
+    /// pass); false from quarantine entry to recovery.
+    quarantine_recovered: bool,
+    /// Duration of the last cut, frozen at recovery.
+    quarantine_duration_ms: Option<u64>,
     /// A conntrack cleanup is owed: set on every quarantine entry, retried
     /// on every pass, cleared only by a confirmed delete under a verified
     /// quarantine table. Forwarding is never restored while it is owed.
@@ -926,6 +946,11 @@ impl Daemon {
             lease_ns: None,
             monitor_failed: None,
             quarantine_reason: None,
+            quarantines_total: 0,
+            quarantine_started_at: None,
+            last_quarantine_reason: None,
+            quarantine_recovered: true,
+            quarantine_duration_ms: None,
             cleanup_error: None,
         }
     }
@@ -1066,6 +1091,7 @@ impl Daemon {
         reason: String,
         base: Option<GuardInputs>,
         path_established: bool,
+        report: Option<&PathReport>,
     ) -> Vec<String> {
         let mut marker_failed = false;
         let mut scope_subnets: Vec<Ipv4Net> = self.last_known_subnets.iter().copied().collect();
@@ -1076,7 +1102,70 @@ impl Daemon {
             scope_subnets.extend(subnets_from_inputs(applied_inputs));
         }
         if self.quarantine_reason.as_deref() != Some(reason.as_str()) {
-            tracing::error!(%reason, "guard quarantine: sandbox forwarding cut");
+            // The counter is per episode, tied to the same condition that
+            // starts the episode clock: a reason change while the cut holds
+            // re-logs the entry line (the new reason is evidence) but never
+            // counts a second quarantine.
+            if self.quarantine_recovered || self.quarantine_started_at.is_none() {
+                self.quarantines_total += 1;
+                self.quarantine_started_at = Some(Instant::now());
+                self.quarantine_recovered = false;
+                self.quarantine_duration_ms = None;
+            }
+            self.last_quarantine_reason = Some(reason.clone());
+            let started = self.quarantine_started_at.get_or_insert_with(Instant::now);
+            let (live, ports, subnets) = match base.as_ref() {
+                Some(inputs) => (
+                    inputs.live_bridges.clone(),
+                    inputs
+                        .anti_spoof
+                        .iter()
+                        .filter(|p| p.allow.is_some())
+                        .map(|p| p.port.clone())
+                        .collect::<Vec<_>>(),
+                    subnets_from_inputs(inputs),
+                ),
+                // No current classification: the previous pass's shapes are
+                // the best available evidence of what was cut — the attached
+                // taps exactly as the `Some` branch derives them, so a cut
+                // without a classification is never misread as portless.
+                None => match self.last_applied.as_ref() {
+                    Some(applied) => (
+                        applied.live_bridges.clone(),
+                        applied
+                            .anti_spoof
+                            .iter()
+                            .filter(|p| p.allow.is_some())
+                            .map(|p| p.port.clone())
+                            .collect::<Vec<_>>(),
+                        subnets_from_inputs(applied),
+                    ),
+                    None => (Vec::new(), Vec::new(), Vec::new()),
+                },
+            };
+            let current_report = report.or(self.last_good_report.as_ref());
+            let excluded = current_report
+                .map(|r| r.excluded.clone())
+                .unwrap_or_default();
+            let detached = current_report
+                .map(|r| r.detached_incus_chains.clone())
+                .unwrap_or_default();
+            tracing::error!(
+                %reason,
+                quarantines_total = self.quarantines_total,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                path_established,
+                live_bridges = %live.join(","),
+                tap_attached_ports = %ports.join(","),
+                sandbox_subnets = %subnets.iter().map(ToString::to_string).collect::<Vec<_>>().join(","),
+                excluded_bridges = %excluded
+                    .iter()
+                    .map(|e| format!("{}:{}", e.bridge, e.reason))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                detached_incus_chains = %detached.join(","),
+                "guard quarantine: sandbox forwarding cut"
+            );
             // Every quarantine entry owes a crash-durable cleanup covering the
             // affected subnets: an established or offloaded flow must not
             // outlive the cut even if its bridge disappears before retry.
@@ -1549,7 +1638,12 @@ impl Daemon {
         for attempt in 0..=MAX_DEVICE_RACE_RETRIES {
             let (quarantine, report) = match self.evaluate(&deployment) {
                 Err(refusal) => (
-                    Some(self.quarantine(refusal.reason, refusal.base, refusal.path_established)),
+                    Some(self.quarantine(
+                        refusal.reason,
+                        refusal.base,
+                        refusal.path_established,
+                        refusal.report.as_ref(),
+                    )),
                     refusal.report,
                 ),
                 Ok((inputs, path, node4)) => {
@@ -1593,7 +1687,7 @@ impl Daemon {
                 .unwrap_or_else(|| "conntrack_cleanup_pending".into());
             // `inputs` is a current healthy classification: the path is
             // established, only the owed cleanup holds the cut.
-            let reasons = self.quarantine(reason, Some(inputs.clone()), true);
+            let reasons = self.quarantine(reason, Some(inputs.clone()), true, Some(path));
             if self.cleanup_pending {
                 return AdmitResult::Done(Some(reasons));
             }
@@ -1602,7 +1696,7 @@ impl Daemon {
             if let Some((until, q_reason)) = self.foreign_rule_quarantine.clone()
                 && Instant::now() < until
             {
-                let reasons = self.quarantine(q_reason, Some(inputs), false);
+                let reasons = self.quarantine(q_reason, Some(inputs), false, Some(path));
                 return AdmitResult::Done(Some(reasons));
             }
         }
@@ -1610,7 +1704,7 @@ impl Daemon {
             Ok(ApplyOutcome::Verified) => {}
             Ok(ApplyOutcome::RetryDeviceRace) => return AdmitResult::RetryDeviceRace,
             Ok(ApplyOutcome::ForeignRulesQuarantine(reason)) => {
-                let reasons = self.quarantine(reason, Some(inputs), false);
+                let reasons = self.quarantine(reason, Some(inputs), false, Some(path));
                 return AdmitResult::Done(Some(reasons));
             }
             Err(err) => {
@@ -1618,7 +1712,8 @@ impl Daemon {
                 // Fail closed with `path_established: false` if cleanup is owed
                 // (e.g. cleanup-marker persistence failed before repair).
                 let path_ok = !self.cleanup_pending;
-                let reasons = self.quarantine("readback_failed".into(), Some(inputs), path_ok);
+                let reasons =
+                    self.quarantine("readback_failed".into(), Some(inputs), path_ok, Some(path));
                 return AdmitResult::Done(Some(reasons));
             }
         }
@@ -1630,7 +1725,17 @@ impl Daemon {
             return AdmitResult::Done(Some(vec!["fence_restore_failed".into()]));
         }
         if self.quarantine_reason.take().is_some() {
-            tracing::info!("guard recovered: sandbox forwarding restored");
+            let quarantined_ms = self
+                .quarantine_started_at
+                .map(|s| s.elapsed().as_millis() as u64)
+                .unwrap_or_default();
+            self.quarantine_duration_ms = Some(quarantined_ms);
+            self.quarantine_recovered = true;
+            tracing::info!(
+                quarantines_total = self.quarantines_total,
+                quarantined_ms,
+                "guard recovered: sandbox forwarding restored"
+            );
         }
         self.cleanup_error = None;
         self.ceiling = Some(EgressCeiling::new(&inputs, node4));
@@ -1911,6 +2016,19 @@ impl Daemon {
                 .map(|e| format!("excluded_bridge:{}:{}", e.bridge, e.reason)),
         );
         let fits = domain_union_fits(&self.root, deployment);
+        let last_quarantine = self.quarantine_started_at.map(|started| {
+            let elapsed = started.elapsed().as_millis() as u64;
+            LastQuarantine {
+                reason: self.last_quarantine_reason.clone().unwrap_or_default(),
+                ago_ms: elapsed,
+                recovered: self.quarantine_recovered,
+                quarantined_ms: if self.quarantine_recovered {
+                    self.quarantine_duration_ms
+                } else {
+                    Some(elapsed)
+                },
+            }
+        });
         let counts = [
             ("protected4", applied.protected4.len()),
             ("scope4", applied.scope4.len()),
@@ -1925,6 +2043,7 @@ impl Daemon {
                 "foreign_rule_repairs",
                 self.foreign_rule_repairs_total as usize,
             ),
+            ("quarantines", self.quarantines_total as usize),
             ("fenced_links", self.fenced.len()),
         ]
         .into_iter()
@@ -1942,6 +2061,7 @@ impl Daemon {
                 && fits
                 && host_firewall.is_empty(),
             quarantined,
+            last_quarantine,
             reasons,
             sources: GuardSources {
                 root: source_status(&self.root),
@@ -2189,6 +2309,7 @@ fn placeholder_status(instance_id: &str, boot_id: &str) -> GuardStatus {
         generation: 0,
         ok: false,
         quarantined: None,
+        last_quarantine: None,
         reasons: vec!["starting".into()],
         sources: GuardSources {
             root: unknown.clone(),

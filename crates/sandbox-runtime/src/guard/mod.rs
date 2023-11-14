@@ -23,6 +23,7 @@ pub mod anti_spoof;
 pub mod ceiling;
 #[cfg(unix)]
 pub mod client;
+pub mod last_quarantine;
 pub mod net;
 pub mod path;
 pub mod probe;
