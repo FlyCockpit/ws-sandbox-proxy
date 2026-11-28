@@ -42,7 +42,7 @@ export function createDashboardTransferApi() {
     await next();
   });
   app.use("*", sessionMiddleware);
-  app.use("*", createRateLimiterMiddleware(rpcLimiter));
+  app.use("*", createRateLimiterMiddleware(rpcLimiter, { failClosed: false }));
   app.use("*", expectedIdentity);
   const authorize = (c: Context) =>
     call(browserPrincipal, undefined, {

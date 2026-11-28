@@ -308,7 +308,7 @@ export async function createApp(
     }
     await next();
   });
-  app.use("/ready", createRateLimiterMiddleware(readyLimiter));
+  app.use("/ready", createRateLimiterMiddleware(readyLimiter, { failClosed: false }));
   app.get("/ready", async (c) => {
     const checks = {
       postgres: false,
@@ -369,7 +369,7 @@ export async function createApp(
   // sign-in/sign-up share the /api/auth/* bucket, it blocks those too (a fresh
   // user hits "Too many attempts" on their very first signup). Give it the
   // general RPC ceiling instead. Mounted BEFORE the strict limiter.
-  app.use("/api/auth/get-session", createRateLimiterMiddleware(rpcLimiter));
+  app.use("/api/auth/get-session", createRateLimiterMiddleware(rpcLimiter, { failClosed: false }));
 
   // Credential endpoints — the tight bucket. Sign-in and 2FA verification are
   // the only routes where an attacker's guess is worth something, so they get a
@@ -402,9 +402,10 @@ export async function createApp(
 
   // Rate limit the remaining auth endpoints, EXCEPT get-session (handled above).
   // Must be mounted BEFORE the auth handler so every auth request is throttled.
+  const authRateLimit = createRateLimiterMiddleware(authLimiter, { failClosed: true });
   app.use("/api/auth/*", async (c, next) => {
     if (c.req.path.endsWith("/get-session")) return next();
-    return createRateLimiterMiddleware(authLimiter, { failClosed: true })(c, next);
+    return authRateLimit(c, next);
   });
 
   // Per-RECIPIENT cap on the anonymous endpoints that mail a caller-supplied
@@ -493,8 +494,8 @@ export async function createApp(
 
   // Rate limit RPC endpoint — general API traffic.
   // Uses Redis-backed limiter with in-memory insurance fallback (fail-open).
-  app.use("/rpc/*", createRateLimiterMiddleware(rpcLimiter));
-  app.use("/api-reference/*", createRateLimiterMiddleware(rpcLimiter));
+  app.use("/rpc/*", createRateLimiterMiddleware(rpcLimiter, { failClosed: false }));
+  app.use("/api-reference/*", createRateLimiterMiddleware(rpcLimiter, { failClosed: false }));
   app.use("/rpc/*", expectedIdentity);
   app.use("/sw/*", expectedIdentity);
 
@@ -532,7 +533,7 @@ export async function createApp(
   // CSRF: the oRPC handlers attach `SimpleCsrfProtectionHandlerPlugin` to
   // themselves (not to the Hono app), so this route uses a plain HTTP guard
   // instead: JSON-only body, same-site fetch metadata, and Origin allowlist.
-  app.use("/sw/*", createRateLimiterMiddleware(rpcLimiter));
+  app.use("/sw/*", createRateLimiterMiddleware(rpcLimiter, { failClosed: false }));
   app.post("/sw/push-renew", async (c) => {
     const rejected = validateSameSiteJsonRequest(c);
     if (rejected) return rejected;
@@ -768,7 +769,7 @@ export async function createApp(
     // request. Generous and fail-open on purpose: this is CPU protection, not a
     // security control, and it must never be why a real visitor can't load the
     // site. Mounted only in production, matching the SSR handler itself.
-    app.use("/*", createRateLimiterMiddleware(ssrLimiter));
+    app.use("/*", createRateLimiterMiddleware(ssrLimiter, { failClosed: false }));
 
     app.all("/*", async (c) => {
       // Forward the per-request CSP nonce (from secureHeaders) to the SSR

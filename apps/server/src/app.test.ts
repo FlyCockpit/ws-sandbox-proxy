@@ -1253,3 +1253,22 @@ describe("password security HTTP mount", () => {
     expect(auth.handler).not.toHaveBeenCalled();
   });
 });
+
+it.each([
+  ["/api/auth/sign-up/email", "rl:signup", "POST"],
+  ["/api/auth/sign-in/email", "rl:cred-burst", "POST"],
+  ["/api/auth/two-factor/verify-totp", "rl:cred-burst", "POST"],
+  ["/api/auth/request-password-reset", "rl:auth", "POST"],
+  ["/api/sandbox-host/drain", "rl:auth", "POST"],
+  ["/ws/sandbox-host", "rl:host-relay", "GET"],
+])(
+  "mounted strict route %s refuses store faults before side effects",
+  async (path, prefix, method) => {
+    state.budgetFailure = new Error("Redis unavailable");
+    const response = await app.request(path, { method, headers: { upgrade: "websocket" } });
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Retry-After")).toBe("5");
+    expect(state.charges).toContainEqual({ prefix, key: state.peer });
+    expect(state.passwordFence).not.toHaveBeenCalled();
+  },
+);

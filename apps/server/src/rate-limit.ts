@@ -11,7 +11,9 @@ import type { Context, Next } from "hono";
 import { RateLimiterMemory, RateLimiterRedis, RateLimiterRes } from "rate-limiter-flexible";
 import { resolveClientIp } from "./client-ip.js";
 
-type RateLimiter = Pick<RateLimiterRedis, "consume" | "points">;
+type RateLimiter = Pick<RateLimiterRedis, "consume" | "points"> & {
+  readonly insuranceLimiter?: unknown;
+};
 
 // ---------------------------------------------------------------------------
 // Rate limiters backed by Redis with in-memory insurance
@@ -494,7 +496,11 @@ export function emailRateLimitKey(email: string): string {
  * /sw, so one chatty surface burned
  * the entire API budget for the whole minute.
  */
-function createSurfaceLimiter(name: string, member: ScaledMember): RateLimiterRedis {
+function createSurfaceLimiter(
+  name: string,
+  member: ScaledMember,
+  options: { failClosed: boolean },
+): RateLimiterRedis {
   return new RateLimiterRedis({
     storeClient: redisConnection,
     keyPrefix: `rl:${name}`,
@@ -502,19 +508,22 @@ function createSurfaceLimiter(name: string, member: ScaledMember): RateLimiterRe
     duration: member.durationSeconds,
     inMemoryBlockOnConsumed: member.points + 1,
     inMemoryBlockDuration: member.durationSeconds,
-    insuranceLimiter: new RateLimiterMemory({
-      keyPrefix: `rl:${name}:ins`,
-      points: Math.ceil(member.points * 1.5),
-      duration: member.durationSeconds,
-    }),
+    insuranceLimiter: options.failClosed
+      ? undefined
+      : new RateLimiterMemory({
+          keyPrefix: `rl:${name}:ins`,
+          points: Math.ceil(member.points * 1.5),
+          duration: member.durationSeconds,
+        }),
   });
 }
 
 /**
  * RPC limiter — applied to /rpc/*, /api-reference/*, /sw/* and
- * /api/auth/get-session for normal API traffic. 100 requests / 60 s per key.
+ * /api/auth/get-session and the dashboard transfer/context subapp
+ * (/api/dashboard/*) for normal API traffic. 100 requests / 60 s per key.
  *
- * That list is exhaustive. If you mount this on a fifth route, update this
+ * That list is exhaustive. If you mount this on a sixth surface, update this
  * line — a stale docstring here is how the shared-bucket bug got missed the
  * first time. In general, mount a NEW limiter rather than reusing this one:
  * see `createSurfaceLimiter` above for why.
@@ -523,8 +532,12 @@ function createSurfaceLimiter(name: string, member: ScaledMember): RateLimiterRe
  * oRPC batch plugin, so the effective procedure ceiling is ~10× this number.
  * That is intended — batching exists to reduce round trips — but keep it in
  * mind before lowering this budget.
+ *
+ * Deliberately fail-soft with memory insurance: ordinary API/session traffic
+ * must remain available during a Redis blip; spend-bearing actions have their
+ * own fail-closed procedure budgets.
  */
-export const rpcLimiter = createSurfaceLimiter("rpc", rpcBudget);
+export const rpcLimiter = createSurfaceLimiter("rpc", rpcBudget, { failClosed: false });
 
 /**
  * Readiness limiter — /ready.
@@ -537,10 +550,10 @@ export const rpcLimiter = createSurfaceLimiter("rpc", rpcBudget);
  * SPA's budget. Sharing would couple exactly the two things that need to stay
  * independent during an incident.
  *
- * Fail-open (inherited from `createSurfaceLimiter`) — a deploy gate that cannot
+ * Deliberately fail-soft with memory insurance — a deploy gate that cannot
  * read readiness during a Redis blip is worse than an unthrottled probe.
  */
-export const readyLimiter = createSurfaceLimiter("ready", readyBudget);
+export const readyLimiter = createSurfaceLimiter("ready", readyBudget, { failClosed: false });
 
 /**
  * SSR limiter — the server-rendered catch-all.
@@ -551,7 +564,7 @@ export const readyLimiter = createSurfaceLimiter("ready", readyBudget);
  * fail-open: this is CPU protection, not a security control, and it must never
  * be the reason a real visitor cannot load the marketing site.
  */
-export const ssrLimiter = createSurfaceLimiter("ssr", ssrBudget);
+export const ssrLimiter = createSurfaceLimiter("ssr", ssrBudget, { failClosed: false });
 
 /**
  * Browser terminal upgrade limiter — `/api/dashboard/sandboxes/:id/terminal/ws`
@@ -565,10 +578,12 @@ export const ssrLimiter = createSurfaceLimiter("ssr", ssrBudget);
  * attempt is keyed by its user (`uid:`) and only a cookie-less attempt by
  * client IP: anonymous attempts behind a shared NAT exhaust only the IP
  * bucket, never an owner's.
+ * No insurance: the shared admission budget must remain enforceable.
  */
 export const terminalUpgradeLimiter = createSurfaceLimiter(
   "terminal-upgrade",
   terminalUpgradeBudget,
+  { failClosed: true },
 );
 
 /**
@@ -577,7 +592,8 @@ export const terminalUpgradeLimiter = createSurfaceLimiter(
  * bucket, not a raised one: 600 requests / 60 s per host. Justification: a
  * 10 GiB image is 320 parts of 32 MiB per role (one PUT or GET each), plus
  * retries, and one host may serve and fetch at once. Fixed (not family-scaled):
- * it bounds node-daemon traffic, not browser traffic. Fail-closed.
+ * it bounds node-daemon traffic, not browser traffic. Fail-closed with no
+ * insurance: a per-process memory budget cannot enforce host admission.
  */
 export const IMAGE_RELAY_BUDGET = { points: 600, durationSeconds: 60 } as const;
 export const imageRelayLimiter = new RateLimiterRedis({
@@ -587,11 +603,6 @@ export const imageRelayLimiter = new RateLimiterRedis({
   duration: IMAGE_RELAY_BUDGET.durationSeconds,
   inMemoryBlockOnConsumed: IMAGE_RELAY_BUDGET.points + 1,
   inMemoryBlockDuration: IMAGE_RELAY_BUDGET.durationSeconds,
-  insuranceLimiter: new RateLimiterMemory({
-    keyPrefix: "rl:image-relay:ins",
-    points: Math.ceil(IMAGE_RELAY_BUDGET.points * 1.5),
-    duration: IMAGE_RELAY_BUDGET.durationSeconds,
-  }),
 });
 
 // ---------------------------------------------------------------------------
@@ -662,6 +673,9 @@ export function createRateLimiterMiddleware(
   options?: { failClosed?: boolean; resolveKey?: (c: Context) => string },
 ) {
   const failClosed = options?.failClosed ?? false;
+  if (failClosed && limiter.insuranceLimiter) {
+    throw new Error("Fail-closed rate limiters must not have an insurance limiter.");
+  }
   const keyFor = options?.resolveKey ?? resolveKey;
   return async (c: Context, next: Next) => {
     const key = keyFor(c);

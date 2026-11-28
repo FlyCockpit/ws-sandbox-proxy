@@ -1147,3 +1147,32 @@ it("production session hook refuses a raw unfenced password sign-in", async () =
   expect(response.status).toBeGreaterThanOrEqual(400);
   expect(memory.session).toHaveLength(3);
 });
+
+it("admin/update-user cannot change arbitrary user fields even with a valid admin session", async () => {
+  memory.user![0]!.role = "admin";
+  const headers = await signIn();
+  memory.user![0]!.twoFactorEnabled = true;
+  const session = await rawAuth.api.getSession({ headers });
+  expect(session?.user.role).toBe("admin");
+  const before = structuredClone(memory.user);
+  const response = await rawAuth.handler(
+    new Request("http://localhost:3000/api/auth/admin/update-user", {
+      method: "POST",
+      headers: {
+        ...Object.fromEntries(headers),
+        "content-type": "application/json",
+        origin: "http://localhost:3000",
+      },
+      body: JSON.stringify({
+        userId,
+        data: {
+          name: "Injected",
+          createdAt: "2099-01-01T00:00:00.000Z",
+          twoFactorEnabled: false,
+        },
+      }),
+    }),
+  );
+  expect(response.status).toBe(404);
+  expect(memory.user).toEqual(before);
+});
