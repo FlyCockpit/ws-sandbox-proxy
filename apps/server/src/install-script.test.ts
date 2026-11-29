@@ -119,6 +119,36 @@ describe("install.sh rendering", () => {
     const distCalls = release.match(/^\s*dist (?:host|build) .*$/gm) ?? [];
     expect(distCalls.length).toBe(4);
     for (const call of distCalls) expect(call).toContain("--allow-dirty");
+    // Cargo-dist emits absolute upload paths; handle both absolute and relative paths, fail on missing/empty, and require if-no-files-found: error on every upload step.
+    expect(release).not.toContain("sed 's#^#apps/cli/#'");
+    expect(release).not.toMatch(/\$\{\{\s*matrix\.packages_install\s*\}\}/);
+    expect(release).toMatch(
+      /build-containers:[\s\S]*?platform: linux\/arm64[\s\S]*?runner: ubuntu-24\.04-arm/,
+    );
+    expect(release).toMatch(
+      /build-containers:[\s\S]*?push-by-digest=true[^\n]*oci-mediatypes=true/,
+    );
+    expect(release).toMatch(/publish-containers:[\s\S]*?docker buildx imagetools create/);
+    expect(release).toContain("cp ../../CHANGELOG.md CHANGELOG.md");
+    for (const jobName of ["build-cli-local-artifacts", "build-cli-global-artifacts"]) {
+      const jobBlock = release.match(
+        new RegExp(`^ {2}${jobName}:\\n([\\s\\S]*?)(?=^ {2}[a-z0-9-]+:|(?![\\s\\S]))`, "m"),
+      )?.[1];
+      expect(jobBlock, `${jobName} job block`).toBeDefined();
+      expect(jobBlock).toContain('if [ ! -f "$file" ]; then');
+      expect(jobBlock).toContain('/*) paths+=("$file") ;;');
+      expect(jobBlock).toContain('*) paths+=("apps/cli/$file") ;;');
+      expect(jobBlock).toMatch(/if \[ "\$\{#paths\[@\]\}" -eq 0 \]; then/);
+    }
+    const uploadBlocks = [
+      ...release.matchAll(
+        /^\s*- (?:name: [^\n]+\n\s+)?uses: actions\/upload-artifact@[0-9a-f]{40}[^\n]*\n([\s\S]*?)(?=^\s*- |^ {2}[a-z0-9-]+:|(?![\s\S]))/gm,
+      ),
+    ];
+    expect(uploadBlocks.length).toBeGreaterThanOrEqual(6);
+    for (const [, block] of uploadBlocks) {
+      expect(block).toContain("if-no-files-found: error");
+    }
     const check = readFileSync(join(repoRoot, "scripts/release/check-cli-artifacts.sh"), "utf8");
     for (const target of CLI_RELEASE_TARGETS) expect(check).toContain(target);
   });

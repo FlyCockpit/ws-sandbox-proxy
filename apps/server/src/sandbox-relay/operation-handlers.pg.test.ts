@@ -2025,7 +2025,7 @@ describe("reconnect dispatch audit (live finding B-1)", () => {
   // Follow-up 11: a lifecycle op the host dropped with its session on every
   // attempt cycled the node for 37 minutes. Allocation redelivery is bounded:
   // it stays DISPATCHED for reconciliation (UNKNOWN, then attestation).
-  // Teardown keeps requeueing until cleanup completes.
+  // Teardown keeps requeuing until cleanup completes.
   it("bounds redelivery of a repeatedly undelivered lifecycle attempt", async () => {
     const { UNDELIVERED_REDISPATCH_MAX_ATTEMPT } = await import("./operation-handlers");
     for (const kind of ["CREATE_SANDBOX", "STOP_SANDBOX"] as const) {

@@ -94,11 +94,79 @@ jobs:
     uses: ./.github/workflows/release-preflight.yml
     secrets: inherit
 
-  node-checks:
-    name: Node checks
+  node-static-and-unit:
+    name: Node lint, policy, types & unit tests
     needs: validate
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Covers the non-Postgres, non-wire portion of `pnpm verify` plus all of
+      # `pnpm verify:tooling` and `pnpm audit`; Postgres and wire suites run in
+      # parallel jobs below so the release gate never hits a single-job timeout.
+      - name: Run static, policy, unit & tooling checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm check:ci
+          pnpm policy:checks
+          pnpm policy:template-secrets
+          pnpm policy:local-db-guard
+          pnpm policy:agents-size
+          pnpm policy:script-names
+          pnpm policy:test-colocation
+          pnpm policy:queue-wiring
+          pnpm policy:access-matrix
+          pnpm policy:principal-kinds
+          pnpm policy:pg-image-ci
+          pnpm check-types
+          pnpm test
+          pnpm test:setup
+          pnpm knip
+          pnpm env:check
+          pnpm env:check-entrypoints
+          pnpm docker:check-copy
+          pnpm docs:check-citations
+          pnpm deps:check-excludes
+          pnpm verify:tooling
+      - run: pnpm audit --audit-level=high
+
+  node-pg-checks:
+    name: Node Postgres, migration & backup tests
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # `pnpm test:pg` uses a disposable PostgreSQL container whose pinned image
+      # must be pulled explicitly (enforced for every workflow by
+      # `pnpm policy:pg-image-ci`).
+      - run: pnpm test:pg:pull-image
+      - run: pnpm test:pg
+      - run: pnpm db:test-migrations
+      - run: pnpm backup:test
+
+  node-cancel-wire:
+    name: Cancellation wire contract tests
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -113,41 +181,62 @@ jobs:
         with:
           workspaces: . -> target
       - run: pnpm install --frozen-lockfile
-      # `pnpm verify` includes `pnpm test:pg`, whose disposable PostgreSQL
-      # container needs the pinned image present: the harness never pulls
-      # implicitly (enforced for every workflow by `pnpm policy:pg-image-ci`).
-      - run: pnpm test:pg:pull-image
-      # The full gate, not a subset: `pnpm verify` also runs the policy checks,
-      # env manifest/entrypoint checks, Dockerfile COPY-list check, knip and the
-      # doc-citation check; `pnpm verify:tooling` adds the template-tooling
-      # self-tests split out of `verify` (also run per-PR and nightly). A
-      # release is exactly the moment those must hold. The only database either
-      # touches is the disposable PostgreSQL container `pnpm test:pg` owns and
-      # removes (migration checks use fetched base history). The wire gate
-      # builds the CLI and uses only local transport doubles.
-      - run: pnpm verify && pnpm verify:tooling
-      - run: pnpm audit --audit-level=high
+      - run: pnpm test:cancel-wire
+
+  node-relay-chaos:
+    name: Relay chaos tests
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: . -> target
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:relay-chaos
 
   # Publishes ghcr.io/<owner>/<repo> (app) and ghcr.io/<owner>/<repo>-worker.
+  # Each platform builds on a native runner and pushes by digest only; the
+  # publish job below joins the digests into one multi-arch tagged image.
+  # Building arm64 under QEMU on an x86 runner risks exec-format failures or
+  # exceeding the 45-minute timeout.
   # Note: VITE_* values are baked into the SPA at image build time — if your
   # deployment needs them (VITE_APP_NAME etc.), pass them as build-args here or
   # keep building on the deploy platform instead (see the rebrand pattern doc).
-  publish-containers:
-    name: Publish ${{ matrix.name }} container
+  build-containers:
+    name: Build ${{ matrix.name }} container (${{ matrix.platform }})
     # After the CLI archives pass their check: a published image serves /install.sh, which
     # installs this version's CLI release, so no image ships before that release can.
     needs:
       - validate
-      - node-checks
+      - node-static-and-unit
+      - node-pg-checks
+      - node-cancel-wire
+      - node-relay-chaos
       - release-preflight
       - build-cli-global-artifacts
     if: >-
       !cancelled()
       && needs.validate.result == 'success'
-      && needs.node-checks.result == 'success'
+      && needs.node-static-and-unit.result == 'success'
+      && needs.node-pg-checks.result == 'success'
+      && needs.node-cancel-wire.result == 'success'
+      && needs.node-relay-chaos.result == 'success'
       && needs.release-preflight.result == 'success'
       && needs.build-cli-global-artifacts.result == 'success'
-    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -156,68 +245,64 @@ jobs:
           - name: app
             dockerfile: ./Dockerfile
             suffix: ""
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - name: app
+            dockerfile: ./Dockerfile
+            suffix: ""
+            platform: linux/arm64
+            arch: arm64
+            # GitHub has no ubuntu-latest arm64 label; this is the matching image as of 2026-11.
+            runner: ubuntu-24.04-arm
           - name: worker
             dockerfile: ./Dockerfile.worker
             suffix: "-worker"
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - name: worker
+            dockerfile: ./Dockerfile.worker
+            suffix: "-worker"
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - id: tags
-        name: Compute container tags
+      - name: Log in to GHCR
         shell: bash
-        env:
-          IMAGE: ${{ needs.validate.outputs.image }}
-          SUFFIX: ${{ matrix.suffix }}
-          SCAN_NAME: ${{ matrix.name }}
-          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
-          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-          PUBLISH_LATEST: ${{ inputs.publish_latest }}
-        run: |
-          set -euo pipefail
-          image="$IMAGE$SUFFIX"
-          scan_tag="release-scan-$SCAN_NAME:$GITHUB_SHA"
-          {
-            echo "scan_tag=$scan_tag"
-            echo "release_tags<<EOF"
-            echo "$image:$RELEASE_TAG"
-            echo "$image:$RELEASE_VERSION"
-            echo "$image:sha-$GITHUB_SHA"
-            if [ "$PUBLISH_LATEST" = "true" ]; then
-              echo "$image:latest"
-            fi
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
       # Passed as APT_CACHE_DATE so the base stage's `apt-get upgrade` layer is
       # rebuilt at most daily instead of being frozen in the buildx cache —
       # otherwise Trivy fails on OS patches Debian shipped after the layer was
-      # first cached (see the ARG comment in the Dockerfiles). Computed once so
-      # the scan build and the push build share the same layer cache.
+      # first cached (see the ARG comment in the Dockerfiles).
       - name: Compute apt cache-bust date
         id: apt-date
         run: echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
 
-      - name: Build ${{ matrix.name }} image for scan
+      - name: Build and push ${{ matrix.name }} ${{ matrix.arch }} image by digest
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64
-          push: false
-          load: true
-          tags: ${{ steps.tags.outputs.scan_tag }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ needs.validate.outputs.image }}${{ matrix.suffix }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ needs.validate.outputs.version }}
+            org.opencontainers.image.licenses=MIT
           build-args: |
             BUILD_VERSION=${{ github.sha }}
             APT_CACHE_DATE=${{ steps.apt-date.outputs.date }}
-          cache-from: type=gha,scope=release-${{ matrix.name }}
-          cache-to: type=gha,mode=max,scope=release-${{ matrix.name }}
+          cache-from: type=gha,scope=release-${{ matrix.name }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.name }}-${{ matrix.arch }}
           provenance: false
 
       - name: Reclaim ephemeral Buildx cache before Trivy
@@ -225,38 +310,111 @@ jobs:
           set -euo pipefail
           docker buildx prune -f --max-used-space 512MB || docker builder prune -f
 
-      - name: Scan ${{ matrix.name }} image with Trivy
+      - name: Scan ${{ matrix.name }} ${{ matrix.arch }} image with Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: v0.76.2
-          image-ref: ${{ steps.tags.outputs.scan_tag }}
+          image-ref: ${{ needs.validate.outputs.image }}${{ matrix.suffix }}@${{ steps.build.outputs.digest }}
           severity: HIGH,CRITICAL
           exit-code: "1"
           ignore-unfixed: true
           format: table
 
+      - name: Record image digest
+        shell: bash
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected digest output: '$DIGEST'"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      - name: Upload image digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: container-digest-${{ matrix.name }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-containers:
+    name: Publish ${{ matrix.name }} container
+    needs:
+      - validate
+      - build-containers
+    if: >-
+      !cancelled()
+      && needs.validate.result == 'success'
+      && needs.build-containers.result == 'success'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: app
+            suffix: ""
+          - name: worker
+            suffix: "-worker"
+    steps:
+      - name: Download ${{ matrix.name }} image digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: container-digest-${{ matrix.name }}-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
       - name: Log in to GHCR
         shell: bash
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
-      - name: Build and push ${{ matrix.name }} image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.tags.outputs.release_tags }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ needs.validate.outputs.version }}
-          build-args: |
-            BUILD_VERSION=${{ github.sha }}
-            APT_CACHE_DATE=${{ steps.apt-date.outputs.date }}
-          cache-from: type=gha,scope=release-${{ matrix.name }}
-          cache-to: type=gha,mode=max,scope=release-${{ matrix.name }}
-          provenance: false
+      - name: Create and push ${{ matrix.name }} multi-arch tags
+        shell: bash
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ${{ needs.validate.outputs.image }}${{ matrix.suffix }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          PUBLISH_LATEST: ${{ inputs.publish_latest }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          sources=()
+          for digest in *; do
+            sources+=("$IMAGE@sha256:$digest")
+          done
+          if [ "${#sources[@]}" -ne 2 ]; then
+            echo "::error::Expected 2 platform digests for ${{ matrix.name }}, found ${#sources[@]}."
+            exit 1
+          fi
+
+          tag_args=(
+            --tag "$IMAGE:$RELEASE_TAG"
+            --tag "$IMAGE:$RELEASE_VERSION"
+            --tag "$IMAGE:sha-$GITHUB_SHA"
+          )
+          if [ "$PUBLISH_LATEST" = "true" ]; then
+            tag_args+=(--tag "$IMAGE:latest")
+          fi
+
+          docker buildx imagetools create "${tag_args[@]}" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --annotation "index:org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --annotation "index:org.opencontainers.image.version=${RELEASE_VERSION}" \
+            --annotation "index:org.opencontainers.image.licenses=MIT" \
+            "${sources[@]}"
+          docker buildx imagetools inspect "$IMAGE:$RELEASE_TAG"
 
   # ── CLI artifacts (cargo-dist) ───────────────────────────────────────────────
   # These jobs run dist from apps/cli. The workflow is dispatched from a branch,
@@ -288,18 +446,28 @@ jobs:
       - name: Install dist
         shell: bash
         working-directory: apps/cli
-        run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh | sh
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh | sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Cache dist
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cargo-dist-cache
           path: ~/.cargo/bin/dist
+          if-no-files-found: error
 
       - id: plan
         name: Plan dist release
+        shell: bash
         working-directory: apps/cli
         run: |
+          set -euo pipefail
+          # cargo-dist reads workspace changelogs only from the dist-workspace.toml
+          # directory (and skips symlinks), so stage the root CHANGELOG.md for this step.
+          cp ../../CHANGELOG.md CHANGELOG.md
+          trap 'rm -f CHANGELOG.md' EXIT
           dist host --steps=create --tag=${{ needs.validate.outputs.tag }} --allow-dirty --output-format=json > plan-dist-manifest.json
           echo "dist ran successfully"
           cat plan-dist-manifest.json
@@ -310,6 +478,7 @@ jobs:
         with:
           name: artifacts-plan-dist-manifest
           path: apps/cli/plan-dist-manifest.json
+          if-no-files-found: error
 
   build-cli-local-artifacts:
     name: build-cli-local-artifacts (${{ join(matrix.targets, ', ') }})
@@ -334,6 +503,13 @@ jobs:
         working-directory: apps/cli
         run: git tag --force "${{ needs.plan-cli-release.outputs.tag }}" "${{ github.sha }}"
 
+      - name: Set up Rust toolchain
+        if: ${{ !matrix.container }}
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          targets: ${{ join(matrix.targets, ',') }}
+
       - name: Install Rust non-interactively if not already installed
         if: ${{ matrix.container }}
         run: |
@@ -343,7 +519,11 @@ jobs:
           fi
 
       - name: Install dist
-        run: ${{ matrix.install_dist.run }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ${{ matrix.install_dist.run }}
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Fetch local artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -352,11 +532,9 @@ jobs:
           path: apps/cli/target/distrib/
           merge-multiple: true
 
-      - name: Install dependencies
-        working-directory: apps/cli
-        run: |
-          ${{ matrix.packages_install }}
-
+      # Replaces cargo-dist's `matrix.packages_install` (`apt-get install musl-tools`
+      # without `-y`, which aborts non-interactively): both configured targets are
+      # Linux musl and are covered here with `--yes` plus target linker env vars.
       # Each musl target builds natively. ubuntu-24.04-arm is required because
       # GitHub has no ubuntu-latest arm64 label (selected in dist-workspace.toml).
       - name: Install native musl toolchain
@@ -409,9 +587,28 @@ jobs:
         shell: bash
         working-directory: apps/cli
         run: |
-          echo "paths<<EOF" >> "$GITHUB_OUTPUT"
-          dist print-upload-files-from-manifest --manifest dist-manifest.json | sed 's#^#apps/cli/#' >> "$GITHUB_OUTPUT"
-          echo "EOF" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          paths=()
+          while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            if [ ! -f "$file" ]; then
+              echo "::error::Expected cargo-dist upload file missing: $file"
+              exit 1
+            fi
+            case "$file" in
+              /*) paths+=("$file") ;;
+              *) paths+=("apps/cli/$file") ;;
+            esac
+          done < <(dist print-upload-files-from-manifest --manifest dist-manifest.json)
+          if [ "${#paths[@]}" -eq 0 ]; then
+            echo "::error::cargo-dist produced no local upload files."
+            exit 1
+          fi
+          {
+            echo "paths<<EOF"
+            printf '%s\n' "${paths[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
           cp dist-manifest.json "$BUILD_MANIFEST_NAME"
 
@@ -422,6 +619,7 @@ jobs:
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
             apps/cli/${{ env.BUILD_MANIFEST_NAME }}
+          if-no-files-found: error
 
   build-cli-global-artifacts:
     name: build-cli-global-artifacts
@@ -449,7 +647,11 @@ jobs:
           name: cargo-dist-cache
           path: ~/.cargo/bin/
 
-      - run: chmod +x ~/.cargo/bin/dist
+      - shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ~/.cargo/bin/dist
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Fetch local artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -462,12 +664,31 @@ jobs:
         shell: bash
         working-directory: apps/cli
         run: |
+          set -euo pipefail
           dist build ${{ needs.plan-cli-release.outputs.tag-flag }} --allow-dirty --output-format=json "--artifacts=global" > dist-manifest.json
           echo "dist ran successfully"
 
-          echo "paths<<EOF" >> "$GITHUB_OUTPUT"
-          jq --raw-output ".upload_files[]" dist-manifest.json | sed 's#^#apps/cli/#' >> "$GITHUB_OUTPUT"
-          echo "EOF" >> "$GITHUB_OUTPUT"
+          paths=()
+          while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            if [ ! -f "$file" ]; then
+              echo "::error::Expected cargo-dist global upload file missing: $file"
+              exit 1
+            fi
+            case "$file" in
+              /*) paths+=("$file") ;;
+              *) paths+=("apps/cli/$file") ;;
+            esac
+          done < <(jq --raw-output ".upload_files[]" dist-manifest.json)
+          if [ "${#paths[@]}" -eq 0 ]; then
+            echo "::error::cargo-dist produced no global upload files."
+            exit 1
+          fi
+          {
+            echo "paths<<EOF"
+            printf '%s\n' "${paths[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
           cp dist-manifest.json "$BUILD_MANIFEST_NAME"
 
@@ -483,12 +704,16 @@ jobs:
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
             apps/cli/${{ env.BUILD_MANIFEST_NAME }}
+          if-no-files-found: error
 
   publish-cli-release:
     name: Publish CLI GitHub Release
     needs:
       - validate
-      - node-checks
+      - node-static-and-unit
+      - node-pg-checks
+      - node-cancel-wire
+      - node-relay-chaos
       - publish-containers
       - plan-cli-release
       - build-cli-local-artifacts
@@ -496,7 +721,10 @@ jobs:
     if: >-
       !cancelled()
       && needs.validate.result == 'success'
-      && needs.node-checks.result == 'success'
+      && needs.node-static-and-unit.result == 'success'
+      && needs.node-pg-checks.result == 'success'
+      && needs.node-cancel-wire.result == 'success'
+      && needs.node-relay-chaos.result == 'success'
       && needs.publish-containers.result == 'success'
       && needs.plan-cli-release.result == 'success'
       && (needs.build-cli-global-artifacts.result == 'skipped' || needs.build-cli-global-artifacts.result == 'success')
@@ -530,7 +758,11 @@ jobs:
           name: cargo-dist-cache
           path: ~/.cargo/bin/
 
-      - run: chmod +x ~/.cargo/bin/dist
+      - shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ~/.cargo/bin/dist
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Fetch artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -543,6 +775,11 @@ jobs:
         shell: bash
         working-directory: apps/cli
         run: |
+          set -euo pipefail
+          # Stage root CHANGELOG.md into apps/cli so dist host extracts the
+          # release notes for announcement_title and announcement_github_body.
+          cp ../../CHANGELOG.md CHANGELOG.md
+          trap 'rm -f CHANGELOG.md' EXIT
           dist host ${{ needs.plan-cli-release.outputs.tag-flag }} --allow-dirty --steps=upload --steps=release --output-format=json > dist-manifest.json
           echo "artifacts uploaded and released successfully"
           cat dist-manifest.json
@@ -553,6 +790,7 @@ jobs:
         with:
           name: artifacts-dist-manifest
           path: apps/cli/dist-manifest.json
+          if-no-files-found: error
 
       - name: Download GitHub Artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

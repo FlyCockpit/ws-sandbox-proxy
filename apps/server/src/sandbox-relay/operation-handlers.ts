@@ -2656,10 +2656,10 @@ export async function adoptOperation(
   }, false);
 }
 
-/** Attempt at which a dispatch audit stops requeueing work the host proved
+/** Attempt at which a dispatch audit stops requeuing work the host proved
  * undelivered on every earlier attempt too (E4-01): non-lifecycle work settles
  * FAILED, create/reconnect work is left to allocation reconciliation.
- * Stop/kill keeps requeueing until teardown completes. */
+ * Stop/kill keeps requeuing until teardown completes. */
 export const UNDELIVERED_REDISPATCH_MAX_ATTEMPT = 5;
 
 export type DispatchAuditEntry = {
@@ -2751,7 +2751,7 @@ export async function listUnacknowledgedDispatches(
  * a fresh dispatch would refuse or that reached
  * `UNDELIVERED_REDISPATCH_MAX_ATTEMPT`, settled FAILED `host_effect_not_issued`;
  * create/reconnect at that bound stays DISPATCHED (`false`) for allocation
- * reconciliation; stop/kill keeps requeueing until cleanup completes.
+ * reconciliation; stop/kill keeps requeuing until cleanup completes.
  * Fenced like adoption: exact identity tuple, older epoch,
  * never acknowledged, not superseded, generation/state CAS, workload binding.
  */
@@ -2881,7 +2881,7 @@ export async function settleUndeliveredDispatch(
     }
     // Bound repeatedly undelivered allocations: reconciliation marks them
     // UNKNOWN, then allocation attestation settles them. Teardown must keep
-    // requeueing until it completes; per-operation host refusals cannot loop
+    // requeuing until it completes; per-operation host refusals cannot loop
     // the session. Non-lifecycle work settles as never issued at the bound.
     if (input.attempt >= UNDELIVERED_REDISPATCH_MAX_ATTEMPT) {
       if (op.kind === "CREATE_SANDBOX" || op.kind === "RECONNECT_SANDBOX") return false;

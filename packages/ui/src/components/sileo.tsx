@@ -58,8 +58,8 @@ function ToastAction({
 
 /**
  * Sileo draws its pill inside a fixed 350px SVG (`--sileo-width`) and never
- * wraps the title; globals.css caps the header row and ellipsises a longer
- * title. A message that would be cut off moves into the wrapping description
+ * wraps the title; globals.css caps the header row and truncates a longer
+ * title with an ellipsis. A message that would be cut off moves into the wrapping description
  * and the pill shows a short per-kind title instead. Whether it fits depends
  * on the glyphs and the root font size (the app scales up on large screens),
  * not on a character count, so it is measured at the title's font. Where
@@ -186,7 +186,7 @@ const nextToastId = () => `toast-${++toastCount}`;
 function toastText(kind: ToastKind, message: string): { title: string; description?: string } {
   if (!titleOverflowsPill(message)) return { title: message };
   // No translated short title (no Toaster `titles`): keep the message as the
-  // title, which globals.css ellipsises inside the pill, and repeat it in full
+  // title, which globals.css truncates with an ellipsis inside the pill, and repeat it in full
   // in the description so nothing is lost.
   return { title: kindTitles[kind] ?? message, description: message };
 }

@@ -36,6 +36,8 @@ extend-ignore-re = [
   '_ck[0-9a-f]{6,}\b',
   # Better Auth's signed-query parameter and the image upload session id prefix.
   '\bba_param\b', '\bises_',
+  # Percent-encoded UTF-8 ("café") in URL-form-encoded request-body test fixtures.
+  'caf%C3%A9',
   # Hyphenated English the dictionary splits apart.
   'look-alikes', 'context-ful', '\bOTPs\b',
   # The English prefix "mis-" (mis-sized, mis-mapped), also in snake_case names.
@@ -67,3 +69,13 @@ JOINed = "JOINed"
 UPDATEs = "UPDATEs"
 DEFAULTs = "DEFAULTs"
 PATCHed = "PATCHed"
+# Better Auth (BA) and AsyncLocalStorage (ALS) uppercase acronyms in auth code/tests.
+BA = "BA"
+ALS = "ALS"
+
+[type.sdk-keys-es-test]
+# Spanish es-MX assertions in the bilingual credential page test.
+extend-glob = ["sdk-keys-page.test.tsx"]
+
+[type.sdk-keys-es-test.extend-words]
+credencial = "credencial"

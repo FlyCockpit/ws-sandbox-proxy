@@ -423,7 +423,7 @@ jobs:
 
       - name: Check migrations
         env:
-          CHECK_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
+          CHECK_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
           BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: pnpm db:check-migrations --base "origin/${BASE_REF}"
 
@@ -434,13 +434,13 @@ jobs:
       # come with the full-history checkout above.
       - name: Check release squash
         env:
-          CHECK_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
+          CHECK_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
           BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: pnpm db:check-release --auto --base "origin/${BASE_REF}"
 
       - name: Test migration recovery, locks and contracts against Postgres
         env:
-          CHECK_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
+          CHECK_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
         run: nice -n 10 pnpm db:test-migrations --server-url "$CHECK_DATABASE_URL"
 
       - name: Migration and backup unit tests

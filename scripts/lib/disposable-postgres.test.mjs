@@ -144,7 +144,9 @@ test("every workflow job that runs pnpm verify or pnpm test:pg pulls the pinned 
   // Guard against a silently empty scan: the known consumers are present.
   const consumers = jobs.filter((job) => job.lines.some(isConsumer));
   assert.ok(consumers.some((job) => job.workflow === "pr-checks.yml"));
-  assert.ok(consumers.some((job) => job.workflow === "release.yml" && job.job === "node-checks"));
+  assert.ok(
+    consumers.some((job) => job.workflow === "release.yml" && job.job === "node-pg-checks"),
+  );
   assert.deepEqual(violations(jobs), []);
 });
 

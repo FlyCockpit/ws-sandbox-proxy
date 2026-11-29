@@ -209,9 +209,8 @@ claims are then unverified. Under CI (`CI` set to anything but empty, `0` or
 `false`; GitHub Actions sets `CI=true`) `WSSP_SKIP_PG=1` is refused: the run
 fails before Docker is even checked, so no workflow, repository variable or
 inline env can skip the layer (`scripts/test-pg.test.mjs`). The PR workflow and the release
-`node-checks` job run `pnpm test:pg:pull-image` first, then `pnpm test:pg` (the
-release job through `pnpm verify`). `pnpm verify` includes it;
-`pnpm verify:fast` does not.
+`node-pg-checks` job run `pnpm test:pg:pull-image` first, then `pnpm test:pg`.
+`pnpm verify` includes it; `pnpm verify:fast` does not.
 
 ### Container names
 
