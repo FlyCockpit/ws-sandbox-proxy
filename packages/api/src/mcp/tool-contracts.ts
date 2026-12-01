@@ -75,6 +75,9 @@ const setupPoolHost = [
   SETUP_SCOPE,
 ] as const satisfies readonly ServiceScope[];
 const setupTemplate = ["templates:write", SETUP_SCOPE] as const satisfies readonly ServiceScope[];
+/** Agents pass a host's name as hostId unless told (e2e-hostcmd F-A). */
+const hostRef =
+  "Takes the host's `id` from host_list (not its name or slug); call host_list first.";
 const ownHostOnly =
   "Only hosts you own and this credential may use; another user's contributed host, a host outside the credential's host list and a missing host all answer the same not-found error.";
 const wait = z.number().int().min(0).max(60_000).default(60_000);
@@ -99,7 +102,8 @@ const MCP_COMMON_PARAMS: Readonly<Record<string, string>> = {
     "How long to wait for a result, in milliseconds (0-60000, default 60000). The call returns as soon as the result is ready; 0 returns at once.",
   cursor: "Opaque `nextCursor` from the previous page; omit for the first page.",
   limit: "Most items per page (the schema gives the default and maximum).",
-  hostId: "Host id from host_list.",
+  hostId:
+    "The host's `id` from host_list: an opaque id, not the host's name or slug. Call host_list first to find it.",
   poolId: "Pool id from pool_list.",
   templateId: "Template id from template_list.",
   operationId: "Operation id returned by an earlier tool call.",
@@ -347,12 +351,13 @@ export const MCP_TOOLS = [
     ["operations.getCommandOutput"],
     commandOutputInput.extend({ waitMs: wait }),
     false,
-    "Read the next page of a command's output from a cursor, waiting up to waitMs for new output. `complete: true` means the command has finished; call again with `nextCursor` while `hasMore` is true or it is still running.",
+    "Read the next page of a command's output from a cursor, waiting up to waitMs for new output. `complete: true` means the command has finished; call again with `nextCursor` while `hasMore` is true or it is still running. For output shown inline in an agent, pass a smaller `maxBytes` (e.g. 16384).",
     {
       operationId: "The command's `operationId` from command_run or command_start.",
       cursor:
         "`nextCursor` from the previous page (or the `cursor` command_run returned); omit to start at the beginning.",
-      maxBytes: "Most output bytes to return in this page.",
+      maxBytes:
+        "Most output bytes to return in this page. For output shown inline in an agent, ask for less, e.g. 16384.",
       waitMs:
         "How long to wait for new output while the command runs, in milliseconds (0-60000, default 60000).",
     },
@@ -525,7 +530,7 @@ export const MCP_TOOLS = [
     ["hosts.get"],
     z.object(host),
     false,
-    "Get one of your hosts: connection status, capacity, draining state and agent host access settings.",
+    `Get one of your hosts: connection status, capacity, draining state and agent host access settings. ${hostRef}`,
   ),
   tool(
     "host_command_run",
@@ -533,7 +538,7 @@ export const MCP_TOOLS = [
     ["hostCommands.run"],
     hostCommandBodySchema.safeExtend({ ...host, ...key }),
     true,
-    "Run a command on one of your hosts as the wssp daemon user (needs agent host access enabled at the node). Returns status and base64 stdout/stderr with byte offsets; if it is still running, poll host_command_get with the commandId and offsets.",
+    `Run a command on one of your hosts as the wssp daemon user (needs agent host access enabled at the node). Returns status and base64 stdout/stderr with byte offsets; if it is still running, poll host_command_get with the commandId and offsets. ${hostRef}`,
     {
       argv: "Program and arguments, run without a shell. Give exactly one of argv or script.",
       script: "Shell script text. Give exactly one of argv or script.",
@@ -550,13 +555,14 @@ export const MCP_TOOLS = [
     ["hostCommands.get"],
     poll,
     false,
-    "Poll a host command started with host_command_run: status, exit code and the next base64 stdout/stderr bytes from the given offsets.",
+    `Poll a host command started with host_command_run: status, exit code and the next base64 stdout/stderr bytes from the given offsets. For output shown inline in an agent, pass a smaller \`maxBytes\` (e.g. 16384) and page on. ${hostRef}`,
     {
       stdoutOffset:
         "Absolute stdout byte offset to continue from (the previous call's end offset).",
       stderrOffset:
         "Absolute stderr byte offset to continue from (the previous call's end offset).",
-      maxBytes: "Most bytes per stream to return (1-65536, default 65536).",
+      maxBytes:
+        "Most bytes per stream to return (1-65536, default 65536). For output shown inline in an agent, ask for less, e.g. 16384.",
     },
   ),
   tool(
@@ -565,7 +571,7 @@ export const MCP_TOOLS = [
     ["hostCommands.cancel"],
     z.object({ ...host, commandId: hostCommandIdSchema, ...key }),
     true,
-    "Cancel a running host command started with host_command_run.",
+    `Cancel a running host command started with host_command_run. ${hostRef}`,
   ),
   tool(
     "host_command_queue",
@@ -573,7 +579,7 @@ export const MCP_TOOLS = [
     ["hostCommands.queue"],
     queueHostCommandBodySchema.extend({ ...host, ...key }),
     true,
-    "Ask a person to run a command. This tool never runs or dismisses a queued command.",
+    `Ask a person to run a command on one of your hosts. This tool never runs or dismisses a queued command. ${hostRef}`,
     {
       command: "The exact command you ask the person to run on the host.",
       reason: "Why it is needed, shown to the person.",
@@ -586,7 +592,7 @@ export const MCP_TOOLS = [
     ["hostFiles.read"],
     hostFileReadBodySchema.extend({ ...host, ...key }),
     true,
-    "Read a text file on one of your hosts, inside the node's configured file roots. Returns masked content and an `etag` for host_file_write/host_file_edit.",
+    `Read a text file on one of your hosts, inside the node's configured file roots. Returns masked content and an \`etag\` for host_file_write/host_file_edit. ${hostRef}`,
     {
       path: "Absolute file path on the host, inside a configured file root.",
       idempotencyKey: hostReadKey,
@@ -600,7 +606,7 @@ export const MCP_TOOLS = [
     ["hostFiles.list"],
     hostFileListBodySchema.extend({ ...host, ...key }),
     true,
-    "List a directory on one of your hosts, inside the node's configured file roots.",
+    `List a directory on one of your hosts, inside the node's configured file roots. ${hostRef}`,
     {
       path: "Absolute directory path on the host, inside a configured file root.",
       idempotencyKey: hostReadKey,
@@ -612,7 +618,7 @@ export const MCP_TOOLS = [
     ["hostFiles.write"],
     hostFileWriteBodySchema.extend({ ...host, ...key }),
     true,
-    "Write a text file on one of your hosts, inside the node's configured file roots. Pass the `etag` from host_file_read as expectedEtag to avoid overwriting someone else's change.",
+    `Write a text file on one of your hosts, inside the node's configured file roots. Pass the \`etag\` from host_file_read as expectedEtag to avoid overwriting someone else's change. ${hostRef}`,
     {
       path: "Absolute file path on the host, inside a configured file root.",
       content: "The complete new file content (text).",
@@ -626,7 +632,7 @@ export const MCP_TOOLS = [
     ["hostFiles.edit"],
     hostFileEditBodySchema.extend({ ...host, ...key }),
     true,
-    "Edit a text file on one of your hosts by exact text replacement (each oldText must match once), inside the node's configured file roots.",
+    `Edit a text file on one of your hosts by exact text replacement (each oldText must match once), inside the node's configured file roots. ${hostRef}`,
     {
       path: "Absolute file path on the host, inside a configured file root.",
       edits: "Up to 20 replacements, each {oldText, newText}; oldText must occur exactly once.",

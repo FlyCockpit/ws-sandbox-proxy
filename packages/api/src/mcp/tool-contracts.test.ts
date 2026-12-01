@@ -368,3 +368,26 @@ describe("CLI sandbox parity tools", () => {
     expect(tool("sandbox_tunnel_expose").description).toMatch(/same ports again returns/);
   });
 });
+
+describe("host tools an agent can address (e2e-hostcmd F-A, F-C)", () => {
+  it("says hostId is the id from host_list, not the host's name", () => {
+    const hostTools = MCP_TOOLS.filter(
+      (entry) => entry.name.startsWith("host_") && entry.name !== "host_list",
+    );
+    expect(hostTools.length).toBe(9);
+    for (const entry of hostTools) {
+      expect(entry.description, entry.name).toMatch(/`id` from host_list \(not its name/);
+      expect(Object.keys(entry.input.shape), entry.name).toContain("hostId");
+      expect(mcpParamDescription(entry, "hostId"), entry.name).toMatch(
+        /host_list.*not the host's name/,
+      );
+    }
+  });
+  it("suggests a smaller maxBytes for inline output", () => {
+    for (const name of ["host_command_get", "command_output"]) {
+      const entry = MCP_TOOLS.find((tool) => tool.name === name)!;
+      expect(entry.description, name).toMatch(/maxBytes.*16384/);
+      expect(mcpParamDescription(entry, "maxBytes"), name).toMatch(/16384/);
+    }
+  });
+});
