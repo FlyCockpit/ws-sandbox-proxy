@@ -76,27 +76,116 @@ const poll = z.object({
   maxBytes: z.number().int().min(1).max(65_536).default(65_536),
   waitMs: wait,
 });
+/**
+ * Parameter descriptions shared by every tool that has the parameter; a tool's
+ * own `params` entry wins, and a description already on the schema is kept.
+ * Every input property of every tool ends up described (contract test).
+ */
+const MCP_COMMON_PARAMS: Readonly<Record<string, string>> = {
+  id: "Sandbox id: the `sandboxId` from sandbox_create or an `id` from sandbox_list (not the sandbox name).",
+  idempotencyKey:
+    "Optional retry key (same rules as the /v1 Idempotency-Key). Omitted: one is generated and returned. After a lost reply, retry with the same key and the same arguments; it never runs twice.",
+  waitMs:
+    "How long to wait for a result, in milliseconds (0-60000, default 60000). The call returns as soon as the result is ready; 0 returns at once.",
+  cursor: "Opaque `nextCursor` from the previous page; omit for the first page.",
+  limit: "Most items per page (the schema gives the default and maximum).",
+  hostId: "Host id from host_list.",
+  poolId: "Pool id from pool_list.",
+  templateId: "Template id from template_list.",
+  operationId: "Operation id returned by an earlier tool call.",
+  commandId: "Host command id from host_command_run.",
+  cpuCount: "Virtual CPUs. Omitted: the template's default.",
+  memoryMiB: "Memory in MiB. Omitted: the template's default.",
+  diskGiB: "Root disk in GiB (at least the template's minimum). Omitted: the template's default.",
+};
+const hostReadKey =
+  "Optional request key (same rules as the /v1 Idempotency-Key; generated when omitted). A read is not replayed: retrying reads the file again and may see newer content.";
+const commandFields = {
+  argv: 'Program and arguments, run without a shell, e.g. ["ls", "-la"]. Give exactly one of argv or script.',
+  script:
+    'Bash script text, run as the guest user with `/bin/bash -lc`, e.g. "cd app && npm test". Give exactly one of argv or script; to use another shell, pass it in argv.',
+  cwd: "Working directory inside the VM (absolute). Omitted: the template's working directory, else the guest user's home.",
+  startEvidence:
+    "Advanced, normally omitted. `required` waits for the guest to report the start before the command counts as running.",
+  stdinBase64:
+    "All of the command's standard input at once, base64-encoded (one chunk of at most 32 KiB); its input is then closed. Omitted: input stays open for command_stdin.",
+};
 function tool<N extends string, I extends z.ZodObject>(
   name: N,
   scopes: readonly ServiceScope[],
   actions: readonly ServiceAction[],
   input: I,
-  mutating = false,
-  description = name as string,
+  mutating: boolean,
+  description: string,
+  params: Readonly<Record<string, string>> = {},
 ) {
-  return { name, scopes, actions, input, mutating, description };
+  return { name, scopes, actions, input, mutating, description, params };
 }
 /** Closed inventory: credentials only; no router or session procedure dispatch. */
 export const MCP_TOOLS = [
-  tool("sandbox_list", ["sandboxes:read"], ["sandboxes.list"], listSandboxesInput),
-  tool("sandbox_get", ["sandboxes:read"], ["sandboxes.get"], z.object({ id })),
-  tool("sandbox_wait_ready", ["sandboxes:read"], ["sandboxes.get"], z.object({ id, waitMs: wait })),
+  tool(
+    "sandbox_list",
+    ["sandboxes:read"],
+    ["sandboxes.list"],
+    listSandboxesInput,
+    false,
+    "List your sandboxes, newest first. By default every sandbox that is not deleted is listed, including ones still starting (REQUESTED, SCHEDULED, PROVISIONING, WAITING_FOR_CAPACITY); narrow with `states` or `status`. Use an item's `id` with sandbox_get, sandbox_wait_ready or command_run.",
+    {
+      states:
+        'Only sandboxes in these states, e.g. ["READY"]. Omitted (and no `status`): every state except DELETED.',
+      status:
+        "`active` (every state except DELETED; the default here), `deleted` or `all`. With `states`, only those states that also match.",
+      templateId: "Only sandboxes started from this template (id from template_list).",
+      templateRevisionId: "Only sandboxes started from this template revision.",
+      poolId: "Only sandboxes placed in this pool (id from pool_list).",
+      startedAfter:
+        "Only sandboxes that started running after this ISO 8601 time; sandboxes that have not started yet are left out.",
+      order: "`desc` (newest first, default) or `asc`.",
+    },
+  ),
+  tool(
+    "sandbox_get",
+    ["sandboxes:read"],
+    ["sandboxes.get"],
+    z.object({ id }),
+    false,
+    "Get one sandbox by id: its state (READY means commands can run), name, host, template and lease. To wait for a sandbox that is still starting, use sandbox_wait_ready.",
+  ),
+  tool(
+    "sandbox_wait_ready",
+    ["sandboxes:read"],
+    ["sandboxes.get"],
+    z.object({ id, waitMs: wait }),
+    false,
+    "Wait until a sandbox is no longer starting (REQUESTED, SCHEDULED, PROVISIONING, WAITING_FOR_CAPACITY) or waitMs passes, then return it. Pass the `sandboxId` from sandbox_create; if it is still starting, call again. READY means command_run can be used; FAILED or DELETED means it did not start (operation_get with the create's operationId says why).",
+  ),
   tool(
     "sandbox_create",
     ["sandboxes:create"],
     ["sandboxes.createIntent", "sandboxes.create", "sandboxes.replayCreate"],
     retryableInput(createSandboxInput),
     true,
+    "Create a sandbox (a KVM VM) from a template, in a pool or on one of your hosts. Returns at once with `sandboxId`, `name`, `operationId` and the create operation's `state` (usually QUEUED); the VM is not ready yet. Next call sandbox_wait_ready with id = sandboxId until it is READY, then command_run. operation_get with the operationId shows progress and, if it failed, `errorCode`.",
+    {
+      template:
+        "Template to start from: a template slug or id from template_list (its latest revision), `slug:tag`, `template/<templateId>` or `revision/<revisionId>`.",
+      sandboxHostId:
+        "Place it on this host of yours (id from host_list). Give exactly one of sandboxHostId or poolId.",
+      poolId:
+        "Place it in this pool (id from pool_list). Give exactly one of poolId or sandboxHostId.",
+      expectedDisconnectGraceSeconds:
+        "Pool creates: only place the sandbox if the pool keeps sandboxes through a host disconnect for at least this many seconds (0-2592000). Omitted: whatever the pool allows.",
+      egress:
+        'Outbound network. Omitted: open internet. `{domains: ["pypi.org"], cidrs: ["10.0.0.0/8"]}` allows only those destinations; `{mode: "open"}` is explicit open egress.',
+      lifecycle:
+        'What happens when the lease (`timeoutMs`) ends: `{onTimeout: "kill"}` (the default) or `{onTimeout: "stop"}`. `pause` and `autoResume: true` are not supported.',
+      network:
+        "Preview tunnels only: `{tunnelPorts: [3000]}` makes this a tunnel sandbox whose guest ports may be exposed. Omit otherwise.",
+      credentials:
+        'CLI logins to install in the guest (at most 8), e.g. [{"credentialId": "..."}].',
+      guestSudo:
+        "Give the guest user passwordless `sudo` (root) inside the VM. Omitted: on. Cannot be changed later.",
+    },
   ),
   tool(
     "sandbox_stop",
@@ -104,6 +193,11 @@ export const MCP_TOOLS = [
     ["sandboxes.stop"],
     retryableInput(stopSandboxInput),
     true,
+    "Stop a sandbox's VM but keep its disk, so it can be started again later. Returns the stop operation's receipt; sandbox_get shows STOPPED when it is done. Use sandbox_destroy to delete it instead.",
+    {
+      credentialCapture:
+        "`skip` stops without copying the guest's CLI login files back to the vault. Omitted: they are copied back.",
+    },
   ),
   tool(
     "sandbox_destroy",
@@ -111,6 +205,11 @@ export const MCP_TOOLS = [
     ["sandboxes.kill"],
     retryableInput(killSandboxInput),
     true,
+    "Destroy a sandbox: the VM and its disk are deleted. Returns `operationId`, `state` and `sandboxId`; operation_get follows it. Use this to clean up sandboxes you no longer need.",
+    {
+      credentialCapture:
+        "`skip` destroys without copying the guest's CLI login files back to the vault. Omitted: they are copied back.",
+    },
   ),
   tool(
     "sandbox_tunnel_ports",
@@ -123,6 +222,23 @@ export const MCP_TOOLS = [
     }),
     true,
     "Add or remove a tunnel sandbox's declared preview-tunnel ports (for a dev server started on a new port). Removing an exposed port replaces the tunnel and ends its links. Exposing and links stay with the API.",
+    {
+      add: "Guest ports to declare, e.g. [5173].",
+      remove: "Declared guest ports to remove.",
+    },
+  ),
+  tool(
+    "operation_get",
+    ["operations:read"],
+    ["operations.get", "operations.getReceipt"],
+    z.object({ operationId: id, waitMs: wait }),
+    false,
+    "Follow an operation returned by another tool (sandbox_create, sandbox_destroy, template_create, command_start, ...), like GET /v1/operations/{id}. Waits up to waitMs while it is pending, then returns its `state`, `outcome` (pending, succeeded, failed, ...), `sandboxId` and, on failure, `errorCode` with `errorMessage`. Only your own operations are visible.",
+    {
+      operationId: "The `operationId` from the tool call you want to follow.",
+      waitMs:
+        "How long to wait while the operation is pending, in milliseconds (0-60000, default 60000). A create that is queued for capacity answers at once.",
+    },
   ),
   tool(
     "command_run",
@@ -135,6 +251,12 @@ export const MCP_TOOLS = [
     ],
     retryableInput(runCommandInput).safeExtend({ waitMs: wait }),
     true,
+    "Run a command in a READY sandbox and wait up to waitMs for it to finish. Returns output pages and, when done, `result` with the exit code. If it is still running (`complete: false`), continue with command_output using the returned operationId and cursor; the command is not started again.",
+    {
+      ...commandFields,
+      waitMs:
+        "How long to wait for the command to finish, in milliseconds (0-60000, default 60000).",
+    },
   ),
   tool(
     "command_start",
@@ -142,12 +264,24 @@ export const MCP_TOOLS = [
     ["commands.run"],
     retryableInput(runCommandInput),
     true,
+    "Start a command in a READY sandbox without waiting (for long-running or interactive commands). Returns `operationId`; read output with command_output, send input with command_stdin, stop it with command_cancel.",
+    commandFields,
   ),
   tool(
     "command_output",
     ["commands:read", "operations:read"],
     ["operations.getCommandOutput"],
     commandOutputInput.extend({ waitMs: wait }),
+    false,
+    "Read the next page of a command's output from a cursor, waiting up to waitMs for new output. `complete: true` means the command has finished; call again with `nextCursor` while `hasMore` is true or it is still running.",
+    {
+      operationId: "The command's `operationId` from command_run or command_start.",
+      cursor:
+        "`nextCursor` from the previous page (or the `cursor` command_run returned); omit to start at the beginning.",
+      maxBytes: "Most output bytes to return in this page.",
+      waitMs:
+        "How long to wait for new output while the command runs, in milliseconds (0-60000, default 60000).",
+    },
   ),
   tool(
     "command_stdin",
@@ -155,6 +289,12 @@ export const MCP_TOOLS = [
     ["commands.writeStdin"],
     retryableInput(writeStdinInput),
     true,
+    "Send standard input to a running command that was started without `stdinBase64` (usually with command_start). Set `eof` to close its input.",
+    {
+      operationId: "The command's `operationId` from command_start.",
+      contentBase64: "Bytes to write, base64-encoded.",
+      eof: "true closes the command's standard input after these bytes.",
+    },
   ),
   tool(
     "command_cancel",
@@ -162,6 +302,8 @@ export const MCP_TOOLS = [
     ["operations.cancel"],
     z.object({ operationId: id, ...key }),
     true,
+    "Cancel a running command. Returns a cancel receipt; command_output or operation_get shows when it has stopped.",
+    { operationId: "The command's `operationId` from command_run or command_start." },
   ),
   tool(
     "file_read",
@@ -174,7 +316,14 @@ export const MCP_TOOLS = [
       maxBytes: z.number().int().min(1).max(262_144).default(65_536),
     }),
     true,
-    "Capture a guest file; returns an operation receipt. Content retrieval needs operations:read.",
+    "Read a file from a sandbox's VM. With operations:read it waits for the capture and returns base64 `contentBase64` (page through large files with offset); without it, it returns an operation receipt. To continue a pending read, repeat the call with its `operationId`.",
+    {
+      path: "Absolute file path inside the VM.",
+      operationId: "Continue an earlier read of the same file instead of capturing it again.",
+      offset: "Byte offset to start reading at (default 0).",
+      maxBytes:
+        "Most bytes to return (1-262144, default 65536); `truncated: true` means there is more.",
+    },
   ),
   tool(
     "file_list",
@@ -182,7 +331,14 @@ export const MCP_TOOLS = [
     ["files.listDir", "operations.get", "operations.getFileResult"],
     retryableInput(listDirInput).safeExtend({ operationId: id.optional(), waitMs: wait }),
     true,
-    "List a guest directory; returns an operation receipt.",
+    "List a directory in a sandbox's VM. With operations:read it waits and returns the entries; without it, it returns an operation receipt. To continue a pending listing, repeat the call with its `operationId`.",
+    {
+      path: "Absolute directory path inside the VM.",
+      depth: "How many directory levels to include (1-8, default 1).",
+      limit: "Most entries per page.",
+      cursor: "`nextCursor` from the previous page of this listing; omit for the first page.",
+      operationId: "Continue an earlier listing instead of starting a new one.",
+    },
   ),
   tool(
     "file_write",
@@ -198,6 +354,11 @@ export const MCP_TOOLS = [
       ...key,
     }),
     true,
+    "Write a UTF-8 text file (at most 256 KiB) at `path` in a sandbox's VM. Returns the upload's commit receipt.",
+    {
+      path: "Absolute file path inside the VM.",
+      content: "The complete file content as UTF-8 text.",
+    },
   ),
   tool(
     "host_list",
@@ -207,21 +368,53 @@ export const MCP_TOOLS = [
     false,
     "List owned hosts only. Host commands run as an Incus admin and can reach other users' sandboxes; ownSandboxesOnly does not limit host access.",
   ),
-  tool("host_get", ["hosts:read"], ["hosts.get"], z.object(host)),
+  tool(
+    "host_get",
+    ["hosts:read"],
+    ["hosts.get"],
+    z.object(host),
+    false,
+    "Get one of your hosts: connection status, capacity, draining state and agent host access settings.",
+  ),
   tool(
     "host_command_run",
     ["hosts:execute"],
     ["hostCommands.run"],
     hostCommandBodySchema.safeExtend({ ...host, ...key }),
     true,
+    "Run a command on one of your hosts as the wssp daemon user (needs agent host access enabled at the node). Returns status and base64 stdout/stderr with byte offsets; if it is still running, poll host_command_get with the commandId and offsets.",
+    {
+      argv: "Program and arguments, run without a shell. Give exactly one of argv or script.",
+      script: "Shell script text. Give exactly one of argv or script.",
+      cwd: "Working directory on the host (absolute).",
+      timeoutMs: "Kill the command after this many milliseconds.",
+      stdin:
+        "true keeps the command's standard input open; no MCP tool writes to it, so leave it unset.",
+      waitMs: "How long to wait for the command to finish before returning, in milliseconds.",
+    },
   ),
-  tool("host_command_get", ["hosts:execute"], ["hostCommands.get"], poll),
+  tool(
+    "host_command_get",
+    ["hosts:execute"],
+    ["hostCommands.get"],
+    poll,
+    false,
+    "Poll a host command started with host_command_run: status, exit code and the next base64 stdout/stderr bytes from the given offsets.",
+    {
+      stdoutOffset:
+        "Absolute stdout byte offset to continue from (the previous call's end offset).",
+      stderrOffset:
+        "Absolute stderr byte offset to continue from (the previous call's end offset).",
+      maxBytes: "Most bytes per stream to return (1-65536, default 65536).",
+    },
+  ),
   tool(
     "host_command_cancel",
     ["hosts:execute"],
     ["hostCommands.cancel"],
     z.object({ ...host, commandId: hostCommandIdSchema, ...key }),
     true,
+    "Cancel a running host command started with host_command_run.",
   ),
   tool(
     "host_command_queue",
@@ -230,6 +423,11 @@ export const MCP_TOOLS = [
     queueHostCommandBodySchema.extend({ ...host, ...key }),
     true,
     "Ask a person to run a command. This tool never runs or dismisses a queued command.",
+    {
+      command: "The exact command you ask the person to run on the host.",
+      reason: "Why it is needed, shown to the person.",
+      expiresInHours: "Hours until the request expires (1-168).",
+    },
   ),
   tool(
     "host_file_read",
@@ -237,6 +435,13 @@ export const MCP_TOOLS = [
     ["hostFiles.read"],
     hostFileReadBodySchema.extend({ ...host, ...key }),
     true,
+    "Read a text file on one of your hosts, inside the node's configured file roots. Returns masked content and an `etag` for host_file_write/host_file_edit.",
+    {
+      path: "Absolute file path on the host, inside a configured file root.",
+      idempotencyKey: hostReadKey,
+      offset: "Byte offset to start at.",
+      maxBytes: "Most bytes to return.",
+    },
   ),
   tool(
     "host_file_list",
@@ -244,6 +449,11 @@ export const MCP_TOOLS = [
     ["hostFiles.list"],
     hostFileListBodySchema.extend({ ...host, ...key }),
     true,
+    "List a directory on one of your hosts, inside the node's configured file roots.",
+    {
+      path: "Absolute directory path on the host, inside a configured file root.",
+      idempotencyKey: hostReadKey,
+    },
   ),
   tool(
     "host_file_write",
@@ -251,6 +461,13 @@ export const MCP_TOOLS = [
     ["hostFiles.write"],
     hostFileWriteBodySchema.extend({ ...host, ...key }),
     true,
+    "Write a text file on one of your hosts, inside the node's configured file roots. Pass the `etag` from host_file_read as expectedEtag to avoid overwriting someone else's change.",
+    {
+      path: "Absolute file path on the host, inside a configured file root.",
+      content: "The complete new file content (text).",
+      expectedEtag: "Only write if the file still has this etag (from host_file_read).",
+      createOnly: "true refuses to overwrite an existing file.",
+    },
   ),
   tool(
     "host_file_edit",
@@ -258,6 +475,12 @@ export const MCP_TOOLS = [
     ["hostFiles.edit"],
     hostFileEditBodySchema.extend({ ...host, ...key }),
     true,
+    "Edit a text file on one of your hosts by exact text replacement (each oldText must match once), inside the node's configured file roots.",
+    {
+      path: "Absolute file path on the host, inside a configured file root.",
+      edits: "Up to 20 replacements, each {oldText, newText}; oldText must occur exactly once.",
+      expectedEtag: "Only edit if the file still has this etag (from host_file_read).",
+    },
   ),
   tool(
     "pool_list",
@@ -265,7 +488,7 @@ export const MCP_TOOLS = [
     ["pools.list"],
     page,
     false,
-    "List pools you own or that are shared with you for use.",
+    "List pools you own or that are shared with you for use. Pass a pool's `id` as poolId to sandbox_create.",
   ),
   tool(
     "pool_get",
@@ -281,7 +504,12 @@ export const MCP_TOOLS = [
     ["pools.create"],
     createPoolInput.omit({ unlimitedLeaseForShares: true }).extend(key),
     true,
-    "Create a pool you own. Needs a credential that may use all usable pools. Sharing stays with you in the dashboard.",
+    "Create a pool you own. Needs a credential that may use all usable pools. Sharing stays with you in the dashboard. Next add hosts with pool_host_add.",
+    {
+      slug: "Short unique name: lowercase letters, digits and inner hyphens.",
+      label: "Display name.",
+      maxLeaseMs: "Optional longest sandbox lease in this pool, in milliseconds.",
+    },
   ),
   tool(
     "pool_update",
@@ -290,6 +518,22 @@ export const MCP_TOOLS = [
     updatePoolInput.omit({ id: true, unlimitedLeaseForShares: true }).extend({ ...pool, ...key }),
     true,
     "Change a pool you own. slug and label are required (send the current values to keep them); other omitted fields stay unchanged. Lowering maxLeaseMs also shortens sandboxes already running in the pool.",
+    {
+      slug: "The pool's slug (send the current one to keep it).",
+      label: "The pool's display name (send the current one to keep it).",
+      maxLeaseMs: "Longest sandbox lease in milliseconds; null removes the limit.",
+      ownHostsOnly: "true places sandboxes only on your own member hosts.",
+      preferOwnHosts: "true tries your own member hosts first.",
+      capacityWaitMaxMs:
+        "Longest a create may wait for capacity, in milliseconds; null uses the deployment limit.",
+      capacityQueuePerKeyMax:
+        "Most creates one credential may have waiting for capacity; null uses the deployment limit.",
+      capacityQueuePerOwnerMax:
+        "Most creates one user may have waiting for capacity; null uses the deployment limit.",
+      disconnectGraceSeconds: "Seconds a sandbox survives a disconnect of its host.",
+      memberImageCacheMaxGiB:
+        "GiB of other accounts' images each contributed member may cache; null means no pool limit.",
+    },
   ),
   tool(
     "pool_delete",
@@ -298,6 +542,7 @@ export const MCP_TOOLS = [
     z.object({ ...pool, confirm: z.literal("DELETE"), ...key }).strict(),
     true,
     'Delete a pool you own; confirm must be "DELETE". New placement stops, but live sandboxes in the pool are not stopped (destroy them first if they should go). The pool\'s shares and invitations are cleared, and the slug stays reserved.',
+    { confirm: 'Must be exactly "DELETE".' },
   ),
   tool(
     "pool_host_add",
@@ -306,6 +551,7 @@ export const MCP_TOOLS = [
     z.object({ ...poolHost, enabled: z.boolean().default(true), ...key }).strict(),
     true,
     `Add one of your hosts to a pool you own. ${ownHostOnly}`,
+    { enabled: "false adds the host without placing sandboxes on it yet (default true)." },
   ),
   tool(
     "pool_host_update",
@@ -314,6 +560,7 @@ export const MCP_TOOLS = [
     z.object({ ...poolHost, enabled: z.boolean(), ...key }).strict(),
     true,
     `Enable or disable one of your hosts in a pool you own. Disabling stops new placement on it. ${ownHostOnly}`,
+    { enabled: "true allows new sandboxes on this host in the pool; false stops new placement." },
   ),
   tool(
     "pool_host_remove",
@@ -329,7 +576,7 @@ export const MCP_TOOLS = [
     ["templates.list"],
     page,
     false,
-    "List templates this credential may use.",
+    "List templates this credential may use. Pass a template's slug or `template/<id>` as `template` to sandbox_create.",
   ),
   tool(
     "template_get",
@@ -345,7 +592,29 @@ export const MCP_TOOLS = [
     ["templates.registerFromAgent"],
     retryableInput(createTemplateInput.safeExtend({ idempotencyKey })),
     true,
-    "Register a template from an Incus image on one of your hosts (hostId) or a pool member (poolId and memberId with an exact fingerprint). Returns an operation receipt, like POST /v1/templates.",
+    "Register a template from an Incus virtual-machine image that already exists on one of your hosts (hostId) or on a pool member (poolId and memberId). Returns an operation receipt like POST /v1/templates; a FAILED receipt carries `errorCode` and `errorMessage` (e.g. sandbox.template_image_missing when the alias is not on that host). Then use the template's slug with sandbox_create.",
+    {
+      hostId:
+        "Your host whose local Incus image store has the image (id from host_list). Give hostId, or poolId with memberId.",
+      poolId: "Pool whose member host has the image; use with memberId instead of hostId.",
+      memberId:
+        "The pool membership id (not a host id) of the member whose host has the image: `members.items[].id` from pool_get. Use with poolId.",
+      imageRef:
+        "With hostId: an Incus image alias on that host, e.g. `ubuntu-dev` or `local:ubuntu-dev` (see `incus image alias list`). Not a fingerprint or digest. With poolId and memberId: the image's exact fingerprint as `sha256:` followed by 64 lowercase hex digits.",
+      cpuCount: "Default virtual CPUs for sandboxes from this template.",
+      memoryMiB: "Default memory in MiB for sandboxes from this template.",
+      slug: "Template slug: lowercase letters, digits and inner hyphens; unique among your templates.",
+      label: "Display name.",
+      defaultDiskGiB: "Root disk size a sandbox gets when it does not ask for one.",
+      minDiskGiB:
+        "Smallest root disk a sandbox may ask for (the image's real root size). Omitted: defaultDiskGiB.",
+      architecture: "Image architecture. Omitted: x86_64.",
+      guestVersion: "Optional free-form guest version label.",
+      guestUid: "UID of the guest user inside the image.",
+      guestGid: "GID of the guest user inside the image.",
+      guestHome: "Home directory of the guest user inside the image.",
+      guestShell: "Login shell of the guest user inside the image.",
+    },
   ),
   tool(
     "template_retire",
@@ -354,8 +623,16 @@ export const MCP_TOOLS = [
     z.object({ templateId: entityId, confirm: z.literal("RETIRE"), ...key }).strict(),
     true,
     'Retire a template you own; confirm must be "RETIRE". New sandboxes can no longer use it.',
+    { confirm: 'Must be exactly "RETIRE".' },
   ),
 ] as const;
+/** The description of each input property of a tool, for its JSON schema. */
+export function mcpParamDescription(
+  tool: { params: Readonly<Record<string, string>> },
+  property: string,
+): string | undefined {
+  return tool.params[property] ?? MCP_COMMON_PARAMS[property];
+}
 export type McpToolName = (typeof MCP_TOOLS)[number]["name"];
 export function visibleMcpTools(scopes: ReadonlySet<string>) {
   return MCP_TOOLS.filter((tool) => tool.scopes.every((scope) => scopes.has(scope)));

@@ -82,6 +82,7 @@ const guardedMutationReceipt = serviceProcedure(
         authorizingKeyId: true,
         requestDigestScheme: true,
         requestDigestKeyId: true,
+        Sandbox: { select: { name: true } },
       },
     });
     if (!row) throw new ORPCError("INTERNAL_SERVER_ERROR");
@@ -94,7 +95,14 @@ const guardedMutationReceipt = serviceProcedure(
     if (!requestDigestKeyCurrent(row)) throw digestKeyChanged();
     if (serviceActionForOperationKind(row.kind) !== input.action)
       throw new ORPCError("INTERNAL_SERVER_ERROR");
-    return { operationId: row.id, state: row.state };
+    // /v1 answers only {operationId, state, location}; MCP also needs the
+    // sandbox to follow (a create's name too: the caller chose or was given it).
+    return {
+      operationId: row.id,
+      state: row.state,
+      sandboxId: row.sandboxId,
+      ...(input.action === "sandboxes.create" && row.Sandbox ? { name: row.Sandbox.name } : {}),
+    };
   },
 );
 export function mutationOperationReceipt(

@@ -6,7 +6,6 @@ import {
   deploymentQueuePerOwner,
   deploymentWaitMaxMs,
 } from "@wssp/api/sandbox/capacity-limits";
-import { isCapacityWaitingOperation } from "@wssp/api/sandbox/capacity-queue";
 import { getPoolCapacity } from "@wssp/api/sandbox/capacity-view";
 import { idempotencyKey } from "@wssp/api/sandbox/contracts";
 import { accountImageQuotas, imageDistributionMode } from "@wssp/api/sandbox/image-store/config";
@@ -16,7 +15,6 @@ import { withOperationWait } from "@wssp/api/sandbox/operation-waiters";
 import { connectProcess } from "@wssp/api/sandbox/process-connect";
 import {
   sdkGetKeyGrant,
-  sdkGetOperation,
   sdkGetPool,
   sdkGetSandbox,
   sdkListHosts,
@@ -79,6 +77,7 @@ import type { SandboxApiEnv } from "./auth.js";
 import { commandMutationHandlers } from "./commands.js";
 import { credentialHandlers } from "./credentials.js";
 import { fileMutationHandlers } from "./files.js";
+import { readOperation } from "./operation-read.js";
 import { sandboxMutationHandlers } from "./sandboxes.js";
 import { templateBuildHandlers } from "./template-builds.js";
 import { templateMutationHandlers } from "./templates.js";
@@ -236,26 +235,8 @@ export function sdkReadHandlers(registered: readonly SdkRouteId[]): RouteHandler
     listTemplates: (principal, { query }) => sdkListTemplates(principal, query),
     listSandboxes: (principal, { query }) => sdkListSandboxes(principal, query),
     getSandbox: (principal, { params }) => sdkGetSandbox(principal, params.id),
-    getOperation: async (principal, { params, query }, context) =>
-      (
-        await withOperationWait({
-          ownerId: principal.ownerId,
-          operationId: params.id,
-          waitMs: query.waitMs,
-          signal: context?.signal,
-          read: async () => {
-            const operation = await sdkGetOperation(principal, params.id);
-            // A create waiting for capacity can wait hours: answer at once
-            // (no held waiter slot); the SDK polls it slowly with jitter.
-            const waiting =
-              operation.outcome === "pending" &&
-              operation.kind === "CREATE_SANDBOX" &&
-              (await isCapacityWaitingOperation(principal.ownerId, params.id));
-            return { operation, waiting };
-          },
-          ready: ({ operation, waiting }) => waiting || operation.outcome !== "pending",
-        })
-      ).operation,
+    getOperation: (principal, { params, query }, context) =>
+      readOperation(principal, params.id, query.waitMs, context?.signal),
     getCommandOutput: (principal, { params, query }, context) =>
       withOperationWait({
         ownerId: principal.ownerId,

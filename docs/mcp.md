@@ -109,16 +109,20 @@ check.
 
 ## Tools and results
 
-The [generated coverage table](mcp-tool-coverage.md) lists all 37 tools, their
+The [generated coverage table](mcp-tool-coverage.md) lists all 38 tools, their
 required scopes, their service actions, and every action without an MCP tool.
 Groups cover sandbox list/get/wait/create/stop/destroy and preview-tunnel ports,
-command run/start/output/stdin/cancel, guest file read/list/write, owned host
+operation get, command run/start/output/stdin/cancel, guest file read/list/write, owned host
 list/get, host command run/get/cancel/queue, host file read/list/write/edit,
 pool list/get/create/update/delete and pool host add/update/remove, and
 template list/get/create/retire.
 A tool is listed only when every required scope is present. Calling a hidden
 tool has the same `Tool <name> not found` response as an unknown tool. The same
 sandbox, command and file actions from a shell: [docs/guide/cli.md](guide/cli.md).
+
+Every tool has a description that says what it does and what to call next,
+and every parameter is described in the tool's input schema (a contract test
+refuses a tool or parameter without one).
 
 Success responses contain text plus `structuredContent.result`. Errors contain
 `structuredContent.error` with `code`, a public `message`, and applicable
@@ -154,6 +158,35 @@ under a new key. Node access policy and resource
 permission failures require a person or operator decision; they should not be
 retried blindly. Retryable capacity failures include the deployment's
 `CAPACITY_RETRY_AFTER_SECONDS`; nonretryable failures omit retry delays.
+
+### Following a sandbox create
+
+`sandbox_create` returns at once with `sandboxId`, `name`, `operationId` and the
+create operation's `state` (usually `QUEUED`); the VM is not ready yet. Call
+`sandbox_wait_ready` with `id` = `sandboxId` (it waits up to 60 seconds; call it
+again while the sandbox is still starting) until the sandbox is `READY`, then
+`command_run`. Unlike `GET /v1/sandboxes`, which lists only `READY` sandboxes by
+default, `sandbox_list` without `states` or `status` lists every sandbox that is
+not deleted, including ones still starting.
+
+`operation_get` (scope `operations:read`) follows any operation another tool
+returned, like `GET /v1/operations/{id}`: it waits up to `waitMs` (default and
+maximum 60 seconds) while the operation is pending and returns its state,
+outcome, `sandboxId` and, on failure, `errorCode`. A create queued for capacity
+answers at once. Only the owner's operations are visible; another user's
+operation and an id that does not exist give the same not-found error. As on
+`/v1`, a credential limited to its own sandboxes or to an allowlist gets
+`FORBIDDEN` for the owner's other operations.
+
+A mutating tool whose receipt is `FAILED` (for example `template_create` with an
+image alias that is not on the host) also returns the receipt's public
+`errorCode`, the same code `GET /v1/operations/{id}` shows under the same
+redaction, plus `errorMessage` from the error catalog when the code is in it.
+Only a receipt recorded under the calling credential is read this way.
+Stored failure text is never returned. `operation_get` adds the same
+`errorMessage`. For `template_create` with `hostId`, `imageRef` must be an Incus
+image alias on that host (`ubuntu-dev`, `local:ubuntu-dev`), not a fingerprint;
+with `poolId` and `memberId` it is the image's exact fingerprint.
 
 ## Setting up pools and templates
 

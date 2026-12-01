@@ -2,9 +2,17 @@ import { randomUUID } from "node:crypto";
 import type { McpServer, StandardSchemaWithJSON } from "@modelcontextprotocol/server";
 import { ORPCError } from "@orpc/server";
 import type { ServicePrincipal } from "@wssp/api/lib/sdk-key-access";
-import { type McpToolName, SETUP_SCOPE, visibleMcpTools } from "@wssp/api/mcp/tool-contracts";
+import {
+  MCP_TOOLS,
+  type McpToolName,
+  mcpParamDescription,
+  SETUP_SCOPE,
+  visibleMcpTools,
+} from "@wssp/api/mcp/tool-contracts";
 import { idempotencyKey as keySchema } from "@wssp/api/sandbox/contracts";
+import type { receiptFailure } from "@wssp/api/sandbox/receipt-failure";
 import type { SetupOutcome, SetupReceiptRequest } from "@wssp/api/sandbox/setup-receipts";
+import { isSdkErrorCode, SDK_ERRORS } from "@wssp/sandbox-contracts";
 import {
   consumeMcpCreateQuota,
   consumeMcpHostCommandQuota,
@@ -25,6 +33,7 @@ export async function callMcpTool(
     hostCommandQuota?: (key: string) => Promise<void>;
     setupQuota?: (key: string) => Promise<void>;
     replay?: SetupReplayDeps;
+    failure?: typeof receiptFailure;
   } = {},
 ) {
   const tool = visibleMcpTools(principal.scopes).find((tool) => tool.name === name);
@@ -60,7 +69,7 @@ export async function callMcpTool(
         options.signal,
         receipt,
       );
-    const result = isSetupReplayTool(tool.name)
+    const dispatched = isSetupReplayTool(tool.name)
       ? await withSetupReplay(
           principal,
           tool.name,
@@ -69,6 +78,7 @@ export async function callMcpTool(
           options.replay,
         )
       : await dispatch();
+    const result = await withFailureDetail(principal, dispatched, options.failure);
     const structuredContent = { result, ...(idempotencyKey ? { idempotencyKey } : {}) };
     return {
       content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }],
@@ -77,6 +87,62 @@ export async function callMcpTool(
   } catch (error) {
     return mcpError(error, idempotencyKey);
   }
+}
+/**
+ * A FAILED receipt says why, like GET /v1/operations/{id} (F5): its public
+ * `errorCode` plus the catalog `errorMessage`. Only the receipt this call's own
+ * mutation returned is looked up; a failed lookup leaves the receipt as it is
+ * (the change already happened and the idempotency key replays it).
+ */
+async function withFailureDetail(
+  principal: ServicePrincipal,
+  result: unknown,
+  failure?: typeof receiptFailure,
+): Promise<unknown> {
+  if (typeof result !== "object" || result === null || Array.isArray(result)) return result;
+  const record = result as Record<string, unknown>;
+  if (typeof record.errorCode === "string" && record.errorMessage === undefined) {
+    return isSdkErrorCode(record.errorCode)
+      ? { ...record, errorMessage: SDK_ERRORS[record.errorCode][1] }
+      : record;
+  }
+  if (record.state !== "FAILED" || typeof record.operationId !== "string" || "errorCode" in record)
+    return record;
+  // Loaded on this path only (no database import when the module loads); a
+  // failed load or lookup keeps the receipt as it is.
+  const operationId = record.operationId;
+  const detail = await (async () => {
+    const lookup = failure ?? (await import("@wssp/api/sandbox/receipt-failure")).receiptFailure;
+    return lookup(principal, operationId);
+  })().catch(() => null);
+  return detail ? { ...record, ...detail } : record;
+}
+
+type McpTool = (typeof MCP_TOOLS)[number];
+/** The tool's zod input with every property described in its JSON schema
+ * (MCP clients show only the schema); validation stays the zod schema's. */
+export function describedInput(tool: McpTool): StandardSchemaWithJSON {
+  const standard = tool.input["~standard"];
+  const describe = (schema: Record<string, unknown>) => {
+    const properties = schema.properties as Record<string, Record<string, unknown>> | undefined;
+    if (!properties) return schema;
+    const described = Object.fromEntries(
+      Object.entries(properties).map(([property, value]) => {
+        const description = value.description ?? mcpParamDescription(tool, property);
+        return [property, description === undefined ? value : { ...value, description }];
+      }),
+    );
+    return { ...schema, properties: described };
+  };
+  return {
+    "~standard": {
+      ...standard,
+      jsonSchema: {
+        input: (options) => describe(standard.jsonSchema.input(options)),
+        output: (options) => standard.jsonSchema.output(options),
+      },
+    },
+  } as StandardSchemaWithJSON;
 }
 export function registerMcpTools(
   server: McpServer,
@@ -88,7 +154,7 @@ export function registerMcpTools(
       tool.name,
       {
         description: tool.description,
-        inputSchema: tool.input,
+        inputSchema: describedInput(tool),
         annotations: {
           readOnlyHint: !tool.mutating,
           destructiveHint:

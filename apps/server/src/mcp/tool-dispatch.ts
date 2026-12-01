@@ -76,6 +76,7 @@ import type { SetupReceiptRequest } from "@wssp/api/sandbox/setup-receipts";
 import { updateSandboxTunnelPorts } from "@wssp/api/sandbox/tunnels/service";
 import { operationOutcome, updateTunnelPortsBodySchema } from "@wssp/sandbox-contracts";
 import type { z } from "zod";
+import { readOperation } from "../sandbox-api/operation-read.js";
 import { admitted } from "../sandbox-transfers/http-admission.js";
 import { transferStore } from "../sandbox-transfers/runtime.js";
 
@@ -142,7 +143,8 @@ export async function dispatchMcpTool(
   switch (name) {
     case "sandbox_list": {
       const i = parse(name, raw);
-      return sdkListSandboxes(p, i);
+      // Unlike /v1 (READY only), an agent that just created a sandbox must see it.
+      return sdkListSandboxes(p, i.states || i.status ? i : { ...i, status: "active" });
     }
     case "sandbox_get":
       return sdkGetSandbox(p, parse(name, raw).id);
@@ -173,6 +175,10 @@ export async function dispatchMcpTool(
       const i = parse(name, raw);
       await killSandbox(p, killSandboxInput.parse(i));
       return mutationOperationReceipt(p, i.idempotencyKey!, "sandboxes.kill", { sandboxId: i.id });
+    }
+    case "operation_get": {
+      const i = parse(name, raw);
+      return readOperation(p, i.operationId, i.waitMs, signal);
     }
     case "sandbox_tunnel_ports": {
       const i = parse(name, raw);

@@ -1,5 +1,6 @@
 import type {
   OperationState,
+  Prisma,
   SandboxEgressModeReason,
   SandboxGuestSudoReason,
   SandboxLeaseExpireAction,
@@ -243,6 +244,35 @@ function readinessReasonOf(row: OperationRow): Pick<OperationDto, "readinessReas
     readinessReasonOfFailure(row.failure);
   return reason ? { readinessReason: reason } : {};
 }
+
+/** The operation columns `toOperationDto` reads: GET /v1/operations/{id}'s projection. */
+export const operationPublicSelect = {
+  id: true,
+  sandboxId: true,
+  kind: true,
+  state: true,
+  generation: true,
+  errorCode: true,
+  failure: true,
+  leaseAcceptedAt: true,
+  leaseTimeoutMs: true,
+  leaseRevisionAccepted: true,
+  leaseExpiresAtAccepted: true,
+  leaseExpireActionAccepted: true,
+  leaseAcknowledgedAt: true,
+  leaseAcknowledgedAttempt: true,
+  leaseAcknowledgedEpoch: true,
+  leaseFromReady: true,
+  progressPhase: true,
+  progressBytesDone: true,
+  progressBytesTotal: true,
+  progressAt: true,
+  Capture: { select: { revisionId: true, errorDetail: true } },
+  dispatchedAt: true,
+  completedAt: true,
+  createdAt: true,
+  updatedAt: true,
+} satisfies Prisma.SandboxOperationSelect;
 
 export function toOperationDto(row: OperationRow): OperationDto {
   const failure = failureSchema.safeParse(row.failure).data;

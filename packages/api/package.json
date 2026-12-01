@@ -181,6 +181,9 @@
     "./sandbox/sdk-mutations": {
       "default": "./src/sandbox/sdk-mutations.ts"
     },
+    "./sandbox/receipt-failure": {
+      "default": "./src/sandbox/receipt-failure.ts"
+    },
     "./sandbox/host-drain": {
       "default": "./src/sandbox/host-drain.ts"
     },

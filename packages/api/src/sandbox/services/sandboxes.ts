@@ -198,7 +198,7 @@ import {
   recordedKeyIdOf,
 } from "../principal-kinds";
 import { cancelAction, writeStdinAction } from "../process-controls";
-import { redactSandbox } from "../public-dto";
+import { operationPublicSelect, redactSandbox } from "../public-dto";
 import { readinessReasonOfFailure } from "../readiness-detail";
 import { RelayFenceRejected, requireRelayFence, retireSupersededOperations } from "../relay-fence";
 import { sandboxListPage, sandboxListReadQuery } from "../sandbox-list";
@@ -271,34 +271,6 @@ const sandboxSelect = {
 
 /** The `/v1` read projection: the row plus its disk facts (`sandboxDiskDto`). */
 const sandboxReadSelect = { ...sandboxSelect, ...sandboxDiskSelect } satisfies Prisma.SandboxSelect;
-
-const operationPublicSelect = {
-  id: true,
-  sandboxId: true,
-  kind: true,
-  state: true,
-  generation: true,
-  errorCode: true,
-  failure: true,
-  leaseAcceptedAt: true,
-  leaseTimeoutMs: true,
-  leaseRevisionAccepted: true,
-  leaseExpiresAtAccepted: true,
-  leaseExpireActionAccepted: true,
-  leaseAcknowledgedAt: true,
-  leaseAcknowledgedAttempt: true,
-  leaseAcknowledgedEpoch: true,
-  leaseFromReady: true,
-  progressPhase: true,
-  progressBytesDone: true,
-  progressBytesTotal: true,
-  progressAt: true,
-  Capture: { select: { revisionId: true, errorDetail: true } },
-  dispatchedAt: true,
-  completedAt: true,
-  createdAt: true,
-  updatedAt: true,
-} satisfies Prisma.SandboxOperationSelect;
 
 const RECONNECT_STATES: ReadonlySet<SandboxState> = new Set(["READY", "STOPPED"]);
 

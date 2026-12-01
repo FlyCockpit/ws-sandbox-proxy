@@ -25,7 +25,10 @@ const mocks = vi.hoisted(() => ({
   getTemplate: vi.fn(),
   retireTemplate: vi.fn(),
   registerTemplate: vi.fn(),
+  readOperation: vi.fn(),
+  createReceipt: vi.fn(),
 }));
+vi.mock("../sandbox-api/operation-read.js", () => ({ readOperation: mocks.readOperation }));
 vi.mock("../sandbox-transfers/runtime.js", () => ({ transferStore: () => mocks }));
 vi.mock("../sandbox-transfers/http-admission.js", () => ({
   admitted: (_principal: unknown, work: () => Promise<unknown>) => work(),
@@ -57,7 +60,7 @@ vi.mock("@wssp/api/sandbox/services/templates", () => ({
 vi.mock("@wssp/api/sandbox/sdk-mutations", () => ({
   writeStdinReceipt: vi.fn(),
   cancelOperationReceipt: vi.fn(),
-  mutationOperationReceipt: vi.fn(),
+  mutationOperationReceipt: mocks.createReceipt,
   registerTemplateFromAgentReceipt: mocks.registerTemplate,
 }));
 vi.mock("@wssp/api/sandbox/operation-results", () => ({ getOperationResult: mocks.getResult }));
@@ -103,6 +106,7 @@ vi.mock("@wssp/db", () => ({ default: {} }));
 
 import { ORPCError } from "@orpc/server";
 import { hostNotFound, poolNotFound } from "@wssp/api/sandbox/errors";
+import { sdkListSandboxes } from "@wssp/api/sandbox/sdk-reads";
 import { createMcpAuthenticator } from "./auth";
 import { createMcpTransport } from "./handler";
 import { dispatchMcpTool } from "./tool-dispatch";
@@ -521,4 +525,38 @@ it("routes template tools through the native services and receipt", async () => 
     { id: "tpl" },
     receipt("template_retire"),
   );
+});
+
+it("sandbox_list lists every live state by default (an agent sees its starting sandbox)", async () => {
+  vi.mocked(sdkListSandboxes).mockResolvedValue({ items: [], nextCursor: null });
+  await dispatchMcpTool(p, "sandbox_list", {});
+  expect(sdkListSandboxes).toHaveBeenLastCalledWith(p, { limit: 20, status: "active" });
+  await dispatchMcpTool(p, "sandbox_list", { states: ["READY"] });
+  expect(sdkListSandboxes).toHaveBeenLastCalledWith(p, { limit: 20, states: ["READY"] });
+  await dispatchMcpTool(p, "sandbox_list", { status: "all" });
+  expect(sdkListSandboxes).toHaveBeenLastCalledWith(p, { limit: 20, status: "all" });
+});
+it("sandbox_create returns the create receipt with the sandbox to follow", async () => {
+  mocks.createReceipt.mockResolvedValue({
+    operationId: "op",
+    state: "QUEUED",
+    sandboxId: "sbx",
+    name: "brave-otter",
+  });
+  expect(
+    await dispatchMcpTool(p, "sandbox_create", {
+      template: "base",
+      poolId: "pool",
+      idempotencyKey: "create-1",
+    }),
+  ).toEqual({ operationId: "op", state: "QUEUED", sandboxId: "sbx", name: "brave-otter" });
+  expect(mocks.createReceipt).toHaveBeenCalledWith(p, "create-1", "sandboxes.create");
+});
+it("operation_get is the /v1 operation read with its long-poll", async () => {
+  mocks.readOperation.mockResolvedValue({ id: "op", state: "SUCCEEDED" });
+  const signal = new AbortController().signal;
+  expect(
+    await dispatchMcpTool(p, "operation_get", { operationId: "op", waitMs: 5_000 }, signal),
+  ).toEqual({ id: "op", state: "SUCCEEDED" });
+  expect(mocks.readOperation).toHaveBeenCalledWith(p, "op", 5_000, signal);
 });

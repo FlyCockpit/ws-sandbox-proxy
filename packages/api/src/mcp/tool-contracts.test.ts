@@ -1,11 +1,12 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import {
   SERVICE_ACTION_REQUIREMENTS,
   SERVICE_ACTIONS,
   SERVICE_SCOPES,
 } from "../lib/service-scopes";
-import { MCP_TOOLS, SETUP_SCOPE, visibleMcpTools } from "./tool-contracts";
+import { MCP_TOOLS, mcpParamDescription, SETUP_SCOPE, visibleMcpTools } from "./tool-contracts";
 
 const coveragePath = new URL("../../../../docs/mcp-tool-coverage.md", import.meta.url);
 function coverage() {
@@ -39,7 +40,7 @@ describe("MCP service boundary", () => {
     expect(readFileSync(coveragePath, "utf8")).toBe(expected);
   });
   it("maps every tool only to registered credential service actions", () => {
-    expect(new Set(MCP_TOOLS.map((tool) => tool.name)).size).toBe(37);
+    expect(new Set(MCP_TOOLS.map((tool) => tool.name)).size).toBe(38);
     for (const tool of MCP_TOOLS)
       for (const action of tool.actions) expect(SERVICE_ACTIONS).toContain(action);
   });
@@ -184,4 +185,62 @@ it("dispatch imports only credential services and never person-only routers or o
   );
   const cases = [...source.matchAll(/case "([a-z_]+)":/g)].map((match) => match[1]);
   expect(cases.sort()).toEqual(MCP_TOOLS.map((tool) => tool.name).sort());
+});
+
+describe("MCP tools an agent can follow (F4/F5)", () => {
+  const tool = (name: string) => MCP_TOOLS.find((tool) => tool.name === name)!;
+  it("gives every tool a real description, never its own name", () => {
+    for (const { name, description } of MCP_TOOLS) {
+      expect(description, name).not.toBe(name);
+      expect(description.length, name).toBeGreaterThanOrEqual(40);
+    }
+  });
+  it("describes every input property of every tool, and no property that does not exist", () => {
+    for (const entry of MCP_TOOLS) {
+      const schema = z.toJSONSchema(entry.input, { io: "input", unrepresentable: "any" }) as {
+        properties?: Record<string, { description?: string }>;
+      };
+      const properties = schema.properties ?? {};
+      for (const [property, value] of Object.entries(properties))
+        expect(
+          value.description ?? mcpParamDescription(entry, property),
+          `${entry.name}.${property}`,
+        ).toEqual(expect.stringMatching(/\S.{10,}/));
+      for (const property of Object.keys(entry.params))
+        expect(Object.keys(properties), `${entry.name} describes ${property}`).toContain(property);
+    }
+  });
+  it("tells the agent how to follow a create and where a failure reason is", () => {
+    expect(tool("sandbox_create").description).toMatch(/sandboxId/);
+    expect(tool("sandbox_create").description).toMatch(/sandbox_wait_ready/);
+    expect(tool("sandbox_wait_ready").description).toMatch(/sandbox_create/);
+    expect(tool("sandbox_list").description).toMatch(/REQUESTED/);
+    expect(tool("template_create").description).toMatch(/errorCode/);
+    const imageRef = mcpParamDescription(tool("template_create"), "imageRef")!;
+    expect(imageRef).toMatch(/alias/);
+    expect(imageRef).toMatch(/[Nn]ot a fingerprint/);
+    expect(imageRef).toMatch(/sha256:/);
+    // A membership id, not a host id (pool_get lists both).
+    expect(mcpParamDescription(tool("template_create"), "memberId")).toMatch(
+      /members\.items\[\]\.id/,
+    );
+  });
+  it("follows operations read-only under operations:read alone", () => {
+    const get = tool("operation_get");
+    expect(get.scopes).toEqual(["operations:read"]);
+    expect(get.mutating).toBe(false);
+    for (const action of get.actions)
+      expect(SERVICE_ACTION_REQUIREMENTS[action].scopes).toEqual(["operations:read"]);
+    expect(visibleMcpTools(new Set(["operations:read"])).map((entry) => entry.name)).toEqual([
+      "operation_get",
+    ]);
+    expect(visibleMcpTools(new Set(["sandboxes:create"])).map((entry) => entry.name)).toEqual([
+      "sandbox_create",
+    ]);
+    expect(get.input.safeParse({ operationId: "op" })).toMatchObject({
+      success: true,
+      data: { waitMs: 60_000 },
+    });
+    expect(get.input.safeParse({ operationId: "" }).success).toBe(false);
+  });
 });

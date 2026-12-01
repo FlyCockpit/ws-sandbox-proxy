@@ -244,6 +244,8 @@ it("3B createIntent cannot allocate; full create kind mapping and mutation recei
   const sandbox = await services.createSandbox(f.k1, input);
   const receipt = await mutationOperationReceipt(f.k1, input.idempotencyKey, "sandboxes.create");
   expect(receipt.state).toBe("QUEUED");
+  // MCP follows the create by its sandbox (F4); /v1 keeps {operationId, state, location}.
+  expect(receipt).toMatchObject({ sandboxId: sandbox.id, name: sandbox.name });
   await expect(
     mutationOperationReceipt(f.k2, input.idempotencyKey, "sandboxes.create"),
   ).rejects.toMatchObject({ data: { code: "sandbox.idempotency_conflict" } });

@@ -112,6 +112,7 @@ export type ListHostsInput = z.infer<typeof listHostsInput>;
 
 /** `active`: every sandbox that is not DELETED (including stopped and failed ones). */
 export const SANDBOX_LIST_STATUSES = ["active", "deleted", "all"] as const;
+export type SandboxListStatus = (typeof SANDBOX_LIST_STATUSES)[number];
 export const listSandboxesInput = cursorPageInput
   .extend({
     ...sandboxListFiltersSchema.shape,

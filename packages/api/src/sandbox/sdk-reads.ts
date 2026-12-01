@@ -24,7 +24,7 @@ import { decodeCursor } from "../lib/pagination";
 import type { ServiceScope } from "../lib/service-scopes";
 import { getActionReceipt } from "./action-receipts";
 import { poolCapacityLimits } from "./capacity-limits";
-import type { Principal, UpdateSandboxInput } from "./contracts";
+import type { Principal, SandboxListStatus, UpdateSandboxInput } from "./contracts";
 import { toOperationDto, toSandboxDto } from "./public-dto";
 import { getKeyGrant, type KeyGrant } from "./services/capabilities";
 import { listHosts } from "./services/hosts";
@@ -210,7 +210,8 @@ export async function sdkListTemplates(
 
 export async function sdkListSandboxes(
   principal: Principal,
-  query: z.output<typeof sandboxListQuerySchema>,
+  /** MCP also passes `status` (its list defaults to every live state). */
+  query: z.output<typeof sandboxListQuerySchema> & { status?: SandboxListStatus },
 ): Promise<SandboxPage> {
   const page = await listSandboxes(principal, {
     ...query,
