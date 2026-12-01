@@ -21,6 +21,11 @@ type CodeSnippetProps = Omit<React.ComponentProps<"div">, "children"> & {
   /** Extra classes for the inner `<pre>` (e.g. `max-h-72 overflow-y-auto`). */
   preClassName?: string;
   /**
+   * Accessible name for a `<pre>` that scrolls (`preClassName` bounds its
+   * height): it becomes a focusable region, so the keyboard can scroll it.
+   */
+  preLabel?: string;
+  /**
    * Wrap long lines instead of scrolling them (logs, tool output, a command
    * shown on a phone). Leave off where a visual line break would mislead.
    */
@@ -45,6 +50,7 @@ function CodeSnippet({
   onCopyError,
   className,
   preClassName,
+  preLabel,
   wrap = false,
   ...props
 }: CodeSnippetProps) {
@@ -62,6 +68,7 @@ function CodeSnippet({
         ref={preRef}
         data-slot="code-snippet-pre"
         {...edgeAttributes(edges)}
+        {...(preLabel ? { role: "region", "aria-label": preLabel, tabIndex: 0 } : {})}
         className={cn(
           "min-w-0 flex-1 overflow-x-auto overscroll-x-contain edge-fade-x py-3 pl-3 font-mono text-xs leading-5",
           wrap && "whitespace-pre-wrap [overflow-wrap:anywhere]",

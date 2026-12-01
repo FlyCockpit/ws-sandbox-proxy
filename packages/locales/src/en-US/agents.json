@@ -112,12 +112,20 @@
     "failed": "Could not decide this command. Refresh and try again.",
     "close": "Close command review",
     "review": "Review host command",
-    "reviewHint": "Inspect the complete wrapper. After you connect the terminal, it is pre-typed once without a newline. Press Enter only when you are ready to run it.",
-    "copyHint": "Automatic pre-typing is unavailable. Copy the wrapper and review it before running it in your own host terminal.",
+    "reviewHint": "Review the complete wrapper. After you connect, it is typed into the terminal once the shell is ready for a safe paste, without Enter. Press Enter only when you are ready to run it.",
+    "copyReason": {
+      "unsafe": "This command can't be typed safely: only printable ASCII text, tabs and line breaks inside the command can be. Copy the command and paste it yourself.",
+      "tooLarge": "This command, or one of its lines, is too long to type into the terminal safely. Copy the command and paste it yourself.",
+      "terminal": "The host terminal isn't available, so the command can't be typed for you. Copy the command and run it in your own host terminal."
+    },
+    "lines_one": "{{count}} line.",
+    "lines_other": "{{count}} lines. Scroll the command to review every line before you run it.",
     "copy": "Copy wrapper",
     "copied": "Wrapper copied.",
     "copyFailed": "Clipboard unavailable. Select and copy the wrapper manually.",
-    "copyCommand": "Copy requested command"
+    "copyCommand": "Copy requested command",
+    "commandLabel": "Requested command",
+    "wrapperLabel": "Command to review"
   },
   "audit": {
     "title": "Recent host audit",

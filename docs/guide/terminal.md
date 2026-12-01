@@ -270,9 +270,44 @@ it. **Run** records your decision and prepares a wrapper in your host terminal;
 it does not execute it. You still attach explicitly, with a fresh TOTP code
 when required. **Pressing Enter is your decision.**
 
-The panel pre-types only a printable ASCII command on one line, without a
-trailing newline. If it cannot safely pre-type, or a host terminal is unavailable,
-it shows the wrapper to copy. Review the whole wrapper before running it:
+The review shows the whole wrapper first, wrapped and scrollable, with its line
+count when it has more than one line. After you attach, the panel types it into
+the terminal once, as soon as the shell turns on bracketed paste (it sends
+`ESC[?2004h` with its prompt; bash 5.1+, zsh and fish do by default). The whole
+wrapper, line breaks included, goes in as one bracketed paste in one input
+frame, so the shell inserts it at the prompt instead of running it, and no
+Enter is ever sent. Every line break also sits inside the wrapper's last
+single-quoted argument, and no line is long enough to be cut short, so even a
+POSIX shell that wrongly claimed bracketed paste would wait for Enter. Other
+programs are trusted to honor the bracketed paste they turn on: type the
+command only at a shell prompt.
+
+A host terminal starts `/bin/sh -i`. Where that is dash (Debian, Ubuntu), the
+shell has no bracketed paste: the panel says so and offers **Switch to bash**,
+which sends the one line `command -v bash >/dev/null 2>&1 && exec bash` and
+Enter; the command is then typed at bash's first prompt.
+
+It is typed once per terminal, and only if nothing was typed in that terminal
+first (after that the shell's state, such as an open quote, is unknown): the
+panel then says so. To have it typed again, for example after you cleared the
+line, end the session and connect again; or copy it.
+
+The panel never types the command, and shows the wrapper to copy with the
+reason, when:
+
+- the shell has not turned bracketed paste on (for example
+  `bind 'set enable-bracketed-paste off'`, or a program other than the shell is
+  running). If the shell turns it on later, for example when it redraws its
+  prompt, the panel types the command then, without a reload;
+- the wrapper has a character other than printable ASCII, tabs and line breaks
+  (escape sequences, carriage returns and other control characters, non-ASCII
+  text), ends with a line break, or is not exactly the server's wrapper;
+- it is larger than one input frame (16 KiB, less the paste markers), or a
+  line of it is longer than 2048 bytes (a shell reading the terminal line by
+  line gets at most 4095 bytes per line, and would lose the rest);
+- a host terminal is unavailable.
+
+Review the whole wrapper before running it:
 
 ```sh
 env -u SUDO_ASKPASS -u BASH_ENV -u ENV /bin/sh -c 'if command -v sudo >/dev/null 2>&1; then sudo -k >/dev/null 2>&1; fi; /bin/sh -c "$1"; s=$?; if command -v sudo >/dev/null 2>&1; then sudo -k >/dev/null 2>&1; fi; exit $s' wssp-queued '<quoted command>'

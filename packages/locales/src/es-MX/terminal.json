@@ -317,5 +317,10 @@
     "replaceOn": "Abrir una nueva",
     "replaceOnLabel": "Abrir una nueva terminal en {{name}} (cierra la que está abierta ahí)",
     "hostTerminalUnknown": "Aún no se sabe si las terminales de host están activadas; se actualiza solo"
+  },
+  "pretype": {
+    "unsupported": "Este shell no admite el pegado seguro, así que el comando no se escribió. Cambia a bash para que se escriba por ti, o copia el comando y pégalo manualmente.",
+    "switchToBash": "Cambiar a bash",
+    "typedFirst": "Escribiste en esta terminal primero, así que el comando no se escribirá por ti. Copia el comando y pégalo manualmente, o termina la sesión y vuelve a conectar."
   }
 }

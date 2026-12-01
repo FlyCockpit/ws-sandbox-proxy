@@ -4,6 +4,9 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { FakeWebSocket, FakeWebSocketCtor, fakeSession, fakeTicket } from "@/test/terminal-fakes";
+
+import { TerminalClient } from "./terminal-client";
 import {
   BLOCKED_NATIVE_EVENTS,
   createTerminalView,
@@ -343,5 +346,73 @@ describe("native clipboard events", () => {
     } finally {
       propose.mockRestore();
     }
+  });
+});
+
+describe("bracketed paste (queued host commands)", () => {
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+  it("reports the mode only after the output that set it is parsed, and pastes one bracket", async () => {
+    const view = createTerminalView();
+    view.open(container());
+    const changes: boolean[] = [];
+    view.onBracketedPasteChange((on) => changes.push(on));
+    const data: string[] = [];
+    view.onData((text) => data.push(text));
+    expect(view.bracketedPaste()).toBe(false);
+    view.write(new TextEncoder().encode(`${ESC}[?2004h$ `));
+    // Not parsed yet: not known to be on.
+    expect(view.bracketedPaste()).toBe(false);
+    await settle();
+    expect(view.bracketedPaste()).toBe(true);
+    expect(changes).toEqual([true]);
+    view.paste("echo 'a\n\tb'");
+    expect(data).toEqual([`${ESC}[200~echo 'a\r\tb'${ESC}[201~`]);
+    view.write(new TextEncoder().encode(`${ESC}[?2004l`));
+    // A pending write may turn it off: answered false until parsed.
+    expect(view.bracketedPaste()).toBe(false);
+    await settle();
+    expect(changes).toEqual([true, false]);
+    view.dispose();
+  });
+
+  it("TerminalClient.pretype types a multi-line command as one bracketed paste with no Enter", async () => {
+    const bracketed: boolean[] = [];
+    const client = new TerminalClient({
+      sandboxId: "sbx_1",
+      terminalPath: "/api/dashboard/hosts/host-1/terminal/ws",
+      retryRefusedUpgrade: false,
+      serverUrl: "https://app.example.test",
+      container: container(),
+      createSession: async () => fakeSession("sbx_1", fakeTicket(1)),
+      loadView: async () => createTerminalView,
+      onChange: () => {},
+      WebSocket: FakeWebSocketCtor,
+      observeResize: () => () => {},
+      pageLifecycle: new EventTarget(),
+      onBracketedPaste: (on) => bracketed.push(on),
+    });
+    FakeWebSocket.reset();
+    await client.start();
+    const socket = FakeWebSocket.last();
+    socket.serverOpen();
+    socket.serverText({ type: "ready", rows: 30, cols: 100 });
+    const command = "env /bin/sh -c 'printf a\n\tprintf b'";
+    // The shell has not asked for bracketed paste yet: nothing is typed.
+    expect(client.pretype(command)).toBe("unbracketed");
+    expect(socket.sentBinary).toHaveLength(0);
+    socket.serverBinary(`${ESC}[?2004h$ `);
+    await settle();
+    expect(bracketed).toEqual([true]);
+    expect(client.pretype(command)).toBe("done");
+    const sent = socket.sentBinary.map((chunk) => new TextDecoder().decode(chunk));
+    expect(sent).toEqual([`${ESC}[200~env /bin/sh -c 'printf a\r\tprintf b'${ESC}[201~`]);
+    // Exactly one paste, and nothing after its end marker: no Enter.
+    expect(sent.join("").endsWith(`${ESC}[201~`)).toBe(true);
+    // Refused content is never typed, whatever the mode.
+    expect(client.pretype(`echo ${ESC}[201~ id`)).toBe("unsafe");
+    expect(client.pretype("echo hi\n")).toBe("unsafe");
+    expect(socket.sentBinary).toHaveLength(1);
+    client.dispose();
   });
 });

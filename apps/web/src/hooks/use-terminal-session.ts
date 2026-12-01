@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   IDLE_TERMINAL,
-  PASTE_MAX_BYTES,
+  pretypeRefusal,
   TerminalClient,
   type TerminalClientOptions,
   type TerminalSnapshot,
@@ -13,6 +13,27 @@ import { useTerminalPreferences } from "@/stores/terminal-preferences";
 import { orpc } from "@/utils/orpc";
 
 export type ClipboardOutcome = "done" | "empty" | "unavailable" | "tooLarge" | "ended";
+
+/**
+ * Whether the attached program has bracketed paste on, and since when (epoch
+ * ms); whether the queued command was pre-typed in this session; whether the
+ * person typed in it first (then it never is); and whether the person chose
+ * Switch to bash.
+ */
+export type BracketedPasteState = {
+  on: boolean;
+  since: number;
+  pretyped: boolean;
+  typed: boolean;
+  switched: boolean;
+};
+const NO_BRACKETED_PASTE: BracketedPasteState = {
+  on: false,
+  since: 0,
+  pretyped: false,
+  typed: false,
+  switched: false,
+};
 
 /**
  * Lifetime of the sandbox terminal (C54). Nothing connects on mount: `attach`
@@ -38,7 +59,12 @@ export function useTerminalSession({
 }: {
   sandboxId?: string;
   hostId?: string;
-  /** One printable line, typed once after an explicit host-terminal attach. */
+  /**
+   * A queued host command (ADR-006), typed once per attach (a fresh PTY,
+   * so nothing it typed before is on the line), as soon as the shell turns
+   * bracketed paste on; only through `TerminalClient.pretype`, never with an
+   * Enter.
+   */
   pretypeCommand?: string;
   onCreateError?: (error: unknown) => void;
   /** The outcome of a native paste (Ctrl/Cmd+V, context menu) in the terminal. */
@@ -49,6 +75,7 @@ export function useTerminalSession({
   const onCreateErrorRef = useRef(onCreateError);
   const onPasteRef = useRef(onPaste);
   const [snapshot, setSnapshot] = useState<TerminalSnapshot>(IDLE_TERMINAL);
+  const [bracketedPaste, setBracketedPaste] = useState<BracketedPasteState>(NO_BRACKETED_PASTE);
   // Terminal utilities state outlives one client: a re-attach keeps them.
   const fontSizeRef = useRef<number | null>(null);
   const keyFilterRef = useRef<((data: string) => string) | null>(null);
@@ -74,14 +101,22 @@ export function useTerminalSession({
       if (status && status !== "idle" && status !== "ended") return;
       // A re-attach starts over: the previous buffer goes with its view.
       clientRef.current?.dispose();
+      setBracketedPaste(NO_BRACKETED_PASTE);
       let pretyped = false;
+      let wasAttached = false;
       const command =
-        hostId &&
-        pretypeCommand &&
-        pretypeCommand.length <= PASTE_MAX_BYTES &&
-        /^[\x20-\x7e]+$/.test(pretypeCommand)
+        hostId && pretypeCommand && pretypeRefusal(pretypeCommand) === null
           ? pretypeCommand
           : undefined;
+      // Once, the first time the attached shell is ready for a safe paste,
+      // and never after the person typed in this terminal.
+      const pretypeOnce = () => {
+        if (!command || pretyped || client.state.status !== "attached") return;
+        if (!client.bracketedPaste()) return;
+        pretyped = true;
+        if (client.pretype(command) === "done")
+          setBracketedPaste((state) => ({ ...state, pretyped: true }));
+      };
       const options: TerminalClientOptions = {
         sandboxId,
         serverUrl: env.VITE_SERVER_URL,
@@ -110,10 +145,24 @@ export function useTerminalSession({
         onChange: (next) => {
           if (clientRef.current !== client) return;
           setSnapshot(next);
-          if (next.status === "attached" && command && !pretyped) {
-            pretyped = true;
-            client.paste(command);
+          if (next.status === "attached" && !wasAttached) {
+            wasAttached = true;
+            setBracketedPaste((state) => ({
+              ...state,
+              on: client.bracketedPaste(),
+              since: Date.now(),
+            }));
+            pretypeOnce();
           }
+        },
+        onBracketedPaste: (on) => {
+          if (clientRef.current !== client) return;
+          setBracketedPaste((state) => ({ ...state, on, since: Date.now() }));
+          if (on) pretypeOnce();
+        },
+        onTyped: () => {
+          if (clientRef.current === client)
+            setBracketedPaste((state) => ({ ...state, typed: true }));
         },
         onCreateError: (error) => onCreateErrorRef.current?.(error),
         onPaste: (outcome) => {
@@ -141,6 +190,7 @@ export function useTerminalSession({
     clientRef.current.dispose();
     clientRef.current = null;
     setSnapshot(IDLE_TERMINAL);
+    setBracketedPaste(NO_BRACKETED_PASTE);
   }, []);
 
   /** Copy the terminal selection: the explicit Copy button only. */
@@ -180,6 +230,12 @@ export function useTerminalSession({
     [],
   );
 
+  /** Queued host command, shell without bracketed paste: the person's Switch to bash. */
+  const switchToBash = useCallback(() => {
+    if (clientRef.current?.switchToBash())
+      setBracketedPaste((state) => ({ ...state, switched: true }));
+  }, []);
+
   /** On-screen key bytes, sent as typed input. */
   const sendKeys = useCallback(
     (data: string): boolean => clientRef.current?.sendKeys(data) ?? false,
@@ -209,7 +265,7 @@ export function useTerminalSession({
     () => clientRef.current?.applicationCursorKeys() ?? false,
     [],
   );
-  const bracketedPaste = useCallback(() => clientRef.current?.bracketedPaste() ?? false, []);
+  const isBracketedPaste = useCallback(() => clientRef.current?.bracketedPaste() ?? false, []);
 
   return {
     containerRef,
@@ -221,12 +277,14 @@ export function useTerminalSession({
     bufferText,
     paste,
     typeText,
+    bracketedPasteState: bracketedPaste,
+    switchToBash,
     sendKeys,
     setKeyFilter,
     setFontSize,
     focus,
     hasFocus,
     applicationCursorKeys,
-    bracketedPaste,
+    bracketedPaste: isBracketedPaste,
   };
 }

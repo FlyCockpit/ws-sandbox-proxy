@@ -317,5 +317,10 @@
     "replaceOn": "Open a new one",
     "replaceOnLabel": "Open a new terminal on {{name}} (ends the one open there)",
     "hostTerminalUnknown": "Can't tell yet whether host terminals are on; this refreshes on its own"
+  },
+  "pretype": {
+    "unsupported": "This shell doesn't support safe paste, so the command was not typed. Switch to bash to have it typed for you, or copy the command and paste it yourself.",
+    "switchToBash": "Switch to bash",
+    "typedFirst": "You typed in this terminal first, so the command will not be typed for you. Copy the command and paste it yourself, or end the session and connect again."
   }
 }

@@ -112,12 +112,20 @@
     "failed": "No se pudo decidir sobre este comando. Actualiza e intenta de nuevo.",
     "close": "Cerrar revisión del comando",
     "review": "Revisar comando del host",
-    "reviewHint": "Inspecciona el comando completo. Al conectar la terminal, se escribe una vez sin un salto de línea. Presiona Intro solo cuando quieras ejecutarlo.",
-    "copyHint": "La escritura automática no está disponible. Copia el comando y revísalo antes de ejecutarlo en tu propia terminal del host.",
+    "reviewHint": "Revisa el comando completo. Al conectar, se escribe en la terminal en cuanto el shell está listo para un pegado seguro, sin Intro. Presiona Intro solo cuando quieras ejecutarlo.",
+    "copyReason": {
+      "unsafe": "Este comando no se puede escribir de forma segura: solo se puede escribir texto ASCII imprimible, tabulaciones y saltos de línea dentro del comando. Copia el comando y pégalo manualmente.",
+      "tooLarge": "Este comando, o una de sus líneas, es demasiado largo para escribirlo en la terminal de forma segura. Copia el comando y pégalo manualmente.",
+      "terminal": "La terminal del host no está disponible, así que no se puede escribir el comando por ti. Copia el comando y ejecútalo en tu propia terminal del host."
+    },
+    "lines_one": "{{count}} línea.",
+    "lines_other": "{{count}} líneas. Desplázate por el comando para revisar cada línea antes de ejecutarlo.",
     "copy": "Copiar comando",
     "copied": "Comando copiado.",
     "copyFailed": "Portapapeles no disponible. Selecciona y copia el comando manualmente.",
-    "copyCommand": "Copiar comando solicitado"
+    "copyCommand": "Copiar comando solicitado",
+    "commandLabel": "Comando solicitado",
+    "wrapperLabel": "Comando por revisar"
   },
   "audit": {
     "title": "Auditoría reciente del host",

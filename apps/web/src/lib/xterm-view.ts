@@ -77,6 +77,22 @@ export function createTerminalView(): TerminalView {
     event.stopPropagation();
   };
   const pasteListeners = new Set<(text: string) => void>();
+  // Writes handed to xterm and not yet parsed: until they are, the mode a
+  // paste would see is not known (the output may turn bracketed paste off),
+  // so `bracketedPaste()` answers false. Changes are reported once parsed.
+  let pendingWrites = 0;
+  const bracketedPaste = () =>
+    pendingWrites === 0 &&
+    terminal.modes.bracketedPasteMode &&
+    terminal.options.ignoreBracketedPasteMode !== true;
+  const bracketedListeners = new Set<(on: boolean) => void>();
+  let bracketedReported = false;
+  const reportBracketed = () => {
+    const on = bracketedPaste();
+    if (on === bracketedReported) return;
+    bracketedReported = on;
+    for (const listener of bracketedListeners) listener(on);
+  };
   // Capture phase on the container: runs before xterm's own textarea handler,
   // which never sees the event, so the raw clipboard never bypasses the client.
   const onPaste = (event: Event) => {
@@ -93,7 +109,11 @@ export function createTerminalView(): TerminalView {
       terminal.open(element);
     },
     write(data) {
-      terminal.write(data);
+      pendingWrites += 1;
+      terminal.write(data, () => {
+        pendingWrites -= 1;
+        reportBracketed();
+      });
     },
     onData(listener) {
       return terminal.onData(listener);
@@ -143,8 +163,10 @@ export function createTerminalView(): TerminalView {
     applicationCursorKeys() {
       return terminal.modes.applicationCursorKeysMode;
     },
-    bracketedPaste() {
-      return terminal.modes.bracketedPasteMode;
+    bracketedPaste,
+    onBracketedPasteChange(listener) {
+      bracketedListeners.add(listener);
+      return { dispose: () => bracketedListeners.delete(listener) };
     },
     setFontSize(size) {
       if (terminal.options.fontSize !== size) terminal.options.fontSize = size;
@@ -156,6 +178,7 @@ export function createTerminalView(): TerminalView {
         container = null;
       }
       pasteListeners.clear();
+      bracketedListeners.clear();
       for (const handler of parserHandlers) handler.dispose();
       terminal.dispose();
     },

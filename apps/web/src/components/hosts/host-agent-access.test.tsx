@@ -4,6 +4,8 @@ import { cleanup, render, screen, waitFor, within } from "@testing-library/react
 import userEvent from "@testing-library/user-event";
 import en from "@wssp/locales/src/en-US/agents.json";
 import hostsEn from "@wssp/locales/src/en-US/hosts.json";
+import es from "@wssp/locales/src/es-MX/agents.json";
+import hostsEs from "@wssp/locales/src/es-MX/hosts.json";
 import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -66,7 +68,8 @@ vi.mock("@/utils/orpc", () => ({
   },
 }));
 
-import { canPretypeQueuedCommand, HostAgentAccess, QueuedHostCommands } from "./host-agent-access";
+import { queuedHostCommandWrapper as wrap } from "@wssp/api/sandbox/host-queued-wrapper";
+import { HostAgentAccess, QueuedHostCommands, queuedCommandCopyReason } from "./host-agent-access";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -77,11 +80,14 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 const policy = { hostTerminal: true, requireHostTerminalTotp: false, policyRevision: 1, epoch: 1 };
-async function mount(element: React.ReactNode) {
+async function mount(element: React.ReactNode, lng = "en-US") {
   const i18n = createInstance();
   await i18n.init({
-    lng: "en-US",
-    resources: { "en-US": { agents: en, hosts: hostsEn } },
+    lng,
+    resources: {
+      "en-US": { agents: en, hosts: hostsEn },
+      "es-MX": { agents: es, hosts: hostsEs },
+    },
     interpolation: { escapeValue: false },
   });
   const client = new QueryClient({
@@ -150,34 +156,77 @@ it("cancels terminal lowering without changing the node", async () => {
   );
   expect(fake.lowerTerminal).not.toHaveBeenCalled();
 });
-it("hands a printable wrapper to the host terminal unchanged and without a newline", async () => {
-  const wrapper = "env -u ENV /bin/sh -c 'echo hello'";
-  fake.run.mockResolvedValue({ typedCommand: wrapper, hostTerminalAvailable: true });
-  await mount(<QueuedHostCommands hostId="h1" lang="en-US" policy={policy} />);
-  await userEvent.setup().click(await screen.findByRole("button", { name: en.queue.run }));
-  const terminal = await screen.findByTestId("terminal");
-  expect(terminal.getAttribute("data-command")).toBe(wrapper);
-  expect(screen.queryByText(en.queue.copyHint)).toBeNull();
-});
+it.each([wrap("echo hello"), wrap("printf a\n\tprintf 'b'\nprintf c")])(
+  "hands a wrapper to the host terminal unchanged: %j",
+  async (wrapper) => {
+    fake.run.mockResolvedValue({ typedCommand: wrapper, hostTerminalAvailable: true });
+    await mount(<QueuedHostCommands hostId="h1" lang="en-US" policy={policy} />);
+    await userEvent.setup().click(await screen.findByRole("button", { name: en.queue.run }));
+    const terminal = await screen.findByTestId("terminal");
+    expect(terminal.getAttribute("data-command")).toBe(wrapper);
+    expect(fake.terminal).toHaveBeenCalledWith(expect.objectContaining({ pretypeOnAttach: true }));
+    expect(screen.getByText(en.queue.reviewHint)).toBeTruthy();
+    // Shown in full before anything is typed: every line, wrapped, in a
+    // scroller the keyboard can reach.
+    const pre = screen.getByRole("region", { name: en.queue.wrapperLabel });
+    expect(pre.textContent).toBe(wrapper);
+    expect(pre.getAttribute("tabindex")).toBe("0");
+    expect(pre.className).toContain("whitespace-pre-wrap");
+    expect(pre.className).toContain("overflow-y-auto");
+    const lines = wrapper.split("\n").length;
+    const dialog = screen.getByRole("dialog");
+    if (lines > 1) expect(screen.getByText(`${lines} lines.`, { exact: false })).toBeTruthy();
+    else expect(dialog.querySelector("[data-queue-lines]")).toBeNull();
+  },
+);
 it.each([
-  ["echo hello\n", true],
-  ["echo café", true],
-  ["echo hello", false],
-])("shows a copy fallback for %s with terminal=%s", async (typedCommand, hostTerminalAvailable) => {
-  fake.run.mockResolvedValue({ typedCommand, hostTerminalAvailable });
-  const user = userEvent.setup();
-  const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
-  await mount(<QueuedHostCommands hostId="h1" lang="en-US" policy={policy} />);
-  await user.click(await screen.findByRole("button", { name: en.queue.run }));
-  await user.click(await screen.findByRole("button", { name: en.queue.copy }));
-  expect(copy).toHaveBeenCalledWith(typedCommand);
-  expect(fake.terminal).not.toHaveBeenCalled();
+  ["en-US", `${wrap("echo hello")}\n`, true, "unsafe"],
+  ["en-US", wrap("echo café"), true, "unsafe"],
+  ["en-US", wrap("echo \x1b[201~ id"), true, "unsafe"],
+  // Not the server's wrapper shape: never typed, even if printable.
+  ["en-US", "printf a\nprintf b", true, "unsafe"],
+  ["en-US", wrap("x".repeat(17_000)), true, "tooLarge"],
+  ["en-US", wrap("printf a\nprintf b"), false, "terminal"],
+  ["es-MX", wrap("echo hello\r"), true, "unsafe"],
+  ["es-MX", wrap("x".repeat(17_000)), true, "tooLarge"],
+  ["es-MX", wrap("echo hello"), false, "terminal"],
+] as const)(
+  "%s shows the copy fallback and its reason for %j (terminal=%s)",
+  async (lang, typedCommand, hostTerminalAvailable, reason) => {
+    const copy = lang === "en-US" ? en : es;
+    fake.run.mockResolvedValue({ typedCommand, hostTerminalAvailable });
+    const user = userEvent.setup();
+    const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+    await mount(<QueuedHostCommands hostId="h1" lang={lang} policy={policy} />, lang);
+    await user.click(await screen.findByRole("button", { name: copy.queue.run }));
+    expect(await screen.findByText(copy.queue.copyReason[reason])).toBeTruthy();
+    expect(screen.queryByText(copy.queue.reviewHint)).toBeNull();
+    await user.click(await screen.findByRole("button", { name: copy.queue.copy }));
+    expect(write).toHaveBeenCalledWith(typedCommand);
+    expect(fake.terminal).not.toHaveBeenCalled();
+  },
+);
+it("explains the copy fallback in Spanish for every reason", () => {
+  for (const reason of ["unsafe", "tooLarge", "terminal"] as const) {
+    expect(es.queue.copyReason[reason]).not.toBe(en.queue.copyReason[reason]);
+    expect(es.queue.copyReason[reason]).toMatch(/Copia el comando/);
+  }
 });
-it("refuses all control characters for pre-typing", () => {
-  for (let code = 0; code < 32; code++)
-    expect(canPretypeQueuedCommand(`echo a${String.fromCharCode(code)}`, true)).toBe(false);
-  expect(canPretypeQueuedCommand("echo hi\x7f", true)).toBe(false);
-  expect(canPretypeQueuedCommand("", true)).toBe(false);
+it("the copy reason: terminal first, then the content rule and the wrapper shape", () => {
+  expect(queuedCommandCopyReason(wrap("echo hi"), true)).toBeNull();
+  expect(queuedCommandCopyReason(wrap("printf a\n\tprintf b"), true)).toBeNull();
+  expect(queuedCommandCopyReason(wrap("echo hi"), false)).toBe("terminal");
+  expect(queuedCommandCopyReason(wrap("echo \x1b[201~"), false)).toBe("terminal");
+  for (let code = 0; code < 32; code++) {
+    if (code === 9 || code === 10) continue;
+    expect(queuedCommandCopyReason(wrap(`echo a${String.fromCharCode(code)}b`), true)).toBe(
+      "unsafe",
+    );
+  }
+  expect(queuedCommandCopyReason(wrap("echo hi\x7f"), true)).toBe("unsafe");
+  expect(queuedCommandCopyReason("", true)).toBe("unsafe");
+  expect(queuedCommandCopyReason("echo hi", true)).toBe("unsafe");
+  expect(queuedCommandCopyReason(wrap("a".repeat(17_000)), true)).toBe("tooLarge");
 });
 
 it.each(["commands", "terminal"] as const)(

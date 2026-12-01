@@ -1,5 +1,6 @@
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import type { AppRouterClient } from "@wssp/api/routers/index";
+import { isQueuedHostCommandWrapper } from "@wssp/api/sandbox/host-queued-wrapper";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -26,7 +27,7 @@ import { QueryBoundary } from "@/components/query-boundary";
 import { SkeletonList } from "@/components/skeleton-list";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
 import { formatDateTime } from "@/lib/format-date-time";
-import { PASTE_MAX_BYTES } from "@/lib/terminal-client";
+import { pretypeRefusal } from "@/lib/terminal-client";
 import { orpc } from "@/utils/orpc";
 import { HostTerminal } from "./host-detail-page";
 
@@ -254,9 +255,25 @@ export function HostAgentAccess({
   );
 }
 
-export function canPretypeQueuedCommand(command: string, terminalAvailable: boolean): boolean {
-  return terminalAvailable && command.length <= PASTE_MAX_BYTES && /^[\x20-\x7e]+$/.test(command);
+/**
+ * Why a queued command's wrapper cannot be typed into the host terminal for
+ * the person (null: it can, once the shell turns bracketed paste on). Only
+ * the server's exact wrapper shape is typed, so every line break sits inside
+ * its final single-quoted word: a shell that only claimed bracketed paste
+ * (stale mode after a crash, injected output) would still wait for Enter.
+ * The terminal itself still refuses unless bracketed paste is on when it types.
+ */
+export function queuedCommandCopyReason(
+  command: string,
+  terminalAvailable: boolean,
+): "unsafe" | "tooLarge" | "terminal" | null {
+  if (!terminalAvailable) return "terminal";
+  const refusal = pretypeRefusal(command);
+  if (refusal === "tooLarge") return refusal;
+  return refusal === null && isQueuedHostCommandWrapper(command) ? null : "unsafe";
 }
+/** A long or multi-line command scrolls inside its box: every line can be reviewed. */
+const COMMAND_PRE_CLASS = "max-h-[min(20rem,40svh)] overflow-y-auto overscroll-y-contain";
 export function QueuedHostCommands({
   hostId,
   lang,
@@ -311,12 +328,14 @@ export function QueuedHostCommands({
       invalidate();
     },
   });
-  const pretype =
-    handoff &&
-    canPretypeQueuedCommand(
-      handoff.typedCommand,
-      handoff.hostTerminalAvailable && policy?.hostTerminal === true,
-    );
+  const copyReason = handoff
+    ? queuedCommandCopyReason(
+        handoff.typedCommand,
+        handoff.hostTerminalAvailable && policy?.hostTerminal === true,
+      )
+    : null;
+  const pretype = handoff !== null && copyReason === null;
+  const lines = handoff ? handoff.typedCommand.split("\n").length : 0;
   return (
     <section className="flex min-w-0 flex-col gap-3">
       <h3 className="font-semibold">{t("queue.title")}</h3>
@@ -330,7 +349,13 @@ export function QueuedHostCommands({
             <ul className="flex min-w-0 flex-col gap-3">
               {items.map((row) => (
                 <li key={row.id} className="flex min-w-0 flex-col gap-2 rounded-xl border p-4">
-                  <CodeSnippet code={row.command} copyLabel={t("queue.copyCommand")} wrap />
+                  <CodeSnippet
+                    code={row.command}
+                    copyLabel={t("queue.copyCommand")}
+                    wrap
+                    preClassName={COMMAND_PRE_CLASS}
+                    preLabel={t("queue.commandLabel")}
+                  />
                   <p className="break-words">{row.reason}</p>
                   <p className="break-words">
                     {t("queue.credential", {
@@ -386,16 +411,23 @@ export function QueuedHostCommands({
         <DialogContent closeLabel={t("queue.close")} className="sm:max-w-3xl">
           <DialogHeader>
             <DialogTitle>{t("queue.review")}</DialogTitle>
-            <DialogDescription>
-              {t(pretype ? "queue.reviewHint" : "queue.copyHint")}
+            <DialogDescription data-queue-copy-reason={copyReason ?? undefined}>
+              {t(copyReason === null ? "queue.reviewHint" : `queue.copyReason.${copyReason}`)}
             </DialogDescription>
           </DialogHeader>
           {handoff ? (
             <>
+              {lines > 1 ? (
+                <p className="text-sm text-muted-foreground" data-queue-lines={lines}>
+                  {t("queue.lines", { count: lines })}
+                </p>
+              ) : null}
               <CodeSnippet
                 code={handoff.typedCommand}
                 copyLabel={t("queue.copy")}
                 wrap
+                preClassName={COMMAND_PRE_CLASS}
+                preLabel={t("queue.wrapperLabel")}
                 onCopied={() => {
                   setCopied(true);
                   setCopyFailed(false);

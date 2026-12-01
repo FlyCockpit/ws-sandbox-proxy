@@ -27,7 +27,11 @@ import {
   PASTE_MAX_BYTES,
   PASTE_SCAN_MAX_CHARS,
   type PasteOutcome,
+  PRETYPE_LINE_MAX_BYTES,
+  PRETYPE_MAX_BYTES,
+  pretypeRefusal,
   resumeOffsets,
+  SWITCH_TO_BASH_LINE,
   stripPasteMarkers,
   TerminalClient,
   type TerminalClientOptions,
@@ -56,6 +60,8 @@ function setup(
     resumeAttemptTimeoutMs?: number;
     random?: () => number;
     idPrefix?: string;
+    onBracketedPaste?: (on: boolean) => void;
+    onTyped?: () => void;
   } = {},
 ) {
   let minted = 0;
@@ -92,6 +98,8 @@ function setup(
     resizeDebounceMs: 10,
     pageLifecycle: page,
     onPaste: (outcome) => pasteOutcomes.push(outcome),
+    onBracketedPaste: options.onBracketedPaste,
+    onTyped: options.onTyped,
     ...(options.resumable
       ? {
           resumable: true,
@@ -631,6 +639,152 @@ describe("backpressure", () => {
       error: { code: "rate_limited", message: "x" },
     });
     expect(client.state.notice).toEqual({ kind: "backpressure" });
+  });
+});
+
+describe("pretype (queued host commands)", () => {
+  const ESC = "\x1b";
+
+  it("allows printable ASCII, tabs and inner line breaks; refuses everything else", () => {
+    expect(pretypeRefusal("echo hi")).toBeNull();
+    expect(pretypeRefusal("printf a\n\tprintf b")).toBeNull();
+    expect(pretypeRefusal("")).toBe("empty");
+    // Every other C0 control, DEL and C1 (the 8-bit CSI marker introducer).
+    for (let code = 0; code < 0x20; code += 1) {
+      if (code === 0x09 || code === 0x0a) continue;
+      expect(pretypeRefusal(`echo a${String.fromCharCode(code)}b`)).toBe("unsafe");
+    }
+    expect(pretypeRefusal("echo \x7f")).toBe("unsafe");
+    expect(pretypeRefusal("echo \u009b201~ id")).toBe("unsafe");
+    expect(pretypeRefusal(`echo ${ESC}[201~ id`)).toBe("unsafe");
+    expect(pretypeRefusal("echo a\r\nb")).toBe("unsafe");
+    // Shown text is typed text: no non-ASCII (bidi controls, homoglyphs, meta bytes).
+    expect(pretypeRefusal("echo caf\u00e9")).toBe("unsafe");
+    expect(pretypeRefusal("echo \u202eevil")).toBe("unsafe");
+    // A trailing line break would read as Enter to a shell without bracketing.
+    expect(pretypeRefusal("echo hi\n")).toBe("unsafe");
+  });
+
+  it("caps pre-typed text at one input frame, markers included", () => {
+    // The frame bound, written out: the server admits or refuses a frame whole.
+    expect(PRETYPE_MAX_BYTES).toBe(16_384 - 12);
+    const line = "a".repeat(PRETYPE_LINE_MAX_BYTES);
+    const lines = Array.from({ length: 9 }, () => line).join("\n");
+    expect(pretypeRefusal(lines.slice(0, PRETYPE_MAX_BYTES))).toBeNull();
+    expect(pretypeRefusal(`${lines.slice(0, PRETYPE_MAX_BYTES)}a`)).toBe("tooLarge");
+  });
+
+  it("caps every line at half the kernel's 4095-byte canonical line", () => {
+    // Room for the marker and for anything already on the line.
+    expect(PRETYPE_LINE_MAX_BYTES).toBe(2_048);
+    const line = "a".repeat(PRETYPE_LINE_MAX_BYTES);
+    expect(pretypeRefusal(`${line}\n${line}`)).toBeNull();
+    expect(pretypeRefusal(`${line}a`)).toBe("tooLarge");
+    expect(pretypeRefusal(`x\n${line}a\ny`)).toBe("tooLarge");
+  });
+
+  it("sends the largest pre-typed text, bracketed, as exactly one frame", async () => {
+    const { client, view, socket } = await attached();
+    view.setBracketed(true);
+    const line = "a".repeat(PRETYPE_LINE_MAX_BYTES);
+    const text = Array.from({ length: 9 }, () => line)
+      .join("\n")
+      .slice(0, PRETYPE_MAX_BYTES);
+    expect(client.pretype(text)).toBe("done");
+    expect(socket.sentBinary).toHaveLength(1);
+    expect(socket.sentBinary[0]?.byteLength).toBe(16_384);
+    expect(client.pretype(`${text}c`)).toBe("tooLarge");
+    expect(socket.sentBinary).toHaveLength(1);
+  });
+
+  it("types only while the program has bracketed paste on, checked at the moment of typing", async () => {
+    const { client, view, socket } = await attached();
+    expect(client.pretype("echo a\necho b")).toBe("unbracketed");
+    expect(view.pasted).toEqual([]);
+    view.setBracketed(true);
+    expect(client.pretype("echo a\necho b")).toBe("done");
+    expect(view.pasted).toEqual(["echo a\necho b"]);
+    // The fake view brackets like xterm: one paste, no Enter after it.
+    expect(new TextDecoder().decode(socket.sentBinary[0])).toBe(
+      `${ESC}[200~echo a\recho b${ESC}[201~`,
+    );
+    expect(socket.sentBinary).toHaveLength(1);
+    view.setBracketed(false);
+    expect(client.pretype("echo c")).toBe("unbracketed");
+    expect(view.pasted).toHaveLength(1);
+  });
+
+  it("pre-types only into a terminal nothing was typed in: the shell's state is unknown after", async () => {
+    const { client, view, socket } = await attached();
+    // An open quote, then Enter: a continuation prompt the wrapper could close.
+    view.type('echo "');
+    view.type("\r");
+    view.setBracketed(true);
+    const sentBefore = socket.sentBinary.length;
+    expect(client.pretype("echo a\necho b")).toBe("typedFirst");
+    expect(view.pasted).toEqual([]);
+    expect(socket.sentBinary).toHaveLength(sentBefore);
+    // Nor can the person switch to bash any more: that needs a fresh terminal.
+    expect(client.switchToBash()).toBe(false);
+  });
+
+  it("a native paste or an on-screen key counts as typing too", async () => {
+    for (const act of [
+      (h: Awaited<ReturnType<typeof attached>>) => h.view.nativePaste("z"),
+      (h: Awaited<ReturnType<typeof attached>>) => h.client.sendKeys("\x1b"),
+    ]) {
+      const harness = await attached();
+      act(harness);
+      harness.view.setBracketed(true);
+      expect(harness.client.pretype("echo a")).toBe("typedFirst");
+    }
+  });
+
+  it("Switch to bash sends its one fixed line once, and keeps the terminal fresh for pretype", async () => {
+    const typed: number[] = [];
+    const harness = setup({ host: true, onTyped: () => typed.push(1) });
+    await harness.client.start();
+    const socket = FakeWebSocket.last();
+    socket.serverOpen();
+    socket.serverText({ type: "ready", rows: 30, cols: 100 });
+    const view = FakeTerminalView.last();
+    expect(harness.client.switchToBash()).toBe(true);
+    expect(socket.sentBinary.map((chunk) => new TextDecoder().decode(chunk))).toEqual([
+      SWITCH_TO_BASH_LINE,
+    ]);
+    expect(SWITCH_TO_BASH_LINE).toBe("command -v bash >/dev/null 2>&1 && exec bash\r");
+    expect(harness.client.switchToBash()).toBe(false);
+    expect(socket.sentBinary).toHaveLength(1);
+    expect(typed).toEqual([]);
+    // bash's first prompt turns bracketed paste on: the wrapper may be typed.
+    view.setBracketed(true);
+    expect(harness.client.pretype("echo a\necho b")).toBe("done");
+    // Its own paste is input: reported once, and no second pretype.
+    expect(typed).toEqual([1]);
+    expect(harness.client.pretype("echo a")).toBe("typedFirst");
+  });
+
+  it("refuses unsafe content even with bracketed paste on, and needs an attached terminal", async () => {
+    const { client, view } = await attached();
+    view.setBracketed(true);
+    expect(client.pretype(`a${ESC}[201~b`)).toBe("unsafe");
+    expect(client.pretype("a".repeat(PRETYPE_MAX_BYTES + 1))).toBe("tooLarge");
+    expect(view.pasted).toEqual([]);
+    client.detach();
+    expect(client.pretype("echo a")).toBe("unavailable");
+  });
+
+  it("reports bracketed-paste changes to its owner", async () => {
+    const changes: boolean[] = [];
+    const harness = setup({ onBracketedPaste: (on) => changes.push(on) });
+    await harness.client.start();
+    const view = FakeTerminalView.last();
+    view.setBracketed(true);
+    view.setBracketed(false);
+    expect(changes).toEqual([true, false]);
+    harness.client.dispose();
+    view.setBracketed(true);
+    expect(changes).toEqual([true, false]);
   });
 });
 

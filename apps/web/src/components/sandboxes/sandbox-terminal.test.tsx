@@ -741,7 +741,8 @@ describe("utilities (design D)", () => {
     await user.click(screen.getByRole("checkbox"));
     await user.click(screen.getByRole("button", { name: enTerminal.pasteDialog.send }));
     expect(view.pasted).toEqual(["echo a\necho b"]);
-    expect(socket.sentBinary.slice(-2).map(decode)).toEqual(["echo a\necho b", "\r"]);
+    // As xterm sends it (unbracketed here): line breaks as CR, then the Enter asked for.
+    expect(socket.sentBinary.slice(-2).map(decode)).toEqual(["echo a\recho b", "\r"]);
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 

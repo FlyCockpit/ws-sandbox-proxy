@@ -30,6 +30,12 @@ import { effectiveFontSize, useTerminalPreferences } from "@/stores/terminal-pre
 
 /** How long the text-size badge stays on the terminal. */
 const SIZE_BADGE_MS = 1_400;
+/**
+ * A queued host command waits this long after attach (or after the shell
+ * turned bracketed paste off) before the panel says the shell cannot take a
+ * safe paste: a prompt normally turns it on well within this.
+ */
+const PRETYPE_GRACE_MS = 2_000;
 
 export type TerminalPanelHandle = { attach: () => void };
 
@@ -68,7 +74,11 @@ export function TerminalPanel({
   onAttempt?: () => void;
   /** Known text the "Type it for me" button types into the attached terminal. */
   typeCommand?: string;
-  /** Queued host command handoff: type once after the person connects. */
+  /**
+   * Queued host command handoff: typed once per terminal, as soon as the
+   * connected shell turns bracketed paste on, never with an Enter. There is
+   * no Type button: a second paste could join the first one's last line.
+   */
   pretypeOnAttach?: boolean;
   /** Sandbox terminals with file access: where Utilities › Photo uploads to. */
   photo?: PhotoTarget;
@@ -140,6 +150,22 @@ export function TerminalPanel({
   // The owner's own disconnect and leaving the page are not failures.
   const quiet = notice?.kind === "client" || notice?.kind === "pageLeft";
   const clipboardText = clipboard?.status === status ? clipboard.text : null;
+  // Queued host command: typed once per terminal, only while the shell has
+  // bracketed paste on and only if nothing was typed in it first. Until then,
+  // the panel says why and what to do.
+  const pretypeMode = typeCommand !== undefined && pretypeOnAttach;
+  const paste = terminal.bracketedPasteState;
+  const pretypePending = pretypeMode && attached && !paste.pretyped;
+  const unsupportedAt =
+    pretypePending && !paste.typed && !paste.on ? paste.since + PRETYPE_GRACE_MS : null;
+  useRerenderAt(unsupportedAt);
+  const pretypeNote = !pretypePending
+    ? null
+    : paste.typed
+      ? "typedFirst"
+      : unsupportedAt !== null && Date.now() >= unsupportedAt
+        ? "unsupported"
+        : null;
 
   // Terminal utilities (design D): key row, text size, pinch.
   const keysShown = useTerminalPreferences((state) => state.keysShown);
@@ -413,6 +439,25 @@ export function TerminalPanel({
           ) : null}
         </div>
       )}
+      {pretypeNote ? (
+        <div className="flex min-w-0 flex-col gap-2" data-pretype-note={pretypeNote}>
+          <p role="status" className="text-sm">
+            {t(`terminal:pretype.${pretypeNote}`)}
+          </p>
+          {pretypeNote === "unsupported" && !paste.switched ? (
+            <Button
+              type="button"
+              size="touch"
+              variant="outline"
+              className="self-start"
+              data-pretype-switch=""
+              onClick={terminal.switchToBash}
+            >
+              {t("terminal:pretype.switchToBash")}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
       <UtilityDialogs
         dialog={dialog.kind}
         terminal={terminal}

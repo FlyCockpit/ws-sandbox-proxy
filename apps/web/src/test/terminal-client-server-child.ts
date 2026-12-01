@@ -126,6 +126,7 @@ const view: TerminalView = {
   hasFocus: () => false,
   applicationCursorKeys: () => false,
   bracketedPaste: () => false,
+  onBracketedPasteChange: () => ({ dispose: () => {} }),
   setFontSize: () => {},
   dispose: () => out({ event: "view-disposed" }),
 };

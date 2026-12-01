@@ -203,9 +203,11 @@ export class FakeTerminalView implements TerminalView {
     return this.selectionText;
   }
 
+  /** As xterm: line breaks become CR, and the whole text is bracketed when the program asked. */
   paste(text: string) {
     this.pasted.push(text);
-    this.type(text);
+    const prepared = text.replace(/\r?\n/g, "\r");
+    this.type(this.bracketed ? `\x1b[200~${prepared}\x1b[201~` : prepared);
   }
 
   focus() {
@@ -229,6 +231,20 @@ export class FakeTerminalView implements TerminalView {
     return this.bracketed;
   }
 
+  private readonly bracketedListeners = new Set<(on: boolean) => void>();
+
+  onBracketedPasteChange(listener: (on: boolean) => void): Disposable {
+    this.bracketedListeners.add(listener);
+    return { dispose: () => this.bracketedListeners.delete(listener) };
+  }
+
+  /** The program turns bracketed paste on or off (its output has been parsed). */
+  setBracketed(on: boolean) {
+    if (this.bracketed === on) return;
+    this.bracketed = on;
+    for (const listener of [...this.bracketedListeners]) listener(on);
+  }
+
   setFontSize(size: number) {
     this.fontSize = size;
   }
@@ -238,6 +254,7 @@ export class FakeTerminalView implements TerminalView {
     this.dataListeners.clear();
     this.binaryListeners.clear();
     this.pasteListeners.clear();
+    this.bracketedListeners.clear();
   }
 
   listenerCount(): number {

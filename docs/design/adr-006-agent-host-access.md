@@ -149,10 +149,13 @@ A credential with `hosts:execute` can queue a command for its owner's node even
 while agent host access is off. Nothing runs at queue time. A person can review
 the text, reason, credential and expiry, then dismiss or choose Run. Run marks
 the queue decision and supplies a shell-quoted wrapper; it does not execute the
-command. The browser pre-types printable one-line ASCII without a newline into
-the owner's terminal, or shows the wrapper to copy. **Pressing Enter is the
-person's decision.** Host terminal policy and fresh TOTP, when required, still
-apply.
+command. The browser types the wrapper into the owner's attached terminal only
+as one bracketed paste in one input frame with no line over 2048 bytes, once
+per terminal and only before anything else was typed in it, only while the shell has bracketed paste on (checked when
+it types), only for the exact wrapper in printable ASCII with tabs and line
+breaks inside its quoted command, and never with an Enter; otherwise it shows
+the wrapper to copy and says why. **Pressing Enter is the person's decision.**
+Host terminal policy and fresh TOTP, when required, still apply.
 
 The wrapper removes `SUDO_ASKPASS`, `BASH_ENV` and `ENV`, invalidates cached sudo
 authentication with `sudo -k` before and after the command, and preserves its

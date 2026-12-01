@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { queuedHostCommandWrapper } from "./host-queued-wrapper";
+import { isQueuedHostCommandWrapper, queuedHostCommandWrapper } from "./host-queued-wrapper";
 
 it("quotes hostile shell input, clears startup variables and brackets the exact exit status with privilege-ticket invalidation", () => {
   const dir = mkdtempSync(join(tmpdir(), "wssp-queued-"));
@@ -37,4 +37,33 @@ it("quotes hostile shell input, clears startup variables and brackets the exact 
   } finally {
     rmSync(dir, { recursive: true });
   }
+});
+
+it("recognizes exactly its own wrappers, whose line breaks all sit in the final quoted word", () => {
+  for (const command of ["printf a\n\tprintf b", "echo 'it''s'\nid", "'\n'", "x"]) {
+    const wrapper = queuedHostCommandWrapper(command);
+    expect(isQueuedHostCommandWrapper(wrapper)).toBe(true);
+    // The shell reads it as one command whose last argument is the command, unchanged.
+    const parsed = spawnSync(
+      "/bin/sh",
+      ["-c", `set -- ${wrapper.replace(/^env .* wssp-queued /, "")}; printf %s "$1"`],
+      {
+        encoding: "utf8",
+      },
+    );
+    expect(parsed.stdout).toBe(command);
+  }
+  const wrapper = queuedHostCommandWrapper("echo a\necho b");
+  for (const text of [
+    "echo a\necho b",
+    `${wrapper}\n`,
+    `${wrapper} x`,
+    // A comment would end the line before the quote opens.
+    wrapper.replace("wssp-queued ", "wssp-queued #"),
+    // An unescaped quote closes the word: the next line would be outside it.
+    `${wrapper.slice(0, -1)}'\nid'`,
+    wrapper.slice(0, -1),
+    `x${wrapper}`,
+  ])
+    expect(isQueuedHostCommandWrapper(text)).toBe(false);
 });

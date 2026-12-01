@@ -67,6 +67,9 @@
     "./sandbox/guest-sudo-policy": {
       "default": "./src/sandbox/guest-sudo-policy.ts"
     },
+    "./sandbox/host-queued-wrapper": {
+      "default": "./src/sandbox/host-queued-wrapper.ts"
+    },
     "./sandbox/incus-name": {
       "default": "./src/sandbox/incus-name.ts"
     },

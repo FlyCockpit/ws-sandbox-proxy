@@ -115,6 +115,54 @@ export const PASTE_SCAN_MAX_CHARS = 4 * PASTE_MAX_BYTES;
  * introducer, ESC or CSI, first), so the result equals removing markers
  * until none is left.
  */
+/**
+ * The largest pre-typed text: it and its two markers fit one input frame,
+ * which the server admits or refuses whole. A paste over several frames can
+ * lose its first frame (with `ESC[200~`) to a full input queue while a later
+ * one is accepted, and that later frame's line breaks would then run.
+ */
+export const PRETYPE_MAX_BYTES =
+  BROWSER_TERMINAL_INPUT_FRAME_MAX_BYTES - BRACKETED_PASTE_MARKER_BYTES;
+
+/**
+ * The longest line (bytes, between line breaks) of pre-typed text. A program
+ * reading a terminal in canonical mode (dash, `cat`) gets at most 4095 bytes
+ * per line from the kernel; the rest of a longer line is dropped, which could
+ * drop a quote and move the next line out of the wrapper's quoted word. Half
+ * of that leaves room for a paste marker and for anything already on the
+ * line; the caller types once per fresh terminal, never a second paste.
+ */
+export const PRETYPE_LINE_MAX_BYTES = 2_048;
+
+/** Why text can never be pre-typed (queued host commands), whatever the shell. */
+export type PretypeRefusal = "empty" | "unsafe" | "tooLarge";
+/**
+ * `pretype`'s answer: the content refusal, no bracketed paste now, the
+ * person already typed in this terminal, or the paste's outcome.
+ */
+export type PretypeOutcome = PasteOutcome | PretypeRefusal | "unbracketed" | "typedFirst";
+
+/** The one line `switchToBash` sends: a fresh bash, if there is one. */
+export const SWITCH_TO_BASH_LINE = "command -v bash >/dev/null 2>&1 && exec bash\r";
+
+/**
+ * The content rule for pre-typing a queued host command: printable ASCII,
+ * tabs and line breaks (`\n`) only, never ending in a line break, and within
+ * one input frame (`PRETYPE_MAX_BYTES`) with no line over
+ * `PRETYPE_LINE_MAX_BYTES`. Every other control character (ESC
+ * and so any paste marker, CR, DEL, C1) and all non-ASCII text are refused,
+ * so what is shown is what is typed. Line breaks are safe only inside one
+ * bracketed paste, which `TerminalClient.pretype` requires at the moment of
+ * typing (the queued-command dialog also requires the server's wrapper shape).
+ */
+export function pretypeRefusal(text: string): PretypeRefusal | null {
+  if (text.length === 0) return "empty";
+  if (text.length > PRETYPE_MAX_BYTES) return "tooLarge";
+  if (text.split("\n").some((line) => line.length > PRETYPE_LINE_MAX_BYTES)) return "tooLarge";
+  if (!/^[\x20-\x7e\t\n]+$/.test(text) || text.endsWith("\n")) return "unsafe";
+  return null;
+}
+
 export function stripPasteMarkers(text: string): string {
   const out = new Uint16Array(text.length);
   let length = 0;
@@ -185,8 +233,13 @@ export type TerminalView = {
   hasFocus(): boolean;
   /** DECCKM: arrows are sent as `ESC O A` rather than `ESC [ A`. */
   applicationCursorKeys(): boolean;
-  /** DECSET 2004: the program asked for bracketed paste. */
+  /**
+   * DECSET 2004: the program asked for bracketed paste, and every byte
+   * written so far has been parsed (a pending write may turn it off).
+   */
   bracketedPaste(): boolean;
+  /** Fires when `bracketedPaste()` changes (after the output that changed it is parsed). */
+  onBracketedPasteChange(listener: (on: boolean) => void): Disposable;
   /** Cell font size in px; the caller refits afterwards. */
   setFontSize(size: number): void;
   dispose(): void;
@@ -230,6 +283,10 @@ export type TerminalClientOptions = {
   pageLifecycle?: EventTarget;
   /** The outcome of every native paste (the Paste button gets its own). */
   onPaste?: (outcome: PasteOutcome) => void;
+  /** Whether the program now running has bracketed paste on (queued host commands). */
+  onBracketedPaste?: (on: boolean) => void;
+  /** The first input sent in this session (`switchToBash` aside). */
+  onTyped?: () => void;
   /**
    * WP8 (sandbox terminals only; never host terminals): mint v2 tickets and
    * reattach a detached terminal instead of ending at a relay drop.
@@ -354,6 +411,14 @@ export class TerminalClient {
   private resume: ResumeCycle | null = null;
   /** Set while `paste` hands text to xterm: pasted data never takes latched modifiers. */
   private pasting = false;
+  /**
+   * Whether anything was sent to the program in this session, other than
+   * `switchToBash`'s fixed line. Once it was, the shell's state (a half-typed
+   * line, an open quote at a continuation prompt) is unknown, and `pretype`
+   * refuses: the wrapper must be parsed from a fresh prompt.
+   */
+  private typed = false;
+  private switched = false;
   /** The on-screen keys' latched modifiers, applied to typed data (terminal utilities). */
   private keyFilter: ((data: string) => string) | null = null;
   /** Text size chosen before the view existed, applied before it opens. */
@@ -408,10 +473,14 @@ export class TerminalClient {
       const outcome = this.paste(text);
       if (!this.disposed) this.options.onPaste?.(outcome);
     });
+    const bracketed = view.onBracketedPasteChange((on) => {
+      if (!this.disposed) this.options.onBracketedPaste?.(on);
+    });
     this.cleanups.push(
       () => data.dispose(),
       () => binary.dispose(),
       () => nativePaste.dispose(),
+      () => bracketed.dispose(),
     );
     const stopObserving = (this.options.observeResize ?? defaultObserveResize)(
       this.options.container,
@@ -483,6 +552,39 @@ export class TerminalClient {
     if (this.snapshot.status !== "attached") return "ended";
     this.view.focus();
     return "done";
+  }
+
+  /**
+   * Pre-type a queued host command (ADR-006): only text that passes
+   * `pretypeRefusal`, and only while the program has bracketed paste on,
+   * checked here in the same task as the paste, so the whole text, line
+   * breaks included, reaches it as one bracketed paste it inserts rather
+   * than runs; and only into a terminal nothing was typed in yet (see
+   * `typed`), so even a shell that only claimed bracketed paste parses the
+   * wrapper from a fresh prompt: its line breaks stay inside the final quoted
+   * word and no line outgrows `PRETYPE_LINE_MAX_BYTES` plus a marker. Never
+   * adds an Enter: nothing runs until the person presses it.
+   */
+  pretype(text: string): PretypeOutcome {
+    const refusal = pretypeRefusal(text);
+    if (refusal) return refusal;
+    if (this.snapshot.status !== "attached" || !this.view) return "unavailable";
+    if (!this.view.bracketedPaste()) return "unbracketed";
+    if (this.typed) return "typedFirst";
+    return this.paste(text);
+  }
+
+  /**
+   * The person's explicit "Switch to bash" for a shell without bracketed
+   * paste (the host terminal's `/bin/sh` is dash on Debian and Ubuntu): sends
+   * `SWITCH_TO_BASH_LINE`, once, and only before anything else was typed, so
+   * the terminal stays fresh for `pretype` at bash's first prompt.
+   */
+  switchToBash(): boolean {
+    if (this.typed || this.switched || this.snapshot.status !== "attached") return false;
+    this.switched = true;
+    this.input(this.encoder.encode(SWITCH_TO_BASH_LINE), true);
+    return this.snapshot.status === "attached";
   }
 
   focus(): void {
@@ -729,9 +831,13 @@ export class TerminalClient {
     }
   }
 
-  private input(bytes: Uint8Array<ArrayBuffer>) {
+  private input(bytes: Uint8Array<ArrayBuffer>, switching = false) {
     const socket = this.socket;
     if (this.snapshot.status !== "attached" || !socket || socket.readyState !== OPEN) return;
+    if (!switching && !this.typed && bytes.byteLength > 0) {
+      this.typed = true;
+      if (!this.disposed) this.options.onTyped?.();
+    }
     for (
       let offset = 0;
       offset < bytes.byteLength;

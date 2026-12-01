@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import en from "@wssp/locales/src/en-US/terminal.json";
 import es from "@wssp/locales/src/es-MX/terminal.json";
@@ -71,6 +71,7 @@ it.each(["en-US", "es-MX"])(
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 async function mount(
   required = true,
@@ -188,29 +189,203 @@ it("a timeout response with confirmed false remains unconfirmed", async () => {
   expect(screen.queryByText(en.host.confirmed)).toBeNull();
 });
 
-it.each(["env -u ENV /bin/sh -c 'echo safe'", "echo unsafe\n", "echo café"])(
-  "pre-types only a printable single-line queued wrapper after explicit attach: %s",
+async function attachHostTerminal(command: string) {
+  mint.mockResolvedValue({
+    path: "/api/dashboard/hosts/host-1/terminal/ws",
+    protocols: ["wssp.terminal.v1", "wssp.host-terminal.ticket.transient"],
+  });
+  await mount(false, "en-US", true, command, true);
+  expect(mint).not.toHaveBeenCalled();
+  await userEvent.setup().click(screen.getByRole("button", { name: en.actions.attach }));
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+  await act(async () => {
+    FakeWebSocket.last().serverOpen();
+    FakeWebSocket.last().serverText({ type: "ready", rows: 30, cols: 100 });
+    await flush();
+  });
+  const view = FakeTerminalView.instances[0];
+  if (!view) throw new Error("no view");
+  return view;
+}
+it.each(["env -u ENV /bin/sh -c 'echo safe'", "env -u ENV /bin/sh -c 'printf a\n\tprintf b'"])(
+  "pre-types a queued wrapper once per terminal, only after the shell turns bracketed paste on: %s",
   async (command) => {
+    const view = await attachHostTerminal(command);
+    // Attached, but the shell has not asked for bracketed paste: nothing typed.
+    expect(view.pasted).toEqual([]);
+    // No Type button: a second paste could join the first one's last line.
+    expect(screen.queryByRole("button", { name: en.actions.type })).toBeNull();
+    await act(async () => {
+      view.setBracketed(true);
+      await flush();
+    });
+    expect(view.pasted).toEqual([command]);
+    // One bracketed paste, nothing after it: no Enter.
+    const sent = FakeWebSocket.last().sentBinary.map((chunk) => new TextDecoder().decode(chunk));
+    expect(sent).toEqual([`\x1b[200~${command.replaceAll("\n", "\r")}\x1b[201~`]);
+    // Prompt redrawn, mode toggled: still typed once in this terminal.
+    await act(async () => {
+      view.setBracketed(false);
+      view.setBracketed(true);
+      FakeWebSocket.last().serverText({ type: "ready", rows: 30, cols: 100 });
+      await flush();
+    });
+    expect(view.pasted).toHaveLength(1);
+    expect(FakeWebSocket.last().sentBinary).toHaveLength(1);
+  },
+);
+
+it("a fresh terminal (End session, Connect again) types the queued wrapper again, once", async () => {
+  const first = await attachHostTerminal("echo a");
+  await act(async () => {
+    first.setBracketed(true);
+    await flush();
+  });
+  expect(first.pasted).toEqual(["echo a"]);
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: en.actions.endSession }));
+  await user.click(
+    within(screen.getByRole("alertdialog")).getByRole("button", { name: en.actions.endSession }),
+  );
+  await user.click(await screen.findByRole("button", { name: en.actions.reattach }));
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+  await act(async () => {
+    FakeWebSocket.last().serverOpen();
+    FakeWebSocket.last().serverText({ type: "ready", rows: 30, cols: 100 });
+    await flush();
+  });
+  const second = FakeTerminalView.last();
+  expect(second).not.toBe(first);
+  expect(second.pasted).toEqual([]);
+  await act(async () => {
+    second.setBracketed(true);
+    await flush();
+  });
+  expect(second.pasted).toEqual(["echo a"]);
+  expect(first.pasted).toHaveLength(1);
+});
+
+it("never pre-types after the person typed in the terminal, and says what to do instead", async () => {
+  const view = await attachHostTerminal("echo a");
+  // In dash: an open quote and Enter, then output turns the mode on.
+  await act(async () => {
+    view.type('echo "\r');
+    view.setBracketed(true);
+    await flush();
+  });
+  expect(view.pasted).toEqual([]);
+  expect(screen.getByText(en.pretype.typedFirst)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: en.pretype.switchToBash })).toBeNull();
+});
+
+it("Switch to bash: runs exec bash once, and the wrapper is typed at bash's first prompt", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const view = await attachHostTerminal("echo a");
+  await act(async () => {
+    vi.advanceTimersByTime(2_100);
+    await flush();
+  });
+  expect(screen.getByText(en.pretype.unsupported)).toBeTruthy();
+  await userEvent
+    .setup({ advanceTimers: vi.advanceTimersByTime })
+    .click(screen.getByRole("button", { name: en.pretype.switchToBash }));
+  const sent = () =>
+    FakeWebSocket.last().sentBinary.map((chunk) => new TextDecoder().decode(chunk));
+  expect(sent()).toEqual(["command -v bash >/dev/null 2>&1 && exec bash\r"]);
+  expect(screen.queryByRole("button", { name: en.pretype.switchToBash })).toBeNull();
+  expect(view.pasted).toEqual([]);
+  await act(async () => {
+    view.setBracketed(true);
+    await flush();
+  });
+  expect(view.pasted).toEqual(["echo a"]);
+  expect(screen.queryByText(en.pretype.unsupported)).toBeNull();
+  expect(screen.queryByText(en.pretype.typedFirst)).toBeNull();
+});
+
+it.each(["echo unsafe\n", "echo café", "echo \x1b[201~ id"])(
+  "never pre-types a queued wrapper the content rule refuses: %j",
+  async (command) => {
+    const view = await attachHostTerminal(command);
+    await act(async () => {
+      view.setBracketed(true);
+      await flush();
+    });
+    expect(view.pasted).toEqual([]);
+    expect(FakeWebSocket.last().sentBinary).toHaveLength(0);
+  },
+);
+
+it("says why when the shell never turns bracketed paste on, and types it once it does", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const view = await attachHostTerminal("echo a");
+  // A prompt normally turns it on at once: no reason during the short grace.
+  expect(screen.queryByText(en.pretype.unsupported)).toBeNull();
+  await act(async () => {
+    vi.advanceTimersByTime(2_100);
+    await flush();
+  });
+  expect(screen.getByText(en.pretype.unsupported)).toBeTruthy();
+  expect(view.pasted).toEqual([]);
+  // The prompt is redrawn with bracketed paste on: no reload needed.
+  await act(async () => {
+    view.setBracketed(true);
+    await flush();
+  });
+  expect(screen.queryByText(en.pretype.unsupported)).toBeNull();
+  expect(view.pasted).toEqual(["echo a"]);
+});
+
+it("once typed, a shell running the command (bracketed paste off) is not reported as unsupported", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const view = await attachHostTerminal("echo a");
+  await act(async () => {
+    view.setBracketed(true);
+    await flush();
+  });
+  expect(view.pasted).toEqual(["echo a"]);
+  // The person pressed Enter: the shell turns bracketed paste off while it runs.
+  await act(async () => {
+    view.setBracketed(false);
+    vi.advanceTimersByTime(5_000);
+    await flush();
+  });
+  expect(screen.queryByText(en.pretype.unsupported)).toBeNull();
+});
+
+it.each(["en-US", "es-MX"])(
+  "%s: the shell reasons and Switch to bash are shown translated",
+  async (lang) => {
+    const copy = lang === "en-US" ? en : es;
+    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
     mint.mockResolvedValue({
       path: "/api/dashboard/hosts/host-1/terminal/ws",
       protocols: ["wssp.terminal.v1", "wssp.host-terminal.ticket.transient"],
     });
-    await mount(false, "en-US", true, command, true);
-    expect(mint).not.toHaveBeenCalled();
-    await userEvent.setup().click(screen.getByRole("button", { name: en.actions.attach }));
+    await mount(false, lang, true, "echo a", true);
+    await userEvent
+      .setup({ advanceTimers: vi.advanceTimersByTime })
+      .click(screen.getByRole("button", { name: copy.actions.attach }));
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
     await act(async () => {
       FakeWebSocket.last().serverOpen();
       FakeWebSocket.last().serverText({ type: "ready", rows: 30, cols: 100 });
       await flush();
     });
-    const pasted = FakeTerminalView.instances[0]?.pasted;
-    expect(pasted).toEqual(/^[\x20-\x7e]+$/.test(command) ? [command] : []);
     await act(async () => {
-      FakeWebSocket.last().serverText({ type: "ready", rows: 30, cols: 100 });
+      vi.advanceTimersByTime(2_100);
       await flush();
     });
-    expect(pasted).toHaveLength(/^[\x20-\x7e]+$/.test(command) ? 1 : 0);
+    expect(screen.getByText(copy.pretype.unsupported)).toBeTruthy();
+    expect(screen.getByRole("button", { name: copy.pretype.switchToBash })).toBeTruthy();
+    await act(async () => {
+      FakeTerminalView.last().type("x");
+      await flush();
+    });
+    expect(screen.getByText(copy.pretype.typedFirst)).toBeTruthy();
+    if (lang === "es-MX")
+      for (const key of ["unsupported", "switchToBash", "typedFirst"] as const)
+        expect(es.pretype[key]).not.toBe(en.pretype[key]);
   },
 );
 
