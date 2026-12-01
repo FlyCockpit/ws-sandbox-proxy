@@ -133,15 +133,26 @@ async function resolveOwnedCredentials(
   return unique;
 }
 
-/** Consent is a person-only operation. The auth plugin supplies the verified session identity. */
-export async function recordMcpConsent(input: {
+/** The grant row named a different credential under the locks than when the
+ * transaction's key lock was chosen (a concurrent first consent): rolled back
+ * and retried once, so no key is ever locked after placement. */
+class ConsentGrantMoved extends Error {}
+
+type McpConsentInput = {
   userId: string;
   sessionId: string;
   clientId: string;
   referenceId: string;
   choices: unknown;
   requestedScopes: string[];
-}): Promise<void> {
+};
+
+/** Consent is a person-only operation. The auth plugin supplies the verified session identity. */
+export function recordMcpConsent(input: McpConsentInput): Promise<void> {
+  return recordMcpConsentAttempt(input, false);
+}
+
+async function recordMcpConsentAttempt(input: McpConsentInput, retried: boolean): Promise<void> {
   const raw =
     input.choices && typeof input.choices === "object"
       ? (input.choices as Record<string, unknown>)
@@ -188,172 +199,188 @@ export async function recordMcpConsent(input: {
     },
     select: { sdkKeyId: true },
   });
-  await withAuthorityChange(
-    { ownerId: input.userId, ...(prior ? { credentialId: prior.sdkKeyId } : {}) },
-    () =>
-      prisma.$transaction(async (tx) => {
-        await lockSharingPrincipals(tx, [
-          input.userId,
-          ...selectedPools.map((pool) => pool.userId),
-        ]);
-        // User locks precede session locks, matching terminal/admin session gates.
-        // DELETE/revocation must wait until this grant transaction commits, or we see no row.
-        await tx.$queryRaw`SELECT id FROM session WHERE id = ${input.sessionId} FOR SHARE`;
-        const [clock] = await tx.$queryRaw<
-          { now: Date }[]
-        >`SELECT clock_timestamp() AT TIME ZONE 'UTC' AS now`;
-        const now = clock!.now;
-        const session = await tx.session.findFirst({
-          where: {
-            id: input.sessionId,
-            userId: input.userId,
-            expiresAt: { gt: now },
-            impersonatedBy: null,
-          },
-          select: { id: true },
-        });
-        if (!session) throw new ORPCError("UNAUTHORIZED");
-        await lockOwnerPlacement(tx, input.userId);
-        const user = await tx.user.findUnique({
-          where: { id: input.userId },
-          select: ownerCredentialPolicyUserSelect,
-        });
-        const policy = await getForcedTwoFactorSettingsRecord(tx);
-        if (!user || !(await isOwnerCredentialPolicySatisfied(user, now, policy)))
-          throw new ORPCError("FORBIDDEN");
-        const existing = await tx.mcpGrant.findUnique({
-          where: {
-            userId_clientId_referenceId: {
+  try {
+    await withAuthorityChange(
+      { ownerId: input.userId, ...(prior ? { credentialId: prior.sdkKeyId } : {}) },
+      () =>
+        prisma.$transaction(async (tx) => {
+          await lockSharingPrincipals(tx, [
+            input.userId,
+            ...selectedPools.map((pool) => pool.userId),
+          ]);
+          // User locks precede session locks, matching terminal/admin session gates.
+          // DELETE/revocation must wait until this grant transaction commits, or we see no row.
+          await tx.$queryRaw`SELECT id FROM session WHERE id = ${input.sessionId} FOR SHARE`;
+          const [clock] = await tx.$queryRaw<
+            { now: Date }[]
+          >`SELECT clock_timestamp() AT TIME ZONE 'UTC' AS now`;
+          const now = clock!.now;
+          const session = await tx.session.findFirst({
+            where: {
+              id: input.sessionId,
               userId: input.userId,
-              clientId: input.clientId,
-              referenceId: input.referenceId,
+              expiresAt: { gt: now },
+              impersonatedBy: null,
             },
-          },
-          select: {
-            id: true,
-            sdkKeyId: true,
-            revokedAt: true,
-            SdkKey: {
-              select: {
-                revokedAt: true,
-                scopes: true,
-                resourceMode: true,
-                poolMode: true,
-                ownSandboxesOnly: true,
-                HostAllowlist: { take: 200, select: { sandboxHostId: true } },
-                RevisionAllowlist: { take: 200, select: { templateRevisionId: true } },
-                PoolAllowlist: { take: 200, select: { poolId: true } },
-                CredentialAllowlist: { take: 200, select: { credentialId: true } },
+            select: { id: true },
+          });
+          if (!session) throw new ORPCError("UNAUTHORIZED");
+          // Lock order owner → credential key → placement(31), as pool writes
+          // (which hold this key FOR SHARE, then wait for placement) take them:
+          // narrowing an existing grant locks its key before placement. The
+          // grant is re-read and checked under these locks below.
+          if (prior)
+            await tx.$queryRaw`SELECT id FROM sdk_key WHERE id = ${prior.sdkKeyId} FOR NO KEY UPDATE`;
+          await lockOwnerPlacement(tx, input.userId);
+          const user = await tx.user.findUnique({
+            where: { id: input.userId },
+            select: ownerCredentialPolicyUserSelect,
+          });
+          const policy = await getForcedTwoFactorSettingsRecord(tx);
+          if (!user || !(await isOwnerCredentialPolicySatisfied(user, now, policy)))
+            throw new ORPCError("FORBIDDEN");
+          const existing = await tx.mcpGrant.findUnique({
+            where: {
+              userId_clientId_referenceId: {
+                userId: input.userId,
+                clientId: input.clientId,
+                referenceId: input.referenceId,
               },
             },
-          },
-        });
-        // A revoked generation is never resurrected by a remembered approval or code replay.
-        if (existing && (existing.revokedAt || existing.SdkKey.revokedAt))
-          throw new ORPCError("FORBIDDEN");
-        if (existing) {
-          const key = existing.SdkKey;
-          const subset = (next: string[], previous: string[]) =>
-            next.every((id) => previous.includes(id));
-          // Signed consent queries can be replayed during their validity window. A generation
-          // may only narrow; expanding authority requires a fresh sign-in/authorization flow.
-          const remembered =
-            typeof raw.scope === "string" && raw.scope.split(/\s+/).includes("offline_access")
-              ? await tx.oauthConsent.findFirst({
-                  where: {
-                    userId: input.userId,
-                    clientId: input.clientId,
-                    referenceId: input.referenceId,
-                  },
-                  select: { scopes: true },
-                })
-              : null;
-          if (
-            !subset(choices.scopes, key.scopes) ||
-            (key.ownSandboxesOnly && !choices.ownSandboxesOnly) ||
-            (key.resourceMode === "ALLOWLIST" &&
-              (choices.resourceMode !== "ALLOWLIST" ||
-                !subset(
-                  choices.hostIds,
-                  key.HostAllowlist.map((row) => row.sandboxHostId),
-                ) ||
-                !subset(
-                  choices.templateRevisionIds,
-                  key.RevisionAllowlist.map((row) => row.templateRevisionId),
-                ))) ||
-            (key.poolMode === "SELECTED" &&
-              (poolMode !== "SELECTED" ||
-                !subset(
-                  choices.poolIds,
-                  key.PoolAllowlist.map((row) => row.poolId),
-                ))) ||
-            !subset(
-              choices.credentialIds,
-              key.CredentialAllowlist.map((row) => row.credentialId),
-            ) ||
-            (typeof raw.scope === "string" &&
-              raw.scope.split(/\s+/).includes("offline_access") &&
-              !remembered?.scopes.includes("offline_access"))
-          )
+            select: {
+              id: true,
+              sdkKeyId: true,
+              revokedAt: true,
+              SdkKey: {
+                select: {
+                  revokedAt: true,
+                  scopes: true,
+                  resourceMode: true,
+                  poolMode: true,
+                  ownSandboxesOnly: true,
+                  HostAllowlist: { take: 200, select: { sandboxHostId: true } },
+                  RevisionAllowlist: { take: 200, select: { templateRevisionId: true } },
+                  PoolAllowlist: { take: 200, select: { poolId: true } },
+                  CredentialAllowlist: { take: 200, select: { credentialId: true } },
+                },
+              },
+            },
+          });
+          if ((existing?.sdkKeyId ?? null) !== (prior?.sdkKeyId ?? null))
+            throw new ConsentGrantMoved();
+          // A revoked generation is never resurrected by a remembered approval or code replay.
+          if (existing && (existing.revokedAt || existing.SdkKey.revokedAt))
             throw new ORPCError("FORBIDDEN");
-        }
-        const allow = await resolveOwnedAllowlists(
-          tx,
-          input.userId,
-          choices.hostIds,
-          choices.templateRevisionIds,
-          choices.poolIds,
-          poolMode,
-        );
-        const credentialIds = await resolveOwnedCredentials(
-          tx,
-          input.userId,
-          choices.credentialIds,
-        );
-        const data = {
-          name: "MCP application",
-          kind: "OAUTH_GRANT" as const,
-          userId: input.userId,
-          lookupPrefix: null,
-          secretDigest: null,
-          resourceMode: choices.resourceMode,
-          poolMode,
-          ownSandboxesOnly: choices.ownSandboxesOnly,
-          scopes: choices.scopes,
-          expiresAt: null,
-          HostAllowlist: { create: allow.hosts.map((sandboxHostId) => ({ sandboxHostId })) },
-          RevisionAllowlist: {
-            create: allow.templates.map((templateRevisionId) => ({ templateRevisionId })),
-          },
-          PoolAllowlist: { create: allow.pools },
-          CredentialAllowlist: { create: credentialIds.map((credentialId) => ({ credentialId })) },
-        };
-        if (existing) {
-          await tx.sdkKey.update({
-            where: { id: existing.sdkKeyId },
-            data: {
-              ...data,
-              HostAllowlist: { deleteMany: {}, ...data.HostAllowlist },
-              RevisionAllowlist: { deleteMany: {}, ...data.RevisionAllowlist },
-              PoolAllowlist: { deleteMany: {}, ...data.PoolAllowlist },
-              CredentialAllowlist: { deleteMany: {}, ...data.CredentialAllowlist },
+          if (existing) {
+            const key = existing.SdkKey;
+            const subset = (next: string[], previous: string[]) =>
+              next.every((id) => previous.includes(id));
+            // Signed consent queries can be replayed during their validity window. A generation
+            // may only narrow; expanding authority requires a fresh sign-in/authorization flow.
+            const remembered =
+              typeof raw.scope === "string" && raw.scope.split(/\s+/).includes("offline_access")
+                ? await tx.oauthConsent.findFirst({
+                    where: {
+                      userId: input.userId,
+                      clientId: input.clientId,
+                      referenceId: input.referenceId,
+                    },
+                    select: { scopes: true },
+                  })
+                : null;
+            if (
+              !subset(choices.scopes, key.scopes) ||
+              (key.ownSandboxesOnly && !choices.ownSandboxesOnly) ||
+              (key.resourceMode === "ALLOWLIST" &&
+                (choices.resourceMode !== "ALLOWLIST" ||
+                  !subset(
+                    choices.hostIds,
+                    key.HostAllowlist.map((row) => row.sandboxHostId),
+                  ) ||
+                  !subset(
+                    choices.templateRevisionIds,
+                    key.RevisionAllowlist.map((row) => row.templateRevisionId),
+                  ))) ||
+              (key.poolMode === "SELECTED" &&
+                (poolMode !== "SELECTED" ||
+                  !subset(
+                    choices.poolIds,
+                    key.PoolAllowlist.map((row) => row.poolId),
+                  ))) ||
+              !subset(
+                choices.credentialIds,
+                key.CredentialAllowlist.map((row) => row.credentialId),
+              ) ||
+              (typeof raw.scope === "string" &&
+                raw.scope.split(/\s+/).includes("offline_access") &&
+                !remembered?.scopes.includes("offline_access"))
+            )
+              throw new ORPCError("FORBIDDEN");
+          }
+          const allow = await resolveOwnedAllowlists(
+            tx,
+            input.userId,
+            choices.hostIds,
+            choices.templateRevisionIds,
+            choices.poolIds,
+            poolMode,
+          );
+          const credentialIds = await resolveOwnedCredentials(
+            tx,
+            input.userId,
+            choices.credentialIds,
+          );
+          const data = {
+            name: "MCP application",
+            kind: "OAUTH_GRANT" as const,
+            userId: input.userId,
+            lookupPrefix: null,
+            secretDigest: null,
+            resourceMode: choices.resourceMode,
+            poolMode,
+            ownSandboxesOnly: choices.ownSandboxesOnly,
+            scopes: choices.scopes,
+            expiresAt: null,
+            HostAllowlist: { create: allow.hosts.map((sandboxHostId) => ({ sandboxHostId })) },
+            RevisionAllowlist: {
+              create: allow.templates.map((templateRevisionId) => ({ templateRevisionId })),
             },
-            select: { id: true },
-          });
-        } else {
-          const key = await tx.sdkKey.create({ data, select: { id: true } });
-          await tx.mcpGrant.create({
-            data: {
-              userId: input.userId,
-              clientId: input.clientId,
-              referenceId: input.referenceId,
-              sdkKeyId: key.id,
+            PoolAllowlist: { create: allow.pools },
+            CredentialAllowlist: {
+              create: credentialIds.map((credentialId) => ({ credentialId })),
             },
-            select: { id: true },
-          });
-        }
-      }),
-  );
+          };
+          if (existing) {
+            await tx.sdkKey.update({
+              where: { id: existing.sdkKeyId },
+              data: {
+                ...data,
+                HostAllowlist: { deleteMany: {}, ...data.HostAllowlist },
+                RevisionAllowlist: { deleteMany: {}, ...data.RevisionAllowlist },
+                PoolAllowlist: { deleteMany: {}, ...data.PoolAllowlist },
+                CredentialAllowlist: { deleteMany: {}, ...data.CredentialAllowlist },
+              },
+              select: { id: true },
+            });
+          } else {
+            const key = await tx.sdkKey.create({ data, select: { id: true } });
+            await tx.mcpGrant.create({
+              data: {
+                userId: input.userId,
+                clientId: input.clientId,
+                referenceId: input.referenceId,
+                sdkKeyId: key.id,
+              },
+              select: { id: true },
+            });
+          }
+        }),
+    );
+  } catch (error) {
+    if (!(error instanceof ConsentGrantMoved)) throw error;
+    if (retried) throw new ORPCError("CONFLICT", { message: "Consent changed concurrently." });
+    return recordMcpConsentAttempt(input, true);
+  }
 }
 /** Exact generation only: refresh, introspection and code exchange never invent authority. */
 export async function activeMcpConsent(input: {

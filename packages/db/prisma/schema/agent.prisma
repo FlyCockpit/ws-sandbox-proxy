@@ -86,6 +86,31 @@ model HostFileReceipt {
   @@map("host_file_receipt")
 }
 
+/// Idempotency receipt of one MCP setup write (pool and pool-host changes,
+/// template retirement), scoped to the authenticating agent credential.
+/// Inserted inside the write's own transaction, so it commits exactly when the
+/// change does. Holds hashes of the idempotency key and arguments and the
+/// touched ids only. Expires 24 hours after creation and is reaped by
+/// sweepHostAccessRetention; an expired key may be reused.
+model McpSetupReceipt {
+  id                 String   @id @default(cuid(2))
+  createdAt          DateTime @default(now())
+  expiresAt          DateTime
+  userId             String
+  sdkKeyId           String
+  tool               String
+  idempotencyKeyHash String
+  argsHash           String
+  outcome            Json
+  User               User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  SdkKey             SdkKey   @relation(fields: [sdkKeyId, userId], references: [id, userId], onDelete: Cascade)
+
+  @@unique([sdkKeyId, tool, idempotencyKeyHash])
+  @@index([expiresAt])
+  @@index([userId])
+  @@map("mcp_setup_receipt")
+}
+
 enum HostAuditKind {
   COMMAND
   COMMAND_QUEUED

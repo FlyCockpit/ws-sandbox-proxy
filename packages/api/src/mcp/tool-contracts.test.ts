@@ -1,7 +1,11 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { SERVICE_ACTIONS, SERVICE_SCOPES } from "../lib/service-scopes";
-import { MCP_TOOLS, visibleMcpTools } from "./tool-contracts";
+import {
+  SERVICE_ACTION_REQUIREMENTS,
+  SERVICE_ACTIONS,
+  SERVICE_SCOPES,
+} from "../lib/service-scopes";
+import { MCP_TOOLS, SETUP_SCOPE, visibleMcpTools } from "./tool-contracts";
 
 const coveragePath = new URL("../../../../docs/mcp-tool-coverage.md", import.meta.url);
 function coverage() {
@@ -35,7 +39,7 @@ describe("MCP service boundary", () => {
     expect(readFileSync(coveragePath, "utf8")).toBe(expected);
   });
   it("maps every tool only to registered credential service actions", () => {
-    expect(new Set(MCP_TOOLS.map((tool) => tool.name)).size).toBe(25);
+    expect(new Set(MCP_TOOLS.map((tool) => tool.name)).size).toBe(37);
     for (const tool of MCP_TOOLS)
       for (const action of tool.actions) expect(SERVICE_ACTIONS).toContain(action);
   });
@@ -66,6 +70,77 @@ describe("MCP service boundary", () => {
       "host_command_queue",
     ]);
   });
+  it("hides every setup tool without setup:write, whatever else the credential holds", () => {
+    const setup = MCP_TOOLS.filter((tool) => tool.scopes.some((scope) => scope === SETUP_SCOPE));
+    expect(setup.map((tool) => tool.name).sort()).toEqual([
+      "pool_create",
+      "pool_delete",
+      "pool_host_add",
+      "pool_host_remove",
+      "pool_host_update",
+      "pool_update",
+      "template_create",
+      "template_retire",
+    ]);
+    // Every existing grant (any combination without setup:write) gains no write tool.
+    const withoutSetup = visibleMcpTools(
+      new Set(SERVICE_SCOPES.filter((scope) => scope !== SETUP_SCOPE)),
+    ).map((tool) => tool.name);
+    for (const tool of setup) expect(withoutSetup).not.toContain(tool.name);
+    expect(
+      visibleMcpTools(new Set(["templates:read", "templates:write"])).map((tool) => tool.name),
+    ).toEqual(["template_list", "template_get"]);
+    expect(
+      visibleMcpTools(new Set(["pools:read", "hosts:read"]))
+        .map((tool) => tool.name)
+        .filter((name) => name.startsWith("pool_")),
+    ).toEqual(["pool_list", "pool_get"]);
+  });
+  it("keeps sharing, invitations, contributions and enrollment off the pool tools", () => {
+    const pools = MCP_TOOLS.filter((tool) => /^pool_|^template_/.test(tool.name));
+    for (const tool of pools) {
+      expect(tool.name).not.toMatch(/share|invit|contribut|enrol|queue|capacity/);
+      expect(Object.keys(tool.input.shape)).not.toContain("unlimitedLeaseForShares");
+    }
+    const create = MCP_TOOLS.find((tool) => tool.name === "pool_create")!;
+    expect(
+      create.input.safeParse({ slug: "pool", label: "Pool", unlimitedLeaseForShares: true })
+        .success,
+    ).toBe(false);
+    const update = MCP_TOOLS.find((tool) => tool.name === "pool_update")!;
+    const rename = { poolId: "pool", slug: "pool", label: "Pool" };
+    expect(update.input.safeParse(rename).success).toBe(true);
+    expect(update.input.safeParse({ ...rename, unlimitedLeaseForShares: false }).success).toBe(
+      false,
+    );
+    const hostAdd = MCP_TOOLS.find((tool) => tool.name === "pool_host_add")!;
+    expect(hostAdd.input.safeParse({ poolId: "pool", hostId: "host" })).toMatchObject({
+      success: true,
+      data: { enabled: true },
+    });
+    expect(
+      hostAdd.input.safeParse({ poolId: "pool", hostId: "host", maxLeaseMs: 600_000 }).success,
+    ).toBe(false);
+  });
+  it("requires the literal confirmations for destructive setup writes", () => {
+    const remove = MCP_TOOLS.find((tool) => tool.name === "pool_delete")!;
+    expect(remove.input.safeParse({ poolId: "pool", confirm: "DELETE" }).success).toBe(true);
+    for (const confirm of [undefined, "delete", "RETIRE", true])
+      expect(remove.input.safeParse({ poolId: "pool", confirm }).success).toBe(false);
+    const retire = MCP_TOOLS.find((tool) => tool.name === "template_retire")!;
+    expect(retire.input.safeParse({ templateId: "tpl", confirm: "RETIRE" }).success).toBe(true);
+    for (const confirm of [undefined, "retire", "DELETE"])
+      expect(retire.input.safeParse({ templateId: "tpl", confirm }).success).toBe(false);
+  });
+  it("keeps template_create on the native /v1 registration refinements", () => {
+    const create = MCP_TOOLS.find((tool) => tool.name === "template_create")!;
+    const base = { slug: "tpl", label: "Template", imageRef: "debian-12" };
+    expect(create.input.safeParse({ ...base, hostId: "host" }).success).toBe(true);
+    expect(create.input.safeParse(base).success).toBe(false);
+    expect(
+      create.input.safeParse({ ...base, hostId: "host", poolId: "pool", memberId: "m" }).success,
+    ).toBe(false);
+  });
   it("keeps command and create refinements when the retry key is omitted", () => {
     const command = MCP_TOOLS.find((tool) => tool.name === "command_run")!;
     expect(command.input.safeParse({ id: "sandbox", script: "true", waitMs: 0 }).success).toBe(
@@ -74,6 +149,27 @@ describe("MCP service boundary", () => {
     expect(
       command.input.safeParse({ id: "sandbox", script: "true", argv: ["false"] }).success,
     ).toBe(false);
+  });
+  it("refuses unknown fields wherever the native schema is strict, never dropping them", () => {
+    const valid: Record<string, Record<string, unknown>> = {
+      template_create: { slug: "tpl", label: "Template", imageRef: "debian-12", hostId: "host" },
+      sandbox_create: { template: "base", sandboxHostId: "host" },
+      command_run: { id: "sandbox", script: "true" },
+      command_start: { id: "sandbox", script: "true" },
+    };
+    for (const [name, input] of Object.entries(valid)) {
+      const tool = MCP_TOOLS.find((tool) => tool.name === name)!;
+      expect(tool.input.safeParse(input).success, name).toBe(true);
+      // A misspelt field (guestUID for guestUid) must not silently fall back to a default.
+      expect(tool.input.safeParse({ ...input, guestUID: 2000 }).success, name).toBe(false);
+    }
+  });
+  it("binds every setup tool to service actions that themselves require setup:write", () => {
+    for (const tool of MCP_TOOLS.filter((tool) => tool.scopes.includes(SETUP_SCOPE)))
+      for (const action of tool.actions)
+        expect(SERVICE_ACTION_REQUIREMENTS[action].scopes, `${tool.name} → ${action}`).toContain(
+          SETUP_SCOPE,
+        );
   });
 });
 

@@ -65,6 +65,7 @@ export const SDK_SCOPES = [
   "templates:read",
   "templates:write",
   "templates:build",
+  "setup:write",
   "sandboxes:read",
   "sandboxes:create",
   "sandboxes:manage",

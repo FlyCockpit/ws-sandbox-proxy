@@ -1,6 +1,7 @@
 import {
   CANCEL_MUTATION_SCOPES,
   SERVICE_ACTION_REQUIREMENTS,
+  SERVICE_SCOPES,
   type ServiceScope,
 } from "./service-scopes";
 
@@ -84,12 +85,29 @@ export function unusableScopes(selected: readonly ServiceScope[]): ServiceScope[
  */
 export const API_KEY_ONLY_SCOPES: readonly ServiceScope[] = ["sandboxes:connect"];
 
-/** True when `scopes` names an API-key-only scope for a non-API credential kind. */
+/**
+ * Scopes only an MCP credential (agent token or OAuth grant) may hold:
+ * `setup:write` lets an agent set up its owner's pools and templates. A kind
+ * `API` key (dashboard SDK key or CLI login) can never hold it.
+ */
+export const MCP_ONLY_SCOPES: readonly ServiceScope[] = ["setup:write"];
+
+/** Every scope a kind `API` key may hold (all but {@link MCP_ONLY_SCOPES}). */
+export const API_KEY_SCOPES: readonly ServiceScope[] = SERVICE_SCOPES.filter(
+  (scope) => !MCP_ONLY_SCOPES.includes(scope),
+);
+
+/**
+ * True when `scopes` names a scope this credential kind can never hold: an
+ * MCP-only scope on a kind `API` key, or an API-key-only scope on an agent
+ * token or OAuth grant.
+ */
 export function scopesUnusableForKind(
   scopes: readonly ServiceScope[],
   kind: "API" | "AGENT_TOKEN" | "OAUTH_GRANT",
 ): boolean {
-  return kind !== "API" && scopes.some((scope) => API_KEY_ONLY_SCOPES.includes(scope));
+  const refused = kind === "API" ? MCP_ONLY_SCOPES : API_KEY_ONLY_SCOPES;
+  return scopes.some((scope) => refused.includes(scope));
 }
 
 export type AllowlistTemplate = {

@@ -154,6 +154,39 @@ export function isBrowserSession(p: Principal): boolean {
   }
 }
 
+/**
+ * Who may set up pools and templates: a browser session (the dashboard), an
+ * MCP credential (agent token or OAuth grant, gated by `setup:write`), or
+ * nobody (`null`: kind API keys and builds). API keys can never hold
+ * `setup:write`; this is the defense in depth behind that mint rule.
+ */
+export function setupActorOf(p: Principal): "browser" | "agent" | null {
+  switch (p.kind) {
+    case "session":
+      return "browser";
+    case "sdkKey":
+      return p.credentialKind === "API" ? null : "agent";
+    case "build":
+      return null;
+    default:
+      return assertNever(p);
+  }
+}
+
+/** The agent credential (agent token or OAuth grant) a setup receipt belongs
+ * to; null for sessions, API keys and builds. */
+export function agentKeyIdOf(p: Principal): string | null {
+  switch (p.kind) {
+    case "sdkKey":
+      return p.credentialKind === "API" ? null : p.keyId;
+    case "session":
+    case "build":
+      return null;
+    default:
+      return assertNever(p);
+  }
+}
+
 /** The browser session to revalidate for credential minting, if present. */
 export function sessionIdOf(p: Principal): string | undefined {
   switch (p.kind) {

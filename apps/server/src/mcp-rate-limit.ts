@@ -17,3 +17,5 @@ export const consumeMcpIpQuota = mcpBudget("ip", 300);
 export const consumeMcpCredentialQuota = mcpBudget("credential", 120);
 export const consumeMcpCreateQuota = mcpBudget("create", 30);
 export const consumeMcpHostCommandQuota = mcpBudget("host-command", 30);
+/** Every tool that needs setup:write (pool and template setup writes), per credential. */
+export const consumeMcpSetupQuota = mcpBudget("setup", 30);

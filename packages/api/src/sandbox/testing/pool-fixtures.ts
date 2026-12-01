@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { PgTestDatabase } from "@wssp/db/testing/pg";
 import { authenticateSdkKeySecret } from "../../lib/sdk-key-access";
-import { SERVICE_SCOPES } from "../../lib/service-scopes";
+import { API_KEY_SCOPES } from "../../lib/sdk-key-rules";
 import { sessionPrincipal } from "../contracts";
 import { createSdkKey } from "../services/sdk-keys";
 import { seedLaunchHost, seedMintSession, seedTemplateRevision } from "./resource-fixtures";
@@ -73,7 +73,7 @@ export function mintPoolKey(
     hostIds: hosts,
     templateRevisionIds: [f.revision.id],
     poolIds: pools,
-    scopes: SERVICE_SCOPES.filter(
+    scopes: API_KEY_SCOPES.filter(
       // An allowlist key can hold neither webhooks:write (all-owned only) nor
       // credentials:use without an allowlisted login.
       (scope) => scope !== "webhooks:write" && scope !== "credentials:use",
@@ -100,7 +100,7 @@ export async function allOwnedPoolKey(f: Awaited<ReturnType<typeof poolFixture>>
     hostIds: [],
     templateRevisionIds: [],
     poolIds: [],
-    scopes: [...SERVICE_SCOPES],
+    scopes: [...API_KEY_SCOPES],
   });
   const principal = await authenticateSdkKeySecret(key.secret);
   if (!principal) throw new Error("Fixture SDK key inactive");

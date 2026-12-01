@@ -112,7 +112,7 @@ const { FakeNodeDaemon, fakeClock } = await import("./fake-node-daemon-harness.j
 const { expectNoTerminalResources } = await import("./terminal-resources-harness.js");
 const { createSdkKey } = await import("../../../../packages/api/src/sandbox/services/sdk-keys");
 const { createHostToken } = await import("../../../../packages/api/src/sandbox/services/hosts");
-const { SERVICE_SCOPES } = await import("@wssp/api/lib/service-scopes");
+const { API_KEY_SCOPES } = await import("@wssp/api/lib/sdk-key-rules");
 const { bindHostImageVerifier, bindHostSandboxProbe } = await import(
   "../../../../packages/api/src/sandbox/host-image-verifier"
 );
@@ -225,7 +225,7 @@ async function fixture(
   const token = await createHostToken(session, { hostId: host.id, name: "daemon" });
   const key = await createSdkKey(session, {
     name: "harness",
-    scopes: [...SERVICE_SCOPES],
+    scopes: [...API_KEY_SCOPES],
     resourceMode: "ALL_OWNED",
     hostIds: [],
     templateRevisionIds: [],
@@ -1659,7 +1659,7 @@ async function sharingFixture(mode: "shared" | "contributed" = "shared", termina
   });
   const key = await createSdkKey(b, {
     name: "B pool only",
-    scopes: SERVICE_SCOPES.filter(
+    scopes: API_KEY_SCOPES.filter(
       // An allowlist key can hold neither webhooks:write (all-owned only) nor
       // credentials:use without an allowlisted login; host scopes need a host grant.
       (scope) =>
@@ -1842,7 +1842,7 @@ describe("S3 A/B foreign-host lifecycle and owner oracle qualification (real Pos
     ).rejects.toMatchObject({ status: 404 });
     const renewed = await createSdkKey(f.b, {
       name: "B restored",
-      scopes: SERVICE_SCOPES.filter(
+      scopes: API_KEY_SCOPES.filter(
         // An allowlist key can hold neither webhooks:write (all-owned only) nor
         // credentials:use without an allowlisted login; host scopes need a host grant.
         (scope) =>
@@ -1867,7 +1867,7 @@ describe("S3 A/B foreign-host lifecycle and owner oracle qualification (real Pos
     // still owns retained work, so use a fresh all-owned key for this restart.
     const all = await createSdkKey(f.b, {
       name: "B restore owner",
-      scopes: [...SERVICE_SCOPES],
+      scopes: [...API_KEY_SCOPES],
       resourceMode: "ALL_OWNED",
       hostIds: [],
       templateRevisionIds: [],
@@ -1994,7 +1994,7 @@ describe("S3 A/B foreign-host lifecycle and owner oracle qualification (real Pos
     const allB = await createSdkKey(f.b, {
       name: "pool owner only",
       resourceMode: "ALL_OWNED",
-      scopes: [...SERVICE_SCOPES],
+      scopes: [...API_KEY_SCOPES],
       hostIds: [],
       templateRevisionIds: [],
     });
@@ -2172,7 +2172,7 @@ describe("S3 A/B foreign-host lifecycle and owner oracle qualification (real Pos
     await expect(
       createSdkKey(f.b, {
         name: "forbidden foreign host",
-        scopes: SERVICE_SCOPES.filter(
+        scopes: API_KEY_SCOPES.filter(
           // An allowlist key can hold neither webhooks:write (all-owned only) nor
           // credentials:use without an allowlisted login; host scopes need a host grant.
           (scope) =>

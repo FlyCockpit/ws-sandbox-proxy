@@ -56,7 +56,7 @@
       },
       "fullAccess": {
         "title": "Acceso completo",
-        "description": "Todo excepto el acceso al host y los shells de la CLI: también plantillas, enlaces de vista previa, webhooks e inicios de sesión de CLI."
+        "description": "Todo excepto el acceso al host, los shells de la CLI y la configuración de grupos: también plantillas, enlaces de vista previa, webhooks e inicios de sesión de CLI."
       },
       "custom": {
         "title": "Personalizado",
@@ -163,6 +163,9 @@
       "read": "Lista definiciones de inicio de sesión, inicios de sesión, cuentas, instancias y sus eventos. Nunca devuelve un valor.",
       "write": "Crea y edita definiciones, inicios de sesión, cuentas e instancias, pausa cuentas y sube valores. Los valores son de solo escritura.",
       "use": "Adjunta y libera inicios de sesión en sandboxes, nómbralos al crear y fíjalos al iniciar. El valor llega al invitado: con commands:execute o files:read esta credencial puede leerlo. Una credencial restringida solo alcanza los inicios de sesión que nombra."
+    },
+    "setup": {
+      "write": "Crear, cambiar y eliminar tus grupos y administrar tus propios hosts en ellos; con templates:write, registrar y retirar plantillas."
     }
   },
   "scopeGroup": {
@@ -175,10 +178,12 @@
     "pools": "Grupos",
     "webhooks": "Webhooks",
     "credentials": "Inicios de sesión de CLI",
-    "connect": "Conexiones de la CLI"
+    "connect": "Conexiones de la CLI",
+    "setup": "Configuración (solo agentes)"
   },
   "scopeGroupHint": {
-    "connect": "Acceso interactivo a shell, exec y reenvío en tus sandboxes como el usuario invitado, sin registro en el diario. No se guarda nada de lo que ejecuta o transfiere, solo cuándo se conectó. Para CI que necesita scp o rsync; si no, déjalo desactivado."
+    "connect": "Acceso interactivo a shell, exec y reenvío en tus sandboxes como el usuario invitado, sin registro en el diario. No se guarda nada de lo que ejecuta o transfiere, solo cuándo se conectó. Para CI que necesita scp o rsync; si no, déjalo desactivado.",
+    "setup": "Permite que un agente configure grupos y plantillas por ti: crear, cambiar y eliminar tus grupos, y agregar, habilitar, deshabilitar o quitar tus propios hosts de ellos. Con templates:write también puede registrar y retirar plantillas. Compartir, invitar e inscribir hosts siguen en tus manos."
   },
   "scopeNeeds": {
     "operations": {
@@ -186,6 +191,9 @@
     },
     "credentials": {
       "use": "Selecciona también sandboxes:manage."
+    },
+    "setup": {
+      "write": "Selecciona también pools:read (agrega hosts:read para administrar los hosts del grupo) o templates:write."
     }
   },
   "title": "Claves de SDK",
@@ -251,6 +259,9 @@
       "read": "Ver inicios de sesión de CLI",
       "write": "Administrar inicios de sesión de CLI",
       "use": "Usar inicios de sesión de CLI en sandboxes"
+    },
+    "setup": {
+      "write": "Configurar grupos y plantillas"
     }
   }
 }

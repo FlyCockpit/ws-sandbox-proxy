@@ -49,7 +49,6 @@ import { translateText } from "@/i18n/translate-text";
 import { agentTokenExpiry, agentTokenExpiryPresets } from "@/lib/agent-token-expiry";
 import {
   type AccessChoice,
-  API_KEY_ONLY_SCOPES,
   accessChoiceFor,
   CREDENTIAL_NAME_MAX,
   type CredentialProblem,
@@ -57,6 +56,7 @@ import {
   credentialsUseRevealsValues,
   DESCRIBED_SCOPE_GROUPS,
   draftProblemField,
+  neverPreselected,
   offeredScopeGroups,
   presetScopes,
   type ResourceMode,
@@ -631,12 +631,10 @@ function GrantEditor({
     ...DEFAULT_DRAFT,
     name: consentName,
     ownSandboxesOnly: mode !== "sdk",
-    // Never preselected: host scopes, and API-key-only scopes outside the SDK key form.
+    // Never preselected: host, API-key-only and MCP-only (`setup:write`) scopes.
     scopes:
       mode === "consent"
-        ? (requestedScopes?.filter(
-            (scope) => !scope.startsWith("hosts:") && !API_KEY_ONLY_SCOPES.includes(scope),
-          ) ?? [])
+        ? (requestedScopes?.filter((scope) => !neverPreselected(scope)) ?? [])
         : DEFAULT_DRAFT.scopes,
   };
   const agentExpiryInvalid = () =>

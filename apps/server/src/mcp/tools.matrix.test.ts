@@ -16,6 +16,7 @@ vi.mock("./tool-dispatch.js", () => ({ dispatchMcpTool: vi.fn() }));
 vi.mock("../mcp-rate-limit.js", () => ({
   consumeMcpCreateQuota: vi.fn(),
   consumeMcpHostCommandQuota: vi.fn(),
+  consumeMcpSetupQuota: vi.fn(),
 }));
 vi.mock("@wssp/env/server", () => ({
   env: { CAPACITY_RETRY_AFTER_SECONDS: 5, BETTER_AUTH_SECRET: "tool-matrix-fixture" },
@@ -60,7 +61,16 @@ const input = {
   edits: [{ oldText: "hello", newText: "world" }],
   waitMs: 0,
   idempotencyKey: "matrix-retry",
+  poolId: "pool",
+  templateId: "template",
+  slug: "matrix",
+  label: "Matrix",
+  imageRef: "debian-12",
+  enabled: true,
 };
+const confirm: Record<string, string> = { pool_delete: "DELETE", template_retire: "RETIRE" };
+/** Host-or-pool targets are exclusive: these tools take the host fixture only. */
+const hostTargeted = new Set(["sandbox_create", "template_create"]);
 describe.each(MCP_TOOLS)("$name authorization matrix", (tool) => {
   it("is listed with exactly its scopes and reaches the service gate", async () => {
     const p = principal(tool.scopes);
@@ -96,13 +106,20 @@ describe.each(MCP_TOOLS)("$name authorization matrix", (tool) => {
       await gate(principal);
       throw new ORPCError("FORBIDDEN");
     });
-    const args = Object.fromEntries(
-      Object.keys(tool.input.shape)
-        .filter((key) => key in input)
-        .map((key) => [key, input[key as keyof typeof input]]),
-    );
+    const args = {
+      ...Object.fromEntries(
+        Object.keys(tool.input.shape)
+          .filter((key) => key in input && !(key === "poolId" && hostTargeted.has(tool.name)))
+          .map((key) => [key, input[key as keyof typeof input]]),
+      ),
+      ...(confirm[tool.name] ? { confirm: confirm[tool.name] } : {}),
+    };
     expect(tool.input.safeParse(args)).toMatchObject({ success: true });
-    const response = await callMcpTool(p, tool.name, args, { dispatch });
+    const response = await callMcpTool(p, tool.name, args, {
+      dispatch,
+      // No prior setup receipt, so the setup-write path reaches the service gate.
+      replay: { findReceipt: async () => null },
+    });
     expect(dispatch).toHaveBeenCalledOnce();
     expect(gate).toHaveResolvedWith({});
     expect(dispatch.mock.calls[0]?.[0]).toBe(p);

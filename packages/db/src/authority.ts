@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
 /** Single control-plane process: changes fence reads BEFORE starting database IO.
  * No database lock is held across socket IO. Tickets are checked synchronously
  * immediately before an effect; a ticket sampled during a change never grants.
@@ -9,14 +11,40 @@ export type AuthorityScope =
   | { ownerId?: string; hostId: string; credentialId?: string }
   | { ownerId?: string; hostId?: string; credentialId: string };
 
-export type CommittedAuthorityScope = { kind: "global" } | ({ kind: "scoped" } & AuthorityScope);
+export type CommittedAuthorityScope = (
+  | { kind: "global" }
+  | ({ kind: "scoped" } & AuthorityScope)
+) & {
+  /**
+   * The request that made the change, when it ran under
+   * {@link withAuthorityOrigin}. Lets a request-lifetime listener tell its own
+   * committed writes from everyone else's; it is never authority.
+   */
+  origin?: object;
+};
+
+const origins = new AsyncLocalStorage<object>();
+
+/**
+ * Runs `work` as `origin`: every authority change it starts (in its async
+ * context) is reported committed with `origin`. Only a request-lifetime
+ * listener that must outlive its own writes (the MCP plane) uses this; the
+ * tickets themselves ignore it.
+ */
+export function withAuthorityOrigin<T>(origin: object, work: () => T): T {
+  return origins.run(origin, work);
+}
+
+function withOrigin<S extends CommittedAuthorityScope>(scope: S, origin: object | undefined): S {
+  return origin === undefined ? scope : { ...scope, origin };
+}
 
 let globalRevision = 0;
 let globalChanging = 0;
 const committedListeners = new Set<(scope: CommittedAuthorityScope) => void>();
-const versions = new Map<string, { revision: number; changing: number }>();
+const versions = new Map<string, VersionState>();
 
-function version(key: string) {
+function version(key: string): VersionState {
   let state = versions.get(key);
   if (!state) {
     state = { revision: 0, changing: 0 };
@@ -55,11 +83,45 @@ function notifyCommitted(scope: CommittedAuthorityScope) {
   });
 }
 
+type VersionState = { revision: number; changing: number };
+
+/** Each live hold's own contribution to the version states it bumped. */
+const holdStates = new WeakMap<AuthorityChangeHold, { states: VersionState[]; settled: boolean }>();
+
+function ownContribution(state: VersionState, exempt: readonly AuthorityChangeHold[]) {
+  let revision = 0;
+  let changing = 0;
+  for (const hold of exempt) {
+    const own = holdStates.get(hold);
+    if (!own) continue;
+    for (const held of own.states) {
+      if (held !== state) continue;
+      // A hold bumps the revision once when taken and once when settled.
+      revision += own.settled ? 2 : 1;
+      if (!own.settled) changing += 1;
+    }
+  }
+  return { revision, changing };
+}
+
+export type AuthorityTicketOptions = {
+  /**
+   * Scoped holds the caller itself took (a request's own write, held across
+   * its transaction). Their marks are discounted, and only theirs: any other
+   * scoped change and every global change still fence the ticket.
+   */
+  exempt?: readonly AuthorityChangeHold[];
+};
+
 /** Every ticket requires an explicit scope and includes the global policy generation. */
-export function authorityTicket(scope: AuthorityScope): () => boolean {
+export function authorityTicket(
+  scope: AuthorityScope,
+  options: AuthorityTicketOptions = {},
+): () => boolean {
   const keys = scopedVersionKeys(scope);
   if (keys.length === 0)
     throw new Error("Authority ticket requires an owner, host, or credential scope.");
+  const exempt = options.exempt ?? [];
   const globalSampled = globalRevision;
   const globalAvailable = globalChanging === 0;
   // Sampling never allocates: tickets name caller-supplied ids, and an entry per
@@ -67,15 +129,25 @@ export function authorityTicket(scope: AuthorityScope): () => boolean {
   // so a key absent at sampling is still current exactly while it stays absent.
   const snapshots = keys.map((key) => {
     const state = versions.get(key);
-    return state
-      ? { key, state, sampled: state.revision, available: state.changing === 0 }
-      : { key, state: undefined, sampled: 0, available: true };
+    if (!state) return { key, state: undefined, sampled: 0, available: true };
+    const own = ownContribution(state, exempt);
+    return {
+      key,
+      state,
+      sampled: state.revision - own.revision,
+      available: state.changing - own.changing === 0,
+    };
   });
   return () => {
     if (!globalAvailable || globalChanging !== 0 || globalRevision !== globalSampled) return false;
     return snapshots.every(({ key, state, sampled, available }) => {
       if (!state) return !versions.has(key);
-      return available && state.changing === 0 && state.revision === sampled;
+      const own = ownContribution(state, exempt);
+      return (
+        available &&
+        state.changing - own.changing === 0 &&
+        state.revision - own.revision === sampled
+      );
     });
   };
 }
@@ -94,6 +166,7 @@ export function onAuthorityCommitted(
 
 /** Invalidates every in-process authority ticket (global policy such as forced 2FA). */
 export async function withGlobalAuthorityChange<T>(change: () => Promise<T>): Promise<T> {
+  const origin = origins.getStore();
   globalRevision += 1;
   globalChanging += 1;
   try {
@@ -101,7 +174,7 @@ export async function withGlobalAuthorityChange<T>(change: () => Promise<T>): Pr
   } finally {
     globalChanging -= 1;
     globalRevision += 1;
-    notifyCommitted({ kind: "global" });
+    notifyCommitted(withOrigin({ kind: "global" }, origin));
   }
 }
 
@@ -128,23 +201,26 @@ export function holdAuthorityChange(scope: AuthorityScope): AuthorityChangeHold 
   if (keys.length === 0) {
     throw new Error("Authority change requires an owner, host, or credential scope.");
   }
+  const origin = origins.getStore();
   const states = keys.map(version);
   for (const state of states) {
     state.revision += 1;
     state.changing += 1;
   }
-  let settled = false;
-  return {
+  const own = { states, settled: false };
+  const hold: AuthorityChangeHold = {
     settle(committed = true) {
-      if (settled) return;
-      settled = true;
+      if (own.settled) return;
+      own.settled = true;
       for (const state of states) {
         state.changing -= 1;
         state.revision += 1;
       }
-      if (committed) notifyCommitted({ kind: "scoped", ...scope });
+      if (committed) notifyCommitted(withOrigin({ kind: "scoped", ...scope }, origin));
     },
   };
+  holdStates.set(hold, own);
+  return hold;
 }
 
 export async function withAuthorityChange<T>(

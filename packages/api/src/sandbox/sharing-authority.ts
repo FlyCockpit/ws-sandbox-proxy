@@ -1,7 +1,7 @@
 import { ORPCError } from "@orpc/server";
 import type { Prisma } from "@wssp/db";
 import { lockOwnerForAdmission } from "@wssp/db/account-deletion";
-import { holdAuthorityChange } from "@wssp/db/authority";
+import { type AuthorityChangeHold, holdAuthorityChange } from "@wssp/db/authority";
 import type { Principal } from "./contracts";
 import { hostNotFound, poolNotFound, sandboxNotFound, sandboxStateConflict } from "./errors";
 import { MAX_ACTIVE_POOL_MEMBERSHIPS } from "./pool-locks";
@@ -58,16 +58,17 @@ export async function lockSharingPrincipals(
 }
 
 /** Hold every affected owner through commit/rollback, including a pool owner
- * who is neither the withdrawing contributor nor the guest creator.
+ * who is neither the withdrawing contributor nor the guest creator. `change`
+ * receives the holds so a credential gate can tell them from other changes.
  */
 export async function withSharingAuthorityChange<T>(
   ids: readonly string[],
-  change: () => Promise<T>,
+  change: (holds: readonly AuthorityChangeHold[]) => Promise<T>,
 ): Promise<T> {
   const holds = [...new Set(ids)].map((ownerId) => holdAuthorityChange({ ownerId }));
   let committed = false;
   try {
-    const result = await change();
+    const result = await change(holds);
     committed = true;
     return result;
   } finally {

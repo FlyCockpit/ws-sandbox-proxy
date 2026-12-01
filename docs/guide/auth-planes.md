@@ -273,8 +273,15 @@ CLI logins of the credential vault, which are tool sign-ins inside sandboxes.)
   revoked. At most ten unrevoked, unexpired tokens (no-expiry and blocked
   tokens included) can be active. Copy its secret once into the
   agent's secret store. OAuth consent shows the client, requested scopes,
-  selected resource grants and **Own sandboxes only**; host scopes start
-  unchecked. Only a person can consent or manage credentials.
+  selected resource grants and **Own sandboxes only**; host scopes and
+  `setup:write` start unchecked. Only a person can consent or manage credentials.
+- `setup:write` is MCP-only: agent tokens and OAuth grants may hold it, API
+  keys (dashboard SDK keys and CLI logins) never can. It is in no preset and
+  never preselected. With `pools:read` (and `hosts:read` for pool members) it
+  lets an agent manage pools the person owns and the person's own hosts in
+  them; with `templates:write` it registers and retires templates. Sharing,
+  invitations, contributions and host enrollment stay with people. See
+  [MCP setup tools](../mcp.md#setting-up-pools-and-templates).
 - MCP tools use the same credential authorization as the native API: stored
   scopes, owner policy, allowlists, custody and creator limits. OAuth access
   token scopes are intersected with the backing grant's stored scopes on

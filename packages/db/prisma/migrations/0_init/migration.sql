@@ -223,6 +223,21 @@ CREATE TABLE "host_file_receipt" (
 );
 
 -- CreateTable
+CREATE TABLE "mcp_setup_receipt" (
+    "id" TEXT NOT NULL,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "expiresAt" TIMESTAMP(3) NOT NULL,
+    "userId" TEXT NOT NULL,
+    "sdkKeyId" TEXT NOT NULL,
+    "tool" TEXT NOT NULL,
+    "idempotencyKeyHash" TEXT NOT NULL,
+    "argsHash" TEXT NOT NULL,
+    "outcome" JSONB NOT NULL,
+
+    CONSTRAINT "mcp_setup_receipt_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
 CREATE TABLE "host_audit_event" (
     "id" TEXT NOT NULL,
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -2330,6 +2345,15 @@ CREATE INDEX "host_file_receipt_userId_idx" ON "host_file_receipt"("userId");
 CREATE UNIQUE INDEX "host_file_receipt_sdkKeyId_idempotencyKey_key" ON "host_file_receipt"("sdkKeyId", "idempotencyKey");
 
 -- CreateIndex
+CREATE INDEX "mcp_setup_receipt_expiresAt_idx" ON "mcp_setup_receipt"("expiresAt");
+
+-- CreateIndex
+CREATE INDEX "mcp_setup_receipt_userId_idx" ON "mcp_setup_receipt"("userId");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "mcp_setup_receipt_sdkKeyId_tool_idempotencyKeyHash_key" ON "mcp_setup_receipt"("sdkKeyId", "tool", "idempotencyKeyHash");
+
+-- CreateIndex
 CREATE UNIQUE INDEX "host_audit_event_commandId_key" ON "host_audit_event"("commandId");
 
 -- CreateIndex
@@ -3285,6 +3309,12 @@ ALTER TABLE "host_file_receipt" ADD CONSTRAINT "host_file_receipt_sandboxHostId_
 
 -- AddForeignKey
 ALTER TABLE "host_file_receipt" ADD CONSTRAINT "host_file_receipt_sdkKeyId_userId_fkey" FOREIGN KEY ("sdkKeyId", "userId") REFERENCES "sdk_key"("id", "userId") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE "mcp_setup_receipt" ADD CONSTRAINT "mcp_setup_receipt_userId_fkey" FOREIGN KEY ("userId") REFERENCES "user"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE "mcp_setup_receipt" ADD CONSTRAINT "mcp_setup_receipt_sdkKeyId_userId_fkey" FOREIGN KEY ("sdkKeyId", "userId") REFERENCES "sdk_key"("id", "userId") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
 ALTER TABLE "session" ADD CONSTRAINT "session_userId_fkey" FOREIGN KEY ("userId") REFERENCES "user"("id") ON DELETE CASCADE ON UPDATE CASCADE;

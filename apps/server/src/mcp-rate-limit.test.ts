@@ -22,6 +22,7 @@ import {
   consumeMcpCredentialQuota,
   consumeMcpHostCommandQuota,
   consumeMcpIpQuota,
+  consumeMcpSetupQuota,
 } from "./mcp-rate-limit";
 
 it("uses separate replica-wide fail-closed IP, credential and spend budgets", () => {
@@ -30,13 +31,15 @@ it("uses separate replica-wide fail-closed IP, credential and spend budgets", ()
     consumeMcpCredentialQuota,
     consumeMcpCreateQuota,
     consumeMcpHostCommandQuota,
-  ]).toHaveLength(4);
+    consumeMcpSetupQuota,
+  ]).toHaveLength(5);
   expect(calls).toEqual(
     expect.arrayContaining([
       expect.objectContaining({ keyPrefix: "mcp:ip", points: 300 }),
       expect.objectContaining({ keyPrefix: "mcp:credential", points: 120 }),
       expect.objectContaining({ keyPrefix: "mcp:create", points: 30 }),
       expect.objectContaining({ keyPrefix: "mcp:host-command", points: 30 }),
+      expect.objectContaining({ keyPrefix: "mcp:setup", points: 30 }),
     ]),
   );
   for (const options of calls)

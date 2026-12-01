@@ -48,7 +48,10 @@ export function mcpError(error: unknown, idempotencyKey?: string) {
     if (isRetryableRefusalCode(code) && extras.retryable === true)
       extras.retryAfterSeconds = env.CAPACITY_RETRY_AFTER_SECONDS;
     if (code === "host.agent_access_off") extras.retryable = false;
-    if (code === "host.node_offline" || code === "TOO_MANY_REQUESTS") {
+    // In-flight idempotent duplicates and fail-closed stores carry their own retry hint.
+    const retryableTransient =
+      (code === "CONFLICT" || code === "SERVICE_UNAVAILABLE") && data.retryable === true;
+    if (code === "host.node_offline" || code === "TOO_MANY_REQUESTS" || retryableTransient) {
       extras.retryable = true;
       extras.retryAfterSeconds =
         typeof data.retryAfterSeconds === "number" &&

@@ -9,6 +9,7 @@ export const SERVICE_SCOPES = [
   "templates:read",
   "templates:write",
   "templates:build",
+  "setup:write",
   "sandboxes:read",
   "sandboxes:create",
   "sandboxes:manage",
@@ -86,8 +87,15 @@ export const SERVICE_ACTIONS = [
   "pools.get",
   "pools.members",
   "pools.capacity",
+  "pools.create",
+  "pools.update",
+  "pools.delete",
+  "pools.addMember",
+  "pools.updateMember",
+  "pools.removeMember",
   "templates.list",
   "templates.create",
+  "templates.registerFromAgent",
   "templates.retire",
   "templates.revisions",
   "templates.availability",
@@ -267,12 +275,23 @@ export const SERVICE_ACTION_REQUIREMENTS: Record<ServiceAction, ActionRequiremen
 
   "hosts.storagePools": { scopes: ["hosts:read"], requiresHost: true },
   "pools.list": { scopes: ["pools:read"] },
+  // Pool setup: the dashboard (sessions) and MCP agents holding setup:write
+  // (an MCP-only scope, so no /v1 route). Owned pools and own hosts only.
+  "pools.create": { scopes: ["pools:read", "setup:write"] },
+  "pools.update": { scopes: ["pools:read", "setup:write"], requiresPool: true },
+  "pools.delete": { scopes: ["pools:read", "setup:write"], requiresPool: true },
+  "pools.addMember": { scopes: ["pools:read", "hosts:read", "setup:write"], requiresPool: true },
+  "pools.updateMember": { scopes: ["pools:read", "hosts:read", "setup:write"], requiresPool: true },
+  "pools.removeMember": { scopes: ["pools:read", "hosts:read", "setup:write"], requiresPool: true },
   "pools.get": { scopes: ["pools:read"], requiresPool: true },
   "pools.members": { scopes: ["pools:read", "hosts:read"], requiresPool: true },
   // Owned-host detail additionally needs hosts:read (checked in the view).
   "pools.capacity": { scopes: ["pools:read"], requiresPool: true },
   "templates.list": { scopes: ["templates:read"] },
   "templates.create": { scopes: ["templates:write"], requiresHost: true },
+  // MCP template_create: templates.create plus setup:write, checked at receipt
+  // admission and under the creating transaction (POST /v1/templates keeps templates.create).
+  "templates.registerFromAgent": { scopes: ["templates:write", "setup:write"], requiresHost: true },
   "templates.revisions": { scopes: ["templates:read"] },
   "templates.availability": { scopes: ["templates:read", "hosts:read"], requiresTemplate: true },
   "templates.append": { scopes: ["templates:write"], requiresHost: true },
@@ -281,7 +300,7 @@ export const SERVICE_ACTION_REQUIREMENTS: Record<ServiceAction, ActionRequiremen
     requiresHost: true,
     requiresTemplate: true,
   },
-  "templates.retire": { scopes: ["templates:write"], requiresTemplate: true },
+  "templates.retire": { scopes: ["templates:write", "setup:write"], requiresTemplate: true },
   // Every template-build entry (accept, read, list, logs, cancel, context
   // upload). The build's own steps are authorized by the build action classes,
   // which re-check this scope on the accepting key.

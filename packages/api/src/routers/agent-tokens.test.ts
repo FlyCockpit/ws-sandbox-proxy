@@ -228,6 +228,16 @@ it("never mints an agent token with sandboxes:connect (CLI shells are kind API o
   expect(db.sdkKey.create).not.toHaveBeenCalled();
 });
 
+it("mints an agent token with setup:write (MCP-only; never on an SDK key)", async () => {
+  const scopes = ["pools:read", "hosts:read", "setup:write"] as const;
+  await client().create({ ...input(), scopes: [...scopes] });
+  expect(db.sdkKey.create).toHaveBeenCalledWith(
+    expect.objectContaining({
+      data: expect.objectContaining({ kind: "AGENT_TOKEN", scopes: [...scopes] }),
+    }),
+  );
+});
+
 it("refuses an agent token when reset deleted the browser session after entry", async () => {
   vi.mocked(db.$transaction).mockImplementation(async (work) =>
     work(

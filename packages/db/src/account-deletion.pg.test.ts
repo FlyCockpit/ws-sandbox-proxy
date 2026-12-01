@@ -321,6 +321,17 @@ async function seedAgentAccess(userId: string) {
   await db.inspect.mcpGrant.create({
     data: { userId, clientId: client.clientId, referenceId: "ref", sdkKeyId: backing.id },
   });
+  await db.inspect.mcpSetupReceipt.create({
+    data: {
+      userId,
+      sdkKeyId: backing.id,
+      tool: "pool_create",
+      idempotencyKeyHash: "k".repeat(64),
+      argsHash: "a".repeat(64),
+      outcome: { poolId: "pool" },
+      expiresAt: new Date(Date.now() + 60_000),
+    },
+  });
 }
 
 async function seedEveryReceipt(userId: string) {

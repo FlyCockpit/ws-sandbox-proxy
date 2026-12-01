@@ -183,6 +183,19 @@ describe("sdkKeysRouter", () => {
     ).rejects.toSatisfy((error: ORPCError) => error.code === "FORBIDDEN");
   });
 
+  it("never mints an SDK key with setup:write (an MCP-only scope)", async () => {
+    await expect(
+      client().create({
+        name: "setup",
+        scopes: ["pools:read", "hosts:read", "setup:write"],
+        resourceMode: "ALL_OWNED",
+        hostIds: [],
+        templateRevisionIds: [],
+      }),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST", data: { code: "sdk_key.unusable_scopes" } });
+    expect(db.sdkKey.create).not.toHaveBeenCalled();
+  });
+
   it("hides another user's key on revoke", async () => {
     db.sdkKey.findFirst.mockResolvedValue(null);
     db.sdkKey.updateMany.mockResolvedValue({ count: 0 });

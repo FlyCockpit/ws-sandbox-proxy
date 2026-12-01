@@ -235,6 +235,8 @@ it("serves stateless 2025-06-18 initialize, initialized notification, tools/list
       "host_command_run",
       expect.objectContaining({ hostId: "host", script: "true", idempotencyKey: "legacy-retry" }),
       expect.any(AbortSignal),
+      // Only setup writes carry a receipt request.
+      undefined,
     );
 
     // Hidden vs unknown tools remain indistinguishable on the legacy leg.

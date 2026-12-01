@@ -33,7 +33,8 @@ const { mutationOperationReceipt, probeSandboxReceipt } = await import("./sdk-mu
 const { bindHostSandboxProbe } = await import("./host-image-verifier");
 const { deleteHost } = await import("./services/hosts");
 const { withAuthorityChange } = await import("@wssp/db/authority");
-const { SERVICE_SCOPES } = await import("../lib/service-scopes");
+// A kind API key row: never an MCP-only scope (setup:write).
+const { API_KEY_SCOPES } = await import("../lib/sdk-key-rules");
 afterAll(() => db.close());
 afterEach(() => vi.restoreAllMocks());
 
@@ -80,7 +81,7 @@ async function fixture() {
         name: "key",
         lookupPrefix: randomUUID(),
         secretDigest: randomUUID(),
-        scopes: [...SERVICE_SCOPES],
+        scopes: [...API_KEY_SCOPES],
         resourceMode: mode,
         ...(mode === "ALLOWLIST"
           ? {

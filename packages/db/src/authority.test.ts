@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   authorityTicket,
+  holdAuthorityChange,
   onAuthorityCommitted,
   trackedAuthorityKeyCount,
   withAuthorityChange,
+  withAuthorityOrigin,
   withGlobalAuthorityChange,
 } from "./authority";
 
@@ -52,6 +54,54 @@ it("scopes revocation to matching identities while account changes invalidate al
   });
   await withAuthorityChange({ credentialId: "key-a" }, async () => {
     expect(foreign()).toBe(false);
+  });
+});
+
+describe("exempting the caller's own hold", () => {
+  it("discounts only the exempt hold: other scoped holds and global changes still fence", async () => {
+    const own = holdAuthorityChange({ ownerId: "exempt-owner" });
+    const ticket = authorityTicket(
+      { ownerId: "exempt-owner", credentialId: "exempt-key" },
+      { exempt: [own] },
+    );
+    expect(ticket()).toBe(true);
+    expect(authorityTicket({ ownerId: "exempt-owner" })()).toBe(false);
+
+    // Another request's hold on the same owner key fences, during and after.
+    const other = holdAuthorityChange({ ownerId: "exempt-owner" });
+    expect(ticket()).toBe(false);
+    other.settle();
+    expect(ticket()).toBe(false);
+
+    // A ticket sampled while another hold is open never grants.
+    const second = holdAuthorityChange({ ownerId: "exempt-owner" });
+    const sampledDuring = authorityTicket({ ownerId: "exempt-owner" }, { exempt: [own] });
+    second.settle();
+    expect(sampledDuring()).toBe(false);
+
+    // A global change in progress fences a ticket sampled before or during it.
+    const beforeGlobal = authorityTicket({ ownerId: "exempt-owner" }, { exempt: [own] });
+    expect(beforeGlobal()).toBe(true);
+    await withGlobalAuthorityChange(async () => {
+      expect(beforeGlobal()).toBe(false);
+      expect(authorityTicket({ ownerId: "exempt-owner" }, { exempt: [own] })()).toBe(false);
+    });
+    expect(beforeGlobal()).toBe(false);
+
+    // A credential change fences too.
+    const beforeRevoke = authorityTicket(
+      { ownerId: "exempt-owner", credentialId: "exempt-key" },
+      { exempt: [own] },
+    );
+    await withAuthorityChange({ credentialId: "exempt-key" }, async () => {
+      expect(beforeRevoke()).toBe(false);
+    });
+
+    // The exempt hold settling (its own commit) does not fence it.
+    const beforeSettle = authorityTicket({ ownerId: "exempt-owner" }, { exempt: [own] });
+    own.settle();
+    expect(beforeSettle()).toBe(true);
+    expect(authorityTicket({ ownerId: "exempt-owner" })()).toBe(true);
   });
 });
 
@@ -129,5 +179,29 @@ it("rolled-back terminal host change releases its hold without a committed lifec
   await new Promise<void>((resolve) => queueMicrotask(resolve));
   expect(seen).toEqual([]);
   expect(authorityTicket({ ownerId: "rollback-owner", hostId: "rollback-host" })()).toBe(true);
+  off();
+});
+
+it("a change started under withAuthorityOrigin reports its origin; other changes carry none", async () => {
+  const seen: unknown[] = [];
+  const off = onAuthorityCommitted((scope) => seen.push(scope));
+  const origin = {};
+  const stale = authorityTicket({ ownerId: "origin-owner" });
+  await withAuthorityOrigin(origin, async () => {
+    await Promise.resolve();
+    await withAuthorityChange({ ownerId: "origin-owner" }, async () => undefined);
+    await withGlobalAuthorityChange(async () => undefined);
+  });
+  await withAuthorityChange({ ownerId: "origin-owner" }, async () => undefined);
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+  expect(seen).toEqual([
+    { kind: "scoped", ownerId: "origin-owner", origin },
+    { kind: "global", origin },
+    { kind: "scoped", ownerId: "origin-owner" },
+  ]);
+  expect((seen[0] as { origin: object }).origin).toBe(origin);
+  expect(seen[2]).not.toHaveProperty("origin");
+  // The origin never changes ticket semantics: the request's own change invalidates too.
+  expect(stale()).toBe(false);
   off();
 });

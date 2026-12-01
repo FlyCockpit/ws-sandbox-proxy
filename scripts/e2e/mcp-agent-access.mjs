@@ -14,7 +14,11 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import pg from "pg";
 
 const root = resolve(import.meta.dirname, "../..");
-const project = "rp5-fuwssp-e2e";
+// Override for a parallel checkout; still an owned rp5-* compose project.
+const project = process.env.WSSP_E2E_PROJECT ?? "rp5-fuwssp-e2e";
+if (!/^rp5-[a-z0-9-]+$/.test(project)) throw new Error("WSSP_E2E_PROJECT must be rp5-<name>");
+// A prebuilt CLI binary (same tree) skips the local cargo build.
+const wsspBin = process.env.WSSP_E2E_BIN ?? resolve(root, "target/debug/wssp");
 const temporary = await mkdtemp(resolve(tmpdir(), `${project}-`));
 const children = [];
 const userUnits = new Set();
@@ -204,6 +208,15 @@ async function mcp(token) {
   await client.connect(
     new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
       requestInit: { headers: { authorization: `Bearer ${token}` } },
+      // The SDK's transport error drops the status; keep it for diagnosis.
+      fetch: async (url, init) => {
+        const response = await fetch(url, init);
+        if (response.status >= 400)
+          console.error(
+            `mcp HTTP ${response.status} ${(await response.clone().text()).slice(0, 300)}`,
+          );
+        return response;
+      },
     }),
   );
   return client;
@@ -211,7 +224,9 @@ async function mcp(token) {
 async function call(client, name, args = {}) {
   const result = await client.callTool({ name, arguments: args });
   if (result.isError)
-    throw new Error(`${name}: ${result.structuredContent?.error?.code ?? "tool_error"}`);
+    throw new Error(
+      `${name}: ${result.structuredContent?.error?.code ?? JSON.stringify(result.content).slice(0, 300)}`,
+    );
   return result.structuredContent.result;
 }
 function cleanup() {
@@ -286,7 +301,9 @@ try {
     // A project-specific read prevents adopting or tearing down another run.
     await run("project-unused", "sh", [
       "-c",
-      'test -z "$(docker compose -p rp5-fuwssp-e2e -f docker-compose.dev.yml ps -aq)"',
+      'test -z "$(docker compose -p "$1" -f docker-compose.dev.yml ps -aq)"',
+      "sh",
+      project,
     ]);
     composeStarted = true;
     await run("compose-up", "docker", [
@@ -309,7 +326,7 @@ try {
     a = await signup("A");
     b = await signup("B");
   });
-  let hostA, hostB, daemonAEnv, daemonBEnv, template, tokenA, tokenB, clientA, clientB;
+  let hostA, hostB, daemonAEnv, daemonBEnv, template, tokenA, tokenB, clientA, clientB, sharedPool;
   const maskSecret = secret();
   const nodeEnv = async (label, token) => {
     const config = resolve(temporary, label, "config"),
@@ -350,7 +367,7 @@ try {
           "--",
           "script",
           "-qec",
-          [resolve(root, "target/debug/wssp"), "host", "config", ...args]
+          [wsspBin, "host", "config", ...args]
             .map((x) => "'" + x.replaceAll("'", "'\\''") + "'")
             .join(" "),
           "/dev/null",
@@ -358,16 +375,11 @@ try {
         nodeEnvironment,
         "on\n",
       );
-    } else
-      await run(
-        label,
-        resolve(root, "target/debug/wssp"),
-        ["host", "config", ...args],
-        nodeEnvironment,
-      );
+    } else await run(label, wsspBin, ["host", "config", ...args], nodeEnvironment);
   };
   await stage("two enrolled fake-runtime daemons / shared pool", async () => {
-    await run("cargo-build", "cargo", ["build", "-p", "wssp", "--bin", "wssp", "--locked"]);
+    if (!process.env.WSSP_E2E_BIN)
+      await run("cargo-build", "cargo", ["build", "-p", "wssp", "--bin", "wssp", "--locked"]);
     hostA = await a.rpc("sandboxHosts/createHost", { slug: "node-a", label: "Node A" });
     hostB = await b.rpc("sandboxHosts/createHost", { slug: "node-b", label: "Node B" });
     const enrollmentA = await a.rpc("sandboxHosts/createHostToken", {
@@ -386,7 +398,7 @@ try {
     ])
       await start(
         label,
-        resolve(root, "target/debug/wssp"),
+        wsspBin,
         [
           "host",
           "run",
@@ -410,6 +422,7 @@ try {
       "B connected",
     );
     const pool = await b.rpc("sandboxPools/create", { slug: "shared", label: "Shared" });
+    sharedPool = pool;
     await b.rpc("sandboxPools/grantShare", {
       poolId: pool.id,
       email: a.email,
@@ -449,6 +462,18 @@ try {
     host_file_list: ["hosts:files"],
     host_file_write: ["hosts:files"],
     host_file_edit: ["hosts:files"],
+    pool_list: ["pools:read"],
+    pool_get: ["pools:read"],
+    pool_create: ["pools:read", "setup:write"],
+    pool_update: ["pools:read", "setup:write"],
+    pool_delete: ["pools:read", "setup:write"],
+    pool_host_add: ["pools:read", "hosts:read", "setup:write"],
+    pool_host_update: ["pools:read", "hosts:read", "setup:write"],
+    pool_host_remove: ["pools:read", "hosts:read", "setup:write"],
+    template_list: ["templates:read"],
+    template_get: ["templates:read"],
+    template_create: ["templates:write", "setup:write"],
+    template_retire: ["templates:write", "setup:write"],
   };
   const allScopes = [
     "hosts:read",
@@ -727,6 +752,280 @@ try {
       assert.ok(["FORBIDDEN", "host.not_owned"].includes(r.structuredContent.error.code));
     }
   });
+  await stage("MCP setup:write / own pool + own host / pooled sandbox / cleanup", async () => {
+    const setupWriteTools = Object.entries(toolScopes)
+      .filter(([, required]) => required.includes("setup:write"))
+      .map(([name]) => name);
+    const newKey = () => randomBytes(16).toString("hex");
+    // Existing full-scope tokens hold no setup:write: every setup write is
+    // hidden, and calling one answers exactly like an unknown tool.
+    const fullNames = (await clientA.listTools()).tools.map((t) => t.name);
+    for (const name of setupWriteTools) assert.ok(!fullNames.includes(name), name);
+    for (const name of ["pool_create", "template_retire"])
+      await assert.rejects(
+        clientA.callTool({ name, arguments: { slug: "nope", label: "Nope" } }),
+        new RegExp(`Tool ${name} not found`),
+      );
+    // API keys (dashboard SDK keys) can never hold the MCP-only scope.
+    await assert.rejects(
+      a.rpc("sdkKeys/create", {
+        name: "nope",
+        scopes: ["pools:read", "setup:write"],
+        resourceMode: "ALL_OWNED",
+      }),
+      /sdk_key\.unusable_scopes/,
+    );
+    const setupScopes = [
+      "pools:read",
+      "hosts:read",
+      "setup:write",
+      "templates:read",
+      "templates:write",
+      "sandboxes:read",
+      "sandboxes:create",
+      "sandboxes:destroy",
+      "commands:execute",
+      "commands:read",
+      "operations:read",
+    ];
+    const mint = (p, name, extra = {}) =>
+      p.rpc("agentTokens/create", {
+        name,
+        scopes: setupScopes,
+        resourceMode: "ALL_OWNED",
+        ownSandboxesOnly: true,
+        expiresAt: new Date(Date.now() + 86400000).toISOString(),
+        ...extra,
+      });
+    const agentA = await mcp((await mint(a, "Setup agent A")).secret);
+    const agentB = await mcp((await mint(b, "Setup agent B")).secret);
+    await checkTools(agentA, setupScopes);
+    const errorOf = async (client, name, args) => {
+      const r = await client.callTool({ name, arguments: args });
+      assert.equal(r.isError, true, name);
+      // Each call echoes its own generated idempotency key; compare the rest.
+      const { idempotencyKey: _key, ...error } = r.structuredContent.error;
+      return JSON.stringify(error);
+    };
+    // The reply shape of a setup write: the /v1 pool (possibly under `pool`) or its id.
+    const poolIdOf = (result) => result.pool?.id ?? result.poolId ?? result.id;
+    // A credential limited to selected pools cannot create pools.
+    const selected = await mcp(
+      (
+        await mint(a, "Setup agent A (selected pools)", {
+          poolMode: "SELECTED",
+          poolIds: [sharedPool.id],
+        })
+      ).secret,
+    );
+    assert.match(
+      await errorOf(selected, "pool_create", {
+        slug: "selected-nope",
+        label: "Nope",
+        idempotencyKey: newKey(),
+      }),
+      /FORBIDDEN/,
+    );
+    const hosts = await call(agentA, "host_list");
+    assert.ok(hosts.items.some((h) => h.id === hostA.id));
+    // Same key + same arguments replays; same key + other arguments conflicts.
+    const key = newKey();
+    const createArgs = { slug: "agent-pool", label: "Agent pool", idempotencyKey: key };
+    const poolId = poolIdOf(await call(agentA, "pool_create", createArgs));
+    assert.ok(poolId);
+    const replay = await call(agentA, "pool_create", createArgs);
+    assert.equal(replay.replayed, true);
+    assert.equal(poolIdOf(replay), poolId);
+    assert.match(
+      await errorOf(agentA, "pool_create", { ...createArgs, label: "Changed" }),
+      /idempotency_conflict/,
+    );
+    await call(agentA, "pool_update", {
+      poolId,
+      slug: "agent-pool",
+      label: "Agent pool 2",
+      idempotencyKey: newKey(),
+    });
+    await call(agentA, "pool_host_add", { poolId, hostId: hostA.id, idempotencyKey: newKey() });
+    const member = async () =>
+      (await call(agentA, "pool_get", { poolId })).members.items.find((m) => m.hostId === hostA.id);
+    const detail = await call(agentA, "pool_get", { poolId });
+    assert.equal(detail.label, "Agent pool 2");
+    assert.equal((await member())?.enabled, true);
+    // Other owners' pools and hosts answer exactly like nonexistent ones.
+    const missingPool = `${poolId.slice(0, -6)}zzzzzz`;
+    const missingHost = `${hostA.id.slice(0, -6)}zzzzzz`;
+    for (const [name, args] of [
+      ["pool_get", {}],
+      ["pool_update", { slug: "taken", label: "Taken" }],
+      ["pool_delete", { confirm: "DELETE" }],
+      ["pool_host_add", { hostId: hostB.id }],
+      ["pool_host_update", { hostId: hostB.id, enabled: false }],
+      ["pool_host_remove", { hostId: hostB.id }],
+    ])
+      assert.equal(
+        await errorOf(agentB, name, { poolId, ...args }),
+        await errorOf(agentB, name, { poolId: missingPool, ...args }),
+        name,
+      );
+    const poolB = poolIdOf(
+      await call(agentB, "pool_create", {
+        slug: "b-pool",
+        label: "B pool",
+        idempotencyKey: newKey(),
+      }),
+    );
+    assert.equal(
+      await errorOf(agentB, "pool_host_add", { poolId: poolB, hostId: hostA.id }),
+      await errorOf(agentB, "pool_host_add", { poolId: poolB, hostId: missingHost }),
+    );
+    // A may use B's shared pool, but cannot manage it.
+    for (const [name, args] of [
+      ["pool_update", { slug: "mine", label: "Mine" }],
+      ["pool_delete", { confirm: "DELETE" }],
+      ["pool_host_update", { hostId: hostA.id, enabled: false }],
+    ])
+      assert.equal(
+        await errorOf(agentA, name, { poolId: sharedPool.id, ...args }),
+        await errorOf(agentA, name, { poolId: missingPool, ...args }),
+        name,
+      );
+    // B owns the shared pool but cannot touch A's contributed host through MCP.
+    for (const [name, args] of [
+      ["pool_host_update", { enabled: false }],
+      ["pool_host_remove", {}],
+    ])
+      assert.equal(
+        await errorOf(agentB, name, { poolId: sharedPool.id, hostId: hostA.id, ...args }),
+        await errorOf(agentB, name, { poolId: sharedPool.id, hostId: missingHost, ...args }),
+        name,
+      );
+    await call(agentB, "pool_delete", { poolId: poolB, confirm: "DELETE" });
+    // A template registered by the agent, then a sandbox in the agent's pool.
+    await call(agentA, "template_create", {
+      hostId: hostA.id,
+      slug: "agent-fake",
+      label: "Agent fake",
+      imageRef: "fake:base",
+      idempotencyKey: newKey(),
+    });
+    const agentTemplate = await until(async () => {
+      const page = await call(agentA, "template_list", { limit: 100 });
+      return page.items.find((t) => t.slug === "agent-fake");
+    }, "template registered");
+    const templateDetail = await call(agentA, "template_get", { templateId: agentTemplate.id });
+    assert.equal(templateDetail.slug, "agent-fake");
+    const created = await call(agentA, "sandbox_create", {
+      poolId,
+      template: `revision/${template.firstRevisionId}`,
+      egress: { mode: "allowlist", domains: [], cidrs: [] },
+      guestSudo: false,
+    });
+    const operation = await until(async () => {
+      const r = await a.rpc("sandboxes/getOperation", { operationId: created.operationId });
+      return r.state === "SUCCEEDED" ? r : false;
+    }, "pooled sandbox create");
+    const id = operation.sandboxId;
+    const ready = await call(agentA, "sandbox_wait_ready", { id, waitMs: 60000 });
+    assert.equal(ready.state, "READY");
+    const command = await call(agentA, "command_run", {
+      id,
+      script: "printf pool-e2e",
+      waitMs: 60000,
+    });
+    assert.equal(command.complete, true);
+    assert.equal(command.result.result.exitCode, 0);
+    const destroyed = await call(agentA, "sandbox_destroy", { id });
+    await until(
+      async () =>
+        (await a.rpc("sandboxes/getOperation", { operationId: destroyed.operationId })).state ===
+        "SUCCEEDED",
+      "pooled sandbox destroy",
+    );
+    await call(agentA, "template_retire", {
+      templateId: agentTemplate.id,
+      confirm: "RETIRE",
+      idempotencyKey: newKey(),
+    });
+    await call(agentA, "pool_host_update", {
+      poolId,
+      hostId: hostA.id,
+      enabled: false,
+      idempotencyKey: newKey(),
+    });
+    assert.equal((await member())?.enabled, false);
+    await call(agentA, "pool_host_remove", { poolId, hostId: hostA.id, idempotencyKey: newKey() });
+    assert.equal(await member(), undefined);
+    const deleteArgs = { poolId, confirm: "DELETE", idempotencyKey: newKey() };
+    await call(agentA, "pool_delete", deleteArgs);
+    // A replayed delete answers from the recorded outcome, not a second delete.
+    assert.equal((await call(agentA, "pool_delete", deleteArgs)).replayed, true);
+    assert.equal(
+      await errorOf(agentA, "pool_get", { poolId }),
+      await errorOf(agentA, "pool_get", { poolId: missingPool }),
+    );
+    console.log(`setup-e2e pool=${poolId} sandbox=${id} template=${agentTemplate.id}`);
+  });
+  if (process.env.WSSP_E2E_HOLD_DIR)
+    await stage("hold: pending OAuth consent requesting setup:write", async () => {
+      const dir = process.env.WSSP_E2E_HOLD_DIR;
+      const requested = [
+        "pools:read",
+        "hosts:read",
+        "setup:write",
+        "sandboxes:read",
+        "offline_access",
+      ];
+      const callback = `${origin}/e2e-callback`;
+      const registered = await person().auth("oauth2/register", {
+        client_name: "Setup agent (e2e)",
+        application_type: "native",
+        resources: [`${origin}/mcp`],
+        redirect_uris: [callback],
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        scope: requested.join(" "),
+      });
+      const query = new URLSearchParams({
+        response_type: "code",
+        client_id: registered.client_id,
+        redirect_uri: callback,
+        scope: requested.join(" "),
+        resource: `${origin}/mcp`,
+        code_challenge_method: "S256",
+        code_challenge: createHash("sha256").update(secret()).digest("base64url"),
+        state: secret(),
+      });
+      const consentUrls = [];
+      for (const lang of ["en-US", "es-MX"]) {
+        const authorization = await a.request(`/api/auth/oauth2/authorize?${query}`, undefined, {
+          method: "GET",
+        });
+        const location =
+          authorization.status === 302
+            ? authorization.headers.get("location")
+            : (await authorization.json()).url;
+        const url = new URL(location, origin);
+        url.pathname = url.pathname.replace(/^\/en-US\//, `/${lang}/`);
+        consentUrls.push(url.toString());
+      }
+      const file = await open(resolve(dir, "consent.json"), "w", 0o600);
+      await file.writeFile(
+        JSON.stringify({ origin, consentUrls, cookies: Object.fromEntries(a.cookies) }),
+      );
+      await file.close();
+      console.log(`HOLD ${dir}/consent.json; create ${dir}/release to continue`);
+      await until(
+        async () =>
+          (await open(resolve(dir, "release"), "r").then(
+            (f) => f.close(),
+            () => false,
+          )) !== false,
+        "hold release",
+        45 * 60 * 1000,
+      );
+    });
 } catch (error) {
   failure = error;
   rows.push([activeStage, "FAIL"]);

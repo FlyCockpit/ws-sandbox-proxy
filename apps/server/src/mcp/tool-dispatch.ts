@@ -5,6 +5,7 @@ import type { ServicePrincipal } from "@wssp/api/lib/sdk-key-access";
 import { MCP_TOOLS, type McpToolName } from "@wssp/api/mcp/tool-contracts";
 import {
   createSandboxInput,
+  createTemplateInput,
   killSandboxInput,
   listDirInput,
   readFileInput,
@@ -15,15 +16,29 @@ import {
 import { getOperationResult } from "@wssp/api/sandbox/operation-results";
 import { withOperationWait } from "@wssp/api/sandbox/operation-waiters";
 import {
+  addPoolMemberInput,
+  createPoolInput,
+  poolIdInput,
+  poolMemberInput,
+  updatePoolInput,
+  updatePoolMemberInput,
+} from "@wssp/api/sandbox/pool-input";
+import {
   cancelOperationReceipt,
   mutationOperationReceipt,
+  registerTemplateFromAgentReceipt,
   writeStdinReceipt,
 } from "@wssp/api/sandbox/sdk-mutations";
 import {
   sdkGetOperation,
+  sdkGetPool,
   sdkGetSandbox,
   sdkListHosts,
+  sdkListPoolMembers,
+  sdkListPools,
   sdkListSandboxes,
+  sdkListTemplateRevisions,
+  sdkListTemplates,
   toHostDto,
 } from "@wssp/api/sandbox/sdk-reads";
 import {
@@ -40,6 +55,14 @@ import {
 import { queueHostCommand } from "@wssp/api/sandbox/services/host-queued";
 import { getHost } from "@wssp/api/sandbox/services/hosts";
 import {
+  addPoolMember,
+  createPool,
+  deletePool,
+  removePoolMember,
+  updatePool,
+  updatePoolMember,
+} from "@wssp/api/sandbox/services/pools";
+import {
   createSandbox,
   getCommandOutput,
   killSandbox,
@@ -48,6 +71,8 @@ import {
   runCommand,
   stopSandbox,
 } from "@wssp/api/sandbox/services/sandboxes";
+import { getTemplate, retireTemplate } from "@wssp/api/sandbox/services/templates";
+import type { SetupReceiptRequest } from "@wssp/api/sandbox/setup-receipts";
 import { updateSandboxTunnelPorts } from "@wssp/api/sandbox/tunnels/service";
 import { operationOutcome, updateTunnelPortsBodySchema } from "@wssp/sandbox-contracts";
 import type { z } from "zod";
@@ -100,12 +125,18 @@ async function waitOperation(
     ready: (operation) => operationOutcome(operation.state) !== "pending",
   });
 }
-/** All branches call the same credential services as native HTTP; never a session router. */
+/**
+ * All branches call the same credential services as native HTTP; never a session router.
+ * Setup writes (pool_create … template_retire) return only the ids they touched
+ * and record `receipt` (from `setup-replay.ts`) inside their own transaction;
+ * `setup-replay.ts` renders the reply from a fresh read.
+ */
 export async function dispatchMcpTool(
   p: ServicePrincipal,
   name: McpToolName,
   raw: unknown,
   signal?: AbortSignal,
+  receipt?: SetupReceiptRequest,
 ): Promise<unknown> {
   if (signal?.aborted) throw new ORPCError("BAD_REQUEST");
   switch (name) {
@@ -279,5 +310,81 @@ export async function dispatchMcpTool(
       return writeHostFile(p, parse(name, raw));
     case "host_file_edit":
       return editHostFile(p, parse(name, raw));
+    case "pool_list":
+      return sdkListPools(p, parse(name, raw));
+    case "pool_get": {
+      const { poolId } = parse(name, raw);
+      const pool = await sdkGetPool(p, poolId);
+      // Member hosts are a hosts:read disclosure, exactly as on /v1.
+      if (!p.scopes.has("hosts:read")) return pool;
+      return { ...pool, members: await sdkListPoolMembers(p, poolId, { limit: 100 }) };
+    }
+    case "pool_create": {
+      const { idempotencyKey: _key, ...i } = parse(name, raw);
+      const created = await createPool(p, createPoolInput.parse(i), { receipt });
+      return { poolId: created.id };
+    }
+    case "pool_update": {
+      const { idempotencyKey: _key, poolId, ...i } = parse(name, raw);
+      await updatePool(p, updatePoolInput.parse({ ...i, id: poolId }), { receipt });
+      return { poolId };
+    }
+    case "pool_delete": {
+      const { poolId } = parse(name, raw);
+      await deletePool(p, poolIdInput.parse({ id: poolId }), { receipt });
+      return { poolId };
+    }
+    case "pool_host_add": {
+      const { poolId, hostId, enabled } = parse(name, raw);
+      await addPoolMember(p, addPoolMemberInput.parse({ poolId, sandboxHostId: hostId, enabled }), {
+        receipt,
+      });
+      return { poolId, hostId, enabled };
+    }
+    case "pool_host_update": {
+      const { poolId, hostId, enabled } = parse(name, raw);
+      await updatePoolMember(
+        p,
+        updatePoolMemberInput.parse({ poolId, sandboxHostId: hostId, enabled }),
+        { receipt },
+      );
+      return { poolId, hostId, enabled };
+    }
+    case "pool_host_remove": {
+      const { poolId, hostId } = parse(name, raw);
+      await removePoolMember(p, poolMemberInput.parse({ poolId, sandboxHostId: hostId }), {
+        receipt,
+      });
+      return { poolId, hostId };
+    }
+    case "template_list":
+      return sdkListTemplates(p, parse(name, raw));
+    case "template_get": {
+      const { templateId } = parse(name, raw);
+      const template = await getTemplate(p, { id: templateId });
+      return {
+        id: template.id,
+        slug: template.slug,
+        label: template.label,
+        archivedAt: template.archivedAt?.toISOString() ?? null,
+        createdAt: template.createdAt.toISOString(),
+        updatedAt: template.updatedAt.toISOString(),
+        revisions: await sdkListTemplateRevisions(p, { templateId, limit: 50 }),
+      };
+    }
+    case "template_create": {
+      const { idempotencyKey, ...i } = parse(name, raw);
+      // The native receipt is the idempotency record, as POST /v1/templates, but
+      // admission, replay and the creating transaction also require setup:write.
+      return registerTemplateFromAgentReceipt(p, {
+        ...createTemplateInput.parse(i),
+        idempotencyKey: idempotencyKey!,
+      });
+    }
+    case "template_retire": {
+      const { templateId } = parse(name, raw);
+      await retireTemplate(p, { id: templateId }, { receipt });
+      return { templateId };
+    }
   }
 }

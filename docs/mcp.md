@@ -54,10 +54,18 @@ Registration config defaults are `sandboxes:read hosts:read offline_access`;
 registered clients may request every supported service scope. Authorization
 requests must explicitly name a nonempty scope and the MCP resource.
 
+`setup:write` is MCP-only: agent tokens and OAuth grants may hold it, SDK keys
+and CLI logins never can (minting one is refused as
+`sdk_key.unusable_scopes`). It is in no access preset, is never in the
+registration defaults, and is never preselected on the consent page, even when
+the client requests it; a person ticks it deliberately. Tokens and grants that
+existed before it was added do not hold it and gain no new write tools. See
+[Setting up pools and templates](#setting-up-pools-and-templates).
+
 The consent page is `/{lang}/mcp-consent`, with login handoff through
 `/{lang}/mcp-login`. A person chooses a subset of the client's requested scopes,
 resource and pool modes, host/template/pool/login allowlists, and
-`ownSandboxesOnly` (default `true`). Host execute/file scopes should start
+`ownSandboxesOnly` (default `true`). Host scopes and `setup:write` start
 unchecked. An OAuth grant is backed by an `OAUTH_GRANT` credential with no secret.
 Every MCP request reloads the grant and intersects stored scopes with token
 scopes. Revocation invalidates access immediately and deletes that user's access
@@ -101,11 +109,13 @@ check.
 
 ## Tools and results
 
-The [generated coverage table](mcp-tool-coverage.md) lists all 24 tools, their
+The [generated coverage table](mcp-tool-coverage.md) lists all 37 tools, their
 required scopes, their service actions, and every action without an MCP tool.
-Groups cover sandbox list/get/wait/create/stop/destroy, command
-run/start/output/stdin/cancel, guest file read/list/write, owned host list/get,
-host command run/get/cancel/queue, and host file read/list/write/edit.
+Groups cover sandbox list/get/wait/create/stop/destroy and preview-tunnel ports,
+command run/start/output/stdin/cancel, guest file read/list/write, owned host
+list/get, host command run/get/cancel/queue, host file read/list/write/edit,
+pool list/get/create/update/delete and pool host add/update/remove, and
+template list/get/create/retire.
 A tool is listed only when every required scope is present. Calling a hidden
 tool has the same `Tool <name> not found` response as an unknown tool. The same
 sandbox, command and file actions from a shell: [docs/guide/cli.md](guide/cli.md).
@@ -145,6 +155,71 @@ permission failures require a person or operator decision; they should not be
 retried blindly. Retryable capacity failures include the deployment's
 `CAPACITY_RETRY_AFTER_SECONDS`; nonretryable failures omit retry delays.
 
+## Setting up pools and templates
+
+With `setup:write` an agent can set up pools and templates for its person, like
+the dashboard **Pools** page:
+
+| Tool               | Required scopes                           | Does                                                                             |
+| ------------------ | ----------------------------------------- | -------------------------------------------------------------------------------- |
+| `pool_list`        | `pools:read`                              | Pools the credential may use (the `/v1` pool shape)                              |
+| `pool_get`         | `pools:read`                              | One pool; with `hosts:read` also its first 100 members                           |
+| `pool_create`      | `pools:read`, `setup:write`               | Create a pool (slug, label, optional `maxLeaseMs`)                               |
+| `pool_update`      | `pools:read`, `setup:write`               | Change an owned pool's settings                                                  |
+| `pool_delete`      | `pools:read`, `setup:write`               | Delete an owned pool; `confirm` must be `"DELETE"`                               |
+| `pool_host_add`    | `pools:read`, `hosts:read`, `setup:write` | Add one of your own hosts to an owned pool                                       |
+| `pool_host_update` | `pools:read`, `hosts:read`, `setup:write` | Enable or disable your own host in an owned pool                                 |
+| `pool_host_remove` | `pools:read`, `hosts:read`, `setup:write` | Remove your own host from an owned pool                                          |
+| `template_list`    | `templates:read`                          | Templates the credential may use                                                 |
+| `template_get`     | `templates:read`                          | One template and its 50 newest revisions                                         |
+| `template_create`  | `templates:write`, `setup:write`          | Register a template, like `POST /v1/templates`                                   |
+| `template_retire`  | `templates:write`, `setup:write`          | Archive an owned template (no new creates from it); `confirm` must be `"RETIRE"` |
+
+`templates:write` alone gives an agent no template write tool: both writes also
+need `setup:write`.
+
+What an agent can and cannot change:
+
+- Only pools the person owns. A pool shared with the person, another user's
+  pool and a pool that does not exist all answer the same
+  `sandbox.pool_not_found`.
+- Only hosts the person owns and the credential's host grant includes. Another
+  user's host, a host contributed by someone else into an owned pool, a host
+  outside the grant and a host that does not exist all answer the same
+  `sandbox.host_not_found`. Disabling or removing a contributed host stays in the dashboard.
+- Creating a pool needs a credential over all usable pools; a credential
+  limited to selected pools is refused with `FORBIDDEN`.
+- Lowering a pool's `maxLeaseMs` also shortens sandboxes already running in it.
+- Sharing stays with a person: share grants and their lease policy
+  (`unlimitedLeaseForShares`), invitations, contributions to other users' pools,
+  host enrollment and host tokens have no tool.
+- Deleting a pool works as on the dashboard: new placement in it stops, but
+  live sandboxes in it are not stopped (destroy them first if they should go),
+  its shares and invitations are cleared, and its slug stays reserved.
+
+Pool writes and `template_retire` replay from their `idempotencyKey` per
+credential and tool for 24 hours. The receipt is a database row written in the
+same transaction as the change, so it exists exactly when the change committed:
+a lost reply, a dropped connection or a server crash never lets the same key run
+the change twice, and a call that changed nothing leaves no receipt, so the same
+key can be retried. The receipt holds hashes of the key and the arguments and the
+ids the change touched, nothing else.
+
+The same key with the same arguments returns `replayed: true` and does not repeat
+the change: pool create, update and host add/update return a fresh, fully
+authorized read of the pool (an error if the pool is no longer visible), and
+delete, host remove and retire return the ids they touched with `ok: true`. A
+replay is authorized again, so a revoked or narrowed credential is refused. The
+same key with different arguments returns `sandbox.idempotency_conflict`. A
+second call with the same key that races the first waits for it and then
+replays its result; if the first is still deciding, it returns a retryable
+`CONFLICT` with `retryAfterSeconds`.
+
+`template_create` uses the native template receipt, like `POST /v1/templates`,
+and also needs `setup:write` when it is admitted, when it is replayed and when
+the template is written; removing `setup:write` from a grant refuses a call
+already in progress.
+
 ## Rate limits
 
 All buckets use Valkey, are shared across replicas, and fail closed:
@@ -155,11 +230,14 @@ All buckets use Valkey, are shared across replicas, and fail closed:
 | MCP after authentication   | 120               | Credential ID |
 | Sandbox creates            | 30                | Credential ID |
 | Host command starts        | 30                | Credential ID |
+| Setup writes               | 30                | Credential ID |
 | OAuth protocol requests    | 120               | Client IP     |
 | OAuth consent/continue     | 30                | Client IP     |
 | OAuth dynamic registration | 5                 | Client IP     |
 
-Existing native service owner/write budgets and browser auth limits also apply.
+Setup writes are every tool that needs `setup:write`. Existing native service
+owner/write budgets (including the owner's pool write budget) and browser auth
+limits also apply.
 A limit refusal includes `retryable: true` and `retryAfterSeconds`. HTTP admission
 refusals also send `Retry-After`; tool-call refusals carry the delay in their MCP
 structured error. Infrastructure failures refuse admission with 503.

@@ -39,26 +39,43 @@ export async function sweepHostAccessRetention(now = new Date(), batch = 500) {
         })
       ).count
     : 0;
-  // Expired host file receipts (7 days after creation): keyset batches that
-  // delete as they go; the expiry predicate is rechecked at delete time.
-  let fileReceipts = 0;
-  const receiptWhere = { expiresAt: { lte: now } };
+  // Expired idempotency receipts: host file receipts (7 days after creation)
+  // and MCP setup receipts (24 hours). Keyset batches that delete as they go;
+  // the expiry predicate is rechecked at delete time.
+  const fileReceipts = await sweepExpiredReceipts(prisma.hostFileReceipt, now, limit);
+  const setupReceipts = await sweepExpiredReceipts(prisma.mcpSetupReceipt, now, limit);
+  return { queued: queuedDeleted, audit: auditDeleted, fileReceipts, setupReceipts };
+}
+
+type ExpiringReceipts = {
+  findMany(args: {
+    where: { expiresAt: { lte: Date }; id?: { gt: string } };
+    orderBy: { id: "asc" };
+    take: number;
+    select: { id: true };
+  }): Promise<{ id: string }[]>;
+  deleteMany(args: {
+    where: { expiresAt: { lte: Date }; id: { in: string[] } };
+  }): Promise<{ count: number }>;
+};
+
+async function sweepExpiredReceipts(model: ExpiringReceipts, now: Date, limit: number) {
+  let deleted = 0;
+  const where = { expiresAt: { lte: now } };
   await forEachPage(
     ({ take, afterId }) =>
-      prisma.hostFileReceipt.findMany({
-        where: { ...receiptWhere, ...keysetWhere(afterId) },
+      model.findMany({
+        where: { ...where, ...keysetWhere(afterId) },
         orderBy: { id: "asc" },
         take,
         select: { id: true },
       }),
     limit,
     async (rows) => {
-      fileReceipts += (
-        await prisma.hostFileReceipt.deleteMany({
-          where: { ...receiptWhere, id: { in: rows.map((r) => r.id) } },
-        })
+      deleted += (
+        await model.deleteMany({ where: { ...where, id: { in: rows.map((r) => r.id) } } })
       ).count;
     },
   );
-  return { queued: queuedDeleted, audit: auditDeleted, fileReceipts };
+  return deleted;
 }

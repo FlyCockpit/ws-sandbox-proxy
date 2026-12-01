@@ -450,7 +450,8 @@ resolution, even while retained sandboxes use it. It does not remove host
 associations, release live VM slots or destroy existing sandboxes. Exact
 revisions remain readable by `sandboxTemplates.getTemplateRevision`. In the
 dashboard, **Archive** sits in the template's **More actions** menu and is
-confirmed first. There is no unarchive and no template delete; resources are
+confirmed first. An MCP agent holding `templates:write` and `setup:write` archives
+with `template_retire` ([MCP setup tools](../mcp.md#setting-up-pools-and-templates)). There is no unarchive and no template delete; resources are
 removed with their owner's account. To use an archived template's image
 again, register or build a new template from it.
 

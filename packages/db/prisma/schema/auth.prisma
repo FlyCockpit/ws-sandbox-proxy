@@ -38,6 +38,7 @@ model User {
   McpGrants                     McpGrant[]
   HostQueuedCommands            HostQueuedCommand[]
   HostFileReceipts              HostFileReceipt[]
+  McpSetupReceipts              McpSetupReceipt[]
   oauthClients                  OauthClient[]
   oauthRefreshTokens            OauthRefreshToken[]
   oauthAccessTokens             OauthAccessToken[]

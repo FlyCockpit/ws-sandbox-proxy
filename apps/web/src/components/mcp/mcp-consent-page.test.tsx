@@ -48,7 +48,7 @@ beforeEach(() => {
   fake.consent.mockResolvedValue({ data: { redirect: false } });
 });
 afterEach(cleanup);
-async function mount() {
+async function mount(scope = "sandboxes:read hosts:read hosts:execute offline_access") {
   const i18n = createInstance();
   await i18n.init({
     lng: "en-US",
@@ -64,7 +64,7 @@ async function mount() {
           search={{
             client_id: "client",
             sig: "signed",
-            scope: "sandboxes:read hosts:read hosts:execute offline_access",
+            scope,
             redirect_uri: "https://agent.example/cb",
           }}
         />
@@ -107,4 +107,33 @@ it("denies with only the decision, without minting a credential", async () => {
   await userEvent.setup().click(screen.getByRole("button", { name: enAgents.consent.deny }));
   await waitFor(() => expect(fake.consent).toHaveBeenCalledWith({ accept: false }));
   expect(await screen.findByText(enAgents.consent.denied)).toBeTruthy();
+});
+it("shows the setup group with its hint, leaves setup:write off even when requested, and grants it only when ticked", async () => {
+  await mount("pools:read hosts:read setup:write");
+  const group = document.querySelector<HTMLElement>('[data-scope-group="setup"]');
+  expect(group).not.toBeNull();
+  expect(group?.textContent).toContain(enSdkKeys.scopeGroup.setup);
+  expect(group?.querySelector('[data-scope-group-hint="setup"]')?.textContent).toBe(
+    enSdkKeys.scopeGroupHint.setup,
+  );
+  const setup = screen.getByRole("checkbox", { name: /setup:write$/ });
+  expect(setup.getAttribute("aria-checked")).toBe("false");
+  expect(screen.getByRole("checkbox", { name: /pools:read$/ }).getAttribute("aria-checked")).toBe(
+    "true",
+  );
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: enAgents.consent.allow }));
+  await waitFor(() =>
+    expect(fake.consent).toHaveBeenCalledWith(expect.objectContaining({ scope: "pools:read" })),
+  );
+  fake.consent.mockClear();
+  cleanup();
+  await mount("pools:read hosts:read setup:write");
+  await user.click(screen.getByRole("checkbox", { name: /setup:write$/ }));
+  await user.click(screen.getByRole("button", { name: enAgents.consent.allow }));
+  await waitFor(() =>
+    expect(fake.consent).toHaveBeenCalledWith(
+      expect.objectContaining({ scope: "pools:read setup:write" }),
+    ),
+  );
 });

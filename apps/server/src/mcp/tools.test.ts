@@ -6,9 +6,17 @@ vi.mock("./tool-dispatch.js", () => ({ dispatchMcpTool: vi.fn() }));
 vi.mock("../mcp-rate-limit.js", () => ({
   consumeMcpCreateQuota: vi.fn(),
   consumeMcpHostCommandQuota: vi.fn(),
+  consumeMcpSetupQuota: vi.fn(),
 }));
+vi.mock("@wssp/queue", () => ({ redisConnection: {} }));
 vi.mock("@wssp/env/server", () => ({ env: { CAPACITY_RETRY_AFTER_SECONDS: 5 } }));
+vi.mock("@wssp/db", () => ({ default: {} }));
 
+import {
+  type SetupOutcome,
+  type SetupReceiptRequest,
+  SetupReceiptTaken,
+} from "@wssp/api/sandbox/setup-receipts";
 import { dispatchMcpTool } from "./tool-dispatch";
 import { callMcpTool } from "./tools";
 
@@ -108,5 +116,192 @@ it("returns BAD_REQUEST for malformed retry keys without echoing them", async ()
     isError: true,
   });
   expect(JSON.stringify(response)).not.toContain("bad key");
+  expect(dispatch).not.toHaveBeenCalled();
+});
+
+const setup: ServicePrincipal = {
+  ...p,
+  scopes: new Set([
+    "pools:read",
+    "hosts:read",
+    "templates:read",
+    "templates:write",
+    "setup:write",
+    "hosts:execute",
+  ]),
+};
+/**
+ * The receipt table: the mocked service "commits" a receipt with its effect
+ * whenever dispatch receives one; a taken key rolls back.
+ */
+function receipts() {
+  const rows = new Map<string, { argsHash: string; outcome: SetupOutcome }>();
+  const key = (r: SetupReceiptRequest) => `${r.tool}:${r.idempotencyKeyHash}`;
+  return {
+    rows,
+    findReceipt: vi.fn(async (_: unknown, request: SetupReceiptRequest) => {
+      return rows.get(key(request)) ?? null;
+    }),
+    commit(request: SetupReceiptRequest | undefined, outcome: SetupOutcome) {
+      if (!request) return outcome;
+      if (rows.has(key(request))) throw new SetupReceiptTaken();
+      rows.set(key(request), { argsHash: request.argsHash, outcome });
+      return outcome;
+    },
+  };
+}
+it("charges the setup budget for every setup:write tool and for no other tool", async () => {
+  const setupQuota = vi.fn(async () => {});
+  const table = receipts();
+  const replay = { findReceipt: table.findReceipt, readPool: vi.fn(), authorize: vi.fn() };
+  const calls: [string, Record<string, unknown>, boolean][] = [
+    ["pool_list", {}, false],
+    ["pool_get", { poolId: "pool" }, false],
+    ["template_list", {}, false],
+    ["template_get", { templateId: "tpl" }, false],
+    ["host_command_run", { hostId: "host", script: "true" }, false],
+    ["pool_create", { slug: "pool", label: "Pool" }, true],
+    ["pool_update", { poolId: "pool", slug: "pool", label: "Pool" }, true],
+    ["pool_delete", { poolId: "pool", confirm: "DELETE" }, true],
+    ["pool_host_add", { poolId: "pool", hostId: "host" }, true],
+    ["pool_host_update", { poolId: "pool", hostId: "host", enabled: false }, true],
+    ["pool_host_remove", { poolId: "pool", hostId: "host" }, true],
+    ["template_create", { slug: "tpl", label: "T", imageRef: "debian-12", hostId: "host" }, true],
+    ["template_retire", { templateId: "tpl", confirm: "RETIRE" }, true],
+  ];
+  for (const [name, args, charged] of calls) {
+    setupQuota.mockClear();
+    dispatch.mockResolvedValue({ poolId: "pool" });
+    const result = await callMcpTool(setup, name, args, { setupQuota, replay });
+    expect(result, name).not.toHaveProperty("isError");
+    expect(setupQuota, name).toHaveBeenCalledTimes(charged ? 1 : 0);
+    if (charged) expect(setupQuota).toHaveBeenCalledWith("key");
+  }
+});
+it("refuses an over-budget setup write before the receipt lookup or the service", async () => {
+  const table = receipts();
+  const result = await callMcpTool(
+    setup,
+    "pool_delete",
+    { poolId: "pool", confirm: "DELETE" },
+    {
+      setupQuota: async () => {
+        throw new ORPCError("TOO_MANY_REQUESTS", { data: { retryAfterSeconds: 30 } });
+      },
+      replay: { findReceipt: table.findReceipt },
+    },
+  );
+  expect(result).toMatchObject({
+    structuredContent: { error: { code: "TOO_MANY_REQUESTS", retryAfterSeconds: 30 } },
+  });
+  expect(table.findReceipt).not.toHaveBeenCalled();
+  expect(dispatch).not.toHaveBeenCalled();
+});
+it("replays a setup write with the same key and arguments without a second service call", async () => {
+  const readPool = vi.fn().mockResolvedValue({ id: "pool", slug: "fresh" });
+  const table = receipts();
+  const replay = { findReceipt: table.findReceipt, readPool, authorize: vi.fn() };
+  const args = { poolId: "pool", slug: "pool", label: "Renamed", idempotencyKey: "stable-setup" };
+  dispatch.mockImplementation(async (_p, _name, _raw, _signal, receipt) =>
+    table.commit(receipt, { poolId: "pool" }),
+  );
+  const first = await callMcpTool(setup, "pool_update", args, { setupQuota: vi.fn(), replay });
+  expect(first).toMatchObject({
+    structuredContent: {
+      result: { poolId: "pool", pool: { slug: "fresh" } },
+      idempotencyKey: "stable-setup",
+    },
+  });
+  readPool.mockResolvedValue({ id: "pool", slug: "fresher" });
+  const second = await callMcpTool(setup, "pool_update", args, { setupQuota: vi.fn(), replay });
+  expect(second).toMatchObject({
+    structuredContent: { result: { replayed: true, pool: { slug: "fresher" } } },
+  });
+  expect(dispatch).toHaveBeenCalledOnce();
+  // The service received the receipt to record inside its write transaction.
+  expect(dispatch.mock.calls[0]![4]).toMatchObject({ tool: "pool_update" });
+  expect(JSON.stringify(dispatch.mock.calls[0]![4])).not.toContain("stable-setup");
+
+  const conflict = await callMcpTool(
+    setup,
+    "pool_update",
+    { ...args, label: "Other" },
+    { setupQuota: vi.fn(), replay },
+  );
+  expect(conflict).toMatchObject({
+    isError: true,
+    structuredContent: {
+      error: { code: "sandbox.idempotency_conflict", idempotencyKey: "stable-setup" },
+    },
+  });
+  expect(dispatch).toHaveBeenCalledOnce();
+});
+it("concurrent same-key setup writes commit one effect; the other replays it", async () => {
+  const table = receipts();
+  const replay = { findReceipt: table.findReceipt, readPool: vi.fn(), authorize: vi.fn() };
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const effect = vi.fn();
+  dispatch.mockImplementation(async (_p, _name, _raw, _signal, receipt) => {
+    await gate;
+    const outcome = table.commit(receipt, { templateId: "tpl" });
+    effect();
+    return outcome;
+  });
+  const args = { templateId: "tpl", confirm: "RETIRE", idempotencyKey: "retire-1" };
+  const calls = [1, 2].map(() =>
+    callMcpTool(setup, "template_retire", args, { setupQuota: vi.fn(), replay }),
+  );
+  await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(2));
+  release();
+  const results = await Promise.all(calls);
+  expect(effect).toHaveBeenCalledOnce();
+  expect(results.map((r) => r.structuredContent)).toEqual(
+    expect.arrayContaining([
+      { result: { templateId: "tpl", ok: true }, idempotencyKey: "retire-1" },
+      { result: { replayed: true, templateId: "tpl", ok: true }, idempotencyKey: "retire-1" },
+    ]),
+  );
+});
+it("a receipt lost to a request still in flight is a retryable conflict", async () => {
+  dispatch.mockRejectedValue(new SetupReceiptTaken());
+  const result = await callMcpTool(
+    setup,
+    "pool_host_remove",
+    { poolId: "pool", hostId: "host", idempotencyKey: "rm" },
+    { setupQuota: vi.fn(), replay: { findReceipt: vi.fn(async () => null) } },
+  );
+  expect(result).toMatchObject({
+    isError: true,
+    structuredContent: { error: { code: "CONFLICT", retryable: true, retryAfterSeconds: 2 } },
+  });
+});
+it("keeps template_create on its native receipt instead of a setup receipt", async () => {
+  const table = receipts();
+  dispatch.mockResolvedValue({ id: "receipt", state: "SUCCEEDED" });
+  const result = await callMcpTool(
+    setup,
+    "template_create",
+    { slug: "tpl", label: "T", imageRef: "debian-12", hostId: "host", idempotencyKey: "tc" },
+    { setupQuota: vi.fn(), replay: { findReceipt: table.findReceipt } },
+  );
+  expect(result).toMatchObject({ structuredContent: { result: { id: "receipt" } } });
+  expect(table.findReceipt).not.toHaveBeenCalled();
+  expect(dispatch.mock.calls[0]![4]).toBeUndefined();
+  expect(dispatch.mock.calls[0]![2]).toMatchObject({ idempotencyKey: "tc", hostId: "host" });
+});
+it("hides every setup tool from a credential without setup:write", async () => {
+  const noSetup = {
+    ...setup,
+    scopes: new Set([...setup.scopes].filter((s) => s !== "setup:write")),
+  };
+  for (const name of ["pool_create", "pool_delete", "pool_host_add", "template_retire"]) {
+    expect(await callMcpTool(noSetup, name, {})).toEqual({
+      content: [{ type: "text", text: `Tool ${name} not found` }],
+      isError: true,
+    });
+  }
   expect(dispatch).not.toHaveBeenCalled();
 });

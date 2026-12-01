@@ -12,7 +12,11 @@ import {
   MCP_RESOURCE_SCOPES,
   parseMcpScopes,
 } from "@wssp/auth/mcp-config";
-import { type CommittedAuthorityScope, onAuthorityCommitted } from "@wssp/db/authority";
+import {
+  type CommittedAuthorityScope,
+  onAuthorityCommitted,
+  withAuthorityOrigin,
+} from "@wssp/db/authority";
 import { env } from "@wssp/env/server";
 import { consumeMcpCredentialQuota } from "../mcp-rate-limit.js";
 import { cloneRequestOntoPublicOrigin } from "../public-request-url.js";
@@ -134,7 +138,17 @@ export function createMcpAuthenticator(options: {
     const controller = new AbortController();
     let activePrincipal: ServicePrincipal | undefined;
     const earlyCommits: CommittedAuthorityScope[] = [];
+    // This request's identity for its own authority changes. A tool call that
+    // commits an owner change (a pool write holds the owner's sharing
+    // authority) must not abort the very request that made it: that write was
+    // authorized in its transaction under the credential's key lock, and the
+    // request's later service calls still re-check their tickets. Only that
+    // case is exempt: a commit by anyone else, or one of its own that names a
+    // credential or is global, still aborts.
+    const origin = {};
     const off = onAuthorityCommitted((scope) => {
+      if (scope.origin === origin && scope.kind === "scoped" && scope.credentialId === undefined)
+        return;
       if (activePrincipal === undefined) earlyCommits.push(scope);
       else if (matchesAuthorityScope(scope, activePrincipal)) controller.abort();
     });
@@ -164,15 +178,17 @@ export function createMcpAuthenticator(options: {
         return new Response(null, { status: 499 });
       const activeSignal = AbortSignal.any([canonical.signal, controller.signal]);
       const activeRequest = new Request(canonical, { signal: activeSignal });
-      const response = await options.transport.fetch(activeRequest, {
-        authInfo: {
-          token: presented!.token,
-          clientId: scopedPrincipal.keyId,
-          scopes: [...scopedPrincipal.scopes],
-          resource: new URL(resource),
-          extra: { principal: scopedPrincipal },
-        },
-      });
+      const response = await withAuthorityOrigin(origin, () =>
+        options.transport.fetch(activeRequest, {
+          authInfo: {
+            token: presented!.token,
+            clientId: scopedPrincipal.keyId,
+            scopes: [...scopedPrincipal.scopes],
+            resource: new URL(resource),
+            extra: { principal: scopedPrincipal },
+          },
+        }),
+      );
       if (activeSignal.aborted && response.body === null)
         return new Response(null, { status: 499 });
       const sanitized = withMcpResponseHeaders(response);

@@ -32,7 +32,7 @@ import { pgTestDatabase } from "@wssp/db/testing/pg";
 import { vmLiveMemoryChargeMiB } from "@wssp/sandbox-contracts";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { authenticateSdkKeySecret } from "../lib/sdk-key-access";
-import { SERVICE_SCOPES } from "../lib/service-scopes";
+import { API_KEY_SCOPES } from "../lib/sdk-key-rules";
 import { seedEndpoint } from "../webhooks/testing/fixtures";
 import { HEAD_BYPASS_LIMIT } from "./capacity-limits";
 import {
@@ -713,7 +713,7 @@ describe("deferred authority (M3) and access loss", () => {
                 hostIds: change === "hostAllowlist" ? [] : [f.host.id, f.other.id],
                 templateRevisionIds: [change === "revisionAllowlist" ? other.id : f.revision.id],
                 poolIds: [f.pool.id],
-                scopes: SERVICE_SCOPES.filter(
+                scopes: API_KEY_SCOPES.filter(
                   // An allowlist key can hold neither webhooks:write (all-owned only) nor
                   // credentials:use without an allowlisted login; host scopes need a host grant.
                   (scope) =>

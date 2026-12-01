@@ -22,7 +22,7 @@ vi.mock("./budgets", () => ({
 }));
 
 import { authenticateSdkKeySecret } from "../lib/sdk-key-access";
-import { SERVICE_SCOPES } from "../lib/service-scopes";
+import { API_KEY_SCOPES } from "../lib/sdk-key-rules";
 import { releaseLiveResourcesOnInventoryProof } from "./host-admission";
 import { lockHostByEpoch } from "./relay-fence";
 import { createSandbox, reconnectSandbox } from "./services/sandboxes";
@@ -133,7 +133,7 @@ it.each(["maxMemoryMiB", "maxVcpu", "maxDiskGiB"] as const)(
         hostIds: [],
         templateRevisionIds: [f.revision.id],
         poolIds: [f.pool.id],
-        scopes: SERVICE_SCOPES.filter(
+        scopes: API_KEY_SCOPES.filter(
           // An allowlist key can hold neither webhooks:write (all-owned only) nor
           // credentials:use without an allowlisted login; host scopes need a host grant.
           (scope) =>
@@ -418,7 +418,7 @@ it("SDK foreign-host exemption is recomputed for a reused context and cannot out
     hostIds: [],
     templateRevisionIds: [f.revision.id],
     poolIds: [f.pool.id],
-    scopes: SERVICE_SCOPES.filter(
+    scopes: API_KEY_SCOPES.filter(
       // An allowlist key can hold neither webhooks:write (all-owned only) nor
       // credentials:use without an allowlisted login; host scopes need a host grant.
       (scope) =>
@@ -519,7 +519,7 @@ it("the creating P-only SDK key loses use after P to Q attribution (warm and col
     hostIds: [],
     templateRevisionIds: [f.revision.id],
     poolIds: [f.pool.id],
-    scopes: SERVICE_SCOPES.filter(
+    scopes: API_KEY_SCOPES.filter(
       // An allowlist key can hold neither webhooks:write (all-owned only) nor
       // credentials:use without an allowlisted login; host scopes need a host grant.
       (scope) =>

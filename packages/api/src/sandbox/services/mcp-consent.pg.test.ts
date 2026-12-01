@@ -116,3 +116,38 @@ it("serializes concurrent widening attempts against an existing grant", async ()
     (await db.inspect.sdkKey.findFirstOrThrow({ where: { userId: f.userId } })).scopes,
   ).toEqual(["sandboxes:read"]);
 });
+it("narrowing a grant whose key a pool write holds waits on the key, never on placement first (no deadlock)", async () => {
+  const f = await fixture();
+  await recordMcpConsent({
+    ...f,
+    choices: { ...f.choices, scopes: ["sandboxes:read", "hosts:read"] },
+  });
+  const { sdkKeyId } = await db.inspect.mcpGrant.findFirstOrThrow({ where: { userId: f.userId } });
+  const { lockOwnerForAdmission } = await import("@wssp/db/account-deletion");
+  const { lockOwnerPlacement } = await import("../direct-placement");
+  // The pool write's sequence (pools.ts poolWrite): owner → key FOR SHARE → placement(31).
+  const keyHeld = db.pauseAt("pool", {
+    after: /sql:SELECT id FROM sdk_key WHERE id = \? FOR SHARE/,
+  });
+  const pool = db.run("pool", () =>
+    db.prisma.$transaction(async (tx) => {
+      await lockOwnerForAdmission(tx, f.userId);
+      await tx.$queryRaw`SELECT id FROM sdk_key WHERE id = ${sdkKeyId} FOR SHARE`;
+      await lockOwnerPlacement(tx, f.userId);
+    }),
+  );
+  await keyHeld.waitReached();
+  const narrowing = db.run("consent", () => recordMcpConsent(f));
+  try {
+    // Consent waits on the key the pool write holds, before taking placement...
+    await db.waitUntilBlocked("consent", { by: "pool" });
+  } finally {
+    keyHeld.release();
+  }
+  // ...so the pool write gets placement and commits, then consent narrows.
+  await pool;
+  await narrowing;
+  expect((await db.inspect.sdkKey.findUniqueOrThrow({ where: { id: sdkKeyId } })).scopes).toEqual([
+    "sandboxes:read",
+  ]);
+});

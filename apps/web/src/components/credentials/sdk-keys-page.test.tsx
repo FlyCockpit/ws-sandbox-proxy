@@ -1446,6 +1446,48 @@ it("uses the masculine revoked badge for an agent token in Spanish", async () =>
   await i18n.changeLanguage("en-US");
 });
 
+describe("setup:write scope", () => {
+  it("the SDK key form never offers it", async () => {
+    const user = userEvent.setup();
+    mount();
+    await openMint(user);
+    expect(within(dialog()).queryByRole("checkbox", { name: scopeName("setup:write") })).toBeNull();
+    expect(dialog().querySelector('[data-scope-group="setup"]')).toBeNull();
+  });
+
+  it("the agent-token form offers it after templates with its hint, never preselected, and mints it only when ticked", async () => {
+    const user = userEvent.setup();
+    mount(true);
+    await user.click(screen.getByRole("button", { name: enAgents.mint.action }));
+    await user.type(await within(dialog()).findByLabelText(enCredentials.form.name), "setup");
+    // Full access, carried into Custom, still leaves it off.
+    await user.click(within(dialog()).getByRole("radio", { name: /^Full access/ }));
+    await user.click(within(dialog()).getByRole("radio", { name: /^Custom/ }));
+    expect(scopeBox("templates:write").getAttribute("aria-checked")).toBe("true");
+    expect(scopeBox("setup:write").getAttribute("aria-checked")).toBe("false");
+    await chooseCustom(user);
+    const box = scopeBox("setup:write");
+    const group = dialog().querySelector<HTMLElement>('[data-scope-group="setup"]')!;
+    expect([...group.querySelectorAll("[role=checkbox]")]).toEqual([box]);
+    expect(group.previousElementSibling?.getAttribute("data-scope-group")).toBe("templates");
+    expect(group.querySelector('[data-scope-group-hint="setup"]')?.textContent).toBe(
+      enSdkKeys.scopeGroupHint.setup,
+    );
+    await user.click(box);
+    expect(dialog().querySelector('[data-scope-needs="setup:write"]')?.textContent).toBe(
+      enSdkKeys.scopeNeeds.setup.write,
+    );
+    await user.click(scopeBox("pools:read"));
+    expect(dialog().querySelector('[data-scope-needs="setup:write"]')).toBeNull();
+    await user.click(within(dialog()).getByRole("button", { name: enAgents.mint.submit }));
+    await screen.findByText(enCredentials.reveal.onceWarning);
+    expect((calls("create")[0]?.input as { scopes: string[] } | undefined)?.scopes).toEqual([
+      "pools:read",
+      "setup:write",
+    ]);
+  });
+});
+
 describe("sandboxes:connect scope", () => {
   it("the SDK key form offers it alone in its own described group, never preselected, and mints it only when ticked", async () => {
     const user = userEvent.setup();

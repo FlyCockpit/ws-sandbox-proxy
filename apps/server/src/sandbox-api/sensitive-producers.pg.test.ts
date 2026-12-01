@@ -97,7 +97,8 @@ vi.mock("rate-limiter-flexible", async (original) => {
 });
 const db = await pgTestDatabase();
 const { createSdkKey } = await import("../../../../packages/api/src/sandbox/services/sdk-keys");
-const { SERVICE_SCOPES } = await import("@wssp/api/lib/service-scopes");
+// API keys can never hold the MCP-only scopes (setup:write).
+const { API_KEY_SCOPES } = await import("@wssp/api/lib/sdk-key-rules");
 const { bindHostSandboxProbe, bindHostImageVerifier } = await import(
   "../../../../packages/api/src/sandbox/host-image-verifier"
 );
@@ -114,7 +115,7 @@ beforeEach(() => {
   vi.spyOn(console, "error").mockImplementation(() => undefined);
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
 });
-async function fixture(scopes: readonly (typeof SERVICE_SCOPES)[number][] = SERVICE_SCOPES) {
+async function fixture(scopes: readonly (typeof API_KEY_SCOPES)[number][] = API_KEY_SCOPES) {
   const id = `c24-${randomUUID()}`;
   await db.inspect.user.create({
     data: { id, name: "Owner", email: `${id}@example.test`, twoFactorEnabled: true },

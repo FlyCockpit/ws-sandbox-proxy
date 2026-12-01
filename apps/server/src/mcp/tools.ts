@@ -2,10 +2,16 @@ import { randomUUID } from "node:crypto";
 import type { McpServer, StandardSchemaWithJSON } from "@modelcontextprotocol/server";
 import { ORPCError } from "@orpc/server";
 import type { ServicePrincipal } from "@wssp/api/lib/sdk-key-access";
-import { type McpToolName, visibleMcpTools } from "@wssp/api/mcp/tool-contracts";
+import { type McpToolName, SETUP_SCOPE, visibleMcpTools } from "@wssp/api/mcp/tool-contracts";
 import { idempotencyKey as keySchema } from "@wssp/api/sandbox/contracts";
-import { consumeMcpCreateQuota, consumeMcpHostCommandQuota } from "../mcp-rate-limit.js";
+import type { SetupOutcome, SetupReceiptRequest } from "@wssp/api/sandbox/setup-receipts";
+import {
+  consumeMcpCreateQuota,
+  consumeMcpHostCommandQuota,
+  consumeMcpSetupQuota,
+} from "../mcp-rate-limit.js";
 import { mcpError } from "./errors.js";
+import { isSetupReplayTool, type SetupReplayDeps, withSetupReplay } from "./setup-replay.js";
 import { dispatchMcpTool } from "./tool-dispatch.js";
 
 export async function callMcpTool(
@@ -17,6 +23,8 @@ export async function callMcpTool(
     dispatch?: typeof dispatchMcpTool;
     createQuota?: (key: string) => Promise<void>;
     hostCommandQuota?: (key: string) => Promise<void>;
+    setupQuota?: (key: string) => Promise<void>;
+    replay?: SetupReplayDeps;
   } = {},
 ) {
   const tool = visibleMcpTools(principal.scopes).find((tool) => tool.name === name);
@@ -42,12 +50,25 @@ export async function callMcpTool(
       await (options.createQuota ?? consumeMcpCreateQuota)(principal.keyId);
     if (name === "host_command_run")
       await (options.hostCommandQuota ?? consumeMcpHostCommandQuota)(principal.keyId);
-    const result = await (options.dispatch ?? dispatchMcpTool)(
-      principal,
-      tool.name as McpToolName,
-      parsed.data,
-      options.signal,
-    );
+    if (tool.scopes.some((scope) => scope === SETUP_SCOPE))
+      await (options.setupQuota ?? consumeMcpSetupQuota)(principal.keyId);
+    const dispatch = (receipt?: SetupReceiptRequest) =>
+      (options.dispatch ?? dispatchMcpTool)(
+        principal,
+        tool.name as McpToolName,
+        parsed.data,
+        options.signal,
+        receipt,
+      );
+    const result = isSetupReplayTool(tool.name)
+      ? await withSetupReplay(
+          principal,
+          tool.name,
+          parsed.data as Record<string, unknown>,
+          async (receipt) => (await dispatch(receipt)) as SetupOutcome,
+          options.replay,
+        )
+      : await dispatch();
     const structuredContent = { result, ...(idempotencyKey ? { idempotencyKey } : {}) };
     return {
       content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }],
@@ -74,6 +95,9 @@ export function registerMcpTools(
             tool.mutating &&
             ![
               "sandbox_create",
+              "pool_create",
+              "pool_host_add",
+              "template_create",
               "file_read",
               "file_list",
               "host_command_queue",

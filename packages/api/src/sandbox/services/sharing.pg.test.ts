@@ -33,7 +33,7 @@ import {
   revalidateSdkKey,
   serviceProcedure,
 } from "../../lib/sdk-key-access";
-import { SERVICE_SCOPES } from "../../lib/service-scopes";
+import { API_KEY_SCOPES } from "../../lib/sdk-key-rules";
 import { sandboxHostsRouter } from "../../routers/sandbox-hosts";
 import { sandboxPoolsRouter } from "../../routers/sandbox-pools";
 import { lockPoolGraph } from "../pool-locks";
@@ -267,7 +267,7 @@ it.each(["mint-first", "revoke-first"] as const)(
     const mint = () =>
       createSdkKey(session(f.b.id), {
         name: "selected",
-        scopes: SERVICE_SCOPES.filter(
+        scopes: API_KEY_SCOPES.filter(
           // An allowlist key can hold neither webhooks:write (all-owned only) nor
           // credentials:use without an allowlisted login; host scopes need a host grant.
           (scope) =>
@@ -320,7 +320,7 @@ it("same creating selected key retains cleanup/read after use loss; other select
   const mint = () =>
     createSdkKey(session(f.b.id), {
       name: "selected",
-      scopes: SERVICE_SCOPES.filter(
+      scopes: API_KEY_SCOPES.filter(
         // An allowlist key can hold neither webhooks:write (all-owned only) nor
         // credentials:use without an allowlisted login; host scopes need a host grant.
         (scope) =>
@@ -518,7 +518,7 @@ it("selected-key IO needs the current foreign attribution selected (§5a W1); pa
   });
   const key = await createSdkKey(session(f.b.id), {
     name: "P-only",
-    scopes: SERVICE_SCOPES.filter(
+    scopes: API_KEY_SCOPES.filter(
       // An allowlist key can hold neither webhooks:write (all-owned only) nor
       // credentials:use without an allowlisted login; host scopes need a host grant.
       (scope) =>
@@ -1318,7 +1318,7 @@ it.each(["session", "sdkKey"] as const)(
     });
     const key = await createSdkKey(session(f.c.id), {
       name: "Read",
-      scopes: [...SERVICE_SCOPES],
+      scopes: [...API_KEY_SCOPES],
       resourceMode: "ALL_OWNED",
     });
     const principal =

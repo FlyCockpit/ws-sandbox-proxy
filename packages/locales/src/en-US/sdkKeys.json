@@ -89,7 +89,7 @@
       },
       "fullAccess": {
         "title": "Full access",
-        "description": "Everything except host access and CLI shells: also templates, preview links, webhooks and CLI logins."
+        "description": "Everything except host access, CLI shells and pool setup: also templates, preview links, webhooks and CLI logins."
       },
       "custom": {
         "title": "Custom",
@@ -125,10 +125,12 @@
     "pools": "Pools",
     "webhooks": "Webhooks",
     "credentials": "CLI logins",
-    "connect": "CLI connections"
+    "connect": "CLI connections",
+    "setup": "Setup (agents only)"
   },
   "scopeGroupHint": {
-    "connect": "Unjournaled interactive shell, exec and forward access to your sandboxes as the guest user. Nothing it runs or transfers is recorded, only when it connected. For CI that needs scp or rsync; leave it off otherwise."
+    "connect": "Unjournaled interactive shell, exec and forward access to your sandboxes as the guest user. Nothing it runs or transfers is recorded, only when it connected. For CI that needs scp or rsync; leave it off otherwise.",
+    "setup": "Lets an agent set up pools and templates for you: create, change and delete your pools, and add, enable, disable or remove your own hosts in them. With templates:write it can also register and retire templates. Sharing, invitations and host enrollment stay with you."
   },
   "scope": {
     "hosts": {
@@ -171,6 +173,9 @@
       "read": "List login definitions, logins, accounts, instances and their events. Never returns a value.",
       "write": "Create and edit login definitions, logins, accounts and instances, pause accounts and upload values. Values are write-only.",
       "use": "Attach and free logins on sandboxes, name them at create and pin them on start. The login's value reaches the guest: with commands:execute or files:read this credential can read it back. A restricted credential reaches only the logins it names."
+    },
+    "setup": {
+      "write": "Create, change and delete your pools and manage your own hosts in them; with templates:write, register and retire templates."
     }
   },
   "scopeNeeds": {
@@ -179,6 +184,9 @@
     },
     "credentials": {
       "use": "Also select sandboxes:manage."
+    },
+    "setup": {
+      "write": "Also select pools:read (add hosts:read to manage pool hosts) or templates:write."
     }
   },
   "resourceIdentity": "{{label}} · {{id}}",
@@ -251,6 +259,9 @@
       "read": "View CLI logins",
       "write": "Manage CLI logins",
       "use": "Use CLI logins in sandboxes"
+    },
+    "setup": {
+      "write": "Set up pools and templates"
     }
   }
 }

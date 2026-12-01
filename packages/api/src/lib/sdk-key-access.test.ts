@@ -1171,3 +1171,255 @@ describe("§5a retained-creator classification (V1)", () => {
     expect(access.currentCustodyAllowed(allUsable, at("b", "q"))).toBe(true);
   });
 });
+
+describe("whole-template actions (templates.retire) hold the revision allowlist", () => {
+  const retireScopes: scopes.ServiceScope[] = ["templates:write", "setup:write"];
+  beforeEach(() => prisma.sandboxTemplate.findFirst.mockReset());
+
+  it("a restricted credential reaches only a template whose every live revision it holds", async () => {
+    const principal = allowlistPrincipal([], ["rev-1"], retireScopes);
+    prisma.sandboxTemplate.findFirst.mockResolvedValue({ id: "tpl" } as never);
+    await expect(
+      access.authorizeServiceAction(principal, "templates.retire", { logicalTemplateId: "tpl" }),
+    ).resolves.toMatchObject({ logicalTemplateId: "tpl" });
+    expect(prisma.sandboxTemplate.findFirst).toHaveBeenCalledWith({
+      where: {
+        AND: [
+          {
+            userId: "user-a",
+            Revisions: {
+              some: { userId: "user-a", id: { in: ["rev-1"] } },
+              none: { retiredAt: null, id: { notIn: ["rev-1"] } },
+            },
+          },
+          { id: "tpl" },
+        ],
+      },
+      select: { id: true },
+    });
+  });
+
+  it("a template outside the allowlist answers exactly like a missing one", async () => {
+    const principal = allowlistPrincipal([], ["rev-1"], retireScopes);
+    prisma.sandboxTemplate.findFirst.mockResolvedValue(null);
+    const outside = await access
+      .authorizeServiceAction(principal, "templates.retire", { logicalTemplateId: "other" })
+      .catch((error: unknown) => error);
+    const missing = await access
+      .authorizeServiceAction(principal, "templates.retire", { logicalTemplateId: "missing" })
+      .catch((error: unknown) => error);
+    expect(outside).toBeInstanceOf(ORPCError);
+    expect(outside).toMatchObject({ code: "NOT_FOUND", message: "Template not found." });
+    expect(JSON.stringify(outside)).toBe(JSON.stringify(missing));
+  });
+
+  it("an all-owned credential reaches every owned template", async () => {
+    const principal = fullScopePrincipal();
+    prisma.sandboxTemplate.findFirst.mockResolvedValue({ id: "tpl" } as never);
+    await access.authorizeServiceAction(principal, "templates.retire", {
+      logicalTemplateId: "tpl",
+    });
+    expect(prisma.sandboxTemplate.findFirst).toHaveBeenCalledWith({
+      where: { AND: [{ userId: "user-a" }, { id: "tpl" }] },
+      select: { id: true },
+    });
+  });
+
+  it("a named revision is still checked against the allowlist when a logical id rides along", async () => {
+    const principal = allowlistPrincipal(["host-1"], ["rev-1"], ["templates:write"]);
+    prisma.sandboxTemplate.findFirst.mockResolvedValue({ id: "tpl" } as never);
+    await expect(
+      access.authorizeServiceAction(principal, "templates.associate", {
+        sandboxHostId: "host-1",
+        logicalTemplateId: "tpl",
+        templateRevisionId: "rev-2",
+      }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND", message: "Template not found." });
+  });
+});
+
+describe("lockServiceCredential exempts only the request's own owner hold (PG: sdk-key-access.setup-fence.pg.test.ts)", () => {
+  async function agentPrincipal() {
+    prisma.sdkKey.findUnique.mockResolvedValue({
+      id: "agent-fence",
+      userId: "owner-fence",
+      kind: "AGENT_TOKEN",
+      ownSandboxesOnly: false,
+      resourceMode: "ALL_OWNED",
+      poolMode: "ALL_USABLE",
+      scopes: ["pools:read", "hosts:read", "setup:write"],
+      revokedAt: null,
+      expiresAt: null,
+      HostAllowlist: [],
+      RevisionAllowlist: [],
+      PoolAllowlist: [],
+      User: {
+        banned: false,
+        banExpires: null,
+        deletionRequestedAt: null,
+        twoFactorEnabled: true,
+        createdAt: new Date("2020-01-01"),
+        role: "user",
+      },
+    } as never);
+    const principal = await access.revalidateSdkKey("agent-fence", "owner-fence");
+    expect(principal).not.toBeNull();
+    return principal!;
+  }
+  // A transaction client of its own (the policy is read on it, not the cache).
+  const tx = {
+    $queryRaw: vi.fn(async () => []),
+    sdkKey: prisma.sdkKey,
+    appSetting: { findMany: vi.fn(async () => []) },
+  } as never;
+
+  it("takes the shared governance lock only for service credentials", async () => {
+    const principal = await agentPrincipal();
+    const queries = (tx as { $queryRaw: ReturnType<typeof vi.fn> }).$queryRaw;
+    queries.mockClear();
+    await access.lockServiceWritePolicy(principal, tx);
+    expect((queries.mock.calls[0]![0] as string[]).join("?")).toContain(
+      "pg_advisory_xact_lock_shared(490049",
+    );
+    queries.mockClear();
+    await access.lockServiceWritePolicy({ kind: "session", ownerId: "owner-fence" } as never, tx);
+    expect(queries).not.toHaveBeenCalled();
+  });
+
+  it("passes under its own hold, and its check survives only its own hold", async () => {
+    const principal = await agentPrincipal();
+    const own = authority.holdAuthorityChange({ ownerId: "owner-fence" });
+    try {
+      const stillAuthorized = await access.lockServiceCredential(principal, "pools.create", tx, [
+        own,
+      ]);
+      expect(() => stillAuthorized()).not.toThrow();
+      // Without the exemption the same hold fences it.
+      await expect(
+        access.lockServiceCredential(principal, "pools.create", tx, []),
+      ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    } finally {
+      own.settle(false);
+    }
+  });
+
+  it("a global policy change in progress at the gate refuses", async () => {
+    const principal = await agentPrincipal();
+    const own = authority.holdAuthorityChange({ ownerId: "owner-fence" });
+    try {
+      await authority.withGlobalAuthorityChange(async () => {
+        await expect(
+          access.lockServiceCredential(principal, "pools.create", tx, [own]),
+        ).rejects.toMatchObject({ code: "FORBIDDEN" });
+      });
+    } finally {
+      own.settle(false);
+    }
+  });
+
+  it("a global policy change during the lock wait after the gate refuses before the write", async () => {
+    const principal = await agentPrincipal();
+    const own = authority.holdAuthorityChange({ ownerId: "owner-fence" });
+    try {
+      const stillAuthorized = await access.lockServiceCredential(principal, "pools.create", tx, [
+        own,
+      ]);
+      // The admin's change starts (and even commits) while the write waits on placement.
+      await authority.withGlobalAuthorityChange(async () => {
+        expect(() => stillAuthorized()).toThrow(ORPCError);
+      });
+      expect(() => stillAuthorized()).toThrow(ORPCError);
+    } finally {
+      own.settle(false);
+    }
+  });
+
+  it("a credential that expires during the lock wait refuses before the write", async () => {
+    const principal = await agentPrincipal();
+    const own = authority.holdAuthorityChange({ ownerId: "owner-fence" });
+    try {
+      const row = await prisma.sdkKey.findUnique({ where: { id: "agent-fence" } });
+      const expiresAt = new Date(Date.now() + 60_000);
+      prisma.sdkKey.findUnique.mockResolvedValue({ ...(row as object), expiresAt } as never);
+      const stillAuthorized = await access.lockServiceCredential(principal, "pools.create", tx, [
+        own,
+      ]);
+      expect(() => stillAuthorized()).not.toThrow();
+      // Expiry moves no authority revision: only the clock passes it.
+      vi.useFakeTimers({ now: expiresAt.getTime() + 1_000, toFake: ["Date"] });
+      expect(() => stillAuthorized()).toThrow(ORPCError);
+    } finally {
+      vi.useRealTimers();
+      own.settle(false);
+    }
+  });
+
+  it("an owner whose required-2FA grace ends during the lock wait refuses before the write", async () => {
+    const grace = 24 * 60 * 60 * 1000;
+    const createdAt = new Date(Date.now() - grace + 60_000);
+    const settings = (tx as { appSetting: { findMany: ReturnType<typeof vi.fn> } }).appSetting
+      .findMany;
+    settings.mockResolvedValue([{ key: "force2faPublicUsers", value: "true" }]);
+    try {
+      const principal = await agentPrincipal();
+      const row = await prisma.sdkKey.findUnique({ where: { id: "agent-fence" } });
+      prisma.sdkKey.findUnique.mockResolvedValue({
+        ...(row as object),
+        User: { ...(row as { User: object }).User, twoFactorEnabled: false, createdAt },
+      } as never);
+      const own = authority.holdAuthorityChange({ ownerId: "owner-fence" });
+      try {
+        const stillAuthorized = await access.lockServiceCredential(principal, "pools.create", tx, [
+          own,
+        ]);
+        expect(() => stillAuthorized()).not.toThrow();
+        // The grace deadline moves with the clock, not with any revision.
+        vi.useFakeTimers({ now: createdAt.getTime() + grace + 1_000, toFake: ["Date"] });
+        expect(() => stillAuthorized()).toThrow(ORPCError);
+      } finally {
+        vi.useRealTimers();
+        own.settle(false);
+      }
+    } finally {
+      settings.mockResolvedValue([]);
+    }
+  });
+
+  it("credentialValidityCheck re-checks expiry on the clock; sessions pass", async () => {
+    const principal = await agentPrincipal();
+    const row = await prisma.sdkKey.findUnique({ where: { id: "agent-fence" } });
+    const expiresAt = new Date(Date.now() + 60_000);
+    prisma.sdkKey.findUnique.mockResolvedValue({ ...(row as object), expiresAt } as never);
+    const stillValid = await access.credentialValidityCheck(principal, tx);
+    expect(() => stillValid()).not.toThrow();
+    try {
+      vi.useFakeTimers({ now: expiresAt.getTime() + 1_000, toFake: ["Date"] });
+      expect(() => stillValid()).toThrow(ORPCError);
+    } finally {
+      vi.useRealTimers();
+    }
+    const session = await access.credentialValidityCheck(
+      { kind: "session", ownerId: "owner-fence" } as never,
+      tx,
+    );
+    expect(() => session()).not.toThrow();
+  });
+
+  it("another request's change on the same owner, or a credential change, still fences", async () => {
+    const principal = await agentPrincipal();
+    const own = authority.holdAuthorityChange({ ownerId: "owner-fence" });
+    try {
+      const sameOwner = await access.lockServiceCredential(principal, "pools.create", tx, [own]);
+      const other = authority.holdAuthorityChange({ ownerId: "owner-fence" });
+      expect(() => sameOwner()).toThrow(ORPCError);
+      other.settle();
+      expect(() => sameOwner()).toThrow(ORPCError);
+
+      const credential = await access.lockServiceCredential(principal, "pools.create", tx, [own]);
+      await authority.withAuthorityChange({ credentialId: "agent-fence" }, async () => {});
+      expect(() => credential()).toThrow(ORPCError);
+    } finally {
+      own.settle(false);
+    }
+  });
+});

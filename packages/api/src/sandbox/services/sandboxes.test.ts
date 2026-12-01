@@ -667,7 +667,8 @@ it("all session-only management siblings reject SDK principals before IO", async
     templates.getTemplateRevision,
     templates.listRevisionChoices,
     templates.setTemplateTag,
-    templates.retireTemplate,
+    // retireTemplate is a setup action (sessions and setup:write MCP agents):
+    // see the test below and the real-DB matrix in pools.pg.test.ts.
     templates.retireTemplateRevision,
     views.listSandboxViews,
     views.getSandboxView,
@@ -683,6 +684,29 @@ it("all session-only management siblings reject SDK principals before IO", async
   expect(db.sdkKey.findMany).not.toHaveBeenCalled();
   expect(db.sandboxHost.findFirst).not.toHaveBeenCalled();
   expect(db.sandboxTemplateRevision.findFirst).not.toHaveBeenCalled();
+});
+
+it("templates.retire: a key without setup:write is refused before any template IO, and a kind API key never retires", async () => {
+  const withoutSetup = principal({
+    scopes: new Set(SERVICE_SCOPES.filter((scope) => scope !== "setup:write")),
+  });
+  await expect(templates.retireTemplate(withoutSetup, { id: "tpl-1" })).rejects.toMatchObject({
+    code: "FORBIDDEN",
+  });
+  expect(db.sandboxTemplate.findFirst).not.toHaveBeenCalled();
+  expect(db.$transaction).not.toHaveBeenCalled();
+
+  // Even a kind API row that somehow held setup:write (the mint rule forbids it).
+  const apiKey = principal();
+  const row = await db.sdkKey.findUnique({ where: { id: apiKey.keyId } });
+  db.sdkKey.findUnique.mockResolvedValue({ ...row, kind: "API" } as never);
+  db.sandboxTemplate.findFirst.mockResolvedValue({ id: "tpl-1" } as never);
+  await expect(templates.retireTemplate(apiKey, { id: "tpl-1" })).rejects.toMatchObject({
+    code: "FORBIDDEN",
+    message: "A browser session or an MCP credential with setup:write is required.",
+  });
+  expect(db.$transaction).not.toHaveBeenCalled();
+  expect(db.sandboxTemplate.update).not.toHaveBeenCalled();
 });
 
 it("does not disclose a list collected before a grant was removed", async () => {

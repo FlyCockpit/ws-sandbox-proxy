@@ -6,12 +6,14 @@ import {
   accessChoiceFor,
   credentialProblem,
   credentialsUseRevealsValues,
+  DESCRIBED_SCOPE_GROUPS,
   draftProblemField,
   EXPIRY_PRESETS,
   expiresAtFor,
   hostTokenDraftProblems,
   hostTokenMintInput,
   isTwoFactorRequiredError,
+  neverPreselected,
   offeredScopeGroups,
   presetScopes,
   SCOPE_GROUPS,
@@ -334,6 +336,64 @@ describe("sandboxes:connect scope", () => {
   });
 });
 
+describe("setup:write scope (MCP-only)", () => {
+  const scopesOf = (groups: ReturnType<typeof offeredScopeGroups>) =>
+    groups.flatMap((group) => group.scopes);
+
+  it("stands alone in a described group right after templates", () => {
+    const ids = SCOPE_GROUPS.map((group) => group.id);
+    expect(ids[ids.indexOf("templates") + 1]).toBe("setup");
+    expect(SCOPE_GROUPS.filter((group) => group.scopes.includes("setup:write"))).toEqual([
+      { id: "setup", scopes: ["setup:write"] },
+    ]);
+    expect(DESCRIBED_SCOPE_GROUPS.has("setup")).toBe(true);
+    for (const bundle of [enSdkKeys, esSdkKeys]) {
+      expect(bundle.scopeGroup.setup).toEqual(expect.any(String));
+      expect(bundle.scopeGroupHint.setup).toEqual(expect.any(String));
+      expect(bundle.scopeTitle.setup.write).toEqual(expect.any(String));
+    }
+  });
+
+  it("is offered on the agent and consent forms, never on the SDK key form", () => {
+    expect(scopesOf(offeredScopeGroups("sdk"))).not.toContain("setup:write");
+    expect(offeredScopeGroups("sdk").some((group) => group.id === "setup")).toBe(false);
+    expect(scopesOf(offeredScopeGroups("sdk", ["pools:read", "setup:write"]))).toEqual([
+      "pools:read",
+    ]);
+    for (const form of ["agent", "consent"] as const) {
+      expect(scopesOf(offeredScopeGroups(form))).toContain("setup:write");
+      expect(scopesOf(offeredScopeGroups(form, ["pools:read", "setup:write"]))).toEqual([
+        "pools:read",
+        "setup:write",
+      ]);
+    }
+  });
+
+  it("is never preselected and never in a preset", () => {
+    expect(neverPreselected("setup:write")).toBe(true);
+    expect(neverPreselected("sandboxes:connect")).toBe(true);
+    expect(neverPreselected("hosts:read")).toBe(true);
+    expect(neverPreselected("pools:read")).toBe(false);
+    for (const preset of SCOPE_PRESETS) expect(presetScopes(preset)).not.toContain("setup:write");
+  });
+
+  it("is usable only with pools:read or templates:write, as the server rules say", () => {
+    expect(unusableScopes(["setup:write"])).toEqual(["setup:write"]);
+    expect(unusableScopes(["setup:write", "hosts:read"])).toEqual(["setup:write"]);
+    expect(unusableScopes(["setup:write", "pools:read"])).toEqual([]);
+    expect(unusableScopes(["setup:write", "templates:write"])).toEqual([]);
+    expect(sdkKeyDraftProblems(draft({ scopes: ["setup:write"] }), { hosts, templates })).toEqual([
+      "unusableScopes",
+    ]);
+    expect(
+      sdkKeyDraftProblems(draft({ scopes: ["pools:read", "hosts:read", "setup:write"] }), {
+        hosts,
+        templates,
+      }),
+    ).toEqual([]);
+  });
+});
+
 describe("access presets (derived from the scope catalog)", () => {
   // The documented content of each preset. A new scope in SERVICE_SCOPES
   // lands in a preset by its name; this table makes that change visible.
@@ -388,11 +448,12 @@ describe("access presets (derived from the scope catalog)", () => {
     for (const preset of SCOPE_PRESETS) expect(presetScopes(preset)).toEqual(DOCUMENTED[preset]);
   });
 
-  it("no preset holds host access or an API-key-only scope", () => {
+  it("no preset holds host access, an API-key-only or an MCP-only scope", () => {
     for (const preset of SCOPE_PRESETS)
       for (const scope of presetScopes(preset)) {
         expect(scope.startsWith("hosts:")).toBe(false);
         expect(scope).not.toBe("sandboxes:connect");
+        expect(scope).not.toBe("setup:write");
       }
   });
 

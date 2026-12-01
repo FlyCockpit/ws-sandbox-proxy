@@ -1,10 +1,18 @@
 import { ORPCError } from "@orpc/server";
 import prisma, { type Prisma } from "@wssp/db";
 import { lockOwnerForAdmission } from "@wssp/db/account-deletion";
+import type { AuthorityChangeHold } from "@wssp/db/authority";
 import type { z } from "zod";
 import { cursorPage, pageTake, withCursor } from "../../lib/pagination";
 import { isPrismaUniqueViolation } from "../../lib/prisma-errors";
-import { serviceProcedure, serviceResourceFilter } from "../../lib/sdk-key-access";
+import {
+  lockServiceCredential,
+  lockServiceWritePolicy,
+  renewServiceTicketAfterOwnChange,
+  serviceProcedure,
+  serviceResourceFilter,
+} from "../../lib/sdk-key-access";
+import type { ServiceAction } from "../../lib/service-scopes";
 import { consumeSandboxWriteBudget } from "../budgets";
 import { publicCapacityBlocker } from "../capacity-queue";
 import type { Principal } from "../contracts";
@@ -32,8 +40,14 @@ import type {
 } from "../pool-input";
 import { lockPoolGraph, MAX_ACTIVE_POOL_MEMBERSHIPS } from "../pool-locks";
 import { poolSelect, visiblePool } from "../pool-visibility";
-import { viewerOf } from "../principal-kinds";
+import { setupActorOf, viewerOf } from "../principal-kinds";
 import { lockCurrentHostEpoch, RelayFenceRejected, requireRelayFence } from "../relay-fence";
+import {
+  type SetupOutcome,
+  type SetupReceiptRequest,
+  type SetupWriteOptions,
+  withSetupReceipt,
+} from "../setup-receipts";
 import { notifySharingAccessChanged } from "../sharing-access";
 import { lockSharingPrincipals, withSharingAuthorityChange } from "../sharing-authority";
 import { consumeLeasePreview } from "../sharing-budgets";
@@ -200,18 +214,71 @@ export const listPoolMembers = serviceProcedure(
   },
 );
 
+/**
+ * `withSharingAuthorityChange` for a service body. The write itself is
+ * authorized inside its transaction (`lockServiceCredential` under the key
+ * lock, then the target under the body's locks). Its own hold moves the
+ * owner's authority revision (also when the change fails), which the
+ * request's read ticket would take for a concurrent revocation; so once the
+ * hold settles the credential is re-authorized and the ticket renewed.
+ */
+async function ownSharingAuthorityChange<T>(
+  ids: readonly string[],
+  change: (holds: readonly AuthorityChangeHold[]) => Promise<T>,
+): Promise<T> {
+  try {
+    return await withSharingAuthorityChange(ids, change);
+  } finally {
+    await renewServiceTicketAfterOwnChange();
+  }
+}
+
+/**
+ * An MCP setup write's receipt (`setup-receipts.ts`): claimed after the
+ * transaction's credential check and lock waits, inserted after the write,
+ * both in the write's own transaction.
+ */
+type WriteReceipt<T> = {
+  request: SetupReceiptRequest | undefined;
+  outcome: (result: T) => SetupOutcome;
+};
+function receipted<T>(
+  tx: Prisma.TransactionClient,
+  owner: Principal,
+  receipt: WriteReceipt<T> | undefined,
+  stillAuthorized: () => void,
+  work: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  return withSetupReceipt(
+    tx,
+    owner,
+    receipt?.request,
+    (result) => receipt?.outcome(result) ?? {},
+    () => work(tx),
+    stillAuthorized,
+  );
+}
+
 async function poolWrite<T>(
   owner: Principal,
+  action: ServiceAction,
   work: (tx: Prisma.TransactionClient) => Promise<T>,
   poolId?: string,
+  receipt?: WriteReceipt<T>,
 ) {
   await consumeSandboxWriteBudget(owner.ownerId, "pool");
   try {
-    const result = await withSharingAuthorityChange([owner.ownerId], () =>
+    const result = await ownSharingAuthorityChange([owner.ownerId], (holds) =>
       prisma.$transaction(async (tx) => {
+        // Lock order: policy(shared) → owner → credential key → placement(31) → pool graph.
+        await lockServiceWritePolicy(owner, tx);
         await lockOwnerForAdmission(tx, owner.ownerId);
+        const stillAuthorized = await lockServiceCredential(owner, action, tx, holds);
         await lockOwnerPlacement(tx, owner.ownerId);
-        return work(tx);
+        // The target's graph lock is the body's last wait: take it before the
+        // final credential check (the body re-takes it, a no-op in this tx).
+        if (poolId) await lockPoolGraph(tx, [poolId]);
+        return receipted(tx, owner, receipt, stillAuthorized, work);
       }),
     );
     if (poolId) notifySharingAccessChanged(poolId);
@@ -223,18 +290,60 @@ async function poolWrite<T>(
   }
 }
 
+/**
+ * Pool setup is a browser-session or MCP-agent action (`setup:write`); API
+ * keys and builds never reach it. True when the caller is an agent credential.
+ */
+function requireSetupActor(owner: Principal): boolean {
+  const actor = setupActorOf(owner);
+  if (actor === null)
+    throw new ORPCError("FORBIDDEN", {
+      message: "A browser session or an MCP credential with setup:write is required.",
+    });
+  return actor === "agent";
+}
+
+/** The sharing lifetime policy (`unlimitedLeaseForShares`) stays with people. */
+function refuseAgentSharingPolicy(agent: boolean, input: { unlimitedLeaseForShares?: boolean }) {
+  if (agent && input.unlimitedLeaseForShares !== undefined)
+    throw new ORPCError("FORBIDDEN", {
+      message: "Only the pool owner, in the dashboard, can change the sharing lifetime policy.",
+    });
+}
+
 export const createPool = serviceProcedure(
-  { sessionOnly: true },
-  async (owner: Principal, input: z.infer<typeof createPoolInput>) =>
-    poolWrite(owner, (tx) =>
-      tx.sandboxPool.create({ data: { ...input, userId: owner.ownerId }, select: poolSelect }),
-    ),
+  { action: "pools.create" },
+  async (owner: Principal, input: z.infer<typeof createPoolInput>, options?: SetupWriteOptions) => {
+    const agent = requireSetupActor(owner);
+    refuseAgentSharingPolicy(agent, input);
+    if (agent && viewerOf(owner).allowedPoolIds !== "allUsable")
+      throw new ORPCError("FORBIDDEN", {
+        message:
+          "This credential is limited to selected pools; creating pools needs access to all usable pools.",
+      });
+    return poolWrite(
+      owner,
+      "pools.create",
+      (tx) =>
+        tx.sandboxPool.create({ data: { ...input, userId: owner.ownerId }, select: poolSelect }),
+      undefined,
+      { request: options?.receipt, outcome: (pool) => ({ poolId: pool.id }) },
+    );
+  },
 );
 export const updatePool = serviceProcedure(
-  { sessionOnly: true },
-  async (owner: Principal, input: z.infer<typeof updatePoolInput>) =>
-    poolWrite(
+  {
+    action: "pools.update",
+    target: (input: z.infer<typeof updatePoolInput>) => ({ poolId: input.id }),
+  },
+  async (owner: Principal, input: z.infer<typeof updatePoolInput>, options?: SetupWriteOptions) => {
+    refuseAgentSharingPolicy(requireSetupActor(owner), input);
+    // Owned and allowlisted before any budget or authority hold: a pool only
+    // shared with the owner is the same poolNotFound as a missing one.
+    await visiblePool(prisma, owner, input.id);
+    return poolWrite(
       owner,
+      "pools.update",
       async (tx) => {
         await lockPoolGraph(tx, [input.id]);
         await visiblePool(tx, owner, input.id);
@@ -259,13 +368,22 @@ export const updatePool = serviceProcedure(
         });
       },
       input.id,
-    ),
+      { request: options?.receipt, outcome: () => ({ poolId: input.id }) },
+    );
+  },
 );
 export const deletePool = serviceProcedure(
-  { sessionOnly: true },
-  async (owner: Principal, input: z.infer<typeof poolIdInput>) =>
-    poolWrite(
+  {
+    action: "pools.delete",
+    target: (input: z.infer<typeof poolIdInput>) => ({ poolId: input.id }),
+  },
+  async (owner: Principal, input: z.infer<typeof poolIdInput>, options?: SetupWriteOptions) => {
+    // Mirrors the dashboard: no live-sandbox refusal; accepted work is kept.
+    requireSetupActor(owner);
+    await visiblePool(prisma, owner, input.id);
+    return poolWrite(
       owner,
+      "pools.delete",
       async (tx) => {
         await lockPoolGraph(tx, [input.id]);
         await visiblePool(tx, owner, input.id);
@@ -277,15 +395,55 @@ export const deletePool = serviceProcedure(
         });
       },
       input.id,
-    ),
+      { request: options?.receipt, outcome: () => ({ poolId: input.id }) },
+    );
+  },
 );
+
+/**
+ * An agent credential touches only its owner's pools and its own allowlisted
+ * hosts: a shared-with-me pool is `poolNotFound` exactly like a missing one
+ * (checked first, so the host answer never tells them apart), and a foreign
+ * host, another account's host contributed to the pool, a host outside the
+ * allowlist and a missing host are all `hostNotFound`. Disabling or removing
+ * (`removingAuthority`) also reaches a host whose deletion was requested, as
+ * for sessions. Pool owners keep contributed-host control in the dashboard.
+ */
+async function requireAgentMemberTarget(
+  owner: Principal,
+  input: z.infer<typeof poolMemberInput>,
+  client: Prisma.TransactionClient,
+  removingAuthority: boolean,
+) {
+  await visiblePool(client, owner, input.poolId);
+  const host = await client.sandboxHost.findFirst({
+    where: {
+      AND: [
+        serviceResourceFilter(owner, "host"),
+        {
+          id: input.sandboxHostId,
+          ...(removingAuthority ? {} : { deletionRequestedAt: null }),
+        },
+      ],
+    },
+    select: { id: true },
+  });
+  if (!host) throw hostNotFound();
+}
 
 async function memberWrite<T>(
   owner: Principal,
+  action: ServiceAction,
   input: z.infer<typeof poolMemberInput>,
   work: (tx: Prisma.TransactionClient) => Promise<T>,
-  removingAuthority = false,
+  removingAuthority: boolean,
+  receipt: WriteReceipt<T>,
 ) {
+  const agent = requireSetupActor(owner);
+  // Owned (and, for agents, allowlisted) targets before any budget or hold;
+  // repeated under the locks below.
+  if (agent) await requireAgentMemberTarget(owner, input, prisma, removingAuthority);
+  else await visiblePool(prisma, owner, input.poolId);
   await consumeSandboxWriteBudget(owner.ownerId, "pool");
   // Owner may disable/remove a contributed host, but never alter its caps.
   const discovered = await prisma.sandboxHost.findUnique({
@@ -293,13 +451,16 @@ async function memberWrite<T>(
     select: { userId: true },
   });
   if (!discovered) throw hostNotFound();
-  const result = await withSharingAuthorityChange([owner.ownerId], () =>
+  const result = await ownSharingAuthorityChange([owner.ownerId], (holds) =>
     prisma.$transaction(async (tx) => {
+      // Lock order: policy(shared) → owners → credential key → placement(31) → pool graph → host.
+      await lockServiceWritePolicy(owner, tx);
       await lockSharingPrincipals(
         tx,
         [owner.ownerId, discovered.userId],
         removingAuthority ? [owner.ownerId] : [owner.ownerId, discovered.userId],
       );
+      const stillAuthorized = await lockServiceCredential(owner, action, tx, holds);
       await lockOwnerPlacement(tx, owner.ownerId);
       await lockPoolGraph(tx, [input.poolId]);
       await visiblePool(tx, owner, input.poolId);
@@ -338,13 +499,15 @@ async function memberWrite<T>(
         }
         throw error;
       }
-      if (removingAuthority) return work(tx);
-      const active = await tx.sandboxHost.findFirst({
-        where: { id: input.sandboxHostId, userId: discovered.userId, deletionRequestedAt: null },
-        select: { id: true },
-      });
-      if (!active) throw hostNotFound();
-      return work(tx);
+      if (agent) await requireAgentMemberTarget(owner, input, tx, removingAuthority);
+      if (!removingAuthority) {
+        const active = await tx.sandboxHost.findFirst({
+          where: { id: input.sandboxHostId, userId: discovered.userId, deletionRequestedAt: null },
+          select: { id: true },
+        });
+        if (!active) throw hostNotFound();
+      }
+      return receipted(tx, owner, receipt, stillAuthorized, work);
     }),
   );
   notifySharingAccessChanged(input.poolId);
@@ -352,8 +515,16 @@ async function memberWrite<T>(
 }
 
 export const addPoolMember = serviceProcedure(
-  { sessionOnly: true },
-  async (owner: Principal, input: z.infer<typeof addPoolMemberInput>) => {
+  {
+    action: "pools.addMember",
+    target: (input: z.infer<typeof addPoolMemberInput>) => ({ poolId: input.poolId }),
+  },
+  async (
+    owner: Principal,
+    input: z.infer<typeof addPoolMemberInput>,
+    options?: SetupWriteOptions,
+  ) => {
+    if (requireSetupActor(owner)) await requireAgentMemberTarget(owner, input, prisma, false);
     if (
       !(await prisma.sandboxHost.findFirst({
         where: { id: input.sandboxHostId, userId: owner.ownerId, deletionRequestedAt: null },
@@ -361,54 +532,76 @@ export const addPoolMember = serviceProcedure(
       }))
     )
       throw hostNotFound();
-    return memberWrite(owner, input, async (tx) => {
-      if (
-        !(await tx.sandboxHost.findFirst({
-          where: { id: input.sandboxHostId, userId: owner.ownerId },
-          select: { id: true },
-        }))
-      )
-        throw hostNotFound();
-      const existing = await tx.sandboxPoolMember.findUnique({
-        where: {
-          poolId_sandboxHostId: { poolId: input.poolId, sandboxHostId: input.sandboxHostId },
-        },
-        select: { removedAt: true },
-      });
-      // N4: a re-activated membership never inherits a stale lease limit.
-      const reactivating = existing?.removedAt != null;
-      if (!existing || existing.removedAt !== null) {
-        const poolCount = await tx.sandboxPoolMember.count({
-          where: { poolId: input.poolId, removedAt: null },
+    return memberWrite(
+      owner,
+      "pools.addMember",
+      input,
+      async (tx) => {
+        if (
+          !(await tx.sandboxHost.findFirst({
+            where: { id: input.sandboxHostId, userId: owner.ownerId },
+            select: { id: true },
+          }))
+        )
+          throw hostNotFound();
+        const existing = await tx.sandboxPoolMember.findUnique({
+          where: {
+            poolId_sandboxHostId: { poolId: input.poolId, sandboxHostId: input.sandboxHostId },
+          },
+          select: { removedAt: true },
         });
-        const hostCount = await tx.sandboxPoolMember.count({
-          where: { sandboxHostId: input.sandboxHostId, removedAt: null },
-        });
-        if (poolCount >= MAX_ACTIVE_POOL_MEMBERSHIPS || hostCount >= MAX_ACTIVE_POOL_MEMBERSHIPS)
-          throw new ORPCError("CONFLICT", {
-            message: "Membership limit reached. Remove pool memberships before retrying.",
+        // N4: a re-activated membership never inherits a stale lease limit.
+        const reactivating = existing?.removedAt != null;
+        if (!existing || existing.removedAt !== null) {
+          const poolCount = await tx.sandboxPoolMember.count({
+            where: { poolId: input.poolId, removedAt: null },
           });
-      }
-      return tx.sandboxPoolMember.upsert({
-        where: {
-          poolId_sandboxHostId: { poolId: input.poolId, sandboxHostId: input.sandboxHostId },
-        },
-        create: { ...input, userId: owner.ownerId, hostOwnerId: owner.ownerId },
-        update: {
+          const hostCount = await tx.sandboxPoolMember.count({
+            where: { sandboxHostId: input.sandboxHostId, removedAt: null },
+          });
+          if (poolCount >= MAX_ACTIVE_POOL_MEMBERSHIPS || hostCount >= MAX_ACTIVE_POOL_MEMBERSHIPS)
+            throw new ORPCError("CONFLICT", {
+              message: "Membership limit reached. Remove pool memberships before retrying.",
+            });
+        }
+        return tx.sandboxPoolMember.upsert({
+          where: {
+            poolId_sandboxHostId: { poolId: input.poolId, sandboxHostId: input.sandboxHostId },
+          },
+          create: { ...input, userId: owner.ownerId, hostOwnerId: owner.ownerId },
+          update: {
+            enabled: input.enabled,
+            removedAt: null,
+            maxLeaseMs: reactivating ? (input.maxLeaseMs ?? null) : input.maxLeaseMs,
+          },
+          select: memberSelect,
+        });
+      },
+      false,
+      {
+        request: options?.receipt,
+        outcome: () => ({
+          poolId: input.poolId,
+          hostId: input.sandboxHostId,
           enabled: input.enabled,
-          removedAt: null,
-          maxLeaseMs: reactivating ? (input.maxLeaseMs ?? null) : input.maxLeaseMs,
-        },
-        select: memberSelect,
-      });
-    });
+        }),
+      },
+    );
   },
 );
 export const updatePoolMember = serviceProcedure(
-  { sessionOnly: true },
-  async (owner: Principal, input: z.infer<typeof updatePoolMemberInput>) =>
+  {
+    action: "pools.updateMember",
+    target: (input: z.infer<typeof updatePoolMemberInput>) => ({ poolId: input.poolId }),
+  },
+  async (
+    owner: Principal,
+    input: z.infer<typeof updatePoolMemberInput>,
+    options?: SetupWriteOptions,
+  ) =>
     memberWrite(
       owner,
+      "pools.updateMember",
       input,
       async (tx) => {
         const member = await tx.sandboxPoolMember.findFirst({
@@ -435,13 +628,25 @@ export const updatePoolMember = serviceProcedure(
         });
       },
       input.enabled === false,
+      {
+        request: options?.receipt,
+        outcome: () => ({
+          poolId: input.poolId,
+          hostId: input.sandboxHostId,
+          enabled: input.enabled,
+        }),
+      },
     ),
 );
 export const removePoolMember = serviceProcedure(
-  { sessionOnly: true },
-  async (owner: Principal, input: z.infer<typeof poolMemberInput>) =>
+  {
+    action: "pools.removeMember",
+    target: (input: z.infer<typeof poolMemberInput>) => ({ poolId: input.poolId }),
+  },
+  async (owner: Principal, input: z.infer<typeof poolMemberInput>, options?: SetupWriteOptions) =>
     memberWrite(
       owner,
+      "pools.removeMember",
       input,
       async (tx) => {
         const result = await tx.sandboxPoolMember.updateMany({
@@ -452,6 +657,10 @@ export const removePoolMember = serviceProcedure(
         return { ok: true as const };
       },
       true,
+      {
+        request: options?.receipt,
+        outcome: () => ({ poolId: input.poolId, hostId: input.sandboxHostId }),
+      },
     ),
 );
 

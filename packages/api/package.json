@@ -414,6 +414,18 @@
     "./sandbox/services/sdk-keys": {
       "default": "./src/sandbox/services/sdk-keys.ts"
     },
+    "./sandbox/services/pools": {
+      "default": "./src/sandbox/services/pools.ts"
+    },
+    "./sandbox/services/templates": {
+      "default": "./src/sandbox/services/templates.ts"
+    },
+    "./sandbox/errors": {
+      "default": "./src/sandbox/errors.ts"
+    },
+    "./sandbox/setup-receipts": {
+      "default": "./src/sandbox/setup-receipts.ts"
+    },
     "./mcp/tool-contracts": {
       "default": "./src/mcp/tool-contracts.ts"
     }

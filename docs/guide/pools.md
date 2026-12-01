@@ -4,8 +4,12 @@ A pool groups enrolled hosts for placement. On the dashboard's **Pools**
 page, create a pool, add hosts, and enable or remove individual members. A host
 may belong to several pools, including pools owned by other users. Pool slugs stay reserved after deletion.
 Pool owners manage settings and the roster; contributors manage their own
-contributions. These writes require a live browser owner session; SDK discovery
-is read-only.
+contributions. People make these writes on the dashboard. An MCP agent holding
+`setup:write` can also create, change and delete pools the person owns and add,
+enable, disable or remove the person's own hosts in them; sharing, invitations,
+contributions and hosts contributed by others stay with people
+([MCP setup tools](../mcp.md#setting-up-pools-and-templates)). SDK keys stay
+read-only.
 
 ## Trust the node owner
 

@@ -51,12 +51,13 @@ vi.mock("rate-limiter-flexible", async (original) => {
 const db = await pgTestDatabase();
 const { createSandboxApi } = await import("./middleware.js");
 const { createSdkKey } = await import("../../../../packages/api/src/sandbox/services/sdk-keys");
-const { SERVICE_SCOPES } = await import("@wssp/api/lib/service-scopes");
-const { unusableScopes } = await import("../../../../packages/api/src/lib/sdk-key-rules");
+const { API_KEY_SCOPES, unusableScopes } = await import(
+  "../../../../packages/api/src/lib/sdk-key-rules"
+);
 /** Every scope but `missing`, minus any scope it alone made usable (for
  * example credentials:use without sandboxes:manage): mint refuses those. */
 function withoutScope(missing: string) {
-  const rest = SERVICE_SCOPES.filter((scope) => scope !== missing);
+  const rest = API_KEY_SCOPES.filter((scope) => scope !== missing);
   const unusable = new Set(unusableScopes(rest));
   return rest.filter((scope) => !unusable.has(scope));
 }
@@ -77,7 +78,7 @@ beforeEach(() => {
   bindHostImageVerifier(async () => ({ incusFingerprint: FP, architecture: "x86_64" }));
   bindSandboxDispatchWake(null);
 });
-async function fixture(scopes: readonly (typeof SERVICE_SCOPES)[number][] = SERVICE_SCOPES) {
+async function fixture(scopes: readonly (typeof API_KEY_SCOPES)[number][] = API_KEY_SCOPES) {
   const id = `c24-${randomUUID()}`;
   await db.inspect.user.create({
     data: { id, name: "Owner", email: `${id}@example.test`, twoFactorEnabled: true },
@@ -392,7 +393,7 @@ it.each(["createSandbox", "startCommand", "stopSandbox", "destroySandbox"] as co
     const key = randomUUID();
     const otherKey = await createSdkKey(f.owner, {
       name: "retry",
-      scopes: [...SERVICE_SCOPES],
+      scopes: [...API_KEY_SCOPES],
       resourceMode: "ALL_OWNED",
       hostIds: [],
       templateRevisionIds: [],
@@ -767,7 +768,7 @@ it("rechecks owner, creating key and revocation while retained replay survives f
   for (const allow of ["host", "template"] as const) {
     const restricted = await createSdkKey(f.owner, {
       name: "restricted",
-      scopes: SERVICE_SCOPES.filter(
+      scopes: API_KEY_SCOPES.filter(
         // An allowlist key can hold neither webhooks:write (all-owned only) nor
         // credentials:use without an allowlisted login.
         (scope) => scope !== "webhooks:write" && scope !== "credentials:use",
@@ -1202,7 +1203,7 @@ it.each(["host", "revision"] as const)(
     const f = await fixture();
     const key = await createSdkKey(f.owner, {
       name: "matrix",
-      scopes: SERVICE_SCOPES.filter(
+      scopes: API_KEY_SCOPES.filter(
         // An allowlist key can hold neither webhooks:write (all-owned only) nor
         // credentials:use without an allowlisted login.
         (scope) => scope !== "webhooks:write" && scope !== "credentials:use",
@@ -1287,7 +1288,7 @@ it("3B HTTP K2 correct and guessed envs return identical conflict without invoki
   expect((await request(f, "startCommand", body, key)).status).toBe(202);
   const other = await createSdkKey(f.owner, {
     name: "other",
-    scopes: [...SERVICE_SCOPES],
+    scopes: [...API_KEY_SCOPES],
     resourceMode: "ALL_OWNED",
     hostIds: [],
     templateRevisionIds: [],
@@ -1319,7 +1320,7 @@ it("3B typed non-sandbox action receipt requires its exact revision grant", asyn
   const f = await fixture();
   const key = await createSdkKey(f.owner, {
     name: "typed-receipt",
-    scopes: SERVICE_SCOPES.filter(
+    scopes: API_KEY_SCOPES.filter(
       // An allowlist key can hold neither webhooks:write (all-owned only) nor
       // credentials:use without an allowlisted login.
       (scope) => scope !== "webhooks:write" && scope !== "credentials:use",
@@ -1364,7 +1365,7 @@ it("3E a logical ID or resourceId fallback never authorizes an exact revision re
   const f = await fixture();
   const key = await createSdkKey(f.owner, {
     name: "exact",
-    scopes: SERVICE_SCOPES.filter(
+    scopes: API_KEY_SCOPES.filter(
       // An allowlist key can hold neither webhooks:write (all-owned only) nor
       // credentials:use without an allowlisted login.
       (scope) => scope !== "webhooks:write" && scope !== "credentials:use",
@@ -1404,7 +1405,7 @@ it("3E an interrupted append keeps a visible logical context and replays UNKNOWN
   const f = await fixture();
   const key = await createSdkKey(f.owner, {
     name: "append",
-    scopes: SERVICE_SCOPES.filter(
+    scopes: API_KEY_SCOPES.filter(
       // An allowlist key can hold neither webhooks:write (all-owned only) nor
       // credentials:use without an allowlisted login.
       (scope) => scope !== "webhooks:write" && scope !== "credentials:use",

@@ -28,7 +28,7 @@ import { randomUUID } from "node:crypto";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { authenticateSdkKeySecret } from "../lib/sdk-key-access";
-import { SERVICE_SCOPES } from "../lib/service-scopes";
+import { API_KEY_SCOPES } from "../lib/sdk-key-rules";
 import { runCapacityQueuePass } from "../sandbox/capacity-queue";
 import { leaseNow } from "../sandbox/lease";
 import { createSandbox } from "../sandbox/services/sandboxes";
@@ -175,7 +175,7 @@ describe("rebuild on miss: the template owner's quota (§3.9)", () => {
       hostIds: [],
       templateRevisionIds: [],
       poolIds: [],
-      scopes: [...SERVICE_SCOPES],
+      scopes: [...API_KEY_SCOPES],
     });
     const principal = await authenticateSdkKeySecret(key.secret);
     if (!principal) throw new Error("fixture key inactive");

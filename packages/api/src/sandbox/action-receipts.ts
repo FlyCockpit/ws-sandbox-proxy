@@ -29,7 +29,10 @@ import { budgetSubjectOf, grantOf, isBrowserSession, recordedKeyIdOf } from "./p
 
 /** Non-dispatch actions need durable identity too. Persist uncertainty before
  * host IO, never rerun an uncertain effect, and publish success only after the
- * effect commits. No transaction/lock is held across host verification. */
+ * effect commits. No transaction/lock is held across host verification.
+ * `authorizeAs` is a stricter action that every authorization of this receipt
+ * uses instead (entry, admission, replay, result) while the stored receipt,
+ * request digest and budget stay those of `action`. */
 export function actionReceipt<I extends { idempotencyKey: string }>(
   action: ServiceAction,
   target: (input: I) => ServiceActionContext,
@@ -49,8 +52,10 @@ export function actionReceipt<I extends { idempotencyKey: string }>(
     owner: Principal,
     input: I,
   ) => Promise<ServiceActionContext>,
+  authorizeAs: ServiceAction = action,
 ) {
-  return serviceProcedure({ action, intentOnly: true }, async (owner: Principal, input: I) => {
+  const entry = { action: authorizeAs, intentOnly: true } as const;
+  return serviceProcedure(entry, async (owner: Principal, input: I) => {
     let budgetCharged = true;
     if (["templates.create", "templates.append", "templates.associate"].includes(action)) {
       // This preflight only skips the budget. The serialized lookup below still
@@ -92,17 +97,20 @@ export function actionReceipt<I extends { idempotencyKey: string }>(
       owner,
       input.idempotencyKey,
       async (tx) => {
-        await authorizeServiceIntent(owner, action, tx);
+        await authorizeServiceIntent(owner, authorizeAs, tx);
         const prior = await tx.sandboxActionReceipt.findUnique({
           where: {
-            userId_idempotencyKey: { userId: owner.ownerId, idempotencyKey: input.idempotencyKey },
+            userId_idempotencyKey: {
+              userId: owner.ownerId,
+              idempotencyKey: input.idempotencyKey,
+            },
           },
         });
         if (prior) {
           requireReplayPrincipal(prior.authorizingKeyId, owner);
           await authorizeServiceAction(
             owner,
-            action,
+            authorizeAs,
             prior.targetOperationId
               ? { operationId: prior.targetOperationId, retainedReplay: true }
               : prior.sandboxId
@@ -142,7 +150,7 @@ export function actionReceipt<I extends { idempotencyKey: string }>(
         if (!budgetCharged) throw idempotencyConflict();
         let authorized = await authorizeServiceAction(
           owner,
-          action,
+          authorizeAs,
           resolveTarget ? await resolveTarget(tx, owner, input) : context,
           tx,
         );
@@ -226,11 +234,11 @@ export function actionReceipt<I extends { idempotencyKey: string }>(
       });
       // Receipts are written outside the observed transaction: wake long-polls here.
       notifyOperationsChanged(operationChange([receipt.id]));
-      await authorizeServiceAction(owner, action, context);
+      await authorizeServiceAction(owner, authorizeAs, context);
       return { operationId: receipt.id, state: receipt.state };
     } catch (error) {
       // Authorization changes still fail closed; never disclose the receipt.
-      await authorizeServiceAction(owner, action, context);
+      await authorizeServiceAction(owner, authorizeAs, context);
       if (
         error instanceof ORPCError &&
         ["BAD_REQUEST", "CONFLICT", "NOT_FOUND", "PRECONDITION_FAILED"].includes(error.code)

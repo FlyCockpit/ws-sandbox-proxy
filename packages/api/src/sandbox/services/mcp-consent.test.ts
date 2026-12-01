@@ -73,6 +73,27 @@ it("refuses unrequested scopes before writes", async () => {
   ).rejects.toMatchObject({ code: "BAD_REQUEST" });
   expect(db.sdkKey.create).not.toHaveBeenCalled();
 });
+it("records consent to setup:write (MCP-only) when the client requested it", async () => {
+  const scopes = ["pools:read", "hosts:read", "setup:write"];
+  await recordMcpConsent({
+    ...input(),
+    requestedScopes: scopes,
+    choices: { scopes, resourceMode: "ALL_OWNED" },
+  });
+  expect(db.sdkKey.create).toHaveBeenCalledWith(
+    expect.objectContaining({ data: expect.objectContaining({ kind: "OAUTH_GRANT", scopes }) }),
+  );
+});
+it("refuses setup:write the client did not request", async () => {
+  await expect(
+    recordMcpConsent({
+      ...input(),
+      requestedScopes: ["pools:read", "hosts:read"],
+      choices: { scopes: ["pools:read", "setup:write"], resourceMode: "ALL_OWNED" },
+    }),
+  ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+  expect(db.sdkKey.create).not.toHaveBeenCalled();
+});
 it("refuses a foreign host allowlist and never revives a revoked generation", async () => {
   db.sandboxHost.findMany.mockResolvedValue([]);
   await expect(
@@ -208,4 +229,74 @@ it.each([
   ).rejects.toMatchObject({ code: "FORBIDDEN" });
   expect(db.sdkKey.update).not.toHaveBeenCalled();
   expect(db.sdkKey.create).not.toHaveBeenCalled();
+});
+
+const liveGrant = (sdkKeyId: string) =>
+  ({
+    id: "grant",
+    sdkKeyId,
+    revokedAt: null,
+    SdkKey: {
+      revokedAt: null,
+      scopes: ["sandboxes:read", "setup:write"],
+      resourceMode: "ALL_OWNED",
+      poolMode: "ALL_USABLE",
+      ownSandboxesOnly: true,
+      CredentialAllowlist: [],
+    },
+  }) as never;
+const sqlOf = (call: unknown[]) => (call[0] as string[]).join("?");
+
+it("narrowing an existing grant locks its key before placement (owner → key → placement, as pool writes)", async () => {
+  db.mcpGrant.findUnique.mockResolvedValue(liveGrant("key"));
+  await recordMcpConsent(input());
+  const locks = db.$queryRaw.mock.calls.map(sqlOf);
+  const owner = locks.findIndex((sql) => sql.includes('FROM "user"'));
+  const key = locks.findIndex(
+    (sql) => sql.includes("FROM sdk_key") && sql.includes("FOR NO KEY UPDATE"),
+  );
+  const placement = locks.findIndex((sql) => sql.includes("pg_advisory_xact_lock("));
+  expect(owner).toBeGreaterThanOrEqual(0);
+  expect(key).toBeGreaterThan(owner);
+  expect(placement).toBeGreaterThan(key);
+  expect(db.$queryRaw.mock.calls[key]![1]).toBe("key");
+  // The grant is re-read under those locks, then narrowed in place.
+  const reread = db.mcpGrant.findUnique.mock.invocationCallOrder.at(-1)!;
+  expect(reread).toBeGreaterThan(db.$queryRaw.mock.invocationCallOrder[placement]!);
+  expect(db.sdkKey.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: "key" } }));
+});
+
+it("a first consent locks no key", async () => {
+  await recordMcpConsent(input());
+  expect(db.$queryRaw.mock.calls.map(sqlOf).some((sql) => sql.includes("FROM sdk_key"))).toBe(
+    false,
+  );
+  expect(db.sdkKey.create).toHaveBeenCalled();
+});
+
+it("a grant created concurrently after the key lock was chosen rolls back and retries with its key locked first", async () => {
+  // Outside the transaction: none. Under the locks: a concurrent first consent's grant.
+  db.mcpGrant.findUnique
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce(liveGrant("raced"))
+    .mockResolvedValue(liveGrant("raced"));
+  await recordMcpConsent(input());
+  const keyLocks = db.$queryRaw.mock.calls.filter((call) => sqlOf(call).includes("FROM sdk_key"));
+  expect(keyLocks.map((call) => call[1])).toEqual(["raced"]);
+  expect(db.sdkKey.create).not.toHaveBeenCalled();
+  expect(db.sdkKey.update).toHaveBeenCalledTimes(1);
+  expect(db.sdkKey.update).toHaveBeenCalledWith(
+    expect.objectContaining({ where: { id: "raced" } }),
+  );
+});
+
+it("a grant that keeps moving is a conflict, never a write with an unlocked key", async () => {
+  db.mcpGrant.findUnique
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce(liveGrant("first"))
+    .mockResolvedValueOnce(liveGrant("first"))
+    .mockResolvedValueOnce(liveGrant("second"));
+  await expect(recordMcpConsent(input())).rejects.toMatchObject({ code: "CONFLICT" });
+  expect(db.sdkKey.create).not.toHaveBeenCalled();
+  expect(db.sdkKey.update).not.toHaveBeenCalled();
 });

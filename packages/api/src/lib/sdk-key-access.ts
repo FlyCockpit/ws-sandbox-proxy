@@ -6,7 +6,7 @@ import {
 } from "@wssp/config/agent-token-limits";
 import prisma, { type Prisma, type SdkKeyResourceMode } from "@wssp/db";
 import { AccountDeletionConflictError, lockOwnerForAdmission } from "@wssp/db/account-deletion";
-import { authorityTicket } from "@wssp/db/authority";
+import { type AuthorityChangeHold, authorityTicket } from "@wssp/db/authority";
 import {
   credentialLookupPrefix,
   generateProductCredentialSecret,
@@ -47,6 +47,7 @@ import {
 import type { BuildPrincipal } from "../template-builds/principal";
 import {
   isOwnerCredentialPolicySatisfied,
+  isOwnerCredentialPolicySatisfiedWith,
   ownerCredentialPolicyUserSelect,
 } from "./owner-credential-policy";
 import { isPrismaForeignKeyViolation } from "./prisma-errors";
@@ -237,6 +238,26 @@ function templateAllowed(
   return principal.allowedRevisionIds.has(templateId);
 }
 
+/**
+ * Templates a credential holds as a whole: every owned template for an
+ * all-owned grant; otherwise a template with at least one granted revision
+ * and no live revision outside the grant.
+ */
+function grantedLogicalTemplateFilter(
+  principal: ServicePrincipal,
+): Prisma.SandboxTemplateWhereInput {
+  const owner = { userId: principal.ownerId };
+  if (principal.allowedRevisionIds === "allOwned") return owner;
+  const granted = [...principal.allowedRevisionIds];
+  return {
+    ...owner,
+    Revisions: {
+      some: { ...owner, id: { in: granted } },
+      none: { retiredAt: null, id: { notIn: granted } },
+    },
+  };
+}
+
 function hasScopes(principal: ServicePrincipal, required: readonly ServiceScope[]): boolean {
   return required.every((scope) => principal.scopes.has(scope));
 }
@@ -383,6 +404,12 @@ function poolAllowed(principal: ServicePrincipal, poolId: string | null | undefi
 }
 
 const storedContexts = new WeakSet<ServiceActionContext>();
+/**
+ * Whole-template contexts (a logical template, no revision) whose template
+ * `authorizeCredential` resolved under {@link grantedLogicalTemplateFilter}
+ * for this exact context. Only these skip the per-revision allowlist check.
+ */
+const grantedLogicalTemplateContexts = new WeakSet<ServiceActionContext>();
 const foreignPoolContexts = new WeakSet<ServiceActionContext>();
 /**
  * Capacity-queue ENTRY only: a pool create that found no fitting host and
@@ -432,8 +459,161 @@ type ResultGuard = {
    * host/pool-owner path), kept for the life of a connection.
    */
   currents?: (() => boolean)[];
+  /** Set by `serviceProcedure`: see {@link renewServiceTicketAfterOwnChange}. */
+  renewTicket?: () => Promise<void>;
 };
 const resultGuards = new AsyncLocalStorage<ResultGuard>();
+
+/**
+ * A service body whose own write moved its owner's authority revision (pool
+ * graph writes hold the owner's sharing authority) calls this once that hold
+ * settles. The credential is re-authorized from the database (a revocation or
+ * ban committed meanwhile refuses) and must carry the same grant it entered
+ * with; only then are the request's read ticket and its entry result checks
+ * replaced, so the body's own change is not mistaken for a revocation. Only
+ * for bodies that verify their target under their own locks and bind no other
+ * result check before the change. Sessions and builds hold no ticket.
+ */
+export async function renewServiceTicketAfterOwnChange(): Promise<void> {
+  const guard = resultGuards.getStore();
+  if (!guard?.renewTicket)
+    throw new Error("renewServiceTicketAfterOwnChange outside a service procedure.");
+  await guard.renewTicket();
+}
+
+/**
+ * The first lock of a service write that holds its owner's authority change
+ * across its transaction (pool graph writes): the shared side of
+ * `lockAdminGovernance` (advisory 490049, taken before any user lock, as
+ * every admin governance write does). An admin policy write in progress
+ * (required 2FA, a ban, a role change) commits before this returns, and one
+ * that starts later waits for this transaction; so the policy
+ * {@link lockServiceCredential} reads is the policy the write commits under.
+ * Sessions and builds hold no service credential and take nothing here.
+ */
+export async function lockServiceWritePolicy(
+  principal: Principal,
+  tx: Prisma.TransactionClient,
+): Promise<void> {
+  switch (principal.kind) {
+    case "session":
+    case "build":
+      return;
+    case "sdkKey":
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock_shared(490049::bigint)::text`;
+      return;
+    default:
+      return assertNever(principal, forbidden());
+  }
+}
+
+/**
+ * The in-transaction credential gate for a write that holds its owner's
+ * authority change across its transaction (pool graph writes). Order: the
+ * shared policy lock ({@link lockServiceWritePolicy}) → owner admission →
+ * here → owner placement (owner → key → placement(31), the
+ * `ownerKeyTransaction` order). The key row is locked `FOR SHARE`, so a
+ * revocation or grant change (both write it) either committed before and is
+ * seen here, or waits for this transaction. The credential must still be
+ * active, hold the action's scopes and carry exactly the grant it entered
+ * with: the body then checks its targets under its own locks with that grant.
+ *
+ * `ownHolds` are the holds this same request took for its own change: only
+ * their marks are discounted from the authority ticket sampled here. Every
+ * other change (global policy, another request on the same owner, the
+ * credential) still fences. The returned check repeats that ticket; call it
+ * after the body's last lock wait and before it writes. Sessions pass; builds
+ * never write here.
+ */
+export async function lockServiceCredential(
+  principal: Principal,
+  action: ServiceAction,
+  tx: Prisma.TransactionClient,
+  ownHolds: readonly AuthorityChangeHold[],
+): Promise<() => void> {
+  switch (principal.kind) {
+    case "session":
+      return () => {};
+    case "build":
+      throw forbidden();
+    case "sdkKey":
+      break;
+    default:
+      return assertNever(principal, forbidden());
+  }
+  // Sampled before any database IO, like every ticket.
+  const current = authorityTicket(
+    { ownerId: principal.ownerId, credentialId: principal.keyId },
+    { exempt: ownHolds },
+  );
+  await tx.$queryRaw`SELECT id FROM sdk_key WHERE id = ${principal.keyId} FOR SHARE`;
+  let validAt: (now: Date) => boolean = () => false;
+  const fresh = await revalidateSdkKeyOutcome(
+    principal.keyId,
+    principal.ownerId,
+    tx,
+    current,
+    (check) => {
+      validAt = check;
+    },
+  );
+  if (!fresh || fresh === POLICY_BLOCKED || isExpired(fresh.expiresAt, new Date()))
+    throw forbidden("Credential is inactive.");
+  // An OAuth access token keeps its own (narrower) scope ceiling.
+  const scopes =
+    principal.credentialKind === "OAUTH_GRANT"
+      ? new Set([...fresh.scopes].filter((scope) => principal.scopes.has(scope)))
+      : fresh.scopes;
+  if (grantSignature({ ...fresh, scopes }) !== grantSignature(principal))
+    throw forbidden("Authority changed during request.");
+  if (!hasScopes(principal, SERVICE_ACTION_REQUIREMENTS[action].scopes)) throw forbidden();
+  return () => {
+    if (!current()) throw forbidden("Authority changed during request.");
+    // Expiry and a 2FA grace deadline move no authority revision: re-check
+    // them on the clock after the last lock wait.
+    if (!validAt(new Date())) throw forbidden("Credential is inactive.");
+  };
+}
+
+/**
+ * The last check before a credential's write that already re-authorized
+ * inside its transaction (`authorizeServiceAction(…, tx)`) but may wait on
+ * further locks: the credential's expiry and its owner's policy are evaluated
+ * again on the clock, from rows read under this transaction's locks.
+ * Sessions pass; builds never write here.
+ */
+export async function credentialValidityCheck(
+  principal: Principal,
+  tx: Prisma.TransactionClient,
+): Promise<() => void> {
+  switch (principal.kind) {
+    case "session":
+      return () => {};
+    case "build":
+      throw forbidden();
+    case "sdkKey":
+      break;
+    default:
+      return assertNever(principal, forbidden());
+  }
+  // Sampled before any database IO, like every ticket.
+  const current = authorityTicket({ ownerId: principal.ownerId, credentialId: principal.keyId });
+  let validAt: (now: Date) => boolean = () => false;
+  const fresh = await revalidateSdkKeyOutcome(
+    principal.keyId,
+    principal.ownerId,
+    tx,
+    current,
+    (check) => {
+      validAt = check;
+    },
+  );
+  if (!fresh || fresh === POLICY_BLOCKED) throw forbidden("Credential is inactive.");
+  return () => {
+    if (!current()) throw forbidden("Authority changed during request.");
+    if (!validAt(new Date())) throw forbidden("Credential is inactive.");
+  };
+}
 
 function checkServiceAction(
   principal: ServicePrincipal,
@@ -457,7 +637,7 @@ function checkServiceAction(
   }
   if (
     !retained &&
-    (requirement.requiresTemplate ||
+    ((requirement.requiresTemplate && !grantedLogicalTemplateContexts.has(context)) ||
       (action === "operations.getReceipt" && context.templateRevisionId)) &&
     !templateAllowed(principal, context.templateRevisionId)
   ) {
@@ -833,14 +1013,27 @@ async function authorizeCredential(
   const hostFence = context.sandboxHostId
     ? authorityTicket({ ownerId: principal.ownerId, hostId: context.sandboxHostId })
     : null;
+  grantedLogicalTemplateContexts.delete(context);
   if (context.logicalTemplateId) {
+    // A whole-template action (no revision named, e.g. retire) is held to the
+    // revision allowlist itself: every live revision of the template must be
+    // granted. A template the key only sees through its own build, or that
+    // holds a revision outside the grant, is indistinguishable from none.
+    const wholeTemplate =
+      SERVICE_ACTION_REQUIREMENTS[action].requiresTemplate === true && !context.templateRevisionId;
     const logical = await client.sandboxTemplate.findFirst({
       where: {
-        AND: [serviceResourceFilter(principal, "template"), { id: context.logicalTemplateId }],
+        AND: [
+          wholeTemplate
+            ? grantedLogicalTemplateFilter(principal)
+            : serviceResourceFilter(principal, "template"),
+          { id: context.logicalTemplateId },
+        ],
       },
       select: { id: true },
     });
     if (!logical) throw templateNotFound();
+    if (wholeTemplate) grantedLogicalTemplateContexts.add(context);
   }
   if (target.operationId || target.sandboxId) {
     const creation = await client.sandboxOperation.findFirst({
@@ -1077,6 +1270,43 @@ function retainedKeyWork(
 }
 
 /** A result must not disclose data fetched using grants that changed while it awaited IO. */
+/** What an SDK principal may do: a change of any part mid-request refuses it. */
+function grantSignature(principal: ServicePrincipal): string {
+  return JSON.stringify([
+    principal.ownSandboxesOnly,
+    principal.credentialKind,
+    [...principal.scopes].sort(),
+    principal.allowedPoolIds === "allUsable"
+      ? "allUsable"
+      : [...(principal.allowedPoolIds ?? [])].sort(),
+    principal.allowedHostIds === "allOwned" ? "allOwned" : [...principal.allowedHostIds].sort(),
+    principal.allowedRevisionIds === "allOwned"
+      ? "allOwned"
+      : [...principal.allowedRevisionIds].sort(),
+  ]);
+}
+
+/** {@link renewServiceTicketAfterOwnChange}: re-authorize, then a fresh ticket. */
+async function renewServiceReadTicket(
+  principal: Principal,
+  action: ServiceAction,
+  scope: { hostId?: string },
+): Promise<() => void> {
+  switch (principal.kind) {
+    case "session":
+    case "build":
+      return () => undefined;
+    case "sdkKey":
+      break;
+    default:
+      return assertNever(principal);
+  }
+  const before = grantSignature(principal);
+  await authorizeServiceIntent(principal, action);
+  if (grantSignature(principal) !== before) throw forbidden("Authority changed during request.");
+  return serviceReadTicket(principal, scope);
+}
+
 function serviceReadTicket(principal: Principal, scope: { hostId?: string }): () => void {
   switch (principal.kind) {
     // A build step's bound result guard re-runs the whole step authorization
@@ -1094,19 +1324,7 @@ function serviceReadTicket(principal: Principal, scope: { hostId?: string }): ()
     credentialId: principal.keyId,
     ...(scope.hostId ? { hostId: scope.hostId } : {}),
   });
-  const signature = () =>
-    JSON.stringify([
-      principal.ownSandboxesOnly,
-      principal.credentialKind,
-      [...principal.scopes].sort(),
-      principal.allowedPoolIds === "allUsable"
-        ? "allUsable"
-        : [...(principal.allowedPoolIds ?? [])].sort(),
-      principal.allowedHostIds === "allOwned" ? "allOwned" : [...principal.allowedHostIds].sort(),
-      principal.allowedRevisionIds === "allOwned"
-        ? "allOwned"
-        : [...principal.allowedRevisionIds].sort(),
-    ]);
+  const signature = () => grantSignature(principal);
   const before = signature();
   const identity = () =>
     JSON.stringify([
@@ -1173,7 +1391,18 @@ export function serviceProcedure<I, R, Rest extends unknown[] = []>(
           ? await authorizeServiceIntent(principal, entry.action)
           : await authorizeServiceAction(principal, entry.action, target);
       }
-      const ticket = serviceReadTicket(principal, { hostId: context.sandboxHostId ?? undefined });
+      const ticketScope = { hostId: context.sandboxHostId ?? undefined };
+      let ticket = serviceReadTicket(principal, ticketScope);
+      // The entry authorization's own result checks (sampled before the body).
+      const entryChecks = [...guard.checks.keys()];
+      // A browser-only entry holds a session, whose ticket is a no-op.
+      guard.renewTicket = async () => {
+        if ("sessionOnly" in entry) return;
+        ticket = await renewServiceReadTicket(principal, entry.action, ticketScope);
+        // The body re-verified its target under its own locks (a deleted pool
+        // could never re-authorize); the credential was re-authorized above.
+        for (const key of entryChecks) guard.checks.delete(key);
+      };
       const check = async () => {
         ticket();
         guard.checking = true;
@@ -1396,8 +1625,12 @@ async function revalidateSdkKeyOutcome(
   keyId: string,
   ownerId: string,
   client: Prisma.TransactionClient = prisma,
+  /** Only `lockServiceCredential` passes its own (hold-exempt) ticket. */
+  current: () => boolean = authorityTicket({ ownerId, credentialId: keyId }),
+  /** Receives the clock-only validity of the returned principal (expiry and
+   * the owner policy at a later instant, from the rows read here). */
+  onValidity?: (validAt: (now: Date) => boolean) => void,
 ): Promise<ServicePrincipal | typeof POLICY_BLOCKED | null> {
-  const current = authorityTicket({ ownerId, credentialId: keyId });
   const row = await client.sdkKey.findUnique({
     where: { id: keyId },
     select: sdkKeyCredentialSelect,
@@ -1416,6 +1649,11 @@ async function revalidateSdkKeyOutcome(
     return current() ? POLICY_BLOCKED : null;
   try {
     const principal = principalFromRow(row, new Set(parseServiceScopeSet(row.scopes)));
+    onValidity?.(
+      (at) =>
+        !isExpired(row.expiresAt, at) &&
+        (!settings || isOwnerCredentialPolicySatisfiedWith(row.User, at, settings)),
+    );
     return current() && !isExpired(row.expiresAt, new Date()) ? principal : null;
   } catch {
     return null;
@@ -1742,11 +1980,18 @@ export const SERVICE_ACTION_CUSTODY: Readonly<Record<ServiceAction, "retained" |
 
   "hosts.storagePools": "custody",
   "pools.list": "custody",
+  "pools.create": "custody",
+  "pools.update": "custody",
+  "pools.delete": "custody",
+  "pools.addMember": "custody",
+  "pools.updateMember": "custody",
+  "pools.removeMember": "custody",
   "pools.get": "custody",
   "pools.members": "custody",
   "pools.capacity": "custody",
   "templates.list": "custody",
   "templates.create": "custody",
+  "templates.registerFromAgent": "custody",
   "templates.retire": "custody",
   "templates.revisions": "custody",
   "templates.availability": "custody",

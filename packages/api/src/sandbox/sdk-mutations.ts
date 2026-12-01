@@ -22,21 +22,29 @@ import {
 import { resolveTemplateImageTarget } from "./template-resolution";
 import { validateVmSizeOverrides } from "./vm-size-input";
 
-export const registerTemplateReceipt = actionReceipt(
-  "templates.create",
-  (input: CreateTemplateInput & { idempotencyKey: string }) => {
-    validateVmSizeOverrides(input);
-    return { sandboxHostId: input.hostId };
-  },
-  async (owner, input) => {
-    const created = await createTemplate(owner, input);
-    return { resourceId: created.id, templateRevisionId: created.firstRevisionId };
-  },
-  async (tx, owner, input) => {
-    const target = await resolveTemplateImageTarget(tx, owner, input);
-    return { sandboxHostId: target.hostId, originPoolId: target.poolId };
-  },
-);
+function templateRegistration(authorizeAs: "templates.create" | "templates.registerFromAgent") {
+  return actionReceipt(
+    "templates.create",
+    (input: CreateTemplateInput & { idempotencyKey: string }) => {
+      validateVmSizeOverrides(input);
+      return { sandboxHostId: input.hostId };
+    },
+    async (owner, input) => {
+      const created = await createTemplate(owner, input, authorizeAs);
+      return { resourceId: created.id, templateRevisionId: created.firstRevisionId };
+    },
+    async (tx, owner, input) => {
+      const target = await resolveTemplateImageTarget(tx, owner, input);
+      return { sandboxHostId: target.hostId, originPoolId: target.poolId };
+    },
+    authorizeAs,
+  );
+}
+/** POST /v1/templates. */
+export const registerTemplateReceipt = templateRegistration("templates.create");
+/** MCP template_create: the same receipt, also requiring setup:write at admission,
+ * replay and inside the creating transaction. */
+export const registerTemplateFromAgentReceipt = templateRegistration("templates.registerFromAgent");
 export const probeSandboxReceipt = actionReceipt(
   "sandboxes.probe",
   (input: SandboxIdInput & { idempotencyKey: string }) => ({ sandboxId: input.id }),

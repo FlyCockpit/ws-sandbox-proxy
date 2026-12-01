@@ -32,8 +32,18 @@ describe("SDK-key mint rules shared by the server and the web form", () => {
         "sandboxes:destroy",
       ]),
     ).toEqual([]);
+    // `setup:write` sets up pools (and, with templates:write, templates): it
+    // needs `pools:read`, and `hosts:read` for pool hosts.
+    expect(unusableScopes(["setup:write"])).toEqual(["setup:write"]);
+    expect(unusableScopes(["setup:write", "pools:read"])).toEqual([]);
+    expect(unusableScopes(["setup:write", "templates:write"])).toEqual([]);
     for (const scope of SERVICE_SCOPES) {
-      if (scope === "operations:cancel" || scope === "commands:read" || scope === "credentials:use")
+      if (
+        scope === "operations:cancel" ||
+        scope === "commands:read" ||
+        scope === "credentials:use" ||
+        scope === "setup:write"
+      )
         continue;
       expect(unusableScopes([scope])).toEqual([]);
     }
@@ -106,4 +116,28 @@ it("sandboxes:connect is usable only by kind API keys (never agent tokens or OAu
   expect(scopesUnusableForKind(["sandboxes:read", "sandboxes:connect"], "AGENT_TOKEN")).toBe(true);
   expect(scopesUnusableForKind(["sandboxes:connect"], "OAUTH_GRANT")).toBe(true);
   expect(scopesUnusableForKind(["sandboxes:read", "commands:execute"], "AGENT_TOKEN")).toBe(false);
+});
+
+it("setup:write is MCP-only: never on a kind API key (SDK key or CLI login)", async () => {
+  const { API_KEY_SCOPES, MCP_ONLY_SCOPES, scopesUnusableForKind } = await import(
+    "./sdk-key-rules"
+  );
+  const { USER_LOGIN_READ_SCOPES, USER_LOGIN_WRITE_SCOPES } = await import(
+    "@wssp/config/user-device-login"
+  );
+  const setup = ["pools:read", "hosts:read", "setup:write"] as const;
+  expect(MCP_ONLY_SCOPES).toEqual(["setup:write"]);
+  expect(scopesUnusableForKind(setup, "API")).toBe(true);
+  expect(scopesUnusableForKind(["templates:write", "setup:write"], "API")).toBe(true);
+  expect(scopesUnusableForKind(setup, "AGENT_TOKEN")).toBe(false);
+  expect(scopesUnusableForKind(setup, "OAUTH_GRANT")).toBe(false);
+  // Every other scope stays mintable on an API key.
+  expect(scopesUnusableForKind(API_KEY_SCOPES, "API")).toBe(false);
+  expect([...API_KEY_SCOPES, ...MCP_ONLY_SCOPES].sort()).toEqual([...SERVICE_SCOPES].sort());
+  // The fixed CLI-login grants never name one: a login mints only these
+  // compile-time sets, so this test is what keeps setup:write off CLI logins.
+  for (const scopes of [USER_LOGIN_READ_SCOPES, USER_LOGIN_WRITE_SCOPES])
+    expect(scopes.some((scope) => (MCP_ONLY_SCOPES as readonly string[]).includes(scope))).toBe(
+      false,
+    );
 });

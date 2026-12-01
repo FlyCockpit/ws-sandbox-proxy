@@ -124,7 +124,7 @@ const { createSandbox } = await import("../../../../packages/api/src/sandbox/ser
 const { createSdkKey, revokeSdkKey } = await import(
   "../../../../packages/api/src/sandbox/services/sdk-keys"
 );
-const { SERVICE_SCOPES } = await import("@wssp/api/lib/service-scopes");
+const { API_KEY_SCOPES } = await import("@wssp/api/lib/sdk-key-rules");
 const {
   handleImageCached,
   handleImageFailure,
@@ -282,7 +282,7 @@ describe("image grant workload fence (security review P1-1)", () => {
     const keyed = await fixture();
     const key = await createSdkKey(keyed.owner, {
       name: "k",
-      scopes: [...SERVICE_SCOPES],
+      scopes: [...API_KEY_SCOPES],
       resourceMode: "ALL_OWNED",
       hostIds: [],
       templateRevisionIds: [],

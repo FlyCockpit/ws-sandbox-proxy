@@ -27,7 +27,7 @@ import { randomUUID } from "node:crypto";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { authenticateSdkKeySecret } from "../lib/sdk-key-access";
-import { SERVICE_SCOPES } from "../lib/service-scopes";
+import { API_KEY_SCOPES } from "../lib/sdk-key-rules";
 import { createSdkKey, revokeSdkKey } from "../sandbox/services/sdk-keys";
 import { acceptTemplateBuild, requestTemplateBuildCancel } from "./service";
 import { buildOwnerFixture, completeBuild, fakeDaemon } from "./testing/build-fixtures";
@@ -68,7 +68,7 @@ async function keyPrincipal(f: Owner) {
     hostIds: [],
     templateRevisionIds: [],
     poolIds: [],
-    scopes: [...SERVICE_SCOPES],
+    scopes: [...API_KEY_SCOPES],
   });
   const principal = await authenticateSdkKeySecret(key.secret);
   if (!principal) throw new Error("fixture key inactive");

@@ -36,18 +36,30 @@ export async function isOwnerCredentialPolicySatisfied(
   now = new Date(),
   settings?: ForcedTwoFactorSettingsRecord,
 ): Promise<boolean> {
+  if (settings) return isOwnerCredentialPolicySatisfiedWith(user, now, settings);
   if (user.deletionRequestedAt || isUserBanned(user, now)) {
     return false;
   }
   // An admin-set temporary password is replaced before anything else.
   if (user.mustChangePassword) return false;
-  if (settings) {
-    const key = forcedTwoFactorSettingKeyForRole(user.role);
-    return isTwoFactorRequirementSatisfied(
-      user,
-      isForcedTwoFactorEnabled(key, settings[key]),
-      now.getTime(),
-    );
-  }
   return isTwoFactorPolicySatisfied(user satisfies TwoFactorPolicyUser & { role?: unknown });
+}
+
+/** The same policy for already-read settings: synchronous, so a write can
+ * re-evaluate it at its last step (a 2FA grace deadline moves with the clock,
+ * not with any authority revision). */
+export function isOwnerCredentialPolicySatisfiedWith(
+  user: OwnerCredentialPolicyUser,
+  now: Date,
+  settings: ForcedTwoFactorSettingsRecord,
+): boolean {
+  if (user.deletionRequestedAt || isUserBanned(user, now)) return false;
+  // An admin-set temporary password is replaced before anything else.
+  if (user.mustChangePassword) return false;
+  const key = forcedTwoFactorSettingKeyForRole(user.role);
+  return isTwoFactorRequirementSatisfied(
+    user,
+    isForcedTwoFactorEnabled(key, settings[key]),
+    now.getTime(),
+  );
 }

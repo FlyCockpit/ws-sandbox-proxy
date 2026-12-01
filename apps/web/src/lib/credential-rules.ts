@@ -3,6 +3,7 @@ import {
   credentialsUseNeedsLogins,
   hostScopesNeedHostGrant,
   isTemplateOnSelectedHosts,
+  MCP_ONLY_SCOPES,
   SDK_KEY_CREDENTIALS_USE_NEEDS_LOGINS_CODE,
   SDK_KEY_TEMPLATE_NOT_ON_HOST_CODE,
   SDK_KEY_UNUSABLE_SCOPES_CODE,
@@ -22,17 +23,20 @@ import { networkFailureKind } from "./network-failure";
  * (`@wssp/api/lib/sdk-key-rules`): the server refuses the same drafts.
  */
 
-export { API_KEY_ONLY_SCOPES, SERVICE_SCOPES, type ServiceScope, unusableScopes };
+export { SERVICE_SCOPES, type ServiceScope, unusableScopes };
 
 /**
  * Scope groups in the order the mint form shows them. `connect` stands alone
  * with its own description: only the SDK key form
  * offers it, never preselected; agent tokens and OAuth consent never do.
+ * `setup` is the mirror image: only agent tokens and OAuth consent offer it
+ * (MCP-only), never preselected and never in a preset.
  */
 export const SCOPE_GROUPS: readonly { id: string; scopes: readonly ServiceScope[] }[] = [
   { id: "hosts", scopes: ["hosts:read", "hosts:execute", "hosts:files"] },
   { id: "pools", scopes: ["pools:read"] },
   { id: "templates", scopes: ["templates:read", "templates:write", "templates:build"] },
+  { id: "setup", scopes: ["setup:write"] },
   {
     id: "sandboxes",
     scopes: [
@@ -52,11 +56,12 @@ export const SCOPE_GROUPS: readonly { id: string; scopes: readonly ServiceScope[
 ];
 
 /** Groups shown with a description under their title (`sdkKeys:scopeGroupHint.<id>`). */
-export const DESCRIBED_SCOPE_GROUPS: ReadonlySet<string> = new Set(["connect"]);
+export const DESCRIBED_SCOPE_GROUPS: ReadonlySet<string> = new Set(["connect", "setup"]);
 
 /**
  * The scope groups a mint form offers: `sandboxes:connect` (and any other
- * API-key-only scope) only on the dashboard SDK key form.
+ * API-key-only scope) only on the dashboard SDK key form; `setup:write` (and
+ * any other MCP-only scope) only on the agent-token and consent forms.
  */
 export function offeredScopeGroups(
   form: "sdk" | "agent" | "consent",
@@ -66,18 +71,30 @@ export function offeredScopeGroups(
     id: group.id,
     scopes: group.scopes.filter(
       (scope) =>
-        (form === "sdk" || !API_KEY_ONLY_SCOPES.includes(scope)) &&
+        !(form === "sdk" ? MCP_ONLY_SCOPES : API_KEY_ONLY_SCOPES).includes(scope) &&
         (!offered || offered.includes(scope)),
     ),
   })).filter((group) => group.scopes.length > 0);
 }
 
 /**
+ * Scopes a form never ticks for the user (no preset, no consent preselection):
+ * host access (`hosts:*`: needs node consent and reaches every sandbox on the
+ * node), API-key-only scopes (`sandboxes:connect`) and MCP-only scopes
+ * (`setup:write`). They stay a deliberate Custom choice.
+ */
+export function neverPreselected(scope: ServiceScope): boolean {
+  return (
+    scope.startsWith("hosts:") ||
+    API_KEY_ONLY_SCOPES.includes(scope) ||
+    MCP_ONLY_SCOPES.includes(scope)
+  );
+}
+
+/**
  * Access presets on the mint forms, derived from the scope catalog so a new
  * scope lands in the right preset (or none) by its name alone. No preset ever
- * holds host access (`hosts:*`: needs node consent and reaches every sandbox
- * on the node) or an API-key-only scope (`sandboxes:connect`, never
- * preselected); those stay a deliberate Custom choice.
+ * holds a {@link neverPreselected} scope.
  *  - readOnly: every `:read` scope.
  *  - runSandboxes: work inside sandboxes (sandboxes, commands, files,
  *    operations) plus discovering pools and templates; no preview tunnels,
@@ -96,12 +113,8 @@ const RUN_RESOURCES: ReadonlySet<string> = new Set([
 ]);
 const RUN_EXCLUDED: ReadonlySet<ServiceScope> = new Set(["sandboxes:tunnel"]);
 
-function presetEligible(scope: ServiceScope): boolean {
-  return !scope.startsWith("hosts:") && !API_KEY_ONLY_SCOPES.includes(scope);
-}
-
 export function presetScopes(preset: ScopePreset): ServiceScope[] {
-  const eligible = SERVICE_SCOPES.filter(presetEligible);
+  const eligible = SERVICE_SCOPES.filter((scope) => !neverPreselected(scope));
   if (preset === "fullAccess") return eligible;
   if (preset === "readOnly") return eligible.filter((scope) => scope.endsWith(":read"));
   return eligible.filter((scope) => {

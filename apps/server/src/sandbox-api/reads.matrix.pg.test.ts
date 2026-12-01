@@ -67,7 +67,7 @@ const { createAgentToken } = await import(
 const { authenticateSdkKeySecret, authenticateAgentTokenSecret, authorizeServiceAction } =
   await import("@wssp/api/lib/sdk-key-access");
 const { SERVICE_SCOPES } = await import("@wssp/api/lib/service-scopes");
-const { API_KEY_ONLY_SCOPES } = await import("@wssp/api/lib/sdk-key-rules");
+const { API_KEY_ONLY_SCOPES, API_KEY_SCOPES } = await import("@wssp/api/lib/sdk-key-rules");
 const { listSandboxes } = await import("../../../../packages/api/src/sandbox/services/sandboxes");
 const { callMcpTool } = await import("../mcp/tools");
 const { createSandboxApi } = await import("./middleware");
@@ -87,7 +87,8 @@ async function person() {
 async function key(owner: Awaited<ReturnType<typeof person>>, ownSandboxesOnly: boolean) {
   const api = await createSdkKey(owner, {
     name: "Matrix API",
-    scopes: [...SERVICE_SCOPES],
+    // API keys can never hold the MCP-only scopes (setup:write).
+    scopes: [...API_KEY_SCOPES],
     resourceMode: "ALL_OWNED",
     ownSandboxesOnly,
     hostIds: [],

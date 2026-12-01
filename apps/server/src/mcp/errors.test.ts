@@ -53,3 +53,16 @@ it("keeps HTTP and structured rate refusal delays consistent and fails infrastru
   });
   expect(mcpQuotaResponse(new Error("private")).status).toBe(503);
 });
+it("renders retry hints for retryable conflicts and fail-closed stores, never for plain conflicts", () => {
+  expect(
+    mcpError(new ORPCError("CONFLICT", { data: { retryable: true, retryAfterSeconds: 2 } }))
+      .structuredContent.error,
+  ).toMatchObject({ code: "CONFLICT", retryable: true, retryAfterSeconds: 2 });
+  expect(
+    mcpError(new ORPCError("SERVICE_UNAVAILABLE", { data: { retryable: true } })).structuredContent
+      .error,
+  ).toMatchObject({ code: "SERVICE_UNAVAILABLE", retryable: true, retryAfterSeconds: 1 });
+  expect(mcpError(new ORPCError("CONFLICT")).structuredContent.error).not.toHaveProperty(
+    "retryAfterSeconds",
+  );
+});

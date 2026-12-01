@@ -31,7 +31,7 @@ const { FakeNodeDaemon, fakeClock } = await import("./fake-node-daemon-harness")
 const { createHostToken } = await import("../../../../packages/api/src/sandbox/services/hosts");
 const { createSdkKey } = await import("../../../../packages/api/src/sandbox/services/sdk-keys");
 const { authenticateSdkKeySecret } = await import("@wssp/api/lib/sdk-key-access");
-const { SERVICE_SCOPES } = await import("@wssp/api/lib/service-scopes");
+const { API_KEY_SCOPES } = await import("@wssp/api/lib/sdk-key-rules");
 const { bindHostAccess } = await import("../../../../packages/api/src/sandbox/host-access");
 const commands = await import("../../../../packages/api/src/sandbox/services/host-commands");
 const files = await import("../../../../packages/api/src/sandbox/services/host-files");
@@ -71,7 +71,7 @@ async function credential(
 ) {
   const key = await createSdkKey(owner, {
     name: "full",
-    scopes: [...SERVICE_SCOPES],
+    scopes: [...API_KEY_SCOPES],
     resourceMode: mode,
     hostIds: mode === "ALLOWLIST" ? [hostId] : [],
     templateRevisionIds: [],

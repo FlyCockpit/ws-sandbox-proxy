@@ -71,7 +71,7 @@ afterAll(() => db.close());
 
 const { createSandboxApi } = await import("./middleware");
 const { checkAcceptedDispatchAuthority } = await import("@wssp/api/lib/sdk-key-access");
-const { SERVICE_SCOPES } = await import("@wssp/api/lib/service-scopes");
+const { API_KEY_SCOPES } = await import("@wssp/api/lib/sdk-key-rules");
 const { reconnectSandbox } = await import(
   "../../../../packages/api/src/sandbox/services/sandboxes"
 );
@@ -150,7 +150,7 @@ async function fixture(mode: Mode) {
     hostIds: [],
     templateRevisionIds: [],
     // webhooks:write needs ALL_OWNED + ALL_USABLE; not under test here.
-    scopes: SERVICE_SCOPES.filter((scope) => scope !== "webhooks:write"),
+    scopes: API_KEY_SCOPES.filter((scope) => scope !== "webhooks:write"),
   });
   const keyRow = await db.inspect.sdkKey.findUniqueOrThrow({
     where: { id: key.key.id },

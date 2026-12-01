@@ -29,6 +29,7 @@ it("keeps the service scope order and splits lifecycle mutation authority", () =
     "templates:read",
     "templates:write",
     "templates:build",
+    "setup:write",
     "sandboxes:read",
     "sandboxes:create",
     "sandboxes:manage",

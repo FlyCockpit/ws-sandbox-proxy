@@ -11,6 +11,20 @@ const mocks = vi.hoisted(() => ({
   getCommandOutput: vi.fn(),
   getResult: vi.fn(),
   ports: vi.fn(),
+  getPool: vi.fn(),
+  listPools: vi.fn(),
+  listMembers: vi.fn(),
+  listTemplates: vi.fn(),
+  listRevisions: vi.fn(),
+  createPool: vi.fn(),
+  updatePool: vi.fn(),
+  deletePool: vi.fn(),
+  addMember: vi.fn(),
+  updateMember: vi.fn(),
+  removeMember: vi.fn(),
+  getTemplate: vi.fn(),
+  retireTemplate: vi.fn(),
+  registerTemplate: vi.fn(),
 }));
 vi.mock("../sandbox-transfers/runtime.js", () => ({ transferStore: () => mocks }));
 vi.mock("../sandbox-transfers/http-admission.js", () => ({
@@ -22,11 +36,29 @@ vi.mock("@wssp/api/sandbox/sdk-reads", () => ({
   sdkListHosts: mocks.listHosts,
   toHostDto: vi.fn(),
   sdkGetOperation: vi.fn(),
+  sdkGetPool: mocks.getPool,
+  sdkListPools: mocks.listPools,
+  sdkListPoolMembers: mocks.listMembers,
+  sdkListTemplates: mocks.listTemplates,
+  sdkListTemplateRevisions: mocks.listRevisions,
+}));
+vi.mock("@wssp/api/sandbox/services/pools", () => ({
+  createPool: mocks.createPool,
+  updatePool: mocks.updatePool,
+  deletePool: mocks.deletePool,
+  addPoolMember: mocks.addMember,
+  updatePoolMember: mocks.updateMember,
+  removePoolMember: mocks.removeMember,
+}));
+vi.mock("@wssp/api/sandbox/services/templates", () => ({
+  getTemplate: mocks.getTemplate,
+  retireTemplate: mocks.retireTemplate,
 }));
 vi.mock("@wssp/api/sandbox/sdk-mutations", () => ({
   writeStdinReceipt: vi.fn(),
   cancelOperationReceipt: vi.fn(),
   mutationOperationReceipt: vi.fn(),
+  registerTemplateFromAgentReceipt: mocks.registerTemplate,
 }));
 vi.mock("@wssp/api/sandbox/operation-results", () => ({ getOperationResult: mocks.getResult }));
 vi.mock("@wssp/api/sandbox/services/sandboxes", () => ({
@@ -64,11 +96,17 @@ vi.mock("../mcp-rate-limit.js", () => ({
   consumeMcpCredentialQuota: vi.fn(),
   consumeMcpCreateQuota: vi.fn(),
   consumeMcpHostCommandQuota: vi.fn(),
+  consumeMcpSetupQuota: vi.fn(),
 }));
+vi.mock("@wssp/queue", () => ({ redisConnection: {} }));
+vi.mock("@wssp/db", () => ({ default: {} }));
 
+import { ORPCError } from "@orpc/server";
+import { hostNotFound, poolNotFound } from "@wssp/api/sandbox/errors";
 import { createMcpAuthenticator } from "./auth";
 import { createMcpTransport } from "./handler";
 import { dispatchMcpTool } from "./tool-dispatch";
+import { callMcpTool } from "./tools";
 
 const p: ServicePrincipal = {
   kind: "sdkKey",
@@ -279,4 +317,208 @@ it("sandbox_tunnel_ports calls the native port update and validates its body", a
   ).rejects.toThrow();
   await expect(dispatchMcpTool(p, "sandbox_tunnel_ports", { id: "sbx" })).rejects.toThrow();
   expect(mocks.ports).toHaveBeenCalledTimes(1);
+});
+
+const setup: ServicePrincipal = {
+  ...p,
+  scopes: new Set(["pools:read", "hosts:read", "templates:read", "templates:write", "setup:write"]),
+};
+/** No prior setup receipt: every call reaches the (mocked) service. */
+function memoryReplay() {
+  return { findReceipt: async () => null, authorize: vi.fn() };
+}
+/** The receipt request a setup service receives as its third argument. */
+const receipt = (tool: string) => ({
+  receipt: {
+    tool,
+    idempotencyKeyHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+    argsHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+  },
+});
+const call = (name: string, args: Record<string, unknown>, principal = setup) =>
+  callMcpTool(principal, name, args, { setupQuota: vi.fn(), replay: memoryReplay() });
+
+it("pool_get includes member hosts only for a credential that also holds hosts:read", async () => {
+  mocks.getPool.mockResolvedValue({ id: "pool", memberCount: 1 });
+  mocks.listMembers.mockResolvedValue({ items: [{ id: "m", hostId: "own" }], nextCursor: null });
+  expect(await dispatchMcpTool(setup, "pool_get", { poolId: "pool" })).toEqual({
+    id: "pool",
+    memberCount: 1,
+    members: { items: [{ id: "m", hostId: "own" }], nextCursor: null },
+  });
+  expect(mocks.listMembers).toHaveBeenCalledWith(setup, "pool", { limit: 100 });
+  mocks.listMembers.mockClear();
+  const poolsOnly: ServicePrincipal = { ...setup, scopes: new Set(["pools:read"]) };
+  expect(await dispatchMcpTool(poolsOnly, "pool_get", { poolId: "pool" })).toEqual({
+    id: "pool",
+    memberCount: 1,
+  });
+  expect(mocks.listMembers).not.toHaveBeenCalled();
+});
+
+it("maps pool writes onto the credential services and replies from a fresh /v1 pool read", async () => {
+  mocks.createPool.mockResolvedValue({ id: "new", unlimitedLeaseForShares: true, deletedAt: null });
+  mocks.getPool.mockResolvedValue({ id: "new", slug: "pool", memberCount: 0 });
+  const created = await call("pool_create", { slug: "pool", label: "Pool", maxLeaseMs: null });
+  expect(mocks.createPool).toHaveBeenCalledWith(
+    setup,
+    { slug: "pool", label: "Pool", maxLeaseMs: null },
+    receipt("pool_create"),
+  );
+  expect(created).toMatchObject({
+    structuredContent: { result: { poolId: "new", pool: { id: "new", slug: "pool" } } },
+  });
+  // The raw service row (sharing policy, internal columns) never reaches the agent.
+  expect(JSON.stringify(created)).not.toMatch(/unlimitedLeaseForShares|deletedAt/);
+
+  await call("pool_update", { poolId: "new", slug: "pool", label: "Renamed", ownHostsOnly: true });
+  expect(mocks.updatePool).toHaveBeenCalledWith(
+    setup,
+    { id: "new", slug: "pool", label: "Renamed", ownHostsOnly: true },
+    receipt("pool_update"),
+  );
+  expect(await call("pool_delete", { poolId: "new", confirm: "DELETE" })).toMatchObject({
+    structuredContent: { result: { poolId: "new", ok: true } },
+  });
+  expect(mocks.deletePool).toHaveBeenCalledWith(setup, { id: "new" }, receipt("pool_delete"));
+
+  await call("pool_host_add", { poolId: "pool", hostId: "own" });
+  expect(mocks.addMember).toHaveBeenCalledWith(
+    setup,
+    { poolId: "pool", sandboxHostId: "own", enabled: true },
+    receipt("pool_host_add"),
+  );
+  await call("pool_host_update", { poolId: "pool", hostId: "own", enabled: false });
+  expect(mocks.updateMember).toHaveBeenCalledWith(
+    setup,
+    { poolId: "pool", sandboxHostId: "own", enabled: false },
+    receipt("pool_host_update"),
+  );
+  expect(await call("pool_host_remove", { poolId: "pool", hostId: "own" })).toMatchObject({
+    structuredContent: { result: { poolId: "pool", hostId: "own", ok: true } },
+  });
+  expect(mocks.removeMember).toHaveBeenCalledWith(
+    setup,
+    { poolId: "pool", sandboxHostId: "own" },
+    receipt("pool_host_remove"),
+  );
+});
+
+it("answers foreign, shared-with-me and missing pools with one identical error", async () => {
+  const responses = [];
+  for (const poolId of ["foreign", "shared-with-me", "missing"]) {
+    mocks.updatePool.mockRejectedValueOnce(poolNotFound());
+    mocks.deletePool.mockRejectedValueOnce(poolNotFound());
+    mocks.addMember.mockRejectedValueOnce(poolNotFound());
+    const args = { poolId, idempotencyKey: "same-key" };
+    responses.push(
+      [
+        await call("pool_update", { ...args, slug: "s", label: "l" }),
+        await call("pool_delete", { ...args, confirm: "DELETE" }),
+        await call("pool_host_add", { ...args, hostId: "own" }),
+      ].map((r) => JSON.stringify(r)),
+    );
+  }
+  expect(responses[1]).toEqual(responses[0]);
+  expect(responses[2]).toEqual(responses[0]);
+  expect(responses[0]![0]).toContain("sandbox.pool_not_found");
+  for (const text of responses.flat()) expect(text).not.toMatch(/foreign|shared-with-me|missing/);
+});
+
+it("answers foreign, contributed, non-allowlisted and missing hosts with one identical error", async () => {
+  const responses = [];
+  for (const hostId of ["foreign", "contributed", "not-allowlisted", "missing"]) {
+    mocks.addMember.mockRejectedValueOnce(hostNotFound());
+    mocks.updateMember.mockRejectedValueOnce(hostNotFound());
+    mocks.removeMember.mockRejectedValueOnce(hostNotFound());
+    const args = { poolId: "pool", hostId, idempotencyKey: "same-key" };
+    responses.push(
+      [
+        await call("pool_host_add", args),
+        await call("pool_host_update", { ...args, enabled: false }),
+        await call("pool_host_remove", args),
+      ].map((r) => JSON.stringify(r)),
+    );
+  }
+  for (const response of responses.slice(1)) expect(response).toEqual(responses[0]);
+  expect(responses[0]![0]).toContain("sandbox.host_not_found");
+});
+
+it("passes service refusals for pool-limited credentials through without detail", async () => {
+  mocks.createPool.mockRejectedValue(
+    new ORPCError("FORBIDDEN", {
+      message:
+        "This credential is limited to selected pools; creating pools needs access to all usable pools.",
+    }),
+  );
+  const limited = { ...setup, allowedPoolIds: new Set(["pool"]) };
+  const result = await call("pool_create", { slug: "pool", label: "Pool" }, limited);
+  expect(result).toMatchObject({
+    isError: true,
+    structuredContent: { error: { code: "FORBIDDEN" } },
+  });
+  expect(mocks.createPool).toHaveBeenCalledWith(
+    limited,
+    { slug: "pool", label: "Pool" },
+    receipt("pool_create"),
+  );
+  expect(mocks.getPool).not.toHaveBeenCalled();
+});
+
+it("routes template tools through the native services and receipt", async () => {
+  mocks.getTemplate.mockResolvedValue({
+    id: "tpl",
+    userId: "owner",
+    slug: "tpl",
+    label: "Template",
+    archivedAt: null,
+    createdAt: new Date(0),
+    updatedAt: new Date(0),
+  });
+  mocks.listRevisions.mockResolvedValue({ items: [], nextCursor: null });
+  const template = await dispatchMcpTool(setup, "template_get", { templateId: "tpl" });
+  expect(template).toEqual({
+    id: "tpl",
+    slug: "tpl",
+    label: "Template",
+    archivedAt: null,
+    createdAt: new Date(0).toISOString(),
+    updatedAt: new Date(0).toISOString(),
+    revisions: { items: [], nextCursor: null },
+  });
+  expect(mocks.listRevisions).toHaveBeenCalledWith(setup, { templateId: "tpl", limit: 50 });
+
+  mocks.registerTemplate.mockResolvedValue({ id: "receipt" });
+  await dispatchMcpTool(setup, "template_create", {
+    slug: "tpl",
+    label: "Template",
+    imageRef: "debian-12",
+    hostId: "own",
+    idempotencyKey: "tc",
+  });
+  expect(mocks.registerTemplate).toHaveBeenCalledWith(
+    setup,
+    expect.objectContaining({ hostId: "own", slug: "tpl", idempotencyKey: "tc" }),
+  );
+  // Native strictness survives the MCP retry-key wrapper: a misspelt field is refused, never dropped.
+  mocks.registerTemplate.mockClear();
+  expect(
+    await call("template_create", {
+      slug: "tpl",
+      label: "Template",
+      imageRef: "debian-12",
+      hostId: "own",
+      guestUID: 2000,
+    }),
+  ).toMatchObject({ isError: true, structuredContent: { error: { code: "BAD_REQUEST" } } });
+  expect(mocks.registerTemplate).not.toHaveBeenCalled();
+  mocks.retireTemplate.mockResolvedValue({ ok: true });
+  expect(await call("template_retire", { templateId: "tpl", confirm: "RETIRE" })).toMatchObject({
+    structuredContent: { result: { templateId: "tpl", ok: true } },
+  });
+  expect(mocks.retireTemplate).toHaveBeenCalledWith(
+    setup,
+    { id: "tpl" },
+    receipt("template_retire"),
+  );
 });

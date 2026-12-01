@@ -7,6 +7,8 @@ import { cursorPage, pageTake, withCursor } from "../../lib/pagination";
 import { isPrismaUniqueViolation } from "../../lib/prisma-errors";
 import {
   authorizeServiceAction,
+  credentialValidityCheck,
+  lockServiceWritePolicy,
   serviceAdmissionError,
   serviceProcedure,
   serviceResourceFilter,
@@ -35,8 +37,10 @@ import {
 } from "../host-image-verifier";
 import { isIncusImageRef, normalizeIncusFingerprint } from "../incus-image";
 import { lockPoolGraph } from "../pool-locks";
+import { setupActorOf } from "../principal-kinds";
 import { hostDatabaseNow } from "../relay-fence";
 import { writeRevisionDefaults } from "../revision-config";
+import { type SetupWriteOptions, withSetupReceipt } from "../setup-receipts";
 import { lockSharingPrincipals, requirePoolUse } from "../sharing-authority";
 import {
   type AppendRevisionInput,
@@ -126,7 +130,11 @@ async function lockImageTarget(
   input: ImageTargetInput,
   target: ImageTarget,
   epoch: number,
-  action: "templates.create" | "templates.append" | "templates.associate",
+  action:
+    | "templates.create"
+    | "templates.registerFromAgent"
+    | "templates.append"
+    | "templates.associate",
   context: { logicalTemplateId?: string; templateRevisionId?: string } = {},
 ) {
   await lockSharingPrincipals(tx, [owner.ownerId, target.poolOwnerId, target.hostOwnerId]);
@@ -275,7 +283,13 @@ export const createTemplate = serviceProcedure(
     intentOnly: true,
     target: (input: CreateTemplateInput) => ({ sandboxHostId: input.hostId }),
   },
-  async (owner, input) => {
+  // MCP template_create passes templates.registerFromAgent (also setup:write),
+  // checked before verification and again under the creating transaction's locks.
+  async (
+    owner,
+    input,
+    action: "templates.create" | "templates.registerFromAgent" = "templates.create",
+  ) => {
     revisionVmSize(input);
     executionEnvPairs(input.envs ?? {});
     const collision = await prisma.sandboxTemplate.findFirst({
@@ -291,7 +305,7 @@ export const createTemplate = serviceProcedure(
       throw templateImageRejected("Pool verification requires an exact fingerprint.");
     if (!target.poolId && !isIncusImageRef(input.imageRef))
       throw templateImageRejected("Image alias is invalid.");
-    await authorizeServiceAction(owner, "templates.create", {
+    await authorizeServiceAction(owner, action, {
       sandboxHostId: target.hostId,
       originPoolId: target.poolId,
     });
@@ -305,10 +319,13 @@ export const createTemplate = serviceProcedure(
       throw templateImageRejected("Image does not match the requested fingerprint.");
     try {
       return await prisma.$transaction(async (tx) => {
-        await lockImageTarget(tx, owner, input, target, verified.epoch, "templates.create");
+        // A credential's policy snapshot (required 2FA) is read under the
+        // shared governance lock, taken before any user lock.
+        await lockServiceWritePolicy(owner, tx);
+        await lockImageTarget(tx, owner, input, target, verified.epoch, action);
         await authorizeServiceAction(
           owner,
-          "templates.create",
+          action,
           { sandboxHostId: target.hostId, originPoolId: target.poolId },
           tx,
         );
@@ -639,20 +656,49 @@ export const setTemplateTag = serviceProcedure(
   },
 );
 export const retireTemplate = serviceProcedure(
-  { sessionOnly: true },
-  async (owner: Principal, input: SandboxIdInput) => {
+  {
+    action: "templates.retire",
+    target: (input: SandboxIdInput) => ({ logicalTemplateId: input.id }),
+  },
+  async (owner: Principal, input: SandboxIdInput, options?: SetupWriteOptions) => {
+    // Sessions and MCP agents with setup:write only (never a kind API key).
+    if (setupActorOf(owner) === null)
+      throw new ORPCError("FORBIDDEN", {
+        message: "A browser session or an MCP credential with setup:write is required.",
+      });
     await consumeSandboxWriteBudget(owner.ownerId, "tag");
     return prisma.$transaction(async (tx) => {
+      // Lock order: policy(shared) → owner → credential key (FOR SHARE,
+      // revalidated) → placement(31) → logical template.
+      await lockServiceWritePolicy(owner, tx);
       await lockOwnerForAdmission(tx, owner.ownerId);
-      await authorizeServiceAction(owner, "templates.list", {}, tx);
+      await authorizeServiceAction(owner, "templates.retire", { logicalTemplateId: input.id }, tx);
       await lockOwnerPlacement(tx, owner.ownerId);
       await tx.$queryRaw`SELECT id FROM sandbox_logical_template WHERE id = ${input.id} AND "userId" = ${owner.ownerId} FOR UPDATE`;
+      // A revision appended while this request waited (appends hold the same
+      // placement and template locks) is committed and visible now: the whole
+      // revision-allowlist predicate is evaluated again before archiving, so
+      // a credential never retires a template holding a revision it was not
+      // granted. The locks it re-takes are already held.
+      await authorizeServiceAction(owner, "templates.retire", { logicalTemplateId: input.id }, tx);
       await visibleLogicalTemplate(tx, owner, input.id);
-      await tx.sandboxTemplate.update({
-        where: { id: input.id, userId: owner.ownerId },
-        data: { archivedAt: new Date() },
-      });
-      return { ok: true as const };
+      // The receipt claim can still wait on a row lock: expiry and the owner
+      // policy are checked again right before archiving.
+      const stillValid = await credentialValidityCheck(owner, tx);
+      return withSetupReceipt(
+        tx,
+        owner,
+        options?.receipt,
+        () => ({ templateId: input.id }),
+        async () => {
+          await tx.sandboxTemplate.update({
+            where: { id: input.id, userId: owner.ownerId },
+            data: { archivedAt: new Date() },
+          });
+          return { ok: true as const };
+        },
+        stillValid,
+      );
     });
   },
 );

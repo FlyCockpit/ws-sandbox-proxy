@@ -450,6 +450,97 @@ it("keeps authority-commit cancellation active for the full legacy SSE stream an
   }
 });
 
+it("a tool call's own authority commit never aborts its request; another request's commit still does", async () => {
+  const realTransport = createMcpTransport({ keepAliveMs: 0 });
+  const realAuth = createMcpAuthenticator({
+    authInstance: {} as Parameters<typeof createMcpAuthenticator>[0]["authInstance"],
+    transport: realTransport,
+    authenticateAgent: agent,
+    grantPrincipal: grant,
+    quota,
+  });
+  const call = (id: number) =>
+    new Request("http://public.example/mcp", {
+      method: "POST",
+      headers: {
+        host: "public.example",
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: "Bearer wssp_agent_token",
+        "mcp-protocol-version": "2025-06-18",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        // Any tool: the dispatch mock stands in for a pool write's own commit.
+        params: { name: "host_command_run", arguments: { hostId: "h1", script: "true" } },
+      }),
+    });
+  try {
+    // 1. The tool's own pool write commits an owner change (as withSharingAuthorityChange
+    //    does) and resolves: the request completes with the tool's result.
+    let ownSignal: AbortSignal | undefined;
+    dispatchMock.mockImplementationOnce(async (_p, _n, _i, signal) => {
+      ownSignal = signal;
+      await withAuthorityChange({ ownerId: p.ownerId }, async () => undefined);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      return { id: "pool-1", label: "Renamed" };
+    });
+    const own = await realAuth(call(81));
+    expect(own.status).toBe(200);
+    expect(await own.text()).toContain('"label":"Renamed"');
+    expect(ownSignal?.aborted).toBe(false);
+
+    // 2. After its own commit the request still aborts on a commit made elsewhere.
+    let started!: (signal: AbortSignal | undefined) => void;
+    const startedSignal = new Promise<AbortSignal | undefined>((resolve) => {
+      started = resolve;
+    });
+    let finish!: (value: unknown) => void;
+    dispatchMock.mockImplementationOnce(async (_p, _n, _i, signal) => {
+      await withAuthorityChange({ ownerId: p.ownerId }, async () => undefined);
+      started(signal);
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    });
+    const pending = await realAuth(call(82));
+    expect(pending.status).toBe(200);
+    const signal = await startedSignal;
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(signal?.aborted).toBe(false);
+    await withAuthorityChange({ ownerId: p.ownerId }, async () => undefined);
+    await Promise.resolve();
+    expect(signal?.aborted).toBe(true);
+    await expect(pending.text()).rejects.toThrow();
+    finish({ state: "cancelled" });
+
+    // 3. Its own commit that names its credential (or is global) still aborts it.
+    for (const commit of [
+      () => withAuthorityChange({ ownerId: p.ownerId, credentialId: p.keyId }, async () => {}),
+      () => withGlobalAuthorityChange(async () => {}),
+    ]) {
+      let selfSignal: AbortSignal | undefined;
+      let release!: (value: unknown) => void;
+      dispatchMock.mockImplementationOnce(async (_p, _n, _i, signal) => {
+        selfSignal = signal;
+        await commit();
+        return new Promise((resolve) => {
+          release = resolve;
+        });
+      });
+      const response = await realAuth(call(83));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      expect(selfSignal?.aborted).toBe(true);
+      await response.text().catch(() => undefined);
+      release({ state: "cancelled" });
+    }
+  } finally {
+    await realTransport.close();
+  }
+});
+
 it("releaseWhenBodyEnds invokes onDone immediately for null bodies and runs cancel/error hooks once", async () => {
   const doneNull = vi.fn();
   releaseWhenBodyEnds(new Response(null, { status: 202 }), doneNull);
