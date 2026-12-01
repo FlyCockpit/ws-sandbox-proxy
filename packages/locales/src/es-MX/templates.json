@@ -191,7 +191,7 @@
       "empty": "Ingresa un Dockerfile o receta.",
       "json": "La receta debe ser un objeto JSON.",
       "egressConflict": "El Dockerfile ya tiene líneas # wssp:egress. Elimínalas, o elige \"Como está escrito\".",
-      "noBuilder": "Ningún host de compilación puede ejecutar esta compilación. Elige otro host o grupo, o activa las compilaciones ajenas en Configuración.",
+      "noBuilder": "Ningún host puede ejecutar esta compilación para ti. Las compilaciones se ejecutan en un host tuyo con las compilaciones activadas. Para usar hosts de otras personas en un grupo compartido, activa \"Ejecutar mis compilaciones en hosts de compilación de otras personas\" en Configuración › Imágenes y compilaciones (su host también debe aceptar compilaciones e imágenes de otras cuentas), o pregúntale al dueño del grupo. También puedes elegir otro host o grupo.",
       "concurrency": "Estás ejecutando la mayoría de compilaciones permitidas ({{max}}). Espera a que una termine.",
       "concurrencyUnknown": "Estás ejecutando la mayoría de compilaciones permitidas. Espera a que una termine.",
       "minutes": "Los minutos de compilación de este mes ({{max}}) se agotaron.",

@@ -8,6 +8,7 @@ import type { Principal } from "../../sandbox/contracts";
 import { lockOwnerPlacement } from "../../sandbox/direct-placement";
 import { hostNotFound, templateNotFound } from "../../sandbox/errors";
 import { imageDistributionMode } from "../../sandbox/image-store/config";
+import { requireBuildTarget } from "../../sandbox/pool-placement";
 import {
   buildIdOf,
   grantOf,
@@ -465,6 +466,13 @@ export async function createCommunityTemplate(
     });
     await tx.$queryRaw`SELECT id FROM sandbox_logical_template WHERE id = ${template.id} FOR UPDATE`;
     const base = await upsertUpstreamRevision(tx, principal.ownerId, template.id, entry, pin);
+    // Refused before anything is kept: the template and its pin roll back.
+    await requireBuildTarget(tx, principal, target, {
+      templateId: template.id,
+      baseRevisionId: base.id,
+      size: entry.resources,
+      timeoutMs: templateBuildLeaseMs(timeoutMinutes, config.captureWindowMinutes),
+    });
     const build = await insertCommunityBuild(tx, {
       ownerId: principal.ownerId,
       templateId: template.id,
@@ -576,6 +584,13 @@ export async function retryCommunityTemplate(
       : await lastTarget(tx, principal.ownerId, template.id);
     if (!target) throw hostNotFound();
     const base = await upsertUpstreamRevision(tx, principal.ownerId, template.id, entry, pin);
+    // Refused before anything is kept: the template and its pin roll back.
+    await requireBuildTarget(tx, principal, target, {
+      templateId: template.id,
+      baseRevisionId: base.id,
+      size: entry.resources,
+      timeoutMs: templateBuildLeaseMs(timeoutMinutes, config.captureWindowMinutes),
+    });
     const build = await insertCommunityBuild(tx, {
       ownerId: principal.ownerId,
       templateId: template.id,

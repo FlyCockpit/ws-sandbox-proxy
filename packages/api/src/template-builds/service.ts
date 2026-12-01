@@ -27,6 +27,7 @@ import { authorizeServiceIntent, serviceResourceFilter } from "../lib/sdk-key-ac
 import type { Principal } from "../sandbox/contracts";
 import { lockOwnerPlacement } from "../sandbox/direct-placement";
 import { diskBelowImage, hostNotFound, templateNotFound } from "../sandbox/errors";
+import { requireBuildTarget } from "../sandbox/pool-placement";
 import { buildIdOf, grantOf, isBrowserSession, recordedKeyIdOf } from "../sandbox/principal-kinds";
 import { loadRevisionDefaults } from "../sandbox/revision-config";
 import { requirePoolUse } from "../sandbox/sharing-authority";
@@ -586,6 +587,19 @@ export async function acceptTemplateBuild(
       });
       if (active) return { build: active, joined: true, cacheHit: false, needsContext: false };
     }
+    // A build no builder could ever take is refused now, never accepted to
+    // fail at placement (a cache hit or a join above needs no builder).
+    await requireBuildTarget(
+      tx,
+      principal,
+      { poolId: input.poolId ?? null, requestedHostId: input.sandboxHostId ?? null },
+      {
+        templateId,
+        baseRevisionId: base.id,
+        size,
+        timeoutMs: templateBuildLeaseMs(timeoutMinutes, config.captureWindowMinutes),
+      },
+    );
     const build = await insertBuildLocked(tx, common, {
       hasContext: hasCopy,
       steps: initialStepRecords(exec.steps),

@@ -37,6 +37,7 @@ import { finalizeCapture } from "../../sandbox/image-store/captures";
 import { createSandbox } from "../../sandbox/services/sandboxes";
 import { retireTemplateRevision } from "../../sandbox/services/templates";
 import { resolveTemplateRevision } from "../../sandbox/template-resolution";
+import { poolFixture } from "../../sandbox/testing/pool-fixtures";
 import { buildActionKey } from "../decide";
 import { advanceTemplateBuild, runTemplateBuildCleanup } from "../orchestrator";
 import { requestTemplateBuildCancel } from "../service";
@@ -495,5 +496,116 @@ describe("verify in CAPTURING (S9, criteria 3, 4)", () => {
       errorCode: "build_verify_failed",
       errorDetail: "revision_retired",
     });
+  });
+});
+
+describe("community create with no builder (shared-pool member)", () => {
+  /** The member (own builder host outside the pool) and a pool shared with it
+   * whose hosts build for nobody else (the node defaults). */
+  async function member() {
+    const f = await owner();
+    const pool = await poolFixture(db);
+    await db.inspect.share.create({
+      data: { poolId: pool.pool.id, ownerUserId: pool.id, granteeUserId: f.id, canUse: true },
+    });
+    return { f, pool };
+  }
+  const kept = async (userId: string) => ({
+    templates: await db.inspect.sandboxTemplate.count({ where: { userId } }),
+    builds: await db.inspect.sandboxTemplateBuild.count({ where: { userId } }),
+  });
+
+  it("is refused up front with template.build_no_builder and keeps no template or build", async () => {
+    const { f, pool } = await member();
+    const before = await kept(f.id);
+    await expect(
+      createCommunityTemplate(
+        f.session,
+        { source: "ubuntu-26.04", idempotencyKey: "shared", target: { poolId: pool.pool.id } },
+        new Date(),
+        index(),
+      ),
+    ).rejects.toMatchObject({
+      data: {
+        code: "template.build_no_builder",
+        skipped: { builder: true, capture_policy: false, lease: false },
+      },
+    });
+    expect(await kept(f.id)).toEqual(before);
+    // Nothing half-made: a sandbox create still names no such template.
+    expect(
+      await db.inspect.sandboxTemplate.findFirst({
+        where: { userId: f.id, communitySource: "ubuntu-26.04" },
+      }),
+    ).toBeNull();
+  });
+
+  it("a retry onto a pool with no builder is refused too, and the template stays as it was", async () => {
+    const { f, pool } = await member();
+    const created = await createCommunityTemplate(
+      f.session,
+      { source: "ubuntu-26.04", idempotencyKey: "own", target: { sandboxHostId: f.host.id } },
+      new Date(),
+      index(),
+    );
+    await requestTemplateBuildCancel(f.session, created.build!.id);
+    await advanceTemplateBuild({ id: created.build!.id, userId: f.id });
+    const before = await kept(f.id);
+    await expect(
+      retryCommunityTemplate(
+        f.session,
+        {
+          templateId: created.template.id,
+          idempotencyKey: "retry-shared",
+          target: { poolId: pool.pool.id },
+        },
+        new Date(),
+        index(),
+      ),
+    ).rejects.toMatchObject({ data: { code: "template.build_no_builder" } });
+    expect(await kept(f.id)).toEqual(before);
+  });
+
+  it("a retry onto its last host, deleted since, is refused before anything is written", async () => {
+    const f = await owner();
+    const created = await createCommunityTemplate(
+      f.session,
+      { source: "ubuntu-26.04", idempotencyKey: "gone", target: { sandboxHostId: f.host.id } },
+      new Date(),
+      index(),
+    );
+    await requestTemplateBuildCancel(f.session, created.build!.id);
+    await advanceTemplateBuild({ id: created.build!.id, userId: f.id });
+    await db.inspect.sandboxHost.update({
+      where: { id: f.host.id },
+      data: { deletionRequestedAt: new Date() },
+    });
+    const before = await kept(f.id);
+    await expect(
+      retryCommunityTemplate(
+        f.session,
+        { templateId: created.template.id, idempotencyKey: "retry-gone" },
+        new Date(),
+        index(),
+      ),
+    ).rejects.toMatchObject({ data: { code: "sandbox.host_not_found" } });
+    expect(await kept(f.id)).toEqual(before);
+  });
+
+  it("a direct target whose host does not build is refused before anything is written", async () => {
+    const f = await owner();
+    await db.inspect.sandboxHost.update({
+      where: { id: f.host.id },
+      data: { daemonFeatures: { egressPolicy: true, terminal: true } },
+    });
+    await expect(
+      createCommunityTemplate(
+        f.session,
+        { source: "ubuntu-26.04", idempotencyKey: "nb", target: { sandboxHostId: f.host.id } },
+        new Date(),
+        index(),
+      ),
+    ).rejects.toMatchObject({ data: { code: "template.build_no_builder" } });
+    expect(await kept(f.id)).toEqual({ templates: 1, builds: 0 });
   });
 });

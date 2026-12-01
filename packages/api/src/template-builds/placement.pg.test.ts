@@ -30,7 +30,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { HEAD_BYPASS_LIMIT } from "../sandbox/capacity-limits";
 import { reservedHostIds } from "../sandbox/capacity-queue";
 import { lockOwnerPlacement } from "../sandbox/direct-placement";
-import { resolvePlacement } from "../sandbox/pool-placement";
+import { requireBuildTarget, resolvePlacement } from "../sandbox/pool-placement";
 import { createSandbox } from "../sandbox/services/sandboxes";
 import { lockPlacementPrincipals } from "../sandbox/sharing-authority";
 import { poolFixture } from "../sandbox/testing/pool-fixtures";
@@ -349,6 +349,119 @@ describe("builder stage", () => {
     gate.release();
     await toggled;
     expect(s.foreign).toContain(await placing);
+  });
+});
+
+describe("build acceptance (requireBuildTarget)", () => {
+  const SIZE = { cpuCount: 1, memoryMiB: 1024, diskGiB: 8 };
+  /** The acceptance check for a pool (or direct) build of the requester's target. */
+  const accept = (
+    s: Awaited<ReturnType<typeof sharedPool>>,
+    target: { poolId: string | null; requestedHostId: string | null } = {
+      poolId: s.f.pool.id,
+      requestedHostId: null,
+    },
+    timeoutMs = 3_600_000,
+  ) =>
+    db.prisma.$transaction(async (tx) => {
+      await lockOwnerPlacement(tx, s.grantee);
+      await requireBuildTarget(tx, s.principal, target, {
+        templateId: s.revision.templateId,
+        baseRevisionId: s.revision.id,
+        size: SIZE,
+        timeoutMs,
+      });
+      return "accepted";
+    });
+  const noBuilder = (skipped: { builder: boolean; capture_policy: boolean; lease: boolean }) => ({
+    data: { code: "template.build_no_builder", skipped },
+  });
+
+  it("refuses a pool member with no builder up front, as placement would, and admits once one exists", async () => {
+    const s = await sharedPool();
+    await expect(accept(s)).rejects.toMatchObject(
+      noBuilder({ builder: true, capture_policy: false, lease: false }),
+    );
+    // Consenting foreign builders without the requester's opt-in: capture policy.
+    for (const id of s.foreign)
+      await setFlags(id, { build: true, acceptForeignBuilds: true, acceptForeign: true });
+    await expect(accept(s)).rejects.toMatchObject(
+      noBuilder({ builder: true, capture_policy: true, lease: false }),
+    );
+    await s.foreignReady();
+    expect(await accept(s)).toBe("accepted");
+  });
+
+  it("is static: an offline or full builder still admits (the build waits, as before)", async () => {
+    const s = await sharedPool();
+    await setFlags(s.own.id, { build: true });
+    await db.inspect.sandboxHost.update({
+      where: { id: s.own.id },
+      data: { status: "DISCONNECTED", memoryReservedMiB: 1_000_000 },
+    });
+    expect(await accept(s)).toBe("accepted");
+  });
+
+  it("ignores disabled members and refuses a builder whose lease ceiling cannot hold the build", async () => {
+    const s = await sharedPool();
+    await setFlags(s.own.id, { build: true });
+    await db.inspect.sandboxPoolMember.updateMany({
+      where: { sandboxHostId: s.own.id },
+      data: { enabled: false },
+    });
+    await expect(accept(s)).rejects.toMatchObject({
+      data: { code: "template.build_no_builder" },
+    });
+    await db.inspect.sandboxPoolMember.updateMany({
+      where: { sandboxHostId: s.own.id },
+      data: { enabled: true },
+    });
+    await db.inspect.sandboxHost.update({
+      where: { id: s.own.id },
+      data: { daemonMaxLeaseMs: 600_000 },
+    });
+    await expect(accept(s)).rejects.toMatchObject(
+      noBuilder({ builder: true, capture_policy: false, lease: true }),
+    );
+    expect(await accept(s, undefined, 300_000)).toBe("accepted");
+  });
+
+  it("a direct target must be an own host that builds, within its lease ceiling", async () => {
+    const s = await sharedPool();
+    const direct = { poolId: null, requestedHostId: s.own.id };
+    await expect(accept(s, direct)).rejects.toMatchObject(
+      noBuilder({ builder: true, capture_policy: false, lease: false }),
+    );
+    await setFlags(s.own.id, { build: true });
+    expect(await accept(s, direct)).toBe("accepted");
+    await db.inspect.sandboxHost.update({
+      where: { id: s.own.id },
+      data: { daemonMaxLeaseMs: 600_000 },
+    });
+    await expect(accept(s, direct)).rejects.toMatchObject(
+      noBuilder({ builder: false, capture_policy: false, lease: true }),
+    );
+    expect(await accept(s, direct, 300_000)).toBe("accepted");
+  });
+
+  it("a host between hello and admission (no admitted features yet) never refuses", async () => {
+    const s = await sharedPool();
+    // What every hello writes until host.admission: no admitted runtime or features.
+    const reconnecting = (id: string) =>
+      db.inspect.sandboxHost.update({
+        where: { id },
+        data: { admissionRuntime: null, daemonFeatures: { helloImage: { ...IMAGE, build: true } } },
+      });
+    await expect(accept(s)).rejects.toMatchObject({ data: { code: "template.build_no_builder" } });
+    await reconnecting(s.own.id);
+    expect(await accept(s)).toBe("accepted");
+    expect(await accept(s, { poolId: null, requestedHostId: s.own.id })).toBe("accepted");
+    // A disabled member stays out even while reconnecting.
+    await db.inspect.sandboxPoolMember.updateMany({
+      where: { sandboxHostId: s.own.id },
+      data: { enabled: false },
+    });
+    await expect(accept(s)).rejects.toMatchObject({ data: { code: "template.build_no_builder" } });
   });
 });
 

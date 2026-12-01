@@ -160,7 +160,10 @@ export const SDK_ERRORS = {
   "webhook.event_expired": [410, "Webhook event is too old to redeliver."],
   "template.build_disabled": [409, "Template builds are unavailable on this server."],
   "template.build_recipe_invalid": [400, "The build recipe is invalid."],
-  "template.build_no_builder": [409, "No builder host can run this build."],
+  "template.build_no_builder": [
+    409,
+    "No host can run this build for you. Builds run on a host you own with builds on, or, after you turn on foreign builds in Settings, on another account's host whose owner accepts builds and images from other accounts. Add a builder host of your own, or ask the pool's owner.",
+  ],
   "template.build_concurrency": [409, "The account is running its maximum number of builds."],
   "template.build_minutes_exhausted": [409, "The account's build minutes for this month are used."],
   "template.build_context_required": [

@@ -19,8 +19,17 @@ hosts with the image cache on (`builder`, see
 settings, another account's builder in a shared pool that accepts foreign
 builds and foreign images. Foreign builders also need the S3 image store and
 a target template whose image placement allows any host. A build that no
-host can run is refused with `template.build_no_builder` and boolean
-`skipped` hints (`builder`, `capture_policy`, `lease`). Build VMs are
+host can run is refused when you start it, before anything is written (a
+community create keeps no template), with `template.build_no_builder` and
+boolean `skipped` hints (`builder`: a host does not offer builds for your
+account; `capture_policy`: a foreign builder is ruled out by your opt-in, the
+S3 requirement, the template's image placement or the host's foreign-image
+setting; `lease`: a builder's effective lease limit (host, pool or member) is
+too short for the build). The check reads
+no connectivity or load, and a host that is still reconnecting counts as a
+possible builder: such a build is accepted, and whether it then waits for
+the builder depends on its capacity wait (`waitForCapacityMs`; community
+builds do not wait). Build VMs are
 managed: they never appear in your sandbox list and accept no ordinary
 commands, files or terminals.
 
@@ -433,7 +442,9 @@ from a user build in four ways.
 
   The create itself may be refused with `template.community_key_scope` (an
   allowlist key), `template.community_unavailable` (index unreachable or no
-  tested version) or `template.build_disabled` with `reason`
+  tested version), `template.build_no_builder` (no host in the target can
+  build for you; see [where builds run](#template-builds)) or
+  `template.build_disabled` with `reason`
   `image_distribution_off` or `community_timeout_exceeds_max`. A user build,
   capture or tag move into a community template is refused with
   `template.community_managed`.

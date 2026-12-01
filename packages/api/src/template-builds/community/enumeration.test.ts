@@ -47,8 +47,9 @@ const REVIEWED_LOADERS: Record<string, { count: number; reason: string }> = {
     reason: "the dedicated UPSTREAM writer: revive/number its pins, read latest, supersede",
   },
   "packages/api/src/sandbox/pool-placement.ts": {
-    count: 1,
-    reason: "startup read of an already-resolved revision",
+    count: 2,
+    reason:
+      "startup read of an already-resolved revision; build acceptance reads the build's own base (an UPSTREAM pin for community builds) only as a placement-SQL parameter, never to launch",
   },
   "packages/api/src/sandbox/capacity-queue.ts": {
     count: 3,

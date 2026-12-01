@@ -425,7 +425,7 @@
       "empty": "Enter a Dockerfile or recipe.",
       "json": "The recipe must be a JSON object.",
       "egressConflict": "The Dockerfile already has # wssp:egress lines. Remove them, or choose \"As written\".",
-      "noBuilder": "No builder host can run this build. Choose another host or pool, or turn on foreign builds in Settings.",
+      "noBuilder": "No host can run this build for you. Builds run on a host you own with builds on. To use other people's hosts in a shared pool, turn on \"Run my builds on other people's builder hosts\" in Settings › Images & builds (their host must also accept builds and images from other accounts), or ask the pool's owner. You can also choose another host or pool.",
       "concurrency": "You are running the most builds allowed ({{max}}). Wait for one to finish.",
       "concurrencyUnknown": "You are running the most builds allowed. Wait for one to finish.",
       "minutes": "This month's build minutes ({{max}}) are used up.",

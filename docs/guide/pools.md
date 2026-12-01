@@ -369,7 +369,16 @@ show these settings as "every host", "some hosts" or "no host" over the
 switched-on hosts you may use (`sandboxPools.hostPolicy`, browser session
 only; it names no host and reflects what each daemon last reported), each
 with the next step. A build on a pool with none of your hosts and no host that
-builds for other accounts is refused before it is sent. Only the host's owner
+builds for other accounts is refused before it is sent, and the server refuses
+it too (`template.build_no_builder`, also from the SDK and MCP), so it never
+becomes a failed build.
+
+Templates are per account: a member cannot launch the pool owner's templates.
+A member with no host of their own therefore gets a first template only from
+a pool host that builds for other accounts (`accept_foreign_builds` and
+`accept_foreign_images` on, the member's foreign-builds opt-in, the S3 image
+store). Until the pool's owner turns those on at a host, such a member can
+neither build nor start a sandbox in the pool. Only the host's owner
 can change these, at the host; the server and dashboard never raise them.
 
 ## Lease limits

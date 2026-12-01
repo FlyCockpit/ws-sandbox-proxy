@@ -21,6 +21,7 @@ import {
 import {
   type BuildPlacement,
   builderSql,
+  buildPlacementOf,
   requireBuildPlacement,
 } from "../template-builds/placement";
 import { rebuildOnMissLocked, rebuildRefusal } from "../template-builds/rebuild";
@@ -30,6 +31,7 @@ import {
   type BuildSkipped,
   buildNoBuilder,
   egressRefused,
+  hostNotFound,
   leaseExceedsPolicy,
   memberQuota,
   poolFull,
@@ -965,6 +967,87 @@ export async function resolvePlacement(
     originShareId: context.share?.id ?? null,
     acceptedGraceSeconds: context.pool.disconnectGraceSeconds,
   };
+}
+
+/** The static stages a build's placement refuses with `template.build_no_builder`. */
+const BUILD_TARGET_STAGES: readonly PlacementStage[] = [
+  "enabled",
+  "compatible",
+  "builder",
+  "lease",
+];
+
+/**
+ * Build acceptance (plan template-builds §4): refuse up front, with the same
+ * `template.build_no_builder` and hints, a build whose VM no host could ever
+ * take, instead of accepting it and failing it at placement
+ * (`build_placement_failed`). In a pool that is a visible, enabled,
+ * compatible member that builds for this owner (own, or a consenting foreign
+ * builder under the owner's opt-in) and whose lease path holds the build
+ * lease; on a direct target, the own host's `image.build` and lease ceiling.
+ * Static only: no connectivity, load or image availability is read. A host
+ * between hello and admission (`admissionRuntime` cleared by every hello,
+ * set again by `host.admission`) has no admitted features yet, so it counts
+ * as a possible builder: unknown never refuses. The caller holds owner
+ * placement (the build inputs' writers take it); placement re-checks it all.
+ */
+export async function requireBuildTarget(
+  tx: Prisma.TransactionClient,
+  owner: Principal,
+  target: { poolId: string | null; requestedHostId: string | null },
+  build: { templateId: string; baseRevisionId: string; size: VmSize; timeoutMs: number },
+): Promise<void> {
+  const lease = leaseRequestOf(build.timeoutMs);
+  if (target.poolId === null) {
+    const host = await tx.sandboxHost.findFirst({
+      where: { id: target.requestedHostId ?? "", userId: owner.ownerId, deletionRequestedAt: null },
+      select: { daemonFeatures: true, admissionRuntime: true, daemonMaxLeaseMs: true },
+    });
+    // A retry reuses its last target without re-resolving it: a host deleted
+    // since is gone for good.
+    if (!host) throw hostNotFound();
+    if (host.admissionRuntime === null) return;
+    if (hostImageFeatures(host.daemonFeatures)?.build !== true)
+      throw buildNoBuilder({ builder: true, capture_policy: false, lease: false });
+    // The direct path's limit, as resolvePlacement applies it to a build.
+    const limit = effectiveLeaseLimit({
+      deployment: deploymentLeaseMaxMs(),
+      host: host.daemonMaxLeaseMs,
+      pool: null,
+      memberMaxLeaseMs: null,
+      requesterId: owner.ownerId,
+    });
+    try {
+      requireLeaseWithinPolicy(lease, limit);
+    } catch {
+      throw buildNoBuilder({ builder: false, capture_policy: false, lease: true });
+    }
+    return;
+  }
+  const revision = await tx.sandboxTemplateRevision.findFirst({
+    where: { id: build.baseRevisionId, userId: owner.ownerId },
+    select: { id: true, incusFingerprint: true, architecture: true, manifestDigest: true },
+  });
+  if (!revision) throw new ORPCError("NOT_FOUND");
+  const query: PlacementQuery = {
+    viewer: viewerOf(owner),
+    poolId: target.poolId,
+    revision,
+    size: build.size,
+    now: await hostDatabaseNow(tx),
+    lease,
+    build: await buildPlacementOf(tx, owner.ownerId, build.templateId),
+  };
+  // One statement, one snapshot: an admission committing mid-check cannot
+  // make a host look neither pending nor admitted.
+  const sql = placementSql(query);
+  const pending = PrismaValue.sql`(${sql.stages.enabled}) AND h."admissionRuntime" IS NULL`;
+  const rows = await tx.$queryRaw<{ ok: number }[]>`
+    SELECT 1 AS ok ${sql.from} WHERE ${sql.where([])}
+      AND ((${AND(BUILD_TARGET_STAGES.map((stage) => PrismaValue.sql`(${sql.stages[stage]})`))}) OR (${pending}))
+    LIMIT 1`;
+  if (rows.length > 0) return;
+  throw buildNoBuilder(await buildSkipped(tx, query));
 }
 
 /** Diagnose why no host passes every stage; always throws. Capacity refusals

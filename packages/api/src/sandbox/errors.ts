@@ -514,7 +514,8 @@ export function memberQuota(
 export type BuildSkipped = { builder: boolean; capture_policy: boolean; lease: boolean };
 export function buildNoBuilder(skipped: BuildSkipped) {
   return new ORPCError("CONFLICT", {
-    message: "No builder host can run this build.",
+    message:
+      "No host can run this build for you. Builds run on a host you own with builds on, or, after you turn on foreign builds in Settings, on another account's host whose owner accepts builds and images from other accounts. Add a builder host of your own, or ask the pool's owner.",
     data: { code: "template.build_no_builder", skipped: { ...skipped } },
   });
 }

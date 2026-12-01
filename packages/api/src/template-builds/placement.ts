@@ -55,13 +55,24 @@ export async function loadBuildPlacement(
     select: { templateId: true, state: true, cancelRequestedAt: true },
   });
   if (!build || !buildPlaceable(build)) return null;
+  return buildPlacementOf(tx, ownerId, build.templateId);
+}
+
+/** The placement inputs of a build of `templateId` by `ownerId`, read now:
+ * placement reads them for a recorded build, acceptance for the build it is
+ * about to record (under the same owner placement lock). */
+export async function buildPlacementOf(
+  tx: Prisma.TransactionClient,
+  ownerId: string,
+  templateId: string,
+): Promise<BuildPlacement> {
   const policy = await tx.accountImagePolicy.findUnique({
     where: { userId: ownerId },
     select: { allowForeignBuilds: true },
   });
   return {
     allowForeign: policy?.allowForeignBuilds === true,
-    targetPlacement: await effectiveImagePlacement(tx, ownerId, build.templateId),
+    targetPlacement: await effectiveImagePlacement(tx, ownerId, templateId),
     imageMode: imageDistributionMode(),
   };
 }
