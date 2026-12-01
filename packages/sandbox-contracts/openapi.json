@@ -34078,6 +34078,15 @@
             "minimum": 0,
             "maximum": 9007199254740991
           },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "disconnected",
+              "policy_changed",
+              "supervisor_failed",
+              "output_failed"
+            ]
+          },
           "stdout": {
             "type": "object",
             "properties": {

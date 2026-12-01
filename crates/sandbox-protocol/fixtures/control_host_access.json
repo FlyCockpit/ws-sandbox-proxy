@@ -285,6 +285,7 @@
       "requestId": "request-1",
       "commandId": "abcdefghijklmnopqrstuv",
       "state": "interrupted",
+      "reason": "supervisor_failed",
       "stdout": {
         "offset": 0,
         "data": "aGVsbG8=",

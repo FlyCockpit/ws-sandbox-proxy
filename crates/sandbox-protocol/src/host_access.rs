@@ -258,6 +258,21 @@ pub enum HostExecState {
     Interrupted,
     Unknown,
 }
+/// Why the daemon interrupted a host command. The server adds
+/// `disconnected` for commands whose node connection ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostExecEndReason {
+    /// The connection to the server closed or the daemon is stopping.
+    Disconnected,
+    /// The node's agent policy changed or host commands were turned off.
+    PolicyChanged,
+    /// The daemon could not supervise the process tree (details in the
+    /// host's journal).
+    SupervisorFailed,
+    /// The command's output could not be read.
+    OutputFailed,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostExecOutputV11 {
@@ -313,6 +328,13 @@ pub struct HostExecStatusV11 {
         skip_serializing_if = "Option::is_none"
     )]
     pub finished_at: Option<u64>,
+    /// Why an `interrupted` command ended; absent for every other state.
+    #[serde(
+        default,
+        deserialize_with = "crate::egress::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reason: Option<HostExecEndReason>,
     pub stdout: HostExecOutputV11,
     pub stderr: HostExecOutputV11,
     pub stdout_bytes: u64,
@@ -334,6 +356,7 @@ impl HostExecStatusV11 {
             .iter()
             .all(|v| v.is_none_or(safe))
             && self.signal.is_none_or(|v| (1..=127).contains(&v))
+            && (self.reason.is_none() || self.state == HostExecState::Interrupted)
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

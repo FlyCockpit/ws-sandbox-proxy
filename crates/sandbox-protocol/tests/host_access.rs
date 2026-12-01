@@ -191,3 +191,33 @@ fn optional_host_fields_cannot_be_spelled_as_null() {
     status["exitCode"] = Value::Null;
     assert!(parse_daemon_control(&status.to_string()).is_err());
 }
+#[test]
+fn an_end_reason_belongs_only_to_an_interrupted_status() {
+    let f = fixtures();
+    let interrupted = f["daemon"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["type"] == "host.exec.status" && v["state"] == "interrupted")
+        .unwrap()
+        .clone();
+    for reason in [
+        "disconnected",
+        "policy_changed",
+        "supervisor_failed",
+        "output_failed",
+    ] {
+        let mut frame = interrupted.clone();
+        frame["reason"] = json!(reason);
+        assert!(parse_daemon_control(&frame.to_string()).is_ok(), "{reason}");
+    }
+    let mut unknown = interrupted.clone();
+    unknown["reason"] = json!("node_offline");
+    assert!(parse_daemon_control(&unknown.to_string()).is_err());
+    let mut null = interrupted.clone();
+    null["reason"] = Value::Null;
+    assert!(parse_daemon_control(&null.to_string()).is_err());
+    let mut succeeded = interrupted;
+    succeeded["state"] = json!("succeeded");
+    assert!(parse_daemon_control(&succeeded.to_string()).is_err());
+}

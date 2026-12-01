@@ -55,7 +55,8 @@ impl HostAccess {
         policy
     }
     pub fn changed(&mut self, policy: AgentPolicy) {
-        self.commands.interrupt_all();
+        self.commands
+            .interrupt_all(sandbox_protocol::HostExecEndReason::PolicyChanged);
         if let Some(files) = &self.files {
             files.update(self.policy(policy));
         }
@@ -134,7 +135,8 @@ impl HostAccess {
             policy.block_agent();
             self.agent_blocked = true;
             self.blocked_enable_revision = Some(policy.agent_enable_revision());
-            self.commands.interrupt_all();
+            self.commands
+                .interrupt_all(sandbox_protocol::HostExecEndReason::PolicyChanged);
             if let Some(files) = &self.files {
                 files.update(self.policy(policy.agent()));
             }
@@ -196,7 +198,8 @@ impl HostAccess {
         frames
     }
     pub fn shutdown(&self) {
-        self.commands.interrupt_all();
+        self.commands
+            .interrupt_all(sandbox_protocol::HostExecEndReason::Disconnected);
         if let Some(files) = &self.files {
             files.cancel_pending();
         }
@@ -302,6 +305,10 @@ mod tests {
             };
             if s.state != HostExecState::Running {
                 assert_eq!(s.state, HostExecState::Interrupted);
+                assert_eq!(
+                    s.reason,
+                    Some(sandbox_protocol::HostExecEndReason::PolicyChanged)
+                );
                 break;
             }
             assert!(Instant::now() < until);

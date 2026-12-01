@@ -391,8 +391,10 @@ impl ControlFile {
 
 /// The start time of `pid` (`/proc/<pid>/stat` field 22), if readable.
 pub fn process_start_time(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    parse_start_time(&stat)
+    // Bytes, not UTF-8: any process may give itself a non-UTF-8 name, and a
+    // host command's descendant must not escape its tree's signals that way.
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_start_time(&String::from_utf8_lossy(&stat))
 }
 
 /// Field 22 of a `/proc/<pid>/stat` line. The command name (field 2) may

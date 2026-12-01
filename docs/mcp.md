@@ -177,7 +177,16 @@ bounded output pages and a final command result (including exit code), or a
 receipt and cursor when the wait or output bound is reached. Continue with
 `command_output`; a timeout detaches without starting another command. Host
 commands return status and bounded, base64-encoded stdout/stderr with absolute
-masked-byte offsets; pass those offsets to `host_command_get`.
+masked-byte offsets; pass those offsets to `host_command_get`. A `timeoutMs`
+above the node's command cap (default 600 s) is lowered to the cap: `endsBy`
+in the answer is the real deadline, and the command ends `timed_out` there.
+A finished command always reports its end state, never `host.node_offline`.
+An `interrupted` command carries `reason`: `disconnected` (the node's
+connection ended or its daemon stopped), `policy_changed`, `supervisor_failed`
+(the host's journal says why) or `output_failed`. A finished command's output
+stays readable from the node while it keeps the connection that ran it, for
+its 64 most recently finished commands, and while agent access is on. Otherwise
+the answer has the recorded state, exit code and reason with empty output.
 
 Guest file read/list/stat/mkdir/remove/move and `process_list` first create
 native operations. With `operations:read` (and the scopes the native result read

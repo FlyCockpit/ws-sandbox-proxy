@@ -85,24 +85,41 @@ export const HOST_COMMAND_STATES = [
   "interrupted",
   "unknown",
 ] as const;
+/** Why an `interrupted` command ended. `disconnected`: the node's connection
+ * ended or its daemon stopped; `policy_changed`: the node's agent policy
+ * changed or host commands were turned off; `supervisor_failed`: the daemon
+ * could not keep supervising the process tree (see the host's journal);
+ * `output_failed`: the command's output could not be read. */
+export const HOST_COMMAND_END_REASONS = [
+  "disconnected",
+  "policy_changed",
+  "supervisor_failed",
+  "output_failed",
+] as const;
 const hostOutputSchema = z.strictObject({
   offset,
   data: hostStdinDataSchema,
   dropped: z.boolean(),
 });
-export const hostCommandStatusSchema = z.strictObject({
-  commandId: hostCommandIdSchema,
-  state: z.enum(HOST_COMMAND_STATES),
-  exitCode: z.number().int().min(-2_147_483_648).max(2_147_483_647).optional(),
-  signal: z.number().int().min(1).max(127).optional(),
-  startedAt: offset.optional(),
-  endsBy: offset.optional(),
-  finishedAt: offset.optional(),
-  stdout: hostOutputSchema,
-  stderr: hostOutputSchema,
-  stdoutBytes: offset,
-  stderrBytes: offset,
-});
+export const hostCommandStatusSchema = z
+  .strictObject({
+    commandId: hostCommandIdSchema,
+    state: z.enum(HOST_COMMAND_STATES),
+    exitCode: z.number().int().min(-2_147_483_648).max(2_147_483_647).optional(),
+    signal: z.number().int().min(1).max(127).optional(),
+    startedAt: offset.optional(),
+    endsBy: offset.optional(),
+    finishedAt: offset.optional(),
+    reason: z.enum(HOST_COMMAND_END_REASONS).optional(),
+    stdout: hostOutputSchema,
+    stderr: hostOutputSchema,
+    stdoutBytes: offset,
+    stderrBytes: offset,
+  })
+  .refine((status) => status.reason === undefined || status.state === "interrupted", {
+    message: "Only an interrupted command has an end reason.",
+    path: ["reason"],
+  });
 export const hostCommandStdinResultSchema = z.strictObject({
   commandId: hostCommandIdSchema,
   accepted: z.boolean(),

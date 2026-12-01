@@ -143,7 +143,11 @@ export const hostDaemonSchemas = [
       "spawn_failed",
     ]),
   }),
-  hostCommandStatusSchema.extend({ type: z.literal("host.exec.status"), requestId: id.optional() }),
+  // safeExtend keeps the status refinement (an end reason only when interrupted).
+  hostCommandStatusSchema.safeExtend({
+    type: z.literal("host.exec.status"),
+    requestId: id.optional(),
+  }),
   hostCommandStdinResultSchema.extend({ type: z.literal("host.exec.stdin.result"), requestId: id }),
   z.strictObject({
     type: z.literal("host.file.result"),

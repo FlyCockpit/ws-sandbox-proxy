@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { ORPCError } from "@orpc/server";
 import prisma from "@wssp/db";
 import {
+  HOST_COMMAND_END_REASONS,
   type HostCommandInput,
   type HostCommandStatus,
   hostCommandBodySchema,
@@ -51,30 +52,31 @@ async function ownedCommand(principal: Principal, input: HostInput & { commandId
       commandId: input.commandId,
       kind: "COMMAND",
     },
-    select: { state: true, exitCode: true, startedAt: true, finishedAt: true },
+    select: { state: true, exitCode: true, reason: true, startedAt: true, finishedAt: true },
   });
   if (!row) throw hostAccessError("host.command_not_found");
   return row;
 }
-function emptyStatus(
-  commandId: string,
-  row: {
-    state: string | null;
-    exitCode: number | null;
-    startedAt: Date | null;
-    finishedAt: Date | null;
-  },
-): HostCommandStatus {
+type CommandRow = Awaited<ReturnType<typeof ownedCommand>>;
+const endReason = (reason: string | null) =>
+  HOST_COMMAND_END_REASONS.find((known) => known === reason);
+/** The recorded end of a command, for when the node can no longer report it
+ * (it is offline, or a new connection no longer knows the command). Output
+ * lives only on the node, so it is empty here. */
+function emptyStatus(commandId: string, row: CommandRow): HostCommandStatus {
+  const state =
+    row.state === "refused"
+      ? "failed"
+      : ["succeeded", "failed", "cancelled", "timed_out", "interrupted", "unknown"].includes(
+            row.state ?? "",
+          )
+        ? (row.state as HostCommandStatus["state"])
+        : "unknown";
+  const reason = state === "interrupted" ? endReason(row.reason) : undefined;
   return {
     commandId,
-    state:
-      row.state === "refused"
-        ? "failed"
-        : ["succeeded", "failed", "cancelled", "timed_out", "interrupted", "unknown"].includes(
-              row.state ?? "",
-            )
-          ? (row.state as HostCommandStatus["state"])
-          : "unknown",
+    state,
+    ...(reason ? { reason } : {}),
     ...(row.exitCode === null ? {} : { exitCode: row.exitCode }),
     ...(row.startedAt ? { startedAt: row.startedAt.getTime() } : {}),
     ...(row.finishedAt ? { finishedAt: row.finishedAt.getTime() } : {}),
@@ -100,15 +102,15 @@ async function pollUntil(
     await authorizeServiceAction(principal, "hostCommands.get", target(input));
     const row = await ownedCommand(principal, input);
     if (row.state === "refused") return emptyStatus(input.commandId, row);
-    if (row.state === "interrupted") throw hostAccessError("host.node_offline");
     let polled: HostCommandStatus;
     try {
       polled = await hostAccess().poll(principal, input.hostId, input);
     } catch (error) {
-      // A dashboard veto stops all traffic to the node, polls included. A
-      // command that already ended (lowering marks running ones cancelled)
+      // A dashboard veto stops all traffic to the node, polls included, and
+      // an offline node answers nothing. A command that already ended
+      // (lowering marks running ones cancelled, a disconnect interrupted)
       // still reports its recorded state, without output, so the caller
-      // learns it was cancelled instead of retrying forever.
+      // learns how it ended instead of retrying forever.
       if (
         isAgentAccessOff(error) ||
         (error instanceof ORPCError && error.data?.code === "host.node_offline")
@@ -118,7 +120,15 @@ async function pollUntil(
       }
       throw error;
     }
-    const status = row.state === "cancelled" ? { ...polled, state: "cancelled" as const } : polled;
+    // The node keeps a command's output only on the connection that ran it.
+    // After a reconnect it no longer knows a command that already ended.
+    if (polled.state === "unknown" && row.state !== "running" && row.state !== "unknown")
+      return emptyStatus(input.commandId, row);
+    // A recorded cancellation wins over the node's late end state, and an
+    // end reason belongs only to an interrupted command.
+    const { reason: _reason, ...unreasoned } = polled;
+    const status =
+      row.state === "cancelled" ? { ...unreasoned, state: "cancelled" as const } : polled;
     await recordHostCommandStatus(input.hostId, principal.ownerId, status);
     if (status.state !== "running" || Date.now() >= deadline) return status;
     await new Promise<void>((resolve) =>

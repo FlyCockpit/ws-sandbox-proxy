@@ -111,7 +111,14 @@ policy action. Processes an agent starts outside the daemon's
 process tree, such as cron jobs or systemd user units, are not stopped by lowering. Queued
 commands remain for the person's decision.
 
-The default command cap is 600 seconds (configurable 1–86400 seconds). Host
+The default command cap is 600 seconds (configurable 1–86400 seconds). A
+longer requested timeout is lowered to the cap (the start answer's `endsBy`
+shows it) and the command ends `timed_out` there. Each command runs under a
+per-command subreaper supervisor that tracks its descendants through
+`/proc`; processes that exit while being read (including tasks already in
+state `X`, whose process group reads `-1`) are skipped, and only a process
+that stays unreadable ends the command, as `interrupted` with reason
+`supervisor_failed` and a journal line naming the failure. Host
 commands run as the daemon user with a cleared,
 narrowly allowed environment and bounded masked output rings. They do not use setuid or automatically invoke sudo.
 Host file tools additionally require explicit canonical roots, empty by default;

@@ -29,6 +29,7 @@ export async function recordHostCommandStatus(
     data: {
       state: status.state,
       exitCode: status.exitCode,
+      ...(status.state === "interrupted" && status.reason ? { reason: status.reason } : {}),
       finishedAt: new Date(status.finishedAt ?? Date.now()),
     },
   });

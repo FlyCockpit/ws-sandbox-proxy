@@ -65,3 +65,16 @@ it("accepts agent capabilities only with a coherent policy and preserves large h
     ).type,
   ).toBe("host.exec.status");
 });
+it("accepts an end reason only on an interrupted daemon status", () => {
+  const interrupted = fixtures.daemon.find(
+    (f) => f.type === "host.exec.status" && f.state === "interrupted",
+  )!;
+  expect(interrupted).toMatchObject({ reason: "supervisor_failed" });
+  expect(parseDaemonControlFrame(JSON.stringify(interrupted)).type).toBe("host.exec.status");
+  expect(() =>
+    parseDaemonControlFrame(JSON.stringify({ ...interrupted, state: "succeeded" })),
+  ).toThrow();
+  expect(() =>
+    parseDaemonControlFrame(JSON.stringify({ ...interrupted, reason: "node_offline" })),
+  ).toThrow();
+});

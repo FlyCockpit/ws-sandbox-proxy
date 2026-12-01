@@ -175,6 +175,18 @@ it("validates canonical base64 and decoded stdin/output chunk limits", () => {
     hostCommandStatusSchema.safeParse({ ...status, requestId: "private-correlation" }).success,
   ).toBe(false);
   expect(hostCommandStatusSchema.safeParse({ ...status, commandId: "short" }).success).toBe(false);
+  for (const reason of ["disconnected", "policy_changed", "supervisor_failed", "output_failed"])
+    expect(
+      hostCommandStatusSchema.safeParse({ ...status, state: "interrupted", reason }).success,
+    ).toBe(true);
+  expect(
+    hostCommandStatusSchema.safeParse({ ...status, state: "interrupted", reason: "node_offline" })
+      .success,
+  ).toBe(false);
+  for (const state of ["running", "succeeded", "cancelled", "timed_out"])
+    expect(
+      hostCommandStatusSchema.safeParse({ ...status, state, reason: "disconnected" }).success,
+    ).toBe(false);
 });
 
 it("bounds text file input, edit counts and queue expiry", () => {

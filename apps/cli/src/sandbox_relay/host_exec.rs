@@ -63,12 +63,21 @@ struct Entry {
     finished: Option<u64>,
     exit: Option<i32>,
     signal: Option<i32>,
+    reason: Option<HostExecEndReason>,
     stdout: Ring,
     stderr: Ring,
 }
+/// A requested end: the state to report and, for an interruption, why.
+type Stop = Option<(HostExecState, Option<HostExecEndReason>)>;
+struct Ended {
+    state: HostExecState,
+    exit: Option<i32>,
+    signal: Option<i32>,
+    reason: Option<HostExecEndReason>,
+}
 struct Work {
     entry: Arc<Mutex<Entry>>,
-    stop: Arc<Mutex<Option<HostExecState>>>,
+    stop: Arc<Mutex<Stop>>,
     stdin: mpsc::SyncSender<(Vec<u8>, bool)>,
     stdin_open: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -157,6 +166,7 @@ impl HostExecRegistry {
                 finished: None,
                 exit: None,
                 signal: None,
+                reason: None,
                 stdout: Ring::default(),
                 stderr: Ring::default(),
             }));
@@ -211,20 +221,23 @@ impl HostExecRegistry {
                     let Some(mut child) = lock(&owned).take() else {
                         return;
                     };
-                    let (state, exit, signal) = child.run(&mut stdin, stdin_rx, &open, &s, timeout);
+                    let mut ended = child.run(&id, &mut stdin, stdin_rx, &open, &s, timeout);
                     output_done.store(true, Ordering::Release);
-                    let out_ok = out_worker.is_some_and(|t| t.join().is_ok());
-                    let err_ok = err_worker.is_some_and(|t| t.join().is_ok());
+                    // A reader that panicked or hit a read error lost output.
+                    let out_ok = out_worker.is_some_and(|t| t.join().unwrap_or(false));
+                    let err_ok = err_worker.is_some_and(|t| t.join().unwrap_or(false));
                     open.store(false, Ordering::Release);
+                    if !(out_ok && err_ok) {
+                        tracing::warn!(command_id = %id, "host command output reader failed; reporting it interrupted");
+                        ended.state = HostExecState::Interrupted;
+                        ended.reason = Some(HostExecEndReason::OutputFailed);
+                    }
                     {
                         let mut entry = lock(&e);
-                        entry.state = if out_ok && err_ok {
-                            state
-                        } else {
-                            HostExecState::Interrupted
-                        };
-                        entry.exit = exit;
-                        entry.signal = signal;
+                        entry.state = ended.state;
+                        entry.exit = ended.exit;
+                        entry.signal = ended.signal;
+                        entry.reason = ended.reason.filter(|_| ended.state == HostExecState::Interrupted);
                         entry.finished = Some(now_ms());
                     }
                     let _ = tx.send(id);
@@ -271,6 +284,7 @@ impl HostExecRegistry {
             started_at: None,
             ends_by: None,
             finished_at: None,
+            reason: None,
             stdout: HostExecOutputV11 {
                 offset: 0,
                 data: String::new(),
@@ -292,6 +306,7 @@ impl HostExecRegistry {
             status.finished_at = e.finished;
             status.exit_code = e.exit;
             status.signal = e.signal;
+            status.reason = e.reason;
             status.stdout = e.stdout.poll(out, max);
             status.stderr = e.stderr.poll(err, max);
             status.stdout_bytes = e.stdout.total;
@@ -334,12 +349,12 @@ impl HostExecRegistry {
     }
     pub fn cancel(&self, id: &str, state: HostExecState) {
         if let Some(w) = self.commands.get(id) {
-            *lock(&w.stop) = Some(state);
+            *lock(&w.stop) = Some((state, None));
         }
     }
-    pub fn interrupt_all(&self) {
+    pub fn interrupt_all(&self, reason: HostExecEndReason) {
         for w in self.commands.values() {
-            *lock(&w.stop) = Some(HostExecState::Interrupted);
+            *lock(&w.stop) = Some((HostExecState::Interrupted, Some(reason)));
         }
     }
     pub fn finished(&mut self) -> Vec<DaemonControlMessage> {
@@ -363,7 +378,7 @@ impl HostExecRegistry {
 }
 impl Drop for HostExecRegistry {
     fn drop(&mut self) {
-        self.interrupt_all();
+        self.interrupt_all(HostExecEndReason::Disconnected);
         for w in self.commands.values_mut() {
             if let Some(t) = w.worker.take() {
                 let _ = t.join();
@@ -387,13 +402,14 @@ fn reader<R: Read + Send + std::os::fd::AsFd + 'static>(
     stdout: bool,
     mut mask: Masker,
     producer_done: Arc<AtomicBool>,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
+) -> std::io::Result<std::thread::JoinHandle<bool>> {
     rustix::fs::fcntl_setfl(&pipe, rustix::fs::OFlags::NONBLOCK).map_err(std::io::Error::from)?;
     std::thread::Builder::new()
         .name("wssp-host-output".into())
         .spawn(move || {
             let mut buffer = zeroize::Zeroizing::new(vec![0; 8192]);
             let mut final_bytes = 0usize;
+            let mut complete = true;
             loop {
                 let ended = producer_done.load(Ordering::Acquire);
                 if ended && final_bytes >= RING_LIMIT {
@@ -420,7 +436,10 @@ fn reader<R: Read + Send + std::os::fd::AsFd + 'static>(
                         }
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        complete = false;
+                        break;
+                    }
                 }
             }
             let bytes = mask.push(&[], true);
@@ -430,6 +449,7 @@ fn reader<R: Read + Send + std::os::fd::AsFd + 'static>(
             } else {
                 e.stderr.push(&bytes);
             }
+            complete
         })
 }
 #[cfg(target_os = "linux")]
@@ -467,41 +487,63 @@ fn abort_child(child: &mut Child) {
     let _ = tree.finish();
 }
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn run_child(
+    id: &str,
     child: &mut Child,
     stdin: &mut Option<std::process::ChildStdin>,
     rx: mpsc::Receiver<(Vec<u8>, bool)>,
     open: &AtomicBool,
-    stop: &Mutex<Option<HostExecState>>,
+    stop: &Mutex<Stop>,
     timeout: Duration,
     report: &Path,
-) -> (HostExecState, Option<i32>, Option<i32>) {
+) -> Ended {
     use nix::sys::signal::Signal::SIGTERM;
     use std::os::unix::process::ExitStatusExt;
     let mut tree = crate::host_process::Tree::new(child.id(), false);
     let began = Instant::now();
     let mut stopping = None;
-    let mut reason = None;
+    let mut reason: Stop = None;
+    let mut scan_failed = false;
     let mut pending: Option<(Vec<u8>, usize, bool)> = None;
     loop {
-        if tree.refresh().is_err() {
-            reason = Some(HostExecState::Interrupted);
-            tree.kill();
+        if let Err(error) = tree.refresh() {
+            // Transient /proc races are tolerated inside the scan; this is a
+            // real failure, and the command cannot be supervised any more.
+            if !scan_failed {
+                tracing::warn!(
+                    command_id = %id,
+                    error = %error,
+                    "host command process scan failed; stopping the command"
+                );
+                scan_failed = true;
+            }
+            // SIGTERM first (below): the supervisor, which can still scan,
+            // kills and reaps the tree; SIGKILL only on escalation.
+            reason = Some((
+                HostExecState::Interrupted,
+                Some(HostExecEndReason::SupervisorFailed),
+            ));
         }
         if reason.is_none() {
             reason = *lock(stop);
             if reason.is_none() && began.elapsed() >= timeout {
-                reason = Some(HostExecState::TimedOut);
+                reason = Some((HostExecState::TimedOut, None));
             }
-            if reason.is_some() {
-                terminate(child.id(), SIGTERM);
-                stopping = Some(Instant::now());
-                *stdin = None;
-                open.store(false, Ordering::Release);
-            }
+        }
+        if reason.is_some() && stopping.is_none() {
+            // The supervisor kills its own tree on SIGTERM, even when this
+            // side cannot scan, and is escalated below if it does not exit.
+            terminate(child.id(), SIGTERM);
+            stopping = Some(Instant::now());
+            *stdin = None;
+            open.store(false, Ordering::Release);
         }
         if stopping.is_some_and(|at: Instant| at.elapsed() >= Duration::from_secs(2)) {
             tree.kill();
+            // Unreaped, so the pid cannot have been reused; this also covers
+            // a supervisor the scan never found.
+            let _ = child.kill();
         }
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -509,29 +551,67 @@ fn run_child(
                 // adopted setsid/double-fork orphans, are dead and reaped.
                 tree.root_reaped();
                 let cleanup = tree.finish();
+                let supervisor = crate::host_process::Report::read(report);
                 let actual = crate::host_process::exit_status(report);
                 let clean = status.success() && cleanup && actual.is_some();
                 let status = actual.unwrap_or(status);
-                return (
-                    if clean {
-                        reason.unwrap_or(if status.success() {
+                if clean {
+                    let (state, why) = reason.unwrap_or((
+                        if status.success() {
                             HostExecState::Succeeded
                         } else {
                             HostExecState::Failed
-                        })
-                    } else {
-                        HostExecState::Interrupted
-                    },
-                    status.code(),
-                    status.signal(),
-                );
+                        },
+                        None,
+                    ));
+                    return Ended {
+                        state,
+                        exit: status.code(),
+                        signal: status.signal(),
+                        reason: why,
+                    };
+                }
+                let why = match reason {
+                    Some((HostExecState::Interrupted, Some(why))) => why,
+                    _ => HostExecEndReason::SupervisorFailed,
+                };
+                // Logged whatever the public reason (a policy change or a
+                // disconnect may have asked for the stop), once per failure.
+                if !scan_failed {
+                    let failure = supervisor.as_ref().and_then(|r| r.failure);
+                    tracing::warn!(
+                        command_id = %id,
+                        supervisor_failure = ?failure,
+                        os_error = supervisor.as_ref().map_or(0, |r| r.os_error),
+                        exit_code = ?status.code(),
+                        signal = ?status.signal(),
+                        cleanup,
+                        "host command supervisor did not finish cleanly; reporting it interrupted"
+                    );
+                }
+                return Ended {
+                    state: HostExecState::Interrupted,
+                    exit: status.code(),
+                    signal: status.signal(),
+                    reason: Some(why),
+                };
             }
-            Err(_) => {
+            Err(error) => {
+                tracing::warn!(
+                    command_id = %id,
+                    error = %error,
+                    "waiting for a host command failed; stopping the command"
+                );
                 tree.kill();
                 let _ = child.wait();
                 tree.root_reaped();
                 let _ = tree.finish();
-                return (HostExecState::Interrupted, None, None);
+                return Ended {
+                    state: HostExecState::Interrupted,
+                    exit: None,
+                    signal: None,
+                    reason: Some(HostExecEndReason::SupervisorFailed),
+                };
             }
             Ok(None) => {}
         }
@@ -637,13 +717,15 @@ impl Process {
     }
     fn run(
         &mut self,
+        id: &str,
         stdin: &mut Option<std::process::ChildStdin>,
         rx: mpsc::Receiver<(Vec<u8>, bool)>,
         open: &AtomicBool,
-        stop: &Mutex<Option<HostExecState>>,
+        stop: &Mutex<Stop>,
         timeout: Duration,
-    ) -> (HostExecState, Option<i32>, Option<i32>) {
+    ) -> Ended {
         run_child(
+            id,
             &mut self.child,
             stdin,
             rx,
@@ -749,12 +831,11 @@ mod tests {
             r.start(req(9, "true"), &p, "owner"),
             HostExecRejectReason::Limit,
         );
-        r.interrupt_all();
+        r.interrupt_all(HostExecEndReason::Disconnected);
         for n in 1..=8 {
-            assert_eq!(
-                wait(&mut r, &req(n, "").command_id).state,
-                HostExecState::Interrupted
-            );
+            let ended = wait(&mut r, &req(n, "").command_id);
+            assert_eq!(ended.state, HostExecState::Interrupted);
+            assert_eq!(ended.reason, Some(HostExecEndReason::Disconnected));
         }
     }
     #[test]
@@ -847,6 +928,7 @@ mod tests {
             finished: Some(1),
             exit: Some(0),
             signal: None,
+            reason: None,
             stdout: Ring::default(),
             stderr: Ring::default(),
         }));
@@ -953,12 +1035,18 @@ time.sleep(300)'"#
                 let pid = escaped_pid(&dir.path().join("escaped.pid"));
                 assert!(Path::new(&format!("/proc/{pid}")).exists());
                 if ending == HostExecState::Interrupted {
-                    r.interrupt_all();
+                    r.interrupt_all(HostExecEndReason::Disconnected);
                 }
                 if ending == HostExecState::Cancelled {
                     r.cancel(&id, ending);
                 }
-                assert_eq!(wait(&mut r, &id).state, ending);
+                let ended = wait(&mut r, &id);
+                assert_eq!(ended.state, ending);
+                assert_eq!(
+                    ended.reason,
+                    (ending == HostExecState::Interrupted)
+                        .then_some(HostExecEndReason::Disconnected)
+                );
                 assert_reaped(pid);
             }
             let dir = tempfile::tempdir().unwrap();
@@ -993,6 +1081,201 @@ time.sleep(300)'"#
         assert_eq!(wait(&mut r, &id).state, HostExecState::Succeeded);
         assert_reaped(pid);
         assert_eq!(unrelated.wait().unwrap().code(), Some(37));
+    }
+    /// F-D: processes exiting anywhere on the host (some caught mid-exit in
+    /// state `X`, with pgrp/session -1) must not end a long command. Runs
+    /// hundreds of scan cycles on both the supervisor and the daemon side.
+    #[test]
+    fn a_long_command_survives_host_process_churn() {
+        /// Stops and joins the churn threads even when an assertion fails.
+        struct Churn {
+            stop: Arc<AtomicBool>,
+            threads: Vec<std::thread::JoinHandle<u32>>,
+        }
+        impl Churn {
+            fn finish(&mut self) -> u32 {
+                self.stop.store(true, Ordering::Release);
+                self.threads.drain(..).map(|t| t.join().unwrap_or(0)).sum()
+            }
+        }
+        impl Drop for Churn {
+            fn drop(&mut self) {
+                self.finish();
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut churn = Churn {
+            threads: (0..4)
+                .map(|_| {
+                    let stop = stop.clone();
+                    std::thread::spawn(move || {
+                        let mut spawned = 0u32;
+                        while !stop.load(Ordering::Acquire) {
+                            if let Ok(mut short) = crate::managed_child::ManagedChild::spawn(
+                                &mut sandbox_runtime::host_agent_command("/bin/true"),
+                            ) {
+                                let _ = short.wait();
+                                spawned += 1;
+                            }
+                        }
+                        spawned
+                    })
+                })
+                .collect(),
+            stop,
+        };
+        let mut r = HostExecRegistry::new(b"fixture");
+        let mut p = policy();
+        p.max_ms = 30_000;
+        let mut request = req(1, "for i in 1 2 3 4 5 6; do sleep 0.5; echo $i; done");
+        request.timeout_ms = 30_000;
+        let id = request.command_id.clone();
+        assert!(matches!(
+            r.start(request, &p, "owner"),
+            DaemonControlMessage::HostExecStarted(_)
+        ));
+        let until = Instant::now() + Duration::from_secs(20);
+        let ended = loop {
+            r.finished();
+            let s = status(&r, &id);
+            if s.state != HostExecState::Running {
+                break s;
+            }
+            assert!(Instant::now() < until, "host process did not finish");
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        assert!(churn.finish() > 0, "no churn ran");
+        assert_eq!(ended.state, HostExecState::Succeeded, "{:?}", ended.reason);
+        assert_eq!(ended.exit_code, Some(0));
+        assert_eq!(ended.reason, None);
+        assert_eq!(
+            decode_host_data(&ended.stdout.data).unwrap(),
+            b"1\n2\n3\n4\n5\n6\n"
+        );
+    }
+    /// Any process may name itself with invalid UTF-8. Such a process must
+    /// neither fail the scan (a spurious kill) nor, as a descendant, slip
+    /// past the tree's start-time check and survive the command.
+    #[test]
+    fn a_non_utf8_process_name_neither_kills_nor_escapes_a_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = HostExecRegistry::new(b"fixture");
+        // The command stays until the test has inspected the renamed process.
+        let script = r#"setsid /usr/bin/python3 -c 'import ctypes,os,time
+ctypes.CDLL(None).prctl(15, b"\xff\xfe(x) Z 0 -1", 0, 0, 0)
+open("escaped.pid","w").write(str(os.getpid()))
+time.sleep(300)' </dev/null >/dev/null 2>&1 &
+until [ -e go ]; do sleep 0.05; done"#;
+        let mut p = policy();
+        p.max_ms = 60_000;
+        let mut request = req(1, script);
+        request.timeout_ms = 60_000;
+        request.cwd = Some(dir.path().display().to_string());
+        let id = request.command_id.clone();
+        assert!(matches!(
+            r.start(request, &p, "owner"),
+            DaemonControlMessage::HostExecStarted(_)
+        ));
+        let pid = escaped_pid(&dir.path().join("escaped.pid"));
+        let until = Instant::now() + Duration::from_secs(10);
+        while std::str::from_utf8(&std::fs::read(format!("/proc/{pid}/comm")).unwrap_or_default())
+            .is_ok()
+        {
+            assert!(Instant::now() < until, "fixture name was not applied");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // A few scan cycles see the renamed process while the command runs.
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(status(&r, &id).state, HostExecState::Running);
+        std::fs::write(dir.path().join("go"), b"").unwrap();
+        let ended = wait(&mut r, &id);
+        assert_eq!(ended.state, HostExecState::Succeeded, "{:?}", ended.reason);
+        assert_reaped(pid);
+    }
+    /// A real scan failure before any scan succeeded must still stop the
+    /// command: the supervisor is told to kill its tree and is escalated,
+    /// instead of the command running on past every timeout.
+    #[test]
+    fn a_daemon_scan_failure_stops_the_command_and_reports_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut request = req(1, "sleep 300 & echo $! > escaped.pid; wait");
+        request.cwd = Some(dir.path().display().to_string());
+        let Launched {
+            mut process,
+            mut stdin,
+            ..
+        } = launch(&request, dir.path().to_path_buf()).unwrap();
+        let supervisor = process.child.id();
+        crate::host_process::test_faults::fail_scans_for(supervisor);
+        let pid = escaped_pid(&dir.path().join("escaped.pid"));
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let began = Instant::now();
+        let ended = process.run(
+            "command",
+            &mut stdin,
+            rx,
+            &AtomicBool::new(false),
+            &Mutex::new(None),
+            Duration::from_secs(120),
+        );
+        crate::host_process::test_faults::clear(supervisor);
+        assert!(began.elapsed() < Duration::from_secs(10));
+        assert_eq!(ended.state, HostExecState::Interrupted);
+        assert_eq!(ended.reason, Some(HostExecEndReason::SupervisorFailed));
+        assert_reaped(pid);
+    }
+    #[test]
+    fn an_output_read_error_is_reported_as_lost_output() {
+        struct Broken(std::io::PipeReader);
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from_raw_os_error(nix::libc::EIO))
+            }
+        }
+        impl std::os::fd::AsFd for Broken {
+            fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+                self.0.as_fd()
+            }
+        }
+        let entry = || {
+            Arc::new(Mutex::new(Entry {
+                owner: "owner".into(),
+                revision: 1,
+                state: HostExecState::Running,
+                started: 0,
+                ends: 1,
+                finished: None,
+                exit: None,
+                signal: None,
+                reason: None,
+                stdout: Ring::default(),
+                stderr: Ring::default(),
+            }))
+        };
+        let (read, _write) = std::io::pipe().unwrap();
+        let broken = reader(
+            Broken(read),
+            entry(),
+            true,
+            Masker::new(b"fixture"),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert!(!broken.join().unwrap());
+        let (read, mut write) = std::io::pipe().unwrap();
+        write.write_all(b"done").unwrap();
+        drop(write);
+        let healthy = entry();
+        let ok = reader(
+            read,
+            healthy.clone(),
+            true,
+            Masker::new(b"fixture"),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert!(ok.join().unwrap());
+        assert_eq!(lock(&healthy).stdout.total, 4);
     }
     #[test]
     fn rings_are_bounded_and_offsets_report_eviction() {
