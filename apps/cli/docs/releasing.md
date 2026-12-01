@@ -101,8 +101,12 @@ deliberately whenever you change `dist-workspace.toml`.
 
 ## Release toolchain
 
-Cargo-dist is pinned to 0.34.0 in both `dist-workspace.toml` and the workflow's
-installer URL. Review upstream notes and update both together:
+Cargo-dist is pinned to 0.34.0 in both `dist-workspace.toml` and
+`scripts/release/install-cargo-dist.sh`, which every release job that installs
+dist runs: it downloads the release archive for the runner (with retries) and
+refuses it unless it matches the sha256 pinned there, taken from that release's
+`sha256.sum`. Review upstream notes and update the version and both checksums
+together:
 
 - [0.33.0](https://github.com/axodotdev/cargo-dist/releases/tag/v0.33.0) moves flat-install `env` helpers from the binary directory to the receipt directory (normally `~/.config/<app>`). Its Windows signing support does not affect Linux artifacts.
 - [0.33.1](https://github.com/axodotdev/cargo-dist/releases/tag/v0.33.1) refreshes dependencies and certificate trust lists.

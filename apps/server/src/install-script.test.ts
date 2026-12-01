@@ -1088,3 +1088,112 @@ describe.skipIf(!canRun)("check-cli-artifacts.sh", () => {
     expect(release(undefined, true).output).toMatch(/must hold only wssp-/);
   });
 });
+
+describe("cargo-dist install in the release workflow", () => {
+  const installer = join(repoRoot, "scripts/release/install-cargo-dist.sh");
+  const script = readFileSync(installer, "utf8");
+
+  it("installs the pinned archive with retries and a sha256 check at every install site", () => {
+    const release = readFileSync(join(repoRoot, ".github/workflows/release.yml"), "utf8");
+    // No piped installer script and no dist-generated install command.
+    expect(release).not.toContain("cargo-dist-installer.sh");
+    expect(release).not.toMatch(/\$\{\{\s*matrix\.install_dist/);
+    expect(release).not.toMatch(/(?:cargo-dist|axodotdev)[^\n]*\|\s*sh\b/);
+    const installSteps = release.match(/- name: Install dist\n[\s\S]*?(?=\n\s*- |\n {2}[a-z])/g);
+    expect(installSteps).toHaveLength(2);
+    for (const step of installSteps ?? []) {
+      expect(step).toContain('sh scripts/release/install-cargo-dist.sh "$HOME/.cargo/bin"');
+    }
+    for (const jobName of ["plan-cli-release", "build-cli-local-artifacts"]) {
+      const jobBlock = release.match(
+        new RegExp(`^ {2}${jobName}:\\n([\\s\\S]*?)(?=^ {2}[a-z0-9-]+:|(?![\\s\\S]))`, "m"),
+      )?.[1];
+      expect(jobBlock, `${jobName} job block`).toContain(
+        "sh scripts/release/install-cargo-dist.sh",
+      );
+    }
+    // The plan job caches the installed binary for the jobs that download it.
+    expect(release).toMatch(
+      /Install dist[\s\S]*?name: cargo-dist-cache\n\s+path: ~\/\.cargo\/bin\/dist\n/,
+    );
+
+    const dist = readFileSync(join(repoRoot, "apps/cli/dist-workspace.toml"), "utf8");
+    const version = /^cargo-dist-version = "(.+)"$/m.exec(dist)?.[1];
+    expect(script).toMatch(new RegExp(`^DIST_VERSION=${version?.replaceAll(".", "\\.")}$`, "m"));
+    for (const flag of [
+      "--proto '=https'",
+      "--fail",
+      "--retry 5",
+      "--retry-all-errors",
+      "--retry-delay 5",
+    ]) {
+      expect(script).toContain(flag);
+    }
+    const pins = [...script.matchAll(/^\s+sha256=([0-9a-f]{64})$/gm)].map((m) => m[1]);
+    expect(pins).toHaveLength(2);
+    expect(new Set(pins).size).toBe(2);
+    expect(script).toContain("target=x86_64-unknown-linux-gnu");
+    expect(script).toContain("target=aarch64-unknown-linux-gnu");
+  });
+
+  function install(arch: string, curlBody: string) {
+    const dir = mkdtempSync(join(work, "dist-"));
+    const stubs = join(dir, "stubs");
+    const dest = join(dir, "bin");
+    const log = join(dir, "log");
+    mkdirSync(stubs);
+    writeFileSync(log, "");
+    const stub = (name: string, body: string) =>
+      writeFileSync(join(stubs, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    // curl ... --output DEST URL: record the call, then run the case's body.
+    stub(
+      "curl",
+      `echo "curl $*" >> '${log}'
+dest=""; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in --output) dest=$2; shift ;; *) url=$1 ;; esac
+  shift
+done
+${curlBody}`,
+    );
+    stub("uname", `case "$1" in -s) echo Linux ;; -m) echo '${arch}' ;; esac`);
+    const result = spawnSync("sh", [installer, dest], {
+      encoding: "utf8",
+      env: { HOME: dir, PATH: `${stubs}:/usr/bin:/bin` },
+    });
+    return {
+      status: result.status,
+      output: `${result.stdout}${result.stderr}`,
+      calls: readFileSync(log, "utf8"),
+      installed: existsSync(join(dest, "dist")),
+    };
+  }
+
+  it.skipIf(!has("sha256sum"))("refuses an archive that does not match the pinned sha256", () => {
+    for (const [arch, target] of [
+      ["x86_64", "x86_64-unknown-linux-gnu"],
+      ["aarch64", "aarch64-unknown-linux-gnu"],
+    ] as const) {
+      const out = install(arch, `printf 'not cargo-dist' > "$dest"`);
+      expect(out.status).not.toBe(0);
+      expect(out.output).toMatch(/refusing to install it/);
+      expect(out.installed).toBe(false);
+      expect(out.calls).toContain(
+        `https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-${target}.tar.xz`,
+      );
+      expect(out.calls).toContain("--retry 5 --retry-all-errors --retry-delay 5");
+    }
+  });
+
+  it("fails clearly when the download fails or the platform has no pin", () => {
+    const failed = install("x86_64", "exit 22");
+    expect(failed.status).not.toBe(0);
+    expect(failed.output).toMatch(/Could not download https:\/\/github\.com\/axodotdev/);
+    expect(failed.installed).toBe(false);
+
+    const unknown = install("riscv64", "exit 0");
+    expect(unknown.status).not.toBe(0);
+    expect(unknown.output).toMatch(/No pinned cargo-dist 0\.34\.0 archive for Linux riscv64/);
+    expect(unknown.calls).toBe("");
+  });
+});

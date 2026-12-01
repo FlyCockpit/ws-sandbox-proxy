@@ -550,12 +550,13 @@ jobs:
         working-directory: apps/cli
         run: git tag --force "${{ needs.validate.outputs.tag }}" "${{ github.sha }}"
 
+      # Replaces cargo-dist's piped installer (and the generated `matrix.install_dist`):
+      # the pinned archive, downloaded with retries and sha256-checked.
       - name: Install dist
         shell: bash
-        working-directory: apps/cli
         run: |
           set -euo pipefail
-          curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh | sh
+          sh scripts/release/install-cargo-dist.sh "$HOME/.cargo/bin"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Cache dist
@@ -627,11 +628,13 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
 
+      # Replaces cargo-dist's piped installer (and the generated `matrix.install_dist`):
+      # the pinned archive, downloaded with retries and sha256-checked.
       - name: Install dist
         shell: bash
         run: |
           set -euo pipefail
-          ${{ matrix.install_dist.run }}
+          sh scripts/release/install-cargo-dist.sh "$HOME/.cargo/bin"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Fetch local artifacts
