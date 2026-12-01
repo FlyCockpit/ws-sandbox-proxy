@@ -319,8 +319,7 @@
     "hostTerminalUnknown": "Aún no se sabe si las terminales de host están activadas; se actualiza solo"
   },
   "pretype": {
-    "unsupported": "Este shell no admite el pegado seguro, así que el comando no se escribió. Cambia a bash para que se escriba por ti, o copia el comando y pégalo manualmente.",
-    "switchToBash": "Cambiar a bash",
+    "unsupported": "Este shell no admite el pegado seguro, que este comando necesita por sus saltos de línea o tabulaciones, así que no se escribió. Copia el comando y pégalo manualmente.",
     "typedFirst": "Escribiste en esta terminal primero, así que el comando no se escribirá por ti. Copia el comando y pégalo manualmente, o termina la sesión y vuelve a conectar."
   }
 }

@@ -790,7 +790,8 @@ applies local off within two seconds without restarting guest work. Only a
 fresh explicit enable command unlatches a running off state.
 
 The dashboard can raise TOTP online, with persisted ACK; it cannot enable host
-terminals or lower TOTP. Fixed `/bin/sh -i` runs with the daemon user's effective
+terminals or lower TOTP. A root-owned bash (`--noprofile --norc -i`, no user
+startup files), else `/bin/sh -i`, runs with the daemon user's effective
 local identity, trusted NSS home and cleared environment. Host shells can coexist
 with foreign guests. An incus-admin operator can reach every VM; disabling the
 dashboard shell provides no physical isolation. Contributors accept guest egress

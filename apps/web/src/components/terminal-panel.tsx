@@ -23,19 +23,18 @@ import {
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { useMobileKeyboard } from "@/hooks/use-mobile-keyboard";
 import { useRerenderAt } from "@/hooks/use-rerender-at";
-import { type ClipboardOutcome, useTerminalSession } from "@/hooks/use-terminal-session";
+import {
+  type ClipboardOutcome,
+  PRETYPE_GRACE_MS,
+  useTerminalSession,
+} from "@/hooks/use-terminal-session";
 import { useKeyboardInset, useTerminalPinch } from "@/hooks/use-terminal-utilities";
 import { useTwoFactorRedirect } from "@/hooks/use-two-factor-redirect";
+import { pretypesUnbracketed } from "@/lib/terminal-client";
 import { effectiveFontSize, useTerminalPreferences } from "@/stores/terminal-preferences";
 
 /** How long the text-size badge stays on the terminal. */
 const SIZE_BADGE_MS = 1_400;
-/**
- * A queued host command waits this long after attach (or after the shell
- * turned bracketed paste off) before the panel says the shell cannot take a
- * safe paste: a prompt normally turns it on well within this.
- */
-const PRETYPE_GRACE_MS = 2_000;
 
 export type TerminalPanelHandle = { attach: () => void };
 
@@ -76,7 +75,8 @@ export function TerminalPanel({
   typeCommand?: string;
   /**
    * Queued host command handoff: typed once per terminal, as soon as the
-   * connected shell turns bracketed paste on, never with an Enter. There is
+   * connected shell turns bracketed paste on (one printable line: in any
+   * shell, after `PRETYPE_GRACE_MS`), never with an Enter. There is
    * no Type button: a second paste could join the first one's last line.
    */
   pretypeOnAttach?: boolean;
@@ -150,14 +150,16 @@ export function TerminalPanel({
   // The owner's own disconnect and leaving the page are not failures.
   const quiet = notice?.kind === "client" || notice?.kind === "pageLeft";
   const clipboardText = clipboard?.status === status ? clipboard.text : null;
-  // Queued host command: typed once per terminal, only while the shell has
-  // bracketed paste on and only if nothing was typed in it first. Until then,
-  // the panel says why and what to do.
+  // Queued host command: typed once per terminal, only if nothing was typed
+  // in it first, and a multi-line one only while the shell has bracketed
+  // paste on. Until then, the panel says why and what to do.
   const pretypeMode = typeCommand !== undefined && pretypeOnAttach;
   const paste = terminal.bracketedPasteState;
   const pretypePending = pretypeMode && attached && !paste.pretyped;
   const unsupportedAt =
-    pretypePending && !paste.typed && !paste.on ? paste.since + PRETYPE_GRACE_MS : null;
+    pretypePending && !paste.typed && !paste.on && !pretypesUnbracketed(typeCommand ?? "")
+      ? paste.since + PRETYPE_GRACE_MS
+      : null;
   useRerenderAt(unsupportedAt);
   const pretypeNote = !pretypePending
     ? null
@@ -440,23 +442,9 @@ export function TerminalPanel({
         </div>
       )}
       {pretypeNote ? (
-        <div className="flex min-w-0 flex-col gap-2" data-pretype-note={pretypeNote}>
-          <p role="status" className="text-sm">
-            {t(`terminal:pretype.${pretypeNote}`)}
-          </p>
-          {pretypeNote === "unsupported" && !paste.switched ? (
-            <Button
-              type="button"
-              size="touch"
-              variant="outline"
-              className="self-start"
-              data-pretype-switch=""
-              onClick={terminal.switchToBash}
-            >
-              {t("terminal:pretype.switchToBash")}
-            </Button>
-          ) : null}
-        </div>
+        <p role="status" className="min-w-0 text-sm" data-pretype-note={pretypeNote}>
+          {t(`terminal:pretype.${pretypeNote}`)}
+        </p>
       ) : null}
       <UtilityDialogs
         dialog={dialog.kind}

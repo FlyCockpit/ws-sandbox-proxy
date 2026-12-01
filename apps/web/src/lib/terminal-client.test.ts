@@ -30,8 +30,8 @@ import {
   PRETYPE_LINE_MAX_BYTES,
   PRETYPE_MAX_BYTES,
   pretypeRefusal,
+  pretypesUnbracketed,
   resumeOffsets,
-  SWITCH_TO_BASH_LINE,
   stripPasteMarkers,
   TerminalClient,
   type TerminalClientOptions,
@@ -697,10 +697,13 @@ describe("pretype (queued host commands)", () => {
     expect(socket.sentBinary).toHaveLength(1);
   });
 
-  it("types only while the program has bracketed paste on, checked at the moment of typing", async () => {
+  it("types multi-line text only while the program has bracketed paste on, checked at the moment of typing", async () => {
     const { client, view, socket } = await attached();
     expect(client.pretype("echo a\necho b")).toBe("unbracketed");
+    // A tab completes in a shell without bracketed paste: refused there too.
+    expect(client.pretype("echo\ta")).toBe("unbracketed");
     expect(view.pasted).toEqual([]);
+    expect(socket.sentBinary).toHaveLength(0);
     view.setBracketed(true);
     expect(client.pretype("echo a\necho b")).toBe("done");
     expect(view.pasted).toEqual(["echo a\necho b"]);
@@ -709,9 +712,21 @@ describe("pretype (queued host commands)", () => {
       `${ESC}[200~echo a\recho b${ESC}[201~`,
     );
     expect(socket.sentBinary).toHaveLength(1);
-    view.setBracketed(false);
-    expect(client.pretype("echo c")).toBe("unbracketed");
-    expect(view.pasted).toHaveLength(1);
+  });
+
+  it("types one printable line into a shell without bracketed paste, with no Enter", async () => {
+    const { client, view, socket } = await attached();
+    expect(pretypesUnbracketed("echo 'a b' | wc -c")).toBe(true);
+    for (const text of ["echo a\necho b", "echo\ta", "", "caf\u00e9"])
+      expect(pretypesUnbracketed(text)).toBe(false);
+    expect(client.pretype("echo 'a b' | wc -c")).toBe("done");
+    expect(view.pasted).toEqual(["echo 'a b' | wc -c"]);
+    expect(socket.sentBinary.map((chunk) => new TextDecoder().decode(chunk))).toEqual([
+      "echo 'a b' | wc -c",
+    ]);
+    // Typed once: the terminal is no longer fresh.
+    expect(client.pretype("echo c")).toBe("typedFirst");
+    expect(socket.sentBinary).toHaveLength(1);
   });
 
   it("pre-types only into a terminal nothing was typed in: the shell's state is unknown after", async () => {
@@ -724,8 +739,9 @@ describe("pretype (queued host commands)", () => {
     expect(client.pretype("echo a\necho b")).toBe("typedFirst");
     expect(view.pasted).toEqual([]);
     expect(socket.sentBinary).toHaveLength(sentBefore);
-    // Nor can the person switch to bash any more: that needs a fresh terminal.
-    expect(client.switchToBash()).toBe(false);
+    view.setBracketed(false);
+    expect(client.pretype("echo a")).toBe("typedFirst");
+    expect(socket.sentBinary).toHaveLength(sentBefore);
   });
 
   it("a native paste or an on-screen key counts as typing too", async () => {
@@ -740,28 +756,19 @@ describe("pretype (queued host commands)", () => {
     }
   });
 
-  it("Switch to bash sends its one fixed line once, and keeps the terminal fresh for pretype", async () => {
+  it("reports its own pre-typed paste as input once, and never pre-types twice", async () => {
     const typed: number[] = [];
     const harness = setup({ host: true, onTyped: () => typed.push(1) });
     await harness.client.start();
     const socket = FakeWebSocket.last();
     socket.serverOpen();
     socket.serverText({ type: "ready", rows: 30, cols: 100 });
-    const view = FakeTerminalView.last();
-    expect(harness.client.switchToBash()).toBe(true);
-    expect(socket.sentBinary.map((chunk) => new TextDecoder().decode(chunk))).toEqual([
-      SWITCH_TO_BASH_LINE,
-    ]);
-    expect(SWITCH_TO_BASH_LINE).toBe("command -v bash >/dev/null 2>&1 && exec bash\r");
-    expect(harness.client.switchToBash()).toBe(false);
-    expect(socket.sentBinary).toHaveLength(1);
+    FakeTerminalView.last().setBracketed(true);
     expect(typed).toEqual([]);
-    // bash's first prompt turns bracketed paste on: the wrapper may be typed.
-    view.setBracketed(true);
     expect(harness.client.pretype("echo a\necho b")).toBe("done");
-    // Its own paste is input: reported once, and no second pretype.
     expect(typed).toEqual([1]);
     expect(harness.client.pretype("echo a")).toBe("typedFirst");
+    expect(socket.sentBinary).toHaveLength(1);
   });
 
   it("refuses unsafe content even with bracketed paste on, and needs an attached terminal", async () => {

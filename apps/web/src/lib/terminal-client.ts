@@ -137,13 +137,20 @@ export const PRETYPE_LINE_MAX_BYTES = 2_048;
 /** Why text can never be pre-typed (queued host commands), whatever the shell. */
 export type PretypeRefusal = "empty" | "unsafe" | "tooLarge";
 /**
- * `pretype`'s answer: the content refusal, no bracketed paste now, the
- * person already typed in this terminal, or the paste's outcome.
+ * `pretype`'s answer: the content refusal, a multi-line text (or one with a
+ * tab) while bracketed paste is off, the person already typed in this
+ * terminal, or the paste's outcome.
  */
 export type PretypeOutcome = PasteOutcome | PretypeRefusal | "unbracketed" | "typedFirst";
 
-/** The one line `switchToBash` sends: a fresh bash, if there is one. */
-export const SWITCH_TO_BASH_LINE = "command -v bash >/dev/null 2>&1 && exec bash\r";
+/**
+ * Text any shell can be given without bracketed paste: one line of printable
+ * ASCII. With no line break nothing runs before the person's Enter, and with
+ * no tab or control character no key does anything but insert itself.
+ */
+export function pretypesUnbracketed(text: string): boolean {
+  return /^[\x20-\x7e]+$/.test(text);
+}
 
 /**
  * The content rule for pre-typing a queued host command: printable ASCII,
@@ -151,9 +158,10 @@ export const SWITCH_TO_BASH_LINE = "command -v bash >/dev/null 2>&1 && exec bash
  * one input frame (`PRETYPE_MAX_BYTES`) with no line over
  * `PRETYPE_LINE_MAX_BYTES`. Every other control character (ESC
  * and so any paste marker, CR, DEL, C1) and all non-ASCII text are refused,
- * so what is shown is what is typed. Line breaks are safe only inside one
- * bracketed paste, which `TerminalClient.pretype` requires at the moment of
- * typing (the queued-command dialog also requires the server's wrapper shape).
+ * so what is shown is what is typed. Line breaks and tabs are safe only
+ * inside one bracketed paste, which `TerminalClient.pretype` requires for them
+ * at the moment of typing (see `pretypesUnbracketed`; the queued-command
+ * dialog also requires the server's wrapper shape).
  */
 export function pretypeRefusal(text: string): PretypeRefusal | null {
   if (text.length === 0) return "empty";
@@ -285,7 +293,7 @@ export type TerminalClientOptions = {
   onPaste?: (outcome: PasteOutcome) => void;
   /** Whether the program now running has bracketed paste on (queued host commands). */
   onBracketedPaste?: (on: boolean) => void;
-  /** The first input sent in this session (`switchToBash` aside). */
+  /** The first input sent in this session. */
   onTyped?: () => void;
   /**
    * WP8 (sandbox terminals only; never host terminals): mint v2 tickets and
@@ -412,13 +420,12 @@ export class TerminalClient {
   /** Set while `paste` hands text to xterm: pasted data never takes latched modifiers. */
   private pasting = false;
   /**
-   * Whether anything was sent to the program in this session, other than
-   * `switchToBash`'s fixed line. Once it was, the shell's state (a half-typed
-   * line, an open quote at a continuation prompt) is unknown, and `pretype`
-   * refuses: the wrapper must be parsed from a fresh prompt.
+   * Whether anything was sent to the program in this session. Once it was,
+   * the shell's state (a half-typed line, an open quote at a continuation
+   * prompt) is unknown, and `pretype` refuses: the wrapper must be parsed
+   * from a fresh prompt.
    */
   private typed = false;
-  private switched = false;
   /** The on-screen keys' latched modifiers, applied to typed data (terminal utilities). */
   private keyFilter: ((data: string) => string) | null = null;
   /** Text size chosen before the view existed, applied before it opens. */
@@ -556,10 +563,12 @@ export class TerminalClient {
 
   /**
    * Pre-type a queued host command (ADR-006): only text that passes
-   * `pretypeRefusal`, and only while the program has bracketed paste on,
-   * checked here in the same task as the paste, so the whole text, line
-   * breaks included, reaches it as one bracketed paste it inserts rather
-   * than runs; and only into a terminal nothing was typed in yet (see
+   * `pretypeRefusal`. One line of printable ASCII (`pretypesUnbracketed`)
+   * is typed into any shell: without a line break nothing runs. Anything
+   * else only while the program has bracketed paste on, checked here in the
+   * same task as the paste, so the whole text, line breaks included,
+   * reaches it as one bracketed paste it inserts rather than runs. Either
+   * way only into a terminal nothing was typed in yet (see
    * `typed`), so even a shell that only claimed bracketed paste parses the
    * wrapper from a fresh prompt: its line breaks stay inside the final quoted
    * word and no line outgrows `PRETYPE_LINE_MAX_BYTES` plus a marker. Never
@@ -569,22 +578,9 @@ export class TerminalClient {
     const refusal = pretypeRefusal(text);
     if (refusal) return refusal;
     if (this.snapshot.status !== "attached" || !this.view) return "unavailable";
-    if (!this.view.bracketedPaste()) return "unbracketed";
     if (this.typed) return "typedFirst";
+    if (!pretypesUnbracketed(text) && !this.view.bracketedPaste()) return "unbracketed";
     return this.paste(text);
-  }
-
-  /**
-   * The person's explicit "Switch to bash" for a shell without bracketed
-   * paste (the host terminal's `/bin/sh` is dash on Debian and Ubuntu): sends
-   * `SWITCH_TO_BASH_LINE`, once, and only before anything else was typed, so
-   * the terminal stays fresh for `pretype` at bash's first prompt.
-   */
-  switchToBash(): boolean {
-    if (this.typed || this.switched || this.snapshot.status !== "attached") return false;
-    this.switched = true;
-    this.input(this.encoder.encode(SWITCH_TO_BASH_LINE), true);
-    return this.snapshot.status === "attached";
   }
 
   focus(): void {
@@ -831,10 +827,10 @@ export class TerminalClient {
     }
   }
 
-  private input(bytes: Uint8Array<ArrayBuffer>, switching = false) {
+  private input(bytes: Uint8Array<ArrayBuffer>) {
     const socket = this.socket;
     if (this.snapshot.status !== "attached" || !socket || socket.readyState !== OPEN) return;
-    if (!switching && !this.typed && bytes.byteLength > 0) {
+    if (!this.typed && bytes.byteLength > 0) {
       this.typed = true;
       if (!this.disposed) this.options.onTyped?.();
     }

@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   IDLE_TERMINAL,
   pretypeRefusal,
+  pretypesUnbracketed,
   TerminalClient,
   type TerminalClientOptions,
   type TerminalSnapshot,
@@ -16,24 +17,29 @@ export type ClipboardOutcome = "done" | "empty" | "unavailable" | "tooLarge" | "
 
 /**
  * Whether the attached program has bracketed paste on, and since when (epoch
- * ms); whether the queued command was pre-typed in this session; whether the
- * person typed in it first (then it never is); and whether the person chose
- * Switch to bash.
+ * ms); whether the queued command was pre-typed in this session; and whether
+ * the person typed in it first (then it never is).
  */
 export type BracketedPasteState = {
   on: boolean;
   since: number;
   pretyped: boolean;
   typed: boolean;
-  switched: boolean;
 };
 const NO_BRACKETED_PASTE: BracketedPasteState = {
   on: false,
   since: 0,
   pretyped: false,
   typed: false,
-  switched: false,
 };
+
+/**
+ * How long after attach a queued command waits for the shell to turn
+ * bracketed paste on (a prompt normally does well within this). Then a
+ * single-line command is typed without it (`pretypesUnbracketed`), and the
+ * panel says a multi-line one cannot be typed in this shell.
+ */
+export const PRETYPE_GRACE_MS = 2_000;
 
 /**
  * Lifetime of the sandbox terminal (C54). Nothing connects on mount: `attach`
@@ -62,8 +68,9 @@ export function useTerminalSession({
   /**
    * A queued host command (ADR-006), typed once per attach (a fresh PTY,
    * so nothing it typed before is on the line), as soon as the shell turns
-   * bracketed paste on; only through `TerminalClient.pretype`, never with an
-   * Enter.
+   * bracketed paste on, or (one printable line only) `PRETYPE_GRACE_MS`
+   * after attach in a shell that never does; only through
+   * `TerminalClient.pretype`, never with an Enter.
    */
   pretypeCommand?: string;
   onCreateError?: (error: unknown) => void;
@@ -108,11 +115,13 @@ export function useTerminalSession({
         hostId && pretypeCommand && pretypeRefusal(pretypeCommand) === null
           ? pretypeCommand
           : undefined;
-      // Once, the first time the attached shell is ready for a safe paste,
-      // and never after the person typed in this terminal.
-      const pretypeOnce = () => {
-        if (!command || pretyped || client.state.status !== "attached") return;
-        if (!client.bracketedPaste()) return;
+      // Once, the first time the attached shell is ready for a safe paste
+      // (or, for one printable line, once the grace passed without one), and
+      // never after the person typed in this terminal.
+      const pretypeOnce = (graceOver = false) => {
+        if (!command || pretyped || clientRef.current !== client) return;
+        if (client.state.status !== "attached") return;
+        if (!client.bracketedPaste() && !(graceOver && pretypesUnbracketed(command))) return;
         pretyped = true;
         if (client.pretype(command) === "done")
           setBracketedPaste((state) => ({ ...state, pretyped: true }));
@@ -153,6 +162,7 @@ export function useTerminalSession({
               since: Date.now(),
             }));
             pretypeOnce();
+            if (command) setTimeout(() => pretypeOnce(true), PRETYPE_GRACE_MS);
           }
         },
         onBracketedPaste: (on) => {
@@ -230,12 +240,6 @@ export function useTerminalSession({
     [],
   );
 
-  /** Queued host command, shell without bracketed paste: the person's Switch to bash. */
-  const switchToBash = useCallback(() => {
-    if (clientRef.current?.switchToBash())
-      setBracketedPaste((state) => ({ ...state, switched: true }));
-  }, []);
-
   /** On-screen key bytes, sent as typed input. */
   const sendKeys = useCallback(
     (data: string): boolean => clientRef.current?.sendKeys(data) ?? false,
@@ -278,7 +282,6 @@ export function useTerminalSession({
     paste,
     typeText,
     bracketedPasteState: bracketedPaste,
-    switchToBash,
     sendKeys,
     setKeyFilter,
     setFontSize,

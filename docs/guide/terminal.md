@@ -191,9 +191,22 @@ and the [filesystem and command behavior](sandboxes.md#filesystem-and-command-re
 ## Owner host terminal
 
 Hosts → Details and terminal opens an explicit owner-only host shell, separate
-from the guest terminal. It runs fixed `/bin/sh -i` with the daemon user's local
+from the guest terminal. It runs a shell with the daemon user's local
 UID/GID/groups and trusted NSS home, using a cleared fixed environment. No
-browser command, cwd, user or env is accepted. An incus-admin host user can
+browser command, cwd, user or env is accepted.
+
+The shell is bash from `/usr/bin/bash` or `/bin/bash`, whatever the daemon
+user's login shell, when it resolves to a root-owned executable under
+root-owned directories no one else can write; otherwise `/bin/sh -i`. bash runs
+as `bash --noprofile --norc -i` with `INPUTRC=/dev/null`: no startup file the
+daemon user can write (`.bashrc`, `.profile`, `.inputrc`) runs. An agent with
+host commands runs as the daemon user, so it must not be able to plant an alias
+or key binding in the shell where you type, for example, a sudo password.
+`SHELL` stays `/bin/sh` for the same reason. zsh is never used: it always reads
+the global `zshenv`, which may source files in your home. The environment and
+the `WSSP_HOST_TERMINAL` marker are the same for either shell. Load your own
+settings yourself (`. ~/.bashrc`) only if you trust those files. bash turns on
+bracketed paste, which typing a multi-line queued command needs (below). An incus-admin host user can
 reach every VM, including foreign guests. API restrictions and disabling host
 terminals do not isolate guests from local administrators.
 
@@ -276,16 +289,19 @@ the terminal once, as soon as the shell turns on bracketed paste (it sends
 `ESC[?2004h` with its prompt; bash 5.1+, zsh and fish do by default). The whole
 wrapper, line breaks included, goes in as one bracketed paste in one input
 frame, so the shell inserts it at the prompt instead of running it, and no
-Enter is ever sent. Every line break also sits inside the wrapper's last
+Enter is ever sent. A single-line wrapper of printable ASCII (no tab) is typed
+into any shell: if the shell has not turned bracketed paste on two seconds
+after you attach, it goes in as plain keystrokes, and without a line break it
+still waits for your Enter. Every line break also sits inside the wrapper's last
 single-quoted argument, and no line is long enough to be cut short, so even a
 POSIX shell that wrongly claimed bracketed paste would wait for Enter. Other
 programs are trusted to honor the bracketed paste they turn on: type the
 command only at a shell prompt.
 
-A host terminal starts `/bin/sh -i`. Where that is dash (Debian, Ubuntu), the
-shell has no bracketed paste: the panel says so and offers **Switch to bash**,
-which sends the one line `command -v bash >/dev/null 2>&1 && exec bash` and
-Enter; the command is then typed at bash's first prompt.
+A host terminal starts bash where the host has it (see
+[Owner host terminal](#owner-host-terminal)). Where it falls back to
+`/bin/sh` (dash on Debian and Ubuntu), the shell has no bracketed paste: a
+multi-line command is not typed there, and the panel says so.
 
 It is typed once per terminal, and only if nothing was typed in that terminal
 first (after that the shell's state, such as an open quote, is unknown): the
@@ -295,7 +311,8 @@ line, end the session and connect again; or copy it.
 The panel never types the command, and shows the wrapper to copy with the
 reason, when:
 
-- the shell has not turned bracketed paste on (for example
+- the wrapper has line breaks or tabs and the shell has not turned bracketed
+  paste on (for example
   `bind 'set enable-bracketed-paste off'`, or a program other than the shell is
   running). If the shell turns it on later, for example when it redraws its
   prompt, the panel types the command then, without a reload;

@@ -252,7 +252,11 @@ fn host_child_constructors_are_scrubbed() {
     for dir in ["crates", "apps/cli/src"] {
         files(&root.join(dir), "rs", &mut sources);
     }
-    let constructors = ["Command", "CommandBuilder"].map(|name| format!("{name}::new("));
+    let constructors = [
+        "Command::new(",
+        "CommandBuilder::new(",
+        "CommandBuilder::from_argv(",
+    ];
     let mut production = Vec::new();
     let mut test_only = Vec::new();
     let mut user_programs = Vec::new();
@@ -275,7 +279,13 @@ fn host_child_constructors_are_scrubbed() {
             .or_else(|| source.find("    #[cfg(test)]\n    mod tests {"))
             .or_else(|| source.find("#[cfg(all(test, unix))]\nmod tests {"))
             .unwrap_or(source.len());
-        for (offset, _) in source.match_indices("::new(") {
+        let mut offsets = source
+            .match_indices("::new(")
+            .chain(source.match_indices("::from_argv("))
+            .map(|(offset, _)| offset)
+            .collect::<Vec<_>>();
+        offsets.sort_unstable();
+        for offset in offsets {
             let line_start = source[..offset].rfind('\n').map_or(0, |n| n + 1);
             let line_end = source[offset..]
                 .find('\n')
@@ -315,7 +325,7 @@ fn host_child_constructors_are_scrubbed() {
         [
             "let mut builder = portable_pty::CommandBuilder::new(program);",
             "let mut command = Command::new(program);",
-            "let mut command = portable_pty::CommandBuilder::new(\"/bin/sh\");",
+            "let mut command = portable_pty::CommandBuilder::from_argv(shell.argv());",
         ],
         "only the three audited environment constructors may spawn host children"
     );
@@ -342,7 +352,15 @@ fn host_child_constructors_are_scrubbed() {
         .next()
         .unwrap();
     assert!(terminal.contains("command.env_clear()"));
-    assert!(terminal.contains("command.arg(\"-i\")"));
+    assert!(terminal.contains("CommandBuilder::from_argv(shell.argv())"));
+    // Interactive, and bash without any startup file the daemon user can write.
+    let argv = helper.split("fn argv(&self)").nth(1).unwrap();
+    let argv = &argv[..argv.find("\n    }\n").unwrap()];
+    for flag in ["\"--noprofile\"", "\"--norc\"", "\"-i\""] {
+        assert!(argv.contains(flag), "{flag}");
+    }
+    assert!(argv.contains("vec![\"/bin/sh\".into(), \"-i\".into()]"));
+    assert!(terminal.contains("(\"INPUTRC\", \"/dev/null\")"));
     assert!(!terminal.contains("inherited("));
     assert!(helper.contains(r#"&["PATH", "HOME", "INCUS_DIR", "INCUS_SOCKET", "INCUS_CONF"]"#));
     assert!(helper.contains(r#"const PATH_ENV: &[&str] = &["PATH"]"#));

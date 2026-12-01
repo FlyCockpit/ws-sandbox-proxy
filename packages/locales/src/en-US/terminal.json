@@ -319,8 +319,7 @@
     "hostTerminalUnknown": "Can't tell yet whether host terminals are on; this refreshes on its own"
   },
   "pretype": {
-    "unsupported": "This shell doesn't support safe paste, so the command was not typed. Switch to bash to have it typed for you, or copy the command and paste it yourself.",
-    "switchToBash": "Switch to bash",
+    "unsupported": "This shell doesn't support safe paste, which this command needs for its line breaks or tabs, so it was not typed. Copy the command and paste it yourself.",
     "typedFirst": "You typed in this terminal first, so the command will not be typed for you. Copy the command and paste it yourself, or end the session and connect again."
   }
 }
