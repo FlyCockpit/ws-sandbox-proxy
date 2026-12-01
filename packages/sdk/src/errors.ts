@@ -130,6 +130,7 @@ const KIND_BY_CODE = {
   "sandbox.name_taken": "conflict",
   digest_key_changed: "conflict",
   digest_key_unavailable: "conflict",
+  "key.authority_changed": "unavailable",
   "sandbox.host_reconnecting": "unavailable",
   receipt_digest_pruned: "conflict",
   BAD_REQUEST: "invalid_request",

@@ -49,6 +49,9 @@
     "./mcp-consent": {
       "default": "./src/mcp-consent.ts"
     },
+    "./mcp-consent-reasons": {
+      "default": "./src/mcp-consent-reasons.ts"
+    },
     "./password-pepper": {
       "default": "./src/password-pepper.ts"
     },

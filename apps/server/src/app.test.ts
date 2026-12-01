@@ -500,9 +500,17 @@ describe("production bearer application", () => {
     expect((await app.request("/v1/probe", { headers: bearer })).status).toBe(200);
     state.afterRead = () =>
       withAuthorityChange({ ownerId: row.userId, credentialId: row.id }, async () => {});
-    await errorCode(await app.request("/v1/probe", { headers: bearer }), 403, "FORBIDDEN");
+    // The result is withheld and the request may have completed: retryable,
+    // never a permission failure (the retry's entry authorization decides).
+    const fenced = await app.request("/v1/probe", { headers: bearer });
+    expect(fenced.headers.get("retry-after")).toBe("1");
+    await errorCode(fenced, 503, "key.authority_changed");
     state.failure = new ORPCError("NOT_FOUND", { message: credential.raw });
-    await errorCode(await app.request("/v1/probe", { headers: bearer }), 403, "FORBIDDEN");
+    await errorCode(
+      await app.request("/v1/probe", { headers: bearer }),
+      503,
+      "key.authority_changed",
+    );
   });
   it("charges IP before lookup and key and owner once per authenticated request", async () => {
     await app.request("/v1/probe", { headers: bearer });

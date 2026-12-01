@@ -73,10 +73,49 @@ and refresh tokens for the client. A revoked consent generation requires signing
 in again; it is never revived by a refresh or replayed authorization code.
 Consent checks a durable, unexpired, non-impersonated session inside the grant
 transaction, holding a session share lock against revocation before changing
-a backing key or letting the provider remember approval. Existing session-bound
-grants may only narrow scopes and resource authority (including own-only and
-offline access). To widen a grant, sign out, sign in again and start a fresh
-authorization request. Replaying a signed consent query cannot widen a grant.
+a backing key or letting the provider remember approval.
+
+A connection's grant is one generation per browser session and client. To add
+permissions (for example `setup:write`), start a new authorization from the
+agent (in Claude Code: `/mcp`, then re-authenticate) and tick them on the
+consent page: approving a freshly started request may widen the grant.
+
+Every consent page approves at most once. The provider's signed consent query
+is not single-use by itself (it stays valid until it expires), so the server
+records each approved query's signature with the approval, under the owner's
+lock, and refuses a later submission of it, or one whose expiry has passed by
+the database clock read after the lock waits: a replayed page can neither widen
+the grant nor undo a later narrowing. A used-page mark is kept a day past its
+page's expiry, so no reaper on another clock can drop it while the page could
+still be accepted.
+
+In plain words: approving again signs out other agents that used the same
+browser sign-in for this client; they must connect again. Every approval of an
+existing generation (wider, the same or narrower) rotates its identity: the grant gets a new id and reference on the same backing key,
+and the earlier refresh tokens and remembered approval are deleted. Access
+tokens carry the grant id, and authorization codes and refresh tokens carry the
+reference their approval bound, so anything issued before the approval stops
+resolving and never gains its authority; every service authorization of an
+OAuth request re-checks the exact grant row its token was issued for, so a
+request that authenticated just before the rotation is refused too. The provider binds the approval's own
+code and remembered approval to exactly the reference that approval produced
+(a per-request scope around every `/api/auth/*` request), so two approvals
+racing in two tabs cannot cross: the earlier one's code no longer resolves.
+The agent continues with the tokens from the new approval. Other browser
+sessions, clients and users are unaffected.
+
+Every refused approval is a 4xx OAuth error (`access_denied`, or
+`invalid_request` for a selection problem) whose `reason` the consent page
+turns into the next step; none is a server error:
+
+| `reason`            | Status | What the page says to do                                         |
+| ------------------- | ------ | ---------------------------------------------------------------- |
+| `consent_stale`     | 403    | Start again from the agent (this page was already used).         |
+| `grant_revoked`     | 403    | Sign out and sign in again (button), then start from the agent.  |
+| `session_expired`   | 401    | Sign out and sign in again (button), then start from the agent.  |
+| `account_not_ready` | 403    | Finish account security setup (2FA, new password), then retry.   |
+| `selection_invalid` | 400    | Review the selection (a resource can't be granted), Allow again. |
+| `consent_busy`      | 409    | Something changed concurrently: Allow again.                     |
 
 All tool calls use the native API's credential services. The credential's stored
 scopes, resource allowlists, and creator restrictions remain authoritative. There

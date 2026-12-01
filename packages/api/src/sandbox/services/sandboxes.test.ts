@@ -717,16 +717,21 @@ it("does not disclose a list collected before a grant was removed", async () => 
     return [sandbox];
   });
   await expect(services.listSandboxes(actor, { limit: 10 })).rejects.toMatchObject({
-    code: "FORBIDDEN",
+    code: "SERVICE_UNAVAILABLE",
+    data: { code: "key.authority_changed" },
   });
 });
 
 describe("C21-READEXIT every service exit passes the post-entry authority ticket", () => {
   const revoke = () =>
     withAuthorityChange({ ownerId: "user-a", credentialId: "key-1" }, async () => undefined);
-  const STALE = { code: "FORBIDDEN", message: "Authority changed during request." };
+  const STALE = {
+    code: "SERVICE_UNAVAILABLE",
+    status: 503,
+    data: { code: "key.authority_changed" },
+  };
 
-  it("getSandbox: a NOT_FOUND after a mid-request revoke becomes FORBIDDEN", async () => {
+  it("getSandbox: a NOT_FOUND after a mid-request revoke becomes key.authority_changed", async () => {
     const actor = principal();
     db.sandbox.findFirst
       .mockImplementationOnce(
@@ -748,7 +753,7 @@ describe("C21-READEXIT every service exit passes the post-entry authority ticket
     });
   });
 
-  it("probeSandbox: an early 'unreachable' return after a mid-request revoke becomes FORBIDDEN", async () => {
+  it("probeSandbox: an early 'unreachable' return after a mid-request revoke becomes key.authority_changed", async () => {
     const actor = principal();
     db.sandbox.findFirst
       .mockImplementationOnce(
@@ -771,7 +776,7 @@ describe("C21-READEXIT every service exit passes the post-entry authority ticket
     });
   });
 
-  it("replay: a hash-mismatch CONFLICT after a mid-request revoke becomes FORBIDDEN", async () => {
+  it("replay: a hash-mismatch CONFLICT after a mid-request revoke becomes key.authority_changed", async () => {
     operation.kind = "RUN_COMMAND";
     operation.requestBodyHash = hashRequestBody({ ...command, argv: ["different"] });
     const replayLookup = db.sandboxOperation.findFirst.getMockImplementation()!;
@@ -786,7 +791,7 @@ describe("C21-READEXIT every service exit passes the post-entry authority ticket
     });
   });
 
-  it("setSandboxTimeout: the P2002 replay after a mid-request revoke becomes FORBIDDEN", async () => {
+  it("setSandboxTimeout: the P2002 replay after a mid-request revoke becomes key.authority_changed", async () => {
     operation.kind = "RENEW_SANDBOX_LEASE";
     operation.requestBodyHash = hashRequestBody(
       {

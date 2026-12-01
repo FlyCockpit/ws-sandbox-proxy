@@ -596,7 +596,9 @@ it.each(["same", "missing-pool", "different-key"] as const)(
     recovery.release();
     // deletePool now invalidates the in-flight owner ticket. A fresh request
     // still recovers the immutable receipt without a new placement or hold.
-    expect(await outcome).toMatchObject({ error: { code: "FORBIDDEN" } });
+    expect(await outcome).toMatchObject({
+      error: { code: "SERVICE_UNAVAILABLE", data: { code: "key.authority_changed" } },
+    });
     if (mode === "same" || mode === "missing-pool")
       expect(await createSandbox(key.principal, input)).toMatchObject({
         diskGiB: 32,

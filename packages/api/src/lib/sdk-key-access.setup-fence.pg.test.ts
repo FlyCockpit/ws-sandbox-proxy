@@ -148,7 +148,10 @@ for (const inProcess of [true, false])
     await admin;
     // ...and then reads the committed policy: the credential is unusable.
     const error = await writing;
-    expect(error).toMatchObject({ code: "FORBIDDEN" });
+    expect(error).toMatchObject({
+      code: "SERVICE_UNAVAILABLE",
+      data: { code: "key.authority_changed" },
+    });
     expect(await ownerPools(p.ownerId)).toBe(0);
   });
 
@@ -165,7 +168,10 @@ it("an admin policy change that starts while the write waits on its locks makes 
   const error = await writing;
   expect(await admin).toBeUndefined();
   // The global change was in progress: the write refused before writing.
-  expect(error).toMatchObject({ code: "FORBIDDEN" });
+  expect(error).toMatchObject({
+    code: "SERVICE_UNAVAILABLE",
+    data: { code: "key.authority_changed" },
+  });
   expect(await ownerPools(p.ownerId)).toBe(0);
   expect(
     await db.inspect.appSetting.findUnique({ where: { key: FORCE_2FA_PUBLIC_USERS_SETTING_KEY } }),
@@ -182,9 +188,13 @@ it("a policy change from another process that starts after the write's policy re
   gate.release();
   // Serialized before the policy change: the write commits under the old
   // policy. Its result may still be withheld (the request's exit check can
-  // already see the new policy), which is a FORBIDDEN after the commit.
+  // already see the new policy), with retryable key.authority_changed after the commit.
   const result = await writing;
-  if (result !== undefined) expect(result).toMatchObject({ code: "FORBIDDEN" });
+  if (result !== undefined)
+    expect(result).toMatchObject({
+      code: "SERVICE_UNAVAILABLE",
+      data: { code: "key.authority_changed" },
+    });
   expect(await admin).toBeUndefined();
   expect(await ownerPools(p.ownerId)).toBe(1);
 });

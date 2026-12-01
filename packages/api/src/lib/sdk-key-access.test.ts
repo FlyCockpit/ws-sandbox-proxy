@@ -768,8 +768,8 @@ describe("active SDK credential authority", () => {
       await expect(disclose({ ...actor }, false)).resolves.toBe("disclosed");
       vi.setSystemTime(now);
       await expect(disclose({ ...actor }, true)).rejects.toMatchObject({
-        code: "FORBIDDEN",
-        message: "Authority changed during request.",
+        code: "SERVICE_UNAVAILABLE",
+        data: { code: "key.authority_changed" },
       });
     } finally {
       vi.useRealTimers();
@@ -817,9 +817,13 @@ describe("C21-READEXIT serviceProcedure wrapper", () => {
   const { withAuthorityChange } = authority;
   const revoke = () =>
     withAuthorityChange({ ownerId: "user-a", credentialId: "key-1" }, async () => undefined);
-  const STALE = { code: "FORBIDDEN", message: "Authority changed during request." };
+  const STALE = {
+    code: "SERVICE_UNAVAILABLE",
+    status: 503,
+    data: { code: "key.authority_changed" },
+  };
 
-  it("replaces a RESOLVED result with FORBIDDEN when a revoke commits after entry authorization", async () => {
+  it("replaces a RESOLVED result with key.authority_changed when a revoke commits after entry authorization", async () => {
     const procedure = access.serviceProcedure({ action: "hosts.list" }, async () => {
       await revoke();
       return { secret: "post-revocation data" };
@@ -827,12 +831,59 @@ describe("C21-READEXIT serviceProcedure wrapper", () => {
     await expect(procedure(fullScopePrincipal(), undefined)).rejects.toMatchObject(STALE);
   });
 
-  it("replaces a REJECTED data-dependent error with FORBIDDEN when a revoke commits after entry", async () => {
+  it("replaces a REJECTED data-dependent error with key.authority_changed when a revoke commits after entry", async () => {
     const procedure = access.serviceProcedure({ action: "hosts.list" }, async () => {
       await revoke();
       throw new ORPCError("NOT_FOUND", { message: "Sandbox not found" });
     });
     await expect(procedure(fullScopePrincipal(), undefined)).rejects.toMatchObject(STALE);
+  });
+
+  it.each(["resolve", "reject"])(
+    "withholds the body's %s after a concurrent global change",
+    async (outcome) => {
+      let entered!: () => void;
+      let release!: () => void;
+      const bodyEntered = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const bodyRelease = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const procedure = access.serviceProcedure({ action: "hosts.list" }, async () => {
+        entered();
+        await bodyRelease;
+        if (outcome === "reject") throw new ORPCError("NOT_FOUND", { message: "private failure" });
+        return { secret: "private result" };
+      });
+      const pending = procedure(fullScopePrincipal(), undefined);
+      const withheld = expect(pending).rejects.toMatchObject(STALE);
+      await bodyEntered;
+      // The admin write stays in flight while the service body finishes.
+      await authority.withGlobalAuthorityChange(async () => {
+        release();
+        await withheld;
+      });
+    },
+  );
+
+  it("withholds a committed result after this key is revoked and refuses its retry at entry", async () => {
+    const actor = fullScopePrincipal();
+    const row = await prisma.sdkKey.findUnique({ where: { id: actor.keyId } });
+    if (!row) throw new Error("fixture missing");
+    const body = vi.fn(async () => {
+      await authority.withAuthorityChange({ credentialId: actor.keyId }, async () => {
+        prisma.sdkKey.findUnique.mockResolvedValue({ ...row, revokedAt: new Date() });
+      });
+      return { secret: "committed result" };
+    });
+    const procedure = access.serviceProcedure({ action: "hosts.list" }, body);
+    await expect(procedure(actor, undefined)).rejects.toMatchObject(STALE);
+    await expect(procedure(actor, undefined)).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      status: 403,
+    });
+    expect(body).toHaveBeenCalledOnce();
   });
 
   it("passes results and errors through unchanged when authority is unchanged", async () => {

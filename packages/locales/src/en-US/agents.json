@@ -42,7 +42,16 @@
     "allow": "Allow",
     "deny": "Deny",
     "invalid": "This authorization request could not be completed. Start again from your agent.",
-    "denied": "Access denied."
+    "denied": "Access denied.",
+    "refused": {
+      "title": "Access was not approved",
+      "consent_stale": "This approval page was already used, so it can't approve again. Nothing changed. Start again from your agent to review its current request.",
+      "grant_revoked": "You revoked this agent's access in this browser session. Sign out and sign in again, then start again from your agent.",
+      "session_expired": "Your session ended before you approved. Sign out and sign in again, then start again from your agent.",
+      "account_not_ready": "Your account must finish its security setup (for example two-factor authentication or a new password) before it can approve agent access. Finish it in your account settings, then start again from your agent.",
+      "selection_invalid": "Some selected hosts, templates, pools or logins can't be granted. Review your selection, then choose Allow again.",
+      "consent_busy": "Something changed while you were approving. Review your selection, then choose Allow again."
+    }
   },
   "login": {
     "sessionCheckFailed": "We couldn't check whether you're signed in. Check your connection and try again.",

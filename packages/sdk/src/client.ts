@@ -56,7 +56,7 @@ export function createWsspClient(options: WsspClientOptions): WsspClient {
   );
   return {
     transport,
-    templates: createTemplatesApi(transport),
+    templates: createTemplatesApi(transport, options.polling),
     pools: createPoolsApi(transport),
     key: createKeyApi(transport),
     hosts: createHostsApi(transport, polling),

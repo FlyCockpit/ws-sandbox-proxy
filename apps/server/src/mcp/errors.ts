@@ -61,6 +61,15 @@ export function mcpError(error: unknown, idempotencyKey?: string) {
           : 1;
     }
   }
+  if (code === "key.authority_changed") {
+    message =
+      "This key's authority changed while the tool call ran; it may have completed. Retry the same tool call" +
+      (idempotencyKey
+        ? " with the same idempotency key argument."
+        : " with the same idempotency key argument if it takes one; otherwise read the resource to see whether it took effect first.");
+    extras.retryable = true;
+    extras.retryAfterSeconds = 1;
+  }
   if (extras.retryable === false) delete extras.retryAfterSeconds;
   const result = { code, message, ...extras, ...(idempotencyKey ? { idempotencyKey } : {}) };
   return {

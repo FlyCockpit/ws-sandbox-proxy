@@ -836,6 +836,31 @@ mod tests {
     }
 
     #[test]
+    fn authority_changed_preserves_replay_advice_and_uses_transient_retry() {
+        let message = "This key's authority changed while the request ran; it may have completed. Retry with the same Idempotency-Key.";
+        let body = serde_json::json!({"error": {
+            "code": "key.authority_changed", "message": message,
+            "retryAfterSeconds": 1
+        }})
+        .to_string();
+        let error = parse_error(503, &body, Some(1));
+        assert_eq!(error.code, "key.authority_changed");
+        assert!(error.to_string().contains(message));
+        assert_eq!(error.exit_code(), ExitCode::Retryable);
+        let now = Instant::now();
+        let mut backoff = INITIAL_BACKOFF;
+        assert_eq!(
+            retry_delay(
+                &into_error(error),
+                &mut backoff,
+                now,
+                now + Duration::from_secs(10)
+            ),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[test]
     fn retries_only_transient_transport_failures() {
         use std::io::{Error as IoError, ErrorKind};
         let wrap = |error: ureq::Error| anyhow::Error::new(error).context("request failed");

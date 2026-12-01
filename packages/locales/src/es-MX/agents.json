@@ -42,7 +42,16 @@
     "allow": "Permitir",
     "deny": "Denegar",
     "invalid": "No se pudo completar esta solicitud de autorización. Vuelve a comenzar desde tu agente.",
-    "denied": "Acceso denegado."
+    "denied": "Acceso denegado.",
+    "refused": {
+      "title": "No se aprobó el acceso",
+      "consent_stale": "Esta página de aprobación ya se usó, así que no puede aprobar de nuevo. No se cambió nada. Vuelve a comenzar desde tu agente para revisar su solicitud actual.",
+      "grant_revoked": "Revocaste el acceso de este agente en esta sesión del navegador. Cierra sesión, vuelve a iniciarla y después comienza de nuevo desde tu agente.",
+      "session_expired": "Tu sesión terminó antes de que aprobaras. Cierra sesión, vuelve a iniciarla y después comienza de nuevo desde tu agente.",
+      "account_not_ready": "Tu cuenta debe terminar su configuración de seguridad (por ejemplo, la autenticación de dos factores o una contraseña nueva) antes de poder aprobar el acceso de agentes. Termínala en la configuración de tu cuenta y después comienza de nuevo desde tu agente.",
+      "selection_invalid": "No se pueden otorgar algunos hosts, plantillas, pools o inicios de sesión seleccionados. Revisa tu selección y elige Permitir de nuevo.",
+      "consent_busy": "Algo cambió mientras aprobabas. Revisa tu selección y elige Permitir de nuevo."
+    }
   },
   "login": {
     "sessionCheckFailed": "No pudimos comprobar si iniciaste sesión. Revisa tu conexión e inténtalo de nuevo.",

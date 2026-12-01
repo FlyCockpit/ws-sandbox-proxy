@@ -274,7 +274,10 @@ it("3E append rechecks grants after verification and rolls back private config a
   } finally {
     resume();
   }
-  expect(await pending).toMatchObject({ code: "FORBIDDEN" });
+  expect(await pending).toMatchObject({
+    code: "SERVICE_UNAVAILABLE",
+    data: { code: "key.authority_changed" },
+  });
   expect(
     await db.inspect.sandboxTemplateRevision.count({
       where: { templateId: f.revision.templateId },

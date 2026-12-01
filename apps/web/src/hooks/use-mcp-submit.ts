@@ -1,3 +1,7 @@
+import {
+  isMcpConsentRefusalReason,
+  type McpConsentRefusalReason,
+} from "@wssp/auth/mcp-consent-reasons";
 import { useEffect, useRef, useState } from "react";
 import { authClient } from "@/lib/auth-client";
 import type { sdkKeyMintInput } from "@/lib/credential-rules";
@@ -8,6 +12,8 @@ export function useMcpSubmit() {
   const live = useRef(false);
   const pending = useRef(false);
   const [phase, setPhase] = useState<"review" | "pending" | "failed" | "denied">("review");
+  // Why the server refused the last Allow, when it said (OAuth error body `reason`).
+  const [reason, setReason] = useState<McpConsentRefusalReason | null>(null);
   useEffect(() => {
     live.current = true;
     return () => {
@@ -18,6 +24,7 @@ export function useMcpSubmit() {
     if (pending.current) return;
     pending.current = true;
     setPhase("pending");
+    setReason(null);
     try {
       // The client plugin adds the original signed oauth_query, including repeated ba_param keys.
       const body =
@@ -35,12 +42,22 @@ export function useMcpSubmit() {
         window.location.assign(url);
         return;
       }
-      setPhase(!result.error && !accept ? "denied" : "failed");
+      const refused = (result.error as { reason?: unknown } | null)?.reason;
+      const known = isMcpConsentRefusalReason(refused) ? refused : null;
+      setReason(known);
+      // A selection or concurrency refusal is fixed on this page: review again.
+      setPhase(
+        !result.error && !accept
+          ? "denied"
+          : known === "selection_invalid" || known === "consent_busy"
+            ? "review"
+            : "failed",
+      );
     } catch {
       if (live.current) setPhase("failed");
     } finally {
       pending.current = false;
     }
   }
-  return { phase, submit };
+  return { phase, reason, submit };
 }

@@ -278,22 +278,25 @@ function deadStateError(label: string, sandbox: SandboxDto, context: PollContext
 
 /**
  * Submit a mutation and wait out `unknown` (lost response, 5xx), `capacity`
- * (429) and transient host-reconnect (503 `sandbox.host_reconnecting`) answers by re-sending the request under the SAME idempotency key: the
- * server replays the original receipt, so a lost accepted response never
+ * (429), post-body `key.authority_changed` and transient host-reconnect
+ * (503 `sandbox.host_reconnecting`) answers by re-sending the request under
+ * the SAME idempotency key. The server replays the original result, so a lost response never
  * allocates twice. Definitive host/pool capacity and availability refusals
  * propagate immediately so the caller can choose another provider.
  */
-export async function submitMutation(
-  send: (attempt: AbortSignal) => Promise<MutationReceipt>,
+export async function submitMutation<T = MutationReceipt>(
+  send: (attempt: AbortSignal) => Promise<T>,
   polling: ResolvedPolling,
   signal: AbortSignal | undefined,
   context: PollContext,
-): Promise<MutationReceipt> {
-  return poll<MutationReceipt>(
+): Promise<T> {
+  return poll<T>(
     async (attempt) => ({ done: true, value: await send(attempt) }),
     polling,
     signal,
     context,
+    // Every caller sends an idempotency key. A 503 `key.authority_changed`
+    // (the request may have committed) is a 5xx `unknown` here and replays.
     (error) =>
       (error.kind === "unknown" &&
         (error.code === null || (error.status !== null && error.status >= 500))) ||

@@ -199,6 +199,7 @@ it("MCP grants bind owner, client and credential kind", async () => {
   db.mcpGrant.findFirst.mockResolvedValue({ id: "grant", sdkKeyId: "key" } as never);
   expect(await access.principalForMcpGrant("grant", "owner", "client")).toMatchObject({
     credentialKind: "OAUTH_GRANT",
+    mcpGrantId: "grant",
   });
   expect(db.mcpGrant.findFirst).toHaveBeenCalledWith({
     where: { id: "grant", userId: "owner", clientId: "client", revokedAt: null },
@@ -214,7 +215,10 @@ it("read tickets fail if own-only authority changes while a request awaits", asy
     if (principal.kind === "sdkKey") principal.ownSandboxesOnly = true;
     return "private";
   });
-  await expect(call(p, undefined)).rejects.toMatchObject({ code: "FORBIDDEN" });
+  await expect(call(p, undefined)).rejects.toMatchObject({
+    code: "SERVICE_UNAVAILABLE",
+    data: { code: "key.authority_changed" },
+  });
 });
 
 it("capabilities reports the credential's own-only setting", async () => {
@@ -274,4 +278,22 @@ it("refuses never-expiring agent tokens while no-expiry is off, accepts them onc
   } finally {
     env.WSSP_AGENT_TOKEN_ALLOW_NO_EXPIRY = false;
   }
+});
+
+it("an OAuth principal is refused once its grant generation was rotated, though its key lives on", async () => {
+  fixture();
+  const row = await db.sdkKey.findUnique({ where: { id: "key" } });
+  db.sdkKey.findUnique.mockResolvedValue({ ...row, kind: "OAUTH_GRANT" } as never);
+  db.mcpGrant.findFirst.mockResolvedValue({ id: "grant", sdkKeyId: "key" } as never);
+  const principal = await access.principalForMcpGrant("grant", "owner", "client");
+  if (!principal) throw new Error("fixture: no principal");
+  const call = access.serviceProcedure({ action: "capabilities.get" }, async () => "result");
+  expect(await call(principal, undefined)).toBe("result");
+  expect(db.mcpGrant.findFirst).toHaveBeenLastCalledWith({
+    where: { id: "grant", userId: "owner", sdkKeyId: "key", revokedAt: null },
+    select: { id: true },
+  });
+  // A consent rotated the generation (new grant id on the same key).
+  db.mcpGrant.findFirst.mockResolvedValue(null);
+  await expect(call(principal, undefined)).rejects.toMatchObject({ code: "FORBIDDEN" });
 });

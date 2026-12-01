@@ -410,6 +410,7 @@ const READ_KIND: Record<SdkErrorCode, WsspErrorKind> = {
   lease_exceeds_policy: "invalid_request",
   digest_key_changed: "conflict",
   digest_key_unavailable: "conflict",
+  "key.authority_changed": "unavailable",
   "sandbox.host_reconnecting": "unavailable",
   receipt_digest_pruned: "conflict",
   BAD_REQUEST: "invalid_request",

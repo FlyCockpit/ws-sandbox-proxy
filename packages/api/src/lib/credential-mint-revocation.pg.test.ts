@@ -75,6 +75,7 @@ async function mint(kind: (typeof kinds)[number], f: Fixture): Promise<string> {
       referenceId: "reference",
       requestedScopes: ["sandboxes:read"],
       choices: { scopes: ["sandboxes:read"], resourceMode: "ALL_OWNED" },
+      query: { signature: randomUUID(), expiresAt: new Date(Date.now() + 600_000) },
     });
     return (await db.inspect.mcpGrant.findFirstOrThrow({ where: { userId: f.owner.ownerId } }))
       .sdkKeyId;

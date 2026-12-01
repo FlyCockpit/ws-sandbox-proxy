@@ -31,6 +31,17 @@ die() {
   exit 1
 }
 say() { echo "[app-db] $*"; }
+network_ip() {
+  local container="$1" network_name="$2" ip
+  ip="$(docker inspect -f "{{with index .NetworkSettings.Networks \"$network_name\"}}{{.IPAddress}}{{end}}" "$container" 2>/dev/null || true)"
+  if [ -z "$ip" ]; then
+    ip="$(docker inspect -f "{{with index .NetworkSettings.Networks \"$network_name\"}}{{.GlobalIPv6Address}}{{end}}" "$container" 2>/dev/null || true)"
+  fi
+  printf '%s' "$ip"
+}
+valid_network_ip() {
+  [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || ( "$1" =~ ^[0-9a-fA-F:]+$ && "$1" == *:*:* ) ]]
+}
 # Only y/yes proceeds; anything else, an empty answer or EOF (Ctrl-D) declines.
 read_answer() { read -r -p "$1 [y/N] " answer </dev/tty; }
 ask() {
@@ -178,6 +189,59 @@ discover_app() {
     docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$server" |
       grep -E '^(DATABASE_URL|BACKUP_S3_[A-Z_]+|BACKUP_HEARTBEAT_URL)=' || true
   }
+  backup="$(in_project -f label=com.docker.compose.service=backup | head -n1)"
+  networks=("$network")
+  for net in $(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}' "${backup:-$server}"); do
+    [[ " ${networks[*]} " == *" $net "* ]] || networks+=("$net")
+  done
+  network_args=(--network "$network")
+  add_host_args=()
+  if [ ${#networks[@]} -gt 1 ]; then
+    mapfile -t db_urls < <(app_env | sed -n 's/^DATABASE_URL=//p')
+    db_url=""
+    [ ${#db_urls[@]} -ne 1 ] || db_url="${db_urls[0]}"
+    db_host=""
+    case "$db_url" in
+      postgres://* | postgresql://*)
+        authority="${db_url#*://}"
+        authority="${authority%%[/?#]*}"
+        authority="${authority##*@}"
+        if [[ "$authority" =~ ^\[([0-9a-fA-F:.]+)\](:[0-9]+)?$ ]] && [[ "${BASH_REMATCH[1]}" == *:* ]]; then
+          db_host="${BASH_REMATCH[1]}"
+          literal_ip=1
+        elif [[ "$authority" =~ ^([a-zA-Z0-9][a-zA-Z0-9.-]*)(:[0-9]+)?$ ]]; then
+          db_host="${BASH_REMATCH[1]}"
+          literal_ip=0
+          if [[ "$db_host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            literal_ip=1
+            IFS=. read -r -a octets <<<"$db_host"
+            for octet in "${octets[@]}"; do
+              if [ ${#octet} -gt 3 ] || [ "$((10#$octet))" -gt 255 ]; then db_host=""; break; fi
+            done
+          fi
+        fi
+        ;;
+    esac
+    pg_ip=""
+    if [ -n "$postgres" ] && [ -n "$db_host" ]; then
+      pg_ip="$(network_ip "$postgres" "$network")"
+    fi
+    if [ -n "$postgres" ] && [ -n "$db_host" ] && valid_network_ip "$pg_ip"; then
+      # Several --network flags on one `docker run` need Docker 25+: fail
+      # early and say so, never fall back to a run whose upload cannot work.
+      docker_version="$(docker version -f '{{.Server.Version}}' 2>/dev/null || true)"
+      docker_major="${docker_version%%.*}"
+      if ! [[ "$docker_major" =~ ^[0-9]+$ ]] || [ "$docker_major" -lt 25 ]; then
+        die "Docker ${docker_version:-of unknown version} cannot attach one container to several networks (Docker 25 or newer can). Backups here need network ${networks[*]:1} besides $network to reach the S3 endpoint. Upgrade Docker, or make the S3 endpoint reachable from network $network."
+      fi
+      for net in "${networks[@]:1}"; do network_args+=(--network "$net"); done
+      # Pin DNS names to this project's database, even on shared ingress networks.
+      if [ "$literal_ip" = 0 ]; then add_host_args=(--add-host "$db_host:$pg_ip"); fi
+    else
+      networks=("$network")
+      say "the backup service's other networks are not joined: this app's database host could not be pinned. The S3 endpoint must be reachable from network $network."
+    fi
+  fi
   volume_args=()
   [ -n "$volume" ] && volume_args=(-v "$volume:/backups")
   return 0
@@ -189,7 +253,7 @@ discover_app() {
 run_image() {
   local tty=()
   if stdin_is_terminal; then tty=(-it); fi
-  docker run --rm "${tty[@]}" --network "$network" "${volume_args[@]}" \
+  docker run --rm "${tty[@]}" "${network_args[@]}" "${add_host_args[@]}" "${volume_args[@]}" \
     --env-file <(app_env) "$image" "$@"
 }
 
@@ -200,7 +264,7 @@ main() {
 
   discover_app
 
-  say "app \"$project\": server container ${server:0:12}, network $network, backups volume ${volume:-none}"
+  say "app \"$project\": server container ${server:0:12}, network ${networks[*]}, backups volume ${volume:-none}"
 
   case "$action" in
     list)
@@ -362,6 +426,19 @@ main() {
         sleep 1
       done
       [ "$ready" -ge 2 ] || die "the throwaway database did not start."
+      drill_network_args=(--network "$drill_net")
+      drill_add_host_args=()
+      if [ ${#network_args[@]} -gt 2 ]; then
+        drill_ip="$(network_ip "$drill_db" "$drill_net")"
+        if valid_network_ip "$drill_ip"; then
+          for net in "${networks[@]}"; do
+            [ "$net" = "$network" ] || drill_network_args+=(--network "$net")
+          done
+          drill_add_host_args=(--add-host "drill-db:$drill_ip")
+        else
+          say "the backup service's other networks are not joined: the throwaway database host could not be pinned. The S3 endpoint must be reachable from network $drill_net."
+        fi
+      fi
       # The app's backup-bucket settings, but the throwaway database's URL.
       drill_env() {
         app_env | grep -v '^DATABASE_URL=' || true
@@ -369,7 +446,7 @@ main() {
         printf 'DATABASE_URL=%s\n' "postgresql://postgres:${password}@drill-db:5432/restore_drill"
       }
       status=0
-      docker run --rm --network "$drill_net" "${volume_args[@]}" --env-file <(drill_env) \
+      docker run --rm "${drill_network_args[@]}" "${drill_add_host_args[@]}" "${volume_args[@]}" --env-file <(drill_env) \
         "$image" restore-drill "$source" "${pins[@]}" || status=$?
       say "Removed the throwaway database."
       exit "$status"

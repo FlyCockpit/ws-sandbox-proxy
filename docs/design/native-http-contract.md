@@ -30,6 +30,11 @@ principal cache. It verifies owner policy, HMAC, expiry, revocation and the
 owner-scoped authority tickets. Resource handlers must call existing
 `serviceProcedure` functions using the resulting principal. Those services
 revalidate scopes and ownership and fence results and failures against revocation.
+A stale ticket after the body answers 503 `key.authority_changed`; the result or
+error is withheld, and the request may have completed. Retry with the same
+`Idempotency-Key` after the one-second `Retry-After`. For routes without
+`Idempotency-Key`, read the resource to see whether it took effect. Entry
+authorization still refuses revoked or narrowed keys with 401/403.
 No browser session is fabricated from a key. `/v1` accepts only API credentials;
 agent tokens (`wssp_agent_…`) and OAuth grant credentials authenticate `/mcp` only.
 

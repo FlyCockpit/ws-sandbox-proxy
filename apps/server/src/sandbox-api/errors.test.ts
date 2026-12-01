@@ -73,7 +73,9 @@ it("returns only catalog fields for every supported error and redacts unknown an
           ? 5
           : code === "TRANSFER_QUOTA"
             ? 5
-            : code === "sandbox.host_reconnecting" || code === "host.node_offline"
+            : code === "sandbox.host_reconnecting" ||
+                code === "host.node_offline" ||
+                code === "key.authority_changed"
               ? 1
               : isRetryableRefusalCode(code) && domain
                 ? 17
@@ -397,4 +399,31 @@ it("a transient database overload answers 503 with Retry-After and logs its caus
   expect(String(log.mock.calls[0]?.[0])).toContain(
     "INTERNAL_SERVER_ERROR (ORPCError INTERNAL_SERVER_ERROR <- PrismaClientKnownRequestError P2002)",
   );
+});
+
+it("returns a retryable authority-change envelope without internal-error logging", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  const app = new Hono<{ Variables: { requestId: string } }>();
+  app.get("/", (c) => {
+    c.set("requestId", "11111111-1111-4111-8111-111111111111");
+    return sdkErrorResponse(
+      c,
+      new ORPCError("SERVICE_UNAVAILABLE", {
+        data: { code: "key.authority_changed" },
+        cause: new Error("private"),
+      }),
+    );
+  });
+  const response = await app.request("/");
+  expect(response.status).toBe(503);
+  expect(response.headers.get("Retry-After")).toBe("1");
+  expect(await response.json()).toEqual({
+    error: {
+      code: "key.authority_changed",
+      message: SDK_ERRORS["key.authority_changed"][1],
+      requestId: "11111111-1111-4111-8111-111111111111",
+      retryAfterSeconds: 1,
+    },
+  });
+  expect(log).not.toHaveBeenCalled();
 });

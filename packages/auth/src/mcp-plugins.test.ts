@@ -10,7 +10,7 @@ vi.mock("@wssp/env/server", () => ({
   },
 }));
 
-import { bindMcpGrantServices } from "./mcp-grant";
+import { bindMcpGrantServices, withMcpConsentScope } from "./mcp-grant";
 import { resolveMcpPlugins } from "./mcp-plugins";
 
 const BASE = "https://wssp.example",
@@ -23,7 +23,12 @@ beforeEach(() => {
   vi.clearAllMocks();
   record.mockResolvedValue(undefined);
   active.mockResolvedValue("grant-one");
-  bindMcpGrantServices({ record, active, revoked: async () => false });
+  bindMcpGrantServices({
+    record,
+    active,
+    revoked: async () => false,
+    current: async (input) => input.referenceId,
+  });
 });
 function fixture() {
   const memory: Record<string, Record<string, unknown>[]> = {
@@ -85,16 +90,18 @@ function fixture() {
     cookie?: string,
     json = false,
   ) =>
-    auth.handler(
-      new Request(BASE + path, {
-        method: "POST",
-        headers: {
-          "content-type": json ? "application/json" : "application/x-www-form-urlencoded",
-          origin: BASE,
-          ...(cookie ? { cookie } : {}),
-        },
-        body: json ? JSON.stringify(body) : new URLSearchParams(body as Record<string, string>),
-      }),
+    withMcpConsentScope(() =>
+      auth.handler(
+        new Request(BASE + path, {
+          method: "POST",
+          headers: {
+            "content-type": json ? "application/json" : "application/x-www-form-urlencoded",
+            origin: BASE,
+            ...(cookie ? { cookie } : {}),
+          },
+          body: json ? JSON.stringify(body) : new URLSearchParams(body as Record<string, string>),
+        }),
+      ),
     );
   async function consentQuery() {
     const signup = await auth.api.signUpEmail({
@@ -248,4 +255,91 @@ it("refuses a stale/revoked session before the provider changes remembered appro
   expect(f.memory.oauthConsent).toEqual(remembered);
   expect(record).toHaveBeenCalledWith(expect.objectContaining({ sessionId: expect.any(String) }));
   expect(JSON.stringify(await response.json())).not.toContain("durable session");
+});
+
+it("passes the signed page's signature and turns every consent refusal into a 4xx with its reason", async () => {
+  const f = fixture(),
+    { cookie, oauth_query } = await f.consentQuery();
+  const signed = new URLSearchParams(oauth_query);
+  const cases: [unknown, number, string, string][] = [
+    [
+      { code: "FORBIDDEN", data: { reason: "consent_stale" } },
+      403,
+      "access_denied",
+      "consent_stale",
+    ],
+    [
+      { code: "FORBIDDEN", data: { reason: "grant_revoked" } },
+      403,
+      "access_denied",
+      "grant_revoked",
+    ],
+    [
+      { code: "FORBIDDEN", data: { reason: "account_not_ready" } },
+      403,
+      "access_denied",
+      "account_not_ready",
+    ],
+    [{ code: "UNAUTHORIZED" }, 401, "access_denied", "session_expired"],
+    [{ code: "FORBIDDEN" }, 400, "invalid_request", "selection_invalid"],
+    [
+      { code: "FORBIDDEN", data: { reason: "made_up" } },
+      400,
+      "invalid_request",
+      "selection_invalid",
+    ],
+    [{ code: "BAD_REQUEST" }, 400, "invalid_request", "selection_invalid"],
+    [{ code: "NOT_FOUND" }, 400, "invalid_request", "selection_invalid"],
+    [{ code: "CONFLICT" }, 409, "invalid_request", "consent_busy"],
+  ];
+  for (const [error, status, oauthError, reason] of cases) {
+    record.mockRejectedValueOnce(Object.assign(new Error("refused"), error));
+    const response = await f.send(
+      "/api/auth/oauth2/consent",
+      { accept: true, scope: "sandboxes:read", resourceMode: "ALL_OWNED", oauth_query },
+      cookie,
+      true,
+    );
+    expect(response.status, reason).toBe(status);
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body).toMatchObject({ error: oauthError, reason });
+    expect(f.memory.oauthConsent).toEqual([]);
+  }
+  // The verified page's signature and expiry make each approval page single-use.
+  expect(record).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      query: {
+        signature: signed.get("sig"),
+        expiresAt: new Date(Number(signed.get("exp")) * 1000),
+      },
+    }),
+  );
+});
+
+it("binds the remembered approval and the code to the reference this consent's own approval returned", async () => {
+  const f = fixture(),
+    { cookie, oauth_query } = await f.consentQuery();
+  record.mockResolvedValue("approved-reference");
+  const response = await f.send(
+    "/api/auth/oauth2/consent",
+    { accept: true, scope: "sandboxes:read", resourceMode: "ALL_OWNED", oauth_query },
+    cookie,
+    true,
+  );
+  expect(response.status).toBe(200);
+  expect(f.memory.oauthConsent.map((row) => row.referenceId)).toEqual(["approved-reference"]);
+  const body = await response.json();
+  expect(body).toMatchObject({ redirect: true, url: expect.stringContaining("code=") });
+  const code = new URL(body.url).searchParams.get("code")!;
+  const token = await f.send("/api/auth/oauth2/token", {
+    grant_type: "authorization_code",
+    client_id: "client",
+    code,
+    code_verifier: verifier,
+    redirect_uri: CALLBACK,
+  });
+  expect(token.status).toBe(200);
+  expect(active).toHaveBeenLastCalledWith(
+    expect.objectContaining({ referenceId: "approved-reference" }),
+  );
 });

@@ -60,6 +60,10 @@ export const SDK_ERRORS = {
   ],
   digest_key_changed: [409, "Digest key changed."],
   digest_key_unavailable: [409, "Digest key unavailable."],
+  "key.authority_changed": [
+    503,
+    "This key's authority changed while the request ran; it may have completed. Retry with the same Idempotency-Key.",
+  ],
   "sandbox.host_reconnecting": [503, "Host is reconnecting; retry shortly."],
   receipt_digest_pruned: [409, "Receipt digest pruned."],
   BAD_REQUEST: [400, "Invalid request."],

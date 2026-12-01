@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 
 import {
   CAPACITY_REASONS,
+  isRetryableRefusalCode,
   POOL_FULL_REASONS,
   RETRYABLE_REFUSAL_CODES,
   type RetryableRefusalCode,
@@ -91,4 +92,22 @@ it("capacity, quota and pool refusals require a boolean retryable; no other code
       error: { code: "sandbox.host_unavailable", requestId, message: "x", retryable: true },
     }).success,
   ).toBe(false);
+});
+
+it("catalogs a post-body authority change as 503 without claiming a pre-commit refusal", () => {
+  const code = "key.authority_changed";
+  expect(SDK_ERRORS[code][0]).toBe(503);
+  expect(SDK_ERRORS[code][1]).toContain("may have completed");
+  expect(SDK_ERRORS[code][1]).toContain("same Idempotency-Key");
+  expect(isRetryableRefusalCode(code)).toBe(false);
+  expect(
+    sdkErrorEnvelopeSchema.safeParse({
+      error: {
+        code,
+        message: SDK_ERRORS[code][1],
+        requestId: "11111111-1111-4111-8111-111111111111",
+        retryAfterSeconds: 1,
+      },
+    }).success,
+  ).toBe(true);
 });

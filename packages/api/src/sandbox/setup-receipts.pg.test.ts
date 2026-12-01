@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
 import { afterAll, expect, it, vi } from "vitest";
 import { seedLaunchHost, seedMintSession, seedTemplateRevision } from "./testing/resource-fixtures";
@@ -24,11 +24,12 @@ vi.mock("./budgets", () => ({
 vi.mock("@wssp/queue", () => ({ redisConnection: {} }));
 vi.mock("../lib/procedure-budget", () => ({ createProcedureBudget: () => async () => {} }));
 
-import { authenticateAgentTokenSecret } from "../lib/sdk-key-access";
+import { authenticateAgentTokenSecret, principalForMcpGrant } from "../lib/sdk-key-access";
 import type { ServiceScope } from "../lib/service-scopes";
 import { lockOwnerPlacement } from "./direct-placement";
 import { sweepHostAccessRetention } from "./host-retention";
 import { createAgentToken } from "./services/agent-tokens";
+import { recordMcpConsent } from "./services/mcp-consent";
 import { addPoolMember, createPool, updatePool } from "./services/pools";
 import { retireTemplate } from "./services/templates";
 import {
@@ -113,10 +114,16 @@ it("concurrent same-key creates through the service, then a retry: one pool and 
     settle(db.run("second", () => createPool(p, input, { receipt }))),
   ]);
   // A loser wrote nothing: the receipt answered it, or (same process) the
-  // other request's in-flight authority change fenced it. Never the slug.
+  // other request's in-flight authority change fenced it: at entry ("Credential
+  // is inactive.", FORBIDDEN) or after its body (the retryable 503
+  // key.authority_changed), depending on timing. Never the slug.
   for (const result of results)
     if ("error" in result && !(result.error instanceof SetupReceiptTaken))
-      expect(result.error).toMatchObject({ code: "FORBIDDEN" });
+      expect(result.error).toSatisfy(
+        (error: { code?: string; message?: string; data?: { code?: string } }) =>
+          (error.code === "FORBIDDEN" && error.message === "Credential is inactive.") ||
+          (error.code === "SERVICE_UNAVAILABLE" && error.data?.code === "key.authority_changed"),
+      );
   expect(results.filter((result) => "value" in result).length).toBeLessThanOrEqual(1);
   // Receipt and pool committed together or not at all.
   expect(await receiptsOf(p.keyId)).toHaveLength(await pools());
@@ -316,4 +323,75 @@ it("the expiry sweep deletes only expired receipts; an expired key may be reused
   expect(await label(o.pool.id)).toBe("Reused");
   expect(await db.inspect.mcpSetupReceipt.findUnique({ where: { id: stale.id } })).toBeNull();
   expect(await findSetupReceipt(p, receipt)).toMatchObject({ argsHash: receipt.argsHash });
+});
+
+it("an OAuth pool write paused before its in-transaction credential gate never commits once a same-scope consent rotated its generation", async () => {
+  const o = await owner();
+  const referenceId = randomBytes(32).toString("hex");
+  // The same permissions every time: only the generation changes.
+  const consent = () =>
+    recordMcpConsent({
+      userId: o.id,
+      sessionId: `mint:${o.id}`,
+      clientId: "client",
+      referenceId,
+      requestedScopes: SETUP,
+      choices: { scopes: SETUP, resourceMode: "ALL_OWNED" },
+      query: { signature: randomUUID(), expiresAt: new Date(Date.now() + 600_000) },
+    });
+  await consent();
+  const grant = await db.inspect.mcpGrant.findFirstOrThrow({ where: { userId: o.id } });
+  const p = await principalForMcpGrant(grant.id, o.id, "client");
+  if (!p) throw new Error("Fixture OAuth grant inactive");
+  const input = { slug: randomUUID(), label: "OAuth pool" };
+  const receipt = setupReceiptRequest("pool_create", { ...input, idempotencyKey: "rotated" });
+  const gate = db.pauseAt("write", {
+    before: /sql:SELECT id FROM sdk_key WHERE id = .* FOR SHARE/,
+  });
+  const write = settle(db.run("write", () => createPool(p, input, { receipt })));
+  await gate.waitReached();
+  try {
+    // Another server instance's consent: its rotation reaches this process
+    // only through the database (no in-process authority event or ticket), so
+    // only the exact grant-generation check can refuse the paused write.
+    await db.inspect.$transaction([
+      db.inspect.mcpGrant.delete({ where: { id: grant.id } }),
+      db.inspect.mcpGrant.create({
+        data: {
+          userId: o.id,
+          clientId: "client",
+          referenceId: `${referenceId}.${randomBytes(16).toString("hex")}`,
+          sdkKeyId: grant.sdkKeyId,
+          createdAt: grant.createdAt,
+        },
+      }),
+    ]);
+  } finally {
+    gate.release();
+  }
+  // Refused by the generation check in the write's credential gate; the
+  // service boundary may withhold that refusal as the retryable 503 (its own
+  // owner hold was still marked). Without the check the pool would commit:
+  // the rotation reached this process only through the database.
+  expect((await write) as { error?: unknown }).toSatisfy(
+    (result: { error?: { code?: string; message?: string; data?: { code?: string } } }) =>
+      (result.error?.code === "FORBIDDEN" && result.error.message === "Credential is inactive.") ||
+      (result.error?.code === "SERVICE_UNAVAILABLE" &&
+        result.error.data?.code === "key.authority_changed"),
+  );
+  expect(await db.inspect.sandboxPool.count({ where: { userId: o.id, label: input.label } })).toBe(
+    0,
+  );
+  expect(await receiptsOf(grant.sdkKeyId)).toHaveLength(0);
+  // The rotated generation itself still writes.
+  const rotated = await db.inspect.mcpGrant.findFirstOrThrow({ where: { userId: o.id } });
+  const fresh = await principalForMcpGrant(rotated.id, o.id, "client");
+  if (!fresh) throw new Error("Rotated OAuth grant inactive");
+  const freshInput = { slug: randomUUID(), label: "Fresh pool" };
+  await createPool(fresh, freshInput, {
+    receipt: setupReceiptRequest("pool_create", { ...freshInput, idempotencyKey: "fresh" }),
+  });
+  expect(await db.inspect.sandboxPool.count({ where: { userId: o.id, label: "Fresh pool" } })).toBe(
+    1,
+  );
 });

@@ -94,7 +94,8 @@ const input = {
 it("refuses the agent registration under the transaction once setup:write is gone", async () => {
   await expect(
     createTemplate(principal(), input as never, "templates.registerFromAgent"),
-  ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    // The post-body ticket withholds the refusal: retryable; the retry is refused at entry.
+  ).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE", data: { code: "key.authority_changed" } });
   expect(verifier.verify).toHaveBeenCalledOnce();
   expect(db.sandboxTemplate.create).not.toHaveBeenCalled();
 });

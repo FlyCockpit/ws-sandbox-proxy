@@ -404,7 +404,7 @@ describe("9: a rename re-checks the SDK key inside its transaction", () => {
     return { f, minted, victim };
   }
 
-  it("a key revoked while the rename waits is FORBIDDEN and the name never commits", async () => {
+  it("a key revoked while the rename waits withholds the result and the name never commits", async () => {
     const { f, minted, victim } = await keyed();
     // Paused after the owner lock: the key was authorized before the transaction.
     const gate = db.pauseAt("rename", { after: OWNER_LOCK });
@@ -416,7 +416,10 @@ describe("9: a rename re-checks the SDK key inside its transaction", () => {
     await gate.waitReached();
     await revokeSdkKey(f.owner, { id: (minted.principal as { keyId: string }).keyId });
     gate.release();
-    expect((await rename).error).toMatchObject({ code: "FORBIDDEN" });
+    expect((await rename).error).toMatchObject({
+      code: "SERVICE_UNAVAILABLE",
+      data: { code: "key.authority_changed" },
+    });
     expect(await storedName(victim.id)).toBe("before-revoke");
   });
 
@@ -438,8 +441,8 @@ describe("9: a rename re-checks the SDK key inside its transaction", () => {
     // serialized after it); the shared response guard then refuses to answer
     // a request whose authority changed in flight.
     expect((await rename).error).toMatchObject({
-      code: "FORBIDDEN",
-      message: "Authority changed during request.",
+      code: "SERVICE_UNAVAILABLE",
+      data: { code: "key.authority_changed" },
     });
     expect((await revoke).error).toBeUndefined();
     expect(await storedName(victim.id)).toBe("renamed");

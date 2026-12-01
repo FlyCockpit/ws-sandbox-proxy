@@ -9,7 +9,8 @@ import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-const fake = vi.hoisted(() => ({ consent: vi.fn(), publicClient: vi.fn() }));
+const fake = vi.hoisted(() => ({ consent: vi.fn(), publicClient: vi.fn(), signOut: vi.fn() }));
+vi.mock("@/lib/explicit-sign-out", () => ({ signOutAndLeave: fake.signOut }));
 vi.mock("@/lib/auth-client", () => ({
   authClient: { oauth2: { consent: fake.consent, publicClient: fake.publicClient } },
 }));
@@ -136,4 +137,70 @@ it("shows the setup group with its hint, leaves setup:write off even when reques
       expect.objectContaining({ scope: "pools:read setup:write" }),
     ),
   );
+});
+
+it.each([
+  ["consent_stale", 403, false],
+  ["grant_revoked", 403, true],
+  ["session_expired", 401, true],
+  ["account_not_ready", 403, false],
+] as const)("a %s refusal says exactly what to do next", async (reason, status, signOut) => {
+  fake.consent.mockResolvedValue({
+    data: null,
+    error: { status, error: "access_denied", reason },
+  });
+  fake.signOut.mockResolvedValue({ ok: true });
+  await mount();
+  await userEvent.setup().click(screen.getByRole("button", { name: enAgents.consent.allow }));
+  expect(await screen.findByText(enAgents.consent.refused[reason])).toBeTruthy();
+  expect(screen.queryByText(enAgents.consent.invalid)).toBeNull();
+  const button = screen.queryByRole("button", { name: enAgents.login.reauthenticate });
+  expect(!!button).toBe(signOut);
+  if (button) {
+    await userEvent.setup().click(button);
+    await waitFor(() => expect(fake.signOut).toHaveBeenCalledTimes(1));
+    expect(fake.signOut.mock.calls[0]![0]).toMatch(
+      /^\/en-US\/login\?redirectTo=%2Fen-US%2Fmcp-login/,
+    );
+  }
+});
+it.each(["selection_invalid", "consent_busy"] as const)(
+  "a %s refusal returns to the review with the reason, so Allow can be chosen again",
+  async (reason) => {
+    fake.consent.mockResolvedValueOnce({
+      data: null,
+      error: { status: reason === "consent_busy" ? 409 : 400, error: "invalid_request", reason },
+    });
+    await mount();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: enAgents.consent.allow }));
+    expect(await screen.findByText(enAgents.consent.refused[reason])).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: enAgents.consent.allow }));
+    await waitFor(() => expect(fake.consent).toHaveBeenCalledTimes(2));
+  },
+);
+it("an unexplained failure keeps the generic start-again message", async () => {
+  fake.consent.mockResolvedValue({ data: null, error: { status: 500, error: "server_error" } });
+  await mount();
+  await userEvent.setup().click(screen.getByRole("button", { name: enAgents.consent.allow }));
+  expect(await screen.findByText(enAgents.consent.invalid)).toBeTruthy();
+});
+it("a recoverable refusal keeps the person's narrower selection for Allow again", async () => {
+  fake.consent.mockResolvedValueOnce({
+    data: null,
+    error: { status: 400, error: "invalid_request", reason: "selection_invalid" },
+  });
+  await mount("sandboxes:read pools:read");
+  const user = userEvent.setup();
+  // Narrow: untick pools:read (both start ticked).
+  await user.click(screen.getByRole("checkbox", { name: /pools:read$/ }));
+  await user.click(screen.getByRole("button", { name: enAgents.consent.allow }));
+  expect(await screen.findByText(enAgents.consent.refused.selection_invalid)).toBeTruthy();
+  expect(screen.getByRole("checkbox", { name: /pools:read$/ }).getAttribute("aria-checked")).toBe(
+    "false",
+  );
+  await user.click(screen.getByRole("button", { name: enAgents.consent.allow }));
+  await waitFor(() => expect(fake.consent).toHaveBeenCalledTimes(2));
+  expect(fake.consent.mock.calls[1]![0]).toMatchObject({ scope: "sandboxes:read" });
+  expect(fake.consent.mock.calls[0]![0]).toMatchObject({ scope: "sandboxes:read" });
 });

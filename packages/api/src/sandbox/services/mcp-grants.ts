@@ -67,6 +67,9 @@ export const revokeMcpGrant = serviceProcedure(
     await withAuthorityChange({ ownerId: owner.ownerId, credentialId: grant.sdkKeyId }, () =>
       prisma.$transaction(async (tx) => {
         await lockOwnerForAdmission(tx, owner.ownerId);
+        // Key before grant row, as consent takes them (it locks the key, then
+        // rotates the grant row): the reverse order could deadlock.
+        await tx.$queryRaw`SELECT id FROM sdk_key WHERE id = ${grant.sdkKeyId} FOR NO KEY UPDATE`;
         const now = new Date();
         await tx.mcpGrant.updateMany({
           where: { id: input.id, userId: owner.ownerId, revokedAt: null },

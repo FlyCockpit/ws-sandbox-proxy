@@ -163,6 +163,10 @@
       "status": 409,
       "message": "Digest key unavailable."
     },
+    "key.authority_changed": {
+      "status": 503,
+      "message": "This key's authority changed while the request ran; it may have completed. Retry with the same Idempotency-Key."
+    },
     "sandbox.host_reconnecting": {
       "status": 503,
       "message": "Host is reconnecting; retry shortly."
@@ -681,7 +685,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "content": {
               "application/json": {
                 "schema": {
@@ -891,7 +895,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -1133,7 +1137,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -1389,7 +1393,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -1703,7 +1707,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -2008,7 +2012,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -2311,7 +2315,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -2601,7 +2605,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -2902,7 +2906,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -3167,7 +3171,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -3486,7 +3490,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -3795,7 +3799,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -4116,7 +4120,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -4453,7 +4457,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -4699,7 +4703,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -5031,7 +5035,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -5287,7 +5291,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -5637,7 +5641,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -5891,7 +5895,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -6166,7 +6170,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -6435,7 +6439,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -6724,7 +6728,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -6980,7 +6984,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -7268,7 +7272,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -7669,7 +7673,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -7942,7 +7946,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -8207,7 +8211,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -8476,7 +8480,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -8776,7 +8780,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -9087,7 +9091,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -9333,7 +9337,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -9624,7 +9628,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -9880,7 +9884,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -10134,7 +10138,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -10380,7 +10384,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -10681,7 +10685,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -10937,7 +10941,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -11222,7 +11226,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -11476,7 +11480,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -11750,7 +11754,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -12024,7 +12028,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -12302,7 +12306,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -12596,7 +12600,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -12859,7 +12863,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -13142,7 +13146,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -13441,7 +13445,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -13744,7 +13748,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -14007,7 +14011,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -14339,7 +14343,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -14622,7 +14626,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -14914,7 +14918,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -15217,7 +15221,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -15518,7 +15522,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -15802,7 +15806,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -16057,7 +16061,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -16376,7 +16380,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -16687,7 +16691,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -17013,7 +17017,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -17329,7 +17333,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -17653,7 +17657,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -17899,7 +17903,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -18155,7 +18159,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -18448,7 +18452,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -18723,7 +18727,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -18947,7 +18951,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -19193,7 +19197,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -19439,7 +19443,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -19815,7 +19819,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -20089,7 +20093,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -20461,7 +20465,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -20745,7 +20749,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -21049,7 +21053,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -21363,7 +21367,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -21905,7 +21909,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -22161,7 +22165,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -22499,7 +22503,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -22788,7 +22792,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -23053,7 +23057,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -23356,7 +23360,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -23612,7 +23616,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -23890,7 +23894,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -24144,7 +24148,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -24434,7 +24438,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -24730,7 +24734,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -24995,7 +24999,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -25337,7 +25341,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -25684,7 +25688,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -25980,7 +25984,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -26289,7 +26293,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -26575,7 +26579,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -26937,7 +26941,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -27235,7 +27239,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -27521,7 +27525,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -27836,7 +27840,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -28169,7 +28173,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -28484,7 +28488,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -28806,7 +28810,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -29124,7 +29128,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -29420,7 +29424,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -29738,7 +29742,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -30014,7 +30018,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -30310,7 +30314,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -30597,7 +30601,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -30911,7 +30915,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -31308,7 +31312,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -31596,7 +31600,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -31892,7 +31896,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -32180,7 +32184,7 @@
             }
           },
           "503": {
-            "description": "Error codes: sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -37156,6 +37160,7 @@
                       "key.self_revoke_forbidden",
                       "digest_key_changed",
                       "digest_key_unavailable",
+                      "key.authority_changed",
                       "sandbox.host_reconnecting",
                       "receipt_digest_pruned",
                       "BAD_REQUEST",
@@ -39041,6 +39046,7 @@
                       "key.self_revoke_forbidden",
                       "digest_key_changed",
                       "digest_key_unavailable",
+                      "key.authority_changed",
                       "sandbox.host_reconnecting",
                       "receipt_digest_pruned",
                       "BAD_REQUEST",

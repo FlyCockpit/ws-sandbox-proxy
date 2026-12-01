@@ -125,6 +125,10 @@ docker exec <exact-server-container> cat /app/scripts/backup/host.sh > app-db.sh
 
 It finds the app's containers, image, network and backups volume by itself (`--project <name>` picks one when the server runs several apps), and hands the database settings from the running app straight to a one-off container of the same image, so no secrets are written to a file. "Same image" means the running server's image ID, never its tag: if a no-change redeploy rebuilt an identical image and Docker dropped the old ID while the server still runs it (Docker 29's containerd image store), the helper stops with `the server container's image … is no longer on this machine` and prints the fix, `cd <the compose's directory> && docker compose -p <project> -f <each compose file the deploy used> up -d --no-build --force-recreate server` (the files, overlays included, come from the server container's own Compose labels; add `--profile backup` before `up` when the backup service is deployed; it restarts the app); then re-run the helper. `<backup>` is a file name from `list`, or an `s3://<bucket>/<key>` object when `BACKUP_S3_*` is set.
 
+The one-off container joins the database network and the backup service container's networks (or the server's networks if there is no backup container), so it can reach the S3 endpoint. The database host name is pinned to this app's Postgres IP on its database network to prevent shared-network DNS from selecting another app's database. If the pin cannot be established, the helper uses only the database network and the S3 endpoint must be reachable there. Joining several networks needs Docker 25 or newer; on older Docker the helper stops with a message instead of running a backup that cannot upload.
+
+The drill runner joins the same extra networks, never the app's database network, with `drill-db` pinned to the throwaway database.
+
 #### Restoring
 
 ```bash

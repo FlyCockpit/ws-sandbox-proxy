@@ -2,7 +2,13 @@ import { getOAuthProviderState } from "@better-auth/oauth-provider";
 import type { BetterAuthPlugin } from "better-auth";
 import { APIError, createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { MCP_SCOPES, parseMcpScopes } from "./mcp-config";
-import { deriveMcpConsentReferenceId, mcpGrantServices } from "./mcp-grant";
+import { isMcpConsentRefusalReason, type McpConsentRefusalReason } from "./mcp-consent-reasons";
+import {
+  bindApprovedMcpReference,
+  deriveMcpConsentReferenceId,
+  hasMcpConsentScope,
+  mcpGrantServices,
+} from "./mcp-grant";
 
 export const MCP_CONSENT_ENDPOINT_PATH = "/oauth2/consent";
 export function consentBody(body: unknown): Record<string, unknown> {
@@ -35,6 +41,50 @@ export function consentIssuedCode(returned: unknown): boolean {
     return false;
   }
 }
+/** The `sig` and expiry of the consent query mcp()'s before-hook verified. */
+export function signedConsentQuery(oauthQuery: unknown): { signature: string; expiresAt: Date } {
+  const params = new URLSearchParams(typeof oauthQuery === "string" ? oauthQuery : "");
+  const signature = params.get("sig");
+  const exp = Number(params.get("exp"));
+  if (!signature || params.getAll("sig").length !== 1 || !Number.isSafeInteger(exp) || exp <= 0)
+    throw new APIError("BAD_REQUEST", { error: "invalid_request" });
+  return { signature, expiresAt: new Date(exp * 1000) };
+}
+/** A refusal from the grant services becomes a 4xx OAuth error; only an
+ * unexpected failure is a 500 `server_error`. */
+export function consentRefusal(error: unknown): APIError {
+  const record = consentBody(error);
+  const data = consentBody(record.data);
+  const known = isMcpConsentRefusalReason(data.reason) ? data.reason : null;
+  const deny = (status: "UNAUTHORIZED" | "FORBIDDEN", reason: McpConsentRefusalReason) =>
+    new APIError(status, { error: "access_denied", error_description: reason, reason });
+  switch (record.code) {
+    case "UNAUTHORIZED":
+      return deny("UNAUTHORIZED", "session_expired");
+    case "FORBIDDEN":
+      // Without a reason, a FORBIDDEN names a selected host, template, pool or
+      // login the person cannot grant (not owned, not usable).
+      return known ? deny("FORBIDDEN", known) : invalidSelection();
+    case "BAD_REQUEST":
+    case "NOT_FOUND":
+      return invalidSelection();
+    case "CONFLICT":
+      return new APIError("CONFLICT", {
+        error: "invalid_request",
+        error_description: "consent_busy",
+        reason: "consent_busy",
+      });
+    default:
+      return new APIError("INTERNAL_SERVER_ERROR", { error: "server_error" });
+  }
+}
+function invalidSelection(): APIError {
+  return new APIError("BAD_REQUEST", {
+    error: "invalid_request",
+    error_description: "selection_invalid",
+    reason: "selection_invalid",
+  });
+}
 /** The signed oauth_query is verified by mcp()'s earlier before-hook. */
 export function mcpConsent({ secret }: { secret: string }) {
   return {
@@ -51,10 +101,16 @@ export function mcpConsent({ secret }: { secret: string }) {
             if (!query || !session || !clientId)
               throw new APIError("BAD_REQUEST", { error: "invalid_request" });
             const scopes = validateConsentScopes(ctx.body, query);
+            const signed = signedConsentQuery(consentBody(ctx.body).oauth_query);
+            // Without its request scope the code could not be bound to this
+            // approval: a server wiring fault, refused before anything is used.
+            if (!hasMcpConsentScope())
+              throw new APIError("INTERNAL_SERVER_ERROR", { error: "server_error" });
+            let approved: string;
             try {
               // Runs before the provider remembers approval or creates an authorization code.
               // The cookie cache identifies the session; the recording transaction validates it.
-              await mcpGrantServices().record({
+              approved = await mcpGrantServices().record({
                 userId: session.user.id,
                 sessionId: session.session.id,
                 clientId,
@@ -64,16 +120,20 @@ export function mcpConsent({ secret }: { secret: string }) {
                   clientId,
                 }),
                 requestedScopes: parseMcpScopes(new URLSearchParams(query).get("scope")),
+                // The verified query's signature names this approval page: each
+                // page approves once, so a replay can never widen or restore.
+                query: signed,
                 choices: {
                   ...consentBody(ctx.body),
                   scopes: scopes.filter((scope) => scope !== "offline_access"),
                 },
               });
             } catch (error) {
-              if (consentBody(error).code === "UNAUTHORIZED")
-                throw new APIError("UNAUTHORIZED", { error: "access_denied" });
-              throw new APIError("INTERNAL_SERVER_ERROR", { error: "server_error" });
+              throw consentRefusal(error);
             }
+            // The provider then remembers approval and issues the code for
+            // exactly this approval's reference (see consentReferenceId).
+            bindApprovedMcpReference(approved);
           }),
         },
       ],

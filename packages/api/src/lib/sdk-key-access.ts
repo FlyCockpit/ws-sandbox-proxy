@@ -16,6 +16,7 @@ import {
   verifyProductCredentialDigest,
 } from "@wssp/db/credential-security";
 import { env } from "@wssp/env/server";
+import { SDK_ERRORS } from "@wssp/sandbox-contracts";
 import {
   type AuthorizingPrincipal,
   type Principal,
@@ -83,6 +84,13 @@ export type ServicePrincipal = {
   allowedHostIds: ReadonlySet<string> | "allOwned";
   allowedRevisionIds: ReadonlySet<string> | "allOwned";
   allowedPoolIds: ReadonlySet<string> | "allUsable";
+  /**
+   * OAuth access tokens: the grant generation (grant row id) the token was
+   * issued for. Every consent rotates the generation on the same backing
+   * key, so each authorization re-checks this exact row: a token from an
+   * earlier generation never uses authority approved after it.
+   */
+  mcpGrantId?: string;
 };
 
 export const sdkKeyListSelect = {
@@ -559,6 +567,7 @@ export async function lockServiceCredential(
   );
   if (!fresh || fresh === POLICY_BLOCKED || isExpired(fresh.expiresAt, new Date()))
     throw forbidden("Credential is inactive.");
+  await requireMcpGrantGeneration(principal, tx);
   // An OAuth access token keeps its own (narrower) scope ceiling.
   const scopes =
     principal.credentialKind === "OAUTH_GRANT"
@@ -573,6 +582,29 @@ export async function lockServiceCredential(
     // them on the clock after the last lock wait.
     if (!validAt(new Date())) throw forbidden("Credential is inactive.");
   };
+}
+
+/**
+ * An OAuth principal is bound to the grant generation (grant row id) its token
+ * was issued for; a consent rotates the generation on the same backing key.
+ * Callers inside a transaction hold the key `FOR SHARE` first, so a
+ * concurrent rotation (which holds it for update) committed before or waits.
+ */
+async function requireMcpGrantGeneration(
+  principal: ServicePrincipal,
+  client: Prisma.TransactionClient,
+): Promise<void> {
+  if (principal.mcpGrantId === undefined) return;
+  const grant = await client.mcpGrant.findFirst({
+    where: {
+      id: principal.mcpGrantId,
+      userId: principal.ownerId,
+      sdkKeyId: principal.keyId,
+      revokedAt: null,
+    },
+    select: { id: true },
+  });
+  if (!grant) throw forbidden("Credential is inactive.");
 }
 
 /**
@@ -609,6 +641,7 @@ export async function credentialValidityCheck(
     },
   );
   if (!fresh || fresh === POLICY_BLOCKED) throw forbidden("Credential is inactive.");
+  await requireMcpGrantGeneration(principal, tx);
   return () => {
     if (!current()) throw forbidden("Authority changed during request.");
     if (!validAt(new Date())) throw forbidden("Credential is inactive.");
@@ -928,6 +961,7 @@ async function authorizeCredential(
   }
   const fresh = await revalidateSdkKey(principal.keyId, principal.ownerId, client);
   if (!fresh || !current()) throw forbidden("Credential is inactive.");
+  await requireMcpGrantGeneration(principal, client);
   // OAuth access tokens can carry fewer scopes than their backing grant.
   // Revalidation may narrow that request ceiling, but must never widen it.
   const oauthScopes = principal.credentialKind === "OAUTH_GRANT" ? principal.scopes : null;
@@ -1373,7 +1407,7 @@ export function isServiceProcedure(fn: unknown): boolean {
  * THE service boundary (C21-15). Every exported service function is built here:
  * entry authorization, then the scoped read ticket is sampled, then the body runs,
  * and the ticket is checked on BOTH its resolve and reject paths. A stale ticket
- * replaces the result or error with FORBIDDEN "Authority changed during request.",
+ * replaces the result or error with 503 `key.authority_changed`,
  * so replays, owned-row NOT_FOUNDs and kind conflicts disclose nothing post-revoke.
  */
 export function serviceProcedure<I, R, Rest extends unknown[] = []>(
@@ -1403,15 +1437,25 @@ export function serviceProcedure<I, R, Rest extends unknown[] = []>(
         // could never re-authorize); the credential was re-authorized above.
         for (const key of entryChecks) guard.checks.delete(key);
       };
+      const checkTicket = () => {
+        try {
+          ticket();
+        } catch {
+          throw new ORPCError("SERVICE_UNAVAILABLE", {
+            message: SDK_ERRORS["key.authority_changed"][1],
+            data: { code: "key.authority_changed" },
+          });
+        }
+      };
       const check = async () => {
-        ticket();
+        checkTicket();
         guard.checking = true;
         try {
           for (const verify of guard.checks.values()) await verify();
         } finally {
           guard.checking = false;
         }
-        ticket();
+        checkTicket();
       };
       let value: R;
       try {
@@ -2264,5 +2308,7 @@ export async function principalForMcpGrant(
     where: { id: grantId, userId, clientId, sdkKeyId: grant.sdkKeyId, revokedAt: null },
     select: { id: true },
   });
-  return active && current() && principal?.credentialKind === "OAUTH_GRANT" ? principal : null;
+  return active && current() && principal?.credentialKind === "OAUTH_GRANT"
+    ? { ...principal, mcpGrantId: grantId }
+    : null;
 }

@@ -324,11 +324,12 @@ describe("C21-ACCTDEL-RACE (real PostgreSQL): account finalization vs concurrent
       if (site.sdkAuthority) {
         // The finalizer's authority hold opened while the admission was parked:
         // its in-transaction ticket re-check refuses, so the transaction ROLLS
-        // BACK and the FORBIDDEN is definite (nothing committed, checked below).
+        // BACK. The post-body ticket still withholds that error as an unknown
+        // outcome; the database assertion below proves nothing committed.
         expect(admitted.ok).toBe(false);
         expect((admitted as { error: unknown }).error).toMatchObject({
-          code: "FORBIDDEN",
-          message: expect.stringMatching(/^Authority changed during/),
+          code: "SERVICE_UNAVAILABLE",
+          data: { code: "key.authority_changed" },
         });
         const finalized = await deletion;
         expect(finalized.ok).toBe(false);

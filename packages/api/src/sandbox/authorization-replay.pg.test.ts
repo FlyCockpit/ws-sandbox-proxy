@@ -291,7 +291,10 @@ it.each(["success", "error"])(
         });
     });
     gate.release();
-    expect(await outcome).toMatchObject({ code: "FORBIDDEN" });
+    expect(await outcome).toMatchObject({
+      code: "SERVICE_UNAVAILABLE",
+      data: { code: "key.authority_changed" },
+    });
   },
 );
 

@@ -27,6 +27,16 @@ function run(
     input = "",
     stopSignal = "",
     gone = false,
+    backupPresent = true,
+    dockerVersion = "29.1.3",
+    postgresPresent = true,
+    backupNetworks = "alpha_default dokploy-network",
+    serverNetworks = "alpha_default server-network",
+    postgresIp = "172.20.0.2",
+    drillIp = "172.30.0.2",
+    postgresIpv6 = "",
+    drillIpv6 = "",
+    databaseUrl = "postgresql://fake:fake@postgres:5432/app?sslmode=disable",
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "backup-host-test-"));
@@ -59,20 +69,25 @@ const text = args.join(" ");
 if (args[0] === "ps") {
   if (args.includes("--format")) process.stdout.write(process.env.HOST_TEST_PROJECTS);
   else if (text.includes("service=server")) console.log("app-server");
-  else if (text.includes("service=postgres")) console.log("app-postgres");
+  else if (text.includes("service=postgres")) { if (process.env.HOST_TEST_POSTGRES_PRESENT === "1") console.log("app-postgres"); }
+  else if (text.includes("service=backup")) { if (process.env.HOST_TEST_BACKUP_PRESENT === "1") console.log("app-backup"); }
   else console.log("app-server\\napp-worker\\napp-backup\\napp-postgres\\napp-redis");
+} else if (args[0] === "version") {
+  console.log(process.env.HOST_TEST_DOCKER_VERSION || "29.1.3");
 } else if (args[0] === "inspect") {
   const format = args[2];
   const id = args[3];
   if (format === "{{.Image}}") console.log("app-image");
   else if (format === "{{.Config.Image}}") console.log("postgres:18");
   else if (format.includes(".Mounts")) console.log(process.env.HOST_TEST_VOLUME);
-  else if (format.includes(".NetworkSettings")) console.log("dokploy-network alpha_default");
+  else if (format.includes(".IPAddress")) console.log(id === "app-postgres" ? process.env.HOST_TEST_POSTGRES_IP : process.env.HOST_TEST_DRILL_IP);
+  else if (format.includes(".GlobalIPv6Address")) console.log(id === "app-postgres" ? process.env.HOST_TEST_POSTGRES_IPV6 : process.env.HOST_TEST_DRILL_IPV6);
+  else if (format.includes(".NetworkSettings")) console.log(id === "app-postgres" ? "dokploy-network alpha_default" : id === "app-backup" ? process.env.HOST_TEST_BACKUP_NETWORKS : process.env.HOST_TEST_SERVER_NETWORKS);
   else if (format.includes("working_dir")) console.log(process.env.HOST_TEST_WORKING_DIR || "<no value>");
   else if (format.includes("config_files")) console.log(process.env.HOST_TEST_CONFIG_FILES || "<no value>");
   else if (format.includes(".Config.Labels")) console.log(id.replace("app-", ""));
   else if (format.includes(".State.Running")) console.log("true");
-  else if (format.includes(".Config.Env")) fs.writeSync(1, "DATABASE_URL=" + "postgresql://fake:fake@db/app\\nBACKUP_S3_BUCKET=fake-backups\\nBACKUP_S3_SECRET_ACCESS_KEY=fake-secret\\nS3_ACCESS_KEY_ID=fake-upload-key\\nBACKUP_HEARTBEAT_URL=https://heartbeat.invalid/ping\\nUNRELATED_SECRET=must-not-pass\\n");
+  else if (format.includes(".Config.Env")) fs.writeSync(1, "DATABASE_URL=" + process.env.HOST_TEST_DATABASE_URL + "\\nBACKUP_S3_BUCKET=fake-backups\\nBACKUP_S3_SECRET_ACCESS_KEY=fake-secret\\nS3_ACCESS_KEY_ID=fake-upload-key\\nBACKUP_HEARTBEAT_URL=https://heartbeat.invalid/ping\\nUNRELATED_SECRET=must-not-pass\\n");
 } else if (args[0] === "image" && args[1] === "inspect") {
   if (process.env.HOST_TEST_IMAGE_GONE) {
     console.error("Error response from daemon: No such image: " + args.at(-1));
@@ -114,6 +129,16 @@ if (args[0] === "ps") {
         ...(imageGone ? { HOST_TEST_IMAGE_GONE: "1" } : {}),
         HOST_TEST_WORKING_DIR: workingDir,
         HOST_TEST_CONFIG_FILES: configFiles,
+        HOST_TEST_BACKUP_PRESENT: backupPresent ? "1" : "0",
+        HOST_TEST_DOCKER_VERSION: dockerVersion,
+        HOST_TEST_POSTGRES_PRESENT: postgresPresent ? "1" : "0",
+        HOST_TEST_BACKUP_NETWORKS: backupNetworks,
+        HOST_TEST_SERVER_NETWORKS: serverNetworks,
+        HOST_TEST_POSTGRES_IP: postgresIp,
+        HOST_TEST_DRILL_IP: drillIp,
+        HOST_TEST_POSTGRES_IPV6: postgresIpv6,
+        HOST_TEST_DRILL_IPV6: drillIpv6,
+        HOST_TEST_DATABASE_URL: databaseUrl,
         ...(markOnStop ? { HOST_TEST_MARK: join(dir, "stopped") } : {}),
         ...(gone ? { HOST_TEST_GONE: join(dir, "reader-gone") } : {}),
       },
@@ -193,6 +218,94 @@ test("host forwards only backup settings through an --env-file process substitut
   assert.doesNotMatch(call.env, /UNRELATED_SECRET/);
   assert.deepEqual(result.files.sort(), ["calls.jsonl", "docker", "docker-stub.cjs"]);
   assert.doesNotMatch(result.stdout + result.stderr, /fake-secret|postgresql:/);
+});
+
+test("host attaches backup networks and pins the database host without exposing credentials", () => {
+  const result = run("main backup --project alpha");
+  assert.equal(result.status, 0, result.stderr);
+  const args = result.calls.find((call) => call.args[0] === "run").args;
+  assert.deepEqual(args.slice(args.indexOf("--network"), args.indexOf("--add-host") + 2), [
+    "--network",
+    "alpha_default",
+    "--network",
+    "dokploy-network",
+    "--add-host",
+    "postgres:172.20.0.2",
+  ]);
+  assert.match(result.stdout, /network alpha_default dokploy-network/);
+  assert.doesNotMatch(result.stdout + result.stderr, /fake-secret|postgresql:|fake:fake/);
+});
+
+test("host pins an IPv6-only database and attaches extra networks", () => {
+  const result = run("main backup --project alpha", { postgresIp: "", postgresIpv6: "fd00::2" });
+  assert.equal(result.status, 0, result.stderr);
+  const args = result.calls.find((call) => call.args[0] === "run").args;
+  assert.deepEqual(args.slice(args.indexOf("--network"), args.indexOf("--add-host") + 2), [
+    "--network",
+    "alpha_default",
+    "--network",
+    "dokploy-network",
+    "--add-host",
+    "postgres:fd00::2",
+  ]);
+});
+
+test("host stops with a clear message on Docker older than 25 when extra networks are needed", () => {
+  for (const version of ["24.0.7", ""]) {
+    const result = run("main backup --project alpha", {
+      dockerVersion: version || "not-a-version",
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr + result.stdout, /Docker 25 or newer/);
+    assert.match(result.stderr + result.stdout, /dokploy-network/);
+    assert.ok(!result.calls.some((call) => call.args[0] === "run"));
+    assert.doesNotMatch(result.stdout + result.stderr, /fake-secret|postgresql:|fake:fake/);
+  }
+});
+
+test("host uses server networks when the backup container is absent", () => {
+  const result = run("main backup --project alpha", { backupPresent: false });
+  assert.equal(result.status, 0, result.stderr);
+  const args = result.calls.find((call) => call.args[0] === "run").args;
+  assert.deepEqual(args.slice(args.indexOf("--network"), args.indexOf("--add-host") + 2), [
+    "--network",
+    "alpha_default",
+    "--network",
+    "server-network",
+    "--add-host",
+    "postgres:172.20.0.2",
+  ]);
+});
+
+test("host keeps only the primary network when the database pin cannot be established", () => {
+  for (const options of [
+    { postgresPresent: false },
+    { postgresIp: "" },
+    { postgresIp: "", postgresIpv6: "fd00:2" },
+    { postgresIp: "", postgresIpv6: "fd00::2%eth0" },
+    { databaseUrl: "invalid" },
+  ]) {
+    const result = run("main backup --project alpha", options);
+    assert.equal(result.status, 0, result.stderr);
+    const args = result.calls.find((call) => call.args[0] === "run").args;
+    assert.equal(args.filter((arg) => arg === "--network").length, 1);
+    assert.ok(!args.includes("--add-host"));
+    assert.match(result.stdout, /S3 endpoint must be reachable from network alpha_default/);
+  }
+});
+
+test("host accepts IP literals without adding a host mapping", () => {
+  for (const databaseUrl of [
+    "postgres://127.0.0.1/db",
+    "postgresql://user:pass@[::1]:5432/db?sslmode=disable",
+  ]) {
+    const result = run("main backup --project alpha", { databaseUrl });
+    assert.equal(result.status, 0, result.stderr);
+    const args = result.calls.find((call) => call.args[0] === "run").args;
+    assert.equal(args.filter((arg) => arg === "--network").length, 2);
+    assert.ok(!args.includes("--add-host"));
+    assert.doesNotMatch(result.stdout + result.stderr, /user:pass|postgresql?:\/\//);
+  }
 });
 
 test("host starts the app again after a successful restore (stop, restore, then stop-then-start)", () => {
@@ -400,7 +513,7 @@ test("host restore: Ctrl-C (INT), TERM or HUP while the stop prompt waits exits 
     assert.deepEqual(
       result.calls
         .map((call) => call.args[0])
-        .filter((verb) => !["ps", "inspect", "image", "info", "network"].includes(verb)),
+        .filter((verb) => !["ps", "inspect", "image", "info", "network", "version"].includes(verb)),
       [],
       name,
     );
@@ -570,7 +683,17 @@ test("host drill uses a throwaway private network and removes its database witho
   );
   assert.equal(result.status, 0, result.stderr);
   const call = result.calls.find((item) => item.args.includes("restore-drill"));
-  assert.match(call.args[call.args.indexOf("--network") + 1], /^wssp-drill-/);
+  const drillNetwork = call.args[call.args.indexOf("--network") + 1];
+  assert.match(drillNetwork, /^wssp-drill-/);
+  assert.deepEqual(call.args.slice(2, 8), [
+    "--network",
+    drillNetwork,
+    "--network",
+    "dokploy-network",
+    "--add-host",
+    "drill-db:172.30.0.2",
+  ]);
+  assert.ok(!call.args.includes("alpha_default"));
   assert.deepEqual(call.args.slice(-4), [
     "restore-drill",
     "s3://fake-backups/database/daily.dump",
@@ -592,6 +715,40 @@ test("host drill uses a throwaway private network and removes its database witho
   );
   assert.deepEqual(result.files.sort(), ["calls.jsonl", "docker", "docker-stub.cjs"]);
   assert.doesNotMatch(result.stdout + result.stderr, /fake-secret|postgresql:/);
+});
+
+test("host drill stays on its private network when no extra network or drill IP is available", () => {
+  for (const options of [
+    { backupNetworks: "alpha_default" },
+    { drillIp: "" },
+    { drillIp: "", drillIpv6: "fd00::3%eth0" },
+    { postgresIp: "" },
+  ]) {
+    const result = run("main drill --project alpha", options);
+    assert.equal(result.status, 0, result.stderr);
+    const args = result.calls.find((call) => call.args.includes("restore-drill")).args;
+    assert.equal(args.filter((arg) => arg === "--network").length, 1);
+    assert.ok(!args.includes("--add-host"));
+    assert.ok(!args.includes("alpha_default"));
+    if (options.drillIp === "")
+      assert.match(result.stdout, /throwaway database host could not be pinned/);
+  }
+});
+
+test("host pins an IPv6-only drill database and attaches extra networks", () => {
+  const result = run("main drill --project alpha", { drillIp: "", drillIpv6: "fd00:1::3" });
+  assert.equal(result.status, 0, result.stderr);
+  const args = result.calls.find((call) => call.args.includes("restore-drill")).args;
+  const network = args[args.indexOf("--network") + 1];
+  assert.deepEqual(args.slice(2, 8), [
+    "--network",
+    network,
+    "--network",
+    "dokploy-network",
+    "--add-host",
+    "drill-db:fd00:1::3",
+  ]);
+  assert.match(network, /^wssp-drill-/);
 });
 
 test("host prints usage with no arguments, from a file and piped into bash -s, exit 2", () => {

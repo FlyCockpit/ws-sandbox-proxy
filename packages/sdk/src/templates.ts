@@ -6,7 +6,8 @@ import {
 } from "@wssp/sandbox-contracts";
 import { z } from "zod";
 import { WsspError } from "./errors";
-import { type WaitOptions, waitTimeout } from "./polling";
+import { type PollingOptions, resolvePolling, type WaitOptions, waitTimeout } from "./polling";
+import { submitMutation } from "./sandboxes";
 import { createTemplateBuildsApi, type TemplateBuildsApi } from "./template-builds";
 import type { RouteResponse, WsspTransport } from "./transport";
 
@@ -57,7 +58,10 @@ export type TemplatesApi = TemplateBuildsApi & {
     options?: WaitOptions,
   ): Promise<RouteResponse<"listTemplateAvailability">>;
 };
-export function createTemplatesApi(transport: WsspTransport): TemplatesApi {
+export function createTemplatesApi(
+  transport: WsspTransport,
+  defaults?: PollingOptions,
+): TemplatesApi {
   return {
     ...createTemplateBuildsApi(transport),
     createFromCommunity: async (options) => {
@@ -66,17 +70,24 @@ export function createTemplatesApi(transport: WsspTransport): TemplatesApi {
           kind: "invalid_request",
           message: "Pass exactly one of poolId and hostId.",
         });
-      return transport.request("createCommunityTemplate", {
-        idempotencyKey: options.idempotencyKey ?? randomUUID(),
-        body: {
-          source: options.source,
-          ...(options.poolId !== undefined
-            ? { poolId: options.poolId }
-            : { sandboxHostId: options.hostId }),
-          ...(options.label !== undefined ? { label: options.label } : {}),
-        },
-        signal: options.signal,
-      });
+      const key = options.idempotencyKey ?? randomUUID();
+      return submitMutation(
+        (attempt) =>
+          transport.request("createCommunityTemplate", {
+            idempotencyKey: key,
+            body: {
+              source: options.source,
+              ...(options.poolId !== undefined
+                ? { poolId: options.poolId }
+                : { sandboxHostId: options.hostId }),
+              ...(options.label !== undefined ? { label: options.label } : {}),
+            },
+            signal: attempt,
+          }),
+        resolvePolling(defaults, undefined),
+        options.signal,
+        { label: "createFromCommunity", idempotencyKey: key },
+      );
     },
     list: (query, options) =>
       transport.request("listTemplates", {

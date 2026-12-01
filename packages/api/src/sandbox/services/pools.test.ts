@@ -264,7 +264,10 @@ describe("unit (mocked Prisma; real-DB matrix: pools.pg.test.ts) — pool setup 
           change();
         });
         const error = await call().catch((e: unknown) => e);
-        expect(error).toMatchObject({ code: "FORBIDDEN" });
+        expect(error).toMatchObject({
+          code: "SERVICE_UNAVAILABLE",
+          data: { code: "key.authority_changed" },
+        });
       }
     expect(deep.$transaction).toHaveBeenCalled();
     expect(deep.sandboxPool!.update).not.toHaveBeenCalled();
@@ -289,7 +292,10 @@ describe("unit (mocked Prisma; real-DB matrix: pools.pg.test.ts) — pool setup 
           return [];
         });
         const error = await call(principal).catch((e: unknown) => e);
-        expect(error).toMatchObject({ code: "FORBIDDEN" });
+        expect(error).toMatchObject({
+          code: "SERVICE_UNAVAILABLE",
+          data: { code: "key.authority_changed" },
+        });
       } finally {
         vi.useRealTimers();
         db.$queryRaw.mockImplementation(async () => []);
@@ -308,8 +314,8 @@ describe("unit (mocked Prisma; real-DB matrix: pools.pg.test.ts) — pool setup 
       (e: unknown) => e,
     );
     expect(error).toMatchObject({
-      code: "FORBIDDEN",
-      message: "Authority changed during request.",
+      code: "SERVICE_UNAVAILABLE",
+      data: { code: "key.authority_changed" },
     });
     // The pool exists: only its result is withheld.
     expect(deep.sandboxPool!.create).toHaveBeenCalledOnce();

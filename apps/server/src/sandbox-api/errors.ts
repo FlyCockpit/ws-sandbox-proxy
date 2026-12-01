@@ -65,6 +65,8 @@ const isCode = isSdkErrorCode;
 const TRANSFER_QUOTA_RETRY_AFTER_SECONDS = 5;
 /** Retry-After of `503 sandbox.host_reconnecting`. */
 const HOST_RECONNECTING_RETRY_AFTER_SECONDS = 1;
+/** A stale post-body authority ticket may follow a committed write. */
+const AUTHORITY_CHANGED_RETRY_AFTER_SECONDS = 1;
 
 export function sdkErrorResponse(c: Context, error: unknown): Response {
   let code: SdkErrorCode = "INTERNAL_SERVER_ERROR";
@@ -284,9 +286,10 @@ export function sdkErrorResponse(c: Context, error: unknown): Response {
   // The journal key ACK follows a hello within one round trip.
   if (code === "sandbox.host_reconnecting")
     retryAfterSeconds = HOST_RECONNECTING_RETRY_AFTER_SECONDS;
+  if (code === "key.authority_changed") retryAfterSeconds = AUTHORITY_CHANGED_RETRY_AFTER_SECONDS;
   const [status, message] = SDK_ERRORS[code];
   const requestId: string = c.get("requestId");
-  if (status >= 500) {
+  if (status >= 500 && code !== "key.authority_changed") {
     // Class and machine code only (e.g. PrismaClientKnownRequestError P2028):
     // never the message, which can carry request data.
     const kind =

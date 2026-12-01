@@ -66,3 +66,26 @@ it("renders retry hints for retryable conflicts and fail-closed stores, never fo
     "retryAfterSeconds",
   );
 });
+
+it.each([undefined, "stable"])(
+  "advises replaying an authority-fenced tool call with key %s",
+  (key) => {
+    const result = mcpError(
+      new ORPCError("SERVICE_UNAVAILABLE", {
+        data: { code: "key.authority_changed" },
+        message: "private result",
+      }),
+      key,
+    );
+    expect(result.structuredContent.error).toMatchObject({
+      code: "key.authority_changed",
+      retryable: true,
+      retryAfterSeconds: 1,
+    });
+    expect(result.structuredContent.error.message).toContain("may have completed");
+    expect(result.structuredContent.error.message).toContain("Retry the same tool call");
+    expect(result.structuredContent.error.message).toContain("same idempotency key argument");
+    expect(result.content[0]?.text).not.toContain("private result");
+    if (key) expect(result.structuredContent.error).toHaveProperty("idempotencyKey", key);
+  },
+);

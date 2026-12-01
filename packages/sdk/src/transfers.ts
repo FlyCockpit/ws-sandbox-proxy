@@ -95,6 +95,8 @@ async function submitIdempotent<T>(
     polling,
     signal,
     context,
+    // A 503 `key.authority_changed` (may have committed) is `unknown`: these
+    // requests are replay-safe, so it is re-sent like any lost answer.
     (error) => error.kind === "unknown" || error.kind === "capacity",
     // A store still full at the deadline surfaces as its typed 429 (E-18).
     { submission: true, capacityAtDeadline: true },

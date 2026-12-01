@@ -594,3 +594,19 @@ describe("transport downloadContent", () => {
     expect(calls).toHaveLength(0);
   });
 });
+
+it("replays authority-fenced upload reservations with the same key", async () => {
+  const { transfers, calls } = harness(envelope("key.authority_changed"), json(201, receipt()));
+  expect(
+    (
+      await transfers.createUpload(
+        { sandboxId: "sbx_1", guestPath: "/app/data.bin", totalBytes: CHUNK },
+        { idempotencyKey: "fenced-upload" },
+      )
+    ).id,
+  ).toBe(TRANSFER_ID);
+  expect(calls).toHaveLength(2);
+  expect(
+    calls.map((call) => (call.init.headers as Record<string, string>)["idempotency-key"]),
+  ).toEqual(["fenced-upload", "fenced-upload"]);
+});

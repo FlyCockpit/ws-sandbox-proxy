@@ -16,13 +16,14 @@ import { appRouter } from "@wssp/api/routers/index";
 import { safeErrorLog } from "@wssp/api/sandbox/sensitive-errors";
 import {
   activeMcpConsent,
+  currentMcpConsentReference,
   recordMcpConsent,
   revokedMcpConsent,
   revokeMcpOAuthTokens,
 } from "@wssp/api/sandbox/services/mcp-consent";
 import { bindMcpGrantTokenRevocation } from "@wssp/api/sandbox/services/mcp-grants";
 import { auth, type Session } from "@wssp/auth";
-import { bindMcpGrantServices } from "@wssp/auth/mcp-grant";
+import { bindMcpGrantServices, withMcpConsentScope } from "@wssp/auth/mcp-grant";
 import { handlePasswordAuthRequest } from "@wssp/auth/password-auth-handler";
 import { TWO_FACTOR_REQUIRED_ERROR_CODE } from "@wssp/auth/two-factor-policy";
 import { ORPC_BATCH_MAX_SIZE } from "@wssp/config/orpc-batch";
@@ -163,6 +164,7 @@ export async function createApp(
     record: recordMcpConsent,
     active: activeMcpConsent,
     revoked: revokedMcpConsent,
+    current: currentMcpConsentReference,
   });
   bindMcpGrantTokenRevocation(revokeMcpOAuthTokens);
   // Credential-only MCP and discovery own every method before browser CORS.
@@ -479,7 +481,8 @@ export async function createApp(
     if (!isMcpOauthRawPath(new URL(c.req.raw.url).pathname))
       return handlePasswordAuthRequest(auth, c.req.raw);
     try {
-      return auth.handler(cloneRequestOntoPublicOrigin(c.req.raw));
+      // Each auth request carries its own MCP consent binding slot.
+      return withMcpConsentScope(() => auth.handler(cloneRequestOntoPublicOrigin(c.req.raw)));
     } catch {
       return c.newResponse(null, 400);
     }

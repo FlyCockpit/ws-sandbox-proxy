@@ -517,6 +517,54 @@ describe("create", () => {
     ]);
   });
 
+  it("replays an authority-fenced community template submission with the same key and returns its 201 result", async () => {
+    const replayed = {
+      template: {
+        id: "tpl_1",
+        slug: "ubuntu",
+        label: "Ubuntu",
+        archivedAt: null,
+        imagePlacement: "INHERIT",
+        captureKeep: 3,
+        pruneAfterDays: null,
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+      build: null,
+      existing: false,
+    };
+    const { client, calls } = harness(
+      envelope("key.authority_changed", { retryAfterSeconds: 1 }),
+      json(201, replayed),
+    );
+    expect(
+      await ok(
+        client.templates.createFromCommunity({
+          source: "ubuntu-26.04",
+          hostId: "host_1",
+          idempotencyKey: "community-fenced",
+        }),
+      ),
+    ).toEqual(replayed);
+    expect(calls).toHaveLength(2);
+    expect(idempotencyKeys(calls)).toEqual(["community-fenced", "community-fenced"]);
+    expect(callAt(calls, 1).init.body).toBe(callAt(calls, 0).init.body);
+    expect(callAt(calls, 1).at - callAt(calls, 0).at).toBe(1_000);
+  });
+
+  it("surfaces an authority-fenced mutation without a key once, as unknown", async () => {
+    const { client, calls } = harness(envelope("key.authority_changed", { retryAfterSeconds: 1 }));
+    const error = await fails(client.sandboxes.update("sbx_1", { name: "renamed" }));
+    expect(error).toMatchObject({
+      code: "key.authority_changed",
+      status: 503,
+      kind: "unknown",
+      idempotencyKey: null,
+    });
+    expect(calls).toHaveLength(1);
+    expect(idempotencyKeys(calls)).toEqual([undefined]);
+  });
+
   it("reports a reconnect that outlasts the wait as the definitive refusal, not unknown", async () => {
     const reconnecting = () => envelope("sandbox.host_reconnecting", { retryAfterSeconds: 1 });
     const { client, calls } = harness(...Array.from({ length: 20 }, reconnecting));
