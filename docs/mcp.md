@@ -148,10 +148,13 @@ check.
 
 ## Tools and results
 
-The [generated coverage table](mcp-tool-coverage.md) lists all 38 tools, their
-required scopes, their service actions, and every action without an MCP tool.
-Groups cover sandbox list/get/wait/create/stop/destroy and preview-tunnel ports,
-operation get, command run/start/output/stdin/cancel, guest file read/list/write, owned host
+The [generated coverage table](mcp-tool-coverage.md) lists all 49 tools, their
+required scopes, their service actions, and every action without an MCP tool
+with the reason it has none.
+Groups cover sandbox list/get/wait/create/stop/start/destroy and lease
+(`sandbox_set_timeout`), preview tunnels (ports, get, expose, close),
+operation get, command run/start/output/stdin/cancel, processes
+list/signal, guest file read/list/write/stat/mkdir/remove/move, owned host
 list/get, host command run/get/cancel/queue, host file read/list/write/edit,
 pool list/get/create/update/delete and pool host add/update/remove, and
 template list/get/create/retire.
@@ -165,7 +168,8 @@ refuses a tool or parameter without one).
 
 Success responses contain text plus `structuredContent.result`. Errors contain
 `structuredContent.error` with `code`, a public `message`, and applicable
-`reason`, `retryable`, `retryAfterSeconds`, and `idempotencyKey`. Internal exception
+`reason`, `retryable`, `retryAfterSeconds`, `idempotencyKey`, and, for
+`lease_exceeds_policy`, the allowed `maxTimeoutMs`. Internal exception
 messages are never returned. Host file text/output is masked by the daemon.
 
 Command execution can wait at most 60 seconds. `command_run` starts once, returns
@@ -175,16 +179,26 @@ receipt and cursor when the wait or output bound is reached. Continue with
 commands return status and bounded, base64-encoded stdout/stderr with absolute
 masked-byte offsets; pass those offsets to `host_command_get`.
 
-Guest file read/list first create native operations. With `operations:read`, the
-tool waits up to 60 seconds and returns captured base64 file bytes or a directory
-result. Otherwise it returns the operation receipt. To continue a pending read,
-repeat the original arguments with its `operationId`; this does not create a new
-operation. `file_read` accepts byte `offset` and `maxBytes` (up to 256 KiB).
+Guest file read/list/stat/mkdir/remove/move and `process_list` first create
+native operations. With `operations:read` (and the scopes the native result read
+needs: `file_move` also needs `files:read`), the tool waits up to `waitMs` (at
+most 60 seconds) and returns captured base64 file bytes or the operation result.
+Otherwise, or while it is still pending, it returns the operation receipt. To
+continue a pending read, list or stat, repeat the original arguments with its
+`operationId`; this does not create a new operation. A pending mkdir, remove or
+move is continued by repeating the call with the same `idempotencyKey`. `file_read` accepts byte `offset` and `maxBytes` (up to 256 KiB).
 `file_write` accepts at most 256 KiB of UTF-8 text, uses the native resumable
 upload store, and returns its commit receipt.
 
-Every mutating or operation-creating tool accepts an optional `idempotencyKey`
-with the same validation as `/v1`'s `Idempotency-Key`. When omitted, a key is
+`process_list` items carry a `process` object; pass it unchanged to
+`process_signal` (SIGTERM, SIGINT, SIGHUP or SIGKILL; SIGKILL cancels the
+command like `command_cancel`). `sandbox_set_timeout` sets the lease counted from
+now (`POST /v1/sandboxes/{id}/timeout`). `sandbox_start` is the CLI's
+`wssp sandbox start`: a cold start of a `STOPPED` sandbox, optionally with a new
+lease; follow its `operationId` with `operation_get`, then `sandbox_wait_ready`.
+
+Every mutating or operation-creating tool except the preview-tunnel ones accepts
+an optional `idempotencyKey` with the same validation as `/v1`'s `Idempotency-Key`. When omitted, a key is
 generated and returned on success or service failure. Retain the key and retry
 the exact same arguments after a lost response; changing arguments under that
 key can produce an idempotency conflict. Host read/list POST operations preserve
@@ -197,6 +211,33 @@ under a new key. Node access policy and resource
 permission failures require a person or operator decision; they should not be
 retried blindly. Retryable capacity failures include the deployment's
 `CAPACITY_RETRY_AFTER_SECONDS`; nonretryable failures omit retry delays.
+
+### Preview tunnels
+
+For a sandbox created with `network.tunnelPorts`: `sandbox_tunnel_expose` opens
+the tunnel (poll `sandbox_tunnel_get` until `connected`), `sandbox_tunnel_close`
+closes it and `sandbox_tunnel_ports` changes the declared ports. Access links
+(`wssp sandbox ports link`) and their revocation have no tool: a link is a
+bearer secret for a person's browser, and one an agent minted would land in its
+transcript and its model provider's logs. As with the CLI's `wssp sandbox ports`
+commands, the native tunnel calls take no idempotency key, so these tools accept
+none and return none. A retry is harmless: exposing the same ports again returns
+the tunnel unchanged (a tunnel in `error` is tried again, as a fresh expose
+would) and closing a closed tunnel returns it as closed; after a
+lost reply, `sandbox_tunnel_get` shows the current state.
+
+### What MCP leaves out
+
+MCP covers the CLI's sandbox surface except what needs a long-lived
+bidirectional stream: `wssp sandbox shell`, `forward` and `ssh`
+(`sandboxes.connect`) and process attach (`processes.connect`). MCP never holds
+`sandboxes:connect` (decision 11-18); run commands with `command_run` /
+`command_start` instead. Key self-management (`GET`/`DELETE /v1/key`) and
+credential self-inspection stay with the person, and service actions the CLI
+does not expose (template capture, builds and availability, sandbox rename and
+probe, webhooks, the CLI-login vault, host storage pools, pool capacity) have no
+tool, and neither do preview-tunnel access links (person-only, above). The coverage table lists each such action with its reason; a contract test
+keeps that list exactly the actions no tool reaches.
 
 ### Following a sandbox create
 
@@ -300,14 +341,15 @@ All buckets use Valkey, are shared across replicas, and fail closed:
 | -------------------------- | ----------------- | ------------- |
 | MCP before authentication  | 300               | Client IP     |
 | MCP after authentication   | 120               | Credential ID |
-| Sandbox creates            | 30                | Credential ID |
+| Sandbox creates and starts | 30                | Credential ID |
 | Host command starts        | 30                | Credential ID |
 | Setup writes               | 30                | Credential ID |
 | OAuth protocol requests    | 120               | Client IP     |
 | OAuth consent/continue     | 30                | Client IP     |
 | OAuth dynamic registration | 5                 | Client IP     |
 
-Setup writes are every tool that needs `setup:write`. Existing native service
+Sandbox creates and starts are `sandbox_create` and `sandbox_start` (both boot
+a VM). Setup writes are every tool that needs `setup:write`. Existing native service
 owner/write budgets (including the owner's pool write budget) and browser auth
 limits also apply.
 A limit refusal includes `retryable: true` and `retryAfterSeconds`. HTTP admission

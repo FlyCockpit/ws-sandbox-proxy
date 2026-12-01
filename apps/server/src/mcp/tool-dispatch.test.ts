@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ServicePrincipal } from "@wssp/api/lib/sdk-key-access";
-import { beforeEach, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   create: vi.fn(),
@@ -27,6 +27,17 @@ const mocks = vi.hoisted(() => ({
   registerTemplate: vi.fn(),
   readOperation: vi.fn(),
   createReceipt: vi.fn(),
+  statPath: vi.fn(),
+  mkdir: vi.fn(),
+  removePath: vi.fn(),
+  movePath: vi.fn(),
+  listProcesses: vi.fn(),
+  signalProcess: vi.fn(),
+  setTimeout: vi.fn(),
+  reconnect: vi.fn(),
+  tunnelGet: vi.fn(),
+  tunnelExpose: vi.fn(),
+  tunnelClose: vi.fn(),
 }));
 vi.mock("../sandbox-api/operation-read.js", () => ({ readOperation: mocks.readOperation }));
 vi.mock("../sandbox-transfers/runtime.js", () => ({ transferStore: () => mocks }));
@@ -72,9 +83,22 @@ vi.mock("@wssp/api/sandbox/services/sandboxes", () => ({
   getCommandOutput: mocks.getCommandOutput,
   readFile: vi.fn(),
   listDir: vi.fn(),
+  statPath: mocks.statPath,
+  mkdir: mocks.mkdir,
+  removePath: mocks.removePath,
+  movePath: mocks.movePath,
+  listProcesses: mocks.listProcesses,
+  signalProcess: mocks.signalProcess,
+  setSandboxTimeout: mocks.setTimeout,
+  reconnectSandbox: mocks.reconnect,
 }));
 vi.mock("@wssp/api/sandbox/services/hosts", () => ({ getHost: vi.fn() }));
-vi.mock("@wssp/api/sandbox/tunnels/service", () => ({ updateSandboxTunnelPorts: mocks.ports }));
+vi.mock("@wssp/api/sandbox/tunnels/service", () => ({
+  updateSandboxTunnelPorts: mocks.ports,
+  getSandboxTunnel: mocks.tunnelGet,
+  exposeSandboxTunnel: mocks.tunnelExpose,
+  closeSandboxTunnel: mocks.tunnelClose,
+}));
 vi.mock("@wssp/api/sandbox/services/host-commands", () => ({
   runHostCommand: vi.fn(),
   getHostCommand: vi.fn(),
@@ -559,4 +583,201 @@ it("operation_get is the /v1 operation read with its long-poll", async () => {
     await dispatchMcpTool(p, "operation_get", { operationId: "op", waitMs: 5_000 }, signal),
   ).toEqual({ id: "op", state: "SUCCEEDED" });
   expect(mocks.readOperation).toHaveBeenCalledWith(p, "op", 5_000, signal);
+});
+
+describe("CLI sandbox parity tools", () => {
+  const scoped = (...scopes: string[]): ServicePrincipal => ({
+    ...p,
+    scopes: new Set(scopes) as ServicePrincipal["scopes"],
+  });
+  beforeEach(async () => {
+    const { sdkGetOperation } = await import("@wssp/api/sandbox/sdk-reads");
+    vi.mocked(sdkGetOperation).mockResolvedValue({ id: "op", state: "SUCCEEDED" } as never);
+    mocks.getResult.mockResolvedValue({ operationId: "op", result: { type: "x" } });
+  });
+  it.each([
+    ["file_stat", mocks.statPath, { path: "/etc/os-release" }, ["files:read"]],
+    ["file_mkdir", mocks.mkdir, { path: "/home/user/data" }, ["files:write"]],
+    [
+      "file_remove",
+      mocks.removePath,
+      { path: "/home/user/data", recursive: true },
+      ["files:write"],
+    ],
+    ["file_move", mocks.movePath, { path: "/a", destPath: "/b" }, ["files:read", "files:write"]],
+    ["process_list", mocks.listProcesses, { limit: 10 }, ["commands:read"]],
+  ] as const)(
+    "%s queues the native operation with the caller's key and returns its result",
+    async (name, service, args, scopes) => {
+      service.mockResolvedValue({ operationId: "op", state: "QUEUED" });
+      const full = scoped(...scopes, "operations:read");
+      const input = { id: "sbx", ...args, idempotencyKey: "key-1", waitMs: 0 };
+      expect(await dispatchMcpTool(full, name, input)).toEqual({
+        operationId: "op",
+        result: { type: "x" },
+      });
+      expect(service).toHaveBeenCalledWith(
+        full,
+        expect.objectContaining({ id: "sbx", ...args, idempotencyKey: "key-1" }),
+      );
+      expect(service.mock.calls[0]![1]).not.toHaveProperty("waitMs");
+      expect(mocks.getResult).toHaveBeenCalledWith(full, { operationId: "op" });
+      // Without the result read's scopes: the receipt only, never a result read.
+      mocks.getResult.mockClear();
+      expect(await dispatchMcpTool(scoped(...scopes), name, input)).toEqual({
+        operationId: "op",
+        state: "QUEUED",
+      });
+      expect(mocks.getResult).not.toHaveBeenCalled();
+    },
+  );
+  it("file_move without files:read returns the receipt (its result needs both file scopes)", async () => {
+    mocks.movePath.mockResolvedValue({ operationId: "op", state: "QUEUED" });
+    const input = { id: "sbx", path: "/a", destPath: "/b", idempotencyKey: "k", waitMs: 0 };
+    expect(
+      await dispatchMcpTool(scoped("files:write", "operations:read"), "file_move", input),
+    ).toEqual({ operationId: "op", state: "QUEUED" });
+    expect(mocks.getResult).not.toHaveBeenCalled();
+  });
+  it("a pending or failed operation returns the receipt with the operation, not a result", async () => {
+    const { sdkGetOperation } = await import("@wssp/api/sandbox/sdk-reads");
+    vi.mocked(sdkGetOperation).mockResolvedValue({ id: "op", state: "FAILED" } as never);
+    mocks.mkdir.mockResolvedValue({ operationId: "op", state: "QUEUED" });
+    expect(
+      await dispatchMcpTool(scoped("files:write", "operations:read"), "file_mkdir", {
+        id: "sbx",
+        path: "/x",
+        idempotencyKey: "k",
+        waitMs: 0,
+      }),
+    ).toEqual({ operationId: "op", state: "QUEUED", operation: { id: "op", state: "FAILED" } });
+    expect(mocks.getResult).not.toHaveBeenCalled();
+  });
+  it("file_stat and process_list continue an earlier operation without queuing another", async () => {
+    const full = scoped("files:read", "commands:read", "operations:read");
+    await dispatchMcpTool(full, "file_stat", {
+      id: "sbx",
+      path: "/x",
+      operationId: "op",
+      waitMs: 0,
+    });
+    await dispatchMcpTool(full, "process_list", { id: "sbx", operationId: "op", waitMs: 0 });
+    expect(mocks.statPath).not.toHaveBeenCalled();
+    expect(mocks.listProcesses).not.toHaveBeenCalled();
+    expect(mocks.getResult).toHaveBeenCalledTimes(2);
+  });
+  it("process_signal signals the listed process; SIGKILL returns its cancel receipt", async () => {
+    const ref = { sandboxId: "sbx", generation: 1, processId: "proc", attempt: 1, pid: 42 };
+    const full = scoped("commands:execute", "operations:cancel", "operations:read");
+    mocks.signalProcess.mockResolvedValue({ operationId: "op", state: "QUEUED" });
+    expect(
+      await dispatchMcpTool(full, "process_signal", {
+        process: ref,
+        signal: "SIGTERM",
+        idempotencyKey: "sig",
+        waitMs: 0,
+      }),
+    ).toEqual({ operationId: "op", result: { type: "x" } });
+    expect(mocks.signalProcess).toHaveBeenCalledWith(full, {
+      process: ref,
+      signal: "SIGTERM",
+      idempotencyKey: "sig",
+    });
+    mocks.getResult.mockClear();
+    mocks.signalProcess.mockResolvedValue({ operationId: "cancel", state: "CANCELLED" });
+    expect(
+      await dispatchMcpTool(full, "process_signal", {
+        process: ref,
+        signal: "SIGKILL",
+        idempotencyKey: "kill",
+        waitMs: 0,
+      }),
+    ).toEqual({ operationId: "cancel", state: "CANCELLED" });
+    expect(mocks.getResult).not.toHaveBeenCalled();
+  });
+  it("sandbox_set_timeout renews through the native service and receipt", async () => {
+    mocks.createReceipt.mockResolvedValue({
+      operationId: "op",
+      state: "SUCCEEDED",
+      sandboxId: "sbx",
+    });
+    expect(
+      await dispatchMcpTool(p, "sandbox_set_timeout", {
+        id: "sbx",
+        timeoutMs: 3_600_000,
+        idempotencyKey: "lease",
+      }),
+    ).toEqual({ operationId: "op", state: "SUCCEEDED", sandboxId: "sbx" });
+    expect(mocks.setTimeout).toHaveBeenCalledWith(p, {
+      id: "sbx",
+      timeoutMs: 3_600_000,
+      idempotencyKey: "lease",
+    });
+    expect(mocks.createReceipt).toHaveBeenCalledWith(p, "lease", "sandboxes.setTimeout", {
+      sandboxId: "sbx",
+    });
+  });
+  it("sandbox_start is the CLI's cold start, with or without a new lease", async () => {
+    mocks.reconnect.mockResolvedValue({ operationId: "op", state: "QUEUED" });
+    await dispatchMcpTool(p, "sandbox_start", { id: "sbx", idempotencyKey: "s1" });
+    expect(mocks.reconnect).toHaveBeenLastCalledWith(p, {
+      id: "sbx",
+      mode: "cold",
+      idempotencyKey: "s1",
+    });
+    await dispatchMcpTool(p, "sandbox_start", { id: "sbx", timeoutMs: 0, idempotencyKey: "s2" });
+    expect(mocks.reconnect).toHaveBeenLastCalledWith(p, {
+      id: "sbx",
+      mode: "cold",
+      timeoutMs: 0,
+      idempotencyKey: "s2",
+    });
+  });
+  it("tunnel tools call the native tunnel services with exactly the CLI's arguments", async () => {
+    await dispatchMcpTool(p, "sandbox_tunnel_get", { id: "sbx" });
+    expect(mocks.tunnelGet).toHaveBeenCalledWith(p, { id: "sbx" });
+    await dispatchMcpTool(p, "sandbox_tunnel_expose", { id: "sbx" });
+    await dispatchMcpTool(p, "sandbox_tunnel_expose", { id: "sbx", ports: [3000] });
+    expect(mocks.tunnelExpose.mock.calls).toEqual([
+      [p, { id: "sbx" }],
+      [p, { id: "sbx", ports: [3000] }],
+    ]);
+    await dispatchMcpTool(p, "sandbox_tunnel_close", { id: "sbx" });
+    expect(mocks.tunnelClose).toHaveBeenCalledWith(p, { id: "sbx" });
+  });
+  it("tunnel tools neither take nor echo an idempotency key (the native call has none)", async () => {
+    const tunnel = scoped("sandboxes:tunnel");
+    mocks.tunnelClose.mockResolvedValue({ sandboxId: "sbx", state: "closed" });
+    const reply = await callMcpTool(tunnel, "sandbox_tunnel_close", { id: "sbx" });
+    expect(reply).toEqual({
+      content: [
+        { type: "text", text: JSON.stringify({ result: { sandboxId: "sbx", state: "closed" } }) },
+      ],
+      structuredContent: { result: { sandboxId: "sbx", state: "closed" } },
+    });
+    const refused = await callMcpTool(tunnel, "sandbox_tunnel_close", {
+      id: "sbx",
+      idempotencyKey: "k",
+    });
+    expect(refused).toMatchObject({ isError: true });
+    expect(mocks.tunnelClose).toHaveBeenCalledOnce();
+  });
+  it("keyed parity tools generate and return a key, and sandbox_start spends the create budget", async () => {
+    mocks.reconnect.mockResolvedValue({ operationId: "op", state: "QUEUED" });
+    const createQuota = vi.fn();
+    const reply = (await callMcpTool(
+      scoped("sandboxes:manage"),
+      "sandbox_start",
+      { id: "sbx" },
+      {
+        createQuota,
+      },
+    )) as { structuredContent: { idempotencyKey: string } };
+    expect(reply.structuredContent.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/);
+    expect(createQuota).toHaveBeenCalledWith("key");
+    expect(mocks.reconnect).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ idempotencyKey: reply.structuredContent.idempotencyKey }),
+    );
+  });
 });

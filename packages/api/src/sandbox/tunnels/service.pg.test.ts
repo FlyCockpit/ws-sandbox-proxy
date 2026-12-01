@@ -133,6 +133,35 @@ function controller(now = () => Date.now()) {
   return new TunnelController({ tun, now, server: async () => tunServer, bridge: () => null });
 }
 
+describe("retried expose and close (MCP sends them once, without a key)", () => {
+  it("exposing the same ports again returns the open tunnel unchanged (one in error is retried); closing again returns it closed", async () => {
+    const s = await sandbox();
+    const first = await exposeSandboxTunnel(f.owner, { id: s.id, ports: [3000] });
+    const before = await row(s.id);
+    expect(await exposeSandboxTunnel(f.owner, { id: s.id, ports: [3000] })).toEqual(first);
+    expect(await exposeSandboxTunnel(f.owner, { id: s.id })).toEqual(first);
+    expect((await row(s.id))?.generation).toBe(before?.generation);
+    // A tunnel in error is tried again (pending, a new generation), as a fresh expose would.
+    await db.inspect.sandboxTunnel.update({
+      where: { sandboxId: s.id },
+      data: { state: "ERROR", lastError: "server_unavailable" },
+    });
+    expect(await exposeSandboxTunnel(f.owner, { id: s.id, ports: [3000] })).toMatchObject({
+      state: "pending",
+      lastError: null,
+    });
+    expect((await row(s.id))?.generation).toBe((before?.generation ?? 0) + 1);
+    const closed = await closeSandboxTunnel(f.owner, { id: s.id });
+    expect(closed.state).toBe("closed");
+    const closedRow = await row(s.id);
+    expect(await closeSandboxTunnel(f.owner, { id: s.id })).toMatchObject({
+      sandboxId: s.id,
+      state: "closed",
+    });
+    expect((await row(s.id))?.generation).toBe(closedRow?.generation);
+  });
+});
+
 describe("runtime tunnel-port changes (PostgreSQL)", () => {
   it("adds and removes declared ports, bumping the revision once per real change", async () => {
     const s = await sandbox();

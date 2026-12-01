@@ -43,7 +43,8 @@ export async function callMcpTool(
   let idempotencyKey: string | undefined;
   try {
     let input = raw;
-    if (tool.mutating) {
+    // Unkeyed mutations (preview tunnels) take no key: none is invented or echoed.
+    if (tool.keyed) {
       const body =
         typeof raw === "object" && raw !== null && !Array.isArray(raw)
           ? (raw as Record<string, unknown>)
@@ -55,7 +56,8 @@ export async function callMcpTool(
     }
     const parsed = tool.input.safeParse(input);
     if (!parsed.success) throw new ORPCError("BAD_REQUEST");
-    if (name === "sandbox_create")
+    // Both boot a VM: one per-credential budget, like the service's create/connect budget.
+    if (name === "sandbox_create" || name === "sandbox_start")
       await (options.createQuota ?? consumeMcpCreateQuota)(principal.keyId);
     if (name === "host_command_run")
       await (options.hostCommandQuota ?? consumeMcpHostCommandQuota)(principal.keyId);
@@ -166,6 +168,11 @@ export function registerMcpTools(
               "template_create",
               "file_read",
               "file_list",
+              "file_stat",
+              "file_mkdir",
+              "process_list",
+              "sandbox_start",
+              "sandbox_tunnel_expose",
               "host_command_queue",
               "host_file_read",
               "host_file_list",

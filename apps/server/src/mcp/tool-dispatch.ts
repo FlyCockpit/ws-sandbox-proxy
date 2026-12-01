@@ -2,14 +2,22 @@ import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { ORPCError } from "@orpc/server";
 import type { ServicePrincipal } from "@wssp/api/lib/sdk-key-access";
+import { SERVICE_ACTION_REQUIREMENTS, type ServiceAction } from "@wssp/api/lib/service-scopes";
 import { MCP_TOOLS, type McpToolName } from "@wssp/api/mcp/tool-contracts";
 import {
   createSandboxInput,
   createTemplateInput,
   killSandboxInput,
   listDirInput,
+  listProcessesInput,
+  mkdirInput,
+  movePathInput,
   readFileInput,
+  reconnectSandboxInput,
+  removePathInput,
   runCommandInput,
+  setSandboxTimeoutInput,
+  statPathInput,
   stopSandboxInput,
   writeStdinInput,
 } from "@wssp/api/sandbox/contracts";
@@ -67,13 +75,26 @@ import {
   getCommandOutput,
   killSandbox,
   listDir,
+  listProcesses,
+  mkdir,
+  movePath,
   readFile,
+  reconnectSandbox,
+  removePath,
   runCommand,
+  setSandboxTimeout,
+  signalProcess,
+  statPath,
   stopSandbox,
 } from "@wssp/api/sandbox/services/sandboxes";
 import { getTemplate, retireTemplate } from "@wssp/api/sandbox/services/templates";
 import type { SetupReceiptRequest } from "@wssp/api/sandbox/setup-receipts";
-import { updateSandboxTunnelPorts } from "@wssp/api/sandbox/tunnels/service";
+import {
+  closeSandboxTunnel,
+  exposeSandboxTunnel,
+  getSandboxTunnel,
+  updateSandboxTunnelPorts,
+} from "@wssp/api/sandbox/tunnels/service";
 import { operationOutcome, updateTunnelPortsBodySchema } from "@wssp/sandbox-contracts";
 import type { z } from "zod";
 import { readOperation } from "../sandbox-api/operation-read.js";
@@ -127,6 +148,26 @@ async function waitOperation(
   });
 }
 /**
+ * A queued file or process operation (file_list, file_stat, ...): with every
+ * scope its result read needs (the native `operations.get*Result` gate), wait
+ * up to waitMs and return the result; otherwise, or while it is pending or
+ * did not succeed, the receipt (with the operation once it could be read).
+ */
+async function settle(
+  p: ServicePrincipal,
+  receipt: { operationId: string },
+  waitMs: number,
+  resultAction: ServiceAction,
+  signal?: AbortSignal,
+) {
+  if (!SERVICE_ACTION_REQUIREMENTS[resultAction].scopes.every((scope) => p.scopes.has(scope)))
+    return receipt;
+  const operation = await waitOperation(p, receipt.operationId, waitMs, signal);
+  return operation.state === "SUCCEEDED"
+    ? getOperationResult(p, { operationId: receipt.operationId })
+    : { ...receipt, operation };
+}
+/**
  * All branches call the same credential services as native HTTP; never a session router.
  * Setup writes (pool_create … template_retire) return only the ids they touched
  * and record `receipt` (from `setup-replay.ts`) inside their own transaction;
@@ -176,6 +217,26 @@ export async function dispatchMcpTool(
       await killSandbox(p, killSandboxInput.parse(i));
       return mutationOperationReceipt(p, i.idempotencyKey!, "sandboxes.kill", { sandboxId: i.id });
     }
+    case "sandbox_set_timeout": {
+      const i = parse(name, raw);
+      await setSandboxTimeout(p, setSandboxTimeoutInput.parse(i));
+      return mutationOperationReceipt(p, i.idempotencyKey!, "sandboxes.setTimeout", {
+        sandboxId: i.id,
+      });
+    }
+    case "sandbox_start": {
+      const { id, timeoutMs, idempotencyKey } = parse(name, raw);
+      // The CLI's `wssp sandbox start`: a cold reconnect, nothing else.
+      return reconnectSandbox(
+        p,
+        reconnectSandboxInput.parse({
+          id,
+          mode: "cold",
+          idempotencyKey,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        }),
+      );
+    }
     case "operation_get": {
       const i = parse(name, raw);
       return readOperation(p, i.operationId, i.waitMs, signal);
@@ -189,6 +250,14 @@ export async function dispatchMcpTool(
         ...(body.remove ? { remove: body.remove } : {}),
       });
     }
+    case "sandbox_tunnel_get":
+      return getSandboxTunnel(p, { id: parse(name, raw).id });
+    case "sandbox_tunnel_expose": {
+      const { id, ports } = parse(name, raw);
+      return exposeSandboxTunnel(p, { id, ...(ports ? { ports } : {}) });
+    }
+    case "sandbox_tunnel_close":
+      return closeSandboxTunnel(p, { id: parse(name, raw).id });
     case "command_start":
       return runCommand(p, runCommandInput.parse(parse(name, raw)));
     case "command_run": {
@@ -266,11 +335,42 @@ export async function dispatchMcpTool(
     case "file_list": {
       const { operationId, waitMs, ...i } = parse(name, raw);
       const receipt = operationId ? { operationId } : await listDir(p, listDirInput.parse(i));
-      if (!p.scopes.has("operations:read")) return receipt;
-      const operation = await waitOperation(p, receipt.operationId, waitMs, signal);
-      return operation.state === "SUCCEEDED"
-        ? getOperationResult(p, { operationId: receipt.operationId })
-        : { ...receipt, operation };
+      return settle(p, receipt, waitMs, "operations.getFileResult", signal);
+    }
+    case "file_stat": {
+      const { operationId, waitMs, ...i } = parse(name, raw);
+      const receipt = operationId ? { operationId } : await statPath(p, statPathInput.parse(i));
+      return settle(p, receipt, waitMs, "operations.getFileResult", signal);
+    }
+    case "file_mkdir": {
+      const { waitMs, ...i } = parse(name, raw);
+      const receipt = await mkdir(p, mkdirInput.parse(i));
+      return settle(p, receipt, waitMs, "operations.getFileMutationResult", signal);
+    }
+    case "file_remove": {
+      const { waitMs, ...i } = parse(name, raw);
+      const receipt = await removePath(p, removePathInput.parse(i));
+      return settle(p, receipt, waitMs, "operations.getFileMutationResult", signal);
+    }
+    case "file_move": {
+      const { waitMs, ...i } = parse(name, raw);
+      const receipt = await movePath(p, movePathInput.parse(i));
+      return settle(p, receipt, waitMs, "operations.getRenameResult", signal);
+    }
+    case "process_list": {
+      const { operationId, waitMs, ...i } = parse(name, raw);
+      const receipt = operationId
+        ? { operationId }
+        : await listProcesses(p, listProcessesInput.parse(i));
+      return settle(p, receipt, waitMs, "operations.getCommandResult", signal);
+    }
+    case "process_signal": {
+      const { idempotencyKey, waitMs, ...i } = parse(name, raw);
+      const receipt = await signalProcess(p, { ...i, idempotencyKey: idempotencyKey! });
+      // SIGKILL is a cancel: its receipt is final and has no signal result.
+      return i.signal === "SIGKILL"
+        ? receipt
+        : settle(p, receipt, waitMs, "operations.getSignalResult", signal);
     }
     case "file_write": {
       const i = parse(name, raw),

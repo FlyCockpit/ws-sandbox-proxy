@@ -89,3 +89,51 @@ it.each([undefined, "stable"])(
     if (key) expect(result.structuredContent.error).toHaveProperty("idempotencyKey", key);
   },
 );
+
+it("keeps a validated maxTimeoutMs on lease_exceeds_policy, like /v1, and nothing else", () => {
+  const refusal = (maxTimeoutMs: unknown, code = "lease_exceeds_policy", retry = {}) =>
+    mcpError(
+      new ORPCError("BAD_REQUEST", {
+        message: "private-lease-detail",
+        data: {
+          code,
+          maxTimeoutMs,
+          internal: "private-field",
+          reason: "private-reason",
+          ...retry,
+        },
+      }),
+      "lease-key",
+    );
+  const internal = {
+    code: "INTERNAL_SERVER_ERROR",
+    message: "Internal server error",
+    idempotencyKey: "lease-key",
+  };
+  const valid = refusal(600_000);
+  const expected = {
+    code: "lease_exceeds_policy",
+    message: valid.structuredContent.error.message,
+    maxTimeoutMs: 600_000,
+    idempotencyKey: "lease-key",
+  };
+  expect(expected.message).toEqual(expect.stringMatching(/\S/));
+  expect(valid).toEqual({
+    content: [{ type: "text", text: JSON.stringify({ error: expected }) }],
+    structuredContent: { error: expected },
+    isError: true,
+  });
+  // Like /v1: a refusal without a valid maximum is an internal error, with nothing copied.
+  for (const bad of [undefined, "600000", -1])
+    expect(refusal(bad, "lease_exceeds_policy", { retryable: true, retryAfterSeconds: 9 })).toEqual(
+      {
+        content: [{ type: "text", text: JSON.stringify({ error: internal }) }],
+        structuredContent: { error: internal },
+        isError: true,
+      },
+    );
+  expect(refusal(600_000, "sandbox.host_capacity").structuredContent.error).not.toHaveProperty(
+    "maxTimeoutMs",
+  );
+  expect(JSON.stringify(valid)).not.toMatch(/private/);
+});

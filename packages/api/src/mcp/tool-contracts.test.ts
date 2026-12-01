@@ -6,7 +6,13 @@ import {
   SERVICE_ACTIONS,
   SERVICE_SCOPES,
 } from "../lib/service-scopes";
-import { MCP_TOOLS, mcpParamDescription, SETUP_SCOPE, visibleMcpTools } from "./tool-contracts";
+import {
+  MCP_EXCLUDED_ACTIONS,
+  MCP_TOOLS,
+  mcpParamDescription,
+  SETUP_SCOPE,
+  visibleMcpTools,
+} from "./tool-contracts";
 
 const coveragePath = new URL("../../../../docs/mcp-tool-coverage.md", import.meta.url);
 function coverage() {
@@ -29,7 +35,12 @@ function coverage() {
     "",
     "## Service actions without MCP tools",
     "",
-    ...SERVICE_ACTIONS.filter((action) => !exposed.has(action)).map((action) => `- ${action}`),
+    "Each is a documented exclusion (see docs/mcp.md).",
+    "",
+    ...SERVICE_ACTIONS.filter((action) => !exposed.has(action)).map(
+      (action) =>
+        `- ${action}: ${(MCP_EXCLUDED_ACTIONS as Partial<Record<string, string>>)[action] ?? "UNDOCUMENTED"}`,
+    ),
     "",
   ].join("\n");
 }
@@ -39,8 +50,14 @@ describe("MCP service boundary", () => {
     if (process.env.UPDATE_MCP_TOOL_COVERAGE === "1") writeFileSync(coveragePath, expected);
     expect(readFileSync(coveragePath, "utf8")).toBe(expected);
   });
+  it("leaves out only the documented exclusions, each with its reason", () => {
+    const exposed = new Set<string>(MCP_TOOLS.flatMap((tool) => [...tool.actions]));
+    expect(SERVICE_ACTIONS.filter((action) => !exposed.has(action)).sort()).toEqual(
+      Object.keys(MCP_EXCLUDED_ACTIONS).sort(),
+    );
+  });
   it("maps every tool only to registered credential service actions", () => {
-    expect(new Set(MCP_TOOLS.map((tool) => tool.name)).size).toBe(38);
+    expect(new Set(MCP_TOOLS.map((tool) => tool.name)).size).toBe(49);
     for (const tool of MCP_TOOLS)
       for (const action of tool.actions) expect(SERVICE_ACTIONS).toContain(action);
   });
@@ -157,6 +174,20 @@ describe("MCP service boundary", () => {
       sandbox_create: { template: "base", sandboxHostId: "host" },
       command_run: { id: "sandbox", script: "true" },
       command_start: { id: "sandbox", script: "true" },
+      file_stat: { id: "sandbox", path: "/x" },
+      file_mkdir: { id: "sandbox", path: "/x" },
+      file_remove: { id: "sandbox", path: "/x", recursive: true },
+      file_move: { id: "sandbox", path: "/x", destPath: "/y" },
+      process_list: { id: "sandbox" },
+      process_signal: {
+        process: { sandboxId: "s", generation: 1, processId: "p", attempt: 1, pid: 42 },
+        signal: "SIGTERM",
+      },
+      sandbox_start: { id: "sandbox" },
+      sandbox_set_timeout: { id: "sandbox", timeoutMs: 60_000 },
+      sandbox_tunnel_get: { id: "sandbox" },
+      sandbox_tunnel_expose: { id: "sandbox" },
+      sandbox_tunnel_close: { id: "sandbox" },
     };
     for (const [name, input] of Object.entries(valid)) {
       const tool = MCP_TOOLS.find((tool) => tool.name === name)!;
@@ -242,5 +273,98 @@ describe("MCP tools an agent can follow (F4/F5)", () => {
       data: { waitMs: 60_000 },
     });
     expect(get.input.safeParse({ operationId: "" }).success).toBe(false);
+  });
+});
+
+describe("CLI sandbox parity tools", () => {
+  const tool = (name: string) => MCP_TOOLS.find((tool) => tool.name === name)!;
+  it("maps each tool to exactly the service action and scopes /v1 and the CLI use", () => {
+    const expected: Record<string, [string[], string]> = {
+      file_stat: [["files:read"], "files.stat"],
+      file_mkdir: [["files:write"], "files.mkdir"],
+      file_remove: [["files:write"], "files.remove"],
+      file_move: [["files:write"], "files.move"],
+      process_list: [["commands:read"], "processes.list"],
+      process_signal: [["commands:execute", "operations:cancel"], "processes.signal"],
+      sandbox_set_timeout: [["sandboxes:manage"], "sandboxes.setTimeout"],
+      sandbox_start: [["sandboxes:manage"], "sandboxes.reconnect"],
+      sandbox_tunnel_get: [["sandboxes:tunnel"], "sandboxes.tunnelGet"],
+      sandbox_tunnel_expose: [["sandboxes:tunnel"], "sandboxes.tunnelExpose"],
+      sandbox_tunnel_close: [["sandboxes:tunnel"], "sandboxes.tunnelClose"],
+    };
+    for (const [name, [scopes, action]] of Object.entries(expected)) {
+      const entry = tool(name);
+      expect(entry.actions[0], name).toBe(action);
+      // The tool needs exactly the native action's scopes, no fewer and no extra.
+      expect([...entry.scopes].sort(), name).toEqual(
+        [
+          ...SERVICE_ACTION_REQUIREMENTS[action as keyof typeof SERVICE_ACTION_REQUIREMENTS].scopes,
+        ].sort(),
+      );
+      expect(entry.scopes, name).toEqual(scopes);
+      // Result reads are gated again at dispatch by their own native requirements.
+      for (const extra of entry.actions.slice(1))
+        expect(extra, name).toMatch(
+          /^operations\.get(?:FileResult|FileMutationResult|RenameResult|CommandResult|SignalResult)?$/,
+        );
+    }
+  });
+  it("keys every mutating tool except the preview-tunnel ones, which refuse a key", () => {
+    const tunnel = MCP_TOOLS.filter((entry) => entry.name.startsWith("sandbox_tunnel_"));
+    for (const entry of MCP_TOOLS)
+      expect(entry.keyed, entry.name).toBe(
+        entry.mutating && !entry.name.startsWith("sandbox_tunnel_"),
+      );
+    for (const entry of tunnel) {
+      expect(Object.keys(entry.input.shape)).not.toContain("idempotencyKey");
+      if (entry.mutating) expect(entry.description, entry.name).toMatch(/Not replayed/);
+    }
+    expect(tool("sandbox_tunnel_close").input.safeParse({ id: "s" }).success).toBe(true);
+    expect(
+      tool("sandbox_tunnel_close").input.safeParse({ id: "s", idempotencyKey: "k" }).success,
+    ).toBe(false);
+    // Access links stay person-only (bearer secrets): no tool mints or revokes one.
+    expect(MCP_TOOLS.map((entry) => entry.name)).not.toContain("sandbox_tunnel_link");
+    expect(MCP_TOOLS.flatMap((entry) => [...entry.actions])).not.toContain("sandboxes.tunnelLink");
+    expect(MCP_TOOLS.flatMap((entry) => [...entry.actions])).not.toContain(
+      "sandboxes.tunnelLinkRevoke",
+    );
+  });
+  it("starts only cold, with no restore target, pin or dashboard override", () => {
+    const start = tool("sandbox_start");
+    expect(start.input.safeParse({ id: "s", timeoutMs: 60_000 }).success).toBe(true);
+    for (const extra of [
+      { mode: "warm" },
+      { poolId: "p" },
+      { sandboxHostId: "h" },
+      { credentials: [] },
+      { overrideCreatorAllowlist: true },
+    ])
+      expect(start.input.safeParse({ id: "s", ...extra }).success, JSON.stringify(extra)).toBe(
+        false,
+      );
+    expect(tool("sandbox_set_timeout").input.safeParse({ id: "s" }).success).toBe(false);
+  });
+  it("keeps the native path and process refinements", () => {
+    expect(tool("file_mkdir").input.safeParse({ id: "s", path: "/" }).success).toBe(false);
+    expect(tool("file_remove").input.safeParse({ id: "s", path: "relative" }).success).toBe(false);
+    expect(tool("file_move").input.safeParse({ id: "s", path: "/a", destPath: "/b" }).success).toBe(
+      true,
+    );
+    const ref = { sandboxId: "s", generation: 1, processId: "p", attempt: 1, pid: 42 };
+    const signal = tool("process_signal");
+    expect(signal.input.safeParse({ process: ref, signal: "SIGTERM" }).success).toBe(true);
+    expect(signal.input.safeParse({ process: ref, signal: "SIGSTOP" }).success).toBe(false);
+    expect(signal.input.safeParse({ process: { ...ref, pid: 1 }, signal: "SIGTERM" }).success).toBe(
+      false,
+    );
+  });
+  it("tells the agent what to call next", () => {
+    expect(tool("sandbox_start").description).toMatch(/operation_get/);
+    expect(tool("sandbox_tunnel_expose").description).toMatch(/sandbox_tunnel_get/);
+    expect(tool("process_list").description).toMatch(/process_signal/);
+    expect(tool("process_signal").description).toMatch(/process_list/);
+    expect(tool("sandbox_tunnel_close").description).toMatch(/again returns the closed tunnel/);
+    expect(tool("sandbox_tunnel_expose").description).toMatch(/same ports again returns/);
   });
 });

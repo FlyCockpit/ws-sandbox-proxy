@@ -280,9 +280,12 @@ server before the node daemons.
 - `sandbox_tunnel_event` records config changes, enable/disable, port
   changes, tunnel create/delete, link mints and revocation requests (with
   tunnel-server ids only: never a token or link URL), kept 90 days.
-- One MCP tool, `sandbox_tunnel_ports`, changes declared ports; exposing,
-  links and link revocation stay with the API (links are person-facing
-  secrets), with a key that has `sandboxes:tunnel`.
+- MCP tools (`sandboxes:tunnel`) get, expose and close the tunnel and change
+  declared ports (`sandbox_tunnel_get`, `_expose`, `_close`, `_ports`); access
+  links and link revocation stay with the API and the CLI (links are
+  person-facing bearer secrets: a link an agent minted would land in its
+  transcript and its model provider's logs), with a key that has
+  `sandboxes:tunnel`.
 
 ## Security notes
 

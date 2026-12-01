@@ -8,6 +8,7 @@ import {
   hostFileErrorReasonSchema,
   isRetryableRefusalCode,
   isSdkErrorCode,
+  leaseMaxTimeoutMsSchema,
   poolFullReasonSchema,
   SDK_ERRORS,
 } from "@wssp/sandbox-contracts";
@@ -44,6 +45,10 @@ export function mcpError(error: unknown, idempotencyKey?: string) {
       CAPTURE_UNSUPPORTED_REASONS.some((reason) => reason === data.reason)
     )
       extras.reason = data.reason;
+    // The allowed lease, validated exactly as /v1 does (sandbox_create, sandbox_set_timeout).
+    const maxTimeoutMs =
+      code === "lease_exceeds_policy" ? leaseMaxTimeoutMsSchema.safeParse(data.maxTimeoutMs) : null;
+    if (maxTimeoutMs?.success) extras.maxTimeoutMs = maxTimeoutMs.data;
     if (typeof data.retryable === "boolean") extras.retryable = data.retryable;
     if (isRetryableRefusalCode(code) && extras.retryable === true)
       extras.retryAfterSeconds = env.CAPACITY_RETRY_AFTER_SECONDS;
@@ -71,6 +76,12 @@ export function mcpError(error: unknown, idempotencyKey?: string) {
     extras.retryAfterSeconds = 1;
   }
   if (extras.retryable === false) delete extras.retryAfterSeconds;
+  // Like /v1, a lease refusal without a valid maximum is an internal error with no extras.
+  if (code === "lease_exceeds_policy" && extras.maxTimeoutMs === undefined) {
+    code = "INTERNAL_SERVER_ERROR";
+    message = "Internal server error";
+    for (const field of Object.keys(extras)) delete extras[field];
+  }
   const result = { code, message, ...extras, ...(idempotencyKey ? { idempotencyKey } : {}) };
   return {
     content: [{ type: "text" as const, text: JSON.stringify({ error: result }) }],

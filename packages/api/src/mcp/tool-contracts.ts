@@ -1,4 +1,5 @@
 import {
+  exposeTunnelBodySchema,
   guestFilePathSchema,
   hostCommandBodySchema,
   hostCommandIdSchema,
@@ -6,7 +7,10 @@ import {
   hostFileListBodySchema,
   hostFileReadBodySchema,
   hostFileWriteBodySchema,
+  processRefSchema,
+  processSignalSchema,
   queueHostCommandBodySchema,
+  sandboxTimeoutSchema,
   updateTunnelPortsBodySchema,
 } from "@wssp/sandbox-contracts";
 import { z } from "zod";
@@ -18,9 +22,15 @@ import {
   idempotencyKey,
   killSandboxInput,
   listDirInput,
+  listProcessesInput,
   listSandboxesInput,
+  mkdirInput,
+  movePathInput,
   readFileInput,
+  removePathInput,
   runCommandInput,
+  setSandboxTimeoutInput,
+  statPathInput,
   stopSandboxInput,
   writeStdinInput,
 } from "../sandbox/contracts";
@@ -118,9 +128,18 @@ function tool<N extends string, I extends z.ZodObject>(
   mutating: boolean,
   description: string,
   params: Readonly<Record<string, string>> = {},
+  /** Takes an idempotency key (generated when omitted) and replays it. False
+   * only where the native service has no key (preview tunnels, sent once like
+   * the CLI's `ports` commands): no key is accepted or invented. */
+  keyed: boolean = mutating,
 ) {
-  return { name, scopes, actions, input, mutating, description, params };
+  return { name, scopes, actions, input, mutating, description, params, keyed };
 }
+const tunnelOnce =
+  "Not replayed (no idempotency key, like the CLI's `wssp sandbox ports` commands): after a lost reply, check sandbox_tunnel_get before repeating.";
+const fileResultWait =
+  "With operations:read it waits up to waitMs and returns the result; without it, or while still pending, it returns the operation receipt. A retry with the same idempotencyKey never runs it twice and waits again.";
+const entryPath = "Absolute path inside the VM (not `/`).";
 /** Closed inventory: credentials only; no router or session procedure dispatch. */
 export const MCP_TOOLS = [
   tool(
@@ -212,20 +231,75 @@ export const MCP_TOOLS = [
     },
   ),
   tool(
+    "sandbox_set_timeout",
+    ["sandboxes:manage"],
+    ["sandboxes.setTimeout"],
+    retryableInput(setSandboxTimeoutInput),
+    true,
+    "Set a running sandbox's lease: it ends `timeoutMs` from now (extend or shorten it; 0 means no lease timer where policy allows it). What happens at the end (kill or stop) is unchanged. Returns `operationId`, `state` and `sandboxId`; sandbox_get shows the new expiry.",
+    {
+      timeoutMs:
+        "New lease in milliseconds, counted from now, e.g. 3600000 for one hour. A value over the deployment, host or pool limit fails with `lease_exceeds_policy` and the allowed `maxTimeoutMs`.",
+    },
+  ),
+  tool(
+    "sandbox_start",
+    ["sandboxes:manage"],
+    ["sandboxes.reconnect"],
+    z.object({ id, timeoutMs: sandboxTimeoutSchema.optional(), ...key }).strict(),
+    true,
+    "Start a STOPPED sandbox again with its disk (like `wssp sandbox start`). Returns the start operation's receipt at once. Next call operation_get with the operationId until it succeeds, then sandbox_get or sandbox_wait_ready until the sandbox is READY.",
+    {
+      timeoutMs:
+        "New lease in milliseconds, counted from now; later starts reuse it. Omitted: the sandbox's remembered lease (from its create, a start or a renewal).",
+    },
+  ),
+  tool(
     "sandbox_tunnel_ports",
     ["sandboxes:tunnel"],
     ["sandboxes.tunnelPorts"],
-    z.object({
-      id,
-      add: updateTunnelPortsBodySchema.shape.add,
-      remove: updateTunnelPortsBodySchema.shape.remove,
-    }),
+    z
+      .object({
+        id,
+        add: updateTunnelPortsBodySchema.shape.add,
+        remove: updateTunnelPortsBodySchema.shape.remove,
+      })
+      .strict(),
     true,
-    "Add or remove a tunnel sandbox's declared preview-tunnel ports (for a dev server started on a new port). Removing an exposed port replaces the tunnel and ends its links. Exposing and links stay with the API.",
+    `Add or remove a tunnel sandbox's declared preview-tunnel ports (for a dev server started on a new port), like \`wssp sandbox ports set\`. Removing an exposed port replaces the tunnel and ends its links. Then sandbox_tunnel_expose the new port. ${tunnelOnce}`,
     {
       add: "Guest ports to declare, e.g. [5173].",
       remove: "Declared guest ports to remove.",
     },
+    false,
+  ),
+  tool(
+    "sandbox_tunnel_get",
+    ["sandboxes:tunnel"],
+    ["sandboxes.tunnelGet"],
+    z.object({ id }).strict(),
+    false,
+    "Get a tunnel sandbox's preview tunnel (like `wssp sandbox ports get`): its exposed ports, `state` (pending, connecting, connected, suspended, error or closed) and gated preview `urls`. A URL opens only with an access link, which a person mints (`wssp sandbox ports link` or the dashboard); MCP never mints one.",
+  ),
+  tool(
+    "sandbox_tunnel_expose",
+    ["sandboxes:tunnel"],
+    ["sandboxes.tunnelExpose"],
+    z.object({ id, ports: exposeTunnelBodySchema.shape.ports }).strict(),
+    true,
+    `Expose declared guest ports of a tunnel sandbox (created with \`network.tunnelPorts\`) through a preview tunnel, like \`wssp sandbox ports expose\`. Returns the tunnel; poll sandbox_tunnel_get until \`state\` is connected. Exposing the same ports again returns the tunnel unchanged (one in \`error\` is tried again). ${tunnelOnce}`,
+    { ports: "Declared ports to expose, e.g. [3000]. Omitted: every declared port." },
+    false,
+  ),
+  tool(
+    "sandbox_tunnel_close",
+    ["sandboxes:tunnel"],
+    ["sandboxes.tunnelClose"],
+    z.object({ id }).strict(),
+    true,
+    `Close a sandbox's preview tunnel (like \`wssp sandbox ports close\`): its URLs, links and browser sessions stop working; the sandbox keeps running. sandbox_tunnel_get shows \`closed\` and \`cleanup\` (done once nothing can reach it). Closing it again returns the closed tunnel, so a retry is harmless. ${tunnelOnce}`,
+    {},
+    false,
   ),
   tool(
     "operation_get",
@@ -306,6 +380,37 @@ export const MCP_TOOLS = [
     { operationId: "The command's `operationId` from command_run or command_start." },
   ),
   tool(
+    "process_list",
+    ["commands:read"],
+    ["processes.list", "operations.get", "operations.getCommandResult"],
+    retryableInput(listProcessesInput.strict()).safeExtend({
+      operationId: id.optional(),
+      waitMs: wait,
+    }),
+    true,
+    "List the commands running in a sandbox (like `wssp sandbox ps`): each item has its `process` (pass it unchanged to process_signal), `operationId` (for command_output), command line, cwd and start time. With operations:read it waits up to waitMs and returns the page; without it, it returns the operation receipt. To continue a pending listing, repeat the call with its `operationId`.",
+    {
+      limit: "Most processes per page.",
+      cursor: "`nextCursor` from the previous page of this listing; omit for the first page.",
+      operationId: "Continue an earlier listing instead of starting a new one.",
+    },
+  ),
+  tool(
+    "process_signal",
+    ["commands:execute", "operations:cancel"],
+    ["processes.signal", "operations.get", "operations.getSignalResult"],
+    z
+      .object({ process: processRefSchema, signal: processSignalSchema, waitMs: wait, ...key })
+      .strict(),
+    true,
+    "Send a signal to a running command's process group in a sandbox. Pass the `process` object of an item from process_list unchanged. With operations:read it waits up to waitMs for the delivery result (SIGTERM, SIGINT, SIGHUP); SIGKILL cancels the command like command_cancel and returns its cancel receipt. process_list or command_output then shows when the command has ended.",
+    {
+      process:
+        "The `process` object of a process_list item, unchanged: {sandboxId, generation, processId, attempt, pid}.",
+      signal: "SIGTERM (ask to stop), SIGINT (like Ctrl-C), SIGHUP or SIGKILL (stop at once).",
+    },
+  ),
+  tool(
     "file_read",
     ["files:read"],
     ["files.read", "operations.get", "operations.downloadFile"],
@@ -358,6 +463,52 @@ export const MCP_TOOLS = [
     {
       path: "Absolute file path inside the VM.",
       content: "The complete file content as UTF-8 text.",
+    },
+  ),
+  tool(
+    "file_stat",
+    ["files:read"],
+    ["files.stat", "operations.get", "operations.getFileResult"],
+    retryableInput(statPathInput.strict()).safeExtend({ operationId: id.optional(), waitMs: wait }),
+    true,
+    `Get one entry's details (type, size, mode, owner) in a sandbox's VM (like \`wssp sandbox files stat\`). ${fileResultWait} To continue a pending stat, repeat the call with its \`operationId\`.`,
+    {
+      path: "Absolute path inside the VM.",
+      operationId: "Continue an earlier stat of the same path instead of starting a new one.",
+    },
+  ),
+  tool(
+    "file_mkdir",
+    ["files:write"],
+    ["files.mkdir", "operations.get", "operations.getFileMutationResult"],
+    retryableInput(mkdirInput.strict()).safeExtend({ waitMs: wait }),
+    true,
+    `Create a directory, and any missing parents, in a sandbox's VM (like \`wssp sandbox files mkdir\`). ${fileResultWait}`,
+    { path: entryPath },
+  ),
+  tool(
+    "file_remove",
+    ["files:write"],
+    ["files.remove", "operations.get", "operations.getFileMutationResult"],
+    retryableInput(removePathInput.strict()).safeExtend({ waitMs: wait }),
+    true,
+    `Delete a file, or a directory with \`recursive: true\`, in a sandbox's VM (like \`wssp sandbox files rm\`). ${fileResultWait}`,
+    {
+      path: entryPath,
+      recursive:
+        "true deletes a directory and everything in it; omitted: only a file or an empty directory.",
+    },
+  ),
+  tool(
+    "file_move",
+    ["files:write"],
+    ["files.move", "operations.get", "operations.getRenameResult"],
+    retryableInput(movePathInput.strict()).safeExtend({ waitMs: wait }),
+    true,
+    `Move or rename a file or directory in a sandbox's VM (like \`wssp sandbox files mv\`). ${fileResultWait} The result needs files:read too.`,
+    {
+      path: `Source: ${entryPath}`,
+      destPath: "Destination: absolute path inside the VM (not `/`).",
     },
   ),
   tool(
@@ -626,6 +777,73 @@ export const MCP_TOOLS = [
     { confirm: 'Must be exactly "RETIRE".' },
   ),
 ] as const;
+const stream =
+  "needs a long-lived bidirectional stream (shell, ssh, port forward, process attach); MCP never holds `sandboxes:connect` (decision 11-18)";
+const notCli = "not part of the CLI's sandbox surface";
+const links =
+  "preview-tunnel access links are bearer secrets kept person-only: a minted link would land in the agent's transcript and its model provider's logs (docs/guide/tunnels.md)";
+const webhooks = `webhook endpoints and their signing secrets; ${notCli}`;
+const vault = `CLI-login vault (write-only login values, set up by a person); ${notCli}`;
+/**
+ * Every credential service action no tool reaches, with the reason (generated
+ * into docs/mcp-tool-coverage.md). A contract test keeps this list exactly the
+ * complement of the tools' actions.
+ */
+export const MCP_EXCLUDED_ACTIONS = {
+  "capabilities.get": "credential self-inspection; an MCP client sees its grant as the tool list",
+  "key.get": "key self-management (the calling credential); person-only",
+  "key.revokeSelf": "key self-management (the calling credential); person-only",
+  "hostCommands.writeStdin": `streaming stdin to a running host command; ${notCli}`,
+  "hosts.storagePools": notCli,
+  "pools.capacity": notCli,
+  "templates.create":
+    "the SDK-key registration route; agents register templates with template_create (`templates.registerFromAgent`)",
+  "templates.availability": notCli,
+  "templates.append": notCli,
+  "templates.associate": notCli,
+  "templates.build": notCli,
+  "sandboxes.probe": notCli,
+  "sandboxes.update": `rename and offload policy; ${notCli}`,
+  "sandboxes.capture": `template capture; ${notCli}`,
+  "sandboxes.capabilities": notCli,
+  "sandboxes.connect": stream,
+  "sandboxes.tunnelLink": links,
+  "sandboxes.tunnelLinkRevoke": links,
+  "processes.connect": stream,
+  "webhooks.list": webhooks,
+  "webhooks.get": webhooks,
+  "webhooks.create": webhooks,
+  "webhooks.update": webhooks,
+  "webhooks.delete": webhooks,
+  "webhooks.rotateSecret": webhooks,
+  "webhooks.test": webhooks,
+  "webhooks.listDeliveries": webhooks,
+  "webhooks.getDelivery": webhooks,
+  "webhooks.redeliver": webhooks,
+  "credentialDefinitions.list": vault,
+  "credentialDefinitions.get": vault,
+  "credentialDefinitions.create": vault,
+  "credentialDefinitions.archive": vault,
+  "credentials.list": vault,
+  "credentials.get": vault,
+  "credentials.create": vault,
+  "credentials.update": vault,
+  "credentials.delete": vault,
+  "credentials.events": vault,
+  "credentialAccounts.list": vault,
+  "credentialAccounts.create": vault,
+  "credentialAccounts.update": vault,
+  "credentialAccounts.delete": vault,
+  "credentialInstances.list": vault,
+  "credentialInstances.create": vault,
+  "credentialInstances.update": vault,
+  "credentialInstances.delete": vault,
+  "credentialInstances.writeValue": vault,
+  "sandboxCredentials.attach": vault,
+  "sandboxCredentials.free": vault,
+  "credentialInstances.listLeases": vault,
+  "credentialInstances.forceRelease": vault,
+} as const satisfies Partial<Record<ServiceAction, string>>;
 /** The description of each input property of a tool, for its JSON schema. */
 export function mcpParamDescription(
   tool: { params: Readonly<Record<string, string>> },

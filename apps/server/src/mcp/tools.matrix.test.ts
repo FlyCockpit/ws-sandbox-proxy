@@ -67,6 +67,12 @@ const input = {
   label: "Matrix",
   imageRef: "debian-12",
   enabled: true,
+  destPath: "/workspace/moved",
+  process: { sandboxId: "sandbox", generation: 1, processId: "process", attempt: 1, pid: 42 },
+  signal: "SIGTERM",
+  timeoutMs: 600_000,
+  port: 3000,
+  linkId: "al_matrix",
 };
 const confirm: Record<string, string> = { pool_delete: "DELETE", template_retire: "RETIRE" };
 /** Host-or-pool targets are exclusive: these tools take the host fixture only. */
