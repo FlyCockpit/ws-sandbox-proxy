@@ -117,7 +117,7 @@ describe("install.sh rendering", () => {
     expect(release).toMatch(/attestations: write/);
     // The workflow is hand-maintained: dist refuses to plan or build without --allow-dirty.
     const distCalls = release.match(/^\s*dist (?:host|build) .*$/gm) ?? [];
-    expect(distCalls.length).toBe(4);
+    expect(distCalls.length).toBe(5);
     for (const call of distCalls) expect(call).toContain("--allow-dirty");
     // Cargo-dist emits absolute upload paths; handle both absolute and relative paths, fail on missing/empty, and require if-no-files-found: error on every upload step.
     expect(release).not.toContain("sed 's#^#apps/cli/#'");
@@ -145,12 +145,367 @@ describe("install.sh rendering", () => {
         /^\s*- (?:name: [^\n]+\n\s+)?uses: actions\/upload-artifact@[0-9a-f]{40}[^\n]*\n([\s\S]*?)(?=^\s*- |^ {2}[a-z0-9-]+:|(?![\s\S]))/gm,
       ),
     ];
-    expect(uploadBlocks.length).toBeGreaterThanOrEqual(6);
+    expect(uploadBlocks.length).toBeGreaterThanOrEqual(7);
     for (const [, block] of uploadBlocks) {
       expect(block).toContain("if-no-files-found: error");
     }
     const check = readFileSync(join(repoRoot, "scripts/release/check-cli-artifacts.sh"), "utf8");
     for (const target of CLI_RELEASE_TARGETS) expect(check).toContain(target);
+  });
+
+  it("supports a no-publish dry_run mode with least-privilege scoping", () => {
+    const release = readFileSync(join(repoRoot, ".github/workflows/release.yml"), "utf8");
+    const header = release.slice(0, release.indexOf("\njobs:\n"));
+    expect(header).toMatch(
+      /dry_run:\n(?:\s+description: .+\n)\s+required: false\n\s+default: false\n\s+type: boolean/,
+    );
+
+    const parsePermissions = (yamlBlock: string, keyIndent: number): Record<string, string> => {
+      const lines = yamlBlock.split("\n");
+      const keyPattern = new RegExp(`^ {${keyIndent}}["']?permissions["']?:([ \\t]*[^\\n#]*)`);
+      const validAccess = new Set(["read", "write", "none"]);
+      const matchingIndices = lines
+        .map((line, i) => (keyPattern.test(line) ? i : -1))
+        .filter((i) => i !== -1);
+      if (matchingIndices.length === 0) return {};
+      if (matchingIndices.length > 1) {
+        throw new Error(`Duplicate permissions blocks at indent ${keyIndent}`);
+      }
+      const idx = matchingIndices[0] ?? 0;
+      const inline = (lines[idx]?.match(keyPattern)?.[1] ?? "").trim();
+      if (inline) {
+        if (inline.startsWith("{") && inline.endsWith("}")) {
+          const inner = inline.slice(1, -1).trim();
+          if (!inner) return {};
+          const perms: Record<string, string> = {};
+          for (const part of inner.split(",")) {
+            const entry = part.trim().match(/^["']?([a-z-]+)["']?\s*:\s*["']?([^"'\s,]+)["']?$/);
+            if (!entry?.[1] || !entry[2] || !validAccess.has(entry[2])) {
+              throw new Error(`Unsupported permissions flow entry: ${part}`);
+            }
+            perms[entry[1]] = entry[2];
+          }
+          return perms;
+        }
+        const scalar = inline.replace(/^["']|["']$/g, "");
+        if (scalar !== "read-all" && scalar !== "write-all") {
+          throw new Error(`Unsupported permissions scalar: ${inline}`);
+        }
+        return { "*": scalar };
+      }
+      const perms: Record<string, string> = {};
+      for (let i = idx + 1; i < lines.length; i++) {
+        const rawLine = lines[i] ?? "";
+        const trimmed = rawLine.trim();
+        if (!trimmed || trimmed.startsWith("#")) continue;
+        const indent = rawLine.length - rawLine.trimStart().length;
+        if (indent <= keyIndent) break;
+        const entry = trimmed.match(/^["']?([a-z-]+)["']?:\s*["']?([^"'\s#]+)["']?(?:\s+#.*)?$/);
+        if (!entry?.[1] || !entry[2] || !validAccess.has(entry[2])) {
+          throw new Error(`Unsupported permissions line: ${rawLine}`);
+        }
+        perms[entry[1]] = entry[2];
+      }
+      if (Object.keys(perms).length === 0) {
+        throw new Error(`Empty or malformed permissions block at indent ${keyIndent}`);
+      }
+      return perms;
+    };
+
+    const hasWritePermission = (perms: Record<string, string>): boolean =>
+      Object.values(perms).some((v) => v === "write" || v === "write-all");
+
+    expect(
+      hasWritePermission(
+        parsePermissions("    permissions:\n      contents: read\n\n      packages: write\n", 4),
+      ),
+    ).toBe(true);
+    expect(
+      hasWritePermission(parsePermissions('    permissions:\n      "contents": "write"\n', 4)),
+    ).toBe(true);
+    expect(
+      hasWritePermission(
+        parsePermissions("    permissions: {contents: read, packages: write}\n", 4),
+      ),
+    ).toBe(true);
+    expect(hasWritePermission(parsePermissions("    permissions: write-all\n", 4))).toBe(true);
+    expect(() => parsePermissions("    permissions: invalid\n", 4)).toThrow();
+
+    const extractJobIf = (jobBody: string): string => {
+      const folded = jobBody.match(/^ {4}if:\s*>-?\n((?: {6}[^\n]+\n?)+)/m);
+      if (folded?.[1]) return folded[1].replace(/\s+/g, " ").trim();
+      const inline = jobBody.match(/^ {4}if:\s*([^\n]+)/m);
+      const raw = inline?.[1]?.trim() ?? "";
+      return raw.replace(/^\$\{\{\s*([\s\S]*?)\s*\}\}$/, "$1");
+    };
+
+    const evalJobIf = (
+      expr: string,
+      ctx: { dryRun: boolean; cancelled?: boolean; needs: Record<string, string> },
+    ): boolean => {
+      const tokens =
+        expr.match(/&&|\|\||==|!=|[!()]|'[^']*'|[A-Za-z_][A-Za-z0-9_.-]*(?:\(\))?/g) ?? [];
+      expect(tokens.join("").replace(/\s+/g, ""), `unparsed tokens in: ${expr}`).toBe(
+        expr.replace(/\s+/g, ""),
+      );
+      let pos = 0;
+      const peek = () => tokens[pos];
+      const next = () => tokens[pos++];
+
+      const parseOr = (): unknown => {
+        let left = parseAnd();
+        while (peek() === "||") {
+          next();
+          const right = parseAnd();
+          left = Boolean(left) || Boolean(right);
+        }
+        return left;
+      };
+      const parseAnd = (): unknown => {
+        let left = parseEq();
+        while (peek() === "&&") {
+          next();
+          const right = parseEq();
+          left = Boolean(left) && Boolean(right);
+        }
+        return left;
+      };
+      const parseEq = (): unknown => {
+        let left = parseUnary();
+        while (peek() === "==" || peek() === "!=") {
+          const op = next();
+          const right = parseUnary();
+          left = op === "==" ? left === right : left !== right;
+        }
+        return left;
+      };
+      const parseUnary = (): unknown => {
+        if (peek() === "!") {
+          next();
+          return !parseUnary();
+        }
+        if (peek() === "(") {
+          next();
+          const value = parseOr();
+          expect(next()).toBe(")");
+          return value;
+        }
+        const tok = next();
+        if (!tok) throw new Error(`Unexpected end of expression: ${expr}`);
+        if (tok.startsWith("'") && tok.endsWith("'")) return tok.slice(1, -1);
+        if (tok === "true") return true;
+        if (tok === "false") return false;
+        if (tok === "cancelled()") return Boolean(ctx.cancelled);
+        if (tok === "inputs.dry_run") return ctx.dryRun;
+        const needMatch = tok.match(/^needs\.([a-z0-9-]+)\.result$/);
+        if (needMatch?.[1]) return ctx.needs[needMatch[1]] ?? "skipped";
+        throw new Error(`Unsupported token '${tok}' in expression: ${expr}`);
+      };
+
+      const result = Boolean(parseOr());
+      expect(pos, `trailing tokens in: ${expr}`).toBe(tokens.length);
+      return result;
+    };
+
+    const topPerms = parsePermissions(header, 0);
+    expect(topPerms).toEqual({ contents: "read" });
+    expect(hasWritePermission(topPerms)).toBe(false);
+
+    const jobsSection = release.slice(release.indexOf("\njobs:\n") + "\njobs:\n".length);
+    const jobs = new Map<string, string>();
+    for (const match of jobsSection.matchAll(
+      /^ {2}([a-z0-9-]+):\n([\s\S]*?)(?=^ {2}[a-z0-9-]+:|(?![\s\S]))/gm,
+    )) {
+      const [, name, body] = match;
+      if (name && body) jobs.set(name, body);
+    }
+
+    const publishJobs = ["build-containers", "publish-containers", "publish-cli-release"];
+    const writePermissionJobs = [...jobs.entries()]
+      .filter(([, body]) => hasWritePermission(parsePermissions(body, 4)))
+      .map(([name]) => name)
+      .sort();
+    expect(writePermissionJobs).toEqual([...publishJobs].sort());
+
+    const allSuccess: Record<string, string> = Object.fromEntries(
+      [...jobs.keys()].map((name) => [name, "success"]),
+    );
+
+    for (const jobName of publishJobs) {
+      const body = jobs.get(jobName);
+      expect(body, `${jobName} job`).toBeDefined();
+      const ifExpr = extractJobIf(body ?? "");
+      for (const cancelled of [false, true]) {
+        expect(
+          evalJobIf(ifExpr, { dryRun: true, cancelled, needs: allSuccess }),
+          `${jobName} dry_run=true cancelled=${cancelled} allSuccess`,
+        ).toBe(false);
+        for (const badState of ["failure", "skipped", "cancelled"] as const) {
+          const allBad = Object.fromEntries([...jobs.keys()].map((name) => [name, badState]));
+          expect(
+            evalJobIf(ifExpr, { dryRun: true, cancelled, needs: allBad }),
+            `${jobName} dry_run=true cancelled=${cancelled} all=${badState}`,
+          ).toBe(false);
+          for (const dep of jobs.keys()) {
+            expect(
+              evalJobIf(ifExpr, {
+                dryRun: true,
+                cancelled,
+                needs: { ...allSuccess, [dep]: badState },
+              }),
+              `${jobName} dry_run=true cancelled=${cancelled} ${dep}=${badState}`,
+            ).toBe(false);
+          }
+        }
+      }
+      expect(
+        evalJobIf(ifExpr, { dryRun: false, needs: allSuccess }),
+        `${jobName} dry_run=false`,
+      ).toBe(true);
+      expect(
+        evalJobIf(ifExpr, { dryRun: false, cancelled: true, needs: allSuccess }),
+        `${jobName} cancelled`,
+      ).toBe(false);
+      for (const badState of ["failure", "skipped"] as const) {
+        expect(
+          evalJobIf(ifExpr, {
+            dryRun: false,
+            needs: { ...allSuccess, validate: badState },
+          }),
+          `${jobName} validate=${badState}`,
+        ).toBe(false);
+      }
+    }
+
+    for (const [jobName, body] of jobs) {
+      if (publishJobs.includes(jobName)) continue;
+      expect(hasWritePermission(parsePermissions(body, 4)), `${jobName} write perms`).toBe(false);
+      expect(body, `${jobName} must not log in to GHCR`).not.toContain("docker login");
+      expect(body, `${jobName} must not push images`).not.toMatch(/push=true|push:\s*true/);
+      expect(body, `${jobName} must not create manifests`).not.toContain("imagetools create");
+      expect(body, `${jobName} must not attest`).not.toContain("actions/attest");
+      expect(body, `${jobName} must not create releases`).not.toContain("gh release create");
+      expect(body, `${jobName} must not push git tags`).not.toContain("git push");
+    }
+
+    const dryContainers = jobs.get("build-containers-dry-run") ?? "";
+    expect(dryContainers).not.toBe("");
+    const dryContainersIf = extractJobIf(dryContainers);
+    expect(evalJobIf(dryContainersIf, { dryRun: false, needs: allSuccess })).toBe(false);
+    expect(evalJobIf(dryContainersIf, { dryRun: true, needs: allSuccess })).toBe(true);
+    expect(evalJobIf(dryContainersIf, { dryRun: true, cancelled: true, needs: allSuccess })).toBe(
+      false,
+    );
+    expect(
+      evalJobIf(dryContainersIf, {
+        dryRun: true,
+        needs: { ...allSuccess, "release-preflight": "failure" },
+      }),
+    ).toBe(false);
+    expect(parsePermissions(dryContainers, 4)).toEqual({ contents: "read" });
+    expect(dryContainers).toContain("push: false");
+    expect(dryContainers).toContain("load: true");
+    expect(dryContainers).toContain("cache-from:");
+    expect(dryContainers).not.toContain("cache-to:");
+    expect(dryContainers).toMatch(/platform: linux\/amd64[\s\S]*?runner: ubuntu-latest/);
+    expect(dryContainers).toMatch(/platform: linux\/arm64[\s\S]*?runner: ubuntu-24\.04-arm/);
+    expect(dryContainers).toContain("dockerfile: ./Dockerfile");
+    expect(dryContainers).toContain("dockerfile: ./Dockerfile.worker");
+    expect(dryContainers).toMatch(
+      /tags: wssp-dry-run-\$\{\{ matrix\.name \}\}-\$\{\{ matrix\.arch \}\}:\$\{\{ github\.sha \}\}/,
+    );
+    expect(dryContainers).toMatch(
+      /image-ref: wssp-dry-run-\$\{\{ matrix\.name \}\}-\$\{\{ matrix\.arch \}\}:\$\{\{ github\.sha \}\}/,
+    );
+
+    const dryCli = jobs.get("stage-cli-dry-run") ?? "";
+    expect(dryCli).not.toBe("");
+    const dryCliIf = extractJobIf(dryCli);
+    expect(evalJobIf(dryCliIf, { dryRun: false, needs: allSuccess })).toBe(false);
+    expect(evalJobIf(dryCliIf, { dryRun: true, needs: allSuccess })).toBe(true);
+    expect(evalJobIf(dryCliIf, { dryRun: true, cancelled: true, needs: allSuccess })).toBe(false);
+    expect(
+      evalJobIf(dryCliIf, {
+        dryRun: true,
+        needs: { ...allSuccess, "build-containers-dry-run": "failure" },
+      }),
+    ).toBe(false);
+    expect(parsePermissions(dryCli, 4)).toEqual({ contents: "read" });
+    expect(dryCli).not.toContain("GH_TOKEN");
+    expect(dryCli).toContain("--steps=check");
+    expect(dryCli).not.toContain("--steps=upload");
+    expect(dryCli).not.toContain("--steps=release");
+    expect(dryCli).toContain("sh scripts/release/check-cli-artifacts.sh apps/cli/artifacts");
+    expect(dryCli).toContain("apps/cli/artifacts/wssp-*.tar.xz");
+    expect(dryCli).toContain("apps/cli/artifacts/sha256.sum");
+    expect(dryCli).toContain("apps/cli/artifacts/dist-manifest.json");
+    expect(dryCli).toMatch(/retention-days:\s*7\b/);
+
+    for (const sharedCliJob of [
+      "plan-cli-release",
+      "build-cli-local-artifacts",
+      "build-cli-global-artifacts",
+    ]) {
+      const body = jobs.get(sharedCliJob) ?? "";
+      const uploads = [
+        ...body.matchAll(
+          /^\s*- (?:name: [^\n]+\n\s+)?uses: actions\/upload-artifact@[0-9a-f]{40}[^\n]*\n([\s\S]*?)(?=^\s*- |(?![\s\S]))/gm,
+        ),
+      ];
+      expect(uploads.length, `${sharedCliJob} upload steps`).toBeGreaterThan(0);
+      for (const [, block] of uploads) {
+        expect(block, `${sharedCliJob} dry-run retention`).toMatch(
+          /retention-days:\s*\$\{\{\s*inputs\.dry_run && 7 \|\| 0\s*\}\}/,
+        );
+      }
+    }
+
+    const summary = jobs.get("release-summary") ?? "";
+    expect(summary).not.toBe("");
+    const summaryIf = extractJobIf(summary);
+    const realOk = {
+      validate: "success",
+      "build-containers-dry-run": "skipped",
+      "stage-cli-dry-run": "skipped",
+      "publish-containers": "success",
+      "publish-cli-release": "success",
+    };
+    const dryOk = {
+      validate: "success",
+      "build-containers-dry-run": "success",
+      "stage-cli-dry-run": "success",
+      "publish-containers": "skipped",
+      "publish-cli-release": "skipped",
+    };
+    expect(evalJobIf(summaryIf, { dryRun: false, needs: realOk })).toBe(true);
+    expect(evalJobIf(summaryIf, { dryRun: false, cancelled: true, needs: realOk })).toBe(false);
+    expect(
+      evalJobIf(summaryIf, {
+        dryRun: false,
+        needs: { ...realOk, "publish-cli-release": "failure" },
+      }),
+    ).toBe(false);
+    expect(
+      evalJobIf(summaryIf, {
+        dryRun: false,
+        needs: { ...realOk, "build-containers-dry-run": "success" },
+      }),
+    ).toBe(false);
+    expect(evalJobIf(summaryIf, { dryRun: true, needs: dryOk })).toBe(true);
+    expect(evalJobIf(summaryIf, { dryRun: true, cancelled: true, needs: dryOk })).toBe(false);
+    expect(
+      evalJobIf(summaryIf, {
+        dryRun: true,
+        needs: { ...dryOk, "stage-cli-dry-run": "failure" },
+      }),
+    ).toBe(false);
+    expect(
+      evalJobIf(summaryIf, {
+        dryRun: true,
+        needs: { ...dryOk, "publish-containers": "success" },
+      }),
+    ).toBe(false);
+    expect(summary).toContain("DRY RUN");
   });
 
   it("gives the install command for https and plain-http (loopback) origins", () => {
