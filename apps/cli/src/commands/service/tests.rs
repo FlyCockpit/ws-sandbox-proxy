@@ -112,10 +112,12 @@ impl Fake {
     fn props(&self) -> String {
         let file = std::fs::read_to_string(&self.unit_path).ok();
         let loaded = (self.loaded || file.is_some()) && !self.hide_unit;
-        let binary = self
-            .drop_in_binary
-            .clone()
-            .or_else(|| file.as_deref().and_then(unit::exec_start_binary));
+        let binary = self.drop_in_binary.clone().or_else(|| {
+            let home = self.unit_path.ancestors().nth(4).unwrap();
+            file.as_deref()
+                .and_then(unit::exec_start_binary)
+                .map(|binary| binary.replace("%h", home.to_str().unwrap()))
+        });
         let mut text = format!(
             "LoadState={}\nActiveState={}\nSubState={}\nUnitFileState={}\nMainPID={}\nNRestarts=0\n",
             if !loaded {
@@ -152,7 +154,14 @@ impl Fake {
             ));
         }
         if self.drop_in_binary.is_some() {
-            text.push_str("DropInPaths=/home/u/.config/systemd/user/wssp-host.service.d/w2.conf\n");
+            text.push_str("DropInPaths=/home/u/.config/systemd/user/wssp-host.service.d/w2.conf");
+            for entry in std::fs::read_dir(self.unit_path.with_extension("service.d"))
+                .into_iter()
+                .flatten()
+            {
+                text.push_str(&format!(" {}", entry.unwrap().path().display()));
+            }
+            text.push('\n');
         }
         text
     }
@@ -277,6 +286,7 @@ fn setup() -> Setup {
         account: Account {
             uid: 1000,
             name: "alice".into(),
+            home: Some(home.clone()),
             unit_dir: home.join("config/systemd/user"),
         },
         binary,
@@ -611,7 +621,7 @@ fn drop_ins_are_left_alone_and_a_different_execstart_binary_is_reported() {
         report.warnings
     );
 
-    // The same binary with extra flags is no override.
+    // The same binary with extra flags is no override: info only.
     fake.drop_in_binary = Some(s.binary.to_str().unwrap().into());
     let report = ops::status(&mut fake, &s.account, Some(&s.binary));
     assert!(report.healthy, "{:?}", report.problems);
@@ -632,6 +642,248 @@ fn drop_ins_are_left_alone_and_a_different_execstart_binary_is_reported() {
         removed.kept_drop_ins
     );
     assert_eq!(std::fs::read_to_string(&drop_in).unwrap(), body);
+}
+
+/// A hand-made `%h` unit, running, with its binary in place.
+fn hand_made(s: &Setup) -> (Fake, PathBuf) {
+    let binary = s.account.home.as_ref().unwrap().join(".local/bin/wssp");
+    std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    std::fs::copy(&s.binary, &binary).unwrap();
+    std::fs::create_dir_all(&s.account.unit_dir).unwrap();
+    std::fs::write(s.account.unit_path(), unit::example()).unwrap();
+    let mut fake = Fake::new(s.account.unit_path());
+    fake.enabled = true;
+    fake.start();
+    (fake, binary)
+}
+
+fn write_drop_in(s: &Setup, body: &str) -> PathBuf {
+    let path = s.account.drop_in_dir().join("w2.conf");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+/// The warnings besides the hand-made one.
+fn other_warnings(report: &ops::StatusReport) -> Vec<&String> {
+    report
+        .warnings
+        .iter()
+        .filter(|w| !w.contains("hand-made"))
+        .collect()
+}
+
+#[test]
+fn a_specifier_unit_without_a_drop_in_is_no_override() {
+    let s = setup();
+    let (mut fake, binary) = hand_made(&s);
+    let report = ops::status(&mut fake, &s.account, Some(&binary));
+    assert!(report.healthy, "{:?}", report.problems);
+    assert!(other_warnings(&report).is_empty(), "{:?}", report.warnings);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert_eq!(report.unit_binary.as_deref(), Some(unit::EXAMPLE_BINARY));
+    assert_eq!(report.effective_binary.as_deref(), binary.to_str());
+
+    // Without a user manager the unit's own line is checked, expanded too.
+    fake.manager = false;
+    let report = ops::status(&mut fake, &s.account, Some(&binary));
+    assert!(report.binary_executable, "{:?}", report.problems);
+    assert_eq!(report.effective_binary.as_deref(), binary.to_str());
+}
+
+#[test]
+fn a_drop_in_with_the_same_binary_is_info_and_is_named() {
+    let s = setup();
+    let (mut fake, binary) = hand_made(&s);
+    let drop_in = write_drop_in(
+        &s,
+        "[Service]\nExecStart=\nExecStart=%h/.local/bin/wssp host run --runtime incus --max-concurrent-commands 128\n",
+    );
+    fake.drop_in_binary = binary.to_str().map(str::to_string);
+    let report = ops::status(&mut fake, &s.account, Some(&binary));
+    assert!(report.healthy, "{:?}", report.problems);
+    assert!(other_warnings(&report).is_empty(), "{:?}", report.warnings);
+    let [note] = report.notes.as_slice() else {
+        panic!("{:?}", report.notes)
+    };
+    assert!(
+        note.contains("same binary") && note.contains(drop_in.to_str().unwrap()),
+        "{note}"
+    );
+
+    // A drop-in that leaves ExecStart alone is not mentioned as setting it.
+    write_drop_in(&s, "[Service]\n# ExecStart=/x\nNice=5\n");
+    let report = ops::status(&mut fake, &s.account, Some(&binary));
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert!(other_warnings(&report).is_empty(), "{:?}", report.warnings);
+}
+
+#[test]
+fn a_drop_in_with_another_binary_is_a_warning_and_is_named() {
+    let s = setup();
+    let (mut fake, _) = hand_made(&s);
+    let drop_in = write_drop_in(
+        &s,
+        "[Service]\nExecStart=\nExecStart = /opt/other/wssp host run\n",
+    );
+    fake.drop_in_binary = Some("/opt/other/wssp".into());
+    let report = ops::status(&mut fake, &s.account, None);
+    let [warning] = other_warnings(&report)[..] else {
+        panic!("{:?}", report.warnings)
+    };
+    assert!(
+        warning.contains("drop-in overrides ExecStart")
+            && warning.contains("/opt/other/wssp")
+            && warning.contains(drop_in.to_str().unwrap()),
+        "{warning}"
+    );
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+
+    // No drop-in sets ExecStart: the manager runs an older unit text.
+    std::fs::remove_file(&drop_in).unwrap();
+    let report = ops::status(&mut fake, &s.account, None);
+    let [warning] = other_warnings(&report)[..] else {
+        panic!("{:?}", report.warnings)
+    };
+    assert!(
+        warning.contains("daemon-reload") && !warning.contains("drop-in overrides"),
+        "{warning}"
+    );
+}
+
+#[test]
+fn a_literal_absolute_unit_compares_paths() {
+    let s = setup();
+    let mut fake = Fake::new(s.account.unit_path());
+    install(&mut fake, &s, false).unwrap();
+    let report = ops::status(&mut fake, &s.account, Some(&s.binary));
+    assert!(report.warnings.is_empty() && report.notes.is_empty());
+
+    let drop_in = write_drop_in(&s, "[Service]\nExecStart=\nExecStart=…\n");
+    fake.drop_in_binary = s.binary.to_str().map(str::to_string);
+    let report = ops::status(&mut fake, &s.account, Some(&s.binary));
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert!(report.notes[0].contains(drop_in.to_str().unwrap()));
+
+    fake.drop_in_binary = Some("/opt/other/wssp".into());
+    let report = ops::status(&mut fake, &s.account, None);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("drop-in overrides ExecStart")),
+        "{:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn unit_binaries_expand_the_specifiers_systemd_would() {
+    let account = Account {
+        uid: 1000,
+        name: "alice".into(),
+        home: Some("/srv/homes/alice".into()),
+        unit_dir: "/unused".into(),
+    };
+    let expand = |text: &str| unit::expand_binary(text, &account);
+    assert_eq!(
+        expand("%h/.local/bin/wssp").as_deref(),
+        Some("/srv/homes/alice/.local/bin/wssp")
+    );
+    assert_eq!(
+        expand("/opt/%u/%U/a%%h").as_deref(),
+        Some("/opt/alice/1000/a%h")
+    );
+    assert_eq!(expand("/opt/wssp").as_deref(), Some("/opt/wssp"));
+    for unknown in ["%t/wssp", "/opt/wssp%", "wssp", "\"/opt\"/wssp"] {
+        assert_eq!(expand(unknown), None, "{unknown}");
+    }
+    let homeless = Account {
+        home: None,
+        ..account.clone()
+    };
+    assert_eq!(unit::expand_binary("%h/wssp", &homeless), None);
+}
+
+#[test]
+fn exec_start_is_read_from_the_service_section_and_unquoted() {
+    let binary = |line: &str| {
+        unit::exec_start_binary(&format!("[Unit]\nExecStart=/no\n[Service]\n{line}\n"))
+    };
+    for line in [
+        "ExecStart=\"%h/bin/wssp\" host run",
+        "ExecStart = '%h/bin/wssp' host run",
+        "ExecStart=-%h/bin/wssp host run",
+        "ExecStart=-\"%h/bin/wssp\"",
+    ] {
+        assert_eq!(binary(line).as_deref(), Some("%h/bin/wssp"), "{line}");
+    }
+    assert_eq!(binary("Nice=5"), None);
+    assert!(!unit::sets_exec_start(
+        "[X-Example]\nExecStart=/opt/other/wssp\n[Service]\nNice=5\n"
+    ));
+    assert!(unit::sets_exec_start("[Service]\nExecStart=\n"));
+}
+
+#[test]
+fn a_quoted_unit_binary_still_shows_a_real_override() {
+    let s = setup();
+    let (mut fake, _) = hand_made(&s);
+    std::fs::write(
+        s.account.unit_path(),
+        "[Service]\nExecStart=\"%h/.local/bin/wssp\" host run\n",
+    )
+    .unwrap();
+    write_drop_in(
+        &s,
+        "[Service]\nExecStart=\nExecStart=/opt/other/wssp host run\n",
+    );
+    fake.drop_in_binary = Some("/opt/other/wssp".into());
+    let report = ops::status(&mut fake, &s.account, None);
+    assert!(
+        other_warnings(&report)
+            .iter()
+            .any(|w| w.contains("drop-in overrides ExecStart")),
+        "{:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn a_unit_binary_that_cannot_be_expanded_is_info_not_a_warning() {
+    let s = setup();
+    let (mut fake, _) = hand_made(&s);
+    std::fs::write(
+        s.account.unit_path(),
+        "[Service]\nExecStart=%t/wssp host run\n",
+    )
+    .unwrap();
+    fake.drop_in_binary = s.binary.to_str().map(str::to_string);
+    let report = ops::status(&mut fake, &s.account, None);
+    assert!(other_warnings(&report).is_empty(), "{:?}", report.warnings);
+    assert!(
+        report.notes[0].contains("cannot be compared"),
+        "{:?}",
+        report.notes
+    );
+}
+
+#[test]
+fn the_account_home_comes_from_nss_then_home() {
+    let entry = |_: u32| Some(("alice".to_string(), PathBuf::from("/srv/alice")));
+    let same = |_: &str| Some(1000);
+    let clash = |_: &str| Some(2000);
+    let env = || Some(PathBuf::from("/home/env"));
+    let home = |by_name: &dyn Fn(&str) -> Option<u32>, env| {
+        super::account_home_with(1000, &entry, by_name, env)
+    };
+    assert_eq!(home(&same, env()), Some("/srv/alice".into()));
+    assert_eq!(home(&clash, env()), Some("/home/env".into()));
+    assert_eq!(home(&clash, Some("relative".into())), None);
+    assert_eq!(
+        super::account_home_with(1000, &|_| None, &same, env()),
+        Some("/home/env".into())
+    );
 }
 
 #[test]

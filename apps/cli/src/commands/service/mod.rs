@@ -165,6 +165,8 @@ pub struct Account {
     pub uid: u32,
     /// Name for printed commands and the private-group proof ([`account_name`]).
     pub name: String,
+    /// Home directory, `%h` in the unit ([`account_home`]).
+    pub home: Option<PathBuf>,
     /// `$XDG_CONFIG_HOME/systemd/user` (or `~/.config/systemd/user`).
     pub unit_dir: PathBuf,
 }
@@ -197,6 +199,7 @@ impl Account {
         Ok(Self {
             uid,
             name,
+            home: account_home(uid),
             unit_dir,
         })
     }
@@ -232,6 +235,36 @@ fn account_name_with(
         .chain(["USER", "LOGNAME"].iter().filter_map(|key| env(key)))
         .find(|name| by_name(name) == Some(uid))
         .unwrap_or_else(|| uid.to_string())
+}
+
+/// This uid's home: the NSS one under the same round trip as
+/// [`account_name`], else `$HOME`.
+fn account_home(uid: u32) -> Option<PathBuf> {
+    account_home_with(
+        uid,
+        &|uid| {
+            nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+                .ok()
+                .flatten()
+                .map(|user| (user.name, user.dir))
+        },
+        &|name| sandbox_runtime::guard::lookup_user_uid(name).ok().flatten(),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )
+}
+
+fn account_home_with(
+    uid: u32,
+    by_uid: &dyn Fn(u32) -> Option<(String, PathBuf)>,
+    by_name: &dyn Fn(&str) -> Option<u32>,
+    env_home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    by_uid(uid)
+        .filter(|(name, _)| by_name(name) == Some(uid))
+        .map(|(_, home)| home)
+        .into_iter()
+        .chain(env_home)
+        .find(|home| home.is_absolute())
 }
 
 /// The running binary, resolved and checked for use as `ExecStart`.

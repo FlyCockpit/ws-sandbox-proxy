@@ -874,7 +874,8 @@ wssp host service uninstall   # stop + disable, then remove the unit
 ```
 
 `status` checks that systemd can load the unit, the binary systemd actually runs (a drop-in can
-override `ExecStart`; it warns when that binary differs from the unit's),
+override `ExecStart`; it warns when that binary differs from the unit's, and
+notes a drop-in that only changes the arguments),
 that the binary is executable and reports this CLI's version, that the
 service is active and enabled, lingering, and the last exit. `uninstall`
 stops the service, confirms it stopped, disables it and only then removes

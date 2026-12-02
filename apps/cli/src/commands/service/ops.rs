@@ -662,7 +662,7 @@ pub struct StatusReport {
     pub unit_installed: bool,
     /// Written by `wssp host service install` (not a hand copy).
     pub generated: bool,
-    /// `ExecStart` binary in the unit file.
+    /// `ExecStart` binary in the unit file, as written (`%h` and the like kept).
     pub unit_binary: Option<String>,
     /// `ExecStart` binary systemd runs (a drop-in can override it).
     pub effective_binary: Option<String>,
@@ -679,6 +679,51 @@ pub struct StatusReport {
     pub linger: Linger,
     pub problems: Vec<String>,
     pub warnings: Vec<String>,
+    /// Neutral facts, such as a drop-in that only changes the arguments.
+    pub notes: Vec<String>,
+}
+
+/// Compares the binary systemd runs with the one the unit file names
+/// (`own`, specifiers expanded) and reports an override.
+fn report_override(
+    props: &Props,
+    effective: &str,
+    own: &str,
+    account: &Account,
+    warnings: &mut Vec<String>,
+    notes: &mut Vec<String>,
+) {
+    let setters: Vec<String> = props
+        .drop_ins()
+        .into_iter()
+        .filter(|path| std::fs::read_to_string(path).is_ok_and(|text| unit::sets_exec_start(&text)))
+        .collect();
+    let by = setters.join(", ");
+    match unit::expand_binary(own, account) {
+        Some(own) if Path::new(&own) == Path::new(effective) => {
+            if !setters.is_empty() {
+                notes.push(format!(
+                    "a drop-in sets ExecStart ({by}): same binary, its arguments replace the unit's"
+                ));
+            }
+        }
+        Some(own) if setters.is_empty() => warnings.push(format!(
+            "systemd runs `{effective}`, the unit file names `{own}`, and no readable drop-in \
+             sets ExecStart; if the unit file changed, run `systemctl --user daemon-reload`"
+        )),
+        Some(own) => warnings.push(format!(
+            "a drop-in overrides ExecStart: systemd runs `{effective}`, the unit names `{own}` \
+             ({by})"
+        )),
+        None => notes.push(format!(
+            "systemd runs `{effective}`; the unit names `{own}`, which cannot be compared{}",
+            if setters.is_empty() {
+                String::new()
+            } else {
+                format!(" (a drop-in sets ExecStart: {by})")
+            }
+        )),
+    }
 }
 
 pub fn status(sys: &mut dyn System, account: &Account, running_cli: Option<&Path>) -> StatusReport {
@@ -686,6 +731,7 @@ pub fn status(sys: &mut dyn System, account: &Account, running_cli: Option<&Path
     let file = std::fs::read_to_string(&path).ok();
     let mut problems = Vec::new();
     let mut warnings = Vec::new();
+    let mut notes = Vec::new();
     let (props, manager) = match show(sys) {
         Ok(props) => (props, true),
         Err(err) => {
@@ -699,9 +745,12 @@ pub fn status(sys: &mut dyn System, account: &Account, running_cli: Option<&Path
         .is_some_and(|text| text.starts_with(unit::GENERATED_MARK));
     let unit_binary = file.as_deref().and_then(unit::exec_start_binary);
     // What systemd runs; the file's own line only when systemd is unreachable.
-    let effective_binary = props
-        .exec_binary()
-        .or_else(|| (!manager).then(|| unit_binary.clone()).flatten());
+    let effective_binary = props.exec_binary().or_else(|| {
+        unit_binary
+            .as_deref()
+            .filter(|_| !manager)
+            .and_then(|own| unit::expand_binary(own, account))
+    });
     let mut binary_executable = false;
     let mut binary_version = None;
     if !unit_installed {
@@ -750,14 +799,8 @@ pub fn status(sys: &mut dyn System, account: &Account, running_cli: Option<&Path
             }
             _ => {}
         }
-        if let (Some(effective), Some(own)) = (&effective_binary, &unit_binary)
-            && effective != own
-        {
-            warnings.push(format!(
-                "a drop-in overrides ExecStart: systemd runs `{effective}`, the unit names `{own}` \
-                 ({})",
-                props.drop_ins().join(", ")
-            ));
+        if let (Some(effective), Some(own)) = (&effective_binary, &unit_binary) {
+            report_override(&props, effective, own, account, &mut warnings, &mut notes);
         }
         if let Some(binary) = &effective_binary {
             match check_executable(Path::new(binary)) {
@@ -846,6 +889,7 @@ pub fn status(sys: &mut dyn System, account: &Account, running_cli: Option<&Path
         linger,
         problems,
         warnings,
+        notes,
     }
 }
 
@@ -898,6 +942,9 @@ pub fn run_status(
         ))?;
         if !report.drop_ins.is_empty() {
             output::line(format!("drop-ins:  {}", report.drop_ins.join(", ")))?;
+        }
+        for note in &report.notes {
+            output::line(format!("info: {note}"))?;
         }
         for warning in &report.warnings {
             output::line(format!("warning: {warning}"))?;

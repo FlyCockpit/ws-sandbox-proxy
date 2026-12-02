@@ -6,6 +6,8 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 
+use super::Account;
+
 /// The unit's name in the user manager.
 pub const UNIT_NAME: &str = "wssp-host.service";
 
@@ -155,14 +157,66 @@ pub fn plain_path(path: &Path) -> Result<String> {
     Ok(text.to_string())
 }
 
-/// `ExecStart=` binary of a unit file's text (the first one).
+/// Values of the `[Service]` section's `ExecStart=` lines in a unit or
+/// drop-in file's text.
+fn exec_starts(unit: &str) -> impl Iterator<Item = &str> {
+    let mut in_service = false;
+    unit.lines().map(str::trim).filter_map(move |line| {
+        if line.starts_with('[') {
+            in_service = line == "[Service]";
+        }
+        let (key, value) = line.split_once('=')?;
+        (in_service && key.trim_end() == "ExecStart").then(|| value.trim_start())
+    })
+}
+
+/// Whether a drop-in's text sets (or clears) `ExecStart=`.
+pub fn sets_exec_start(drop_in: &str) -> bool {
+    exec_starts(drop_in).next().is_some()
+}
+
+/// `ExecStart=` binary of a unit file's text (the first one), as written:
+/// [`expand_binary`] turns it into the path systemd runs.
 pub fn exec_start_binary(unit: &str) -> Option<String> {
-    unit.lines()
-        .find_map(|line| line.trim().strip_prefix("ExecStart="))
-        .and_then(|rest| {
-            rest.trim_start_matches(['-', '@', '+', '!', ':'])
-                .split_whitespace()
-                .next()
-        })
+    exec_starts(unit)
+        .next()
+        .and_then(|rest| first_word(rest.trim_start_matches(['-', '@', '+', '!', ':'])))
         .map(str::to_string)
+}
+
+/// The first word of a command line; one wholly in quotes loses them.
+fn first_word(text: &str) -> Option<&str> {
+    for quote in ['"', '\''] {
+        if let Some((word, rest)) = text
+            .strip_prefix(quote)
+            .and_then(|rest| rest.split_once(quote))
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            return Some(word);
+        }
+    }
+    text.split_whitespace().next()
+}
+
+/// The absolute path of an `ExecStart=` binary after the systemd specifiers
+/// `%h`, `%u`, `%U` and `%%`. `None` when that cannot be told: another
+/// specifier, an unknown home, or not a plain absolute path (a bare name
+/// systemd searches for, escapes or partial quoting).
+pub fn expand_binary(text: &str, account: &Account) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            'h' => out.push_str(account.home.as_ref()?.to_str()?),
+            'u' => out.push_str(&account.name),
+            'U' => out.push_str(&account.uid.to_string()),
+            '%' => out.push('%'),
+            _ => return None,
+        }
+    }
+    (Path::new(&out).is_absolute() && !out.contains(['"', '\'', '\\'])).then_some(out)
 }
