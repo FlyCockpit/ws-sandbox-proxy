@@ -109,7 +109,8 @@ check a real page, since small health responses may not be compressed.
 
 ## Deploy workflow
 
-Generate the Compose topology, inject platform secrets and deploy the immutable
+Run the published images with [docker-compose.selfhost.yml](operations/self-hosting.md),
+or generate the Dokploy Compose topology, inject platform secrets and deploy the immutable
 release. The server migrates on startup; workers wait. Alternatively run the app
 image's `migrate` command once and configure both runtime roles as followers.
 Never bypass admission to make an old release start.

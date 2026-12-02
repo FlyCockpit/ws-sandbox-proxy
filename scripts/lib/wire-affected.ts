@@ -126,6 +126,7 @@ export const ROOT_SKIP_PATHS = [
   "docker-compose.agent.yml",
   "docker-compose.dev.yml",
   "docker-compose.podman-rootless.yml",
+  "docker-compose.selfhost.yml",
   "doctor.config.jsonc",
   "knip.jsonc",
   "lefthook.yml",

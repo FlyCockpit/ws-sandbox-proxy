@@ -1,18 +1,21 @@
 # Deployment
 
-Dokploy on a VPS is the documented target. The image, env, and migration startup
-contract live in [docs/infra.md](../infra.md). This page is the operator
-walkthrough.
+This page is the Dokploy walkthrough, which builds from Git. To run the published
+images with plain Docker Compose, see [self-hosting](./self-hosting.md). The image, env, and migration startup
+contract live in [docs/infra.md](../infra.md).
 
 ## Blessed Compose path
 
 ```sh
-pnpm dokploy:config --environment production --git-ref <immutable-tag> --url https://sandbox.example.com --project wssp --proxy-network dokploy-network
+git fetch origin tag vX.Y.Z
+pnpm dokploy:config --environment production --git-ref vX.Y.Z --url https://sandbox.example.com --project wssp --proxy-network dokploy-network
 ```
 
 Paste the generated Compose file into Dokploy (Compose). Every image builds
-from the pinned Git context `<repository URL>#<git-ref>` (production: the
-immutable `release/<sha>` tag), so the pasted Compose needs no source tree: the
+from a pinned Git context, `<repository URL>#<commit>` for a release tag: the
+generator looks the `vX.Y.Z` tag up in this checkout and pins its commit, so a
+moved tag changes nothing. A `release/<full-commit-sha>` tag of your own works
+too, for a commit that is not a release. Either way the pasted Compose needs no source tree: the
 Dokploy server's Docker fetches the ref itself on each deploy. The URL defaults
 to the checkout's `origin` remote; pass `--git-url <URL>` for another
 (https://, ssh:// or `git@host:owner/repo.git`). It must be fetchable by Docker
@@ -22,7 +25,7 @@ URL, because the file is stored in Dokploy. `--git-url local` writes
 `context: .`, only for plain `docker compose` in a checkout. The checklist's
 `compose.buildContext` repeats the choice. The build's commit comes only from
 `BUILD_VERSION` (the image never reads `.git`, which `.dockerignore` excludes):
-production defaults it to the tag's SHA; for development set `BUILD_VERSION` to
+production defaults it to that commit; for development set `BUILD_VERSION` to
 the deployed `main` SHA in Dokploy's environment, or `/ready` reports no commit.
 No public IP (a home server)? Put a Cloudflare Tunnel in front instead:
 [Home server behind a Cloudflare Tunnel](#home-server-behind-a-cloudflare-tunnel).
@@ -394,11 +397,11 @@ Pick one of two topologies. The hop count differs between them:
 ### Tunnel to the server
 
 Generate the Compose with your tunnel hostname and a network of its own for
-`cloudflared` (production: an immutable `release/<sha>` tag, as above):
+`cloudflared` (production: a `vX.Y.Z` release tag, as above):
 
 ```sh
 docker network create wssp-edge
-pnpm dokploy:config --environment production --git-ref <immutable-tag> --url https://sandbox.example.com --project wssp --proxy-network wssp-edge
+pnpm dokploy:config --environment production --git-ref vX.Y.Z --url https://sandbox.example.com --project wssp --proxy-network wssp-edge
 ```
 
 Start it with `docker compose -f docker-compose.dokploy.yml up -d` and the

@@ -1,0 +1,168 @@
+# Self-host WS Sandbox Proxy from the published, attested release images: server,
+# worker, PostgreSQL 18, Valkey 9 and Caddy (automatic HTTPS) on one machine.
+#
+# Setup: docs/operations/self-hosting.md. In short, put the values in a `.env`
+# file beside this one, then:
+#   docker compose -f docker-compose.selfhost.yml up -d
+#
+# Nothing here is built and there are no secrets: every required value comes from
+# `.env`, and Compose refuses to start while one is missing. Secrets go into
+# connection URLs, so use hex (`openssl rand -hex 32`).
+#
+# Only Caddy publishes ports. The server trusts exactly one proxy
+# (TRUST_PROXY_HOPS=1), so never publish its port: a caller that reaches it
+# directly could choose its own rate-limit key.
+name: wssp
+
+x-images:
+  app: &app ghcr.io/flycockpit/ws-sandbox-proxy:${WSSP_VERSION:?set the release to run, for example v1.0.1}
+  worker: &worker ghcr.io/flycockpit/ws-sandbox-proxy-worker:${WSSP_VERSION:?set the release to run, for example v1.0.1}
+
+x-database: &database
+  DATABASE_URL: postgresql://wssp:${POSTGRES_PASSWORD:?set it to the output of openssl rand -hex 32}@postgres:5432/wssp
+  REDIS_URL: redis://:${REDIS_PASSWORD:?set it to the output of openssl rand -hex 32}@redis:6379
+
+# Read by the server and the worker; both must get the same values.
+x-shared: &shared
+  NODE_ENV: production
+  DATA_ENCRYPTION_KEY: ${DATA_ENCRYPTION_KEY:?set it to the output of openssl rand -hex 32 and keep it for good}
+  SMTP_HOST: ${SMTP_HOST:-}
+  SMTP_PORT: ${SMTP_PORT:-587}
+  SMTP_USER: ${SMTP_USER:-}
+  SMTP_PASS: ${SMTP_PASS:-}
+  SMTP_FROM: ${SMTP_FROM:-}
+
+services:
+  caddy:
+    image: docker.io/library/caddy:2.11.9@sha256:e40b94d0a43b5ff69cb20568d73f10c70703df7b0ffc2298eb3d723cdc9d0bd1
+    restart: unless-stopped
+    depends_on:
+      server:
+        condition: service_started
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+
+  server:
+    image: *app
+    restart: unless-stopped
+    stop_grace_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      <<: [*database, *shared]
+      BETTER_AUTH_URL: https://${WSSP_DOMAIN:?set the public host name, for example sandbox.example.com}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?set it to the output of openssl rand -hex 32}
+      SANDBOX_REQUEST_HMAC_SECRET: ${SANDBOX_REQUEST_HMAC_SECRET:?set it to the output of openssl rand -hex 32 and keep it for good}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+      SETUP_KEY: ${SETUP_KEY:-}
+      TRUST_PROXY_HOPS: "1"
+      WORKER_MODE: external
+      MIGRATE_ON_START: "true"
+      BACKUP_ENABLED: ${BACKUP_ENABLED:-false}
+    volumes:
+      - server-data:/app/.data
+      - backups:/backups
+
+  worker:
+    image: *worker
+    restart: unless-stopped
+    stop_grace_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      <<: [*database, *shared]
+      MIGRATE_ON_START: "false"
+
+  # Daily dumps into the backups volume: set BACKUP_ENABLED=true and
+  # COMPOSE_PROFILES=backup in `.env`.
+  backup:
+    image: *app
+    profiles: [backup]
+    command: backup-schedule
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *database
+      BACKUP_ENABLED: ${BACKUP_ENABLED:-false}
+      BACKUP_SCHEDULE: daily
+    volumes:
+      - backups:/backups
+    # A scheduler has no HTTP listener, so it does not inherit the server probe.
+    healthcheck:
+      test: ["CMD", "node", "/app/scripts/backup/schedule.mjs", "health"]
+      interval: 5m
+      timeout: 30s
+      retries: 1
+      start_period: 10m
+
+  postgres:
+    image: docker.io/library/postgres:18.6-trixie@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: wssp
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it to the output of openssl rand -hex 32}
+      POSTGRES_DB: wssp
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U wssp -d wssp"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  redis:
+    image: docker.io/valkey/valkey:9.1.3-alpine@sha256:bf09d58e96d6b4524a15396b65b242bbe18beebbcc15a04d8ee75ddac62fae0b
+    restart: unless-stopped
+    command:
+      - valkey-server
+      - --appendonly
+      - "yes"
+      - --maxmemory-policy
+      - noeviction
+      - --requirepass
+      - ${REDIS_PASSWORD:?set it to the output of openssl rand -hex 32}
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set it to the output of openssl rand -hex 32}
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", 'valkey-cli --no-auth-warning -a "$$REDIS_PASSWORD" ping']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+configs:
+  # Operation content downloads are never compressed: they keep their
+  # Content-Length and byte ranges.
+  caddyfile:
+    content: |
+      ${WSSP_DOMAIN:?set the public host name, for example sandbox.example.com} {
+        @compressible not path_regexp ^/(v1|api/dashboard)/operations/[^/]+/content$$
+        encode @compressible zstd gzip
+        reverse_proxy server:3000
+      }
+
+volumes:
+  postgres-data:
+  redis-data:
+  server-data:
+  backups:
+  caddy-data:
+  caddy-config:

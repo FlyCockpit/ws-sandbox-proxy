@@ -12,6 +12,8 @@ type Topology = "app" | "app-worker";
 type Options = {
   environment: "development" | "production";
   gitRef: string;
+  /** Production with a `vX.Y.Z` tag: the full commit the tag names (`resolveReleaseCommit`). */
+  gitCommit?: string;
   topology: Topology;
   url: string;
   project?: string;
@@ -126,9 +128,52 @@ export function assertGitUrl(gitUrl: string) {
   if (parsed.search || parsed.hash) fail("must not have a query or fragment.");
 }
 
+/** A release tag as `.github/workflows/release.yml` creates it. */
+const RELEASE_TAG = /^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
+const FULL_COMMIT = /^[a-f0-9]{40}$/;
+
+/**
+ * The immutable commit of a production deployment: the SHA in a
+ * `release/<sha>` tag, or the commit a `vX.Y.Z` release tag resolved to.
+ */
+function productionCommit(options: Options): string {
+  const named = /^release\/([a-f0-9]{40})$/.exec(options.gitRef)?.[1];
+  if (named) return named;
+  if (!RELEASE_TAG.test(options.gitRef))
+    throw new Error(
+      "Production requires a vX.Y.Z release tag or an immutable release/<full-commit-sha> Git tag.",
+    );
+  if (!FULL_COMMIT.test(options.gitCommit ?? ""))
+    throw new Error(`Production needs the full commit of ${options.gitRef}.`);
+  return options.gitCommit!;
+}
+
+/** The commit a `vX.Y.Z` production tag names in this checkout; undefined for any other ref. */
+export function resolveReleaseCommit(
+  gitRef: string,
+  tagCommit: (tag: string) => string | undefined,
+): string | undefined {
+  if (!RELEASE_TAG.test(gitRef)) return undefined;
+  const commit = tagCommit(gitRef)?.trim();
+  if (!commit || !FULL_COMMIT.test(commit))
+    throw new Error(
+      `This checkout has no tag ${gitRef}. Fetch it first: git fetch origin tag ${gitRef}`,
+    );
+  return commit;
+}
+
+/**
+ * What the build context pins: a `vX.Y.Z` tag's commit (a tag can be moved, and
+ * BUILD_VERSION must name what was built), otherwise the Git ref itself.
+ */
+const pinnedRef = (options: Options) =>
+  options.environment === "production" && RELEASE_TAG.test(options.gitRef)
+    ? productionCommit(options)
+    : options.gitRef;
+
 /** The build context of every service: the pinned Git context, or `.`. */
 const buildContext = (options: Options) =>
-  options.gitUrl === undefined ? "." : JSON.stringify(`${options.gitUrl}#${options.gitRef}`);
+  options.gitUrl === undefined ? "." : JSON.stringify(`${options.gitUrl}#${pinnedRef(options)}`);
 
 /**
  * `--git-url`: the repository each image builds from (`<url>#<git-ref>`).
@@ -156,8 +201,7 @@ export function generateDokployConfig(options: Options) {
     throw new Error("Choose app or app-worker.");
   if (options.environment === "development" && options.gitRef !== "main")
     throw new Error("Development automatic deployment follows main.");
-  if (options.environment === "production" && !/^release\/[a-f0-9]{40}$/.test(options.gitRef))
-    throw new Error("Production requires an immutable release/<full-commit-sha> Git tag.");
+  if (options.environment === "production") productionCommit(options);
   const url = new URL(options.url);
   if (
     url.protocol !== "https:" ||
@@ -294,7 +338,7 @@ export function generateDokployConfig(options: Options) {
     buildArgs: {
       BUILD_VERSION:
         options.environment === "production"
-          ? options.gitRef.slice("release/".length)
+          ? productionCommit(options)
           : "<full SHA of selected Git ref>",
     },
     domain: role === "server" ? { host: url.hostname, port: 3000, https: true } : null,
@@ -367,7 +411,10 @@ export function generateDokployConfig(options: Options) {
     releaseContract:
       options.environment === "development"
         ? "Git builds may finish in any order. Migration history, checksums and contract admission guard startup."
-        : "Disable automatic deployment. Select the same immutable Git tag for every role, deploy the server leader first, then external workers, and run the deployment verifier.",
+        : "Disable automatic deployment. Select the same immutable Git tag for every role, deploy the server leader first, then external workers, and run the deployment verifier." +
+          (RELEASE_TAG.test(options.gitRef)
+            ? ` The generated Compose builds commit ${productionCommit(options)}. A native Git Application can only follow the tag ${options.gitRef}: check that it still names that commit before you deploy, or BUILD_VERSION would name the wrong code.`
+            : ""),
   };
 }
 
@@ -540,7 +587,7 @@ function composeChecklist(options: Options) {
     buildContext:
       options.gitUrl === undefined
         ? "local (`context: .`): only for plain `docker compose` in a checkout. A pasted Dokploy Compose has no source tree; regenerate with --git-url <repository URL> for Dokploy."
-        : `${options.gitUrl}#${options.gitRef}: every role builds that Git ref from the repository, so the pasted Compose needs no source tree. The Dokploy server's Docker fetches the URL itself.`,
+        : `${options.gitUrl}#${pinnedRef(options)}: every role builds that Git ref from the repository, so the pasted Compose needs no source tree. The Dokploy server's Docker fetches the URL itself.`,
     import:
       "Paste the generated Compose into Dokploy (Compose); every role builds the selected Git ref from the build context above.",
     environmentVariables: Object.fromEntries(
@@ -596,7 +643,7 @@ export function generateDokployCompose(options: Options): string {
   const envs = composeEnvironments(options);
   const buildVersion = composeVar(
     "BUILD_VERSION",
-    options.environment === "production" ? options.gitRef.slice("release/".length) : "",
+    options.environment === "production" ? productionCommit(options) : "",
   );
   const envLines = (role: string) =>
     Object.entries(envs[role] ?? {})
@@ -662,7 +709,7 @@ ${[
         condition: on-failure
 `;
   return `# Generated for Git ref ${options.gitRef}; do not commit this artifact.
-# Build context: ${options.gitUrl === undefined ? ". (--git-url local: plain docker compose in a checkout only)" : `${options.gitUrl}#${options.gitRef} (fetched by the Dokploy server's Docker)`}.
+# Build context: ${options.gitUrl === undefined ? ". (--git-url local: plain docker compose in a checkout only)" : `${options.gitUrl}#${pinnedRef(options)} (fetched by the Dokploy server's Docker)`}.
 # PostgreSQL 18 + Valkey 9 (noeviction); server-led committed migrations.
 # External workers wait before starting consumers. No database/cache host ports.
 # Server stop-first protects its private spool; keep the 30s drain grace.
@@ -779,6 +826,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const options = {
       environment: fields["--environment"],
       gitRef: fields["--git-ref"],
+      gitCommit: resolveReleaseCommit(fields["--git-ref"] ?? "", (tag) => {
+        const found = spawnSync(
+          "git",
+          ["rev-parse", "--verify", "--quiet", `refs/tags/${tag}^{commit}`],
+          { cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8" },
+        );
+        return found.status === 0 ? found.stdout : undefined;
+      }),
       topology: fields["--topology"] || "app",
       url: fields["--url"],
       project: fields["--project"],

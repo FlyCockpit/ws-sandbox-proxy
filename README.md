@@ -175,9 +175,20 @@ ghcr.io/flycockpit/ws-sandbox-proxy:vX.Y.Z
 ghcr.io/flycockpit/ws-sandbox-proxy-worker:vX.Y.Z
 ```
 
+#### Self-host from the published images
+
+On a Linux machine with Docker and a domain name, the release's
+`docker-compose.selfhost.yml` runs both images with Postgres, Valkey and
+automatic HTTPS. Download it, write `.env`, and start it:
+
 ```sh
-docker pull ghcr.io/flycockpit/ws-sandbox-proxy:latest
+docker compose -f docker-compose.selfhost.yml up -d
 ```
+
+[Self-hosting](docs/operations/self-hosting.md) has every step: the secrets, the
+first administrator, image verification, upgrades and backups.
+
+#### Build and deploy from source
 
 The host relay, browser terminal and transfer spool are always enabled.
 Run one server replica: host relay sessions, in-process credential revocation
@@ -189,7 +200,8 @@ compatible history. The same app image supports one-shot `migrate`, `backup` and
 [infrastructure](docs/infra.md).
 
 ```sh
-pnpm dokploy:config --project wssp --proxy-network dokploy-network --url https://sandbox.example.com
+git fetch origin tag vX.Y.Z
+pnpm dokploy:config --environment production --git-ref vX.Y.Z --project wssp --proxy-network dokploy-network --url https://sandbox.example.com
 pnpm dokploy:verify --server <service> --url <https-origin> --commit <full-sha> # check current tasks and /ready commit
 ```
 
@@ -338,6 +350,7 @@ cargo test --workspace --all-targets --locked -- --test-threads=1
 - [AGENTS.md](AGENTS.md) — contributor and coding-agent rules
 - [docs/sitemap.md](docs/sitemap.md) — web routes
 - [docs/infra.md](docs/infra.md) — images, env, schema apply
+- [docs/operations/self-hosting.md](docs/operations/self-hosting.md) — run the published images with Compose
 - [docs/operations/deployment.md](docs/operations/deployment.md) — Dokploy walkthrough
 - [docs/operations/backup-and-restore.md](docs/operations/backup-and-restore.md) — backups and recovery
 - [docs/operations/production-hardening.md](docs/operations/production-hardening.md) — production checklist

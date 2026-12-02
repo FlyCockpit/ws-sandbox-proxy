@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
+  contentDownloadRule,
   generateDokployCompose,
   generateDokployConfig,
   resolveGitUrl,
+  resolveReleaseCommit,
 } from "./generate-dokploy-config.js";
 
 const defaults = {
@@ -83,6 +86,57 @@ test("production requires an immutable release and development follows main", ()
     gitRef: `release/${commit}`,
   });
   assert.ok(compose.includes(`BUILD_VERSION: \${BUILD_VERSION:-${commit}}`));
+});
+
+test("production takes a vX.Y.Z release tag and pins its commit", () => {
+  const commit = "b".repeat(40);
+  const options = {
+    ...defaults,
+    environment: "production" as const,
+    gitRef: "v1.2.3",
+    gitCommit: commit,
+    gitUrl: "https://github.com/example/app.git",
+    topology: "app-worker" as const,
+  };
+  const config = generateDokployConfig(options);
+  for (const app of config.applications) {
+    assert.equal(app.customGitBranch, "v1.2.3");
+    assert.equal(app.autoDeploy, false);
+    assert.equal(app.buildArgs.BUILD_VERSION, commit);
+  }
+  assert.match(config.releaseContract, /still names that commit/);
+  assert.ok(config.releaseContract.includes(commit));
+  const compose = generateDokployCompose(options);
+  assert.ok(compose.includes(`BUILD_VERSION: \${BUILD_VERSION:-${commit}}`));
+  const contexts = [...compose.matchAll(/^ {6}context: (.+)$/gm)].map((match) => match[1]);
+  assert.deepEqual(contexts, Array(2).fill(JSON.stringify(`${options.gitUrl}#${commit}`)));
+  assert.match(compose, /^# Generated for Git ref v1\.2\.3;/);
+  // Without its commit, and for anything that is not a release tag, refuse.
+  for (const gitCommit of [undefined, "abc", commit.toUpperCase()])
+    assert.throws(
+      () => generateDokployConfig({ ...options, gitCommit }),
+      /full commit of v1\.2\.3/,
+    );
+  for (const gitRef of ["1.2.3", "v1.2", "v1.2.3\n", "v1.2.3+x", "latest", "release/abc"])
+    assert.throws(() => generateDokployConfig({ ...options, gitRef }), /vX\.Y\.Z release tag/);
+  // A resolved commit never overrides the one a release/<sha> tag names.
+  const named = generateDokployConfig({ ...options, gitRef: `release/${"a".repeat(40)}` });
+  assert.equal(named.applications[0]!.buildArgs.BUILD_VERSION, "a".repeat(40));
+
+  assert.equal(
+    resolveReleaseCommit("v1.2.3", () => `${commit}\n`),
+    commit,
+  );
+  for (const gitRef of ["main", `release/${commit}`, ""])
+    assert.equal(
+      resolveReleaseCommit(gitRef, () => assert.fail("only release tags are looked up")),
+      undefined,
+    );
+  for (const found of [undefined, "", "abc"])
+    assert.throws(
+      () => resolveReleaseCommit("v1.2.3", () => found),
+      /git fetch origin tag v1\.2\.3/,
+    );
 });
 
 test("both entry points validate origins, project stems, proxy networks and topology", () => {
@@ -566,4 +620,47 @@ test("password pepper previous key is optional and server-only", () => {
     if (topology === "app-worker")
       assert.doesNotMatch(block(compose, "worker"), /BETTER_AUTH_SECRET_PREVIOUS/);
   }
+});
+
+test("docker-compose.selfhost.yml runs the published images and publishes only the TLS proxy", () => {
+  const selfhost = readFileSync(new URL("../docker-compose.selfhost.yml", import.meta.url), "utf8");
+  const services = selfhost.split("\nservices:\n")[1]?.split("\nconfigs:\n")[0] ?? "";
+  const service = (role: string) =>
+    `\n${services}`.split(`\n  ${role}:\n`)[1]?.split(/\n {2}[a-z][a-z-]*:\n/)[0] ?? "";
+  // Released images at a version the operator must name; nothing is built.
+  for (const name of ["ws-sandbox-proxy", "ws-sandbox-proxy-worker"])
+    assert.ok(selfhost.includes(` ghcr.io/flycockpit/${name}:\${WSSP_VERSION:?`), name);
+  assert.doesNotMatch(selfhost, /^ +build:|:latest/m);
+  for (const [role, image] of [
+    ["server", "app"],
+    ["worker", "worker"],
+    ["backup", "app"],
+  ] as const)
+    assert.match(service(role), new RegExp(`^ {4}image: \\*${image}$`, "m"));
+  // The same pinned datastores as the generated Compose.
+  const compose = generateDokployCompose(defaults);
+  for (const role of ["postgres", "redis"]) {
+    const image = /^ {4}image: .+$/m.exec(block(compose, role))?.[0] ?? "";
+    assert.ok(image && service(role).includes(image), role);
+  }
+  assert.equal(services.match(/^ {4}ports:/gm)?.length, 1);
+  assert.match(service("caddy"), /^ {4}ports:/m);
+  // Required secrets refuse to start empty and never have a default.
+  for (const key of [
+    "POSTGRES_PASSWORD",
+    "REDIS_PASSWORD",
+    "BETTER_AUTH_SECRET",
+    "SANDBOX_REQUEST_HMAC_SECRET",
+    "DATA_ENCRYPTION_KEY",
+  ])
+    assert.doesNotMatch(selfhost, new RegExp(`\\$\\{${key}(?::-|-|\\})`), key);
+  // The worker and the scheduler never hold server-only secrets.
+  for (const role of ["worker", "backup"])
+    assert.doesNotMatch(service(role), /BETTER_AUTH|HMAC|SETUP_KEY|ADMIN_EMAILS/, role);
+  assert.match(service("server"), /TRUST_PROXY_HOPS: "1"/);
+  assert.match(service("server"), /- server-data:\/app\/\.data/);
+  assert.match(service("redis"), /- noeviction/);
+  // Operation downloads stay uncompressed, with the generator's own path rule.
+  const path = /PathRegexp\(`(.+)`\)/.exec(contentDownloadRule("x.example.com"))?.[1] ?? "";
+  assert.ok(path && selfhost.includes(`not path_regexp ${path}\n`));
 });

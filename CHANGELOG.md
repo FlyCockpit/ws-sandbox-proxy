@@ -6,6 +6,8 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ### Added
 
+- `docker-compose.selfhost.yml`: run the published images with Postgres, Valkey and automatic HTTPS. See docs/operations/self-hosting.md.
+- `pnpm dokploy:config --environment production` takes a `vX.Y.Z` release tag and pins its commit. See docs/operations/deployment.md.
 - `GET /ready` reports the server `version` next to its `commit`. See docs/infra.md#health.
 - Signed build provenance for the app and worker images, and an SBOM for each platform image. See apps/cli/docs/releasing.md#verifying-a-release.
 
