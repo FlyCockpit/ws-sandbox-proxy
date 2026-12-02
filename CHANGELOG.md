@@ -6,6 +6,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ### Added
 
+- `GET /ready` reports the server `version` next to its `commit`. See docs/infra.md#health.
 - Signed build provenance for the app and worker images, and an SBOM for each platform image. See apps/cli/docs/releasing.md#verifying-a-release.
 
 ### Changed

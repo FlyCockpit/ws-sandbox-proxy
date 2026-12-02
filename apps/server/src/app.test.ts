@@ -24,6 +24,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "./app.js";
 import type { SandboxApiEnv } from "./sandbox-api/auth.js";
 import { SDK_JSON_MAX_BYTES } from "./sandbox-api/middleware.js";
+import { SERVER_VERSION } from "./version.js";
 
 const state = vi.hoisted(() => ({
   passwordFence: vi.fn(),
@@ -1193,7 +1194,7 @@ describe("readiness build identity", () => {
   afterEach(() => vi.unstubAllEnvs());
 
   it.each([undefined, "short", "a".repeat(40)])(
-    "returns commit or null on every branch (%s)",
+    "returns the version and commit (or null) on every branch (%s)",
     async (version) => {
       vi.stubEnv("BUILD_VERSION", version);
       const commit = version?.length === 40 ? version : null;
@@ -1206,22 +1207,28 @@ describe("readiness build identity", () => {
       state.env.WORKER_MODE = "embedded";
       expect(await (await application.request("/ready")).json()).toMatchObject({
         ok: true,
+        version: SERVER_VERSION,
         commit,
       });
       ready = false;
       const missing = await application.request("/ready");
       expect(missing.status).toBe(503);
-      expect(await missing.json()).toMatchObject({ ok: false, commit });
+      expect(await missing.json()).toMatchObject({ ok: false, version: SERVER_VERSION, commit });
       db.$queryRaw.mockRejectedValueOnce(new Error("wssp_sdk_readiness-private"));
       const failed = await application.request("/ready");
       expect(failed.status).toBe(503);
-      expect(await failed.json()).toMatchObject({ ok: false, commit });
+      expect(await failed.json()).toMatchObject({ ok: false, version: SERVER_VERSION, commit });
       closing = true;
       const charges = state.charges.length;
       for (let i = 0; i < 65; i++) {
         const drained = await application.request("/ready");
         expect(drained.status).toBe(503);
-        expect(await drained.json()).toEqual({ ok: false, commit, checks: { shuttingDown: true } });
+        expect(await drained.json()).toEqual({
+          ok: false,
+          version: SERVER_VERSION,
+          commit,
+          checks: { shuttingDown: true },
+        });
       }
       expect(state.charges).toHaveLength(charges);
     },

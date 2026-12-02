@@ -103,6 +103,7 @@ import { adminBootstrapMarker } from "./signup-gate.js";
 import { handleSsrRequest } from "./ssr-cache.js";
 import { loadSsrHandler } from "./ssr-handler.js";
 import { TWO_FACTOR_OTP_PATH, twoFactorOtpLimit } from "./two-factor-otp-limit.js";
+import { SERVER_VERSION } from "./version.js";
 
 export async function createApp(
   lifecycle: Pick<ReturnType<typeof createServerLifecycle>, "isShuttingDown" | "isWorkerReady">,
@@ -304,9 +305,11 @@ export async function createApp(
   const buildVersion = process.env.BUILD_VERSION;
   const commit =
     buildVersion && /^[a-f0-9]{40}$/i.test(buildVersion) ? buildVersion.toLowerCase() : null;
+  // Both are public already: /install.sh names this version and commit.
+  const build = { version: SERVER_VERSION, commit };
   app.use("/ready", async (c, next) => {
     if (lifecycle.isShuttingDown()) {
-      return c.json({ ok: false, commit, checks: { shuttingDown: true } }, 503);
+      return c.json({ ok: false, ...build, checks: { shuttingDown: true } }, 503);
     }
     await next();
   });
@@ -331,11 +334,11 @@ export async function createApp(
               3000,
               "consumer readiness check",
             );
-      if (!checks.workers) return c.json({ ok: false, commit, checks }, 503);
+      if (!checks.workers) return c.json({ ok: false, ...build, checks }, 503);
 
-      return c.json({ ok: true, commit, checks });
+      return c.json({ ok: true, ...build, checks });
     } catch {
-      return c.json({ ok: false, commit, checks }, 503);
+      return c.json({ ok: false, ...build, checks }, 503);
     }
   });
 

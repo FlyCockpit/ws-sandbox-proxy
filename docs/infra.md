@@ -90,8 +90,10 @@ followers do no application DDL; bounded instance registry writes are expected.
 ## Health
 
 `/health` proves the HTTP process is alive. `/ready` checks Postgres, Valkey and
-the configured worker runtime; it returns the full immutable `commit` or null on
-every branch. A draining process returns 503. Accept only the expected full SHA
+the configured worker runtime; every answer but a rate-limited 429 carries the
+server's `version` (for example `1.0.0`) and the full immutable `commit` it was
+built from, or null. It needs no sign-in; the body holds only these, `ok` and
+the named checks. A draining process returns 503. Accept only the expected full SHA
 and current task generation using `pnpm dokploy:verify --server <service> --url <https-origin> --commit <full-sha>`.
 Allow 510 seconds for startup and 30 seconds for shutdown. Recovery and migration
 admission finish before listening; HTTP, relay, transfers and jobs drain before
