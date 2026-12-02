@@ -659,7 +659,7 @@ describe("pretype (queued host commands)", () => {
     expect(pretypeRefusal(`echo ${ESC}[201~ id`)).toBe("unsafe");
     expect(pretypeRefusal("echo a\r\nb")).toBe("unsafe");
     // Shown text is typed text: no non-ASCII (bidi controls, homoglyphs, meta bytes).
-    expect(pretypeRefusal("echo caf\u00e9")).toBe("unsafe");
+    expect(pretypeRefusal("echo café")).toBe("unsafe");
     expect(pretypeRefusal("echo \u202eevil")).toBe("unsafe");
     // A trailing line break would read as Enter to a shell without bracketing.
     expect(pretypeRefusal("echo hi\n")).toBe("unsafe");
@@ -717,7 +717,7 @@ describe("pretype (queued host commands)", () => {
   it("types one printable line into a shell without bracketed paste, with no Enter", async () => {
     const { client, view, socket } = await attached();
     expect(pretypesUnbracketed("echo 'a b' | wc -c")).toBe(true);
-    for (const text of ["echo a\necho b", "echo\ta", "", "caf\u00e9"])
+    for (const text of ["echo a\necho b", "echo\ta", "", "café"])
       expect(pretypesUnbracketed(text)).toBe(false);
     expect(client.pretype("echo 'a b' | wc -c")).toBe("done");
     expect(view.pasted).toEqual(["echo 'a b' | wc -c"]);

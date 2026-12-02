@@ -117,7 +117,9 @@ describe("MCP service boundary", () => {
   it("keeps sharing, invitations, contributions and enrollment off the pool tools", () => {
     const pools = MCP_TOOLS.filter((tool) => /^pool_|^template_/.test(tool.name));
     for (const tool of pools) {
-      expect(tool.name).not.toMatch(/share|invit|contribut|enrol|queue|capacity/);
+      expect(tool.name).not.toMatch(
+        /share|invite|invitation|inviting|contribute|contribution|contributing|contributor|enrol|queue|capacity/,
+      );
       expect(Object.keys(tool.input.shape)).not.toContain("unlimitedLeaseForShares");
     }
     const create = MCP_TOOLS.find((tool) => tool.name === "pool_create")!;
@@ -249,7 +251,7 @@ describe("MCP tools an agent can follow (F4/F5)", () => {
     expect(tool("template_create").description).toMatch(/errorCode/);
     const imageRef = mcpParamDescription(tool("template_create"), "imageRef")!;
     expect(imageRef).toMatch(/alias/);
-    expect(imageRef).toMatch(/[Nn]ot a fingerprint/);
+    expect(imageRef).toMatch(/not a fingerprint/i);
     expect(imageRef).toMatch(/sha256:/);
     // A membership id, not a host id (pool_get lists both).
     expect(mcpParamDescription(tool("template_create"), "memberId")).toMatch(
