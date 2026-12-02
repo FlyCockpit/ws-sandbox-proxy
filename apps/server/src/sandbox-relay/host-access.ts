@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { ORPCError } from "@orpc/server";
 import { authorizeServiceAction } from "@wssp/api/lib/sdk-key-access";
 import type { Principal } from "@wssp/api/sandbox/contracts";
+import { hostNotFound } from "@wssp/api/sandbox/errors";
 import prisma from "@wssp/db";
 import { authorityTicket } from "@wssp/db/authority";
 import type { HostCommandInput, HostCommandStatus } from "@wssp/sandbox-contracts";
@@ -107,7 +108,7 @@ export class HostAccessRelay implements HostAccessBridge {
       select: { userId: true, connectionEpoch: true, agentHostCommandsVetoedAt: true },
     });
     if (!host || host.userId !== principal.ownerId || link.ownerId !== principal.ownerId)
-      throw hostAccessError("host.not_owned");
+      throw hostNotFound();
     if (host.connectionEpoch !== link.epoch || !link.authorized())
       throw hostAccessError("host.node_offline");
     // Revalidate after transport/host IO, then keep a synchronous authority fence

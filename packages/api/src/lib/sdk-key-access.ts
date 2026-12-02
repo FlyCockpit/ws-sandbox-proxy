@@ -748,6 +748,9 @@ function checkServiceAction(
     !queuedEntry(action, context) &&
     !hostAllowed(principal, context.sandboxHostId)
   ) {
+    // A host-addressed action answers a host outside the grant exactly like
+    // another owner's host and a made-up id: no existence oracle.
+    if (requirement.requiresOwnedHost) throw hostNotFound();
     throw forbidden("Host is not allowed for this key.");
   }
   if (
@@ -1232,11 +1235,7 @@ async function authorizeCredential(
         where: { id: context.sandboxHostId, userId: principal.ownerId },
         select: { id: true },
       }));
-    if (!host || !hostAllowed(principal, context.sandboxHostId))
-      throw new ORPCError("FORBIDDEN", {
-        message: "Host is not owned by this credential's owner.",
-        data: { code: "host.not_owned" },
-      });
+    if (!host || !hostAllowed(principal, context.sandboxHostId)) throw hostNotFound();
   }
   // Host authority is owner/credential-scoped above, which a host revision
   // bump does not move; fence the host scope itself from before the existence

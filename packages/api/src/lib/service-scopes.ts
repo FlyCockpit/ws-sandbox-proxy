@@ -200,6 +200,10 @@ export type ServiceActionContext = {
 type ActionRequirement = {
   scopes: readonly ServiceScope[];
   requiresHost?: boolean;
+  /**
+   * The request names one of the owner's hosts. Another owner's host, a host
+   * outside the grant and a missing id all answer `sandbox.host_not_found`.
+   */
   requiresOwnedHost?: boolean;
   requiresPool?: boolean;
   requiresTemplate?: boolean;
@@ -258,7 +262,7 @@ export const SERVICE_ACTION_REQUIREMENTS: Record<ServiceAction, ActionRequiremen
   "key.get": { scopes: [] },
   "key.revokeSelf": { scopes: [] },
   "hosts.list": { scopes: ["hosts:read"] },
-  "hosts.get": { scopes: ["hosts:read"], requiresHost: true },
+  "hosts.get": { scopes: ["hosts:read"], requiresHost: true, requiresOwnedHost: true },
   "hostCommands.run": { scopes: ["hosts:execute"], requiresHost: true, requiresOwnedHost: true },
   "hostCommands.get": { scopes: ["hosts:execute"], requiresHost: true, requiresOwnedHost: true },
   "hostCommands.writeStdin": {

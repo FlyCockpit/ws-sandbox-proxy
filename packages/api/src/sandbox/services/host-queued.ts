@@ -11,8 +11,9 @@ import { cursorPage, cursorPageInput, pageTake, withCursor } from "../../lib/pag
 import { serviceProcedure } from "../../lib/sdk-key-access";
 import { consumeSandboxWriteBudget } from "../budgets";
 import type { Principal } from "../contracts";
+import { hostNotFound } from "../errors";
 import { hostAccessError, hostCredentialId } from "../host-access";
-import { hostCommandProgram, hostSubjectHmac } from "../host-audit";
+import { hostCommandProgram, hostCredentialLabels, hostSubjectHmac } from "../host-audit";
 import { queuedHostCommandWrapper } from "../host-queued-wrapper";
 import { readHostTerminalPolicy } from "../host-terminal-policy";
 
@@ -54,7 +55,7 @@ export const queueHostCommand = serviceProcedure(
         where: { id: input.hostId, userId: principal.ownerId, deletionRequestedAt: null },
         select: { id: true },
       });
-      if (!host) throw hostAccessError("host.not_owned");
+      if (!host) throw hostNotFound();
       const id = input.idempotencyKey
         ? hostSubjectHmac(
             JSON.stringify([sdkKeyId, input.hostId, "queue", input.idempotencyKey]),
@@ -174,11 +175,18 @@ export const listQueuedHostCommands = serviceProcedure(
         reason: true,
         createdAt: true,
         decidedAt: true,
-        SdkKey: { select: { name: true } },
+        sdkKeyId: true,
       },
     });
+    const labels = await hostCredentialLabels(
+      principal.ownerId,
+      rows.map((row) => row.sdkKeyId),
+    );
     return cursorPage(
-      rows.map(({ SdkKey, ...row }) => ({ ...row, credentialName: SdkKey?.name ?? null })),
+      rows.map(({ sdkKeyId, ...row }) => ({
+        ...row,
+        credential: (sdkKeyId && labels.get(sdkKeyId)) || null,
+      })),
       input.limit,
       "createdAt",
     );

@@ -98,6 +98,8 @@
     "hint": "Agents can request commands on your node. Review the command and reason before deciding. Run marks the request as handed off; it does not prove execution.",
     "credential": "Requested by: {{name}}",
     "deletedCredential": "Deleted credential",
+    "mcpApplication": "MCP application",
+    "unnamedCredential": "Unnamed credential",
     "expires": "Expires: {{date}}",
     "states": {
       "QUEUED": "Queued",
@@ -134,6 +136,10 @@
       "AGENT": "Agent",
       "PERSON": "Person"
     },
+    "agentNamed": "Agent: {{name}}",
+    "deletedCredential": "Deleted credential",
+    "mcpApplication": "MCP application",
+    "unnamedCredential": "Unnamed credential",
     "entry": "{{date}} · {{actor}} · {{kind}}",
     "none": "—",
     "unavailable": "Host audit is unavailable. Retry to load recent activity.",

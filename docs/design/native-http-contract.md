@@ -419,7 +419,11 @@ be reused.
 Writes and edits refuse `⟦redacted` spans. ETags are opaque `h:` plus 22
 base64url characters; file reads mask secrets.
 
-Host errors use the existing envelope: `host.not_owned` (403),
+Host errors use the existing envelope: `sandbox.host_not_found` (404) on every
+host route for another owner's host, an owned host outside the credential's
+host grant and an id that does not exist alike (bodies byte-identical apart
+from the per-call request id, so no existence oracle), `host.not_owned` (403) only when a command start reaches a
+node that reports it is enrolled to another owner,
 `host.agent_access_off` (409, `retryable: false`), `host.node_offline` (409,
 `retryable: true`, positive `retryAfterSeconds` and `Retry-After`),
 `host.command_not_found` (404), `host_queue.limit` (409), `host.file_error`

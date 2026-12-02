@@ -63,16 +63,70 @@ it("projects only the last fifty audit metadata rows to the host owner's dashboa
     createdAt: new Date(),
     policyReconcilerHealth: null,
   } as never);
-  db.hostAuditEvent.findMany.mockResolvedValue([]);
+  const createdAt = new Date();
+  db.hostAuditEvent.findMany.mockResolvedValue([
+    {
+      id: "a",
+      createdAt,
+      actor: "AGENT",
+      kind: "COMMAND",
+      program: "sh",
+      state: null,
+      sdkKeyId: "k",
+    },
+    {
+      id: "p",
+      createdAt,
+      actor: "PERSON",
+      kind: "POLICY_LOWER",
+      program: null,
+      state: null,
+      sdkKeyId: null,
+    },
+  ] as never);
+  db.sdkKey.findMany.mockResolvedValue([
+    { id: "k", kind: "AGENT_TOKEN", name: "ci-bot", McpGrant: null },
+  ] as never);
   const { getHost } = await import("./hosts");
   const result = await getHost({ kind: "session", ownerId: "owner" }, { id: "host" });
-  expect(result.recentAudit).toEqual([]);
+  // The credential id itself is never projected; only its display label.
+  expect(result.recentAudit).toEqual([
+    {
+      id: "a",
+      createdAt,
+      actor: "AGENT",
+      kind: "COMMAND",
+      program: "sh",
+      state: null,
+      credential: { kind: "AGENT_TOKEN", name: "ci-bot" },
+    },
+    {
+      id: "p",
+      createdAt,
+      actor: "PERSON",
+      kind: "POLICY_LOWER",
+      program: null,
+      state: null,
+      credential: null,
+    },
+  ]);
   expect(db.hostAuditEvent.findMany).toHaveBeenCalledWith({
     where: { userId: "owner", sandboxHostId: "host" },
     orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     take: 50,
-    select: { id: true, createdAt: true, actor: true, kind: true, program: true, state: true },
+    select: {
+      id: true,
+      createdAt: true,
+      actor: true,
+      kind: true,
+      program: true,
+      state: true,
+      sdkKeyId: true,
+    },
   });
+  expect(db.sdkKey.findMany).toHaveBeenCalledWith(
+    expect.objectContaining({ where: { id: { in: ["k"] }, userId: "owner" } }),
+  );
 });
 
 it("projects only the owner's node-reported agent access", async () => {

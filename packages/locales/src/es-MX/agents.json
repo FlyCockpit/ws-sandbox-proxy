@@ -98,6 +98,8 @@
     "hint": "Los agentes pueden solicitar comandos en tu nodo. Revisa el comando y el motivo antes de decidir. Ejecutar marca la solicitud como entregada; no demuestra que se haya ejecutado.",
     "credential": "Solicitado por: {{name}}",
     "deletedCredential": "Credencial eliminada",
+    "mcpApplication": "Aplicación MCP",
+    "unnamedCredential": "Credencial sin nombre",
     "expires": "Vence: {{date}}",
     "states": {
       "QUEUED": "En cola",
@@ -134,6 +136,10 @@
       "AGENT": "Agente",
       "PERSON": "Persona"
     },
+    "agentNamed": "Agente: {{name}}",
+    "deletedCredential": "Credencial eliminada",
+    "mcpApplication": "Aplicación MCP",
+    "unnamedCredential": "Credencial sin nombre",
     "entry": "{{date}} · {{actor}} · {{kind}}",
     "none": "—",
     "unavailable": "La auditoría del host no está disponible. Intenta cargar la actividad reciente de nuevo.",

@@ -359,7 +359,14 @@ export function QueuedHostCommands({
                   <p className="break-words">{row.reason}</p>
                   <p className="break-words">
                     {t("queue.credential", {
-                      name: row.credentialName ?? t("queue.deletedCredential"),
+                      name: !row.credential
+                        ? t("queue.deletedCredential")
+                        : (row.credential.name ??
+                          t(
+                            row.credential.kind === "OAUTH_GRANT"
+                              ? "queue.mcpApplication"
+                              : "queue.unnamedCredential",
+                          )),
                     })}
                   </p>
                   <p>{t("queue.expires", { date: formatDateTime(row.expiresAt, lang) })}</p>

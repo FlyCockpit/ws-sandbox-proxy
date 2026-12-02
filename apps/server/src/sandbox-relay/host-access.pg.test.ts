@@ -28,7 +28,9 @@ vi.mock("@wssp/api/lib/procedure-budget", () => ({ createProcedureBudget: () => 
 const db = await pgTestDatabase();
 const { sandboxRelaySessionManager: manager } = await import("./session-manager");
 const { FakeNodeDaemon, fakeClock } = await import("./fake-node-daemon-harness");
-const { createHostToken } = await import("../../../../packages/api/src/sandbox/services/hosts");
+const { createHostToken, getHost } = await import(
+  "../../../../packages/api/src/sandbox/services/hosts"
+);
 const { createSdkKey } = await import("../../../../packages/api/src/sandbox/services/sdk-keys");
 const { authenticateSdkKeySecret } = await import("@wssp/api/lib/sdk-key-access");
 const { API_KEY_SCOPES } = await import("@wssp/api/lib/sdk-key-rules");
@@ -160,7 +162,10 @@ it("refuses B's full all-owned and allowlisted credentials on A's shared node fo
           reason: "review",
         }),
     ])
-      await expect(work()).rejects.toMatchObject({ code: "FORBIDDEN" });
+      await expect(work()).rejects.toMatchObject({
+        code: "NOT_FOUND",
+        data: { code: "sandbox.host_not_found" },
+      });
   }
   const started = await commands.runHostCommand(f.principal, { hostId: f.host.id, argv: ["true"] });
   expect(started.state).toBe("running");
@@ -307,7 +312,11 @@ it("queued status is credential-scoped; person decisions race through one guarde
   expect(
     (await queued.listQueuedHostCommands(f.owner, { hostId: f.host.id, limit: 1 })).items,
   ).toEqual([
-    expect.objectContaining({ id: row.id, credentialName: "full", command: "printf 'quoted'" }),
+    expect.objectContaining({
+      id: row.id,
+      credential: { kind: "API", name: "full" },
+      command: "printf 'quoted'",
+    }),
   ]);
   const decisions = await Promise.allSettled([
     queued.runQueuedHostCommand(f.owner, { id: row.id }),
@@ -530,3 +539,108 @@ it.each([
     ).toBe(0);
   },
 );
+
+it("queued commands and audit rows name the credential: the OAuth client's registered name, a revoked token's name, nothing for a deleted one", async () => {
+  const f = await fixture(false);
+  const clientId = `client-${randomUUID()}`;
+  await db.inspect.oauthClient.create({
+    data: {
+      clientId,
+      name: `<b>Claude Code</b>\u202E${"x".repeat(300)}`,
+      redirectUris: ["http://127.0.0.1/cb"],
+      scopes: [],
+      contacts: [],
+      postLogoutRedirectUris: [],
+    },
+  });
+  const grant = await db.inspect.sdkKey.create({
+    data: {
+      userId: f.owner.ownerId,
+      name: "MCP application",
+      kind: "OAUTH_GRANT",
+      resourceMode: "ALL_OWNED",
+      scopes: ["hosts:execute"],
+    },
+  });
+  await db.inspect.mcpGrant.create({
+    data: { userId: f.owner.ownerId, clientId, referenceId: randomUUID(), sdkKeyId: grant.id },
+  });
+  const unnamed = await db.inspect.sdkKey.create({
+    data: {
+      userId: f.owner.ownerId,
+      name: "MCP application",
+      kind: "OAUTH_GRANT",
+      resourceMode: "ALL_OWNED",
+      scopes: ["hosts:execute"],
+    },
+  });
+  await db.inspect.mcpGrant.create({
+    data: {
+      userId: f.owner.ownerId,
+      clientId: `missing-${randomUUID()}`,
+      referenceId: randomUUID(),
+      sdkKeyId: unnamed.id,
+    },
+  });
+  const revoked = await credential(f.owner, f.host.id);
+  await db.inspect.sdkKey.update({
+    where: { id: revoked.keyId },
+    data: { name: "ci-bot", revokedAt: new Date() },
+  });
+  const seed = (sdkKeyId: string | null, reason: string) => ({
+    userId: f.owner.ownerId,
+    sandboxHostId: f.host.id,
+    sdkKeyId,
+    command: "true",
+    reason,
+    expiresAt: new Date(Date.now() + 86400000),
+  });
+  await db.inspect.hostQueuedCommand.createMany({
+    data: [
+      seed(grant.id, "grant"),
+      seed(unnamed.id, "unnamed"),
+      seed(revoked.keyId, "revoked"),
+      seed(null, "deleted"),
+    ],
+  });
+  for (const [sdkKeyId, program] of [
+    [grant.id, "grant"],
+    [unnamed.id, "unnamed"],
+    [revoked.keyId, "revoked"],
+    [randomUUID(), "deleted"],
+  ] as const)
+    await db.inspect.hostAuditEvent.create({
+      data: {
+        userId: f.owner.ownerId,
+        sandboxHostId: f.host.id,
+        sdkKeyId,
+        actor: "AGENT",
+        kind: "COMMAND_QUEUED",
+        program,
+      },
+    });
+  await db.inspect.hostAuditEvent.create({
+    data: {
+      userId: f.owner.ownerId,
+      sandboxHostId: f.host.id,
+      actor: "PERSON",
+      kind: "POLICY_LOWER",
+      program: "person",
+    },
+  });
+  const clientLabel = { kind: "OAUTH_GRANT", name: `<b>Claude Code</b> ${"x".repeat(44)}…` };
+  const expected = {
+    grant: clientLabel,
+    unnamed: { kind: "OAUTH_GRANT", name: null },
+    revoked: { kind: "API", name: "ci-bot" },
+    deleted: null,
+  };
+  const items = (await queued.listQueuedHostCommands(f.owner, { hostId: f.host.id, limit: 10 }))
+    .items;
+  expect(Object.fromEntries(items.map((item) => [item.reason, item.credential]))).toEqual(expected);
+  const detail = await getHost(f.owner, { id: f.host.id });
+  expect(
+    Object.fromEntries(detail.recentAudit.map((row) => [row.program, row.credential])),
+  ).toEqual({ ...expected, person: null });
+  expect(detail.recentAudit.every((row) => !("sdkKeyId" in row))).toBe(true);
+});

@@ -1885,7 +1885,7 @@
             }
           },
           "404": {
-            "description": "Error codes: host.command_not_found.",
+            "description": "Error codes: host.command_not_found, sandbox.host_not_found.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -3044,7 +3044,7 @@
             }
           },
           "404": {
-            "description": "Error codes: host.command_not_found.",
+            "description": "Error codes: host.command_not_found, sandbox.host_not_found.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",

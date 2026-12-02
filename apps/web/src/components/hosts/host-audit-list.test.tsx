@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen } from "@testing-library/react";
 import en from "@wssp/locales/src/en-US/agents.json";
+import es from "@wssp/locales/src/es-MX/agents.json";
 import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, expect, it } from "vitest";
@@ -37,4 +38,54 @@ it("renders metadata and never command text, paths or output", async () => {
   expect(document.body.textContent).not.toContain("secret-command");
   expect(document.body.textContent).not.toContain("secret-output");
   expect(document.body.textContent).not.toContain("/secret/path");
+});
+
+it.each([
+  ["en-US", en],
+  ["es-MX", es],
+] as const)("names the credential behind each agent row (%s)", async (lng, bundle) => {
+  const i18n = createInstance();
+  await i18n.init({
+    lng,
+    resources: { [lng]: { agents: bundle } },
+    interpolation: { escapeValue: false },
+  });
+  const markup = "<b>Claude Code</b>";
+  const row = (id: string, actor: "AGENT" | "PERSON", credential: unknown) => ({
+    id,
+    createdAt: new Date(),
+    actor,
+    kind: "COMMAND",
+    program: id,
+    state: "succeeded",
+    credential,
+  });
+  render(
+    <I18nextProvider i18n={i18n}>
+      <HostAuditList
+        lang={lng}
+        onRetry={() => {}}
+        entries={[
+          row("oauth", "AGENT", { kind: "OAUTH_GRANT", name: "Claude Code" }),
+          row("unnamed", "AGENT", { kind: "OAUTH_GRANT", name: null }),
+          row("token", "AGENT", { kind: "AGENT_TOKEN", name: "ci-bot" }),
+          row("blank", "AGENT", { kind: "API", name: null }),
+          row("deleted", "AGENT", null),
+          row("markup", "AGENT", { kind: "OAUTH_GRANT", name: markup }),
+          row("person", "PERSON", null),
+        ]}
+      />
+    </I18nextProvider>,
+  );
+  const item = (id: string) =>
+    screen.getAllByRole("listitem").find((li) => li.textContent?.includes(id))?.textContent ?? "";
+  const agent = (name: string) => bundle.audit.agentNamed.replace("{{name}}", name);
+  expect(item("oauth")).toContain(agent("Claude Code"));
+  expect(item("unnamed")).toContain(agent(bundle.audit.mcpApplication));
+  expect(item("token")).toContain(agent("ci-bot"));
+  expect(item("blank")).toContain(agent(bundle.audit.unnamedCredential));
+  expect(item("deleted")).toContain(agent(bundle.audit.deletedCredential));
+  expect(item("markup")).toContain(agent(markup));
+  expect(document.querySelector("b")).toBeNull();
+  expect(item("person")).toContain(` · ${bundle.audit.actor.PERSON} · `);
 });

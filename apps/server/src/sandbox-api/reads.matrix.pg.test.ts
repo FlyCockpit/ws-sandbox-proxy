@@ -289,9 +289,11 @@ it("an ALLOWLIST host grant admits X and refuses another owned host Y for every 
     "hostFiles.edit",
   ] as const) {
     await expect(authorizeServiceAction(p, action, { sandboxHostId: x.id })).resolves.toBeDefined();
-    await expect(authorizeServiceAction(p, action, { sandboxHostId: y.id })).rejects.toMatchObject({
-      code: "FORBIDDEN",
-    });
+    // Out of the grant reads exactly like a host that does not exist.
+    for (const hostId of [y.id, randomUUID()])
+      await expect(
+        authorizeServiceAction(p, action, { sandboxHostId: hostId }),
+      ).rejects.toMatchObject({ code: "NOT_FOUND", data: { code: "sandbox.host_not_found" } });
   }
 });
 
@@ -357,7 +359,10 @@ it.each(["ALL_OWNED", "ALLOWLIST"] as const)(
         },
         body: JSON.stringify(body),
       });
-      expect(response.status, path).toBe(403);
+      expect(response.status, path).toBe(404);
+      expect(await response.json(), path).toMatchObject({
+        error: { code: "sandbox.host_not_found" },
+      });
     }
     const list = await callMcpTool(k.m, "host_list", {});
     expect(list).toMatchObject({ structuredContent: { result: { items: [{ id: hostB.id }] } } });
@@ -376,7 +381,7 @@ it.each(["ALL_OWNED", "ALLOWLIST"] as const)(
       expect(result, name).toMatchObject({
         isError: true,
         structuredContent: {
-          error: { code: expect.stringMatching(/^(FORBIDDEN|host.not_owned)$/) },
+          error: { code: "sandbox.host_not_found" },
         },
       });
     }
@@ -409,3 +414,128 @@ it.each(["ALL_OWNED", "ALLOWLIST"] as const)(
     ).toBe(0);
   },
 );
+
+it("another owner's host, an owned host outside the grant, a slug and a made-up id answer byte-identically on every host route and tool", async () => {
+  const owner = await person();
+  const granted = await seedLaunchHost(db.inspect, {
+    data: { userId: owner.ownerId, slug: "granted", label: "Granted" },
+  });
+  const outside = await seedLaunchHost(db.inspect, {
+    data: { userId: owner.ownerId, slug: "outside", label: "Outside" },
+  });
+  const stranger = await person();
+  const foreign = await seedLaunchHost(db.inspect, {
+    data: { userId: stranger.ownerId, slug: "foreign", label: "Foreign" },
+  });
+  const scopes = ["hosts:read", "hosts:execute", "hosts:files"] as const;
+  const api = await createSdkKey(owner, {
+    name: "Host grant",
+    scopes: [...scopes],
+    resourceMode: "ALLOWLIST",
+    hostIds: [granted.id],
+    templateRevisionIds: [],
+  });
+  const apiAll = await createSdkKey(owner, {
+    name: "All owned",
+    scopes: [...scopes],
+    resourceMode: "ALL_OWNED",
+    hostIds: [],
+    templateRevisionIds: [],
+  });
+  const agent = await createAgentToken(owner, {
+    name: "Host agent",
+    scopes: [...scopes],
+    resourceMode: "ALLOWLIST",
+    hostIds: [granted.id],
+    expiresAt: new Date(Date.now() + 86400000),
+  });
+  const agentAll = await createAgentToken(owner, {
+    name: "All owned agent",
+    scopes: [...scopes],
+    resourceMode: "ALL_OWNED",
+    expiresAt: new Date(Date.now() + 86400000),
+  });
+  const m = await authenticateAgentTokenSecret(agent.secret);
+  const mAll = await authenticateAgentTokenSecret(agentAll.secret);
+  if (!m || !mAll) throw new Error("fixture inactive");
+  const fake = randomUUID();
+  const commandId = "AAAAAAAAAAAAAAAAAAAAAA";
+  const queuedId = "0123456789abcdef0123456789abcdef";
+  const app = new Hono().route("/v1", createSandboxApi());
+  const routes = [
+    ["GET", "", undefined],
+    ["POST", "/commands", { argv: ["true"] }],
+    ["GET", `/commands/${commandId}`, undefined],
+    ["POST", `/commands/${commandId}/stdin`, { data: "", eof: true }],
+    ["POST", `/commands/${commandId}/cancel`, {}],
+    ["POST", "/queued-commands", { command: "true", reason: "review" }],
+    ["GET", `/queued-commands/${queuedId}`, undefined],
+    ["POST", "/files/read", { path: "/tmp/test" }],
+    ["POST", "/files/list", { path: "/tmp" }],
+    ["POST", "/files/write", { path: "/tmp/test", content: "hi" }],
+    ["POST", "/files/edit", { path: "/tmp/test", edits: [{ oldText: "a", newText: "b" }] }],
+  ] as const;
+  // Request ids differ per call by design; everything else must match.
+  const normalize = (text: string) =>
+    text.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<uuid>");
+  for (const [secret, hosts] of [
+    [api.secret, [outside.id, foreign.id, "outside", fake]],
+    [apiAll.secret, [foreign.id, "foreign", fake]],
+  ] as const)
+    for (const [method, suffix, body] of routes) {
+      const answers = new Set<string>();
+      for (const hostId of hosts) {
+        const response = await app.request(`/v1/hosts/${hostId}${suffix}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${secret}`,
+            "content-type": "application/json",
+            "idempotency-key": "same-key-for-every-host",
+          },
+          ...(body ? { body: JSON.stringify(body) } : {}),
+        });
+        answers.add(`${response.status} ${normalize(await response.text())}`);
+      }
+      expect([...answers], `${method} ${suffix}`).toHaveLength(1);
+      expect([...answers][0], `${method} ${suffix}`).toMatch(/^404 .*"sandbox\.host_not_found"/);
+    }
+  const tools = [
+    ["host_get", {}],
+    ["host_command_run", { script: "true", idempotencyKey: "same-key" }],
+    ["host_command_get", { commandId }],
+    ["host_command_cancel", { commandId, idempotencyKey: "same-key" }],
+    ["host_command_queue", { command: "true", reason: "review", idempotencyKey: "same-key" }],
+    ["host_file_read", { path: "/tmp/test", idempotencyKey: "same-key" }],
+    ["host_file_list", { path: "/tmp", idempotencyKey: "same-key" }],
+    ["host_file_write", { path: "/tmp/test", content: "hi", idempotencyKey: "same-key" }],
+    [
+      "host_file_edit",
+      { path: "/tmp/test", edits: [{ oldText: "a", newText: "b" }], idempotencyKey: "same-key" },
+    ],
+  ] as const;
+  for (const [principal, hosts] of [
+    [m, [outside.id, foreign.id, "outside", fake]],
+    [mAll, [foreign.id, "foreign", fake]],
+  ] as const)
+    for (const [name, keyed] of tools) {
+      // Without a key the tool generates a fresh one per call and echoes it,
+      // like a request id: identical once that per-call value is masked.
+      const { idempotencyKey: _key, ...omitted } = keyed as typeof keyed & {
+        idempotencyKey?: string;
+      };
+      for (const input of [keyed, omitted]) {
+        const answers = new Set<string>();
+        for (const hostId of hosts)
+          answers.add(
+            normalize(JSON.stringify(await callMcpTool(principal, name, { ...input, hostId }))),
+          );
+        expect([...answers], name).toHaveLength(1);
+        expect(JSON.parse([...answers][0] ?? "{}"), name).toMatchObject({
+          isError: true,
+          structuredContent: { error: { code: "sandbox.host_not_found" } },
+        });
+      }
+    }
+  expect(await db.inspect.hostAuditEvent.count({ where: { userId: owner.ownerId } })).toBe(0);
+  expect(await db.inspect.hostQueuedCommand.count({ where: { userId: owner.ownerId } })).toBe(0);
+});

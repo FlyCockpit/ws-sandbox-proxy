@@ -65,7 +65,7 @@ it("refuses a link whose authenticated owner mismatches the principal and durabl
   const r = rig("b");
   await expect(
     r.relay.start(principal, "host", { argv: ["true"], commandId }),
-  ).rejects.toMatchObject({ data: { code: "host.not_owned" } });
+  ).rejects.toMatchObject({ code: "NOT_FOUND", data: { code: "sandbox.host_not_found" } });
   expect(r.frames).toHaveLength(0);
 });
 it("checks durable pending lowering before start, stdin and every file dispatch", async () => {

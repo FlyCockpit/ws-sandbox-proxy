@@ -47,6 +47,7 @@ import type {
 } from "../contracts";
 import { forgetOffloadedDisks, forgetSandboxOwners } from "../disk-offload/forget";
 import { egressGuardLeased } from "../egress-guard";
+import { hostNotFound } from "../errors";
 import { readHostAgentPolicy } from "../host-access";
 import {
   assertHostDeletable,
@@ -56,6 +57,7 @@ import {
   STORAGE_HEALTH_STALE_MS,
   tryFinalizeTombstonedHost,
 } from "../host-admission";
+import { hostCredentialLabels } from "../host-audit";
 import { auditHostDrain, setHostDrainInTransaction } from "../host-drain";
 import { readHostTerminalPolicy } from "../host-terminal-policy";
 import { LEASE_UNLIMITED_DEADLINE_MS } from "../lease-limits";
@@ -304,6 +306,32 @@ export const listHosts = serviceProcedure(
   },
 );
 
+/** The host's newest audit rows, each naming the credential that acted (null for a person). */
+async function recentHostAudit(ownerId: string, hostId: string) {
+  const rows = await prisma.hostAuditEvent.findMany({
+    where: { userId: ownerId, sandboxHostId: hostId },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    take: cursorPageInput.parse({ limit: 50 }).limit,
+    select: {
+      id: true,
+      createdAt: true,
+      actor: true,
+      kind: true,
+      program: true,
+      state: true,
+      sdkKeyId: true,
+    },
+  });
+  const labels = await hostCredentialLabels(
+    ownerId,
+    rows.map((row) => row.sdkKeyId),
+  );
+  return rows.map(({ sdkKeyId, ...row }) => ({
+    ...row,
+    credential: (sdkKeyId && labels.get(sdkKeyId)) || null,
+  }));
+}
+
 /** Owner-only dashboard detail. Foreign pool use never resolves this selector. */
 export const getHost = serviceProcedure(
   { action: "hosts.get", target: (input: HostIdInput) => ({ sandboxHostId: input.id }) },
@@ -312,7 +340,7 @@ export const getHost = serviceProcedure(
       where: { id: input.id, ...serviceResourceFilter(owner, "host") },
       select: hostSelect,
     });
-    if (!row) throw new ORPCError("NOT_FOUND");
+    if (!row) throw hostNotFound();
     return {
       ...hostView(row, owner.ownerId),
       terminalPolicy:
@@ -330,19 +358,7 @@ export const getHost = serviceProcedure(
           : { ceilingMs: null, drain: { live: 0, unlimited: 0, emptyBy: null } },
       recentAudit:
         isBrowserSession(owner) && row.userId === owner.ownerId
-          ? await prisma.hostAuditEvent.findMany({
-              where: { userId: owner.ownerId, sandboxHostId: row.id },
-              orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-              take: cursorPageInput.parse({ limit: 50 }).limit,
-              select: {
-                id: true,
-                createdAt: true,
-                actor: true,
-                kind: true,
-                program: true,
-                state: true,
-              },
-            })
+          ? await recentHostAudit(owner.ownerId, row.id)
           : [],
       agentPolicy:
         isBrowserSession(owner) && row.userId === owner.ownerId

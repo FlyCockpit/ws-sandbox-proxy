@@ -77,7 +77,7 @@ const setupPoolHost = [
 const setupTemplate = ["templates:write", SETUP_SCOPE] as const satisfies readonly ServiceScope[];
 /** Agents pass a host's name as hostId unless told (e2e-hostcmd F-A). */
 const hostRef =
-  "Takes the host's `id` from host_list (not its name or slug); call host_list first.";
+  "Takes the host's `id` from host_list (not its name or slug); call host_list first. A host this credential cannot use (another user's, outside its host grant, or a wrong id) answers `sandbox.host_not_found`.";
 const ownHostOnly =
   "Only hosts you own and this credential may use; another user's contributed host, a host outside the credential's host list and a missing host all answer the same not-found error.";
 const wait = z.number().int().min(0).max(60_000).default(60_000);

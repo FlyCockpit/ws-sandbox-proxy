@@ -140,6 +140,8 @@ Sensitive daemon config/state, credential/journal keys and `/proc`, `/sys` and
 `/dev` remain denied even inside a configured root. Host file reads and command
 output are masked on the daemon before delivery. Audit records contain the
 credential, node, program and a command/path HMAC, never command text or output.
+The host detail's **Recent host audit** names the credential behind each agent
+row the same way as a queued command (a revoked credential keeps its name).
 Queued commands intentionally retain text for your review; see
 [queued host commands](./terminal.md#queued-host-commands).
 

@@ -24,6 +24,15 @@ const auditEntries = z
       ]),
       program: z.string().nullable().optional(),
       state: z.string().nullable().optional(),
+      // Null for a person's action or a deleted credential; name null for an
+      // OAuth client that registered no usable name.
+      credential: z
+        .object({
+          kind: z.enum(["API", "AGENT_TOKEN", "OAUTH_GRANT"]),
+          name: z.string().nullable(),
+        })
+        .nullable()
+        .optional(),
     }),
   )
   .max(50);
@@ -60,7 +69,19 @@ export function HostAuditList({
                   (entryText, detail) => t("audit.detail", { entry: entryText, detail }),
                   t("audit.entry", {
                     date: formatDateTime(entry.createdAt, lang),
-                    actor: t(`audit.actor.${entry.actor}`),
+                    actor:
+                      entry.actor === "AGENT"
+                        ? t("audit.agentNamed", {
+                            name: !entry.credential
+                              ? t("audit.deletedCredential")
+                              : (entry.credential.name ??
+                                t(
+                                  entry.credential.kind === "OAUTH_GRANT"
+                                    ? "audit.mcpApplication"
+                                    : "audit.unnamedCredential",
+                                )),
+                          })
+                        : t(`audit.actor.${entry.actor}`),
                     kind: t(`audit.kinds.${entry.kind}`),
                   }),
                 )}

@@ -18,6 +18,7 @@ const fake = vi.hoisted(() => ({
   run: vi.fn(),
   dismiss: vi.fn(),
   terminal: vi.fn(),
+  queueItems: null as unknown[] | null,
 }));
 vi.mock("@/hooks/use-two-factor-redirect", () => ({
   useTwoFactorRedirect: () => () => false,
@@ -49,12 +50,12 @@ vi.mock("@/utils/orpc", () => ({
           ...options,
           queryFn: async () => ({
             nextCursor: null,
-            items: [
+            items: fake.queueItems ?? [
               {
                 id: "q1",
                 command: "echo hello",
                 reason: "inspect",
-                credentialName: "agent",
+                credential: { kind: "AGENT_TOKEN", name: "agent" },
                 state: "QUEUED",
                 expiresAt: new Date(Date.now() + 3600000).toISOString(),
               },
@@ -73,6 +74,7 @@ import { HostAgentAccess, QueuedHostCommands, queuedCommandCopyReason } from "./
 
 beforeEach(() => {
   vi.clearAllMocks();
+  fake.queueItems = null;
   fake.liftCommands.mockResolvedValue({ ok: true });
   fake.liftTerminal.mockResolvedValue({ ok: true });
   fake.lowerCommands.mockResolvedValue({ confirmed: false });
@@ -396,4 +398,38 @@ it("an Off setting offers Keep off, never Turn off, and its confirmation says wh
   await waitFor(() => expect(fake.lowerCommands).toHaveBeenCalledWith({ id: "h1" }));
   // How to turn it on at the node is shown only while it is off.
   expect(within(commands).getByText("wssp host config set-agent-host-commands on")).toBeTruthy();
+});
+
+it.each([
+  ["en-US", en],
+  ["es-MX", es],
+] as const)("names who requested each queued command (%s)", async (lng, bundle) => {
+  const markup = '<img src=x onerror="alert(1)">Claude Code';
+  const row = (id: string, credential: unknown) => ({
+    id,
+    command: "true",
+    reason: id,
+    credential,
+    state: "DISMISSED",
+    expiresAt: new Date(Date.now() + 3600000).toISOString(),
+  });
+  fake.queueItems = [
+    row("oauth", { kind: "OAUTH_GRANT", name: "Claude Code" }),
+    row("unnamed", { kind: "OAUTH_GRANT", name: null }),
+    row("token", { kind: "AGENT_TOKEN", name: "ci-bot" }),
+    row("blank-token", { kind: "AGENT_TOKEN", name: null }),
+    row("deleted", null),
+    row("markup", { kind: "OAUTH_GRANT", name: markup }),
+  ];
+  const requested = (name: string) => bundle.queue.credential.replace("{{name}}", name);
+  await mount(<QueuedHostCommands hostId="h1" lang={lng} policy={policy} />, lng);
+  expect(await screen.findByText(requested("Claude Code"))).toBeTruthy();
+  // The app fallback is for OAuth grants only; a blank token name is "unnamed".
+  expect(screen.getAllByText(requested(bundle.queue.mcpApplication))).toHaveLength(1);
+  expect(screen.getByText(requested(bundle.queue.unnamedCredential))).toBeTruthy();
+  expect(screen.getByText(requested("ci-bot"))).toBeTruthy();
+  expect(screen.getByText(requested(bundle.queue.deletedCredential))).toBeTruthy();
+  // Client-registered text renders as text, never as markup.
+  expect(screen.getByText(requested(markup))).toBeTruthy();
+  expect(document.querySelector("img")).toBeNull();
 });

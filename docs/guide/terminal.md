@@ -278,7 +278,11 @@ hints. Host-owner custody, pool ownership and admin metadata confer no guest IO.
 
 An agent with `hosts:execute` can queue a command for a node you own even when
 agent host commands are off. Open **Queued commands** in the host detail to
-review its command text, reason, credential and expiry. **Dismiss** declines
+review its command text, reason, credential and expiry. The credential is the
+agent token's name or, for an app connected over OAuth, the name its client
+registered (shown as plain text, at most 64 characters; "MCP application"
+when it registered none, "Unnamed credential" for a token whose name has no
+visible text). **Dismiss** declines
 it. **Run** records your decision and prepares a wrapper in your host terminal;
 it does not execute it. You still attach explicitly, with a fresh TOTP code
 when required. **Pressing Enter is your decision.**

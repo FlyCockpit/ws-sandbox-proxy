@@ -156,7 +156,7 @@ it.each(["hostCommands.run", "hostCommands.queue", "hostFiles.read"] as const)(
         sandboxHostId: "foreign",
         originPoolId: "shared-pool",
       }),
-    ).rejects.toMatchObject({ code: "FORBIDDEN", data: { code: "host.not_owned" } });
+    ).rejects.toMatchObject({ code: "NOT_FOUND", data: { code: "sandbox.host_not_found" } });
     expect(db.sandboxHost.findFirst).toHaveBeenCalledWith({
       where: { id: "foreign", userId: "owner" },
       select: { id: true },

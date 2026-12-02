@@ -925,7 +925,15 @@ const TEMPLATE_BUILD_ROUTES = {
   },
 } as const satisfies Record<string, SdkRoute>;
 
-const hostErrors = ["host.not_owned", "host.agent_access_off", "host.node_offline"] as const;
+/**
+ * Another owner's host, an owned host outside the credential's grant and a
+ * missing id all answer `sandbox.host_not_found` (no existence oracle).
+ */
+const hostErrors = [
+  "sandbox.host_not_found",
+  "host.agent_access_off",
+  "host.node_offline",
+] as const;
 const hostCommandErrors = [...hostErrors, "host.command_not_found"] as const;
 /** Writes and edits replay their credential-scoped idempotency receipt. */
 const hostFileChangeErrors = [
@@ -984,15 +992,19 @@ export const HOST_ROUTES = {
     notFound: "sandbox.host_not_found",
     paginated: false,
   },
-  startHostCommand: hostMutation(
-    "/v1/hosts/{hostId}/commands",
-    "hosts.execute",
-    hostCommandBodySchema,
-    hostIdParamsSchema,
-    "HostCommandStatus",
-    hostCommandStatusSchema,
-    202,
-  ),
+  startHostCommand: {
+    ...hostMutation(
+      "/v1/hosts/{hostId}/commands",
+      "hosts.execute",
+      hostCommandBodySchema,
+      hostIdParamsSchema,
+      "HostCommandStatus",
+      hostCommandStatusSchema,
+      202,
+    ),
+    // `host.not_owned`: the node itself reports it is enrolled to another owner.
+    errors: [...hostCommandErrors, "host.not_owned"],
+  },
   getHostCommand: {
     method: "get",
     path: "/v1/hosts/{hostId}/commands/{commandId}",
@@ -1035,7 +1047,7 @@ export const HOST_ROUTES = {
     ),
     summary:
       "Queue a command for a person to run; does not execute it and does not require agent commands enabled at the node.",
-    errors: ["host.not_owned", "host_queue.limit"],
+    errors: ["sandbox.host_not_found", "host_queue.limit"],
   },
   getQueuedHostCommand: {
     method: "get",
@@ -1048,7 +1060,7 @@ export const HOST_ROUTES = {
     response: { name: "HostQueuedCommand", schema: hostQueuedCommandSchema },
     notFound: "host.command_not_found",
     paginated: false,
-    errors: ["host.not_owned"],
+    errors: ["sandbox.host_not_found"],
   },
   readHostFile: hostMutation(
     "/v1/hosts/{hostId}/files/read",

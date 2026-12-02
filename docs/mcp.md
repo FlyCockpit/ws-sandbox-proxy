@@ -172,6 +172,14 @@ Success responses contain text plus `structuredContent.result`. Errors contain
 `lease_exceeds_policy`, the allowed `maxTimeoutMs`. Internal exception
 messages are never returned. Host file text/output is masked by the daemon.
 
+Host tools (`host_get`, `host_command_*`, `host_file_*`) take a host `id` from
+`host_list`. Another user's host, an owned host outside the credential's host
+grant, a slug and an id that does not exist all answer the same
+`sandbox.host_not_found`, like the pool setup tools below. The answers are
+byte-identical except for the per-call values: an `idempotencyKey` the tool
+generated because none was passed. A credential
+without the tool's scope does not see the tool at all.
+
 Command execution can wait at most 60 seconds. `command_run` starts once, returns
 bounded output pages and a final command result (including exit code), or a
 receipt and cursor when the wait or output bound is reached. Continue with
