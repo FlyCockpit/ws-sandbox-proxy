@@ -7,8 +7,8 @@ use super::*;
 use sandbox_protocol::{HostLease, LeaseAction};
 use std::net::{TcpListener, TcpStream};
 
-type Socket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
-type Wire = tungstenite::WebSocket<TcpStream>;
+type Socket = crate::sandbox_relay::relay_stream::RelaySocket;
+type Wire = tungstenite::WebSocket<crate::sandbox_relay::relay_stream::RelayStream>;
 
 struct Rig {
     _dir: tempfile::TempDir,
@@ -95,12 +95,15 @@ fn rig(action: LeaseAction) -> Rig {
     let (peer, _) = listener.accept().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let socket = tungstenite::WebSocket::from_raw_socket(
-        tungstenite::stream::MaybeTlsStream::Plain(tcp),
+        tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
         tungstenite::protocol::Role::Client,
         None,
     );
-    let wire =
-        tungstenite::WebSocket::from_raw_socket(peer, tungstenite::protocol::Role::Server, None);
+    let wire = tungstenite::WebSocket::from_raw_socket(
+        crate::sandbox_relay::relay_stream::RelayStream::from(peer),
+        tungstenite::protocol::Role::Server,
+        None,
+    );
     Rig {
         _dir: dir,
         binding,

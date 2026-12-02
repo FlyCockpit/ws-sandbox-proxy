@@ -130,7 +130,11 @@ fn expiry_survives_disconnect_and_terminal_credential_rejection() {
             )
             .unwrap();
         } else {
-            let mut wire = tungstenite::accept_hdr(tcp, tests::RelayHandshake).unwrap();
+            let mut wire = tungstenite::accept_hdr(
+                crate::sandbox_relay::relay_stream::RelayStream::from(tcp),
+                tests::RelayHandshake,
+            )
+            .unwrap();
             wire.read().unwrap();
             wire.close(Some(tungstenite::protocol::CloseFrame {
                 code: if status == 4003 {
@@ -228,7 +232,11 @@ fn expiry_restart_does_not_connect_or_announce_ready_until_cleanup_is_confirmed(
         }
     };
     tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    let mut wire = tungstenite::accept_hdr(tcp, tests::RelayHandshake).unwrap();
+    let mut wire = tungstenite::accept_hdr(
+        crate::sandbox_relay::relay_stream::RelayStream::from(tcp),
+        tests::RelayHandshake,
+    )
+    .unwrap();
     wire.read().unwrap();
     assert!(fake.query_sandbox("sbx", None, None).unwrap().is_none());
     shutdown.request();
@@ -343,12 +351,16 @@ fn expiry_closes_upload_download_and_stdin_before_timer_cleanup() {
 fn accept_registered(
     listener: &TcpListener,
 ) -> (
-    tungstenite::WebSocket<std::net::TcpStream>,
+    tungstenite::WebSocket<crate::sandbox_relay::relay_stream::RelayStream>,
     Vec<sandbox_protocol::InventoryEntry>,
 ) {
     let (tcp, _) = listener.accept().unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut wire = tungstenite::accept_hdr(tcp, tests::RelayHandshake).unwrap();
+    let mut wire = tungstenite::accept_hdr(
+        crate::sandbox_relay::relay_stream::RelayStream::from(tcp),
+        tests::RelayHandshake,
+    )
+    .unwrap();
     wire.read().unwrap();
     crate::sandbox_relay::test_support::send_sized_hello(
         &mut wire,
@@ -380,7 +392,11 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
         thread::sleep(Duration::from_millis(5));
     }
 }
-fn create(wire: &mut tungstenite::WebSocket<std::net::TcpStream>, id: &str, sandbox: &str) {
+fn create(
+    wire: &mut tungstenite::WebSocket<crate::sandbox_relay::relay_stream::RelayStream>,
+    id: &str,
+    sandbox: &str,
+) {
     const FP: &str = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
     wire.send(Message::Text(
         json!({"sandboxOwnerId":"owner", "type":"operation.dispatch", "digestScheme":"hmac-sha256-v1", "digestKeyId":"d".repeat(32),"operationId":id,"sandboxId":sandbox,"kind":"sandbox.create", "allocation": crate::sandbox_relay::test_support::allocation(), "cpuCount":1, "memoryMiB":1024,
@@ -393,7 +409,7 @@ fn create(wire: &mut tungstenite::WebSocket<std::net::TcpStream>, id: &str, sand
 }
 /// Reads until the result of `id`, keeping every expiry status frame seen.
 fn result_of(
-    wire: &mut tungstenite::WebSocket<std::net::TcpStream>,
+    wire: &mut tungstenite::WebSocket<crate::sandbox_relay::relay_stream::RelayStream>,
     id: &str,
     statuses: &mut Vec<sandbox_protocol::InventoryEntry>,
 ) -> OperationState {

@@ -146,12 +146,14 @@ fn failed_cleanup_kill_census_requires_independent_network_absence() {
         peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
         let server = std::thread::spawn(move || {
-            let mut wire = tungstenite::accept(peer).unwrap();
+            let mut wire =
+                tungstenite::accept(crate::sandbox_relay::relay_stream::RelayStream::from(peer))
+                    .unwrap();
             crate::sandbox_relay::test_support::ack_reconciliation(&mut wire)
         });
         let (mut socket, _) = tungstenite::client(
             "ws://localhost/",
-            tungstenite::stream::MaybeTlsStream::Plain(tcp),
+            tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
         )
         .unwrap();
         let scoped: Arc<dyn SandboxRuntime> = Arc::new(runtime.clone());

@@ -6,7 +6,7 @@ use sandbox_runtime::{CreateSandboxRequest, FakeRuntime, StopSandboxRequest};
 use std::net::{TcpListener, TcpStream};
 
 struct ConnectedHost {
-    wire: tungstenite::WebSocket<TcpStream>,
+    wire: tungstenite::WebSocket<crate::sandbox_relay::relay_stream::RelayStream>,
     daemon: Option<thread::JoinHandle<Result<()>>>,
     shutdown: ShutdownSignal,
     _dir: tempfile::TempDir,
@@ -113,7 +113,11 @@ impl ConnectedHost {
         });
         let (tcp, _) = listener.accept().unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut wire = tungstenite::accept_hdr(tcp, tests::RelayHandshake).unwrap();
+        let mut wire = tungstenite::accept_hdr(
+            crate::sandbox_relay::relay_stream::RelayStream::from(tcp),
+            tests::RelayHandshake,
+        )
+        .unwrap();
         wire.read().unwrap();
         crate::sandbox_relay::test_support::send_sized_hello_for_version(
             &mut wire,
@@ -1179,12 +1183,12 @@ fn receipt_replay_precedes_capacity_after_its_slot_is_reused() {
         let (peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut socket = tungstenite::WebSocket::from_raw_socket(
-            tungstenite::stream::MaybeTlsStream::Plain(tcp),
+            tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
             tungstenite::protocol::Role::Client,
             None,
         );
         let mut wire = tungstenite::WebSocket::from_raw_socket(
-            peer,
+            crate::sandbox_relay::relay_stream::RelayStream::from(peer),
             tungstenite::protocol::Role::Server,
             None,
         );

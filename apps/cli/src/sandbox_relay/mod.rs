@@ -33,6 +33,7 @@ mod host_mask;
 mod host_policy;
 mod host_reports;
 pub mod quiesce;
+mod relay_stream;
 mod resolutions;
 mod revocation;
 mod terminal;

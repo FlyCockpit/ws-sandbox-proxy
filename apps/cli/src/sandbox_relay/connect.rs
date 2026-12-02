@@ -34,6 +34,7 @@ use super::journal::intent_from_dispatch;
 use super::journal::{Decision, HostJournal, HostReceipt, TransportBindingV11};
 use super::live_admission::LiveSandboxAdmission;
 use super::reconcile::reconcile_after_hello;
+use super::relay_stream::{RelaySocket, RelayStream};
 
 #[cfg(all(test, target_os = "linux"))]
 use super::supervisor::command_result_json;
@@ -224,10 +225,7 @@ struct FlushDeadline {
 
 impl FlushDeadline {
     /// The socket IO ends at `at`.
-    fn arm(
-        socket: &tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
-        at: Instant,
-    ) -> Option<Self> {
+    fn arm(socket: &RelaySocket, at: Instant) -> Option<Self> {
         let clock = Arc::new((std::sync::Mutex::new(Some(at)), std::sync::Condvar::new()));
         Self::watch(socket, clock, Duration::ZERO)
     }
@@ -235,18 +233,14 @@ impl FlushDeadline {
     /// fu-d3: the socket IO ends `after` the shutdown request, whenever it
     /// arrives (at once if it is already older than that).
     fn after_shutdown(
-        socket: &tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+        socket: &RelaySocket,
         shutdown: &ShutdownSignal,
         after: Duration,
     ) -> Option<Self> {
         Self::watch(socket, shutdown.requested_at.clone(), after)
     }
 
-    fn watch(
-        socket: &tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
-        clock: FlushClock,
-        after: Duration,
-    ) -> Option<Self> {
+    fn watch(socket: &RelaySocket, clock: FlushClock, after: Duration) -> Option<Self> {
         let tcp = match socket.get_ref() {
             tungstenite::stream::MaybeTlsStream::Plain(stream) => stream.try_clone().ok(),
             tungstenite::stream::MaybeTlsStream::Rustls(stream) => {
@@ -992,7 +986,7 @@ fn run_connect_service_with_tls(
 }
 
 fn send_terminal_frame(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     wire: WireCodes,
     frame: super::terminal::Outgoing,
 ) -> Result<()> {
@@ -1031,7 +1025,7 @@ pub(super) fn send_image_batch<S: std::io::Read + std::io::Write>(
 
 /// Queues a terminal frame without flushing; the caller flushes the batch.
 fn write_terminal_frame(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     wire: WireCodes,
     frame: super::terminal::Outgoing,
 ) -> Result<()> {
@@ -1629,8 +1623,6 @@ impl Drop for RuntimeIoGuard {
 /// How often a pending connect or handshake checks the shutdown request.
 const RELAY_HANDSHAKE_POLL: Duration = Duration::from_millis(100);
 
-type RelaySocket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
-
 /// Why a bounded connect step must give up now: a shutdown request wins over
 /// the deadline.
 fn relay_connect_stop(shutdown: &ShutdownSignal, deadline: Instant) -> Option<&'static str> {
@@ -1695,37 +1687,27 @@ fn connect_relay_socket_with_tls(
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
     let port = uri.port_u16().unwrap_or(if needs_tls { 443 } else { 80 });
-    // The SIGTERM/SIGINT handlers are SA_RESTART, so a blocking socket call
-    // they interrupt normally restarts by itself. Should one still fail with
-    // EINTR, which the handshake cannot resume, the attempt restarts from the
-    // dial, which observes the shutdown request and the deadline.
-    loop {
-        let stream = dial_relay(&uri.to_string(), host, port, shutdown, deadline)?;
-        stream.set_nodelay(true).map_err(io)?;
-        // The socket stays blocking: a peer that trickles bytes would never
-        // trip a read timeout, so the watchdog bounds the handshake instead.
-        let watchdog = HandshakeWatchdog::arm(&stream, shutdown, deadline).map_err(io)?;
-        let attempt = tungstenite::client_tls_with_config(
-            request.clone(),
-            stream,
-            Some(config),
-            tls.clone().map(tungstenite::Connector::Rustls),
-        );
-        // Joined before the result is used: once the watchdog has fired the
-        // socket is shut down, so even a handshake that just completed fails.
-        if let Some(cause) = watchdog.disarm() {
-            return Err(relay_connect_stopped("handshake", cause));
-        }
-        match attempt {
-            Ok(connected) => return Ok(connected),
-            Err(HandshakeError::Failure(tungstenite::Error::Io(error)))
-                if error.kind() == ErrorKind::Interrupted => {}
-            Err(HandshakeError::Failure(error)) => return Err(Box::new(error)),
-            // Only a non-blocking or timed socket yields WouldBlock.
-            Err(HandshakeError::Interrupted(_)) => {
-                return Err(io(std::io::Error::from(ErrorKind::WouldBlock)));
-            }
-        }
+    let stream = dial_relay(&uri.to_string(), host, port, shutdown, deadline)?;
+    stream.set_nodelay(true).map_err(io)?;
+    // The socket stays blocking: a peer that trickles bytes would never
+    // trip a read timeout, so the watchdog bounds the handshake instead.
+    let watchdog = HandshakeWatchdog::arm(&stream, shutdown, deadline).map_err(io)?;
+    let attempt = tungstenite::client_tls_with_config(
+        request,
+        RelayStream::from(stream),
+        Some(config),
+        tls.map(tungstenite::Connector::Rustls),
+    );
+    // Joined before the result is used: once the watchdog has fired the
+    // socket is shut down, so even a handshake that just completed fails.
+    if let Some(cause) = watchdog.disarm() {
+        return Err(relay_connect_stopped("handshake", cause));
+    }
+    match attempt {
+        Ok(connected) => Ok(connected),
+        Err(HandshakeError::Failure(error)) => Err(Box::new(error)),
+        // Only a non-blocking or timed socket yields WouldBlock.
+        Err(HandshakeError::Interrupted(_)) => Err(io(std::io::Error::from(ErrorKind::WouldBlock))),
     }
 }
 
@@ -2279,7 +2261,7 @@ fn relay_session_active(
     terminal_slots: &Arc<super::terminal::TerminalSlots>,
     channel_slots: &Arc<super::channel::ChannelSlots>,
     host_policy: &mut super::host_policy::HostPolicy,
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     resolutions: &super::resolutions::InFlightResolutions,
 ) -> Result<()> {
     let mut pending_puts: HashMap<String, PendingFilePut> = HashMap::new();
@@ -2336,7 +2318,7 @@ fn relay_session_loop(
     terminal_slots: &Arc<super::terminal::TerminalSlots>,
     channel_slots: &Arc<super::channel::ChannelSlots>,
     host_policy: &mut super::host_policy::HostPolicy,
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     pending_puts: &mut HashMap<String, PendingFilePut>,
     downloads: &mut Downloads,
     resolutions: &super::resolutions::InFlightResolutions,
@@ -4026,7 +4008,7 @@ fn relay_session_loop(
 
 #[allow(clippy::too_many_arguments)]
 fn drain_finished(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     wire: WireCodes,
     authority: &HostAuthority,
     live_admission: &mut LiveSandboxAdmission,
@@ -4121,7 +4103,7 @@ pub(super) struct StepEndHints<'a> {
 /// completion only) is released when the item is consumed here: after its
 /// publication, when it moves into a download window, or on failure.
 fn publish_completion(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     wire: WireCodes,
     authority: &HostAuthority,
     live_admission: &mut LiveSandboxAdmission,
@@ -4366,7 +4348,7 @@ fn fs_process_fields_allowed(dispatch: &OperationDispatch) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn handle_dispatch(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     wire: WireCodes,
     authority: &mut HostAuthority,
     live_admission: &mut LiveSandboxAdmission,
@@ -4728,9 +4710,7 @@ fn handle_dispatch(
     // Live finding B-2: the acceptance frame is sent only after the work has
     // an owner (a queued job, or the upload staging map). A send failure in
     // between would otherwise strand received work that cannot be carried.
-    let accepted = |socket: &mut tungstenite::WebSocket<
-        tungstenite::stream::MaybeTlsStream<std::net::TcpStream>,
-    >| {
+    let accepted = |socket: &mut RelaySocket| {
         socket.send(Message::Text(
             super::plain_frame(&DaemonControlMessage::OperationProgress {
                 id: format!("accepted-{}", dispatch.operation_id),
@@ -4861,7 +4841,7 @@ fn handle_dispatch(
 }
 
 fn deliver_receipt(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     wire: WireCodes,
     authority: &HostAuthority,
     dispatch: &OperationDispatch,
@@ -4904,7 +4884,7 @@ fn deliver_receipt(
 /// Either way the server settles it, so no reconnect audit
 /// can redeliver it, and the relay session stays up (E4-01).
 fn refuse_invalid_dispatch(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     wire: WireCodes,
     authority: &HostAuthority,
     journal: &HostJournal,
@@ -4946,7 +4926,7 @@ fn digest_refusal_message(code: SandboxErrorCode) -> &'static str {
 }
 
 fn deliver_unknown(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     wire: WireCodes,
     authority: &HostAuthority,
     dispatch: &OperationDispatch,
@@ -5932,11 +5912,7 @@ impl Drop for RelayWorkers {
 /// Short reads keep the loop responsive; a write blocked past `write` (N2)
 /// fails the session, which classifies the IO error as a lost transport (a
 /// partially written frame leaves the socket unusable anyway).
-fn set_ws_timeouts(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
-    read: Duration,
-    write: Duration,
-) -> Result<()> {
+fn set_ws_timeouts(socket: &mut RelaySocket, read: Duration, write: Duration) -> Result<()> {
     match socket.get_mut() {
         tungstenite::stream::MaybeTlsStream::Plain(stream) => {
             stream.set_read_timeout(Some(read))?;
@@ -5953,7 +5929,7 @@ fn set_ws_timeouts(
 
 /// Preserve precise catalog codes in the strict 1.0 result envelope.
 fn send_finished(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     wire: WireCodes,
     kind: Option<&str>,
     finished: FinishedOp,
@@ -5981,7 +5957,7 @@ fn send_finished(
 
 #[allow(clippy::too_many_arguments)]
 fn send_operation_result(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     wire: WireCodes,
     kind: &str,
     operation_id: &str,
@@ -6100,7 +6076,7 @@ mod tests {
         });
         let (tcp, _) = listener.accept().unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).unwrap();
+        let mut wire = tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).unwrap();
         wire.read().unwrap();
         let mut ack: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../crates/sandbox-protocol/fixtures/control_hello_ok_server.json"
@@ -6255,7 +6231,7 @@ mod tests {
         });
         let (tcp, _) = listener.accept().unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).unwrap();
+        let mut wire = tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).unwrap();
         wire.read().unwrap();
         let mut ack: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../crates/sandbox-protocol/fixtures/control_hello_ok_server.json"
@@ -6267,7 +6243,7 @@ mod tests {
         ack["connectionEpoch"] = json!(3);
         crate::sandbox_relay::test_support::send_ready_hello_value(&mut wire, ack, "host-1");
         crate::sandbox_relay::test_support::ack_registration(&mut wire);
-        let read_until = |wire: &mut tungstenite::WebSocket<std::net::TcpStream>,
+        let read_until = |wire: &mut tungstenite::WebSocket<RelayStream>,
                           want: &dyn Fn(&serde_json::Value) -> bool|
          -> Option<serde_json::Value> {
             loop {
@@ -6420,7 +6396,7 @@ mod tests {
         fingerprint: &'static str,
         shutdown: ShutdownSignal,
         client: thread::JoinHandle<Result<()>>,
-        wire: tungstenite::WebSocket<std::net::TcpStream>,
+        wire: tungstenite::WebSocket<RelayStream>,
     }
 
     /// An in-process daemon on the fake runtime, registered over a loopback
@@ -6506,7 +6482,7 @@ mod tests {
         });
         let (tcp, _) = listener.accept().unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).unwrap();
+        let mut wire = tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).unwrap();
         wire.read().unwrap();
         let mut ack: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../crates/sandbox-protocol/fixtures/control_hello_ok_server.json"
@@ -6546,7 +6522,7 @@ mod tests {
             ..
         } = terminal_daemon(fake);
         let mut terminal_exits = Vec::new();
-        let mut read_until = |wire: &mut tungstenite::WebSocket<std::net::TcpStream>,
+        let mut read_until = |wire: &mut tungstenite::WebSocket<RelayStream>,
                               want: &dyn Fn(&serde_json::Value) -> bool|
          -> Option<serde_json::Value> {
             loop {
@@ -7185,7 +7161,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let (tcp, _) = listener.accept().unwrap();
-            let mut socket = tungstenite::accept(tcp).unwrap();
+            let mut socket = tungstenite::accept(RelayStream::from(tcp)).unwrap();
             let message = socket.read().unwrap();
             socket.send(message).unwrap();
             socket
@@ -7278,7 +7254,7 @@ mod tests {
         });
         let (tcp, _) = listener.accept().unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).unwrap();
+        let mut wire = tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).unwrap();
         let _hello = wire.read().unwrap();
         let ack: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../crates/sandbox-protocol/fixtures/control_hello_ok_server.json"
@@ -7648,7 +7624,7 @@ mod tests {
         let daemon_shutdown = shutdown.clone();
         let _staging = crate::sandbox_relay::test_support::staging_quota();
         use sandbox_protocol::parse_daemon_control;
-        use std::net::{TcpListener, TcpStream};
+        use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
         let address = listener.local_addr().expect("address");
         let client = thread::spawn(move || {
@@ -7677,7 +7653,8 @@ mod tests {
         let (tcp, _) = listener.accept().expect("accept");
         tcp.set_read_timeout(Some(Duration::from_secs(5)))
             .expect("timeout");
-        let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).expect("handshake");
+        let mut wire =
+            tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).expect("handshake");
         assert!(
             matches!(parse_daemon_control(wire.read().expect("hello").to_text().expect("text")).expect("parse"), DaemonControlMessage::Hello { protocol_version, daemon, .. } if protocol_version == "1.0" && daemon.version.as_deref() == Some(env!("CARGO_PKG_VERSION")))
         );
@@ -7692,7 +7669,7 @@ mod tests {
         crate::sandbox_relay::test_support::ack_registration(&mut wire);
         const FP: &str = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
         fn dispatch(
-            wire: &mut tungstenite::WebSocket<TcpStream>,
+            wire: &mut tungstenite::WebSocket<RelayStream>,
             id: &str,
             kind: &str,
             generation: u64,
@@ -7729,7 +7706,7 @@ mod tests {
                 .expect("dispatch");
         }
         fn result(
-            wire: &mut tungstenite::WebSocket<TcpStream>,
+            wire: &mut tungstenite::WebSocket<RelayStream>,
             id: &str,
             expected: OperationState,
         ) -> Option<SandboxErrorCode> {
@@ -7759,7 +7736,7 @@ mod tests {
             }
         }
         fn bytes(
-            wire: &mut tungstenite::WebSocket<TcpStream>,
+            wire: &mut tungstenite::WebSocket<RelayStream>,
             generation: u64,
             attempt: u64,
             body: &[u8],
@@ -8470,7 +8447,7 @@ mod tests {
         });
         let (tcp, _) = listener.accept().unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).unwrap();
+        let mut wire = tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).unwrap();
         wire.read().unwrap();
         let binding = TransportBindingV11 {
             server: format!("ws://{address}/ws/sandbox-host"),
@@ -8480,7 +8457,7 @@ mod tests {
         crate::sandbox_relay::test_support::send_sized_hello(&mut wire, &binding);
         let (_, initial) =
             crate::sandbox_relay::test_support::ack_reconciliation_with_policy(&mut wire);
-        let next_policy = |wire: &mut tungstenite::WebSocket<std::net::TcpStream>| loop {
+        let next_policy = |wire: &mut tungstenite::WebSocket<RelayStream>| loop {
             if let Message::Text(text) = wire.read().unwrap()
                 && let DaemonControlMessage::HostTerminalPolicy(policy) =
                     sandbox_protocol::parse_daemon_control(&text).unwrap()
@@ -8556,7 +8533,7 @@ mod tests {
         });
         let (tcp, _) = listener.accept().unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).unwrap();
+        let mut wire = tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).unwrap();
         let hello = wire.read().unwrap();
         match sandbox_protocol::parse_daemon_control(hello.to_text().unwrap()).unwrap() {
             DaemonControlMessage::Hello { daemon, .. } => {
@@ -8628,7 +8605,8 @@ mod tests {
         let (tcp, _) = listener.accept().expect("accept");
         tcp.set_read_timeout(Some(Duration::from_secs(3)))
             .expect("timeout");
-        let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).expect("handshake");
+        let mut wire =
+            tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).expect("handshake");
         wire.read().expect("hello");
         wire.close(Some(CloseFrame {
             code: CloseCode::Library(4003),
@@ -8760,11 +8738,12 @@ mod tests {
         let accept = || {
             let (tcp, _) = listener.accept().expect("accept");
             tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).expect("handshake");
+            let mut wire =
+                tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).expect("handshake");
             wire.read().expect("hello");
             wire
         };
-        let revoke = |mut wire: tungstenite::WebSocket<std::net::TcpStream>| {
+        let revoke = |mut wire: tungstenite::WebSocket<RelayStream>| {
             // The server's explicit verdict for a banned owner.
             wire.close(Some(CloseFrame {
                 code: CloseCode::Library(4003),
@@ -8991,7 +8970,8 @@ mod tests {
                     .expect("respond");
                 }
                 Server::Close(reason) => {
-                    let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).expect("handshake");
+                    let mut wire = tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake)
+                        .expect("handshake");
                     wire.read().expect("hello");
                     wire.close(Some(CloseFrame {
                         code: CloseCode::Library(4003),
@@ -9206,7 +9186,8 @@ mod tests {
         let (tcp, _) = listener.accept().expect("accept");
         tcp.set_read_timeout(Some(Duration::from_secs(3)))
             .expect("timeout");
-        let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).expect("handshake");
+        let mut wire =
+            tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).expect("handshake");
         wire.read().expect("hello");
         let dropped = Instant::now();
         wire.close(Some(CloseFrame {
@@ -9223,7 +9204,8 @@ mod tests {
         );
         tcp.set_read_timeout(Some(Duration::from_secs(3)))
             .expect("timeout");
-        let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).expect("handshake");
+        let mut wire =
+            tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).expect("handshake");
         wire.read().expect("hello");
         crate::sandbox_relay::test_support::send_ready_hello_value(
             &mut wire,
@@ -9364,7 +9346,8 @@ mod tests {
         let (tcp, _) = listener.accept().expect("accept");
         tcp.set_read_timeout(Some(Duration::from_secs(3)))
             .expect("timeout");
-        let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).expect("handshake");
+        let mut wire =
+            tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).expect("handshake");
         wire.read().expect("hello");
         crate::sandbox_relay::test_support::send_ready_hello_value(
             &mut wire,
@@ -9486,7 +9469,7 @@ mod tests {
         let tcp = TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
         let _peer = listener.accept().expect("accept");
         let mut socket = tungstenite::WebSocket::from_raw_socket(
-            tungstenite::stream::MaybeTlsStream::Plain(tcp),
+            tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
             tungstenite::protocol::Role::Client,
             None,
         );
@@ -9574,7 +9557,7 @@ mod tests {
         let client = thread::spawn(move || {
             run_connect_with(&options, |_| Ok((Box::new(daemon_fake), None)))
         });
-        fn register(wire: &mut tungstenite::WebSocket<std::net::TcpStream>) {
+        fn register(wire: &mut tungstenite::WebSocket<RelayStream>) {
             crate::sandbox_relay::test_support::send_ready_hello_value(
                 wire,
                 serde_json::from_str(include_str!(
@@ -9588,7 +9571,8 @@ mod tests {
         let (tcp, _) = listener.accept().expect("accept");
         tcp.set_read_timeout(Some(Duration::from_secs(3)))
             .expect("timeout");
-        let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).expect("handshake");
+        let mut wire =
+            tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).expect("handshake");
         wire.read().expect("hello");
         register(&mut wire);
         let dropped = Instant::now();
@@ -9606,7 +9590,8 @@ mod tests {
         );
         tcp.set_read_timeout(Some(Duration::from_secs(3)))
             .expect("timeout");
-        let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).expect("handshake");
+        let mut wire =
+            tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).expect("handshake");
         wire.read().expect("hello");
         register(&mut wire);
         shutdown.request();
@@ -9760,7 +9745,7 @@ mod tests {
                 }
             };
             tcp.set_read_timeout(Some(Duration::from_secs(3)))?;
-            let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake)?;
+            let mut wire = tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake)?;
             wire.read()?;
             wire.send(Message::Text(
                 include_str!(
@@ -9848,7 +9833,7 @@ mod tests {
                 }
             };
             tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
-            let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake)?;
+            let mut wire = tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake)?;
             wire.read()?;
             armed.store(true, Ordering::Release);
             wire.send(Message::Text(
@@ -9932,7 +9917,7 @@ mod tests {
         };
         let client =
             thread::spawn(move || run_connect_with(&options, |_| Ok((Box::new(fake), None))));
-        let accept = |within: Duration| -> Result<tungstenite::WebSocket<std::net::TcpStream>> {
+        let accept = |within: Duration| -> Result<tungstenite::WebSocket<RelayStream>> {
             let deadline = Instant::now() + within;
             let tcp = loop {
                 match listener.accept() {
@@ -9946,7 +9931,10 @@ mod tests {
             };
             tcp.set_nonblocking(false)?;
             tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
-            Ok(tungstenite::accept_hdr(tcp, RelayHandshake)?)
+            Ok(tungstenite::accept_hdr(
+                RelayStream::from(tcp),
+                RelayHandshake,
+            )?)
         };
         let hello_ok = include_str!(
             "../../../../crates/sandbox-protocol/fixtures/control_hello_ok_server.json"
@@ -10079,7 +10067,8 @@ mod tests {
         let (tcp, _) = listener.accept().expect("accept");
         tcp.set_read_timeout(Some(Duration::from_secs(3)))
             .expect("timeout");
-        let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).expect("handshake");
+        let mut wire =
+            tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).expect("handshake");
         wire.read().expect("hello");
         crate::sandbox_relay::test_support::send_ready_hello_value(
             &mut wire,
@@ -10138,7 +10127,8 @@ mod tests {
             tcp.set_nonblocking(false).expect("blocking");
             tcp.set_read_timeout(Some(Duration::from_secs(3)))
                 .expect("timeout");
-            let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).expect("handshake");
+            let mut wire =
+                tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).expect("handshake");
             wire.read().expect("hello");
             // Only this daemon's census consumes refusals, after hello.ok.
             let refused = census_failures.load(std::sync::atomic::Ordering::SeqCst) > 0;
@@ -10283,7 +10273,7 @@ mod tests {
         };
         tcp.set_nonblocking(false).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).unwrap();
+        let mut wire = tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).unwrap();
         wire.read().unwrap();
         let mut hello: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../crates/sandbox-protocol/fixtures/control_hello_ok_server.json"
@@ -10489,7 +10479,8 @@ mod tests {
                 .expect("accept");
             tcp.set_read_timeout(Some(Duration::from_secs(3)))
                 .expect("timeout");
-            let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).expect("handshake");
+            let mut wire =
+                tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).expect("handshake");
             wire.read().expect("hello");
             crate::sandbox_relay::test_support::send_ready_hello_value(
                 &mut wire,
@@ -10537,7 +10528,8 @@ mod tests {
                     .expect("reconnect after a server close");
                 tcp.set_read_timeout(Some(Duration::from_secs(3)))
                     .expect("timeout");
-                let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).expect("handshake");
+                let mut wire = tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake)
+                    .expect("handshake");
                 wire.read().expect("hello");
                 crate::sandbox_relay::test_support::send_ready_hello_value(
                     &mut wire,
@@ -10649,7 +10641,8 @@ mod tests {
         let (tcp, _) = listener.accept().expect("accept");
         tcp.set_read_timeout(Some(Duration::from_secs(3)))
             .expect("timeout");
-        let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).expect("handshake");
+        let mut wire =
+            tungstenite::accept_hdr(RelayStream::from(tcp), RelayHandshake).expect("handshake");
         wire.read().expect("hello");
         crate::sandbox_relay::test_support::send_ready_hello_value(
             &mut wire,
@@ -10832,12 +10825,12 @@ mod tests {
         let (peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let mut socket = tungstenite::WebSocket::from_raw_socket(
-            tungstenite::stream::MaybeTlsStream::Plain(tcp),
+            tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
             tungstenite::protocol::Role::Client,
             None,
         );
         let mut wire = tungstenite::WebSocket::from_raw_socket(
-            peer,
+            RelayStream::from(peer),
             tungstenite::protocol::Role::Server,
             None,
         );
@@ -10915,7 +10908,7 @@ mod tests {
                 None,
             );
             let mut socket = tungstenite::WebSocket::from_raw_socket(
-                tungstenite::stream::MaybeTlsStream::Plain(tcp),
+                tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
                 tungstenite::protocol::Role::Client,
                 None,
             );
@@ -11094,12 +11087,12 @@ exit 1
                         None,
                     );
                     let mut socket = tungstenite::WebSocket::from_raw_socket(
-                        tungstenite::stream::MaybeTlsStream::Plain(tcp),
+                        tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
                         tungstenite::protocol::Role::Client,
                         None,
                     );
                     let mut wire = tungstenite::WebSocket::from_raw_socket(
-                        peer,
+                        RelayStream::from(peer),
                         tungstenite::protocol::Role::Server,
                         None,
                     );
@@ -11247,7 +11240,7 @@ exit 1
                 None,
             );
             let mut socket = tungstenite::WebSocket::from_raw_socket(
-                tungstenite::stream::MaybeTlsStream::Plain(tcp),
+                tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
                 tungstenite::protocol::Role::Client,
                 None,
             );
@@ -11273,7 +11266,7 @@ exit 1
             // E4-01: refused as this one operation; the session continues.
             result.unwrap();
             let mut server = tungstenite::WebSocket::from_raw_socket(
-                peer,
+                RelayStream::from(peer),
                 tungstenite::protocol::Role::Server,
                 None,
             );
@@ -11328,12 +11321,12 @@ exit 1
         let (peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut socket = tungstenite::WebSocket::from_raw_socket(
-            tungstenite::stream::MaybeTlsStream::Plain(tcp),
+            tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
             tungstenite::protocol::Role::Client,
             None,
         );
         let mut wire = tungstenite::WebSocket::from_raw_socket(
-            peer,
+            RelayStream::from(peer),
             tungstenite::protocol::Role::Server,
             None,
         );
@@ -11470,12 +11463,12 @@ exit 1
             let (peer, _) = listener.accept().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut socket = tungstenite::WebSocket::from_raw_socket(
-                tungstenite::stream::MaybeTlsStream::Plain(tcp),
+                tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
                 tungstenite::protocol::Role::Client,
                 None,
             );
             let mut wire = tungstenite::WebSocket::from_raw_socket(
-                peer,
+                RelayStream::from(peer),
                 tungstenite::protocol::Role::Server,
                 None,
             );
@@ -11611,12 +11604,12 @@ exit 1
                 let (peer, _) = listener.accept().unwrap();
                 peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 let mut socket = tungstenite::WebSocket::from_raw_socket(
-                    tungstenite::stream::MaybeTlsStream::Plain(tcp),
+                    tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
                     tungstenite::protocol::Role::Client,
                     None,
                 );
                 let mut wire = tungstenite::WebSocket::from_raw_socket(
-                    peer,
+                    RelayStream::from(peer),
                     tungstenite::protocol::Role::Server,
                     None,
                 );
@@ -11702,12 +11695,12 @@ exit 1
         let (peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let mut socket = tungstenite::WebSocket::from_raw_socket(
-            tungstenite::stream::MaybeTlsStream::Plain(tcp),
+            tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
             tungstenite::protocol::Role::Client,
             None,
         );
         let mut wire = tungstenite::WebSocket::from_raw_socket(
-            peer,
+            RelayStream::from(peer),
             tungstenite::protocol::Role::Server,
             None,
         );
@@ -11868,12 +11861,12 @@ exit 1
                         let (peer, _) = listener.accept().unwrap();
                         peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                         let mut socket = tungstenite::WebSocket::from_raw_socket(
-                            tungstenite::stream::MaybeTlsStream::Plain(tcp),
+                            tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
                             tungstenite::protocol::Role::Client,
                             None,
                         );
                         let mut wire = tungstenite::WebSocket::from_raw_socket(
-                            peer,
+                            RelayStream::from(peer),
                             tungstenite::protocol::Role::Server,
                             None,
                         );
@@ -12037,12 +12030,12 @@ exit 1
                 let (peer, _) = listener.accept().unwrap();
                 peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                 let mut socket = tungstenite::WebSocket::from_raw_socket(
-                    tungstenite::stream::MaybeTlsStream::Plain(tcp),
+                    tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
                     tungstenite::protocol::Role::Client,
                     None,
                 );
                 let mut wire = tungstenite::WebSocket::from_raw_socket(
-                    peer,
+                    RelayStream::from(peer),
                     tungstenite::protocol::Role::Server,
                     None,
                 );
@@ -12117,12 +12110,12 @@ exit 1
         let (peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let mut socket = tungstenite::WebSocket::from_raw_socket(
-            tungstenite::stream::MaybeTlsStream::Plain(tcp),
+            tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
             tungstenite::protocol::Role::Client,
             None,
         );
         let mut wire = tungstenite::WebSocket::from_raw_socket(
-            peer,
+            RelayStream::from(peer),
             tungstenite::protocol::Role::Server,
             None,
         );

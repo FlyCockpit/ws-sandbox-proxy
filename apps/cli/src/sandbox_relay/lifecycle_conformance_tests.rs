@@ -83,7 +83,7 @@ fn command_effects(runtime: &FakeRuntime) -> u64 {
 
 /// What the scripted server saw while the restarted daemon reconnected.
 struct Restarted {
-    wire: tungstenite::WebSocket<std::net::TcpStream>,
+    wire: tungstenite::WebSocket<crate::sandbox_relay::relay_stream::RelayStream>,
     daemon: Option<thread::JoinHandle<Result<()>>>,
     runtime: FakeRuntime,
     receipts: Vec<(String, OperationState, Option<SandboxErrorCode>)>,
@@ -242,7 +242,11 @@ fn die_and_restart(kind: &str, journal_phase: Option<&str>, effect: bool) -> Res
     let (tcp, _) = listener.accept().expect("accept");
     tcp.set_read_timeout(Some(Duration::from_secs(5)))
         .expect("timeout");
-    let mut wire = tungstenite::accept_hdr(tcp, tests::RelayHandshake).expect("handshake");
+    let mut wire = tungstenite::accept_hdr(
+        crate::sandbox_relay::relay_stream::RelayStream::from(tcp),
+        tests::RelayHandshake,
+    )
+    .expect("handshake");
     wire.read().expect("hello");
     crate::sandbox_relay::test_support::send_sized_hello(&mut wire, &binding);
     let mut receipts = Vec::new();

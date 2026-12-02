@@ -3,14 +3,19 @@ use super::connect::*;
 use sandbox_protocol::*;
 use std::time::Duration;
 use tungstenite::Message;
-fn next(wire: &mut tungstenite::WebSocket<std::net::TcpStream>) -> DaemonControlMessage {
+fn next(
+    wire: &mut tungstenite::WebSocket<crate::sandbox_relay::relay_stream::RelayStream>,
+) -> DaemonControlMessage {
     loop {
         if let Message::Text(text) = wire.read().unwrap() {
             return parse_daemon_control(&text).unwrap();
         }
     }
 }
-fn send(wire: &mut tungstenite::WebSocket<std::net::TcpStream>, frame: serde_json::Value) {
+fn send(
+    wire: &mut tungstenite::WebSocket<crate::sandbox_relay::relay_stream::RelayStream>,
+    frame: serde_json::Value,
+) {
     wire.send(Message::Text(frame.to_string().into())).unwrap();
 }
 #[test]
@@ -48,7 +53,11 @@ fn host_requests_are_epoch_fenced_owned_and_lowering_reports_before_ack() {
     });
     let (tcp, _) = listener.accept().unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let mut wire = tungstenite::accept_hdr(tcp, RelayHandshake).unwrap();
+    let mut wire = tungstenite::accept_hdr(
+        crate::sandbox_relay::relay_stream::RelayStream::from(tcp),
+        RelayHandshake,
+    )
+    .unwrap();
     let DaemonControlMessage::Hello { daemon, .. } = next(&mut wire) else {
         panic!()
     };

@@ -15,7 +15,7 @@ use sandbox_protocol::{
 };
 use std::net::{TcpListener, TcpStream};
 
-type Wire = tungstenite::WebSocket<TcpStream>;
+type Wire = tungstenite::WebSocket<crate::sandbox_relay::relay_stream::RelayStream>;
 
 const SANDBOX: &str = "sbx-cred";
 const FILE: &str = ".config/tool/hosts.yml";
@@ -123,7 +123,11 @@ fn register(listener: &TcpListener, address: std::net::SocketAddr) -> Wire {
 fn register_stream(tcp: TcpStream, address: std::net::SocketAddr) -> Wire {
     tcp.set_read_timeout(Some(Duration::from_secs(10)))
         .expect("timeout");
-    let mut wire = tungstenite::accept_hdr(tcp, super::tests::RelayHandshake).expect("handshake");
+    let mut wire = tungstenite::accept_hdr(
+        crate::sandbox_relay::relay_stream::RelayStream::from(tcp),
+        super::tests::RelayHandshake,
+    )
+    .expect("handshake");
     let hello = wire.read().expect("hello");
     match parse_daemon_control(hello.to_text().expect("text")).expect("parse") {
         DaemonControlMessage::Hello { daemon, .. } => {

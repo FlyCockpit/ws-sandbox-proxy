@@ -3445,8 +3445,12 @@ mod tests {
             peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))
                 .unwrap();
             let mut socket =
-                WebSocket::from_raw_socket(MaybeTlsStream::Plain(tcp), Role::Client, None);
-            let mut peer = WebSocket::from_raw_socket(peer, Role::Server, None);
+                WebSocket::from_raw_socket(MaybeTlsStream::Plain(tcp.into()), Role::Client, None);
+            let mut peer = WebSocket::from_raw_socket(
+                crate::sandbox_relay::relay_stream::RelayStream::from(peer),
+                Role::Server,
+                None,
+            );
             let control = KeyControl {
                 journal: &j,
                 binding: &binding,

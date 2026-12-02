@@ -49,7 +49,7 @@ pub(super) fn storage_poll_ms_for(timing: Option<super::test_timing::RuntimeTest
         })
 }
 
-type Socket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
+type Socket = crate::sandbox_relay::relay_stream::RelaySocket;
 type Observation = (Vec<StorageHealthV11>, u64);
 
 pub(super) struct HostReports {

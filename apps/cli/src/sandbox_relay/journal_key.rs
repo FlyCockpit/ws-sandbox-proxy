@@ -21,9 +21,7 @@ impl KeyControl<'_> {
     pub fn parse(
         self,
         text: &str,
-        socket: &mut tungstenite::WebSocket<
-            tungstenite::stream::MaybeTlsStream<std::net::TcpStream>,
-        >,
+        socket: &mut crate::sandbox_relay::relay_stream::RelaySocket,
     ) -> Result<Option<sandbox_protocol::ServerControlMessage>> {
         use sandbox_protocol::{DaemonControlMessage, ServerControlMessage};
         let message = match sandbox_protocol::parse_server_control(text) {

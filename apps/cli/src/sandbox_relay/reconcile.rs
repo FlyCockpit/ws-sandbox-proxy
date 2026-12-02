@@ -5,6 +5,7 @@
 use super::evidence::{ExpiryArmState, ExpiryReported};
 use super::journal::{HostJournal, ReceiptPhase, TransportBindingV11};
 use super::journal_key::KeyControl;
+use super::relay_stream::RelaySocket;
 #[cfg(test)]
 use crate::sandbox_relay::test_support::FixtureRuntime;
 use anyhow::{Context, Result, bail};
@@ -115,12 +116,7 @@ impl DeferredPushes {
     }
 
     /// Sends the host reports that are due (none without installed reports).
-    pub(super) fn tick_reports(
-        &mut self,
-        socket: &mut tungstenite::WebSocket<
-            tungstenite::stream::MaybeTlsStream<std::net::TcpStream>,
-        >,
-    ) -> Result<()> {
+    pub(super) fn tick_reports(&mut self, socket: &mut RelaySocket) -> Result<()> {
         match &mut self.reports {
             Some(reports) => reports.tick(socket),
             None => Ok(()),
@@ -195,7 +191,7 @@ pub(super) fn reconcile_after_hello(
     journal: &std::sync::Arc<HostJournal>,
     binding: &TransportBindingV11,
     runtime: &std::sync::Arc<dyn sandbox_runtime::SandboxRuntime>,
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     wire: sandbox_protocol::WireCodes,
     expiry: &super::expiry::ExpiryService,
     epoch: Option<u64>,
@@ -380,7 +376,7 @@ fn reconcile_heartbeat() -> std::time::Duration {
 }
 
 fn await_receipt_ack(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     journal: &HostJournal,
     binding: &TransportBindingV11,
     key_control: KeyControl<'_>,
@@ -429,7 +425,7 @@ pub(super) fn reportable_receipt(
 fn adopt_carried(
     journal: &HostJournal,
     binding: &TransportBindingV11,
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     wire: sandbox_protocol::WireCodes,
     key_control: KeyControl<'_>,
     adoption: &Adoption<'_>,
@@ -582,7 +578,7 @@ fn adopt_carried(
 /// server then dispatches it again instead of reconciling it UNKNOWN.
 fn audit_dispatches(
     journal: &HostJournal,
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     wire: sandbox_protocol::WireCodes,
     key_control: KeyControl<'_>,
     adoption: &Adoption<'_>,
@@ -1179,7 +1175,7 @@ pub(super) fn expiry_changes(
 /// server was busy).
 #[allow(clippy::too_many_arguments)]
 fn send_census_judged(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     journal: &std::sync::Arc<HostJournal>,
     runtime: &std::sync::Arc<dyn sandbox_runtime::SandboxRuntime>,
     states: Vec<sandbox_protocol::InventoryEntry>,
@@ -1334,7 +1330,7 @@ fn server_verdict(text: &str, error: anyhow::Error) -> anyhow::Error {
 }
 
 fn await_server(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     what: &str,
     key_control: Option<KeyControl<'_>>,
     deferred: &mut DeferredPushes,
@@ -1410,7 +1406,7 @@ fn await_server(
 
 /// Journaled receipts keep the precise code; `wire` spells it for the peer.
 pub(super) fn send_receipt(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     wire: sandbox_protocol::WireCodes,
     receipt: super::journal::HostReceipt,
 ) -> Result<()> {
@@ -1697,7 +1693,7 @@ fn resolve_without_blocking_reader(
     journal: &std::sync::Arc<HostJournal>,
     runtime: &std::sync::Arc<dyn sandbox_runtime::SandboxRuntime>,
     receipt: super::journal::HostReceipt,
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     key_control: KeyControl<'_>,
     deferred: &mut DeferredPushes,
 ) -> Result<Option<super::journal::HostReceipt>> {
@@ -1743,7 +1739,7 @@ fn resolve_without_blocking_reader(
 /// cancelled), and its result goes to a channel only this call reads, so an
 /// obsolete worker's result can never be applied to a later session.
 pub(super) fn while_reading<T: Send + 'static>(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     what: &str,
     key_control: KeyControl<'_>,
     deferred: &mut DeferredPushes,
@@ -1817,7 +1813,7 @@ fn while_pumping<T: Send + 'static>(
 /// (a pong answers every heartbeat), so a blackholed server ends the phase
 /// as a lost transport instead of holding it for the whole worker.
 fn pump_control(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    socket: &mut RelaySocket,
     what: &str,
     key_control: KeyControl<'_>,
     deferred: &mut DeferredPushes,
@@ -2459,13 +2455,13 @@ mod tests {
             let (peer, _) = listener.accept().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut socket = tungstenite::WebSocket::from_raw_socket(
-                tungstenite::stream::MaybeTlsStream::Plain(tcp),
+                tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
                 tungstenite::protocol::Role::Client,
                 None,
             );
             let server = std::thread::spawn(move || {
                 let mut wire = tungstenite::WebSocket::from_raw_socket(
-                    peer,
+                    crate::sandbox_relay::relay_stream::RelayStream::from(peer),
                     tungstenite::protocol::Role::Server,
                     None,
                 );
@@ -2775,13 +2771,13 @@ mod tests {
         let (peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut socket = tungstenite::WebSocket::from_raw_socket(
-            tungstenite::stream::MaybeTlsStream::Plain(tcp),
+            tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
             tungstenite::protocol::Role::Client,
             None,
         );
         let server = std::thread::spawn(move || {
             let mut wire = tungstenite::WebSocket::from_raw_socket(
-                peer,
+                crate::sandbox_relay::relay_stream::RelayStream::from(peer),
                 tungstenite::protocol::Role::Server,
                 None,
             );
@@ -2878,14 +2874,14 @@ mod tests {
             let (peer, _) = listener.accept().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut socket = tungstenite::WebSocket::from_raw_socket(
-                tungstenite::stream::MaybeTlsStream::Plain(tcp),
+                tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
                 tungstenite::protocol::Role::Client,
                 None,
             );
             let expected_message = message.clone();
             let server = std::thread::spawn(move || {
                 let mut wire = tungstenite::WebSocket::from_raw_socket(
-                    peer,
+                    crate::sandbox_relay::relay_stream::RelayStream::from(peer),
                     tungstenite::protocol::Role::Server,
                     None,
                 );
@@ -3027,12 +3023,12 @@ mod tests {
                 let (peer, _) = listener.accept().unwrap();
                 peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 let mut socket = tungstenite::WebSocket::from_raw_socket(
-                    tungstenite::stream::MaybeTlsStream::Plain(tcp),
+                    tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
                     tungstenite::protocol::Role::Client,
                     None,
                 );
                 let mut wire = tungstenite::WebSocket::from_raw_socket(
-                    peer,
+                    crate::sandbox_relay::relay_stream::RelayStream::from(peer),
                     tungstenite::protocol::Role::Server,
                     None,
                 );
@@ -3504,13 +3500,13 @@ mod tests {
             let (peer, _) = listener.accept().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut socket = tungstenite::WebSocket::from_raw_socket(
-                tungstenite::stream::MaybeTlsStream::Plain(tcp),
+                tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
                 tungstenite::protocol::Role::Client,
                 None,
             );
             let server = std::thread::spawn(move || {
                 let mut wire = tungstenite::WebSocket::from_raw_socket(
-                    peer,
+                    crate::sandbox_relay::relay_stream::RelayStream::from(peer),
                     tungstenite::protocol::Role::Server,
                     None,
                 );
@@ -3624,13 +3620,13 @@ mod tests {
             let (peer, _) = listener.accept().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut socket = tungstenite::WebSocket::from_raw_socket(
-                tungstenite::stream::MaybeTlsStream::Plain(tcp),
+                tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
                 tungstenite::protocol::Role::Client,
                 None,
             );
             let server = std::thread::spawn(move || {
                 let mut wire = tungstenite::WebSocket::from_raw_socket(
-                    peer,
+                    crate::sandbox_relay::relay_stream::RelayStream::from(peer),
                     tungstenite::protocol::Role::Server,
                     None,
                 );
@@ -3816,7 +3812,7 @@ mod tests {
                 .unwrap();
             let (peer, _) = listener.accept().unwrap();
             let mut socket = tungstenite::WebSocket::from_raw_socket(
-                tungstenite::stream::MaybeTlsStream::Plain(tcp),
+                tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
                 tungstenite::protocol::Role::Client,
                 None,
             );
@@ -3827,7 +3823,7 @@ mod tests {
                     peer.set_read_timeout(Some(Duration::from_millis(20)))
                         .unwrap();
                     let mut wire = tungstenite::WebSocket::from_raw_socket(
-                        peer,
+                        crate::sandbox_relay::relay_stream::RelayStream::from(peer),
                         tungstenite::protocol::Role::Server,
                         None,
                     );
@@ -3892,7 +3888,9 @@ mod tests {
     /// Runs a full reconciliation on an empty journal against `serve`, the
     /// server side of the socket.
     fn reconcile_against(
-        serve: impl FnOnce(&mut tungstenite::WebSocket<TcpStream>) + Send + 'static,
+        serve: impl FnOnce(&mut tungstenite::WebSocket<crate::sandbox_relay::relay_stream::RelayStream>)
+        + Send
+        + 'static,
     ) -> (Result<ExpiryReported>, DeferredPushes) {
         reconcile_against_with(None, serve)
     }
@@ -3914,7 +3912,9 @@ mod tests {
 
     fn reconcile_against_with(
         egress: Option<Arc<crate::sandbox_relay::egress_state::NodeEgress>>,
-        serve: impl FnOnce(&mut tungstenite::WebSocket<TcpStream>) + Send + 'static,
+        serve: impl FnOnce(&mut tungstenite::WebSocket<crate::sandbox_relay::relay_stream::RelayStream>)
+        + Send
+        + 'static,
     ) -> (Result<ExpiryReported>, DeferredPushes) {
         reconcile_against_runtime(egress, sandbox_runtime::FakeRuntime::new(), serve)
     }
@@ -3922,7 +3922,9 @@ mod tests {
     fn reconcile_against_runtime(
         egress: Option<Arc<crate::sandbox_relay::egress_state::NodeEgress>>,
         fake: sandbox_runtime::FakeRuntime,
-        serve: impl FnOnce(&mut tungstenite::WebSocket<TcpStream>) + Send + 'static,
+        serve: impl FnOnce(&mut tungstenite::WebSocket<crate::sandbox_relay::relay_stream::RelayStream>)
+        + Send
+        + 'static,
     ) -> (Result<ExpiryReported>, DeferredPushes) {
         let dir = tempfile::tempdir().unwrap();
         let binding = TransportBindingV11 {
@@ -3944,13 +3946,13 @@ mod tests {
         let (peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut socket = tungstenite::WebSocket::from_raw_socket(
-            tungstenite::stream::MaybeTlsStream::Plain(tcp),
+            tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
             tungstenite::protocol::Role::Client,
             None,
         );
         let server = std::thread::spawn(move || {
             let mut wire = tungstenite::WebSocket::from_raw_socket(
-                peer,
+                crate::sandbox_relay::relay_stream::RelayStream::from(peer),
                 tungstenite::protocol::Role::Server,
                 None,
             );
@@ -3980,7 +3982,10 @@ mod tests {
         (result, deferred)
     }
 
-    fn send_text(wire: &mut tungstenite::WebSocket<TcpStream>, text: &str) {
+    fn send_text(
+        wire: &mut tungstenite::WebSocket<crate::sandbox_relay::relay_stream::RelayStream>,
+        text: &str,
+    ) {
         wire.send(tungstenite::Message::Text(text.to_owned().into()))
             .unwrap();
     }

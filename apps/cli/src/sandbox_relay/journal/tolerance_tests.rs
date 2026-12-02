@@ -44,8 +44,8 @@ fn stored_receipt_text(dir: &Path, id: &str) -> String {
 }
 
 fn sockets() -> (
-    tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
-    tungstenite::WebSocket<TcpStream>,
+    crate::sandbox_relay::relay_stream::RelaySocket,
+    tungstenite::WebSocket<crate::sandbox_relay::relay_stream::RelayStream>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -54,11 +54,15 @@ fn sockets() -> (
         .unwrap();
     (
         tungstenite::WebSocket::from_raw_socket(
-            tungstenite::stream::MaybeTlsStream::Plain(tcp),
+            tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
             tungstenite::protocol::Role::Client,
             None,
         ),
-        tungstenite::WebSocket::from_raw_socket(peer, tungstenite::protocol::Role::Server, None),
+        tungstenite::WebSocket::from_raw_socket(
+            crate::sandbox_relay::relay_stream::RelayStream::from(peer),
+            tungstenite::protocol::Role::Server,
+            None,
+        ),
     )
 }
 

@@ -20,6 +20,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 - The first administrator of a self-hosted server can be created without a checkout: the server image now carries `scripts/deploy-generate-admin.mjs`. See docs/operations/self-hosting.md.
 - Once the setup link creates the administrator, the header and the sign-in page stop offering to set up the server without a reload.
+- A signal that arrives while the node daemon's relay write is blocked no longer drops its connection.
 
 ## 1.0.0 - 2026-12-02
 

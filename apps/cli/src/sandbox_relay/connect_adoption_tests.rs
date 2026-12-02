@@ -5,7 +5,7 @@ use super::*;
 use sandbox_protocol::parse_daemon_control;
 use std::net::{TcpListener, TcpStream};
 
-type Wire = tungstenite::WebSocket<TcpStream>;
+type Wire = tungstenite::WebSocket<crate::sandbox_relay::relay_stream::RelayStream>;
 
 fn options(listener: &TcpListener, dir: &std::path::Path, heartbeat: Duration) -> ConnectOptions {
     let address = listener.local_addr().expect("address");
@@ -77,7 +77,11 @@ fn accept(listener: &TcpListener) -> Wire {
     let tcp = accept_tcp(listener);
     tcp.set_read_timeout(Some(Duration::from_secs(10)))
         .expect("timeout");
-    tungstenite::accept_hdr(tcp, super::tests::RelayHandshake).expect("handshake")
+    tungstenite::accept_hdr(
+        crate::sandbox_relay::relay_stream::RelayStream::from(tcp),
+        super::tests::RelayHandshake,
+    )
+    .expect("handshake")
 }
 
 fn send(wire: &mut Wire, mut value: serde_json::Value) {
@@ -949,7 +953,7 @@ fn n2_blocked_send_on_a_half_open_socket_is_a_lost_transport() {
     let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (_peer, _) = listener.accept().unwrap();
     let mut socket = tungstenite::WebSocket::from_raw_socket(
-        tungstenite::stream::MaybeTlsStream::Plain(tcp),
+        tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
         tungstenite::protocol::Role::Client,
         None,
     );
@@ -1363,7 +1367,7 @@ fn a_failed_acceptance_send_still_carries_the_received_work() {
     let tcp = TcpStream::connect(address).unwrap();
     let _peer = listener.accept().unwrap();
     let mut socket = tungstenite::WebSocket::from_raw_socket(
-        tungstenite::stream::MaybeTlsStream::Plain(tcp),
+        tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
         tungstenite::protocol::Role::Client,
         None,
     );
@@ -1508,21 +1512,22 @@ fn finished(
     }
 }
 
-fn socket_pair() -> (
-    tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
-    Wire,
-) {
+fn socket_pair() -> (crate::sandbox_relay::relay_stream::RelaySocket, Wire) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (peer, _) = listener.accept().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     (
         tungstenite::WebSocket::from_raw_socket(
-            tungstenite::stream::MaybeTlsStream::Plain(tcp),
+            tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
             tungstenite::protocol::Role::Client,
             None,
         ),
-        tungstenite::WebSocket::from_raw_socket(peer, tungstenite::protocol::Role::Server, None),
+        tungstenite::WebSocket::from_raw_socket(
+            crate::sandbox_relay::relay_stream::RelayStream::from(peer),
+            tungstenite::protocol::Role::Server,
+            None,
+        ),
     )
 }
 

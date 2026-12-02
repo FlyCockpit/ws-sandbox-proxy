@@ -664,7 +664,7 @@ pub(crate) fn open_ready_journal(
 
 /// A fixture server accepts hello and installs the current scoped journal key.
 pub(crate) fn send_ready_hello_value(
-    wire: &mut tungstenite::WebSocket<std::net::TcpStream>,
+    wire: &mut tungstenite::WebSocket<crate::sandbox_relay::relay_stream::RelayStream>,
     hello: serde_json::Value,
     host_id: &str,
 ) {

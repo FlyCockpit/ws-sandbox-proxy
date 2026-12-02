@@ -88,7 +88,9 @@ fn root_retirement_ack_releases_capacity_in_session_and_survives_receipt_recover
         peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
         let server = std::thread::spawn(move || {
-            let mut wire = tungstenite::accept(peer).unwrap();
+            let mut wire =
+                tungstenite::accept(crate::sandbox_relay::relay_stream::RelayStream::from(peer))
+                    .unwrap();
             let frame = wire.read().unwrap();
             let sandbox_protocol::DaemonControlMessage::SandboxInventory { page, entries, .. } =
                 sandbox_protocol::parse_daemon_control(frame.to_text().unwrap()).unwrap()
@@ -100,7 +102,7 @@ fn root_retirement_ack_releases_capacity_in_session_and_survives_receipt_recover
         });
         let (mut socket, _) = tungstenite::client(
             "ws://localhost/",
-            tungstenite::stream::MaybeTlsStream::Plain(tcp),
+            tungstenite::stream::MaybeTlsStream::Plain(tcp.into()),
         )
         .unwrap();
         let scoped: Arc<dyn SandboxRuntime> = runtime.clone();
