@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { withGlobalAuthorityChange } from "@wssp/db/authority";
+import { withAuthorityChange, withGlobalAuthorityChange } from "@wssp/db/authority";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
 import { afterAll, expect, it, vi } from "vitest";
 
@@ -100,6 +100,103 @@ async function grant(userId: string) {
   });
   return { ...row, principal: await access.principalForMcpGrant(row.id, userId, row.clientId) };
 }
+
+it("an OAuth grant is stamped as used, at most once per window, and never when refused", async () => {
+  const userId = await person();
+  const oauth = await grant(userId);
+  const key = () => db.inspect.sdkKey.findUniqueOrThrow({ where: { id: oauth.sdkKeyId } });
+  const authenticate = (clientId = oauth.clientId, owner = userId) =>
+    access.principalForMcpGrant(oauth.id, owner, clientId);
+  const setUsed = (lastUsedAt: Date | null) =>
+    db.inspect.sdkKey.update({ where: { id: oauth.sdkKeyId }, data: { lastUsedAt } });
+
+  // The fixture authenticated once.
+  expect((await key()).lastUsedAt).toBeInstanceOf(Date);
+  const recent = new Date(Date.now() - access.SDK_KEY_LAST_USED_PRECISION_MS / 2);
+  await setUsed(recent);
+  await expect(authenticate()).resolves.toMatchObject({ mcpGrantId: oauth.id });
+  expect((await key()).lastUsedAt).toEqual(recent);
+  const old = new Date(Date.now() - 2 * access.SDK_KEY_LAST_USED_PRECISION_MS);
+  await setUsed(old);
+  await expect(authenticate()).resolves.toMatchObject({ mcpGrantId: oauth.id });
+  expect((await key()).lastUsedAt!.getTime()).toBeGreaterThan(old.getTime());
+  const { listMcpGrants } = await import("../sandbox/services/mcp-grants");
+  const page = await listMcpGrants(sessionPrincipal(userId), { limit: 10, includeRevoked: false });
+  expect(page.items).toMatchObject([
+    { id: oauth.id, clientName: null, SdkKey: { lastUsedAt: (await key()).lastUsedAt } },
+  ]);
+
+  await setUsed(null);
+  await expect(authenticate(randomUUID())).resolves.toBeNull();
+  await expect(authenticate(oauth.clientId, await person())).resolves.toBeNull();
+  await db.inspect.sdkKey.update({
+    where: { id: oauth.sdkKeyId },
+    data: { expiresAt: new Date(Date.now() - 1000) },
+  });
+  await expect(authenticate()).resolves.toBeNull();
+  await db.inspect.sdkKey.update({
+    where: { id: oauth.sdkKeyId },
+    data: { expiresAt: null, revokedAt: new Date() },
+  });
+  await expect(authenticate()).resolves.toBeNull();
+  expect((await key()).lastUsedAt).toBeNull();
+});
+
+it.each(["revoked", "rotated", "owner archived", "expired"] as const)(
+  "grant change (%s) right before its stamp: neither authenticated nor stamped as used",
+  async (change) => {
+    const userId = await person();
+    const oauth = await grant(userId);
+    const where = { id: oauth.sdkKeyId };
+    await db.inspect.sdkKey.update({ where, data: { lastUsedAt: null } });
+    const actor = randomUUID();
+    const pause = db.pauseAt(actor, { before: /FOR NO KEY UPDATE SKIP LOCKED/ });
+    const authenticating = observe(
+      db.run(actor, () => access.principalForMcpGrant(oauth.id, userId, oauth.clientId)),
+    );
+    await pause.waitReached();
+    try {
+      if (change === "revoked") {
+        const { revokeMcpGrant } = await import("../sandbox/services/mcp-grants");
+        await revokeMcpGrant(sessionPrincipal(userId), { id: oauth.id });
+      } else if (change === "owner archived") {
+        await withAuthorityChange({ ownerId: userId }, () =>
+          db.inspect.user.update({ where: { id: userId }, data: { banned: true } }),
+        );
+      } else if (change === "expired") {
+        await withAuthorityChange({ ownerId: userId }, () =>
+          db.inspect.sdkKey.update({ where, data: { expiresAt: new Date(Date.now() - 1000) } }),
+        );
+      } else {
+        // As a consent rotates it: a new generation on the same key.
+        await db.inspect.mcpGrant.update({
+          where: { id: oauth.id },
+          data: { id: randomUUID(), referenceId: randomUUID() },
+        });
+      }
+    } finally {
+      pause.release();
+    }
+    expect(await authenticating).toEqual({ ok: true, value: null });
+    expect((await db.inspect.sdkKey.findUniqueOrThrow({ where })).lastUsedAt).toBeNull();
+  },
+);
+
+it("a grant whose key another transaction holds authenticates without waiting to be stamped", async () => {
+  const userId = await person();
+  const oauth = await grant(userId);
+  const where = { id: oauth.sdkKeyId };
+  await db.inspect.sdkKey.update({ where, data: { lastUsedAt: null } });
+  await db.inspect.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM sdk_key WHERE id = ${oauth.sdkKeyId} FOR NO KEY UPDATE`;
+    await expect(
+      access.principalForMcpGrant(oauth.id, userId, oauth.clientId),
+    ).resolves.toMatchObject({ mcpGrantId: oauth.id });
+  });
+  expect((await db.inspect.sdkKey.findUniqueOrThrow({ where })).lastUsedAt).toBeNull();
+  await access.principalForMcpGrant(oauth.id, userId, oauth.clientId);
+  expect((await db.inspect.sdkKey.findUniqueOrThrow({ where })).lastUsedAt).toBeInstanceOf(Date);
+});
 
 /** A real DB write under the global fence, held on a different owner's row.
  * Releasing the barrier also runs a 40 ms PostgreSQL statement in the change.

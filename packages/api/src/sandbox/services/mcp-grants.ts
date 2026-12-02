@@ -8,6 +8,7 @@ import { entityId } from "../../lib/schemas";
 import { serviceProcedure } from "../../lib/sdk-key-access";
 import { notifyCapacityChanged } from "../capacity-queue-wake";
 import type { Principal } from "../contracts";
+import { oauthClientDisplayNames } from "../host-audit";
 
 export const listMcpGrantsInput = cursorPageInput.extend({
   includeRevoked: z.boolean().default(false),
@@ -42,7 +43,6 @@ export const listMcpGrants = serviceProcedure(
         SdkKey: {
           select: {
             id: true,
-            name: true,
             scopes: true,
             resourceMode: true,
             poolMode: true,
@@ -53,7 +53,15 @@ export const listMcpGrants = serviceProcedure(
         },
       },
     });
-    return cursorPage(rows, parsed.limit, "createdAt");
+    const page = cursorPage(rows, parsed.limit, "createdAt");
+    const names = await oauthClientDisplayNames(page.items.map((grant) => grant.clientId));
+    return {
+      ...page,
+      items: page.items.map((grant) => ({
+        ...grant,
+        clientName: names.get(grant.clientId) ?? null,
+      })),
+    };
   },
 );
 export const revokeMcpGrant = serviceProcedure(

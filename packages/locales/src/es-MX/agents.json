@@ -30,7 +30,11 @@
     "ownOnly": "Solo los sandboxes creados por esta aplicación",
     "allSandboxes": "Puede acceder a tus otros sandboxes dentro de los recursos autorizados",
     "revokeTitle": "¿Revocar aplicación conectada?",
-    "revokeDescription": "Revoca el permiso de esta aplicación y sus tokens de actualización. Tendrá que pedirte autorización de nuevo."
+    "revokeDescription": "Revoca el permiso de esta aplicación y sus tokens de actualización. Tendrá que pedirte autorización de nuevo.",
+    "unnamed": "Aplicación MCP",
+    "typePrompt": "Escribe el nombre de la aplicación para confirmar",
+    "typePromptWord": "Escribe esta palabra para confirmar. Sustituye al nombre de la aplicación.",
+    "copyWord": "Copiar la palabra que debes escribir"
   },
   "consent": {
     "title": "¿Permitir acceso al agente?",

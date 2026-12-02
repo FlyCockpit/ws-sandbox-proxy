@@ -1376,7 +1376,11 @@ describe("entry-time authority races: a moved ticket is retryable, a refusal is 
     it("principalForMcpGrant waits out an in-flight admin write, and answers 503 if it never settles", async () => {
       oauthPrincipal();
       await setKind("OAUTH_GRANT");
-      prisma.mcpGrant.findFirst.mockResolvedValue({ id: "grant-1", sdkKeyId: "key-1" } as never);
+      prisma.mcpGrant.findFirst.mockResolvedValue({
+        id: "grant-1",
+        sdkKeyId: "key-1",
+        SdkKey: { lastUsedAt: new Date() },
+      } as never);
       let settle = globalChangeInFlight();
       const pending = access.principalForMcpGrant("grant-1", "user-a", "client");
       await sleep(30);
@@ -1415,7 +1419,7 @@ describe("entry-time authority races: a moved ticket is retryable, a refusal is 
         // Three waited attempts and the terminal one read the grant twice
         // each: the key expires during the terminal re-read.
         if (++reads === 8) await sleep(expiresAt.getTime() - Date.now() + 10);
-        return { id: "grant-1", sdkKeyId: "key-1" };
+        return { id: "grant-1", sdkKeyId: "key-1", SdkKey: { lastUsedAt: new Date() } };
       }) as never);
       const settle = globalChangeInFlight();
       try {

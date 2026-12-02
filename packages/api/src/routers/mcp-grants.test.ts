@@ -46,6 +46,31 @@ it("returns only bounded owner-scoped metadata, never reference IDs or digests",
   expect(select).not.toHaveProperty("referenceId");
   expect(select.SdkKey).not.toHaveProperty("select.secretDigest");
 });
+it("names each grant's OAuth client as display text, bounded and once per client", async () => {
+  const createdAt = new Date(0);
+  db.mcpGrant.findMany.mockResolvedValue([
+    { id: "a", clientId: "c1", createdAt, revokedAt: null },
+    { id: "b", clientId: "c1", createdAt, revokedAt: null },
+    { id: "c", clientId: "c2", createdAt, revokedAt: null },
+    { id: "d", clientId: "gone", createdAt, revokedAt: null },
+  ] as never);
+  db.oauthClient.findMany.mockResolvedValue([
+    { clientId: "c1", name: `<b>Claude\u202E</b>${"x".repeat(100)}` },
+    { clientId: "c2", name: null },
+  ] as never);
+  const { items } = await client().list({ limit: 10 });
+  expect(items.map((grant) => grant.clientName)).toEqual([
+    `<b>Claude </b>${"x".repeat(49)}…`,
+    `<b>Claude </b>${"x".repeat(49)}…`,
+    null,
+    null,
+  ]);
+  expect(db.oauthClient.findMany).toHaveBeenCalledExactlyOnceWith({
+    where: { clientId: { in: ["c1", "c2", "gone"] } },
+    take: 3,
+    select: { clientId: true, name: true },
+  });
+});
 it("foreign and absent grants are indistinguishable", async () => {
   db.mcpGrant.findFirst.mockResolvedValue(null);
   await expect(client().revoke({ id: "foreign" })).rejects.toMatchObject({ code: "NOT_FOUND" });

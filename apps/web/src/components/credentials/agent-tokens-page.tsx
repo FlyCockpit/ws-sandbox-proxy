@@ -5,11 +5,12 @@ import { CodeSnippet } from "@wssp/ui/components/code-snippet";
 import { CopyField } from "@wssp/ui/components/copy-field";
 import { useTranslation } from "react-i18next";
 import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
-import { useRevoke } from "@/components/credentials/credential-parts";
+import { CredentialDates, useRevoke } from "@/components/credentials/credential-parts";
 import { LoadMore } from "@/components/load-more";
 import { QueryBoundary } from "@/components/query-boundary";
 import { SkeletonList } from "@/components/skeleton-list";
 import { useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { appConfirmWord } from "@/lib/app-confirm-word";
 import { orpc } from "@/utils/orpc";
 import { SdkKeysPage } from "./sdk-keys-page";
 
@@ -88,9 +89,14 @@ function ConnectedApp({ lang, grant }: { lang: string; grant: Grant }) {
     t("agents:apps.revoked"),
     () => void client.invalidateQueries({ queryKey: orpc.mcpGrants.list.key() }),
   );
+  const fallback = t("agents:apps.unnamed");
+  const name = grant.clientName ?? fallback;
+  const confirmWord = appConfirmWord(name, fallback);
   return (
     <li className="flex min-w-0 flex-col gap-2 rounded-xl border p-4">
-      <p className="font-medium [overflow-wrap:anywhere]">{grant.SdkKey.name}</p>
+      <p className="font-medium [overflow-wrap:anywhere]">
+        <bdi>{name}</bdi>
+      </p>
       <p className="break-all font-mono text-xs text-muted-foreground">{grant.clientId}</p>
       <ul className="flex flex-wrap gap-2">
         {grant.SdkKey.scopes.map((scope) => (
@@ -105,11 +111,17 @@ function ConnectedApp({ lang, grant }: { lang: string; grant: Grant }) {
       <p>{t(grant.SdkKey.ownSandboxesOnly ? "agents:apps.ownOnly" : "agents:apps.allSandboxes")}</p>
       <p>{t(`sdkKeys:form.mode.${grant.SdkKey.resourceMode}`)}</p>
       <p>{t(`sdkKeys:poolMode.${grant.SdkKey.poolMode}`)}</p>
+      <CredentialDates
+        createdAt={grant.createdAt}
+        lastUsedAt={grant.SdkKey.lastUsedAt}
+        now={Date.now()}
+        locale={lang}
+      />
       <Button
         size="touch"
         variant="destructive"
         className="sm:self-start"
-        aria-label={t("credentials:revoke.actionNamed", { name: grant.SdkKey.name })}
+        aria-label={t("credentials:revoke.actionNamed", { name })}
         onClick={() => revoke.setConfirming(true)}
       >
         {t("credentials:revoke.action")}
@@ -120,9 +132,11 @@ function ConnectedApp({ lang, grant }: { lang: string; grant: Grant }) {
         onOpenChange={revoke.setConfirming}
         title={t("agents:apps.revokeTitle")}
         description={t("agents:apps.revokeDescription")}
-        confirmToken={grant.SdkKey.name}
-        typePrompt={t("agents:revoke.typePrompt")}
-        copyAriaLabel={t("agents:revoke.copyName")}
+        confirmToken={confirmWord}
+        typePrompt={t(
+          confirmWord === name ? "agents:apps.typePrompt" : "agents:apps.typePromptWord",
+        )}
+        copyAriaLabel={t("agents:apps.copyWord")}
         confirmLabel={t("credentials:revoke.confirm")}
         pendingLabel={t("credentials:revoke.pending")}
         isPending={revoke.mutation.isPending}

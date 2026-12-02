@@ -196,15 +196,37 @@ it("MCP grants bind owner, client and credential kind", async () => {
   fixture();
   const row = await db.sdkKey.findUnique({ where: { id: "key" } });
   db.sdkKey.findUnique.mockResolvedValue({ ...row, kind: "OAUTH_GRANT" } as never);
-  db.mcpGrant.findFirst.mockResolvedValue({ id: "grant", sdkKeyId: "key" } as never);
+  db.mcpGrant.findFirst.mockResolvedValue({
+    id: "grant",
+    sdkKeyId: "key",
+    SdkKey: { lastUsedAt: null },
+  } as never);
+  db.$transaction.mockImplementation((async (fn: (tx: typeof db) => unknown) => fn(db)) as never);
+  db.$queryRaw.mockResolvedValue([{ id: "key" }]);
   expect(await access.principalForMcpGrant("grant", "owner", "client")).toMatchObject({
     credentialKind: "OAUTH_GRANT",
     mcpGrantId: "grant",
   });
   expect(db.mcpGrant.findFirst).toHaveBeenCalledWith({
     where: { id: "grant", userId: "owner", clientId: "client", revokedAt: null },
-    select: { sdkKeyId: true },
+    select: { sdkKeyId: true, SdkKey: { select: { lastUsedAt: true } } },
   });
+  expect(db.sdkKey.updateMany).toHaveBeenCalledExactlyOnceWith({
+    where: {
+      id: "key",
+      OR: [{ lastUsedAt: null }, { lastUsedAt: { lt: expect.any(Date) } }],
+    },
+    data: { lastUsedAt: expect.any(Date) },
+  });
+  // Inside the window: no transaction, no write.
+  db.$transaction.mockClear();
+  db.mcpGrant.findFirst.mockResolvedValue({
+    id: "grant",
+    sdkKeyId: "key",
+    SdkKey: { lastUsedAt: new Date() },
+  } as never);
+  expect(await access.principalForMcpGrant("grant", "owner", "client")).not.toBeNull();
+  expect(db.$transaction).not.toHaveBeenCalled();
   db.mcpGrant.findFirst.mockResolvedValue(null);
   expect(await access.principalForMcpGrant("grant", "owner", "client")).toBeNull();
 });
@@ -284,7 +306,11 @@ it("an OAuth principal is refused once its grant generation was rotated, though 
   fixture();
   const row = await db.sdkKey.findUnique({ where: { id: "key" } });
   db.sdkKey.findUnique.mockResolvedValue({ ...row, kind: "OAUTH_GRANT" } as never);
-  db.mcpGrant.findFirst.mockResolvedValue({ id: "grant", sdkKeyId: "key" } as never);
+  db.mcpGrant.findFirst.mockResolvedValue({
+    id: "grant",
+    sdkKeyId: "key",
+    SdkKey: { lastUsedAt: null },
+  } as never);
   const principal = await access.principalForMcpGrant("grant", "owner", "client");
   if (!principal) throw new Error("fixture: no principal");
   const call = access.serviceProcedure({ action: "capabilities.get" }, async () => "result");

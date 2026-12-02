@@ -286,6 +286,10 @@ CLI logins of the credential vault, which are tool sign-ins inside sandboxes.)
   scopes, owner policy, allowlists, custody and creator limits. OAuth access
   token scopes are intersected with the backing grant's stored scopes on
   every request. Revoking a connected app revokes its grant and refresh tokens.
+  Each connected app is listed under the name its client registered (shown as
+  plain text, at most 64 characters; "MCP application" without one) with when
+  it was last used, to the minute. Revoking asks you to type that name, or a
+  short plain word shown in its place when the name is long or hard to type.
 - API keys default **Own sandboxes only** off; agent tokens and OAuth grants
   default it on. ALLOWLIST credentials are always creator-restricted for
   sandboxes. Host access is a separate authority, described below.

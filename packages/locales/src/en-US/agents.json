@@ -30,7 +30,11 @@
     "ownOnly": "Only sandboxes created by this app",
     "allSandboxes": "May access your other sandboxes within its resource grants",
     "revokeTitle": "Revoke connected app?",
-    "revokeDescription": "Revoke this app’s grant and refresh tokens. It must ask you again before accessing resources."
+    "revokeDescription": "Revoke this app’s grant and refresh tokens. It must ask you again before accessing resources.",
+    "unnamed": "MCP application",
+    "typePrompt": "Type the app name to confirm",
+    "typePromptWord": "Type this word to confirm. It stands in for the app name.",
+    "copyWord": "Copy the word to type"
   },
   "consent": {
     "title": "Allow agent access?",

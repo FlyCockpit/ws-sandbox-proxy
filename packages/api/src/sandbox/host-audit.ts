@@ -75,6 +75,19 @@ export function credentialDisplayName(raw: string | null | undefined): string | 
     .join("")
     .trimEnd()}…`;
 }
+/** Registered OAuth client names as display text; null when none is usable. */
+export async function oauthClientDisplayNames(
+  ids: readonly string[],
+): Promise<Map<string, string | null>> {
+  const unique = [...new Set(ids)];
+  if (unique.length === 0) return new Map();
+  const clients = await prisma.oauthClient.findMany({
+    where: { clientId: { in: unique } },
+    take: unique.length,
+    select: { clientId: true, name: true } satisfies Prisma.OauthClientSelect,
+  });
+  return new Map(clients.map((client) => [client.clientId, credentialDisplayName(client.name)]));
+}
 /** `name` is null for an OAuth grant whose client registered no usable name. */
 export type HostCredentialLabel = {
   kind: Prisma.SdkKeyGetPayload<{ select: { kind: true } }>["kind"];
@@ -102,34 +115,20 @@ export async function hostCredentialLabels(
     take: unique.length,
     select: credentialLabelSelect,
   });
-  const clientIds = [
-    ...new Set(
-      keys.flatMap((key) =>
-        key.kind === "OAUTH_GRANT" && key.McpGrant ? [key.McpGrant.clientId] : [],
-      ),
+  const clientNames = await oauthClientDisplayNames(
+    keys.flatMap((key) =>
+      key.kind === "OAUTH_GRANT" && key.McpGrant ? [key.McpGrant.clientId] : [],
     ),
-  ];
-  const clients =
-    clientIds.length === 0
-      ? []
-      : await prisma.oauthClient.findMany({
-          where: { clientId: { in: clientIds } },
-          take: clientIds.length,
-          select: { clientId: true, name: true } satisfies Prisma.OauthClientSelect,
-        });
-  const clientNames = new Map(clients.map((client) => [client.clientId, client.name]));
+  );
   return new Map(
     keys.map((key) => [
       key.id,
       {
         kind: key.kind,
-        name: credentialDisplayName(
+        name:
           key.kind === "OAUTH_GRANT"
-            ? key.McpGrant
-              ? clientNames.get(key.McpGrant.clientId)
-              : null
-            : key.name,
-        ),
+            ? ((key.McpGrant && clientNames.get(key.McpGrant.clientId)) ?? null)
+            : credentialDisplayName(key.name),
       },
     ]),
   );

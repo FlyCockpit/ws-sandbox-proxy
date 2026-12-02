@@ -1813,6 +1813,49 @@ export function serviceResourceFilter(
   };
 }
 
+/** Call before the final durable read: the write may wait on a row lock. */
+async function stampLastUsed(
+  keyId: string,
+  now: Date,
+  client: Prisma.TransactionClient = prisma,
+): Promise<void> {
+  await client.sdkKey.updateMany({
+    where: {
+      id: keyId,
+      OR: [
+        { lastUsedAt: null },
+        { lastUsedAt: { lt: new Date(now.getTime() - SDK_KEY_LAST_USED_PRECISION_MS) } },
+      ],
+    },
+    data: { lastUsedAt: now },
+  });
+}
+
+/** Stamps an OAuth grant's backing key, which outlives the grant generation:
+ * only under the key lock and while the credential and this generation are
+ * active, so a refused token never counts as use. Never waits: a busy key is
+ * stamped by a later request. */
+async function stampMcpGrantUsed(
+  grantId: string,
+  keyId: string,
+  ownerId: string,
+  now: Date,
+): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    const locked = await tx.$queryRaw<
+      { id: string }[]
+    >`SELECT id FROM sdk_key WHERE id = ${keyId} AND "revokedAt" IS NULL FOR NO KEY UPDATE SKIP LOCKED`;
+    if (locked.length === 0) return;
+    const outcome = await revalidateSdkKeyOutcome(keyId, ownerId, tx);
+    if (!outcome || outcome === POLICY_BLOCKED || isMovedOutcome(outcome)) return;
+    const active = await tx.mcpGrant.findFirst({
+      where: { id: grantId, sdkKeyId: keyId, revokedAt: null },
+      select: { id: true },
+    });
+    if (active) await stampLastUsed(keyId, now, tx);
+  });
+}
+
 /** Throws {@link authorityMoved} (503) when an authority change kept moving
  * under a valid credential through every bounded re-check; null refuses. */
 async function authenticateCredentialSecret(
@@ -1880,16 +1923,7 @@ async function authenticateCredentialSecretOnce(
   // nothing here and revalidateSdkKey below refuses it. A token the no-expiry policy
   // blocks is not stamped as used (the refusal itself is still decided below).
   if (!agentTokenBlockedByPolicy(row, env.WSSP_AGENT_TOKEN_ALLOW_NO_EXPIRY))
-    await prisma.sdkKey.updateMany({
-      where: {
-        id: row.id,
-        OR: [
-          { lastUsedAt: null },
-          { lastUsedAt: { lt: new Date(now.getTime() - SDK_KEY_LAST_USED_PRECISION_MS) } },
-        ],
-      },
-      data: { lastUsedAt: now },
-    });
+    await stampLastUsed(row.id, now);
 
   // Durable read AFTER the scoped ticket: a revoke/ban committed between the lookup
   // and the ticket sample is observed here; one racing this read fails the ticket.
@@ -2578,7 +2612,7 @@ export function principalForMcpGrant(
       const current = authorityTicket({ ownerId: userId });
       const grant = await prisma.mcpGrant.findFirst({
         where: { id: grantId, userId, clientId, revokedAt: null },
-        select: { sdkKeyId: true },
+        select: { sdkKeyId: true, SdkKey: { select: { lastUsedAt: true } } },
       });
       if (!grant) return null;
       scope = { ownerId: userId, credentialId: grant.sdkKeyId };
@@ -2586,6 +2620,13 @@ export function principalForMcpGrant(
       if (!outcome || outcome === POLICY_BLOCKED) return null;
       const principal = isMovedOutcome(outcome) ? outcome.moved : outcome;
       if (principal.credentialKind !== "OAUTH_GRANT") return null;
+      const now = new Date();
+      const used = grant.SdkKey.lastUsedAt;
+      if (
+        !isMovedOutcome(outcome) &&
+        (!used || now.getTime() - used.getTime() > SDK_KEY_LAST_USED_PRECISION_MS)
+      )
+        await stampMcpGrantUsed(grantId, grant.sdkKeyId, userId, now);
       // Re-read the grant after credential validation; a racing revoke must not authenticate.
       const active = await prisma.mcpGrant.findFirst({
         where: { id: grantId, userId, clientId, sdkKeyId: grant.sdkKeyId, revokedAt: null },
