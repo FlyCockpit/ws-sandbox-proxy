@@ -88,7 +88,9 @@ allowBuilds:
   lefthook: true
   msgpackr-extract: true
   msw: true
-  prisma: true
+  # Its only install script is a Node check with a fixed list of majors (20, 22, 24), which warns on
+  # the pinned Node 26 although the package's `engines` accept it (the root `engines` pins Node).
+  prisma: false
   sharp: true
 # Catalog: single-version deps shared across workspace packages.
 # Bump versions HERE, not in individual package.json files.

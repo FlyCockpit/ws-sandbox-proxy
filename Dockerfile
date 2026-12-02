@@ -111,24 +111,6 @@ ENV VITE_APP_NAME=$VITE_APP_NAME \
 ARG BUILD_VERSION=""
 ENV BUILD_VERSION=$BUILD_VERSION
 
-# --- Turborepo Remote Cache ---
-# Shipped present-but-inert: with both empty (the default on a fresh clone),
-# turbo reports NotLinked and the build runs normally with local cache only —
-# no error, no behavior change ("just skips"). Set TURBO_TOKEN + TURBO_TEAM
-# (BOTH required; a token alone is ignored) to make `turbo build` replay cached
-# app outputs from Vercel's free remote cache ("just works"). Platforms that
-# forward a service's env vars into the Docker build as build args (Render)
-# populate these automatically; everywhere else pass them explicitly, e.g.
-# `docker build --build-arg TURBO_TOKEN=… --build-arg TURBO_TEAM=…`. Self-host
-# instead? add a matching `ARG TURBO_API=""` here and point it at your cache
-# (see the pattern doc). Builder stage ONLY — the final runner stage is
-# FROM base and never inherits these ENVs, so the token never ships in the
-# image. Keep this block in BOTH Dockerfiles (AGENTS.md § keep in sync).
-ARG TURBO_TOKEN=""
-ARG TURBO_TEAM=""
-ENV TURBO_TOKEN=$TURBO_TOKEN \
-    TURBO_TEAM=$TURBO_TEAM
-
 # Give the Vite/rolldown + turbo build heap headroom. Builder stage ONLY — the
 # runner stage is FROM base and sets its own (much lower) runtime default below.
 # Keep this line identical in BOTH Dockerfiles (AGENTS.md § keep in sync).

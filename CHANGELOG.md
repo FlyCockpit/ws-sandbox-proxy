@@ -10,6 +10,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ### Changed
 
+- The Dockerfiles no longer take the `TURBO_TOKEN` and `TURBO_TEAM` build arguments; nothing set them.
 - GitHub Releases no longer carry cargo-dist's `source.tar.gz`, which held only `apps/cli` and did not build. Use the release tag's "Source code" archive, which is the full repository.
 
 ## 1.0.0 - 2026-12-02
