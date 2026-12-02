@@ -840,17 +840,76 @@ Keep ExecStart as `wssp host run --runtime incus` with no capacity flags and
 the existing credential/private-directory setup. Capacity flags are optional; storage is local TOML. Apply reviewed TOML
 changes by reconnect/restart, retaining the same journal.
 
-[`apps/cli/examples/wssp-host.service`](../../apps/cli/examples/wssp-host.service)
-is a systemd **user** unit. Install the binary at `~/.local/bin/wssp`, enroll,
-copy the unit into `~/.config/systemd/user/`, then:
+Install the daemon as a systemd **user** service, as the user that runs it
+(not root), after you enroll:
+
+```sh
+wssp host service install
+```
+
+It writes `~/.config/systemd/user/wssp-host.service` with the absolute path
+of the `wssp` you ran (so run it from the binary the service should use,
+normally `~/.local/bin/wssp`; a binary under `/tmp`, `/var/tmp`, `/dev/shm`
+or `/run`, or one that another user could replace (the file or a parent
+directory owned by someone else, world-writable, or group-writable unless
+the group is your own private group), is refused; `WSSP_CONFIG_DIR` and
+`WSSP_DATA_DIR`, if set, are kept in the unit), reloads the user manager, enables the service and
+starts it, then checks that it stays up. It also turns on lingering
+(`loginctl enable-linger`), which most distributions allow for your own
+user; where that is refused it prints the command for root
+(`sudo loginctl enable-linger <user>`). Without lingering the daemon stops
+when you log out and lease enforcement stops with it.
+
+Re-run it after moving or upgrading the binary: it rewrites the unit only
+when its text changed, and when the unit or binary changed it asks the
+running daemon for a [graceful reload](#run-as-a-service) and checks that
+the new daemon stays up (`--restart` restarts at once instead, also when
+nothing changed). With nothing changed it does nothing. One
+`wssp host service` command runs at a time per user. It never
+touches drop-ins in `~/.config/systemd/user/wssp-host.service.d/`.
+
+```sh
+wssp host service status      # exits 1 when unhealthy; --json for scripts
+wssp host service uninstall   # stop + disable, then remove the unit
+```
+
+`status` checks that systemd can load the unit, the binary systemd actually runs (a drop-in can
+override `ExecStart`; it warns when that binary differs from the unit's),
+that the binary is executable and reports this CLI's version, that the
+service is active and enabled, lingering, and the last exit. `uninstall`
+stops the service, confirms it stopped, disables it and only then removes
+the unit (`--force` removes it anyway, also without a reachable user
+manager, and reports what failed), keeps your drop-ins and lists them, and leaves
+lingering as it is.
+
+**What the unit does.** `Restart=always` with `RestartSec=2s` and no start
+rate limit (`StartLimitIntervalSec=0`): the graceful reload ends the daemon
+with exit 0 for systemd to start the new binary, and a first connect that
+fails (network down at boot, server unreachable) exits for systemd to
+retry. A user manager has no `network-online.target`, so the unit does not
+wait for one. `ConditionFileIsExecutable=` (boot and manual starts) and
+`ExecCondition=test -x <binary>` (every start, automatic restarts included:
+systemd skips `Condition…=` checks on those) name the binary: if it is
+missing or not executable, systemd skips the start instead of retrying
+every 2 s forever, the unit stays inactive and `status` says so. Put the
+binary back and run `wssp host service install` (from the binary's new
+place if it moved): the service starts again.
+
+**Manual fallback.** [`apps/cli/examples/wssp-host.service`](../../apps/cli/examples/wssp-host.service)
+is the same unit, generated from the installer's source, with the binary at
+`%h/.local/bin/wssp`. Copy it into `~/.config/systemd/user/`, then:
 
 ```sh
 systemctl --user daemon-reload
 systemctl --user enable --now wssp-host
 ```
 
-Ask the host administrator to enable lingering for that user if lease
-enforcement must continue after you log out.
+and ask the host administrator for `sudo loginctl enable-linger <user>` if
+lease enforcement must continue after you log out. A copy goes stale when
+the example changes; the installer does not.
+
+**macOS** is not yet supported as a service (a launchd installer is planned
+for 1.0.1): run `wssp host run` in a terminal or tmux there.
 
 **Keep the unit's stop settings.** The example uses `KillMode=mixed` and
 `TimeoutStopSec=75s`. Without them, `systemctl stop` signals the whole control
@@ -1327,15 +1386,17 @@ rewrites the guard unit.
 
 Check for systemd drop-ins too: a file under
 `~/.config/systemd/user/wssp-host.service.d/` that sets `ExecStart=` (or
-`ExecReload=`) overrides the unit. Keep each one consistent with the example
-(`systemctl --user cat wssp-host` lists the unit and every drop-in), then run
-`systemctl --user daemon-reload`.
+`ExecReload=`) overrides the unit. Keep each one consistent with the unit
+(`systemctl --user cat wssp-host` lists the unit and every drop-in;
+`wssp host service status` warns when a drop-in runs a different binary),
+then run `systemctl --user daemon-reload`.
 
 **Upgrading a running host.** Install the new binary (run the server's
 `/install.sh` again after the server upgrade: it replaces `~/.local/bin/wssp`
 in place, and the running daemon keeps its old file until it restarts), then run
-`systemctl --user reload wssp-host` (the example unit's `ExecReload` runs
-`wssp host daemon quiesce`). Running commands finish first, for at most
+`wssp host service install` with the new binary (it refreshes the unit and
+requests the reload) or `systemctl --user reload wssp-host` (the unit's
+`ExecReload` runs `wssp host daemon quiesce`). Running commands finish first, for at most
 `quiesce_max`, and new ones wait in the server queue until the new daemon
 connects. Two limits apply:
 

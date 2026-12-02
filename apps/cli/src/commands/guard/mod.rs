@@ -17,7 +17,7 @@ mod preflight;
 mod status;
 pub use paths::Paths;
 pub use status::local_snapshot;
-mod tools;
+pub(crate) mod tools;
 
 #[derive(Debug, clap::Args)]
 pub struct Args {

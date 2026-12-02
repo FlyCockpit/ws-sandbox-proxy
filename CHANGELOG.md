@@ -19,6 +19,7 @@ First release.
 - CLI user side: `wssp login` (browser-approved device flow), `wssp sandbox …`, `wssp template …`, all with `--json`. See docs/guide/cli.md.
 - Connect plane (`wssp.connect.v1`): `wssp sandbox shell` (interactive or piped, remote signals and exit status) and `wssp sandbox forward` (local TCP ports or a Unix socket to the sandbox's own loopback). See docs/guide/connect.md.
 - `ssh <name-or-id>.wssp` with plain OpenSSH (`ssh`, `scp`, `sftp`, `rsync`, `-L`/`-D` forwards, VS Code Remote-SSH, JetBrains Gateway) through `wssp ssh-config`, with no SSH keys or passwords. The CLI's `ssh` feature vendors russh 0.65.4 with a small flow-control patch (`third_party/`). See docs/guide/connect.md#ssh.
+- `wssp host service install|status|uninstall`: the node daemon as a systemd user service, written for the running binary, with lingering checked and a unit that stops instead of spinning when its binary is missing. See docs/guide/hosts.md#run-as-a-service.
 - Server and worker images on GHCR with a guarded Prisma Migrate runner (committed migrations, delayed removals) and backup/restore commands.
 - Node 26.13.1 runtime and pnpm 12.18.0 tooling.
 

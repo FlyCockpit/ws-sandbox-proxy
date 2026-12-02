@@ -56,6 +56,10 @@ pub enum HostCommand {
     /// Preview tunnels: install, inspect or remove the pinned `tunnel` client.
     #[cfg(target_os = "linux")]
     Tunnel(crate::commands::tunnel::Args),
+
+    /// The node daemon as a systemd user service: install, status and uninstall.
+    #[cfg(target_os = "linux")]
+    Service(crate::commands::service::Args),
 }
 
 impl HostCommand {
@@ -77,13 +81,15 @@ impl HostCommand {
     ///   may have been started with an explicit `--host-token-env` and no
     ///   recorded selection (the service's `ExecReload` must keep working).
     /// - `logout` is idempotent local cleanup, also of a half-finished enrollment.
+    /// - `service` only manages the systemd unit; install warns when the
+    ///   machine is not enrolled yet.
     pub fn allowed_without_enrollment(&self) -> bool {
         match self {
             Self::Run(args) => args.host_token_env.is_some(),
             Self::Drain(args) | Self::Undrain(args) => args.host_token_env.is_some(),
             Self::Enroll(_) | Self::Config(_) | Self::Logout(_) | Self::Images(_) => true,
             #[cfg(target_os = "linux")]
-            Self::Guard(_) | Self::Daemon(_) | Self::Tunnel(_) => true,
+            Self::Guard(_) | Self::Daemon(_) | Self::Tunnel(_) | Self::Service(_) => true,
         }
     }
 
@@ -94,6 +100,10 @@ impl HostCommand {
             // the daemon user's auth store.
             #[cfg(target_os = "linux")]
             Self::Guard(_) => false,
+            // Manages only the systemd unit; it must work (status, forced
+            // uninstall) even when the credential store is broken.
+            #[cfg(target_os = "linux")]
+            Self::Service(_) => false,
             _ => true,
         }
     }
@@ -114,5 +124,7 @@ pub fn run(args: &Args) -> Result<()> {
         HostCommand::Guard(args) => crate::commands::guard::run(args),
         #[cfg(target_os = "linux")]
         HostCommand::Tunnel(args) => crate::commands::tunnel::run(args),
+        #[cfg(target_os = "linux")]
+        HostCommand::Service(args) => crate::commands::service::run(args),
     }
 }

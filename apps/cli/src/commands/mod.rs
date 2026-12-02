@@ -22,6 +22,8 @@ pub mod login;
 pub mod logout;
 pub mod run;
 pub mod sandbox;
+#[cfg(target_os = "linux")]
+pub mod service;
 pub mod template;
 #[cfg(target_os = "linux")]
 pub mod tunnel;

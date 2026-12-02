@@ -114,7 +114,29 @@ pub fn run_on(
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<ToolOutput> {
-    let mut command = command_on(program, path);
+    run_command(command_on(program, path), program, args, stdin, timeout)
+}
+
+/// [`run`] plus fixed extra environment entries (for example the
+/// `XDG_RUNTIME_DIR` that `systemctl --user` needs).
+pub fn run_with_env(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, std::ffi::OsString)],
+    timeout: Duration,
+) -> Result<ToolOutput> {
+    let mut command = command(program);
+    command.envs(env.iter().map(|(key, value)| (*key, value)));
+    run_command(command, program, args, None, timeout)
+}
+
+fn run_command(
+    mut command: std::process::Command,
+    program: &str,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<ToolOutput> {
     command
         .args(args)
         .stdin(if stdin.is_some() {

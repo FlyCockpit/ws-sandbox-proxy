@@ -1,12 +1,29 @@
-# User service. Install the wssp binary at ~/.local/bin/wssp and run `wssp host enroll` first.
+# User service, manual fallback. Prefer `wssp host service install`, which
+# writes this unit with the absolute path of the binary that runs it, checks
+# lingering and reloads systemd. By hand: install the binary at
+# ~/.local/bin/wssp, run `wssp host enroll`, copy this file into
+# ~/.config/systemd/user/ and run `systemctl --user daemon-reload` and
+# `systemctl --user enable --now wssp-host`.
+# Generated from apps/cli/src/commands/service/unit.rs; do not edit by hand.
 [Unit]
 Description=wssp sandbox host and independent lease expiry supervisor
-After=network-online.target
-Wants=network-online.target
+# A missing or non-executable binary skips the start instead of failing it:
+# the unit stays inactive until the binary is back (`wssp host service
+# status` names it). This covers boot and manual starts; ExecCondition below
+# covers automatic restarts, which skip Condition checks.
+ConditionFileIsExecutable=%h/.local/bin/wssp
+# No network-online.target: a user manager has none. The first connect
+# fails fast and Restart=always retries it; later outages reconnect inside
+# the daemon. Restarts are never rate-limited.
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+# Runs before every start, automatic restarts included: when it fails the
+# unit stops with result `exec-condition` and Restart=always does not apply,
+# so a deleted binary never turns into a restart every 2 s. Crash, update
+# and network restarts are unaffected. (`test` is found on systemd's path.)
+ExecCondition=test -x %h/.local/bin/wssp
 ExecStart=%h/.local/bin/wssp host run --runtime incus
 # `systemctl --user reload wssp-host` after installing a new binary: running
 # commands finish (up to `quiesce_max`, default 10 min), new ones wait in the

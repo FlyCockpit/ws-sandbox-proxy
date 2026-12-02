@@ -713,12 +713,25 @@ converges offline results from the host's receipts and census.
 
 ### Linux service
 
-[examples/wssp-host.service](examples/wssp-host.service) is a user-service
-example. Install the binary at `~/.local/bin/wssp`, grant that user access to
-the Incus project, and run `wssp host enroll` before enabling it. Copy the unit into
-`~/.config/systemd/user/`, then run `systemctl --user daemon-reload` and
-`systemctl --user enable --now wssp-host`. Arrange user lingering with the host
-administrator if enforcement must continue after logout. Keep the private `wssp` daemon
+Grant the daemon user access to the Incus project and run `wssp host enroll`,
+then, as that user, `wssp host service install`: it writes the systemd user
+unit `~/.config/systemd/user/wssp-host.service` with the absolute path of the
+running binary (refused under `/tmp`, `/var/tmp`, `/dev/shm` or `/run`, or
+when another user could replace it),
+enables lingering (or prints `sudo loginctl enable-linger <user>` when the
+system refuses it), reloads the user manager and enables and starts the
+service. Re-running it refreshes the unit and gracefully reloads the daemon
+when the unit or binary changed (`--restart` restarts at once); drop-ins are
+never touched. `wssp host service status` (exit 1 when unhealthy, `--json`)
+checks the unit, the effective binary and its version, active/enabled,
+lingering and the last exit; `wssp host service uninstall` stops (confirmed)
+and disables the service before it removes the unit (`--force` removes it
+anyway).
+[examples/wssp-host.service](examples/wssp-host.service) is the same unit for
+the binary at `~/.local/bin/wssp`, generated from the installer and checked by
+a test; copy it into `~/.config/systemd/user/` only as a manual fallback.
+macOS has no service installer yet (launchd is planned for 1.0.1); run
+`wssp host run` in a terminal or tmux there. Keep the private `wssp` daemon
 data directory across restarts; it contains the exclusive journal and lease
 checkpoints. The service restarts after daemon failure and reconciles before
 accepting work. `systemctl stop` (SIGTERM) or Ctrl-C (SIGINT) in a terminal
@@ -730,8 +743,8 @@ stops within about 100 ms of a shutdown request. At the default `info` level
 the daemon logs one start and one finish line per host operation (kind, ids,
 outcome, error code, `duration_ms`), never request content, guest paths or
 credentials; see the [hosts guide](../../docs/guide/hosts.md#run-as-a-service). The unit's `KillMode=mixed` and
-`TimeoutStopSec=75s` leave room for that; units installed from an older example
-lack them, so copy the current file and run `systemctl --user daemon-reload`. A host power loss cannot execute
+`TimeoutStopSec=75s` leave room for that; units copied from an older example
+lack them, so re-run `wssp host service install`, which replaces the unit. A host power loss cannot execute
 timers until restart, and an explicitly stopped/disabled service cannot enforce
 deadlines; stop the guests before disabling it. Incus autostart remains disabled
 across host boot.

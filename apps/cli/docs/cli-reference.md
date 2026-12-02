@@ -1103,6 +1103,52 @@ wssp host tunnel remove [OPTIONS]
 
 No command-specific options.
 
+### `wssp host service`
+
+The node daemon as a systemd user service: install, status and uninstall.
+
+```text
+wssp host service [OPTIONS] <COMMAND>
+```
+
+No command-specific options.
+
+### `wssp host service install`
+
+Install or update the `wssp-host` systemd user service for the running binary, enable lingering and start it.
+
+```text
+wssp host service install [OPTIONS]
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `--restart` | Restart the running daemon at once (running commands are stopped), also when nothing changed, instead of the graceful reload |  |
+
+### `wssp host service status`
+
+Check the service: unit, binary and version, active/enabled, lingering and the last exit; exits 1 when unhealthy.
+
+```text
+wssp host service status [OPTIONS]
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `--json` | Print the status as JSON |  |
+
+### `wssp host service uninstall`
+
+Stop and disable the service, then remove the unit it installed (drop-ins are kept).
+
+```text
+wssp host service uninstall [OPTIONS]
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `--force` | Remove the unit even if the service could not be confirmed stopped and disabled |  |
+
 ### `wssp completions`
 
 Generate shell completion scripts.

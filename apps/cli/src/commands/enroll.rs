@@ -85,7 +85,7 @@ fn enroll_token_env(args: &Args, env_var: &str) -> Result<()> {
     Ok(())
 }
 
-const DEVICE_NEXT_STEP: &str = "next: start the daemon with `wssp host run`, or run it as a service (docs/guide/hosts.md#run-as-a-service)";
+const DEVICE_NEXT_STEP: &str = "next: start the daemon with `wssp host run`, or run it as a service with `wssp host service install` (docs/guide/hosts.md#run-as-a-service)";
 
 /// The run command a token enrollment needs: a host token always needs the
 /// server and the host id, which the token itself does not name.

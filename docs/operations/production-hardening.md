@@ -256,8 +256,8 @@ the vault under `DATA_ENCRYPTION_KEY` ([design](../design/credential-vault.md)).
   Scrubbing removes files inside the guest but cannot reach the guest
   filesystem's free blocks, storage-pool copy-on-write extents, snapshots or
   backups. Use encrypted storage pools and encrypted or no swap, and keep
-  `LimitCORE=0` on the daemon's systemd unit (the
-  [example unit](../../apps/cli/examples/wssp-host.service) sets it).
+  `LimitCORE=0` on the daemon's systemd unit (`wssp host service install`
+  and the [example unit](../../apps/cli/examples/wssp-host.service) set it).
 - **Before draining or removing a host,** have owners stop the sandboxes that
   hold logins so their files are copied back.
 - **Disk offload.** A stopped disk that once held logins may be offloaded:
