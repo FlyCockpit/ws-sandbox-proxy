@@ -8,6 +8,9 @@ import es from "../../../../../../packages/locales/src/es-MX/auth.json";
 const fx = vi.hoisted(() => ({
   reset: vi.fn(),
   navigate: vi.fn(),
+  claim: vi.fn(),
+  invalidate: vi.fn(),
+  setup: false,
   lang: "en-US",
   messages: {} as Record<string, unknown>,
 }));
@@ -17,7 +20,7 @@ vi.mock("@tanstack/react-router", async (importOriginal) => ({
   createFileRoute: () => (options: Record<string, unknown>) => ({
     options,
     useParams: () => ({ lang: fx.lang }),
-    useSearch: () => ({ token: "valid-link" }),
+    useSearch: () => ({ token: "valid-link", ...(fx.setup ? { setup: 1 } : {}) }),
   }),
   Link: ({ children }: { children: ReactNode }) => <a>{children}</a>,
   redirect: vi.fn(),
@@ -25,11 +28,12 @@ vi.mock("@tanstack/react-router", async (importOriginal) => ({
 }));
 vi.mock("@tanstack/react-query", () => ({
   useQuery: () => ({ isPending: false, isError: false }),
-  useMutation: () => ({ mutateAsync: vi.fn() }),
+  useMutation: () => ({ mutateAsync: fx.claim }),
+  useQueryClient: () => ({ invalidateQueries: fx.invalidate }),
 }));
 vi.mock("@/utils/orpc", () => ({
   orpc: {
-    appConfig: { queryOptions: () => ({}) },
+    appConfig: { queryOptions: () => ({}), key: () => ["appConfig"] },
     setup: { claimFirstAdmin: { mutationOptions: () => ({}) } },
   },
 }));
@@ -53,17 +57,19 @@ await Page.preload?.();
 beforeEach(() => {
   vi.clearAllMocks();
   fx.reset.mockReset();
+  fx.claim.mockReset();
+  fx.setup = false;
 });
 afterEach(cleanup);
 
-function submit(messages: typeof en) {
+function submit(messages: typeof en, button = messages.resetPassword.submit) {
   fireEvent.change(screen.getByLabelText(messages.resetPassword.newPasswordLabel), {
     target: { value: "replacement-password" },
   });
   fireEvent.change(screen.getByLabelText(messages.resetPassword.confirmPasswordLabel), {
     target: { value: "replacement-password" },
   });
-  fireEvent.click(screen.getByRole("button", { name: messages.resetPassword.submit }));
+  fireEvent.click(screen.getByRole("button", { name: button }));
 }
 
 describe.each([
@@ -110,5 +116,28 @@ describe.each([
     expect(await screen.findByRole("alert")).toBeTruthy();
     expect(screen.queryByText(messages.resetPassword.invalidTitle)).toBeNull();
     expect(screen.getByLabelText(messages.resetPassword.newPasswordLabel)).toBeTruthy();
+  });
+  it("drops the cached sign-up mode once the first administrator is claimed", async () => {
+    fx.setup = true;
+    fx.claim.mockResolvedValueOnce({});
+    render(<Page />);
+    submit(messages, messages.resetPassword.setup.submit);
+    await waitFor(() => expect(fx.navigate).toHaveBeenCalledOnce());
+    expect(fx.claim).toHaveBeenCalledWith({
+      token: "valid-link",
+      newPassword: "replacement-password",
+    });
+    expect(fx.invalidate).toHaveBeenCalledWith({ queryKey: ["appConfig"] });
+  });
+  it("keeps the cached sign-up mode when the claim fails", async () => {
+    fx.setup = true;
+    fx.claim.mockRejectedValueOnce(new Error("down"));
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<Page />);
+    submit(messages, messages.resetPassword.setup.submit);
+    await waitFor(() => expect(logged).toHaveBeenCalled());
+    logged.mockRestore();
+    expect(fx.navigate).not.toHaveBeenCalled();
+    expect(fx.invalidate).not.toHaveBeenCalled();
   });
 });

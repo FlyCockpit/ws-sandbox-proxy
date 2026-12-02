@@ -1,5 +1,5 @@
 import { useForm } from "@tanstack/react-form";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, redirect, useNavigate } from "@tanstack/react-router";
 import { Button, buttonVariants } from "@wssp/ui/components/button";
 import { toast } from "@wssp/ui/components/sileo";
@@ -127,6 +127,7 @@ function ResetPasswordForm({
   onTokenRejected: () => void;
 }) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const { t } = useTranslation(["auth", "validation"]);
   const [retryableError, setRetryableError] = useState<string | null>(null);
   // Errors are toasted below (a dead link also swaps in the invalid-link card),
@@ -158,6 +159,8 @@ function ResetPasswordForm({
       setRetryableError(null);
       if (isSetup) {
         if (!(await claimFirstAdmin(value.newPassword))) return;
+        // Sign-up is closed from here on: the header and the sign-in page drop their setup links.
+        void queryClient.invalidateQueries({ queryKey: orpc.appConfig.key() });
         toast.success(t("auth:resetPassword.setup.success"));
         navigate({ to: "/$lang/login", params: { lang }, search: { redirectTo: undefined } });
         return;
