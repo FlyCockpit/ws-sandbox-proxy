@@ -4,6 +4,10 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+### Added
+
+- Signed build provenance for the app and worker images, and an SBOM for each platform image. See apps/cli/docs/releasing.md#verifying-a-release.
+
 ### Changed
 
 - GitHub Releases no longer carry cargo-dist's `source.tar.gz`, which held only `apps/cli` and did not build. Use the release tag's "Source code" archive, which is the full repository.

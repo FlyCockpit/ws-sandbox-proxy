@@ -47,7 +47,9 @@ runs the release preflight gates, builds the CLI archives and checks them
 (`scripts/release/check-cli-artifacts.sh`: both archives present, each named on
 exactly one `sha256.sum` line, each holding `wssp-<target>/wssp`, every
 checksum matching), and only then publishes the containers to GHCR, so no image
-serves an `/install.sh` whose release cannot be published. It then checks the
+serves an `/install.sh` whose release cannot be published. Each platform image
+gets an attested SPDX SBOM and each multi-arch index attested build provenance,
+pushed to GHCR next to the image. It then checks the
 uploaded files again, signs SLSA build provenance for the archives and
 `sha256.sum` with [`actions/attest`](https://github.com/actions/attest)
 (keyless: the job's OIDC token and Sigstore, no secret), and creates the GitHub
@@ -77,12 +79,31 @@ curl --proto '=https' --tlsv1.2 -fsSL --max-time 120 https://<your-server>/insta
 ```
 
 The archives come from the GitHub Release of
-https://github.com/FlyCockpit/ws-sandbox-proxy. Verify a downloaded archive's
-provenance (needs the GitHub CLI):
+https://github.com/FlyCockpit/ws-sandbox-proxy. Check them as below.
+
+## Verifying a release
+
+The GitHub CLI checks the signed attestations. The image commands work for
+releases after 1.0.0, which attests only the CLI archives and `sha256.sum`:
 
 ```sh
 gh attestation verify wssp-x86_64-unknown-linux-musl.tar.xz --repo FlyCockpit/ws-sandbox-proxy
+gh attestation verify oci://ghcr.io/flycockpit/ws-sandbox-proxy:vX.Y.Z --repo FlyCockpit/ws-sandbox-proxy
+gh attestation verify oci://ghcr.io/flycockpit/ws-sandbox-proxy-worker:vX.Y.Z --repo FlyCockpit/ws-sandbox-proxy
 ```
+
+The provenance subject is the multi-arch index. Each platform image has an SPDX
+SBOM attestation on its own digest (an SBOM describes one filesystem). List the
+platform digests, then verify one:
+
+```sh
+docker buildx imagetools inspect ghcr.io/flycockpit/ws-sandbox-proxy:vX.Y.Z
+gh attestation verify oci://ghcr.io/flycockpit/ws-sandbox-proxy@sha256:<platform-digest> \
+  --repo FlyCockpit/ws-sandbox-proxy --predicate-type https://spdx.dev/Document/v2.3
+```
+
+Add `--bundle-from-oci` to read the copy stored in GHCR instead of GitHub's
+attestation API.
 
 ## Changing release behavior
 

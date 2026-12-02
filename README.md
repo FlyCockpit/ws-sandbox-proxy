@@ -141,8 +141,23 @@ It verifies the archive against the release's `sha256.sum` before installing
 
 Releases are cut from the default branch with the root `Release` workflow.
 A release publishes the app and worker images to GHCR and the
-`wssp` CLI archives for the two Linux targets, their `sha256.sum` and signed
-build provenance to the GitHub Release.
+`wssp` CLI archives for the two Linux targets and their `sha256.sum` to the
+GitHub Release, with signed build provenance for all of them.
+
+#### Verify a release
+
+With the [GitHub CLI](https://cli.github.com) (releases after 1.0.0 for the
+images; 1.0.0 attests only the CLI archives and `sha256.sum`):
+
+```sh
+gh attestation verify oci://ghcr.io/flycockpit/ws-sandbox-proxy:vX.Y.Z --repo FlyCockpit/ws-sandbox-proxy
+gh attestation verify oci://ghcr.io/flycockpit/ws-sandbox-proxy-worker:vX.Y.Z --repo FlyCockpit/ws-sandbox-proxy
+gh attestation verify wssp-x86_64-unknown-linux-musl.tar.xz --repo FlyCockpit/ws-sandbox-proxy
+```
+
+A tag can move; the command prints the digest it checked, so pin that digest to
+run exactly what you verified. Each platform image also carries a signed SBOM:
+see [verifying a release](apps/cli/docs/releasing.md#verifying-a-release).
 
 ### Production
 

@@ -130,6 +130,19 @@ describe("install.sh rendering", () => {
       /build-containers:[\s\S]*?push-by-digest=true[^\n]*oci-mediatypes=true/,
     );
     expect(release).toMatch(/publish-containers:[\s\S]*?docker buildx imagetools create/);
+    // Image attestations: provenance on the multi-arch index, an SBOM on each platform image.
+    const step = (name: RegExp) =>
+      release.match(new RegExp(`- name: ${name.source}\\n[\\s\\S]*?(?=\\n\\n)`))?.[0] ?? "";
+    const provenance = step(/Attest \S+ matrix\.name \S+ image build provenance/);
+    const sbom = step(/Attest \S+ matrix\.name \S+ \S+ matrix\.arch \S+ SBOM/);
+    for (const attest of [provenance, sbom]) {
+      expect(attest).toMatch(/uses: actions\/attest@[0-9a-f]{40} # v\d/);
+      expect(attest).toContain("push-to-registry: true");
+    }
+    expect(provenance).toMatch(/subject-digest: \S+ steps\.index\.outputs\.digest /);
+    expect(provenance).not.toContain("sbom-path");
+    expect(sbom).toMatch(/subject-digest: \S+ steps\.build\.outputs\.digest /);
+    expect(sbom).toContain("sbom-path: sbom-");
     expect(release).toContain("cp ../../CHANGELOG.md CHANGELOG.md");
     for (const jobName of ["build-cli-local-artifacts", "build-cli-global-artifacts"]) {
       const jobBlock = release.match(
@@ -376,6 +389,15 @@ describe("install.sh rendering", () => {
           `${jobName} validate=${badState}`,
         ).toBe(false);
       }
+    }
+
+    for (const jobName of ["build-containers", "publish-containers"]) {
+      expect(parsePermissions(jobs.get(jobName) ?? "", 4), `${jobName} permissions`).toEqual({
+        contents: "read",
+        packages: "write",
+        "id-token": "write",
+        attestations: "write",
+      });
     }
 
     for (const [jobName, body] of jobs) {

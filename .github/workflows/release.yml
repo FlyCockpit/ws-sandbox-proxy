@@ -242,9 +242,12 @@ jobs:
       && needs.node-relay-chaos.result == 'success'
       && needs.release-preflight.result == 'success'
       && needs.build-cli-global-artifacts.result == 'success'
+    # id-token and attestations sign each platform image's SBOM (keyless, like the CLI archives).
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -328,6 +331,26 @@ jobs:
           exit-code: "1"
           ignore-unfixed: true
           format: table
+
+      # An SBOM describes one platform's filesystem, so it is attested on the platform digest;
+      # build provenance is attested on the index (publish-containers).
+      - name: Generate ${{ matrix.name }} ${{ matrix.arch }} SBOM
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.76.2
+          image-ref: ${{ needs.validate.outputs.image }}${{ matrix.suffix }}@${{ steps.build.outputs.digest }}
+          format: spdx-json
+          output: sbom-${{ matrix.name }}-${{ matrix.arch }}.spdx.json
+          exit-code: "0"
+
+      - name: Attest ${{ matrix.name }} ${{ matrix.arch }} SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.validate.outputs.image }}${{ matrix.suffix }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          sbom-path: sbom-${{ matrix.name }}-${{ matrix.arch }}.spdx.json
+          push-to-registry: true
+          create-storage-record: false
 
       - name: Record image digest
         shell: bash
@@ -447,6 +470,19 @@ jobs:
           ignore-unfixed: true
           format: table
 
+      # Same SBOM as the release, generated but never attested.
+      - name: Generate ${{ matrix.name }} ${{ matrix.arch }} SBOM
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.76.2
+          image-ref: wssp-dry-run-${{ matrix.name }}-${{ matrix.arch }}:${{ github.sha }}
+          format: spdx-json
+          output: sbom-${{ matrix.name }}-${{ matrix.arch }}.spdx.json
+          exit-code: "0"
+
+      - name: Check the SBOM
+        run: jq -e '(.spdxVersion | startswith("SPDX-")) and (.SPDXID | length > 0) and (.packages | length > 0)' "sbom-${{ matrix.name }}-${{ matrix.arch }}.spdx.json" > /dev/null
+
   publish-containers:
     name: Publish ${{ matrix.name }} container
     needs:
@@ -457,9 +493,12 @@ jobs:
       && !inputs.dry_run
       && needs.validate.result == 'success'
       && needs.build-containers.result == 'success'
+    # id-token and attestations sign build provenance for the image indexes (keyless).
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -486,6 +525,7 @@ jobs:
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
       - name: Create and push ${{ matrix.name }} multi-arch tags
+        id: index
         shell: bash
         working-directory: ${{ runner.temp }}/digests
         env:
@@ -522,6 +562,24 @@ jobs:
             --annotation "index:org.opencontainers.image.licenses=MIT" \
             "${sources[@]}"
           docker buildx imagetools inspect "$IMAGE:$RELEASE_TAG"
+
+          digest="$(docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected index digest: '$digest'"
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      # Signed SLSA build provenance for the multi-arch index, stored on GitHub and next to the
+      # image in GHCR. Verify with `gh attestation verify oci://<image>@<digest> --repo
+      # FlyCockpit/ws-sandbox-proxy`.
+      - name: Attest ${{ matrix.name }} image build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.validate.outputs.image }}${{ matrix.suffix }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
 
   # ── CLI artifacts (cargo-dist) ───────────────────────────────────────────────
   # These jobs run dist from apps/cli. The workflow is dispatched from a branch,
@@ -1091,8 +1149,8 @@ jobs:
             {
               echo "## Release $RELEASE_TAG"
               echo
-              echo "- App container: \`$RELEASE_IMAGE:$RELEASE_TAG\`"
-              echo "- Worker container: \`$RELEASE_IMAGE-worker:$RELEASE_TAG\`"
+              echo "- App container: \`$RELEASE_IMAGE:$RELEASE_TAG\` (build provenance and SBOM attested)"
+              echo "- Worker container: \`$RELEASE_IMAGE-worker:$RELEASE_TAG\` (build provenance and SBOM attested)"
               echo "- CLI artifacts: GitHub Release \`$RELEASE_TAG\` (sha256.sum, build provenance attested)"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
