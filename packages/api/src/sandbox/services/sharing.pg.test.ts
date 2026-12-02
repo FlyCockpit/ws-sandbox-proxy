@@ -1290,9 +1290,14 @@ it.each(["delete", "remove"] as const)(
   },
 );
 
-it.each(["session", "sdkKey"] as const)(
-  "r1 %s read result retains the foreign graph ticket across withdrawal and regrant during body IO",
-  async (kind) => {
+it.each([
+  ["session", true],
+  ["sdkKey", true],
+  ["session", false],
+  ["sdkKey", false],
+] as const)(
+  "r1 %s read result retains the foreign graph ticket across withdrawal (regrant: %s) during body IO",
+  async (kind, regrant) => {
     const f = await readFixture();
     const revision = await seedTemplateRevision(db.inspect, {
       data: {
@@ -1347,13 +1352,23 @@ it.each(["session", "sdkKey"] as const)(
     );
     const gate = db.pauseAt("sharing-read", { after: "sandbox.count" });
     const reading = db.run("sharing-read", () => read(principal, { id: sandbox.id }));
-    const refused = expect(reading).rejects.toMatchObject({ code: "FORBIDDEN" });
+    // Withheld either way. Access regranted: the graph moved under the read
+    // (retryable). Access withdrawn for good: a durable refusal, never 503.
+    const refused = expect(reading).rejects.toMatchObject(
+      regrant
+        ? { code: "SERVICE_UNAVAILABLE", data: { code: "key.authority_changed" } }
+        : { code: "FORBIDDEN" },
+    );
     try {
       await gate.waitReached();
       await removePoolMember(session(f.a.id), { poolId: f.pool.id, sandboxHostId: f.host.id });
-      await contributePoolHost(session(f.b.id), { poolId: f.pool.id, sandboxHostId: f.host.id });
+      if (regrant)
+        await contributePoolHost(session(f.b.id), {
+          poolId: f.pool.id,
+          sandboxHostId: f.host.id,
+        });
       const { currentHostUsability } = await import("../sharing-access");
-      expect(await currentHostUsability(db.prisma, f.c.id, sandbox.id)).toBe(true);
+      expect(await currentHostUsability(db.prisma, f.c.id, sandbox.id)).toBe(regrant);
     } finally {
       gate.release();
     }

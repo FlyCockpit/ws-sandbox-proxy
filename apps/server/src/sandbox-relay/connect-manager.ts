@@ -49,7 +49,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { ORPCError } from "@orpc/server";
-import type { ServicePrincipal } from "@wssp/api/lib/sdk-key-access";
+import { isAuthorityMoved, type ServicePrincipal } from "@wssp/api/lib/sdk-key-access";
 import {
   checkSandboxConnect,
   type SandboxConnectBinding,
@@ -729,6 +729,8 @@ export class ConnectConnection {
     try {
       checked = await this.checkWithDeadline();
     } catch (error) {
+      // A moved ticket that outlived the bounded re-check decides nothing.
+      if (isAuthorityMoved(error)) return "raced";
       const intent = revocationIntent(error);
       if (intent !== "lifecycle_unconfirmed" && !unchanged()) return "raced";
       return intent;

@@ -41,13 +41,14 @@ function withOrigin<S extends CommittedAuthorityScope>(scope: S, origin: object 
 
 let globalRevision = 0;
 let globalChanging = 0;
+let globalSettles = 0;
 const committedListeners = new Set<(scope: CommittedAuthorityScope) => void>();
 const versions = new Map<string, VersionState>();
 
 function version(key: string): VersionState {
   let state = versions.get(key);
   if (!state) {
-    state = { revision: 0, changing: 0 };
+    state = { revision: 0, changing: 0, settles: 0 };
     versions.set(key, state);
   }
   return state;
@@ -83,7 +84,7 @@ function notifyCommitted(scope: CommittedAuthorityScope) {
   });
 }
 
-type VersionState = { revision: number; changing: number };
+type VersionState = { revision: number; changing: number; settles: number };
 
 /** Each live hold's own contribution to the version states it bumped. */
 const holdStates = new WeakMap<AuthorityChangeHold, { states: VersionState[]; settled: boolean }>();
@@ -152,9 +153,33 @@ export function authorityTicket(
   };
 }
 
+/**
+ * True while no change of the scope (or global policy) has SETTLED since
+ * sampling; changes still in flight do not count (they have committed
+ * nothing yet). A request-lifetime listener pairs it with a durable re-read:
+ * sampled before the read, it proves the read saw every settled change,
+ * including one whose commit notification has not been delivered yet.
+ */
+export function authoritySettleMark(scope: AuthorityScope): () => boolean {
+  const keys = scopedVersionKeys(scope);
+  if (keys.length === 0)
+    throw new Error("Authority settle mark requires an owner, host, or credential scope.");
+  const globalSampled = globalSettles;
+  const snapshots = keys.map((key) => ({ key, settles: versions.get(key)?.settles ?? 0 }));
+  return () =>
+    globalSettles === globalSampled &&
+    snapshots.every(({ key, settles }) => (versions.get(key)?.settles ?? 0) === settles);
+}
+
 /** Number of tracked authority keys; exposed so tests can prove reads do not allocate. */
 export function trackedAuthorityKeyCount(): number {
   return versions.size;
+}
+
+/** Number of registered commit listeners; exposed so tests can prove a
+ * request detaches its listener on every path. */
+export function authorityCommitListenerCount(): number {
+  return committedListeners.size;
 }
 
 export function onAuthorityCommitted(
@@ -174,6 +199,7 @@ export async function withGlobalAuthorityChange<T>(change: () => Promise<T>): Pr
   } finally {
     globalChanging -= 1;
     globalRevision += 1;
+    globalSettles += 1;
     notifyCommitted(withOrigin({ kind: "global" }, origin));
   }
 }
@@ -215,6 +241,7 @@ export function holdAuthorityChange(scope: AuthorityScope): AuthorityChangeHold 
       for (const state of states) {
         state.changing -= 1;
         state.revision += 1;
+        state.settles += 1;
       }
       if (committed) notifyCommitted(withOrigin({ kind: "scoped", ...scope }, origin));
     },

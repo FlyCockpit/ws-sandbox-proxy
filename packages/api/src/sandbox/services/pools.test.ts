@@ -245,15 +245,16 @@ describe("unit (mocked Prisma; real-DB matrix: pools.pg.test.ts) — pool setup 
     deep.sandboxHost!.findFirst!.mockResolvedValue({ id: "host-1" });
     deep.sandboxHost!.findUnique!.mockResolvedValue({ userId: "owner" });
     const target = { poolId: "pool-1", sandboxHostId: "host-1" };
+    // Each is a durable refusal, never the retryable key.authority_changed.
     const changes = [
       // Revoked while the request waited on its budget.
-      () => credential("AGENT_TOKEN", { revokedAt: new Date() }),
-      // Pool allowlist narrowed to another pool.
-      () => credential("AGENT_TOKEN", { poolIds: ["pool-2"] }),
+      [() => credential("AGENT_TOKEN", { revokedAt: new Date() }), "FORBIDDEN"],
+      // Pool allowlist narrowed to another pool: the pool is hidden.
+      [() => credential("AGENT_TOKEN", { poolIds: ["pool-2"] }), "NOT_FOUND"],
       // setup:write removed (an OAuth re-consent or a narrowed token).
-      () => credential("AGENT_TOKEN", { scopes: ["pools:read", "hosts:read"] }),
-    ];
-    for (const change of changes)
+      [() => credential("AGENT_TOKEN", { scopes: ["pools:read", "hosts:read"] }), "FORBIDDEN"],
+    ] as const;
+    for (const [change, refusal] of changes)
       for (const call of [
         () => updatePool(credential("AGENT_TOKEN"), { id: "pool-1", slug: "p", label: "P" }),
         () => deletePool(credential("AGENT_TOKEN"), { id: "pool-1" }),
@@ -264,10 +265,7 @@ describe("unit (mocked Prisma; real-DB matrix: pools.pg.test.ts) — pool setup 
           change();
         });
         const error = await call().catch((e: unknown) => e);
-        expect(error).toMatchObject({
-          code: "SERVICE_UNAVAILABLE",
-          data: { code: "key.authority_changed" },
-        });
+        expect(error).toMatchObject({ code: refusal });
       }
     expect(deep.$transaction).toHaveBeenCalled();
     expect(deep.sandboxPool!.update).not.toHaveBeenCalled();
@@ -292,10 +290,8 @@ describe("unit (mocked Prisma; real-DB matrix: pools.pg.test.ts) — pool setup 
           return [];
         });
         const error = await call(principal).catch((e: unknown) => e);
-        expect(error).toMatchObject({
-          code: "SERVICE_UNAVAILABLE",
-          data: { code: "key.authority_changed" },
-        });
+        // Expired: a durable refusal, never the retryable key.authority_changed.
+        expect(error).toMatchObject({ code: "FORBIDDEN" });
       } finally {
         vi.useRealTimers();
         db.$queryRaw.mockImplementation(async () => []);

@@ -35,6 +35,14 @@ error is withheld, and the request may have completed. Retry with the same
 `Idempotency-Key` after the one-second `Retry-After`. For routes without
 `Idempotency-Key`, read the resource to see whether it took effect. Entry
 authorization still refuses revoked or narrowed keys with 401/403.
+At entry (authentication and authorization) the key's rows decide first: a
+revoked, expired, banned or out-of-scope key is refused with 401/403 at once.
+A valid key whose ticket moves only because another authority change (any admin
+write) is in flight is re-checked once that change settles, at most three
+times, then read once more at once; if it is still moving, the answer is the
+same retryable 503 `key.authority_changed`, never 401/403. Nothing ran, so the
+retry is safe. The same order holds when a result is withheld: a key revoked
+or expired while the request ran gets 403, never the retryable 503.
 No browser session is fabricated from a key. `/v1` accepts only API credentials;
 agent tokens (`wssp_agent_…`) and OAuth grant credentials authenticate `/mcp` only.
 

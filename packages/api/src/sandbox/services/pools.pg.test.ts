@@ -386,10 +386,7 @@ it("a revocation committed after entry authorization leaves every pool write unc
       () => write(p),
       () => revokeAgentToken(session(f.a.id), { id: p.keyId }),
     );
-    expect(error).toMatchObject({
-      code: "SERVICE_UNAVAILABLE",
-      data: { code: "key.authority_changed" },
-    });
+    expect(error).toMatchObject({ code: "FORBIDDEN" });
     expect(await poolGraph([f.pool.id])).toEqual(before);
   }
 });
@@ -411,10 +408,8 @@ it("a grant narrowed in the database after entry authorization leaves the pool w
         where: { sdkKeyId: pools.keyId, poolId: f.pool.id },
       }),
   );
-  expect(narrowedPool).toMatchObject({
-    code: "SERVICE_UNAVAILABLE",
-    data: { code: "key.authority_changed" },
-  });
+  // The narrowed allowlist hides the pool.
+  expect(narrowedPool).toMatchObject({ code: "NOT_FOUND" });
 
   // setup:write removed from the stored scopes.
   const scoped = await agent(f.a.id);
@@ -426,10 +421,7 @@ it("a grant narrowed in the database after entry authorization leaves the pool w
         data: { scopes: ["pools:read", "hosts:read"] },
       }),
   );
-  expect(narrowedScope).toMatchObject({
-    code: "SERVICE_UNAVAILABLE",
-    data: { code: "key.authority_changed" },
-  });
+  expect(narrowedScope).toMatchObject({ code: "FORBIDDEN" });
 
   // Host allowlist narrowed away from the host being added.
   const hosts = await agent(f.a.id, {
@@ -444,6 +436,9 @@ it("a grant narrowed in the database after entry authorization leaves the pool w
         where: { sdkKeyId: hosts.keyId, sandboxHostId: f.spare.id },
       }),
   );
+  // Detected only in the transaction, by the grant signature (which cannot
+  // tell a narrowing from a widening), after the body's own host check
+  // passed: withheld as retryable, as before; the retry is refused at entry.
   expect(narrowedHost).toMatchObject({
     code: "SERVICE_UNAVAILABLE",
     data: { code: "key.authority_changed" },
@@ -477,10 +472,7 @@ it("a revocation that reaches the key after the write locked it waits, and its c
       select: { label: true },
     }),
   ).toEqual(before);
-  expect(error).toMatchObject({
-    code: "SERVICE_UNAVAILABLE",
-    data: { code: "key.authority_changed" },
-  });
+  expect(error).toMatchObject({ code: "FORBIDDEN" });
   expect(
     (await db.inspect.sdkKey.findUniqueOrThrow({ where: { id: p.keyId } })).revokedAt,
   ).not.toBeNull();

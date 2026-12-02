@@ -221,6 +221,18 @@ permission failures require a person or operator decision; they should not be
 retried blindly. Retryable capacity failures include the deployment's
 `CAPACITY_RETRY_AFTER_SECONDS`; nonretryable failures omit retry delays.
 
+An authority change that commits while a tool call runs (any admin write, or a
+change to this credential or its owner) re-reads the credential. If it was
+revoked, expired, its grant rotated or its scopes or resource grants changed,
+the call is ended at once. Otherwise the call finishes; if its result was
+withheld it is the tool error `key.authority_changed` (`retryable: true`,
+`retryAfterSeconds: 1`, the `idempotencyKey`): retry the same tool call with the
+same key. No response bytes leave while that re-read runs, after a re-read
+that does not answer within five seconds (the call is ended), or once the
+credential or the presented OAuth access token has expired. A credential whose
+authority is still moving when the request arrives gets HTTP 503 with
+`Retry-After: 1` and the same code, never 401.
+
 ### Preview tunnels
 
 For a sandbox created with `network.tunnelPorts`: `sandbox_tunnel_expose` opens

@@ -416,10 +416,7 @@ describe("9: a rename re-checks the SDK key inside its transaction", () => {
     await gate.waitReached();
     await revokeSdkKey(f.owner, { id: (minted.principal as { keyId: string }).keyId });
     gate.release();
-    expect((await rename).error).toMatchObject({
-      code: "SERVICE_UNAVAILABLE",
-      data: { code: "key.authority_changed" },
-    });
+    expect((await rename).error).toMatchObject({ code: "FORBIDDEN" });
     expect(await storedName(victim.id)).toBe("before-revoke");
   });
 
@@ -440,10 +437,7 @@ describe("9: a rename re-checks the SDK key inside its transaction", () => {
     // The rename committed while the key was still valid (the revocation
     // serialized after it); the shared response guard then refuses to answer
     // a request whose authority changed in flight.
-    expect((await rename).error).toMatchObject({
-      code: "SERVICE_UNAVAILABLE",
-      data: { code: "key.authority_changed" },
-    });
+    expect((await rename).error).toMatchObject({ code: "FORBIDDEN" });
     expect((await revoke).error).toBeUndefined();
     expect(await storedName(victim.id)).toBe("renamed");
   });

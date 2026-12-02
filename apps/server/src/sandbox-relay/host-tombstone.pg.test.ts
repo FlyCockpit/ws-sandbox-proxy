@@ -335,8 +335,29 @@ describe("C21-HOSTFINALIZE (real PostgreSQL): tombstoned host finalization", () 
     parkedRead.release();
     // Authorization fences the host scope from before its host lookup to its
     // end check; without that fence this resumes against the post-deletion
-    // revision and resolves 200 with metadata whose grant no longer exists.
-    await expect(read).rejects.toMatchObject({ status: 403 });
+    // revision with the pre-deletion grant. The fenced attempt is discarded and
+    // authorization re-runs from the rows after the deletion committed, so the
+    // answer is exactly what a fresh read after the deletion gets.
+    const outcome = await read.then(
+      (value) => ({ ok: true as const, id: value.id }),
+      (error: { status?: number; code?: string }) => ({
+        ok: false as const,
+        status: error.status,
+        code: error.code,
+      }),
+    );
+    const fresh = await getSandbox(
+      { ...sdk, allowedHostIds: new Set([seed.hostId]) },
+      { id: sandbox.id },
+    ).then(
+      (value) => ({ ok: true as const, id: value.id }),
+      (error: { status?: number; code?: string }) => ({
+        ok: false as const,
+        status: error.status,
+        code: error.code,
+      }),
+    );
+    expect(outcome).toEqual(fresh);
   });
 
   it("a non-last placement release leaves the tombstoned host row in place", async () => {

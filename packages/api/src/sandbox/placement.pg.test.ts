@@ -595,9 +595,14 @@ it.each(["same", "missing-pool", "different-key"] as const)(
       await db.inspect.sdkKeyPoolAllowlist.deleteMany({ where: { sdkKeyId: key.key.id } });
     recovery.release();
     // deletePool now invalidates the in-flight owner ticket. A fresh request
-    // still recovers the immutable receipt without a new placement or hold.
+    // still recovers the immutable receipt without a new placement or hold,
+    // so the in-flight answer is retryable. Another key's receipt in a
+    // deleted pool is a durable refusal (its fresh request conflicts).
     expect(await outcome).toMatchObject({
-      error: { code: "SERVICE_UNAVAILABLE", data: { code: "key.authority_changed" } },
+      error:
+        mode === "different-key"
+          ? { code: "NOT_FOUND" }
+          : { code: "SERVICE_UNAVAILABLE", data: { code: "key.authority_changed" } },
     });
     if (mode === "same" || mode === "missing-pool")
       expect(await createSandbox(key.principal, input)).toMatchObject({

@@ -256,6 +256,56 @@ describe("authorizeServiceAction for a build principal", () => {
     expect(requireCurrentHostUsability).toHaveBeenCalled();
   });
 
+  it("a step whose shared-host authority keeps moving is still build.authority_lost, never 503", async () => {
+    const { authorityMoved } = await import("../lib/authority-moved");
+    const build = await principal();
+    prisma.sandbox.findFirst.mockImplementation((async (args: {
+      where: { buildId?: string; OR?: unknown[] };
+    }) =>
+      args.where.buildId !== undefined || args.where.OR !== undefined
+        ? { id: VM, verifyBuildId: null }
+        : {
+            id: VM,
+            sandboxHostId: "foreign-host",
+            hostOwnerId: "other-owner",
+            usagePoolId: "pool-1",
+            accessGraceUntil: null,
+          }) as never);
+    vi.mocked(requireCurrentHostUsability).mockRejectedValue(authorityMoved());
+    const error = await refusal(
+      access.authorizeServiceAction(build, "commands.run", { sandboxId: VM }),
+    );
+    expect(isBuildAuthorityLost(error)).toBe(true);
+  });
+
+  it("a step result whose bound host path moves during the body keeps its pre-existing refusal", async () => {
+    const build = await principal();
+    prisma.sandbox.findFirst.mockImplementation((async (args: {
+      where: { buildId?: string; OR?: unknown[] };
+    }) =>
+      args.where.buildId !== undefined || args.where.OR !== undefined
+        ? { id: VM, verifyBuildId: null }
+        : {
+            id: VM,
+            sandboxHostId: "foreign-host",
+            hostOwnerId: "other-owner",
+            usagePoolId: "pool-1",
+            accessGraceUntil: null,
+          }) as never);
+    let pathCurrent = true;
+    vi.mocked(requireCurrentHostUsability).mockResolvedValue(() => pathCurrent);
+    const step = access.serviceProcedure(
+      { action: "commands.run", target: (input: { id: string }) => ({ sandboxId: input.id }) },
+      async () => {
+        pathCurrent = false;
+        return "result";
+      },
+    );
+    const error = await refusal(step(build, { id: VM }));
+    expect(error).toMatchObject({ code: "FORBIDDEN" });
+    expect(error).not.toMatchObject({ data: { code: "key.authority_changed" } });
+  });
+
   it("refuses a keyed step whose key is revoked or lacks templates:build", async () => {
     prisma.sdkKey.findUnique.mockResolvedValue(keyRow(["sandboxes:read"]) as never);
     const build = await principal("key-1");

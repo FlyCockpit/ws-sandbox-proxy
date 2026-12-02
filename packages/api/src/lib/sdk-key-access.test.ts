@@ -767,10 +767,8 @@ describe("active SDK credential authority", () => {
       );
       await expect(disclose({ ...actor }, false)).resolves.toBe("disclosed");
       vi.setSystemTime(now);
-      await expect(disclose({ ...actor }, true)).rejects.toMatchObject({
-        code: "SERVICE_UNAVAILABLE",
-        data: { code: "key.authority_changed" },
-      });
+      // Expiry is a durable refusal, never the retryable moved answer.
+      await expect(disclose({ ...actor }, true)).rejects.toMatchObject({ code: "FORBIDDEN" });
     } finally {
       vi.useRealTimers();
     }
@@ -867,7 +865,7 @@ describe("C21-READEXIT serviceProcedure wrapper", () => {
     },
   );
 
-  it("withholds a committed result after this key is revoked and refuses its retry at entry", async () => {
+  it("refuses (never retryable) a committed result after this key is revoked, and its retry at entry", async () => {
     const actor = fullScopePrincipal();
     const row = await prisma.sdkKey.findUnique({ where: { id: actor.keyId } });
     if (!row) throw new Error("fixture missing");
@@ -878,7 +876,10 @@ describe("C21-READEXIT serviceProcedure wrapper", () => {
       return { secret: "committed result" };
     });
     const procedure = access.serviceProcedure({ action: "hosts.list" }, body);
-    await expect(procedure(actor, undefined)).rejects.toMatchObject(STALE);
+    await expect(procedure(actor, undefined)).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      status: 403,
+    });
     await expect(procedure(actor, undefined)).rejects.toMatchObject({
       code: "FORBIDDEN",
       status: 403,
@@ -915,6 +916,566 @@ describe("C21-READEXIT serviceProcedure wrapper", () => {
     prisma.sdkKey.findUnique.mockResolvedValue(null);
     await expect(procedure(actor, undefined)).rejects.toMatchObject({ code: "FORBIDDEN" });
     expect(body).not.toHaveBeenCalled();
+  });
+});
+
+describe("entry-time authority races: a moved ticket is retryable, a refusal is not", () => {
+  const STALE = {
+    code: "SERVICE_UNAVAILABLE",
+    status: 503,
+    data: { code: "key.authority_changed" },
+  };
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+  /** An admin write (global) in flight from now until the returned release runs. */
+  function globalChangeInFlight() {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const done = authority.withGlobalAuthorityChange(() => released);
+    return async () => {
+      release();
+      await done;
+    };
+  }
+
+  it("re-checks internally once an in-flight admin write settles: the valid key is admitted", async () => {
+    const actor = fullScopePrincipal();
+    const body = vi.fn(async () => "value");
+    const procedure = access.serviceProcedure({ action: "hosts.list" }, body);
+    const settle = globalChangeInFlight();
+    const pending = procedure(actor, undefined);
+    await sleep(30);
+    await settle();
+    await expect(pending).resolves.toBe("value");
+    expect(body).toHaveBeenCalledOnce();
+  });
+
+  it("answers 503 key.authority_changed (never 403) when the change outlives the bounded re-check; nothing runs", async () => {
+    const actor = fullScopePrincipal();
+    const body = vi.fn(async () => "value");
+    const procedure = access.serviceProcedure({ action: "hosts.list" }, body);
+    const settle = globalChangeInFlight();
+    try {
+      await expect(procedure(actor, undefined)).rejects.toMatchObject(STALE);
+    } finally {
+      await settle();
+    }
+    expect(body).not.toHaveBeenCalled();
+    // The same request once the change settled.
+    await expect(procedure(actor, undefined)).resolves.toBe("value");
+  });
+
+  it("a revoke in flight at entry is refused once it commits, never answered as retryable", async () => {
+    const actor = fullScopePrincipal();
+    const row = await prisma.sdkKey.findUnique({ where: { id: actor.keyId } });
+    if (!row) throw new Error("fixture missing");
+    const body = vi.fn(async () => "value");
+    const procedure = access.serviceProcedure({ action: "hosts.list" }, body);
+    const revoking = authority.withAuthorityChange(
+      { ownerId: actor.ownerId, credentialId: actor.keyId },
+      async () => {
+        await sleep(40);
+        prisma.sdkKey.findUnique.mockResolvedValue({ ...row, revokedAt: new Date() });
+      },
+    );
+    await expect(procedure(actor, undefined)).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      status: 403,
+    });
+    await revoking;
+    expect(body).not.toHaveBeenCalled();
+  });
+
+  it("a key already revoked is refused at once, even while an admin write is in flight", async () => {
+    const actor = fullScopePrincipal();
+    prisma.sdkKey.findUnique.mockResolvedValue(null);
+    const procedure = access.serviceProcedure({ action: "hosts.list" }, async () => "value");
+    const settle = globalChangeInFlight();
+    try {
+      const startedAt = Date.now();
+      await expect(procedure(actor, undefined)).rejects.toMatchObject({ code: "FORBIDDEN" });
+      // Decided by the row, not by waiting out the change.
+      expect(Date.now() - startedAt).toBeLessThan(500);
+    } finally {
+      await settle();
+    }
+  });
+
+  it("durable refusals win over a change that never settles: scope, allowlist, OAuth generation", async () => {
+    const settle = globalChangeInFlight();
+    try {
+      const startedAt = Date.now();
+      // Insufficient scope.
+      const narrow = fullScopePrincipal({ scopes: new Set(["sandboxes:read"]) });
+      await expect(
+        access.serviceProcedure({ action: "hosts.list" }, async () => "value")(narrow, undefined),
+      ).rejects.toMatchObject({ code: "FORBIDDEN" });
+      // Out-of-allowlist host.
+      const allow = allowlistPrincipal(["host-1"], ["tpl-1"], ["sandboxes:create"]);
+      await expect(
+        access.authorizeServiceAction(allow, "sandboxes.create", {
+          sandboxHostId: "host-2",
+          templateRevisionId: "tpl-1",
+          originPoolId: null,
+        }),
+      ).rejects.toMatchObject({ code: "FORBIDDEN" });
+      // A rotated or revoked OAuth grant generation.
+      const oauth = fullScopePrincipal({ credentialKind: "OAUTH_GRANT", mcpGrantId: "grant-1" });
+      const row = await prisma.sdkKey.findUnique({ where: { id: oauth.keyId } });
+      prisma.sdkKey.findUnique.mockResolvedValue({
+        ...(row as object),
+        kind: "OAUTH_GRANT",
+      } as never);
+      prisma.mcpGrant.findFirst.mockResolvedValue(null);
+      await expect(access.authorizeServiceAction(oauth, "hosts.list")).rejects.toMatchObject({
+        code: "FORBIDDEN",
+      });
+      // Each refusal is decided by the rows, never after waiting the change out.
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+    } finally {
+      await settle();
+    }
+  });
+
+  it("a connect (retained) authorization shares one bounded re-check budget", async () => {
+    const actor = fullScopePrincipal();
+    const settle = globalChangeInFlight();
+    try {
+      const startedAt = Date.now();
+      // An authorized target: authorization reaches the moved-ticket decision.
+      await expect(
+        access.authorizeRetainedServiceAction(actor, "hosts.list", {}),
+      ).rejects.toMatchObject(STALE);
+      // Nested checks do not multiply the waits: one budget of three
+      // attempts (two 750 ms waits); nesting would multiply it (> 4 s).
+      const elapsed = Date.now() - startedAt;
+      expect(elapsed).toBeGreaterThanOrEqual(1_400);
+      expect(elapsed).toBeLessThan(2_500);
+    } finally {
+      await settle();
+    }
+  });
+
+  it("a revoke committing under the last bounded attempt is still refused, never answered 503", async () => {
+    const actor = fullScopePrincipal();
+    const row = await prisma.sdkKey.findUnique({ where: { id: actor.keyId } });
+    if (!row) throw new Error("fixture missing");
+    const settle = globalChangeInFlight();
+    const startedAt = Date.now();
+    let revoked = false;
+    prisma.sdkKey.findUnique.mockImplementation((async () => {
+      // Past both waits: the final attempt reads the active row, then the
+      // revoke commits before that attempt decides.
+      if (!revoked && Date.now() - startedAt > 1_300) {
+        revoked = true;
+        await authority.withAuthorityChange(
+          { ownerId: actor.ownerId, credentialId: actor.keyId },
+          async () => {
+            prisma.sdkKey.findUnique.mockResolvedValue({ ...row, revokedAt: new Date() });
+          },
+        );
+      }
+      return row;
+    }) as never);
+    try {
+      await expect(access.authorizeServiceAction(actor, "hosts.list")).rejects.toMatchObject({
+        code: "FORBIDDEN",
+        status: 403,
+      });
+      expect(revoked).toBe(true);
+    } finally {
+      await settle();
+    }
+  });
+
+  it("a share withdrawn under the last bounded attempt is refused by the terminal re-read, never 503", async () => {
+    const actor = fullScopePrincipal();
+    const row = await prisma.sdkKey.findUnique({ where: { id: actor.keyId } });
+    prisma.sdkKey.findUnique.mockResolvedValue({
+      ...(row as object),
+      poolMode: "ALL_USABLE",
+    } as never);
+    const settle = globalChangeInFlight();
+    const startedAt = Date.now();
+    let withdrawn = false;
+    prisma.sandboxPool.findFirst.mockImplementation((async () => {
+      // The last waited attempt reads the shared pool; the withdrawal then
+      // commits before that attempt decides (it answers moved).
+      if (!withdrawn && Date.now() - startedAt > 1_300) {
+        withdrawn = true;
+        await authority.withAuthorityChange({ ownerId: actor.ownerId }, async () => {
+          prisma.sandboxPool.findFirst.mockResolvedValue(null);
+        });
+      }
+      return { id: "pool-1" };
+    }) as never);
+    try {
+      await expect(
+        access.authorizeServiceAction(actor, "pools.update", { poolId: "pool-1" }),
+      ).rejects.toMatchObject({ code: "NOT_FOUND" });
+      expect(withdrawn).toBe(true);
+    } finally {
+      await settle();
+    }
+  });
+
+  it("a bound authorization that only moved does not hide a later one's durable refusal", async () => {
+    const actor = fullScopePrincipal();
+    const row = await prisma.sdkKey.findUnique({ where: { id: actor.keyId } });
+    prisma.sdkKey.findUnique.mockResolvedValue({
+      ...(row as object),
+      poolMode: "ALL_USABLE",
+    } as never);
+    prisma.sandboxPool.findFirst.mockImplementation((async (args: { where: { id: string } }) => ({
+      id: args.where.id,
+    })) as never);
+    let settle = async () => {};
+    const procedure = access.serviceProcedure({ action: "hosts.list" }, async (principal) => {
+      await access.authorizeServiceAction(principal, "pools.update", { poolId: "pool-1" });
+      await access.authorizeServiceAction(principal, "pools.update", { poolId: "pool-2" });
+      // pool-2's share is withdrawn, then an unrelated admin write stays in
+      // flight through the result checks (pool-1's check only moves).
+      prisma.sandboxPool.findFirst.mockImplementation((async (args: { where: { id: string } }) =>
+        args.where.id === "pool-2" ? null : { id: args.where.id }) as never);
+      settle = globalChangeInFlight();
+      return "result";
+    });
+    try {
+      await expect(procedure(actor, undefined)).rejects.toMatchObject({ code: "NOT_FOUND" });
+    } finally {
+      await settle();
+    }
+  });
+
+  it.each([
+    ["still withdrawn", false, { code: "NOT_FOUND" }],
+    ["granted again (widened)", true, STALE],
+  ] as const)("a failed body's own refusal at a stale exit: %s", async (_case, widen, expected) => {
+    const actor = fullScopePrincipal();
+    const row = await prisma.sdkKey.findUnique({ where: { id: actor.keyId } });
+    prisma.sdkKey.findUnique.mockResolvedValue({
+      ...(row as object),
+      poolMode: "ALL_USABLE",
+    } as never);
+    // The body's target pool is not usable (a withdrawn share).
+    prisma.sandboxPool.findFirst.mockResolvedValue(null);
+    let settle = async () => {};
+    const procedure = access.serviceProcedure({ action: "hosts.list" }, async (principal) => {
+      try {
+        await access.authorizeServiceAction(principal, "pools.update", { poolId: "pool-2" });
+      } finally {
+        // Then an unrelated admin write stays in flight through the exit;
+        // the share may be granted again meanwhile.
+        if (widen) prisma.sandboxPool.findFirst.mockResolvedValue({ id: "pool-2" } as never);
+        settle = globalChangeInFlight();
+      }
+      return "unreachable";
+    });
+    try {
+      await expect(procedure(actor, undefined)).rejects.toMatchObject(expected);
+    } finally {
+      await settle();
+    }
+  });
+
+  it("a key that expires during the terminal attempt's last usability read is refused, never 503", async () => {
+    const actor = fullScopePrincipal();
+    const row = await prisma.sdkKey.findUnique({ where: { id: actor.keyId } });
+    // Past both bounded waits (about 1.5 s), during the terminal attempt.
+    const expiresAt = new Date(Date.now() + 2_500);
+    prisma.sdkKey.findUnique.mockResolvedValue({ ...(row as object), expiresAt } as never);
+    const sandbox = {
+      id: "sbx-1",
+      userId: actor.ownerId,
+      sandboxHostId: null,
+      hostOwnerId: null,
+      usagePoolId: null,
+      accessGraceUntil: null,
+      originPoolId: null,
+      templateRevisionId: null,
+      state: "RUNNING",
+    };
+    let crossed = false;
+    let guestReads = 0;
+    prisma.sandbox.findFirst.mockImplementation((async (args: { select?: object }) => {
+      // The guest-access read is the last one after the expiry check; the
+      // fourth is the terminal attempt's (three waited attempts before it).
+      if (args.select && "accessGraceUntil" in args.select && ++guestReads === 4) {
+        crossed = true;
+        await sleep(expiresAt.getTime() - Date.now() + 10);
+      }
+      return sandbox;
+    }) as never);
+    const settle = globalChangeInFlight();
+    try {
+      await expect(
+        access.authorizeServiceAction(actor, "files.stat", { sandboxId: "sbx-1" }),
+      ).rejects.toMatchObject({ code: "FORBIDDEN" });
+      expect(crossed).toBe(true);
+    } finally {
+      await settle();
+    }
+  });
+
+  it("an intent authorization re-reads a key revoked during its read and refuses it", async () => {
+    const actor = fullScopePrincipal();
+    const row = await prisma.sdkKey.findUnique({ where: { id: actor.keyId } });
+    if (!row) throw new Error("fixture missing");
+    prisma.sdkKey.findUnique.mockImplementationOnce((async () => {
+      // The revoke commits after the active row was read.
+      await authority.withAuthorityChange(
+        { ownerId: actor.ownerId, credentialId: actor.keyId },
+        async () => {
+          prisma.sdkKey.findUnique.mockResolvedValue({ ...row, revokedAt: new Date() });
+        },
+      );
+      return row;
+    }) as never);
+    await expect(access.authorizeServiceIntent(actor, "hosts.list")).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      status: 403,
+    });
+  });
+
+  it("inside a transaction a moved ticket is answered at once (no wait holding locks)", async () => {
+    const actor = fullScopePrincipal();
+    const settle = globalChangeInFlight();
+    try {
+      const startedAt = Date.now();
+      // A transaction client of its own (identity differs from the pool client).
+      const raw = vi.fn(async () => []);
+      const tx = new Proxy(prisma, {
+        get: (target, key) =>
+          key === "$queryRaw" || key === "$executeRaw" ? raw : Reflect.get(target, key),
+      });
+      await expect(
+        access.authorizeServiceAction(actor, "hosts.list", {}, tx as never),
+      ).rejects.toMatchObject(STALE);
+      expect(Date.now() - startedAt).toBeLessThan(500);
+    } finally {
+      await settle();
+    }
+  });
+
+  describe("authentication", () => {
+    const owner = {
+      banned: false,
+      banExpires: null,
+      twoFactorEnabled: true,
+      createdAt: now,
+      role: "user",
+    };
+    function keyRow(credential: ReturnType<typeof crypto.generateProductCredentialSecret>) {
+      return {
+        id: "key-1",
+        userId: "user-a",
+        kind: "API",
+        ownSandboxesOnly: false,
+        resourceMode: "ALL_OWNED",
+        scopes: ["sandboxes:read"],
+        lookupPrefix: crypto.credentialLookupPrefix(credential),
+        secretDigest: access.digestSdkKeySecret(credential.raw),
+        revokedAt: null as Date | null,
+        expiresAt: null,
+        HostAllowlist: [],
+        RevisionAllowlist: [],
+        User: owner,
+      };
+    }
+    beforeEach(() => {
+      prisma.appSetting.findMany.mockResolvedValue([]);
+      prisma.sdkKey.updateMany.mockResolvedValue({ count: 1 });
+    });
+
+    it("admits a valid key once an in-flight admin write settles (no 401)", async () => {
+      const credential = crypto.generateProductCredentialSecret("sdkKey");
+      prisma.sdkKey.findUnique.mockResolvedValue(keyRow(credential) as never);
+      const settle = globalChangeInFlight();
+      const pending = access.authenticateSdkKeySecret(credential.raw);
+      await sleep(30);
+      await settle();
+      await expect(pending).resolves.toMatchObject({ keyId: "key-1", credentialKind: "API" });
+    });
+
+    it("throws 503 key.authority_changed when the change outlives the bounded re-check", async () => {
+      const credential = crypto.generateProductCredentialSecret("sdkKey");
+      prisma.sdkKey.findUnique.mockResolvedValue(keyRow(credential) as never);
+      const settle = globalChangeInFlight();
+      try {
+        await expect(access.authenticateSdkKeySecret(credential.raw)).rejects.toMatchObject(STALE);
+      } finally {
+        await settle();
+      }
+    });
+
+    it("refuses (null) a key whose revoke commits under the last bounded attempt", async () => {
+      const credential = crypto.generateProductCredentialSecret("sdkKey");
+      const row = keyRow(credential);
+      const settle = globalChangeInFlight();
+      const startedAt = Date.now();
+      let revoked = false;
+      let lateReads = 0;
+      prisma.sdkKey.findUnique.mockImplementation((async () => {
+        // The final attempt's second read (its durable revalidation) returns
+        // the active row; the revoke commits before that attempt decides.
+        if (!revoked && Date.now() - startedAt > 1_300 && ++lateReads === 2) {
+          revoked = true;
+          await authority.withAuthorityChange(
+            { ownerId: "user-a", credentialId: "key-1" },
+            async () => {
+              prisma.sdkKey.findUnique.mockResolvedValue({
+                ...row,
+                revokedAt: new Date(),
+              } as never);
+            },
+          );
+        }
+        return row;
+      }) as never);
+      try {
+        await expect(access.authenticateSdkKeySecret(credential.raw)).resolves.toBeNull();
+        expect(revoked).toBe(true);
+      } finally {
+        await settle();
+      }
+    });
+
+    it("refuses (null) a key whose revoke commits during the race", async () => {
+      const credential = crypto.generateProductCredentialSecret("sdkKey");
+      const row = keyRow(credential);
+      prisma.sdkKey.findUnique.mockResolvedValue(row as never);
+      const revoking = authority.withAuthorityChange(
+        { ownerId: "user-a", credentialId: "key-1" },
+        async () => {
+          await sleep(40);
+          prisma.sdkKey.findUnique.mockResolvedValue({ ...row, revokedAt: new Date() } as never);
+        },
+      );
+      await expect(access.authenticateSdkKeySecret(credential.raw)).resolves.toBeNull();
+      await revoking;
+    });
+  });
+
+  describe("MCP principals", () => {
+    beforeEach(() => {
+      prisma.appSetting.findMany.mockResolvedValue([]);
+    });
+    function oauthPrincipal() {
+      return fullScopePrincipal({ credentialKind: "OAUTH_GRANT", mcpGrantId: "grant-1" });
+    }
+    async function setKind(kind: "OAUTH_GRANT") {
+      const row = await prisma.sdkKey.findUnique({ where: { id: "key-1" } });
+      prisma.sdkKey.findUnique.mockResolvedValue({
+        ...(row as object),
+        kind,
+        poolMode: "ALL_USABLE",
+      } as never);
+    }
+
+    it("principalForMcpGrant waits out an in-flight admin write, and answers 503 if it never settles", async () => {
+      oauthPrincipal();
+      await setKind("OAUTH_GRANT");
+      prisma.mcpGrant.findFirst.mockResolvedValue({ id: "grant-1", sdkKeyId: "key-1" } as never);
+      let settle = globalChangeInFlight();
+      const pending = access.principalForMcpGrant("grant-1", "user-a", "client");
+      await sleep(30);
+      await settle();
+      await expect(pending).resolves.toMatchObject({ keyId: "key-1", mcpGrantId: "grant-1" });
+
+      settle = globalChangeInFlight();
+      try {
+        await expect(
+          access.principalForMcpGrant("grant-1", "user-a", "client"),
+        ).rejects.toMatchObject(STALE);
+      } finally {
+        await settle();
+      }
+      // A revoked grant is refused, never retryable.
+      prisma.mcpGrant.findFirst.mockResolvedValue(null);
+      settle = globalChangeInFlight();
+      try {
+        await expect(
+          access.principalForMcpGrant("grant-1", "user-a", "client"),
+        ).resolves.toBeNull();
+      } finally {
+        await settle();
+      }
+    });
+
+    it("principalForMcpGrant refuses a key that expires during its last grant re-read, never 503", async () => {
+      oauthPrincipal();
+      await setKind("OAUTH_GRANT");
+      // Past both bounded waits (about 1.5 s), before the terminal re-read ends.
+      const expiresAt = new Date(Date.now() + 2_500);
+      const row = await prisma.sdkKey.findUnique({ where: { id: "key-1" } });
+      prisma.sdkKey.findUnique.mockResolvedValue({ ...(row as object), expiresAt } as never);
+      let reads = 0;
+      prisma.mcpGrant.findFirst.mockImplementation((async () => {
+        // Three waited attempts and the terminal one read the grant twice
+        // each: the key expires during the terminal re-read.
+        if (++reads === 8) await sleep(expiresAt.getTime() - Date.now() + 10);
+        return { id: "grant-1", sdkKeyId: "key-1" };
+      }) as never);
+      const settle = globalChangeInFlight();
+      try {
+        await expect(
+          access.principalForMcpGrant("grant-1", "user-a", "client"),
+        ).resolves.toBeNull();
+        expect(reads).toBe(8);
+      } finally {
+        await settle();
+      }
+    });
+
+    it("recheckServicePrincipal tells same, changed and inactive apart", async () => {
+      const principal = oauthPrincipal();
+      await setKind("OAUTH_GRANT");
+      prisma.mcpGrant.findFirst.mockResolvedValue({ id: "grant-1" } as never);
+      await expect(access.recheckServicePrincipal(principal)).resolves.toMatchObject({
+        verdict: "same",
+      });
+      // A narrowed grant on the same key.
+      const row = await prisma.sdkKey.findUnique({ where: { id: "key-1" } });
+      prisma.sdkKey.findUnique.mockResolvedValue({
+        ...(row as object),
+        scopes: ["sandboxes:read"],
+      } as never);
+      await expect(access.recheckServicePrincipal(principal)).resolves.toMatchObject({
+        verdict: "changed",
+      });
+      prisma.sdkKey.findUnique.mockResolvedValue(row as never);
+      // The grant generation rotated or was revoked.
+      prisma.mcpGrant.findFirst.mockResolvedValue(null);
+      await expect(access.recheckServicePrincipal(principal)).resolves.toMatchObject({
+        verdict: "inactive",
+      });
+      // The key itself was revoked.
+      prisma.mcpGrant.findFirst.mockResolvedValue({ id: "grant-1" } as never);
+      prisma.sdkKey.findUnique.mockResolvedValue({
+        ...(row as object),
+        revokedAt: new Date(),
+      } as never);
+      await expect(access.recheckServicePrincipal(principal)).resolves.toMatchObject({
+        verdict: "inactive",
+      });
+    });
+
+    it("recheckServicePrincipal reads the committed rows without waiting out a change in flight", async () => {
+      const principal = oauthPrincipal();
+      await setKind("OAUTH_GRANT");
+      prisma.mcpGrant.findFirst.mockResolvedValue({ id: "grant-1" } as never);
+      const settle = globalChangeInFlight();
+      try {
+        const startedAt = Date.now();
+        await expect(access.recheckServicePrincipal(principal)).resolves.toMatchObject({
+          verdict: "same",
+        });
+        expect(Date.now() - startedAt).toBeLessThan(500);
+      } finally {
+        await settle();
+      }
+    });
   });
 });
 
@@ -1348,7 +1909,10 @@ describe("lockServiceCredential exempts only the request's own owner hold (PG: s
       // Without the exemption the same hold fences it.
       await expect(
         access.lockServiceCredential(principal, "pools.create", tx, []),
-      ).rejects.toMatchObject({ code: "FORBIDDEN" });
+      ).rejects.toMatchObject({
+        code: "SERVICE_UNAVAILABLE",
+        data: { code: "key.authority_changed" },
+      });
     } finally {
       own.settle(false);
     }
@@ -1361,7 +1925,10 @@ describe("lockServiceCredential exempts only the request's own owner hold (PG: s
       await authority.withGlobalAuthorityChange(async () => {
         await expect(
           access.lockServiceCredential(principal, "pools.create", tx, [own]),
-        ).rejects.toMatchObject({ code: "FORBIDDEN" });
+        ).rejects.toMatchObject({
+          code: "SERVICE_UNAVAILABLE",
+          data: { code: "key.authority_changed" },
+        });
       });
     } finally {
       own.settle(false);

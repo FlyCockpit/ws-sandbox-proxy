@@ -274,10 +274,8 @@ it("3E append rechecks grants after verification and rolls back private config a
   } finally {
     resume();
   }
-  expect(await pending).toMatchObject({
-    code: "SERVICE_UNAVAILABLE",
-    data: { code: "key.authority_changed" },
-  });
+  // The revision allowlist no longer holds it: a durable (hiding) refusal.
+  expect(await pending).toMatchObject({ code: "NOT_FOUND" });
   expect(
     await db.inspect.sandboxTemplateRevision.count({
       where: { templateId: f.revision.templateId },

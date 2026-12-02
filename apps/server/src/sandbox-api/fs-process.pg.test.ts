@@ -651,9 +651,9 @@ it("connect and capabilities deny disclosure when key revocation waits at read c
     );
     await db.waitUntilBlocked("revoke", { by: "read" });
     gate.release();
-    // Withheld: the retryable stale-authority answer (the retry is refused at
-    // entry by the revoked key), never the read's result.
-    await error(await reading, 503, "key.authority_changed");
+    // Withheld, and refused: the key was revoked before the answer (never the
+    // retryable stale-authority answer, never the read's result).
+    await error(await reading, 403, "FORBIDDEN");
     await revoking;
   }
 });

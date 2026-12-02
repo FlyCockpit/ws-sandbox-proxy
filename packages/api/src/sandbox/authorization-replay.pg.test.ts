@@ -377,9 +377,13 @@ it.each(["success", "error"] as const)(
       return exit === "success" ? original(row) : false;
     });
     try {
+      // Withheld as a moved authority (retryable), never a permission verdict.
       await expect(
         mutationOperationReceipt(f.k1, input.idempotencyKey, "sandboxes.create"),
-      ).rejects.toMatchObject({ code: "FORBIDDEN" });
+      ).rejects.toMatchObject({
+        code: "SERVICE_UNAVAILABLE",
+        data: { code: "key.authority_changed" },
+      });
       expect(moved).toHaveBeenCalledOnce();
     } finally {
       hold?.settle();

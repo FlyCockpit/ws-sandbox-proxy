@@ -6,7 +6,7 @@ import {
 } from "@wssp/config/agent-token-limits";
 import prisma, { type Prisma, type SdkKeyResourceMode } from "@wssp/db";
 import { AccountDeletionConflictError, lockOwnerForAdmission } from "@wssp/db/account-deletion";
-import { type AuthorityChangeHold, authorityTicket } from "@wssp/db/authority";
+import { type AuthorityChangeHold, type AuthorityScope, authorityTicket } from "@wssp/db/authority";
 import {
   credentialLookupPrefix,
   generateProductCredentialSecret,
@@ -16,7 +16,6 @@ import {
   verifyProductCredentialDigest,
 } from "@wssp/db/credential-security";
 import { env } from "@wssp/env/server";
-import { SDK_ERRORS } from "@wssp/sandbox-contracts";
 import {
   type AuthorizingPrincipal,
   type Principal,
@@ -46,6 +45,7 @@ import {
   untargetedCreateRole,
 } from "../template-builds/build-authority";
 import type { BuildPrincipal } from "../template-builds/principal";
+import { authorityMoved, isAuthorityMoved } from "./authority-moved";
 import {
   isOwnerCredentialPolicySatisfied,
   isOwnerCredentialPolicySatisfiedWith,
@@ -274,6 +274,73 @@ function forbidden(message = "Insufficient scope.") {
   return new ORPCError("FORBIDDEN", { message });
 }
 
+export { authorityMoved, isAuthorityMoved };
+
+/** Bounded internal re-check of an entry check whose ticket moved. */
+export const AUTHORITY_SETTLE_ATTEMPTS = 3;
+const AUTHORITY_SETTLE_WAIT_MS = 750;
+const AUTHORITY_SETTLE_POLL_MS = 10;
+/** Set while a settling check runs: a nested check runs once and shares the
+ * outer bounded budget (connect re-reads have a deadline). */
+const settling = new AsyncLocalStorage<true>();
+
+/**
+ * Runs a read-only entry check, and while it fails only because an authority
+ * ticket moved, waits for the change in flight to settle and runs it again
+ * (at most {@link AUTHORITY_SETTLE_ATTEMPTS} runs). Each run re-reads the
+ * durable rows, so a revocation that commits meanwhile is refused, never
+ * retried. Never inside a transaction: the wait would hold its locks.
+ *
+ * Once the budget is spent, one terminal run follows at once (no wait)
+ * before the moved answer: every durable check (credential, owner, scopes,
+ * allowlists, pool and share paths) decides before a moved ticket, so a
+ * refusal that committed under the last attempt (after its reads) still
+ * wins. A change committing during that terminal run is ordered after this
+ * request, and its retry is refused at entry.
+ */
+async function settleAuthority<T>(
+  scope: () => AuthorityScope | null,
+  attempt: () => Promise<T>,
+): Promise<T> {
+  if (settling.getStore()) return attempt();
+  return settling.run(true, () => settleAttempts(scope, attempt));
+}
+
+async function settleAttempts<T>(
+  scope: () => AuthorityScope | null,
+  attempt: () => Promise<T>,
+): Promise<T> {
+  for (let run = 1; ; run++) {
+    try {
+      return await attempt();
+    } catch (error) {
+      if (!isAuthorityMoved(error) || run > AUTHORITY_SETTLE_ATTEMPTS) throw error;
+    }
+    // The terminal run re-reads at once.
+    if (run === AUTHORITY_SETTLE_ATTEMPTS) continue;
+    const quiet = scope();
+    const deadline = Date.now() + AUTHORITY_SETTLE_WAIT_MS;
+    do {
+      await new Promise((resolve) => setTimeout(resolve, AUTHORITY_SETTLE_POLL_MS));
+    } while (Date.now() < deadline && !(quiet ? authorityTicket(quiet)() : true));
+  }
+}
+
+function authorityScopeOf(principal: Principal): AuthorityScope {
+  switch (principal.kind) {
+    case "session":
+      return { ownerId: principal.ownerId };
+    case "sdkKey":
+      return { ownerId: principal.ownerId, credentialId: principal.keyId };
+    case "build":
+      return principal.keyId === null
+        ? { ownerId: principal.ownerId }
+        : { ownerId: principal.ownerId, credentialId: principal.keyId };
+    default:
+      return assertNever(principal);
+  }
+}
+
 /** The refusal of a principal that lacks a scope a service step needs (403 FORBIDDEN). */
 export function insufficientScope(): ORPCError<"FORBIDDEN", unknown> {
   return forbidden();
@@ -469,6 +536,12 @@ type ResultGuard = {
   currents?: (() => boolean)[];
   /** Set by `serviceProcedure`: see {@link renewServiceTicketAfterOwnChange}. */
   renewTicket?: () => Promise<void>;
+  /**
+   * Set by `serviceProcedure`: the body's own authorizations that refused
+   * (403/404), re-run from the committed rows when a failed body's exit is
+   * stale, so a refusal that still holds is not answered as retryable.
+   */
+  refused?: (() => Promise<unknown>)[];
 };
 const resultGuards = new AsyncLocalStorage<ResultGuard>();
 
@@ -556,7 +629,7 @@ export async function lockServiceCredential(
   );
   await tx.$queryRaw`SELECT id FROM sdk_key WHERE id = ${principal.keyId} FOR SHARE`;
   let validAt: (now: Date) => boolean = () => false;
-  const fresh = await revalidateSdkKeyOutcome(
+  const outcome = await revalidateSdkKeyOutcome(
     principal.keyId,
     principal.ownerId,
     tx,
@@ -565,8 +638,9 @@ export async function lockServiceCredential(
       validAt = check;
     },
   );
-  if (!fresh || fresh === POLICY_BLOCKED || isExpired(fresh.expiresAt, new Date()))
-    throw forbidden("Credential is inactive.");
+  if (!outcome || outcome === POLICY_BLOCKED) throw forbidden("Credential is inactive.");
+  const fresh = isMovedOutcome(outcome) ? outcome.moved : outcome;
+  if (isExpired(fresh.expiresAt, new Date())) throw forbidden("Credential is inactive.");
   await requireMcpGrantGeneration(principal, tx);
   // An OAuth access token keeps its own (narrower) scope ceiling.
   const scopes =
@@ -576,11 +650,15 @@ export async function lockServiceCredential(
   if (grantSignature({ ...fresh, scopes }) !== grantSignature(principal))
     throw forbidden("Authority changed during request.");
   if (!hasScopes(principal, SERVICE_ACTION_REQUIREMENTS[action].scopes)) throw forbidden();
+  if (isMovedOutcome(outcome)) {
+    refuseExpired(fresh.expiresAt);
+    throw authorityMoved();
+  }
   return () => {
-    if (!current()) throw forbidden("Authority changed during request.");
     // Expiry and a 2FA grace deadline move no authority revision: re-check
-    // them on the clock after the last lock wait.
+    // them on the clock after the last lock wait, before a moved ticket.
     if (!validAt(new Date())) throw forbidden("Credential is inactive.");
+    if (!current()) throw authorityMoved();
   };
 }
 
@@ -642,9 +720,13 @@ export async function credentialValidityCheck(
   );
   if (!fresh || fresh === POLICY_BLOCKED) throw forbidden("Credential is inactive.");
   await requireMcpGrantGeneration(principal, tx);
+  if (isMovedOutcome(fresh)) {
+    refuseExpired(fresh.moved.expiresAt);
+    throw authorityMoved();
+  }
   return () => {
-    if (!current()) throw forbidden("Authority changed during request.");
     if (!validAt(new Date())) throw forbidden("Credential is inactive.");
+    if (!current()) throw authorityMoved();
   };
 }
 
@@ -780,6 +862,33 @@ async function authorizeAction(
   client: Prisma.TransactionClient = prisma,
   intentOnly = false,
 ): Promise<ServiceActionContext> {
+  const once = () => authorizeActionOnce(principal, action, target, client, intentOnly);
+  // Entry checks (no transaction) re-check a moved ticket once the change
+  // settles; inside a transaction a wait would hold its locks.
+  const run = () =>
+    client === prisma ? settleAuthority(() => authorityScopeOf(principal), once) : once();
+  switch (principal.kind) {
+    case "session":
+    case "sdkKey":
+      return run();
+    case "build":
+      // Every refusal of a build step is `build.authority_lost` (r2 N12).
+      return run().catch((error: unknown) => {
+        if (isAuthorityMoved(error)) throw buildAuthorityLost();
+        throw error;
+      });
+    default:
+      return assertNever(principal, forbidden());
+  }
+}
+
+async function authorizeActionOnce(
+  principal: Principal,
+  action: ServiceAction,
+  target: ServiceActionContext,
+  client: Prisma.TransactionClient,
+  intentOnly: boolean,
+): Promise<ServiceActionContext> {
   if (client !== prisma) {
     // C21-13: every service transaction serializes with account finalization.
     await lockOwnerForAdmission(client, principal.ownerId);
@@ -789,8 +898,22 @@ async function authorizeAction(
   if (!intentOnly) await guardManagedSandboxTarget(client, principal, action, target);
   switch (principal.kind) {
     case "session":
-    case "sdkKey":
       return authorizeCredential(principal, principal, action, target, client, intentOnly, null);
+    case "sdkKey":
+      // A moved answer from any step (usability and sharing paths included)
+      // is decided after expiry: a key that expired meanwhile is refused.
+      return authorizeCredential(
+        principal,
+        principal,
+        action,
+        target,
+        client,
+        intentOnly,
+        null,
+      ).catch((error: unknown) => {
+        if (isAuthorityMoved(error)) refuseExpired(principal.expiresAt);
+        throw error;
+      });
     case "build":
       return authorizeBuildAction(principal, action, target, client, intentOnly);
     default:
@@ -922,6 +1045,7 @@ async function authorizeBuildAction(
     );
   } catch (error) {
     if (error instanceof ORPCError && error.code === "FORBIDDEN") throw buildAuthorityLost();
+    // A moved ticket is re-checked (and else mapped) by `authorizeAction`.
     throw error;
   }
 }
@@ -959,8 +1083,17 @@ async function authorizeCredential(
   if (client !== prisma) {
     await client.$queryRaw`SELECT id FROM sdk_key WHERE id = ${principal.keyId} FOR SHARE`;
   }
-  const fresh = await revalidateSdkKey(principal.keyId, principal.ownerId, client);
-  if (!fresh || !current()) throw forbidden("Credential is inactive.");
+  const outcome = await revalidateSdkKeyOutcome(
+    principal.keyId,
+    principal.ownerId,
+    client,
+    current,
+  );
+  if (!outcome || outcome === POLICY_BLOCKED) throw forbidden("Credential is inactive.");
+  // A moved ticket is decided last: every durable refusal below still wins,
+  // and only an otherwise passing authorization answers `authorityMoved`.
+  let moved = isMovedOutcome(outcome);
+  const fresh = isMovedOutcome(outcome) ? outcome.moved : outcome;
   await requireMcpGrantGeneration(principal, client);
   // OAuth access tokens can carry fewer scopes than their backing grant.
   // Revalidation may narrow that request ceiling, but must never widen it.
@@ -970,7 +1103,13 @@ async function authorizeCredential(
     principal.scopes = new Set([...fresh.scopes].filter((scope) => oauthScopes.has(scope)));
   if (buildGrant) principal.scopes = buildGrant;
   if (!hasScopes(principal, SERVICE_ACTION_REQUIREMENTS[action].scopes)) throw forbidden();
-  if (intentOnly) return {};
+  if (intentOnly) {
+    if (isExpired(fresh.expiresAt, new Date())) throw forbidden("Credential is inactive.");
+    // An intent answer must not outlive a revocation committed after the
+    // read: a moved ticket re-reads (settleAuthority) or answers 503.
+    if (moved || !current()) throw authorityMoved();
+    return {};
+  }
   if (SERVICE_ACTION_REQUIREMENTS[action].requiresPool) {
     const poolId = target.poolId;
     if (!poolId || !poolAllowed(principal, poolId)) throw poolNotFound();
@@ -1149,8 +1288,8 @@ async function authorizeCredential(
   }
   if (!retained && context.originPoolId)
     await requirePoolUse(client, principal, context.originPoolId);
-  if (!current() || (hostFence !== null && !hostFence()) || isExpired(fresh.expiresAt, new Date()))
-    throw forbidden("Authority changed during authorization.");
+  if (isExpired(fresh.expiresAt, new Date())) throw forbidden("Credential is inactive.");
+  if (!current() || (hostFence !== null && !hostFence())) moved = true;
   if (
     context.sandboxId &&
     !context.retainedReplay &&
@@ -1162,16 +1301,14 @@ async function authorizeCredential(
     // refuses a sandbox without a host). Every other action, and reconnect
     // of a hosted sandbox, keeps the usability check below.
     await requireRestoreIntentGrants(client, principal, context);
-    if (!current() || (hostFence !== null && !hostFence()))
-      throw forbidden("Authority changed during authorization.");
+    if (!current() || (hostFence !== null && !hostFence())) moved = true;
   } else if (context.sandboxId && !context.retainedReplay && needsCurrentUsability(action)) {
     await requireCurrentSandboxUsability(client, principal, context.sandboxId);
-    if (!current() || (hostFence !== null && !hostFence()))
-      throw forbidden("Authority changed during authorization.");
+    if (!current() || (hostFence !== null && !hostFence())) moved = true;
   }
   const pathCurrent = await requireGuestAccess(client, principal.ownerId, action, context);
-  if (!current() || !pathCurrent() || (hostFence !== null && !hostFence()))
-    throw forbidden("Authority changed during authorization.");
+  if (moved || !current() || !pathCurrent() || (hostFence !== null && !hostFence()))
+    throw authorityMoved();
   bindResolvedResultGuard(bindAs, action, context, pathCurrent);
   return context;
 }
@@ -1182,7 +1319,26 @@ export function authorizeServiceAction(
   target: ServiceActionContext = {},
   client: Prisma.TransactionClient = prisma,
 ): Promise<ServiceActionContext> {
-  return authorizeAction(principal, action, target, client);
+  const decided = authorizeAction(principal, action, target, client);
+  const guard = resultGuards.getStore();
+  const refused = guard?.checking ? undefined : guard?.refused;
+  if (!refused) return decided;
+  const again = { ...target };
+  return decided.catch((error: unknown) => {
+    if (isDurableRefusal(error))
+      refused.push(() => authorizeAction(principal, action, { ...again }));
+    throw error;
+  });
+}
+
+/** A credential past its expiry is refused (403), never answered as moved. */
+function refuseExpired(expiresAt: Date | null): void {
+  if (isExpired(expiresAt, new Date())) throw forbidden("Credential is inactive.");
+}
+
+/** A 403/404 authorization answer (never the retryable moved one). */
+function isDurableRefusal(error: unknown): boolean {
+  return error instanceof ORPCError && (error.code === "FORBIDDEN" || error.code === "NOT_FOUND");
 }
 
 /**
@@ -1213,6 +1369,17 @@ export async function authorizeRetainedServiceAction(
   target: ServiceActionContext,
 ): Promise<RetainedServiceAuthorization> {
   if (principal.credentialKind !== "API") throw forbidden("A kind API key is required.");
+  return settleAuthority(
+    () => authorityScopeOf(principal),
+    () => authorizeRetainedServiceActionOnce(principal, action, target),
+  );
+}
+
+async function authorizeRetainedServiceActionOnce(
+  principal: ServicePrincipal,
+  action: ServiceAction,
+  target: ServiceActionContext,
+): Promise<RetainedServiceAuthorization> {
   const guard: ResultGuard = {
     checks: new Map(),
     checking: false,
@@ -1235,7 +1402,10 @@ export async function authorizeRetainedServiceAction(
       // Expiry fires no authority event: a key past it is never current.
       return bound.every((check) => check()) && !isExpired(principal.expiresAt, new Date());
     };
-    if (!current()) throw forbidden("Authority changed during authorization.");
+    if (!current()) {
+      refuseExpired(principal.expiresAt);
+      throw authorityMoved();
+    }
     return {
       context,
       current,
@@ -1277,12 +1447,35 @@ function bindResolvedResultGuard(
     }
   });
   guard.checks.set(key, async () => {
-    if (!pathCurrent()) throw forbidden("Authority changed during request.");
-    ticket();
+    // Re-authorize before classifying a stale path or ticket: a durable
+    // withdrawal (share, membership, scope) refuses; only access that still
+    // passes answers the retryable `movedResult`.
+    let stale = !pathCurrent();
+    try {
+      ticket();
+    } catch (error) {
+      if (!isAuthorityMoved(error)) throw error;
+      stale = true;
+    }
     await authorizeServiceAction(principal, action, context);
-    if (!pathCurrent()) throw forbidden("Authority changed during request.");
+    if (stale || !pathCurrent()) throw movedResult(principal);
     ticket();
   });
+}
+
+/** A bound result check whose path moved: withheld as retryable for sessions
+ * and keys; a build step keeps its own refusal (its worker never retries on
+ * `key.authority_changed`). */
+function movedResult(principal: Principal): ORPCError<string, unknown> {
+  switch (principal.kind) {
+    case "build":
+      return forbidden("Authority changed during request.");
+    case "session":
+    case "sdkKey":
+      return authorityMoved();
+    default:
+      return assertNever(principal, forbidden());
+  }
 }
 
 /** Work an SDK key retains through its stored (creation-time) grants. A
@@ -1373,8 +1566,11 @@ function serviceReadTicket(principal: Principal, scope: { hostId?: string }): ()
     const changed = resultGuards.getStore()?.retainedWork
       ? identity() !== identityBefore
       : signature() !== before;
-    if (!current() || isExpired(principal.expiresAt, new Date()) || changed)
-      throw forbidden("Authority changed during request.");
+    if (isExpired(principal.expiresAt, new Date())) throw forbidden("Credential is inactive.");
+    // A grant that changed (narrowed or widened) is decided by a re-read at
+    // the boundary (`refuseOrMoved`, bound guards): refused when it no longer
+    // holds the action, else retryable.
+    if (changed || !current()) throw authorityMoved();
   };
 }
 
@@ -1415,7 +1611,12 @@ export function serviceProcedure<I, R, Rest extends unknown[] = []>(
   body: (principal: Principal, input: I, ...rest: Rest) => Promise<R>,
 ): (principal: Principal, input: I, ...rest: Rest) => Promise<R> {
   const procedure = async (principal: Principal, input: I, ...rest: Rest): Promise<R> => {
-    const guard: ResultGuard = { checks: new Map(), checking: false, retainedWork: false };
+    const guard: ResultGuard = {
+      checks: new Map(),
+      checking: false,
+      retainedWork: false,
+      refused: [],
+    };
     return resultGuards.run(guard, async () => {
       let context: ServiceActionContext = {};
       if ("sessionOnly" in entry) authorizeSessionManagement(principal);
@@ -1437,39 +1638,82 @@ export function serviceProcedure<I, R, Rest extends unknown[] = []>(
         // could never re-authorize); the credential was re-authorized above.
         for (const key of entryChecks) guard.checks.delete(key);
       };
+      // A moved ticket withholds the result as retryable; a durable refusal
+      // (expiry, a changed grant, a revoked credential) is answered as such.
+      let stale = false;
       const checkTicket = () => {
         try {
           ticket();
-        } catch {
-          throw new ORPCError("SERVICE_UNAVAILABLE", {
-            message: SDK_ERRORS["key.authority_changed"][1],
-            data: { code: "key.authority_changed" },
-          });
+        } catch (error) {
+          if (!isAuthorityMoved(error)) throw error;
+          stale = true;
         }
       };
-      const check = async () => {
+      const check = async (bodyFailed: boolean) => {
         checkTicket();
         guard.checking = true;
         try {
-          for (const verify of guard.checks.values()) await verify();
+          // Every bound authorization is evaluated: one that only moved must
+          // not hide a later one's durable refusal.
+          for (const verify of guard.checks.values()) {
+            try {
+              await verify();
+            } catch (error) {
+              if (!isAuthorityMoved(error)) throw error;
+              stale = true;
+            }
+          }
         } finally {
           guard.checking = false;
         }
         checkTicket();
+        if (!stale) return;
+        // A failed body's own refusals, re-read now: one that still holds is
+        // the answer; one that no longer does (a widened grant) is retryable.
+        if (bodyFailed)
+          for (const again of guard.refused ?? []) {
+            try {
+              await again();
+            } catch (error) {
+              if (!isAuthorityMoved(error)) throw error;
+            }
+          }
+        await refuseOrMoved(principal, entry);
       };
       let value: R;
       try {
         value = await body(principal, input, ...rest);
       } catch (error) {
-        await check();
+        await check(true);
         throw serviceAdmissionError(error);
       }
-      await check();
+      await check(false);
       return value;
     });
   };
   serviceProcedures.add(procedure);
   return procedure;
+}
+
+/**
+ * A result boundary whose ticket moved or whose grant changed: re-authorize
+ * the entry intent from the committed rows before the retryable answer, so a
+ * credential revoked, expired, policy-blocked or narrowed past the action
+ * while the body ran is refused (403), never answered 503. Resource grants of
+ * the target are re-checked by the bound result guards.
+ */
+async function refuseOrMoved<I>(principal: Principal, entry: ServiceEntry<I>): Promise<never> {
+  switch (principal.kind) {
+    case "sdkKey":
+      if (!("sessionOnly" in entry)) await authorizeServiceIntent(principal, entry.action);
+      break;
+    case "session":
+    case "build":
+      break;
+    default:
+      assertNever(principal);
+  }
+  throw authorityMoved();
 }
 
 /** Mandatory collection restriction, composed into WHERE before cursor/take. */
@@ -1570,10 +1814,28 @@ export function serviceResourceFilter(
   };
 }
 
+/** Throws {@link authorityMoved} (503) when an authority change kept moving
+ * under a valid credential through every bounded re-check; null refuses. */
 async function authenticateCredentialSecret(
   rawSecret: string,
   kind: "API" | "AGENT_TOKEN",
   now = new Date(),
+): Promise<ServicePrincipal | null> {
+  let seen: { ownerId: string; credentialId: string } | null = null;
+  return settleAuthority(
+    () => seen,
+    () =>
+      authenticateCredentialSecretOnce(rawSecret, kind, now, (scope) => {
+        seen = scope;
+      }),
+  );
+}
+
+async function authenticateCredentialSecretOnce(
+  rawSecret: string,
+  kind: "API" | "AGENT_TOKEN",
+  now: Date,
+  onScope: (scope: { ownerId: string; credentialId: string }) => void,
 ): Promise<ServicePrincipal | null> {
   const startedAt = Date.now();
   const credential =
@@ -1597,6 +1859,7 @@ async function authenticateCredentialSecret(
     isExpired(row.expiresAt, now)
   )
     return null;
+  onScope({ ownerId: row.userId, credentialId: row.id });
   const current = authorityTicket({ ownerId: row.userId, credentialId: row.id });
   if (!(await isOwnerCredentialPolicySatisfied(row.User, now))) return null;
   try {
@@ -1632,19 +1895,20 @@ async function authenticateCredentialSecret(
   // Durable read AFTER the scoped ticket: a revoke/ban committed between the lookup
   // and the ticket sample is observed here; one racing this read fails the ticket.
   // It is also the only no-expiry policy decision on this path (no earlier read is reused).
-  const outcome = await revalidateSdkKeyOutcome(row.id, row.userId);
+  const outcome = await revalidateSdkKeyOutcome(row.id, row.userId, prisma, current);
   if (outcome === POLICY_BLOCKED) {
-    if (row.kind === "AGENT_TOKEN" && current()) throw new AgentTokenPolicyBlockedError();
+    if (row.kind === "AGENT_TOKEN") throw new AgentTokenPolicyBlockedError();
     return null;
   }
-  const fresh = outcome;
+  if (!outcome) return null;
+  const fresh = isMovedOutcome(outcome) ? outcome.moved : outcome;
   if (
-    !fresh ||
     fresh.credentialKind !== kind ||
-    !current() ||
     isExpired(fresh.expiresAt, new Date(now.getTime() + Date.now() - startedAt))
   )
     return null;
+  // Only an otherwise valid credential is answered as moved.
+  if (isMovedOutcome(outcome) || !current()) throw authorityMoved();
   return fresh;
 }
 
@@ -1660,6 +1924,13 @@ export class AgentTokenPolicyBlockedError extends Error {
 }
 
 const POLICY_BLOCKED = Symbol("credential-policy-blocked");
+/** The row is active but the caller's ticket moved. The principal read from
+ * the row still goes through every durable check: a refusal wins, and only an
+ * otherwise passing check answers {@link authorityMoved}. */
+type MovedOutcome = { readonly moved: ServicePrincipal };
+function isMovedOutcome(outcome: unknown): outcome is MovedOutcome {
+  return typeof outcome === "object" && outcome !== null && "moved" in outcome;
+}
 
 /** Every credential (re)validation runs through here, so the no-expiry policy
  * is applied on first authentication, in-flight dispatch checks, stored
@@ -1674,7 +1945,7 @@ async function revalidateSdkKeyOutcome(
   /** Receives the clock-only validity of the returned principal (expiry and
    * the owner policy at a later instant, from the rows read here). */
   onValidity?: (validAt: (now: Date) => boolean) => void,
-): Promise<ServicePrincipal | typeof POLICY_BLOCKED | null> {
+): Promise<ServicePrincipal | typeof POLICY_BLOCKED | MovedOutcome | null> {
   const row = await client.sdkKey.findUnique({
     where: { id: keyId },
     select: sdkKeyCredentialSelect,
@@ -1690,6 +1961,8 @@ async function revalidateSdkKeyOutcome(
   )
     return null;
   if (agentTokenBlockedByPolicy(row, env.WSSP_AGENT_TOKEN_ALLOW_NO_EXPIRY))
+    // A ticket that moved meanwhile refuses plainly (the policy verdict is
+    // only reported for a read no change overlapped).
     return current() ? POLICY_BLOCKED : null;
   try {
     const principal = principalFromRow(row, new Set(parseServiceScopeSet(row.scopes)));
@@ -1698,7 +1971,8 @@ async function revalidateSdkKeyOutcome(
         !isExpired(row.expiresAt, at) &&
         (!settings || isOwnerCredentialPolicySatisfiedWith(row.User, at, settings)),
     );
-    return current() && !isExpired(row.expiresAt, new Date()) ? principal : null;
+    if (isExpired(row.expiresAt, new Date())) return null;
+    return current() ? principal : { moved: principal };
   } catch {
     return null;
   }
@@ -1710,7 +1984,7 @@ export async function revalidateSdkKey(
   client: Prisma.TransactionClient = prisma,
 ): Promise<ServicePrincipal | null> {
   const outcome = await revalidateSdkKeyOutcome(keyId, ownerId, client);
-  return outcome === POLICY_BLOCKED ? null : outcome;
+  return outcome === POLICY_BLOCKED || isMovedOutcome(outcome) ? null : outcome;
 }
 
 /** Caller locks SDK K before H/S. No owner admission, mutation, scheduling or
@@ -2291,24 +2565,88 @@ export function authenticateSdkKeySecret(raw: string, now = new Date()) {
 export function authenticateAgentTokenSecret(raw: string, now = new Date()) {
   return authenticateCredentialSecret(raw, "AGENT_TOKEN", now);
 }
-export async function principalForMcpGrant(
+/** Null refuses; throws {@link authorityMoved} (503) when an authority change
+ * kept moving under an active grant through every bounded re-check. */
+export function principalForMcpGrant(
   grantId: string,
   userId: string,
   clientId: string,
 ): Promise<ServicePrincipal | null> {
-  const current = authorityTicket({ ownerId: userId });
-  const grant = await prisma.mcpGrant.findFirst({
-    where: { id: grantId, userId, clientId, revokedAt: null },
-    select: { sdkKeyId: true },
-  });
-  if (!grant) return null;
-  const principal = await revalidateSdkKey(grant.sdkKeyId, userId);
-  // Re-read the grant after credential validation; a racing revoke must not authenticate.
-  const active = await prisma.mcpGrant.findFirst({
-    where: { id: grantId, userId, clientId, sdkKeyId: grant.sdkKeyId, revokedAt: null },
-    select: { id: true },
-  });
-  return active && current() && principal?.credentialKind === "OAUTH_GRANT"
-    ? { ...principal, mcpGrantId: grantId }
-    : null;
+  let scope: AuthorityScope = { ownerId: userId };
+  return settleAuthority(
+    () => scope,
+    async () => {
+      const current = authorityTicket({ ownerId: userId });
+      const grant = await prisma.mcpGrant.findFirst({
+        where: { id: grantId, userId, clientId, revokedAt: null },
+        select: { sdkKeyId: true },
+      });
+      if (!grant) return null;
+      scope = { ownerId: userId, credentialId: grant.sdkKeyId };
+      const outcome = await revalidateSdkKeyOutcome(grant.sdkKeyId, userId);
+      if (!outcome || outcome === POLICY_BLOCKED) return null;
+      const principal = isMovedOutcome(outcome) ? outcome.moved : outcome;
+      if (principal.credentialKind !== "OAUTH_GRANT") return null;
+      // Re-read the grant after credential validation; a racing revoke must not authenticate.
+      const active = await prisma.mcpGrant.findFirst({
+        where: { id: grantId, userId, clientId, sdkKeyId: grant.sdkKeyId, revokedAt: null },
+        select: { id: true },
+      });
+      if (!active) return null;
+      // Expired during the grant re-read: refused, never answered as moved.
+      if (isExpired(principal.expiresAt, new Date())) return null;
+      if (isMovedOutcome(outcome) || !current()) throw authorityMoved();
+      return { ...principal, mcpGrantId: grantId };
+    },
+  );
+}
+
+/**
+ * Re-reads an authenticated principal from the committed rows after an
+ * authority change settled while its request runs (the MCP plane's in-flight
+ * listener): `inactive` when the credential (or its OAuth grant generation)
+ * no longer authenticates, `changed` with the principal it holds now when its
+ * grant differs (scopes, allowlists, resource mode), `same` otherwise. No
+ * ticket: a change still in flight has committed nothing. The caller pairs
+ * the read with an `authoritySettleMark` sampled before it.
+ */
+/** The credential as committed, ignoring tickets: null when it is revoked,
+ * expired, policy-blocked or its owner no longer qualifies. */
+async function committedCredential(
+  keyId: string,
+  ownerId: string,
+): Promise<ServicePrincipal | null> {
+  const outcome = await revalidateSdkKeyOutcome(keyId, ownerId, prisma, () => true);
+  if (!outcome || outcome === POLICY_BLOCKED) return null;
+  return isMovedOutcome(outcome) ? outcome.moved : outcome;
+}
+
+export type PrincipalRecheck =
+  | { verdict: "same" | "changed"; principal: ServicePrincipal }
+  | { verdict: "inactive" };
+
+export async function recheckServicePrincipal(
+  principal: ServicePrincipal,
+): Promise<PrincipalRecheck> {
+  const outcome = await committedCredential(principal.keyId, principal.ownerId);
+  if (!outcome) return { verdict: "inactive" };
+  if (outcome.credentialKind !== principal.credentialKind) return { verdict: "inactive" };
+  if (principal.mcpGrantId !== undefined) {
+    const grant = await prisma.mcpGrant.findFirst({
+      where: {
+        id: principal.mcpGrantId,
+        userId: principal.ownerId,
+        sdkKeyId: principal.keyId,
+        revokedAt: null,
+      },
+      select: { id: true },
+    });
+    if (!grant) return { verdict: "inactive" };
+  }
+  const refreshed: ServicePrincipal =
+    principal.mcpGrantId === undefined ? outcome : { ...outcome, mcpGrantId: principal.mcpGrantId };
+  return {
+    verdict: grantSignature(outcome) === grantSignature(principal) ? "same" : "changed",
+    principal: refreshed,
+  };
 }

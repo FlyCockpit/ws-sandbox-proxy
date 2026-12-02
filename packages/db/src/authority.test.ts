@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  authoritySettleMark,
   authorityTicket,
   holdAuthorityChange,
   onAuthorityCommitted,
@@ -204,4 +205,39 @@ it("a change started under withAuthorityOrigin reports its origin; other changes
   // The origin never changes ticket semantics: the request's own change invalidates too.
   expect(stale()).toBe(false);
   off();
+});
+
+describe("authoritySettleMark", () => {
+  it("counts settled changes of its scope or global policy, never ones in flight", async () => {
+    const mark = authoritySettleMark({ ownerId: "mark-owner", credentialId: "mark-key" });
+    // In flight: committed nothing yet.
+    const hold = holdAuthorityChange({ ownerId: "mark-owner", credentialId: "mark-key" });
+    expect(mark()).toBe(true);
+    // A rollback settles too (and reports no commit): the mark moves.
+    hold.settle(false);
+    expect(mark()).toBe(false);
+
+    const global = authoritySettleMark({ ownerId: "mark-owner" });
+    let release!: () => void;
+    const change = withGlobalAuthorityChange(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    expect(global()).toBe(true);
+    release();
+    await change;
+    expect(global()).toBe(false);
+
+    // Another owner's or credential's change never moves it.
+    const scoped = authoritySettleMark({ ownerId: "mark-owner", credentialId: "mark-key" });
+    await withAuthorityChange(
+      { ownerId: "other-owner", credentialId: "other-key" },
+      async () => {},
+    );
+    expect(scoped()).toBe(true);
+    await withAuthorityChange({ ownerId: "mark-owner" }, async () => {});
+    expect(scoped()).toBe(false);
+  });
 });

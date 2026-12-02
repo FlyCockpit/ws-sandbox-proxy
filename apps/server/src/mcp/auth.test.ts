@@ -27,13 +27,22 @@ vi.mock("@better-auth/mcp", () => ({
     };
   },
 }));
-vi.mock("@wssp/api/lib/sdk-key-access", () => ({
-  AgentTokenPolicyBlockedError: class AgentTokenPolicyBlockedError extends Error {
-    readonly code = "agent_token.no_expiry_blocked";
-  },
-  authenticateAgentTokenSecret: vi.fn(),
-  principalForMcpGrant: vi.fn(),
-}));
+vi.mock("@wssp/api/lib/sdk-key-access", async () => {
+  const { ORPCError } = await import("@orpc/server");
+  return {
+    AgentTokenPolicyBlockedError: class AgentTokenPolicyBlockedError extends Error {
+      readonly code = "agent_token.no_expiry_blocked";
+    },
+    authenticateAgentTokenSecret: vi.fn(),
+    principalForMcpGrant: vi.fn(),
+    recheckServicePrincipal: vi.fn(),
+    authorityMoved: () =>
+      new ORPCError("SERVICE_UNAVAILABLE", { data: { code: "key.authority_changed" } }),
+    isAuthorityMoved: (error: unknown) =>
+      error instanceof ORPCError &&
+      (error.data as { code?: unknown } | undefined)?.code === "key.authority_changed",
+  };
+});
 const dispatchMock = vi.hoisted(() =>
   vi.fn<
     (_principal: unknown, _name: unknown, _input: unknown, signal?: AbortSignal) => Promise<unknown>
@@ -69,13 +78,17 @@ const p: ServicePrincipal = {
 };
 const agent = vi.fn(),
   grant = vi.fn(),
+  recheck = vi.fn(),
   fetch = vi.fn(),
   quota = vi.fn();
+const moved = () =>
+  new ORPCError("SERVICE_UNAVAILABLE", { data: { code: "key.authority_changed" } });
 const authenticate = createMcpAuthenticator({
   authInstance: {} as Parameters<typeof createMcpAuthenticator>[0]["authInstance"],
   transport: { fetch },
   authenticateAgent: agent,
   grantPrincipal: grant,
+  recheckPrincipal: recheck,
   quota,
 });
 function request(authorization?: string, extra: Record<string, string> = {}) {
@@ -101,6 +114,8 @@ beforeEach(() => {
   };
   agent.mockResolvedValue(p);
   grant.mockResolvedValue({ ...p, credentialKind: "OAUTH_GRANT" });
+  // The durable re-read after a matching commit: revoked unless a test says otherwise.
+  recheck.mockResolvedValue({ verdict: "inactive" });
   fetch.mockResolvedValue(new Response("{}"));
   quota.mockResolvedValue(undefined);
 });
@@ -124,7 +139,9 @@ it("authenticates agent tokens, strips cookies, and preserves the stored credent
   const sent = fetch.mock.calls[0]!;
   expect(sent[0].url).toBe("https://public.example/mcp");
   expect(sent[0].headers.get("cookie")).toBeNull();
-  expect(sent[1].authInfo.extra.principal).toBe(p);
+  // A copy: service authorization refreshes it in place, never the admitted grant.
+  expect(sent[1].authInfo.extra.principal).toEqual(p);
+  expect(sent[1].authInfo.extra.principal).not.toBe(p);
   expect(quota).toHaveBeenCalledWith("key");
 });
 it("audience-binds OAuth verification and intersects token scopes with the live stored grant", async () => {
@@ -204,6 +221,7 @@ it("enforces legacy 2025-06-18 auth, grant scopes, revocation, batch rejection, 
     transport: realTransport,
     authenticateAgent: agent,
     grantPrincipal: grant,
+    recheckPrincipal: recheck,
     quota,
   });
   const legacyReq = (
@@ -345,6 +363,7 @@ it("keeps authority-commit cancellation active for the full legacy SSE stream an
     transport: realTransport,
     authenticateAgent: agent,
     grantPrincipal: grant,
+    recheckPrincipal: recheck,
     quota,
   });
 
@@ -382,7 +401,8 @@ it("keeps authority-commit cancellation active for the full legacy SSE stream an
   };
 
   try {
-    // 1. Credential revocation, owner-wide commit, and global commit each abort an in-flight legacy SSE tool call.
+    // 1. Credential revocation, owner-wide commit, and global commit each abort an
+    //    in-flight legacy SSE tool call when the re-read finds the credential revoked.
     for (const commit of [
       () => withAuthorityChange({ credentialId: p.keyId, ownerId: p.ownerId }, async () => {}),
       () => withAuthorityChange({ ownerId: p.ownerId }, async () => {}),
@@ -397,7 +417,7 @@ it("keeps authority-commit cancellation active for the full legacy SSE stream an
       expect(signal?.aborted).toBe(false);
 
       await commit();
-      await Promise.resolve();
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
       expect(signal?.aborted).toBe(true);
       await expect(response.text()).rejects.toThrow();
       pending.finishTool({ state: "cancelled" });
@@ -445,6 +465,7 @@ it("keeps authority-commit cancellation active for the full legacy SSE stream an
     );
     expect(raced.status).toBe(401);
     expect(dispatchMock).not.toHaveBeenCalled();
+    expect(recheck).toHaveBeenCalledWith(p);
   } finally {
     await realTransport.close();
   }
@@ -457,6 +478,7 @@ it("a tool call's own authority commit never aborts its request; another request
     transport: realTransport,
     authenticateAgent: agent,
     grantPrincipal: grant,
+    recheckPrincipal: recheck,
     quota,
   });
   const call = (id: number) =>
@@ -481,6 +503,9 @@ it("a tool call's own authority commit never aborts its request; another request
     // 1. The tool's own pool write commits an owner change (as withSharingAuthorityChange
     //    does) and resolves: the request completes with the tool's result.
     let ownSignal: AbortSignal | undefined;
+    // Its own commit moved the owner's ticket: the response is held for one
+    // re-read of the credential, which is unchanged.
+    recheck.mockResolvedValueOnce({ verdict: "same", principal: p });
     dispatchMock.mockImplementationOnce(async (_p, _n, _i, signal) => {
       ownSignal = signal;
       await withAuthorityChange({ ownerId: p.ownerId }, async () => undefined);
@@ -511,7 +536,7 @@ it("a tool call's own authority commit never aborts its request; another request
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(signal?.aborted).toBe(false);
     await withAuthorityChange({ ownerId: p.ownerId }, async () => undefined);
-    await Promise.resolve();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(signal?.aborted).toBe(true);
     await expect(pending.text()).rejects.toThrow();
     finish({ state: "cancelled" });
@@ -567,4 +592,476 @@ it("releaseWhenBodyEnds invokes onDone immediately for null bodies and runs canc
   await expect(wrappedErr.text()).rejects.toThrow("upstream-failed");
   expect(abortErr).toHaveBeenCalledOnce();
   expect(doneErr).toHaveBeenCalledOnce();
+});
+
+it("releaseWhenBodyEnds never prefetches past a consumer read and re-asks the gate right before each enqueue", async () => {
+  const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+  let pulls = 0;
+  const source = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        pulls++;
+        controller.enqueue(new TextEncoder().encode(`c${pulls}`));
+        if (pulls === 3) controller.close();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  const asked: number[] = [];
+  let confirmedNow = false;
+  const gate = vi.fn((attempt: number) => {
+    asked.push(attempt);
+    if (confirmedNow) return null;
+    // The awaited re-check confirms; the chunk still waits for a synchronous
+    // re-ask before it is enqueued.
+    confirmedNow = true;
+    return Promise.resolve();
+  });
+  const done = vi.fn();
+  const reader = releaseWhenBodyEnds(
+    new Response(source),
+    done,
+    undefined,
+    undefined,
+    gate,
+  ).body!.getReader();
+  await tick();
+  expect(gate).not.toHaveBeenCalled();
+  const first = await reader.read();
+  expect(new TextDecoder().decode(first.value)).toBe("c1");
+  expect(asked).toEqual([0, 1]);
+  await tick();
+  await tick();
+  // No second chunk was pulled and queued ahead of the consumer.
+  expect(gate).toHaveBeenCalledTimes(2);
+  expect(pulls).toBe(1);
+
+  // A gate that withholds ends the body without delivering the chunk.
+  confirmedNow = false;
+  gate.mockImplementationOnce(() => Promise.reject(new Error("withheld")));
+  await expect(reader.read()).rejects.toThrow("withheld");
+  expect(done).toHaveBeenCalledOnce();
+});
+
+it("an authority change that leaves the credential intact never aborts the tool call; a moved ticket comes back as the retryable tool error", async () => {
+  const realTransport = createMcpTransport({ keepAliveMs: 0 });
+  const realAuth = createMcpAuthenticator({
+    authInstance: {} as Parameters<typeof createMcpAuthenticator>[0]["authInstance"],
+    transport: realTransport,
+    authenticateAgent: agent,
+    grantPrincipal: grant,
+    recheckPrincipal: recheck,
+    quota,
+  });
+  const call = (id: number) =>
+    new Request("http://public.example/mcp", {
+      method: "POST",
+      headers: {
+        host: "public.example",
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: "Bearer wssp_agent_token",
+        "mcp-protocol-version": "2025-06-18",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { name: "host_command_run", arguments: { hostId: "h1", script: "true" } },
+      }),
+    });
+  const pendingCall = async (id: number) => {
+    let started!: (signal: AbortSignal | undefined) => void;
+    const startedSignal = new Promise<AbortSignal | undefined>((resolve) => {
+      started = resolve;
+    });
+    let settle!: { resolve: (value: unknown) => void; reject: (error: unknown) => void };
+    dispatchMock.mockImplementationOnce(
+      (_p, _n, _i, signal) =>
+        new Promise((resolve, reject) => {
+          settle = { resolve, reject };
+          started(signal);
+        }),
+    );
+    const response = await realAuth(call(id));
+    const signal = await startedSignal;
+    return { response, signal, settle };
+  };
+  const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+  try {
+    // 1. An unrelated admin write (global) while the tool runs: the credential
+    //    re-reads as unchanged, the stream stays open, and the service's moved
+    //    ticket reaches the agent as `key.authority_changed` with retry advice.
+    recheck.mockResolvedValue({ verdict: "same", principal: p });
+    const live = await pendingCall(91);
+    await withGlobalAuthorityChange(async () => {});
+    await tick();
+    expect(recheck).toHaveBeenCalledWith(p);
+    expect(live.signal?.aborted).toBe(false);
+    live.settle.reject(moved());
+    const text = await live.response.text();
+    expect(text).toContain('"id":91');
+    expect(text).toContain("key.authority_changed");
+    expect(text).toContain('\\"retryable\\":true');
+    expect(text).toContain('\\"retryAfterSeconds\\":1');
+
+    // 2. A change still in flight (committed nothing) holds nothing back.
+    const { holdAuthorityChange } = await import("@wssp/db/authority");
+    recheck.mockClear();
+    const inFlight = await pendingCall(92);
+    const hold = holdAuthorityChange({ credentialId: p.keyId, ownerId: p.ownerId });
+    try {
+      inFlight.settle.resolve({ state: "ok" });
+      expect(await inFlight.response.text()).toContain('"state":"ok"');
+      expect(recheck).not.toHaveBeenCalled();
+    } finally {
+      hold.settle(false);
+    }
+
+    // 3. A different grant (narrowed), a revocation, or a re-read that fails end it.
+    for (const outcome of [
+      () => recheck.mockResolvedValueOnce({ verdict: "changed", principal: p }),
+      () => recheck.mockResolvedValueOnce({ verdict: "inactive" }),
+      () => recheck.mockRejectedValueOnce(new Error("db down")),
+    ]) {
+      outcome();
+      const ended = await pendingCall(93);
+      await withAuthorityChange({ credentialId: p.keyId, ownerId: p.ownerId }, async () => {});
+      await tick();
+      expect(ended.signal?.aborted).toBe(true);
+      await expect(ended.response.text()).rejects.toThrow();
+      ended.settle.resolve({ state: "cancelled" });
+    }
+  } finally {
+    await realTransport.close();
+  }
+});
+
+it("a re-check read that never answers ends the exchange instead of holding the result", async () => {
+  const realTransport = createMcpTransport({ keepAliveMs: 0 });
+  const realAuth = createMcpAuthenticator({
+    authInstance: {} as Parameters<typeof createMcpAuthenticator>[0]["authInstance"],
+    transport: realTransport,
+    authenticateAgent: agent,
+    grantPrincipal: grant,
+    recheckPrincipal: recheck,
+    recheckTimeoutMs: 50,
+    quota,
+  });
+  try {
+    recheck.mockImplementation(() => new Promise(() => undefined));
+    let finish!: (value: unknown) => void;
+    let toolSignal: AbortSignal | undefined;
+    dispatchMock.mockImplementationOnce(async (_p, _n, _i, signal) => {
+      toolSignal = signal;
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    });
+    const response = await realAuth(
+      new Request("http://public.example/mcp", {
+        method: "POST",
+        headers: {
+          host: "public.example",
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          authorization: "Bearer wssp_agent_token",
+          "mcp-protocol-version": "2025-06-18",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 120,
+          method: "tools/call",
+          params: { name: "host_command_run", arguments: { hostId: "h1", script: "true" } },
+        }),
+      }),
+    );
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    // An unrelated admin write starts a re-read that stalls.
+    await withGlobalAuthorityChange(async () => {});
+    finish({ state: "done" });
+    await expect(response.text()).rejects.toThrow();
+    expect(toolSignal?.aborted).toBe(true);
+  } finally {
+    recheck.mockReset();
+    await realTransport.close();
+  }
+});
+
+it("a stalled admission re-read ends the request and its authority listener", async () => {
+  const stalled = createMcpAuthenticator({
+    authInstance: {} as Parameters<typeof createMcpAuthenticator>[0]["authInstance"],
+    transport: { fetch },
+    authenticateAgent: agent,
+    grantPrincipal: grant,
+    recheckPrincipal: recheck,
+    recheckTimeoutMs: 50,
+    quota,
+  });
+  const { authorityCommitListenerCount } = await import("@wssp/db/authority");
+  const listeners = authorityCommitListenerCount();
+  let late!: (value: unknown) => void;
+  recheck.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        late = resolve;
+      }),
+  );
+  agent.mockImplementationOnce(async () => {
+    await withGlobalAuthorityChange(async () => {});
+    return p;
+  });
+  const response = await stalled(request("Bearer wssp_agent_token"));
+  expect(response.status).toBe(500);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(authorityCommitListenerCount()).toBe(listeners);
+  // A late answer of the abandoned read is swallowed.
+  late({ verdict: "same", principal: p });
+});
+
+it("answers a valid credential whose authority is still moving at admission with a retryable 503, never 401", async () => {
+  const expectAuthorityChanged = async (response: Response) => {
+    expect(response.status).toBe(503);
+    expect(response.headers.get("retry-after")).toBe("1");
+    const body = (await response.json()) as {
+      error: { data: { code: string; retryable: boolean; retryAfterSeconds: number } };
+    };
+    expect(body.error.data).toMatchObject({
+      code: "key.authority_changed",
+      retryable: true,
+      retryAfterSeconds: 1,
+    });
+  };
+  // Authentication itself exhausted its bounded re-check (agent token and OAuth).
+  agent.mockRejectedValueOnce(moved());
+  await expectAuthorityChanged(await authenticate(request("Bearer wssp_agent_token")));
+  grant.mockRejectedValueOnce(moved());
+  await expectAuthorityChanged(await authenticate(request("Bearer oauth.jwt.token")));
+  expect(fetch).not.toHaveBeenCalled();
+  // An OAuth token that expired while its grant was re-checked, or while
+  // admission waited, is refused (401), never answered as retryable.
+  const claims = state.claims;
+  state.claims = { ...claims, exp: Date.now() / 1000 - 1 };
+  grant.mockRejectedValueOnce(moved());
+  const expiredWhileMoving = await authenticate(request("Bearer oauth.jwt.token"));
+  expect(expiredWhileMoving.status).toBe(401);
+  expect(expiredWhileMoving.headers.get("retry-after")).toBeNull();
+  const expiredAtAdmission = await authenticate(request("Bearer oauth.jwt.token"));
+  expect(expiredAtAdmission.status).toBe(401);
+  expect(fetch).not.toHaveBeenCalled();
+  state.claims = claims;
+
+  // A matching change committed while the credential authenticated.
+  const racing = async () => {
+    await withGlobalAuthorityChange(async () => {});
+    await Promise.resolve();
+    return p;
+  };
+  expect(fetch).not.toHaveBeenCalled();
+  // A grant that changed meanwhile is admitted as it is now (never a 503).
+  const narrowed = { ...p, scopes: new Set(["sandboxes:read" as const]) };
+  agent.mockImplementationOnce(racing);
+  recheck.mockResolvedValueOnce({ verdict: "changed", principal: narrowed });
+  fetch.mockResolvedValueOnce(new Response("{}"));
+  const readmitted = await authenticate(request("Bearer wssp_agent_token"));
+  expect(readmitted.status).toBe(200);
+  // Ends the exchange (and its authority listener).
+  await readmitted.text();
+  expect(fetch.mock.calls[0]![1].authInfo.scopes).toEqual(["sandboxes:read"]);
+  fetch.mockClear();
+  // Re-read unchanged: admitted.
+  agent.mockImplementationOnce(racing);
+  recheck.mockResolvedValueOnce({ verdict: "same", principal: p });
+  const admitted = await authenticate(request("Bearer wssp_agent_token"));
+  expect(admitted.status).toBe(200);
+  expect(fetch).toHaveBeenCalledOnce();
+  // Revoked meanwhile: refused, never retryable.
+  agent.mockImplementationOnce(racing);
+  recheck.mockResolvedValueOnce({ verdict: "inactive" });
+  const refused = await authenticate(request("Bearer wssp_agent_token"));
+  expect(refused.status).toBe(401);
+  expect(refused.headers.get("retry-after")).toBeNull();
+
+  // Matching commits keep landing under every re-read: the bounded admission
+  // answers 503, unless its last read finds the credential revoked (401).
+  for (const last of ["same", "inactive", "expired"] as const) {
+    recheck.mockReset();
+    let reads = 0;
+    recheck.mockImplementation(async () => {
+      reads++;
+      if (reads > 3)
+        switch (last) {
+          case "same":
+            return { verdict: "same", principal: p };
+          case "expired":
+            // The credential's own expiry passed under the last read.
+            return { verdict: "same", principal: { ...p, expiresAt: new Date(Date.now() - 1) } };
+          case "inactive":
+            return { verdict: last };
+        }
+      await withGlobalAuthorityChange(async () => {});
+      return { verdict: "same", principal: p };
+    });
+    agent.mockImplementationOnce(racing);
+    fetch.mockClear();
+    const exhausted = await authenticate(request("Bearer wssp_agent_token"));
+    expect(reads).toBe(4);
+    if (last === "same") await expectAuthorityChanged(exhausted);
+    else {
+      expect(exhausted.status).toBe(401);
+      expect(exhausted.headers.get("retry-after")).toBeNull();
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  }
+  recheck.mockReset();
+});
+
+it("holds response bytes while the credential is re-read, and withholds them when it was revoked", async () => {
+  const { holdAuthorityChange } = await import("@wssp/db/authority");
+  const realTransport = createMcpTransport({ keepAliveMs: 0 });
+  const realAuth = createMcpAuthenticator({
+    authInstance: {} as Parameters<typeof createMcpAuthenticator>[0]["authInstance"],
+    transport: realTransport,
+    authenticateAgent: agent,
+    grantPrincipal: grant,
+    recheckPrincipal: recheck,
+    quota,
+  });
+  const call = (id: number, authorization = "Bearer wssp_agent_token") =>
+    new Request("http://public.example/mcp", {
+      method: "POST",
+      headers: {
+        host: "public.example",
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization,
+        "mcp-protocol-version": "2025-06-18",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { name: "host_command_run", arguments: { hostId: "h1", script: "true" } },
+      }),
+    });
+  const deferred = <T>() => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+  const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+  const pending = async (id: number, authorization?: string) => {
+    const started = deferred<unknown>();
+    const result = deferred<unknown>();
+    let toolPrincipal: ServicePrincipal | undefined;
+    dispatchMock.mockImplementationOnce(async (principal) => {
+      toolPrincipal = principal as ServicePrincipal;
+      started.resolve(undefined);
+      return result.promise;
+    });
+    const response = await realAuth(call(id, authorization));
+    await started.promise;
+    return { response, result, toolPrincipal: () => toolPrincipal! };
+  };
+  try {
+    // 1. The tool finishes while the re-read of a revocation is still running:
+    //    nothing is delivered, and the revocation then ends the exchange.
+    for (const verdict of ["inactive", "same"] as const) {
+      const reread = deferred<{ verdict: "inactive" } | { verdict: "same"; principal: typeof p }>();
+      recheck.mockImplementationOnce(() => reread.promise);
+      const live = await pending(verdict === "inactive" ? 101 : 102);
+      await withAuthorityChange({ credentialId: p.keyId, ownerId: p.ownerId }, async () => {});
+      await tick();
+      live.result.resolve({ state: "fetched-before-revocation" });
+      let delivered = false;
+      const body = live.response.text().then(
+        (text) => {
+          delivered = true;
+          return text;
+        },
+        (error: unknown) => {
+          delivered = true;
+          throw error;
+        },
+      );
+      body.catch(() => undefined);
+      await tick();
+      await tick();
+      expect(delivered).toBe(false);
+      reread.resolve(verdict === "inactive" ? { verdict } : { verdict, principal: p });
+      if (verdict === "inactive") await expect(body).rejects.toThrow();
+      else expect(await body).toContain("fetched-before-revocation");
+    }
+
+    // 2. A change of this credential that settled without a commit report
+    //    reaching the listener (a rollback reports none): the result is held
+    //    until a read after it confirms the credential.
+    recheck.mockClear();
+    recheck.mockResolvedValue({ verdict: "same", principal: p });
+    const held = await pending(103);
+    holdAuthorityChange({ credentialId: p.keyId, ownerId: p.ownerId }).settle(false);
+    held.result.resolve({ state: "ok" });
+    expect(await held.response.text()).toContain('"state":"ok"');
+    expect(recheck).toHaveBeenCalledOnce();
+
+    // 3. The listener compares against the admitted grant, never the tool's
+    //    principal that service authorization refreshes in place.
+    recheck.mockReset();
+    recheck.mockResolvedValue({ verdict: "changed", principal: p });
+    const snap = await pending(104);
+    Object.assign(snap.toolPrincipal(), { scopes: new Set(["sandboxes:read"]) });
+    await withAuthorityChange({ credentialId: p.keyId, ownerId: p.ownerId }, async () => {});
+    await tick();
+    expect(recheck.mock.calls[0]![0]).toEqual(p);
+    snap.result.resolve({ state: "late" });
+    await expect(snap.response.text()).rejects.toThrow();
+
+    // 4. Matching commits that keep settling under every re-read never hang
+    //    a finished result: the re-check worker and the delivery gate are
+    //    both bounded, and an unconfirmed result is withheld.
+    recheck.mockReset();
+    recheck.mockImplementation(async () => {
+      await withAuthorityChange({ credentialId: p.keyId, ownerId: p.ownerId }, async () => {});
+      return { verdict: "same", principal: p };
+    });
+    const churn = await pending(105);
+    await withAuthorityChange({ credentialId: p.keyId, ownerId: p.ownerId }, async () => {});
+    churn.result.resolve({ state: "unconfirmed" });
+    await expect(churn.response.text()).rejects.toThrow();
+    // Worker bound (3 reads) per run: the listener's run plus five gate runs.
+    expect(recheck.mock.calls.length).toBeLessThanOrEqual(3 * 6);
+    recheck.mockReset();
+
+    // 5. Time alone settles no change: a result consumed after the
+    //    credential expired is withheld without any authority commit.
+    agent.mockResolvedValueOnce({ ...p, expiresAt: new Date(Date.now() + 150) });
+    const expiring = await pending(106);
+    expiring.result.resolve({ state: "late" });
+    await new Promise<void>((resolve) => setTimeout(resolve, 200));
+    await expect(expiring.response.text()).rejects.toThrow();
+    expect(recheck).not.toHaveBeenCalled();
+
+    // 6. The same for the presented OAuth access token's own expiry (its
+    //    backing grant key has none).
+    state.claims = {
+      sub: "owner",
+      client_id: "client",
+      wssp_grant_id: "grant",
+      scope: [...p.scopes].join(" "),
+      exp: (Date.now() + 150) / 1000,
+    };
+    const oauthExpiring = await pending(107, "Bearer jwt");
+    oauthExpiring.result.resolve({ state: "late" });
+    await new Promise<void>((resolve) => setTimeout(resolve, 200));
+    await expect(oauthExpiring.response.text()).rejects.toThrow();
+    // Before its expiry, the same token's result is delivered.
+    state.claims = { ...state.claims, exp: Date.now() / 1000 + 60 };
+    const oauthLive = await pending(108, "Bearer jwt");
+    oauthLive.result.resolve({ state: "on-time" });
+    expect(await oauthLive.response.text()).toContain("on-time");
+  } finally {
+    await realTransport.close();
+  }
 });

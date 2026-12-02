@@ -7,6 +7,9 @@ import { afterAll, expect, it, vi } from "vitest";
 vi.mock("@wssp/api/lib/sdk-key-access", () => ({
   authenticateAgentTokenSecret: vi.fn(),
   principalForMcpGrant: vi.fn(),
+  recheckServicePrincipal: vi.fn(),
+  authorityMoved: vi.fn(),
+  isAuthorityMoved: () => false,
 }));
 vi.mock("../mcp-rate-limit.js", () => ({ consumeMcpCredentialQuota: vi.fn() }));
 vi.mock("@wssp/env/server", () => ({

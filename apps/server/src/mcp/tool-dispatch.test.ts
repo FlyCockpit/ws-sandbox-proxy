@@ -115,6 +115,9 @@ vi.mock("@wssp/api/lib/sdk-key-access", () => ({
   AgentTokenPolicyBlockedError: class AgentTokenPolicyBlockedError extends Error {},
   authenticateAgentTokenSecret: vi.fn(),
   principalForMcpGrant: vi.fn(),
+  recheckServicePrincipal: vi.fn(),
+  authorityMoved: vi.fn(),
+  isAuthorityMoved: () => false,
 }));
 vi.mock("@wssp/env/server", () => ({
   env: { BETTER_AUTH_URL: "https://public.example", CAPACITY_RETRY_AFTER_SECONDS: 5 },

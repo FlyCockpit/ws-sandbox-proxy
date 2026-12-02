@@ -14,7 +14,7 @@ import {
   serviceProcedure,
 } from "@wssp/api/lib/sdk-key-access";
 import { invalidateForceTwoFactorSettingsCache } from "@wssp/api/lib/two-factor-policy";
-import { withAuthorityChange } from "@wssp/db/authority";
+import { withAuthorityChange, withGlobalAuthorityChange } from "@wssp/db/authority";
 import {
   credentialLookupPrefix,
   generateProductCredentialSecret,
@@ -511,6 +511,46 @@ describe("production bearer application", () => {
       503,
       "key.authority_changed",
     );
+  });
+  it("answers a valid key whose authority is moving at entry with a retryable 503, never 401/403", async () => {
+    const inFlight = () => {
+      let release!: () => void;
+      const done = withGlobalAuthorityChange(
+        () =>
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+      );
+      return async () => {
+        release();
+        await done;
+      };
+    };
+    // An admin write that settles during the bounded re-check: admitted.
+    let settle = inFlight();
+    const pending = app.request("/v1/probe", { headers: bearer });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await settle();
+    expect((await pending).status).toBe(200);
+    // One that outlives it: retryable, never a permission failure.
+    settle = inFlight();
+    try {
+      const moving = await app.request("/v1/probe", { headers: bearer });
+      expect(moving.headers.get("retry-after")).toBe("1");
+      await errorCode(moving, 503, "key.authority_changed");
+    } finally {
+      await settle();
+    }
+    // A revoked key is refused even while a change is in flight: no Retry-After.
+    row.revokedAt = new Date();
+    settle = inFlight();
+    try {
+      const revoked = await app.request("/v1/probe", { headers: bearer });
+      expect(revoked.headers.get("retry-after")).toBeNull();
+      await errorCode(revoked, 401, "UNAUTHORIZED");
+    } finally {
+      await settle();
+    }
   });
   it("charges IP before lookup and key and owner once per authenticated request", async () => {
     await app.request("/v1/probe", { headers: bearer });

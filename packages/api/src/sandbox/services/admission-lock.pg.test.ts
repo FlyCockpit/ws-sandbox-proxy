@@ -375,10 +375,12 @@ describe("C21-ACCTDEL-RACE (real PostgreSQL): account finalization vs concurrent
         // it opens a transaction: nothing is inserted and nothing waits.
         const refused = await admission;
         expect(refused.ok).toBe(false);
-        // The key revalidation reads the owner's authority as held: inactive.
+        // The key's row is still active and the owner's authority is held
+        // (the deletion is in flight, not committed): no verdict on the key,
+        // so the retryable 503 after the bounded re-check, never a refusal.
         expect((refused as { error: unknown }).error).toMatchObject({
-          code: "FORBIDDEN",
-          message: "Credential is inactive.",
+          code: "SERVICE_UNAVAILABLE",
+          data: { code: "key.authority_changed" },
         });
         expect(await site.admitted(seeded.ownerId)).toBe(before);
         parked.release();

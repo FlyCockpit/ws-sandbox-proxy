@@ -2,6 +2,7 @@ import { ORPCError } from "@orpc/server";
 import prisma, { type Prisma } from "@wssp/db";
 import { authorityTicket } from "@wssp/db/authority";
 import { settleTerminalTeardown } from "../credentials/teardown";
+import { authorityMoved } from "../lib/authority-moved";
 import {
   isOwnerCredentialPolicySatisfied,
   ownerCredentialPolicyUserSelect,
@@ -124,12 +125,15 @@ function policyAllows(
   );
 }
 
-/** Internal predicate shared by retained IO and the locked scanner. enabled only gates new holds. */
+/** Internal predicate shared by retained IO and the locked scanner. enabled only gates new holds.
+ * `onMoved` is told when the durable path allowed and only an authority
+ * ticket moved during the reads (no verdict). */
 export async function currentHostUsability(
   tx: Prisma.TransactionClient,
   creatorId: string,
   sandboxId: string,
   onActiveAuthority?: (current: () => boolean) => void,
+  onMoved?: () => void,
 ) {
   const row = await tx.sandbox.findFirst({
     where: { id: sandboxId, userId: creatorId },
@@ -169,7 +173,10 @@ export async function currentHostUsability(
   if (!host || !(await isOwnerCredentialPolicySatisfied(host.User, clock!.now, settings)))
     return false;
   if (row.hostOwnerId === creatorId) {
-    if (!current()) return false;
+    if (!current()) {
+      onMoved?.();
+      return false;
+    }
     onActiveAuthority?.(current);
     return true;
   }
@@ -182,12 +189,11 @@ export async function currentHostUsability(
   const poolCurrent = authorityTicket({ ownerId: pool.userId });
   const paths = await usablePaths(tx, creatorId, row.sandboxHostId!, [row.usagePoolId], clock!.now);
   const path = paths.find((p) => p.id === row.usageMemberId);
-  const allowed =
-    path != null &&
-    (await isOwnerCredentialPolicySatisfied(path.Pool.User, clock!.now, settings)) &&
-    current() &&
-    poolCurrent();
+  const durable =
+    path != null && (await isOwnerCredentialPolicySatisfied(path.Pool.User, clock!.now, settings));
+  const allowed = durable && current() && poolCurrent();
   if (allowed) onActiveAuthority?.(() => current() && poolCurrent());
+  else if (durable) onMoved?.();
   return allowed;
 }
 export async function requireCurrentHostUsability(
@@ -196,12 +202,25 @@ export async function requireCurrentHostUsability(
   sandboxId: string,
 ) {
   let current = () => false;
+  let moved = false;
   if (
-    !(await currentHostUsability(tx, creatorId, sandboxId, (ticket) => {
-      current = ticket;
-    }))
-  )
+    !(await currentHostUsability(
+      tx,
+      creatorId,
+      sandboxId,
+      (ticket) => {
+        current = ticket;
+      },
+      () => {
+        moved = true;
+      },
+    ))
+  ) {
+    // The durable path allowed but its authority moved during the reads: no
+    // verdict, so the retryable answer (entry checks re-check it).
+    if (moved) throw authorityMoved();
     throw new ORPCError("FORBIDDEN", { message: "Sandbox access is unavailable." });
+  }
   return current;
 }
 
