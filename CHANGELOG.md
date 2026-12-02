@@ -2,7 +2,7 @@
 
 All notable changes will be documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## 1.0.0 - Unreleased
+## 1.0.0 - 2026-12-02
 
 First release.
 
@@ -10,8 +10,14 @@ First release.
 
 - Owner-scoped Incus KVM sandboxes on enrolled Linux hosts, with host pools and capacity-aware placement.
 - Native HTTP API (`/v1`) and TypeScript SDK (`@wssp/sdk`) for commands, streamed output, files and resumable transfers, plus an MCP endpoint for agents.
+- MCP tools for the CLI's sandbox file, process, lease and preview-tunnel actions, and `operation_get` to follow an operation to its result. See docs/mcp.md.
+- MCP pool and template setup tools behind `setup:write`, an MCP-only scope a person ticks at consent. See docs/mcp.md#setting-up-pools-and-templates.
+- MCP connections gain permissions by re-authorizing from the agent and approving again; the Connected apps list shows each application's name and when it was last used. See docs/mcp.md.
+- A request whose result is withheld by a concurrent authority change, while its credential stays valid, answers the retryable `key.authority_changed` (retry with the same idempotency key where the call takes one). See docs/mcp.md.
+- Agent host commands on your own nodes (off until enabled at the node), and commands an agent queues for you, typed into a host terminal without pressing Enter. See docs/guide/terminal.md.
+- Host terminals start bash without startup files. See docs/guide/terminal.md#owner-host-terminal.
 - Localized web dashboard with browser terminals and PWA support.
-- VM template builds from JSON recipes or a supported Dockerfile subset, community base templates, template capture and image distribution.
+- VM template builds from JSON recipes or a supported Dockerfile subset, community base templates, template capture and image distribution. A build no host can run is refused up front (`template.build_no_builder`).
 - Disk offload of stopped sandboxes to the image store.
 - Open egress by default behind a node nftables guard, with optional destination allowlists.
 - Write-only CLI-login credential vault and signed webhooks.
@@ -19,7 +25,7 @@ First release.
 - CLI user side: `wssp login` (browser-approved device flow), `wssp sandbox …`, `wssp template …`, all with `--json`. See docs/guide/cli.md.
 - Connect plane (`wssp.connect.v1`): `wssp sandbox shell` (interactive or piped, remote signals and exit status) and `wssp sandbox forward` (local TCP ports or a Unix socket to the sandbox's own loopback). See docs/guide/connect.md.
 - `ssh <name-or-id>.wssp` with plain OpenSSH (`ssh`, `scp`, `sftp`, `rsync`, `-L`/`-D` forwards, VS Code Remote-SSH, JetBrains Gateway) through `wssp ssh-config`, with no SSH keys or passwords. The CLI's `ssh` feature vendors russh 0.65.4 with a small flow-control patch (`third_party/`). See docs/guide/connect.md#ssh.
-- `wssp host service install|status|uninstall`: the node daemon as a systemd user service, written for the running binary, with lingering checked and a unit that stops instead of spinning when its binary is missing. See docs/guide/hosts.md#run-as-a-service.
+- `wssp host service install|status|uninstall`: the node daemon as a systemd user service, written for the running binary, with lingering checked and a unit that stops instead of spinning when its binary is missing (Linux; macOS is planned for 1.0.1). See docs/guide/hosts.md#run-as-a-service.
 - Server and worker images on GHCR with a guarded Prisma Migrate runner (committed migrations, delayed removals) and backup/restore commands.
 - Node 26.13.1 runtime and pnpm 12.18.0 tooling.
 

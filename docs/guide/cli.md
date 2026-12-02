@@ -152,8 +152,8 @@ replay rewrites the same bytes. Releasing a failed upload is a single best-effor
 call. `sandbox ports expose|set|close|link` and `logout` carry no idempotency
 key and are sent once; on 429, 503 or 504 they fail with exit 11. When such an
 answer leaves the outcome unknown, check before repeating: `sandbox ports get`
-shows the tunnel (a repeated `close` of a tunnel that did close fails with
-`sandbox.tunnel_not_found`, exit 3), and a repeated `link` mints a new link
+shows the tunnel (a repeated `close` of a tunnel that did close returns the
+closed tunnel), and a repeated `link` mints a new link
 while an earlier one may stay valid until it expires. TLS and certificate
 failures, DNS failures and redirects fail at once. A wait the server asks for
 (`retryAfterSeconds` or `Retry-After`) is honored exactly; when it does not fit

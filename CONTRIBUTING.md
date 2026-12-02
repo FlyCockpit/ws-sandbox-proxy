@@ -1,8 +1,7 @@
 # Contributing to WS Sandbox Proxy
 
-This project is preparing its first release, 1.0.0. Open an issue to discuss
-larger changes before starting. Everyone participating follows the
-[Code of Conduct](CODE_OF_CONDUCT.md).
+Open an issue to discuss larger changes before starting. Everyone participating
+follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Reporting security issues
 
