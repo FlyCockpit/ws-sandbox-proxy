@@ -2,6 +2,12 @@
 
 All notable changes will be documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Changed
+
+- GitHub Releases no longer carry cargo-dist's `source.tar.gz`, which held only `apps/cli` and did not build. Use the release tag's "Source code" archive, which is the full repository.
+
 ## 1.0.0 - 2026-12-02
 
 First release.

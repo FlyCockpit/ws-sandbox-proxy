@@ -104,6 +104,7 @@ describe("install.sh rendering", () => {
     ).toEqual([...CLI_RELEASE_TARGETS].sort());
     expect(dist).not.toMatch(/unix-archive/); // the installer expects the default .tar.xz
     expect(dist).toMatch(/^installers = \[\]$/m); // one installer: this one
+    expect(dist).toMatch(/^source-tarball = false$/m); // it would hold only apps/cli
   });
 
   it("is gated by the release workflow: version, archive check and attestation", () => {
@@ -1086,6 +1087,12 @@ describe.skipIf(!canRun)("check-cli-artifacts.sh", () => {
     });
     expect(missing.output).toMatch(/is missing from the release artifacts/);
     expect(release(undefined, true).output).toMatch(/must hold only wssp-/);
+    const tarball = release((l, dir) => {
+      writeFileSync(join(dir, "source.tar.gz"), "x\n");
+      return `${l.join("\n")}\n`;
+    });
+    expect(tarball.status).not.toBe(0);
+    expect(tarball.output).toMatch(/source\.tar\.gz must not be released/);
   });
 });
 

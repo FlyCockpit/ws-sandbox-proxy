@@ -12,7 +12,10 @@ downloads the release of that server's version.
 The release configuration (`apps/cli/dist-workspace.toml`) builds those two
 Linux targets as `wssp-<target>.tar.xz` archives with a `sha256.sum`, and
 generates no installer of its own (`installers = []`): the server serves the
-only one. GitHub Releases and GHCR are the supported release destinations.
+only one. It publishes no source tarball (`source-tarball = false`): cargo-dist
+packs `apps/cli` alone, which does not build outside the workspace. The release
+tag's "Source code" archives, made by GitHub, hold the whole repository.
+GitHub Releases and GHCR are the supported release destinations.
 
 The container images are published to GHCR as:
 

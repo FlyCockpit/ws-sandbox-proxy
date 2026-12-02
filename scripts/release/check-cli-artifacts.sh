@@ -16,6 +16,8 @@ fail() {
   exit 1
 }
 
+# cargo-dist's source tarball holds only apps/cli and cannot build (dist-workspace.toml).
+if [ -e source.tar.gz ]; then fail "source.tar.gz must not be released: it is not the repository."; fi
 [ -f sha256.sum ] || fail "sha256.sum is missing from the release artifacts."
 # cargo-dist ends sha256.sum with a blank line, which `sha256sum --strict` refuses as improperly
 # formatted. Drop blank lines so the published file passes a strict check.
