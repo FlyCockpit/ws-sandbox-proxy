@@ -16,6 +16,10 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 - The Dockerfiles no longer take the `TURBO_TOKEN` and `TURBO_TEAM` build arguments; nothing set them.
 - GitHub Releases no longer carry cargo-dist's `source.tar.gz`, which held only `apps/cli` and did not build. Use the release tag's "Source code" archive, which is the full repository.
 
+### Fixed
+
+- The first administrator of a self-hosted server can be created without a checkout: the server image now carries `scripts/deploy-generate-admin.mjs`. See docs/operations/self-hosting.md.
+
 ## 1.0.0 - 2026-12-02
 
 First release.

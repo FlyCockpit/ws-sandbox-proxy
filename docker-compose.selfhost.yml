@@ -154,9 +154,9 @@ configs:
   caddyfile:
     content: |
       ${WSSP_DOMAIN:?set the public host name, for example sandbox.example.com} {
-        @compressible not path_regexp ^/(v1|api/dashboard)/operations/[^/]+/content$$
-        encode @compressible zstd gzip
-        reverse_proxy server:3000
+      	@compressible not path_regexp ^/(v1|api/dashboard)/operations/[^/]+/content$$
+      	encode @compressible zstd gzip
+      	reverse_proxy server:3000
       }
 
 volumes:

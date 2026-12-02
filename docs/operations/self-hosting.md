@@ -42,9 +42,12 @@ it and the images from the same release.
 
 3. Choose how the first administrator signs in:
    - With email: add `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS` and
-     `SMTP_FROM` to `.env`. Sign up with an `ADMIN_EMAILS` address.
-   - Without email: add `SETUP_KEY` (from `openssl rand -hex 32`) and follow
-     [first admin without email](./deployment.md#first-admin-without-email).
+     `SMTP_FROM` to `.env`.
+   - Without email: add a setup key, which step 6 spends:
+
+     ```sh
+     echo "SETUP_KEY=$(openssl rand -hex 32)" >> .env
+     ```
 
 4. Start it. Compose stops and names the variable when one is missing.
 
@@ -62,8 +65,20 @@ it and the images from the same release.
    moment. If the certificate is not there yet, look at
    `docker compose -f docker-compose.selfhost.yml logs caddy`.
 
-6. Open `https://sandbox.example.com`, create the administrator, then
-   [enroll your first host](../guide/hosts.md#quick-start-your-first-host).
+6. Create the administrator. With email, open `https://sandbox.example.com` and sign
+   up with the `ADMIN_EMAILS` address. Without email, print a one-time link (valid for
+   an hour; run it again for a new one), open it and choose the password:
+
+   ```sh
+   docker compose -f docker-compose.selfhost.yml exec -T server sh -c 'printf "%s\n" "$SETUP_KEY" |
+     node scripts/deploy-generate-admin.mjs --url http://localhost:3000 --email you@example.com'
+   ```
+
+   Sign in and set up two-factor authentication. If you set `SETUP_KEY`, remove it from
+   `.env` and run the command of step 4 again
+   ([why](./deployment.md#first-admin-without-email)).
+
+7. [Enroll your first host](../guide/hosts.md#quick-start-your-first-host).
    Before you invite anyone, read
    [production hardening](./production-hardening.md).
 

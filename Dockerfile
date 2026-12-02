@@ -239,6 +239,8 @@ COPY scripts/db/migrate-runtime.mjs ./scripts/db/
 COPY scripts/db/lib/contracts.mjs scripts/db/lib/migration-state.mjs scripts/db/lib/prisma.mjs scripts/db/lib/replaces.mjs scripts/db/lib/sql.mjs scripts/db/lib/prisma-owner.mjs ./scripts/db/lib/
 COPY scripts/lib/bounded-child.mjs ./scripts/lib/
 COPY scripts/backup-heartbeat.mjs ./scripts/
+# The self-host guide creates the first admin from this image, without a checkout.
+COPY scripts/deploy-generate-admin.mjs ./scripts/
 COPY scripts/backup/pre-migrate.sh \
      scripts/backup/restore.sh \
      scripts/backup/restore.mjs \
