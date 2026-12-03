@@ -160,6 +160,7 @@ fn private_file() -> Result<(File, File), RuntimeError> {
     getrandom::fill(&mut nonce).map_err(io)?;
     let id: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
     let directory = std::env::temp_dir().join(format!("wssp-transfer-{id}"));
+    #[cfg_attr(not(unix), allow(unused_mut, reason = "only Unix sets the mode"))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

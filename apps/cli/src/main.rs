@@ -9,15 +9,19 @@
 //!
 //! Keep this file small. Real work belongs in `src/commands/`.
 
+#[cfg(target_os = "linux")]
 use anyhow::Context;
 use clap::{CommandFactory, FromArgMatches};
 
 use wssp::cli::{Cli, Command};
-use wssp::commands::host::{
-    ABOUT_NOT_ENROLLED, NOT_ENROLLED_AFTER_HELP, NOT_ENROLLED_HOST_MESSAGE,
-};
-use wssp::exit::{CodedError, ExitCode};
+#[cfg(target_os = "linux")]
+use wssp::commands::host::NOT_ENROLLED_HOST_MESSAGE;
+use wssp::commands::host::{ABOUT_NOT_ENROLLED, NOT_ENROLLED_AFTER_HELP};
+#[cfg(target_os = "linux")]
+use wssp::exit::CodedError;
+use wssp::exit::ExitCode;
 use wssp::host_role::HostRole;
+#[cfg(target_os = "linux")]
 use wssp::logging::LogFormat;
 use wssp::{commands, exit, logging, output};
 
@@ -90,12 +94,14 @@ fn finish(result: anyhow::Result<()>) -> ! {
     std::process::exit(code as i32);
 }
 
-/// Parse argv. On a machine that is not an enrolled host, `wssp host` help
+/// Parse argv. On a Linux machine that is not an enrolled host, `wssp host` help
 /// lists only `enroll` unless `--all` accompanies `--help`/`-h`. Completions
 /// and the generated reference use the unmodified `Cli::command()`.
 fn parse(role: HostRole) -> Result<Cli, clap::Error> {
     let mut command = Cli::command();
-    if !role.is_enrolled() && !help_all_requested() {
+    // Only Linux has host subcommands to hide; elsewhere `wssp host` is the
+    // refusal stub (`commands::host`).
+    if cfg!(target_os = "linux") && !role.is_enrolled() && !help_all_requested() {
         command = command.mut_subcommand("host", |host| {
             let names: Vec<String> = host
                 .get_subcommands()
@@ -195,18 +201,28 @@ fn run(cli: &Cli, role: HostRole) -> anyhow::Result<()> {
         #[cfg(feature = "ssh")]
         Command::SshConfig(args) => commands::sandbox::ssh::ssh_config(args),
         Command::Completions(args) => commands::completions::run(args, Cli::command()),
-        Command::Host(args) => {
-            // Fail fast, before any network call or auth store.
-            if !role.is_enrolled() && !args.command.allowed_without_enrollment() {
-                return Err(anyhow::Error::msg(NOT_ENROLLED_HOST_MESSAGE))
-                    .context(CodedError::new(ExitCode::NotEnrolledHost));
-            }
-            if args.command.uses_auth_store() {
-                drop(wssp::state::AuthStore::open(None)?);
-            }
-            commands::host::run(args)
-        }
+        Command::Host(args) => run_host(args, role),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn run_host(args: &commands::host::Args, role: HostRole) -> anyhow::Result<()> {
+    // Fail fast, before any network call or auth store.
+    if !role.is_enrolled() && !args.command.allowed_without_enrollment() {
+        return Err(anyhow::Error::msg(NOT_ENROLLED_HOST_MESSAGE))
+            .context(CodedError::new(ExitCode::NotEnrolledHost));
+    }
+    if args.command.uses_auth_store() {
+        drop(wssp::state::AuthStore::open(None)?);
+    }
+    commands::host::run(args)
+}
+
+/// Hosts are Linux-only in this version: refuse before any file, lock or
+/// network access.
+#[cfg(not(target_os = "linux"))]
+fn run_host(args: &commands::host::Args, _role: HostRole) -> anyhow::Result<()> {
+    commands::host::run(args)
 }
 
 #[cfg(test)]

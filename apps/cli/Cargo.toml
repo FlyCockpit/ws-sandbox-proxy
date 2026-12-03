@@ -105,6 +105,17 @@ tokio = { version = "=1.54.1", default-features = false, features = ["rt", "io-s
 # theirs), and `low_level::emulate_default_handler` re-raises the signal after
 # the graceful shutdown so a service manager sees death by signal.
 signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }
+# On every Unix: the user commands use it on macOS too (`wssp sandbox shell`
+# raw mode, `sandbox files`, `sandbox forward`, `ssh-config`).
+# Egress guard: `SO_PEERCRED` on the guard socket without `unsafe` (std's
+# `peer_cred` is unstable). rustix (>= 1.1.5) is already in Cargo.lock through
+# tempfile; this adds only its `net` feature, no new crate. `wssp host daemon
+# quiesce`: `fs` opens the control file with `O_NOFOLLOW` and `process`
+# sends the reload signal; `wssp sandbox shell`: `termios` for raw mode and
+# the window size, `pty` for its black-box tests; `wssp ssh --stdio`: `event`
+# polls stdin for its writer's hang-up; features of the same crate, no new
+# crate.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "net", "fs", "process", "termios", "pty", "event"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Prevents credential dumps: `prctl(PR_SET_DUMPABLE, 0)` at daemon start
@@ -115,15 +126,6 @@ nix = { workspace = true, features = ["process", "signal"] }
 # without `unsafe`; socket2 is already in Cargo.lock through tokio, `all`
 # only adds the option setters, no new crate.
 socket2 = { version = "0.6.5", features = ["all"] }
-# Egress guard: `SO_PEERCRED` on the guard socket without `unsafe` (std's
-# `peer_cred` is unstable). rustix (>= 1.1.5) is already in Cargo.lock through
-# tempfile; this adds only its `net` feature, no new crate. `wssp host daemon
-# quiesce`: `fs` opens the control file with `O_NOFOLLOW` and `process`
-# sends the reload signal; `wssp sandbox shell`: `termios` for raw mode and
-# the window size, `pty` for its black-box tests; `wssp ssh --stdio`: `event`
-# polls stdin for its writer's hang-up; features of the same crate, no new
-# crate.
-rustix = { version = "1.1.6", default-features = false, features = ["std", "net", "fs", "process", "termios", "pty", "event"] }
 
 [dev-dependencies]
 # Black-box CLI testing: run the built binary and assert on stdout/stderr/exit.

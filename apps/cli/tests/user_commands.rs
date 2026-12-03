@@ -1998,9 +1998,17 @@ fn help_lists_user_commands_first_whether_or_not_this_is_a_host() {
         assert_eq!(top_level_commands(&template), ["list", "get", "help"]);
     }
     let not_enrolled = help(plain.path(), &["--help"]);
-    assert!(not_enrolled.contains("not enrolled here"));
     let enrolled = help(host.path(), &["--help"]);
-    assert!(!enrolled.contains("not enrolled here"));
+    if cfg!(target_os = "linux") {
+        assert!(not_enrolled.contains("not enrolled here"));
+        assert!(!enrolled.contains("not enrolled here"));
+    } else {
+        // Hosts are Linux-only: `host` says so, enrolled or not.
+        for top in [&not_enrolled, &enrolled] {
+            assert!(top.contains("Linux only in this version"), "{top}");
+            assert!(!top.contains("not enrolled here"), "{top}");
+        }
+    }
 }
 
 #[test]

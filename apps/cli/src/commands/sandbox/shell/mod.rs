@@ -54,7 +54,9 @@ use serde_json::Value;
 
 use super::{parse_key_value, segment};
 use crate::connect_client::mux::{Event, Outcome};
-use crate::connect_client::wire::{Intent, Kind, Notice, OutputStream, PtyParams, Signal};
+#[cfg(unix)]
+use crate::connect_client::wire::Signal;
+use crate::connect_client::wire::{Intent, Kind, Notice, OutputStream, PtyParams};
 use crate::connect_client::{Connection, SessionEnded};
 use crate::exit::{CodedError, ExitCode, ProcessExit};
 use crate::output;
@@ -63,11 +65,13 @@ use crate::user_state::{CredentialSource, UserCredential};
 /// The scope a key needs for the connect plane.
 pub const CONNECT_SCOPE: &str = "sandboxes:connect";
 /// A second Ctrl-C this soon after the first closes an exec channel.
+#[cfg(unix)]
 const DOUBLE_INTERRUPT: Duration = Duration::from_secs(2);
 /// stdin frames sent per loop turn at most, after the turn's acks, so a
 /// slow uplink never queues a whole window ahead of them.
 const STDIN_FRAMES_PER_TURN: usize = 4;
 /// How long a local close waits for the channel's exit.
+#[cfg(unix)]
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// How long an ended session waits for the output writer to deliver what it
 /// holds before treating it as stuck.
@@ -223,6 +227,10 @@ fn outcome_status(outcome: Outcome, local: Option<i32>) -> Result<i32> {
 pub fn shell(args: &ShellArgs) -> Result<()> {
     output::set_json_errors(args.json);
     let tty = !args.no_tty && tty::stdin_is_tty() && tty::stdout_is_tty();
+    #[cfg(not(unix))]
+    if !args.no_tty && !args.json && windows_console() {
+        let _ = output::warning(NO_PTY_HINT);
+    }
     let local_term = std::env::var("TERM").ok();
     let request = request(args, tty, local_term.as_deref())?;
     let target = segment(&args.sandbox)?.to_owned();
@@ -233,6 +241,18 @@ pub fn shell(args: &ShellArgs) -> Result<()> {
     } else {
         Err(anyhow::Error::new(ProcessExit(status)))
     }
+}
+
+/// Said once on a console where `wssp sandbox shell` cannot open a terminal
+/// (no raw console mode outside Unix in this version).
+#[cfg(not(unix))]
+const NO_PTY_HINT: &str = "`wssp sandbox shell` has no interactive terminal on Windows yet and runs without one (like `--no-tty`); for an interactive shell run `wssp ssh <sandbox>`";
+
+/// Both standard streams are a console: someone expects a terminal.
+#[cfg(not(unix))]
+fn windows_console() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
 /// From the connect on every uncoded failure is wssp-side: exit 125.
@@ -524,6 +544,7 @@ enum Local {
     Noted,
     /// A write failed and the writer stopped; [`Writer::failure`] has the error.
     WriteFailed,
+    #[cfg(unix)]
     Signal(i32),
 }
 
@@ -703,6 +724,7 @@ impl Writer {
                 Ok(Local::Noted) => self.noted(),
                 // The writer stopped: it holds no lock any more.
                 Ok(Local::WriteFailed) => self.running = false,
+                #[cfg(unix)]
                 Ok(Local::Signal(_)) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => return true,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return false,
@@ -744,7 +766,7 @@ pub(super) mod signals {
     pub const WINCH: i32 = signal_hook::consts::SIGWINCH;
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(super) mod signals {
     pub const INT: i32 = 2;
     pub const TERM: i32 = 15;
@@ -802,6 +824,13 @@ fn session(credential: &UserCredential, target: &str, request: &Request) -> Resu
     // However the session ended (exit, close deadline, `end`, a lost
     // socket, a failed write), the writer gets a bounded time to deliver.
     let mut stuck = writer.stuck(&events);
+    #[cfg_attr(
+        not(unix),
+        allow(
+            clippy::drop_non_drop,
+            reason = "raw mode is a no-op without a Unix terminal"
+        )
+    )]
     drop(raw);
     // From here to the process exit nothing writes to stdout or stderr on
     // this thread, whatever state the writer is in: stderr may be full with
@@ -915,11 +944,16 @@ fn pump(
     let mut stdin_open = true;
     let mut ready = false;
     let mut resize_due = false;
+    #[cfg(unix)]
     let mut last_interrupt: Option<Instant> = None;
     // A SIGTERM or SIGHUP was forwarded already: the next one closes.
+    #[cfg(unix)]
     let mut terminated = false;
     // A close this client decided: its exit status and the wait's deadline.
+    #[cfg(unix)]
     let mut closing: Option<(i32, Instant)> = None;
+    #[cfg(windows)]
+    let closing: Option<(i32, Instant)> = None;
     loop {
         let mut released = connection.poll()?;
         while let Ok(local) = events.try_recv() {
@@ -933,7 +967,9 @@ fn pump(
                     let error = writer.failure();
                     return output_failed(connection, channel, error);
                 }
+                #[cfg(unix)]
                 Local::Signal(signal) if signal == signals::WINCH => resize_due = true,
+                #[cfg(unix)]
                 Local::Signal(signal) => {
                     let now = Instant::now();
                     let double =
@@ -1218,5 +1254,13 @@ mod tests {
             code(failed("unsupported_capability"), None),
             ExitCode::ExecFailure
         );
+    }
+
+    /// On Windows the shell degrades to `--no-tty` and points at `wssp ssh`.
+    #[cfg(not(unix))]
+    #[test]
+    fn the_windows_hint_points_at_wssp_ssh() {
+        assert!(NO_PTY_HINT.contains("`wssp ssh <sandbox>`"));
+        assert!(NO_PTY_HINT.contains("--no-tty"));
     }
 }

@@ -105,8 +105,11 @@ block (`wssp ssh-config --install`), since they start ssh themselves.
 - To add the block yourself (for example to a config file a tool manages),
   save `wssp ssh-config` and include it. The block's options, and when
   `--install` refuses to edit, are in [How it works](../connect.md#ssh).
-- The `wssp` CLI and its ProxyCommand run on Linux. macOS and Windows are not
-  supported CLI platforms, so `wssp ssh` cannot be used from them directly.
+- The CLI and its ProxyCommand also run on macOS and Windows. macOS uses
+  system OpenSSH; Windows uses the built-in `ssh.exe` (enable **OpenSSH Client**
+  under Settings > System > Optional features if missing). On Windows,
+  `--install` uses `%USERPROFILE%\.ssh\config.d\wssp` and
+  `%USERPROFILE%\.ssh\config`, backing up a replaced file.
 
 ## When it fails
 

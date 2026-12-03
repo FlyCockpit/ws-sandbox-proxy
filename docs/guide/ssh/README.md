@@ -40,9 +40,10 @@ Two consequences, both explained in the reference:
 
 ## One-time setup
 
-The `wssp` CLI runs on Linux (macOS and Windows are not supported CLI
-platforms, see [what is not supported](../README.md#what-is-not-supported)).
-Install it ([Using the CLI](../cli.md#install)), then:
+The `wssp` CLI's user commands run on Linux, macOS and Windows. macOS uses
+system OpenSSH; Windows uses its built-in `ssh.exe` (enable **OpenSSH Client**
+under Settings > System > Optional features if missing). Install the CLI
+([Using the CLI](../cli.md#install)), then:
 
 ```sh
 wssp login --server https://wssp.example.com   # approve in the browser with write access
@@ -56,7 +57,9 @@ ssh <sandbox>.wssp true                        # exits 0, no host-key prompt
   `sandboxes:connect` scope ([Access](../connect.md#access)).
 - **`--install`** writes the block to `~/.ssh/config.d/wssp` and, after
   asking, puts one `Include config.d/wssp` line at the top of `~/.ssh/config`
-  (`--yes` skips the question). Nothing else in your ssh config changes. To
+  (`--yes` skips the question). On Windows these paths are under
+  `%USERPROFILE%\.ssh`; a replaced file is backed up. Nothing else in your ssh
+  config changes. To
   look at the block first, run `wssp ssh-config` without `--install`: it
   prints the block and edits no ssh config (on first use it still creates
   wssp's own host key and `known_hosts`). The details (when `--install` refuses, backups, the local host

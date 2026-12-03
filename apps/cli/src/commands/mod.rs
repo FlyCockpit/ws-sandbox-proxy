@@ -9,17 +9,23 @@
 //! register it in both places.
 
 pub mod completions;
+#[cfg(target_os = "linux")]
 pub mod config;
 #[cfg(target_os = "linux")]
 pub mod daemon;
+#[cfg(target_os = "linux")]
 pub mod drain;
+#[cfg(target_os = "linux")]
 pub mod enroll;
 #[cfg(target_os = "linux")]
 pub mod guard;
 pub mod host;
+#[cfg(target_os = "linux")]
 pub mod images;
 pub mod login;
+#[cfg(target_os = "linux")]
 pub mod logout;
+#[cfg(target_os = "linux")]
 pub mod run;
 pub mod sandbox;
 #[cfg(target_os = "linux")]

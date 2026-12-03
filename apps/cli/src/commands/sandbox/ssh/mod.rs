@@ -106,6 +106,7 @@ fn hand_run_hint() {
 }
 
 /// The first executable `name` on `PATH`.
+#[cfg(unix)]
 fn find_program(name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let path = std::env::var_os("PATH")?;
@@ -118,15 +119,26 @@ fn find_program(name: &str) -> Option<PathBuf> {
         })
 }
 
+#[cfg(windows)]
+fn find_program(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| [dir.join(format!("{name}.exe")), dir.join(name)])
+        .find(|candidate| std::fs::metadata(candidate).is_ok_and(|meta| meta.is_file()))
+}
+
 /// `exec` the system ssh with the generated config's options.
 fn system_ssh(args: &SshArgs) -> Result<()> {
+    #[cfg(unix)]
     use std::os::unix::process::CommandExt;
     let sandbox = segment(mapping::sandbox_of(&args.target))?.to_owned();
     let Some(ssh) = find_program("ssh") else {
-        return Err(anyhow::anyhow!(
-            "no `ssh` on `PATH`; install the OpenSSH client (for example the `openssh-client` package)"
-        )
-        .context(CodedError::new(ExitCode::Failure)));
+        #[cfg(unix)]
+        let message = "no `ssh` on `PATH`; install the OpenSSH client (for example the `openssh-client` package)";
+        #[cfg(windows)]
+        let message = "no `ssh` on `PATH`; enable the built-in OpenSSH Client optional feature (Settings > System > Optional features)";
+        return Err(anyhow::anyhow!(message).context(CodedError::new(ExitCode::Failure)));
     };
     let key = config::host_key(false)?;
     let exe = config::current_exe()?;
@@ -141,8 +153,30 @@ fn system_ssh(args: &SshArgs) -> Result<()> {
     command
         .arg(format!("{sandbox}{}", mapping::HOST_SUFFIX))
         .args(&args.ssh_args);
-    let error = command.exec();
-    Err(anyhow::Error::new(error)).with_context(|| format!("running `{}` failed", ssh.display()))
+    #[cfg(unix)]
+    {
+        let error = command.exec();
+        Err(anyhow::Error::new(error))
+            .with_context(|| format!("running `{}` failed", ssh.display()))
+    }
+    #[cfg(windows)]
+    {
+        let status = command
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .status()
+            .with_context(|| format!("running `{}` failed", ssh.display()))?;
+        if status.success() {
+            Ok(())
+        } else {
+            // The existing process-exit marker preserves ssh's status without
+            // adding a second diagnostic after ssh's own error output.
+            Err(anyhow::Error::new(crate::exit::ProcessExit(
+                status.code().unwrap_or(ExitCode::Failure as i32),
+            )))
+        }
+    }
 }
 
 #[derive(Serialize)]

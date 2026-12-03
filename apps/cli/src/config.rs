@@ -257,6 +257,7 @@ impl Config {
     }
 
     /// The validated `[tunnel]` section; an invalid one is logged and off.
+    #[cfg(target_os = "linux")]
     pub(crate) fn tunnel_settings(&self) -> Option<crate::sandbox_relay::tunnel::TunnelSettings> {
         let tunnel = self.tunnel.as_ref()?;
         if let Err(error) = tunnel.validate() {

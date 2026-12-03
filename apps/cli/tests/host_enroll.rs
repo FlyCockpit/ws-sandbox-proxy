@@ -1,4 +1,6 @@
 //! Real binary, closed stdin, loopback-only probes adapted from C20 review.
+// `wssp host` is Linux-only.
+#![cfg(target_os = "linux")]
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};

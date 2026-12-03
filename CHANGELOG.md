@@ -6,6 +6,9 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ### Added
 
+- macOS and Windows builds of the CLI's user commands, installed from the server's `/install.sh` or `/install.ps1`, or via Homebrew on macOS; `wssp host` refuses on both platforms, and Mac nodes are planned for 1.1. See docs/guide/cli.md#install.
+- A Homebrew formula published by every release for macOS and Linux: `brew install flycockpit/tap/wssp`. See apps/cli/docs/releasing.md.
+- A checksum-verified Windows installer at each server's `/install.ps1`. See docs/guide/cli.md#install.
 - `docker-compose.selfhost.yml`: run the published images with Postgres, Valkey and automatic HTTPS. See docs/operations/self-hosting.md.
 - `pnpm dokploy:config --environment production` takes a `vX.Y.Z` release tag and pins its commit. See docs/operations/deployment.md.
 - `GET /ready` reports the server `version` next to its `commit`. See docs/infra.md#health.
@@ -13,6 +16,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ### Changed
 
+- The server's `/install.sh` installs the CLI on macOS as well as Linux. See docs/guide/cli.md#install.
 - The Dockerfiles no longer take the `TURBO_TOKEN` and `TURBO_TEAM` build arguments; nothing set them.
 - GitHub Releases no longer carry cargo-dist's `source.tar.gz`, which held only `apps/cli` and did not build. Use the release tag's "Source code" archive, which is the full repository.
 

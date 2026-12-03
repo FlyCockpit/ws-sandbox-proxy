@@ -64,6 +64,10 @@ pub enum Command {
     SshConfig(crate::commands::sandbox::ssh::SshConfigArgs),
 
     /// Run this machine as a wssp host: enroll, run the node daemon, manage node settings.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        command(about = crate::commands::host::ABOUT_UNSUPPORTED_PLATFORM)
+    )]
     Host(crate::commands::host::Args),
 
     /// Generate shell completion scripts.

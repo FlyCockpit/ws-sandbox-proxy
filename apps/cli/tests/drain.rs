@@ -1,4 +1,6 @@
 //! Real binary with a bounded loopback HTTP fixture; no Incus or stdin.
+// `wssp host` is Linux-only.
+#![cfg(target_os = "linux")]
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::Stdio;

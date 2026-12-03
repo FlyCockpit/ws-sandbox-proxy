@@ -1,6 +1,7 @@
 //! C55 (C52-TB-3): OS shutdown signals against the real `wssp host run`
 //! binary (fake runtime, loopback relay fixture; no Incus, no stdin).
-#![cfg(unix)]
+// `wssp host` is Linux-only.
+#![cfg(target_os = "linux")]
 
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};

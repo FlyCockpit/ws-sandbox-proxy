@@ -51,7 +51,11 @@
         // System tool: the SDK build-context test makes a FIFO to prove it is skipped.
         "mkfifo",
         // Global local-dev CLI. Intentionally not listed in package.json.
-        "portless"
+        "portless",
+        // System tools the release-script tests use when present (GitHub's runners have
+        // both): the PowerShell parse check of /install.ps1 and the formula's Ruby syntax.
+        "pwsh",
+        "ruby"
       ]
     },
     "apps/web": {

@@ -1,8 +1,11 @@
 # Manual, versioned releases for the whole repo: publishes app and worker
-# container images to GHCR and builds/publishes the companion
-# Rust CLI's Linux artifacts (via cargo-dist) as a GitHub Release.
-# Set `dry_run: true` to run all validation, tests, CLI builds/checks, and
-# native container builds + Trivy scans without publishing anything.
+# container images to GHCR, builds/publishes the companion Rust CLI's Linux,
+# macOS and Windows artifacts (via cargo-dist) as a GitHub Release, and
+# commits the release's Homebrew formula (wssp.rb, macOS + Linux) to
+# FlyCockpit/homebrew-tap.
+# Set `dry_run: true` to run all validation, tests, CLI builds/checks, the
+# formula generation and checks, and native container builds + Trivy scans
+# without publishing anything.
 #
 # Trigger it from the Actions tab after merging a version bump of
 # apps/cli/Cargo.toml to the default branch. The requested tag must match that
@@ -734,6 +737,7 @@ jobs:
           echo "dist ran successfully"
 
       - name: Verify static musl binaries
+        if: runner.os == 'Linux'
         shell: bash
         working-directory: apps/cli
         env:
@@ -752,6 +756,57 @@ jobs:
             "$binary" --version
           done
 
+      # macOS builds carry the user commands only: each binary is the expected architecture,
+      # links only system libraries, and (natively on the Apple Silicon runner) runs and
+      # refuses `wssp host`.
+      - name: Verify macOS binaries
+        if: runner.os == 'macOS'
+        shell: bash
+        working-directory: apps/cli
+        env:
+          TARGETS: ${{ join(matrix.targets, ' ') }}
+        run: |
+          set -euo pipefail
+          for target in $TARGETS; do
+            binary="../../target/$target/dist/wssp"
+            test -x "$binary"
+            case "$target" in
+              aarch64-apple-darwin) arch=arm64 ;;
+              x86_64-apple-darwin) arch=x86_64 ;;
+              *) echo "Unexpected macOS release target: $target" >&2; exit 1 ;;
+            esac
+            [ "$(lipo -archs "$binary")" = "$arch" ] || { echo "$binary is not $arch" >&2; exit 1; }
+            if otool -L "$binary" | tail -n +2 | grep -Ev '^[[:space:]]+/(usr/lib|System/Library)/'; then
+              echo "$binary links a non-system library" >&2
+              exit 1
+            fi
+            if [ "$arch" = "$(uname -m)" ]; then
+              sh ../../scripts/release/smoke-user-cli.sh "$binary"
+            fi
+          done
+
+      # Windows builds carry the user commands only: the binary runs, refuses `wssp host`, and
+      # the CLI's unit and black-box tests pass on Windows.
+      - name: Verify Windows binary
+        if: runner.os == 'Windows'
+        shell: bash
+        working-directory: apps/cli
+        env:
+          TARGETS: ${{ join(matrix.targets, ' ') }}
+        run: |
+          set -euo pipefail
+          for target in $TARGETS; do
+            [ "$target" = x86_64-pc-windows-msvc ] || { echo "Unexpected Windows release target: $target" >&2; exit 1; }
+            binary="../../target/$target/dist/wssp.exe"
+            test -f "$binary"
+            sh ../../scripts/release/smoke-user-cli.sh "$binary"
+          done
+
+      - name: Test the CLI on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cargo test -p wssp --locked
+
       - id: cargo-dist
         name: Post-build
         shell: bash
@@ -766,10 +821,10 @@ jobs:
               exit 1
             fi
             case "$file" in
-              /*) paths+=("$file") ;;
+              /* | [A-Za-z]:[\\/]*) paths+=("$file") ;;
               *) paths+=("apps/cli/$file") ;;
             esac
-          done < <(dist print-upload-files-from-manifest --manifest dist-manifest.json)
+          done < <(dist print-upload-files-from-manifest --manifest dist-manifest.json | tr -d '\r')
           if [ "${#paths[@]}" -eq 0 ]; then
             echo "::error::cargo-dist produced no local upload files."
             exit 1
@@ -863,10 +918,23 @@ jobs:
 
           cp dist-manifest.json "$BUILD_MANIFEST_NAME"
 
-      # The archives and sha256.sum /install.sh verifies (fail closed): refuse them here, before
-      # any container image or release is published.
+      # The archives and sha256.sum /install.sh and /install.ps1 verify (fail closed): refuse
+      # them here, before any container image or release is published.
       - name: Check CLI archives and checksums
         run: sh scripts/release/check-cli-artifacts.sh apps/cli/target/distrib
+
+      # The Homebrew formula (macOS + Linux) pins this release's own archives by the checksums
+      # just checked; it ships as a release asset and, for real releases, in the tap.
+      - name: Generate Homebrew formula
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan-cli-release.outputs.tag }}
+          REQUIRE_RUBY: "1"
+        run: |
+          set -euo pipefail
+          version="${VERSION#v}"
+          sh scripts/release/homebrew-formula.sh "$version" apps/cli/target/distrib/sha256.sum > apps/cli/target/distrib/wssp.rb
+          sh scripts/release/check-homebrew-formula.sh apps/cli/target/distrib/wssp.rb apps/cli/target/distrib/sha256.sum "$version"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -874,6 +942,7 @@ jobs:
           name: artifacts-build-global
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
+            apps/cli/target/distrib/wssp.rb
             apps/cli/${{ env.BUILD_MANIFEST_NAME }}
           if-no-files-found: error
           retention-days: ${{ inputs.dry_run && 7 || 0 }}
@@ -979,13 +1048,23 @@ jobs:
       - name: Check CLI archives and checksums
         run: sh scripts/release/check-cli-artifacts.sh apps/cli/artifacts
 
-      # Signed SLSA build provenance for every archive and the checksum file. Verify with
+      - name: Check Homebrew formula
+        env:
+          VERSION: ${{ needs.plan-cli-release.outputs.tag }}
+          REQUIRE_RUBY: "1"
+        run: sh scripts/release/check-homebrew-formula.sh apps/cli/artifacts/wssp.rb apps/cli/artifacts/sha256.sum "${VERSION#v}"
+
+      # Signed SLSA build provenance for every archive, the checksum file, the PowerShell
+      # installer and the Homebrew formula. Verify with
       # `gh attestation verify <file> --repo FlyCockpit/ws-sandbox-proxy`.
       - name: Attest CLI build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |
             apps/cli/artifacts/wssp-*.tar.xz
+            apps/cli/artifacts/wssp-*.zip
+            apps/cli/artifacts/wssp-installer.ps1
+            apps/cli/artifacts/wssp.rb
             apps/cli/artifacts/sha256.sum
 
       - name: Create GitHub Release
@@ -1087,6 +1166,14 @@ jobs:
       - name: Check CLI archives and checksums
         run: sh scripts/release/check-cli-artifacts.sh apps/cli/artifacts
 
+      # Generated and checked (Ruby syntax, version, every sha256 = sha256.sum); never published
+      # in a dry run (publish-homebrew-formula is skipped).
+      - name: Check Homebrew formula
+        env:
+          VERSION: ${{ needs.plan-cli-release.outputs.tag }}
+          REQUIRE_RUBY: "1"
+        run: sh scripts/release/check-homebrew-formula.sh apps/cli/artifacts/wssp.rb apps/cli/artifacts/sha256.sum "${VERSION#v}"
+
       - name: Stage dist-manifest.json for inspection
         run: cp apps/cli/dist-manifest.json apps/cli/artifacts/dist-manifest.json
 
@@ -1096,10 +1183,100 @@ jobs:
           name: dry-run-cli-artifacts-${{ needs.validate.outputs.tag }}
           path: |
             apps/cli/artifacts/wssp-*.tar.xz
+            apps/cli/artifacts/wssp-*.zip
+            apps/cli/artifacts/wssp-installer.ps1
+            apps/cli/artifacts/wssp.rb
             apps/cli/artifacts/sha256.sum
             apps/cli/artifacts/dist-manifest.json
           if-no-files-found: error
           retention-days: 7
+
+  # Commits the published release's formula to FlyCockpit/homebrew-tap as Formula/wssp.rb.
+  # Real releases only, after the GitHub Release exists; the formula is taken from that
+  # release and checked against its sha256.sum again. HOMEBREW_TAP_TOKEN (environment
+  # `release`) is the only credential with write access to the tap; this repo's token stays
+  # read-only.
+  publish-homebrew-formula:
+    name: Publish Homebrew formula
+    needs:
+      - validate
+      - publish-cli-release
+    if: >-
+      !cancelled()
+      && !inputs.dry_run
+      && needs.validate.result == 'success'
+      && needs.publish-cli-release.result == 'success'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Require the tap token
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::error::HOMEBREW_TAP_TOKEN is not set in the release environment: it needs contents:write on FlyCockpit/homebrew-tap. The GitHub Release is published; re-run this job once the secret exists."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the published formula
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          REQUIRE_RUBY: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/release" --pattern wssp.rb --pattern sha256.sum
+          sh scripts/release/check-homebrew-formula.sh "$RUNNER_TEMP/release/wssp.rb" "$RUNNER_TEMP/release/sha256.sum" "$VERSION"
+
+      - name: Commit the formula to the tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ needs.validate.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tap="$RUNNER_TEMP/homebrew-tap"
+          # The token reaches git through an extra header for these commands only: never in a
+          # URL, the remote config or the checkout's .git/config.
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          tapgit() { git -c "http.https://github.com/.extraheader=$auth" -C "$tap" "$@"; }
+          git -c "http.https://github.com/.extraheader=$auth" clone --quiet --no-tags --single-branch --branch main https://github.com/FlyCockpit/homebrew-tap.git "$tap"
+          git -C "$tap" config user.name "github-actions[bot]"
+          git -C "$tap" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Fast-forward only: on a rejected push (someone else updated the tap meanwhile)
+          # start again from the new main, up to five times.
+          for attempt in 1 2 3 4 5; do
+            mkdir -p "$tap/Formula"
+            cp "$RUNNER_TEMP/release/wssp.rb" "$tap/Formula/wssp.rb"
+            git -C "$tap" add Formula/wssp.rb
+            if git -C "$tap" diff --cached --quiet -- Formula/wssp.rb; then
+              echo "Formula/wssp.rb already matches $TAG."
+              exit 0
+            fi
+            git -C "$tap" commit --quiet -m "wssp $TAG"
+            if tapgit push --quiet origin HEAD:main; then
+              echo "Published Formula/wssp.rb for $TAG (attempt $attempt)."
+              exit 0
+            fi
+            echo "Push rejected (attempt $attempt); retrying on the tap's new main."
+            sleep $((attempt * 5))
+            tapgit fetch --quiet origin main
+            git -C "$tap" reset --quiet --hard origin/main
+          done
+          echo "::error::Could not fast-forward FlyCockpit/homebrew-tap main after 5 attempts; re-run this job."
+          exit 1
 
   release-summary:
     name: Release summary
@@ -1109,6 +1286,7 @@ jobs:
       - stage-cli-dry-run
       - publish-containers
       - publish-cli-release
+      - publish-homebrew-formula
     if: >-
       !cancelled()
       && needs.validate.result == 'success'
@@ -1117,13 +1295,15 @@ jobs:
           && needs.build-containers-dry-run.result == 'skipped'
           && needs.stage-cli-dry-run.result == 'skipped'
           && needs.publish-containers.result == 'success'
-          && needs.publish-cli-release.result == 'success')
+          && needs.publish-cli-release.result == 'success'
+          && needs.publish-homebrew-formula.result == 'success')
         ||
         (inputs.dry_run
           && needs.build-containers-dry-run.result == 'success'
           && needs.stage-cli-dry-run.result == 'success'
           && needs.publish-containers.result == 'skipped'
-          && needs.publish-cli-release.result == 'skipped')
+          && needs.publish-cli-release.result == 'skipped'
+          && needs.publish-homebrew-formula.result == 'skipped')
       )
     runs-on: ubuntu-latest
     steps:
@@ -1144,6 +1324,7 @@ jobs:
               echo "- App container (amd64, arm64): built locally and Trivy-scanned (not pushed to \`$RELEASE_IMAGE\`)"
               echo "- Worker container (amd64, arm64): built locally and Trivy-scanned (not pushed to \`$RELEASE_IMAGE-worker\`)"
               echo "- CLI artifacts: verified with \`check-cli-artifacts.sh\` and uploaded to workflow artifact \`dry-run-cli-artifacts-$RELEASE_TAG\` (7-day retention)"
+              echo "- Homebrew formula: \`wssp.rb\` generated and checked against \`sha256.sum\` (in the same artifact); not published to the tap"
             } >> "$GITHUB_STEP_SUMMARY"
           else
             {
@@ -1152,5 +1333,6 @@ jobs:
               echo "- App container: \`$RELEASE_IMAGE:$RELEASE_TAG\` (build provenance and SBOM attested)"
               echo "- Worker container: \`$RELEASE_IMAGE-worker:$RELEASE_TAG\` (build provenance and SBOM attested)"
               echo "- CLI artifacts: GitHub Release \`$RELEASE_TAG\` (sha256.sum, build provenance attested)"
+              echo "- Homebrew: \`brew install flycockpit/tap/wssp\` (Formula/wssp.rb in FlyCockpit/homebrew-tap)"
             } >> "$GITHUB_STEP_SUMMARY"
           fi

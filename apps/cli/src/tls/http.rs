@@ -1,5 +1,12 @@
 //! ureq exposes either webpki roots or specific DER certificates, but no union.
 //! Use its transport API with the same rustls config as WSS to retain both.
+//!
+//! The idle-bounded agent and the transmit progress hook serve the node
+//! daemon, which is compiled only on Linux.
+#![cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "the idle agent serves the Linux-only node daemon")
+)]
 
 use std::io::{Read, Write};
 use std::sync::Arc;

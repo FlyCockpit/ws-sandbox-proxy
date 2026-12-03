@@ -73,7 +73,8 @@ Linux path (`~/.config/wssp`). Logs go to stderr;
 pass `-v`/`-vv` for more, `--quiet` for less, or set `WSSP_LOG`.
 
 `wssp host run` holds an outbound WebSocket to the control plane and executes
-dispatched sandbox operations. The CLI is Linux-only; the default runtime is Incus
+dispatched sandbox operations. Hosts require Linux; user commands also run on
+macOS and Windows. Mac nodes are planned for 1.1. The default runtime is Incus
 (`--runtime fake` or `WSSP_RUNTIME=fake` for relay-only work without VMs).
 The fake runtime refuses creates unless `WSSP_FAKE_ENFORCE_EGRESS=1` makes it
 advertise egress enforcement it does not perform; with
@@ -266,7 +267,8 @@ when wssp ends the session (ssh itself then exits 255).
 
 ## Install After Release
 
-The CLI and node daemon support Linux only. Install from your wssp server,
+The full CLI and node daemon run on Linux; macOS and Windows support user
+commands only, and `wssp host` refuses with exit 2. Install from your wssp server,
 which serves the `wssp` release of its own version (releases are cut via the
 root `Release` workflow — see [docs/releasing.md](docs/releasing.md)):
 
@@ -276,8 +278,21 @@ root `Release` workflow — see [docs/releasing.md](docs/releasing.md)):
 curl --proto '=https' --tlsv1.2 -fsSL --max-time 120 https://<your-server>/install.sh | sh
 ```
 
-It installs `~/.local/bin/wssp` after checking the archive against the
-release's `sha256.sum`; see the [CLI guide](../../docs/guide/cli.md#install).
+On Linux and macOS, it installs `~/.local/bin/wssp` after checking the archive
+against the release's `sha256.sum`. On Windows, use PowerShell:
+
+```powershell
+irm https://<your-server>/install.ps1 | iex
+```
+
+The Windows installer verifies the checksum and installs `wssp.exe` in Cargo's
+bin directory. On macOS or Linux, install with Homebrew instead:
+
+```sh
+brew install flycockpit/tap/wssp
+```
+
+See the [CLI guide](../../docs/guide/cli.md#install) for platform details.
 
 **From source:**
 
@@ -730,8 +745,8 @@ anyway).
 [examples/wssp-host.service](examples/wssp-host.service) is the same unit for
 the binary at `~/.local/bin/wssp`, generated from the installer and checked by
 a test; copy it into `~/.config/systemd/user/` only as a manual fallback.
-macOS has no service installer yet (launchd is planned for 1.0.1); run
-`wssp host run` in a terminal or tmux there. Keep the private `wssp` daemon
+Mac nodes and a launchd service installer are planned for 1.1. Keep the private
+`wssp` daemon
 data directory across restarts; it contains the exclusive journal and lease
 checkpoints. The service restarts after daemon failure and reconciles before
 accepting work. `systemctl stop` (SIGTERM) or Ctrl-C (SIGINT) in a terminal

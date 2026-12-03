@@ -49,6 +49,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -149,6 +150,7 @@ struct Listener {
 
 enum ListenSocket {
     Tcp(TcpListener),
+    #[cfg(unix)]
     Unix(UnixListener),
 }
 
@@ -176,12 +178,17 @@ impl UnixPath {
 /// Remove the socket at `path` only while it is still the file this
 /// forward created (`identity`: its device and inode).
 fn remove_if_same(path: &Path, identity: Option<(u64, u64)>) {
-    use std::os::unix::fs::MetadataExt;
-    let same = std::fs::symlink_metadata(path)
-        .is_ok_and(|meta| Some((meta.dev(), meta.ino())) == identity);
-    if same {
-        let _ = std::fs::remove_file(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let same = std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| Some((meta.dev(), meta.ino())) == identity);
+        if same {
+            let _ = std::fs::remove_file(path);
+        }
     }
+    #[cfg(windows)]
+    let _ = (path, identity);
 }
 
 impl Drop for UnixPath {
@@ -192,6 +199,13 @@ impl Drop for UnixPath {
 
 /// Bind every listener before any network call (local errors cost nothing).
 fn bind(args: &ForwardArgs) -> Result<(Vec<Listener>, Vec<Listening>, Option<UnixPath>)> {
+    #[cfg(windows)]
+    if args.unix.is_some() {
+        return Err(usage(
+            "unix-socket forwards need Linux or macOS; use a TCP port on Windows".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
     if let Some(path) = &args.unix {
         let [spec] = args.ports.as_slice() else {
             return Err(usage("`--unix` forwards exactly one guest port".to_owned()));
@@ -263,6 +277,7 @@ fn bind(args: &ForwardArgs) -> Result<(Vec<Listener>, Vec<Listening>, Option<Uni
 /// receive buffer; 2 KiB did). On loopback (segmentation offload) it costs
 /// nothing; on a real interface it means somewhat more packets, on a path
 /// the relay limits far below the link anyway.
+#[cfg(target_os = "linux")]
 const LOCAL_SEGMENT: u32 = 1024;
 
 /// Accepted connections inherit the listener's `TCP_MAXSEG`.
@@ -276,6 +291,7 @@ fn clamp_segment_size(_listener: &TcpListener) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn bind_unix(path: &Path) -> Result<(UnixListener, UnixPath)> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let exists = || {
@@ -329,6 +345,7 @@ fn bind_unix(path: &Path) -> Result<(UnixListener, UnixPath)> {
 /// Move `from` to `to` unless `to` exists (then `AlreadyExists`, and `to`
 /// is untouched): `renameat2(RENAME_NOREPLACE)`, or where the file system
 /// lacks it a hard link (which never replaces either) and an unlink.
+#[cfg(unix)]
 fn place_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -350,6 +367,7 @@ fn place_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 /// One accepted local connection (non-blocking).
 enum Local {
     Tcp(TcpStream),
+    #[cfg(unix)]
     Unix(UnixStream),
 }
 
@@ -357,6 +375,7 @@ impl Local {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Tcp(stream) => stream.read(buffer),
+            #[cfg(unix)]
             Self::Unix(stream) => stream.read(buffer),
         }
     }
@@ -364,6 +383,7 @@ impl Local {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         match self {
             Self::Tcp(stream) => stream.write(bytes),
+            #[cfg(unix)]
             Self::Unix(stream) => stream.write(bytes),
         }
     }
@@ -372,12 +392,14 @@ impl Local {
     /// one-byte peek that reads no data, so a local EOF travels without
     /// stdin credit (an eof costs none). `Ok(false)`: data is waiting, or
     /// nothing is.
+    #[cfg(unix)]
     fn peek_eof(&self) -> std::io::Result<bool> {
         use rustix::net::{RecvFlags, recv};
         let mut probe = [0_u8; 1];
         let flags = RecvFlags::PEEK | RecvFlags::DONTWAIT;
         let peeked = match self {
             Self::Tcp(stream) => recv(stream, &mut probe, flags),
+            #[cfg(unix)]
             Self::Unix(stream) => recv(stream, &mut probe, flags),
         };
         match peeked {
@@ -390,9 +412,22 @@ impl Local {
         }
     }
 
+    #[cfg(windows)]
+    fn peek_eof(&self) -> std::io::Result<bool> {
+        let Self::Tcp(stream) = self;
+        // The stream is already non-blocking: peek matches PEEK | DONTWAIT.
+        match stream.peek(&mut [0_u8; 1]) {
+            Ok(0) => Ok(true),
+            Ok(_) => Ok(false),
+            Err(error) if is_would_block(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     fn shutdown_write(&self) {
         let _ = match self {
             Self::Tcp(stream) => stream.shutdown(Shutdown::Write),
+            #[cfg(unix)]
             Self::Unix(stream) => stream.shutdown(Shutdown::Write),
         };
     }
@@ -407,6 +442,7 @@ impl Local {
         {
             let error = match self {
                 Self::Tcp(stream) => rustix::net::sockopt::socket_error(stream),
+                #[cfg(unix)]
                 Self::Unix(stream) => rustix::net::sockopt::socket_error(stream),
             };
             !matches!(error, Ok(Ok(())))
@@ -415,6 +451,7 @@ impl Local {
         {
             let error = match self {
                 Self::Tcp(stream) => stream.take_error(),
+                #[cfg(unix)]
                 Self::Unix(stream) => stream.take_error(),
             };
             !matches!(error, Ok(None))
@@ -428,6 +465,8 @@ impl Local {
         if let Self::Tcp(stream) = &self {
             let _ = rustix::net::sockopt::set_socket_linger(stream, Some(Duration::ZERO));
         }
+        // Windows closes normally: std has no stable SO_LINGER setter,
+        // and this crate forbids unsafe socket calls.
         drop(self);
     }
 }
@@ -440,6 +479,7 @@ fn accept(listener: &ListenSocket) -> std::io::Result<Local> {
             stream.set_nonblocking(true)?;
             Local::Tcp(stream)
         }
+        #[cfg(unix)]
         ListenSocket::Unix(listener) => {
             let (stream, _) = listener.accept()?;
             stream.set_nonblocking(true)?;
@@ -574,6 +614,14 @@ fn spawn_signals(early: std::sync::Arc<std::sync::Mutex<Early>>) -> Result<mpsc:
             }
         })
         .context("starting the signal watcher")?;
+    Ok(receiver)
+}
+
+#[cfg(windows)]
+fn spawn_signals(_early: std::sync::Arc<std::sync::Mutex<Early>>) -> Result<mpsc::Receiver<i32>> {
+    // Keep the default Ctrl-C action. ConnectConnection.gone ends every
+    // channel; the node closes its guest TCP sockets on that disconnect.
+    let (_, receiver) = mpsc::channel();
     Ok(receiver)
 }
 
@@ -1208,6 +1256,74 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_unix_forward_is_refused_before_login_or_binding() {
+        let error = forward(&ForwardArgs {
+            sandbox: "box".into(),
+            ports: vec![Spec {
+                guest: 80,
+                local: None,
+            }],
+            address: None,
+            unix: Some("forward.sock".into()),
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(crate::exit::code_for(&error), ExitCode::Usage);
+        assert_eq!(
+            crate::exit::message_for(&error),
+            "unix-socket forwards need Linux or macOS; use a TCP port on Windows"
+        );
+    }
+
+    #[test]
+    fn tcp_listeners_accept_nonblocking_streams_and_peek_without_consuming() {
+        let (listeners, listening, unix) = bind(&ForwardArgs {
+            sandbox: "box".into(),
+            ports: vec![Spec {
+                guest: 80,
+                local: Some(0),
+            }],
+            address: None,
+            unix: None,
+            json: false,
+        })
+        .unwrap();
+        assert!(unix.is_none());
+        let mut peer = TcpStream::connect(&listening[0].local).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut local = loop {
+            match accept(&listeners[0].socket) {
+                Ok(local) => break local,
+                Err(error) if is_would_block(&error) && Instant::now() < deadline => {
+                    std::thread::yield_now()
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        };
+        assert!(!local.peek_eof().unwrap());
+        assert!(!local.reset_by_peer());
+        peer.write_all(b"x").unwrap();
+        loop {
+            assert!(!local.peek_eof().unwrap());
+            match local.read(&mut [0; 1]) {
+                Ok(1) => break,
+                Err(error) if is_would_block(&error) && Instant::now() < deadline => {
+                    std::thread::yield_now()
+                }
+                other => panic!("read: {other:?}"),
+            }
+        }
+        peer.shutdown(Shutdown::Write).unwrap();
+        while !local.peek_eof().unwrap() {
+            assert!(Instant::now() < deadline, "peer EOF must become visible");
+            std::thread::yield_now();
+        }
+        assert!(!local.reset_by_peer());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_unix_listener_is_private_and_never_replaces_a_file() {
         use std::os::unix::fs::PermissionsExt;
@@ -1229,6 +1345,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"not ours");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_unix_bind_never_changes_what_other_threads_create() {
         // The bind once narrowed the process umask: a directory another
@@ -1270,6 +1387,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_unix_bind_that_loses_a_race_for_the_path_keeps_the_winner() {
         // The path appears between the existence check and the move: the
@@ -1289,6 +1407,7 @@ mod tests {
         assert_eq!(std::fs::read(&moved).unwrap(), b"ours");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_replaced_socket_path_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();

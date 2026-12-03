@@ -12,8 +12,9 @@ use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 
 mod http;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use http::transmit_through_idle_for_test;
+#[cfg(target_os = "linux")]
 pub(crate) use http::{TRANSMIT_CHUNK, counting_transmits};
 
 /// Classify verification failures through the clients' typed wrappers. ureq's
@@ -196,6 +197,7 @@ impl Trust {
         })
     }
 
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn client_config(&self) -> Option<Arc<rustls::ClientConfig>> {
         self.config.clone()
     }
@@ -214,6 +216,7 @@ impl Trust {
     /// An agent for the relay's own TLS trust (connect passes the WSS config).
     /// Every read and write on its connections fails once `idle` passes
     /// without a byte moving, independent of any total timeout in `config`.
+    #[cfg(target_os = "linux")]
     pub(crate) fn http_agent_from(
         tls: Option<Arc<rustls::ClientConfig>>,
         config: ureq::config::Config,
@@ -568,11 +571,14 @@ mod tests {
             (path.as_path(), [0o620, 0o602]),
             (dir.path(), [0o720, 0o702]),
         ] {
+            // The error names the canonical path (macOS temp dirs sit behind the
+            // /var -> /private/var symlink).
+            let canonical = std::fs::canonicalize(target).unwrap();
             for mode in modes {
                 std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode)).unwrap();
                 let error = Trust::load(Some(&path)).unwrap_err();
-                assert!(matches!(&error, CaFileError::Untrusted { path } if path == target));
-                assert!(error.to_string().contains(&target.display().to_string()));
+                assert!(matches!(&error, CaFileError::Untrusted { path } if *path == canonical));
+                assert!(error.to_string().contains(&canonical.display().to_string()));
                 assert!(error.to_string().contains("chmod go-w"));
                 assert!(error.to_string().contains("chmod 644 <path>"));
                 assert!(!format!("{error:?}: {error}").contains(ca()));
@@ -651,14 +657,17 @@ mod tests {
         assert!(Trust::load(Some(&link)).is_ok());
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o666)).unwrap();
+        // Errors name canonical paths (macOS: /var -> /private/var).
+        let canonical_target = std::fs::canonicalize(&target).unwrap();
+        let canonical_dir = std::fs::canonicalize(target_dir.path()).unwrap();
         assert!(
-            matches!(Trust::load(Some(&link)), Err(CaFileError::Untrusted { path }) if path == target)
+            matches!(Trust::load(Some(&link)), Err(CaFileError::Untrusted { path }) if path == canonical_target)
         );
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::fs::set_permissions(target_dir.path(), std::fs::Permissions::from_mode(0o777))
             .unwrap();
         assert!(
-            matches!(Trust::load(Some(&link)), Err(CaFileError::Untrusted { path }) if path == target_dir.path())
+            matches!(Trust::load(Some(&link)), Err(CaFileError::Untrusted { path }) if path == canonical_dir)
         );
     }
 

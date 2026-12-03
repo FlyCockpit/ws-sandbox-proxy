@@ -79,17 +79,25 @@ fn cargo_package_uses_product_identity() {
 }
 
 #[test]
-fn dist_workspace_ships_linux_archives_without_an_installer() {
+fn dist_workspace_ships_the_release_targets_and_only_the_powershell_installer() {
     let text = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/dist-workspace.toml"));
     let parsed: DistWorkspaceManifest =
         toml::from_str(text).expect("apps/cli/dist-workspace.toml parses");
 
-    // The server serves the only installer (`/install.sh`).
-    assert!(parsed.dist.installers.is_empty());
-    // The CLI and node daemon are Linux-only.
+    // The server serves `/install.sh` and `/install.ps1`; cargo-dist adds only its
+    // PowerShell installer, and the Homebrew formula comes from
+    // scripts/release/homebrew-formula.sh, not cargo-dist.
+    assert_eq!(parsed.dist.installers, ["powershell"]);
+    // Linux: the full CLI and node daemon; macOS and Windows: the user commands.
     assert_eq!(
         parsed.dist.targets,
-        ["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]
+        [
+            "aarch64-unknown-linux-musl",
+            "x86_64-unknown-linux-musl",
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+        ]
     );
 }
 
@@ -118,17 +126,18 @@ fn readme_documents_server_installer_from_canonical_repo() {
         );
     }
     for text in [cli_readme, root_readme, releasing] {
-        assert!(
-            !text.contains("brew install"),
-            "unsupported Homebrew install is advertised"
-        );
+        // The tap's formula pins the release's own archives.
+        assert!(text.contains("brew install flycockpit/tap/wssp"));
+        // Windows installs its server's version (`/install.ps1`), never "latest".
+        assert!(text.contains("/install.ps1 | iex"));
         assert!(
             !text.contains(POWERSHELL_INSTALLER),
-            "unsupported PowerShell install is advertised"
+            "the latest-release PowerShell installer is advertised"
         );
     }
     for text in [cli_readme, root_readme] {
-        assert!(text.contains("Linux-only") || text.contains("Linux only"));
+        // Hosts are Linux-only in this version.
+        assert!(text.contains("Mac nodes are planned for 1.1"));
     }
     assert!(cli_readme.contains("git clone https://github.com/FlyCockpit/ws-sandbox-proxy"));
     assert!(root_readme.contains(GHCR_IMAGE));
@@ -155,9 +164,15 @@ fn release_configuration_uses_only_supported_destinations() {
     let releasing = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/releasing.md"));
     let config = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/dist-workspace.toml"));
 
-    for text in [workflow, releasing, config] {
-        assert!(!text.contains("homebrew-tap"));
-        assert!(!text.contains("HOMEBREW_TAP_TOKEN"));
+    // The formula is published to the tap by the release workflow's own job (with the
+    // `release` environment's token), not by cargo-dist.
+    for text in [workflow, releasing] {
+        assert!(text.contains("FlyCockpit/homebrew-tap"));
+        assert!(text.contains("HOMEBREW_TAP_TOKEN"));
+    }
+    // No cargo-dist tap or publish job: that would be a second, unchecked publisher.
+    for key in ["\ntap =", "\npublish-jobs ="] {
+        assert!(!config.contains(key), "dist-workspace.toml sets {key:?}");
     }
     assert!(workflow.contains("ghcr.io/${GITHUB_REPOSITORY,,}"));
     assert!(workflow.contains(GHCR_IMAGE));

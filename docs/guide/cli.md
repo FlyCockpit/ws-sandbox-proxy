@@ -15,9 +15,13 @@ Every flag is listed in the generated
 
 ## Install
 
-`wssp` runs on x86_64 and ARM64 Linux (on Windows, in a WSL 2 shell). Install
-the version that matches your server from the server itself, as the user who
-will run `wssp` (not root):
+The full CLI runs on x86_64 and ARM64 Linux. Its user commands also run on
+macOS (Apple Silicon and Intel) and Windows x64 (also Windows 11 on Arm,
+through its x64 emulation). Hosts require Linux; Mac nodes are planned for 1.1. On macOS
+and Windows, `wssp host` refuses with exit 2.
+
+Install your server's version on Linux or macOS as the user who will run
+`wssp` (not root):
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL --max-time 120 https://<your-server>/install.sh | sh
@@ -35,12 +39,31 @@ The script (read it first if you like: open the same URL in a browser):
 - writes `~/.local/bin/wssp` (replacing an older one in place), refuses to run
   as root unless you pass `--install-dir`, and prints the next step: `wssp
   login --server <server>` on a computer you work from, or the host enrolment
-  steps.
+  steps on Linux. On macOS it prints only the login step.
 
 Options go after `sh -s --`, for example
 `… | sh -s -- --install-dir /usr/local/bin`. To keep a failed download from
 running as an empty script, download first:
 `curl --proto '=https' --tlsv1.2 -fsSL --max-time 120 https://<your-server>/install.sh -o install.sh && sh install.sh`.
+
+On Windows, run the server's installer in Windows PowerShell 5.1 or PowerShell 7:
+
+```powershell
+irm https://<your-server>/install.ps1 | iex
+```
+
+It verifies the Windows archive against the release's `sha256.sum`, installs
+`wssp.exe` in `%USERPROFILE%\.cargo\bin` (or `$env:CARGO_HOME\bin`), and
+prints the login command for that server. Git Bash users should use PowerShell:
+`/install.sh` refuses on Windows and points to `/install.ps1`.
+
+Homebrew installs the release on macOS and Linux:
+
+```sh
+brew install flycockpit/tap/wssp
+```
+
+The formula includes the full CLI on Linux and user commands on macOS.
 
 The checksum proves the archive is the one the release lists; the release's
 build provenance proves GitHub Actions built it from this repository. Check it
@@ -356,6 +379,23 @@ wssp sandbox list --json
 
 Only one of the two is a usage error (exit 2). `wssp logout` acts on the saved
 login only and never revokes an environment key.
+
+## Platform notes
+
+On macOS, config and state use `~/Library/Application Support/wssp`; the CLI
+does not use Keychain. SSH uses the system OpenSSH client.
+
+On Windows, credentials live under `%LOCALAPPDATA%\wssp` with your profile's
+permissions, and config under `%APPDATA%\wssp`. SSH uses `ssh.exe`, the
+built-in OpenSSH client; enable **OpenSSH Client** in Settings > System >
+Optional features if it is missing. The SSH config installer writes
+`%USERPROFILE%\.ssh\config.d\wssp` and adds `Include config.d/wssp` to
+`%USERPROFILE%\.ssh\config`, backing up a replaced file.
+
+Unix socket forwarding (`wssp sandbox forward --unix`) is unavailable on
+Windows; use TCP ports. `wssp sandbox shell` runs without a terminal on
+Windows, as with `--no-tty`, and says so; use `wssp ssh <sandbox>` for an
+interactive terminal.
 
 ## State on disk
 

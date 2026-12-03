@@ -1039,7 +1039,6 @@ fn a_refusal_body_after_its_head_still_counts() {
     );
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn a_signal_before_ready_closes_the_pending_channel() {
     for (signal, status) in [
@@ -1816,7 +1815,6 @@ fn usage_errors_are_local() {
 }
 
 /// A pty pair for the CLI's stdin and stdout.
-#[cfg(target_os = "linux")]
 mod pty {
     use std::fs::File;
     use std::os::fd::OwnedFd;
@@ -1865,7 +1863,6 @@ mod pty {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn pty_shell_is_raw_echoes_resizes_and_restores_the_terminal() {
     use std::sync::mpsc;
@@ -2032,7 +2029,6 @@ fn pty_shell_is_raw_echoes_resizes_and_restores_the_terminal() {
     drop(fake);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn sigquit_in_a_pty_session_closes_the_channel_and_restores_the_terminal() {
     use std::sync::mpsc;
@@ -2145,7 +2141,6 @@ fn collect(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> 
     })
 }
 
-#[cfg(target_os = "linux")]
 fn kill(child: &ManagedChild, signal: rustix::process::Signal) {
     rustix::process::kill_process(
         rustix::process::Pid::from_raw(child.id() as i32).unwrap(),
@@ -2302,7 +2297,6 @@ fn a_stalled_socket_ends_without_a_closing_handshake() {
     drop(fake);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn sigint_is_forwarded_after_ready_and_a_second_one_closes_with_130() {
     use std::sync::mpsc;
@@ -2360,7 +2354,6 @@ fn sigint_is_forwarded_after_ready_and_a_second_one_closes_with_130() {
     assert_eq!(errors, "");
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn term_and_hup_are_forwarded_once_and_a_second_one_closes() {
     use std::sync::mpsc;
@@ -2417,7 +2410,6 @@ fn term_and_hup_are_forwarded_once_and_a_second_one_closes() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn a_close_the_server_never_answers_ends_after_the_close_wait() {
     use std::sync::mpsc;

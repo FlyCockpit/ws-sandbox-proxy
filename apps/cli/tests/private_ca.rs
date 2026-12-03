@@ -1,4 +1,7 @@
 //! Real CLI processes and loopback TLS: no external services or live runtimes.
+// These fixtures drive `wssp host`, which is Linux-only.
+#![cfg(target_os = "linux")]
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};

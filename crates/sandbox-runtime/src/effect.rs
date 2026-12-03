@@ -88,7 +88,6 @@ pub fn allocation_refusal_for_runtime(
 /// ```
 pub type EffectOutcome<T> = Result<Completed<T>, EffectError>;
 /// Intermediate IO/validation observations are not completion evidence.
-#[cfg(target_os = "linux")]
 pub(crate) type EffectResult<T> = Result<T, EffectError>;
 
 // Only the enumerated evidence sources can implement this trait. The seal is

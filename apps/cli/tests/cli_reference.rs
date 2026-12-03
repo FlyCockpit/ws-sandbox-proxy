@@ -12,6 +12,9 @@
 //!    fenced code blocks) must name real subcommands and real flags of the
 //!    command it reaches, so prose cannot document a command or flag the CLI
 //!    does not have.
+// The reference documents the Linux CLI (with every `wssp host` command);
+// other platforms build `wssp host` as a refusal stub.
+#![cfg(target_os = "linux")]
 
 use std::fmt::Write as _;
 use std::fs;

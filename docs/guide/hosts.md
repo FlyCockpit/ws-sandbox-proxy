@@ -481,7 +481,8 @@ under it.
 
 ## Install
 
-The CLI is Linux-only. As the user that will run the daemon (not root), install
+Hosts require Linux in this version; Mac nodes are planned for 1.1. As the
+user that will run the daemon (not root), install
 the `wssp` that matches your server from the server itself:
 
 ```sh
@@ -909,8 +910,7 @@ and ask the host administrator for `sudo loginctl enable-linger <user>` if
 lease enforcement must continue after you log out. A copy goes stale when
 the example changes; the installer does not.
 
-**macOS** is not yet supported as a service (a launchd installer is planned
-for 1.0.1): run `wssp host run` in a terminal or tmux there.
+**macOS** hosts and a launchd service installer are planned for 1.1.
 
 **Keep the unit's stop settings.** The example uses `KillMode=mixed` and
 `TimeoutStopSec=75s`. Without them, `systemctl stop` signals the whole control

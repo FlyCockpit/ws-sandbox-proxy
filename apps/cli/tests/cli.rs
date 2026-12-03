@@ -5,6 +5,10 @@
 //!
 //! Tests use a throwaway config dir via `WSSP_CONFIG_DIR` so they never touch
 //! the developer's real config.
+//!
+//! These cover `wssp host`, which is Linux-only; the platform-neutral CLI
+//! tests are in `cli_portable.rs`.
+#![cfg(target_os = "linux")]
 
 use assert_cmd::Command;
 use predicates::prelude::*;
@@ -89,68 +93,6 @@ fn config_init_then_show() {
     let _: toml::Value = toml::from_str(text).unwrap();
     assert!(text.contains("# runtime = \"fake\""));
     assert!(text.contains("WSSP_RUNTIME"));
-}
-
-#[test]
-fn completions_generates_shell_script() {
-    let tmp = tempfile::tempdir().unwrap();
-    cli(tmp.path())
-        .args(["completions", "bash"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("_wssp"));
-}
-
-#[test]
-fn completions_for_each_shell_use_product_names() {
-    let tmp = tempfile::tempdir().unwrap();
-    for shell in ["bash", "zsh", "fish"] {
-        let stdout = cli(tmp.path())
-            .args(["completions", shell])
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone();
-        let text = String::from_utf8(stdout).expect("completions are utf-8");
-        assert!(
-            text.contains("wssp"),
-            "{shell} completions must name the `wssp` binary"
-        );
-    }
-}
-
-#[test]
-fn unknown_command_is_a_usage_error() {
-    let tmp = tempfile::tempdir().unwrap();
-    // clap exits 2 for usage errors.
-    cli(tmp.path())
-        .arg("definitely-not-a-command")
-        .assert()
-        .code(2);
-}
-
-#[test]
-fn version_prints_package_version() {
-    let tmp = tempfile::tempdir().unwrap();
-    cli(tmp.path())
-        .arg("--version")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")));
-}
-
-#[test]
-fn help_lists_commands() {
-    let tmp = tempfile::tempdir().unwrap();
-    cli(tmp.path())
-        .arg("--help")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Usage: wssp"))
-        .stdout(predicate::str::contains("Commands:"))
-        .stdout(predicate::str::contains("host"))
-        .stdout(predicate::str::contains("completions"));
 }
 
 #[test]

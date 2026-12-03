@@ -340,6 +340,7 @@ impl AuthStore {
     }
 
     /// Use connect's credential selection while retaining capacity diagnostics.
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn inspect_config(&self) -> Result<(Config, Vec<&'static str>)> {
         let device = self.credential()?;
         let intent = self.intent()?;
@@ -943,7 +944,7 @@ mod tests {
     /// skips the private boundary fails here. A pre-existing root keeps its
     /// mode. The umask is process-wide, so the check runs in a child test
     /// process started under `umask 002`.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn daemon_state_created_under_umask_002_is_owner_only() {
         use std::os::unix::fs::PermissionsExt;

@@ -306,7 +306,10 @@ fn read(args: &ReadArgs) -> Result<()> {
     // permission bits (never wider), or 0666 less the umask for a new file.
     #[cfg(unix)]
     let published = published_mode(target)?;
+    #[cfg(unix)]
     let mut builder = tempfile::Builder::new();
+    #[cfg(windows)]
+    let builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -370,7 +373,8 @@ fn umask() -> u32 {
         use rustix::fs::Mode;
         let previous = rustix::process::umask(Mode::from_raw_mode(0o077));
         rustix::process::umask(previous);
-        previous.as_raw_mode() & 0o777
+        #[allow(clippy::useless_conversion, reason = "`mode_t` is `u16` on macOS")]
+        u32::from(previous.as_raw_mode() & 0o777)
     })
 }
 

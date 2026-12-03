@@ -1,6 +1,14 @@
 //! Host-side sandbox execution runtimes (`FakeRuntime` for tests, `IncusKvmRuntime` on
 //! Linux when `WSSP_RUNTIME` is not `fake`). `UnsupportedRuntime` is a test-only
 //! adapter; production does not select it on any platform.
+//!
+//! Outside Linux the CLI uses this crate only for shared types and helpers
+//! (no Incus runtime is compiled), so the helpers that serve the Incus
+//! runtime alone are unused there.
+#![cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "helpers of the Linux-only Incus runtime")
+)]
 
 mod before_issue;
 mod teardown_hook;

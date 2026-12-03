@@ -29,12 +29,14 @@ const {
   CLI_MIN_RUST,
   CLI_RELEASE_TARGETS,
   CLI_REPOSITORY,
+  CLI_WINDOWS_TARGET,
   cliReleaseBaseUrl,
   defaultCliReleaseBaseUrl,
   installCommand,
   installScript,
   registerInstallRoutes,
-  windowsExplainer,
+  windowsInstallCommand,
+  windowsInstallScript,
 } = await import("./install-script.js");
 const { SERVER_VERSION } = await import("./version.js");
 
@@ -101,9 +103,12 @@ describe("install.sh rendering", () => {
         .split(",")
         .map((t) => t.trim().replaceAll('"', ""))
         .sort(),
-    ).toEqual([...CLI_RELEASE_TARGETS].sort());
+    ).toEqual([...CLI_RELEASE_TARGETS, CLI_WINDOWS_TARGET].sort());
     expect(dist).not.toMatch(/unix-archive/); // the installer expects the default .tar.xz
-    expect(dist).toMatch(/^installers = \[\]$/m); // one installer: this one
+    expect(dist).not.toMatch(/windows-archive/); // and /install.ps1 the default .zip
+    // The server's installers, plus cargo-dist's PowerShell one; no cargo-dist shell or
+    // Homebrew installer (the formula comes from scripts/release/homebrew-formula.sh).
+    expect(dist).toMatch(/^installers = \["powershell"\]$/m);
     expect(dist).toMatch(/^source-tarball = false$/m); // it would hold only apps/cli
   });
 
@@ -114,6 +119,17 @@ describe("install.sh rendering", () => {
     expect(release).toMatch(/uses: actions\/attest@[0-9a-f]{40} # v\d/);
     expect(release).toContain("apps/cli/artifacts/wssp-*.tar.xz");
     expect(release).toContain("apps/cli/artifacts/sha256.sum");
+    // Every published CLI file is attested: archives, checksums, both installers' inputs.
+    const attestCli = release.match(/- name: Attest CLI build provenance\n[\s\S]*?(?=\n\n)/)?.[0];
+    for (const subject of [
+      "apps/cli/artifacts/wssp-*.tar.xz",
+      "apps/cli/artifacts/wssp-*.zip",
+      "apps/cli/artifacts/wssp-installer.ps1",
+      "apps/cli/artifacts/wssp.rb",
+      "apps/cli/artifacts/sha256.sum",
+    ]) {
+      expect(attestCli).toContain(subject);
+    }
     expect(release).toMatch(/id-token: write/);
     expect(release).toMatch(/attestations: write/);
     // The workflow is hand-maintained: dist refuses to plan or build without --allow-dirty.
@@ -150,7 +166,7 @@ describe("install.sh rendering", () => {
       )?.[1];
       expect(jobBlock, `${jobName} job block`).toBeDefined();
       expect(jobBlock).toContain('if [ ! -f "$file" ]; then');
-      expect(jobBlock).toContain('/*) paths+=("$file") ;;');
+      expect(jobBlock).toMatch(/\/\*(?: \| \[A-Za-z\]:\[\\\\\/\]\*)?\) paths\+=\("\$file"\) ;;/);
       expect(jobBlock).toContain('*) paths+=("apps/cli/$file") ;;');
       expect(jobBlock).toMatch(/if \[ "\$\{#paths\[@\]\}" -eq 0 \]; then/);
     }
@@ -164,7 +180,52 @@ describe("install.sh rendering", () => {
       expect(block).toContain("if-no-files-found: error");
     }
     const check = readFileSync(join(repoRoot, "scripts/release/check-cli-artifacts.sh"), "utf8");
-    for (const target of CLI_RELEASE_TARGETS) expect(check).toContain(target);
+    for (const target of [...CLI_RELEASE_TARGETS, CLI_WINDOWS_TARGET]) {
+      expect(check).toContain(target);
+    }
+    // The macOS and Windows builds are checked on their runners, Windows with its tests.
+    expect(release).toMatch(/- name: Verify macOS binaries\n\s+if: runner\.os == 'macOS'/);
+    expect(release).toMatch(/- name: Verify Windows binary\n\s+if: runner\.os == 'Windows'/);
+    expect(release).toMatch(/- name: Verify static musl binaries\n\s+if: runner\.os == 'Linux'/);
+    expect(release).toMatch(/- name: Test the CLI on Windows\n[\s\S]*?cargo test -p wssp --locked/);
+    expect(release.match(/sh \.\.\/\.\.\/scripts\/release\/smoke-user-cli\.sh/g)).toHaveLength(2);
+    // The formula is generated from the checked sha256.sum and checked wherever it moves on.
+    expect(release).toContain(
+      'sh scripts/release/homebrew-formula.sh "$version" apps/cli/target/distrib/sha256.sum > apps/cli/target/distrib/wssp.rb',
+    );
+    expect(release.match(/sh scripts\/release\/check-homebrew-formula\.sh /g)).toHaveLength(4);
+    expect(release.match(/REQUIRE_RUBY: "1"/g)).toHaveLength(4);
+  });
+
+  it("publishes the Homebrew formula to the tap from the release environment only", () => {
+    const release = readFileSync(join(repoRoot, ".github/workflows/release.yml"), "utf8");
+    const job =
+      release.match(/^ {2}publish-homebrew-formula:\n([\s\S]*?)(?=^ {2}[a-z0-9-]+:)/m)?.[1] ?? "";
+    expect(job).not.toBe("");
+    expect(job).toMatch(/^ {4}environment: release$/m);
+    expect(job).toMatch(/^ {4}permissions:\n {6}contents: read\n/m);
+    expect(job).toMatch(/needs:\n\s+- validate\n\s+- publish-cli-release\n/);
+    expect(job).toContain("!inputs.dry_run");
+    expect(job).toContain("needs.publish-cli-release.result == 'success'");
+    // Fails clearly without the token; the token is never written into a URL or git config.
+    expect(job).toMatch(/if \[ -z "\$HOMEBREW_TAP_TOKEN" \]; then\n\s+echo "::error::/);
+    expect(job).toContain("persist-credentials: false");
+    expect(job).not.toMatch(/https:\/\/[^\s"]*\$\{?HOMEBREW_TAP_TOKEN/);
+    expect(job).not.toMatch(
+      /git (?:clone|config|remote)[^\n]*-c[^\n]*extraheader|git clone[^\n]* -c /,
+    );
+    expect(job).toContain('git -c "http.https://github.com/.extraheader=$auth" clone');
+    // From the published release, checked again; committed as the bot only when changed,
+    // fast-forward pushes with a bounded retry.
+    expect(job).toContain('gh release download "$TAG"');
+    expect(job).toContain("--pattern wssp.rb --pattern sha256.sum");
+    expect(job).toContain("sh scripts/release/check-homebrew-formula.sh");
+    expect(job).toContain('git -C "$tap" config user.name "github-actions[bot]"');
+    expect(job).toContain('git -C "$tap" diff --cached --quiet -- Formula/wssp.rb');
+    expect(job).toContain('commit --quiet -m "wssp $TAG"');
+    expect(job).toContain("tapgit push --quiet origin HEAD:main");
+    expect(job).not.toMatch(/push[^\n]*(?:--force|-f\b|\+HEAD)/);
+    expect(job).toMatch(/for attempt in 1 2 3 4 5; do/);
   });
 
   it("supports a no-publish dry_run mode with least-privilege scoping", () => {
@@ -345,7 +406,9 @@ describe("install.sh rendering", () => {
       [...jobs.keys()].map((name) => [name, "success"]),
     );
 
-    for (const jobName of publishJobs) {
+    // The tap job publishes with its own token (environment `release`), not this repo's.
+    const gatedJobs = [...publishJobs, "publish-homebrew-formula"];
+    for (const jobName of gatedJobs) {
       const body = jobs.get(jobName);
       expect(body, `${jobName} job`).toBeDefined();
       const ifExpr = extractJobIf(body ?? "");
@@ -401,7 +464,7 @@ describe("install.sh rendering", () => {
     }
 
     for (const [jobName, body] of jobs) {
-      if (publishJobs.includes(jobName)) continue;
+      if (gatedJobs.includes(jobName)) continue;
       expect(hasWritePermission(parsePermissions(body, 4)), `${jobName} write perms`).toBe(false);
       expect(body, `${jobName} must not log in to GHCR`).not.toContain("docker login");
       expect(body, `${jobName} must not push images`).not.toMatch(/push=true|push:\s*true/);
@@ -460,8 +523,14 @@ describe("install.sh rendering", () => {
     expect(dryCli).not.toContain("--steps=release");
     expect(dryCli).toContain("sh scripts/release/check-cli-artifacts.sh apps/cli/artifacts");
     expect(dryCli).toContain("apps/cli/artifacts/wssp-*.tar.xz");
+    expect(dryCli).toContain("apps/cli/artifacts/wssp-*.zip");
+    expect(dryCli).toContain("apps/cli/artifacts/wssp-installer.ps1");
+    expect(dryCli).toContain("apps/cli/artifacts/wssp.rb");
     expect(dryCli).toContain("apps/cli/artifacts/sha256.sum");
     expect(dryCli).toContain("apps/cli/artifacts/dist-manifest.json");
+    expect(dryCli).toContain(
+      "sh scripts/release/check-homebrew-formula.sh apps/cli/artifacts/wssp.rb",
+    );
     expect(dryCli).toMatch(/retention-days:\s*7\b/);
 
     for (const sharedCliJob of [
@@ -492,6 +561,7 @@ describe("install.sh rendering", () => {
       "stage-cli-dry-run": "skipped",
       "publish-containers": "success",
       "publish-cli-release": "success",
+      "publish-homebrew-formula": "success",
     };
     const dryOk = {
       validate: "success",
@@ -499,6 +569,7 @@ describe("install.sh rendering", () => {
       "stage-cli-dry-run": "success",
       "publish-containers": "skipped",
       "publish-cli-release": "skipped",
+      "publish-homebrew-formula": "skipped",
     };
     expect(evalJobIf(summaryIf, { dryRun: false, needs: realOk })).toBe(true);
     expect(evalJobIf(summaryIf, { dryRun: false, cancelled: true, needs: realOk })).toBe(false);
@@ -512,6 +583,12 @@ describe("install.sh rendering", () => {
       evalJobIf(summaryIf, {
         dryRun: false,
         needs: { ...realOk, "build-containers-dry-run": "success" },
+      }),
+    ).toBe(false);
+    expect(
+      evalJobIf(summaryIf, {
+        dryRun: false,
+        needs: { ...realOk, "publish-homebrew-formula": "failure" },
       }),
     ).toBe(false);
     expect(evalJobIf(summaryIf, { dryRun: true, needs: dryOk })).toBe(true);
@@ -528,6 +605,12 @@ describe("install.sh rendering", () => {
         needs: { ...dryOk, "publish-containers": "success" },
       }),
     ).toBe(false);
+    expect(
+      evalJobIf(summaryIf, {
+        dryRun: true,
+        needs: { ...dryOk, "publish-homebrew-formula": "success" },
+      }),
+    ).toBe(false);
     expect(summary).toContain("DRY RUN");
   });
 
@@ -540,15 +623,115 @@ describe("install.sh rendering", () => {
     );
   });
 
-  it("serves a Windows explainer that installs nothing and throws", () => {
-    const text = windowsExplainer(ORIGIN);
-    expect(text).toContain("Linux only");
-    expect(text).toContain(`${ORIGIN}/install.sh`);
-    expect(text).toMatch(/^throw '/m);
-    expect(text).not.toMatch(/Invoke-WebRequest|iwr |irm |Start-Process|Expand-Archive/);
-    // The single-quoted PowerShell string doubles every embedded quote.
-    const thrown = /^throw '(.*)'$/m.exec(text)?.[1] ?? "";
-    expect(thrown.replaceAll("''", "")).not.toContain("'");
+  it("gives the Windows install command", () => {
+    expect(windowsInstallCommand(`${ORIGIN}/`)).toBe(`irm ${ORIGIN}/install.ps1 | iex`);
+  });
+
+  it("serves a Windows installer that verifies this version's zip before using it", () => {
+    const text = windowsInstallScript(`${ORIGIN}`, `${RELEASE}/`, COMMIT);
+    expect(text).toContain(`$WsspVersion = '${SERVER_VERSION}'`);
+    expect(text).toContain(`$WsspReleaseUrl = '${RELEASE}'`);
+    expect(text).toContain(`$WsspOrigin = '${ORIGIN}'`);
+    expect(text).toContain(`$WsspSourceRev = '${COMMIT}'`);
+    expect(text).toContain(`$WsspTarget = '${CLI_WINDOWS_TARGET}'`);
+    expect(text).toContain(`irm ${ORIGIN}/install.ps1 | iex`);
+    // One script block: a download cut short does not parse and runs nothing. Failures throw.
+    const lines = text.trimEnd().split("\n");
+    expect(lines.filter((l) => !l.startsWith("#"))[0]).toBe("& {");
+    expect(lines.at(-1)).toBe("}");
+    expect(text).not.toMatch(/^\s*exit\b/m);
+    // https only, redirects followed by hand, bounded downloads.
+    expect(text).toContain("$request.AllowAutoRedirect = $false");
+    expect(text).toContain("StartsWith('https://'");
+    expect(text).toContain("268435456");
+    const code = lines.filter((l) => !l.trimStart().startsWith("#")).join("\n");
+    expect(code).not.toMatch(/Invoke-WebRequest|Invoke-RestMethod|iwr |Start-BitsTransfer/);
+    // The checksum is compared before the zip is opened, the layout before it is expanded,
+    // and the version before the binary is installed.
+    const order = [
+      "Get-FileHash -Algorithm SHA256",
+      "if ($actual -ne $expected)",
+      "[IO.Compression.ZipFile]::OpenRead($zip)",
+      "Expand-Archive -LiteralPath $zip",
+      "& $binary --version",
+      `if ($version -cne "wssp $WsspVersion")`,
+      "Move-Item -LiteralPath $binary -Destination $installed",
+    ].map((needle) => text.indexOf(needle));
+    // The previous wssp.exe is moved aside, restored if the new one cannot be moved in, and
+    // removed only after it is in place.
+    const replace = [
+      "Move-Item -LiteralPath $installed -Destination $old",
+      "Move-Item -LiteralPath $binary -Destination $installed",
+      "Move-Item -LiteralPath $old -Destination $installed",
+      "The previous wssp.exe was kept.",
+      "if ($old) { Remove-Item -LiteralPath $old -Force",
+    ].map((needle) => text.indexOf(needle));
+    expect(replace.every((i) => i > 0)).toBe(true);
+    expect([...replace].sort((a, b) => a - b)).toEqual(replace);
+    // One absolute deadline per download: every request gets only the rest of the budget, and
+    // it is checked after the response, per read and at the end.
+    expect(text).toContain("$deadline = [DateTime]::UtcNow.AddMinutes(15)");
+    expect(text.match(/if \(\$left -le 0\) \{ throw \$late \}/g)).toHaveLength(2);
+    expect(text).toContain(
+      "if ($body.CanTimeout) { $body.ReadTimeout = [int][Math]::Min(60000, $left) }",
+    );
+    expect(text).toContain("$request.Timeout = [int]$left");
+    expect(text).toContain("$request.ReadWriteTimeout = [int][Math]::Min(60000, $left)");
+    expect(
+      text.match(/if \(\[DateTime\]::UtcNow -gt \$deadline\) \{ throw \$late \}/g),
+    ).toHaveLength(3);
+    // Installs are serialized; old copies are cleaned only while a wssp.exe is in place; a
+    // failed rollback names where the previous wssp.exe is.
+    expect(text).toContain("[IO.FileShare]::None");
+    expect(text).toContain("another wssp install is running");
+    expect(text).toMatch(
+      /if \(Test-Path -LiteralPath \(Join-Path \$dir 'wssp\.exe'\) -PathType Leaf\) \{\n\s+Get-ChildItem -LiteralPath \$dir -Filter '\.wssp-old\.\*'/,
+    );
+    expect(text).toContain("Your previous wssp.exe is kept as $($old): rename it to wssp.exe.");
+    expect(text.indexOf("$lock.Dispose()")).toBeGreaterThan(
+      text.indexOf("Move-Item -LiteralPath $binary"),
+    );
+    expect(order.every((i) => i > 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(text).toContain("if ($seen -ne 1 -or $found -ne 1)");
+    expect(text).toContain("^[0-9a-fA-F]{64}$");
+    expect(text).toContain("$_ -match '^[\\\\/]'");
+    expect(text).toContain("'(^|[\\\\/])\\.\\.([\\\\/]|$)'");
+    expect(text).toContain("-split '\\s+'");
+    // The next step is the user login; hosts are Linux-only.
+    expect(text).toContain(`login --server '$WsspOrigin'`);
+    expect(text).toContain("Hosts (machines that run sandboxes) need Linux in this version.");
+    expect(text).not.toContain("host enroll");
+  });
+
+  it.skipIf(!has("pwsh"))("parses as PowerShell", () => {
+    const file = join(mkdtempSync(join(tmpdir(), "wssp-ps1-")), "install.ps1");
+    writeFileSync(file, windowsInstallScript(ORIGIN, RELEASE, COMMIT));
+    const parse = spawnSync(
+      "pwsh",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        // -Command takes the rest of the line as script text: the path travels in the environment.
+        "$ErrorActionPreference = 'Stop'; $e = $null; $t = $null; [Management.Automation.Language.Parser]::ParseFile($env:WSSP_PS1, [ref]$t, [ref]$e) | Out-Null; if ($e.Count) { $e | ForEach-Object { $_.Message }; exit 1 }; 'parsed'",
+      ],
+      { encoding: "utf8", env: { ...process.env, WSSP_PS1: file } },
+    );
+    expect(parse.stdout).toContain("parsed");
+    expect(parse.status, `${parse.stdout}${parse.stderr}`).toBe(0);
+  });
+
+  it("refuses to embed a value that could leave the PowerShell quotes", () => {
+    for (const bad of [
+      "https://x.example/'; Remove-Item",
+      "https://x.example/$(calc)",
+      "https://x.example/`n",
+    ]) {
+      expect(() => windowsInstallScript(bad, RELEASE)).toThrow(/refusing to embed/);
+      expect(() => windowsInstallScript(ORIGIN, bad)).toThrow(/refusing to embed/);
+    }
+    expect(windowsInstallScript(ORIGIN, RELEASE, "not-a-commit")).toContain("$WsspSourceRev = ''");
   });
 });
 
@@ -569,7 +752,9 @@ describe("install routes", () => {
     const ps1 = await app.request("/install.ps1", { headers: { host: "evil.example" } });
     expect(ps1.status).toBe(200);
     expect(ps1.headers.get("content-type")).toBe("text/plain; charset=utf-8");
-    expect(await ps1.text()).toBe(windowsExplainer(ORIGIN));
+    const windows = await ps1.text();
+    expect(windows).toBe(windowsInstallScript(ORIGIN, RELEASE, COMMIT));
+    expect(windows).not.toContain("evil.example");
   });
 
   it("defaults to this version's GitHub Release", async () => {
@@ -638,9 +823,8 @@ function run(opts: Run = {}) {
   opts.prepare?.(home);
 
   const arch = machine.arch ?? "x86_64";
-  const target = /^(aarch64|arm64)$/.test(arch)
-    ? "aarch64-unknown-linux-musl"
-    : "x86_64-unknown-linux-musl";
+  const suffix = machine.os === "Darwin" ? "apple-darwin" : "unknown-linux-musl";
+  const target = /^(aarch64|arm64)$/.test(arch) ? `aarch64-${suffix}` : `x86_64-${suffix}`;
   const archive = `wssp-${target}.tar.xz`;
   const tree = join(release, "tree");
   mkdirSync(tree);
@@ -775,6 +959,26 @@ describe.skipIf(!canRun)("install.sh behaviour", () => {
       const out = run({ machine: { arch } });
       expect(out.status).toBe(0);
       expect(out.calls).toContain(`${RELEASE}/wssp-${target}.tar.xz`);
+    }
+  });
+
+  it("installs the macOS build on a Mac and offers only the user login (hosts are Linux-only)", () => {
+    for (const [arch, target] of [
+      ["arm64", "aarch64-apple-darwin"],
+      ["x86_64", "x86_64-apple-darwin"],
+    ]) {
+      const out = run({ machine: { os: "Darwin", arch } });
+      expect(out.status, out.output).toBe(0);
+      expect(out.output).toContain("checksum verified");
+      expect(out.calls).toContain(`${RELEASE}/wssp-${target}.tar.xz`);
+      expect(out.calls).not.toContain("linux-musl");
+      expect(out.installed).not.toBeNull();
+      const bin = join(out.home, ".local/bin");
+      expect(out.stdout).toContain(`'${bin}/wssp' login --server '${ORIGIN}'`);
+      expect(out.stdout).toContain("Hosts (machines that run sandboxes) need Linux");
+      expect(out.stdout).not.toContain("host enroll");
+      expect(out.stdout).not.toContain("guard install");
+      expect(out.stdout).not.toContain("host run");
     }
   });
 
@@ -982,7 +1186,11 @@ describe.skipIf(!canRun)("install.sh behaviour", () => {
   });
 
   it("refuses non-Linux systems and unknown architectures, naming the source build", () => {
-    refused(run({ machine: { os: "Darwin" } }), /Linux only.*WSL 2/);
+    refused(run({ machine: { os: "FreeBSD" } }), /runs on Linux, macOS and Windows/);
+    refused(
+      run({ machine: { os: "MINGW64_NT-10.0" } }),
+      new RegExp(`On Windows, run in PowerShell: irm ${ORIGIN}/install\\.ps1 \\| iex`),
+    );
     refused(run({ machine: { arch: "riscv64" } }), /no wssp release binary for riscv64.*apps\/cli/);
     const pinned = run({
       machine: { arch: "riscv64" },
@@ -1038,6 +1246,15 @@ describe.skipIf(!canRun)("install.sh behaviour", () => {
     const noXz = run({ systemPath: minimal(["xz"]), shell: ["/bin/sh"] });
     refused(noXz, /xz is needed/);
     expect(noXz.calls).toBe("");
+    // macOS's tar reads xz itself: no xz needed there (this test's GNU tar still needs one
+    // to unpack, so only the up-front check is shown to pass).
+    const macNoXz = run({
+      machine: { os: "Darwin", arch: "arm64" },
+      systemPath: minimal(["xz"]),
+      shell: ["/bin/sh"],
+    });
+    expect(macNoXz.output).not.toMatch(/xz is needed/);
+    expect(macNoXz.calls).toContain("wssp-aarch64-apple-darwin.tar.xz");
   });
 
   it("runs nothing when the download is cut short", () => {
@@ -1055,12 +1272,14 @@ describe.skipIf(!canRun)("install.sh behaviour", () => {
 
 // ── The release gate (scripts/release/check-cli-artifacts.sh) ───────────────
 
-describe.skipIf(!canRun)("check-cli-artifacts.sh", () => {
+describe.skipIf(!canRun || !has("zip") || !has("unzip"))("check-cli-artifacts.sh", () => {
   const checker = join(repoRoot, "scripts/release/check-cli-artifacts.sh");
   let n = 0;
   function release(
     edit: (lines: string[], dir: string) => string | null = (l) => `${l.join("\n")}\n\n`,
     extra = false,
+    windowsMembers: string[] | null = null,
+    installer = true,
   ) {
     const dir = join(work, `gate-${++n}`);
     mkdirSync(dir, { recursive: true });
@@ -1084,6 +1303,22 @@ describe.skipIf(!canRun)("check-cli-artifacts.sh", () => {
         .digest("hex");
       lines.push(`${digest}  ${archive}`);
     }
+    // Windows: cargo-dist's flat zip, and its PowerShell installer.
+    const winTree = join(dir, "tree-windows");
+    mkdirSync(winTree);
+    writeFileSync(join(winTree, "wssp.exe"), "MZ\n");
+    writeFileSync(join(winTree, "README.md"), "wssp\n");
+    const zip = `wssp-${CLI_WINDOWS_TARGET}.zip`;
+    execFileSync("zip", ["-q", join(dir, zip), ...(windowsMembers ?? ["wssp.exe", "README.md"])], {
+      cwd: winTree,
+    });
+    execFileSync("rm", ["-rf", winTree]);
+    lines.push(
+      `${createHash("sha256")
+        .update(readFileSync(join(dir, zip)))
+        .digest("hex")}  ${zip}`,
+    );
+    if (installer) writeFileSync(join(dir, "wssp-installer.ps1"), "# installer\n");
     const sums = edit(lines, dir);
     if (sums !== null) writeFileSync(join(dir, "sha256.sum"), sums);
     const result = spawnSync("sh", [checker, dir], { encoding: "utf8" });
@@ -1115,6 +1350,119 @@ describe.skipIf(!canRun)("check-cli-artifacts.sh", () => {
     });
     expect(tarball.status).not.toBe(0);
     expect(tarball.output).toMatch(/source\.tar\.gz must not be released/);
+  });
+
+  it("checks the Windows zip and cargo-dist's PowerShell installer", () => {
+    const noZipSum = release((l) => `${l.filter((x) => !x.endsWith(".zip")).join("\n")}\n`);
+    expect(noZipSum.output).toMatch(/must name wssp-x86_64-pc-windows-msvc\.zip on exactly one/);
+    const nested = release(undefined, false, ["README.md"]);
+    expect(nested.output).toMatch(/must hold wssp\.exe once at its root/);
+    expect(release(undefined, false, null, false).output).toMatch(/wssp-installer\.ps1 is missing/);
+  });
+});
+
+// ── The Homebrew formula (scripts/release/homebrew-formula.sh, check-homebrew-formula.sh) ──
+
+describe.skipIf(!canRun)("Homebrew formula", () => {
+  const generator = join(repoRoot, "scripts/release/homebrew-formula.sh");
+  const checker = join(repoRoot, "scripts/release/check-homebrew-formula.sh");
+  const brewTargets = CLI_RELEASE_TARGETS; // the four .tar.xz archives: macOS + Linux
+  const VERSION = "1.0.1";
+
+  // Real archives and the sha256.sum a release carries (Windows zip line included).
+  function sums() {
+    const dir = mkdtempSync(join(work, "brew-"));
+    const lines: string[] = [];
+    for (const target of brewTargets) {
+      const tree = join(dir, `tree-${target}`);
+      mkdirSync(join(tree, `wssp-${target}`), { recursive: true });
+      writeFileSync(join(tree, `wssp-${target}/wssp`), `wssp ${target}\n`);
+      execFileSync("tar", ["-cJf", join(dir, `wssp-${target}.tar.xz`), `wssp-${target}`], {
+        cwd: tree,
+      });
+      const digest = createHash("sha256")
+        .update(readFileSync(join(dir, `wssp-${target}.tar.xz`)))
+        .digest("hex");
+      lines.push(`${digest}  wssp-${target}.tar.xz`);
+    }
+    lines.push(`${"a".repeat(64)}  wssp-${CLI_WINDOWS_TARGET}.zip`);
+    writeFileSync(join(dir, "sha256.sum"), `${lines.join("\n")}\n\n`);
+    return { dir, lines };
+  }
+  const generate = (dir: string, version = VERSION, sumsFile = "sha256.sum") =>
+    spawnSync("sh", [generator, version, join(dir, sumsFile)], { encoding: "utf8" });
+  const check = (dir: string, formula: string, version = VERSION) =>
+    spawnSync("sh", [checker, join(dir, formula), join(dir, "sha256.sum"), version], {
+      encoding: "utf8",
+    });
+
+  it("pins each macOS and Linux archive of this release by its sha256.sum entry", () => {
+    const { dir, lines } = sums();
+    const out = generate(dir);
+    expect(out.status, out.stderr).toBe(0);
+    const formula = out.stdout;
+    writeFileSync(join(dir, "wssp.rb"), formula);
+    const base = `${CLI_REPOSITORY}/releases/download/v${VERSION}`;
+    for (const [i, target] of brewTargets.entries()) {
+      const digest = lines[i]?.split("  ")[0] ?? "";
+      expect(formula).toContain(`url "${base}/wssp-${target}.tar.xz"\n      sha256 "${digest}"`);
+    }
+    expect(formula).not.toContain("windows");
+    expect(formula).toMatch(/on_macos do\n\s+on_arm do\n\s+url "[^"]+aarch64-apple-darwin/);
+    expect(formula).toMatch(/on_linux do\n\s+on_arm do\n\s+url "[^"]+aarch64-unknown-linux-musl/);
+    expect(formula).toContain(`version "${VERSION}"`);
+    expect(formula).toContain('bin.install "wssp"');
+    expect(formula).toContain("wssp login --server");
+    expect(formula).toContain("need Linux in this");
+    expect(formula).toContain('shell_output("#{bin}/wssp --version")');
+    const ok = check(dir, "wssp.rb");
+    expect(ok.status, ok.stderr).toBe(0);
+    if (has("ruby")) {
+      expect(spawnSync("ruby", ["-c", join(dir, "wssp.rb")]).status).toBe(0);
+    }
+  });
+
+  it("refuses a missing or ambiguous checksum, and a non-SemVer or v-prefixed version", () => {
+    const { dir, lines } = sums();
+    writeFileSync(join(dir, "short.sum"), `${lines.slice(1).join("\n")}\n`);
+    const missing = generate(dir, VERSION, "short.sum");
+    expect(missing.status).not.toBe(0);
+    expect(missing.stdout).toBe("");
+    expect(missing.stderr).toMatch(/no single checksum for wssp-x86_64-unknown-linux-musl/);
+    writeFileSync(join(dir, "dup.sum"), `${lines.join("\n")}\n${lines[2]}\n`);
+    expect(generate(dir, VERSION, "dup.sum").status).not.toBe(0);
+    expect(generate(dir, `v${VERSION}`).stderr).toMatch(/without the v/);
+    expect(generate(dir, "1.0").stderr).toMatch(/not a SemVer version/);
+  });
+
+  it("refuses a formula with another version, a tampered checksum or an extra URL", () => {
+    const { dir } = sums();
+    const formula = generate(dir).stdout;
+    writeFileSync(join(dir, "wssp.rb"), formula);
+    expect(check(dir, "wssp.rb", "1.0.2").stderr).toMatch(/must declare version "1\.0\.2"/);
+    writeFileSync(join(dir, "tampered.rb"), formula.replace(/sha256 "[0-9a-f]/, 'sha256 "z'));
+    expect(check(dir, "tampered.rb").stderr).toMatch(/but sha256\.sum lists/);
+    writeFileSync(
+      join(dir, "extra.rb"),
+      formula.replace(
+        "  def install",
+        '  resource "x" do\n    url "https://evil.example/x"\n  end\n\n  def install',
+      ),
+    );
+    expect(check(dir, "extra.rb").stderr).toMatch(/exactly four archive URLs/);
+    writeFileSync(join(dir, "empty.rb"), "");
+    expect(check(dir, "empty.rb").stderr).toMatch(/missing or empty/);
+  });
+
+  it.skipIf(has("ruby"))("requires ruby when REQUIRE_RUBY=1", () => {
+    const { dir } = sums();
+    writeFileSync(join(dir, "wssp.rb"), generate(dir).stdout);
+    const out = spawnSync("sh", [checker, join(dir, "wssp.rb"), join(dir, "sha256.sum"), VERSION], {
+      encoding: "utf8",
+      env: { ...process.env, REQUIRE_RUBY: "1" },
+    });
+    expect(out.status).not.toBe(0);
+    expect(out.stderr).toMatch(/ruby is needed/);
   });
 });
 
@@ -1159,13 +1507,17 @@ describe("cargo-dist install in the release workflow", () => {
       expect(script).toContain(flag);
     }
     const pins = [...script.matchAll(/^\s+sha256=([0-9a-f]{64})$/gm)].map((m) => m[1]);
-    expect(pins).toHaveLength(2);
-    expect(new Set(pins).size).toBe(2);
+    expect(pins).toHaveLength(4);
+    expect(new Set(pins).size).toBe(4);
     expect(script).toContain("target=x86_64-unknown-linux-gnu");
     expect(script).toContain("target=aarch64-unknown-linux-gnu");
+    // The macOS release runners (Apple Silicon) build the darwin archives with dist too.
+    expect(script).toContain("target=aarch64-apple-darwin");
+    // The Windows release runner (Git Bash) builds the Windows archive with dist.exe.
+    expect(script).toContain("target=x86_64-pc-windows-msvc");
   });
 
-  function install(arch: string, curlBody: string) {
+  function install(arch: string, curlBody: string, os = "Linux") {
     const dir = mkdtempSync(join(work, "dist-"));
     const stubs = join(dir, "stubs");
     const dest = join(dir, "bin");
@@ -1185,7 +1537,7 @@ while [ $# -gt 0 ]; do
 done
 ${curlBody}`,
     );
-    stub("uname", `case "$1" in -s) echo Linux ;; -m) echo '${arch}' ;; esac`);
+    stub("uname", `case "$1" in -s) echo '${os}' ;; -m) echo '${arch}' ;; esac`);
     const result = spawnSync("sh", [installer, dest], {
       encoding: "utf8",
       env: { HOME: dir, PATH: `${stubs}:/usr/bin:/bin` },
@@ -1199,16 +1551,19 @@ ${curlBody}`,
   }
 
   it.skipIf(!has("sha256sum"))("refuses an archive that does not match the pinned sha256", () => {
-    for (const [arch, target] of [
-      ["x86_64", "x86_64-unknown-linux-gnu"],
-      ["aarch64", "aarch64-unknown-linux-gnu"],
+    for (const [arch, target, os] of [
+      ["x86_64", "x86_64-unknown-linux-gnu", "Linux"],
+      ["aarch64", "aarch64-unknown-linux-gnu", "Linux"],
+      ["arm64", "aarch64-apple-darwin", "Darwin"],
+      ["x86_64", "x86_64-pc-windows-msvc", "MINGW64_NT-10.0-20348"],
     ] as const) {
-      const out = install(arch, `printf 'not cargo-dist' > "$dest"`);
+      const out = install(arch, `printf 'not cargo-dist' > "$dest"`, os);
       expect(out.status).not.toBe(0);
       expect(out.output).toMatch(/refusing to install it/);
       expect(out.installed).toBe(false);
+      const ext = target.includes("windows") ? "zip" : "tar.xz";
       expect(out.calls).toContain(
-        `https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-${target}.tar.xz`,
+        `https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-${target}.${ext}`,
       );
       expect(out.calls).toContain("--retry 5 --retry-all-errors --retry-delay 5");
     }
@@ -1224,5 +1579,9 @@ ${curlBody}`,
     expect(unknown.status).not.toBe(0);
     expect(unknown.output).toMatch(/No pinned cargo-dist 0\.34\.0 archive for Linux riscv64/);
     expect(unknown.calls).toBe("");
+
+    const intelMac = install("x86_64", "exit 0", "Darwin");
+    expect(intelMac.output).toMatch(/No pinned cargo-dist 0\.34\.0 archive for Darwin x86_64/);
+    expect(intelMac.calls).toBe("");
   });
 });

@@ -68,7 +68,7 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
-  # ── Tests (the CLI ships for Linux only) ────────────────────────────────────
+  # ── Tests (the full CLI, host included, ships for Linux) ─────────────────────
   test:
     name: test (${{ matrix.os }})
     if: github.event_name != 'schedule'
@@ -131,6 +131,31 @@ jobs:
             echo "release wssp references WSSP_TEST_SHARED_INCUS" >&2
             exit 1
           fi
+
+  # ── The user commands on macOS and Windows ──────────────────────────────────
+  # Those builds carry the user commands only (`wssp host` is compiled out and
+  # refuses), so only the `wssp` crate is linted and tested there; the host
+  # runtime is covered on Linux above.
+  test-user-cli:
+    name: test user CLI (${{ matrix.os }})
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: . -> target
+      - run: cargo clippy -p wssp --all-targets --locked -- -D warnings
+      - run: cargo clippy -p wssp --all-targets --no-default-features --locked -- -D warnings
+      - run: cargo test -p wssp --locked
 
   # ── Formatting ──────────────────────────────────────────────────────────────
   fmt:

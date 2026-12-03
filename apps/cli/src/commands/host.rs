@@ -1,6 +1,12 @@
 //! `wssp host …`: everything that makes this machine a wssp host — enrollment,
 //! the node daemon (`host run`) and the node-local settings and tools.
+//!
+//! Hosts are Linux-only in this version. On other platforms (macOS) `wssp
+//! host` is a stub that accepts any arguments and refuses with
+//! [`UNSUPPORTED_PLATFORM_MESSAGE`]; the host implementation is not compiled
+//! there.
 
+#[cfg(target_os = "linux")]
 use anyhow::Result;
 
 /// `about` for `wssp host` on a machine that is not enrolled.
@@ -12,6 +18,7 @@ pub const NOT_ENROLLED_AFTER_HELP: &str = "This machine is not an enrolled host,
 /// Error for a `wssp host` command that needs an enrollment (exit 6).
 pub const NOT_ENROLLED_HOST_MESSAGE: &str = "this device is not an enrolled host; run `wssp host enroll --slug <slug>` or `wssp host enroll --token-env <ENV>` (or pass `--host-token-env`)";
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// With `--help`: list every host subcommand, also on a machine that is not enrolled.
@@ -22,6 +29,7 @@ pub struct Args {
     pub command: HostCommand,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, clap::Subcommand)]
 pub enum HostCommand {
     /// Enroll this machine as a host: device login for a host slug, or a dashboard host token's environment variable.
@@ -62,6 +70,7 @@ pub enum HostCommand {
     Service(crate::commands::service::Args),
 }
 
+#[cfg(target_os = "linux")]
 impl HostCommand {
     /// Whether this command may run on a machine that is not an enrolled host.
     ///
@@ -109,6 +118,7 @@ impl HostCommand {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn run(args: &Args) -> Result<()> {
     match &args.command {
         HostCommand::Enroll(args) => crate::commands::enroll::run(args),
@@ -127,4 +137,34 @@ pub fn run(args: &Args) -> Result<()> {
         #[cfg(target_os = "linux")]
         HostCommand::Service(args) => crate::commands::service::run(args),
     }
+}
+
+/// `about` for `wssp host` where hosts are not supported (macOS).
+pub const ABOUT_UNSUPPORTED_PLATFORM: &str =
+    "Run this machine as a wssp host — Linux only in this version (Mac nodes are planned)";
+
+/// After-help of `wssp host --help` where hosts are not supported.
+pub const UNSUPPORTED_PLATFORM_AFTER_HELP: &str = "Host commands (enroll, run, guard, service, …) need Linux in this version; Mac nodes are planned. Hosts guide: https://github.com/FlyCockpit/ws-sandbox-proxy/blob/main/docs/guide/hosts.md";
+
+/// Error for every `wssp host …` command where hosts are not supported
+/// (exit 2, before any file, lock or network access).
+pub const UNSUPPORTED_PLATFORM_MESSAGE: &str = "`wssp host` is Linux-only in this version (Mac nodes are planned); run hosts on Linux. On this machine use the user commands: `wssp login`, `wssp sandbox`, `wssp template`, `wssp ssh`";
+
+/// `wssp host` on a platform without host support: takes any arguments
+/// (so every former host command reaches the one refusal) and refuses.
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, clap::Args)]
+#[command(after_help = UNSUPPORTED_PLATFORM_AFTER_HELP)]
+pub struct Args {
+    /// Ignored: every `wssp host` command refuses on this platform.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+    pub args: Vec<std::ffi::OsString>,
+}
+
+/// Refuse: hosts are Linux-only in this version.
+#[cfg(not(target_os = "linux"))]
+pub fn run(_args: &Args) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    Err(anyhow::Error::msg(UNSUPPORTED_PLATFORM_MESSAGE))
+        .context(crate::exit::CodedError::new(crate::exit::ExitCode::Usage))
 }

@@ -309,7 +309,10 @@ describe("production bearer application", () => {
     expect(text).not.toContain("evil.example");
     const ps1 = await app.request("/install.ps1");
     expect(ps1.status).toBe(200);
-    expect(await ps1.text()).toContain("Linux only");
+    const windows = await ps1.text();
+    expect(windows).toContain("$WsspOrigin = 'https://api.example'");
+    expect(windows).toContain("Get-FileHash -Algorithm SHA256");
+    expect(windows).not.toContain("evil.example");
     expect(state.render).not.toHaveBeenCalled();
     expect(state.getSession).not.toHaveBeenCalled();
   });

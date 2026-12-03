@@ -8,7 +8,7 @@
 //! and returns through the guard. Only SIGKILL can leave a raw terminal
 //! behind (`reset` repairs it).
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod imp {
     use std::sync::{Mutex, Once};
 
@@ -88,7 +88,7 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 mod imp {
     use anyhow::Result;
 

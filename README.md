@@ -126,22 +126,33 @@ every command and flag.
 
 #### Install the CLI
 
-The CLI and outbound node daemon are Linux-only. Each server serves an
-installer for the `wssp` release of its own version; run it on the spare Linux
-machine that will run your sandboxes (and on any Linux machine you use `wssp`
-from), as that machine's normal user:
+The full CLI and outbound node daemon run on Linux. User commands also run on
+macOS and Windows; hosts require Linux in this version.
+Mac nodes are planned for 1.1. Each server serves an installer for its own
+version. On Linux or macOS, run it as your normal user:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL --max-time 120 https://<your-server>/install.sh | sh
 ```
 
 It verifies the archive against the release's `sha256.sum` before installing
-`~/.local/bin/wssp`, then prints the next step. See the
-[CLI guide](docs/guide/cli.md#install).
+`~/.local/bin/wssp`. Or install with Homebrew on macOS or Linux:
+
+```sh
+brew install flycockpit/tap/wssp
+```
+
+On Windows, use PowerShell:
+
+```powershell
+irm https://<your-server>/install.ps1 | iex
+```
+
+See the [CLI guide](docs/guide/cli.md#install).
 
 Releases are cut from the default branch with the root `Release` workflow.
 A release publishes the app and worker images to GHCR and the
-`wssp` CLI archives for the two Linux targets and their `sha256.sum` to the
+`wssp` CLI archives for Linux, macOS and Windows and their `sha256.sum` to the
 GitHub Release, with signed build provenance for all of them.
 
 #### Verify a release

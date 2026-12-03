@@ -333,6 +333,20 @@ mod tests {
     use super::*;
     use crate::connect_client::wire::WireError;
 
+    /// An executable test script; on Linux through the relay's helper,
+    /// which avoids `ETXTBSY` from a concurrently forked writer fd.
+    #[cfg(unix)]
+    fn install_executable(path: &std::path::Path, contents: &str, mode: u32) {
+        #[cfg(target_os = "linux")]
+        crate::sandbox_relay::test_support::install_executable(path, contents, mode);
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(path, contents).expect("write executable");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        }
+    }
+
     /// A small deterministic generator: the mapping is checked over many
     /// inputs without a property-test crate.
     struct Gen(u64);
@@ -408,14 +422,11 @@ mod tests {
     /// byte: the real wrapper runs a stand-in "guest shell" that prints its
     /// argv, NUL-separated.
     #[test]
+    #[cfg(unix)]
     fn the_command_reaches_the_guest_shell_as_one_untouched_argument() {
         let dir = tempfile::tempdir().unwrap();
         let shell = dir.path().join("shell");
-        crate::sandbox_relay::test_support::install_executable(
-            &shell,
-            "#!/bin/sh\nprintf '%s\\0' \"$@\"\n",
-            0o755,
-        );
+        install_executable(&shell, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n", 0o755);
         let mut generator = Gen(0x5eed_1234_abcd_0001);
         let mut checked = 0;
         for round in 0..96 {
@@ -454,14 +465,11 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_sftp_probe_runs_the_first_server_or_names_the_package() {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("sftp-server");
-        crate::sandbox_relay::test_support::install_executable(
-            &fake,
-            "#!/bin/sh\necho fake-sftp\n",
-            0o755,
-        );
+        install_executable(&fake, "#!/bin/sh\necho fake-sftp\n", 0o755);
         let fake = fake.to_str().unwrap().to_owned();
         let run = |paths: &[&str]| {
             let argv = sftp_argv(paths);

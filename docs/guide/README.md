@@ -67,9 +67,9 @@ These are deliberate, current limits, not hidden features:
 - **No memory pause.** Stop shuts the VM down; a cold reconnect boots it again.
 - **No guest port URLs, volumes, file watches or host-directory mounts.**
   Guest paths are the VM's own filesystem.
-- **Linux-only CLI and hosts.** Run the outbound `wssp host run` daemon on a
-  spare Linux machine with Incus and KVM. macOS and Windows are not supported
-  CLI platforms.
+- **Linux-only hosts.** Run the outbound `wssp host run` daemon on a spare
+  Linux machine with Incus and KVM. The CLI's user commands also run on macOS
+  and Windows; Mac nodes are planned for 1.1.
 - **One server replica.** Host relay sessions, in-process credential
   revocation and the transfer spool assume a single control-plane server process (a dedicated worker container is
   optional).
