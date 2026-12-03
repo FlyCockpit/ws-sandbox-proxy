@@ -802,10 +802,12 @@ jobs:
             sh ../../scripts/release/smoke-user-cli.sh "$binary"
           done
 
+      # PowerShell, not Git Bash: the real-ssh tests must find Windows' own OpenSSH
+      # (System32), not Git's MSYS ssh, which reads `C:/…` paths as relative.
       - name: Test the CLI on Windows
         if: runner.os == 'Windows'
-        shell: bash
-        run: cargo test -p wssp --locked
+        shell: pwsh
+        run: cargo test -p wssp --locked --no-fail-fast
 
       - id: cargo-dist
         name: Post-build

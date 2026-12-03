@@ -1948,7 +1948,10 @@ Host *.wssp \"!*'*\" \"!*\\*\"
             if target == "config.d/wssp" {
                 std::fs::create_dir(homes.ssh().join("config.d")).unwrap();
             }
-            let path = homes.ssh().join(target);
+            // Component by component: Windows names `config.d\wssp`, never a mixed `/`.
+            let path = target
+                .split('/')
+                .fold(homes.ssh(), |path, part| path.join(part));
             std::fs::write(&path, format!("{MANAGED_HEADER}\nHost work\n")).unwrap();
             let permissions = std::fs::metadata(&path).unwrap().permissions();
             let mut readonly = permissions.clone();
@@ -1967,7 +1970,10 @@ Host *.wssp \"!*'*\" \"!*\\*\"
             if target == "config.d/wssp" {
                 std::fs::create_dir(homes.ssh().join("config.d")).unwrap();
             }
-            let path = homes.ssh().join(target);
+            // Component by component: Windows names `config.d\wssp`, never a mixed `/`.
+            let path = target
+                .split('/')
+                .fold(homes.ssh(), |path, part| path.join(part));
             std::fs::write(&path, format!("{MANAGED_HEADER}\nHost work\n")).unwrap();
             let status = match std::process::Command::new("attrib")
                 .arg("+h")
@@ -1997,7 +2003,10 @@ Host *.wssp \"!*'*\" \"!*\\*\"
             let managed = homes.ssh().join("config.d/wssp");
             std::fs::write(&config, "Host work\n").unwrap();
             std::fs::write(&managed, format!("{MANAGED_HEADER}\nHost old.wssp\n")).unwrap();
-            let path = homes.ssh().join(target);
+            // Component by component: Windows names `config.d\wssp`, never a mixed `/`.
+            let path = target
+                .split('/')
+                .fold(homes.ssh(), |path, part| path.join(part));
             let bytes = std::fs::read(&path).unwrap();
             let permissions = std::fs::metadata(&path).unwrap().permissions();
             let error = homes
@@ -2056,7 +2065,10 @@ Host *.wssp \"!*'*\" \"!*\\*\"
             std::fs::create_dir(homes.ssh().join("config.d")).unwrap();
             std::fs::write(homes.ssh().join("config.d/wssp"), BLOCK).unwrap();
             std::fs::write(homes.ssh().join("config"), "Host work\n").unwrap();
-            let path = homes.ssh().join(target);
+            // Component by component: Windows names `config.d\wssp`, never a mixed `/`.
+            let path = target
+                .split('/')
+                .fold(homes.ssh(), |path, part| path.join(part));
             let old = format!("{MANAGED_HEADER}\nHost old.wssp\n");
             std::fs::write(&path, &old).unwrap();
             let newcomer = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -2104,7 +2116,10 @@ Host *.wssp \"!*'*\" \"!*\\*\"
             std::fs::create_dir(homes.ssh().join("config.d")).unwrap();
             std::fs::write(homes.ssh().join("config.d/wssp"), BLOCK).unwrap();
             std::fs::write(homes.ssh().join("config"), "Host work\n").unwrap();
-            let path = homes.ssh().join(target);
+            // Component by component: Windows names `config.d\wssp`, never a mixed `/`.
+            let path = target
+                .split('/')
+                .fold(homes.ssh(), |path, part| path.join(part));
             std::fs::write(&path, format!("{MANAGED_HEADER}\nHost old.wssp\n")).unwrap();
             let raced = path.clone();
             on_before_rename(move |path| {
@@ -2173,7 +2188,10 @@ Host *.wssp \"!*'*\" \"!*\\*\"
             std::fs::create_dir(homes.ssh().join("config.d")).unwrap();
             std::fs::write(homes.ssh().join("config.d/wssp"), BLOCK).unwrap();
             std::fs::write(homes.ssh().join("config"), "Host work\n").unwrap();
-            let path = homes.ssh().join(target);
+            // Component by component: Windows names `config.d\wssp`, never a mixed `/`.
+            let path = target
+                .split('/')
+                .fold(homes.ssh(), |path, part| path.join(part));
             let old = format!("{MANAGED_HEADER}\nHost old.wssp\n");
             std::fs::write(&path, &old).unwrap();
             let raced = path.clone();
@@ -2204,7 +2222,10 @@ Host *.wssp \"!*'*\" \"!*\\*\"
             std::fs::create_dir(homes.ssh().join("config.d")).unwrap();
             std::fs::write(homes.ssh().join("config.d/wssp"), BLOCK).unwrap();
             std::fs::write(homes.ssh().join("config"), "Host work\n").unwrap();
-            let path = homes.ssh().join(target);
+            // Component by component: Windows names `config.d\wssp`, never a mixed `/`.
+            let path = target
+                .split('/')
+                .fold(homes.ssh(), |path, part| path.join(part));
             let old = format!("{MANAGED_HEADER}\nHost old.wssp\n");
             std::fs::write(&path, &old).unwrap();
             let raced = path.clone();

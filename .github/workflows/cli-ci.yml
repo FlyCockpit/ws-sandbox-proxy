@@ -155,7 +155,8 @@ jobs:
           workspaces: . -> target
       - run: cargo clippy -p wssp --all-targets --locked -- -D warnings
       - run: cargo clippy -p wssp --all-targets --no-default-features --locked -- -D warnings
-      - run: cargo test -p wssp --locked
+      # Every test binary reports, also after a failing one.
+      - run: cargo test -p wssp --locked --no-fail-fast
 
   # ── Formatting ──────────────────────────────────────────────────────────────
   fmt:
