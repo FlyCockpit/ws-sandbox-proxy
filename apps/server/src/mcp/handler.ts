@@ -5,6 +5,7 @@ import {
   McpServer,
 } from "@modelcontextprotocol/server";
 import type { ServicePrincipal } from "@wssp/api/lib/sdk-key-access";
+import { SERVER_VERSION } from "../version.js";
 import { registerMcpTools } from "./tools.js";
 
 export const MCP_TRANSPORT_OPTIONS = {
@@ -79,7 +80,7 @@ export function createMcpTransport(options?: { keepAliveMs?: number }): McpHttpH
       if (!principal || principal.credentialKind === "API" || ctx.requestInfo?.signal?.aborted)
         throw new Error("MCP principal unavailable");
       const server = new McpServer(
-        { name: "wssp", version: "1.0.0" },
+        { name: "wssp", version: SERVER_VERSION },
         { capabilities: { tools: { listChanged: false } } },
       );
       registerMcpTools(server, principal, ctx.requestInfo?.signal);

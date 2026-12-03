@@ -18,6 +18,7 @@ vi.mock("../mcp-rate-limit.js", () => ({
 }));
 vi.mock("@wssp/env/server", () => ({ env: { CAPACITY_RETRY_AFTER_SECONDS: 5 } }));
 
+import { SERVER_VERSION } from "../version.js";
 import { createMcpTransport, MCP_TRANSPORT_OPTIONS } from "./handler";
 
 beforeEach(() => {
@@ -184,7 +185,7 @@ it("serves stateless 2025-06-18 initialize, initialized notification, tools/list
         id: 1,
         result: expect.objectContaining({
           protocolVersion: "2025-06-18",
-          serverInfo: { name: "wssp", version: "1.0.0" },
+          serverInfo: { name: "wssp", version: SERVER_VERSION },
         }),
       }),
     ]);
