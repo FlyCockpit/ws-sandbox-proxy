@@ -5,8 +5,9 @@ follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Reporting security issues
 
-Report vulnerabilities privately using [SECURITY.md](SECURITY.md); do not open
-public issues or pull requests containing security details.
+Report vulnerabilities privately through GitHub private vulnerability reporting
+or by email to security@flycockpit.app (see [SECURITY.md](SECURITY.md)); do not
+open public issues or pull requests containing security details.
 
 ## Licensing and the Developer Certificate of Origin
 

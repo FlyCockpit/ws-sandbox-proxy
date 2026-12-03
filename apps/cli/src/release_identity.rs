@@ -6,6 +6,7 @@ const CANONICAL_REPO: &str = "https://github.com/FlyCockpit/ws-sandbox-proxy";
 const CANONICAL_REPO_GIT: &str = "https://github.com/FlyCockpit/ws-sandbox-proxy.git";
 const GHCR_IMAGE: &str = "ghcr.io/flycockpit/ws-sandbox-proxy";
 const ADVISORY_URL: &str = "https://github.com/FlyCockpit/ws-sandbox-proxy/security/advisories/new";
+const SECURITY_EMAIL: &str = "security@flycockpit.app";
 /// The install command the docs give: the user's own server's installer.
 const SERVER_INSTALLER: &str = "/install.sh | sh";
 /// cargo-dist's installer, which the release no longer ships.
@@ -151,8 +152,10 @@ fn security_advisories_use_canonical_repo() {
     let cli_security = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/SECURITY.md"));
     let root_security = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../SECURITY.md"));
 
-    assert!(cli_security.contains(ADVISORY_URL));
-    assert!(root_security.contains(ADVISORY_URL));
+    for text in [cli_security, root_security] {
+        assert!(text.contains(ADVISORY_URL));
+        assert!(text.contains(SECURITY_EMAIL));
+    }
 }
 
 #[test]

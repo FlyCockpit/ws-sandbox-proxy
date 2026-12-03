@@ -6,6 +6,7 @@ Please report security vulnerabilities privately, not via public issues:
 
 - Preferred: open a private advisory on the repository's
   [Security tab](https://github.com/FlyCockpit/ws-sandbox-proxy/security/advisories/new).
+- Or email security@flycockpit.app.
 
 We aim to acknowledge reports within 72 hours.
 

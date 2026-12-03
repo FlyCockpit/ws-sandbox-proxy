@@ -374,7 +374,7 @@ Issues and pull requests are welcome. Run the checks under [Development](#develo
 
 ## Security
 
-Please report vulnerabilities privately. See [SECURITY.md](SECURITY.md).
+Please report vulnerabilities privately through [GitHub private vulnerability reporting](https://github.com/FlyCockpit/ws-sandbox-proxy/security/advisories/new) or by email to security@flycockpit.app. See [SECURITY.md](SECURITY.md).
 
 ## License
 

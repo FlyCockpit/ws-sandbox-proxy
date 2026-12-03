@@ -4,8 +4,8 @@
 
 Please report security issues privately via GitHub's
 [private vulnerability reporting](https://github.com/FlyCockpit/ws-sandbox-proxy/security/advisories/new)
-rather than opening a public issue. We'll acknowledge and work with you on a
-fix and disclosure timeline.
+or by email to security@flycockpit.app, rather than opening a public issue.
+We'll acknowledge and work with you on a fix and disclosure timeline.
 
 ## What ships by default
 
