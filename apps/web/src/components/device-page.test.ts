@@ -1,11 +1,10 @@
-import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { type ChildProcess, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { build } from "vite";
-import { it } from "vitest";
+import { beforeAll, expect, it } from "vitest";
 
 /** Uses installed Chrome/Chromium (including Playwright's existing cache), never downloads. */
 function chromium() {
@@ -25,15 +24,213 @@ function chromium() {
   if (!found) throw new Error("DevicePage DOM test requires an installed Chrome/Chromium browser.");
   return found;
 }
+
+/** How one Chromium process ended. */
+interface ChromiumRun {
+  stdout: string;
+  stderr: string;
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  ms: number;
+  error?: Error;
+}
+
+/**
+ * Wall-clock budget of one warm launch. A warm `--dump-dom` of one mode takes
+ * about 2 s on a 4-vCPU CI runner and under 1 s locally.
+ */
+const LAUNCH_TIMEOUT_MS = 20_000;
+/**
+ * Budget of the single warm-up launch. Chrome's first start on a fresh VM reads
+ * about 370 MB of its install from a cold disk and builds the user font cache:
+ * 3 s on a fast disk, 46 s at 8 MB/s. That one-time cost is paid here, once,
+ * instead of inside the first modes' 20 s budgets.
+ */
+const WARM_UP_TIMEOUT_MS = 90_000;
+/**
+ * At most two Chromium processes at once. Full Chrome is several processes;
+ * five warm launches at once on a 4-vCPU runner that is also running the rest
+ * of `pnpm test` took up to 6 s each, two at once about 3 s.
+ */
+const CHROMIUM_SLOTS = 2;
+/** After a timeout, SIGTERM; if Chromium is still alive this much later, SIGKILL. */
+const KILL_GRACE_MS = 5_000;
+/** How long to wait for the output pipes to close after the browser process exited. */
+const PIPE_DRAIN_MS = 5_000;
+
+/**
+ * Whether any process is still in process group `pgid` (Linux /proc). While one
+ * is, the id cannot be reused, so signalling the group reaches only it.
+ */
+function groupHasMembers(pgid: number): boolean {
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+      // After "pid (comm) ": state, ppid, pgrp, ...
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      if (Number(fields[2]) === pgid) return true;
+    } catch {
+      // The process exited while we looked.
+    }
+  }
+  return false;
+}
+
+/**
+ * Runs Chromium once and reports how it ended; never rejects, a spawn failure
+ * is reported in `error`. A timeout is reported as such: Chrome exits 0 on
+ * SIGTERM once it is up, so an exit code alone cannot tell a killed run from a
+ * finished one.
+ */
+function runChromium(args: string[], timeoutMs: number): Promise<ChromiumRun> {
+  const start = Date.now();
+  return new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let error: Error | undefined;
+    let settled = false;
+    let exited = false;
+    const timers: NodeJS.Timeout[] = [];
+    let child: ChildProcess;
+    try {
+      // Detached: the browser and its helper processes get their own process
+      // group, so a timeout can stop all of them.
+      child = spawn(chromium(), args, { detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (spawnError) {
+      error = spawnError instanceof Error ? spawnError : new Error(String(spawnError));
+      resolve({
+        stdout,
+        stderr,
+        code: null,
+        signal: null,
+        timedOut,
+        ms: Date.now() - start,
+        error,
+      });
+      return;
+    }
+    // The group id is the browser's pid. Until the browser is reaped, or while
+    // a helper is still in the group, that id cannot be reused, so the signal
+    // cannot reach another group.
+    const killGroup = (signal: NodeJS.Signals) => {
+      if (child.pid === undefined || (exited && !groupHasMembers(child.pid))) return;
+      try {
+        process.kill(-child.pid, signal);
+      } catch {
+        // The whole group has already exited.
+      }
+    };
+    const finish = (code: number | null, signal: NodeJS.Signals | null, drained: boolean) => {
+      if (settled) return;
+      settled = true;
+      for (const timer of timers) clearTimeout(timer);
+      // A timed-out run, or a helper that outlived the browser and still holds
+      // the pipes: stop what is left of the group and stop reading.
+      if (timedOut || !drained) killGroup("SIGKILL");
+      if (!drained) {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }
+      resolve({ stdout, stderr, code, signal, timedOut, ms: Date.now() - start, error });
+    };
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    timers.push(
+      setTimeout(() => {
+        timedOut = true;
+        killGroup("SIGTERM");
+        timers.push(setTimeout(() => killGroup("SIGKILL"), KILL_GRACE_MS));
+      }, timeoutMs),
+    );
+    // "close" follows every "error", a failed spawn included.
+    child.on("error", (spawnError) => {
+      error = spawnError;
+    });
+    // A helper process that outlives the browser can hold the pipes open and
+    // delay "close"; after "exit", wait for the output a bounded time.
+    child.on("exit", (code, signal) => {
+      exited = true;
+      timers.push(setTimeout(() => finish(code, signal, false), PIPE_DRAIN_MS));
+    });
+    child.on("close", (code, signal) => finish(code, signal, true));
+  });
+}
+
+/** Everything a failed assertion needs: how Chromium ended and what it printed. */
+function describeRun(run: ChromiumRun): string {
+  const ending = run.timedOut
+    ? `timed out after ${run.ms} ms (killed; exit code ${run.code}, signal ${run.signal})`
+    : `exited after ${run.ms} ms with code ${run.code}, signal ${run.signal}`;
+  return [
+    `Chromium ${ending}${run.error ? `; process error: ${run.error.message}` : ""}`,
+    `stdout (${run.stdout.length} chars, last 2000): ${run.stdout.slice(-2000)}`,
+    `stderr (${run.stderr.length} chars, last 4000): ${run.stderr.slice(-4000)}`,
+  ].join("\n");
+}
+
+/** Hands out CHROMIUM_SLOTS slots in FIFO order. */
+const waiting: Array<() => void> = [];
+let freeSlots = CHROMIUM_SLOTS;
+async function withChromiumSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (freeSlots > 0) freeSlots--;
+  else await new Promise<void>((resolve) => waiting.push(resolve));
+  try {
+    return await task();
+  } finally {
+    const next = waiting.shift();
+    if (next) next();
+    else freeSlots++;
+  }
+}
+
+function chromiumArgs(directory: string, html: string): string[] {
+  return [
+    "--headless",
+    "--no-sandbox",
+    "--disable-gpu",
+    "--disable-background-networking",
+    "--disable-dev-shm-usage",
+    `--user-data-dir=${join(directory, "profile")}`,
+    "--virtual-time-budget=5000",
+    "--dump-dom",
+    `file://${html}`,
+  ];
+}
+
 /**
  * The bundle is the same for every mode (the mode is set in the page), so it is
- * built once and shared by every case.
+ * built once, before any case starts, and shared by every case.
  */
-let deviceBundle: Promise<string> | undefined;
-function deviceBundleCode(): Promise<string> {
-  deviceBundle ??= buildDeviceBundle();
-  return deviceBundle;
-}
+let deviceBundle = "";
+
+beforeAll(async () => {
+  deviceBundle = await buildDeviceBundle();
+  // Warm-up: one launch, alone, pays Chrome's one-time cold start (see
+  // WARM_UP_TIMEOUT_MS). Its page runs a script that changes the DOM, so the
+  // browser, renderer, V8 and font files are read before the cases start.
+  const directory = mkdtempSync(join(tmpdir(), "wssp-device-dom-warm-"));
+  try {
+    const html = join(directory, "index.html");
+    // The marker is assembled by the script, so it is in the dump only if the script ran.
+    writeFileSync(
+      html,
+      '<html><body><p id="out">warming</p><script>document.getElementById("out").textContent = ["DEVICE", "DOM", "WARM"].join("_");</script></body></html>',
+    );
+    const run = await runChromium(chromiumArgs(directory, html), WARM_UP_TIMEOUT_MS);
+    expect(run.timedOut, describeRun(run)).toBe(false);
+    expect(run.code, describeRun(run)).toBe(0);
+    expect(run.stdout, describeRun(run)).toContain('<p id="out">DEVICE_DOM_WARM</p>');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, WARM_UP_TIMEOUT_MS + 60_000);
 
 async function buildDeviceBundle(): Promise<string> {
   const stubs: Record<string, string> = {
@@ -85,7 +282,8 @@ async function buildDeviceBundle(): Promise<string> {
     .join("\n");
 }
 
-// Each case has its own temp directory and Chrome profile, so cases run concurrently.
+// Each case has its own temp directory and Chrome profile, so cases run
+// concurrently; withChromiumSlot caps how many Chromium processes run at once.
 it.concurrent.for([
   "empty",
   "create",
@@ -104,32 +302,23 @@ it.concurrent.for([
   "user-invalid",
   "user-deny",
   "user-refetch-error",
-])("DevicePage DOM: %s", { timeout: 30_000 }, async (mode, { expect }) => {
+  // The vitest timeout also covers waiting for a Chromium slot; each launch has
+  // its own LAUNCH_TIMEOUT_MS.
+])("DevicePage DOM: %s", { timeout: 120_000 }, async (mode, { expect }) => {
   const directory = mkdtempSync(join(tmpdir(), "wssp-device-dom-"));
   try {
-    const code = await deviceBundleCode();
     const html = join(directory, "index.html");
     writeFileSync(
       html,
-      `<html><body><script>globalThis.deviceTestMode = ${JSON.stringify(mode)};${code.replaceAll("</script", "<\\/script")}</script></body></html>`,
+      `<html><body><script>globalThis.deviceTestMode = ${JSON.stringify(mode)};${deviceBundle.replaceAll("</script", "<\\/script")}</script></body></html>`,
     );
-    const { stdout } = await promisify(execFile)(
-      chromium(),
-      [
-        "--headless",
-        "--no-sandbox",
-        "--disable-gpu",
-        "--disable-background-networking",
-        "--disable-dev-shm-usage",
-        `--user-data-dir=${join(directory, "profile")}`,
-        "--virtual-time-budget=5000",
-        "--dump-dom",
-        `file://${html}`,
-      ],
-      { timeout: 20_000, maxBuffer: 5_000_000 },
+    const run = await withChromiumSlot(() =>
+      runChromium(chromiumArgs(directory, html), LAUNCH_TIMEOUT_MS),
     );
-    expect(stdout).toContain(`DEVICE_DOM_PASS:${mode}`);
-    expect(stdout).not.toContain("DEVICE_DOM_FAIL:");
+    expect(run.timedOut, describeRun(run)).toBe(false);
+    expect(run.code, describeRun(run)).toBe(0);
+    expect(run.stdout, describeRun(run)).toContain(`DEVICE_DOM_PASS:${mode}`);
+    expect(run.stdout, describeRun(run)).not.toContain("DEVICE_DOM_FAIL:");
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
