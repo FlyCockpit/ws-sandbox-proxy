@@ -132,7 +132,7 @@
   },
   "devDependencies": {
     "@babel/parser": "catalog:",
-    "@biomejs/biome": "^2.6.6",
+    "@biomejs/biome": "^2.6.9",
     "@inquirer/prompts": "^8.7.5",
     "@shadcn/lint": "0.2.5",
     "@types/node": "catalog:",
