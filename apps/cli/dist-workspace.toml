@@ -18,10 +18,10 @@ installers = ["powershell"]
 # workspace root, crates/ or third_party/, so it cannot build. The tag's own
 # "Source code" archive on the GitHub Release is the full repository.
 source-tarball = false
-# Ship notices for the statically linked libc and other bundled dependencies,
+# Ship notices for the statically linked libc, AWS-LC, and other bundled dependencies,
 # and the full Apache-2.0 text the (modified) russh notice refers to.
 # apps/cli/tests/dist_notices.rs checks that every file named here exists.
-include = ["../../THIRD-PARTY-LICENSES.md", "../../licenses/Apache-2.0.txt"]
+include = ["../../THIRD-PARTY-LICENSES.md", "../../licenses/Apache-2.0.txt", "../../licenses/AWS-LC-LICENSE.txt"]
 # Target platforms to build apps for (Rust target-triple syntax). Linux gets the
 # full CLI and node daemon; macOS and Windows the user commands (`wssp host`
 # refuses there). The Homebrew formula (scripts/release/homebrew-formula.sh)

@@ -1230,7 +1230,7 @@ fn idle_service(runtime: &FakeRuntime, dir: &Path, base: &str, idle: Duration) -
             builder: true,
             accept_foreign_builds: false,
         },
-        crate::tls::Trust::http_agent_from(None, upstream_agent_config(), idle),
+        crate::tls::Trust::http_agent_from(None, upstream_agent_config(), idle).unwrap(),
         base,
         "wssp_host_test-secret",
     )

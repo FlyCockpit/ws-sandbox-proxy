@@ -557,14 +557,12 @@ impl TlsConnector {
     }
 }
 
-/// The daemon's default upstream trust: the webpki roots only.
+/// The daemon's default upstream trust: the webpki roots only, backed by the
+/// verified process-wide `aws-lc-rs` `prefer-post-quantum` provider.
 pub fn webpki_client_config() -> Option<rustls::ClientConfig> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
+    crate::tls::default_client_config()
         .ok()
-        .map(|b| b.with_root_certificates(roots).with_no_client_auth())
+        .map(|config| (*config).clone())
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, UpstreamError> {

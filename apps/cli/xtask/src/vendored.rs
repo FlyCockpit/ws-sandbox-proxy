@@ -433,7 +433,14 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn download(url: &str, limit: u64) -> Result<Vec<u8>> {
-    let mut response = ureq::get(url)
+    download_with_config(url, limit, ureq::Agent::config_builder().build())
+}
+
+fn download_with_config(url: &str, limit: u64, config: ureq::config::Config) -> Result<Vec<u8>> {
+    crate::install_crypto_provider()?;
+    let agent: ureq::Agent = config.into();
+    let mut response = agent
+        .get(url)
         .call()
         .with_context(|| format!("downloading {url}"))?;
     response
@@ -2469,5 +2476,124 @@ mod tests {
         assert!(format!("{error:#}").contains("already exists"), "{error:#}");
         assert_eq!(read_tree(&root).unwrap(), after);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn xtask_download_offers_x25519mlkem768_first_and_installs_provider() {
+        use std::io::Read as _;
+        use std::net::{Shutdown, TcpListener};
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut tcp = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out waiting for xtask client"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            };
+            tcp.set_nonblocking(false).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut wire = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while Instant::now() < deadline {
+                match tcp.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        wire.extend_from_slice(&chunk[..n]);
+                        if wire.len() >= 5 {
+                            let rec_len = u16::from_be_bytes([wire[3], wire[4]]) as usize;
+                            if wire.len() >= 5 + rec_len && wire[0] == 22 {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = tcp.shutdown(Shutdown::Write);
+            let _ = tcp.set_read_timeout(Some(Duration::from_millis(200)));
+            while let Ok(n) = tcp.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+            }
+            wire
+        });
+
+        let config = ureq::Agent::config_builder()
+            .proxy(None)
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build();
+        let _ = download_with_config(
+            &format!("https://127.0.0.1:{port}/test.crate"),
+            1024,
+            config,
+        );
+
+        let wire = server.join().unwrap();
+        assert!(
+            wire.len() > 5 && wire[0] == 22,
+            "expected TLS Handshake record"
+        );
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("xtask download must install default rustls provider");
+        assert!(!provider.fips());
+        assert_eq!(
+            provider.kx_groups.first().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+
+        // Parse ClientHello supported_groups (0x000a) and key_share (0x0033).
+        let rec_len = u16::from_be_bytes([wire[3], wire[4]]) as usize;
+        let hs = &wire[5..5 + rec_len];
+        assert_eq!(hs[0], 1, "expected ClientHello");
+        let mut p = 4 + 2 + 32; // header + legacy_version + random
+        let sid_len = hs[p] as usize;
+        p += 1 + sid_len;
+        let cs_len = u16::from_be_bytes([hs[p], hs[p + 1]]) as usize;
+        p += 2 + cs_len;
+        let comp_len = hs[p] as usize;
+        p += 1 + comp_len;
+        let ext_total = u16::from_be_bytes([hs[p], hs[p + 1]]) as usize;
+        p += 2;
+        let exts = &hs[p..p + ext_total];
+        let mut ep = 0usize;
+        let mut groups = Vec::new();
+        let mut shares = Vec::new();
+        while ep < exts.len() {
+            let ext_type = u16::from_be_bytes([exts[ep], exts[ep + 1]]);
+            let ext_len = u16::from_be_bytes([exts[ep + 2], exts[ep + 3]]) as usize;
+            let data = &exts[ep + 4..ep + 4 + ext_len];
+            ep += 4 + ext_len;
+            if ext_type == 0x000a {
+                let len = u16::from_be_bytes([data[0], data[1]]) as usize;
+                for pair in data[2..2 + len].as_chunks::<2>().0 {
+                    groups.push(u16::from_be_bytes(*pair));
+                }
+            } else if ext_type == 0x0033 {
+                let len = u16::from_be_bytes([data[0], data[1]]) as usize;
+                let mut kp = 2;
+                while kp < 2 + len {
+                    let g = u16::from_be_bytes([data[kp], data[kp + 1]]);
+                    let klen = u16::from_be_bytes([data[kp + 2], data[kp + 3]]) as usize;
+                    shares.push((g, klen));
+                    kp += 4 + klen;
+                }
+            }
+        }
+        assert_eq!(groups, vec![0x11ec, 0x001d, 0x0017, 0x0018]);
+        assert_eq!(shares[0], (0x11ec, 1216));
+        assert_eq!(shares[1], (0x001d, 32));
     }
 }

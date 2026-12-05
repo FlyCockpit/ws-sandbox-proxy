@@ -341,7 +341,7 @@ impl Client {
         &self.origin
     }
 
-    fn agent(&self, timeout: Duration) -> ureq::Agent {
+    fn agent(&self, timeout: Duration) -> Result<ureq::Agent> {
         let mut builder = ureq::Agent::config_builder()
             .max_redirects(0)
             .http_status_as_error(false)
@@ -351,7 +351,7 @@ impl Client {
         if self.direct {
             builder = builder.proxy(None);
         }
-        self.trust.http_agent(builder.build())
+        Ok(self.trust.http_agent(builder.build())?)
     }
 
     fn url(&self, path: &str, query: &[(&str, String)]) -> Result<url::Url> {
@@ -410,7 +410,7 @@ impl Client {
         };
         let request = request.body(payload).context("building the request")?;
         let mut response = self
-            .agent(timeout)
+            .agent(timeout)?
             .run(request)
             .map_err(|error| crate::tls::control_plane_error(&self.origin, error))
             .with_context(|| format!("request to `{}` failed", self.origin))?;

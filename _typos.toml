@@ -9,6 +9,7 @@ extend-exclude = [
   "third_party/**",
   # Upstream license and copyright notices, kept verbatim (names, typos and all).
   "THIRD-PARTY-LICENSES.md",
+  "licenses/AWS-LC-LICENSE.txt",
   "**/*.gen.*", "**/generated/**", "**/.env.example", "pnpm-lock.yaml", "Cargo.lock",
   "CLAUDE.md", ".cursorrules", ".github/copilot-instructions.md",
   "**/*.png", "**/*.ico", "**/*.svg", "**/*.woff*", "**/*.webp",

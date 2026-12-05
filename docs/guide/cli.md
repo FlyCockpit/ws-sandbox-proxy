@@ -70,7 +70,7 @@ build provenance proves GitHub Actions built it from this repository. Check it
 with the GitHub CLI:
 `gh attestation verify wssp-x86_64-unknown-linux-musl.tar.xz --repo FlyCockpit/ws-sandbox-proxy`.
 
-From a checkout (Rust 1.99+): `cargo install --path apps/cli --bin wssp`.
+From a checkout (Rust 1.99+ and a C compiler — `gcc`/`clang` on Linux, Xcode Command Line Tools on macOS, or MSVC Build Tools on Windows; `aws-lc-rs` uses prebuilt NASM objects on Windows x64, and `.cargo/config.toml` pins `AWS_LC_SYS_USE_SYSTEM=0` so AWS-LC builds statically): `cargo install --path apps/cli --locked --bin wssp`.
 
 ## Host updates
 

@@ -4,6 +4,10 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+### Security
+
+- Prefer hybrid post-quantum key exchange (X25519MLKEM768) for TLS in the `wssp` CLI and node daemon (`rustls` non-FIPS `aws-lc-rs` provider with `prefer-post-quantum`, retaining classical fallback and TLS 1.2/1.3).
+
 ### Added
 
 - Dashboard host updates with dead-man rollback. See docs/guide/hosts.md#dashboard-updates.

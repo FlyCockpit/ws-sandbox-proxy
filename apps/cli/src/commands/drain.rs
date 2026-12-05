@@ -62,7 +62,7 @@ pub fn run(args: &Args, draining: bool) -> Result<()> {
     if direct_loopback_cleartext(&resolved.server_url)? {
         builder = builder.proxy(None);
     }
-    let agent = trust.http_agent(builder.build());
+    let agent = trust.http_agent(builder.build())?;
     let mut response = agent
         .post(url.as_str())
         .header("Authorization", format!("Bearer {}", resolved.secret))

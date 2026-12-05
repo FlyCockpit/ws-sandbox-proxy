@@ -1663,17 +1663,16 @@ fn trickling_tls_server(handshake: bool) -> SocketAddr {
         let (mut sock, _) = listener.accept().unwrap();
         let record: u8 = if handshake {
             let certs = &*TEST_CERTIFICATES;
-            let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![rustls::pki_types::CertificateDer::from(certs.leaf.clone())],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(certs.leaf_key.clone()).into(),
-            )
-            .unwrap();
+            let config =
+                rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider().unwrap())
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        vec![rustls::pki_types::CertificateDer::from(certs.leaf.clone())],
+                        rustls::pki_types::PrivatePkcs8KeyDer::from(certs.leaf_key.clone()).into(),
+                    )
+                    .unwrap();
             let mut conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
             while conn.is_handshaking() {
                 if conn.complete_io(&mut sock).is_err() {
@@ -1715,13 +1714,12 @@ fn trusting_connector(addr: SocketAddr) -> TlsConnector {
                 .unwrap(),
         )
         .unwrap();
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let config =
+        rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider().unwrap())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     let resolver: upstream::Resolver = Arc::new(move |_: &str, _: u16, _: Instant| Ok(vec![addr]));
     let open = EgressCeiling::new(
         &GuardInputs {
@@ -1876,4 +1874,76 @@ fn the_watchdog_cuts_a_socket_at_the_deadline() {
     assert_clean(&seen);
     assert!(held < Duration::from_secs(2), "the request ran {held:?}");
     drop(silent);
+}
+
+/// The production credential-proxy `TlsConnector` offers `X25519MLKEM768`
+/// (`0x11ec`) first, negotiates it with a hybrid upstream, and falls back to
+/// `X25519` with a classical-only upstream.
+#[test]
+fn tls_connector_offers_x25519mlkem768_first_and_negotiates_hybrid_and_classical() {
+    use std::io::Read as _;
+
+    for (hybrid_server, expected_group) in [
+        (true, rustls::NamedGroup::X25519MLKEM768),
+        (false, rustls::NamedGroup::X25519),
+    ] {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        if !hybrid_server {
+            provider
+                .kx_groups
+                .retain(|g| g.name() != rustls::NamedGroup::X25519MLKEM768);
+        }
+        let certs = &*TEST_CERTIFICATES;
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![rustls::pki_types::CertificateDer::from(certs.leaf.clone())],
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(certs.leaf_key.clone()).into(),
+                )
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            sock.set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut conn = rustls::ServerConnection::new(server_cfg).unwrap();
+            while conn.is_handshaking() {
+                conn.complete_io(&mut sock).unwrap();
+            }
+            assert_eq!(
+                conn.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_3)
+            );
+            assert_eq!(
+                conn.negotiated_key_exchange_group().map(|g| g.name()),
+                Some(expected_group)
+            );
+            let mut tls = rustls::Stream::new(&mut conn, &mut sock);
+            let mut req = [0u8; 4];
+            tls.read_exact(&mut req).unwrap();
+            assert_eq!(&req, b"ping");
+            tls.write_all(b"pong").unwrap();
+            tls.flush().unwrap();
+        });
+
+        let connector = trusting_connector(addr);
+        let watch = upstream::Watch::new(Box::new(|| false));
+        watch.arm(Instant::now() + Duration::from_secs(5));
+        let mut stream = connector
+            .connect("localhost", addr.port(), &watch)
+            .expect("production TlsConnector handshake must succeed");
+        stream.write_all(b"ping").unwrap();
+        stream.flush().unwrap();
+        let mut reply = [0u8; 4];
+        stream.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"pong");
+        drop(stream);
+        server.join().unwrap();
+    }
 }

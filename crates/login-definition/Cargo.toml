@@ -8,7 +8,7 @@ publish = false
 description = "wssp CLI login definition v1: validation, canonical digest, bundle v1 codec"
 
 [dependencies]
-# SHA-256 for the definition digest; ring is already locked for the daemon's TLS and receipts.
+# SHA-256 for the definition digest; ring is already locked for the daemon's receipts and SSH.
 ring = "0.17.14"
 serde.workspace = true
 # `float_roundtrip`: correctly rounded number parsing, so `1000000000000000.1`

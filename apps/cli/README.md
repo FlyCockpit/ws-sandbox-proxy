@@ -113,6 +113,11 @@ per-request connect/read/overall timeouts clipped to expiry.
 
 ### Private CA trust
 
+All HTTPS and WSS clients use the process-wide non-FIPS `aws-lc-rs` `rustls`
+provider with `prefer-post-quantum`, offering hybrid `X25519MLKEM768` first
+while retaining classical key-exchange fallback (`X25519`, `secp256r1`,
+`secp384r1`) and TLS 1.2/1.3.
+
 `host run`, `host enroll`, `host drain`, and `host undrain` accept `--ca-file <path>` (or
 `WSSP_CA_FILE`). The PEM bundle adds certificates to the default webpki roots;
 chain, expiry, and hostname verification remain required. Missing, unreadable,
@@ -296,10 +301,15 @@ See the [CLI guide](../../docs/guide/cli.md#install) for platform details.
 
 **From source:**
 
+Requires Rust 1.99+ and a C compiler (`gcc`/`clang` on Linux, Xcode Command Line
+Tools on macOS, or MSVC Build Tools on Windows; `aws-lc-rs` uses prebuilt NASM
+objects on Windows x64, and `.cargo/config.toml` pins `AWS_LC_SYS_USE_SYSTEM=0`
+so vendored AWS-LC builds statically without CMake or NASM):
+
 ```sh
 git clone https://github.com/FlyCockpit/ws-sandbox-proxy
 cd ws-sandbox-proxy
-cargo install --path apps/cli --bin wssp
+cargo install --path apps/cli --locked --bin wssp
 ```
 
 ## Development

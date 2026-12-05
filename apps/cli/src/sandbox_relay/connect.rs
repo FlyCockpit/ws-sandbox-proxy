@@ -691,7 +691,7 @@ fn run_connect_service_with_tls(
             tls.clone(),
             super::images::upstream_agent_config(),
             super::images::HTTP_IDLE,
-        ),
+        )?,
         &options.server_url,
         &options.host_token,
     )
@@ -1752,11 +1752,13 @@ fn connect_relay_socket_with_tls(
     // The socket stays blocking: a peer that trickles bytes would never
     // trip a read timeout, so the watchdog bounds the handshake instead.
     let watchdog = HandshakeWatchdog::arm(&stream, shutdown, deadline).map_err(io)?;
+    let connector = crate::tls::ws_connector(tls, needs_tls)
+        .map_err(|error| Box::new(tungstenite::Error::Io(std::io::Error::other(error))))?;
     let attempt = tungstenite::client_tls_with_config(
         request,
         RelayStream::from(stream),
         Some(config),
-        tls.map(tungstenite::Connector::Rustls),
+        connector,
     );
     // Joined before the result is used: once the watchdog has fired the
     // socket is shut down, so even a handshake that just completed fails.

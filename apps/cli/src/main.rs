@@ -68,7 +68,7 @@ fn main() {
         cli.verbose,
         cli.quiet || (user_command && cli.verbose == 0),
     );
-    finish(run(&cli, role));
+    finish(wssp::tls::install_crypto_provider().and_then(|()| run(&cli, role)));
 }
 
 fn finish(result: anyhow::Result<()>) -> ! {

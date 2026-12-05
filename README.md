@@ -92,7 +92,9 @@ If pnpm fails with `mkdir '/Users'` on Linux/WSL, unset a stale macOS
 
 ### Node daemon
 
-On a Linux machine with Incus (6.14+) and KVM, from a checkout:
+On a Linux machine with Incus (6.14+) and KVM, from a checkout (requires Rust
+1.99+ and a C compiler such as `gcc`/`clang` for vendored non-FIPS AWS-LC;
+`.cargo/config.toml` pins `AWS_LC_SYS_USE_SYSTEM=0`):
 
 ```sh
 cargo run -p wssp -- host enroll --slug desk-01 --server https://api.example.com

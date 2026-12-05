@@ -6,7 +6,8 @@
 # Check only the targets this repo ships or builds, so a dependency that is
 # compiled for no wssp build (for example a wasm32-only one) is out of scope.
 # Sources:
-#   x86_64-unknown-linux-musl, aarch64-unknown-linux-musl:
+#   x86_64-unknown-linux-musl, aarch64-unknown-linux-musl,
+#   aarch64-apple-darwin, x86_64-apple-darwin, x86_64-pc-windows-msvc:
 #     `targets` in apps/cli/dist-workspace.toml (the released binaries).
 #   x86_64-unknown-linux-gnu:
 #     the ubuntu-latest host of every cargo job in .github/workflows
@@ -16,6 +17,9 @@ targets = [
     "x86_64-unknown-linux-gnu",
     "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-musl",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
 ]
 
 [advisories]
@@ -56,7 +60,9 @@ wildcards = "deny"
 allow-wildcard-paths = true
 # Crates you never want, with a reason:
 # deny = [{ crate = "openssl", reason = "use rustls instead" }]
-deny = []
+deny = [
+    { crate = "aws-lc-fips-sys", reason = "FIPS mode is not wanted; use non-FIPS aws-lc-rs" },
+]
 
 [sources]
 # Only allow crates from crates.io by default. Add git sources explicitly.

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{
     Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout,
-    RustlsConnector, TcpConnector, Transport, TransportAdapter,
+    TcpConnector, Transport, TransportAdapter,
 };
 
 pub(super) fn agent(config: ureq::config::Config, tls: Arc<rustls::ClientConfig>) -> ureq::Agent {
@@ -44,21 +44,14 @@ fn tls_connector(tls: Arc<rustls::ClientConfig>) -> impl Connector<Out = impl Tr
 /// kernel buffer may still be draining, so no byte arrives for a while.
 pub(super) fn idle_agent(
     config: ureq::config::Config,
-    tls: Option<Arc<rustls::ClientConfig>>,
+    tls: Arc<rustls::ClientConfig>,
     idle: std::time::Duration,
 ) -> ureq::Agent {
-    match tls {
-        Some(tls) => ureq::Agent::with_parts(
-            config,
-            idle_layered(TcpConnector::default(), idle, TlsConnector(tls)),
-            DefaultResolver::default(),
-        ),
-        None => ureq::Agent::with_parts(
-            config,
-            idle_layered(TcpConnector::default(), idle, RustlsConnector::default()),
-            DefaultResolver::default(),
-        ),
-    }
+    ureq::Agent::with_parts(
+        config,
+        idle_layered(TcpConnector::default(), idle, TlsConnector(tls)),
+        DefaultResolver::default(),
+    )
 }
 
 /// The idle agent's layering, shared by production and its tests: CONNECT
@@ -476,13 +469,12 @@ mod tests {
         use ureq::Timeout;
         use ureq::unversioned::transport::time::Instant as TransportInstant;
 
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
+        let tls =
+            rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider().unwrap())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
         let connector = TlsConnector(Arc::new(tls));
         let uri = "https://example.test/".parse().unwrap();
         let config = ureq::Agent::config_builder().build();
@@ -1146,7 +1138,11 @@ mod tests {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .build();
-        let agent = super::idle_agent(config, None, Duration::from_millis(300));
+        let agent = super::idle_agent(
+            config,
+            crate::tls::default_client_config().unwrap(),
+            Duration::from_millis(300),
+        );
         let body = vec![7u8; 64 << 20];
         let error = agent
             .put(format!("http://{address}/"))
@@ -1183,7 +1179,11 @@ mod tests {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .build();
-        let agent = super::idle_agent(config, None, Duration::from_millis(300));
+        let agent = super::idle_agent(
+            config,
+            crate::tls::default_client_config().unwrap(),
+            Duration::from_millis(300),
+        );
         let mut response = agent.get(format!("http://{address}/")).call().unwrap();
         let stalled = response.body_mut().read_to_vec();
         failed.send(()).unwrap();

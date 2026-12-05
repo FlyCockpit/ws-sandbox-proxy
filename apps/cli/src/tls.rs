@@ -6,10 +6,103 @@ pub(crate) mod certificates;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustls::RootCertStore;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
+
+/// The exact key-exchange group order required from the process-wide
+/// `aws-lc-rs` provider (`prefer-post-quantum` enabled, classical fallbacks
+/// retained).
+pub const EXPECTED_KX_GROUPS: [rustls::NamedGroup; 4] = [
+    rustls::NamedGroup::X25519MLKEM768,
+    rustls::NamedGroup::X25519,
+    rustls::NamedGroup::secp256r1,
+    rustls::NamedGroup::secp384r1,
+];
+
+static CRYPTO_PROVIDER: OnceLock<Result<Arc<CryptoProvider>, String>> = OnceLock::new();
+static DEFAULT_CLIENT_CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+
+fn verify_provider(provider: &CryptoProvider) -> Result<(), String> {
+    if provider.fips() {
+        return Err("rustls crypto provider must not run in FIPS mode".to_owned());
+    }
+    let groups: Vec<rustls::NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+    if groups != EXPECTED_KX_GROUPS {
+        return Err(format!(
+            "rustls crypto provider key-exchange groups {groups:?} do not match expected {EXPECTED_KX_GROUPS:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn installed_provider() -> Result<Arc<CryptoProvider>, String> {
+    CRYPTO_PROVIDER
+        .get_or_init(|| {
+            let provider = rustls::crypto::aws_lc_rs::default_provider();
+            verify_provider(&provider)?;
+            if provider.install_default().is_err() {
+                return Err(
+                    "another rustls crypto provider was already installed before wssp initialized TLS"
+                        .to_owned(),
+                );
+            }
+            let active = CryptoProvider::get_default()
+                .ok_or_else(|| "rustls crypto provider was not installed".to_owned())?;
+            verify_provider(active)?;
+            Ok(active.clone())
+        })
+        .clone()
+}
+
+/// Install and verify the single process-wide `aws-lc-rs` provider with
+/// `prefer-post-quantum` (non-FIPS). Fails closed if another provider was
+/// already installed.
+pub fn install_crypto_provider() -> anyhow::Result<()> {
+    installed_provider()
+        .map(|_| ())
+        .map_err(|message| anyhow::anyhow!("{message}"))
+}
+
+pub(crate) fn crypto_provider() -> Result<Arc<CryptoProvider>, CaFileError> {
+    installed_provider().map_err(CaFileError::Provider)
+}
+
+/// Default client config over webpki roots alone, backed by the verified
+/// process-wide `aws-lc-rs` `prefer-post-quantum` provider.
+pub fn default_client_config() -> Result<Arc<rustls::ClientConfig>, CaFileError> {
+    DEFAULT_CLIENT_CONFIG
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            client_config(roots)
+                .map(Arc::new)
+                .map_err(|error| error.to_string())
+        })
+        .clone()
+        .map_err(CaFileError::Provider)
+}
+
+/// Build an explicit tungstenite TLS connector backed by the verified
+/// process-wide `aws-lc-rs` provider whenever `needs_tls` is true.
+pub fn ws_connector(
+    tls: Option<Arc<rustls::ClientConfig>>,
+    needs_tls: bool,
+) -> Result<Option<tungstenite::Connector>, CaFileError> {
+    if !needs_tls {
+        return Ok(None);
+    }
+    let tls = match tls {
+        Some(tls) => {
+            let _ = crypto_provider()?;
+            tls
+        }
+        None => default_client_config()?,
+    };
+    Ok(Some(tungstenite::Connector::Rustls(tls)))
+}
 
 mod http;
 #[cfg(all(test, target_os = "linux"))]
@@ -113,6 +206,7 @@ pub enum CaFileError {
     },
     CurrentUserUnavailable,
     Configuration,
+    Provider(String),
 }
 
 impl fmt::Display for CaFileError {
@@ -122,6 +216,7 @@ impl fmt::Display for CaFileError {
                 f.write_str("cannot determine the current user to verify CA file ownership")
             }
             Self::Configuration => f.write_str("cannot configure TLS protocol versions"),
+            Self::Provider(message) => f.write_str(message),
             Self::Read { path, .. } => write!(f, "cannot read CA file `{}`", path.display()),
             Self::Untrusted { path } => write!(
                 f,
@@ -189,7 +284,7 @@ impl Trust {
         file.read_to_end(&mut bytes).map_err(read_error)?;
         let certificates = parse_certificates(path, &bytes)?;
         let roots = root_store(path, &certificates)?;
-        let config = ring_client_config(roots)?;
+        let config = client_config(roots)?;
         tracing::info!(path = %ca_file.display(), certificates = certificates.len(), "loaded extra CA certificates");
         Ok(Self {
             ca_file: Some(ca_file),
@@ -203,33 +298,37 @@ impl Trust {
     }
 
     /// The config of a WSS connection: the extra CA trust, else the webpki
-    /// roots alone (the roots tungstenite's `rustls-tls-webpki-roots` uses).
-    pub(crate) fn wss_client_config(&self) -> Result<Arc<rustls::ClientConfig>, CaFileError> {
+    /// roots alone, always backed by the verified `aws-lc-rs` provider.
+    pub fn wss_client_config(&self) -> Result<Arc<rustls::ClientConfig>, CaFileError> {
         if let Some(config) = &self.config {
+            let _ = crypto_provider()?;
             return Ok(config.clone());
         }
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        Ok(Arc::new(ring_client_config(roots)?))
+        default_client_config()
     }
 
     /// An agent for the relay's own TLS trust (connect passes the WSS config).
     /// Every read and write on its connections fails once `idle` passes
     /// without a byte moving, independent of any total timeout in `config`.
     #[cfg(target_os = "linux")]
-    pub(crate) fn http_agent_from(
+    pub fn http_agent_from(
         tls: Option<Arc<rustls::ClientConfig>>,
         config: ureq::config::Config,
         idle: std::time::Duration,
-    ) -> ureq::Agent {
-        http::idle_agent(config, tls, idle)
+    ) -> Result<ureq::Agent, CaFileError> {
+        let tls = match tls {
+            Some(tls) => {
+                let _ = crypto_provider()?;
+                tls
+            }
+            None => default_client_config()?,
+        };
+        Ok(http::idle_agent(config, tls, idle))
     }
 
-    pub(crate) fn http_agent(&self, config: ureq::config::Config) -> ureq::Agent {
-        match &self.config {
-            Some(tls) => http::agent(config, tls.clone()),
-            None => config.into(),
-        }
+    pub fn http_agent(&self, config: ureq::config::Config) -> Result<ureq::Agent, CaFileError> {
+        let tls = self.wss_client_config()?;
+        Ok(http::agent(config, tls))
     }
 }
 
@@ -320,17 +419,16 @@ fn check_ca_path_permissions(
     Ok(())
 }
 
-/// A client config over `roots` with the ring provider and its safe default
-/// protocol versions.
-fn ring_client_config(roots: RootCertStore) -> Result<rustls::ClientConfig, CaFileError> {
-    Ok(rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    // The ring provider supports the default protocol versions.
-    .map_err(|_| CaFileError::Configuration)?
-    .with_root_certificates(roots)
-    .with_no_client_auth())
+/// A client config over `roots` with the verified process-wide `aws-lc-rs`
+/// `prefer-post-quantum` provider and its safe default protocol versions.
+fn client_config(roots: RootCertStore) -> Result<rustls::ClientConfig, CaFileError> {
+    let provider = crypto_provider()?;
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        // The aws-lc-rs provider supports the default protocol versions (TLS 1.3 + TLS 1.2).
+        .map_err(|_| CaFileError::Configuration)?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
 }
 
 fn root_store(

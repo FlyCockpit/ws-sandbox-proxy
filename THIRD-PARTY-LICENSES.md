@@ -86,6 +86,16 @@ The additional file-level copyleft notices are web-push, Lightning CSS and
 elkjs above. sharp/libvips are outside these production closures. The
 caniuse-lite data notice above also applies to copies retained with tooling.
 
+## AWS-LC — Apache License 2.0 / ISC
+
+The `wssp` CLI statically links AWS-LC (`aws-lc-sys`, non-FIPS) via `rustls` and
+`aws-lc-rs` for TLS with hybrid post-quantum key exchange (`X25519MLKEM768`).
+AWS-LC is licensed under the Apache License, Version 2.0 or the ISC License, and
+includes BoringSSL/OpenSSL-derived components with their own attribution notices.
+The complete upstream notice text is bundled at `licenses/AWS-LC-LICENSE.txt` in
+the source tree and `AWS-LC-LICENSE.txt` next to this file in the CLI release
+archives.
+
 ## russh — Apache License 2.0, modified
 
 The Linux CLI (`wssp ssh --stdio`) links russh 0.65.4

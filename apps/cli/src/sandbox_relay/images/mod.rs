@@ -1140,15 +1140,15 @@ impl ImageService {
                 reserved: Mutex::new(HashMap::new()),
                 admission: Mutex::new(()),
                 reconciling: std::sync::atomic::AtomicBool::new(false),
-                upstream_http: super::credentials::proxy::upstream::webpki_client_config().map(
-                    |tls| {
+                upstream_http: super::credentials::proxy::upstream::webpki_client_config()
+                    .and_then(|tls| {
                         crate::tls::Trust::http_agent_from(
                             Some(Arc::new(tls)),
                             upstream_agent_config(),
                             HTTP_IDLE,
                         )
-                    },
-                ),
+                        .ok()
+                    }),
                 #[cfg(test)]
                 upstream_override: Mutex::new(None),
                 #[cfg(test)]

@@ -14,8 +14,49 @@
 mod sync;
 mod vendored;
 
+use std::sync::OnceLock;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+
+static CRYPTO_PROVIDER: OnceLock<Result<(), String>> = OnceLock::new();
+
+const EXPECTED_KX_GROUPS: [rustls::NamedGroup; 4] = [
+    rustls::NamedGroup::X25519MLKEM768,
+    rustls::NamedGroup::X25519,
+    rustls::NamedGroup::secp256r1,
+    rustls::NamedGroup::secp384r1,
+];
+
+fn verify_provider(provider: &rustls::crypto::CryptoProvider) -> std::result::Result<(), String> {
+    if provider.fips() {
+        return Err("rustls crypto provider must not run in FIPS mode".to_owned());
+    }
+    let groups: Vec<rustls::NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+    if groups != EXPECTED_KX_GROUPS {
+        return Err(format!(
+            "rustls crypto provider key-exchange groups {groups:?} do not match expected {EXPECTED_KX_GROUPS:?}"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn install_crypto_provider() -> Result<()> {
+    CRYPTO_PROVIDER
+        .get_or_init(|| {
+            let provider = rustls::crypto::aws_lc_rs::default_provider();
+            verify_provider(&provider)?;
+            provider.install_default().map_err(|_| {
+                "another rustls crypto provider was already installed before xtask initialized TLS"
+                    .to_owned()
+            })?;
+            let active = rustls::crypto::CryptoProvider::get_default()
+                .ok_or_else(|| "rustls crypto provider was not installed".to_owned())?;
+            verify_provider(active)
+        })
+        .clone()
+        .map_err(|message| anyhow::anyhow!("{message}"))
+}
 
 #[derive(Parser)]
 #[command(name = "xtask", about = "Project automation tasks")]
@@ -33,6 +74,7 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    install_crypto_provider()?;
     match Cli::parse().command {
         Command::SyncDocs(args) => sync::run(args),
         Command::VendoredRussh(args) => vendored::run(args),

@@ -84,7 +84,7 @@ fn tls(listener: &TcpListener) -> rustls::StreamOwned<rustls::ServerConnection, 
     let cert = CertificateDer::from(CERTIFICATES.leaf.clone());
     let key = PrivatePkcs8KeyDer::from(CERTIFICATES.leaf_key.clone()).into();
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

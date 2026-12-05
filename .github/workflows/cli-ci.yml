@@ -15,6 +15,7 @@ on:
       - "packages/config/src/*.json"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/**"
       - "third_party/**"
       - "THIRD-PARTY-LICENSES.md"
       - "licenses/**"
@@ -35,6 +36,7 @@ on:
       - "packages/config/src/*.json"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/**"
       - "third_party/**"
       - "THIRD-PARTY-LICENSES.md"
       - "licenses/**"
@@ -66,6 +68,7 @@ env:
   CARGO_TERM_COLOR: always
   # Treat all warnings as errors across the whole workspace.
   RUSTFLAGS: "-D warnings"
+  AWS_LC_SYS_USE_SYSTEM: "0"
 
 jobs:
   # ── Tests (the full CLI, host included, ships for Linux) ─────────────────────

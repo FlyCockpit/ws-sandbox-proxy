@@ -30,12 +30,13 @@ impl Downloader for HttpDownloader {
         let mut url = url::Url::parse(url)?;
         gate::validate_url(&url)?;
         for redirects in 0..=5 {
-            let agent: ureq::Agent = ureq::Agent::config_builder()
-                .max_redirects(0)
-                .http_status_as_error(false)
-                .timeout_global(Some(deadline.saturating_duration_since(Instant::now())))
-                .build()
-                .into();
+            let agent = crate::tls::Trust::default().http_agent(
+                ureq::Agent::config_builder()
+                    .max_redirects(0)
+                    .http_status_as_error(false)
+                    .timeout_global(Some(deadline.saturating_duration_since(Instant::now())))
+                    .build(),
+            )?;
             anyhow::ensure!(Instant::now() < deadline, "update download timed out");
             let mut response = agent
                 .get(url.as_str())

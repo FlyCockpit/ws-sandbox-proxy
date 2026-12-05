@@ -17,11 +17,13 @@ path = "src/main.rs"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 # `vendored-russh --check`: the published crate's checksum, its gzip and
-# its download. All three are already locked through the CLI (ssh-key,
-# ureq); same versions and features, so the lockfile gains no package.
+# its download. All are already locked through the CLI (ssh-key, ureq, rustls);
+# matching `ureq`'s `rustls-no-provider` and `rustls`'s `aws_lc_rs` +
+# `prefer-post-quantum` keeps Cargo feature unification off `rustls/ring`.
 flate2 = "1.1.11"
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 sha2 = "0.11.1"
-ureq = "=3.5.1"
+ureq = { version = "=3.5.1", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 # `vendored-russh --check`/`--advisories`/`--update`: Cargo.lock, the
 # manifests and RustSec front matter (toml), advisory version ranges with
 # cargo-deny's semantics (semver), the crates.io index (serde_json). All

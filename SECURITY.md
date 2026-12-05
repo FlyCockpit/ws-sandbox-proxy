@@ -23,6 +23,10 @@ Only the latest release on the default branch is supported.
 - Trivy HIGH/CRITICAL image scanning on every container build.
 - `pnpm audit` on every PR with `--audit-level=high`.
 - Non-root `USER node` in the production server and worker images.
+- Hybrid post-quantum TLS key exchange (`X25519MLKEM768`, with classical
+  fallback) preferred by default in the `wssp` CLI and node daemon (non-FIPS
+  `aws-lc-rs` `rustls` provider) and in the Node 26 / OpenSSL 3.5 server
+  runtime.
 - Content-Security-Policy and `secureHeaders` middleware.
 - Tiered rate limiting (signup stricter than generic auth).
 - Production-boot guards in `packages/env`: a weak `BETTER_AUTH_SECRET` refuses

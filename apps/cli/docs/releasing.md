@@ -185,8 +185,12 @@ together:
 Linux binaries use static musl with no glibc requirement. Native x86_64 builds
 use ubuntu-latest; native ARM64 uses ubuntu-24.04-arm because GitHub has no
 ubuntu-latest arm64 label. CI installs musl-tools, sets target-specific CC/linker
-variables, rejects PT_INTERP/NEEDED entries with readelf and smoke-tests --version.
-The archives include THIRD-PARTY-LICENSES.md with musl copyright notices.
+variables and `AWS_LC_SYS_USE_SYSTEM=0` (also pinned in `.cargo/config.toml` so
+vendored non-FIPS AWS-LC compiles statically via `cc`, using prebuilt NASM
+objects on Windows x64 without requiring CMake or NASM), rejects PT_INTERP/NEEDED
+entries with readelf and smoke-tests --version.
+The archives include `THIRD-PARTY-LICENSES.md`, `Apache-2.0.txt`, and
+`AWS-LC-LICENSE.txt` with musl, russh, and AWS-LC copyright notices.
 The macOS release build uses `macos-15`, checks architecture and system
 linkage, and smoke-tests the arm64 binary. The Windows release build uses
 `windows-latest`, runs the CLI tests and smoke-tests version, help, completions

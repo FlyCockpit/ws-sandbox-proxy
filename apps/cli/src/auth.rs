@@ -177,7 +177,7 @@ fn post(
     if direct_loopback_cleartext(server)? {
         builder = builder.proxy(None);
     }
-    let agent = trust.http_agent(builder.build());
+    let agent = trust.http_agent(builder.build())?;
     let mut response = agent
         .post(url.as_str())
         .header("Accept", "application/json")
