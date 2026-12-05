@@ -19,6 +19,7 @@ import {
   type LiveProbeState,
 } from "@wssp/api/sandbox/host-image-verifier";
 import { fsProcessHostSupported } from "@wssp/api/sandbox/host-protocol";
+import { applyHostUpdateProgress, storeHostUpdateState } from "@wssp/api/sandbox/host-updates";
 import { hostJournalKey, hostJournalKeyAcknowledged } from "@wssp/api/sandbox/idempotency";
 import type { HostLease } from "@wssp/api/sandbox/lease-wire";
 import { notifySandboxDispatchPending, systemDispatchAllowed } from "@wssp/api/sandbox/outbox";
@@ -46,6 +47,11 @@ import { env } from "@wssp/env/server";
 import {
   dispatchHasDiskFields,
   FS_PROCESS_LIMITS,
+  type HelloUpdate,
+  type HostUpdateOffer,
+  hostUpdateHeartbeatSchema,
+  hostUpdateProgressSchema,
+  hostUpdateStateSchema,
   pinnedAllocationV11Schema,
   TRANSFER_MAX_BYTES,
   vmSizeSchema,
@@ -55,6 +61,7 @@ import {
   wakeTunnelController,
 } from "../../../../packages/api/src/sandbox/tunnels/bridge.js";
 import { tunnelController } from "../../../../packages/api/src/sandbox/tunnels/controller.js";
+import { SERVER_VERSION } from "../version.js";
 import { AllocationAttestation } from "./allocation-attestation.js";
 import type { SandboxHostWebsocketIdentity } from "./auth.js";
 import { AvailabilityCensus } from "./availability-census.js";
@@ -69,7 +76,7 @@ import { acknowledgeExecutionConfig } from "./execution-config-ack.js";
 import { type HostAccessLink, HostAccessRelay } from "./host-access.js";
 import { HOST_CONTROL_MAX_BYTES } from "./host-access-protocol.js";
 import { recordHostEgressState } from "./host-egress-state.js";
-import { commitHostHello } from "./host-hello.js";
+import { commitHostHello, commitUpdateOnlyHello } from "./host-hello.js";
 import { recordHostLeasePolicy } from "./host-lease-policy.js";
 import { HostTerminalPolicies } from "./host-terminal-policy.js";
 import {
@@ -99,6 +106,7 @@ import {
   CHANNEL_LIMITS,
   type ChannelDataMetadata,
   classifyRelayDispatchKind,
+  classifyRelayHello,
   type DaemonControlMessage,
   DISPATCH_AUDIT_PAGE_MAX,
   encodeBinaryFrame,
@@ -111,6 +119,7 @@ import {
   parseTerminalDataFrame,
   SANDBOX_BINARY_CHUNK_MAX_BYTES,
   SANDBOX_FRAME_MAX_BYTES,
+  SANDBOX_JSON_CONTROL_MAX_BYTES,
   SANDBOX_RELAY_PROTOCOL_VERSION,
   type SandboxErrorCode,
   SandboxRelayDispatchValidationError,
@@ -274,6 +283,11 @@ export const SANDBOX_RELAY_MAX_ADOPT_FRAMES = 512;
 const PENDING_RECEIPT_SWEEP_MS = 60_000;
 
 type SessionState = {
+  updateOnly?: boolean;
+  updateChannel?: boolean;
+  /** Offers may be sent only after the welcome frame was sent successfully. */
+  welcomeSent?: boolean;
+  update?: HelloUpdate;
   socket: SandboxRelaySocket;
   identity: SandboxHostWebsocketIdentity;
   connectedAt: Date;
@@ -635,13 +649,17 @@ export class SandboxRelaySessionManager {
   pingIntervalMs: number;
   livenessTimeoutMs: number;
 
+  private readonly currentProtocolVersion: string;
+
   constructor(
     options: {
+      currentProtocolVersion?: string;
       maxSocketsPerHost?: number;
       pingIntervalMs?: number;
       livenessTimeoutMs?: number;
     } = {},
   ) {
+    this.currentProtocolVersion = options.currentProtocolVersion ?? SANDBOX_RELAY_PROTOCOL_VERSION;
     this.maxSocketsPerHost = options.maxSocketsPerHost ?? DEFAULT_MAX_SOCKETS_PER_HOST;
     this.pingIntervalMs = options.pingIntervalMs ?? SANDBOX_RELAY_PING_INTERVAL_MS;
     this.livenessTimeoutMs = options.livenessTimeoutMs ?? SANDBOX_RELAY_LIVENESS_TIMEOUT_MS;
@@ -1261,12 +1279,49 @@ export class SandboxRelaySessionManager {
     return socket ? this.sessionsBySocket.get(socket)?.quiescing === true : false;
   }
 
+  liveHostUpdate(hostId: string, userId: string) {
+    const socket = this.socketByHostId.get(hostId);
+    const session = socket && this.sessionsBySocket.get(socket);
+    if (
+      !session?.welcomeSent ||
+      session.identity.userId !== userId ||
+      !session.authorized() ||
+      !this.isCurrentRegistered(session, session.socket) ||
+      session.socket.readyState !== WS_READY_STATE_OPEN
+    )
+      return null;
+    return {
+      connectionEpoch: session.connectionEpoch,
+      update: session.updateChannel ? (session.update ?? null) : null,
+    };
+  }
+
+  sendHostUpdate(hostId: string, userId: string, epoch: number, offer: HostUpdateOffer): boolean {
+    const live = this.liveHostUpdate(hostId, userId);
+    if (
+      !live ||
+      live.connectionEpoch !== epoch ||
+      live.update?.channel !== 1 ||
+      live.update.remote !== "allowed"
+    )
+      return false;
+    const socket = this.socketByHostId.get(hostId);
+    if (!socket) return false;
+    try {
+      socket.send(JSON.stringify(offer));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   isHostConnected(hostId: string, connectionEpoch?: number): boolean {
     const socket = this.socketByHostId.get(hostId);
     if (!socket || socket.readyState !== WS_READY_STATE_OPEN) return false;
     const session = this.sessionsBySocket.get(socket);
     return Boolean(
       session?.registered &&
+        !session.updateOnly &&
         session.reconciled &&
         (connectionEpoch == null || session.connectionEpoch === connectionEpoch),
     );
@@ -2403,6 +2458,15 @@ export class SandboxRelaySessionManager {
       peeked = undefined;
     }
     const type = (peeked as { type?: unknown } | undefined)?.type;
+    const existing = this.sessionsBySocket.get(socket);
+    if (
+      existing?.updateOnly &&
+      !["host.update.progress", "host.update.state", "heartbeat"].includes(String(type))
+    ) {
+      this.closeWithProtocolError(socket, "Host is in update-only mode.");
+      this.removeSession(socket, now);
+      return;
+    }
     if (typeof type === "string" && type.startsWith("channel.")) {
       const session = this.channelLane(socket, now);
       if (!session) return;
@@ -2446,6 +2510,44 @@ export class SandboxRelaySessionManager {
     this.enqueueSocketWork(socket, size, async () => {
       const session = this.sessionsBySocket.get(socket);
       if (!session || !(await this.authorizeSession(session)) || !session.authorized()) return;
+      if (
+        session.updateOnly &&
+        !["host.update.progress", "host.update.state", "heartbeat"].includes(String(type))
+      ) {
+        this.closeWithProtocolError(socket, "Host is in update-only mode.");
+        this.removeSession(socket, now);
+        return;
+      }
+      if (type === "hello") {
+        if (size > SANDBOX_JSON_CONTROL_MAX_BYTES) {
+          this.closeWithProtocolError(socket, UNPARSED_CONTROL_FRAME_MESSAGE);
+          this.removeSession(socket, now);
+          return;
+        }
+        await this.handleHello(session, peeked, now);
+        return;
+      }
+      // Older protocols keep only this frozen heartbeat contract in update-only mode.
+      if (session.updateOnly && type === "heartbeat") {
+        const heartbeat = hostUpdateHeartbeatSchema.safeParse(peeked);
+        if (!heartbeat.success) {
+          this.closeWithProtocolError(socket, UNPARSED_CONTROL_FRAME_MESSAGE);
+          this.removeSession(socket, now);
+          return;
+        }
+        if (!this.requireCurrentHello(session, socket, now)) return;
+        const written = await recordHostHeartbeat(this.senderOf(session), undefined, now);
+        if (!written || !this.isCurrentRegistered(session, socket)) return;
+        session.lastHeartbeatAt = now;
+        socket.send(
+          JSON.stringify({
+            type: "heartbeat.pong",
+            id: heartbeat.data.id,
+            receivedAt: now.toISOString(),
+          }),
+        );
+        return;
+      }
       let message: DaemonControlMessage;
       try {
         message = parseDaemonControlFrame(frame, session.protocolVersion);
@@ -2461,6 +2563,21 @@ export class SandboxRelaySessionManager {
       if (!this.requireCurrentHello(session, socket, now)) return;
       const sender = this.senderOf(session);
       switch (message.type) {
+        case "host.update.progress": {
+          const result = await applyHostUpdateProgress(
+            sender,
+            hostUpdateProgressSchema.parse(message),
+            now,
+          );
+          if (result.settled && this.isCurrentRegistered(session, socket))
+            socket.send(JSON.stringify({ type: "host.update.ack", updateId: message.updateId }));
+          return;
+        }
+        case "host.update.state": {
+          const update = hostUpdateStateSchema.parse(message).update;
+          if (await storeHostUpdateState(sender, update)) session.update = update;
+          return;
+        }
         case "process.started": {
           // Birth is best-effort and may race reconciliation. It only binds
           // identity, never promotes state, and ingress requires the exact
@@ -3090,6 +3207,11 @@ export class SandboxRelaySessionManager {
 
   handleBinaryFrame(socket: SandboxRelaySocket, frame: ArrayBuffer, now = new Date()) {
     this.notePeerAlive(socket);
+    if (this.sessionsBySocket.get(socket)?.updateOnly) {
+      this.closeWithProtocolError(socket, "Host is in update-only mode.");
+      this.removeSession(socket, now);
+      return;
+    }
     if (!this.admitFrameSize(socket, frame.byteLength, SANDBOX_FRAME_MAX_BYTES)) return;
     let terminal: ReturnType<typeof parseTerminalDataFrame>;
     try {
@@ -3505,8 +3627,18 @@ export class SandboxRelaySessionManager {
     }
   }
 
-  /** a disk frame goes only to the current, reconciled
-   * session of that epoch that advertised `diskOffload`. */
+  /** Update-only mode is positive evidence of no usable preview-tunnel session. */
+  isHostUpdateOnly(hostId: string): boolean {
+    const socket = this.socketByHostId.get(hostId);
+    const session = socket && this.sessionsBySocket.get(socket);
+    return Boolean(
+      session?.updateOnly &&
+        session.authorized() &&
+        session.socket.readyState === WS_READY_STATE_OPEN &&
+        this.isCurrentRegistered(session, session.socket),
+    );
+  }
+
   /** Preview tunnels: the registered, reconciled session of `hostId` here. */
   tunnelLink(hostId: string): TunnelHostLink | null {
     const socket = this.socketByHostId.get(hostId);
@@ -3514,6 +3646,7 @@ export class SandboxRelaySessionManager {
     const session = this.sessionsBySocket.get(socket);
     if (
       !session?.registered ||
+      session.updateOnly ||
       !session.reconciled ||
       session.reconciledAt === undefined ||
       !session.authorized() ||
@@ -3904,11 +4037,7 @@ export class SandboxRelaySessionManager {
     return true;
   }
 
-  private handleHello(
-    session: SessionState,
-    message: Extract<DaemonControlMessage, { type: "hello" }>,
-    now: Date,
-  ) {
+  private handleHello(session: SessionState, message: unknown, now: Date) {
     const registration = this.registerHello(session, message, now);
     this.helloRegistrations.add(registration);
     const forget = () => this.helloRegistrations.delete(registration);
@@ -3916,22 +4045,31 @@ export class SandboxRelaySessionManager {
     return registration;
   }
 
-  private async registerHello(
-    session: SessionState,
-    message: Extract<DaemonControlMessage, { type: "hello" }>,
-    now: Date,
-  ) {
+  private async registerHello(session: SessionState, raw: unknown, now: Date) {
     if (session.registered) {
       this.closeWithProtocolError(session.socket, "Host hello is already registered.");
       this.removeSession(session.socket, now);
       return;
     }
-    if (message.protocolVersion !== SANDBOX_RELAY_PROTOCOL_VERSION) {
-      this.closeWithProtocolError(session.socket, "Unsupported sandbox relay protocol version.");
+    const classified = classifyRelayHello(raw, this.currentProtocolVersion);
+    if (classified.kind === "refuse") {
+      const offeredVersion =
+        raw && typeof raw === "object" && "protocolVersion" in raw
+          ? raw.protocolVersion
+          : undefined;
+      this.closeWithProtocolError(
+        session.socket,
+        classified.reason === "newer_than_server"
+          ? "Upgrade the server."
+          : offeredVersion === this.currentProtocolVersion
+            ? UNPARSED_CONTROL_FRAME_MESSAGE
+            : "Unsupported sandbox relay protocol version.",
+      );
       this.removeSession(session.socket, now);
       return;
     }
 
+    const message = classified.hello;
     if (message.daemon.hostId !== session.identity.hostId) {
       this.closeWithProtocolError(
         session.socket,
@@ -3945,11 +4083,10 @@ export class SandboxRelaySessionManager {
 
     let connectionEpoch: number;
     try {
-      connectionEpoch = await commitHostHello({
-        identity: session.identity,
-        message,
-        now,
-      });
+      connectionEpoch =
+        classified.kind === "update_only"
+          ? await commitUpdateOnlyHello({ identity: session.identity, message: classified.hello })
+          : await commitHostHello({ identity: session.identity, message: classified.hello, now });
     } catch {
       this.closeWithProtocolError(session.socket, "Host hello registration failed.");
       this.removeSession(session.socket, now);
@@ -3982,25 +4119,52 @@ export class SandboxRelaySessionManager {
     }
     session.connectionEpoch = connectionEpoch;
     session.protocolVersion = SANDBOX_RELAY_PROTOCOL_VERSION;
-    session.terminalCapable = message.daemon.capabilities.terminal === true;
-    session.terminalResumeGraceMs = message.daemon.capabilities.terminalResume?.graceMs;
-    session.channelKinds = message.daemon.capabilities.channels?.kinds;
-    session.imageFeatures = message.daemon.capabilities.image ?? null;
-    session.egressRefusedHints = message.daemon.capabilities.egressRefusedHints === true;
-    session.templateStartup = message.daemon.capabilities.templateStartup === true;
-    session.guestSudo = message.daemon.capabilities.guestSudo === true;
-    session.diskOffload = message.daemon.capabilities.diskOffload === true;
-    session.tunnelCapable = message.daemon.capabilities.tunnel !== undefined;
-    session.tunnelPorts = message.daemon.capabilities.tunnelPorts === true;
-    session.credentialFeatures = message.daemon.capabilities.credentials ?? null;
+    session.update = classified.hello.update;
+    session.updateChannel = classified.hello.update?.channel === 1;
+    if (classified.kind === "update_only") {
+      this.recordQuiesceHold(session, false);
+      session.updateOnly = true;
+      session.registered = true;
+      clearTimeout(session.unauthenticatedTimer);
+      session.lastHeartbeatAt = now;
+      this.socketByHostId.set(session.identity.hostId, session.socket);
+      if (previous && previous !== session.socket) {
+        this.closeWithProtocolError(previous, "Host connection replaced.");
+        this.removeSession(previous, now);
+      }
+      session.socket.send(
+        JSON.stringify({
+          type: "hello.update_only",
+          protocolVersion: classified.hello.protocolVersion,
+          updateChannel: 1,
+          serverVersion: SERVER_VERSION,
+          connectionEpoch,
+        }),
+      );
+      session.welcomeSent = true;
+      return;
+    }
+    // Only the strict current hello reaches current-protocol side effects.
+    const full = classified.hello;
+    session.terminalCapable = full.daemon.capabilities.terminal === true;
+    session.terminalResumeGraceMs = full.daemon.capabilities.terminalResume?.graceMs;
+    session.channelKinds = full.daemon.capabilities.channels?.kinds;
+    session.imageFeatures = full.daemon.capabilities.image ?? null;
+    session.egressRefusedHints = full.daemon.capabilities.egressRefusedHints === true;
+    session.templateStartup = full.daemon.capabilities.templateStartup === true;
+    session.guestSudo = full.daemon.capabilities.guestSudo === true;
+    session.diskOffload = full.daemon.capabilities.diskOffload === true;
+    session.tunnelCapable = full.daemon.capabilities.tunnel !== undefined;
+    session.tunnelPorts = full.daemon.capabilities.tunnelPorts === true;
+    session.credentialFeatures = full.daemon.capabilities.credentials ?? null;
     const outputChunkBytes = negotiatedOutputChunkBytes(
-      message.daemon.capabilities.maxOutputChunkBytes,
+      full.daemon.capabilities.maxOutputChunkBytes,
     );
     session.outputChunkBytes = outputChunkBytes;
-    session.quiesceCapable = message.daemon.capabilities.quiesce === true;
+    session.quiesceCapable = full.daemon.capabilities.quiesce === true;
     // WP7: set with registration (no await between), so neither a server
     // restart nor a reconnect during a quiesce can dispatch a new command.
-    session.quiescing = message.quiescing === true;
+    session.quiescing = full.quiescing === true;
     session.observationFence = new ObservationFence();
     session.registered = true;
     clearTimeout(session.unauthenticatedTimer);
@@ -4027,9 +4191,9 @@ export class SandboxRelaySessionManager {
           this.isCurrentRegistered(session, session.socket),
       },
       {
-        hostTerminal: message.daemon.capabilities.hostTerminal,
-        requireHostTerminalTotp: message.daemon.capabilities.requireHostTerminalTotp,
-        policyRevision: message.daemon.capabilities.policyRevision,
+        hostTerminal: full.daemon.capabilities.hostTerminal,
+        requireHostTerminalTotp: full.daemon.capabilities.requireHostTerminalTotp,
+        policyRevision: full.daemon.capabilities.policyRevision,
       },
     );
 
@@ -4042,7 +4206,7 @@ export class SandboxRelaySessionManager {
       select: { agentHostCommandsVetoedAt: true, hostTerminalVetoedAt: true },
     });
     if (!session.authorized() || !this.isCurrentRegistered(session, session.socket)) return;
-    const agent = message.daemon.capabilities;
+    const agent = full.daemon.capabilities;
     this.hostAccess.policies.register(this.hostAccessLink(session), {
       hostCommands: agent.hostCommands === true,
       hostFiles: agent.hostFiles === true,
@@ -4056,11 +4220,11 @@ export class SandboxRelaySessionManager {
       encodeServerControlMessage(
         {
           type: "hello.ok",
-          id: message.id,
+          id: full.id,
           protocolVersion: session.protocolVersion,
           capabilities: {
             // Optional offers (`channels`) are echoed only when offered.
-            ...negotiatedCapabilities(session.protocolVersion, message.daemon.capabilities),
+            ...negotiatedCapabilities(session.protocolVersion, full.daemon.capabilities),
             outputChunkBytes,
             // WP7: echoed only to daemons that offered it (strict parsers).
             ...(session.quiesceCapable ? { quiesce: true as const } : {}),
@@ -4074,6 +4238,7 @@ export class SandboxRelaySessionManager {
         session.protocolVersion,
       ),
     );
+    session.welcomeSent = true;
 
     session.socket.send(
       encodeServerControlMessage(

@@ -1,4 +1,23 @@
 //! Outbound sandbox host relay client (`wssp host run`).
+//!
+//! Process-scoped services during update-only mode:
+//! - Credentials get ordinary disconnect invalidation (session retries stop),
+//!   plus proxy suspension (existing sockets close; no value serialization).
+//!   Checkpoint ticks stop and in-flight packs are preempted.
+//!   Both resume only after a FULL hello.ok, never on a compatibility hello.
+//! - Image uploads get the ordinary disconnect notification: upload waits pause;
+//!   existing transfer IO keeps its own deadlines and bounded queues. No new jobs.
+//! - Lease expiry stays active: it enforces journaled deadlines and teardown.
+//! - Execution/terminal/channel work retains disconnect grace and lease bounds;
+//!   no reconciliation, admission or new dispatch is constructed for update-only.
+//! - The guard monitor keeps local health and the persisted deployment blocklist
+//!   enforced; it grants no new server authority and sends no full-session frames.
+//! - Preview tunnel clients stop and their manager suspends starts/restarts until
+//!   a FULL hello.ok. Tunnel listeners still check lease authority per connection.
+//! - Offload pressure eviction is session-scoped, constructed only after FULL
+//!   welcome. Existing offload jobs retain their transfer and lease bounds.
+//! - Quiesce and the update agent remain active for the bounded update drain;
+//!   shutdown follows the ordinary process cleanup path.
 #[cfg(test)]
 use crate::sandbox_relay::test_support::FixtureRuntime;
 #[cfg(test)]
@@ -523,6 +542,23 @@ fn run_connect_service_with_tls(
     let mut journal = HostJournal::open(&state_dir, &binding)?;
     journal.clock = clock;
     let journal = Arc::new(journal);
+    // Recovery may alter executable bytes and timers. Only the journal owner
+    // may construct the update agent or count a service startup.
+    #[cfg(target_os = "linux")]
+    let update_agent = (|| -> Result<Arc<super::update::agent::Agent>> {
+        let update_state = options
+            .state_dir
+            .clone()
+            .map_or_else(crate::paths::data_dir, Ok)?;
+        let update_config = options
+            .state_dir
+            .as_ref()
+            .map(|p| p.join("config.toml"))
+            .map_or_else(crate::paths::config_file, Ok)?;
+        super::update::agent::Agent::local(&update_state, update_config, options.shutdown.clone())
+    })()
+    .inspect_err(|error| tracing::warn!("host updates unavailable; daemon continues: {error:#}"))
+    .ok();
     // Preview tunnels: an earlier daemon's clients go before any runtime
     // cleanup can release their sandboxes' networks.
     super::tunnel::sweep_leftovers(&state_dir)?;
@@ -703,15 +739,6 @@ fn run_connect_service_with_tls(
                     journal.clone(),
                     runtime.clone(),
                 )));
-                let pressure = offload.clone();
-                let _ = std::thread::Builder::new()
-                    .name("wssp-offload-pressure".into())
-                    .spawn(move || {
-                        loop {
-                            std::thread::sleep(Duration::from_secs(300));
-                            pressure.pressure_evict();
-                        }
-                    });
                 expiry.install_offload(offload.clone());
                 relay.install_offload(offload);
             }
@@ -777,6 +804,10 @@ fn run_connect_service_with_tls(
     };
     let mut host_policy =
         super::host_policy::HostPolicy::new(config, options.host_terminal, policy_path);
+    #[cfg(target_os = "linux")]
+    if let Some(agent) = update_agent {
+        relay.install_update(agent);
+    }
     // M5: the configured ceiling is in force before the first dispatch.
     journal.set_lease_ceiling(host_policy.lease_ceiling());
     // A recorded authority revocation survives restarts: re-apply the stop
@@ -1246,6 +1277,35 @@ pub(super) fn protocol_error_end(
             .context(TerminalHelloRefusal),
         _ => anyhow::anyhow!("relay protocol error: {message}").context(ServerVerdict),
     }
+}
+
+pub(super) fn validate_full_hello(
+    protocol_version: &str,
+    capabilities: &sandbox_protocol::NegotiatedCapabilities,
+    supported_protocol_versions: &[String],
+) -> Result<()> {
+    if !sandbox_protocol::known_protocol_version(protocol_version)
+        || capabilities.protocol_version != protocol_version
+        || supported_protocol_versions != [SANDBOX_RELAY_PROTOCOL_VERSION]
+    {
+        return Err(anyhow::anyhow!("unsupported relay protocol version")
+            .context(ServerVerdict)
+            .context(TerminalHelloRefusal));
+    }
+    if capabilities.output_chunk_bytes.is_none()
+        || !capabilities.census_entry_results
+        || !capabilities.pending_receipts
+        || !capabilities.expiry_status_results
+        || !capabilities.observation_fence
+        || !capabilities.command_retire
+    {
+        return Err(
+            anyhow::anyhow!("hello.ok omitted required relay capabilities")
+                .context(ServerVerdict)
+                .context(TerminalHelloRefusal),
+        );
+    }
+    Ok(())
 }
 
 /// What a failed session does with carried work.
@@ -2285,12 +2345,6 @@ fn relay_session_active(
         &mut downloads,
         resolutions,
     );
-    if let Some(credentials) = relay.credentials() {
-        credentials.on_disconnect();
-    }
-    if let Some(images) = relay.images() {
-        images.on_disconnect();
-    }
     // Exit guard (§4.7): uploads still receiving chunks, downloads and
     // `file.get` cannot survive the socket; reconciliation reports them.
     // Everything else, including commands with open stdin, may be carried.
@@ -2301,6 +2355,42 @@ fn relay_session_active(
         authority.revoke_carried(&id);
     }
     result
+}
+
+/// Common disconnect handling, also applied on entry to update-only mode.
+pub(super) struct SessionServices<'a>(&'a RelaySupervisor);
+impl SessionServices<'_> {
+    fn disconnect(relay: &RelaySupervisor, update_only: bool) {
+        Self::disconnect_with_tunnels(
+            relay,
+            update_only,
+            super::tunnel::installed().map(Arc::as_ref),
+        );
+    }
+    pub(super) fn disconnect_with_tunnels(
+        relay: &RelaySupervisor,
+        update_only: bool,
+        tunnels: Option<&super::tunnel::TunnelManager>,
+    ) {
+        if update_only && let Some(tunnels) = tunnels {
+            tunnels.on_update_only();
+        }
+        if let Some(credentials) = relay.credentials() {
+            if update_only {
+                credentials.on_update_only();
+            } else {
+                credentials.on_disconnect();
+            }
+        }
+        if let Some(images) = relay.images() {
+            images.on_disconnect();
+        }
+    }
+}
+impl Drop for SessionServices<'_> {
+    fn drop(&mut self) {
+        Self::disconnect(self.0, false);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2330,16 +2420,6 @@ fn relay_session_loop(
     let socket = &mut *socket;
     set_ws_timeouts(socket, Duration::from_millis(100), RELAY_WRITE_TIMEOUT)?;
 
-    let _key_session =
-        super::journal_key::KeySession::start_carrying(journal.clone(), authority.clone());
-    let mut live_admission = LiveSandboxAdmission::new(
-        options
-            .sandbox_vcpu_budget
-            .unwrap_or(sandbox_protocol::vm_size_limits()?.host_vcpu_budget_max),
-        vm_capacity,
-    );
-
-    live_admission.set_pools(static_capacity.storage_pools.clone());
     let egress_policy = runtime.egress_enforcement_capability().unwrap_or(false);
     if !egress_policy {
         warn_egress_unavailable(runtime.as_ref());
@@ -2353,14 +2433,6 @@ fn relay_session_loop(
     // §2.5: `egressOpen` is static per session (runtime + resolver support,
     // never guard health); the hello guard bit is display evidence only.
     // Guard health is live: the 5 s `host.egress-state` renews the lease.
-    if let Some(node) = relay.egress() {
-        host_policy.take_egress_change();
-        node.apply_policy(
-            host_policy.open_egress_for_others(),
-            host_policy.guest_sudo_for_others(),
-            host_policy.egress_settings().clone(),
-        );
-    }
     let egress_capabilities = sandbox_protocol::EgressCapabilitiesV11 {
         open: runtime
             .egress_open_capability(host_policy.egress_settings())
@@ -2371,9 +2443,6 @@ fn relay_session_loop(
     // by it, and the journal enforces the same value.
     host_policy.take_lease_change();
     journal.set_lease_ceiling(host_policy.lease_ceiling());
-    if let Some(images) = relay.images() {
-        images.configure_pools(runtime.as_ref(), &static_capacity.storage_pools);
-    }
     // WP7: a reconnect while quiescing says so in its hello.
     let mut quiesce = super::quiesce::QuiesceLink::new(&options.shutdown);
     let hello = DaemonControlMessage::Hello {
@@ -2432,15 +2501,95 @@ fn relay_session_loop(
         vm_capacity: static_capacity.vm_capacity.clone(),
         storage_pools: static_capacity.storage_pools.clone(),
         quiescing: quiesce.hello_flag(),
+        update: {
+            #[cfg(target_os = "linux")]
+            {
+                Some(Box::new(match relay.update() {
+                    Some(agent) => match agent.hello() {
+                        Ok(hello) => hello,
+                        Err(error) => {
+                            agent.disable(&error);
+                            agent.disabled_hello()
+                        }
+                    },
+                    None => super::update::gate::disabled_hello(),
+                }))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                None
+            }
+        },
     };
     // D3b: new frames stay 8 KiB until this connection's `hello.ok` answers.
     relay.set_output_chunk_bytes(None);
     // Nothing is negotiated until this session's `hello.ok`, and
     // every exit of this session (any return, error or panic) revokes it.
-    let _retire_scope = super::command_retire::SessionScope::begin(&journal);
     socket.send(Message::Text(super::plain_frame(&hello)?.into()))?;
+    let _session_services = SessionServices(relay);
+    // Runtime initialization and process-scoped disconnected workers predate
+    // remote updates. Ordinary session services begin only after FULL hello.ok.
+    #[cfg(target_os = "linux")]
+    let mut welcome = match super::update::session::await_welcome(
+        socket,
+        relay.update(),
+        &options.shutdown,
+        session_heartbeat(if options.heartbeat.is_zero() {
+            Duration::from_secs(5)
+        } else {
+            options.heartbeat
+        }),
+        |text, socket| {
+            let control = super::journal_key::KeyControl {
+                journal: &journal,
+                binding,
+                epoch: None,
+                credentials: None,
+            };
+            Ok(control.parse(text, socket)?.is_none())
+        },
+        || SessionServices::disconnect(relay, true),
+    )? {
+        Some(welcome) => welcome,
+        None => return Ok(()),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut welcome: std::collections::VecDeque<Message> = std::collections::VecDeque::new();
+    let _retire_scope = super::command_retire::SessionScope::begin(&journal);
+
+    let mut live_admission = LiveSandboxAdmission::new(
+        options
+            .sandbox_vcpu_budget
+            .unwrap_or(sandbox_protocol::vm_size_limits()?.host_vcpu_budget_max),
+        vm_capacity,
+    );
+
+    live_admission.set_pools(static_capacity.storage_pools.clone());
+
+    let _key_session =
+        super::journal_key::KeySession::start_carrying(journal.clone(), authority.clone());
+    if let Some(node) = relay.egress() {
+        host_policy.take_egress_change();
+        node.apply_policy(
+            host_policy.open_egress_for_others(),
+            host_policy.guest_sudo_for_others(),
+            host_policy.egress_settings().clone(),
+        );
+    }
+    if let Some(images) = relay.images() {
+        images.configure_pools(runtime.as_ref(), &static_capacity.storage_pools);
+    }
+
+    #[cfg(target_os = "linux")]
+    let _pressure = relay
+        .offload()
+        .cloned()
+        .map(super::update::session::PressureWorker::start)
+        .transpose()?;
 
     let (observations_tx, observations_rx) = mpsc::sync_channel::<DaemonControlMessage>(16);
+    #[cfg(target_os = "linux")]
+    let mut update_session = super::update::session::FullSession::default();
     let mut registered = false;
     let mut hello_accepted = false;
     // Server pushes that arrived during reconciliation, processed first once
@@ -2551,6 +2700,13 @@ fn relay_session_loop(
     );
 
     loop {
+        #[cfg(target_os = "linux")]
+        if registered && let Some(agent) = relay.update() {
+            update_session.poll(agent, socket)?;
+        }
+        if options.shutdown.quiesce().take_update_cancelled() {
+            return Err(close_during_read(None, Some("update drain cancelled")));
+        }
         // Reload before checking local enable witnesses, so a released lower
         // block updates file policy and reports in this same iteration.
         let refreshed_terminal = host_policy.refresh(Instant::now());
@@ -3024,7 +3180,9 @@ fn relay_session_loop(
             ))?;
         }
         let read_started = Instant::now();
-        let held = if registered { deferred.next() } else { None };
+        let held = welcome
+            .pop_front()
+            .or_else(|| if registered { deferred.next() } else { None });
         let read = match held {
             Some(held) => Ok(held),
             None => socket.read(),
@@ -3072,6 +3230,33 @@ fn relay_session_loop(
                     continue;
                 };
                 match control {
+                    ServerControlMessage::HostUpdateOffer(offer) => {
+                        #[cfg(target_os = "linux")]
+                        if registered && let Some(agent) = relay.update() && let Err(error) = agent.offer(offer) { agent.disable(&error); }
+                        #[cfg(not(target_os = "linux"))]
+                        { let _ = offer; }
+                    }
+                    ServerControlMessage::HostUpdateAck { update_id } => {
+                        #[cfg(target_os = "linux")]
+                        if registered && let Some(agent) = relay.update() && let Err(error) = agent.ack(&update_id) { agent.disable(&error); }
+                        #[cfg(not(target_os = "linux"))]
+                        { let _ = update_id; }
+                    }
+                    ServerControlMessage::HelloUpdateOnly { protocol_version, .. } => {
+                        anyhow::ensure!(!registered && !hello_accepted && protocol_version == SANDBOX_RELAY_PROTOCOL_VERSION, "invalid update-only hello");
+                        #[cfg(target_os = "linux")]
+                        {
+                            SessionServices::disconnect(relay, true);
+                            return super::update::session::update_only(
+                                socket,
+                                relay.update(),
+                                &options.shutdown,
+                                heartbeat,
+                            );
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        bail!("update channel unavailable");
+                    }
                     ServerControlMessage::TunnelApply(req) => {
                         if registered && let Some(tunnels) = super::tunnel::installed() {
                             tunnels.apply(req);
@@ -3194,24 +3379,14 @@ fn relay_session_loop(
                         connection_epoch,
                         ..
                     } => {
-                        if !sandbox_protocol::known_protocol_version(&protocol_version)
-                            || capabilities.protocol_version != protocol_version
-                            || supported_protocol_versions != vec![SANDBOX_RELAY_PROTOCOL_VERSION.to_owned()]
-                        {
-                            return Err(anyhow::anyhow!("unsupported relay protocol version").context(ServerVerdict).context(TerminalHelloRefusal));
-                        }
-                        if capabilities.output_chunk_bytes.is_none() || !capabilities.census_entry_results
-                            || !capabilities.pending_receipts || !capabilities.expiry_status_results
-                            || !capabilities.observation_fence || !capabilities.command_retire {
-                            return Err(anyhow::anyhow!("hello.ok omitted required relay capabilities")
-                                .context(ServerVerdict).context(TerminalHelloRefusal));
-                        }
+                        validate_full_hello(&protocol_version, &capabilities, &supported_protocol_versions)?;
                         if registered || hello_accepted {
                             bail!("duplicate hello.ok");
                         }
                         hello_accepted = true;
                         wire = WireCodes::negotiated(&protocol_version);
                         let epoch = connection_epoch.context("hello.ok requires an epoch")?;
+                        if let Some(tunnels) = super::tunnel::installed() { tunnels.on_full_hello(); }
                         let quiesce_negotiated = capabilities.quiesce;
                         relay.set_output_chunk_bytes(capabilities.output_chunk_bytes);
                         // `retireCommand` only when answered here,
@@ -3250,6 +3425,8 @@ fn relay_session_loop(
                         // even while this inventory or reconciliation's
                         // census blocks on the host daemon.
                         deferred.handle_egress_with(relay.egress().cloned());
+                        #[cfg(target_os = "linux")]
+                        if let Some(agent) = relay.update() { deferred.handle_updates_with(agent.clone(),socket)?; }
                         // A reconnect that dialed at once runs
                         // the host observation it skipped here, before any
                         // admission, while the socket is read.
@@ -3378,6 +3555,8 @@ fn relay_session_loop(
                         }
                         relay.resume_teardowns(&journal, binding)?;
                         registered = true;
+                        #[cfg(target_os = "linux")]
+                        if let Some(agent) = relay.update() { deferred.finish_updates(); update_session.registered(agent,socket)?; }
                         // Preview tunnels: the server learns which clients
                         // still run (it re-applies the ones that do not).
                         if let Some(tunnels) = super::tunnel::installed() {

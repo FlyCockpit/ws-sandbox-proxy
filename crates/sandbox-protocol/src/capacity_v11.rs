@@ -623,9 +623,10 @@ checked!(HostHelloV11, RawHostHelloV11, {
     vm_capacity: VmCapacityV11,
     storage_pools: Vec<StoragePoolV11>,
 }, optional {
+    update: Option<crate::HelloUpdate>,
     // WP7: a reconnect while quiescing; only with the `quiesce` capability.
     quiescing: bool,
-}, v, (!v.quiescing || v.daemon.capabilities.quiesce) && v.r#type == "hello" && !v.id.is_empty() && v.id.chars().count() <= 128 && v.supported_protocol_versions.len() == 1 && v.daemon.host_id == v.inventory.host_id && v.daemon.label.chars().count() <= 256 && v.daemon.version.as_ref().is_none_or(|v| v.chars().count() <= 128) && vm_size_limits().is_ok_and(|l| v.storage_pools.len() <= l.storage_pool_max) && unique_pools(v.storage_pools.iter().map(|p| (p.name.as_str(), p.marker.as_str()))));
+}, v, v.update.as_ref().is_none_or(crate::HelloUpdate::is_valid) && (!v.quiescing || v.daemon.capabilities.quiesce) && v.r#type == "hello" && !v.id.is_empty() && v.id.chars().count() <= 128 && v.supported_protocol_versions.len() == 1 && v.daemon.host_id == v.inventory.host_id && v.daemon.label.chars().count() <= 256 && v.daemon.version.as_ref().is_none_or(|v| v.chars().count() <= 128) && vm_size_limits().is_ok_and(|l| v.storage_pools.len() <= l.storage_pool_max) && unique_pools(v.storage_pools.iter().map(|p| (p.name.as_str(), p.marker.as_str()))));
 
 fn is_zero_agent_policy_revision(value: &u64) -> bool {
     *value == 0

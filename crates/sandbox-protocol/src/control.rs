@@ -198,6 +198,10 @@ macro_rules! daemon_control {
     };
 }
 daemon_control! {
+    #[serde(rename = "host.update.progress")]
+    HostUpdateProgress(crate::HostUpdateProgress),
+    #[serde(rename = "host.update.state")]
+    HostUpdateState { update: crate::HelloUpdate },
     #[serde(rename = "host.agent-policy")]
     HostAgentPolicy(crate::HostAgentPolicyV11),
     #[serde(rename = "host.policy.lower.result")]
@@ -259,6 +263,8 @@ daemon_control! {
         protocol_version: String,
         supported_protocol_versions: Vec<String>,
         daemon: DaemonHello,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        update: Option<Box<crate::HelloUpdate>>,
         inventory: HostInventorySnapshot,
         vm_capacity: crate::capacity_v11::VmCapacityV11,
         storage_pools: Vec<crate::capacity_v11::StoragePoolV11>,
@@ -940,6 +946,17 @@ pub struct AllocationProbe {
     deny_unknown_fields
 )]
 pub enum ServerControlMessage {
+    #[serde(rename = "host.update.offer")]
+    HostUpdateOffer(crate::HostUpdateOffer),
+    #[serde(rename = "host.update.ack")]
+    HostUpdateAck { update_id: String },
+    #[serde(rename = "hello.update_only")]
+    HelloUpdateOnly {
+        protocol_version: String,
+        update_channel: u32,
+        server_version: String,
+        connection_epoch: u32,
+    },
     #[serde(rename = "host.policy.lower")]
     HostPolicyLower(crate::HostPolicyLowerV11),
     #[serde(rename = "tunnel.apply")]
@@ -1301,6 +1318,8 @@ pub enum ServerControlMessage {
 pub enum ControlError {
     #[error("JSON control frame exceeds {} bytes", json_control_max_bytes())]
     TooLarge,
+    #[error("invalid update channel frame")]
+    InvalidUpdate,
     #[error("invalid receipt bounds")]
     InvalidReceipt,
     #[error("invalid admission or availability frame")]
@@ -1431,7 +1450,10 @@ pub fn parse_server_control(text: &str) -> Result<ServerControlMessage, ControlE
     if text.len() > crate::HOST_CONTROL_MAX_BYTES {
         return Err(ControlError::TooLarge);
     }
-    let message = serde_json::from_str(text).map_err(|_| ControlError::Parse)?;
+    let message = match crate::host_update::tolerant_frame(text).map_err(|_| ControlError::Parse)? {
+        Some(value) => serde_json::from_value(value).map_err(|_| ControlError::Parse)?,
+        None => serde_json::from_str(text).map_err(|_| ControlError::Parse)?,
+    };
     if text.len() > server_control_limit(&message) {
         return Err(ControlError::TooLarge);
     }
@@ -1455,6 +1477,9 @@ pub fn encode_server_control(message: &ServerControlMessage) -> Result<String, C
 }
 
 fn validate_server_admission(message: &ServerControlMessage) -> Result<(), ControlError> {
+    if !crate::host_update::valid_server(message) {
+        return Err(ControlError::InvalidUpdate);
+    }
     if !crate::image::valid_server_image(message) {
         return Err(ControlError::InvalidImage);
     }
@@ -1899,7 +1924,10 @@ pub fn parse_daemon_control(text: &str) -> Result<DaemonControlMessage, ControlE
     if text.len() > crate::HOST_CONTROL_MAX_BYTES {
         return Err(ControlError::TooLarge);
     }
-    let message = serde_json::from_str(text).map_err(|_| ControlError::Parse)?;
+    let message = match crate::host_update::tolerant_frame(text).map_err(|_| ControlError::Parse)? {
+        Some(value) => serde_json::from_value(value).map_err(|_| ControlError::Parse)?,
+        None => serde_json::from_str(text).map_err(|_| ControlError::Parse)?,
+    };
     if text.len() > daemon_control_limit(&message) {
         return Err(ControlError::TooLarge);
     }
@@ -1913,6 +1941,9 @@ pub fn parse_daemon_control(text: &str) -> Result<DaemonControlMessage, ControlE
 }
 
 fn validate_daemon_receipt(message: &DaemonControlMessage) -> Result<(), ControlError> {
+    if !crate::host_update::valid_daemon(message) {
+        return Err(ControlError::InvalidUpdate);
+    }
     if !crate::image::valid_daemon_image(message) {
         return Err(ControlError::InvalidImage);
     }

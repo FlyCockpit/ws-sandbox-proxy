@@ -86,3 +86,6 @@ pub fn failure_line(err: &anyhow::Error) -> Option<String> {
     };
     line.ok()
 }
+
+#[cfg(target_os = "linux")]
+pub mod host_update;

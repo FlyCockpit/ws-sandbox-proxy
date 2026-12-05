@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Local permission for dashboard-driven updates (absent = allowed).
+    pub remote_updates: sandbox_protocol::RemoteUpdates,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_release_base: Option<String>,
     pub allow_host_terminal: bool,
     pub allow_agent_host_commands: bool,
     pub host_command_max_ms: u64,
@@ -579,6 +583,8 @@ impl<'de> Deserialize<'de> for MaxLease {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            remote_updates: sandbox_protocol::RemoteUpdates::Allowed,
+            update_release_base: None,
             allow_host_terminal: false,
             allow_agent_host_commands: false,
             host_command_max_ms: 600_000,

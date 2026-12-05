@@ -138,7 +138,8 @@
     "empty": "No recent host activity.",
     "actor": {
       "AGENT": "Agent",
-      "PERSON": "Person"
+      "PERSON": "Person",
+      "HOST": "Host"
     },
     "agentNamed": "Agent: {{name}}",
     "deletedCredential": "Deleted credential",
@@ -158,7 +159,9 @@
       "FILE_WRITE": "File written",
       "FILE_EDIT": "File edited",
       "POLICY_LOWER": "Access turned off",
-      "POLICY_VETO_LIFT": "Dashboard block lifted"
+      "POLICY_VETO_LIFT": "Dashboard block lifted",
+      "HOST_UPDATE_START": "Host update started",
+      "HOST_UPDATE_RESULT": "Host update result"
     },
     "states": {
       "running": "Running",
@@ -168,7 +171,9 @@
       "timed_out": "Timed out",
       "interrupted": "Interrupted",
       "unknown": "Unknown",
-      "refused": "Refused"
+      "refused": "Refused",
+      "confirmed": "Confirmed",
+      "rolled_back": "Rolled back"
     },
     "detail": "{{entry}} · {{detail}}"
   },

@@ -374,6 +374,7 @@ pub fn hello_frame(
     capacity: &HostStaticCapacityV11,
 ) -> HostHelloV11 {
     HostHelloV11 {
+        update: None,
         r#type: "hello".into(),
         id: "hello-1".into(),
         protocol_version: RelayVersionV11::V11,

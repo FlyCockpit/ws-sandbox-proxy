@@ -5,7 +5,6 @@ import { Badge } from "@wssp/ui/components/badge";
 import { cn } from "@wssp/ui/lib/utils";
 import { ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
-
 import { dateTimeTitle } from "@/lib/format-date-time";
 import {
   formatAge,
@@ -14,6 +13,8 @@ import {
   hostDrainBadge,
   toMs,
 } from "@/lib/host-status";
+import type { HostUpdateView } from "@/lib/host-update";
+import { HostUpdateBadges } from "./host-update-badges";
 
 type HostPage = Awaited<ReturnType<AppRouterClient["sandboxHosts"]["listHosts"]>>;
 export type HostItem = HostPage["items"][number];
@@ -62,11 +63,13 @@ export function HostRow({
   now,
   lang,
   locale,
+  updateView,
 }: {
   host: HostItem;
   now: number;
   lang: string;
   locale: string;
+  updateView?: HostUpdateView;
 }) {
   const { t } = useTranslation("hosts");
   const state = hostConnectionState(host, now);
@@ -91,6 +94,7 @@ export function HostRow({
             <Pill tone={STATE_TONE[state]} data-host-status={state}>
               {t(`status.${state}`)}
             </Pill>
+            <HostUpdateBadges host={host} view={updateView} />
             {drainBadge ? (
               <Pill
                 tone="border-amber-600/40 bg-amber-600/10 text-amber-700 dark:text-amber-400"

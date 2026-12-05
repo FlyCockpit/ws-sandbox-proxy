@@ -120,6 +120,7 @@ function setup(init: Parameters<typeof createFenceStore>[0] = {}) {
   db.sandboxHost.findFirst.mockImplementation((args) =>
     Object.assign(prismaPromise(Promise.resolve(find(store.hosts, args?.where) as never)), {
       User: vi.fn(),
+      Updates: vi.fn(),
       HostQueuedCommands: vi.fn(),
       HostFileReceipts: vi.fn(),
       HostTerminalTickets: vi.fn(),

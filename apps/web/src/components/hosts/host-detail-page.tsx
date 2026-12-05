@@ -12,6 +12,7 @@ import { PageHeader } from "@/components/page-shell";
 import { SkeletonList } from "@/components/skeleton-list";
 import { TerminalPanel } from "@/components/terminal-panel";
 import { useAuthSession } from "@/hooks/use-auth-session";
+import { useHostUpdateOverview } from "@/hooks/use-host-update-overview";
 import { useSensitiveAccessUnavailable } from "@/hooks/use-sensitive-access-unavailable";
 import { useStatusClock } from "@/hooks/use-status-clock";
 import { useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
@@ -22,11 +23,12 @@ import { orpc } from "@/utils/orpc";
 import { HostAgentAccess, QueuedHostCommands } from "./host-agent-access";
 import { HostAuditList } from "./host-audit-list";
 import { HostImageCacheCard } from "./host-image-cache-card";
+import { HostUpdateCard } from "./host-update-card";
 import { HostsBackLink } from "./hosts-back-link";
 import { HostCard } from "./hosts-page";
 
 /** The detail page's sections, in page order; "On this page" links to each. */
-const HOST_SECTIONS = ["overview", "capacity", "network", "access", "images"] as const;
+const HOST_SECTIONS = ["overview", "capacity", "network", "update", "access", "images"] as const;
 
 export function HostDetailPage({ hostId, lang }: { hostId: string; lang: string }) {
   const { t } = useTranslation(["hosts", "terminal"]);
@@ -36,6 +38,7 @@ export function HostDetailPage({ hostId, lang }: { hostId: string; lang: string 
     meta: { skipGlobalErrorToast: true },
   });
   useTwoFactorRedirectOnError(lang, [host.error]);
+  const updates = useHostUpdateOverview();
   const now = useStatusClock(host.dataUpdatedAt);
   if (host.isPending) return <SkeletonList count={3} />;
   if ((host.isError && isQueryAccessError(host.error)) || !host.data)
@@ -75,6 +78,11 @@ export function HostDetailPage({ hostId, lang }: { hostId: string; lang: string 
       <ul aria-label={t("hosts:title")} className="min-w-0">
         <HostCard
           host={host.data}
+          updateView={
+            updates.isError && isQueryAccessError(updates.error)
+              ? undefined
+              : updates.data?.hosts.find((view) => view.hostId === hostId)
+          }
           lang={lang}
           now={now}
           locale={lang}
@@ -85,6 +93,9 @@ export function HostDetailPage({ hostId, lang }: { hostId: string; lang: string 
           }
         />
       </ul>
+      <div id="host-update" className="min-w-0 scroll-mt-4">
+        <HostUpdateCard hostId={hostId} />
+      </div>
       <section
         id="host-access"
         aria-labelledby="host-access-title"

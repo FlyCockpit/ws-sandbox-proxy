@@ -4,38 +4,45 @@ import { InlineRetry } from "@/components/inline-retry";
 import { formatDateTime } from "@/lib/format-date-time";
 
 // Explicit metadata projection: command text, paths and output are never rendered.
+const auditEntry = z.object({
+  id: z.string(),
+  createdAt: z.union([z.string(), z.date()]),
+  actor: z.enum(["AGENT", "PERSON"]),
+  kind: z.enum([
+    "COMMAND",
+    "COMMAND_QUEUED",
+    "QUEUED_RUN",
+    "QUEUED_DISMISSED",
+    "FILE_READ",
+    "FILE_LIST",
+    "FILE_WRITE",
+    "FILE_EDIT",
+    "POLICY_LOWER",
+    "POLICY_VETO_LIFT",
+    "HOST_UPDATE_START",
+    "HOST_UPDATE_RESULT",
+  ]),
+  program: z.string().nullable().optional(),
+  state: z.string().nullable().optional(),
+  // Null for a person's action or a deleted credential; name null for an
+  // OAuth client that registered no usable name.
+  credential: z
+    .object({
+      kind: z.enum(["API", "AGENT_TOKEN", "OAUTH_GRANT"]),
+      name: z.string().nullable(),
+    })
+    .nullable()
+    .optional(),
+});
 const auditEntries = z
-  .array(
-    z.object({
-      id: z.string(),
-      createdAt: z.union([z.string(), z.date()]),
-      actor: z.enum(["AGENT", "PERSON"]),
-      kind: z.enum([
-        "COMMAND",
-        "COMMAND_QUEUED",
-        "QUEUED_RUN",
-        "QUEUED_DISMISSED",
-        "FILE_READ",
-        "FILE_LIST",
-        "FILE_WRITE",
-        "FILE_EDIT",
-        "POLICY_LOWER",
-        "POLICY_VETO_LIFT",
-      ]),
-      program: z.string().nullable().optional(),
-      state: z.string().nullable().optional(),
-      // Null for a person's action or a deleted credential; name null for an
-      // OAuth client that registered no usable name.
-      credential: z
-        .object({
-          kind: z.enum(["API", "AGENT_TOKEN", "OAUTH_GRANT"]),
-          name: z.string().nullable(),
-        })
-        .nullable()
-        .optional(),
+  .array(z.unknown())
+  .max(50)
+  .transform((entries) =>
+    entries.flatMap((entry) => {
+      const parsed = auditEntry.safeParse(entry);
+      return parsed.success ? [parsed.data] : [];
     }),
-  )
-  .max(50);
+  );
 export function HostAuditList({
   entries,
   lang,
@@ -70,18 +77,20 @@ export function HostAuditList({
                   t("audit.entry", {
                     date: formatDateTime(entry.createdAt, lang),
                     actor:
-                      entry.actor === "AGENT"
-                        ? t("audit.agentNamed", {
-                            name: !entry.credential
-                              ? t("audit.deletedCredential")
-                              : (entry.credential.name ??
-                                t(
-                                  entry.credential.kind === "OAUTH_GRANT"
-                                    ? "audit.mcpApplication"
-                                    : "audit.unnamedCredential",
-                                )),
-                          })
-                        : t(`audit.actor.${entry.actor}`),
+                      entry.kind === "HOST_UPDATE_RESULT"
+                        ? t("audit.actor.HOST")
+                        : entry.actor === "AGENT"
+                          ? t("audit.agentNamed", {
+                              name: !entry.credential
+                                ? t("audit.deletedCredential")
+                                : (entry.credential.name ??
+                                  t(
+                                    entry.credential.kind === "OAUTH_GRANT"
+                                      ? "audit.mcpApplication"
+                                      : "audit.unnamedCredential",
+                                  )),
+                            })
+                          : t(`audit.actor.${entry.actor}`),
                     kind: t(`audit.kinds.${entry.kind}`),
                   }),
                 )}

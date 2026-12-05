@@ -154,6 +154,10 @@ enum SandboxPurpose {
 /// Paired Linux host that runs the sandbox daemon (Incus/KVM). Enrollment and
 /// connection semantics mirror {@link CliDevice} in the model-relay reference.
 model SandboxHost {
+  remoteUpdatePolicy HostRemoteUpdatePolicy @default(ALLOWED)
+  daemonUpdate Json?
+  relayUpdateOnly Boolean @default(false)
+  Updates SandboxHostUpdate[]
   agentHostCommandsVetoedAt   DateTime?
   hostTerminalVetoedAt        DateTime?
   HostQueuedCommands          HostQueuedCommand[]

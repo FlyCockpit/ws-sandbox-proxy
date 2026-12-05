@@ -1,5 +1,9 @@
+import { updateVersionSchema } from "@wssp/sandbox-contracts";
+import { z } from "zod";
 import { liveOwnerSessionProcedure, protectedProcedure } from "../index";
+import { cursorPageInput } from "../lib/pagination";
 import { sessionPrincipal } from "../sandbox";
+import { consumeSandboxWriteBudget } from "../sandbox/budgets";
 import {
   createHostInput,
   createHostTokenInput,
@@ -19,6 +23,7 @@ import {
   lowerAgentHostCommands,
   lowerHostTerminal,
 } from "../sandbox/services/host-policy";
+import * as hostUpdateServices from "../sandbox/services/host-updates";
 import {
   createHost,
   createHostToken,
@@ -37,6 +42,55 @@ import {
 } from "../sandbox/services/hosts";
 
 export const sandboxHostsRouter = {
+  update: {
+    overview: liveOwnerSessionProcedure
+      .input(cursorPageInput.default({ limit: 20 }))
+      .handler(({ context, input }) =>
+        hostUpdateServices.overview(
+          sessionPrincipal(context.session.user.id, context.session.session.id),
+          input,
+        ),
+      ),
+    start: liveOwnerSessionProcedure
+      .input(
+        z.object({
+          hostId: z.string().min(1).max(128),
+          expectedVersion: updateVersionSchema,
+        }),
+      )
+      .handler(async ({ context, input }) => {
+        await consumeSandboxWriteBudget(context.session.user.id, "hostUpdate");
+        return hostUpdateServices.start(
+          sessionPrincipal(context.session.user.id, context.session.session.id),
+          input,
+        );
+      }),
+    startAll: liveOwnerSessionProcedure
+      .input(z.object({ expectedVersion: updateVersionSchema }))
+      .handler(async ({ context, input }) => {
+        await consumeSandboxWriteBudget(context.session.user.id, "hostUpdate");
+        return hostUpdateServices.startAll(
+          sessionPrincipal(context.session.user.id, context.session.session.id),
+          input,
+        );
+      }),
+    stopAll: liveOwnerSessionProcedure.handler(async ({ context }) => {
+      return hostUpdateServices.stopAll(
+        sessionPrincipal(context.session.user.id, context.session.session.id),
+        undefined,
+      );
+    }),
+    setPolicy: liveOwnerSessionProcedure
+      .input(z.object({ hostId: z.string().min(1).max(128), policy: z.enum(["ALLOWED", "OFF"]) }))
+      .handler(async ({ context, input }) => {
+        if (input.policy === "ALLOWED")
+          await consumeSandboxWriteBudget(context.session.user.id, "hostUpdate");
+        return hostUpdateServices.setPolicy(
+          sessionPrincipal(context.session.user.id, context.session.session.id),
+          input,
+        );
+      }),
+  },
   liftAgentHostCommandsVeto: liveOwnerSessionProcedure
     .input(hostIdInput)
     .handler(({ input, context }) =>

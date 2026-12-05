@@ -2368,7 +2368,13 @@ hits="$(
 # apps/server/src/install-script.ts renders /install.sh, which prints the same
 # guard command as a next step for the person to run (it never runs sudo); its
 # test asserts that printed line.
-hits="$(filter_paths "$hits" scripts/policy-checks.sh scripts/claude-hooks/pre-tool-use.mjs scripts/claude-hooks/settings.json apps/web/src/lib/host-status.ts packages/api/src/sandbox/host-queued-wrapper.ts apps/server/src/install-script.ts apps/server/src/install-script.test.ts)"
+# apps/web/src/lib/host-update.ts composes the display-only guard upgrade
+# command (`sudo <verified binary> host guard install --daemon-user <user>`)
+# from the host's structured pending action, for the owner to copy and run on
+# the host; nothing executes it. Its tests and the host update card test assert
+# that text, and packages/api/src/sandbox/host-updates.test.ts proves a host's
+# free-text detail that looks like a sudo command is never stored as one.
+hits="$(filter_paths "$hits" scripts/policy-checks.sh scripts/claude-hooks/pre-tool-use.mjs scripts/claude-hooks/settings.json apps/web/src/lib/host-status.ts packages/api/src/sandbox/host-queued-wrapper.ts apps/server/src/install-script.ts apps/server/src/install-script.test.ts apps/web/src/lib/host-update.ts apps/web/src/lib/host-update.test.ts apps/web/src/components/hosts/host-update-card.dom.test.tsx packages/api/src/sandbox/host-updates.test.ts)"
 report "Do not run sudo from agent-owned scripts. Print the command block and ask the developer to run it." "$hits"
 
 # AGENTS.md rule 8: "Every list query is bounded (`cursorPageInput` + `take`)".

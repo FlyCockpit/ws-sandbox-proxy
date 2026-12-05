@@ -64,6 +64,10 @@ pub struct QuiesceState {
 
 #[derive(Debug, Default, Clone, Copy)]
 struct Inner {
+    update_hold: bool,
+    operator_requested_at: Option<Instant>,
+    update_ready: bool,
+    update_cancelled: bool,
     /// The SIGUSR1 handler is registered: only then is the control file
     /// written and the capability offered.
     enabled: bool,
@@ -89,13 +93,56 @@ impl QuiesceState {
     /// no-op. Ignored unless enabled.
     pub fn request(&self) -> bool {
         let mut inner = self.lock();
-        if !inner.enabled || inner.requested_at.is_some() {
+        if !inner.enabled {
+            return false;
+        }
+        if inner.update_hold {
+            inner.operator_requested_at.get_or_insert_with(Instant::now);
+            return false;
+        }
+        if inner.requested_at.is_some() {
             return false;
         }
         inner.requested_at = Some(Instant::now());
         drop(inner);
         self.changed.notify_all();
         true
+    }
+
+    /// An updater uses the same drain, but owns the exit until the swap is durable.
+    pub(crate) fn hold_update(&self) -> bool {
+        let mut inner = self.lock();
+        if !inner.enabled || inner.requested_at.is_some() {
+            return false;
+        }
+        inner.update_hold = true;
+        inner.requested_at = Some(Instant::now());
+        drop(inner);
+        self.changed.notify_all();
+        true
+    }
+    pub(crate) fn update_ready(&self) -> bool {
+        self.lock().update_ready
+    }
+    pub(crate) fn release_update(&self) {
+        self.lock().update_hold = false;
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn cancel_update(&self) {
+        let mut inner = self.lock();
+        if inner.update_hold {
+            inner.update_hold = false;
+            inner.update_ready = false;
+            inner.requested_at = inner.operator_requested_at.take();
+            inner.acked_at = None;
+            inner.update_cancelled = true;
+        }
+        drop(inner);
+        self.changed.notify_all();
+    }
+    pub(crate) fn take_update_cancelled(&self) -> bool {
+        std::mem::take(&mut self.lock().update_cancelled)
     }
 
     pub fn quiescing(&self) -> bool {
@@ -150,6 +197,8 @@ impl QuiesceLink {
     /// Called as the connection's hello is built.
     pub(super) fn new(shutdown: &ShutdownSignal) -> Self {
         let state = shutdown.quiesce();
+        // A cancelled hold closes its old session only. This hello starts anew.
+        state.take_update_cancelled();
         Self {
             hello_quiescing: state.enabled() && state.quiescing(),
             ..Self::default()
@@ -348,6 +397,19 @@ fn run_worker(
         ) {
             Step::Wait(left) => state.wait(left),
             Step::Shutdown(end) => {
+                {
+                    let mut inner = state.lock();
+                    if inner.requested_at != Some(requested_at) {
+                        continue;
+                    }
+                    if inner.update_hold {
+                        inner.update_ready = true;
+                        drop(inner);
+                        state.changed.notify_all();
+                        state.wait(POLL);
+                        continue;
+                    }
+                }
                 match end {
                     QuiesceEnd::NoAck => tracing::warn!(
                         wait_secs = timing.ack_wait.as_secs(),
@@ -502,3 +564,38 @@ pub(super) fn start(
 #[cfg(test)]
 #[path = "quiesce_tests.rs"]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod update_drain_tests {
+    use super::*;
+
+    #[test]
+    fn update_uses_the_existing_drain_but_holds_shutdown_until_swap_finishes() {
+        let shutdown = ShutdownSignal::default();
+        shutdown.quiesce().enable();
+        let _worker = QuiesceWorker::start(
+            shutdown.clone(),
+            QuiesceTiming {
+                ack_wait: Duration::from_secs(1),
+                settle: Duration::ZERO,
+                max: Duration::from_secs(1),
+            },
+            Box::new(|| 0),
+        )
+        .unwrap();
+        assert!(shutdown.quiesce().hold_update());
+        assert!(!shutdown.quiesce().hold_update());
+        shutdown.quiesce().acknowledge();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !shutdown.quiesce().update_ready() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!shutdown.requested());
+        shutdown.quiesce().release_update();
+        while !shutdown.requested() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}

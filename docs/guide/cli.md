@@ -72,6 +72,15 @@ with the GitHub CLI:
 
 From a checkout (Rust 1.99+): `cargo install --path apps/cli --bin wssp`.
 
+## Host updates
+
+Run these commands on the host. See [host upgrades](./hosts.md#upgrades) for
+the dashboard workflow and manual upgrades.
+
+- `wssp host update status [--json]` shows update state and composes any pending guard command from structured action fields.
+- `wssp host config set-remote-updates allowed|off` changes the host gate. Allowing updates requires a local TTY.
+- `wssp host config set-update-release-base <url>|default` pins a release mirror or restores the default. Changing it requires a local TTY; use HTTPS except for loopback HTTP.
+
 ## Log in
 
 ```sh

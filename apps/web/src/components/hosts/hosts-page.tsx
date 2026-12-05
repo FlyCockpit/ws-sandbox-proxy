@@ -54,6 +54,7 @@ import { PageHeader } from "@/components/page-shell";
 import { QueryBoundary } from "@/components/query-boundary";
 import { SettingsBackLink } from "@/components/settings/settings-back-link";
 import { SkeletonList } from "@/components/skeleton-list";
+import { useHostUpdateOverview } from "@/hooks/use-host-update-overview";
 import { useRerenderAt } from "@/hooks/use-rerender-at";
 import { useStatusClock } from "@/hooks/use-status-clock";
 import { formatBytes } from "@/lib/format-bytes";
@@ -81,7 +82,11 @@ import {
   storageDisplayState,
   toMs,
 } from "@/lib/host-status";
+import type { HostUpdateView } from "@/lib/host-update";
+import { isQueryAccessError } from "@/lib/query-access-error";
 import { orpc } from "@/utils/orpc";
+import { HostUpdateAllCard } from "./host-update-all-card";
+import { HostUpdateBadges } from "./host-update-badges";
 
 /**
  * Hosts dashboard (C44): the owner's hosts with connection freshness,
@@ -131,6 +136,7 @@ export function HostsPage({ lang }: { lang: string }) {
     staleTime: 0,
     refetchOnMount: "always",
   });
+  const updates = useHostUpdateOverview();
   const hosts = query.data?.pages.flatMap((page) => page.items);
   const now = useStatusClock(query.dataUpdatedAt);
   useRerenderAt(nextHostStateChangeAt(hosts ?? [], now));
@@ -154,6 +160,7 @@ export function HostsPage({ lang }: { lang: string }) {
         }
       />
       <HostsTabs lang={lang} />
+      <HostUpdateAllCard lang={lang} />
       <QueryBoundary
         query={{
           data: hosts,
@@ -189,7 +196,18 @@ export function HostsPage({ lang }: { lang: string }) {
           <>
             <ul aria-label={t("hosts:listRegion")} className="flex min-w-0 flex-col gap-3">
               {rows.map((host) => (
-                <HostRow key={host.id} host={host} now={now} lang={lang} locale={i18n.language} />
+                <HostRow
+                  key={host.id}
+                  host={host}
+                  updateView={
+                    updates.isError && isQueryAccessError(updates.error)
+                      ? undefined
+                      : updates.data?.hosts.find((view) => view.hostId === host.id)
+                  }
+                  now={now}
+                  lang={lang}
+                  locale={i18n.language}
+                />
               ))}
             </ul>
             <LoadMore
@@ -210,6 +228,7 @@ export function HostCard({
   lang,
   locale,
   overviewExtra,
+  updateView,
 }: {
   host: HostItem;
   now: number;
@@ -217,6 +236,7 @@ export function HostCard({
   locale: string;
   /** Rendered at the end of the Overview section (host detail: the lifetime ceiling). */
   overviewExtra?: ReactNode;
+  updateView?: HostUpdateView;
 }) {
   const { t } = useTranslation(["hosts", "common"]);
   const invalidate = useInvalidateHosts();
@@ -319,6 +339,7 @@ export function HostCard({
               <Pill tone={STATE_TONE[state]} data-host-status={state}>
                 {t(`hosts:status.${state}`)}
               </Pill>
+              <HostUpdateBadges host={host} view={updateView} />
               {host.quarantinedAt && state !== "quarantined" ? (
                 <Pill tone={STATE_TONE.quarantined} data-host-quarantined="">
                   {t("hosts:status.quarantined")}

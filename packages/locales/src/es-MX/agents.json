@@ -138,7 +138,8 @@
     "empty": "No hay actividad reciente del host.",
     "actor": {
       "AGENT": "Agente",
-      "PERSON": "Persona"
+      "PERSON": "Persona",
+      "HOST": "Host"
     },
     "agentNamed": "Agente: {{name}}",
     "deletedCredential": "Credencial eliminada",
@@ -158,17 +159,21 @@
       "FILE_WRITE": "Archivo escrito",
       "FILE_EDIT": "Archivo editado",
       "POLICY_LOWER": "Acceso desactivado",
-      "POLICY_VETO_LIFT": "Bloqueo del panel eliminado"
+      "POLICY_VETO_LIFT": "Bloqueo del panel eliminado",
+      "HOST_UPDATE_START": "Actualización del host iniciada",
+      "HOST_UPDATE_RESULT": "Resultado de actualización del host"
     },
     "states": {
       "running": "En ejecución",
       "succeeded": "Completado",
-      "failed": "Fallido",
+      "failed": "Fallida",
       "cancelled": "Cancelado",
       "timed_out": "Tiempo agotado",
       "interrupted": "Interrumpido",
       "unknown": "Desconocido",
-      "refused": "Rechazado"
+      "refused": "Rechazada",
+      "confirmed": "Confirmada",
+      "rolled_back": "Revertida"
     },
     "detail": "{{entry}} · {{detail}}"
   },

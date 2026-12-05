@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
-mod ops;
+pub(crate) mod ops;
 #[cfg(test)]
 mod tests;
 pub mod unit;

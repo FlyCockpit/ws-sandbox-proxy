@@ -4,6 +4,8 @@ vi.mock("@wssp/api/sandbox/budgets", () => ({
 }));
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { mockDeep } from "vitest-mock-extended";
+import type { Principal } from "../contracts";
 
 vi.mock("@wssp/db", async () => {
   const { createMockPrisma } = await import("@wssp/api/test/mock-prisma");
@@ -52,7 +54,11 @@ describe("procedure-to-service inventory", () => {
     expect(Object.keys(sandboxHostsRouter).sort()).toEqual(
       Object.keys(HOST_PROCEDURE_INVENTORY).sort(),
     );
-    for (const service of Object.values(HOST_PROCEDURE_INVENTORY)) {
+    expect(Object.keys(sandboxHostsRouter.update).sort()).toEqual(
+      Object.keys(HOST_PROCEDURE_INVENTORY.update).sort(),
+    );
+    const { update, ...hosts } = HOST_PROCEDURE_INVENTORY;
+    for (const service of [...Object.values(hosts), ...Object.values(update)]) {
       expect(typeof service).toBe("function");
     }
   });
@@ -312,6 +318,7 @@ describe("C21-READEXIT: every service export is built by the single serviceProce
     const modules = {
       sandboxes: await import("./sandboxes"),
       hosts: await import("./hosts"),
+      hostUpdates: await import("./host-updates"),
       templates: await import("./templates"),
       sdkKeys: await import("./sdk-keys"),
     };
@@ -322,7 +329,10 @@ describe("C21-READEXIT: every service export is built by the single serviceProce
           unwrapped.push(`${name}.${exportName}`);
     for (const [name, inventory] of Object.entries({
       SANDBOX_PROCEDURE_INVENTORY,
-      HOST_PROCEDURE_INVENTORY,
+      HOST_PROCEDURE_INVENTORY: Object.fromEntries(
+        Object.entries(HOST_PROCEDURE_INVENTORY).filter(([key]) => key !== "update"),
+      ),
+      HOST_UPDATE_PROCEDURE_INVENTORY: HOST_PROCEDURE_INVENTORY.update,
       TEMPLATE_PROCEDURE_INVENTORY,
     }))
       for (const [key, value] of Object.entries(inventory))
@@ -330,3 +340,13 @@ describe("C21-READEXIT: every service export is built by the single serviceProce
     expect(unwrapped).toEqual([]);
   });
 });
+
+it.each(["API", "AGENT_TOKEN", "OAUTH_GRANT"] as const)(
+  "keeps every host update service person-only for %s credentials",
+  async (credentialKind) => {
+    const actor = mockDeep<Principal>({ kind: "sdkKey", credentialKind, ownerId: "machine-owner" });
+    for (const service of Object.values(HOST_PROCEDURE_INVENTORY.update)) {
+      await expect(service(actor, {} as never)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    }
+  },
+);

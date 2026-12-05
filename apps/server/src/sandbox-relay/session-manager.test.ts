@@ -41,6 +41,7 @@ import {
   commandRunDispatchBuildInputFromOutboxPayload,
 } from "@wssp/api/sandbox/dispatch-control-envelope";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mockDeep } from "vitest-mock-extended";
 import { WebSocket, WebSocketServer } from "ws";
 import expiryStop from "../../../../crates/sandbox-protocol/fixtures/control_expiry_stop_dispatch.json";
 import downloadRecovery from "../../../../crates/sandbox-protocol/fixtures/download_recovery.json";
@@ -4671,5 +4672,323 @@ describe("durable host reports (report.ack) and the disk inventory budget", () =
       now.mockRestore();
     }
     expect(host.closes).toEqual([]);
+  });
+});
+
+describe("frozen host update channel", () => {
+  const update = {
+    channel: 1,
+    remote: "allowed",
+    method: "self-replace",
+    underService: true,
+    target: "x86_64-unknown-linux-musl",
+    guardVersion: 1,
+    pendingAction: null,
+  };
+  const offer = {
+    type: "host.update.offer" as const,
+    updateId: "AAAAAAAAAAAAAAAAAAAAAA",
+    version: "1.1.0",
+    sha256: "a".repeat(64),
+    requiredGuardVersion: 1,
+    rollbackAfterSecs: 180,
+  };
+  async function updateOnly(currentProtocolVersion = "1.1") {
+    await manager.dispose();
+    manager = new SandboxRelaySessionManager({ currentProtocolVersion });
+    const host = socket();
+    manager.handleTextFrame(host, JSON.stringify({ ...JSON.parse(helloFrame("host-1")), update }));
+    await manager.drain(host);
+    expect(host.closes).toEqual([]);
+    return host;
+  }
+  it.each(["1.1", "2.0"])(
+    "registers 1.0 update-only against %s without current-protocol effects",
+    async (current) => {
+      const host = await updateOnly(current);
+      expect(host.sends.map((s) => JSON.parse(s).type)).toEqual(["hello.update_only"]);
+      expect(JSON.parse(host.sends[0]!)).toMatchObject({
+        protocolVersion: "1.0",
+        updateChannel: 1,
+        connectionEpoch: 1,
+      });
+      expect(store.hosts.get("host-1")).toMatchObject({
+        relayUpdateOnly: true,
+        daemonUpdate: update,
+        daemonSchedulable: false,
+      });
+      expect(manager.isHostConnected("host-1")).toBe(false);
+      expect(manager.liveHostUpdate("host-1", "user-1")?.update).toEqual(update);
+      expect(manager.sendHostUpdate("host-1", "user-1", 1, offer)).toBe(true);
+      expect(JSON.parse(host.sends.at(-1)!)).toEqual(offer);
+    },
+  );
+  it("clears the old tunnel capability when a host reconnects update-only", async () => {
+    await registered(false, true, {
+      tunnel: { clientSha256: "a".repeat(64), maxTunnels: 4, allowForOthers: false },
+      tunnelPorts: true,
+    });
+    expect(store.hosts.get("host-1")?.daemonTunnel).toBeTruthy();
+    await updateOnly();
+    expect(store.hosts.get("host-1")).toMatchObject({
+      relayUpdateOnly: true,
+      daemonTunnelPorts: false,
+    });
+    expect(store.hosts.get("host-1")?.daemonTunnel).toBeNull();
+    expect(manager.isHostUpdateOnly("host-1")).toBe(true);
+    expect(manager.tunnelLink("host-1")).toBeNull();
+  });
+  it("withholds offers while full registration awaits its final database read", async () => {
+    const entered = gate();
+    const resume = gate();
+    db.sandboxHost.findFirst.mockImplementationOnce(() => {
+      const pending = (async () => {
+        entered.resolve();
+        await resume.promise;
+        return null;
+      })();
+      return Object.assign(
+        prismaPromise(pending),
+        mockDeep<ReturnType<typeof prisma.sandboxHost.findFirst>>(),
+      );
+    });
+    const host = socket();
+    manager.handleTextFrame(host, JSON.stringify({ ...JSON.parse(helloFrame("host-1")), update }));
+    await entered.promise;
+    try {
+      expect(store.hosts.get("host-1")?.connectionEpoch).toBe(1);
+      expect(manager.liveHostUpdate("host-1", "user-1")).toBeNull();
+      expect(manager.sendHostUpdate("host-1", "user-1", 1, offer)).toBe(false);
+      expect(host.sends).toEqual([]);
+    } finally {
+      resume.resolve();
+      await manager.drain(host);
+    }
+    expect(JSON.parse(host.sends[0]!)).toMatchObject({ type: "hello.ok" });
+    expect(manager.sendHostUpdate("host-1", "user-1", 1, offer)).toBe(true);
+  });
+  it.each(["full", "update_only"])(
+    "publishes update readiness only after the %s welcome send returns",
+    async (mode) => {
+      await manager.dispose();
+      manager = new SandboxRelaySessionManager({
+        currentProtocolVersion: mode === "full" ? "1.0" : "1.1",
+      });
+      const host = socket();
+      const send = host.send.bind(host);
+      const welcome = mode === "full" ? "hello.ok" : "hello.update_only";
+      const sending = vi.spyOn(host, "send").mockImplementation((data) => {
+        if (typeof data === "string" && JSON.parse(data).type === welcome) {
+          expect(manager.liveHostUpdate("host-1", "user-1")).toBeNull();
+          expect(manager.sendHostUpdate("host-1", "user-1", 1, offer)).toBe(false);
+        }
+        send(data);
+      });
+      manager.handleTextFrame(
+        host,
+        JSON.stringify({ ...JSON.parse(helloFrame("host-1")), update }),
+      );
+      await manager.drain(host);
+      expect(sending).toHaveBeenCalled();
+      expect(JSON.parse(host.sends[0]!)).toMatchObject({ type: welcome });
+      expect(manager.sendHostUpdate("host-1", "user-1", 1, offer)).toBe(true);
+    },
+  );
+  it("settles the prior daemon's persisted quiesce hold on an update-only hello", async () => {
+    await updateOnly();
+    await vi.waitFor(() =>
+      expect(settleHostQuiesce).toHaveBeenCalledWith(
+        { hostId: "host-1", ownerId: "user-1", connectionEpoch: 1 },
+        expect.any(Date),
+      ),
+    );
+    expect(markHostQuiescing).not.toHaveBeenCalled();
+  });
+  it.each([
+    "hello",
+    "host.admission",
+    "inventory",
+    "reconcile.complete",
+    "process.started",
+    "operation.receipt",
+    "operation.receipt.pruned",
+    "operation.progress",
+    "operation.result",
+    "command.output",
+    "file.chunk",
+    "file.chunk.ack",
+    "private.config.ack",
+    "private.config.refused",
+    "journal.key.ack",
+    "host.agent-policy",
+    "host.policy.lower.result",
+    "host.exec.started",
+    "host.exec.rejected",
+    "host.exec.status",
+    "host.exec.stdin.result",
+    "host.file.result",
+    "host.quiesce",
+    "host.lease-policy",
+    "host.egress-state",
+    "host.capacity",
+    "terminal.ready",
+    "terminal.ack",
+    "terminal.exit",
+    "channel.opened",
+    "channel.closed",
+    "channel.ack",
+    "image.cached",
+    "disk.evicted",
+    "credential.return.key.ack",
+    "tunnel.status",
+    "future.frame",
+  ])("closes update-only traffic %s before ordinary dispatch", async (type) => {
+    const host = await updateOnly();
+    manager.handleTextFrame(host, JSON.stringify({ type }));
+    await manager.drain(host);
+    expect(host.sends.map((s) => JSON.parse(s))).toContainEqual(
+      expect.objectContaining({ type: "protocol.error", message: "Host is in update-only mode." }),
+    );
+    expect(host.closes).toHaveLength(1);
+  });
+  it("refuses binary traffic in update-only mode", async () => {
+    const host = await updateOnly();
+    manager.handleBinaryFrame(host, new ArrayBuffer(0));
+    expect(host.sends.map((s) => JSON.parse(s))).toContainEqual(
+      expect.objectContaining({ type: "protocol.error", message: "Host is in update-only mode." }),
+    );
+  });
+  it("requires a channel for older hellos and refuses newer protocols", async () => {
+    await manager.dispose();
+    manager = new SandboxRelaySessionManager({ currentProtocolVersion: "2.0" });
+    for (const version of ["1.0", "3.0"]) {
+      const host = socket();
+      manager.handleTextFrame(host, helloFrame("host-1", version));
+      await manager.drain(host);
+      expect(host.sends.map((s) => JSON.parse(s))).toContainEqual(
+        expect.objectContaining({
+          type: "protocol.error",
+          message:
+            version === "3.0"
+              ? "Upgrade the server."
+              : "Unsupported sandbox relay protocol version.",
+        }),
+      );
+    }
+  });
+  it("checks frozen host identity against the same websocket credential", async () => {
+    await manager.dispose();
+    manager = new SandboxRelaySessionManager({ currentProtocolVersion: "2.0" });
+    const host = socket();
+    manager.handleTextFrame(
+      host,
+      JSON.stringify({ ...JSON.parse(helloFrame("different-host")), update }),
+    );
+    await manager.drain(host);
+    expect(host.sends.map((s) => JSON.parse(s))).toContainEqual(
+      expect.objectContaining({
+        type: "protocol.error",
+        message: "Host identity does not match the websocket credential.",
+      }),
+    );
+    expect(store.hosts.get("host-1")?.connectionEpoch).toBe(0);
+  });
+  it("never sends offers without the live advertised channel or while remote is off", async () => {
+    const host = await registered();
+    expect(manager.sendHostUpdate("host-1", "user-1", 1, offer)).toBe(false);
+    const other = await updateOnly();
+    const progress = await import("@wssp/api/sandbox/host-updates");
+    const state = vi.spyOn(progress, "storeHostUpdateState").mockResolvedValue(true);
+    try {
+      manager.handleTextFrame(
+        other,
+        JSON.stringify({ type: "host.update.state", update: { ...update, remote: "off" } }),
+      );
+      await manager.drain(other);
+      expect(manager.sendHostUpdate("host-1", "user-1", 2, offer)).toBe(false);
+      expect(other.closes).toEqual([]);
+    } finally {
+      state.mockRestore();
+    }
+    expect(host).toBeDefined();
+  });
+  it("acks final progress only after the durable progress promise resolves", async () => {
+    const host = await updateOnly();
+    const updates = await import("@wssp/api/sandbox/host-updates");
+    let commit: ((value: { applied: boolean; settled: boolean }) => void) | undefined;
+    const committed = new Promise<{ applied: boolean; settled: boolean }>((resolve) => {
+      commit = resolve;
+    });
+    const progress = vi.spyOn(updates, "applyHostUpdateProgress").mockReturnValue(committed);
+    try {
+      manager.handleTextFrame(
+        host,
+        JSON.stringify({
+          type: "host.update.progress",
+          updateId: offer.updateId,
+          phase: "confirmed",
+        }),
+      );
+      await vi.waitFor(() => expect(progress).toHaveBeenCalled());
+      expect(host.sends.some((s) => JSON.parse(s).type === "host.update.ack")).toBe(false);
+      commit!({ applied: true, settled: true });
+      await manager.drain(host);
+      expect(JSON.parse(host.sends.at(-1)!)).toEqual({
+        type: "host.update.ack",
+        updateId: offer.updateId,
+      });
+    } finally {
+      progress.mockRestore();
+    }
+  });
+  it.each([
+    { type: "heartbeat", id: "ping" },
+    {
+      type: "heartbeat",
+      id: "ping",
+      sentAt: "2026-12-05T04:00:00.000Z",
+      future: true,
+      policyReconciler: { future: true },
+    },
+  ])("supports frozen update-only heartbeat %j without admitting workloads", async (frame) => {
+    const host = await updateOnly();
+    manager.handleTextFrame(host, JSON.stringify(frame));
+    await manager.drain(host);
+    expect(JSON.parse(host.sends.at(-1)!)).toEqual({
+      type: "heartbeat.pong",
+      id: "ping",
+      receivedAt: expect.any(String),
+    });
+    expect(manager.isHostConnected("host-1")).toBe(false);
+    expect(host.closes).toEqual([]);
+  });
+  it.each([{ type: "heartbeat" }, { type: "heartbeat", id: "" }])(
+    "refuses invalid frozen heartbeat %j",
+    async (frame) => {
+      const host = await updateOnly();
+      manager.handleTextFrame(host, JSON.stringify(frame));
+      await manager.drain(host);
+      expect(host.closes).not.toEqual([]);
+      expect(host.sends.some((s) => JSON.parse(s).type === "heartbeat.pong")).toBe(false);
+    },
+  );
+  it("keeps the update channel available on a full current-protocol session", async () => {
+    const host = socket();
+    manager.handleTextFrame(host, JSON.stringify({ ...JSON.parse(helloFrame("host-1")), update }));
+    await manager.drain(host);
+    expect(host.closes).toEqual([]);
+    expect(JSON.parse(host.sends[0]!)).toMatchObject({ type: "hello.ok" });
+    expect(store.hosts.get("host-1")).toMatchObject({
+      relayUpdateOnly: false,
+      daemonUpdate: update,
+    });
+    expect(
+      manager.sendHostUpdate(
+        "host-1",
+        "user-1",
+        manager.liveHostUpdate("host-1", "user-1")!.connectionEpoch,
+        offer,
+      ),
+    ).toBe(true);
   });
 });

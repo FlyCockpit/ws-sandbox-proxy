@@ -8,7 +8,7 @@ vi.mock("@wssp/queue", () => ({ redisConnection: null }));
 vi.mock("@wssp/env/server", () => ({ env: {}, ADMIN_EMAILS: new Set<string>() }));
 vi.mock("@wssp/env/shared", () => ({ env: {} }));
 const { default: db } = await import("@wssp/db");
-const { listHosts } = await import("./hosts");
+const { getHost, listHosts } = await import("./hosts");
 const health = {
   enabled: true,
   lastPassUnixMs: 123,
@@ -158,4 +158,135 @@ it("projects only the owner's node-reported agent access", async () => {
   } finally {
     bindHostAccess(null);
   }
+});
+
+it.each(["list", "get"] as const)(
+  "%s returns without waiting for an unresolved release fetch",
+  async (operation) => {
+    const { bindHostUpdates } = await import("../host-updates");
+    const release = vi.fn(
+      () => new Promise<import("../host-update-rules").HostUpdateRelease>(() => {}),
+    );
+    bindHostUpdates({ release, live: () => null, send: () => false });
+    const row = {
+      id: "h",
+      userId: "owner",
+      StoragePools: [],
+      Updates: [],
+      createdAt: new Date(),
+      daemonVersion: "1.0.0",
+    };
+    db.sandboxHost.findMany.mockResolvedValue([row] as never);
+    db.sandboxHost.findFirst.mockResolvedValue(row as never);
+    db.hostAuditEvent.findMany.mockResolvedValue([]);
+    const { getHost } = await import("./hosts");
+    const result =
+      operation === "list"
+        ? (await listHosts({ kind: "session", ownerId: "owner" }, { limit: 10 })).items[0]
+        : await getHost({ kind: "session", ownerId: "owner" }, { id: "h" });
+    expect(result?.update.availableVersion).toBeNull();
+    expect(release).toHaveBeenCalledOnce();
+  },
+);
+
+it.each([
+  [null, "ALLOWED", "manual"],
+  [{ method: "homebrew" }, "ALLOWED", "manual"],
+  [{ method: "cargo" }, "ALLOWED", "manual"],
+  [{ method: "unknown" }, "ALLOWED", "manual"],
+  [{ target: "aarch64-apple-darwin" }, "ALLOWED", "manual"],
+  [{ underService: false }, "ALLOWED", "manual"],
+  [{ remote: "off" }, "ALLOWED", "opted_out"],
+  [{}, "OFF", "opted_out"],
+  [{ disabled: true, disabledReason: "state unavailable" }, "ALLOWED", "disabled"],
+  [{ guardVersion: 0 }, "ALLOWED", "guard"],
+  [{}, "ALLOWED", "available"],
+] as const)(
+  "projects %j / %s as %s instead of unconditional availability",
+  async (changed, policy, badge) => {
+    const { bindHostUpdates } = await import("../host-updates");
+    const release = {
+      version: "1.1.0",
+      available: true,
+      artifacts: { "x86_64-unknown-linux-musl": "a".repeat(64) },
+      digest: "d",
+    };
+    bindHostUpdates({
+      release: async () => release,
+      cachedRelease: () => release,
+      live: () => null,
+      send: () => false,
+    });
+    db.sandboxHost.findMany.mockResolvedValue([
+      {
+        id: "h",
+        userId: "owner",
+        StoragePools: [],
+        Updates: [],
+        createdAt: new Date(),
+        daemonVersion: "1.0.0",
+        remoteUpdatePolicy: policy,
+        daemonUpdate:
+          changed === null
+            ? null
+            : {
+                channel: 1,
+                remote: "allowed",
+                method: "self-replace",
+                underService: true,
+                target: "x86_64-unknown-linux-musl",
+                guardVersion: 1,
+                ...changed,
+              },
+      },
+    ] as never);
+    const result = await listHosts({ kind: "session", ownerId: "owner" }, { limit: 10 });
+    expect(result.items[0]?.update).toMatchObject({
+      badge,
+      availableVersion: badge === "available" ? "1.1.0" : null,
+    });
+    expect(result.items[0]).not.toHaveProperty("daemonUpdate");
+    expect(result.items[0]).not.toHaveProperty("remoteUpdatePolicy");
+  },
+);
+
+it("omits the update badge when the cached release lacks an artifact for the host target", async () => {
+  const { bindHostUpdates } = await import("../host-updates");
+  const release = {
+    version: "1.1.0",
+    available: true,
+    artifacts: { "aarch64-unknown-linux-musl": "b".repeat(64) },
+    digest: "d",
+  };
+  bindHostUpdates({
+    release: async () => release,
+    cachedRelease: () => release,
+    live: () => null,
+    send: () => false,
+  });
+  const hostRow = {
+    id: "h",
+    userId: "owner",
+    StoragePools: [],
+    Updates: [],
+    createdAt: new Date(),
+    daemonVersion: "1.0.0",
+    remoteUpdatePolicy: "ALLOWED",
+    daemonUpdate: {
+      channel: 1,
+      remote: "allowed",
+      method: "self-replace",
+      underService: true,
+      target: "x86_64-unknown-linux-musl",
+      guardVersion: 1,
+    },
+  };
+  db.sandboxHost.findMany.mockResolvedValue([hostRow] as never);
+  db.sandboxHost.findFirst.mockResolvedValue(hostRow as never);
+  db.sandbox.findMany.mockResolvedValue([] as never);
+  db.hostAuditEvent.findMany.mockResolvedValue([] as never);
+  const listed = await listHosts({ kind: "session", ownerId: "owner" }, { limit: 10 });
+  expect(listed.items[0]?.update).toMatchObject({ badge: null, availableVersion: null });
+  const detail = await getHost({ kind: "session", ownerId: "owner" }, { id: "h" });
+  expect(detail.update).toMatchObject({ badge: null, availableVersion: null });
 });

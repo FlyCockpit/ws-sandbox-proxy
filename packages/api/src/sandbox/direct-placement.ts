@@ -204,6 +204,7 @@ export async function selectDirectTarget(tx: Prisma.TransactionClient, input: Di
       admissionEpoch: true,
       inventoryAcknowledgedEpoch: true,
       daemonSchedulable: true,
+      relayUpdateOnly: true,
       daemonFeatures: true,
       daemonVcpuBudget: true,
       vcpuReserved: true,
@@ -231,6 +232,7 @@ export async function selectDirectTarget(tx: Prisma.TransactionClient, input: Di
     host.admissionEpoch !== host.connectionEpoch ||
     host.inventoryAcknowledgedEpoch !== host.connectionEpoch ||
     host.daemonSchedulable !== true ||
+    host.relayUpdateOnly === true ||
     host.daemonVcpuBudget === null ||
     host.daemonMemoryBudgetMiB === null ||
     host.daemonMaxCpuCount === null ||

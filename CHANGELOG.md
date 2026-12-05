@@ -2,6 +2,16 @@
 
 All notable changes will be documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Added
+
+- Dashboard host updates with dead-man rollback. See docs/guide/hosts.md#dashboard-updates.
+- Update all eligible hosts in sequence, bound to the starting browser session. See docs/guide/hosts.md#dashboard-updates.
+- Host commands to control remote updates and pin a release mirror. See docs/guide/cli.md#host-updates.
+- Update-only mode and a stable update channel for older relay protocols. See docs/design/host-update-channel.md#hello-and-classification.
+- A guard-upgrade-needed path with a host-local install command. See docs/guide/hosts.md#dashboard-updates.
+
 ## 1.0.1 - 2026-12-03
 
 ### Added

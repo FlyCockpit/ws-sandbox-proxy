@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { credentialCapabilitiesV11Schema } from "./credential-wire";
 import { egressCapabilitiesV11Schema } from "./egress-wire";
+import { helloUpdateSchema } from "./host-update";
 import { imageAdmissionV11Schema, imageCapabilitiesV11Schema } from "./image-wire";
 import { LEASE_FINITE_MAX_MS, LEASE_LIMIT_MIN_MS } from "./lease-limits";
 import { tunnelCapabilityV11Schema } from "./tunnel-wire";
@@ -375,6 +376,10 @@ export const daemonCapabilitiesV11Schema = z.strictObject({
 export const hostHelloV11Schema = z
   .strictObject({
     type: z.literal("hello"),
+    update: helloUpdateSchema
+      .nullish()
+      .transform((v) => v ?? undefined)
+      .optional(),
     id: z.string().min(1).max(128),
     protocolVersion: z.literal("1.0"),
     supportedProtocolVersions: z.tuple([z.literal("1.0")]),

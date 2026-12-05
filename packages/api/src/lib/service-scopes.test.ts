@@ -26,6 +26,8 @@ const capacityView = await import("../sandbox/capacity-view");
 const { sandboxHostsRouter } = await import("../routers/sandbox-hosts");
 const { sandboxTemplatesRouter } = await import("../routers/sandbox-templates");
 const { sandboxesRouter } = await import("../routers/sandboxes");
+const hostUpdateServices = await import("../sandbox/services/host-updates");
+const { update: hostUpdateRouter, ...hostRouter } = sandboxHostsRouter;
 const hosts = await import("../sandbox/services/hosts");
 const templates = await import("../sandbox/services/templates");
 const sandboxes = await import("../sandbox/services/sandboxes");
@@ -315,7 +317,7 @@ const surface = [
   },
 
   {
-    router: sandboxHostsRouter,
+    router: hostRouter,
     services: hosts,
     actions: {
       listHosts: "hosts.list",
@@ -338,6 +340,11 @@ const surface = [
       liftAgentHostCommandsVeto: null,
       liftHostTerminalVeto: null,
     },
+  },
+  {
+    router: hostUpdateRouter,
+    services: hostUpdateServices,
+    actions: { overview: null, start: null, startAll: null, stopAll: null, setPolicy: null },
   },
   {
     router: sandboxTemplatesRouter,
@@ -568,7 +575,7 @@ const context = {
 };
 
 describe("independent SDK scope and service inventory", () => {
-  it("accounts for all 147 real router procedures and every service export", () => {
+  it("accounts for all 153 real router procedures and every service export", () => {
     const actions: string[] = [];
     let count = 0;
     for (const group of surface) {
@@ -595,7 +602,7 @@ describe("independent SDK scope and service inventory", () => {
         );
       expect(Object.keys(group.services).sort()).toEqual(serviceNames.sort());
     }
-    expect(count).toBe(148);
+    expect(count).toBe(153);
     // Owner dashboard reads and qualified usable reads share the same budgets
     // and SDK actions. Only these three explicit aliases may repeat.
     expect(actions.filter((action, index) => actions.indexOf(action) !== index).sort()).toEqual([

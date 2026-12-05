@@ -926,3 +926,217 @@ fn a_port_change_stops_only_a_client_forwarding_an_undeclared_port() {
     assert!(!f.base.join("sbx-1").exists(), "undeclared port refused");
     f.manager.stop_all();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn full_session_to_update_only_stops_active_client_and_fences_supervision() {
+    use crate::sandbox_relay::{
+        authority::HostAuthority,
+        connect::{SessionServices, ShutdownSignal},
+        journal::TransportBindingV11,
+        relay_stream::RelayStream,
+        supervisor::RelaySupervisor,
+        update::{agent::Agent, session::await_welcome},
+    };
+    use std::net::{TcpListener, TcpStream};
+    use tungstenite::{Message, stream::MaybeTlsStream};
+    let f = Arc::new(fixture(false));
+    f.runtime
+        .set_tunnel_target("sbx-1", "10.9.8.2".parse().unwrap(), vec![3000]);
+    f.manager.on_full_hello();
+    f.manager
+        .apply(apply("sbx-1", 1, "aaaaaaaaaaaaaaaaaaaa", vec![3000]));
+    wait_for(&f, |events| {
+        events.iter().any(|e| e.state == TunnelStateV11::Connected)
+    });
+    let pid = client_pid(&f, "sbx-1");
+    let state = tempfile::tempdir().unwrap();
+    let shutdown = ShutdownSignal::default();
+    let agent = Agent::local(
+        state.path(),
+        state.path().join("config.toml"),
+        shutdown.clone(),
+    )
+    .unwrap();
+    let binding = TransportBindingV11 {
+        server: "wss://example".into(),
+        host_owner_id: "owner".into(),
+        host_id: "host".into(),
+    };
+    let journal = Arc::new(
+        crate::sandbox_relay::test_support::open_ready_journal(state.path(), &binding).unwrap(),
+    );
+    let relay = RelaySupervisor::start(f.runtime.clone(), journal, HostAuthority::default(), None);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let inspected = f.clone();
+    let server = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut wire = tungstenite::accept(tcp).unwrap();
+        wire.send(Message::Text(serde_json::json!({"type":"hello.update_only","protocolVersion":"1.0","updateChannel":1,"serverVersion":"2.0.0","connectionEpoch":1}).to_string().into())).unwrap();
+        loop {
+            if let Message::Text(text) = wire.read().unwrap()
+                && text.contains("host.update.state")
+            {
+                break;
+            }
+        }
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "compatibility entry must reap the active client"
+        );
+        // A valid live lease and a due restart cannot defeat the mode latch.
+        for generation in 2..=5 {
+            inspected.manager.apply(apply(
+                "sbx-1",
+                generation,
+                "bbbbbbbbbbbbbbbbbbbb",
+                vec![3000],
+            ));
+            inspected.manager.poll();
+            assert!(
+                inspected
+                    .manager
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .get("sbx-1")
+                    .is_none_or(|entry| entry.child.is_none())
+            );
+            assert!(!inspected.base.join("sbx-1").exists());
+        }
+        wire.close(None).unwrap();
+    });
+    let tcp = TcpStream::connect(address).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let (mut wire, _) = tungstenite::client(
+        format!("ws://{address}/"),
+        MaybeTlsStream::Plain(RelayStream::from(tcp)),
+    )
+    .unwrap();
+    assert!(
+        await_welcome(
+            &mut wire,
+            Some(&agent),
+            &shutdown,
+            Duration::from_millis(20),
+            |_, _| Ok(false),
+            || {
+                SessionServices::disconnect_with_tunnels(&relay, true, Some(&f.manager));
+            }
+        )
+        .is_err()
+    );
+    server.join().unwrap();
+    SessionServices::disconnect_with_tunnels(&relay, false, Some(&f.manager));
+    f.manager.poll();
+    assert!(
+        f.manager.entries.lock().unwrap().is_empty(),
+        "ordinary disconnect must not resume"
+    );
+    f.manager.drain_events();
+    f.manager.on_full_hello();
+    f.manager.report_all();
+    for _ in 0..3 {
+        f.manager.poll();
+    }
+    assert!(f.manager.entries.lock().unwrap().is_empty());
+    assert!(
+        f.manager.drain_events().is_empty(),
+        "no stale stopped snapshot"
+    );
+    assert!(
+        !f.base.join("sbx-1").exists(),
+        "no stale restart after FULL"
+    );
+    // Only a fresh server apply recreates the client.
+    f.manager
+        .apply(apply("sbx-1", 6, "cccccccccccccccccccc", vec![3000]));
+    wait_for(&f, |events| {
+        events.iter().any(|e| e.state == TunnelStateV11::Connected)
+    });
+    assert_ne!(client_pid(&f, "sbx-1"), pid);
+    f.manager.drain_events();
+    f.manager.report_all();
+    f.manager.poll();
+    assert!(
+        f.manager
+            .drain_events()
+            .iter()
+            .all(|e| e.generation == 6 && e.state != TunnelStateV11::Stopped)
+    );
+    f.manager.stop_all();
+}
+
+#[test]
+fn update_only_executes_queued_clears_and_overflow_refusals() {
+    let f = fixture(false);
+    f.manager.clear(&TunnelClearV11 {
+        sandbox_id: "clear".into(),
+        generation: 4,
+    });
+    // Exercise the production overflow path: excess applies become refused clears.
+    for n in 0..MAX_QUEUED + 1 {
+        f.manager.apply(apply(
+            &format!("queued-{n}"),
+            1,
+            "aaaaaaaaaaaaaaaaaaaa",
+            vec![3000],
+        ));
+    }
+    f.manager.on_update_only();
+    let events = f.manager.drain_events();
+    assert!(events.iter().any(|e| e.sandbox_id == "clear"
+        && e.generation == 4
+        && e.state == TunnelStateV11::Stopped));
+    let refused = events
+        .iter()
+        .find(|e| e.error == Some(TunnelErrorV11::Refused))
+        .unwrap();
+    assert!(events.iter().any(|e| e.sandbox_id == refused.sandbox_id
+        && e.generation == refused.generation
+        && e.state == TunnelStateV11::Stopped));
+    assert_eq!(f.manager.floors.lock().unwrap()["clear"], 4);
+    f.manager.on_full_hello();
+    f.manager.poll();
+    assert!(f.manager.entries.lock().unwrap().is_empty());
+    f.manager.stop_all();
+}
+
+#[test]
+fn update_only_drops_stale_connected_and_connecting_events_before_next_full_session() {
+    let f = fixture(false);
+    f.manager.push(TunnelStatusV11 {
+        sandbox_id: "sbx-stale".into(),
+        generation: 3,
+        state: TunnelStateV11::Connecting,
+        error: None,
+        tunnel_id: None,
+    });
+    f.manager.push(TunnelStatusV11 {
+        sandbox_id: "sbx-stale".into(),
+        generation: 3,
+        state: TunnelStateV11::Connected,
+        error: None,
+        tunnel_id: Some("tun_stale".into()),
+    });
+    f.manager.clear(&TunnelClearV11 {
+        sandbox_id: "sbx-clear".into(),
+        generation: 5,
+    });
+    f.manager.on_update_only();
+    f.manager.on_full_hello();
+    let events = f.manager.drain_events();
+    assert!(
+        events
+            .iter()
+            .all(|e| e.state != TunnelStateV11::Connected && e.state != TunnelStateV11::Connecting),
+        "stale active-client statuses must not survive on_update_only: {events:?}"
+    );
+    assert!(events.iter().any(|e| e.sandbox_id == "sbx-clear"
+        && e.generation == 5
+        && e.state == TunnelStateV11::Stopped));
+    f.manager.stop_all();
+}

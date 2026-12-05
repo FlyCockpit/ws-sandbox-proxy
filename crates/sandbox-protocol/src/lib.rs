@@ -231,3 +231,6 @@ mod sharing_v11_tests {
         }
     }
 }
+
+mod host_update;
+pub use host_update::*;

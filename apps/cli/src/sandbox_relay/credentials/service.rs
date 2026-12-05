@@ -238,6 +238,9 @@ struct Inner {
     sandboxes: Mutex<HashMap<String, Arc<teardown::Coord>>>,
     /// Checkpoint schedule, last sealed digests and revoked leases.
     checkpoints: Mutex<checkpoint::Checkpoints>,
+    /// Update-only compatibility has no server authority for recurring work.
+    update_suspended: AtomicBool,
+    checkpoint_scope: Mutex<Arc<sandbox_runtime::RuntimePermit>>,
     /// Proxy mode: present only when the runtime gives sandboxes a
     /// bridge gateway; the `proxy` capability follows it.
     proxy: Mutex<Option<Arc<ProxyHub>>>,
@@ -398,6 +401,8 @@ impl CredentialService {
                 restore_work: Mutex::default(),
                 sandboxes: Mutex::new(HashMap::new()),
                 checkpoints: Mutex::default(),
+                update_suspended: AtomicBool::new(false),
+                checkpoint_scope: Mutex::new(Arc::default()),
                 proxy: Mutex::new(None),
                 revocations: Arc::default(),
                 bundle_wait,
@@ -460,6 +465,7 @@ impl CredentialService {
                 tracing::warn!("journaled credential proxy handles could not be registered");
             }
         }
+        hub.set_suspended(self.inner.update_suspended.load(Ordering::SeqCst));
         *lock(&self.inner.proxy) = Some(hub);
     }
 
@@ -535,6 +541,11 @@ impl CredentialService {
 
     pub fn on_registered(&self, host_owner_id: &str) {
         *lock(&self.inner.host_owner) = Some(host_owner_id.to_owned());
+        *lock(&self.inner.checkpoint_scope) = Arc::default();
+        self.inner.update_suspended.store(false, Ordering::SeqCst);
+        if let Some(hub) = self.proxy_hub() {
+            hub.set_suspended(false);
+        }
     }
 
     fn host_owner(&self) -> Option<String> {
@@ -755,6 +766,18 @@ impl CredentialService {
         let mut frames = lock(&self.inner.frames);
         frames.disconnects += 1;
         frames.lost_upto = frames.drained;
+    }
+
+    /// Called after disconnect handling on an update-only welcome. A FULL
+    /// hello.ok is the only resume. Existing pack work has CHECKPOINT_PACK_BUDGET;
+    /// every subsequent binding and tick checks this flag before guest IO.
+    pub fn on_update_only(&self) {
+        self.on_disconnect();
+        self.inner.update_suspended.store(true, Ordering::SeqCst);
+        lock(&self.inner.checkpoint_scope).revoke();
+        if let Some(hub) = self.proxy_hub() {
+            hub.set_suspended(true);
+        }
     }
 
     fn on_census_ack(&self, page: u32) {

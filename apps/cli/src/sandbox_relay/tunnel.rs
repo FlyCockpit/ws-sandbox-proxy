@@ -212,6 +212,8 @@ pub(crate) struct TunnelManager {
     wake: std::sync::Condvar,
     /// Daemon shutdown began (set under the entries lock): no client starts.
     shutdown: std::sync::atomic::AtomicBool,
+    /// Compatibility sessions cannot supervise clients. Changed under entries.
+    suspended: std::sync::atomic::AtomicBool,
 }
 
 enum Cmd {
@@ -302,6 +304,7 @@ impl TunnelManager {
             commands: Mutex::new(VecDeque::new()),
             wake: std::sync::Condvar::new(),
             shutdown: std::sync::atomic::AtomicBool::new(false),
+            suspended: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -465,6 +468,9 @@ impl TunnelManager {
     /// Start (or replace) the sandbox's client.
     fn apply_now(&self, apply: TunnelApplyV11) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if self.suspended.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         {
             let mut floors = self.floors.lock().unwrap_or_else(|e| e.into_inner());
             let floor = floors.entry(apply.sandbox_id.clone()).or_insert(0);
@@ -680,6 +686,46 @@ impl TunnelManager {
             .remove(sandbox_id);
     }
 
+    /// Stop active clients and fence starts/restarts until a FULL welcome.
+    pub(crate) fn on_update_only(&self) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        self.suspended
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Clears carry generation fences and refusal reports; they must run
+        // even though update-only entry abandons queued applies and snapshots.
+        self.commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|command| matches!(command, Cmd::Clear(..)));
+        let mut children = Vec::new();
+        // Drop the entries: a later FULL report_all must omit these clients so
+        // the server can reapply its desired state. No local restart survives.
+        for (sandbox_id, mut entry) in entries.drain() {
+            children.extend(entry.child.take());
+            let _ = std::fs::remove_dir_all(self.dir(&sandbox_id));
+        }
+        stop_children(children);
+        // Drop stale active-client status events queued before update-only
+        // killed the clients; retain only Stopped and Refused reports, then
+        // execute queued Cmd::Clear commands.
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|event| {
+                event.state == TunnelStateV11::Stopped
+                    || event.error == Some(TunnelErrorV11::Refused)
+            });
+        drop(entries);
+        self.run_commands();
+    }
+
+    pub(crate) fn on_full_hello(&self) {
+        let _entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        self.suspended
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
     /// Daemon shutdown: every client stops.
     pub(crate) fn stop_all(&self) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -786,6 +832,9 @@ impl TunnelManager {
         let mut probes: Vec<(String, u64, PathBuf, Vec<u16>)> = Vec::new();
         {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if self.suspended.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             let ids: Vec<String> = entries.keys().cloned().collect();
             for sandbox_id in ids {
                 let Some(entry) = entries.get_mut(&sandbox_id) else {

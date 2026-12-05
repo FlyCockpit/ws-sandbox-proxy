@@ -689,6 +689,32 @@ wssp host config [OPTIONS] <COMMAND>
 | --- | --- | --- |
 | `--json` | Emit JSON instead of human-readable text |  |
 
+### `wssp host config set-remote-updates`
+
+Permit dashboard-driven self updates (`allowed`, default) or refuse them (`off`). Raising to allowed requires local TTYs and verified process ancestry.
+
+```text
+wssp host config set-remote-updates [OPTIONS] <VALUE>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<VALUE>` |  | required; one of `allowed`, `off` |
+| `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp host config set-update-release-base`
+
+Pin the release origin used by host updates: HTTPS URL (loopback HTTP for tests), or `default`. Every change requires local TTYs and verified process ancestry.
+
+```text
+wssp host config set-update-release-base [OPTIONS] <URL>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<URL>` |  | required |
+| `--json` | Emit JSON instead of human-readable text |  |
+
 ### `wssp host config set-agent-host-commands`
 
 Allow agents to run host commands and use host file tools. The daemon user is an Incus admin: these tools can reach every sandbox on this node, including other users' sandboxes in shared pools. A credential's "own sandboxes only" setting does not limit host commands. Enabling requires local stdin and stderr TTYs, verified process ancestry outside the daemon, and typed confirmation.
@@ -1005,6 +1031,40 @@ wssp host daemon quiesce [OPTIONS]
 | Argument | Description | Notes |
 | --- | --- | --- |
 | `--pid <PID>` | The daemon's process id, when not run by systemd (`$MAINPID` unset). Only a daemon whose control file verifies this pid is signalled |  |
+
+### `wssp host update`
+
+Inspect dashboard-driven updates and pending owner actions.
+
+```text
+wssp host update [OPTIONS] <COMMAND>
+```
+
+No command-specific options.
+
+### `wssp host update status`
+
+Show durable update state and the pending guard-install command, if any.
+
+```text
+wssp host update status [OPTIONS]
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `--json` |  |  |
+
+### `wssp host status`
+
+Show the local update mode and any pending owner action.
+
+```text
+wssp host status [OPTIONS]
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `--json` |  |  |
 
 ### `wssp host guard`
 

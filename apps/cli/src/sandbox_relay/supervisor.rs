@@ -1070,6 +1070,8 @@ struct PendingStart {
     republish: bool,
 }
 pub struct RelaySupervisor {
+    #[cfg(target_os = "linux")]
+    update: std::sync::OnceLock<Arc<super::update::agent::Agent>>,
     runtime: Arc<dyn SandboxRuntime>,
     journal: Arc<HostJournal>,
     finished_tx: mpsc::SyncSender<FinishedOp>,
@@ -1161,6 +1163,14 @@ impl RelaySupervisor {
     /// Install the node egress state used by create / reconnect admission.
     pub(super) fn install_egress(&self, egress: Arc<super::egress_state::NodeEgress>) {
         let _ = self.egress.set(egress);
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn install_update(&self, agent: Arc<super::update::agent::Agent>) {
+        let _ = self.update.set(agent);
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn update(&self) -> Option<&Arc<super::update::agent::Agent>> {
+        self.update.get()
     }
     pub(super) fn egress(&self) -> Option<&Arc<super::egress_state::NodeEgress>> {
         self.egress.get()
@@ -1784,6 +1794,8 @@ impl RelaySupervisor {
             }
         }));
         Self {
+            #[cfg(target_os = "linux")]
+            update: std::sync::OnceLock::new(),
             runtime,
             journal,
             finished_tx,

@@ -58,6 +58,12 @@
     "./credentials/definition-rules": {
       "default": "./src/credentials/definition-rules.ts"
     },
+    "./sandbox/host-updates": {
+      "default": "./src/sandbox/host-updates.ts"
+    },
+    "./sandbox/host-update-batches": {
+      "default": "./src/sandbox/host-update-batches.ts"
+    },
     "./sandbox/budgets": {
       "default": "./src/sandbox/budgets.ts"
     },

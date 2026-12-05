@@ -311,6 +311,7 @@ export function placementSql(q: PlacementQuery) {
           OR ${fetchableStaticSql(q.plan ?? null, owner.ownerId)})`,
     online: PrismaValue.sql`(h.status = 'CONNECTED' AND h."lastHeartbeatAt" BETWEEN ${oldest} AND ${STATEMENT_NOW}
         AND h.draining = false AND h."deletionRequestedAt" IS NULL AND h."quarantinedAt" IS NULL
+        AND h."relayUpdateOnly" = false
         AND h."daemonSchedulable" = true AND h."daemonVcpuBudget" IS NOT NULL
         AND h."daemonMemoryBudgetMiB" IS NOT NULL AND h."daemonMaxCpuCount" IS NOT NULL
         AND h."admissionEpoch" = h."connectionEpoch"

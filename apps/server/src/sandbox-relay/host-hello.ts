@@ -6,7 +6,8 @@ import { notifySharingAccessChanged } from "@wssp/api/sandbox/sharing-access";
 import type { NodeDaemonRuntime } from "@wssp/db";
 import { lockOwnerForAdmission } from "@wssp/db/account-deletion";
 import { Prisma } from "@wssp/db/client";
-import { knownRelayProtocolVersion } from "@wssp/sandbox-contracts";
+import { type frozenRelayHelloSchema, knownRelayProtocolVersion } from "@wssp/sandbox-contracts";
+import type { z } from "zod";
 import { type DaemonControlMessage, type DaemonRuntimeKind } from "./protocol.js";
 
 const DAEMON_RUNTIME = {
@@ -47,6 +48,8 @@ export async function commitHostHello(input: {
       where: { id: identity.hostId, userId: identity.userId },
       data: {
         status: "CONNECTED",
+        relayUpdateOnly: false,
+        daemonUpdate: message.update ?? Prisma.DbNull,
         capacityReport: Prisma.DbNull,
         relayProtocolVersion: protocolVersion,
         inventoryAcknowledgedEpoch: null,
@@ -154,4 +157,47 @@ export async function commitHostHello(input: {
   // the (possibly lowered) ceiling.
   notifySharingAccessChanged();
   return updated.connectionEpoch;
+}
+
+/** Frozen update channel registration: no current-protocol admission or journal side effects. */
+export async function commitUpdateOnlyHello(input: {
+  identity: { hostId: string; userId: string };
+  message: z.infer<typeof frozenRelayHelloSchema>;
+}): Promise<number> {
+  const { identity, message } = input;
+  return sandboxOutboxTransaction(async (tx) => {
+    await lockOwnerForAdmission(tx, identity.userId);
+    await lockHostForHello(tx, identity.hostId, identity.userId);
+    const now = await hostDatabaseNow(tx);
+    const host = await tx.sandboxHost.update({
+      where: { id: identity.hostId, userId: identity.userId, deletionRequestedAt: null },
+      data: {
+        status: "CONNECTED",
+        relayUpdateOnly: true,
+        daemonTunnel: Prisma.DbNull,
+        daemonTunnelPorts: false,
+        daemonVersion: message.daemon.version ?? null,
+        daemonUpdate: message.update,
+        relayProtocolVersion: message.protocolVersion,
+        connectionEpoch: { increment: 1 },
+        connectionCount: { increment: 1 },
+        lastConnectedAt: now,
+        lastHeartbeatAt: now,
+        daemonSchedulable: false,
+        admissionEpoch: null,
+        admissionRuntime: null,
+        inventoryAcknowledgedEpoch: null,
+        journalKeyAcknowledgedEpoch: null,
+        daemonEgressGuardLeaseUntil: null,
+        availabilityCensusComplete: false,
+      },
+      select: { connectionEpoch: true },
+    });
+    await tx.sandboxHost.update({
+      where: { id: identity.hostId, userId: identity.userId },
+      data: { relayProtocolEpoch: host.connectionEpoch },
+      select: { id: true },
+    });
+    return host.connectionEpoch;
+  });
 }

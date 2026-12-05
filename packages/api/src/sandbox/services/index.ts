@@ -8,6 +8,7 @@ import { getOperationResult } from "../operation-results";
 import { connectProcess } from "../process-connect";
 import { cancelAction, writeStdinAction } from "../process-controls";
 import * as capabilityServices from "./capabilities";
+import * as hostUpdateServices from "./host-updates";
 import * as hostServices from "./hosts";
 import * as operationViewServices from "./operation-views";
 import * as poolServices from "./pools";
@@ -62,6 +63,13 @@ export const SANDBOX_PROCEDURE_INVENTORY = {
 } as const;
 
 export const HOST_PROCEDURE_INVENTORY = {
+  update: {
+    overview: hostUpdateServices.overview,
+    start: hostUpdateServices.start,
+    startAll: hostUpdateServices.startAll,
+    stopAll: hostUpdateServices.stopAll,
+    setPolicy: hostUpdateServices.setPolicy,
+  },
   listHosts: hostServices.listHosts,
   getHost: hostServices.getHost,
   listHostGuests: hostServices.listHostGuests,

@@ -112,6 +112,8 @@ model McpSetupReceipt {
 }
 
 enum HostAuditKind {
+  HOST_UPDATE_START
+  HOST_UPDATE_RESULT
   COMMAND
   COMMAND_QUEUED
   QUEUED_RUN

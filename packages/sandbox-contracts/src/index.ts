@@ -11,6 +11,7 @@ export * from "./env";
 export { assertUniqueEnvKeys, assertUniqueInputMapKeys } from "./env-json";
 export * from "./errors";
 export * from "./guest-path";
+export * from "./host-update";
 export * from "./hosts";
 export * from "./image-wire";
 export * from "./ip";

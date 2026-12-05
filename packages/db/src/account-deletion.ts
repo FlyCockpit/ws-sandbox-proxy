@@ -438,6 +438,10 @@ export const ACCOUNT_DELETION_CLASSIFICATION: readonly AccountDeletionClassifica
     ["SandboxTemplateAvailability", "sandbox_template_availability"],
     ["SandboxRevisionConfig", "sandbox_revision_config"],
     ["SdkKeyRevisionAllowlist", "sdk_key_revision_allowlist"],
+    // Host update history and Update-all runs: owner records, removed with the account.
+    ["SandboxHostUpdate", "sandbox_host_update"],
+    ["SandboxHostUpdateBatch", "sandbox_host_update_batch"],
+    ["SandboxHostUpdateBatchStep", "sandbox_host_update_batch_step"],
   ].map(([model, table]) => ({
     model: model!,
     table: table!,

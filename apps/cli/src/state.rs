@@ -1,6 +1,7 @@
 //! One locked credential state and a durable, non-secret selection intent.
 //!
-//! Lock order: config-dir `auth.lock`, then data-dir `auth.lock` (once when both
+//! Lock order: data-dir `update/lock` (Linux), config-dir `auth.lock`, then
+//! data-dir `auth.lock` (once when both
 //! directories canonicalize the same). Never hold the relay journal lock here.
 
 use std::fs::{File, OpenOptions};
@@ -156,6 +157,10 @@ pub struct LogoutOutcome {
 }
 
 pub struct AuthStore {
+    // All config writers, including init/login/logout, serialize with the final
+    // update config read + executable rename. Acquire before either auth lock.
+    #[cfg(target_os = "linux")]
+    _update_lock: Option<File>,
     _config_lock: File,
     _data_lock: Option<File>,
     dir: PathBuf,
@@ -220,6 +225,18 @@ impl AuthStore {
         if dir != config_dir {
             private_dir(&dir)?;
         }
+        #[cfg(target_os = "linux")]
+        let update_lock = match crate::sandbox_relay::update::state::Store::new(&dir)
+            .and_then(|store| store.open_lock())
+        {
+            Ok(lock) => {
+                wait_for_lock(&lock, deadline)?;
+                Some(lock)
+            }
+            // Unusable update storage must not prevent ordinary authentication
+            // or daemon startup. Policy-changing writes below still fail closed.
+            Err(_) => None,
+        };
         let config_lock = open_lock_file(&config_dir)?;
         wait_for_lock(&config_lock, deadline)?;
         let shared = same_lock_dir(&dir, &config_dir)?;
@@ -231,6 +248,8 @@ impl AuthStore {
             Some(lock)
         };
         let store = Self {
+            #[cfg(target_os = "linux")]
+            _update_lock: update_lock,
             _config_lock: config_lock,
             _data_lock: data_lock,
             dir,
@@ -452,7 +471,16 @@ impl AuthStore {
     pub fn update_config<T>(&self, mutate: impl FnOnce(&mut Config) -> Result<T>) -> Result<T> {
         self.reconcile_login()?;
         let mut config = Config::read(&self.config_path)?;
+        #[cfg(target_os = "linux")]
+        let update_policy = (config.remote_updates, config.update_release_base.clone());
         let value = mutate(&mut config)?;
+        #[cfg(target_os = "linux")]
+        if update_policy != (config.remote_updates, config.update_release_base.clone()) {
+            anyhow::ensure!(
+                self._update_lock.is_some(),
+                "update policy requires a usable update lock; restore owner access to update/lock"
+            );
+        }
         self.advance(Operation::Idle, None, None)?;
         self.save_config(&config)?;
         Ok(value)
@@ -462,6 +490,11 @@ impl AuthStore {
         if self.config_path.try_exists()? {
             return Ok(false);
         }
+        #[cfg(target_os = "linux")]
+        anyhow::ensure!(
+            self._update_lock.is_some(),
+            "config initialization requires a usable update lock; restore owner access to update/lock"
+        );
         self.save_config(&Config::default())?;
         Ok(true)
     }

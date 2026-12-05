@@ -170,7 +170,7 @@ async function choosePoolAction(
   user: ReturnType<typeof userEvent.setup>,
   label: string,
   item: string,
-  copy: typeof en = en,
+  copy: Pick<typeof en, "pools"> = en,
 ) {
   await user.click(
     await screen.findByRole("button", {

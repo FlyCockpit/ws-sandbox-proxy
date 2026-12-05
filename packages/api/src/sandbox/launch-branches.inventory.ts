@@ -247,6 +247,10 @@ export const LAUNCH_BRANCH_INVENTORY: Readonly<
     'return input.sandboxStateBeforeResult === "STOPPED";': "launch-mode-routed",
     '(input.kind === "CREATE_SANDBOX" && input.neverIssued === true),': "launch-mode-routed",
   },
+  // Host-update batch step state (HostUpdateBatchStepState), not a sandbox state.
+  "packages/api/src/sandbox/host-update-batches.ts": {
+    'if (step.state === "STOPPED") return stop("timed_out");': "kind-agnostic",
+  },
   "packages/api/src/sandbox/image-store/captures.ts": {
     'stoppedCapture: sandbox.state === "STOPPED",': "kind-agnostic",
     'stopped: sandbox.state === "STOPPED",': "kind-agnostic",

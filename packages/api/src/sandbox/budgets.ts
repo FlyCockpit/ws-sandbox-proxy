@@ -23,6 +23,8 @@ export function consumeCreateConnectBudget(ownerId: string) {
  * /v1. Racing preflight misses may charge twice; DB receipts alone own effects.
  * Existing lease/template/tag/pool keys and budgets stay unchanged. */
 const FAMILY_POINTS = {
+  /** Owner browser starts, including a sequential Update all batch. */
+  hostUpdate: 10,
   lease: 100,
   template: 100,
   tag: 100,

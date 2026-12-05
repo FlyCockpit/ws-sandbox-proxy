@@ -192,6 +192,7 @@ export function installWireDelegates(
         ),
       ),
       {
+        Updates: vi.fn(),
         HostQueuedCommands: vi.fn(),
         HostFileReceipts: vi.fn(),
         HostTerminalTickets: vi.fn(),

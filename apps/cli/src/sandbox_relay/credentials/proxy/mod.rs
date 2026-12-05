@@ -264,6 +264,7 @@ pub struct Mapping {
     header: String,
     format: String,
     value: Mutex<Option<SecretBytes>>,
+    suspended: Arc<AtomicBool>,
     revoked: AtomicBool,
 }
 
@@ -306,6 +307,9 @@ impl Mapping {
         if self.is_revoked() {
             return Err(Unready::Revoked);
         }
+        if self.suspended.load(Ordering::SeqCst) {
+            return Err(Unready::Pending);
+        }
         match value.as_ref() {
             None => Err(Unready::Pending),
             Some(_) => Ok(()),
@@ -325,6 +329,9 @@ impl Mapping {
         let value = lock(&self.value);
         if self.is_revoked() {
             return Err(Unready::Revoked);
+        }
+        if self.suspended.load(Ordering::SeqCst) {
+            return Err(Unready::Pending);
         }
         let Some(raw) = value.as_ref() else {
             return Err(Unready::Pending);
@@ -469,6 +476,7 @@ fn valid_handle(handle: &str) -> bool {
 /// The process-wide proxy: one listener per proxy-enabled sandbox.
 pub struct ProxyHub {
     settings: ProxySettings,
+    suspended: Arc<AtomicBool>,
     sandboxes: Arc<Mutex<HashMap<String, Arc<SandboxProxy>>>>,
     /// The watchdog and egress enforcer threads run (started with the
     /// first listener; they end with the hub).
@@ -521,6 +529,7 @@ fn lease_mappings(
             header: entry.header.clone(),
             format: entry.format.clone(),
             value: Mutex::new(None),
+            suspended: Arc::default(),
             revoked: AtomicBool::new(false),
         });
     }
@@ -542,10 +551,26 @@ impl ProxyHub {
     pub fn with_revocations(settings: ProxySettings, revocations: Arc<LeaseRevocations>) -> Self {
         Self {
             settings,
+            suspended: Arc::default(),
             sandboxes: Arc::new(Mutex::new(HashMap::new())),
             enforcing: AtomicBool::new(false),
             daemon_conns: Arc::new(AtomicUsize::new(0)),
             revocations,
+        }
+    }
+
+    /// Pause all value serialization and cut existing upstreams. The value
+    /// lock fences a header already writing, like revocation; values/handles
+    /// remain available for a later FULL hello without reviving revoked leases.
+    pub fn set_suspended(&self, suspended: bool) {
+        self.suspended.store(suspended, Ordering::SeqCst);
+        if suspended {
+            for proxy in lock(&self.sandboxes).values() {
+                proxy.shutdown_conns(None);
+                for mapping in lock(&proxy.handles).values() {
+                    drop(lock(&mapping.value));
+                }
+            }
         }
     }
 
@@ -591,7 +616,10 @@ impl ProxyHub {
         }
         let restore = matches!(mode, InstallValues::Restore(_));
         let values = mode.values();
-        let mappings = lease_mappings(lease, binding_id, handles)?;
+        let mut mappings = lease_mappings(lease, binding_id, handles)?;
+        for mapping in &mut mappings {
+            mapping.suspended = self.suspended.clone();
+        }
         // Every value is checked before anything is installed.
         let mut chosen: Vec<Option<SecretBytes>> = Vec::with_capacity(mappings.len());
         for (entry, mapping) in lease.proxy.iter().zip(&mappings) {

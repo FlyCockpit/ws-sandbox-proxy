@@ -21,6 +21,8 @@ export type TunnelHostLink = {
 
 export type TunnelBridge = {
   link(hostId: string): TunnelHostLink | null;
+  /** A live update-only session cannot keep preview tunnels, even before reconciliation. */
+  updateOnly?(hostId: string): boolean;
 };
 
 let bridge: TunnelBridge | null = null;

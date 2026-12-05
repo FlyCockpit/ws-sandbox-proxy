@@ -1038,7 +1038,9 @@ fn replayed_after_failed_write(message: &DaemonControlMessage) -> bool {
         | M::TerminalExit { .. }
         | M::TerminalReady { .. }
         | M::TunnelPortsStatus { .. }
-        | M::TunnelStatus { .. } => false,
+        | M::TunnelStatus { .. }
+        | M::HostUpdateProgress(_)
+        | M::HostUpdateState { .. } => false,
     }
 }
 

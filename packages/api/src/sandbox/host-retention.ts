@@ -44,6 +44,27 @@ export async function sweepHostAccessRetention(now = new Date(), batch = 500) {
   // the expiry predicate is rechecked at delete time.
   const fileReceipts = await sweepExpiredReceipts(prisma.hostFileReceipt, now, limit);
   const setupReceipts = await sweepExpiredReceipts(prisma.mcpSetupReceipt, now, limit);
+  const endedBefore = new Date(now.getTime() - 30 * 86400000);
+  const updates = await prisma.sandboxHostUpdate.findMany({
+    where: { endedAt: { lt: endedBefore } },
+    orderBy: { id: "asc" },
+    take: limit,
+    select: { id: true },
+  });
+  if (updates.length)
+    await prisma.sandboxHostUpdate.deleteMany({
+      where: { id: { in: updates.map((row) => row.id) }, endedAt: { lt: endedBefore } },
+    });
+  const batches = await prisma.sandboxHostUpdateBatch.findMany({
+    where: { endedAt: { lt: endedBefore } },
+    orderBy: { id: "asc" },
+    take: limit,
+    select: { id: true },
+  });
+  if (batches.length)
+    await prisma.sandboxHostUpdateBatch.deleteMany({
+      where: { id: { in: batches.map((row) => row.id) }, endedAt: { lt: endedBefore } },
+    });
   return { queued: queuedDeleted, audit: auditDeleted, fileReceipts, setupReceipts };
 }
 

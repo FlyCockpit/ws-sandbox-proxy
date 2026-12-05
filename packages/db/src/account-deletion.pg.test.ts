@@ -826,6 +826,48 @@ async function seedEveryReceipt(userId: string) {
   await db.inspect.sdkKeyCredentialAllowlist.create({
     data: { userId, sdkKeyId: key.id, credentialId: login.id },
   });
+  // Host update receipts require a host; finalization first requires removing
+  // that host. The batch remains until account deletion, even after its host goes.
+  const updateHost = await db.inspect.sandboxHost.create({
+    data: { userId, slug: "update-history", label: "Update history" },
+  });
+  const updateBatch = await db.inspect.sandboxHostUpdateBatch.create({
+    data: {
+      userId,
+      sessionId: session.id,
+      hostIds: [updateHost.id],
+      position: 1,
+      targetVersion: "1.1.0",
+      targetSha256Digest: "a".repeat(64),
+      state: "DONE",
+      endedAt: new Date(),
+    },
+  });
+  const updateRow = await db.inspect.sandboxHostUpdate.create({
+    data: {
+      id: randomUUID(),
+      userId,
+      hostId: updateHost.id,
+      batchId: updateBatch.id,
+      fromVersion: "1.0.0",
+      toVersion: "1.1.0",
+      artifactSha256: "a".repeat(64),
+      rollbackAfterSecs: 180,
+      phase: "CONFIRMED",
+      endedAt: new Date(),
+    },
+  });
+  await db.inspect.sandboxHostUpdateBatchStep.create({
+    data: {
+      batchId: updateBatch.id,
+      position: 0,
+      hostId: updateHost.id,
+      userId,
+      state: "DONE",
+      updateId: updateRow.id,
+    },
+  });
+  return updateHost.id;
 }
 
 /** A hostless pool create in `state` (WAITING keeps its intent; others ended). */
@@ -959,7 +1001,7 @@ describe("account deletion inventory against the live schema (DECISIONS: Account
 
   it("every receipt model's rows vanish with the account", async () => {
     const userId = await seedUser();
-    await seedEveryReceipt(userId);
+    const updateHostId = await seedEveryReceipt(userId);
     const receipts = ACCOUNT_DELETION_CLASSIFICATION;
     const seeded = Object.fromEntries(
       await Promise.all(receipts.map(async (e) => [e.table, await ownerRows(e, userId)] as const)),
@@ -985,6 +1027,15 @@ describe("account deletion inventory against the live schema (DECISIONS: Account
       )
         expect({ table, seeded: count > 0 }).toEqual({ table, seeded: true });
 
+    // A host is a deletion blocker. Its dependent receipt cascades during the
+    // required host removal; the independent batch still cascades with the user.
+    await expect(requestAccountDeletion(userId)).rejects.toBeInstanceOf(
+      AccountDeletionConflictError,
+    );
+    await db.inspect.sandboxHost.delete({ where: { id: updateHostId } });
+    expect(await db.inspect.sandboxHostUpdate.count({ where: { userId } })).toBe(0);
+    expect(await db.inspect.sandboxHostUpdateBatch.count({ where: { userId } })).toBe(1);
+    expect(await db.inspect.sandboxHostUpdateBatchStep.count({ where: { userId } })).toBe(1);
     await expect(requestAccountDeletion(userId)).resolves.toBe(true);
 
     const after = Object.fromEntries(

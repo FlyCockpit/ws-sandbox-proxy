@@ -130,6 +130,7 @@ type Host = {
   lastHeartbeatAt: Date | null;
   deletionRequestedAt: Date | null;
   daemonTunnel: Prisma.JsonValue | null;
+  relayUpdateOnly: boolean;
 };
 
 function capabilityOf(host: Host | null): { allowForOthers: boolean } | null {
@@ -294,6 +295,7 @@ export class TunnelController {
             lastHeartbeatAt: true,
             deletionRequestedAt: true,
             daemonTunnel: true,
+            relayUpdateOnly: true,
           },
         })
       ).map((host) => [host.id, host]),
@@ -807,9 +809,12 @@ export class TunnelController {
     const now = this.now();
     // READY is the one state whose guest runs (docs/state-machine).
     const running = sandbox.state === "READY";
+    const updateOnly =
+      host?.relayUpdateOnly === true || (!!host && this.bridge()?.updateOnly?.(host.id) === true);
     const capability = capabilityOf(host);
     const shared =
       !!host &&
+      !updateOnly &&
       !!capability &&
       !host.deletionRequestedAt &&
       (host.userId === row.userId || capability.allowForOthers) &&
@@ -848,9 +853,10 @@ export class TunnelController {
       if (running && !restarted && !away && !lostCapability) return;
       const lostHost = running && !restarted;
       await this.takeDown(server, row, {
-        state: lostHost && host && !shared ? "ERROR" : "SUSPENDED",
-        lastError:
-          lostHost && host && capability && !shared
+        state: lostHost && host && !shared && !updateOnly ? "ERROR" : "SUSPENDED",
+        lastError: updateOnly
+          ? null
+          : lostHost && host && capability && !shared
             ? "not_shared"
             : lostHost && host && !capability
               ? "refused"
@@ -896,7 +902,7 @@ export class TunnelController {
     // snapshot from here could only undo.
     if (running && shared && !away) return;
     if (owesSweep(row)) await this.clearSweep(server, row);
-    const state = !running ? "SUSPENDED" : host && !shared ? "ERROR" : "PENDING";
+    const state = !running || updateOnly ? "SUSPENDED" : host && !shared ? "ERROR" : "PENDING";
     const lastError = state !== "ERROR" ? null : capability ? "not_shared" : "refused";
     if (row.state !== state || (state === "ERROR" && row.lastError !== lastError)) {
       if (row.state === "ERROR" && state === "PENDING" && row.lastError !== null) return;

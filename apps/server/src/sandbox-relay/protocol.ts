@@ -30,10 +30,16 @@ import {
   egressRefusedV11Schema,
   encodedJsonBytes,
   failureSchema,
+  frozenRelayHelloSchema,
+  helloUpdateOnlySchema,
   hostAdmissionV11Schema,
   hostEgressStateV11Schema,
   hostInventoryUpdateV11Schema,
   hostLeaseCeilingSchema,
+  hostUpdateAckSchema,
+  hostUpdateOfferSchema,
+  hostUpdateProgressSchema,
+  hostUpdateStateSchema,
   isCanonicalEgressPolicyWire,
   isoDateTimeSchema,
   knownRelayProtocolVersion,
@@ -804,6 +810,8 @@ export const PENDING_RECEIPTS_MAX = 4;
 const dispatchAuditPageSchema = z.number().int().min(0).max(1024);
 
 const coreDaemonControlMessageSchema = z.discriminatedUnion("type", [
+  hostUpdateProgressSchema,
+  hostUpdateStateSchema,
   hostTerminalPolicyControlV11Schema.options[0],
   hostLeasePolicyControlV11Schema,
   hostQuiesceV11Schema,
@@ -1175,6 +1183,9 @@ export type CensusEntryResult = {
 };
 
 export type ServerControlMessage =
+  | z.infer<typeof helloUpdateOnlySchema>
+  | z.infer<typeof hostUpdateOfferSchema>
+  | z.infer<typeof hostUpdateAckSchema>
   | HostServerMessage
   | EgressBlocklistV11
   | TunnelApplyV11
@@ -1497,6 +1508,11 @@ export function encodeServerControlMessage(
   message: ServerControlMessage,
   protocolVersion: string,
 ): string {
+  if (message.type === "hello.update_only")
+    return JSON.stringify(helloUpdateOnlySchema.parse(message));
+  if (message.type === "host.update.offer")
+    return JSON.stringify(hostUpdateOfferSchema.parse(message));
+  if (message.type === "host.update.ack") return JSON.stringify(hostUpdateAckSchema.parse(message));
   if (message.type.startsWith("host.policy.") && message.type !== "host.policy.lower")
     throw new SandboxRelayDispatchValidationError("Unsupported host policy request.");
   if (
@@ -2089,4 +2105,42 @@ export function parseTerminalDataFrameV11(frame: Uint8Array): {
   const body = bytes.subarray(4 + length);
   encodeTerminalDataFrameV11(metadata, body);
   return { metadata, body };
+}
+
+/** Compare only numeric major.minor protocol versions; unknown spellings fail closed. */
+export function classifyRelayHello(
+  raw: unknown,
+  current: string,
+):
+  | { kind: "full"; hello: z.infer<typeof hostHelloV11Schema> }
+  | { kind: "update_only"; hello: z.infer<typeof frozenRelayHelloSchema> }
+  | { kind: "refuse"; reason: "unsupported" | "newer_than_server" } {
+  const version =
+    raw && typeof raw === "object" && "protocolVersion" in raw ? raw.protocolVersion : null;
+  const numeric = (v: unknown) =>
+    typeof v === "string" && /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(v)
+      ? v.split(".").map(Number)
+      : null;
+  const offered = numeric(version);
+  const supported = numeric(current);
+  if (
+    !offered ||
+    !supported ||
+    offered.some((v) => !Number.isSafeInteger(v)) ||
+    supported.some((v) => !Number.isSafeInteger(v)) ||
+    offered[0] === 0
+  )
+    return { kind: "refuse", reason: "unsupported" };
+  const compare = offered[0]! - supported[0]! || offered[1]! - supported[1]!;
+  if (compare > 0) return { kind: "refuse", reason: "newer_than_server" };
+  if (compare === 0) {
+    const parsed = hostHelloV11Schema.safeParse(raw);
+    return parsed.success
+      ? { kind: "full", hello: parsed.data }
+      : { kind: "refuse", reason: "unsupported" };
+  }
+  const frozen = frozenRelayHelloSchema.safeParse(raw);
+  return frozen.success
+    ? { kind: "update_only", hello: frozen.data }
+    : { kind: "refuse", reason: "unsupported" };
 }

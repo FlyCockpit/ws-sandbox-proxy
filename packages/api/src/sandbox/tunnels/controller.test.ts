@@ -370,6 +370,7 @@ beforeEach(() => {
   db.portsDue = [];
   db.ackCount = 1;
   db.host.status = "CONNECTED";
+  db.host.relayUpdateOnly = false;
   db.host.lastHeartbeatAt = new Date(1_000_000);
   db.rows.set("sbx", {
     sandboxId: "sbx",
@@ -500,6 +501,35 @@ describe("tunnel controller", () => {
     expect(t.tun.deleteTunnel).toHaveBeenCalledWith(server, "tun1");
     expect(db.rows.get("sbx")?.tunTunnelId).toBeNull();
   });
+
+  it.each(["durable", "live"])(
+    "retires an active tunnel on an update-only reconnect (%s evidence) and never places another",
+    async (evidence) => {
+      const t = setup();
+      await t.controller.tick();
+      expect(t.tun.createTunnel).toHaveBeenCalledOnce();
+      t.unlink();
+      db.host.relayUpdateOnly = evidence === "durable";
+      // Keep the last full hello's capability to prove the mode itself retires it.
+      const controller = new TunnelController({
+        now: () => 1_000_000,
+        tun: t.tun,
+        server: async () => server,
+        bridge: () => ({ link: () => null, updateOnly: () => evidence === "live" }),
+      });
+      await controller.tick();
+      expect(t.tun.deleteTunnel).toHaveBeenCalledWith(server, "tun1");
+      expect(db.rows.get("sbx")).toMatchObject({
+        tunTunnelId: null,
+        hostId: null,
+        state: "SUSPENDED",
+        lastError: null,
+      });
+      await controller.tick();
+      expect(t.tun.createTunnel).toHaveBeenCalledOnce();
+      expect(t.sent.filter((frame) => frame.type === "tunnel.apply")).toHaveLength(1);
+    },
+  );
 
   it("removes the row and the tunnel of a destroyed sandbox", async () => {
     const t = setup();

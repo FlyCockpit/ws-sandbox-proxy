@@ -1,0 +1,973 @@
+{
+  "_comment": "Update channel v1 (docs/design/host-update-channel.md). Frozen: every future server and daemon must keep accepting the valid cases and refusing the invalid ones. Channel frames ignore unknown keys at every level (fields are only ever added, optional); nullable fields may be omitted (= null). Rust (crates/sandbox-protocol) and TypeScript (packages/sandbox-contracts) both parse this file.",
+  "updateChannelVersion": 1,
+  "helloUpdate": [
+    {
+      "channel": 1,
+      "remote": "allowed",
+      "method": "self-replace",
+      "underService": true,
+      "target": "x86_64-unknown-linux-musl",
+      "guardVersion": 1,
+      "pendingAction": null
+    },
+    {
+      "channel": 1,
+      "remote": "off",
+      "method": "homebrew",
+      "underService": false,
+      "target": "aarch64-unknown-linux-musl",
+      "guardVersion": null,
+      "pendingAction": {
+        "kind": "guard_install",
+        "binary": "/home/u/.local/share/wssp/update/guard/wssp-1.2.0",
+        "daemonUser": "u",
+        "version": "1.2.0",
+        "sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "channel": 1,
+      "remote": "allowed",
+      "method": "self-replace",
+      "underService": true,
+      "target": "x86_64-unknown-linux-musl",
+      "futureField": {
+        "x": 1
+      }
+    },
+    {
+      "channel": 1,
+      "remote": "off",
+      "method": "homebrew",
+      "underService": false,
+      "target": "aarch64-unknown-linux-musl",
+      "guardVersion": null,
+      "pendingAction": {
+        "kind": "guard_install",
+        "binary": "/home/u@host/.local/share/wssp/update/guard/wssp-1.2.0",
+        "daemonUser": "u",
+        "version": "1.2.0",
+        "sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "channel": 1,
+      "remote": "off",
+      "method": "homebrew",
+      "underService": false,
+      "target": "aarch64-unknown-linux-musl",
+      "guardVersion": null,
+      "pendingAction": {
+        "kind": "guard_install",
+        "binary": "/home/u/.local/share/wssp/update/guard/wssp-1.2.0",
+        "daemonUser": "host.user",
+        "version": "1.2.0",
+        "sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "channel": 1,
+      "remote": "off",
+      "method": "homebrew",
+      "underService": false,
+      "target": "aarch64-unknown-linux-musl",
+      "guardVersion": null,
+      "pendingAction": {
+        "kind": "guard_install",
+        "binary": "/home/u/.local/share/wssp/update/guard/wssp-1.2.0",
+        "daemonUser": "Host.User",
+        "version": "1.2.0",
+        "sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "channel": 1,
+      "remote": "off",
+      "method": "self-replace",
+      "underService": true,
+      "target": "x86_64-unknown-linux-musl",
+      "guardVersion": 1,
+      "pendingAction": null,
+      "disabled": true,
+      "disabledReason": "state file permissions"
+    },
+    {
+      "channel": 1,
+      "remote": "allowed",
+      "method": "self-replace",
+      "underService": true,
+      "target": "x86_64-unknown-linux-musl",
+      "guardVersion": 1,
+      "pendingAction": null,
+      "disabled": null,
+      "disabledReason": null
+    }
+  ],
+  "invalidHelloUpdate": [
+    {
+      "channel": 2,
+      "remote": "allowed",
+      "method": "self-replace",
+      "underService": true,
+      "target": "x86_64-unknown-linux-musl",
+      "guardVersion": 1,
+      "pendingAction": null
+    },
+    {
+      "channel": 1,
+      "remote": "maybe",
+      "method": "self-replace",
+      "underService": true,
+      "target": "x86_64-unknown-linux-musl",
+      "guardVersion": 1,
+      "pendingAction": null
+    },
+    {
+      "channel": 1,
+      "remote": "allowed",
+      "method": "self-replace",
+      "underService": true,
+      "target": "X86 64",
+      "guardVersion": 1,
+      "pendingAction": null
+    },
+    {
+      "channel": 1,
+      "remote": "allowed",
+      "method": "self-replace",
+      "underService": true,
+      "target": "x86_64-unknown-linux-musl",
+      "guardVersion": 1,
+      "pendingAction": {
+        "kind": "guard_install",
+        "binary": "/home/u/x; rm -rf /",
+        "daemonUser": "u",
+        "version": "1.2.0",
+        "sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "channel": 1,
+      "remote": "allowed",
+      "method": "self-replace",
+      "underService": true,
+      "target": "x86_64-unknown-linux-musl",
+      "guardVersion": 1,
+      "pendingAction": {
+        "kind": "guard_install",
+        "binary": "relative/wssp-1.2.0",
+        "daemonUser": "u",
+        "version": "1.2.0",
+        "sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "channel": 1,
+      "remote": "allowed",
+      "method": "self-replace",
+      "underService": true,
+      "target": "x86_64-unknown-linux-musl",
+      "guardVersion": 1,
+      "pendingAction": {
+        "kind": "guard_install",
+        "binary": "/home/u/wssp-1.2.0",
+        "daemonUser": "root --evil",
+        "version": "1.2.0",
+        "sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "channel": 1,
+      "remote": "allowed",
+      "method": "self-replace",
+      "underService": true,
+      "target": "x86_64-unknown-linux-musl",
+      "guardVersion": 1,
+      "pendingAction": {
+        "kind": "guard_install",
+        "binary": "/home/u/wssp-1.3.0",
+        "daemonUser": "u",
+        "version": "1.2.0",
+        "sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "channel": 1,
+      "remote": "off",
+      "method": "homebrew",
+      "underService": false,
+      "target": "aarch64-unknown-linux-musl",
+      "guardVersion": null,
+      "pendingAction": {
+        "kind": "guard_install",
+        "binary": "/home/u host/.local/share/wssp/update/guard/wssp-1.2.0",
+        "daemonUser": "u",
+        "version": "1.2.0",
+        "sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "channel": 1,
+      "remote": "off",
+      "method": "homebrew",
+      "underService": false,
+      "target": "aarch64-unknown-linux-musl",
+      "guardVersion": null,
+      "pendingAction": {
+        "kind": "guard_install",
+        "binary": "/home/u/.local/share/wssp/update/guard/wssp-1.2.0",
+        "daemonUser": "-x",
+        "version": "1.2.0",
+        "sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "channel": 1,
+      "remote": "off",
+      "method": "homebrew",
+      "underService": false,
+      "target": "aarch64-unknown-linux-musl",
+      "guardVersion": null,
+      "pendingAction": {
+        "kind": "guard_install",
+        "binary": "/home/u/.local/share/wssp/update/guard/wssp-1.2.0",
+        "daemonUser": ".x",
+        "version": "1.2.0",
+        "sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "channel": 1,
+      "remote": "allowed",
+      "method": "self-replace",
+      "underService": true,
+      "target": "x86_64-unknown-linux-musl\n",
+      "guardVersion": 1,
+      "pendingAction": null
+    },
+    {
+      "channel": 1,
+      "remote": "off",
+      "method": "homebrew",
+      "underService": false,
+      "target": "aarch64-unknown-linux-musl",
+      "guardVersion": null,
+      "pendingAction": {
+        "kind": "guard_install",
+        "binary": "/home/u/.local/share/wssp/update/guard/wssp-1.2.0\n",
+        "daemonUser": "u",
+        "version": "1.2.0",
+        "sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "channel": 1,
+      "remote": "off",
+      "method": "homebrew",
+      "underService": false,
+      "target": "aarch64-unknown-linux-musl",
+      "guardVersion": null,
+      "pendingAction": {
+        "kind": "guard_install",
+        "binary": "/home/u/.local/share/wssp/update/guard/wssp-1.2.0",
+        "daemonUser": "u\n",
+        "version": "1.2.0",
+        "sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "channel": 1,
+      "remote": "off",
+      "method": "homebrew",
+      "underService": false,
+      "target": "aarch64-unknown-linux-musl",
+      "guardVersion": null,
+      "pendingAction": {
+        "kind": "guard_install",
+        "binary": "/home/u/.local/share/wssp/update/guard/wssp-1.2.0",
+        "daemonUser": "u",
+        "version": "1.2.0\n",
+        "sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    {
+      "channel": 1,
+      "remote": "off",
+      "method": "homebrew",
+      "underService": false,
+      "target": "aarch64-unknown-linux-musl",
+      "guardVersion": null,
+      "pendingAction": {
+        "kind": "guard_install",
+        "binary": "/home/u/.local/share/wssp/update/guard/wssp-1.2.0",
+        "daemonUser": "u",
+        "version": "1.2.0",
+        "sha256": "abababababababababababababababababababababababababababababababab\n"
+      }
+    }
+  ],
+  "frozenHello": [
+    {
+      "type": "hello",
+      "id": "hello-1",
+      "protocolVersion": "1.0",
+      "daemon": {
+        "hostId": "host_1",
+        "version": "1.1.0"
+      },
+      "update": {
+        "channel": 1,
+        "remote": "allowed",
+        "method": "self-replace",
+        "underService": true,
+        "target": "x86_64-unknown-linux-musl",
+        "guardVersion": 1,
+        "pendingAction": null
+      },
+      "someFutureOrPastField": {
+        "ignored": true
+      }
+    },
+    {
+      "type": "hello",
+      "id": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh",
+      "protocolVersion": "1.0",
+      "daemon": {
+        "hostId": "host_1",
+        "version": "1.1.0"
+      },
+      "update": {
+        "channel": 1,
+        "remote": "allowed",
+        "method": "self-replace",
+        "underService": true,
+        "target": "x86_64-unknown-linux-musl",
+        "guardVersion": 1,
+        "pendingAction": null
+      },
+      "someFutureOrPastField": {
+        "ignored": true
+      }
+    },
+    {
+      "type": "hello",
+      "id": "hello-1",
+      "protocolVersion": "1.0",
+      "daemon": {
+        "hostId": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh",
+        "version": "1.1.0"
+      },
+      "update": {
+        "channel": 1,
+        "remote": "allowed",
+        "method": "self-replace",
+        "underService": true,
+        "target": "x86_64-unknown-linux-musl",
+        "guardVersion": 1,
+        "pendingAction": null
+      },
+      "someFutureOrPastField": {
+        "ignored": true
+      }
+    },
+    {
+      "type": "hello",
+      "id": "hello-1",
+      "protocolVersion": "2.0",
+      "daemon": {
+        "hostId": "host_1",
+        "version": "1.1.0"
+      },
+      "update": {
+        "channel": 1,
+        "remote": "allowed",
+        "method": "self-replace",
+        "underService": true,
+        "target": "x86_64-unknown-linux-musl",
+        "guardVersion": 1,
+        "pendingAction": null
+      },
+      "someFutureOrPastField": {
+        "ignored": true
+      }
+    },
+    {
+      "type": "hello",
+      "id": "hello-1",
+      "protocolVersion": "12345678901234.0",
+      "daemon": {
+        "hostId": "host_1",
+        "version": "1.1.0"
+      },
+      "update": {
+        "channel": 1,
+        "remote": "allowed",
+        "method": "self-replace",
+        "underService": true,
+        "target": "x86_64-unknown-linux-musl",
+        "guardVersion": 1,
+        "pendingAction": null
+      },
+      "someFutureOrPastField": {
+        "ignored": true
+      }
+    },
+    {
+      "type": "hello",
+      "id": "hello-1",
+      "protocolVersion": "1.0",
+      "daemon": {
+        "hostId": "host_1",
+        "version": "1.1.0"
+      },
+      "update": {
+        "channel": 1,
+        "remote": "off",
+        "method": "self-replace",
+        "underService": true,
+        "target": "x86_64-unknown-linux-musl",
+        "guardVersion": 1,
+        "pendingAction": null,
+        "disabled": true,
+        "disabledReason": "state file permissions"
+      },
+      "someFutureOrPastField": {
+        "ignored": true
+      }
+    }
+  ],
+  "helloUpdateOnly": [
+    {
+      "type": "hello.update_only",
+      "protocolVersion": "1.0",
+      "updateChannel": 1,
+      "serverVersion": "1.2.0",
+      "connectionEpoch": 7
+    },
+    {
+      "type": "hello.update_only",
+      "protocolVersion": "1.0",
+      "updateChannel": 1,
+      "serverVersion": "1.2.0",
+      "connectionEpoch": 2147483647
+    },
+    {
+      "type": "hello.update_only",
+      "protocolVersion": "2.0",
+      "updateChannel": 1,
+      "serverVersion": "1.2.0",
+      "connectionEpoch": 7
+    },
+    {
+      "type": "hello.update_only",
+      "protocolVersion": "12345678901234.0",
+      "updateChannel": 1,
+      "serverVersion": "1.2.0",
+      "connectionEpoch": 7
+    }
+  ],
+  "offer": [
+    {
+      "type": "host.update.offer",
+      "updateId": "AAAAAAAAAAAAAAAAAAAAAA",
+      "version": "1.1.0",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "requiredGuardVersion": 1,
+      "rollbackAfterSecs": 180
+    },
+    {
+      "type": "host.update.offer",
+      "updateId": "abcdefghijklmnopqrstuw",
+      "version": "1.2.0-rc.1+build.5",
+      "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "requiredGuardVersion": 2,
+      "rollbackAfterSecs": 900
+    }
+  ],
+  "invalidOffer": [
+    {
+      "type": "host.update.offer",
+      "updateId": "short",
+      "version": "1.1.0",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "requiredGuardVersion": 1,
+      "rollbackAfterSecs": 180
+    },
+    {
+      "type": "host.update.offer",
+      "updateId": "AAAAAAAAAAAAAAAAAAAAAA",
+      "version": "v1.1.0",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "requiredGuardVersion": 1,
+      "rollbackAfterSecs": 180
+    },
+    {
+      "type": "host.update.offer",
+      "updateId": "AAAAAAAAAAAAAAAAAAAAAA",
+      "version": "1.1.0",
+      "sha256": "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+      "requiredGuardVersion": 1,
+      "rollbackAfterSecs": 180
+    },
+    {
+      "type": "host.update.offer",
+      "updateId": "AAAAAAAAAAAAAAAAAAAAAA",
+      "version": "1.1.0",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "requiredGuardVersion": 1,
+      "rollbackAfterSecs": 59
+    },
+    {
+      "type": "host.update.offer",
+      "updateId": "AAAAAAAAAAAAAAAAAAAAAA\n",
+      "version": "1.1.0",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "requiredGuardVersion": 1,
+      "rollbackAfterSecs": 180
+    },
+    {
+      "type": "host.update.offer",
+      "updateId": "AAAAAAAAAAAAAAAAAAAAAA",
+      "version": "1.1.0\n",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "requiredGuardVersion": 1,
+      "rollbackAfterSecs": 180
+    },
+    {
+      "type": "host.update.offer",
+      "updateId": "AAAAAAAAAAAAAAAAAAAAAA",
+      "version": "1.1.0",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+      "requiredGuardVersion": 1,
+      "rollbackAfterSecs": 180
+    }
+  ],
+  "ack": [
+    {
+      "type": "host.update.ack",
+      "updateId": "AAAAAAAAAAAAAAAAAAAAAA"
+    }
+  ],
+  "progress": [
+    {
+      "type": "host.update.progress",
+      "updateId": "AAAAAAAAAAAAAAAAAAAAAA",
+      "phase": "downloading"
+    },
+    {
+      "type": "host.update.progress",
+      "updateId": "AAAAAAAAAAAAAAAAAAAAAA",
+      "phase": "confirmed",
+      "detail": "wssp 1.1.0 is running"
+    },
+    {
+      "type": "host.update.progress",
+      "updateId": "AAAAAAAAAAAAAAAAAAAAAA",
+      "phase": "refused",
+      "reason": "guard_upgrade_required",
+      "detail": "sudo /home/u/.local/state/wssp/update/guard/wssp-1.1.0 host guard install --daemon-user u"
+    },
+    {
+      "type": "host.update.progress",
+      "updateId": "AAAAAAAAAAAAAAAAAAAAAA",
+      "phase": "failed",
+      "reason": "checksum_mismatch"
+    },
+    {
+      "type": "host.update.progress",
+      "updateId": "AAAAAAAAAAAAAAAAAAAAAA",
+      "phase": "downloading",
+      "detail": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+    }
+  ],
+  "invalidProgress": [
+    {
+      "type": "host.update.progress",
+      "updateId": "AAAAAAAAAAAAAAAAAAAAAA",
+      "phase": "refused"
+    },
+    {
+      "type": "host.update.progress",
+      "updateId": "AAAAAAAAAAAAAAAAAAAAAA",
+      "phase": "downloading",
+      "reason": "busy"
+    },
+    {
+      "type": "host.update.progress",
+      "updateId": "AAAAAAAAAAAAAAAAAAAAAA",
+      "phase": "exploded"
+    },
+    {
+      "type": "host.update.progress",
+      "updateId": "AAAAAAAAAAAAAAAAAAAAAA",
+      "phase": "downloading",
+      "detail": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+    }
+  ],
+  "state": [
+    {
+      "type": "host.update.state",
+      "update": {
+        "channel": 1,
+        "remote": "off",
+        "method": "self-replace",
+        "underService": true,
+        "target": "x86_64-unknown-linux-musl",
+        "guardVersion": 1,
+        "pendingAction": null
+      }
+    },
+    {
+      "type": "host.update.state",
+      "update": {
+        "channel": 1,
+        "remote": "off",
+        "method": "self-replace",
+        "underService": true,
+        "target": "x86_64-unknown-linux-musl",
+        "guardVersion": 1,
+        "pendingAction": null,
+        "disabled": true,
+        "disabledReason": "state file permissions"
+      }
+    }
+  ],
+  "invalidFrozenHello": [
+    {
+      "type": "hello",
+      "id": "hello-2",
+      "protocolVersion": "1.0",
+      "daemon": {
+        "hostId": "host_1",
+        "version": "1.1.0"
+      }
+    },
+    {
+      "type": "hello",
+      "id": "hello-3",
+      "protocolVersion": 1.0,
+      "daemon": {
+        "hostId": "host_1"
+      },
+      "update": {
+        "channel": 1,
+        "remote": "allowed",
+        "method": "self-replace",
+        "underService": true,
+        "target": "x86_64-unknown-linux-musl",
+        "guardVersion": 1,
+        "pendingAction": null
+      }
+    },
+    {
+      "type": "hello",
+      "id": "hello-4",
+      "protocolVersion": "1.0",
+      "daemon": {
+        "version": "1.1.0"
+      },
+      "update": {
+        "channel": 1,
+        "remote": "allowed",
+        "method": "self-replace",
+        "underService": true,
+        "target": "x86_64-unknown-linux-musl",
+        "guardVersion": 1,
+        "pendingAction": null
+      }
+    },
+    {
+      "type": "hello",
+      "id": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh",
+      "protocolVersion": "1.0",
+      "daemon": {
+        "hostId": "host_1",
+        "version": "1.1.0"
+      },
+      "update": {
+        "channel": 1,
+        "remote": "allowed",
+        "method": "self-replace",
+        "underService": true,
+        "target": "x86_64-unknown-linux-musl",
+        "guardVersion": 1,
+        "pendingAction": null
+      },
+      "someFutureOrPastField": {
+        "ignored": true
+      }
+    },
+    {
+      "type": "hello",
+      "id": "hello-1",
+      "protocolVersion": "1.0",
+      "daemon": {
+        "hostId": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh",
+        "version": "1.1.0"
+      },
+      "update": {
+        "channel": 1,
+        "remote": "allowed",
+        "method": "self-replace",
+        "underService": true,
+        "target": "x86_64-unknown-linux-musl",
+        "guardVersion": 1,
+        "pendingAction": null
+      },
+      "someFutureOrPastField": {
+        "ignored": true
+      }
+    },
+    {
+      "type": "hello",
+      "id": "hello-1",
+      "protocolVersion": "1.0",
+      "daemon": {
+        "hostId": "host_1",
+        "version": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"
+      },
+      "update": {
+        "channel": 1,
+        "remote": "allowed",
+        "method": "self-replace",
+        "underService": true,
+        "target": "x86_64-unknown-linux-musl",
+        "guardVersion": 1,
+        "pendingAction": null
+      },
+      "someFutureOrPastField": {
+        "ignored": true
+      }
+    },
+    {
+      "type": "hello",
+      "id": "hello-1",
+      "protocolVersion": "",
+      "daemon": {
+        "hostId": "host_1",
+        "version": "1.1.0"
+      },
+      "update": {
+        "channel": 1,
+        "remote": "allowed",
+        "method": "self-replace",
+        "underService": true,
+        "target": "x86_64-unknown-linux-musl",
+        "guardVersion": 1,
+        "pendingAction": null
+      },
+      "someFutureOrPastField": {
+        "ignored": true
+      }
+    },
+    {
+      "type": "hello",
+      "id": "hello-1",
+      "protocolVersion": "1",
+      "daemon": {
+        "hostId": "host_1",
+        "version": "1.1.0"
+      },
+      "update": {
+        "channel": 1,
+        "remote": "allowed",
+        "method": "self-replace",
+        "underService": true,
+        "target": "x86_64-unknown-linux-musl",
+        "guardVersion": 1,
+        "pendingAction": null
+      },
+      "someFutureOrPastField": {
+        "ignored": true
+      }
+    },
+    {
+      "type": "hello",
+      "id": "hello-1",
+      "protocolVersion": "1.0.0",
+      "daemon": {
+        "hostId": "host_1",
+        "version": "1.1.0"
+      },
+      "update": {
+        "channel": 1,
+        "remote": "allowed",
+        "method": "self-replace",
+        "underService": true,
+        "target": "x86_64-unknown-linux-musl",
+        "guardVersion": 1,
+        "pendingAction": null
+      },
+      "someFutureOrPastField": {
+        "ignored": true
+      }
+    },
+    {
+      "type": "hello",
+      "id": "hello-1",
+      "protocolVersion": "123456789012345.0",
+      "daemon": {
+        "hostId": "host_1",
+        "version": "1.1.0"
+      },
+      "update": {
+        "channel": 1,
+        "remote": "allowed",
+        "method": "self-replace",
+        "underService": true,
+        "target": "x86_64-unknown-linux-musl",
+        "guardVersion": 1,
+        "pendingAction": null
+      },
+      "someFutureOrPastField": {
+        "ignored": true
+      }
+    },
+    {
+      "type": "hello",
+      "id": "hello-1",
+      "protocolVersion": "1.0\n",
+      "daemon": {
+        "hostId": "host_1",
+        "version": "1.1.0"
+      },
+      "update": {
+        "channel": 1,
+        "remote": "allowed",
+        "method": "self-replace",
+        "underService": true,
+        "target": "x86_64-unknown-linux-musl",
+        "guardVersion": 1,
+        "pendingAction": null
+      },
+      "someFutureOrPastField": {
+        "ignored": true
+      }
+    }
+  ],
+  "offerIgnoredFields": [
+    {
+      "type": "host.update.offer",
+      "updateId": "AAAAAAAAAAAAAAAAAAAAAA",
+      "version": "1.1.0",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "requiredGuardVersion": 1,
+      "rollbackAfterSecs": 180,
+      "artifactUrl": "https://evil.example/wssp.tar.xz"
+    }
+  ],
+  "heartbeat": [
+    {
+      "type": "heartbeat",
+      "id": "hb-1"
+    },
+    {
+      "type": "heartbeat",
+      "id": "hb-2",
+      "sentAt": "2026-12-05T04:00:00.000Z"
+    },
+    {
+      "type": "heartbeat",
+      "id": "hb",
+      "policyReconciler": {
+        "future": true
+      }
+    }
+  ],
+  "heartbeatPong": [
+    {
+      "type": "heartbeat.pong",
+      "id": "hb-1",
+      "receivedAt": "2026-12-05T04:00:00.000Z"
+    },
+    {
+      "type": "heartbeat.pong",
+      "id": "hb-2",
+      "receivedAt": "2026-12-05T04:00:00.000Z",
+      "futureField": true
+    }
+  ],
+  "invalidHeartbeat": [
+    {
+      "type": "heartbeat"
+    },
+    {
+      "type": "heartbeat",
+      "id": ""
+    }
+  ],
+  "invalidHelloUpdateOnly": [
+    {
+      "type": "hello.update_only",
+      "protocolVersion": "1.0",
+      "updateChannel": 1,
+      "serverVersion": "1.2.0",
+      "connectionEpoch": 2147483648
+    },
+    {
+      "type": "hello.update_only",
+      "protocolVersion": "",
+      "updateChannel": 1,
+      "serverVersion": "1.2.0",
+      "connectionEpoch": 7
+    },
+    {
+      "type": "hello.update_only",
+      "protocolVersion": "1",
+      "updateChannel": 1,
+      "serverVersion": "1.2.0",
+      "connectionEpoch": 7
+    },
+    {
+      "type": "hello.update_only",
+      "protocolVersion": "1.0.0",
+      "updateChannel": 1,
+      "serverVersion": "1.2.0",
+      "connectionEpoch": 7
+    },
+    {
+      "type": "hello.update_only",
+      "protocolVersion": "123456789012345.0",
+      "updateChannel": 1,
+      "serverVersion": "1.2.0",
+      "connectionEpoch": 7
+    },
+    {
+      "type": "hello.update_only",
+      "protocolVersion": "1.0\n",
+      "updateChannel": 1,
+      "serverVersion": "1.2.0",
+      "connectionEpoch": 7
+    },
+    {
+      "type": "hello.update_only",
+      "protocolVersion": "1.0",
+      "updateChannel": 1,
+      "serverVersion": "1.2.0\n",
+      "connectionEpoch": 7
+    }
+  ],
+  "invalidHeartbeatPong": [
+    {
+      "type": "heartbeat.pong",
+      "id": "",
+      "receivedAt": "2026-12-05T04:00:00.000Z"
+    },
+    {
+      "type": "heartbeat.pong",
+      "id": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "receivedAt": "2026-12-05T04:00:00.000Z"
+    },
+    {
+      "type": "heartbeat.pong",
+      "id": "hb-1",
+      "receivedAt": ""
+    },
+    {
+      "type": "heartbeat.pong",
+      "id": "hb-1",
+      "receivedAt": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    }
+  ]
+}

@@ -24,6 +24,7 @@ import { startImageScheduler } from "./sandbox-image-relay/scheduler.js";
 import { browserTerminalService } from "./sandbox-relay/browser-terminal.js";
 import { startCommandOutputRetention } from "./sandbox-relay/command-output.js";
 import { sweepConnectedHosts } from "./sandbox-relay/host-liveness.js";
+import { startHostUpdateSweep } from "./sandbox-relay/host-updates.js";
 import { bindCaptureResultListener } from "./sandbox-relay/operation-handlers.js";
 import { startSandboxOutboxProcessor } from "./sandbox-relay/outbox-processor.js";
 import { sandboxRelaySessionManager } from "./sandbox-relay/session-manager.js";
@@ -76,6 +77,7 @@ export function createServerLifecycle() {
   let transferStartup: ReturnType<typeof startTransferStore> | undefined;
   let contextStartup: ReturnType<typeof startBuildContextStore> | undefined;
   let stopOutputRetention: (() => Promise<void>) | undefined;
+  let stopHostUpdateSweep: (() => Promise<void>) | undefined;
   let stopTerminalSessionSweep: (() => Promise<void>) | undefined;
   let stopTunnels: (() => Promise<void>) | undefined;
   let stopTemplateBuilds: (() => Promise<void>) | undefined;
@@ -139,6 +141,7 @@ export function createServerLifecycle() {
               stopSandboxOutbox?.(),
               stopOutputRetention?.(),
               stopTerminalSessionSweep?.(),
+              stopHostUpdateSweep?.(),
               transfers?.close(),
               contexts?.close(),
               // The audit closes `connects.dispose()` just queued: bounded by
@@ -322,6 +325,7 @@ export function createServerLifecycle() {
         step = "post_listen";
         stopOutputRetention = startCommandOutputRetention(startup.signal);
         stopTerminalSessionSweep = startTerminalSessionSweep(startup.signal);
+        stopHostUpdateSweep = startHostUpdateSweep(startup.signal);
         // Advisory: which kids this process holds (data-key rotation status).
         await optional("data_key_heartbeat", () =>
           startDataKeyHeartbeat({
@@ -335,7 +339,10 @@ export function createServerLifecycle() {
         bindHostSandboxProbe((input) => sandboxRelaySessionManager.probeSandbox(input));
         bindHostAccess(sandboxRelaySessionManager.hostAccess);
         // Preview tunnels: optional; the controller idles without a configured server.
-        bindTunnelBridge({ link: (hostId) => sandboxRelaySessionManager.tunnelLink(hostId) });
+        bindTunnelBridge({
+          link: (hostId) => sandboxRelaySessionManager.tunnelLink(hostId),
+          updateOnly: (hostId) => sandboxRelaySessionManager.isHostUpdateOnly(hostId),
+        });
         bindTunnelWake(
           () =>
             void tunnelController()

@@ -1373,6 +1373,91 @@ vCPU or the chosen storage pool's committed GiB, whichever is fullest); see
 
 ## Upgrades
 
+### Dashboard updates
+
+The host owner can press **Update** on a host or **Update all** on the hosts
+page. Updates require an online host running an older daemon, an eligible
+self-replacing installation under `wssp-host.service`, and permission from both
+the host and dashboard policies. The server offers its own release version.
+Same-version updates and downgrades are refused.
+
+1. The host downloads the release from its pinned origin. It checks its own
+   `sha256.sum` against the digest offered by the server and the archive, then
+   verifies the extracted binary's version. Host-side provenance verification
+   is not yet implemented.
+2. The daemon quiesces: running commands finish up to `quiesce_max` (10 minutes
+   by default); unfinished commands can be interrupted. New commands wait.
+3. It arms a persistent systemd user dead-man timer, replaces the binary and
+   exits. The user service restarts it. If the new daemon does not confirm in
+   the rollback window, the timer restores the previous binary and restarts the
+   service. Repeated unconfirmed starts also trigger rollback during startup;
+   that daemon exits through normal shutdown and the service manager starts the
+   restored binary. Recovery can restore a missing live binary.
+4. The new daemon confirms after a full hello, reconciliation and 30 seconds
+   alive, with the deadline and installed binary hash checked again. In update-only mode it
+   confirms after the update-only hello and 30 seconds alive. The dashboard
+   shows confirmation, rollback, refusal, failure or timeout; a timeout does
+   not prove the final state. If an update is refused after drain begins, the
+   drain is cancelled without restarting the daemon.
+
+**Update all** starts with the eligible host with the fewest running sandboxes,
+then updates one host at a time after the previous one confirms. Confirmations
+bind the server release version shown in the dialog so a newer release requires
+fresh confirmation. Each batch step links directly to the exact host-update row
+it is waiting on (including a single-host update started outside the batch for
+that host) and stops on any timed-out, failed, rolled-back, or
+owner-actionable refusal, a release change, or the end of the browser session
+that started it. Hosts already on the release without an active or unresolved
+timed-out update are skipped, and transient host, release, or busy-retry
+outages wait up to 10 minutes. See [Update-all batch step state
+machine](../design/host-update-channel.md#update-all-batch-step-state-machine).
+**Stop** prevents later hosts from starting; the current update or rollback
+finishes.
+
+The host gate defaults to allowed. Set it locally with
+`wssp host config set-remote-updates allowed` or
+`wssp host config set-remote-updates off`. Raising it to allowed requires a
+local TTY. The per-host dashboard policy can also prevent new updates; it does
+not override the host gate or stop an update already running. For a mirror, set
+`wssp host config set-update-release-base <url>` on the host, or use `default`
+to restore the compiled origin. Changing this trust setting requires a local
+TTY. The base must use HTTPS, except for loopback HTTP.
+
+If the release needs a newer guard, the host verifies and keeps the new binary
+but the daemon stays on its current version. The dashboard and
+`wssp host update status` compose a command from the validated action to run on the host:
+`sudo <verified-binary-path> host guard install --daemon-user <user>`. Run the
+shown command, then press Update again. Remote updates never run sudo.
+
+A host with an older relay protocol and update channel 1 connects in
+update-only mode. It is not schedulable and accepts updates but no normal work;
+existing VMs stay running, credentials are suspended, and the host keeps no
+preview tunnels. Existing remote tunnels are retired and no new tunnels are
+placed until normal relay operation resumes. Update offers are sent only after
+the server's welcome (`hello.ok` or `hello.update_only`). Runtime initialization
+still happens before hello.
+Update it to resume normal relay operation. Use
+`wssp host update status` (or `--json`) to inspect local update state and any
+pending guard command.
+
+Homebrew and cargo installations and hosts outside the systemd user unit need
+a manual upgrade. The first upgrade from 1.0.x to 1.1 is also manual: 1.0.x
+has no update channel. These hosts, unsupported platforms such as macOS, and
+unknown installation methods show **Update by hand**, linking here, instead
+of **Update available**. **Update available** means a newer published release
+can be requested remotely. **Remote updates off** means the local opt-out or
+dashboard policy needs owner action. **Guard upgrade needed** reflects the
+current advertisement; it clears when the pending action is cleared and the
+installed guard meets this release's requirement. Without a staged command,
+press Update to verify the release and prepare it.
+
+**Remote updates unavailable** means the host's update agent is disabled.
+The host card shows: “Remote updates are unavailable on this host: <reason>.
+Run `wssp host update status` on the host for details.” Resolve that local
+failure before retrying; toggling the dashboard policy does not repair it.
+
+### By hand
+
 Deploy matching schema, server, worker, CLI and SDK builds. Preserve host
 journals and pinned disk identities across upgrades. Resolve uncertain work
 through supported recovery before retiring a host or its state directory.
@@ -1405,8 +1490,9 @@ connects. Two limits apply:
   commands may stop. Preserve journals and reconcile uncertain outcomes.
 - A command longer than `quiesce_max` is stopped at restart.
 
-Relay protocol 1.0 requires the full capability set. Deploy matching artifacts;
-unsupported versions/capabilities are refused, with no downgraded hello retry.
+Full relay sessions require the matching protocol and capability set. Older hosts
+with update channel 1 may instead connect in update-only mode; other unsupported
+versions or capabilities are refused.
 
 For maintenance (a reboot, an Incus upgrade), drain first so no new sandbox
 lands here, then reload: `wssp host drain`, then

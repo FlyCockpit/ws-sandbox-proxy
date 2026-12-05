@@ -5,6 +5,7 @@ import { lockHostByEpoch, requireRelayFence } from "./relay-fence";
 
 /** The durable negotiated facts both predicates read under H. */
 export type FsProcessHostFacts = {
+  relayUpdateOnly?: boolean;
   connectionEpoch: number;
   relayProtocolVersion: string | null;
   relayProtocolEpoch: number | null;
@@ -39,6 +40,7 @@ export async function requireFsProcessHost(
     select: {
       connectionEpoch: true,
       relayProtocolVersion: true,
+      relayUpdateOnly: true,
       relayProtocolEpoch: true,
       admissionRuntime: true,
       admissionEpoch: true,
@@ -58,6 +60,7 @@ export async function requireFsProcessHost(
 export function fsProcessHostSupported(host: FsProcessHostFacts | null | undefined): boolean {
   return (
     !!host &&
+    host.relayUpdateOnly !== true &&
     host.relayProtocolVersion === SANDBOX_RELAY_PROTOCOL_VERSION &&
     host.relayProtocolEpoch === host.connectionEpoch &&
     host.admissionEpoch === host.connectionEpoch &&
@@ -76,6 +79,7 @@ export function fsProcessHostSupported(host: FsProcessHostFacts | null | undefin
  */
 export function fsProcessHostRefused(host: FsProcessHostFacts): boolean {
   return (
+    host.relayUpdateOnly === true ||
     (host.relayProtocolEpoch === host.connectionEpoch &&
       host.relayProtocolVersion !== null &&
       host.relayProtocolVersion !== SANDBOX_RELAY_PROTOCOL_VERSION) ||

@@ -66,3 +66,6 @@ pub(crate) mod test_support;
 
 #[cfg(all(test, target_os = "linux"))]
 mod host_access_wire_tests;
+
+#[cfg(target_os = "linux")]
+pub mod update;

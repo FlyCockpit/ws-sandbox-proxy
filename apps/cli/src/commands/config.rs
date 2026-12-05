@@ -32,6 +32,13 @@ pub struct Args {
 
 #[derive(Debug, clap::Subcommand)]
 enum Sub {
+    /// Permit dashboard-driven self updates (`allowed`, default) or refuse them (`off`). Raising to allowed requires local TTYs and verified process ancestry.
+    SetRemoteUpdates {
+        #[arg(value_enum)]
+        value: RemoteUpdateSetting,
+    },
+    /// Pin the release origin used by host updates: HTTPS URL (loopback HTTP for tests), or `default`. Every change requires local TTYs and verified process ancestry.
+    SetUpdateReleaseBase { url: String },
     /// Allow agents to run host commands and use host file tools. The daemon user is an Incus admin: these tools can reach every sandbox on this node, including other users' sandboxes in shared pools. A credential's "own sandboxes only" setting does not limit host commands. Enabling requires local stdin and stderr TTYs, verified process ancestry outside the daemon, and typed confirmation.
     SetAgentHostCommands {
         #[arg(value_enum)]
@@ -135,6 +142,12 @@ enum Sub {
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum RemoteUpdateSetting {
+    Allowed,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub enum OnOff {
     On,
     Off,
@@ -153,6 +166,54 @@ pub enum TotpMode {
 
 pub fn run(args: &Args) -> Result<()> {
     match &args.command {
+        Sub::SetRemoteUpdates { value } => {
+            let setting = match value {
+                RemoteUpdateSetting::Allowed => sandbox_protocol::RemoteUpdates::Allowed,
+                RemoteUpdateSetting::Off => sandbox_protocol::RemoteUpdates::Off,
+            };
+            if setting == sandbox_protocol::RemoteUpdates::Allowed {
+                check_local_update_raise()?;
+            }
+            update_config(|cfg| {
+                cfg.remote_updates = setting;
+                Ok(())
+            })?;
+            let value = match setting {
+                sandbox_protocol::RemoteUpdates::Allowed => "allowed",
+                sandbox_protocol::RemoteUpdates::Off => "off",
+            };
+            if args.json {
+                output::json(&SetValue {
+                    key: "remoteUpdates",
+                    value: value.into(),
+                })?;
+            } else {
+                output::line(format!("set remote updates to `{value}`"))?;
+            }
+        }
+        Sub::SetUpdateReleaseBase { url } => {
+            let base = if url == "default" {
+                None
+            } else {
+                Some(crate::sandbox_relay::update::gate::release_base(url)?)
+            };
+            check_local_update_raise()?;
+            update_config(|cfg| {
+                cfg.update_release_base = base.clone();
+                Ok(())
+            })?;
+            let shown = base
+                .as_deref()
+                .unwrap_or(crate::sandbox_relay::update::DEFAULT_RELEASE_BASE);
+            if args.json {
+                output::json(&SetValue {
+                    key: "updateReleaseBase",
+                    value: shown.into(),
+                })?;
+            } else {
+                output::line(format!("set update release base to `{shown}`"))?;
+            }
+        }
         Sub::SetAgentHostCommands { value } => {
             if matches!(value, OnOff::On) {
                 confirm_host_access_raise()?;
@@ -458,6 +519,11 @@ pub fn run(args: &Args) -> Result<()> {
             let guard = crate::guard_report::GuardReport::local();
             if args.json {
                 output::json(&ConfigJson {
+                    remote_updates: config.remote_updates,
+                    update_release_base: config
+                        .update_release_base
+                        .as_deref()
+                        .unwrap_or(crate::sandbox_relay::update::DEFAULT_RELEASE_BASE),
                     allow_host_terminal: config.allow_host_terminal,
                     allow_agent_host_commands: config.allow_agent_host_commands,
                     host_command_max_ms: config.host_command_max_ms,
@@ -690,6 +756,8 @@ struct SetValue {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ConfigJson<'a> {
+    remote_updates: sandbox_protocol::RemoteUpdates,
+    update_release_base: &'a str,
     allow_host_terminal: bool,
     allow_agent_host_commands: bool,
     host_command_max_ms: u64,
@@ -767,6 +835,18 @@ fn check_raise_context(stdin_tty: bool, stderr_tty: bool, host_command: bool) ->
     );
     Ok(())
 }
+/// Trust and permission raises use the same local context proof as host access.
+fn check_local_update_raise() -> Result<()> {
+    use std::io::IsTerminal;
+    check_raise_context(
+        std::io::stdin().is_terminal(),
+        std::io::stderr().is_terminal(),
+        std::env::var_os("WSSP_HOST_COMMAND").is_some()
+            || std::env::var_os("WSSP_HOST_TERMINAL").is_some(),
+    )?;
+    host_context::check()
+}
+
 #[cfg(test)]
 mod host_raise_tests {
     use super::*;

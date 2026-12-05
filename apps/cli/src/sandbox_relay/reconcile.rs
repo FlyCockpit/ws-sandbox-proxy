@@ -64,6 +64,11 @@ pub(super) struct DeferredPushes {
     /// The session's periodic host reports. Every reconciliation read ticks
     /// them, as the dispatch loop does afterwards (`host_reports`).
     reports: Option<super::host_reports::HostReports>,
+    #[cfg(target_os = "linux")]
+    update: Option<(
+        std::sync::Arc<super::update::agent::Agent>,
+        super::update::session::FullSession,
+    )>,
     evidence: super::evidence::Evidence,
     /// The session's server-silence deadline (WP2): idle read time while a
     /// reconciliation phase awaits no answer counts toward it, as in the
@@ -117,10 +122,31 @@ impl DeferredPushes {
 
     /// Sends the host reports that are due (none without installed reports).
     pub(super) fn tick_reports(&mut self, socket: &mut RelaySocket) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some((agent, session)) = &mut self.update {
+            session.poll(agent, socket)?;
+        }
         match &mut self.reports {
             Some(reports) => reports.tick(socket),
             None => Ok(()),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn handle_updates_with(
+        &mut self,
+        agent: std::sync::Arc<super::update::agent::Agent>,
+        socket: &mut RelaySocket,
+    ) -> Result<()> {
+        let mut session = super::update::session::FullSession::default();
+        session.welcomed(&agent, socket)?;
+        self.update = Some((agent, session));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn finish_updates(&mut self) {
+        self.update = None;
     }
 
     /// Apply `egress.blocklist` frames that arrive during reconciliation to
@@ -139,7 +165,9 @@ impl DeferredPushes {
         use sandbox_protocol::ServerControlMessage as M;
         matches!(
             message,
-            M::HostPolicyLower(_)
+            M::HostUpdateOffer(_)
+                | M::HostUpdateAck { .. }
+                | M::HostPolicyLower(_)
                 | M::TunnelApply(_)
                 | M::TunnelClear(_)
                 | M::HostTerminalPolicyRaise { .. }
@@ -159,6 +187,26 @@ impl DeferredPushes {
         message: &sandbox_protocol::ServerControlMessage,
         text: &tungstenite::Utf8Bytes,
     ) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        if let Some((agent, _)) = &self.update {
+            match message {
+                sandbox_protocol::ServerControlMessage::HostUpdateOffer(offer) => {
+                    if let Err(error) = agent.offer(offer.clone()) {
+                        agent.disable(&error);
+                    }
+                    return Ok(true);
+                }
+                sandbox_protocol::ServerControlMessage::HostUpdateAck { update_id } => {
+                    if agent.enabled()
+                        && let Err(error) = agent.ack(update_id)
+                    {
+                        agent.disable(&error);
+                    }
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
         if let sandbox_protocol::ServerControlMessage::EgressBlocklist(list) = message {
             if let Some(node) = &self.egress {
                 node.receive_blocklist(list);

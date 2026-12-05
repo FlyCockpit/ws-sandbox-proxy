@@ -6,7 +6,11 @@ vi.mock("@wssp/db", async () => ({
 const { default: prisma } = await import("@wssp/db");
 const db = prisma as unknown as import("../test/mock-prisma").MockPrisma;
 const { sweepHostAccessRetention } = await import("./host-retention");
-beforeEach(() => vi.clearAllMocks());
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(prisma, true).sandboxHostUpdate.findMany.mockResolvedValue([]);
+  vi.mocked(prisma, true).sandboxHostUpdateBatch.findMany.mockResolvedValue([]);
+});
 it("bounds deletion, rechecks terminal state and ages, and expires pending rows", async () => {
   db.hostQueuedCommand.findMany.mockResolvedValue([{ id: "q" }] as never);
   db.hostQueuedCommand.deleteMany.mockResolvedValue({ count: 1 });
@@ -82,4 +86,25 @@ it("pages expired MCP setup receipts by id keyset, independently of host file re
     select: { id: true },
   });
   expect(db.mcpSetupReceipt.deleteMany).toHaveBeenCalledTimes(1);
+});
+
+it("prunes only bounded update history ended more than thirty days ago", async () => {
+  const mocks = vi.mocked(prisma, true);
+  mocks.sandboxHostUpdate.findMany.mockResolvedValue([{ id: "update" }] as never);
+  mocks.sandboxHostUpdateBatch.findMany.mockResolvedValue([{ id: "batch" }] as never);
+  const now = new Date("2030-01-01T00:00:00Z");
+  await sweepHostAccessRetention(now, 10);
+  const endedAt = { lt: new Date(now.getTime() - 30 * 86400000) };
+  expect(mocks.sandboxHostUpdate.findMany).toHaveBeenCalledWith({
+    where: { endedAt },
+    orderBy: { id: "asc" },
+    take: 10,
+    select: { id: true },
+  });
+  expect(mocks.sandboxHostUpdate.deleteMany).toHaveBeenCalledWith({
+    where: { id: { in: ["update"] }, endedAt },
+  });
+  expect(mocks.sandboxHostUpdateBatch.deleteMany).toHaveBeenCalledWith({
+    where: { id: { in: ["batch"] }, endedAt },
+  });
 });

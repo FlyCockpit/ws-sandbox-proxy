@@ -13,6 +13,7 @@ export const DOC_PAGES = {
   templates: "operations/templates.md",
   environment: "operations/environment-variables.md",
   hostsQuickStart: "guide/hosts.md#quick-start-your-first-host",
+  hostsUpdates: "guide/hosts.md#dashboard-updates",
   hostsService: "guide/hosts.md#run-as-a-service",
   guide: "guide/README.md",
   sdkKeys: "guide/auth-planes.md#sdk-plane",

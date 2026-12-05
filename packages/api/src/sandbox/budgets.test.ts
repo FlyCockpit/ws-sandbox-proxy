@@ -100,3 +100,15 @@ it("all three procedure families scale together independently of absolute HTTP b
     [75, 120],
   ]);
 });
+
+it("host update starts have a shared finite per-owner procedure budget", async () => {
+  await consumeSandboxWriteBudget("owner", "hostUpdate");
+  await consumeSandboxWriteBudget("owner", "hostUpdate");
+  expect(configured.find((budget) => budget.keyPrefix === "sandbox-hostUpdate")).toMatchObject({
+    points: 10,
+    durationSeconds: 60,
+    failClosed: true,
+    redactErrors: true,
+  });
+  expect(consumed).toHaveBeenLastCalledWith("uid:owner");
+});

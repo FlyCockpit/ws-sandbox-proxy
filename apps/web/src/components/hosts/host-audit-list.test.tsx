@@ -89,3 +89,42 @@ it.each([
   expect(document.querySelector("b")).toBeNull();
   expect(item("person")).toContain(` · ${bundle.audit.actor.PERSON} · `);
 });
+
+it.each([
+  ["en-US", en],
+  ["es-MX", es],
+] as const)(
+  "keeps mixed history visible and attributes update actions to owner and host (%s)",
+  async (lng, bundle) => {
+    const i18n = createInstance();
+    await i18n.init({ lng, resources: { [lng]: { agents: bundle } } });
+    const row = (id: string, kind: string, actor: "PERSON" | "AGENT") => ({
+      id,
+      kind,
+      actor,
+      createdAt: new Date(),
+    });
+    render(
+      <I18nextProvider i18n={i18n}>
+        <HostAuditList
+          lang={lng}
+          onRetry={() => {}}
+          entries={[
+            row("old", "COMMAND", "AGENT"),
+            row("start", "HOST_UPDATE_START", "PERSON"),
+            row("unknown", "FUTURE_KIND", "AGENT"),
+            row("result", "HOST_UPDATE_RESULT", "AGENT"),
+          ]}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getAllByRole("listitem")).toHaveLength(3);
+    expect(
+      screen.getByText((text) => text.includes(bundle.audit.kinds.HOST_UPDATE_START)).textContent,
+    ).toContain(` · ${bundle.audit.actor.PERSON} · `);
+    const result = screen.getByText((text) => text.includes(bundle.audit.kinds.HOST_UPDATE_RESULT));
+    expect(result.textContent).toContain(` · ${bundle.audit.actor.HOST} · `);
+    expect(result.textContent).not.toContain(bundle.audit.deletedCredential);
+    expect(screen.getByText((text) => text.includes(bundle.audit.kinds.COMMAND))).toBeTruthy();
+  },
+);

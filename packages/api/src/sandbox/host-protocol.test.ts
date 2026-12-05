@@ -55,3 +55,16 @@ it("refuses admission only on positive current-epoch evidence of no support", ()
     fsProcessHostRefused({ ...reconnecting, admissionEpoch: 3, admissionRuntime: "UNSUPPORTED" }),
   ).toBe(true);
 });
+
+it("an update-only host cannot dispatch even with otherwise current admission facts", () => {
+  const host = {
+    relayUpdateOnly: true,
+    relayProtocolVersion: "1.0",
+    relayProtocolEpoch: 2,
+    connectionEpoch: 2,
+    admissionEpoch: 2,
+    admissionRuntime: "FAKE",
+  };
+  expect(fsProcessHostSupported(host)).toBe(false);
+  expect(fsProcessHostRefused(host)).toBe(true);
+});

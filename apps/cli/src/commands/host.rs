@@ -57,6 +57,11 @@ pub enum HostCommand {
     #[cfg(target_os = "linux")]
     Daemon(crate::commands::daemon::Args),
 
+    /// Inspect dashboard-driven updates and pending owner actions.
+    Update(crate::commands::host_update::Args),
+    /// Show the local update mode and any pending owner action.
+    Status(crate::commands::host_update::StatusArgs),
+
     /// Root-owned egress guard: install, uninstall and status.
     #[cfg(target_os = "linux")]
     Guard(crate::commands::guard::Args),
@@ -96,7 +101,12 @@ impl HostCommand {
         match self {
             Self::Run(args) => args.host_token_env.is_some(),
             Self::Drain(args) | Self::Undrain(args) => args.host_token_env.is_some(),
-            Self::Enroll(_) | Self::Config(_) | Self::Logout(_) | Self::Images(_) => true,
+            Self::Enroll(_)
+            | Self::Config(_)
+            | Self::Logout(_)
+            | Self::Images(_)
+            | Self::Update(_)
+            | Self::Status(_) => true,
             #[cfg(target_os = "linux")]
             Self::Guard(_) | Self::Daemon(_) | Self::Tunnel(_) | Self::Service(_) => true,
         }
@@ -112,7 +122,7 @@ impl HostCommand {
             // Manages only the systemd unit; it must work (status, forced
             // uninstall) even when the credential store is broken.
             #[cfg(target_os = "linux")]
-            Self::Service(_) => false,
+            Self::Service(_) | Self::Update(_) | Self::Status(_) => false,
             _ => true,
         }
     }
@@ -121,6 +131,8 @@ impl HostCommand {
 #[cfg(target_os = "linux")]
 pub fn run(args: &Args) -> Result<()> {
     match &args.command {
+        HostCommand::Update(args) => crate::commands::host_update::run(args),
+        HostCommand::Status(args) => crate::commands::host_update::status(args),
         HostCommand::Enroll(args) => crate::commands::enroll::run(args),
         HostCommand::Run(args) => crate::commands::run::run(args),
         HostCommand::Logout(args) => crate::commands::logout::run(args),

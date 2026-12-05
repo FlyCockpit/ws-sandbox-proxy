@@ -1160,8 +1160,8 @@ fn host_access_raises_refuse_non_ttys_and_command_marker_but_lowering_is_unatten
 
 #[cfg(target_os = "linux")]
 const HOST_SUBCOMMANDS: &[&str] = &[
-    "enroll", "run", "logout", "drain", "undrain", "images", "config", "daemon", "guard", "tunnel",
-    "service",
+    "enroll", "run", "logout", "drain", "undrain", "images", "config", "daemon", "update",
+    "status", "guard", "tunnel", "service",
 ];
 
 #[cfg(target_os = "linux")]

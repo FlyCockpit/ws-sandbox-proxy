@@ -10,6 +10,7 @@ import {
 } from "@wssp/db/authority";
 import {
   type HostAgentAccess,
+  helloUpdateSchema,
   hostStoragePoolSchema,
   policyReconcilerHealthSchema,
   VM_SIZE_LIMITS,
@@ -60,6 +61,8 @@ import {
 import { hostCredentialLabels } from "../host-audit";
 import { auditHostDrain, setHostDrainInTransaction } from "../host-drain";
 import { readHostTerminalPolicy } from "../host-terminal-policy";
+import { compareHostVersions, type HostUpdateRelease, hostUpdateBadge } from "../host-update-rules";
+import { hostUpdateCachedRelease } from "../host-updates";
 import { LEASE_UNLIMITED_DEADLINE_MS } from "../lease-limits";
 import { assertOwnerHostCapacity } from "../owner-host-cap";
 import { lockPoolGraph } from "../pool-locks";
@@ -115,6 +118,10 @@ function storageView(
   });
 }
 const hostSelect = {
+  relayUpdateOnly: true,
+  daemonUpdate: true,
+  remoteUpdatePolicy: true,
+  Updates: { where: { endedAt: null }, take: 1, select: { phase: true } },
   id: true,
   userId: true,
   agentHostCommandsVetoedAt: true,
@@ -167,8 +174,13 @@ const hostSelect = {
 function hostView(
   row: Prisma.SandboxHostGetPayload<{ select: typeof hostSelect }>,
   ownerId?: string,
+  cachedRelease: HostUpdateRelease | null = null,
 ) {
   const {
+    relayUpdateOnly,
+    daemonUpdate,
+    remoteUpdatePolicy,
+    Updates,
     userId: _userId,
     agentHostCommandsVetoedAt: _agentLower,
     hostTerminalVetoedAt: _terminalLower,
@@ -215,7 +227,27 @@ function hostView(
             : { hostCommandMaxMs: agent.hostCommandMaxMs }),
         }
       : { owned: false as const };
+  const parsedUpdate = helloUpdateSchema.safeParse(daemonUpdate);
+  const newerVersion =
+    cachedRelease?.available &&
+    row.daemonVersion &&
+    compareHostVersions(row.daemonVersion, cachedRelease.version) === -1
+      ? cachedRelease.version
+      : null;
+  const badge = newerVersion
+    ? hostUpdateBadge(
+        parsedUpdate.success ? parsedUpdate.data : null,
+        remoteUpdatePolicy,
+        cachedRelease,
+      )
+    : null;
   return {
+    updateOnly: relayUpdateOnly,
+    update: {
+      availableVersion: badge === "available" ? newerVersion : null,
+      badge,
+      activePhase: Updates?.[0]?.phase ?? null,
+    },
     agentAccess,
     ...hostDrainStatus({ ...visible, memoryReservedMiB, vcpuReserved: row.vcpuReserved }),
     capacity: {
@@ -225,6 +257,7 @@ function hostView(
         capacity.current &&
         row.status === "CONNECTED" &&
         daemonSchedulable === true &&
+        !relayUpdateOnly &&
         inventoryAcknowledgedEpoch === connectionEpoch &&
         age >= 0 &&
         age <= HOST_HEARTBEAT_STALE_AFTER_MS,
@@ -298,8 +331,9 @@ export const listHosts = serviceProcedure(
     });
     await authorizeServiceAction(owner, "hosts.list");
     await pool?.check();
+    const cachedRelease = hostUpdateCachedRelease();
     return cursorPage(
-      rows.map((row) => hostView(row, owner.ownerId)),
+      rows.map((row) => hostView(row, owner.ownerId, cachedRelease)),
       input.limit,
       "createdAt",
     );
@@ -342,7 +376,7 @@ export const getHost = serviceProcedure(
     });
     if (!row) throw hostNotFound();
     return {
-      ...hostView(row, owner.ownerId),
+      ...hostView(row, owner.ownerId, hostUpdateCachedRelease()),
       terminalPolicy:
         row.userId !== owner.ownerId || row.deletionRequestedAt
           ? null

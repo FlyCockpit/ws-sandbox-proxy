@@ -124,6 +124,9 @@ impl CredentialService {
         now: Instant,
         target: &dyn Fn(&str) -> Option<CheckpointTarget>,
     ) -> Vec<CheckpointOutcome> {
+        if self.inner.update_suspended.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
         let eligible: Vec<(BindingRecord, Duration)> = self
             .inner
             .store
@@ -187,6 +190,9 @@ impl CredentialService {
             binding_id: binding_id.clone(),
             reason,
         };
+        if self.inner.update_suspended.load(Ordering::SeqCst) {
+            return skipped("update_only");
+        }
         if lock(&self.inner.checkpoints)
             .revoked
             .contains(&binding.lease_id)
@@ -214,7 +220,10 @@ impl CredentialService {
             return skipped("no_room");
         }
         let coord = self.coord(&binding.sandbox_id);
-        let permit = Arc::new(RuntimePermit::with_timeout(CHECKPOINT_PACK_BUDGET));
+        let permit = Arc::new(RuntimePermit::child(
+            lock(&self.inner.checkpoint_scope).clone(),
+            CHECKPOINT_PACK_BUDGET,
+        ));
         // Never waits: a teardown, install, attach or free holding the slot
         // wins, and a stop preempts this holder through its permit.
         let guard = match coord.slot.try_acquire(SlotUser::Checkpoint, &permit) {

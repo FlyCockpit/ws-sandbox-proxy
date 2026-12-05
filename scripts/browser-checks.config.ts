@@ -202,7 +202,9 @@ const NEEDS_RUNNING_SANDBOX = "a running (READY) sandbox in the admin's account"
  *
  * Not listed: Forget host. It is offered only for an offline or stale host
  * (on its detail page), the seeded hosts are Connected, and the check has no
- * way to skip a case whose precondition is absent.
+ * way to skip a case whose precondition is absent. Update host, Update all,
+ * and Stop update all require a host with an older daemon; the seeded check
+ * stack has none.
  */
 export const DIALOGS: DialogCase[] = [
   {

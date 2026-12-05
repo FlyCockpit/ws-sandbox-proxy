@@ -97,7 +97,8 @@ vi.mock("@tanstack/react-router", () => ({
   ),
 }));
 
-vi.mock("@/utils/orpc", () => {
+vi.mock("@/utils/orpc", async () => {
+  const { hostUpdateTestApi } = await import("@/test/host-update");
   const record = (procedure: string, input: unknown) => server.calls.push({ procedure, input });
   const failOr = async <T,>(value: () => T): Promise<T> => {
     if (server.mutationError) {
@@ -115,6 +116,7 @@ vi.mock("@/utils/orpc", () => {
   return {
     orpc: {
       sandboxHosts: {
+        update: hostUpdateTestApi.sandboxHosts.update,
         listHosts: {
           key: () => ["sandboxHosts", "listHosts"],
           queryOptions: (options: { input: unknown }) => ({

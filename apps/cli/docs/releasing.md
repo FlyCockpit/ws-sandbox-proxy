@@ -35,6 +35,21 @@ The worker image uses the same tags on
 Prisma Migrate runner and committed history; the app image runs one-shot
 `migrate`, `backup` and `restore` commands.
 
+## Host update contract
+
+The Linux archive layout `wssp-<target>/wssp` and `sha256.sum` format (one
+SHA-256 and filename per line, exactly one line per archive) are part of the
+host update contract. Keep them compatible. Bump `RELEASE_GUARD_VERSION` and
+the guard's `GUARD_VERSION` together with
+`crates/sandbox-protocol/fixtures/release_guard_version.json`. A guard must
+keep serving the previous release's daemons. Every relay protocol change must
+retain [update channel v1](../../../docs/design/host-update-channel.md), including
+tolerant channel parsing and recovery-compatible versioned `state.json` reads.
+
+Hosts do not yet verify provenance during remote updates. They verify the
+`sha256.sum` from their pinned origin against the server's digest and the
+archive. `gh attestation verify` remains the manual provenance check below.
+
 ## Cutting a release
 
 ```sh

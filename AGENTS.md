@@ -199,6 +199,8 @@ Safe alternatives:
 
 ## Sandbox runtime
 
+- Relay protocol changes must keep [update channel v1](docs/design/host-update-channel.md) and its fixture; remote updates never run sudo.
+
 - Control plane never calls Incus. Node daemons drive Incus KVM VMs through
   `crates/sandbox-runtime`. Tests use `FakeRuntime`.
 - Instance names are `wssp-sbx-<sandboxId>`.
