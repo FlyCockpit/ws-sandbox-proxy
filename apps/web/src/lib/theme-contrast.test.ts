@@ -594,6 +594,29 @@ describe("state inks and toasts (docs/design/shell-rules.md rule 3)", () => {
           ":root [data-sileo-viewport] [data-sileo-header-inner] [data-sileo-title]",
         ).get("text-overflow"),
       ).toBe("ellipsis");
+      // Narrow phones shrink the toast width below 350px, and card toasts with a
+      // wrapped description paint the same popover surface and foreground tokens.
+      expect(viewport.get("--sileo-width")).toBe("min(350px, calc(100vw - 1.5rem))");
+      const card = declarations(
+        ":root [data-sileo-viewport] [data-sileo-toast]:has([data-sileo-content])",
+      );
+      expect(aliasOf(card.get("background-color"))).toBe("popover");
+      expect(aliasOf(card.get("color"))).toBe("popover-foreground");
+      // Short pills clip empty SVG margins and align cleanly on narrow phones in
+      // left, center, and right viewport positions.
+      expect(
+        declarations(
+          ":root [data-sileo-viewport] [data-sileo-toast]:not(:has([data-sileo-content])) [data-sileo-canvas]",
+        ).get("overflow-x"),
+      ).toBe("clip");
+      for (const edge of ["left", "center", "right"]) {
+        expect(
+          declarations(
+            `:root\n  [data-sileo-viewport][data-position$="${edge}"]\n  [data-sileo-toast]:not(:has([data-sileo-content]))\n  [data-sileo-svg]`,
+          ).get("position"),
+          `short pill SVG alignment for ${edge}`,
+        ).toBe("relative");
+      }
       // The action button writes --popover-foreground on an 8% (14% on hover)
       // tint of itself over the pill.
       const button = declarations(":root [data-sileo-viewport] [data-sileo-button][data-state]");
@@ -613,11 +636,13 @@ describe("state inks and toasts (docs/design/shell-rules.md rule 3)", () => {
   }
 
   it("gives the Toaster no theme, so sileo cannot invert the page", () => {
-    const toaster = readFileSync(
-      resolve(import.meta.dirname, "../../../../packages/ui/src/components/sileo.tsx"),
-      "utf8",
-    );
-    expect(toaster).not.toMatch(/\btheme=|useTheme/);
+    for (const file of ["sileo.tsx", "sileo-toaster.tsx"]) {
+      const source = readFileSync(
+        resolve(import.meta.dirname, "../../../../packages/ui/src/components", file),
+        "utf8",
+      );
+      expect(source, file).not.toMatch(/\btheme=|useTheme/);
+    }
   });
 });
 

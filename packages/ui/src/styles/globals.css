@@ -437,6 +437,10 @@
    specific than the sileo rule it overrides, because sileo's stylesheet can
    load after this one. */
 :root [data-sileo-viewport] {
+  /* Shrink below 350px on narrow phones (320px -> 296px with 12px side margins)
+     while staying 350px at 390px and desktop. */
+  --sileo-width: min(350px, calc(100vw - 1.5rem));
+  max-width: 100vw;
   /* State inks: every one reaches 4.5:1 on --popover in both themes
      (lib/theme-contrast.test.ts). They colour the badge icon; the title,
      description and action stay --popover-foreground. */
@@ -459,6 +463,49 @@
   filter: drop-shadow(0 0 0.5px color-mix(in oklch, var(--foreground) 35%, transparent))
     drop-shadow(0 4px 12px oklch(0 0 0 / 0.15));
 }
+/* Keep short pill-only toasts aligned inside narrow (< 374px) viewports across
+   left, center, and right positions: sileo's SVG stays 350px wide in JS, so
+   clip empty side margins on the canvas, shift the SVG to align with the
+   narrower toast box, and shift the header's left offset to match the pill. */
+:root [data-sileo-viewport] [data-sileo-toast]:not(:has([data-sileo-content])) [data-sileo-canvas] {
+  left: -6px;
+  right: -6px;
+  overflow-x: clip;
+}
+:root
+  [data-sileo-viewport][data-position$="left"]
+  [data-sileo-toast]:not(:has([data-sileo-content]))
+  [data-sileo-svg] {
+  position: relative;
+  left: 6px;
+}
+:root
+  [data-sileo-viewport][data-position$="center"]
+  [data-sileo-toast]:not(:has([data-sileo-content]))
+  [data-sileo-svg] {
+  position: relative;
+  left: 50%;
+  transform: translateX(-50%);
+}
+:root
+  [data-sileo-viewport][data-position$="center"]
+  [data-sileo-toast]:not(:has([data-sileo-content]))
+  [data-sileo-header] {
+  left: max(0px, calc(var(--_px, 0px) - (350px - var(--sileo-width)) / 2));
+}
+:root
+  [data-sileo-viewport][data-position$="right"]
+  [data-sileo-toast]:not(:has([data-sileo-content]))
+  [data-sileo-svg] {
+  position: relative;
+  left: calc(var(--sileo-width) - 350px + 6px);
+}
+:root
+  [data-sileo-viewport][data-position$="right"]
+  [data-sileo-toast]:not(:has([data-sileo-content]))
+  [data-sileo-header] {
+  left: max(0px, calc(var(--_px, 0px) - (350px - var(--sileo-width))));
+}
 /* The badge icon sits on the pill itself, not on sileo's 20% state tint,
    so the ink's contrast is the one measured against --popover. */
 :root [data-sileo-viewport] [data-sileo-badge][data-state] {
@@ -471,11 +518,12 @@
   color: var(--popover-foreground);
 }
 /* sileo sizes the pill from the header's measured width but draws it inside a
-   fixed 350px SVG whose filter region clips anything wider: a long title
-   pushed the badge icon half outside a square-cut pill. Cap the header row to
-   the pill's maximum (350px - the header's 1rem padding - sileo's 10px pill
-   padding) and end the title with an ellipsis; the facade (sileo.tsx) puts a
-   long message in the description, so the full text is still shown. */
+   fixed 350px SVG whose filter region clips anything wider: a long title used
+   to push the badge icon half outside a square-cut pill. Cap the header row to
+   the pill's maximum (var(--sileo-width) - the header's 1rem padding - sileo's
+   10px pill padding) and end an unexpectedly long title with an ellipsis; the
+   facade (sileo.tsx) promotes long messages to a short localized title plus a
+   wrapped description below. */
 :root [data-sileo-viewport] [data-sileo-header-inner] {
   max-width: calc(var(--sileo-width) - 1rem - 10px);
 }
@@ -483,6 +531,90 @@
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* Card layout for toasts with a wrapped description or action button.
+   sileo's built-in SVG expansion animates height after mount, collapses at 4s,
+   collapses on mouse-leave, and collapses earlier toasts whenever a second
+   toast arrives — hiding the description and shifting the stack. Rendering
+   content-bearing toasts as a normal flex-column popover card gives them their
+   final height on frame 1, keeps every stacked toast readable at 320px–4K, and
+   eliminates stack layout shift while keeping `[data-sileo-pill]`'s popover
+   fill intact in the DOM. */
+:root [data-sileo-viewport] [data-sileo-toast]:has([data-sileo-content]) {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  width: var(--sileo-width);
+  height: auto;
+  min-height: var(--sileo-height);
+  padding: 0.75rem 1rem;
+  gap: 0.375rem;
+  border-radius: var(--radius-xl);
+  background-color: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow:
+    0 0 0 0.5px color-mix(in oklch, var(--foreground) 35%, transparent),
+    0 4px 12px oklch(0 0 0 / 0.15);
+  text-align: left;
+}
+:root [data-sileo-viewport] [data-sileo-toast]:has([data-sileo-content]):not([data-ready="true"]) {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+:root [data-sileo-viewport] [data-sileo-toast]:has([data-sileo-content])[data-ready="true"] {
+  transition:
+    transform calc(var(--sileo-duration) * 0.66) var(--sileo-spring-easing),
+    opacity calc(var(--sileo-duration) * 0.66) var(--sileo-spring-easing);
+}
+:root [data-sileo-viewport] [data-sileo-toast]:has([data-sileo-content]) [data-sileo-canvas] {
+  inset: 0;
+  opacity: 0;
+  overflow: hidden;
+}
+:root [data-sileo-viewport] [data-sileo-toast]:has([data-sileo-content]) [data-sileo-header] {
+  position: static;
+  height: auto;
+  max-width: none;
+  padding: 0;
+  left: auto;
+  transform: none;
+  overflow: visible;
+  transition: none;
+}
+:root [data-sileo-viewport] [data-sileo-toast]:has([data-sileo-content]) [data-sileo-header-stack] {
+  min-width: 0;
+  max-width: 100%;
+}
+:root [data-sileo-viewport] [data-sileo-toast]:has([data-sileo-content]) [data-sileo-header-inner] {
+  max-width: 100%;
+}
+:root [data-sileo-viewport] [data-sileo-toast]:has([data-sileo-content]) [data-sileo-content] {
+  position: static;
+  width: 100%;
+  opacity: 1;
+  pointer-events: auto;
+  content-visibility: visible;
+  transition: none;
+}
+:root [data-sileo-viewport] [data-sileo-toast]:has([data-sileo-content]) [data-sileo-description] {
+  padding: 0;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  content-visibility: visible;
+}
+:root [data-sileo-viewport] [data-sileo-toast]:has([data-sileo-content]) [data-toast-body] {
+  display: block;
+}
+:root
+  [data-sileo-viewport]
+  [data-sileo-toast]:has([data-sileo-content])
+  [data-sileo-description]
+  > [data-sileo-button]:first-child {
+  margin-top: 0.25rem;
+}
+:root [data-sileo-viewport] [data-sileo-toast]:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
 }
 :root [data-sileo-viewport] [data-sileo-button][data-state] {
   --sileo-btn-color: var(--popover-foreground);

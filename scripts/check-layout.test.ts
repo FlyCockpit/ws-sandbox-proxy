@@ -126,10 +126,20 @@ describe("judgeLayout", () => {
     assert.deepEqual(judgeLayout("toast dark", { ...good, toast }, { toast: "dark" }), []);
     const inverted = judgeLayout(
       "toast dark",
-      { ...good, toast: { ...toast, fill: "242,242,242", title: 3.4, badge: 3.4, button: 3.4 } },
+      {
+        ...good,
+        toast: {
+          ...toast,
+          fill: "242,242,242",
+          title: 3.4,
+          description: 3.4,
+          badge: 3.4,
+          button: 3.4,
+        },
+      },
       { toast: "dark" },
     );
-    assert.equal(inverted.length, 4, inverted.join("\n"));
+    assert.equal(inverted.length, 5, inverted.join("\n"));
     assert.match(inverted[0] ?? "", /filled 242,242,242, not the dark theme's popover 22,27,29/);
     assert.match(
       judgeLayout("toast light", good, { toast: "light" }).join(""),
@@ -138,6 +148,44 @@ describe("judgeLayout", () => {
     assert.match(
       judgeLayout("toast light", { ...good, toast }, { toast: "light" }).join(""),
       /stored light theme lost to the OS/,
+    );
+    const clipped = judgeLayout(
+      "toast phone",
+      {
+        ...good,
+        vw: 320,
+        rules: [{ name: "header <hr>", left: 0, right: 320, inMain: false }],
+        toast: {
+          ...toast,
+          left: -15,
+          right: 335,
+          titleClipped: true,
+          descClipped: true,
+          viewportAriaLive: "polite",
+        },
+      },
+      { toast: "dark" },
+    );
+    assert.equal(clipped.length, 4, clipped.join("\n"));
+    assert.match(clipped.join("\n"), /spans -15…335px, past the 0…320px viewport/);
+    assert.match(clipped.join("\n"), /toast title is clipped/);
+    assert.match(clipped.join("\n"), /toast description is clipped/);
+    assert.match(clipped.join("\n"), /sileo viewport aria-live is "polite"/);
+    assert.match(
+      judgeLayout(
+        "toast es-MX",
+        { ...good, toast },
+        { toast: "dark", toastDescription: true },
+      ).join("\n"),
+      /expected a wrapped toast description/,
+    );
+    assert.deepEqual(
+      judgeLayout(
+        "toast es-MX",
+        { ...good, toast: { ...toast, description: 16.7 } },
+        { toast: "dark", toastDescription: true },
+      ),
+      [],
     );
   });
 });

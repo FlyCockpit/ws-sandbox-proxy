@@ -6,6 +6,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ### Fixed
 
+- Toast notifications now wrap long messages into stable popover cards under localized status titles (`UiLabelsBridge`, `common:toast.*`), shrink below 350 px on narrow phones (`320 px`) without clipping or collapsing on hover/stacking, lazy-load the sileo viewport via a deferred queue, and announce once at the right politeness through dedicated `sr-only` polite/assertive live regions.
 - Connected expiry observations now hold storage health polls while in flight and derive their observation deadline from the 15-second storage evidence-freshness limit instead of timing out at 4 seconds, allowing slow hosts to report fresh expiry evidence without backing off forever while never reporting stale or partial evidence as fresh.
 - Hosts and sandboxes now show a checking state rather than unavailable while a connected expiry observation is in flight within the 15-second freshness limit.
 

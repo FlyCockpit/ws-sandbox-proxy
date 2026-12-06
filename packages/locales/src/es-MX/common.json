@@ -48,12 +48,12 @@
     "justNow": "hace un momento",
     "withinMinute": "en menos de un minuto"
   },
-  "toastTitle": {
-    "message": "Aviso",
-    "success": "Listo",
+  "toast": {
     "error": "Error",
+    "success": "Listo",
+    "warning": "Advertencia",
     "info": "Información",
-    "warning": "Advertencia"
+    "message": "Aviso"
   },
   "form": {
     "fixErrors": "Corrige los campos marcados.",

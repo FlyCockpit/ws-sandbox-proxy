@@ -30,9 +30,13 @@
  *   reaches the viewport's right edge (inside a scrolling `<main>`, its
  *   visible scrollbar) from the start of its column: 0, or the left of the
  *   dashboard content column (`[data-dashboard-content]`), after the sidebar;
- * - a toast (the file-drop notice), stored theme light then dark with the OS
- *   set to the other one, renders in the stored theme and is filled with its
- *   popover colour (not inverted) and its title and badge reach 4.5:1 on it.
+ * - toasts (the file-drop notice as a compact English pill at 320×568 and
+ *   1280×800, and as a promoted wrapped Spanish card at 320×568 where the
+ *   Spanish message overflows the narrow pill width), stored theme light then
+ *   dark with the OS set to the other one, render in the stored theme filled
+ *   with its popover colour, stay within the viewport without clipping,
+ *   silence Sileo's live viewport (`aria-live="off"`), and reach 4.5:1
+ *   contrast on title, description, badge, and action.
  *
  * Classic (non-overlay) scrollbars are what expose a reserved gutter; headless
  * Chromium on Linux draws them, overlay scrollbars on macOS hide the defect.
@@ -67,14 +71,22 @@ export interface Probe {
     fill: string;
     popover: string;
     title: number;
+    description?: number | null;
     badge: number;
     button: number | null;
+    left?: number;
+    right?: number;
+    titleClipped?: boolean;
+    descClipped?: boolean;
+    viewportAriaLive?: string | null;
   } | null;
 }
 
 export interface Expect {
   /** The theme the stored choice asks for; the OS is set to the opposite one. */
   toast?: "light" | "dark";
+  /** Require a promoted wrapped card with a measured description. */
+  toastDescription?: boolean;
 }
 
 /** Returns one message per broken rule; empty means the page passes. */
@@ -120,12 +132,32 @@ export function judgeLayout(page: string, probe: Probe, expect: Expect): string[
         );
       for (const [part, ratio] of [
         ["title", toast.title],
+        ["description", toast.description ?? null],
         ["badge", toast.badge],
         ["action", toast.button],
       ] as const) {
         if (ratio !== null && ratio < 4.5)
           bad.push(`${page}: toast ${part} contrast ${ratio}:1 is below 4.5:1`);
       }
+      if (
+        expect.toastDescription &&
+        (toast.description === null || toast.description === undefined)
+      )
+        bad.push(`${page}: expected a wrapped toast description`);
+      if (
+        toast.left !== undefined &&
+        toast.right !== undefined &&
+        (toast.left < -1 || toast.right > probe.vw + 1)
+      )
+        bad.push(
+          `${page}: toast spans ${toast.left}…${toast.right}px, past the 0…${probe.vw}px viewport`,
+        );
+      if (toast.titleClipped) bad.push(`${page}: toast title is clipped horizontally`);
+      if (toast.descClipped) bad.push(`${page}: toast description is clipped`);
+      if (toast.viewportAriaLive && toast.viewportAriaLive !== "off")
+        bad.push(
+          `${page}: sileo viewport aria-live is "${toast.viewportAriaLive}", expected "off" (duplicate SR announcement)`,
+        );
     }
   }
   return bad;
@@ -160,10 +192,35 @@ const PROBE = `(async () => {
     document.body.append(probe);
     const popover = rgb(getComputedStyle(probe).color);
     probe.remove();
-    const fill = rgb(getComputedStyle(pill).fill);
+    const toastEl = document.querySelector("[data-sileo-viewport] [data-sileo-toast]");
+    const hasCard = Boolean(toastEl && toastEl.querySelector("[data-sileo-content]"));
+    const fill = hasCard && toastEl ? rgb(getComputedStyle(toastEl).backgroundColor) : rgb(getComputedStyle(pill).fill);
     const color = (sel) => { const el = document.querySelector("[data-sileo-viewport] " + sel); return el ? rgb(getComputedStyle(el).color) : null; };
-    const title = color("[data-sileo-title]"), badge = color("[data-sileo-badge]"), button = color("[data-sileo-button]");
-    out.toast = { dark: html.classList.contains("dark"), fill: fill.join(","), popover: popover.join(","), title: title ? ratio(title, fill) : 0, badge: badge ? ratio(badge, fill) : 0, button: button ? ratio(button, fill) : null };
+    const title = color("[data-sileo-title]"), description = color("[data-sileo-description]"), badge = color("[data-sileo-badge]"), button = color("[data-sileo-button]");
+    const headerEl = toastEl ? toastEl.querySelector("[data-sileo-header]") : null;
+    const titleEl = toastEl ? toastEl.querySelector("[data-sileo-title]") : null;
+    const descEl = toastEl ? toastEl.querySelector("[data-sileo-description]") : null;
+    const vp = document.querySelector("[data-sileo-viewport]");
+    const rects = [toastEl, headerEl, hasCard ? null : pill]
+      .filter(Boolean)
+      .map((el) => el.getBoundingClientRect())
+      .filter((r) => r.width > 0 && r.height > 0);
+    const left = rects.length ? Math.round(Math.min(...rects.map((r) => r.left))) : undefined;
+    const right = rects.length ? Math.round(Math.max(...rects.map((r) => r.right))) : undefined;
+    out.toast = {
+      dark: html.classList.contains("dark"),
+      fill: fill.join(","),
+      popover: popover.join(","),
+      title: title ? ratio(title, fill) : 0,
+      description: description ? ratio(description, fill) : null,
+      badge: badge ? ratio(badge, fill) : 0,
+      button: button ? ratio(button, fill) : null,
+      left,
+      right,
+      titleClipped: titleEl ? titleEl.scrollWidth > titleEl.clientWidth + 1 : false,
+      descClipped: descEl ? descEl.scrollWidth > descEl.clientWidth + 1 || descEl.scrollHeight > descEl.clientHeight + 1 : false,
+      viewportAriaLive: vp ? vp.getAttribute("aria-live") : null,
+    };
   }
   return JSON.stringify(out);
 })()`;
@@ -295,27 +352,38 @@ async function measure(run: CheckRun): Promise<string[]> {
       );
     }
   }
-  // Toasts, light and dark at one width, each with the OS set to the other.
+  // Toasts, light and dark at narrow phone and desktop widths, each with the OS set to the other.
+  // At 320×568 `/es-MX`, the Spanish file-drop message overflows the narrow pill width and
+  // promotes into a wrapped card; `/en-US` at 320×568 and 1280×800 exercises the compact pill.
   await signIn(run, "anonymous");
-  await browser.run(["set", "viewport", "1280", "800"]);
-  for (const theme of ["light", "dark"] as const) {
-    await browser.run(["set", "media", theme === "dark" ? "light" : "dark"]);
-    await browser.run(["open", `${base}/en-US`]);
-    await browser.run(["eval", `localStorage.setItem('${THEME_KEY}', '${theme}'); true`]);
-    await browser.run(["open", `${base}/en-US`]);
-    await browser.run(["wait", "main h1"]);
-    const shown = await pollPage((args, input) => browser.run(args, input), DROP_FILE);
-    if (shown !== "shown") {
-      failures.push(`toast ${theme}: no toast appeared for a dropped file (${shown})`);
-      continue;
+  const toastCases = [
+    { w: 320, h: 568, locale: "en-US", toastDescription: false },
+    { w: 320, h: 568, locale: "es-MX", toastDescription: true },
+    { w: 1280, h: 800, locale: "en-US", toastDescription: false },
+  ] as const;
+  for (const { w: tw, h: th, locale, toastDescription } of toastCases) {
+    await browser.run(["set", "viewport", String(tw), String(th)]);
+    for (const theme of ["light", "dark"] as const) {
+      await browser.run(["set", "media", theme === "dark" ? "light" : "dark"]);
+      const label = `toast ${locale} ${theme} ${tw}×${th}`;
+      await browser.run(["open", `${base}/${locale}`]);
+      await browser.run(["eval", `localStorage.setItem('${THEME_KEY}', '${theme}'); true`]);
+      await browser.run(["open", `${base}/${locale}`]);
+      await browser.run(["wait", "main h1"]);
+      const shown = await pollPage((args, input) => browser.run(args, input), DROP_FILE);
+      if (shown !== "shown") {
+        failures.push(`${label}: no toast appeared for a dropped file (${shown})`);
+        continue;
+      }
+      await browser.run(["wait", "800"]);
+      failures.push(
+        ...judgeLayout(label, await browser.evalJson<Probe>(PROBE), {
+          toast: theme,
+          toastDescription,
+        }),
+      );
+      console.log(`check:layout: ${label} measured`);
     }
-    await browser.run(["wait", "800"]);
-    failures.push(
-      ...judgeLayout(`toast ${theme}`, await browser.evalJson<Probe>(PROBE), {
-        toast: theme,
-      }),
-    );
-    console.log(`check:layout: toast ${theme} measured`);
   }
   return failures;
 }

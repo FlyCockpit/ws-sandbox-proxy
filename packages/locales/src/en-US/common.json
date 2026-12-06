@@ -42,12 +42,12 @@
   "resourceOption": "<label/> (<slug/>)",
   "selectedOption": "Selected option",
   "optionUnavailable": "Unavailable option",
-  "toastTitle": {
-    "message": "Notice",
-    "success": "Done",
+  "toast": {
     "error": "Error",
+    "success": "Success",
+    "warning": "Warning",
     "info": "Info",
-    "warning": "Warning"
+    "message": "Notice"
   },
   "copyableId": {
     "copy": "Copy {{label}}"

@@ -15,16 +15,17 @@ import {
 } from "@tanstack/react-router";
 import { THEME_INIT_SCRIPT } from "@wssp/config/theme-init";
 import { env } from "@wssp/env/web";
+import { Toaster } from "@wssp/ui/components/sileo";
 import type { i18n as I18nInstance } from "i18next";
 import { NuqsAdapter } from "nuqs/adapters/tanstack-router";
 import { type ReactNode } from "react";
 import { I18nextProvider } from "react-i18next";
-import { AppToaster } from "@/components/app-toaster";
 import ErrorState from "@/components/error-state";
 import { FileDropGuard } from "@/components/file-drop-guard";
 import IdentityBoundary from "@/components/identity-boundary";
 import { ThemeColorSync } from "@/components/theme-color-sync";
 import { ThemeProvider } from "@/components/theme-provider";
+import { UiLabelsBridge } from "@/components/ui-labels-bridge";
 import { useAppUpdate } from "@/hooks/use-app-update";
 import { useHashTargetScroll } from "@/hooks/use-hash-target-scroll";
 import { useIdentityBoundaryEnabled } from "@/hooks/use-identity-boundary-enabled";
@@ -171,31 +172,33 @@ function RootComponent() {
   return (
     <I18nextProvider i18n={i18nInstance}>
       <I18nReady>
-        <ThemeProvider
-          attribute="class"
-          defaultTheme="system"
-          enableSystem
-          disableTransitionOnChange
-          storageKey="vite-ui-theme"
-        >
-          <NuqsAdapter>
-            {identityBoundaryEnabled && <IdentityBoundary />}
-            <Outlet />
-          </NuqsAdapter>
-          <ThemeColorSync />
-          {/* ClientOnly: toasts are client feedback. sileo's toast queue is
-              module-scoped, so on the SSR server a toast fired during one
-              request's render would persist in the process and leak into every
-              later user's SSR HTML. Never server-render the viewport. */}
-          <ClientOnly>
-            <AppToaster />
-            {/* Document-level drop swallow: dragging a file onto the SPA must
-                never navigate the tab. Lives beside the Toaster because its
-                unclaimed-drop feedback is a toast (must not SSR) and it needs
-                `document`. Root-level so public pages are guarded too. */}
-            <FileDropGuard />
-          </ClientOnly>
-        </ThemeProvider>
+        <UiLabelsBridge>
+          <ThemeProvider
+            attribute="class"
+            defaultTheme="system"
+            enableSystem
+            disableTransitionOnChange
+            storageKey="vite-ui-theme"
+          >
+            <NuqsAdapter>
+              {identityBoundaryEnabled && <IdentityBoundary />}
+              <Outlet />
+            </NuqsAdapter>
+            <ThemeColorSync />
+            {/* ClientOnly: toasts are client feedback. sileo's toast queue is
+                module-scoped, so on the SSR server a toast fired during one
+                request's render would persist in the process and leak into every
+                later user's SSR HTML. Never server-render the viewport. */}
+            <ClientOnly>
+              <Toaster />
+              {/* Document-level drop swallow: dragging a file onto the SPA must
+                  never navigate the tab. Lives beside the Toaster because its
+                  unclaimed-drop feedback is a toast (must not SSR) and it needs
+                  `document`. Root-level so public pages are guarded too. */}
+              <FileDropGuard />
+            </ClientOnly>
+          </ThemeProvider>
+        </UiLabelsBridge>
       </I18nReady>
     </I18nextProvider>
   );
