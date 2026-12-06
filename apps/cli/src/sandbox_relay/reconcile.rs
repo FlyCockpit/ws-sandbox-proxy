@@ -726,7 +726,7 @@ pub(super) fn inventory_census_skipping(
     failures: &super::expiry::ExpiryFailures,
     busy: &std::collections::HashSet<String>,
 ) -> Result<Vec<sandbox_protocol::InventoryEntry>> {
-    inventory_census_filtered(journal, runtime, failures, None, busy, true)
+    inventory_census_filtered(journal, runtime, failures, None, busy, true, None)
 }
 
 /// Managed instances and durable leases without root evidence. Each page
@@ -737,7 +737,14 @@ fn inventory_states_skipping(
     failures: &super::expiry::ExpiryFailures,
     busy: &std::collections::HashSet<String>,
 ) -> Result<Vec<sandbox_protocol::InventoryEntry>> {
-    inventory_census_filtered(journal, runtime, failures, None, busy, false)
+    inventory_census_filtered(journal, runtime, failures, None, busy, false, None)
+}
+
+fn ensure_observation_open(permit: Option<&sandbox_runtime::RuntimePermit>) -> Result<()> {
+    if permit.is_some_and(sandbox_runtime::RuntimePermit::is_cancelled) {
+        bail!("expiry observation timed out");
+    }
+    Ok(())
 }
 
 fn inventory_census_filtered(
@@ -747,12 +754,15 @@ fn inventory_census_filtered(
     selected: Option<&std::collections::BTreeSet<&String>>,
     busy: &std::collections::HashSet<String>,
     observe_roots: bool,
+    permit: Option<&sandbox_runtime::RuntimePermit>,
 ) -> Result<Vec<sandbox_protocol::InventoryEntry>> {
+    ensure_observation_open(permit)?;
     let instances = if let Some(ids) = selected {
         // Expiry publication must not inspect unrelated running VMs' DNS/ACLs.
         // Each targeted observation still verifies the exact journal binding.
         let mut entries = Vec::new();
         for id in ids {
+            ensure_observation_open(permit)?;
             let lease = journal.lease(id);
             let state = runtime
                 .query_sandbox(
@@ -763,6 +773,7 @@ fn inventory_census_filtered(
                         .and_then(|l| l.template_fingerprint.as_deref()),
                 )
                 .map_err(|e| anyhow::anyhow!(e.message))?;
+            ensure_observation_open(permit)?;
             if let Some(state) = state {
                 entries.push(sandbox_runtime::RuntimeInventoryEntry {
                     sandbox_id: (*id).clone(),
@@ -791,7 +802,10 @@ fn inventory_census_filtered(
         if selected.is_some_and(|ids| !ids.contains(&id)) {
             continue;
         }
-        if runtime.observe_storage_pool(&root.root().pool).is_err() {
+        ensure_observation_open(permit)?;
+        let pool_result = runtime.observe_storage_pool(&root.root().pool);
+        ensure_observation_open(permit)?;
+        if pool_result.is_err() {
             census.insert(
                 id,
                 (sandbox_protocol::SandboxLifecycleState::Unreachable, None),
@@ -834,7 +848,10 @@ fn inventory_census_filtered(
         if selected.is_some_and(|ids| !ids.contains(&id)) {
             continue;
         }
-        if runtime.observe_storage_pool(&root.root().pool).is_err()
+        ensure_observation_open(permit)?;
+        let pool_result = runtime.observe_storage_pool(&root.root().pool);
+        ensure_observation_open(permit)?;
+        if pool_result.is_err()
             && let Some(entry) = census.get_mut(&id)
         {
             entry.0 = sandbox_protocol::SandboxLifecycleState::Unreachable;
@@ -860,7 +877,9 @@ fn inventory_census_filtered(
                 lease,
             };
             if observe_roots {
+                ensure_observation_open(permit)?;
                 observe_entry_root(journal, runtime, busy, &mut entry);
+                ensure_observation_open(permit)?;
             }
             Ok(entry)
         })
@@ -1031,6 +1050,7 @@ fn observe_selected(
     runtime: &dyn sandbox_runtime::SandboxRuntime,
     failures: &super::expiry::ExpiryFailures,
     selected: &std::collections::BTreeSet<&String>,
+    permit: Option<&sandbox_runtime::RuntimePermit>,
 ) -> Result<(
     Vec<sandbox_protocol::InventoryEntry>,
     std::collections::BTreeSet<String>,
@@ -1046,6 +1066,7 @@ fn observe_selected(
         Some(selected),
         &Default::default(),
         true,
+        permit,
     )?;
     let mut raced = std::collections::BTreeSet::new();
     for id in selected {
@@ -1142,10 +1163,44 @@ pub(super) fn retire_acknowledged_roots(
     Ok(raced)
 }
 
+/// Bounded, ascending sandbox IDs selected for the next connected expiry
+/// observation (used by both `sandbox.expiry_observation` telemetry and the
+/// actual observation batch so targets past the 64-entry protocol limit wait
+/// for the next cycle instead of being observed without status telemetry).
+fn select_expiry_batch(
+    changes: &std::collections::BTreeMap<String, Option<(u64, u64, ExpiryArmState)>>,
+    reoffer: &std::collections::BTreeSet<String>,
+    busy: &std::collections::HashSet<String>,
+) -> std::collections::BTreeSet<String> {
+    changes
+        .keys()
+        .chain(reoffer.iter())
+        .filter(|id| !busy.contains(*id))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .take(sandbox_protocol::INVENTORY_PAGE_MAX_ENTRIES)
+        .cloned()
+        .collect()
+}
+
+/// Bounded, ascending sandbox IDs selected for the next connected expiry
+/// observation (carried by `sandbox.expiry_observation` while in flight).
+pub(super) fn expiry_observation_targets(
+    changes: &std::collections::BTreeMap<String, Option<(u64, u64, ExpiryArmState)>>,
+    reoffer: &std::collections::BTreeSet<String>,
+    busy: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    select_expiry_batch(changes, reoffer, busy)
+        .into_iter()
+        .filter(|id| sandbox_protocol::valid_inventory_sandbox_id(id))
+        .collect()
+}
+
 /// Observes every arm whose digest changed since `reported`, plus the
 /// `reoffer` entries the ledger has due. Changed arms without a lease are
 /// reported without an offer; re-offered entries are kept with or without one
 /// (census evidence for a retained root carries none).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn expiry_status_offer(
     journal: &HostJournal,
@@ -1157,17 +1212,47 @@ pub(super) fn expiry_status_offer(
     blocked: &std::collections::BTreeSet<String>,
     busy: &std::collections::HashSet<String>,
 ) -> Result<ExpiryOffer> {
-    let changes = expiry_changes(failures, completions, reported, blocked);
-    let selected: std::collections::BTreeSet<&String> = changes
-        .keys()
-        .chain(reoffer.iter())
-        .filter(|id| !busy.contains(*id))
+    expiry_status_offer_with_permit(
+        journal,
+        runtime,
+        failures,
+        completions,
+        reported,
+        reoffer,
+        blocked,
+        busy,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn expiry_status_offer_with_permit(
+    journal: &HostJournal,
+    runtime: &dyn sandbox_runtime::SandboxRuntime,
+    failures: &super::expiry::ExpiryFailures,
+    completions: &super::expiry::ExpiryCompletions,
+    reported: &ExpiryReported,
+    reoffer: std::collections::BTreeSet<String>,
+    blocked: &std::collections::BTreeSet<String>,
+    busy: &std::collections::HashSet<String>,
+    permit: Option<&sandbox_runtime::RuntimePermit>,
+) -> Result<ExpiryOffer> {
+    let all_changes = expiry_changes(failures, completions, reported, blocked);
+    let batch = select_expiry_batch(&all_changes, &reoffer, busy);
+    let changes: std::collections::BTreeMap<_, _> = all_changes
+        .into_iter()
+        .filter(|(id, _)| batch.contains(id))
         .collect();
+    let reoffer: std::collections::BTreeSet<_> = reoffer
+        .into_iter()
+        .filter(|id| batch.contains(id))
+        .collect();
+    let selected: std::collections::BTreeSet<&String> = batch.iter().collect();
     let retirements = root_retirement_fences(journal, selected.iter().map(|id| (**id).clone()));
     let (entries, mut raced) = if selected.is_empty() {
         (Vec::new(), Default::default())
     } else {
-        observe_selected(journal, runtime, failures, &selected)?
+        observe_selected(journal, runtime, failures, &selected, permit)?
     };
     raced.extend(busy.iter().cloned());
     let mut entries: Vec<_> = entries

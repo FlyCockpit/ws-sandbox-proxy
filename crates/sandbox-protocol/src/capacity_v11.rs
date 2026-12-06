@@ -387,6 +387,9 @@ pub struct DaemonCapabilitiesV11 {
     pub pending_receipts: bool,
     /// Required support for per-entry connected expiry results.
     pub expiry_status_results: bool,
+    /// Optional in-flight expiry observation status frames (`sandbox.expiry_observation`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expiry_observation_status: bool,
     /// Required observation ordering for connected expiry results.
     pub observation_fence: bool,
     /// Required support for retiring unknown commands on host proof.
@@ -491,13 +494,20 @@ impl TryFrom<serde_json::Value> for DaemonCapabilitiesV11 {
         };
         // Core protocol features require an explicit `true`.
         let mut offer = |name: &str| match object.remove(name) {
-            None if matches!(name, "guestSudo" | "diskOffload" | "tunnelPorts") => Ok(false),
+            None if matches!(
+                name,
+                "guestSudo" | "diskOffload" | "tunnelPorts" | "expiryObservationStatus"
+            ) =>
+            {
+                Ok(false)
+            }
             None => Err(VmSizeError),
             Some(serde_json::Value::Bool(true)) => Ok(true),
             Some(_) => Err(VmSizeError),
         };
         let pending_receipts = offer("pendingReceipts")?;
         let expiry_status_results = offer("expiryStatusResults")?;
+        let expiry_observation_status = offer("expiryObservationStatus")?;
         let observation_fence = offer("observationFence")?;
         let command_retire = offer("commandRetire")?;
         let guest_sudo = offer("guestSudo")?;
@@ -585,6 +595,7 @@ impl TryFrom<serde_json::Value> for DaemonCapabilitiesV11 {
             terminal_resume,
             pending_receipts,
             expiry_status_results,
+            expiry_observation_status,
             observation_fence,
             command_retire,
             guest_sudo,

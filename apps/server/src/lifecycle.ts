@@ -1,6 +1,7 @@
 import { readDataKeyring } from "@wssp/api/crypto/data-key";
 import { startDataKeyHeartbeat } from "@wssp/api/crypto/data-key-heartbeat";
 import { initializeHostMemoryReservations } from "@wssp/api/sandbox/host-admission";
+import { bindHostExpiryObservation } from "@wssp/api/sandbox/host-expiry-observation";
 import { bindHostImageVerifier, bindHostSandboxProbe } from "@wssp/api/sandbox/host-image-verifier";
 import { bindHostTerminalPolicy } from "@wssp/api/sandbox/host-terminal-policy";
 import { bindImageSchedulerWake } from "@wssp/api/sandbox/image-store/config";
@@ -359,6 +360,12 @@ export function createServerLifecycle() {
             sandboxRelaySessionManager.authorizeTerminalTransport(hostId, ownerId, epoch, tx),
           connected: (hostId, ownerId, epoch) =>
             sandboxRelaySessionManager.terminalTransportConnected(hostId, ownerId, epoch),
+        });
+        bindHostExpiryObservation({
+          readHost: (hostId, ownerId) =>
+            sandboxRelaySessionManager.readHostExpiryObservation(hostId, ownerId),
+          readSandbox: (hostId, sandboxId) =>
+            sandboxRelaySessionManager.readSandboxExpiryObservation(hostId, sandboxId),
         });
         stopSandboxOutbox = startSandboxOutboxProcessor(startup.signal);
         const wakeImages = startImageScheduler(

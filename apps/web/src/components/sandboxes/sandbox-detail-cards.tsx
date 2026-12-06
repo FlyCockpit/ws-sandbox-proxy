@@ -10,6 +10,7 @@ import { type SandboxView, TemplateText } from "@/components/sandboxes/sandbox-p
 import { SkeletonList } from "@/components/skeleton-list";
 import { translateText } from "@/i18n/translate-text";
 import { dateTimeTitle } from "@/lib/format-date-time";
+import { hostExpiryObservationDisplayState } from "@/lib/host-status";
 import { isUnlimitedLeaseEnd, type LeaseTerm, leaseView, sandboxPhase } from "@/lib/sandbox-rules";
 import { formatSpan, runningSinceMs } from "@/lib/sandbox-status";
 import { orpc } from "@/utils/orpc";
@@ -314,10 +315,12 @@ export function LifetimeCard({
   sandbox,
   locale,
   now,
+  observationNow = now,
 }: {
   sandbox: SandboxView;
   locale: string;
   now: number;
+  observationNow?: number;
 }) {
   const { t } = useTranslation(["sandboxes"]);
   const lease = leaseView(sandbox);
@@ -367,6 +370,24 @@ export function LifetimeCard({
         </span>
       </Field>
     );
+  const expiryObservationState =
+    hostExpiry !== null
+      ? null
+      : hostExpiryObservationDisplayState(sandbox.expiryObservation, observationNow);
+  const expiryObservation =
+    expiryObservationState == null ? null : (
+      <Field label={t("sandboxes:lifetime.expiryStatus.label")} wide>
+        <span
+          role="status"
+          data-expiry-observation={expiryObservationState}
+          className={
+            expiryObservationState === "unavailable" ? "text-destructive" : "text-muted-foreground"
+          }
+        >
+          {t(`sandboxes:lifetime.expiryStatus.${expiryObservationState}`)}
+        </span>
+      </Field>
+    );
   if (sandbox.state === "WAITING_FOR_CAPACITY")
     return (
       <Card title={t("sandboxes:lifetime.title")} id="sandbox-lifetime">
@@ -402,6 +423,7 @@ export function LifetimeCard({
       <Card title={t("sandboxes:lifetime.title")} id="sandbox-lifetime">
         <dl className="grid min-w-0 gap-3 text-sm sm:grid-cols-2">
           {hostExpiry}
+          {expiryObservation}
           <Field label={t("sandboxes:lifetime.ends")} wide>
             <span
               data-lease-agreed=""
@@ -421,6 +443,7 @@ export function LifetimeCard({
     <Card title={t("sandboxes:lifetime.title")} id="sandbox-lifetime">
       <dl className="grid min-w-0 gap-3 text-sm sm:grid-cols-2">
         {hostExpiry}
+        {expiryObservation}
         <Field label={t("sandboxes:lifetime.deadline")}>
           <span
             data-lease-deadline=""

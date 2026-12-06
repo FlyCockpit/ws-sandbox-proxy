@@ -194,6 +194,26 @@ pub fn valid_inventory_entries(entries: &[InventoryEntry]) -> bool {
             .all(|pair| pair[0].sandbox_id < pair[1].sandbox_id)
 }
 
+/// In-flight connected expiry observation state (`sandbox.expiry_observation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExpiryObservationState {
+    Checking,
+    Unavailable,
+    Idle,
+}
+
+/// Bounded, ascending, valid sandbox IDs for an in-flight expiry observation.
+/// `idle` clears the host's in-flight state and carries no sandbox IDs.
+pub fn valid_expiry_observation(state: ExpiryObservationState, sandbox_ids: &[String]) -> bool {
+    if state == ExpiryObservationState::Idle && !sandbox_ids.is_empty() {
+        return false;
+    }
+    sandbox_ids.len() <= INVENTORY_PAGE_MAX_ENTRIES
+        && sandbox_ids.iter().all(|id| valid_inventory_sandbox_id(id))
+        && sandbox_ids.windows(2).all(|pair| pair[0] < pair[1])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

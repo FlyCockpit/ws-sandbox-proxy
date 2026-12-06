@@ -1,0 +1,16 @@
+{
+  "checking": {
+    "type": "sandbox.expiry_observation",
+    "state": "checking",
+    "sandboxIds": ["sbx-a", "sbx-b"]
+  },
+  "unavailable": {
+    "type": "sandbox.expiry_observation",
+    "state": "unavailable",
+    "sandboxIds": ["sbx-a"]
+  },
+  "idle": {
+    "type": "sandbox.expiry_observation",
+    "state": "idle"
+  }
+}

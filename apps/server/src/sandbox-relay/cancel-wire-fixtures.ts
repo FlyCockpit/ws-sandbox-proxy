@@ -22,6 +22,7 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { requestDigestMetadata } from "@wssp/api/sandbox/idempotency";
+import { STORAGE_HEALTH_STALE_MS } from "@wssp/config/host-status";
 import type prismaClient from "@wssp/db";
 import { canonicalEgressPolicyJson, vmSizeSchema } from "@wssp/sandbox-contracts";
 import { expect, vi } from "vitest";
@@ -329,32 +330,15 @@ export const WIRE_GUEST_TERMINATE_MS = 30_000;
 /**
  * `WSSP_TEST_RUNTIME_TIMING` for every wire daemon: debug-build-only and
  * widen-only (apps/cli `test_timing.rs`; loopback server and an Incus double
- * required). Fields: the guest terminate helper (above), the connected
- * expiry observation, and the storage poll period.
- *
- * The expiry observation (census, pool and root proofs through the double)
- * took 1.4-2.2 s quiet and 3.9-8.4 s (median ~5.2 s) at load ~11, so the
- * production 4 s permit cut most of them. It must also end before the next storage poll, or the
- * daemon drops it as overtaken and retries (the server never judges root
- * evidence older than the pool's last storage observation); a permit as
- * long as the 5 s poll let every slow one be overtaken forever. Hence the
- * storage poll at its 10 s cap (a storage observation took at most 1.5 s
- * under that load, so reports stay well inside the 15 s freshness bound)
- * and the observation at 9 s, just below it: above the worst measured, and
- * with back-to-back retries shorter than the poll period, one always lands
- * between two polls. Neither can grow further: at load ~19 (six CPU hogs at
- * the test's own priority) root proofs outgrew 9 s and C37/C38 rows ran out
- * of re-offers, a limit of the per-call double, not of the daemon.
+ * required). Connected expiry observations now hold storage polls
+ * (`HostReports::hold_storage`) and derive their deadline from the 15 s
+ * storage freshness bound (`STORAGE_HEALTH_STALE_MS`), so the wire suite keeps
+ * the production expiry observation deadline and 5 s storage poll and only
+ * widens the host-scanning guest terminate helper.
  */
-export const WIRE_EXPIRY_OBSERVATION_MS = 9_000;
-export const WIRE_STORAGE_POLL_MS = 10_000;
-const WIRE_RUNTIME_TIMING = [
-  WIRE_GUEST_TERMINATE_MS,
-  WIRE_EXPIRY_OBSERVATION_MS,
-  WIRE_STORAGE_POLL_MS,
-]
-  .map((ms) => `${ms}ms`)
-  .join(",");
+export const WIRE_EXPIRY_OBSERVATION_MS = STORAGE_HEALTH_STALE_MS;
+export const WIRE_STORAGE_POLL_MS = 5_000;
+const WIRE_RUNTIME_TIMING = `${WIRE_GUEST_TERMINATE_MS}ms,,`;
 
 /**
  * Every wire daemon this test worker spawned and has not stopped yet, with

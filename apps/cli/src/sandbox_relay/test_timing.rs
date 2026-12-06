@@ -155,22 +155,17 @@ pub(crate) fn relay_test_timing() -> anyhow::Result<Option<RelayTestTiming>> {
 /// ```
 ///
 /// The double runs the guest terminate helper and every Incus call on the
-/// host, so under CPU load the helper's 2 s exec deadline and the connected
-/// expiry observation's 4 s permit run out on work a VM does in
-/// milliseconds. Each field uses the relay knob's syntax (empty keeps the
-/// default) but may only lengthen its deadline: below the production value
-/// or above its cap (60 s; 10 s for `storage_poll`) is a start error, as is
-/// a malformed or non-UTF-8 value or a wrong field count.
+/// host, so under CPU load the helper's 2 s exec deadline can run out on work
+/// a VM does in milliseconds. Each field uses the relay knob's syntax (empty
+/// keeps the default) but may only lengthen its deadline: below the production
+/// value or above its cap (60 s; 10 s for `storage_poll`) is a start error, as
+/// is a malformed or non-UTF-8 value or a wrong field count.
 ///
-/// The effective `expiry_observation` must stay below the effective
-/// `storage_poll`. A completed observation whose starting storage sequence
-/// a newer poll overtook is dropped and retried at once (`connect.rs`), so
-/// the server never judges root evidence older than the pool's last storage
-/// observation (`stale_storage`). Back-to-back retries shorter than the poll
-/// period always find a poll-free window; a permit at least as long as the
-/// period lets every slow observation be overtaken forever (a livelock the
-/// widened permit alone produced: observations of 5-8 s under load against
-/// the 5 s poll). Hence `storage_poll`, which widens both together.
+/// The production `expiry_observation` deadline is derived from the 15 s
+/// storage evidence-freshness limit (`STORAGE_FRESH_MS`), and the connected
+/// session holds storage polling while an expiry observation is in flight so a
+/// newer poll cannot overtake it with `stale_storage`. `expiry_observation`
+/// therefore no longer needs to stay below `storage_poll`.
 ///
 /// It is refused unless the control plane is loopback and
 /// `WSSP_INCUS_BINARY` names an Incus double. Release builds compile
@@ -221,9 +216,10 @@ const STORAGE_POLL_FLOOR: Duration = Duration::from_millis(STORAGE_POLL_MS);
 #[cfg(debug_assertions)]
 const STORAGE_POLL_MAX: Duration = Duration::from_secs(10);
 
-/// Parse the three comma-separated fields, each widen-only, and require
-/// the effective expiry observation to stay below the effective storage
-/// poll (see [`RUNTIME_TIMING_ENV`]).
+/// Parse the three comma-separated fields, each widen-only (see
+/// [`RUNTIME_TIMING_ENV`]). Storage polls are held during a connected expiry
+/// observation (`HostReports::hold_storage`), so `expiry_observation` may
+/// exceed `storage_poll`.
 #[cfg(debug_assertions)]
 pub(crate) fn parse_runtime_test_timing(text: &str) -> Result<RuntimeTestTiming, String> {
     let bounds = [
@@ -261,15 +257,6 @@ pub(crate) fn parse_runtime_test_timing(text: &str) -> Result<RuntimeTestTiming,
         }
     }
     let [guest_terminate, expiry_observation, storage_poll] = parsed;
-    let observation = expiry_observation.unwrap_or(EXPIRY_OBSERVATION_TIMEOUT);
-    let poll = storage_poll.unwrap_or(STORAGE_POLL_FLOOR);
-    if observation >= poll {
-        return Err(format!(
-            "expiry_observation {observation:?} must stay below storage_poll {poll:?}: an \
-             observation a newer storage poll overtook is retried, and one as long as the \
-             poll period may never converge"
-        ));
-    }
     Ok(RuntimeTestTiming {
         guest_terminate,
         expiry_observation,
@@ -412,8 +399,11 @@ pub(crate) fn disk_test_timing() -> Option<DiskTestTiming> {
 pub(super) const DISK_TICK_EVERY: Duration = Duration::from_secs(60);
 
 /// Permit of one connected expiry observation (host census of expiring
-/// sandboxes). Debug test daemons may widen it (`WSSP_TEST_RUNTIME_TIMING`).
-pub(super) const EXPIRY_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(4);
+/// sandboxes), derived from the storage evidence-freshness limit
+/// (`host_reports::STORAGE_FRESH_MS`). Debug test daemons may widen it
+/// (`WSSP_TEST_RUNTIME_TIMING`).
+pub(super) const EXPIRY_OBSERVATION_TIMEOUT: Duration =
+    Duration::from_millis(super::host_reports::STORAGE_FRESH_MS);
 
 /// How often storage health is observed (start to start). Debug test
 /// daemons may widen it (`WSSP_TEST_RUNTIME_TIMING`, see `host_reports::storage_poll_ms`).
@@ -557,17 +547,17 @@ mod tests {
     #[test]
     fn runtime_timing_parses_widenings_and_keeps_empty_fields_default() {
         assert_eq!(
-            parse_runtime_test_timing("30s,9s,10s").unwrap(),
+            parse_runtime_test_timing("30s,20s,10s").unwrap(),
             RuntimeTestTiming {
                 guest_terminate: Some(Duration::from_secs(30)),
-                expiry_observation: Some(Duration::from_secs(9)),
+                expiry_observation: Some(Duration::from_secs(20)),
                 storage_poll: Some(Duration::from_secs(10)),
             }
         );
         assert_eq!(
-            parse_runtime_test_timing(" , 4s,").unwrap(),
+            parse_runtime_test_timing(" , 15s,").unwrap(),
             RuntimeTestTiming {
-                expiry_observation: Some(Duration::from_secs(4)),
+                expiry_observation: Some(Duration::from_secs(15)),
                 ..RuntimeTestTiming::default()
             }
         );
@@ -576,38 +566,20 @@ mod tests {
             RuntimeTestTiming::default()
         );
         // The bounds themselves are accepted.
-        let edges = parse_runtime_test_timing("60s,4999ms,").unwrap();
+        let edges = parse_runtime_test_timing("60s,60s,").unwrap();
         assert_eq!(edges.guest_terminate, Some(RUNTIME_OVERRIDE_MAX));
-        assert_eq!(edges.expiry_observation, Some(Duration::from_millis(4999)));
+        assert_eq!(edges.expiry_observation, Some(RUNTIME_OVERRIDE_MAX));
         let edges = parse_runtime_test_timing("2s,,10s").unwrap();
         assert_eq!(edges.guest_terminate, Some(GUEST_TERMINATE_FLOOR));
         assert_eq!(edges.storage_poll, Some(STORAGE_POLL_MAX));
-        let edges = parse_runtime_test_timing(",4s,5s").unwrap();
+        let edges = parse_runtime_test_timing(",15s,5s").unwrap();
         assert_eq!(edges.storage_poll, Some(STORAGE_POLL_FLOOR));
         assert_eq!(
-            parse_runtime_test_timing(",9999ms,10s")
+            parse_runtime_test_timing(",25s,10s")
                 .unwrap()
                 .expiry_observation,
-            Some(Duration::from_millis(9999))
+            Some(Duration::from_secs(25))
         );
-    }
-
-    /// The expiry observation must end before the next storage poll can
-    /// overtake it, for every combination of explicit and default fields.
-    #[cfg(debug_assertions)]
-    #[test]
-    fn runtime_timing_keeps_the_expiry_observation_below_the_storage_poll() {
-        for bad in [
-            ",5s,",
-            ",20s,",
-            ",5s,5s",
-            ",10s,10s",
-            ",9s,8s",
-            "30s,20s,10s",
-        ] {
-            let error = parse_runtime_test_timing(bad).unwrap_err();
-            assert!(error.contains("below storage_poll"), "`{bad}`: {error}");
-        }
     }
 
     /// Widen-only: nothing below the production deadline or above 60 s, and
@@ -618,12 +590,13 @@ mod tests {
         for bad in [
             "",
             "30s",
-            "30s,4s",
-            "30s,4s,5s,",
+            "30s,15s",
+            "30s,15s,5s,",
             "1999ms,,",
             "1s,,",
-            ",3999ms,",
-            ",3s,",
+            ",14999ms,",
+            ",4s,",
+            ",9s,10s",
             "61s,,",
             ",60001ms,10s",
             "30,,",
@@ -641,20 +614,19 @@ mod tests {
         }
     }
 
-    /// The floors are the production constants, and production itself
-    /// keeps the expiry observation below the storage poll.
+    /// The expiry observation deadline is derived directly from the storage
+    /// evidence-freshness limit (`STORAGE_FRESH_MS`).
     #[cfg(debug_assertions)]
     #[test]
     fn runtime_timing_floors_are_the_production_constants() {
         let observation = super::EXPIRY_OBSERVATION_TIMEOUT;
+        let fresh = Duration::from_millis(super::super::host_reports::STORAGE_FRESH_MS);
         let poll = Duration::from_millis(super::STORAGE_POLL_MS);
-        assert_eq!(observation, Duration::from_secs(4));
+        assert_eq!(observation, fresh);
         assert_eq!(STORAGE_POLL_FLOOR, poll);
-        assert!(observation < poll, "{observation:?} >= {poll:?}");
         // The poll cap leaves the freshness bound a 5 s margin.
         assert_eq!(
-            Duration::from_millis(super::super::host_reports::STORAGE_FRESH_MS)
-                .checked_sub(STORAGE_POLL_MAX),
+            fresh.checked_sub(STORAGE_POLL_MAX),
             Some(Duration::from_secs(5))
         );
     }
@@ -668,7 +640,7 @@ mod tests {
         assert_eq!(storage_poll_ms_for(None), STORAGE_POLL_MS);
         let keeps = parse_runtime_test_timing("30s,,").unwrap();
         assert_eq!(storage_poll_ms_for(Some(keeps)), STORAGE_POLL_MS);
-        let widened = parse_runtime_test_timing(",9s,10s").unwrap();
+        let widened = parse_runtime_test_timing(",20s,10s").unwrap();
         assert_eq!(storage_poll_ms_for(Some(widened)), 10_000);
     }
 

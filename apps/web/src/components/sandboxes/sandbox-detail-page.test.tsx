@@ -810,6 +810,99 @@ describe("reading a sandbox", () => {
     await screen.findByText(enSandboxes.lifetime.title);
     expect(document.querySelector("[data-host-expiry]")).toBeNull();
     expect(document.querySelector("[data-host-quarantined]")).toBeNull();
+    expect(document.querySelector("[data-expiry-observation]")).toBeNull();
+  });
+
+  it("shows checking in LifetimeCard while an expiry observation is in flight, transitions locally at 15 s, and hides after host confirmation", async () => {
+    const startedAt = Date.now();
+    server.current.sandboxes = [
+      sandboxRow({
+        expiryObservation: {
+          state: "checking",
+          since: new Date(startedAt).toISOString(),
+        },
+      }),
+    ];
+    mount();
+    await waitFor(() =>
+      expect(document.querySelector('[data-expiry-observation="checking"]')?.textContent).toBe(
+        enSandboxes.lifetime.expiryStatus.checking,
+      ),
+    );
+    cleanup();
+    server.current.sandboxes = [
+      sandboxRow({
+        expiryObservation: {
+          state: "unavailable",
+          since: new Date(startedAt).toISOString(),
+        },
+      }),
+    ];
+    mount();
+    await waitFor(() =>
+      expect(document.querySelector('[data-expiry-observation="unavailable"]')?.textContent).toBe(
+        enSandboxes.lifetime.expiryStatus.unavailable,
+      ),
+    );
+    cleanup();
+    server.current.sandboxes = [
+      sandboxRow({
+        state: "STOPPED",
+        hostExpiryConfirmedAt: new Date(),
+        hostExpiryRevision: 1,
+        hostExpiryAction: "STOP",
+        expiryObservation: {
+          state: "checking",
+          since: new Date(startedAt).toISOString(),
+        },
+      }),
+    ];
+    mount();
+    await waitFor(() => expect(document.querySelector("[data-host-expiry]")).toBeTruthy());
+    expect(document.querySelector("[data-expiry-observation]")).toBeNull();
+  });
+
+  it("degrades sandbox checking status to unavailable at 15 s without replacing query data, even offline", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let online = true;
+    const onLineSpy = vi.spyOn(window.navigator, "onLine", "get").mockImplementation(() => online);
+    try {
+      const startedAt = Date.now() - 8_000;
+      server.current.hosts = [fakeHost({ lastHeartbeatAt: new Date(Date.now()) })];
+      server.current.sandboxes = [
+        sandboxRow({
+          expiryObservation: {
+            state: "checking",
+            since: new Date(startedAt).toISOString(),
+          },
+        }),
+      ];
+      mount();
+      await waitFor(() =>
+        expect(document.querySelector('[data-expiry-observation="checking"]')?.textContent).toBe(
+          enSandboxes.lifetime.expiryStatus.checking,
+        ),
+      );
+      // Transition the browser offline: useStatusClock freezes at dataUpdatedAt,
+      // yet the bounded 15 s expiry observation must still age to unavailable.
+      online = false;
+      await act(async () => {
+        window.dispatchEvent(new Event("offline"));
+      });
+      server.current.errors.getSandbox = [new Error("offline")];
+      const callsBefore = calls("getSandbox").length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(7_100);
+      });
+      expect(document.querySelector('[data-expiry-observation="unavailable"]')?.textContent).toBe(
+        enSandboxes.lifetime.expiryStatus.unavailable,
+      );
+      expect(calls("getSandbox").length).toBe(callsBefore);
+    } finally {
+      online = true;
+      window.dispatchEvent(new Event("online"));
+      onLineSpy.mockRestore();
+    }
   });
 });
 

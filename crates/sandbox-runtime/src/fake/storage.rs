@@ -78,6 +78,9 @@ impl FakeRuntime {
         &self,
         pool: &StoragePoolIdentity,
     ) -> Result<StoragePoolObservation, RuntimeError> {
+        if let Some(hook) = &self.storage_observe_hook.0 {
+            hook(&pool.name)?;
+        }
         let _permit = self.cancelled.as_ref().map(|c| c.admit()).transpose()?;
         self.state
             .lock()

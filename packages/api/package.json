@@ -308,6 +308,9 @@
     "./sandbox/host-terminal-policy": {
       "default": "./src/sandbox/host-terminal-policy.ts"
     },
+    "./sandbox/host-expiry-observation": {
+      "default": "./src/sandbox/host-expiry-observation.ts"
+    },
     "./sandbox/host-terminal-tickets": {
       "default": "./src/sandbox/host-terminal-tickets.ts"
     },

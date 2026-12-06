@@ -1003,3 +1003,933 @@ fn d20_command_lease_renew_shorten_expiry_offline_revoke_matrix() {
         }
     }
 }
+
+fn accept_registered_with_expiry_observation(
+    listener: &TcpListener,
+) -> (
+    tungstenite::WebSocket<crate::sandbox_relay::relay_stream::RelayStream>,
+    Vec<sandbox_protocol::InventoryEntry>,
+) {
+    let (tcp, _) = listener.accept().unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut wire = tungstenite::accept_hdr(
+        crate::sandbox_relay::relay_stream::RelayStream::from(tcp),
+        tests::RelayHandshake,
+    )
+    .unwrap();
+    let hello: serde_json::Value =
+        serde_json::from_str(wire.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(
+        hello["daemon"]["capabilities"]["expiryObservationStatus"],
+        json!(true)
+    );
+    let mut hello_ok: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../crates/sandbox-protocol/fixtures/control_hello_ok_server.json"
+    ))
+    .unwrap();
+    hello_ok["id"] = hello["id"].clone();
+    hello_ok["connectionEpoch"] = 1.into();
+    hello_ok["capabilities"]["expiryObservationStatus"] = json!(true);
+    wire.send(Message::Text(hello_ok.to_string().into()))
+        .unwrap();
+    let binding = TransportBindingV11 {
+        server: format!("ws://{}/ws/sandbox-host", listener.local_addr().unwrap()),
+        host_owner_id: "owner-1".into(),
+        host_id: "host-1".into(),
+    };
+    wire.send(Message::Text(
+        json!({
+            "type": "journal.key.install", "connectionEpoch": 1,
+            "keyVersion": 1, "keyId": "d".repeat(32), "keyHex": "ab".repeat(32),
+            "server": binding.server, "hostOwnerId": binding.host_owner_id, "hostId": binding.host_id,
+        })
+        .to_string()
+        .into(),
+    ))
+    .unwrap();
+    let census = crate::sandbox_relay::test_support::ack_reconciliation(&mut wire);
+    (wire, census)
+}
+
+/// Deterministic slow-host expiry evidence:
+/// - 3 s and 8 s observations (8 s exceeds both the old 4 s timeout and the
+///   5 s storage poll period) hold storage polls while in flight, report
+///   `checking`, deliver fresh `sandbox.expiry_status` before storage resumes,
+///   and converge on the first attempt.
+/// - Past deadline (15 s = `STORAGE_FRESH_MS`) cancels without sending stale
+///   or partial evidence, releases the storage hold so storage refreshes, and
+///   reports `unavailable`.
+#[test]
+fn slow_host_expiry_observation_at_3s_8s_and_past_deadline_holds_storage_and_never_sends_stale() {
+    for (label, elapsed_ms, should_succeed) in [
+        ("3s", 3_000u64, true),
+        ("8s", 8_000u64, true),
+        (
+            "past-deadline",
+            super::super::host_reports::STORAGE_FRESH_MS,
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let report_source = Arc::new(Clock {
+            wall: 1_800_000_000_000,
+            elapsed: AtomicU64::new(0),
+        });
+        let report_clock = Arc::new(LeaseClock::new(report_source.clone()));
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let armed_hook = armed.clone();
+        let fake = FakeRuntime::new().with_query_hook(move |sandbox_id| {
+            if sandbox_id == "sbx" && armed_hook.swap(false, Ordering::SeqCst) {
+                let _ = entered_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+            }
+            Ok(())
+        });
+        fake.fixture_root().unwrap();
+        let (mut opts, lease_source, lease_clock) =
+            setup(&listener, dir.path(), &fake, LeaseAction::Stop);
+        opts.heartbeat = Duration::from_secs(1);
+        let shutdown = opts.shutdown.clone();
+        let runtime = fake.clone();
+        let daemon_report_clock = report_clock.clone();
+        let client = thread::spawn(move || {
+            REPORT_CLOCK_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(daemon_report_clock));
+            let res = run_connect_service(&opts, |_| Ok((Box::new(runtime), None)), lease_clock);
+            REPORT_CLOCK_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+            res
+        });
+
+        let (mut wire, _census) = accept_registered_with_expiry_observation(&listener);
+
+        // Advance past the first poll interval so a fresh storage poll runs
+        // right now, giving us its exact published sequence and `fresh_at`.
+        let base_elapsed = super::super::test_timing::STORAGE_POLL_MS + 100;
+        report_source.elapsed.store(base_elapsed, Ordering::SeqCst);
+        let mut last_storage_seq = 0u64;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while last_storage_seq == 0 {
+            assert!(Instant::now() < deadline, "{label}: initial storage poll");
+            let frame = wire.read().unwrap();
+            let Ok(text) = frame.to_text() else { continue };
+            if let DaemonControlMessage::InventoryUpdate {
+                observation_sequence,
+                ..
+            } = sandbox_protocol::parse_daemon_control(text).unwrap()
+            {
+                last_storage_seq = observation_sequence;
+            }
+        }
+
+        // Arm the slow query barrier and expire the sandbox lease.
+        armed.store(true, Ordering::SeqCst);
+        lease_source.elapsed.store(1_001, Ordering::SeqCst);
+
+        // Wait for the daemon to enter the slow expiry observation.
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("{label}: observation did not start"));
+
+        // Confirm the daemon reported `checking` for `sbx` while in flight.
+        let mut saw_checking = false;
+        let check_deadline = Instant::now() + Duration::from_secs(5);
+        while !saw_checking {
+            assert!(
+                Instant::now() < check_deadline,
+                "{label}: expected checking frame"
+            );
+            let frame = wire.read().unwrap();
+            let Ok(text) = frame.to_text() else { continue };
+            match sandbox_protocol::parse_daemon_control(text).unwrap() {
+                DaemonControlMessage::SandboxExpiryObservation {
+                    state: sandbox_protocol::ExpiryObservationState::Checking,
+                    sandbox_ids,
+                } => {
+                    assert_eq!(sandbox_ids, vec!["sbx".to_owned()], "{label}");
+                    saw_checking = true;
+                }
+                DaemonControlMessage::InventoryUpdate { .. } => {
+                    panic!("{label}: storage poll must stay held while observing");
+                }
+                _ => {}
+            }
+        }
+
+        // Step the report clock past the 5 s storage poll interval (for 8 s and
+        // > deadline cases) and verify storage remains held while heartbeats
+        // continue without starvation.
+        if elapsed_ms >= super::super::test_timing::STORAGE_POLL_MS {
+            report_source.elapsed.store(
+                base_elapsed + super::super::test_timing::STORAGE_POLL_MS + 500,
+                Ordering::SeqCst,
+            );
+            let mut saw_heartbeat = false;
+            let hb_deadline = Instant::now() + Duration::from_secs(4);
+            while !saw_heartbeat {
+                assert!(
+                    Instant::now() < hb_deadline,
+                    "{label}: heartbeat starved during slow observation"
+                );
+                let frame = wire.read().unwrap();
+                let Ok(text) = frame.to_text() else { continue };
+                match sandbox_protocol::parse_daemon_control(text).unwrap() {
+                    DaemonControlMessage::InventoryUpdate { .. } => {
+                        panic!("{label}: storage poll fired while held during slow observation");
+                    }
+                    DaemonControlMessage::Heartbeat { id, .. } => {
+                        wire.send(Message::Text(
+                            json!({
+                                "type": "heartbeat.pong",
+                                "id": id,
+                                "receivedAt": "2026-12-06T00:00:00Z"
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .unwrap();
+                        saw_heartbeat = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Advance the logical report clock to the simulated host observation time
+        // and release the barrier.
+        report_source
+            .elapsed
+            .store(base_elapsed + elapsed_ms, Ordering::SeqCst);
+        release_tx.send(()).unwrap();
+
+        if should_succeed {
+            let mut got_status = false;
+            let mut got_resumed_storage = false;
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while !got_status {
+                assert!(
+                    Instant::now() < wait_deadline,
+                    "{label}: expected fresh sandbox.expiry_status"
+                );
+                let frame = wire.read().unwrap();
+                let Ok(text) = frame.to_text() else { continue };
+                match sandbox_protocol::parse_daemon_control(text).unwrap() {
+                    DaemonControlMessage::SandboxExpiryStatus { entries, batch, .. } => {
+                        assert_eq!(entries.len(), 1, "{label}");
+                        assert_eq!(entries[0].sandbox_id, "sbx", "{label}");
+                        assert!(
+                            entries[0].lease.as_ref().is_some_and(|l| l.expiry_complete),
+                            "{label}: expected completed expiry evidence"
+                        );
+                        if let Some(root) = &entries[0].root {
+                            assert_eq!(
+                                root.observation_sequence, last_storage_seq,
+                                "{label}: root proof must carry the held storage sequence"
+                            );
+                        }
+                        wire.send(Message::Text(
+                            json!({
+                                "type": "sandbox.expiry_status.ack",
+                                "batch": batch.unwrap(),
+                                "entryResults": [{"sandboxId": "sbx", "outcome": "converged"}]
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .unwrap();
+                        got_status = true;
+                    }
+                    DaemonControlMessage::InventoryUpdate { .. } => {
+                        panic!("{label}: storage update must not precede expiry_status");
+                    }
+                    DaemonControlMessage::SandboxExpiryObservation {
+                        state: sandbox_protocol::ExpiryObservationState::Unavailable,
+                        ..
+                    } => {
+                        panic!("{label}: fresh slow observation must not report unavailable");
+                    }
+                    _ => {}
+                }
+            }
+            // Once evidence is flushed, storage hold releases and polling resumes.
+            report_source.elapsed.store(
+                base_elapsed + elapsed_ms + super::super::test_timing::STORAGE_POLL_MS + 100,
+                Ordering::SeqCst,
+            );
+            let resume_deadline = Instant::now() + Duration::from_secs(5);
+            while !got_resumed_storage {
+                assert!(
+                    Instant::now() < resume_deadline,
+                    "{label}: storage poll did not resume after expiry_status"
+                );
+                let frame = wire.read().unwrap();
+                let Ok(text) = frame.to_text() else { continue };
+                if let DaemonControlMessage::InventoryUpdate {
+                    observation_sequence,
+                    ..
+                } = sandbox_protocol::parse_daemon_control(text).unwrap()
+                    && observation_sequence > last_storage_seq
+                {
+                    got_resumed_storage = true;
+                }
+            }
+        } else {
+            // Past deadline: must report `unavailable`, NEVER send stale
+            // `sandbox.expiry_status`, and release the storage hold so storage
+            // refreshes immediately.
+            let mut saw_unavailable = false;
+            let mut saw_resumed_storage = false;
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while !saw_unavailable || !saw_resumed_storage {
+                assert!(
+                    Instant::now() < wait_deadline,
+                    "{label}: expected unavailable + resumed storage (unavailable={saw_unavailable}, storage={saw_resumed_storage})"
+                );
+                let frame = wire.read().unwrap();
+                let Ok(text) = frame.to_text() else { continue };
+                match sandbox_protocol::parse_daemon_control(text).unwrap() {
+                    DaemonControlMessage::SandboxExpiryStatus { entries, .. } => {
+                        panic!(
+                            "{label}: stale/timed-out observation must never send expiry_status: {entries:?}"
+                        );
+                    }
+                    DaemonControlMessage::SandboxExpiryObservation {
+                        state: sandbox_protocol::ExpiryObservationState::Unavailable,
+                        sandbox_ids,
+                    } => {
+                        assert_eq!(sandbox_ids, vec!["sbx".to_owned()], "{label}");
+                        saw_unavailable = true;
+                    }
+                    DaemonControlMessage::InventoryUpdate {
+                        observation_sequence,
+                        ..
+                    } if observation_sequence > last_storage_seq => {
+                        saw_resumed_storage = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        shutdown.request();
+        let _ = wire.close(None);
+        let _ = client.join().unwrap();
+    }
+}
+
+/// A permit that expires mid-observation (after the first sandbox succeeds,
+/// before the second sandbox or root proof finishes) must fail the entire
+/// observation instead of emitting partial evidence.
+#[test]
+fn expiry_observation_rejects_partial_evidence_when_permit_expires_mid_observation() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let report_source = Arc::new(Clock {
+        wall: 1_800_000_000_000,
+        elapsed: AtomicU64::new(0),
+    });
+    let report_clock = Arc::new(LeaseClock::new(report_source.clone()));
+    let query_count = Arc::new(AtomicU64::new(0));
+    let query_count_hook = query_count.clone();
+    let report_source_hook = report_source.clone();
+    let fake = FakeRuntime::new().with_query_hook(move |sandbox_id| {
+        if sandbox_id == "sbx-a" {
+            let n = query_count_hook.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // First sandbox completes within 8 s; advance past the 15 s
+                // deadline before the second sandbox / root proof runs.
+                report_source_hook.elapsed.store(
+                    super::super::host_reports::STORAGE_FRESH_MS,
+                    Ordering::SeqCst,
+                );
+            }
+        }
+        Ok(())
+    });
+    fake.fixture_root().unwrap();
+    let binding = TransportBindingV11 {
+        server: format!("ws://{}/ws/sandbox-host", listener.local_addr().unwrap()),
+        host_owner_id: "owner-1".into(),
+        host_id: "host-1".into(),
+    };
+    let lease_source = Arc::new(Clock {
+        wall: 1_800_000_000_000,
+        elapsed: AtomicU64::new(0),
+    });
+    let lease_clock = Arc::new(LeaseClock::new(lease_source));
+    seed(
+        dir.path(),
+        &binding,
+        &lease_clock,
+        &fake,
+        "sbx-a",
+        1_800_000_001_000,
+        LeaseAction::Stop,
+    );
+    seed(
+        dir.path(),
+        &binding,
+        &lease_clock,
+        &fake,
+        "sbx-b",
+        1_800_000_001_000,
+        LeaseAction::Stop,
+    );
+    let journal =
+        crate::sandbox_relay::test_support::open_ready_journal(dir.path(), &binding).unwrap();
+    let permit = Arc::new(expiry_observation_permit(
+        super::super::test_timing::EXPIRY_OBSERVATION_TIMEOUT,
+        &report_clock,
+    ));
+    let runtime = fake.with_cancellation(permit.clone());
+    let mut completions = super::super::expiry::ExpiryCompletions::new();
+    completions.insert("sbx-a".into(), (1, 1));
+    completions.insert("sbx-b".into(), (1, 1));
+    let result = super::super::reconcile::expiry_status_offer_with_permit(
+        &journal,
+        runtime.as_ref(),
+        &Default::default(),
+        &completions,
+        &Default::default(),
+        Default::default(),
+        &Default::default(),
+        &Default::default(),
+        Some(&permit),
+    );
+    assert!(
+        result.is_err(),
+        "mid-observation deadline expiry must reject partial evidence"
+    );
+    assert!(permit.is_cancelled());
+}
+
+/// Regression for slow storage polls: when each storage poll takes 6 s against
+/// the 5 s poll period, storage stays fresh (< 15 s) while continuously due.
+/// Pending expiry work must get a turn immediately when the in-flight storage
+/// poll completes instead of being permanently starved by back-to-back polls.
+#[test]
+fn slow_storage_polls_do_not_starve_expiry_observations() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let report_source = Arc::new(Clock {
+        wall: 1_800_000_000_000,
+        elapsed: AtomicU64::new(0),
+    });
+    let report_clock = Arc::new(LeaseClock::new(report_source.clone()));
+    let hold_storage_poll = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (poll_entered_tx, poll_entered_rx) = mpsc::channel::<()>();
+    let (poll_release_tx, poll_release_rx) = mpsc::channel::<()>();
+    let poll_release_rx = Arc::new(Mutex::new(poll_release_rx));
+    let hold_flag = hold_storage_poll.clone();
+    let fake = FakeRuntime::new().with_storage_observe_hook(move |_| {
+        if hold_flag.swap(false, Ordering::SeqCst) {
+            let _ = poll_entered_tx.send(());
+            let _ = poll_release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }
+        Ok(())
+    });
+    fake.fixture_root().unwrap();
+    let (mut opts, lease_source, lease_clock) =
+        setup(&listener, dir.path(), &fake, LeaseAction::Stop);
+    opts.heartbeat = Duration::from_secs(1);
+    let shutdown = opts.shutdown.clone();
+    let runtime = fake.clone();
+    let daemon_report_clock = report_clock.clone();
+    let client = thread::spawn(move || {
+        REPORT_CLOCK_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(daemon_report_clock));
+        let res = run_connect_service(&opts, |_| Ok((Box::new(runtime), None)), lease_clock);
+        REPORT_CLOCK_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        res
+    });
+
+    let (mut wire, _census) = accept_registered_with_expiry_observation(&listener);
+
+    // Arm the slow 6 s storage poll and advance past the 5 s interval so it starts.
+    hold_storage_poll.store(true, Ordering::SeqCst);
+    let poll_start = super::super::test_timing::STORAGE_POLL_MS + 100;
+    report_source.elapsed.store(poll_start, Ordering::SeqCst);
+    poll_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("slow storage poll should start");
+
+    // Expire the sandbox while the slow storage poll is in flight and wait for
+    // local expiry to complete so the expiry report is definitely pending when
+    // the slow storage poll finishes.
+    lease_source.elapsed.store(1_001, Ordering::SeqCst);
+    until(
+        "sandbox should stop while slow storage poll is in flight",
+        || fake.query_sandbox("sbx", None, None).unwrap() == Some(SandboxLifecycleState::Stopped),
+    );
+
+    // Advance the report clock by 6 s (> 5 s poll interval, < 15 s freshness limit)
+    // and complete the slow storage poll.
+    report_source
+        .elapsed
+        .store(poll_start + 6_000, Ordering::SeqCst);
+    poll_release_tx.send(()).unwrap();
+
+    // Expect the completed storage update, then IMMEDIATELY `checking` +
+    // `sandbox.expiry_status` — with NO second `inventory.update` overtaking it.
+    let mut poll1_seq = 0u64;
+    let mut saw_checking = false;
+    let mut saw_status = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_status {
+        assert!(
+            Instant::now() < deadline,
+            "expiry observation starved behind slow storage polls (poll1={poll1_seq}, checking={saw_checking})"
+        );
+        let frame = wire.read().unwrap();
+        let Ok(text) = frame.to_text() else { continue };
+        match sandbox_protocol::parse_daemon_control(text).unwrap() {
+            DaemonControlMessage::InventoryUpdate {
+                observation_sequence,
+                ..
+            } => {
+                if poll1_seq == 0 {
+                    poll1_seq = observation_sequence;
+                } else {
+                    panic!(
+                        "second storage poll ({observation_sequence}) started before pending expiry observation"
+                    );
+                }
+            }
+            DaemonControlMessage::SandboxExpiryObservation {
+                state: sandbox_protocol::ExpiryObservationState::Checking,
+                sandbox_ids,
+            } => {
+                assert_eq!(sandbox_ids, vec!["sbx".to_owned()]);
+                saw_checking = true;
+            }
+            DaemonControlMessage::SandboxExpiryStatus { entries, batch, .. } => {
+                assert!(saw_checking, "expected checking before expiry_status");
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].sandbox_id, "sbx");
+                wire.send(Message::Text(
+                    json!({
+                        "type": "sandbox.expiry_status.ack",
+                        "batch": batch.unwrap(),
+                        "entryResults": [{"sandboxId": "sbx", "outcome": "converged"}]
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .unwrap();
+                saw_status = true;
+            }
+            _ => {}
+        }
+    }
+
+    shutdown.request();
+    let _ = wire.close(None);
+    let _ = client.join().unwrap();
+}
+
+/// Regression for independent storage-hold timeout + late-result fencing:
+/// even if the observation worker remains blocked past the deadline, the
+/// session loop releases `hold_storage(false)`, emits `unavailable`, resumes
+/// storage polling, and discards the late worker result when it unblocks.
+#[test]
+fn expiry_observation_timeout_releases_storage_hold_while_worker_blocked_and_fences_late_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let report_source = Arc::new(Clock {
+        wall: 1_800_000_000_000,
+        elapsed: AtomicU64::new(0),
+    });
+    let report_clock = Arc::new(LeaseClock::new(report_source.clone()));
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let armed_hook = armed.clone();
+    let fake = FakeRuntime::new().with_query_hook(move |sandbox_id| {
+        if sandbox_id == "sbx" && armed_hook.swap(false, Ordering::SeqCst) {
+            let _ = entered_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+        }
+        Ok(())
+    });
+    fake.fixture_root().unwrap();
+    let (mut opts, lease_source, lease_clock) =
+        setup(&listener, dir.path(), &fake, LeaseAction::Stop);
+    opts.heartbeat = Duration::from_secs(1);
+    let shutdown = opts.shutdown.clone();
+    let runtime = fake.clone();
+    let daemon_report_clock = report_clock.clone();
+    let client = thread::spawn(move || {
+        REPORT_CLOCK_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(daemon_report_clock));
+        let res = run_connect_service(&opts, |_| Ok((Box::new(runtime), None)), lease_clock);
+        REPORT_CLOCK_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        res
+    });
+
+    let (mut wire, _census) = accept_registered_with_expiry_observation(&listener);
+
+    let base_elapsed = super::super::test_timing::STORAGE_POLL_MS + 100;
+    report_source.elapsed.store(base_elapsed, Ordering::SeqCst);
+    let mut last_storage_seq = 0u64;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while last_storage_seq == 0 {
+        assert!(Instant::now() < deadline, "initial storage poll");
+        let frame = wire.read().unwrap();
+        let Ok(text) = frame.to_text() else { continue };
+        if let DaemonControlMessage::InventoryUpdate {
+            observation_sequence,
+            ..
+        } = sandbox_protocol::parse_daemon_control(text).unwrap()
+        {
+            last_storage_seq = observation_sequence;
+        }
+    }
+
+    armed.store(true, Ordering::SeqCst);
+    lease_source.elapsed.store(1_001, Ordering::SeqCst);
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker should enter blocked query");
+
+    // Advance past the 15 s deadline WITHOUT releasing the worker barrier.
+    report_source.elapsed.store(
+        base_elapsed + super::super::host_reports::STORAGE_FRESH_MS,
+        Ordering::SeqCst,
+    );
+
+    let mut saw_unavailable = false;
+    let mut saw_resumed_storage = false;
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_unavailable || !saw_resumed_storage {
+        assert!(
+            Instant::now() < wait_deadline,
+            "session loop must independently release storage hold while worker is blocked (unavailable={saw_unavailable}, storage={saw_resumed_storage})"
+        );
+        let frame = wire.read().unwrap();
+        let Ok(text) = frame.to_text() else { continue };
+        match sandbox_protocol::parse_daemon_control(text).unwrap() {
+            DaemonControlMessage::SandboxExpiryStatus { entries, .. } => {
+                panic!("blocked/timed-out attempt must not send expiry_status: {entries:?}");
+            }
+            DaemonControlMessage::SandboxExpiryObservation {
+                state: sandbox_protocol::ExpiryObservationState::Unavailable,
+                sandbox_ids,
+            } => {
+                assert_eq!(sandbox_ids, vec!["sbx".to_owned()]);
+                saw_unavailable = true;
+            }
+            DaemonControlMessage::InventoryUpdate {
+                observation_sequence,
+                ..
+            } if observation_sequence > last_storage_seq => {
+                last_storage_seq = observation_sequence;
+                saw_resumed_storage = true;
+            }
+            _ => {}
+        }
+    }
+
+    // Now unblock the obsolete worker while still inside the 2 s backoff window
+    // and verify its late result is fenced (never emitted as stale status).
+    release_tx.send(()).unwrap();
+    let mut saw_hb = false;
+    let fence_deadline = Instant::now() + Duration::from_secs(4);
+    while !saw_hb {
+        assert!(
+            Instant::now() < fence_deadline,
+            "expected heartbeat after late worker unblock"
+        );
+        let frame = wire.read().unwrap();
+        let Ok(text) = frame.to_text() else { continue };
+        match sandbox_protocol::parse_daemon_control(text).unwrap() {
+            DaemonControlMessage::SandboxExpiryStatus { entries, .. } => {
+                panic!("late fenced worker result must never be emitted: {entries:?}");
+            }
+            DaemonControlMessage::Heartbeat { id, .. } => {
+                wire.send(Message::Text(
+                    json!({
+                        "type": "heartbeat.pong",
+                        "id": id,
+                        "receivedAt": "2026-12-06T00:00:00Z"
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .unwrap();
+                saw_hb = true;
+            }
+            _ => {}
+        }
+    }
+
+    shutdown.request();
+    let _ = wire.close(None);
+    let _ = client.join().unwrap();
+}
+
+/// Regression for unwinding worker panic recovery (debug/test builds; release
+/// builds use `panic = "abort"`, which exits the daemon and drops the relay
+/// session immediately): if the observation closure unwinds, its drop guard
+/// reports the abort, the session loop releases `hold_storage(false)` and
+/// emits `unavailable`, and the observation worker stays alive to serve the
+/// next expiry observation.
+#[test]
+fn expiry_observation_worker_panic_releases_storage_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let report_source = Arc::new(Clock {
+        wall: 1_800_000_000_000,
+        elapsed: AtomicU64::new(0),
+    });
+    let report_clock = Arc::new(LeaseClock::new(report_source.clone()));
+    let panic_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let panic_flag = panic_once.clone();
+    let fake = FakeRuntime::new().with_query_hook(move |sandbox_id| {
+        if sandbox_id == "sbx" && panic_flag.swap(false, Ordering::SeqCst) {
+            panic!("simulated observation worker panic");
+        }
+        Ok(())
+    });
+    fake.fixture_root().unwrap();
+    let (mut opts, lease_source, lease_clock) =
+        setup(&listener, dir.path(), &fake, LeaseAction::Stop);
+    opts.heartbeat = Duration::from_secs(1);
+    let shutdown = opts.shutdown.clone();
+    let runtime = fake.clone();
+    let daemon_report_clock = report_clock.clone();
+    let client = thread::spawn(move || {
+        REPORT_CLOCK_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(daemon_report_clock));
+        let res = run_connect_service(&opts, |_| Ok((Box::new(runtime), None)), lease_clock);
+        REPORT_CLOCK_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        res
+    });
+
+    let (mut wire, _census) = accept_registered_with_expiry_observation(&listener);
+
+    let base_elapsed = super::super::test_timing::STORAGE_POLL_MS + 100;
+    report_source.elapsed.store(base_elapsed, Ordering::SeqCst);
+    let mut last_storage_seq = 0u64;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while last_storage_seq == 0 {
+        assert!(Instant::now() < deadline, "initial storage poll");
+        let frame = wire.read().unwrap();
+        let Ok(text) = frame.to_text() else { continue };
+        if let DaemonControlMessage::InventoryUpdate {
+            observation_sequence,
+            ..
+        } = sandbox_protocol::parse_daemon_control(text).unwrap()
+        {
+            last_storage_seq = observation_sequence;
+        }
+    }
+
+    panic_once.store(true, Ordering::SeqCst);
+    lease_source.elapsed.store(1_001, Ordering::SeqCst);
+
+    let mut saw_unavailable = false;
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_unavailable {
+        assert!(
+            Instant::now() < wait_deadline,
+            "worker panic must release storage hold and emit unavailable"
+        );
+        let frame = wire.read().unwrap();
+        let Ok(text) = frame.to_text() else { continue };
+        if let DaemonControlMessage::SandboxExpiryObservation {
+            state: sandbox_protocol::ExpiryObservationState::Unavailable,
+            sandbox_ids,
+        } = sandbox_protocol::parse_daemon_control(text).unwrap()
+        {
+            assert_eq!(sandbox_ids, vec!["sbx".to_owned()]);
+            saw_unavailable = true;
+        }
+    }
+
+    // Advance past both the next storage poll period and the 2 s observation
+    // backoff. Storage polling must resume AND the observation worker (kept
+    // alive by catch_unwind) must retry and deliver converged expiry evidence.
+    report_source.elapsed.store(
+        base_elapsed + super::super::test_timing::STORAGE_POLL_MS + 100,
+        Ordering::SeqCst,
+    );
+    let mut saw_resumed_storage = false;
+    let mut saw_recovered_expiry = false;
+    let recovery_deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_resumed_storage || !saw_recovered_expiry {
+        assert!(
+            Instant::now() < recovery_deadline,
+            "storage poll and subsequent expiry observation must both recover after worker panic (storage={saw_resumed_storage}, expiry={saw_recovered_expiry})"
+        );
+        let frame = wire.read().unwrap();
+        let Ok(text) = frame.to_text() else { continue };
+        match sandbox_protocol::parse_daemon_control(text).unwrap() {
+            DaemonControlMessage::InventoryUpdate {
+                observation_sequence,
+                ..
+            } if observation_sequence > last_storage_seq => {
+                saw_resumed_storage = true;
+            }
+            DaemonControlMessage::SandboxExpiryStatus { entries, batch, .. } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].sandbox_id, "sbx");
+                wire.send(Message::Text(
+                    json!({
+                        "type": "sandbox.expiry_status.ack",
+                        "batch": batch.unwrap(),
+                        "entryResults": [{"sandboxId": "sbx", "outcome": "converged"}]
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .unwrap();
+                saw_recovered_expiry = true;
+            }
+            _ => {}
+        }
+    }
+
+    shutdown.request();
+    let _ = wire.close(None);
+    let _ = client.join().unwrap();
+}
+
+/// Regression for >64 simultaneous expiry targets: `expiry_status_offer_with_permit`
+/// must observe the exact same bounded 64-entry ascending batch reported in
+/// `expiry_observation_targets`, leaving targets 65+ pending for the next cycle.
+#[test]
+fn expiry_status_offer_aligns_batch_selection_with_64_entry_telemetry_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fake = FakeRuntime::new();
+    fake.fixture_root().unwrap();
+    let binding = TransportBindingV11 {
+        server: format!("ws://{}/ws/sandbox-host", listener.local_addr().unwrap()),
+        host_owner_id: "owner-1".into(),
+        host_id: "host-1".into(),
+    };
+    let lease_source = Arc::new(Clock {
+        wall: 1_800_000_000_000,
+        elapsed: AtomicU64::new(0),
+    });
+    let lease_clock = Arc::new(LeaseClock::new(lease_source.clone()));
+    let mut completions = super::super::expiry::ExpiryCompletions::new();
+    // Seed in two waves of 33 and let `HostExpiry` complete the first wave so
+    // active unexpired leases stay below `MAX_ACTIONS` while all 66 expired
+    // leases exist simultaneously in the journal.
+    for wave in 0..2usize {
+        let start = wave * 33;
+        let deadline_ms = 1_800_000_001_000 + (wave as u64) * 10_000;
+        for i in start..start + 33 {
+            let id = format!("sbx-{i:02}");
+            seed(
+                dir.path(),
+                &binding,
+                &lease_clock,
+                &fake,
+                &id,
+                deadline_ms,
+                LeaseAction::Stop,
+            );
+            completions.insert(id, (1, 1));
+        }
+        let mut wave_journal =
+            crate::sandbox_relay::test_support::open_ready_journal(dir.path(), &binding).unwrap();
+        wave_journal.clock = lease_clock.clone();
+        let wave_journal = Arc::new(wave_journal);
+        let authority = HostAuthority::with_journal(wave_journal.clone());
+        let expiry = super::super::expiry::ExpiryService::start(
+            Arc::new(fake.clone()),
+            wave_journal,
+            authority,
+        );
+        lease_source
+            .elapsed
+            .store(1_001 + (wave as u64) * 10_000, Ordering::SeqCst);
+        expiry.reconcile().unwrap();
+    }
+    let journal =
+        crate::sandbox_relay::test_support::open_ready_journal(dir.path(), &binding).unwrap();
+    let mut reported = super::super::evidence::ExpiryReported::new();
+    let changes1 = super::super::reconcile::expiry_changes(
+        &Default::default(),
+        &completions,
+        &reported,
+        &Default::default(),
+    );
+    let targets1 = super::super::reconcile::expiry_observation_targets(
+        &changes1,
+        &Default::default(),
+        &Default::default(),
+    );
+    assert_eq!(targets1.len(), sandbox_protocol::INVENTORY_PAGE_MAX_ENTRIES);
+    assert_eq!(targets1.first().map(String::as_str), Some("sbx-00"));
+    assert_eq!(targets1.last().map(String::as_str), Some("sbx-63"));
+
+    let offer1 = super::super::reconcile::expiry_status_offer_with_permit(
+        &journal,
+        &fake,
+        &Default::default(),
+        &completions,
+        &reported,
+        Default::default(),
+        &Default::default(),
+        &Default::default(),
+        None,
+    )
+    .unwrap();
+    let observed1: Vec<String> = offer1
+        .entries
+        .iter()
+        .map(|e| e.sandbox_id.clone())
+        .collect();
+    let changed1: Vec<String> = offer1.changes.keys().cloned().collect();
+    assert_eq!(observed1, targets1);
+    assert_eq!(changed1, targets1);
+
+    // Record the first 64 as reported; the remaining 2 targets enter batch 2.
+    for (id, change) in offer1.changes {
+        if let Some(arm) = change {
+            reported.insert(id, arm);
+        }
+    }
+    let changes2 = super::super::reconcile::expiry_changes(
+        &Default::default(),
+        &completions,
+        &reported,
+        &Default::default(),
+    );
+    let targets2 = super::super::reconcile::expiry_observation_targets(
+        &changes2,
+        &Default::default(),
+        &Default::default(),
+    );
+    assert_eq!(targets2, vec!["sbx-64".to_owned(), "sbx-65".to_owned()]);
+    let offer2 = super::super::reconcile::expiry_status_offer_with_permit(
+        &journal,
+        &fake,
+        &Default::default(),
+        &completions,
+        &reported,
+        Default::default(),
+        &Default::default(),
+        &Default::default(),
+        None,
+    )
+    .unwrap();
+    let observed2: Vec<String> = offer2
+        .entries
+        .iter()
+        .map(|e| e.sandbox_id.clone())
+        .collect();
+    assert_eq!(observed2, targets2);
+}

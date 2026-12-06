@@ -151,6 +151,11 @@
       "stopped": "Confirmed {{when}}: the host stopped this VM when its lifetime ended (revision {{revision}}).",
       "deleted": "Confirmed {{when}}: the host destroyed this VM when its lifetime ended (revision {{revision}})."
     },
+    "expiryStatus": {
+      "label": "Expiry status",
+      "checking": "Checking expiry status…",
+      "unavailable": "Expiry status unavailable"
+    },
     "hostEffectNotIssued": "The host proved this VM was never created. Its capacity reservation has been released; destroy the sandbox to clean up.",
     "startNotIssued": "The host did not start this sandbox, and nothing was changed. You can retry.",
     "hostDisconnectExpired": "The host stayed disconnected past its carry limit, so it stopped this work. Check the sandbox before acting again.",

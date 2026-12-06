@@ -28,6 +28,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 type FakeHost = {
   retainedRootCount: number;
   storagePools: import("@/lib/host-status").StorageSummary[];
+  expiryObservation?: { state: "checking" | "unavailable"; since: string };
   capacity: {
     memoryBudgetMiB: number | null;
     memoryReservedMiB: number;
@@ -1225,4 +1226,96 @@ it("a healthy storage pool shows no problem box; only the bars and the retained 
   // The one disk number up front is the bar; the raw disk line is folded away.
   const raw = screen.getByText(/^Raw disk on the host/);
   expect(raw.closest("details")?.hasAttribute("open")).toBe(false);
+});
+
+it("shows checking while a host expiry observation is in flight and unavailable once timed out", async () => {
+  const since = new Date(Date.now() - 8_000).toISOString();
+  server.hosts = [
+    fakeHost({
+      expiryObservation: { state: "checking", since },
+    }),
+  ];
+  await i18n.changeLanguage("en-US");
+  mount("en-US");
+  await waitFor(() =>
+    expect(document.querySelector('[data-host-expiry-observation="checking"]')?.textContent).toBe(
+      enHosts.expiryObservation.checking,
+    ),
+  );
+  server.hosts[0] = fakeHost({
+    expiryObservation: { state: "unavailable", since },
+  });
+  await act(() => client.invalidateQueries());
+  await waitFor(() =>
+    expect(
+      document.querySelector('[data-host-expiry-observation="unavailable"]')?.textContent,
+    ).toBe(enHosts.expiryObservation.unavailable),
+  );
+});
+
+it("ages host checking badge to unavailable at 15 s even when the browser goes offline", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  let online = true;
+  const onLineSpy = vi.spyOn(window.navigator, "onLine", "get").mockImplementation(() => online);
+  try {
+    const since = new Date(Date.now() - 8_000).toISOString();
+    const poolReportedAt = new Date(Date.now() - 10_000).toISOString();
+    server.hosts = [
+      fakeHost({
+        lastHeartbeatAt: new Date(Date.now()),
+        // Storage pool expires in 5 s (< checking's 7 s) to verify an earlier
+        // frozen offline deadline cannot mask the expiry observation timer.
+        storagePools: [
+          {
+            id: "pool-1",
+            name: "default",
+            marker: "m",
+            capacityGiB: 819,
+            totalBasedCapacityGiB: 819,
+            capacitySource: "implicit",
+            derivationTotalBytes: 1024 * 2 ** 30,
+            derivationFreeBytes: 900 * 2 ** 30,
+            derivationCommittedBytes: 0,
+            derivationActualBytes: 0,
+            derivationHeadroomBytes: 10 * 2 ** 30,
+            implicitCeilingGiB: 819,
+            draining: false,
+            health: "healthy",
+            reason: null,
+            totalBytes: 1024 * 2 ** 40,
+            usedBytes: 0,
+            freeBytes: 1024 * 2 ** 40,
+            diskReservedGiB: 99,
+            reportedAt: poolReportedAt,
+          },
+        ],
+        expiryObservation: { state: "checking", since },
+      }),
+    ];
+    await i18n.changeLanguage("en-US");
+    mountPage();
+    await screen.findByRole("list", { name: enHosts.listRegion });
+    expect(document.querySelector('[data-host-expiry-observation="checking"]')?.textContent).toBe(
+      enHosts.expiryObservation.checking,
+    );
+    // Go offline: host connection state stays frozen ("ready"), but the bounded
+    // 15 s expiry observation still ages to "unavailable" on schedule.
+    online = false;
+    await act(async () => {
+      window.dispatchEvent(new Event("offline"));
+    });
+    const before = listCalls();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(7_100);
+    });
+    expect(listCalls()).toBe(before);
+    expect(statusOf("host-1")).toBe("ready");
+    expect(
+      document.querySelector('[data-host-expiry-observation="unavailable"]')?.textContent,
+    ).toBe(enHosts.expiryObservation.unavailable);
+  } finally {
+    online = true;
+    window.dispatchEvent(new Event("online"));
+    onLineSpy.mockRestore();
+  }
 });

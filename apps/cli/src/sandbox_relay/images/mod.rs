@@ -1031,6 +1031,7 @@ fn replayed_after_failed_write(message: &DaemonControlMessage) -> bool {
         | M::PrivateConfigRefused { .. }
         | M::ProcessStarted { .. }
         | M::ReconcileComplete { .. }
+        | M::SandboxExpiryObservation { .. }
         | M::SandboxExpiryStatus { .. }
         | M::SandboxInventory { .. }
         | M::SandboxProbeResult { .. }

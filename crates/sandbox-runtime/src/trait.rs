@@ -1067,6 +1067,17 @@ pub struct KillSandboxResponse {
     pub sandbox: SandboxRecord,
 }
 
+/// Clock source for [`RuntimePermit::with_timeout_clock`]. Returning `None`
+/// (clock failure) fails closed as elapsed.
+#[derive(Clone)]
+struct PermitClock(std::sync::Arc<dyn Fn() -> Option<u64> + Send + Sync>);
+
+impl std::fmt::Debug for PermitClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PermitClock(..)")
+    }
+}
+
 /// Lock only over local spawn (or FakeRuntime's immediate state mutation).
 /// Revocation never waits for a daemon/guest response. Release admission
 /// guards before revoking or closing this permit or any ancestor: revocation
@@ -1077,6 +1088,9 @@ pub struct RuntimePermit {
     /// Every descendant spawn lock, held weakly so completed scopes are released.
     descendants: std::sync::Mutex<Vec<std::sync::Weak<std::sync::Mutex<bool>>>>,
     deadline: Option<std::time::Instant>,
+    /// Optional monotonic millisecond clock + deadline (e.g. `LeaseClock`),
+    /// keeping observation deadlines aligned with logical clocks in tests.
+    deadline_clock: Option<(u64, PermitClock)>,
     /// Test-only monotonic source, shared with logical fixture time.
     #[cfg(test)]
     test_clock: Option<std::sync::Arc<std::sync::Mutex<std::time::Instant>>>,
@@ -1094,7 +1108,25 @@ impl RuntimePermit {
             ..Self::default()
         }
     }
-    #[cfg(all(test, target_os = "linux"))]
+    /// A deadline measured against `now_ms`. A clock failure (`None`) fails
+    /// closed as revoked so callers never run unbounded.
+    pub fn with_timeout_clock(
+        timeout: std::time::Duration,
+        now_ms: impl Fn() -> Option<u64> + Send + Sync + 'static,
+    ) -> Self {
+        let clock = PermitClock(std::sync::Arc::new(now_ms));
+        let Some(start) = (clock.0)() else {
+            let permit = Self::default();
+            permit.revoke();
+            return permit;
+        };
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        Self {
+            deadline_clock: Some((start.saturating_add(timeout_ms), clock)),
+            ..Self::default()
+        }
+    }
+    #[cfg(test)]
     pub(crate) fn with_test_clock(
         timeout: std::time::Duration,
         clock: std::sync::Arc<std::sync::Mutex<std::time::Instant>>,
@@ -1115,20 +1147,38 @@ impl RuntimePermit {
     }
     #[cfg(target_os = "linux")]
     pub(crate) fn remaining_time(&self) -> Option<std::time::Duration> {
-        self.deadline
-            .map(|deadline| deadline.saturating_duration_since(self.clock_now()))
+        self.remaining()
     }
     /// A child permit with its own deadline that is revoked whenever the
     /// parent is (explicit revocation propagates; the parent's deadline
     /// does not — the child carries its own).
     pub fn child(parent: std::sync::Arc<RuntimePermit>, timeout: std::time::Duration) -> Self {
+        let (deadline, deadline_clock, clock_failed) =
+            if let Some((_, clock)) = &parent.deadline_clock {
+                if let Some(now) = (clock.0)() {
+                    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+                    (
+                        None,
+                        Some((now.saturating_add(timeout_ms), clock.clone())),
+                        false,
+                    )
+                } else {
+                    (None, None, true)
+                }
+            } else {
+                (Some(parent.clock_now() + timeout), None, false)
+            };
         let permit = Self {
-            deadline: Some(parent.clock_now() + timeout),
+            deadline,
+            deadline_clock,
             #[cfg(test)]
             test_clock: parent.test_clock.clone(),
             parent: Some(parent),
             ..Self::default()
         };
+        if clock_failed {
+            permit.revoke();
+        }
         permit.register_descendant();
         permit
     }
@@ -1138,6 +1188,9 @@ impl RuntimePermit {
     pub(crate) fn linked(parent: Option<std::sync::Arc<Self>>) -> Self {
         let permit = Self {
             deadline: parent.as_ref().and_then(|permit| permit.deadline),
+            deadline_clock: parent
+                .as_ref()
+                .and_then(|permit| permit.deadline_clock.clone()),
             #[cfg(test)]
             test_clock: parent.as_ref().and_then(|permit| permit.test_clock.clone()),
             parent,
@@ -1180,6 +1233,7 @@ impl RuntimePermit {
     pub(crate) fn settlement(&self) -> Self {
         Self {
             deadline: self.deadline,
+            deadline_clock: self.deadline_clock.clone(),
             #[cfg(test)]
             test_clock: self.test_clock.clone(),
             ..Self::default()
@@ -1187,6 +1241,12 @@ impl RuntimePermit {
     }
     fn elapsed(&self) -> bool {
         self.deadline.is_some_and(|d| self.clock_now() >= d)
+            || self
+                .deadline_clock
+                .as_ref()
+                .is_some_and(|(deadline_ms, clock)| {
+                    (clock.0)().is_none_or(|now| now >= *deadline_ms)
+                })
     }
     pub fn revoke(&self) {
         *self.revoked.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -1225,8 +1285,20 @@ impl RuntimePermit {
     }
     /// Time left before the deadline (`None` = no deadline).
     pub(crate) fn remaining(&self) -> Option<std::time::Duration> {
-        self.deadline
-            .map(|d| d.saturating_duration_since(self.clock_now()))
+        let wall = self
+            .deadline
+            .map(|d| d.saturating_duration_since(self.clock_now()));
+        let clocked = self
+            .deadline_clock
+            .as_ref()
+            .map(|(deadline_ms, clock)| match (clock.0)() {
+                Some(now) => std::time::Duration::from_millis(deadline_ms.saturating_sub(now)),
+                None => std::time::Duration::ZERO,
+            });
+        match (wall, clocked) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
     pub fn is_cancelled(&self) -> bool {
         self.is_revoked() || self.elapsed()

@@ -57,7 +57,11 @@ import { useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
 import { translateText } from "@/i18n/translate-text";
 import { dateTimeTitle, formatDateTime } from "@/lib/format-date-time";
 import { formatGraceDuration } from "@/lib/format-duration";
-import { hostConnectionState, nextHostStateChangeAt } from "@/lib/host-status";
+import {
+  hostConnectionState,
+  nextExpiryObservationChangeAt,
+  nextHostStateChangeAt,
+} from "@/lib/host-status";
 import { isQueryAccessError } from "@/lib/query-access-error";
 import {
   isNotFound,
@@ -101,7 +105,14 @@ export function SandboxDetailPage({ lang, sandboxId }: { lang: string; sandboxId
   });
   useTwoFactorRedirectOnError(lang, [query.error]);
   const now = useStatusClock(query.dataUpdatedAt);
+  const observationNow = Date.now();
   useRerenderAt(nextHostStateChangeAt(query.data?.host ? [query.data.host] : [], now));
+  useRerenderAt(
+    nextExpiryObservationChangeAt(
+      query.data?.hostExpiryConfirmedAt == null ? query.data?.expiryObservation : null,
+      observationNow,
+    ),
+  );
 
   const back = (
     <Link
@@ -151,7 +162,13 @@ export function SandboxDetailPage({ lang, sandboxId }: { lang: string; sandboxId
           onRetry={() => void query.refetch()}
         />
       ) : null}
-      <SandboxDetail sandbox={query.data} lang={lang} locale={i18n.language} now={now} />
+      <SandboxDetail
+        sandbox={query.data}
+        lang={lang}
+        locale={i18n.language}
+        now={now}
+        observationNow={observationNow}
+      />
     </section>
   );
 }
@@ -161,11 +178,13 @@ function SandboxDetail({
   lang,
   locale,
   now,
+  observationNow,
 }: {
   sandbox: SandboxView;
   lang: string;
   locale: string;
   now: number;
+  observationNow: number;
 }) {
   const { t } = useTranslation(["sandboxes", "hosts", "common"]);
   const restored = useSharingRestoration(sandbox.id, sandbox.accessGraceUntil);
@@ -361,7 +380,7 @@ function SandboxDetail({
       <SandboxSectionBlock section="overview">
         <StateCard sandbox={sandbox} lang={lang} locale={locale} now={now} lifecycle={lifecycle} />
         <UsageCard sandbox={sandbox} locale={locale} now={now} />
-        <LifetimeCard sandbox={sandbox} locale={locale} now={now} />
+        <LifetimeCard sandbox={sandbox} locale={locale} now={now} observationNow={observationNow} />
       </SandboxSectionBlock>
 
       {deleted ? null : (

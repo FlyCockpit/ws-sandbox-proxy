@@ -809,5 +809,9 @@
     "guardCommandMissing": "Presiona Actualizar para descargar y verificar esta versión y preparar el comando de instalación del guard; luego ejecútalo en el host.",
     "disabledUnknown": "no se informó el motivo",
     "guardCommandUnavailable": "Resuelve el bloqueo de actualización anterior antes de solicitar el comando de instalación del guard."
+  },
+  "expiryObservation": {
+    "checking": "Comprobando el estado de vencimiento…",
+    "unavailable": "Estado de vencimiento no disponible"
   }
 }

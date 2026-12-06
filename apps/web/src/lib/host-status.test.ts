@@ -11,10 +11,13 @@ import {
   hostDeleteBlocker,
   hostDrainBadge,
   hostEgressBlocker,
+  hostExpiryObservationDisplayState,
   hostGuardState,
   hostMutationProblem,
   hostResourceFit,
+  nextExpiryObservationChangeAt,
   nextHostStateChangeAt,
+  nextHostsExpiryObservationChangeAt,
   type StorageSummary,
   shellWord,
   storageDisplayState,
@@ -351,5 +354,34 @@ describe("resource fit hints", () => {
     expect(hostResourceFit(h, requested, NOW + 15001)).toBe("fits");
     h.retainedRootCount = 250;
     expect(hostResourceFit(h, requested, NOW + 15001)).toBe("ceiling");
+  });
+
+  it("shows checking during a slow expiry observation and degrades to unavailable at the 15 s freshness limit", () => {
+    const since = new Date(NOW).toISOString();
+    expect(hostExpiryObservationDisplayState(null, NOW)).toBeNull();
+    expect(hostExpiryObservationDisplayState({ state: "checking", since }, NOW + 3_000)).toBe(
+      "checking",
+    );
+    expect(hostExpiryObservationDisplayState({ state: "checking", since }, NOW + 8_000)).toBe(
+      "checking",
+    );
+    expect(hostExpiryObservationDisplayState({ state: "checking", since }, NOW + 14_999)).toBe(
+      "checking",
+    );
+    expect(hostExpiryObservationDisplayState({ state: "checking", since }, NOW + 15_000)).toBe(
+      "unavailable",
+    );
+    expect(hostExpiryObservationDisplayState({ state: "unavailable", since }, NOW + 1_000)).toBe(
+      "unavailable",
+    );
+    expect(nextExpiryObservationChangeAt({ state: "checking", since }, NOW + 8_000)).toBe(
+      NOW + 15_000,
+    );
+    expect(
+      nextHostsExpiryObservationChangeAt(
+        [{ expiryObservation: { state: "checking", since } }],
+        NOW + 8_000,
+      ),
+    ).toBe(NOW + 15_000);
   });
 });

@@ -408,6 +408,12 @@ const allocationRequestSchema = z
 
 export type InventoryEntry = z.infer<typeof inventoryEntrySchema>;
 
+const inventorySandboxIdSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9_-]+$/);
+
 const inventoryEntriesSchema = z
   .array(inventoryEntrySchema)
   .max(INVENTORY_PAGE_MAX_ENTRIES)
@@ -986,6 +992,18 @@ const coreDaemonControlMessageSchema = z.discriminatedUnion("type", [
     .strict()
     // An observation numbers batches; it never stands alone.
     .refine((frame) => frame.observation === undefined || frame.batch !== undefined),
+  z
+    .object({
+      type: z.literal("sandbox.expiry_observation"),
+      state: z.enum(["checking", "unavailable", "idle"]),
+      sandboxIds: z
+        .array(inventorySandboxIdSchema)
+        .max(INVENTORY_PAGE_MAX_ENTRIES)
+        .refine((ids) => ids.every((id, index) => index === 0 || ids[index - 1]! < id))
+        .optional(),
+    })
+    .strict()
+    .refine((frame) => frame.state !== "idle" || (frame.sandboxIds?.length ?? 0) === 0),
   hostHelloV11Schema,
   hostInventoryUpdateV11Schema,
   z
@@ -1155,6 +1173,9 @@ const negotiatedCapabilitiesSchema = z
      * `sandbox.expiry_status` then carries a `batch`, answered by one
      * `sandbox.expiry_status.ack` judging each entry. */
     expiryStatusResults: z.literal(true),
+    /** Echoed only to daemons that offered `expiryObservationStatus`: enables
+     * `sandbox.expiry_observation` in-flight status frames. */
+    expiryObservationStatus: z.literal(true).optional(),
     /** WP2 follow-up: sent only together with `expiryStatusResults`, to a
      * daemon that offered both: every batch then carries `observation`. */
     observationFence: z.literal(true),
@@ -1439,7 +1460,10 @@ export type StreamBinaryMetadata = z.infer<typeof streamBinaryMetadataSchema>;
 export function negotiatedCapabilities(
   protocolVersion: NegotiatedVersion = SANDBOX_RELAY_PROTOCOL_VERSION,
   /** The daemon's hello offer: optional features echoed only when offered. */
-  offered?: { channels?: NegotiatedCapabilities["channels"] },
+  offered?: {
+    channels?: NegotiatedCapabilities["channels"];
+    expiryObservationStatus?: boolean;
+  },
 ): NegotiatedCapabilities {
   return {
     protocolVersion,
@@ -1451,6 +1475,7 @@ export function negotiatedCapabilities(
     censusEntryResults: true,
     pendingReceipts: true,
     expiryStatusResults: true,
+    ...(offered?.expiryObservationStatus ? { expiryObservationStatus: true as const } : {}),
     observationFence: true,
     commandRetire: true,
     ...(offered?.channels === undefined ? {} : { channels: offered.channels }),

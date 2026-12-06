@@ -628,6 +628,11 @@
       "stopped": "Confirmado {{when}}: el host detuvo esta VM cuando terminó su tiempo de vida (revisión {{revision}}).",
       "deleted": "Confirmado {{when}}: el host destruyó esta VM cuando terminó su tiempo de vida (revisión {{revision}})."
     },
+    "expiryStatus": {
+      "label": "Estado de vencimiento",
+      "checking": "Comprobando el estado de vencimiento…",
+      "unavailable": "Estado de vencimiento no disponible"
+    },
     "hostEffectNotIssued": "El host confirmó que esta VM nunca se creó. Se liberó la capacidad reservada; destruye el sandbox para limpiarlo.",
     "startNotIssued": "El host no inició este sandbox y no se cambió nada. Puedes volver a intentarlo.",
     "hostDisconnectExpired": "El host estuvo desconectado más allá de su límite de espera, así que detuvo este trabajo. Revisa el sandbox antes de volver a actuar.",

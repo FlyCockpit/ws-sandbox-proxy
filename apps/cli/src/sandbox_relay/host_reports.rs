@@ -153,13 +153,33 @@ impl HostReports {
         self.published.clone()
     }
 
-    /// Pause (or resume) storage observation and publication while census
-    /// root evidence stamped with [`Self::storage_sequence`] is collected and
-    /// sent: a newer observation reaching the server first would make that
-    /// evidence stale. The pause spans one page's root-observation window;
-    /// the egress lease keeps renewing.
+    /// Pause (or resume) storage observation and publication while census or
+    /// connected expiry root evidence stamped with [`Self::storage_sequence`]
+    /// is collected and sent: a newer observation reaching the server first
+    /// would make that evidence stale. The egress lease keeps renewing.
     pub fn hold_storage(&mut self, held: bool) {
         self.storage_held = held;
+    }
+
+    /// Whether storage observation and publication are currently held.
+    #[cfg(test)]
+    pub fn storage_held(&self) -> bool {
+        self.storage_held
+    }
+
+    /// Whether a background storage health poll is currently running.
+    pub fn storage_observing(&self) -> bool {
+        self.observing
+    }
+
+    /// Remaining freshness of the last published storage observation, derived
+    /// from [`STORAGE_FRESH_MS`]. Returns zero once the freshness limit has
+    /// elapsed.
+    pub fn storage_remaining(&self) -> Result<std::time::Duration> {
+        let age = self.clock.now_ms()?.saturating_sub(self.fresh_at);
+        Ok(std::time::Duration::from_millis(
+            STORAGE_FRESH_MS.saturating_sub(age),
+        ))
     }
 
     /// No fresh storage observation for the freshness bound.
@@ -177,7 +197,24 @@ impl HostReports {
     pub fn tick(&mut self, socket: &mut Socket) -> Result<()> {
         let now = self.clock.now_ms()?;
         self.tick_egress(socket, now)?;
-        self.tick_storage(socket, now)
+        self.poll_storage_completion(socket, now)?;
+        self.start_storage_poll(now)
+    }
+
+    /// Sends egress reports and publishes any already-completed storage poll
+    /// without starting a new storage poll yet. Call [`Self::maybe_start_storage_poll`]
+    /// later in the same loop iteration so pending connected expiry work gets
+    /// a turn to hold storage before another slow poll can starve it.
+    pub fn tick_egress_and_completions(&mut self, socket: &mut Socket) -> Result<()> {
+        let now = self.clock.now_ms()?;
+        self.tick_egress(socket, now)?;
+        self.poll_storage_completion(socket, now)
+    }
+
+    /// Starts the next background storage health poll when due and not held.
+    pub fn maybe_start_storage_poll(&mut self) -> Result<()> {
+        let now = self.clock.now_ms()?;
+        self.start_storage_poll(now)
     }
 
     fn tick_egress(&mut self, socket: &mut Socket, now: u64) -> Result<()> {
@@ -210,7 +247,7 @@ impl HostReports {
         Ok(())
     }
 
-    fn tick_storage(&mut self, socket: &mut Socket, now: u64) -> Result<()> {
+    fn poll_storage_completion(&mut self, socket: &mut Socket, now: u64) -> Result<()> {
         if let Ok((health, started)) = self.health_rx.try_recv() {
             self.observing = false;
             // Queuing behind other work must not make an old healthy
@@ -250,6 +287,10 @@ impl HostReports {
                 self.health = Some(health);
             }
         }
+        Ok(())
+    }
+
+    fn start_storage_poll(&mut self, now: u64) -> Result<()> {
         if self.observing
             || self.storage_held
             || self
@@ -280,5 +321,67 @@ impl HostReports {
             self.poll_at = Some(now);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox_relay::clock::{ClockSource, LeaseClock};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Debug)]
+    struct FakeClock {
+        wall: u64,
+        elapsed: AtomicU64,
+    }
+
+    impl ClockSource for FakeClock {
+        fn sample(&self) -> Result<(u64, u64)> {
+            Ok((self.wall, self.elapsed.load(Ordering::SeqCst)))
+        }
+    }
+
+    #[test]
+    fn hold_storage_tracks_state_and_storage_remaining_derives_from_freshness_bound() {
+        let source = Arc::new(FakeClock {
+            wall: 1_800_000_000_000,
+            elapsed: AtomicU64::new(0),
+        });
+        let clock = Arc::new(LeaseClock::new(source.clone()));
+        let runtime = Arc::new(sandbox_runtime::FakeRuntime::new());
+        let mut reports = HostReports::new(
+            clock,
+            "host-1".into(),
+            0,
+            None,
+            runtime,
+            Vec::new(),
+            None,
+            Arc::new(|| true),
+        )
+        .unwrap();
+        assert!(!reports.storage_held());
+        assert!(!reports.storage_observing());
+        assert_eq!(
+            reports.storage_remaining().unwrap(),
+            std::time::Duration::from_millis(STORAGE_FRESH_MS)
+        );
+        reports.hold_storage(true);
+        assert!(reports.storage_held());
+        source.elapsed.store(8_000, Ordering::SeqCst);
+        assert_eq!(
+            reports.storage_remaining().unwrap(),
+            std::time::Duration::from_millis(STORAGE_FRESH_MS - 8_000)
+        );
+        assert!(!reports.storage_expired().unwrap());
+        source.elapsed.store(STORAGE_FRESH_MS, Ordering::SeqCst);
+        assert_eq!(
+            reports.storage_remaining().unwrap(),
+            std::time::Duration::ZERO
+        );
+        assert!(reports.storage_expired().unwrap());
+        reports.hold_storage(false);
+        assert!(!reports.storage_held());
     }
 }

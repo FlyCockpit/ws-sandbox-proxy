@@ -316,6 +316,36 @@ fn expiry_status_fixture_round_trips_and_rejects_failure_on_settled_expiry() {
 }
 
 #[test]
+fn expiry_observation_fixture_round_trips_and_validates_bounds() {
+    let cases: serde_json::Value =
+        serde_json::from_str(&fixture("control_sandbox_expiry_observation.json")).unwrap();
+    for key in ["checking", "unavailable", "idle"] {
+        let frame = &cases[key];
+        let parsed = parse_daemon_control(&frame.to_string()).unwrap();
+        assert_eq!(daemon_value(&parsed), *frame, "{key}");
+    }
+    for invalid in [
+        serde_json::json!({"type": "sandbox.expiry_observation", "state": "idle", "sandboxIds": ["sbx-a"]}),
+        serde_json::json!({"type": "sandbox.expiry_observation", "state": "checking", "sandboxIds": ["sbx-b", "sbx-a"]}),
+        serde_json::json!({"type": "sandbox.expiry_observation", "state": "checking", "sandboxIds": ["sbx-a", "sbx-a"]}),
+        serde_json::json!({"type": "sandbox.expiry_observation", "state": "checking", "sandboxIds": ["bad/id"]}),
+        serde_json::json!({"type": "sandbox.expiry_observation", "state": "unknown"}),
+        serde_json::json!({
+            "type": "sandbox.expiry_observation",
+            "state": "checking",
+            "sandboxIds": (0..=sandbox_protocol::INVENTORY_PAGE_MAX_ENTRIES)
+                .map(|i| format!("sbx-{i:04}"))
+                .collect::<Vec<_>>()
+        }),
+    ] {
+        assert!(
+            parse_daemon_control(&invalid.to_string()).is_err(),
+            "accepted invalid expiry observation: {invalid}"
+        );
+    }
+}
+
+#[test]
 fn terminal_frames_round_trip_with_typescript() {
     let fixture: serde_json::Value =
         serde_json::from_str(&fixture("control_terminal.json")).unwrap();

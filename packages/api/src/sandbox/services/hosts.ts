@@ -60,6 +60,7 @@ import {
 } from "../host-admission";
 import { hostCredentialLabels } from "../host-audit";
 import { auditHostDrain, setHostDrainInTransaction } from "../host-drain";
+import { readHostExpiryObservation } from "../host-expiry-observation";
 import { readHostTerminalPolicy } from "../host-terminal-policy";
 import { compareHostVersions, type HostUpdateRelease, hostUpdateBadge } from "../host-update-rules";
 import { hostUpdateCachedRelease } from "../host-updates";
@@ -210,6 +211,7 @@ function hostView(
   const capacity = hostVmCapacity(row);
   const age = row.lastHeartbeatAt ? Date.now() - row.lastHeartbeatAt.getTime() : -1;
   const health = policyReconcilerHealthSchema.safeParse(policyReconcilerHealth);
+  const expiryObservation = readHostExpiryObservation(row.id, row.userId);
   // Explicit disclosure projection: no raw capabilities/unknown metadata.
   const agent = readHostAgentPolicy(row.id, row.userId);
   const agentAccess: HostAgentAccess =
@@ -282,6 +284,7 @@ function hostView(
       ),
     },
     storagePools: (StoragePools ?? []).map(storageView),
+    ...(expiryObservation ? { expiryObservation } : {}),
     ...(health.success ? { policyReconciler: health.data } : {}),
   };
 }

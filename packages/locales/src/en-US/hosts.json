@@ -809,5 +809,9 @@
     "guardCommandMissing": "Press Update to download and verify this release and prepare the guard install command, then run that command on the host.",
     "disabledUnknown": "reason not reported",
     "guardCommandUnavailable": "Resolve the update blocker above before requesting the guard install command."
+  },
+  "expiryObservation": {
+    "checking": "Checking expiry status…",
+    "unavailable": "Expiry status unavailable"
   }
 }

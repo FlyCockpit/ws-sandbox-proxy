@@ -6,7 +6,7 @@ import { VM_SIZE_LIMITS } from "@wssp/api/sandbox/contracts";
  * helpers only decide what to show and which controls to offer.
  */
 
-import { HOST_HEARTBEAT_STALE_AFTER_MS } from "@wssp/config/host-status";
+import { HOST_HEARTBEAT_STALE_AFTER_MS, STORAGE_HEALTH_STALE_MS } from "@wssp/config/host-status";
 
 export { HOST_HEARTBEAT_STALE_AFTER_MS };
 
@@ -81,6 +81,41 @@ export function hostConnectionState(host: HostConnectionFields, now: number): Ho
 }
 
 /**
+ * Earliest moment an in-flight "checking" expiry observation expires locally
+ * into "unavailable", or null when none is checking. Scheduled independently
+ * of `nextHostStateChangeAt` against advancing wall time so an offline-frozen
+ * heartbeat or storage deadline can never mask expiry observation aging.
+ */
+export function nextExpiryObservationChangeAt(
+  observation: { state: "checking" | "unavailable"; since: string } | null | undefined,
+  now: number,
+): number | null {
+  if (observation?.state !== "checking") return null;
+  const since = toMs(observation.since);
+  if (since === null) return null;
+  const at = since + STORAGE_HEALTH_STALE_MS;
+  return at > now ? at : null;
+}
+
+/**
+ * Earliest moment any host's in-flight "checking" expiry observation expires
+ * locally into "unavailable", or null.
+ */
+export function nextHostsExpiryObservationChangeAt(
+  hosts: readonly {
+    expiryObservation?: { state: "checking" | "unavailable"; since: string } | null;
+  }[],
+  now: number,
+): number | null {
+  let next: number | null = null;
+  for (const host of hosts) {
+    const obsAt = nextExpiryObservationChangeAt(host.expiryObservation, now);
+    if (obsAt !== null && (next === null || obsAt < next)) next = obsAt;
+  }
+  return next;
+}
+
+/**
  * The earliest moment a host's display state changes on its own (a ready
  * host turns stale; a reconnecting or quarantined one turns offline), or
  * null. The page re-renders then even when no refetch arrives (a server
@@ -88,14 +123,16 @@ export function hostConnectionState(host: HostConnectionFields, now: number): Ho
  * keep showing ready, reconnecting or quarantined.
  */
 export function nextHostStateChangeAt(
-  hosts: readonly (HostConnectionFields & { storagePools?: readonly { reportedAt: string }[] })[],
+  hosts: readonly (HostConnectionFields & {
+    storagePools?: readonly { reportedAt: string }[];
+  })[],
   now: number,
 ): number | null {
   let next: number | null = null;
   for (const host of hosts) {
     for (const pool of host.storagePools ?? []) {
       const report = toMs(pool.reportedAt);
-      const at = report === null ? null : report + STORAGE_REPORT_STALE_MS + 1;
+      const at = report === null ? null : report + STORAGE_HEALTH_STALE_MS + 1;
       if (at !== null && at > now && (next === null || at < next)) next = at;
     }
     const state = hostConnectionState(host, now);
@@ -313,20 +350,37 @@ export function hostCommands(serverUrl: string, host?: { id: string; slug: strin
   };
 }
 
-// Mirrors the server's storage observation validity window, independently of heartbeat freshness.
-const STORAGE_REPORT_STALE_MS = 15_000;
 type HostSummary = Awaited<
   ReturnType<AppRouterClient["sandboxHosts"]["listHosts"]>
 >["items"][number];
 export type StorageSummary = HostSummary["storagePools"][number];
+export type HostExpiryObservationView = NonNullable<HostSummary["expiryObservation"]>;
 
 export function storageDisplayState(
   pool: StorageSummary,
   now: number,
 ): "healthy" | "unavailable" | "stale" {
   const at = toMs(pool.reportedAt);
-  if (at === null || at > now || now - at > STORAGE_REPORT_STALE_MS) return "stale";
+  if (at === null || at > now || now - at > STORAGE_HEALTH_STALE_MS) return "stale";
   return pool.health;
+}
+
+/**
+ * Display state for a host's connected expiry observation. Derived from the
+ * shared 15 s evidence-freshness limit (`STORAGE_HEALTH_STALE_MS`): an
+ * in-flight "checking" state past that bound degrades to "unavailable".
+ */
+export function hostExpiryObservationDisplayState(
+  observation: HostExpiryObservationView | null | undefined,
+  now: number,
+): "checking" | "unavailable" | null {
+  if (!observation) return null;
+  if (observation.state === "unavailable") return "unavailable";
+  const since = toMs(observation.since);
+  if (since === null || since > now || now - since >= STORAGE_HEALTH_STALE_MS) {
+    return "unavailable";
+  }
+  return "checking";
 }
 
 /**

@@ -13,10 +13,12 @@ import { SkeletonList } from "@/components/skeleton-list";
 import { TerminalPanel } from "@/components/terminal-panel";
 import { useAuthSession } from "@/hooks/use-auth-session";
 import { useHostUpdateOverview } from "@/hooks/use-host-update-overview";
+import { useRerenderAt } from "@/hooks/use-rerender-at";
 import { useSensitiveAccessUnavailable } from "@/hooks/use-sensitive-access-unavailable";
 import { useStatusClock } from "@/hooks/use-status-clock";
 import { useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
 import { formatDateTime } from "@/lib/format-date-time";
+import { nextHostStateChangeAt, nextHostsExpiryObservationChangeAt } from "@/lib/host-status";
 import { formatLeaseDuration, isUnlimitedLeaseEnd } from "@/lib/lease-duration";
 import { isQueryAccessError } from "@/lib/query-access-error";
 import { orpc } from "@/utils/orpc";
@@ -40,6 +42,9 @@ export function HostDetailPage({ hostId, lang }: { hostId: string; lang: string 
   useTwoFactorRedirectOnError(lang, [host.error]);
   const updates = useHostUpdateOverview();
   const now = useStatusClock(host.dataUpdatedAt);
+  const observationNow = Date.now();
+  useRerenderAt(nextHostStateChangeAt(host.data ? [host.data] : [], now));
+  useRerenderAt(nextHostsExpiryObservationChangeAt(host.data ? [host.data] : [], observationNow));
   if (host.isPending) return <SkeletonList count={3} />;
   if ((host.isError && isQueryAccessError(host.error)) || !host.data)
     return (
@@ -85,6 +90,7 @@ export function HostDetailPage({ hostId, lang }: { hostId: string; lang: string 
           }
           lang={lang}
           now={now}
+          observationNow={observationNow}
           locale={lang}
           overviewExtra={
             host.data.lease ? (

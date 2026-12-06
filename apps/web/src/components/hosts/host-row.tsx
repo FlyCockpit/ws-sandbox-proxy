@@ -11,6 +11,7 @@ import {
   type HostConnectionState,
   hostConnectionState,
   hostDrainBadge,
+  hostExpiryObservationDisplayState,
   toMs,
 } from "@/lib/host-status";
 import type { HostUpdateView } from "@/lib/host-update";
@@ -61,12 +62,14 @@ export function Pill({
 export function HostRow({
   host,
   now,
+  observationNow = now,
   lang,
   locale,
   updateView,
 }: {
   host: HostItem;
   now: number;
+  observationNow?: number;
   lang: string;
   locale: string;
   updateView?: HostUpdateView;
@@ -74,6 +77,10 @@ export function HostRow({
   const { t } = useTranslation("hosts");
   const state = hostConnectionState(host, now);
   const drainBadge = hostDrainBadge(host);
+  const expiryObservation = hostExpiryObservationDisplayState(
+    host.expiryObservation,
+    observationNow,
+  );
   const beat = toMs(host.lastHeartbeatAt);
   return (
     <li data-host-id={host.id} data-state={state} className="min-w-0">
@@ -101,6 +108,18 @@ export function HostRow({
                 data-host-drain={drainBadge}
               >
                 {t(`drain.${drainBadge}`)}
+              </Pill>
+            ) : null}
+            {expiryObservation ? (
+              <Pill
+                tone={
+                  expiryObservation === "checking"
+                    ? "border-border bg-muted text-muted-foreground"
+                    : "border-destructive/40 bg-destructive/10 text-destructive"
+                }
+                data-host-expiry-observation={expiryObservation}
+              >
+                {t(`expiryObservation.${expiryObservation}`)}
               </Pill>
             ) : null}
           </div>

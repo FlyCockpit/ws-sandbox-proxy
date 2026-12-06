@@ -2,6 +2,13 @@
 
 All notable changes will be documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- Connected expiry observations now hold storage health polls while in flight and derive their observation deadline from the 15-second storage evidence-freshness limit instead of timing out at 4 seconds, allowing slow hosts to report fresh expiry evidence without backing off forever while never reporting stale or partial evidence as fresh.
+- Hosts and sandboxes now show a checking state rather than unavailable while a connected expiry observation is in flight within the 15-second freshness limit.
+
 ## 1.1.0 - 2026-12-06
 
 ### Security

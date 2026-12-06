@@ -93,6 +93,9 @@ pub struct DaemonCapabilities {
     pub pending_receipts: bool,
     /// Required support for per-entry connected expiry results.
     pub expiry_status_results: bool,
+    /// Optional in-flight expiry observation status frames (`sandbox.expiry_observation`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expiry_observation_status: bool,
     /// Required observation ordering for connected expiry results.
     pub observation_fence: bool,
     /// Required support for retiring unknown commands on host proof.
@@ -167,6 +170,7 @@ impl Default for DaemonCapabilities {
             terminal_resume: None,
             pending_receipts: true,
             expiry_status_results: true,
+            expiry_observation_status: false,
             observation_fence: true,
             command_retire: true,
             guest_sudo: false,
@@ -201,6 +205,9 @@ pub struct NegotiatedCapabilities {
     pub pending_receipts: bool,
     /// Required support for per-entry connected expiry results.
     pub expiry_status_results: bool,
+    /// Optional in-flight expiry observation status frames (`sandbox.expiry_observation`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expiry_observation_status: bool,
     /// Required observation ordering for connected expiry results.
     pub observation_fence: bool,
     /// Required support for retiring unknown commands on host proof.

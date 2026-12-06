@@ -455,25 +455,26 @@ impl Evidence {
 #[derive(Debug, Default)]
 pub(super) struct ObservationBackoff {
     failures: u32,
-    retry_at: Option<Instant>,
+    retry_at_ms: Option<u64>,
 }
 
 pub(super) const OBSERVATION_RETRY_MIN: Duration = Duration::from_secs(1);
 pub(super) const OBSERVATION_RETRY_MAX: Duration = Duration::from_secs(30);
 
 impl ObservationBackoff {
-    /// Whether an observation may start at `now`.
-    pub(super) fn ready(&self, now: Instant) -> bool {
-        self.retry_at.is_none_or(|at| now >= at)
+    /// Whether an observation may start at `now_ms`.
+    pub(super) fn ready(&self, now_ms: u64) -> bool {
+        self.retry_at_ms.is_none_or(|at| now_ms >= at)
     }
 
-    /// The observation started before `now` failed.
-    pub(super) fn failed(&mut self, now: Instant) {
+    /// The observation started before `now_ms` failed.
+    pub(super) fn failed(&mut self, now_ms: u64) {
         self.failures = self.failures.saturating_add(1);
         let delay = OBSERVATION_RETRY_MIN
             .saturating_mul(1u32 << self.failures.saturating_sub(1).min(5))
             .min(OBSERVATION_RETRY_MAX);
-        self.retry_at = Some(now + delay);
+        let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self.retry_at_ms = Some(now_ms.saturating_add(delay_ms));
     }
 
     /// An observation succeeded: the next one is not delayed.
@@ -1012,20 +1013,19 @@ mod tests {
     /// up to a cap, and a success clears the delay.
     #[test]
     fn failed_observations_are_paced_with_a_bounded_backoff() {
-        let start = Instant::now();
+        let start = 1_000_000u64;
         let mut backoff = ObservationBackoff::default();
         assert!(backoff.ready(start));
         backoff.failed(start);
         assert!(!backoff.ready(start));
-        assert!(backoff.ready(start + OBSERVATION_RETRY_MIN));
+        assert!(backoff.ready(start + OBSERVATION_RETRY_MIN.as_millis() as u64));
         let mut delays = Vec::new();
         for _ in 0..8 {
             backoff.failed(start);
-            let delay = (1..=60)
-                .map(Duration::from_secs)
-                .find(|d| backoff.ready(start + *d))
+            let delay = (1..=60u64)
+                .find(|secs| backoff.ready(start + secs * 1_000))
                 .unwrap();
-            delays.push(delay.as_secs());
+            delays.push(delay);
         }
         assert_eq!(delays, [2, 4, 8, 16, 30, 30, 30, 30]);
         backoff.succeeded();

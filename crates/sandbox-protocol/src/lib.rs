@@ -139,9 +139,10 @@ pub use lease::{
 mod inventory;
 pub use inventory::{
     CensusEntryOutcome, CensusEntryResult, EXPIRY_FAILURE_REASON_MAX_BYTES, ExpiryFailure,
-    INVENTORY_MAX_PAGES, INVENTORY_PAGE_MAX_ENTRIES, InventoryEntry, InventoryLease,
-    RootObservation, RootState, census_results_match, sanitize_expiry_reason,
-    valid_inventory_entries, valid_inventory_page, valid_inventory_sandbox_id,
+    ExpiryObservationState, INVENTORY_MAX_PAGES, INVENTORY_PAGE_MAX_ENTRIES, InventoryEntry,
+    InventoryLease, RootObservation, RootState, census_results_match, sanitize_expiry_reason,
+    valid_expiry_observation, valid_inventory_entries, valid_inventory_page,
+    valid_inventory_sandbox_id,
 };
 
 pub mod results;

@@ -1729,9 +1729,15 @@ impl RelaySupervisor {
         }
         let (observation_tx, observation_rx) = mpsc::sync_channel::<Control>(QUEUE_CAP);
         // Image inventory and live probes must never block cancel/stdin/control IO.
+        // In unwinding builds (debug/test), catch panics so the observation
+        // worker stays alive after unwinding a task's drop guard; release
+        // builds use `panic = "abort"`, which exits the daemon immediately and
+        // closes the relay session so no hold can outlive a broken process.
         workers.push(thread::spawn(move || {
             while let Ok(work) = observation_rx.recv() {
-                work();
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
+                    tracing::error!("host observation worker panicked; keeping worker alive");
+                }
             }
         }));
         // Storage health must progress even while inventory waits on DNS policy IO.
@@ -2362,7 +2368,12 @@ impl RelaySupervisor {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("observations closed"))?
             .try_send(Box::new(work))
-            .map_err(|_| anyhow::anyhow!("host observation queue full or closed"))
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => anyhow::anyhow!("host observation queue full"),
+                mpsc::TrySendError::Disconnected(_) => {
+                    anyhow::anyhow!("host observation worker disconnected")
+                }
+            })
     }
     /// Best-effort, bounded, idempotent start observations (4a): at most one
     /// per accepted command attempt, host clock only, no nonce, no ACK.

@@ -100,6 +100,8 @@ vi.mock("./sandbox-relay/session-manager.js", () => ({
     connectAudit: { drain: relay.drainConnectAudit },
     verifyHostImage: vi.fn(),
     probeSandbox: vi.fn(),
+    readHostExpiryObservation: vi.fn(),
+    readSandboxExpiryObservation: vi.fn(),
   },
 }));
 const listeners = new Map<string, (...args: unknown[]) => void>();

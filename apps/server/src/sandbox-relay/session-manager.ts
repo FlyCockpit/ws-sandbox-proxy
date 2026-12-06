@@ -12,6 +12,7 @@ import {
   buildCommandRunOperationDispatchMessage,
   commandRunDispatchBuildInputFromOutboxPayload,
 } from "@wssp/api/sandbox/dispatch-control-envelope";
+import type { LiveHostExpiryObservation } from "@wssp/api/sandbox/host-expiry-observation";
 import {
   HostImageMissing,
   HostImageRejected,
@@ -371,6 +372,10 @@ type SessionState = {
   observationFence?: ObservationFence;
   /** Last accepted `sandbox.expiry_status` batch (strictly increasing). */
   expiryStatusBatch?: number;
+  /** Hello `expiryObservationStatus` capability; absent refuses `sandbox.expiry_observation`. */
+  expiryObservationCapable?: boolean;
+  /** Live connected expiry observation reported by this host (in-memory only). */
+  expiryObservation?: LiveHostExpiryObservation;
   /** D11: re-runs settlement of `pendingReceipts` holds while the session
    * stays open, so a hold expires without a reconnect. */
   pendingReceiptSweep?: ReturnType<typeof setInterval>;
@@ -2786,6 +2791,21 @@ export class SandboxRelaySessionManager {
         case "allocation.attest.result":
           await session.allocationAttestation?.accept(message);
           return;
+        case "sandbox.expiry_observation": {
+          if (!session.expiryObservationCapable)
+            throw new Error("unnegotiated expiry observation status");
+          if (!session.reconciled) return;
+          if (message.state === "idle") {
+            session.expiryObservation = undefined;
+          } else {
+            session.expiryObservation = {
+              state: message.state,
+              startedAt: now.getTime(),
+              sandboxIds: message.sandboxIds ?? [],
+            };
+          }
+          return;
+        }
         case "sandbox.expiry_status": {
           // Every connected expiry report is judged as one ordered batch.
           if (message.batch === undefined) throw new Error("expiry status batch missing");
@@ -2802,6 +2822,7 @@ export class SandboxRelaySessionManager {
           }
           // Before reconciliation the census is the only evidence channel.
           if (!session.reconciled) return;
+          session.expiryObservation = undefined;
           // Evidence is re-offered by the host until it is judged here.
           // Non-expired evidence from an observation that may predate a
           // lifecycle result this session received is not judged.
@@ -3639,6 +3660,44 @@ export class SandboxRelaySessionManager {
     );
   }
 
+  /** Live in-flight expiry observation for a connected host (owner-scoped). */
+  readHostExpiryObservation(
+    hostId: string,
+    ownerId: string,
+  ): LiveHostExpiryObservation | undefined {
+    const socket = this.socketByHostId.get(hostId);
+    if (!socket || socket.readyState !== WS_READY_STATE_OPEN) return undefined;
+    const session = this.sessionsBySocket.get(socket);
+    if (
+      !session ||
+      session.updateOnly ||
+      !session.authorized() ||
+      session.identity.userId !== ownerId ||
+      !this.isCurrentRegistered(session, socket)
+    )
+      return undefined;
+    return session.expiryObservation;
+  }
+
+  /** Live in-flight expiry observation targeting a specific sandbox on `hostId`. */
+  readSandboxExpiryObservation(
+    hostId: string,
+    sandboxId: string,
+  ): LiveHostExpiryObservation | undefined {
+    const socket = this.socketByHostId.get(hostId);
+    if (!socket || socket.readyState !== WS_READY_STATE_OPEN) return undefined;
+    const session = this.sessionsBySocket.get(socket);
+    if (
+      !session ||
+      session.updateOnly ||
+      !session.authorized() ||
+      !this.isCurrentRegistered(session, socket) ||
+      !session.expiryObservation?.sandboxIds.includes(sandboxId)
+    )
+      return undefined;
+    return session.expiryObservation;
+  }
+
   /** Preview tunnels: the registered, reconciled session of `hostId` here. */
   tunnelLink(hostId: string): TunnelHostLink | null {
     const socket = this.socketByHostId.get(hostId);
@@ -4162,6 +4221,7 @@ export class SandboxRelaySessionManager {
     );
     session.outputChunkBytes = outputChunkBytes;
     session.quiesceCapable = full.daemon.capabilities.quiesce === true;
+    session.expiryObservationCapable = full.daemon.capabilities.expiryObservationStatus === true;
     // WP7: set with registration (no await between), so neither a server
     // restart nor a reconnect during a quiesce can dispatch a new command.
     session.quiescing = full.quiescing === true;

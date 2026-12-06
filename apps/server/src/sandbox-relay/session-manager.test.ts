@@ -4092,6 +4092,151 @@ describe("D3b command-output throughput", () => {
     await manager.drain(host);
     expect(host.closes.length).toBe(1);
   });
+  it("tracks negotiated expiry observation status without starving other hosts", async () => {
+    // Unnegotiated peer: offering no expiryObservationStatus rejects the frame.
+    const legacy = await registered(false, true);
+    const legacyHelloOk = legacy.sends
+      .map((text) => JSON.parse(text))
+      .find((f) => f.type === "hello.ok");
+    expect(legacyHelloOk.capabilities).not.toHaveProperty("expiryObservationStatus");
+    manager.handleTextFrame(
+      legacy,
+      JSON.stringify({
+        type: "sandbox.expiry_observation",
+        state: "checking",
+        sandboxIds: ["sbx-1"],
+      }),
+    );
+    await manager.drain(legacy);
+    expect(legacy.closes.length).toBe(1);
+
+    // Register slow host-1 with expiryObservationStatus enabled.
+    const slowHost = await registered(false, true, { expiryObservationStatus: true });
+    const slowHelloOk = slowHost.sends
+      .map((text) => JSON.parse(text))
+      .find((f) => f.type === "hello.ok");
+    expect(slowHelloOk.capabilities.expiryObservationStatus).toBe(true);
+
+    // Register fast sibling host-2 on the same manager (different host record).
+    store.hosts.set("host-2", {
+      ...store.hosts.get("host-1")!,
+      id: "host-2",
+      slug: "host-2",
+    });
+    const fastHost = new FakeSocket();
+    manager.acceptAuthenticatedSocket({
+      socket: fastHost,
+      identity: { ...testIdentity, hostId: "host-2", tokenId: "token-2" },
+    });
+    manager.handleTextFrame(
+      fastHost,
+      helloFrame("host-2", "1.0", true, false, { expiryObservationStatus: true }),
+    );
+    await manager.drain(fastHost);
+    const fastKey = fastHost.sends
+      .map((text) => JSON.parse(text))
+      .find((frame) => frame.type === "journal.key.install");
+    manager.handleTextFrame(
+      fastHost,
+      JSON.stringify({
+        type: "journal.key.ack",
+        connectionEpoch: fastKey.connectionEpoch,
+        keyVersion: fastKey.keyVersion,
+        keyId: fastKey.keyId,
+      }),
+    );
+    manager.handleTextFrame(
+      fastHost,
+      JSON.stringify({ type: "sandbox.inventory", page: 0, complete: true, entries: [] }),
+    );
+    manager.handleTextFrame(fastHost, JSON.stringify({ type: "reconcile.complete" }));
+    await manager.drain(fastHost);
+    expect(fastHost.closes).toEqual([]);
+
+    // Slow host-1 enters "checking" for sbx-1; fast host-2 stays completely unaffected.
+    manager.handleTextFrame(
+      slowHost,
+      JSON.stringify({
+        type: "sandbox.expiry_observation",
+        state: "checking",
+        sandboxIds: ["sbx-1"],
+      }),
+    );
+    await manager.drain(slowHost);
+    expect(manager.readHostExpiryObservation("host-1", "user-1")).toMatchObject({
+      state: "checking",
+      sandboxIds: ["sbx-1"],
+    });
+    expect(manager.readSandboxExpiryObservation("host-1", "sbx-1")).toMatchObject({
+      state: "checking",
+    });
+    expect(manager.readSandboxExpiryObservation("host-1", "sbx-other")).toBeUndefined();
+    expect(manager.readHostExpiryObservation("host-2", "user-1")).toBeUndefined();
+
+    // Fast host-2 sends its own checking -> idle and heartbeat while host-1 is slow.
+    fastHost.sends = [];
+    manager.handleTextFrame(fastHost, JSON.stringify({ type: "heartbeat", id: "hb-fast" }));
+    await manager.drain(fastHost);
+    expect(fastHost.sends.map((t) => JSON.parse(t)).some((f) => f.type === "heartbeat.pong")).toBe(
+      true,
+    );
+    expect(manager.readHostExpiryObservation("host-1", "user-1")?.state).toBe("checking");
+
+    // Slow host-1 transitions to unavailable on timeout, then clears on idle.
+    manager.handleTextFrame(
+      slowHost,
+      JSON.stringify({
+        type: "sandbox.expiry_observation",
+        state: "unavailable",
+        sandboxIds: ["sbx-1"],
+      }),
+    );
+    await manager.drain(slowHost);
+    expect(manager.readHostExpiryObservation("host-1", "user-1")?.state).toBe("unavailable");
+    expect(manager.readSandboxExpiryObservation("host-1", "sbx-1")?.state).toBe("unavailable");
+
+    manager.handleTextFrame(
+      slowHost,
+      JSON.stringify({ type: "sandbox.expiry_observation", state: "idle" }),
+    );
+    await manager.drain(slowHost);
+    expect(manager.readHostExpiryObservation("host-1", "user-1")).toBeUndefined();
+    expect(manager.readSandboxExpiryObservation("host-1", "sbx-1")).toBeUndefined();
+
+    // Queue delay behind earlier socket work must NOT refresh checking's timestamp:
+    // startedAt stays pinned to the frame's ingress timestamp (`now`).
+    const entered = gate();
+    const resume = gate();
+    const defaultTx = db.$transaction.getMockImplementation()!;
+    db.$transaction.mockImplementationOnce((async (...args: Parameters<typeof defaultTx>) => {
+      entered.resolve();
+      await resume.promise;
+      return defaultTx(...args);
+    }) as typeof defaultTx);
+    const ingressAt = new Date(1_700_000_000_000);
+    manager.handleTextFrame(
+      slowHost,
+      JSON.stringify({ type: "heartbeat", id: "hb-blocking" }),
+      ingressAt,
+    );
+    await entered.promise;
+    manager.handleTextFrame(
+      slowHost,
+      JSON.stringify({
+        type: "sandbox.expiry_observation",
+        state: "checking",
+        sandboxIds: ["sbx-1"],
+      }),
+      ingressAt,
+    );
+    resume.resolve();
+    await manager.drain(slowHost);
+    expect(manager.readHostExpiryObservation("host-1", "user-1")).toEqual({
+      state: "checking",
+      startedAt: ingressAt.getTime(),
+      sandboxIds: ["sbx-1"],
+    });
+  });
   it.each([
     [65536, 65536, 65536],
     [16384, 16384, 16384],

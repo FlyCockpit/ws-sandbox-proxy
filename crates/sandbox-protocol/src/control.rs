@@ -452,6 +452,16 @@ daemon_control! {
         )]
         observation: Option<u64>,
     },
+    /// Negotiated (`expiryObservationStatus`): reports when a connected expiry
+    /// observation is in flight (`checking`), failed/timed out (`unavailable`),
+    /// or finished with no entries (`idle`). Telemetry only; never concludes
+    /// lifecycle or storage evidence.
+    #[serde(rename = "sandbox.expiry_observation")]
+    SandboxExpiryObservation {
+        state: crate::ExpiryObservationState,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sandbox_ids: Vec<String>,
+    },
     #[serde(rename = "file.chunk.ack")]
     FileChunkAck {
         operation_id: String,
@@ -2114,6 +2124,11 @@ fn validate_daemon_receipt(message: &DaemonControlMessage) -> Result<(), Control
             || observation.is_some_and(|o| o == 0 || o > MAX_SAFE_INTEGER)
             // An observation numbers batches; it never stands alone.
             || (observation.is_some() && batch.is_none()))
+    {
+        return Err(ControlError::InvalidInventory);
+    }
+    if let DaemonControlMessage::SandboxExpiryObservation { state, sandbox_ids } = message
+        && !crate::valid_expiry_observation(*state, sandbox_ids)
     {
         return Err(ControlError::InvalidInventory);
     }

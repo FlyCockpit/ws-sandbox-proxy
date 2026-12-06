@@ -72,11 +72,13 @@ import {
   hostDeleteBlocker,
   hostDrainBadge,
   hostEgressBlocker,
+  hostExpiryObservationDisplayState,
   hostForgettable,
   hostForgetUnsafeSandboxes,
   hostGuardState,
   hostMutationProblem,
   nextHostStateChangeAt,
+  nextHostsExpiryObservationChangeAt,
   OPEN_EGRESS_FOR_OTHERS_COMMAND,
   type StorageSummary,
   storageDisplayState,
@@ -139,7 +141,9 @@ export function HostsPage({ lang }: { lang: string }) {
   const updates = useHostUpdateOverview();
   const hosts = query.data?.pages.flatMap((page) => page.items);
   const now = useStatusClock(query.dataUpdatedAt);
+  const observationNow = Date.now();
   useRerenderAt(nextHostStateChangeAt(hosts ?? [], now));
+  useRerenderAt(nextHostsExpiryObservationChangeAt(hosts ?? [], observationNow));
 
   return (
     <div className="flex min-w-0 flex-col gap-6">
@@ -205,6 +209,7 @@ export function HostsPage({ lang }: { lang: string }) {
                       : updates.data?.hosts.find((view) => view.hostId === host.id)
                   }
                   now={now}
+                  observationNow={observationNow}
                   lang={lang}
                   locale={i18n.language}
                 />
@@ -225,6 +230,7 @@ export function HostsPage({ lang }: { lang: string }) {
 export function HostCard({
   host,
   now,
+  observationNow = now,
   lang,
   locale,
   overviewExtra,
@@ -232,6 +238,7 @@ export function HostCard({
 }: {
   host: HostItem;
   now: number;
+  observationNow?: number;
   lang: string;
   locale: string;
   /** Rendered at the end of the Overview section (host detail: the lifetime ceiling). */
@@ -369,6 +376,24 @@ export function HostCard({
                   {t("hosts:egress.guard.badge")}
                 </Pill>
               ) : null}
+              {(() => {
+                const expiryObservation = hostExpiryObservationDisplayState(
+                  host.expiryObservation,
+                  observationNow,
+                );
+                return expiryObservation ? (
+                  <Pill
+                    tone={
+                      expiryObservation === "checking"
+                        ? "border-border bg-muted text-muted-foreground"
+                        : "border-destructive/40 bg-destructive/10 text-destructive"
+                    }
+                    data-host-expiry-observation={expiryObservation}
+                  >
+                    {t(`hosts:expiryObservation.${expiryObservation}`)}
+                  </Pill>
+                ) : null;
+              })()}
             </div>
           </div>
           {locked ? (

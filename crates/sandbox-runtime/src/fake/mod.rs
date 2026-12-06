@@ -1312,6 +1312,7 @@ pub struct FakeRuntime {
     lifecycle_hook: LifecycleHook,
     inventory_hook: LifecycleHook,
     query_hook: LifecycleHook,
+    storage_observe_hook: LifecycleHook,
     guest_io_hook: GuestIoHook,
     cancelled: Option<std::sync::Arc<crate::RuntimePermit>>,
     ptys: crate::pty::PtyRegistry,
@@ -1380,6 +1381,7 @@ impl Default for FakeRuntime {
             lifecycle_hook: LifecycleHook::default(),
             inventory_hook: LifecycleHook::default(),
             query_hook: LifecycleHook::default(),
+            storage_observe_hook: LifecycleHook::default(),
             guest_io_hook: GuestIoHook::default(),
             cancelled: None,
             ptys: Default::default(),
@@ -1649,6 +1651,14 @@ impl FakeRuntime {
         hook: impl Fn(&str) -> Result<(), RuntimeError> + Send + Sync + 'static,
     ) -> Self {
         self.query_hook = LifecycleHook(Some(std::sync::Arc::new(hook)));
+        self
+    }
+    /// Barrier seam for slow or failing storage pool observations; never used by Incus.
+    pub fn with_storage_observe_hook(
+        mut self,
+        hook: impl Fn(&str) -> Result<(), RuntimeError> + Send + Sync + 'static,
+    ) -> Self {
+        self.storage_observe_hook = LifecycleHook(Some(std::sync::Arc::new(hook)));
         self
     }
     /// Barrier seam for a slow or failing host inventory; never used by Incus.

@@ -1,3 +1,4 @@
+import { STORAGE_HEALTH_STALE_MS } from "@wssp/config/host-status";
 import prisma, {
   type OperationState,
   type Prisma,
@@ -499,7 +500,7 @@ async function releaseLiveResources(
 
 /** Health is independent of heartbeat and frozen capacity. All readers below
  * run after H; every report/counter writer uses that same H. */
-export const STORAGE_HEALTH_STALE_MS = 15_000;
+export { STORAGE_HEALTH_STALE_MS };
 export async function selectStoragePool(
   tx: Prisma.TransactionClient,
   hostId: string,

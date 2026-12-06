@@ -382,6 +382,7 @@ fn daemon_capabilities(
         pending_receipts: true,
         // WP2 section 9, with its observation fence (see the constant).
         expiry_status_results: true,
+        expiry_observation_status: true,
         observation_fence: true,
         // UNKNOWN `command.run` receipts retire on per-command proof.
         command_retire: true,
@@ -1486,6 +1487,39 @@ fn expiry_observation_timeout() -> Duration {
         return timeout;
     }
     super::test_timing::EXPIRY_OBSERVATION_TIMEOUT
+}
+
+fn effective_expiry_observation_timeout(remaining_freshness: Option<Duration>) -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(widened) = super::test_timing::installed_runtime_test_timing()
+        .and_then(|timing| timing.expiry_observation)
+    {
+        return widened;
+    }
+    let limit = expiry_observation_timeout();
+    remaining_freshness.map_or(limit, |remaining| remaining.min(limit))
+}
+
+fn expiry_observation_permit(
+    timeout: Duration,
+    clock: &Arc<super::clock::LeaseClock>,
+) -> sandbox_runtime::RuntimePermit {
+    let clock = clock.clone();
+    sandbox_runtime::RuntimePermit::with_timeout_clock(timeout, move || clock.now_ms().ok())
+}
+
+fn write_expiry_observation_state(
+    socket: &mut super::relay_stream::RelaySocket,
+    enabled: bool,
+    state: sandbox_protocol::ExpiryObservationState,
+    sandbox_ids: Vec<String>,
+) -> Result<()> {
+    if !enabled {
+        return Ok(());
+    }
+    let frame = DaemonControlMessage::SandboxExpiryObservation { state, sandbox_ids };
+    socket.write(Message::Text(super::plain_frame(&frame)?.into()))?;
+    Ok(())
 }
 
 pub(super) fn server_silence_deadline(heartbeat: Duration) -> Duration {
@@ -2654,8 +2688,9 @@ fn relay_session_loop(
     let mut raise_requests = std::collections::VecDeque::new();
     // §2.5 guard lease and storage health: renewed on the session's own
     // cadence, by reconciliation's readers and by this loop (`host_reports`).
+    let reports_clock = report_clock();
     deferred.install_reports(super::host_reports::HostReports::new(
-        report_clock(),
+        reports_clock.clone(),
         options.host_id.clone(),
         u32::try_from(live_admission.held())?,
         relay.egress().cloned(),
@@ -2670,13 +2705,49 @@ fn relay_session_loop(
     let mut last_heartbeat = Instant::now();
     let mut heartbeat_sequence = 0u64;
     let mut expiry_reported = super::evidence::ExpiryReported::new();
+    let mut expiry_observation_status = false;
     /// A failed observation is retried after bounded backoff.
     enum ExpiryObservation {
-        Offer(Option<super::reconcile::ExpiryOffer>),
+        Offer {
+            attempt_id: u64,
+            result: std::result::Result<super::reconcile::ExpiryOffer, String>,
+        },
+    }
+    struct ExpiryAttemptGuard {
+        attempt_id: u64,
+        tx: mpsc::SyncSender<ExpiryObservation>,
+        sent: bool,
+    }
+    impl ExpiryAttemptGuard {
+        fn send(mut self, result: std::result::Result<super::reconcile::ExpiryOffer, String>) {
+            self.sent = true;
+            let _ = self.tx.try_send(ExpiryObservation::Offer {
+                attempt_id: self.attempt_id,
+                result,
+            });
+        }
+    }
+    impl Drop for ExpiryAttemptGuard {
+        fn drop(&mut self) {
+            if !self.sent {
+                let _ = self.tx.try_send(ExpiryObservation::Offer {
+                    attempt_id: self.attempt_id,
+                    result: Err("expiry observation worker aborted".to_owned()),
+                });
+            }
+        }
+    }
+    struct InFlightExpiry {
+        attempt_id: u64,
+        started_ms: u64,
+        budget_ms: u64,
+        permit: Arc<sandbox_runtime::RuntimePermit>,
+        sandbox_ids: Vec<String>,
     }
     let mut root_retirements = super::reconcile::RootRetirements::new();
-    let (expiry_tx, expiry_rx) = mpsc::sync_channel::<ExpiryObservation>(1);
-    let mut expiry_observing = false;
+    let (expiry_tx, expiry_rx) = mpsc::sync_channel::<ExpiryObservation>(4);
+    let mut next_expiry_attempt = 0u64;
+    let mut expiry_observing: Option<InFlightExpiry> = None;
     // A failed observation delays the next one.
     let mut expiry_backoff = super::evidence::ObservationBackoff::default();
     let heartbeat = session_heartbeat(if options.heartbeat.is_zero() {
@@ -2906,9 +2977,11 @@ fn relay_session_loop(
             return Err(anyhow::anyhow!("node daemon shutting down").context(CleanShutdown));
         }
         // Host reports with a server-side TTL (egress lease, storage health).
-        // Older census proofs are discarded below when their sequence is stale.
+        // Complete any in-flight storage poll now, but defer starting the next
+        // poll until after pending connected expiry work has had a turn to hold
+        // storage (preventing slow storage polls from starving expiry).
         if let Some(reports) = deferred.reports() {
-            reports.tick(socket)?;
+            reports.tick_egress_and_completions(socket)?;
             if let Some(health) = reports.take_health() {
                 live_admission.update_health(&health);
             }
@@ -2994,61 +3067,146 @@ fn relay_session_loop(
         let storage_sequence = deferred
             .reports()
             .map_or(0, |reports| reports.storage_sequence());
-        match expiry_rx.try_recv() {
-            Ok(ExpiryObservation::Offer(offer)) => {
-                expiry_observing = false;
-                if offer.is_some() {
-                    expiry_backoff.succeeded();
-                } else {
-                    expiry_backoff.failed(Instant::now());
-                }
-                // As above, an overtaken observation is retried, never sent.
-                if let Some(offer) = offer.filter(|offer| {
-                    !offer.entries.iter().any(|entry| {
+        let storage_expired = deferred
+            .reports()
+            .map_or(Ok(false), |reports| reports.storage_expired())?;
+        while let Ok(ExpiryObservation::Offer { attempt_id, result }) = expiry_rx.try_recv() {
+            if expiry_observing
+                .as_ref()
+                .is_none_or(|flight| flight.attempt_id != attempt_id)
+            {
+                tracing::debug!(attempt_id, "ignoring late expiry observation result");
+                continue;
+            }
+            let in_flight = expiry_observing.take().expect("checked above");
+            let now_ms = reports_clock.now_ms()?;
+            let sandbox_ids = in_flight.sandbox_ids;
+            match result {
+                Ok(offer) => {
+                    let overtaken = offer.entries.iter().any(|entry| {
                         entry
                             .root
                             .as_ref()
                             .is_some_and(|root| root.observation_sequence < storage_sequence)
-                    })
-                }) {
-                    let offered: std::collections::BTreeSet<&str> = offer
-                        .entries
-                        .iter()
-                        .map(|entry| entry.sandbox_id.as_str())
-                        .collect();
-                    // A changed arm with nothing to observe is reported as
-                    // is; a re-offer whose evidence is gone is obsolete. A
-                    // raced entry (its lease changed while observing) is
-                    // neither: the next observation retries it.
-                    for (id, change) in &offer.changes {
-                        if !offered.contains(id.as_str()) && !offer.raced.contains(id) {
-                            match change {
-                                Some(arm) => expiry_reported.insert(id.clone(), *arm),
-                                None => expiry_reported.remove(id),
-                            };
+                    });
+                    let elapsed_past_budget =
+                        now_ms.saturating_sub(in_flight.started_ms) >= in_flight.budget_ms;
+                    let stale = storage_expired || elapsed_past_budget;
+                    if overtaken {
+                        if let Some(reports) = deferred.reports() {
+                            reports.hold_storage(false);
                         }
-                    }
-                    let health = deferred.published_health();
-                    let evidence = deferred.evidence();
-                    root_retirements = offer.retirements;
-                    for id in &offer.reoffered {
-                        if !offered.contains(id.as_str()) && !offer.raced.contains(id) {
-                            evidence.forget(id);
+                        write_expiry_observation_state(
+                            socket,
+                            expiry_observation_status,
+                            sandbox_protocol::ExpiryObservationState::Idle,
+                            Vec::new(),
+                        )?;
+                    } else if stale {
+                        if let Some(reports) = deferred.reports() {
+                            reports.hold_storage(false);
                         }
-                    }
-                    for frame in evidence.offer(
-                        offer.entries,
-                        &offer.changes,
-                        &offer.bindings,
-                        storage_sequence,
-                        &health,
-                        Instant::now(),
-                    ) {
-                        socket.write(Message::Text(super::plain_frame(&frame)?.into()))?;
+                        expiry_backoff.failed(now_ms);
+                        tracing::warn!(
+                            "expiry status unavailable: observation exceeded freshness limit"
+                        );
+                        write_expiry_observation_state(
+                            socket,
+                            expiry_observation_status,
+                            sandbox_protocol::ExpiryObservationState::Unavailable,
+                            sandbox_ids,
+                        )?;
+                    } else {
+                        expiry_backoff.succeeded();
+                        let offered: std::collections::BTreeSet<&str> = offer
+                            .entries
+                            .iter()
+                            .map(|entry| entry.sandbox_id.as_str())
+                            .collect();
+                        // A changed arm with nothing to observe is reported as
+                        // is; a re-offer whose evidence is gone is obsolete. A
+                        // raced entry (its lease changed while observing) is
+                        // neither: the next observation retries it.
+                        for (id, change) in &offer.changes {
+                            if !offered.contains(id.as_str()) && !offer.raced.contains(id) {
+                                match change {
+                                    Some(arm) => expiry_reported.insert(id.clone(), *arm),
+                                    None => expiry_reported.remove(id),
+                                };
+                            }
+                        }
+                        let health = deferred.published_health();
+                        let evidence = deferred.evidence();
+                        root_retirements = offer.retirements;
+                        for id in &offer.reoffered {
+                            if !offered.contains(id.as_str()) && !offer.raced.contains(id) {
+                                evidence.forget(id);
+                            }
+                        }
+                        let frames = evidence.offer(
+                            offer.entries,
+                            &offer.changes,
+                            &offer.bindings,
+                            storage_sequence,
+                            &health,
+                            Instant::now(),
+                        );
+                        if frames.is_empty() {
+                            write_expiry_observation_state(
+                                socket,
+                                expiry_observation_status,
+                                sandbox_protocol::ExpiryObservationState::Idle,
+                                Vec::new(),
+                            )?;
+                        } else {
+                            for frame in frames {
+                                socket.write(Message::Text(super::plain_frame(&frame)?.into()))?;
+                            }
+                        }
+                        // Deliver evidence before releasing the storage hold so
+                        // no newer `inventory.update` can overtake it on the wire.
+                        socket.flush()?;
+                        if let Some(reports) = deferred.reports() {
+                            reports.hold_storage(false);
+                        }
                     }
                 }
+                Err(error) => {
+                    if let Some(reports) = deferred.reports() {
+                        reports.hold_storage(false);
+                    }
+                    expiry_backoff.failed(now_ms);
+                    tracing::warn!("expiry status unavailable: {error}");
+                    write_expiry_observation_state(
+                        socket,
+                        expiry_observation_status,
+                        sandbox_protocol::ExpiryObservationState::Unavailable,
+                        sandbox_ids,
+                    )?;
+                }
             }
-            Err(_) => {}
+        }
+        if let Some(flight) = &expiry_observing {
+            let now_ms = reports_clock.now_ms()?;
+            let elapsed_past_budget = now_ms.saturating_sub(flight.started_ms) >= flight.budget_ms;
+            if storage_expired || elapsed_past_budget || flight.permit.is_cancelled() {
+                let flight = expiry_observing.take().expect("checked above");
+                flight.permit.revoke();
+                if let Some(reports) = deferred.reports() {
+                    reports.hold_storage(false);
+                }
+                expiry_backoff.failed(now_ms);
+                tracing::warn!(
+                    attempt_id = flight.attempt_id,
+                    "expiry status unavailable: observation deadline elapsed while waiting for worker"
+                );
+                write_expiry_observation_state(
+                    socket,
+                    expiry_observation_status,
+                    sandbox_protocol::ExpiryObservationState::Unavailable,
+                    flight.sandbox_ids,
+                )?;
+            }
         }
         if deferred.evidence().overdue(Instant::now()) {
             return Err(
@@ -3109,6 +3267,7 @@ fn relay_session_loop(
         if observe_expiry {
             // WP2: evidence is offered until the server judged it converged;
             // one batch in flight at a time, retries paced by observations.
+            let now_ms = reports_clock.now_ms()?;
             let failures = expiry.failures();
             let completions = expiry.completions();
             let health = deferred.published_health();
@@ -3116,56 +3275,121 @@ fn relay_session_loop(
             // A refused arm waiting for a newer observation is paced by its
             // re-offer, never by the digest.
             let blocked = deferred.evidence().blocked(storage_sequence, &health);
-            if !expiry_observing
-                && expiry_backoff.ready(Instant::now())
+            let changes = super::reconcile::expiry_changes(
+                &failures,
+                &completions,
+                &expiry_reported,
+                &blocked,
+            );
+            let storage_ready = match deferred.reports() {
+                Some(reports) => {
+                    if reports.storage_observing() || reports.storage_expired()? {
+                        None
+                    } else {
+                        let remaining = reports.storage_remaining()?;
+                        let budget = effective_expiry_observation_timeout(Some(remaining));
+                        (!budget.is_zero()).then_some(budget)
+                    }
+                }
+                None => Some(effective_expiry_observation_timeout(None)),
+            };
+            if expiry_observing.is_none()
+                && expiry_backoff.ready(now_ms)
                 && !deferred.evidence().awaiting()
-                && (!reoffer.is_empty()
-                    || !super::reconcile::expiry_changes(
-                        &failures,
-                        &completions,
-                        &expiry_reported,
-                        &blocked,
-                    )
-                    .is_empty())
+                && (!reoffer.is_empty() || !changes.is_empty())
+                && let Some(budget) = storage_ready
             {
                 let journal = journal.clone();
-                let runtime = runtime.with_cancellation(Arc::new(
-                    sandbox_runtime::RuntimePermit::with_timeout(expiry_observation_timeout()),
-                ));
+                let permit = Arc::new(expiry_observation_permit(budget, &reports_clock));
+                let flight_permit = permit.clone();
+                let runtime = runtime.with_cancellation(permit.clone());
                 let observation_sequence = storage_sequence;
                 let reported = expiry_reported.clone();
                 let tx = expiry_tx.clone();
+                next_expiry_attempt = next_expiry_attempt.wrapping_add(1);
+                let attempt_id = next_expiry_attempt;
                 let mut busy = authority.pending_lifecycle_sandboxes();
                 busy.extend(relay.lifecycle_busy());
                 busy.extend(resolutions.busy_sandboxes());
-                expiry_observing = relay
-                    .observe(move || {
-                        let offer = match super::reconcile::expiry_status_offer(
-                            &journal,
-                            runtime.as_ref(),
-                            &failures,
-                            &completions,
-                            &reported,
-                            reoffer,
-                            &blocked,
-                            &busy,
-                        ) {
-                            Ok(mut offer) => {
-                                for root in offer.entries.iter_mut().filter_map(|e| e.root.as_mut())
-                                {
-                                    root.observation_sequence = observation_sequence;
-                                }
-                                Some(offer)
+                let sandbox_ids =
+                    super::reconcile::expiry_observation_targets(&changes, &reoffer, &busy);
+                let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
+                match relay.observe(move || {
+                    let guard = ExpiryAttemptGuard {
+                        attempt_id,
+                        tx,
+                        sent: false,
+                    };
+                    let offer = match super::reconcile::expiry_status_offer_with_permit(
+                        &journal,
+                        runtime.as_ref(),
+                        &failures,
+                        &completions,
+                        &reported,
+                        reoffer,
+                        &blocked,
+                        &busy,
+                        Some(&permit),
+                    ) {
+                        Ok(_) if permit.is_cancelled() => {
+                            Err("expiry observation timed out".to_owned())
+                        }
+                        Ok(mut offer) => {
+                            for root in offer.entries.iter_mut().filter_map(|e| e.root.as_mut()) {
+                                root.observation_sequence = observation_sequence;
                             }
-                            Err(error) => {
-                                tracing::warn!("expiry status unavailable: {error:#}");
-                                None
-                            }
-                        };
-                        let _ = tx.try_send(ExpiryObservation::Offer(offer));
-                    })
-                    .is_ok();
+                            Ok(offer)
+                        }
+                        Err(error) => Err(format!("{error:#}")),
+                    };
+                    guard.send(offer);
+                }) {
+                    Ok(()) => {
+                        if let Some(reports) = deferred.reports() {
+                            reports.hold_storage(true);
+                        }
+                        expiry_observing = Some(InFlightExpiry {
+                            attempt_id,
+                            started_ms: now_ms,
+                            budget_ms,
+                            permit: flight_permit,
+                            sandbox_ids: sandbox_ids.clone(),
+                        });
+                        tracing::debug!(
+                            attempt_id,
+                            count = sandbox_ids.len(),
+                            budget_ms,
+                            "checking expiry status"
+                        );
+                        write_expiry_observation_state(
+                            socket,
+                            expiry_observation_status,
+                            sandbox_protocol::ExpiryObservationState::Checking,
+                            sandbox_ids,
+                        )?;
+                        socket.flush()?;
+                    }
+                    Err(error) => {
+                        let msg = format!("{error:#}");
+                        if msg.contains("disconnected") || msg.contains("closed") {
+                            expiry_backoff.failed(now_ms);
+                            tracing::error!("expiry observation worker unavailable: {msg}");
+                            write_expiry_observation_state(
+                                socket,
+                                expiry_observation_status,
+                                sandbox_protocol::ExpiryObservationState::Unavailable,
+                                sandbox_ids,
+                            )?;
+                            socket.flush()?;
+                        } else {
+                            tracing::debug!("deferring expiry observation: {msg}");
+                        }
+                    }
+                }
             }
+        }
+        if let Some(reports) = deferred.reports() {
+            reports.maybe_start_storage_poll()?;
         }
         if registered && last_heartbeat.elapsed() >= heartbeat {
             journal.maintain()?;
@@ -3390,6 +3614,7 @@ fn relay_session_loop(
                         let epoch = connection_epoch.context("hello.ok requires an epoch")?;
                         if let Some(tunnels) = super::tunnel::installed() { tunnels.on_full_hello(); }
                         let quiesce_negotiated = capabilities.quiesce;
+                        expiry_observation_status = capabilities.expiry_observation_status;
                         relay.set_output_chunk_bytes(capabilities.output_chunk_bytes);
                         // `retireCommand` only when answered here,
                         // and only to this session's own offer.

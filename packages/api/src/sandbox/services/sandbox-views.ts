@@ -11,6 +11,7 @@ import type { ListSandboxesInput, Principal, SandboxIdInput } from "../contracts
 import { sandboxDiskDto, sandboxDiskSelect } from "../disk-offload/disk-view";
 import { recordedEgressPolicy, recordedEgressRequest } from "../egress-policy";
 import { guestSudoReasonDto } from "../guest-sudo-policy";
+import { readSandboxExpiryObservation } from "../host-expiry-observation";
 import { rememberedLeaseTimeoutMs as readRememberedLease } from "../lease";
 import { readLockedPathLimit } from "../lease-policy";
 import { egressModeReasonDto } from "../public-dto";
@@ -161,6 +162,10 @@ function toSandboxView(
   creatorId: string,
 ) {
   const { imagePlacement: _placement, ...template } = SandboxTemplateRevision.Template;
+  const expiryObservation =
+    row.sandboxHostId && row.hostExpiryConfirmedAt === null
+      ? readSandboxExpiryObservation(row.sandboxHostId, row.id)
+      : null;
   return {
     ...row,
     // Owner view: the same disk facts as the /v1 DTO, never the raw offload rows.
@@ -196,6 +201,7 @@ function toSandboxView(
     // Protected metadata cannot expose raw diagnostics from historical rows.
     expiryFailureReason:
       row.lastErrorCode === "expiry_failed" ? safeOperationError("expiry_failed").message : null,
+    ...(expiryObservation ? { expiryObservation } : {}),
     host: hostOwnerId === creatorId ? SandboxHost : null,
     template: {
       ...template,

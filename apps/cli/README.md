@@ -676,8 +676,16 @@ evidence from an observation that may predate a lifecycle result it received
 (a reconnect's READY overtaking a stopped observation) `not_converged`
 instead of downgrading the running sandbox. Absence without root evidence
 that leaves the disk reserved is `not_converged`, so the host keeps retrying
-it with root evidence. A failed observation delays the next one (1 s doubling
-to 30 s). A server that answers `expiryStatusResults` without
+it with root evidence. While a connected expiry observation is in flight,
+storage polls are held (`HostReports::hold_storage`) until the evidence is
+flushed or the observation ends, the observation deadline is derived from the
+15 s storage freshness bound (and bounded by the remaining freshness of the
+stamped storage observation), and partial or stale observations are never sent
+as fresh. With `expiryObservationStatus` negotiated, the host reports
+`sandbox.expiry_observation` (`checking` while in flight, `unavailable` on
+failure or timeout, `idle` when cleared with no entries) so the dashboard shows
+checking rather than unavailable while a slow observation is running. A failed
+observation delays the next one (1 s doubling to 30 s). A server that answers `expiryStatusResults` without
 `observationFence` gets the older unbatched frames. A stopped or absent instance converges the server record
 and releases its capacity once; absence becomes DELETED only with a
 host-verified destroy expiry or a pending kill, otherwise the sandbox shows

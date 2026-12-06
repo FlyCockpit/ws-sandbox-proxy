@@ -355,6 +355,8 @@ export const daemonCapabilitiesV11Schema = z.strictObject({
   pendingReceipts: z.literal(true),
   /** Required support for per-entry connected expiry results. */
   expiryStatusResults: z.literal(true),
+  /** Optional in-flight connected expiry observation status frames. */
+  expiryObservationStatus: z.literal(true).optional(),
   /** Required observation ordering for connected expiry results. */
   observationFence: z.literal(true),
   /** Required support for retiring unknown commands on host proof. */

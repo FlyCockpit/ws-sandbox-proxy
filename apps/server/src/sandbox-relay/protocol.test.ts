@@ -837,6 +837,29 @@ it("shares the expiry status fixture with Rust and bounds the failure report", (
   }
 });
 
+it("shares the expiry observation fixture with Rust and validates bounds", () => {
+  const cases = JSON.parse(
+    readFileSync(join(protocolFixtures, "control_sandbox_expiry_observation.json"), "utf8"),
+  ) as Record<string, unknown>;
+  for (const key of ["checking", "unavailable", "idle"]) {
+    expect(parseDaemonControlFrame(JSON.stringify(cases[key]))).toEqual(cases[key]);
+  }
+  for (const invalid of [
+    { type: "sandbox.expiry_observation", state: "idle", sandboxIds: ["sbx-a"] },
+    { type: "sandbox.expiry_observation", state: "checking", sandboxIds: ["sbx-b", "sbx-a"] },
+    { type: "sandbox.expiry_observation", state: "checking", sandboxIds: ["sbx-a", "sbx-a"] },
+    { type: "sandbox.expiry_observation", state: "checking", sandboxIds: ["bad/id"] },
+    { type: "sandbox.expiry_observation", state: "unknown" },
+    {
+      type: "sandbox.expiry_observation",
+      state: "checking",
+      sandboxIds: Array.from({ length: 65 }, (_, i) => `sbx-${String(i).padStart(4, "0")}`),
+    },
+  ]) {
+    expect(() => parseDaemonControlFrame(JSON.stringify(invalid))).toThrow();
+  }
+});
+
 describe("sandbox error code wire parity", () => {
   it("matches the shared Rust/TypeScript fixture list", () => {
     const fixturePath = join(
