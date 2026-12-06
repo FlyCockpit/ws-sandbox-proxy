@@ -4,11 +4,13 @@ import {
   isForcedTwoFactorEnabled,
   isTwoFactorRequirementSatisfied,
   type TwoFactorPolicyUser,
+  twoFactorEnrollmentGraceEndsAt,
 } from "@wssp/auth/two-factor-policy";
 import type { Prisma } from "@wssp/db";
 
 import {
   type ForcedTwoFactorSettingsRecord,
+  isForcedTwoFactorEnabledForRole,
   isTwoFactorPolicySatisfied,
 } from "./two-factor-policy";
 
@@ -62,4 +64,24 @@ export function isOwnerCredentialPolicySatisfiedWith(
     isForcedTwoFactorEnabled(key, settings[key]),
     now.getTime(),
   );
+}
+
+/**
+ * Instant at which an unenrolled owner's forced-2FA enrollment grace ends,
+ * or `null` when the owner has 2FA enrolled or forced 2FA does not apply to
+ * their role. Used to bound in-flight MCP delivery when the clock alone
+ * crosses the grace deadline with no authority write.
+ */
+export async function ownerTwoFactorGraceDeadline(
+  user: OwnerCredentialPolicyUser,
+  settings?: ForcedTwoFactorSettingsRecord,
+): Promise<Date | null> {
+  if (user.twoFactorEnabled) return null;
+  const key = forcedTwoFactorSettingKeyForRole(user.role);
+  const forced = settings
+    ? isForcedTwoFactorEnabled(key, settings[key])
+    : await isForcedTwoFactorEnabledForRole(user.role);
+  if (!forced) return null;
+  const endsAt = twoFactorEnrollmentGraceEndsAt(user.createdAt);
+  return endsAt === null ? null : new Date(endsAt);
 }

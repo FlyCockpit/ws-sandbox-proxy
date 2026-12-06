@@ -109,7 +109,7 @@ export const Route = createRootRouteWithContext<RouterAppContext>()({
       // Non-default locales load as one grouped `locale-<tag>` chunk. When the API
       // server resolved that chunk from the client Vite manifest, modulepreload
       // it so the browser starts the download in parallel with the main
-      // hydration graph instead of waiting for prepareI18n's dynamic import.
+      // hydration graph instead of waiting for prepareLocaleForHydration's dynamic import.
       // Only the active URL locale is preloaded — never every locale.
       ...(match.context.localeModulePreloadUrl
         ? [

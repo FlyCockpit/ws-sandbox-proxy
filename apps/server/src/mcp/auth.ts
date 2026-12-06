@@ -54,6 +54,18 @@ function earliest(a: Date | null, b: Date | null): Date | null {
   return a.getTime() <= b.getTime() ? a : b;
 }
 
+/**
+ * Earliest time-only expiry of an admitted MCP exchange: the credential's own
+ * expiry, an unenrolled owner's forced-2FA enrollment grace deadline, and the
+ * presented OAuth access token's `exp`.
+ */
+function principalDeadline(principal: ServicePrincipal, tokenExpiry: Date | null): Date | null {
+  return earliest(
+    earliest(principal.expiresAt, principal.twoFactorGraceEndsAt ?? null),
+    tokenExpiry,
+  );
+}
+
 /** True once a deadline (null: none) has passed. */
 function passed(deadline: Date | null): boolean {
   return deadline !== null && deadline.getTime() <= Date.now();
@@ -226,9 +238,9 @@ export function createMcpAuthenticator(options: {
     // `deliveryGate`). A change still in flight has committed nothing and
     // holds nothing back.
     let confirmed: () => boolean = () => false;
-    // The earliest of the confirmed credential's expiry and the presented
-    // OAuth access token's: time alone settles no change, so the gate checks
-    // it before every chunk.
+    // The earliest of the confirmed credential's expiry, an unenrolled owner's
+    // forced-2FA grace deadline, and the presented OAuth access token's `exp`:
+    // time alone settles no change, so the gate checks it before every chunk.
     let validUntil: Date | null = null;
     let tokenExpiresAt: Date | null = null;
     let recheckRun: Promise<void> | null = null;
@@ -255,7 +267,7 @@ export function createMcpAuthenticator(options: {
               return;
             }
             confirmed = mark;
-            validUntil = earliest(result.principal.expiresAt, tokenExpiresAt);
+            validUntil = principalDeadline(result.principal, tokenExpiresAt);
             if (!recheckAgain || controller.signal.aborted) break;
           }
           // Still re-armed after the bound: `confirmed` stays behind the
@@ -311,7 +323,7 @@ export function createMcpAuthenticator(options: {
           if (
             last.verdict === "inactive" ||
             canonical.signal.aborted ||
-            passed(earliest(last.principal.expiresAt, tokenExpiry))
+            passed(principalDeadline(last.principal, tokenExpiry))
           ) {
             controller.abort();
             return mcpUnauthorized(resource);
@@ -327,14 +339,14 @@ export function createMcpAuthenticator(options: {
       }
       earlyCommits.length = 0;
       const admittedPrincipal = verified;
-      // The presented token or the credential expired while admission waited.
-      if (passed(earliest(admittedPrincipal.expiresAt, tokenExpiry))) {
+      // The presented token, credential, or owner 2FA grace expired while admission waited.
+      if (passed(principalDeadline(admittedPrincipal, tokenExpiry))) {
         controller.abort();
         return mcpUnauthorized(resource);
       }
       activePrincipal = structuredClone(admittedPrincipal);
       tokenExpiresAt = tokenExpiry;
-      validUntil = earliest(admittedPrincipal.expiresAt, tokenExpiresAt);
+      validUntil = principalDeadline(admittedPrincipal, tokenExpiresAt);
       // Authentication read the rows; a change that settled since reports its
       // commit to the listener (not yet run at this point) or moves this mark.
       confirmed = authoritySettleMark({

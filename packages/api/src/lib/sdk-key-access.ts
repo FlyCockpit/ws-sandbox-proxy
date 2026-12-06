@@ -50,6 +50,7 @@ import {
   isOwnerCredentialPolicySatisfied,
   isOwnerCredentialPolicySatisfiedWith,
   ownerCredentialPolicyUserSelect,
+  ownerTwoFactorGraceDeadline,
 } from "./owner-credential-policy";
 import { isPrismaForeignKeyViolation } from "./prisma-errors";
 import {
@@ -91,6 +92,12 @@ export type ServicePrincipal = {
    * earlier generation never uses authority approved after it.
    */
   mcpGrantId?: string;
+  /**
+   * When the credential's owner is unenrolled under forced 2FA and admitted
+   * only by the 24-hour enrollment grace window, the instant that grace ends.
+   * Absent/null when 2FA is enrolled or not required for the owner's role.
+   */
+  twoFactorGraceEndsAt?: Date | null;
 };
 
 export const sdkKeyListSelect = {
@@ -197,6 +204,7 @@ function principalFromRow(
     | "PoolAllowlist"
   >,
   scopes: ReadonlySet<ServiceScope>,
+  twoFactorGraceEndsAt?: Date | null,
 ): ServicePrincipal {
   const allowedHostIds =
     row.resourceMode === "ALL_OWNED"
@@ -226,6 +234,7 @@ function principalFromRow(
       row.poolMode === "ALL_USABLE"
         ? "allUsable"
         : new Set((row.PoolAllowlist ?? []).map((entry) => entry.poolId)),
+    ...(twoFactorGraceEndsAt ? { twoFactorGraceEndsAt } : {}),
   };
 }
 
@@ -1935,9 +1944,11 @@ async function authenticateCredentialSecretOnce(
   }
   if (!outcome) return null;
   const fresh = isMovedOutcome(outcome) ? outcome.moved : outcome;
+  const effectiveNow = new Date(now.getTime() + Date.now() - startedAt);
   if (
     fresh.credentialKind !== kind ||
-    isExpired(fresh.expiresAt, new Date(now.getTime() + Date.now() - startedAt))
+    isExpired(fresh.expiresAt, effectiveNow) ||
+    isExpired(fresh.twoFactorGraceEndsAt, effectiveNow)
   )
     return null;
   // Only an otherwise valid credential is answered as moved.
@@ -1998,13 +2009,21 @@ async function revalidateSdkKeyOutcome(
     // only reported for a read no change overlapped).
     return current() ? POLICY_BLOCKED : null;
   try {
-    const principal = principalFromRow(row, new Set(parseServiceScopeSet(row.scopes)));
+    const twoFactorGraceEndsAt = await ownerTwoFactorGraceDeadline(row.User, settings);
+    const principal = principalFromRow(
+      row,
+      new Set(parseServiceScopeSet(row.scopes)),
+      twoFactorGraceEndsAt,
+    );
     onValidity?.(
       (at) =>
         !isExpired(row.expiresAt, at) &&
+        !isExpired(twoFactorGraceEndsAt, at) &&
         (!settings || isOwnerCredentialPolicySatisfiedWith(row.User, at, settings)),
     );
-    if (isExpired(row.expiresAt, new Date())) return null;
+    const finalNow = new Date();
+    if (isExpired(row.expiresAt, finalNow) || isExpired(twoFactorGraceEndsAt, finalNow))
+      return null;
     return current() ? principal : { moved: principal };
   } catch {
     return null;
@@ -2633,8 +2652,13 @@ export function principalForMcpGrant(
         select: { id: true },
       });
       if (!active) return null;
-      // Expired during the grant re-read: refused, never answered as moved.
-      if (isExpired(principal.expiresAt, new Date())) return null;
+      // Expired (or 2FA grace ended) during the grant re-read: refused, never answered as moved.
+      const finalNow = new Date();
+      if (
+        isExpired(principal.expiresAt, finalNow) ||
+        isExpired(principal.twoFactorGraceEndsAt, finalNow)
+      )
+        return null;
       if (isMovedOutcome(outcome) || !current()) throw authorityMoved();
       return { ...principal, mcpGrantId: grantId };
     },

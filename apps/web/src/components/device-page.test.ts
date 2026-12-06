@@ -60,23 +60,81 @@ const KILL_GRACE_MS = 5_000;
 const PIPE_DRAIN_MS = 5_000;
 
 /**
- * Whether any process is still in process group `pgid` (Linux /proc). While one
- * is, the id cannot be reused, so signalling the group reaches only it.
+ * Whether any process is still in process group `pgid` (Linux /proc). Wrapped
+ * in try/catch so an unavailable or unlistable /proc never leaves a timed-out
+ * run unsettled.
  */
 function groupHasMembers(pgid: number): boolean {
-  for (const entry of readdirSync("/proc")) {
-    if (!/^\d+$/.test(entry)) continue;
-    try {
-      const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
-      // After "pid (comm) ": state, ppid, pgrp, ...
-      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      if (Number(fields[2]) === pgid) return true;
-    } catch {
-      // The process exited while we looked.
+  try {
+    for (const entry of readdirSync("/proc")) {
+      if (!/^\d+$/.test(entry)) continue;
+      try {
+        const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+        // After "pid (comm) ": state, ppid, pgrp, ...
+        const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+        if (Number(fields[2]) === pgid) return true;
+      } catch {
+        // The process exited while we looked.
+      }
     }
+  } catch {
+    return false;
   }
   return false;
 }
+
+/**
+ * Process-group supervisor run under `node -e`. It becomes the leader of its
+ * own process group (`detached: true`), ignores SIGTERM so it keeps holding
+ * the PGID while Chromium and its helpers receive SIGTERM, forwards Chromium's
+ * stdout/stderr pipes, reports exit/close over IPC, and exits only when stdin
+ * closes (clean exit) or the parent sends SIGKILL to `-pgid`. Holding the
+ * group leader until after signalling eliminates the OS PGID-reuse window.
+ */
+const SUPERVISOR_SCRIPT = `
+const { spawn } = require("node:child_process");
+process.on("SIGTERM", () => {});
+const [bin, ...args] = process.argv.slice(1);
+let child;
+try {
+  child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+} catch (err) {
+  process.send?.({ type: "error", message: err?.message ?? String(err) });
+  process.exit(1);
+}
+child.stdout?.pipe(process.stdout, { end: false });
+child.stderr?.pipe(process.stderr, { end: false });
+child.on("error", (err) => {
+  process.send?.({ type: "error", message: err?.message ?? String(err) });
+});
+child.on("exit", (code, signal) => {
+  process.send?.({ type: "exit", code, signal });
+});
+child.on("close", (code, signal) => {
+  process.send?.({ type: "close", code, signal });
+});
+const finishStream = (stream) =>
+  new Promise((resolve) => {
+    if (stream.writableFinished) return resolve();
+    stream.once("finish", resolve);
+    stream.once("error", resolve);
+    stream.end();
+  });
+process.stdin.resume();
+process.stdin.on("end", () => {
+  const timer = setTimeout(() => process.exit(0), 2000);
+  timer.unref?.();
+  Promise.all([finishStream(process.stdout), finishStream(process.stderr)]).finally(() => {
+    clearTimeout(timer);
+    process.exit(0);
+  });
+});
+`;
+
+type SupervisorMessage =
+  | { type: "error"; message: string }
+  | { type: "exit"; code: number | null; signal: NodeJS.Signals | null }
+  | { type: "close"; code: number | null; signal: NodeJS.Signals | null };
 
 /**
  * Runs Chromium once and reports how it ended; never rejects, a spawn failure
@@ -92,13 +150,21 @@ function runChromium(args: string[], timeoutMs: number): Promise<ChromiumRun> {
     let timedOut = false;
     let error: Error | undefined;
     let settled = false;
-    let exited = false;
+    let supervisorExited = false;
+    let browserCode: number | null = null;
+    let browserSignal: NodeJS.Signals | null = null;
+    let browserReported = false;
+    let browserClosed = false;
     const timers: NodeJS.Timeout[] = [];
-    let child: ChildProcess;
+    let supervisor: ChildProcess;
     try {
-      // Detached: the browser and its helper processes get their own process
-      // group, so a timeout can stop all of them.
-      child = spawn(chromium(), args, { detached: true, stdio: ["ignore", "pipe", "pipe"] });
+      // Detached supervisor: Chromium and its helpers share `supervisor.pid`
+      // as their PGID, and the supervisor holds that PGID until we release or
+      // SIGKILL the group, preventing OS PGID reuse before cleanup finishes.
+      supervisor = spawn(process.execPath, ["-e", SUPERVISOR_SCRIPT, chromium(), ...args], {
+        detached: true,
+        stdio: ["pipe", "pipe", "pipe", "ipc"],
+      });
     } catch (spawnError) {
       error = spawnError instanceof Error ? spawnError : new Error(String(spawnError));
       resolve({
@@ -112,13 +178,11 @@ function runChromium(args: string[], timeoutMs: number): Promise<ChromiumRun> {
       });
       return;
     }
-    // The group id is the browser's pid. Until the browser is reaped, or while
-    // a helper is still in the group, that id cannot be reused, so the signal
-    // cannot reach another group.
     const killGroup = (signal: NodeJS.Signals) => {
-      if (child.pid === undefined || (exited && !groupHasMembers(child.pid))) return;
+      if (supervisor.pid === undefined) return;
+      if (supervisorExited && !groupHasMembers(supervisor.pid)) return;
       try {
-        process.kill(-child.pid, signal);
+        process.kill(-supervisor.pid, signal);
       } catch {
         // The whole group has already exited.
       }
@@ -127,39 +191,89 @@ function runChromium(args: string[], timeoutMs: number): Promise<ChromiumRun> {
       if (settled) return;
       settled = true;
       for (const timer of timers) clearTimeout(timer);
-      // A timed-out run, or a helper that outlived the browser and still holds
-      // the pipes: stop what is left of the group and stop reading.
-      if (timedOut || !drained) killGroup("SIGKILL");
-      if (!drained) {
-        child.stdout?.destroy();
-        child.stderr?.destroy();
+      // A timed-out run, unexpected supervisor exit, or helper holding pipes:
+      // stop the entire group atomically while the supervisor still holds the
+      // PGID (or via /proc fallback if it already exited), then stop reading.
+      if (timedOut || !drained) {
+        killGroup("SIGKILL");
+      } else {
+        try {
+          supervisor.stdin?.end();
+        } catch {
+          // Supervisor already closed stdin.
+        }
       }
-      resolve({ stdout, stderr, code, signal, timedOut, ms: Date.now() - start, error });
+      if (!drained) {
+        supervisor.stdout?.destroy();
+        supervisor.stderr?.destroy();
+      }
+      resolve({
+        stdout,
+        stderr,
+        code: browserReported ? browserCode : code,
+        signal: browserReported ? browserSignal : signal,
+        timedOut,
+        ms: Date.now() - start,
+        error,
+      });
     };
-    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
+    supervisor.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
       stdout += chunk;
     });
-    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+    supervisor.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
       stderr += chunk;
     });
     timers.push(
       setTimeout(() => {
         timedOut = true;
         killGroup("SIGTERM");
-        timers.push(setTimeout(() => killGroup("SIGKILL"), KILL_GRACE_MS));
+        timers.push(setTimeout(() => finish(browserCode, browserSignal, false), KILL_GRACE_MS));
       }, timeoutMs),
     );
+    supervisor.on("message", (msg: SupervisorMessage) => {
+      if (msg.type === "error") {
+        error = new Error(msg.message);
+      } else if (msg.type === "exit") {
+        browserReported = true;
+        browserCode = msg.code;
+        browserSignal = msg.signal;
+        if (timedOut) {
+          finish(msg.code, msg.signal, false);
+        } else {
+          // A helper process that outlives Chromium can hold stdio open; bound the wait.
+          timers.push(setTimeout(() => finish(msg.code, msg.signal, false), PIPE_DRAIN_MS));
+        }
+      } else if (msg.type === "close") {
+        browserReported = true;
+        browserClosed = true;
+        browserCode = msg.code;
+        browserSignal = msg.signal;
+        if (!timedOut) {
+          try {
+            supervisor.stdin?.end();
+          } catch {
+            // Already closed.
+          }
+        }
+      }
+    });
     // "close" follows every "error", a failed spawn included.
-    child.on("error", (spawnError) => {
+    supervisor.on("error", (spawnError) => {
       error = spawnError;
     });
-    // A helper process that outlives the browser can hold the pipes open and
-    // delay "close"; after "exit", wait for the output a bounded time.
-    child.on("exit", (code, signal) => {
-      exited = true;
-      timers.push(setTimeout(() => finish(code, signal, false), PIPE_DRAIN_MS));
+    supervisor.on("exit", () => {
+      supervisorExited = true;
     });
-    child.on("close", (code, signal) => finish(code, signal, true));
+    supervisor.on("close", (code, signal) => {
+      if (!browserClosed && !timedOut) {
+        error ??= new Error(
+          `Chromium supervisor exited unexpectedly (code ${code}, signal ${signal})`,
+        );
+        finish(code, signal, false);
+        return;
+      }
+      finish(code, signal, !timedOut && !error);
+    });
   });
 }
 
@@ -224,6 +338,7 @@ beforeAll(async () => {
       '<html><body><p id="out">warming</p><script>document.getElementById("out").textContent = ["DEVICE", "DOM", "WARM"].join("_");</script></body></html>',
     );
     const run = await runChromium(chromiumArgs(directory, html), WARM_UP_TIMEOUT_MS);
+    expect(run.error, describeRun(run)).toBeUndefined();
     expect(run.timedOut, describeRun(run)).toBe(false);
     expect(run.code, describeRun(run)).toBe(0);
     expect(run.stdout, describeRun(run)).toContain('<p id="out">DEVICE_DOM_WARM</p>');
@@ -315,6 +430,7 @@ it.concurrent.for([
     const run = await withChromiumSlot(() =>
       runChromium(chromiumArgs(directory, html), LAUNCH_TIMEOUT_MS),
     );
+    expect(run.error, describeRun(run)).toBeUndefined();
     expect(run.timedOut, describeRun(run)).toBe(false);
     expect(run.code, describeRun(run)).toBe(0);
     expect(run.stdout, describeRun(run)).toContain(`DEVICE_DOM_PASS:${mode}`);

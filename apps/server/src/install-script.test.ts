@@ -1301,7 +1301,10 @@ describe.skipIf(!canRun || !has("zip") || !has("unzip"))("check-cli-artifacts.sh
       const digest = createHash("sha256")
         .update(readFileSync(join(dir, archive)))
         .digest("hex");
-      lines.push(`${digest}  ${archive}`);
+      const line = `${digest}  ${archive}`;
+      lines.push(line);
+      // Mirror cargo-dist's per-archive .sha256 files with trailing blank lines.
+      writeFileSync(join(dir, `${archive}.sha256`), `${line}\n\n`);
     }
     // Windows: cargo-dist's flat zip, and its PowerShell installer.
     const winTree = join(dir, "tree-windows");
@@ -1313,11 +1316,11 @@ describe.skipIf(!canRun || !has("zip") || !has("unzip"))("check-cli-artifacts.sh
       cwd: winTree,
     });
     execFileSync("rm", ["-rf", winTree]);
-    lines.push(
-      `${createHash("sha256")
-        .update(readFileSync(join(dir, zip)))
-        .digest("hex")}  ${zip}`,
-    );
+    const zipLine = `${createHash("sha256")
+      .update(readFileSync(join(dir, zip)))
+      .digest("hex")}  ${zip}`;
+    lines.push(zipLine);
+    writeFileSync(join(dir, `${zip}.sha256`), `${zipLine}\n\n`);
     if (installer) writeFileSync(join(dir, "wssp-installer.ps1"), "# installer\n");
     const sums = edit(lines, dir);
     if (sums !== null) writeFileSync(join(dir, "sha256.sum"), sums);
@@ -1329,6 +1332,14 @@ describe.skipIf(!canRun || !has("zip") || !has("unzip"))("check-cli-artifacts.sh
     const out = release();
     expect(out.status).toBe(0);
     expect(readFileSync(join(out.dir, "sha256.sum"), "utf8")).not.toMatch(/\n\n/);
+    for (const target of CLI_RELEASE_TARGETS) {
+      const content = readFileSync(join(out.dir, `wssp-${target}.tar.xz.sha256`), "utf8");
+      expect(content).not.toMatch(/\n\n/);
+      expect(content.trimEnd().split("\n")).toHaveLength(1);
+    }
+    const zipSum = readFileSync(join(out.dir, `wssp-${CLI_WINDOWS_TARGET}.zip.sha256`), "utf8");
+    expect(zipSum).not.toMatch(/\n\n/);
+    expect(zipSum.trimEnd().split("\n")).toHaveLength(1);
   });
 
   it("refuses a missing, duplicated, malformed or wrong checksum, or a missing archive", () => {
@@ -1350,6 +1361,12 @@ describe.skipIf(!canRun || !has("zip") || !has("unzip"))("check-cli-artifacts.sh
     });
     expect(tarball.status).not.toBe(0);
     expect(tarball.output).toMatch(/source\.tar\.gz must not be released/);
+    const missingPerArchiveSum = release((l, dir) => {
+      execFileSync("rm", [join(dir, `wssp-${CLI_RELEASE_TARGETS[0]}.tar.xz.sha256`)]);
+      return `${l.join("\n")}\n`;
+    });
+    expect(missingPerArchiveSum.status).not.toBe(0);
+    expect(missingPerArchiveSum.output).toMatch(/\.sha256 is missing from the release artifacts/);
   });
 
   it("checks the Windows zip and cargo-dist's PowerShell installer", () => {

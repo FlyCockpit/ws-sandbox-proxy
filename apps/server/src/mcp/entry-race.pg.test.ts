@@ -387,3 +387,50 @@ it("a pool_create committed while global authority moves returns a retryable err
     await f.transport.close();
   }
 });
+
+it("withholds an in-flight MCP result when an unenrolled admin's 2FA grace expires mid-request", async () => {
+  const { TWO_FACTOR_ENROLLMENT_GRACE_MS } = await import("@wssp/auth/two-factor-policy");
+  const { invalidateForceTwoFactorSettingsCache } = await import("@wssp/api/lib/two-factor-policy");
+  invalidateForceTwoFactorSettingsCache();
+  const userId = randomUUID();
+  // Admin defaults to forced 2FA; createdAt puts the 24h grace deadline ~350ms ahead.
+  await db.inspect.user.create({
+    data: {
+      id: userId,
+      name: "Graced Admin",
+      email: `${userId}@example.test`,
+      role: "admin",
+      twoFactorEnabled: false,
+      createdAt: new Date(Date.now() - TWO_FACTOR_ENROLLMENT_GRACE_MS + 350),
+    },
+  });
+  await db.inspect.sandboxPool.create({
+    data: { id: randomUUID(), userId, slug: randomUUID(), label: "Admin pool" },
+  });
+  const token = await mint(userId);
+  const transport = createMcpTransport({ keepAliveMs: 0 });
+  const authenticate = createMcpAuthenticator({
+    authInstance: {} as Parameters<typeof createMcpAuthenticator>[0]["authInstance"],
+    transport,
+  });
+  const actor = randomUUID();
+  const gate = db.pauseAt(actor, { after: "sandboxPool.findMany" });
+  const response = db.run(actor, () => authenticate(request(token.raw, randomUUID())));
+  try {
+    await gate.waitReached();
+    const live = await response;
+    expect(live.status).toBe(200);
+    const reading = observe(bodyText(live));
+    // Let the clock pass the 2FA grace deadline with zero authority writes.
+    await sleep(450);
+    gate.release();
+    const ended = await reading;
+    expect(ended).toMatchObject({ ok: false });
+    if (!ended.ok) expect(ended.error).not.toEqual(new Error("MCP body did not terminate"));
+    // Follow-up request after grace expiry is refused with 401.
+    expect((await authenticate(request(token.raw, randomUUID()))).status).toBe(401);
+  } finally {
+    gate.release();
+    await transport.close();
+  }
+});

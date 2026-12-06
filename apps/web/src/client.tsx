@@ -6,51 +6,29 @@ import { capturePoolInviteFragment } from "@/lib/pool-invite";
 
 capturePoolInviteFragment();
 
-import i18n, { loadLocale } from "@/i18n";
-import { localeFromPathname } from "@/i18n/config";
+import i18n, { ensureI18nInitialized, loadLocale } from "@/i18n";
+import { prepareLocaleForHydration } from "@/i18n/hydrate-locale";
 
-/**
- * Ensure the URL locale's bundles are registered before hydration. The server
- * rendered a non-default-locale page with that locale's strings (see
- * `$lang`'s `beforeLoad` + `createRequestI18n`), but SSR'd matches do NOT
- * re-run `beforeLoad` on the client during hydration — without this preload,
- * React would hydrate localized HTML against default-language fallback
- * strings and mismatch on every translated node.
- */
-async function prepareI18n(): Promise<void> {
-  const segment = localeFromPathname(window.location.pathname);
-  if (!segment) return;
-  try {
-    await loadLocale(segment);
-    if (i18n.language !== segment) {
-      await i18n.changeLanguage(segment);
-    }
-  } catch {
-    // Recoverable: loadLocale leaves a failed locale retryable, and hydrating
-    // with fallback strings beats never hydrating. The next `languageChanged`
-    // re-attempts the fetch.
-  }
-}
-
-// Hydration must never hang on the locale fetch: `prepareI18n` handles a
-// REJECTED chunk request, but a request that stalls forever (proxy buffering,
-// a dropped mobile connection) would otherwise leave the SSR HTML visible with
-// every button permanently dead. Past the deadline, hydrate with fallback
-// strings and let React recover from any localized-text mismatches — the
-// locale stays retryable and swaps in when the fetch finally lands.
+// Wait for i18n initialization and the active URL locale's chunk before
+// hydrating, without a fixed 3 s cutoff that would race slow mobile networks
+// into React #418 fallback-string mismatches. Falls back to hydrating with
+// default-locale strings only when loading genuinely fails (offline, after
+// one transient-error retry, or past the 15 s stall ceiling).
 //
 // `startTransition` keeps hydration interruptible. It measured as a coin flip
 // on this app — don't remove it on that basis, and re-measure with an
 // interleaved A/B/A before claiming otherwise. See
 // Hydrate above-the-fold chrome first; defer the rest.
-const I18N_HYDRATION_TIMEOUT_MS = 3000;
-
-void Promise.race([
-  prepareI18n(),
-  new Promise<void>((resolve) => {
-    window.setTimeout(resolve, I18N_HYDRATION_TIMEOUT_MS);
-  }),
-]).then(() => {
+void prepareLocaleForHydration({
+  getPathname: () => window.location.pathname,
+  ensureInitialized: ensureI18nInitialized,
+  loadLocale,
+  getLanguage: () => i18n.language,
+  changeLanguage: (locale) => i18n.changeLanguage(locale),
+  onFailure: (locale, error) => {
+    console.warn(`[i18n] hydrating "${locale}" with fallback strings after load failure`, error);
+  },
+}).then(() => {
   startTransition(() => {
     hydrateRoot(
       document,

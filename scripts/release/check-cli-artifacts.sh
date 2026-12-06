@@ -26,9 +26,26 @@ if [ -e source.tar.gz ]; then fail "source.tar.gz must not be released: it is no
 # formatted. Drop blank lines so the published file passes a strict check.
 sed '/^[[:space:]]*$/d' sha256.sum >sha256.sum.tmp && mv sha256.sum.tmp sha256.sum
 
+# cargo-dist also ends each per-archive `.sha256` file with a trailing blank line, which triggers
+# a format warning in macOS `shasum -a 256 -c`. Strip blank lines and verify every `.sha256` file.
+check_archive_sha256() {
+  archive=$1
+  sumfile="$archive.sha256"
+  [ -f "$sumfile" ] || fail "$sumfile is missing from the release artifacts."
+  sed '/^[[:space:]]*$/d' "$sumfile" >"$sumfile.tmp" && mv "$sumfile.tmp" "$sumfile"
+  awk -v f="$archive" '
+    { sub(/\r$/, "") }
+    { lines++ }
+    NF == 2 && ($2 == f || $2 == "*" f) && $1 ~ /^[0-9a-f]+$/ && length($1) == 64 { ok++ }
+    END { exit !(lines == 1 && ok == 1) }' "$sumfile" ||
+    fail "$sumfile must name $archive on exactly one '<sha256>  <name>' line."
+  sha256sum --check --strict "$sumfile"
+}
+
 for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin; do
   archive="wssp-$target.tar.xz"
   [ -f "$archive" ] || fail "$archive is missing from the release artifacts."
+  check_archive_sha256 "$archive"
   awk -v f="$archive" '
     { sub(/\r$/, "") }
     index($0, f) { seen++ }
@@ -51,6 +68,7 @@ done
 for target in x86_64-pc-windows-msvc; do
   archive="wssp-$target.zip"
   [ -f "$archive" ] || fail "$archive is missing from the release artifacts."
+  check_archive_sha256 "$archive"
   awk -v f="$archive" '
     { sub(/\r$/, "") }
     index($0, f) { seen++ }

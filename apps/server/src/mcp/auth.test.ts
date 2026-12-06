@@ -1061,6 +1061,26 @@ it("holds response bytes while the credential is re-read, and withholds them whe
     const oauthLive = await pending(108, "Bearer jwt");
     oauthLive.result.resolve({ state: "on-time" });
     expect(await oauthLive.response.text()).toContain("on-time");
+
+    // 7. Owner forced-2FA enrollment grace deadline passing mid-stream
+    //    withholds delivery with no authority commit; enrolling in 2FA before
+    //    the deadline clears the grace cap on re-check so delivery succeeds.
+    recheck.mockReset();
+    agent.mockResolvedValueOnce({ ...p, twoFactorGraceEndsAt: new Date(Date.now() + 150) });
+    const graceExpiring = await pending(109);
+    graceExpiring.result.resolve({ state: "after-grace" });
+    await new Promise<void>((resolve) => setTimeout(resolve, 200));
+    await expect(graceExpiring.response.text()).rejects.toThrow();
+    expect(recheck).not.toHaveBeenCalled();
+
+    agent.mockResolvedValueOnce({ ...p, twoFactorGraceEndsAt: new Date(Date.now() + 150) });
+    recheck.mockResolvedValueOnce({ verdict: "same", principal: p });
+    const graceEnrolled = await pending(110);
+    await withAuthorityChange({ ownerId: p.ownerId }, async () => {});
+    await tick();
+    graceEnrolled.result.resolve({ state: "enrolled-in-time" });
+    await new Promise<void>((resolve) => setTimeout(resolve, 200));
+    expect(await graceEnrolled.response.text()).toContain("enrolled-in-time");
   } finally {
     await realTransport.close();
   }

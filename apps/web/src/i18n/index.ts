@@ -275,6 +275,8 @@ const URL_PATH_DETECTOR = {
   },
 };
 
+let i18nInitPromise: Promise<unknown> = Promise.resolve();
+
 if (!i18n.isInitialized) {
   const detector = new LanguageDetector();
   detector.addDetector(URL_PATH_DETECTOR);
@@ -333,10 +335,47 @@ if (!i18n.isInitialized) {
       },
     });
 
+  i18nInitPromise = initPromise;
+
   // Install the locale-aware Zod error map once init resolves so every form
   // schema's validation messages render in the active language. Resources are
   // eager-globbed above so this resolves synchronously in practice. Phase 6.
-  void initPromise.then(() => installZodErrorMap(i18n));
+  void initPromise
+    .then(() => installZodErrorMap(i18n))
+    .catch((error) => {
+      console.error("[i18n] failed to initialize i18next", error);
+    });
+}
+
+/**
+ * Wait until the browser i18next singleton has finished initializing before
+ * hydrating or loading a non-default locale bundle. If the async init rejected
+ * unexpectedly, fall back to synchronous eager-resource initialization so
+ * `I18nReady` can still render the app with default-locale strings.
+ */
+export async function ensureI18nInitialized(): Promise<void> {
+  try {
+    await i18nInitPromise;
+  } catch (error) {
+    if (!i18n.isInitialized) {
+      await i18n.init({
+        resources,
+        lng: DEFAULT_LOCALE,
+        fallbackLng: DEFAULT_LOCALE,
+        supportedLngs: SUPPORTED_LOCALES as unknown as string[],
+        ns: NAMESPACES as unknown as string[],
+        defaultNS: "common",
+        interpolation: { escapeValue: false },
+        initAsync: false,
+        react: {
+          useSuspense: false,
+          bindI18nStore: "added",
+        },
+      });
+      installZodErrorMap(i18n);
+    }
+    throw error;
+  }
 }
 
 export default i18n;

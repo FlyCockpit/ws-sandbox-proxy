@@ -39,7 +39,7 @@ const getCspNonce = createIsomorphicFn()
 // `x-locale-modulepreload`. Server-only: the client branch is intentionally
 // `undefined`. After hydrate, TanStack may drop the SSR-emitted modulepreload
 // `<link>` from the document head once router context no longer carries the
-// URL — that is fine because `client.tsx` runs `prepareI18n()` *before*
+// URL — that is fine because `client.tsx` runs `prepareLocaleForHydration()` *before*
 // `hydrateRoot`, so the dynamic locale import already owns the module graph by
 // the time the link can disappear.
 const getLocaleModulePreloadUrl = createIsomorphicFn()
