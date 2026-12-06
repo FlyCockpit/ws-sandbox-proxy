@@ -2,7 +2,7 @@
 
 All notable changes will be documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased
+## 1.1.0 - 2026-12-06
 
 ### Security
 
@@ -20,6 +20,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ### Fixed
 
+- Deleting a host while a remote update or update batch is in progress no longer triggers deadlocks or internal errors; batches cleanly skip deleted hosts and continue.
 - Non-default locale pages now wait for their locale bundle past 3 seconds (up to a 15-second stall ceiling, with one online retry and immediate offline fallback) instead of hydrating prematurely with default-locale fallback strings on slow connections.
 - In-flight MCP responses now enforce an unenrolled owner's forced-2FA enrollment grace deadline synchronously before each delivered chunk, even when no authority mutation occurs between admission and deadline expiry.
 - Per-archive `.sha256` release checksum files no longer carry a trailing blank line that triggered format warnings in macOS `shasum -a 256 -c`.
