@@ -158,7 +158,6 @@ it("deletes a committed claim when send fails", async () => {
 it("rechecks policy after claim commit, before sending", async () => {
   db.sandboxHost.findFirst
     .mockResolvedValueOnce(host())
-    .mockResolvedValueOnce(host())
     .mockResolvedValueOnce({ ...host(), remoteUpdatePolicy: "OFF" });
   db.sandboxHostUpdate.findFirst
     .mockResolvedValueOnce(null)
@@ -263,7 +262,7 @@ it("owner policy is locked and scoped, and missing hosts refuse", async () => {
   expect(db.sandboxHost.updateMany).toHaveBeenCalledWith(
     expect.objectContaining({ where: { id: "h", userId: "u", deletionRequestedAt: null } }),
   );
-  db.sandboxHost.findFirst.mockResolvedValue(null);
+  db.$queryRaw.mockResolvedValueOnce([]);
   await expect(setHostUpdatePolicy("other", "h", "OFF")).rejects.toMatchObject({
     code: "NOT_FOUND",
   });
@@ -474,6 +473,44 @@ it("skips a concurrently deleted host in expireHostUpdates and continues expirin
   );
 });
 
+it("returns false and cleans up without throwing when a claimed host is deleted before send", async () => {
+  const claim = await claimHostUpdate(db, port, {
+    userId: "u",
+    sessionId: "browser",
+    hostId: "h",
+    batchId: "b",
+    batchStep: { batchId: "b", position: 0, previousState: "PENDING" },
+    release,
+    now: new Date(),
+  });
+  db.sandboxHostUpdateBatch.findFirst.mockResolvedValue(
+    mockDeep<Prisma.SandboxHostUpdateBatchGetPayload<Record<string, never>>>({
+      sessionId: "browser",
+    }),
+  );
+  db.sandboxHostUpdate.findFirst.mockResolvedValue(stored("REQUESTED"));
+  // Call order in sendClaimedHostUpdate: advisory lock -> running batches -> host FOR UPDATE (0 rows).
+  db.$queryRaw
+    .mockResolvedValueOnce([{ locked: 1 }])
+    .mockResolvedValueOnce([{ id: "b" }])
+    .mockResolvedValueOnce([]);
+  expect(await sendClaimedHostUpdate(port, claim, release)).toBe(false);
+  expect(port.send).not.toHaveBeenCalled();
+  expect(db.sandboxHostUpdateBatchStep.updateMany).toHaveBeenCalledWith({
+    where: {
+      batchId: "b",
+      position: 0,
+      userId: "u",
+      updateId: claim.id,
+      state: "AWAITING_UPDATE",
+    },
+    data: { state: "PENDING", updateId: null },
+  });
+  expect(db.sandboxHostUpdate.deleteMany).toHaveBeenCalledWith({
+    where: { id: claim.id, phase: "REQUESTED" },
+  });
+});
+
 it("enforces the single lock-order rule across every host-update batch/step entry point", () => {
   const hostUpdatesSrc = readFileSync(new URL("./host-updates.ts", import.meta.url), "utf8");
   const batchesSrc = readFileSync(new URL("./host-update-batches.ts", import.meta.url), "utf8");
@@ -535,20 +572,27 @@ it("enforces the single lock-order rule across every host-update batch/step entr
   const sendTx2Start = sendBody.indexOf("$transaction(async (tx) => {", sendTx1Start + 1);
   const sendTx1 = sendBody.slice(sendTx1Start, sendTx2Start);
   const sendTx2 = sendBody.slice(sendTx2Start);
-  expect(sendTx1.indexOf("lockHostForHello(tx,")).toBeGreaterThan(-1);
+  expect(sendTx1.indexOf("SELECT id FROM sandbox_host WHERE id =")).toBeGreaterThan(-1);
   expect(sendTx1.indexOf("unlinkUnsentBatchStep(tx,")).toBeGreaterThan(
-    sendTx1.indexOf("lockHostForHello(tx,"),
+    sendTx1.indexOf("SELECT id FROM sandbox_host WHERE id ="),
   );
   expect(sendTx2.indexOf("SELECT id FROM sandbox_host WHERE id =")).toBeGreaterThan(-1);
   expect(sendTx2.indexOf("unlinkUnsentBatchStep(tx,")).toBeGreaterThan(
     sendTx2.indexOf("SELECT id FROM sandbox_host WHERE id ="),
   );
 
-  // expireHostUpdates must tolerate a concurrently deleted host (0 rows -> return 0).
+  // claimHostUpdate, sendClaimedHostUpdate, expireHostUpdates, and setHostUpdatePolicy
+  // must all use non-throwing owner-scoped FOR UPDATE rather than lockHostForHello.
+  const claimBody = extractFunction(hostUpdatesSrc, "claimHostUpdate");
+  expect(claimBody).toContain("SELECT id FROM sandbox_host WHERE id =");
+  expect(claimBody).toContain('if (locked.length !== 1) throw new ORPCError("NOT_FOUND");');
   const expireBody = extractFunction(hostUpdatesSrc, "expireHostUpdates");
   expect(expireBody).toContain(
     'SELECT id FROM sandbox_host WHERE id = ${row.hostId} AND "userId" = ${row.userId} FOR UPDATE',
   );
   expect(expireBody).toContain("if (locked.length !== 1) return 0;");
-  expect(expireBody).not.toContain("lockHostForHello(");
+  const policyBody = extractFunction(hostUpdatesSrc, "setHostUpdatePolicy");
+  expect(policyBody).toContain("SELECT id FROM sandbox_host WHERE id =");
+  expect(policyBody).toContain('if (locked.length !== 1) throw new ORPCError("NOT_FOUND");');
+  expect(hostUpdatesSrc).not.toContain("lockHostForHello");
 });

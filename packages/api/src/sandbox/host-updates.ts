@@ -19,7 +19,7 @@ import {
   hostUpdatePhase,
   hostUpdateProgressAllowed,
 } from "./host-update-rules";
-import { lockHostByEpoch, lockHostForHello, requireRelayFence } from "./relay-fence";
+import { lockHostByEpoch, requireRelayFence } from "./relay-fence";
 import { requireCredentialMintSession } from "./sdk-key-mint";
 
 export type HostUpdatePort = {
@@ -84,7 +84,7 @@ type BatchStepLink = {
  *   advisory(wssp:host-update-batches:<userId>)
  *     -> owner row FOR SHARE (`lockOwnerForAdmission`)
  *       -> `sandbox_host_update_batch` row(s) FOR UPDATE (`ORDER BY id`)
- *         -> `sandbox_host` row FOR UPDATE (`lockHostForHello` / `lockHostByEpoch` / `SELECT ... FOR UPDATE`)
+ *         -> `sandbox_host` row FOR UPDATE (`lockHostByEpoch` / `SELECT ... FOR UPDATE`)
  *           -> `session` row FOR SHARE (`requireCredentialMintSession`, when sending)
  *             -> `sandbox_host_update_batch_step` row(s)
  *
@@ -133,12 +133,10 @@ export async function claimHostUpdate(
     now: Date;
   },
 ) {
-  const exists = await tx.sandboxHost.findFirst({
-    where: { id: input.hostId, userId: input.userId },
-    select: { id: true },
-  });
-  if (!exists) throw new ORPCError("NOT_FOUND");
-  await lockHostForHello(tx, input.hostId, input.userId);
+  const locked = await tx.$queryRaw<
+    { id: string }[]
+  >`SELECT id FROM sandbox_host WHERE id = ${input.hostId} AND "userId" = ${input.userId} FOR UPDATE`;
+  if (locked.length !== 1) throw new ORPCError("NOT_FOUND");
   const row = await tx.sandboxHost.findFirst({
     where: { id: input.hostId, userId: input.userId },
     select: hostUpdateHostSelect,
@@ -277,11 +275,16 @@ export async function sendClaimedHostUpdate(
           })
         : null;
       const batchLive = !claim.batchId || (!!batch && batch.sessionId === claim.sessionId);
-      await lockHostForHello(tx, claim.hostId, claim.userId);
-      const row = await tx.sandboxHost.findFirst({
-        where: { id: claim.hostId, userId: claim.userId },
-        select: hostUpdateHostSelect,
-      });
+      const locked = await tx.$queryRaw<
+        { id: string }[]
+      >`SELECT id FROM sandbox_host WHERE id = ${claim.hostId} AND "userId" = ${claim.userId} FOR UPDATE`;
+      const row =
+        locked.length === 1
+          ? await tx.sandboxHost.findFirst({
+              where: { id: claim.hostId, userId: claim.userId },
+              select: hostUpdateHostSelect,
+            })
+          : null;
       const active = await tx.sandboxHostUpdate.findFirst({
         where: {
           id: claim.id,
@@ -551,9 +554,10 @@ export async function setHostUpdatePolicy(
 ) {
   await prisma.$transaction(async (tx) => {
     await lockOwnerForAdmission(tx, userId);
-    if (!(await tx.sandboxHost.findFirst({ where: { id: hostId, userId }, select: { id: true } })))
-      throw new ORPCError("NOT_FOUND");
-    await lockHostForHello(tx, hostId, userId);
+    const locked = await tx.$queryRaw<
+      { id: string }[]
+    >`SELECT id FROM sandbox_host WHERE id = ${hostId} AND "userId" = ${userId} FOR UPDATE`;
+    if (locked.length !== 1) throw new ORPCError("NOT_FOUND");
     const changed = await tx.sandboxHost.updateMany({
       where: { id: hostId, userId, deletionRequestedAt: null },
       data: { remoteUpdatePolicy: policy },

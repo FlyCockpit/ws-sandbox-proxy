@@ -33,6 +33,7 @@ import {
   type HostUpdatePort,
   lockOwnerUpdateBatches,
   sendClaimedHostUpdate,
+  setHostUpdatePolicy,
   startHostUpdate,
 } from "./host-updates";
 import { deleteHost } from "./services/hosts";
@@ -1562,4 +1563,184 @@ it("r9 Nit: expireHostUpdates skips a concurrently deleted host (returns 0) and 
     reason: "downloading",
     deadlineAt: null,
   });
+});
+
+it("r9 follow-up: claimHostUpdate, sendClaimedHostUpdate, and setHostUpdatePolicy handle concurrently deleted hosts without RelayFenceRejected", async () => {
+  // 1. startHostUpdate / claimHostUpdate against a concurrently deleted host -> NOT_FOUND.
+  const f1 = await fixture();
+  const release = {
+    version: "1.1.0",
+    available: true,
+    artifacts: { [update.target]: "a".repeat(64) },
+    digest: "digest",
+  };
+  const port1: HostUpdatePort = {
+    release: async () => release,
+    live: () => ({ connectionEpoch: 1, update }),
+    send: vi.fn(() => true),
+  };
+  const deleteGate1 = db.pauseAt("del-claim", { before: "sandboxHost.deleteMany" });
+  const deleting1 = db.run("del-claim", () =>
+    deleteHost({ kind: "session", ownerId: f1.userId }, { id: f1.hostId }),
+  );
+  await deleteGate1.waitReached();
+  const starting1 = db.run("claim-start", () =>
+    startHostUpdate(f1.userId, f1.hostId, f1.sessionId, "1.1.0", port1),
+  );
+  const settled1 = Promise.allSettled([deleting1, starting1]);
+  try {
+    const blocked = await db.waitUntilBlocked("claim-start", { by: "del-claim", timeoutMs: 3_000 });
+    expect(blocked.query).toContain("sandbox_host");
+  } finally {
+    deleteGate1.release();
+  }
+  const [delRes1, startRes1] = await settled1;
+  expect(delRes1.status).toBe("fulfilled");
+  expect(startRes1.status).toBe("rejected");
+  if (startRes1.status === "rejected")
+    expect(startRes1.reason).toMatchObject({ code: "NOT_FOUND" });
+  expect(port1.send).not.toHaveBeenCalled();
+
+  // 2. setHostUpdatePolicy against a concurrently deleted host -> NOT_FOUND.
+  const f2 = await fixture();
+  const deleteGate2 = db.pauseAt("del-policy", { before: "sandboxHost.deleteMany" });
+  const deleting2 = db.run("del-policy", () =>
+    deleteHost({ kind: "session", ownerId: f2.userId }, { id: f2.hostId }),
+  );
+  await deleteGate2.waitReached();
+  const setting2 = db.run("set-policy", () => setHostUpdatePolicy(f2.userId, f2.hostId, "OFF"));
+  const settled2 = Promise.allSettled([deleting2, setting2]);
+  try {
+    const blocked = await db.waitUntilBlocked("set-policy", { by: "del-policy", timeoutMs: 3_000 });
+    expect(blocked.query).toContain("sandbox_host");
+  } finally {
+    deleteGate2.release();
+  }
+  const [delRes2, policyRes2] = await settled2;
+  expect(delRes2.status).toBe("fulfilled");
+  expect(policyRes2.status).toBe("rejected");
+  if (policyRes2.status === "rejected")
+    expect(policyRes2.reason).toMatchObject({ code: "NOT_FOUND" });
+
+  // 3. sendClaimedHostUpdate when the host is deleted between claim and send returns false cleanly,
+  // never throws RelayFenceRejected, and leaves the batch recoverable on the next tick.
+  const b1 = await batchFixture();
+  const claimNow = new Date();
+  const claim = await db.prisma.$transaction(async (tx) => {
+    await lockOwnerUpdateBatches(tx, b1.userId);
+    return claimHostUpdate(tx, b1.port, {
+      userId: b1.userId,
+      sessionId: b1.session.id,
+      hostId: b1.hostId,
+      batchId: b1.batch.id,
+      batchStep: { batchId: b1.batch.id, position: 0, previousState: "PENDING" },
+      release,
+      now: claimNow,
+    });
+  });
+  const deleteGate3 = db.pauseAt("del-send", { before: "sandboxHost.deleteMany" });
+  const deleting3 = db.run("del-send", () =>
+    deleteHost({ kind: "session", ownerId: b1.userId }, { id: b1.hostId }),
+  );
+  await deleteGate3.waitReached();
+  const sending3 = db.run("send-claim", () => sendClaimedHostUpdate(b1.port, claim, release));
+  const settled3 = Promise.allSettled([deleting3, sending3]);
+  try {
+    const blocked = await db.waitUntilBlocked("send-claim", { by: "del-send", timeoutMs: 3_000 });
+    expect(blocked.query).toContain("sandbox_host");
+  } finally {
+    deleteGate3.release();
+  }
+  const [delRes3, sendRes3] = await settled3;
+  expect(delRes3.status).toBe("fulfilled");
+  expect(sendRes3).toEqual({ status: "fulfilled", value: false });
+  expect(b1.port.send).not.toHaveBeenCalled();
+  expect(await db.inspect.sandboxHostUpdate.findUnique({ where: { id: claim.id } })).toBeNull();
+  expect(
+    await db.inspect.sandboxHostUpdateBatchStep.findUnique({
+      where: { batchId_position: { batchId: b1.batch.id, position: 0 } },
+    }),
+  ).toMatchObject({ state: "AWAITING_UPDATE", updateId: null });
+  await advanceHostUpdateBatch(b1.batch.id, b1.userId, b1.port, claimNow);
+  expect(
+    await db.inspect.sandboxHostUpdateBatch.findUnique({ where: { id: b1.batch.id } }),
+  ).toMatchObject({ state: "DONE", position: 1 });
+  expect(
+    await db.inspect.sandboxHostUpdateBatchStep.findUnique({
+      where: { batchId_position: { batchId: b1.batch.id, position: 0 } },
+    }),
+  ).toMatchObject({ state: "DONE", updateId: null });
+
+  // 4. Mid-sweep host deletion between claim commit and send in advanceHostUpdateBatches never
+  // throws RelayFenceRejected and still advances a second running batch in the same sweep tick.
+  const b2 = await batchFixture();
+  const b3 = await batchFixture();
+  const sweepNow = new Date();
+  const firstBatch = b2.batch.id < b3.batch.id ? b2 : b3;
+  const secondBatch = b2.batch.id < b3.batch.id ? b3 : b2;
+  let midSweepGate: ReturnType<typeof db.pauseAt> | undefined;
+  let resolveArmed!: () => void;
+  const gateArmed = new Promise<void>((resolve) => {
+    resolveArmed = resolve;
+  });
+  let firstBatchClaimed = false;
+  const sweepPort: HostUpdatePort = {
+    release: async () => release,
+    live: (hostId) => {
+      if (hostId === firstBatch.hostId) {
+        if (!firstBatchClaimed) {
+          firstBatchClaimed = true;
+          // Arm after tx 1's lockOwnerUpdateBatches so the pause hits sendClaimedHostUpdate's
+          // tx 2 start, once tx 1 has committed and released all locks.
+          midSweepGate = db.pauseAt("sweep", { before: /^sql:SELECT 1 AS locked/ });
+          resolveArmed();
+        }
+        return { connectionEpoch: 1, update };
+      }
+      return hostId === secondBatch.hostId ? { connectionEpoch: 1, update } : null;
+    },
+    send: vi.fn(() => true),
+  };
+  const sweeping = db.run("sweep", () => advanceHostUpdateBatches(sweepPort, sweepNow));
+  await Promise.race([
+    gateArmed,
+    sweeping.then(() => {
+      throw new Error("sweep finished before arming midSweepGate");
+    }),
+  ]);
+  await midSweepGate!.waitReached();
+  try {
+    await db.run("del-mid-sweep", () =>
+      deleteHost({ kind: "session", ownerId: firstBatch.userId }, { id: firstBatch.hostId }),
+    );
+  } finally {
+    midSweepGate!.release();
+  }
+  await expect(sweeping).resolves.toBeUndefined();
+  expect(sweepPort.send).not.toHaveBeenCalledWith(
+    firstBatch.hostId,
+    firstBatch.userId,
+    expect.any(Number),
+    expect.anything(),
+  );
+  expect(sweepPort.send).toHaveBeenCalledWith(
+    secondBatch.hostId,
+    secondBatch.userId,
+    1,
+    expect.objectContaining({ type: "host.update.offer", version: "1.1.0" }),
+  );
+  expect(
+    await db.inspect.sandboxHostUpdateBatchStep.findUnique({
+      where: { batchId_position: { batchId: secondBatch.batch.id, position: 0 } },
+    }),
+  ).toMatchObject({ state: "AWAITING_UPDATE" });
+  await advanceHostUpdateBatch(firstBatch.batch.id, firstBatch.userId, sweepPort, sweepNow);
+  expect(
+    await db.inspect.sandboxHostUpdateBatch.findUnique({ where: { id: firstBatch.batch.id } }),
+  ).toMatchObject({ state: "DONE", position: 1 });
+  expect(
+    await db.inspect.sandboxHostUpdateBatchStep.findUnique({
+      where: { batchId_position: { batchId: firstBatch.batch.id, position: 0 } },
+    }),
+  ).toMatchObject({ state: "DONE", updateId: null });
 });
