@@ -14,6 +14,7 @@ import { betterAuth } from "better-auth";
 import { APIError, createAuthMiddleware, getSession } from "better-auth/api";
 import { deleteSessionCookie } from "better-auth/cookies";
 import { admin, deviceAuthorization, twoFactor } from "better-auth/plugins";
+import { resolveAuthCookieConfig } from "./cookie-config.js";
 import {
   afterCredentialCommit,
   passwordChangeRevocationTarget,
@@ -74,6 +75,11 @@ const passwordChangeGuard = createPasswordChangeGuard(async (headers) =>
 );
 
 const isCrossOrigin = !!env.CORS_ORIGIN;
+const cookieConfig = resolveAuthCookieConfig({
+  betterAuthUrl: env.BETTER_AUTH_URL,
+  nodeEnv: env.NODE_ENV,
+  isCrossOrigin,
+});
 
 // Better-Auth emits "user input failed validation" cases (wrong password, unknown
 // email, unverified email, etc.) at level=error. Those are normal end-user mistakes,
@@ -283,9 +289,9 @@ export const auth = betterAuth({
     },
   },
   advanced: {
-    defaultCookieAttributes: isCrossOrigin
-      ? { sameSite: "none", secure: true, httpOnly: true }
-      : { httpOnly: true, secure: env.NODE_ENV === "production" },
+    // Emit `__Host-better-auth.*` on HTTPS/production (Secure, Path=/, no Domain)
+    // and plain `better-auth.*` on plain-HTTP dev/test (./cookie-config.ts).
+    ...cookieConfig,
   },
   // Better-Auth ships its own rate limiter, enabled by default in production
   // only. We turn it OFF and rely on the Redis-backed limiters in

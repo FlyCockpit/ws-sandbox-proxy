@@ -22,15 +22,18 @@ export const TWO_FACTOR_OTP_PATH = "/api/auth/two-factor/send-otp";
  *     `${user.id}!${session.id}`). This is an already-signed-in user enabling or
  *     re-verifying 2FA.
  *
- * Names are `<prefix>.<name>` with `__Secure-` added when cookies are secure
- * (`better-auth/dist/cookies/index.mjs:26,221`). The prefix is Better-Auth's
- * default because this app sets no `advanced.cookiePrefix`; if you ever set one,
- * this list and `ssr-cache.ts`'s `hasAuthSessionCookie` both need updating.
+ * Names are `__Host-better-auth.<name>` on HTTPS/production (configured via
+ * `packages/auth/src/cookie-config.ts`) and `better-auth.<name>` on plain-HTTP
+ * dev/test. Legacy `__Secure-` cookies are not accepted by Better-Auth and are
+ * omitted here so stale pre-upgrade cookies never spend an extra bucket point.
+ * If you ever change `advanced.cookiePrefix`, this list,
+ * `apps/web/src/server/auth-session.ts`, and `ssr-cache.ts`'s
+ * `hasAuthSessionCookie` all need updating.
  */
 const CHALLENGE_COOKIES = [
-  "__Secure-better-auth.two_factor",
+  "__Host-better-auth.two_factor",
   "better-auth.two_factor",
-  "__Secure-better-auth.session_token",
+  "__Host-better-auth.session_token",
   "better-auth.session_token",
 ] as const;
 

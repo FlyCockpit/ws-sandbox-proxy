@@ -27,17 +27,40 @@ it("RFC/plugin counters and adjacent windows produce ephemeral step evidence onl
   }
   expect(await matchedTotpSteps(factor, "invalid", key, 3000000)).toEqual([]);
 });
-it("recognizes empty/secure/chunked cookie presence without confusing real challenge cookies", () => {
+it("recognizes active/chunked session cookies without matching legacy __Secure- or challenge cookies", () => {
   for (const cookie of [
     "better-auth.session_token=",
-    "__Secure-better-auth.session_data.0=bad",
+    "__Host-better-auth.session_data.0=bad",
     "__Host-better-auth.session_token=x",
     "better-auth.session_data=",
   ])
     expect(hasSessionCookies(new Headers({ cookie }))).toBe(true);
-  expect(hasSessionCookies(new Headers({ cookie: "better-auth.two_factor=real-challenge" }))).toBe(
-    false,
-  );
+  for (const cookie of [
+    "__Secure-better-auth.session_token=legacy",
+    "__Secure-better-auth.session_data.0=legacy",
+    "better-auth.two_factor=real-challenge",
+    "__Host-better-auth.two_factor=real-challenge",
+  ])
+    expect(hasSessionCookies(new Headers({ cookie }))).toBe(false);
+  const hostCookies = {
+    sessionToken: { name: "__Host-better-auth.session_token" },
+    sessionData: { name: "__Host-better-auth.session_data" },
+  };
+  expect(
+    hasSessionCookies(new Headers({ cookie: "__Host-better-auth.session_token=x" }), hostCookies),
+  ).toBe(true);
+  expect(
+    hasSessionCookies(new Headers({ cookie: "__Host-better-auth.session_data.0=x" }), hostCookies),
+  ).toBe(true);
+  expect(
+    hasSessionCookies(new Headers({ cookie: "better-auth.session_token=tossed" }), hostCookies),
+  ).toBe(false);
+  expect(
+    hasSessionCookies(
+      new Headers({ cookie: "__Secure-better-auth.session_token=legacy" }),
+      hostCookies,
+    ),
+  ).toBe(false);
 });
 
 it("returns every matching adjacent step, including equal-code collisions", async () => {

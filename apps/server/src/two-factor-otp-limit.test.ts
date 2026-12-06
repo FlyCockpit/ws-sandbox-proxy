@@ -105,11 +105,21 @@ describe("twoFactorOtpLimit", () => {
     expect(sends()).toBe(1);
   });
 
-  it("recognizes the __Secure- prefixed cookie used in production", async () => {
+  it("recognizes the __Host- prefixed cookies used on HTTPS/production", async () => {
     const { app } = buildApp(memory(1));
 
-    expect((await post(app, "__Secure-better-auth.two_factor=challenge-abc")).status).toBe(200);
-    expect((await post(app, "__Secure-better-auth.two_factor=challenge-abc")).status).toBe(429);
+    expect((await post(app, "__Host-better-auth.two_factor=challenge-abc")).status).toBe(200);
+    expect((await post(app, "__Host-better-auth.two_factor=challenge-abc")).status).toBe(429);
+    expect((await post(app, "__Host-better-auth.session_token=sess-host")).status).toBe(200);
+    expect((await post(app, "__Host-better-auth.session_token=sess-host")).status).toBe(429);
+  });
+
+  it("ignores legacy __Secure- cookies Better-Auth no longer reads", async () => {
+    const consume = vi.fn().mockResolvedValue({});
+    const { app } = buildApp({ points: 3, consume });
+
+    expect((await post(app, "__Secure-better-auth.two_factor=legacy")).status).toBe(200);
+    expect(consume).not.toHaveBeenCalled();
   });
 
   it("never puts the raw cookie value in the limiter key", async () => {

@@ -36,7 +36,7 @@ export function createTerminalAuthHooks(resolveSession: ResolveSession) {
       throw refused();
     }
     let userId: string;
-    if (cached || durable || hasSessionCookies(headers)) {
+    if (cached || durable || hasSessionCookies(headers, ctx.context.authCookies)) {
       if (
         !cached ||
         !durable ||

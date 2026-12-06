@@ -31,6 +31,10 @@ Only the latest release on the default branch is supported.
 - Tiered rate limiting (signup stricter than generic auth).
 - Production-boot guards in `packages/env`: a weak `BETTER_AUTH_SECRET` refuses
   to start in production.
+- `__Host-`-prefixed Better-Auth session and auth cookies over HTTPS/production
+  (`Secure`, `HttpOnly`, `Path=/`, no `Domain`; plain-HTTP dev falls back to
+  unprefixed cookies; upgrading an existing deployment signs browser sessions
+  out once — see [session cookies](docs/operations/production-hardening.md#session-cookies)).
 
 See `AGENTS.md` for the guardrails coding agents must respect (auth, CSRF,
 secrets, destructive database commands).

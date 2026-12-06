@@ -274,9 +274,11 @@ describe("auth route session server helpers", () => {
 
   it("recognises a non-empty Better Auth session cookie by exact name", () => {
     expect(hasSessionTokenCookie("better-auth.session_token=a")).toBe(true);
-    expect(hasSessionTokenCookie("x=1; __Secure-better-auth.session_token=a")).toBe(true);
-    // Empty value (a cleared cookie), look-alike names and other cookies: no.
+    expect(hasSessionTokenCookie("x=1; __Host-better-auth.session_token=a")).toBe(true);
+    // Legacy __Secure- cookies, empty values, look-alike names and other cookies: no.
+    expect(hasSessionTokenCookie("x=1; __Secure-better-auth.session_token=a")).toBe(false);
     expect(hasSessionTokenCookie("better-auth.session_token=")).toBe(false);
+    expect(hasSessionTokenCookie("__Host-better-auth.session_token=")).toBe(false);
     expect(hasSessionTokenCookie("better-auth.session_data=a")).toBe(false);
     expect(hasSessionTokenCookie("x-better-auth.session_token=a")).toBe(false);
     expect(hasSessionTokenCookie("x=1")).toBe(false);

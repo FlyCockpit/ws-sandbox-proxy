@@ -60,10 +60,11 @@ describe("cacheability helpers", () => {
     expect(isPublicSsrPath("/about")).toBe(false); // missing locale segment
   });
 
-  it("over-matches better-auth session cookies (incl. __Secure- prefix)", () => {
+  it("over-matches better-auth session cookies (incl. __Host- and __Secure- prefixes)", () => {
     expect(hasAuthSessionCookie(null)).toBe(false);
     expect(hasAuthSessionCookie("theme=dark")).toBe(false);
     expect(hasAuthSessionCookie("better-auth.session_token=abc")).toBe(true);
+    expect(hasAuthSessionCookie("__Host-better-auth.session_token=abc")).toBe(true);
     expect(hasAuthSessionCookie("__Secure-better-auth.session_token=abc")).toBe(true);
   });
 
@@ -118,7 +119,7 @@ describe("handleSsrRequest", () => {
 
   it("bypasses the cache when a better-auth session cookie is present", async () => {
     const render = renderer(() => htmlResponse("<html>s</html>"));
-    const cookie = "__Secure-better-auth.session_token=abc";
+    const cookie = "__Host-better-auth.session_token=abc";
 
     const res = await handleSsrRequest({
       request: publicGet("/en-US", { cookie }),

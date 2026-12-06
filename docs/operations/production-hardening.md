@@ -87,6 +87,28 @@ its own origin/CSRF checks. The `/api-reference` “try it” panel also needs t
 `x-csrf-token: orpc` header; requests without it are expected to receive 403.
 SDK `/v1` is bearer-only and uses no cookie auth.
 
+## Session cookies
+
+Over HTTPS (every production deploy, plus HTTPS local dev such as portless
+`https://wssp.localhost`), Better-Auth emits `__Host-`-prefixed cookies
+(`__Host-better-auth.session_token`, `__Host-better-auth.two_factor`,
+`__Host-better-auth.admin_session`, etc.) with `Secure`, `HttpOnly`, `Path=/`,
+and no `Domain` (`packages/auth/src/cookie-config.ts`, `useSecureCookies: false`,
+`crossSubDomainCookies` disabled). Browsers bind `__Host-` cookies to this exact
+host so a compromised sibling subdomain cannot plant or overwrite session, 2FA,
+or admin-impersonation cookies.
+
+- **Plain HTTP dev/test:** Browsers reject `__Host-` / `Secure` cookies on plain
+  `http://` URLs. When `BETTER_AUTH_URL` starts with `http://` outside
+  production, `resolveAuthCookieConfig` falls back to unprefixed
+  `better-auth.*` cookies (`secure: false` unless `CORS_ORIGIN` is set).
+- **Upgrade impact (one-time sign-out):** Upgrading an existing deployment from
+  Better-Auth's default `__Secure-better-auth.*` cookies to
+  `__Host-better-auth.*` signs browser sessions out once because legacy
+  `__Secure-` cookies are no longer read. Users simply sign in again; CLI
+  credentials, host tokens, SDK keys, agent tokens, and OAuth grants are
+  unaffected.
+
 ## Admin gating and email verification
 
 `ADMIN_EMAILS` (case-insensitive) is the bootstrap admin list. Signup with a

@@ -11,8 +11,9 @@ const reviewed: Record<string, string> = {
     "237f60137936aeaabd690be1365540e1f6e609f68240e6665bd29d733fc5f71e",
   "packages/api/src/sandbox/host-terminal-tickets.ts":
     "ec42d2b5527551376ad0e4d2fc882414e1cf4ee93fddb6a3c88d8f39baa00bc3",
+  // Reviewed 12-06 (rel11-wssp): passes ctx.context.authCookies to hasSessionCookies for __Host- cookies; emailVerified read unchanged.
   "packages/auth/src/terminal-hooks.ts":
-    "fd5892eec0910cf1162b1ebfb89d224e6d564fd0f321326922d3113cfa9ce42d",
+    "bf4b4b4c2fb714b5af88c6e071ba70ec68980f58ad3c00ab886d201ea4967905",
   // Pool invitations: acceptance and its preview require (read) a verified email.
   // Reviewed 11-26 (e2e5-fups): listPoolShares counts contributed hosts and the pool host-policy read; the emailVerified reads are unchanged, read only.
   "packages/api/src/sandbox/services/sharing.ts":
@@ -25,8 +26,9 @@ const reviewed: Record<string, string> = {
   // Reviewed 11-26 (home-nav): root landing probe replaced by a session-cookie presence hint
   // (no session read); the session projection's emailVerified copy is unchanged, read only.
   // Reviewed 11-26 (identity-cache): a JSDoc points to resolveRouteSession; emailVerified copy unchanged, read only.
+  // Reviewed 12-06 (rel11-wssp): SESSION_TOKEN_COOKIES switched to __Host-better-auth.session_token; emailVerified copy unchanged, read only.
   "apps/web/src/server/auth-session.ts":
-    "78630ae45d0d2c05b2d9c169be7cabc11c6eb4690bdbb4d6e6380c726be0ea40",
+    "8899923cfd8396255257f5fc6a195abcd72d94812204680d21a54322aed898a8",
   // Reviewed 11-26 (wssp-fix phase B): pending-state staticData added; the emailVerified reads are unchanged, read only.
   // Reviewed 11-26 (home-nav): the continue link targets APP_HOME; comment-only emailVerified mention unchanged.
   // Reviewed 11-27 (tpl-polish-final): gated pending/invalid descriptions without resend; comment-only emailVerified mention unchanged.
@@ -58,7 +60,8 @@ const reviewed: Record<string, string> = {
   // Reset-race: session/write fences and all-session post-sweep; mailbox proof unchanged.
   // Activation port: selective reset adapter preserves proof policy and defers session signals until commit.
   // Reviewed 11-27 (precut-signin-race): cookie cache disabled; mailbox proof configuration and writers unchanged.
-  "packages/auth/src/index.ts": "c9e5fc539ccb023d04b1d29dc15257907a33731cd962b3eb3221ec423483c092",
+  // Reviewed 12-06 (rel11-wssp): wires resolveAuthCookieConfig for __Host- cookies; mailbox proof configuration and writers unchanged.
+  "packages/auth/src/index.ts": "3287fcf11beb4f002ebb0b78c3306d6c5112baee13cbc5fa1938bcda92e330ba",
   // Refusals only: no Better Auth create with emailVerified=true, no update carrying email,
   // no emailVerified write outside /verify-email. Writes nothing.
   // Activation: only mediates BA verify-email proof writes under PW -> owner,

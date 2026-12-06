@@ -28,6 +28,10 @@ export type PasswordChangeGuardContext = {
   headers?: Headers | undefined;
   request?: Request | undefined;
   context: {
+    authCookies?: {
+      sessionToken?: { name: string };
+      sessionData?: { name: string };
+    };
     internalAdapter: {
       findCredentialAccount(userId: string): Promise<{ password?: string | null } | null>;
       findVerificationValue(identifier: string): Promise<{ value: string } | null>;
@@ -126,7 +130,7 @@ export function createPasswordChangeGuard(resolveSession: ResolveSession) {
     }
 
     const headers = new Headers(ctx.headers ?? ctx.request?.headers);
-    if (!hasSessionCookies(headers)) return;
+    if (!hasSessionCookies(headers, ctx.context.authCookies)) return;
     const open = isOpenDuringPasswordChange(ctx.path);
     if (open && ctx.path !== "/change-password") return;
     let session: Identity | null;

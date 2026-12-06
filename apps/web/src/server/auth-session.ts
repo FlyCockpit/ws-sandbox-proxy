@@ -111,14 +111,18 @@ export async function resolveProtectedRouteSessionFromAuth(
 }
 
 /**
- * Better-Auth's session cookie names: `PREFIX.session_token`, with
- * `__Secure-` added when cookies are secure. The prefix is Better-Auth's
- * default because this app sets no `advanced.cookiePrefix`; if you set one,
- * update this list along with `apps/server/src/ssr-cache.ts` and
- * `apps/server/src/two-factor-otp-limit.ts`.
+ * Better-Auth's session cookie names: `__Host-better-auth.session_token` on
+ * HTTPS/production (see `packages/auth/src/cookie-config.ts`) and
+ * `better-auth.session_token` on plain-HTTP dev/test. Legacy `__Secure-`
+ * cookies are excluded so pre-upgrade cookies never bounce returning visitors
+ * off public pages. Plain `better-auth.session_token` remains in the set for
+ * plain-HTTP dev and is strictly a non-authoritative routing hint (the `_auth`
+ * gate verifies the real session via Better-Auth). If you change
+ * `advanced.cookiePrefix`, update this list along with
+ * `apps/server/src/ssr-cache.ts` and `apps/server/src/two-factor-otp-limit.ts`.
  */
 const SESSION_TOKEN_COOKIES = new Set([
-  "__Secure-better-auth.session_token",
+  "__Host-better-auth.session_token",
   "better-auth.session_token",
 ]);
 

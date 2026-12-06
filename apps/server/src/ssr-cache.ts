@@ -99,7 +99,7 @@ export function isPublicSsrPath(pathname: string): boolean {
 /**
  * True when the Cookie header carries anything that looks like a Better-Auth
  * session cookie. Substring match on the whole header — deliberately
- * over-matching (e.g. `__Secure-better-auth.session_token`), because a false
+ * over-matching (e.g. `__Host-better-auth.session_token`), because a false
  * positive only bypasses the cache (the safe direction), never leaks a session.
  */
 export function hasAuthSessionCookie(cookieHeader: string | null): boolean {

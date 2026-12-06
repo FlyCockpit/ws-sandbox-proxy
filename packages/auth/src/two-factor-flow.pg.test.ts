@@ -233,9 +233,8 @@ it.each(["http", "direct"] as const)(
   },
 );
 it.each([
-  "__Secure-better-auth.session_token=",
+  "better-auth.session_token=",
   "better-auth.session_data.0=invalid",
-  "__Host-better-auth.session_token=bad",
   "better-auth.session_data=",
 ])("unresolved session cookie %s cannot enter challenge verification", async (cookie) => {
   const user = await enrolledUser();
@@ -246,6 +245,16 @@ it.each([
     `${challenge}; ${cookie}`,
   );
   expect(response.status).toBe(401);
+});
+it("legacy __Secure- session cookie does not block a returning 2FA user from signing in", async () => {
+  const user = await enrolledUser();
+  const challenge = await twoFactorChallenge(user.email);
+  const response = await post(
+    "/two-factor/verify-totp",
+    { code: totp(user.secret) },
+    `${challenge}; __Secure-better-auth.session_token=stale-pre-upgrade`,
+  );
+  expect(response.status).toBe(200);
 });
 it("verified factors cannot redisclose URI or use signed-in verification", async () => {
   const user = await enrolledUser();
