@@ -266,7 +266,7 @@ function refused(): Error {
  * requires email verification (no auto sign-in), verify-email has no auto
  * sign-in, and every admin HTTP path and `/device/token` are disabled.
  * MCP/OAuth-provider endpoints do not call createSession. See the pinned
- * Better Auth 1.7.18 inventory in docs/guide/auth-planes.md.
+ * Better Auth 1.7.29 inventory in docs/guide/auth-planes.md.
  *
  * Anything else (an unknown path, no endpoint context) is refused.
  */

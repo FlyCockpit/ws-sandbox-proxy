@@ -605,4 +605,29 @@ describe("real mailed reset / verify-email activation transactions (pool3)", () 
       }
     },
   );
+
+  it("Better Auth 1.7.29 duplicate reset cleanup acquires FOR NO KEY UPDATE before deleteMany in one tx", async () => {
+    const user = await invitee();
+    const token = await mailed(user);
+    const identifier = `reset-password:${token}`;
+    const latest = await db.inspect.verification.findFirstOrThrow({ where: { identifier } });
+    await db.inspect.verification.create({
+      data: {
+        id: `dup-${latest.id}`,
+        identifier,
+        value: user.id,
+        expiresAt: latest.expiresAt,
+        createdAt: new Date(latest.createdAt.getTime() - 1_000),
+      },
+    });
+    expect(await links(user.id)).toBe(2);
+    expect((await reset(token)).status).toBe(200);
+    expect(await links(user.id)).toBe(0);
+    const writer = fixture.events.findLast((e) => e.point === "account.updateMany")!;
+    const statements = fixture.events.filter((e) => e.txid === writer.txid);
+    const owner = statements.findIndex((e) => e.point.includes("FOR NO KEY UPDATE"));
+    const dedupe = statements.findIndex((e) => e.point === "verification.deleteMany");
+    expect(owner).toBeGreaterThanOrEqual(0);
+    expect(dedupe).toBeGreaterThan(owner);
+  });
 });

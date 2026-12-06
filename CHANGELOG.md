@@ -6,6 +6,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ### Security
 
+- Update the Better Auth family (`better-auth`, `@better-auth/oauth-provider`, `@better-auth/mcp`, `@better-auth/cimd`) from `1.7.18` to `1.7.29` (with `better-call` `1.4.6`), bringing in upstream's cross-client refresh-family revocation fix plus OAuth, DPoP, CIMD, session, and two-factor hardening.
 - Harden Better-Auth browser cookies with the RFC 6265bis `__Host-` prefix (`Secure`, `HttpOnly`, `Path=/`, no `Domain`) on HTTPS/production deployments (`plain-HTTP` dev keeps unprefixed cookies). **Upgrade note:** upgrading an existing deployment signs browser sessions out once as legacy `__Secure-` cookies are no longer read (CLI credentials, host tokens, SDK keys, agent tokens, and OAuth grants are unaffected).
 - Prefer hybrid post-quantum key exchange (X25519MLKEM768) for TLS in the `wssp` CLI and node daemon (`rustls` non-FIPS `aws-lc-rs` provider with `prefer-post-quantum`, retaining classical fallback and TLS 1.2/1.3).
 

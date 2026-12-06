@@ -257,3 +257,48 @@ it("non-reset verification consumption remains outside the reset gates", async (
   expect(db.$transaction).not.toHaveBeenCalled();
   expect(db.$queryRaw).not.toHaveBeenCalled();
 });
+
+describe("Better Auth 1.7.29 duplicate reset deleteMany before consumeOne", () => {
+  const dedupeArgs = {
+    model: "verification",
+    where: [
+      { field: "identifier", value: "reset-password:mailed" },
+      { field: "id", operator: "ne" as const, value: "token-row" },
+    ],
+  };
+
+  it("acquires owner fence before deleting duplicate reset rows", async () => {
+    const row = resetRow();
+    db.verification.findFirst.mockResolvedValue(row);
+    db.verification.findMany.mockResolvedValue([row]);
+    db.verification.delete.mockResolvedValue(row);
+    await holdingReset(async () => {
+      await adapter.transaction(async (tx) => {
+        await tx.deleteMany(dedupeArgs);
+        await tx.consumeOne(consumeArgs);
+      });
+    });
+    const ownerLockIdx = db.$queryRaw.mock.calls.findIndex(([sql]) =>
+      (sql as TemplateStringsArray).join("").includes("FOR NO KEY UPDATE"),
+    );
+    expect(ownerLockIdx).toBeGreaterThanOrEqual(0);
+    expect(db.verification.deleteMany).toHaveBeenCalled();
+    expect(db.$queryRaw.mock.invocationCallOrder[ownerLockIdx]!).toBeLessThan(
+      db.verification.deleteMany.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("refuses expired or missing reset rows before deleteMany runs", async () => {
+    const row = resetRow();
+    db.verification.findMany
+      .mockReset()
+      .mockResolvedValueOnce([row])
+      .mockResolvedValueOnce([{ ...row, expiresAt: new Date(0) }]);
+    await holdingReset(async () => {
+      await expect(
+        adapter.transaction(async (tx) => tx.deleteMany(dedupeArgs)),
+      ).rejects.toMatchObject({ body: { code: "INVALID_TOKEN" } });
+    });
+    expect(db.verification.deleteMany).not.toHaveBeenCalled();
+  });
+});

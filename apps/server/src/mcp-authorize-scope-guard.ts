@@ -20,7 +20,7 @@ import type { MiddlewareHandler } from "hono";
  * `invalid_target`, never via the caller's redirect_uri, for the same
  * unvalidated-redirect reason as the scope rule.
  *
- * Parsing matches installed better-call 1.4.5 / oauth-provider 1.7.18:
+ * Parsing matches installed better-call 1.4.6 / oauth-provider 1.7.29:
  * - Only the exact base media type application/x-www-form-urlencoded is
  *   accepted for POST (case-insensitive, parameters excluded). Hybrid types,
  *   JSON and multipart are forwarded unchanged for the handler's 415.

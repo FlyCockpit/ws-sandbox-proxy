@@ -103,6 +103,60 @@ export function createPasswordResetAdapter(database: CredentialTransactionDataba
             return result;
           });
         },
+        deleteMany: async (args) => {
+          if (
+            args.model.toLowerCase() === "verification" &&
+            tx &&
+            spent &&
+            isResetPasswordWrite()
+          ) {
+            const hasOr = args.where.some((clause) => clause.connector === "OR");
+            const idClause = hasOr
+              ? undefined
+              : args.where.find(
+                  (clause) =>
+                    clause.field === "identifier" &&
+                    (!clause.operator || clause.operator === "eq") &&
+                    clause.mode !== "insensitive" &&
+                    typeof clause.value === "string" &&
+                    clause.value.startsWith(RESET_PREFIX),
+                );
+            if (idClause && typeof idClause.value === "string") {
+              // Better Auth 1.7.29's consumeVerificationValue runs deleteMany to
+              // clear older duplicate rows before consumeOne. Acquire the owner
+              // fence and verify the password-write lock before any write in tx.
+              const [row] = await inner.findMany<{
+                identifier: string;
+                value: string;
+                expiresAt: Date;
+              }>({
+                model: "verification",
+                where: [{ field: "identifier", value: idClause.value }],
+                sortBy: { field: "createdAt", direction: "desc" },
+                limit: 1,
+              });
+              if (row) {
+                assertPasswordWriteLocked(row.value);
+                await lockOwner(tx, row.value);
+                const [live] = await inner.findMany<typeof row>({
+                  model: "verification",
+                  where: [{ field: "identifier", value: idClause.value }],
+                  sortBy: { field: "createdAt", direction: "desc" },
+                  limit: 1,
+                });
+                if (
+                  !live ||
+                  live.identifier !== row.identifier ||
+                  live.value !== row.value ||
+                  live.expiresAt < new Date()
+                )
+                  throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_TOKEN);
+                assertPasswordWriteLocked(live.value);
+              }
+            }
+          }
+          return inner.deleteMany(args);
+        },
         consumeOne: async <T>(args: Parameters<Adapter["consumeOne"]>[0]): Promise<T | null> => {
           if (args.model.toLowerCase() !== "verification") return inner.consumeOne<T>(args);
           const row = await inner.findOne<{ identifier: string; value: string; expiresAt: Date }>({

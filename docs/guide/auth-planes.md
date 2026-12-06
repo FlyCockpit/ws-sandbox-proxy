@@ -97,7 +97,7 @@ sandbox, operation and transfer belongs to exactly one user account.
   transaction connection and never wait for external pooled work, so they do
   not need another slot counter. No auth dependency is added to the DB package.
 
-  Pinned Better Auth **1.7.18** session-create inventory (core and enabled plugins):
+  Pinned Better Auth **1.7.29** session-create inventory (core and enabled plugins):
 
   | Source / route                                                            | Proof required here                                                       |
   | ------------------------------------------------------------------------- | ------------------------------------------------------------------------- |

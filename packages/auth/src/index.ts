@@ -323,7 +323,7 @@ export const auth = betterAuth({
         ctx.path === "/get-session" || ctx.path === "/sign-out"
           ? null
           : ctx.headers?.get("X-Expected-User");
-      // Pinned 1.7.18: /update-user's sessionMiddleware accepts cookie cache
+      // Pinned 1.7.29: /update-user's sessionMiddleware accepts cookie cache
       // and setSessionCookie renews it. Check the signed token against the
       // durable row before any session-bearing write, including plugin paths.
       if (!isAnonymousAuthPath(ctx.path) && !isReadAuthRequest(ctx)) {

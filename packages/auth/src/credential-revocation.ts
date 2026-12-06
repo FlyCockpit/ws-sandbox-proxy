@@ -145,7 +145,7 @@ export async function revokeCredentialsAfterPasswordChange(
             take: REVOKED_SESSION_OWNERS_MAX + 1,
           });
           await tx.session.deleteMany({ where: { impersonatedBy: userId } });
-          // Better Auth 1.7.18: 2fa-<random> holds the user ID. Pending
+          // Better Auth 1.7.29: 2fa-<random> holds the user ID. Pending
           // OTPs and attempt counters hold hashes/counts, keyed by that ID.
           // Delete each bounded batch with its dependents while holding the
           // owner lock; neither sweep may leave a pending sign-in usable.

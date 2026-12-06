@@ -31,10 +31,12 @@ const fixture = vi.hoisted(() => {
           (!("lte" in condition) ||
             (have instanceof Date && condition.lte instanceof Date && have <= condition.lte)) &&
           (!("startsWith" in condition) || String(have).startsWith(String(condition.startsWith))) &&
-          (!("not" in condition) || have !== condition.not) &&
+          (!("not" in condition) || !match(row, { [key]: condition.not })) &&
           (!("in" in condition) || (condition.in as unknown[]).includes(have)) &&
           (!("gt" in condition) ||
-            (have instanceof Date && condition.gt instanceof Date && have > condition.gt))
+            (have instanceof Date && condition.gt instanceof Date && have > condition.gt)) &&
+          (!("gte" in condition) ||
+            (have instanceof Date && condition.gte instanceof Date && have >= condition.gte))
         );
       }
       return have === value;
@@ -63,8 +65,31 @@ const fixture = vi.hoisted(() => {
               }
             : row;
         },
-        findMany: async ({ where, take = 100 }: { where?: Row; take?: number }) =>
-          (state()[name] ?? []).filter((row) => match(row, where)).slice(0, take),
+        findMany: async ({
+          where,
+          orderBy,
+          take = 100,
+        }: {
+          where?: Row;
+          orderBy?: Row;
+          take?: number;
+        }) => {
+          const rows = (state()[name] ?? []).filter((row) => match(row, where));
+          if (orderBy) {
+            const [field, direction] = Object.entries(orderBy)[0] ?? [];
+            if (field) {
+              rows.sort((a, b) => {
+                const av =
+                  a[field] instanceof Date ? (a[field] as Date).getTime() : String(a[field]);
+                const bv =
+                  b[field] instanceof Date ? (b[field] as Date).getTime() : String(b[field]);
+                const cmp = av < bv ? -1 : av > bv ? 1 : 0;
+                return direction === "desc" ? -cmp : cmp;
+              });
+            }
+          }
+          return rows.slice(0, take);
+        },
         count: async ({ where }: { where?: Row }) =>
           (state()[name] ?? []).filter((r) => match(r, where)).length,
         create: async ({ data }: { data: Row }) => {

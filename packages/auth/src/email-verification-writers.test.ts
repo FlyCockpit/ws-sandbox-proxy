@@ -61,13 +61,15 @@ const reviewed: Record<string, string> = {
   // Activation port: selective reset adapter preserves proof policy and defers session signals until commit.
   // Reviewed 11-27 (precut-signin-race): cookie cache disabled; mailbox proof configuration and writers unchanged.
   // Reviewed 12-06 (rel11-wssp): wires resolveAuthCookieConfig for __Host- cookies; mailbox proof configuration and writers unchanged.
-  "packages/auth/src/index.ts": "3287fcf11beb4f002ebb0b78c3306d6c5112baee13cbc5fa1938bcda92e330ba",
+  // Reviewed 12-06 (rel11-wssp): updates pinned Better Auth version comment to 1.7.29; mailbox proof unchanged.
+  "packages/auth/src/index.ts": "347c895edcea52709950fd9ccf1989f12ff48f9b5180e56aa4ba84fecf4bd877",
   // Refusals only: no Better Auth create with emailVerified=true, no update carrying email,
   // no emailVerified write outside /verify-email. Writes nothing.
   // Activation: only mediates BA verify-email proof writes under PW -> owner,
   // with atomic reset-token deletion. Reset never writes mailbox proof.
+  // Reviewed 12-06 (rel11-wssp): acquires owner fence before Better Auth 1.7.29's duplicate-reset deleteMany; activation/proof unchanged.
   "packages/auth/src/password-reset-adapter.ts":
-    "3bc14d2c6deedba44f19677aad5f5a36dfedfa805e0b2e623f592dfb39bea377",
+    "f59d2437a1d26a6bc170115ae1afdf20e73e5b4c75e87ecde9035a9851486f17",
   "packages/auth/src/mailbox-proof-policy.ts":
     "b0f9738a039840e2abe1b026b768df4cc4d1d54dbaa3df7dd4d55875e9402c25",
   // Invites: no proof write. The mailed accept link is Better Auth's own
