@@ -105,7 +105,8 @@ export default function UserMenu() {
         ? signupMode(configData, poolInviteToken() !== undefined)
         : undefined;
     const showSignUp = mode !== undefined && signupOffered(mode);
-    const signUpLabel = mode === "bootstrap" ? t("userMenu.setUpLabel") : t("userMenu.signUp");
+    const isSetup = mode === "bootstrap" || mode === "setup";
+    const signUpLabel = isSetup ? t("userMenu.setUpLabel") : t("userMenu.signUp");
     return (
       <div className="flex items-center gap-2">
         {/* Below `sm:` both are 44px icon buttons, named by `aria-label`, so
@@ -113,7 +114,7 @@ export default function UserMenu() {
             are long); the text labels show from `sm:` up. */}
         {showSignUp && (
           <Link
-            to="/$lang/signup"
+            to={mode === "setup" ? "/$lang/setup" : "/$lang/signup"}
             params={{ lang }}
             search={{ redirectTo: undefined }}
             aria-label={signUpLabel}
@@ -122,7 +123,7 @@ export default function UserMenu() {
           >
             <UserPlus className="size-4 sm:hidden" aria-hidden="true" />
             <span className="hidden sm:inline">
-              {mode === "bootstrap" ? t("userMenu.setUp") : t("userMenu.signUp")}
+              {isSetup ? t("userMenu.setUp") : t("userMenu.signUp")}
             </span>
           </Link>
         )}

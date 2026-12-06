@@ -56,8 +56,9 @@ function LoginPage() {
   // The same mode the landing page, the header and /signup read
   // (lib/signup-mode.ts). The gate below holds the form until config loads.
   const mode = signupMode(configData ?? {}, poolInviteToken() !== undefined);
-  // Closed sign-up that the configured administrator addresses may still use.
-  const adminBootstrapOnly = mode === "bootstrap";
+  // Closed sign-up where the operator can still create the first admin (either
+  // via SMTP ADMIN_EMAILS `/signup` or the boot-log `[bootstrap]` `/setup`).
+  const adminBootstrapOnly = mode === "bootstrap" || mode === "setup";
   const emailEnabled = configData?.emailEnabled ?? false;
   const postAuthRedirect = safeRedirectTo(redirectTo, lang);
 
@@ -119,12 +120,12 @@ function LoginPage() {
             <p className="text-sm text-muted-foreground">{t("auth:login.byInvitation")}</p>
             {adminBootstrapOnly ? (
               <Link
-                to="/$lang/signup"
+                to={mode === "setup" ? "/$lang/setup" : "/$lang/signup"}
                 params={{ lang }}
                 search={{ redirectTo }}
                 className={cn(
                   buttonVariants({ variant: "link" }),
-                  "min-h-[44px] text-muted-foreground",
+                  "min-h-[44px] whitespace-normal text-muted-foreground",
                 )}
               >
                 {t("auth:login.adminSignupHint")}

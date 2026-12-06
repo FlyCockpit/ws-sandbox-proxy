@@ -63,8 +63,9 @@ Regenerate with `--backups true` to add the optional backup profile and volume. 
 For the default Compose deployment, set only `POSTGRES_PASSWORD`, `REDIS_PASSWORD`,
 `BETTER_AUTH_SECRET` and `SANDBOX_REQUEST_HMAC_SECRET` (strong URL-safe secrets).
 The generator sets the HTTPS auth origin. SMTP, data encryption and backups
-are optional; add `ADMIN_EMAILS` and SMTP to bootstrap the first admin, or
-set `SETUP_KEY` for a first admin without email
+are optional; create the first administrator in the browser with the one-time
+`[bootstrap]` token from the server container logs (no SMTP or CLI required),
+with `ADMIN_EMAILS` and SMTP, or with `SETUP_KEY` for scripted deploys
 ([First admin without email](#first-admin-without-email)).
 Inject secrets as complete literal values on the platform.
 
@@ -179,10 +180,7 @@ retention and alert policy. Run a restore drill before storing real data:
 3. Deploy the app with migration admission; a populated database needs trustworthy
    committed history. A first install starts with an empty database.
 4. Deploy the matching worker in `app-worker`; its follower wait must succeed.
-5. Run `pnpm dokploy:verify --server <service> --url <https-origin> --commit <full-sha>`. Sign up with an `ADMIN_EMAILS` address and
-   verify email. Email (SMTP) must be configured for that: sign-in requires a
-   verified address. Without SMTP, create the first admin with `SETUP_KEY`
-   instead ([First admin without email](#first-admin-without-email)).
+5. Run `pnpm dokploy:verify --server <service> --url <https-origin> --commit <full-sha>`. Create the first administrator in the browser at `/en-US/setup` using the one-time `[bootstrap]` token printed in the server container logs (no SMTP needed), or sign up with an `ADMIN_EMAILS` address when SMTP is configured, or use `SETUP_KEY` for scripted deploys ([First admin without email](#first-admin-without-email)).
    **Admin → Overview → Deployment setup** then shows what
    else is configured (S3 image store, data encryption key, backups, preview
    tunnels).
@@ -193,7 +191,54 @@ only moves them (`WORKER_MODE`).
 
 ## First admin without email
 
-`SETUP_KEY` creates the first administrator without SMTP. It is optional and
+Two email-free paths exist alongside SMTP `ADMIN_EMAILS` signup: the **browser
+setup page** (recommended for one-click Dokploy and fresh VPS deploys) and
+**`SETUP_KEY`** (kept for scripted/CI deploys without container-log access).
+
+### One-click (Dokploy) & browser setup with a `[bootstrap]` token
+
+When the server starts and no active administrator exists yet, it generates a
+short-lived, single-use setup token, stores only its SHA-256 digest in Postgres
+(never plaintext), and prints it once to stdout under `[bootstrap]`:
+
+```text
+[bootstrap] No administrator account exists yet. One-time first-admin setup token:
+[bootstrap]   <43-char-base64url-token>
+[bootstrap] Open https://sandbox.example.com/en-US/setup in your browser and paste this token to create the first administrator.
+[bootstrap] Valid for 30 minutes, single-use, closed as soon as an admin exists, and replaced on every restart.
+```
+
+1. **One-click (Dokploy) note:** Wait for the control-plane stack to become
+   healthy on your HTTPS domain matching `BETTER_AUTH_URL` (if Dokploy
+   generated a plain-HTTP `*.sslip.io` domain, attach an HTTPS domain with TLS
+   first so `__Host-` auth cookies and Better Auth work cleanly). Open the
+   server service's **Logs** tab (or run `docker compose logs server | grep '\[bootstrap\]'`)
+   and copy the token from the `[bootstrap]` line.
+2. Open `https://<your-domain>/en-US/setup` (or click **Set up this server** on
+   the landing page), paste the `[bootstrap]` token, and enter your name, email,
+   and password (12+ characters). If `ADMIN_EMAILS` is set, the email must match
+   a listed address; if `ADMIN_EMAILS` is unset, any valid email is accepted.
+3. The server checks the token in constant time (rate-limited at 5 attempts per
+   15 minutes per client IP, fail-closed, secret-free `[audit]` line
+   `setup.bootstrap_first_admin`), creates the verified administrator atomically
+   under the admin governance lock, invalidates all bootstrap/setup tokens, and
+   signs you in.
+4. On the next step, enroll an authenticator app (TOTP) immediately or skip for
+   now (administrators must enable two-factor authentication within the 24-hour
+   grace window).
+5. Once signed in, enroll your separate Linux KVM/Incus sandbox hosts via
+   `wssp host enroll` ([hosts guide](../guide/hosts.md#quick-start-your-first-host));
+   Dokploy runs the control plane only.
+
+Treat the startup logs as secret until setup completes. The token expires after
+30 minutes and is never printed again; if it expires before you use it, restart
+the server container to print a fresh token (replacing the old one). Once an
+active administrator exists, bootstrap closes permanently and future restarts
+print nothing.
+
+### With `SETUP_KEY` (scripted / CI deploys, no log access)
+
+`SETUP_KEY` creates the first administrator without SMTP or container-log access. It is optional and
 unset by default; the generated Compose forwards it to the server as
 `${SETUP_KEY:-}`.
 

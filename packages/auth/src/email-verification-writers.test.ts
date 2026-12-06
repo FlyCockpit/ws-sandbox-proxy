@@ -43,10 +43,12 @@ const reviewed: Record<string, string> = {
   "apps/worker/src/operational-alerts.ts":
     "c60c93d8c519bfb0a69f84a088a27b57799a4f7e368070a872d7673cc9497d59",
   // Reviewed 11-24: comment only (sign-up answers are address-independent).
+  // Reviewed 12-06 (boot-wssp-1206): adds `{ enabled }` gate (disabled without SMTP); comment-only mention unchanged.
   "apps/server/src/signup-gate.ts":
-    "c985a44c9f84b407f19dd33a1d6c5a09c6b69eaaadf7422c9d534d88cf82fb79",
+    "fc117c1f1b2d0ca6093507dcf6215a86116d3b13b4fd93e3866a876cbbc3d1c0",
+  // Reviewed 12-06 (boot-wssp-1206): widens lockAdminGovernance tx parameter type; emailVerified read unchanged.
   "packages/db/src/admin-governance.ts":
-    "8dfdfe8c74e4776dff92c9a32c4bae6e4f233b389632c5c5afe3e7666f72071e",
+    "1f5613fd606572bf46ee2956b08467f48c740df5edf631390b6a4e12bdff1c78",
   // Reviewed 11-23: adds the temporary-password guard to hooks.before/after and
   // revokeSessionsOnPasswordReset; no mailbox proof input or write.
   // Reviewed 11-24: adds the neutral sign-up after-hook and a user.create.after
@@ -68,8 +70,9 @@ const reviewed: Record<string, string> = {
   // Activation: only mediates BA verify-email proof writes under PW -> owner,
   // with atomic reset-token deletion. Reset never writes mailbox proof.
   // Reviewed 12-06 (rel11-wssp): acquires owner fence before Better Auth 1.7.29's duplicate-reset deleteMany; activation/proof unchanged.
+  // Reviewed 12-06 (boot-wssp-1206): serializes verified admin create and unverified->verified admin activation under lockAdminGovernance (490049 -> PW -> owner) and purges bootstrap/setup tokens; unverified signup leaves tokens intact; proof policy unchanged.
   "packages/auth/src/password-reset-adapter.ts":
-    "f59d2437a1d26a6bc170115ae1afdf20e73e5b4c75e87ecde9035a9851486f17",
+    "c0166e535d6a19d555ec0f7130dcdaae0aa241d19282f729bf5ebb74f667317f",
   "packages/auth/src/mailbox-proof-policy.ts":
     "b0f9738a039840e2abe1b026b768df4cc4d1d54dbaa3df7dd4d55875e9402c25",
   // Invites: no proof write. The mailed accept link is Better Auth's own
@@ -100,12 +103,14 @@ const reviewed: Record<string, string> = {
   // `wssp login` mint: reads the owner's emailVerified for the credential policy (read only).
   "packages/api/src/lib/user-login-credential-access.ts":
     "c31f23df0cdfa739d5e27306c9b79ab7e26d664386ccf6e4c52f3084564aa086",
-  // SETUP_KEY first-admin claim: the one non-Better-Auth writer. It creates the
-  // first administrator with emailVerified=true on the word of the SETUP_KEY
-  // holder (the operator typed the address into deploy:generate-admin), only
-  // while no administrator exists, and never for an existing account.
+  // First-admin bootstrap (`SETUP_KEY` claimFirstAdmin + boot-log `[bootstrap]`
+  // claimBootstrapAdmin): the one non-Better-Auth writer. Creates the first
+  // administrator with emailVerified=true on the word of the operator secret
+  // (SETUP_KEY link or 256-bit boot-log token), only while no active
+  // administrator exists under lockAdminGovernance, and never for an existing
+  // account. Reviewed 12-06 (boot-wssp-1206).
   "packages/api/src/lib/admin-bootstrap.ts":
-    "d107cf7c8ae4aba6990fae7d4156e42601ef1cef79415e3911e1b096b42ec063",
+    "7febfb5221825c3d5bbb32c7bdd1ed5fcbaaadff9b9841b15ac54405e82585ff",
 };
 function unsafeProofWriters(source: string, reviewedDigest?: string) {
   if (/emailVerified|changeEmail|socialProviders/.test(source) && digest(source) !== reviewedDigest)

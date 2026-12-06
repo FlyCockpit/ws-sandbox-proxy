@@ -7,6 +7,8 @@ export type ProcedureBudgetOptions = {
   keyPrefix: string;
   points: number;
   durationSeconds: number;
+  /** Optional block duration after exhausting `points` (defaults to window reset). */
+  blockDurationSeconds?: number;
   /**
    * Fail-closed refuses the procedure when Redis is unreachable.
    * Fail-open logs and lets the call through — only for surfaces where a
@@ -40,8 +42,11 @@ export function createProcedureBudget(
       keyPrefix: options.keyPrefix,
       points: options.points,
       duration: options.durationSeconds,
+      ...(options.blockDurationSeconds !== undefined
+        ? { blockDuration: options.blockDurationSeconds }
+        : {}),
       inMemoryBlockOnConsumed: options.points + 1,
-      inMemoryBlockDuration: options.durationSeconds,
+      inMemoryBlockDuration: options.blockDurationSeconds ?? options.durationSeconds,
     });
     return limiter;
   };

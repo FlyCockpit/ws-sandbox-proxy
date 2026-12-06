@@ -8,6 +8,7 @@ const route = vi.hoisted(() => ({
   pathname: "/en-US/login",
   signupEnabled: false,
   bootstrap: false,
+  bootstrapSetupState: null as "available" | "expired" | null,
   /** The public header's session-cookie hint. */
   signedIn: false,
   /** The app header's session. */
@@ -79,6 +80,7 @@ vi.mock("@tanstack/react-query", () => ({
           data: {
             signupEnabled: route.signupEnabled,
             adminBootstrapSignupEnabled: route.bootstrap,
+            bootstrapSetupState: route.bootstrapSetupState,
           },
           isPending: false,
         },
@@ -144,6 +146,7 @@ beforeEach(() => {
   route.pathname = "/en-US/login";
   route.signupEnabled = false;
   route.bootstrap = false;
+  route.bootstrapSetupState = null;
   route.signedIn = false;
   route.authenticated = false;
 });
@@ -204,16 +207,28 @@ describe("public header row", () => {
 });
 
 /** `{ signup, login }`: each auth button's classes, `undefined` when absent. */
-function authButtons(pathname: string, config: { signupEnabled?: boolean; bootstrap?: boolean }) {
+function authButtons(
+  pathname: string,
+  config: {
+    signupEnabled?: boolean;
+    bootstrap?: boolean;
+    bootstrapSetupState?: "available" | "expired" | null;
+  },
+) {
   route.pathname = pathname;
   route.signupEnabled = config.signupEnabled ?? false;
   route.bootstrap = config.bootstrap ?? false;
+  route.bootstrapSetupState = config.bootstrapSetupState ?? null;
   const html = renderToStaticMarkup(<Header />);
   const classes = (to: string) =>
     html
       .match(new RegExp(`<a data-to="${to.replaceAll("$", "\\$")}" class="([^"]*)"`))?.[1]
       ?.split(" ");
-  return { signup: classes("/$lang/signup"), login: classes("/$lang/login") };
+  return {
+    signup: classes("/$lang/signup"),
+    setup: classes("/$lang/setup"),
+    login: classes("/$lang/login"),
+  };
 }
 
 /** Shown at every width: a 44px icon below `sm:`, the text from `sm:`. */
@@ -241,6 +256,15 @@ describe("signed-out header buttons", () => {
         expectIconBelowSm(login);
       }
     }
+  });
+
+  it("with boot-log first-admin setup active, links Set Up to /$lang/setup at every width", () => {
+    const { signup, setup, login } = authButtons("/en-US/login", {
+      bootstrapSetupState: "available",
+    });
+    expect(signup).toBeUndefined();
+    expectIconBelowSm(setup);
+    expectIconBelowSm(login);
   });
 
   it("renders the buttons as links, not buttons nested in links", () => {

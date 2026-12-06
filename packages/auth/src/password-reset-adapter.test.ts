@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // Keep the pinned Prisma adapter; only the database checkout/delegates are fake.
 const db = vi.hoisted(() => ({
-  user: { findFirst: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
+  user: { findFirst: vi.fn(), create: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
   verification: { findFirst: vi.fn(), findMany: vi.fn(), delete: vi.fn(), deleteMany: vi.fn() },
   $executeRaw: vi.fn(),
   $queryRaw: vi.fn(),
@@ -12,13 +12,19 @@ vi.mock("@wssp/db", () => ({ default: db }));
 vi.mock("@wssp/env/shared", () => ({ env: { DATABASE_POOL_MAX: 3 } }));
 const { createPasswordResetAdapter } = await import("./password-reset-adapter");
 const { releaseSlots, tryAcquireSlots } = await import("./lock-slots");
-const adapter = createPasswordResetAdapter()({});
+const adapter = createPasswordResetAdapter()({
+  user: { additionalFields: { role: { type: "string", required: false } } },
+});
 type Selector = Parameters<typeof adapter.update>[0]["where"][number];
 const user = { id: "InviteA", email: "InviteA@example.test", emailVerified: true };
 
 beforeEach(() => {
   vi.clearAllMocks();
   db.user.findFirst.mockResolvedValue(user);
+  db.user.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
+    id: "created-user",
+    ...data,
+  }));
   db.user.update.mockResolvedValue(user);
   db.user.updateMany.mockResolvedValue({ count: 1 });
   db.verification.findMany.mockResolvedValue([]);
@@ -300,5 +306,123 @@ describe("Better Auth 1.7.29 duplicate reset deleteMany before consumeOne", () =
       ).rejects.toMatchObject({ body: { code: "INVALID_TOKEN" } });
     });
     expect(db.verification.deleteMany).not.toHaveBeenCalled();
+  });
+});
+
+describe("first-admin bootstrap serialization under lockAdminGovernance", () => {
+  it("leaves bootstrap tokens intact on regular or unverified admin user.create, and serializes verified admin create", async () => {
+    const { BOOTSTRAP_TOKEN_IDENTIFIER, SETUP_TOKEN_PREFIX } = await import(
+      "./user-creation-policy"
+    );
+
+    await adapter.create({
+      model: "user",
+      data: { name: "Regular", email: "user@example.test", role: "user", emailVerified: true },
+    });
+    await adapter.create({
+      model: "user",
+      data: {
+        name: "Unverified Admin",
+        email: "unverified-admin@example.test",
+        role: "admin",
+        emailVerified: false,
+      },
+    });
+    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.$queryRaw).not.toHaveBeenCalled();
+    expect(db.verification.deleteMany).not.toHaveBeenCalled();
+
+    await adapter.create({
+      model: "user",
+      data: {
+        name: "Verified Admin",
+        email: "admin@example.test",
+        role: "admin",
+        emailVerified: true,
+      },
+    });
+    expect(db.$transaction).toHaveBeenCalledOnce();
+    expect(db.$queryRaw).toHaveBeenCalledOnce();
+    expect(
+      (db.$queryRaw.mock.calls[0]?.[0] as TemplateStringsArray | undefined)?.join(""),
+    ).toContain("pg_advisory_xact_lock(490049::bigint)");
+    expect(db.$queryRaw.mock.invocationCallOrder[0]!).toBeLessThan(
+      db.user.create.mock.invocationCallOrder[2]!,
+    );
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+    });
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: { startsWith: SETUP_TOKEN_PREFIX } },
+    });
+  });
+
+  it("acquires lockAdminGovernance before password-write and owner locks when verifying an unverified admin, and skips 490049 on replay", async () => {
+    const { BOOTSTRAP_TOKEN_IDENTIFIER, SETUP_TOKEN_PREFIX } = await import(
+      "./user-creation-policy"
+    );
+    const adminUser = {
+      id: "AdminA",
+      email: "admin@example.test",
+      role: "admin",
+      emailVerified: false,
+    };
+    db.user.findFirst.mockResolvedValueOnce(adminUser);
+    db.user.update.mockResolvedValueOnce({ ...adminUser, emailVerified: true });
+
+    await adapter.update({
+      model: "user",
+      where: [{ field: "id", value: adminUser.id }],
+      update: { emailVerified: true },
+    });
+
+    expect(db.$transaction).toHaveBeenCalledOnce();
+    const govLockIdx = db.$queryRaw.mock.calls.findIndex(([sql]) =>
+      (sql as TemplateStringsArray).join("").includes("pg_advisory_xact_lock(490049::bigint)"),
+    );
+    const ownerLockIdx = db.$queryRaw.mock.calls.findIndex(([sql]) =>
+      (sql as TemplateStringsArray).join("").includes("FOR NO KEY UPDATE"),
+    );
+    expect(govLockIdx).toBeGreaterThanOrEqual(0);
+    expect(ownerLockIdx).toBeGreaterThanOrEqual(0);
+    expect(db.$queryRaw.mock.invocationCallOrder[govLockIdx]!).toBeLessThan(
+      db.$executeRaw.mock.invocationCallOrder[0]!,
+    );
+    expect(db.$executeRaw.mock.invocationCallOrder[0]!).toBeLessThan(
+      db.$queryRaw.mock.invocationCallOrder[ownerLockIdx]!,
+    );
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+    });
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: { startsWith: SETUP_TOKEN_PREFIX } },
+    });
+
+    // Replaying verification for an already-verified admin does not acquire 490049
+    // or purge bootstrap tokens.
+    db.$queryRaw.mockClear();
+    db.verification.deleteMany.mockClear();
+    const alreadyVerifiedAdmin = { ...adminUser, emailVerified: true };
+    db.user.findFirst.mockResolvedValueOnce(alreadyVerifiedAdmin);
+    db.$queryRaw.mockResolvedValueOnce([{ id: adminUser.id, role: "admin", emailVerified: true }]);
+    db.user.update.mockResolvedValueOnce(alreadyVerifiedAdmin);
+
+    await adapter.update({
+      model: "user",
+      where: [{ field: "id", value: adminUser.id }],
+      update: { emailVerified: true },
+    });
+
+    expect(
+      db.$queryRaw.mock.calls.some(([sql]) =>
+        (sql as TemplateStringsArray).join("").includes("pg_advisory_xact_lock(490049::bigint)"),
+      ),
+    ).toBe(false);
+    expect(db.verification.deleteMany).not.toHaveBeenCalledWith({
+      where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+    });
+    expect(db.verification.deleteMany).not.toHaveBeenCalledWith({
+      where: { identifier: { startsWith: SETUP_TOKEN_PREFIX } },
+    });
   });
 });

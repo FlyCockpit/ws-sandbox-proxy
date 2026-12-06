@@ -78,9 +78,13 @@ function LandingActions({ lang }: { lang: string }) {
       {t("home.signIn")}
     </Link>
   );
-  const signUp = (label: string, action: "create-account" | "set-up") => (
+  const signUp = (
+    label: string,
+    action: "create-account" | "set-up",
+    to: "/$lang/signup" | "/$lang/setup" = "/$lang/signup",
+  ) => (
     <Link
-      to="/$lang/signup"
+      to={to}
       params={{ lang }}
       search={{ redirectTo: undefined }}
       data-landing-action={action}
@@ -90,12 +94,15 @@ function LandingActions({ lang }: { lang: string }) {
     </Link>
   );
 
+  const primaryAction = canCreate || mode === "bootstrap" || mode === "setup";
+
   return (
     <div className="mt-8 space-y-3">
       <div className="flex flex-wrap items-center justify-center gap-3">
         {canCreate && signUp(t("home.createAccount"), "create-account")}
-        {mode === "bootstrap" && signUp(t("home.setUp"), "set-up")}
-        {signIn(!canCreate && mode !== "bootstrap")}
+        {mode === "bootstrap" && signUp(t("home.setUp"), "set-up", "/$lang/signup")}
+        {mode === "setup" && signUp(t("home.setUp"), "set-up", "/$lang/setup")}
+        {signIn(!primaryAction)}
       </div>
       {mode === "closed" && <p className="text-sm text-muted-foreground">{t("home.inviteOnly")}</p>}
     </div>

@@ -3,6 +3,7 @@ import { getSignupEnabled } from "@wssp/auth/signup-policy";
 import { ADMIN_EMAILS } from "@wssp/env/server";
 import { isEmailConfigured } from "@wssp/mailer";
 import { publicProcedure } from "../index";
+import { hasActiveBootstrapToken } from "../lib/admin-bootstrap";
 import { adminExistsForAppConfig } from "../lib/admin-presence";
 import { adminDataKeysRouter } from "./admin-data-keys";
 import { adminObservabilityRouter } from "./admin-observability";
@@ -44,23 +45,42 @@ export const appRouter = {
   },
   appConfig: publicProcedure.handler(async () => {
     const signupEnabled = await getSignupEnabled();
+    const emailEnabled = isEmailConfigured();
+    // Once an active admin exists, `adminExistsForAppConfig` caches `true` for
+    // 60 s so established servers run zero extra token checks per page view.
+    const adminExists = await adminExistsForAppConfig();
+    const bootstrapSetupState: "available" | "expired" | null = adminExists
+      ? null
+      : (await hasActiveBootstrapToken())
+        ? "available"
+        : "expired";
     return {
       signupEnabled,
-      // Sign-up is closed, `ADMIN_EMAILS` names the operator, and no active
-      // administrator exists yet: the landing page leads with "Set up this
-      // server". Once one exists this turns false and the pages show the
-      // invite-only state, so an established server never greets visitors
-      // with a set-up step. Revealing "no admin yet" is acceptable: such a
-      // server is not usable by anyone else either. The DB read is skipped
-      // unless the sign-up rules make bootstrap possible, and a "yes" is
-      // cached (lib/admin-presence.ts).
+      // Sign-up is closed, `ADMIN_EMAILS` names the operator, SMTP is wired up
+      // so the verification email can be delivered, and no active administrator
+      // exists yet: the landing page leads with "Set up this server" via
+      // `/signup`. Once an active admin exists (or without SMTP, where the
+      // boot-log `[bootstrap]` flow at `/setup` handles first-admin creation
+      // instead) this turns false so an established server never greets
+      // visitors with a set-up step. Revealing "no admin yet" is acceptable:
+      // such a server is not usable by anyone else either. A "yes" is cached
+      // (lib/admin-presence.ts).
       adminBootstrapSignupEnabled:
-        !signupEnabled && ADMIN_EMAILS.size > 0 && !(await adminExistsForAppConfig()),
+        !signupEnabled && ADMIN_EMAILS.size > 0 && emailEnabled && !adminExists,
+      // One-time `[bootstrap]` boot-log token setup state (/$lang/setup).
+      // Non-null only while no active administrator exists:
+      //   - "available": an unexpired boot-log token can create the first admin
+      //   - "expired": no active token (restart the server to print a fresh one)
+      //   - null: an active administrator exists
+      bootstrapSetupState,
+      // Only surfaced while bootstrap setup is open, so an established server
+      // never reveals whether ADMIN_EMAILS is configured.
+      bootstrapRequiresAdminEmail: bootstrapSetupState !== null && ADMIN_EMAILS.size > 0,
       // Gates the login challenge's "email me a code" affordance. The delivery
       // unreliability of Better-Auth's send-otp endpoint (it swallows SMTP
       // failures) is handled separately by the `auth.verifyEmailTransport`
       // preflight; this flag only reflects whether email is configured at all.
-      emailEnabled: isEmailConfigured(),
+      emailEnabled,
     };
   }),
   auth: authRouter,

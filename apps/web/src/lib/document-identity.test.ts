@@ -4,6 +4,7 @@ import {
   admitRouteIdentity,
   announceDocumentIdentity,
   announceSessionChange,
+  clearAnonymousOnlyRoute,
   confirmDocumentIdentityFresh,
   connectIdentityPeers,
   identityVerificationGeneration,
@@ -656,7 +657,7 @@ describe("confirmed peer messages", () => {
     expect(isDocumentIdentityUnverified()).toBe(false);
     expect(withExpectedIdentity().get("X-Expected-User")).toBe("b");
   });
-  it.each(["login", "signup", "forgot-password", "reset-password"])(
+  it.each(["login", "signup", "setup", "forgot-password", "reset-password"])(
     "peer sign-in checks before replacing the anonymous-only %s page",
     (route) => {
       const peer = channel();
@@ -695,6 +696,33 @@ describe("confirmed peer messages", () => {
     peer.receive({ kind: "identity", id: "b" });
     expect(reload).not.toHaveBeenCalled();
     expect(check).toHaveBeenCalledTimes(1);
+  });
+  it("clearing the anonymous-only marker lets /setup transition to authenticated Step 2 without reloading", () => {
+    const peer = channel();
+    window.location.pathname = "/en-US/setup";
+    markAnonymousOnlyRoute();
+    observeDocumentIdentity(null);
+    clearAnonymousOnlyRoute();
+    connectIdentityPeers(() => {
+      if (observeDocumentIdentity("new-admin")) replaceDocument();
+    });
+    peer.receive({ kind: "session-changed" });
+    expect(reload).not.toHaveBeenCalled();
+    expect(isDocumentReplaced()).toBe(false);
+    expect(withExpectedIdentity().get("X-Expected-User")).toBe("new-admin");
+  });
+  it("after clearing the anonymous-only marker, a concurrent peer identity before local sign-in settles still triggers document replacement", () => {
+    window.location.pathname = "/en-US/setup";
+    markAnonymousOnlyRoute();
+    observeDocumentIdentity(null);
+    clearAnonymousOnlyRoute();
+    // Peer session probe establishes another user while local signIn.email is in flight.
+    expect(observeDocumentIdentity("peer-user")).toBe(false);
+    // Local signIn.email resolves as the new admin: observation requires replacement.
+    expect(observeDocumentIdentity("new-admin")).toBe(true);
+    expect(isDocumentReplaced()).toBe(true);
+    replaceDocument();
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 });
 

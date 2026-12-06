@@ -10,7 +10,14 @@ const auth = vi.hoisted(() => ({
   status: undefined as "pending" | "error" | undefined,
 }));
 const config = vi.hoisted(() => ({
-  data: undefined as { signupEnabled: boolean; adminBootstrapSignupEnabled: boolean } | undefined,
+  data: undefined as
+    | {
+        signupEnabled: boolean;
+        adminBootstrapSignupEnabled: boolean;
+        bootstrapSetupState?: "available" | "expired" | null;
+        emailEnabled?: boolean;
+      }
+    | undefined,
   inviteToken: undefined as string | undefined,
 }));
 vi.mock("@/lib/pool-invite", () => ({ poolInviteToken: () => config.inviteToken }));
@@ -158,6 +165,20 @@ describe("user menu", () => {
       const link = render(<UserMenu />).container.querySelector<HTMLElement>(
         'a[data-to="/$lang/signup"]',
       );
+      expect(link?.getAttribute("aria-label")).toBe("userMenu.setUpLabel");
+      expect(link?.querySelector("span")?.textContent).toBe("userMenu.setUp");
+    });
+
+    it("links Set Up to /$lang/setup when boot-log first-admin setup is primary", () => {
+      config.data = {
+        signupEnabled: false,
+        adminBootstrapSignupEnabled: false,
+        bootstrapSetupState: "available",
+        emailEnabled: false,
+      };
+      const view = render(<UserMenu />);
+      expect(links(view.container)).toEqual(["/$lang/setup", "/$lang/login"]);
+      const link = view.container.querySelector<HTMLElement>('a[data-to="/$lang/setup"]');
       expect(link?.getAttribute("aria-label")).toBe("userMenu.setUpLabel");
       expect(link?.querySelector("span")?.textContent).toBe("userMenu.setUp");
     });

@@ -41,9 +41,12 @@ it and the images from the same release.
    ```
 
 3. Choose how the first administrator signs in:
+   - Browser setup without email (default, zero extra env vars): copy the
+     one-time `[bootstrap]` token printed in `docker compose -f docker-compose.selfhost.yml logs server`
+     after step 4 and complete `/en-US/setup` in your browser.
    - With email: add `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS` and
      `SMTP_FROM` to `.env`.
-   - Without email: add a setup key, which step 6 spends:
+   - Scripted / without log access: add a setup key, which step 6 spends:
 
      ```sh
      echo "SETUP_KEY=$(openssl rand -hex 32)" >> .env
@@ -65,9 +68,13 @@ it and the images from the same release.
    moment. If the certificate is not there yet, look at
    `docker compose -f docker-compose.selfhost.yml logs caddy`.
 
-6. Create the administrator. With email, open `https://sandbox.example.com` and sign
-   up with the `ADMIN_EMAILS` address. Without email, print a one-time link (valid for
-   an hour; run it again for a new one), open it and choose the password:
+6. Create the administrator. Without email (recommended), inspect the server
+   logs (`docker compose -f docker-compose.selfhost.yml logs server | grep '\[bootstrap\]'`),
+   open `https://sandbox.example.com/en-US/setup`, paste the one-time token,
+   and create the account (with optional TOTP enrollment). With email, open
+   `https://sandbox.example.com` and sign up with the `ADMIN_EMAILS` address.
+   With `SETUP_KEY`, print a one-time link (valid for an hour; run it again for
+   a new one), open it and choose the password:
 
    ```sh
    docker compose -f docker-compose.selfhost.yml exec -T server sh -c 'printf "%s\n" "$SETUP_KEY" |

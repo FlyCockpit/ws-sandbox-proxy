@@ -100,19 +100,18 @@ if (env.BETTER_AUTH_SECRET_PREVIOUS) {
 // path, so it silences this.
 if (ADMIN_EMAILS.size === 0 && !SIGNUP_ENABLED && !env.SETUP_KEY) {
   console.warn(
-    "[env] SIGNUP_ENABLED=false and ADMIN_EMAILS is empty — no NEW admin can " +
-      "be bootstrapped: with signup disabled no account can be created, and " +
-      "the admin-bootstrap signup path requires an address in ADMIN_EMAILS. " +
-      "If this is a fresh install with no admin yet, set SETUP_KEY and run " +
-      "`pnpm deploy:generate-admin` (no email needed), set ADMIN_EMAILS to a " +
-      "comma-separated list of operator emails, or set SIGNUP_ENABLED=true " +
-      "(requires SMTP) to allow public registration. If admins already exist " +
+    "[env] SIGNUP_ENABLED=false and ADMIN_EMAILS is empty — email/password " +
+      "signup cannot bootstrap a new admin. If this is a fresh install with no " +
+      "admin yet, use the one-time [bootstrap] token printed at server startup on " +
+      "/en-US/setup, set SETUP_KEY and run `pnpm deploy:generate-admin` for " +
+      "scripted deploys, or set ADMIN_EMAILS with SMTP. If admins already exist " +
       "in the database, this warning is expected and safe to ignore.",
   );
 } else if (ADMIN_EMAILS.size === 0 && !env.SETUP_KEY && env.NODE_ENV === "production") {
   console.warn(
-    "[env] ADMIN_EMAILS is empty — no users will have admin privileges. " +
-      "Set ADMIN_EMAILS in your environment to grant admin access.",
+    "[env] ADMIN_EMAILS is empty — no users will have admin privileges via signup. " +
+      "On a fresh install with no admin yet, use the one-time [bootstrap] token on " +
+      "/en-US/setup or set ADMIN_EMAILS.",
   );
 }
 
@@ -188,4 +187,15 @@ if (SIGNUP_ENABLED && !env.SMTP_HOST) {
     throw new Error(msg);
   }
   console.warn(msg);
+}
+
+if (ADMIN_EMAILS.size > 0 && !(env.SMTP_HOST && env.SMTP_FROM)) {
+  console.warn(
+    "[env] ADMIN_EMAILS is set but SMTP is not configured (SMTP_HOST and SMTP_FROM). " +
+      "The /signup admin bootstrap sends a verification email, so a listed operator " +
+      "cannot verify via /signup until SMTP is wired up. On a fresh install with no " +
+      "admin yet, use the one-time [bootstrap] token printed at startup on /en-US/setup " +
+      "(or set SETUP_KEY and run `pnpm deploy:generate-admin`), or configure " +
+      "SMTP_HOST/SMTP_PORT/SMTP_FROM.",
+  );
 }

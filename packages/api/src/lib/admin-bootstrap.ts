@@ -1,8 +1,9 @@
-import { createHash, randomBytes } from "node:crypto";
-import { DEFAULT_LOCALE } from "@wssp/config/locales";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { BOOTSTRAP_TOKEN_IDENTIFIER, SETUP_TOKEN_PREFIX } from "@wssp/auth/user-creation-policy";
+import { DEFAULT_LOCALE, isSupportedLocale, type Locale } from "@wssp/config/locales";
 import prisma, { type Prisma } from "@wssp/db";
 import { hasActiveAdministrator, lockAdminGovernance } from "@wssp/db/admin-governance";
-import { env } from "@wssp/env/server";
+import { ADMIN_EMAILS, env } from "@wssp/env/server";
 import { isPrismaUniqueViolation } from "./prisma-errors";
 
 /**
@@ -32,18 +33,31 @@ import { isPrismaUniqueViolation } from "./prisma-errors";
  *
  * Concurrency. Issuing and claiming both take the admin governance lock — the
  * lock every admin role, ban, delete and settings write already takes — and
- * re-check "no administrator exists" under it, so two claims, a claim and a
- * re-issue, or a claim and an admin role change never interleave. A sign-up
- * racing a claim for the same address is settled by the unique email: the
- * claim then rolls back as invalid and never promotes that account. A claim
- * is one transaction (token check, user, account, link deletion), so a
- * timeout or crash leaves nothing half done. Accepted: an `ADMIN_EMAILS`
- * sign-up (which does not take the lock) committing during a claim may leave
- * two admins; the operator authorized both.
+ * re-check "no administrator exists" under it, and Better-Auth admin creation
+ * and email verification (`packages/auth/src/password-reset-adapter.ts`) take
+ * the exact same lock around inserting/activating an admin user and purging
+ * `BOOTSTRAP_TOKEN_IDENTIFIER` + `setup-admin:*`. Two claims, a claim and a
+ * re-issue, a claim and an admin role change, or an SMTP `ADMIN_EMAILS` signup
+ * and a claim therefore strictly serialize. A non-admin sign-up racing a claim
+ * for the same address is settled by the unique email: the claim then rolls
+ * back and never promotes that account. A claim is one transaction (token
+ * check, user, account, link deletion), so a timeout or crash leaves nothing
+ * half done.
  */
 
-/** Verification-row prefix of a setup link: `setup-admin:<sha256(token)>`. */
-export const SETUP_TOKEN_PREFIX = "setup-admin:";
+export { BOOTSTRAP_TOKEN_IDENTIFIER, SETUP_TOKEN_PREFIX };
+
+/** How long a boot-log `[bootstrap]` token stays valid before requiring a restart. */
+export const BOOTSTRAP_TOKEN_TTL_SECONDS = 30 * 60;
+
+/** Upper bound on presented bootstrap tokens before hashing (real token = 43 base64url chars). */
+export const BOOTSTRAP_TOKEN_MAX_LENGTH = 256;
+
+const BOOTSTRAP_TOKEN_BYTES = 32;
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+// Compared against whenever no valid digest is present, so `timingSafeEqual`
+// always compares two 32-byte digests along the same code path.
+const PLACEHOLDER_DIGEST = createHash("sha256").update(randomBytes(BOOTSTRAP_TOKEN_BYTES)).digest();
 
 /** Better-Auth's id for an email/password account (`Account.providerId`). */
 const CREDENTIAL_PROVIDER_ID = "credential";
@@ -94,6 +108,229 @@ async function emailTaken(tx: Tx, email: string): Promise<boolean> {
 
 function deleteSetupLinks(tx: Tx) {
   return tx.verification.deleteMany({ where: { identifier: { startsWith: SETUP_TOKEN_PREFIX } } });
+}
+
+function deleteBootstrapTokens(tx: Tx) {
+  return tx.verification.deleteMany({ where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER } });
+}
+
+function sha256Digest(value: string): Buffer {
+  return createHash("sha256").update(value, "utf8").digest();
+}
+
+/**
+ * Constant-time check of a presented boot-log bootstrap token against its
+ * stored SHA-256 hex digest. Both sides are 32-byte buffers, so
+ * `timingSafeEqual` runs unconditionally regardless of input length or
+ * whether an active token exists.
+ */
+export function verifyBootstrapTokenDigest(
+  candidate: unknown,
+  storedHex: string | null | undefined,
+): boolean {
+  const presented =
+    typeof candidate === "string" &&
+    candidate.length > 0 &&
+    candidate.length <= BOOTSTRAP_TOKEN_MAX_LENGTH
+      ? candidate
+      : "";
+  const expected =
+    typeof storedHex === "string" && SHA256_HEX_PATTERN.test(storedHex)
+      ? Buffer.from(storedHex, "hex")
+      : null;
+  const equal = timingSafeEqual(sha256Digest(presented), expected ?? PLACEHOLDER_DIGEST);
+  return equal && expected !== null && presented !== "";
+}
+
+/** Absolute URL of the browser first-admin setup page (`/$lang/setup`). */
+export function bootstrapSetupUrl(locale: Locale = DEFAULT_LOCALE): string {
+  return new URL(`/${locale}/setup`, env.CORS_ORIGIN || env.BETTER_AUTH_URL).toString();
+}
+
+/** Whether an unexpired boot-log `[bootstrap]` token currently exists. */
+export async function hasActiveBootstrapToken(now = new Date()): Promise<boolean> {
+  const row = await prisma.verification.findFirst({
+    where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER, expiresAt: { gt: now } },
+    orderBy: { createdAt: "desc" },
+    select: { id: true },
+  });
+  return row !== null;
+}
+
+export type IssueBootstrapTokenResult =
+  | { kind: "admin_exists" }
+  | { kind: "issued"; expiresAt: Date };
+
+/**
+ * Startup step: when no active administrator exists, issue a short-lived
+ * single-use `[bootstrap]` setup token, store ONLY its SHA-256 digest in
+ * `Verification`, and print the plaintext token ONCE to stdout under the
+ * `[bootstrap]` prefix.
+ *
+ * Replaces any earlier boot-log token (restarting the container while no
+ * active admin exists prints a fresh token). Once an active admin exists,
+ * purges any stale token and prints nothing.
+ */
+export async function issueBootstrapTokenIfNeeded(
+  opts: {
+    ttlSeconds?: number;
+    now?: Date;
+    setupUrl?: string;
+    log?: (message: string) => void;
+  } = {},
+): Promise<IssueBootstrapTokenResult> {
+  const ttlSeconds = opts.ttlSeconds ?? BOOTSTRAP_TOKEN_TTL_SECONDS;
+  const now = opts.now ?? new Date();
+  const log = opts.log ?? ((message: string) => console.info(message));
+
+  const outcome = await prisma.$transaction(async (tx) => {
+    await lockAdminGovernance(tx);
+    if (await hasActiveAdministrator(tx)) {
+      await deleteBootstrapTokens(tx);
+      return { kind: "admin_exists" as const };
+    }
+    const token = randomBytes(BOOTSTRAP_TOKEN_BYTES).toString("base64url");
+    const digestHex = sha256Digest(token).toString("hex");
+    const expiresAt = new Date(now.getTime() + ttlSeconds * 1000);
+    await deleteBootstrapTokens(tx);
+    await tx.verification.create({
+      data: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER, value: digestHex, expiresAt },
+      select: { id: true },
+    });
+    return { kind: "issued" as const, token, expiresAt };
+  });
+
+  if (outcome.kind === "admin_exists") return outcome;
+
+  const minutes = Math.max(1, Math.round(ttlSeconds / 60));
+  const url = opts.setupUrl ?? bootstrapSetupUrl();
+  log(
+    [
+      "[bootstrap] No administrator account exists yet. One-time first-admin setup token:",
+      `[bootstrap]   ${outcome.token}`,
+      `[bootstrap] Open ${url} in your browser and paste this token to create the first administrator.`,
+      `[bootstrap] Valid for ${minutes} minutes, single-use, closed as soon as an admin exists, and replaced on every restart.`,
+    ].join("\n"),
+  );
+  return { kind: "issued", expiresAt: outcome.expiresAt };
+}
+
+export type ClaimBootstrapAdminResult =
+  | { kind: "claimed"; userId: string }
+  | { kind: "invalid_token" }
+  | { kind: "email_not_allowed" }
+  | { kind: "email_taken" }
+  | { kind: "password_too_short" | "password_too_long" };
+
+/**
+ * Spend the boot-log `[bootstrap]` token from the browser `/setup` page to
+ * create the first administrator (email verified) with a password.
+ *
+ * Security invariants:
+ *   - Constant-time SHA-256 digest check runs BEFORE password hashing, admin
+ *     existence checks, allowlist checks, or email-taken checks, so a caller
+ *     without the 256-bit token cannot burn scrypt CPU or probe emails/state.
+ *   - Re-verifies the token, expiry, and `!hasActiveAdministrator` under
+ *     `lockAdminGovernance`, then creates `User` + credential `Account` and
+ *     deletes both boot-log and `SETUP_KEY` tokens in one transaction.
+ *   - When `ADMIN_EMAILS` is non-empty, restricts the first admin to listed
+ *     addresses (defense-in-depth when an operator explicitly set the allowlist);
+ *     when empty (e.g. one-click Dokploy deploys), any valid email is accepted.
+ *   - Never promotes an existing account (`email_taken`), and does not burn the
+ *     token on fixable operator errors (`email_not_allowed`, `email_taken`,
+ *     password policy).
+ */
+export async function claimBootstrapAdmin({
+  token,
+  name,
+  email,
+  password,
+  locale,
+  adminEmails = ADMIN_EMAILS,
+  clock = () => new Date(),
+}: {
+  token: string;
+  name: string;
+  email: string;
+  password: string;
+  locale?: string;
+  adminEmails?: ReadonlySet<string>;
+  clock?: () => Date;
+}): Promise<ClaimBootstrapAdminResult> {
+  const live = await prisma.verification.findFirst({
+    where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+    orderBy: { createdAt: "desc" },
+    select: { value: true, expiresAt: true },
+  });
+  const tokenValid = verifyBootstrapTokenDigest(token, live?.value);
+  if (!tokenValid || !live || live.expiresAt <= clock()) {
+    return { kind: "invalid_token" };
+  }
+
+  // Imported on use: the router graph (and every test that loads it) must not
+  // construct Better-Auth just because this module is reachable.
+  const { auth } = await import("@wssp/auth");
+  const authContext = await auth.$context;
+  const { minPasswordLength, maxPasswordLength } = authContext.password.config;
+  if (password.length < minPasswordLength) return { kind: "password_too_short" };
+  if (password.length > maxPasswordLength) return { kind: "password_too_long" };
+
+  // Hash outside the governance lock so scrypt never holds a DB lock.
+  const passwordHash = await authContext.password.hash(password);
+  const normalizedEmail = email.trim().toLowerCase();
+  const trimmedName = name.trim().slice(0, 100);
+  const resolvedLocale: Locale = isSupportedLocale(locale) ? locale : DEFAULT_LOCALE;
+
+  try {
+    return await prisma.$transaction(async (tx): Promise<ClaimBootstrapAdminResult> => {
+      await lockAdminGovernance(tx);
+      const current = await tx.verification.findFirst({
+        where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+        orderBy: { createdAt: "desc" },
+        select: { value: true, expiresAt: true },
+      });
+      const stillValid = verifyBootstrapTokenDigest(token, current?.value);
+      if (!stillValid || !current || current.expiresAt <= clock()) {
+        return { kind: "invalid_token" };
+      }
+      if (await hasActiveAdministrator(tx)) {
+        await deleteBootstrapTokens(tx);
+        await deleteSetupLinks(tx);
+        return { kind: "invalid_token" };
+      }
+      if (adminEmails.size > 0 && !adminEmails.has(normalizedEmail)) {
+        return { kind: "email_not_allowed" };
+      }
+      if (await emailTaken(tx, normalizedEmail)) {
+        return { kind: "email_taken" };
+      }
+      const user = await tx.user.create({
+        data: {
+          email: normalizedEmail,
+          name: trimmedName,
+          emailVerified: true,
+          role: "admin",
+          locale: resolvedLocale,
+        },
+        select: { id: true },
+      });
+      await tx.account.create({
+        data: {
+          userId: user.id,
+          providerId: CREDENTIAL_PROVIDER_ID,
+          accountId: user.id,
+          password: passwordHash,
+        },
+        select: { id: true },
+      });
+      await deleteBootstrapTokens(tx);
+      await deleteSetupLinks(tx);
+      return { kind: "claimed", userId: user.id };
+    });
+  } catch (err) {
+    if (isPrismaUniqueViolation(err)) return { kind: "email_taken" };
+    throw err;
+  }
 }
 
 /**
@@ -194,6 +431,7 @@ export async function claimFirstAdmin({
         },
         select: { id: true },
       });
+      await deleteBootstrapTokens(tx);
       await deleteSetupLinks(tx);
       return { kind: "claimed", userId: user.id };
     });

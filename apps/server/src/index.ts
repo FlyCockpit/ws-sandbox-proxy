@@ -2,6 +2,7 @@
 import "@wssp/env/load-dotenv";
 
 import { serve } from "@hono/node-server";
+import { issueBootstrapTokenIfNeeded } from "@wssp/api/lib/admin-bootstrap";
 import { templateBuildsConfig } from "@wssp/api/template-builds/config";
 import { loadWebhookConfig } from "@wssp/api/webhooks/config";
 import { passwordPepper } from "@wssp/auth";
@@ -53,6 +54,20 @@ try {
   throw error;
 }
 
+// First-admin bootstrap: when no active administrator exists, issue a
+// short-lived one-time token (stored as SHA-256 digest only) and print it once
+// under `[bootstrap]` for the browser `/setup` flow.
+let bootstrapTokenIssued = false;
+try {
+  const bootstrapResult = await issueBootstrapTokenIfNeeded();
+  bootstrapTokenIssued = bootstrapResult.kind === "issued";
+} catch (err) {
+  const errLabel = err instanceof Error ? err.name : typeof err;
+  console.error(
+    `[bootstrap] Could not initialize first-admin setup token (${errLabel}); restart once the database is reachable.`,
+  );
+}
+
 await lifecycle.start(
   () =>
     new Promise<ReturnType<typeof serve>>((resolve, reject) => {
@@ -87,4 +102,5 @@ void logAdminSetupHint({
   hasActiveAdministrator: () => hasActiveAdministrator(prisma),
   adminEmailsConfigured: ADMIN_EMAILS.size > 0,
   setupKeyConfigured: Boolean(env.SETUP_KEY),
+  bootstrapTokenIssued,
 });

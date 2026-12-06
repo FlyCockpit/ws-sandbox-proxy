@@ -205,7 +205,12 @@ describe("landing redirect", () => {
 });
 
 describe("landing actions per sign-up mode", () => {
-  function actions(config?: { signupEnabled: boolean; adminBootstrapSignupEnabled: boolean }) {
+  function actions(config?: {
+    signupEnabled: boolean;
+    adminBootstrapSignupEnabled: boolean;
+    bootstrapSetupState?: "available" | "expired" | null;
+    emailEnabled?: boolean;
+  }) {
     const queryClient = newClient();
     if (config) queryClient.setQueryData(["appConfig"], config);
     const html = renderWith(queryClient, <LandingPage />);
@@ -249,6 +254,21 @@ describe("landing actions per sign-up mode", () => {
       ["sign-in", false, enCommon.home.signIn],
     ]);
     expect(links[0]?.to).toBe("/$lang/signup");
+    expect(html).not.toContain(enCommon.home.inviteOnly);
+  });
+
+  it("setup (no SMTP): Set up this server points to /$lang/setup as the primary button", () => {
+    const { links, html } = actions({
+      signupEnabled: false,
+      adminBootstrapSignupEnabled: false,
+      bootstrapSetupState: "available",
+      emailEnabled: false,
+    });
+    expect(links.map((l) => [l.action, l.filled, l.label])).toEqual([
+      ["set-up", true, enCommon.home.setUp],
+      ["sign-in", false, enCommon.home.signIn],
+    ]);
+    expect(links[0]?.to).toBe("/$lang/setup");
     expect(html).not.toContain(enCommon.home.inviteOnly);
   });
 

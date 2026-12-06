@@ -48,6 +48,18 @@ describe("logAdminSetupHint (M7-S14 operator hint)", () => {
     expect(warn.mock.calls[0]?.[0]).toMatch(/SETUP_KEY is set: run `pnpm deploy:generate-admin`/);
   });
 
+  it("stays silent when a [bootstrap] token was just printed and SETUP_KEY is unset", async () => {
+    const warn = vi.fn();
+    await logAdminSetupHint({
+      hasActiveAdministrator: async () => false,
+      adminEmailsConfigured: false,
+      setupKeyConfigured: false,
+      bootstrapTokenIssued: true,
+      warn,
+    });
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it("reminds the operator to remove SETUP_KEY once an administrator exists", async () => {
     const warn = vi.fn();
     await logAdminSetupHint({

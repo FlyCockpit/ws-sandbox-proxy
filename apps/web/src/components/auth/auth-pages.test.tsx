@@ -12,7 +12,13 @@ const fx = vi.hoisted(() => ({
   config: {
     signupEnabled: true,
     adminBootstrapSignupEnabled: false,
+    bootstrapSetupState: null,
     emailEnabled: false,
+  } as {
+    signupEnabled: boolean;
+    adminBootstrapSignupEnabled: boolean;
+    bootstrapSetupState?: "available" | "expired" | null;
+    emailEnabled: boolean;
   },
   configPending: false,
   configError: false,
@@ -128,7 +134,12 @@ const SignupPage = await page("@/routes/$lang/_app/signup");
 const VerifyEmailPage = await page("@/routes/$lang/_app/verify-email");
 
 beforeEach(() => {
-  fx.config = { signupEnabled: true, adminBootstrapSignupEnabled: false, emailEnabled: false };
+  fx.config = {
+    signupEnabled: true,
+    adminBootstrapSignupEnabled: false,
+    bootstrapSetupState: null,
+    emailEnabled: false,
+  };
   fx.configPending = false;
   fx.configError = false;
   fx.search = { redirectTo: undefined, error: undefined, ok: undefined };
@@ -240,7 +251,12 @@ describe("sign in", () => {
   });
 
   it("says access is by invitation when sign-up is closed, with the admin bootstrap link", () => {
-    fx.config = { signupEnabled: false, adminBootstrapSignupEnabled: true, emailEnabled: false };
+    fx.config = {
+      signupEnabled: false,
+      adminBootstrapSignupEnabled: true,
+      bootstrapSetupState: null,
+      emailEnabled: true,
+    };
     render(<LoginPage />);
     expect(screen.queryByText("auth:login.signupHint")).toBeNull();
     expect(screen.getByText("auth:login.byInvitation")).toBeTruthy();
@@ -248,7 +264,23 @@ describe("sign in", () => {
       "/$lang/signup",
     );
     cleanup();
-    fx.config = { signupEnabled: false, adminBootstrapSignupEnabled: false, emailEnabled: false };
+    fx.config = {
+      signupEnabled: false,
+      adminBootstrapSignupEnabled: false,
+      bootstrapSetupState: "available",
+      emailEnabled: false,
+    };
+    render(<LoginPage />);
+    expect(screen.getByText("auth:login.adminSignupHint").closest("a")?.dataset.to).toBe(
+      "/$lang/setup",
+    );
+    cleanup();
+    fx.config = {
+      signupEnabled: false,
+      adminBootstrapSignupEnabled: false,
+      bootstrapSetupState: null,
+      emailEnabled: false,
+    };
     render(<LoginPage />);
     expect(screen.getByText("auth:login.byInvitation")).toBeTruthy();
     expect(screen.queryByText("auth:login.adminSignupHint")).toBeNull();
@@ -363,13 +395,70 @@ describe("sign-in 2FA challenge", () => {
 
 describe("sign up", () => {
   it("shows the invite-only card instead of a form when sign-up is closed", () => {
-    fx.config = { signupEnabled: false, adminBootstrapSignupEnabled: false, emailEnabled: false };
+    fx.config = {
+      signupEnabled: false,
+      adminBootstrapSignupEnabled: false,
+      bootstrapSetupState: null,
+      emailEnabled: false,
+    };
     render(<SignupPage />);
     expect(screen.getByText("auth:login.closedTitle")).toBeTruthy();
     expect(screen.getByText("auth:login.closedDescription")).toBeTruthy();
     expect(screen.getByText("auth:login.signIn").closest("a")?.dataset.to).toBe("/$lang/login");
     expect(screen.queryByLabelText("auth:fields.password")).toBeNull();
     expect(screen.queryByText("auth:login.createAccount")).toBeNull();
+  });
+
+  it("directs the operator straight to /$lang/setup when boot-log setup is primary", () => {
+    fx.config = {
+      signupEnabled: false,
+      adminBootstrapSignupEnabled: false,
+      bootstrapSetupState: "available",
+      emailEnabled: false,
+    };
+    render(<SignupPage />);
+    expect(screen.getByText("auth:bootstrapSetup.title")).toBeTruthy();
+    expect(screen.getByText("common:home.setUp").closest("a")?.dataset.to).toBe("/$lang/setup");
+    expect(screen.queryByLabelText("auth:fields.password")).toBeNull();
+  });
+
+  it("keeps SMTP bootstrap signup and links to /$lang/setup while a boot token is active", () => {
+    fx.config = {
+      signupEnabled: false,
+      adminBootstrapSignupEnabled: true,
+      bootstrapSetupState: "available",
+      emailEnabled: true,
+    };
+    render(<SignupPage />);
+    expect(screen.getByRole("note")).toBeTruthy();
+    expect(screen.getByText("auth:bootstrapSetup.setupLogTokenLink").closest("a")?.dataset.to).toBe(
+      "/$lang/setup",
+    );
+  });
+
+  it("keeps SMTP open signup accessible on fresh servers with available or expired boot tokens", () => {
+    fx.config = {
+      signupEnabled: true,
+      adminBootstrapSignupEnabled: false,
+      bootstrapSetupState: "available",
+      emailEnabled: true,
+    };
+    const { unmount } = render(<SignupPage />);
+    expect(screen.getByLabelText("auth:fields.password")).toBeTruthy();
+    expect(screen.getByText("auth:bootstrapSetup.setupLogTokenLink").closest("a")?.dataset.to).toBe(
+      "/$lang/setup",
+    );
+    unmount();
+
+    fx.config = {
+      signupEnabled: true,
+      adminBootstrapSignupEnabled: false,
+      bootstrapSetupState: "expired",
+      emailEnabled: true,
+    };
+    render(<SignupPage />);
+    expect(screen.getByLabelText("auth:fields.password")).toBeTruthy();
+    expect(screen.queryByText("auth:bootstrapSetup.setupLogTokenLink")).toBeNull();
   });
 
   it("opens the form on a closed server for a visitor holding a pool invitation", () => {

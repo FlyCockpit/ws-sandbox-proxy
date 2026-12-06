@@ -3,7 +3,9 @@ import type { Prisma } from "../prisma/generated/client";
 /** All admin role/ban/delete/settings writes acquire this before any user lock.
  * Transaction-scoped, cross-connection serialization; never held over network IO.
  */
-export async function lockAdminGovernance(tx: Prisma.TransactionClient): Promise<void> {
+export async function lockAdminGovernance(
+  tx: Pick<Prisma.TransactionClient, "$queryRaw">,
+): Promise<void> {
   await tx.$queryRaw`SELECT pg_advisory_xact_lock(490049::bigint)::text`;
 }
 

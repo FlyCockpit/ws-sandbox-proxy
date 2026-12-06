@@ -276,9 +276,27 @@ describe("server env startup guards — admin lockout", () => {
     const mod = await importServerEnv({
       NODE_ENV: "production",
       ADMIN_EMAILS: "  Admin@Example.com , ,bob@example.com  ",
+      SMTP_HOST: "smtp.example.com",
+      SMTP_FROM: "App <no-reply@example.com>",
     });
     expect(mod.ADMIN_EMAILS).toEqual(new Set(["admin@example.com", "bob@example.com"]));
     expect(warn.mock.calls.some((call) => call.join(" ").includes("ADMIN_EMAILS"))).toBe(false);
+  });
+
+  it("warns when ADMIN_EMAILS is set without SMTP and points to the [bootstrap] /setup flow", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const mod = await importServerEnv({
+      NODE_ENV: "production",
+      ADMIN_EMAILS: "admin@example.com",
+    });
+    expect(mod.ADMIN_EMAILS).toEqual(new Set(["admin@example.com"]));
+    expect(
+      warn.mock.calls.some(
+        (call) =>
+          call.join(" ").includes("ADMIN_EMAILS is set but SMTP is not configured") &&
+          call.join(" ").includes("/en-US/setup"),
+      ),
+    ).toBe(true);
   });
 });
 

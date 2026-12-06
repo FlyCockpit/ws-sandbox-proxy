@@ -9,9 +9,10 @@ Walk this checklist before taking real traffic. Pair it with
   it invalidates all sessions and all product credentials (host tokens, device
   credentials, SDK keys).
 - `BETTER_AUTH_URL` is the public HTTPS origin, no path.
-- `ADMIN_EMAILS` lists the first admin mailbox, or the first admin was created
-  with `SETUP_KEY` ([deployment](./deployment.md#first-admin-without-email))
-  and `SETUP_KEY` has been removed since.
+- The first administrator was created via the browser `/en-US/setup`
+  `[bootstrap]` boot-log token, via `ADMIN_EMAILS` + SMTP, or via `SETUP_KEY`
+  ([deployment](./deployment.md#first-admin-without-email)) with `SETUP_KEY`
+  removed since.
 - SMTP is configured in production (`SMTP_*`). The server refuses to boot
   without it when signup or verification needs email.
 - Rate limiters stay enabled (`apps/server/src/rate-limit.ts` and
@@ -111,12 +112,17 @@ or admin-impersonation cookies.
 
 ## Admin gating and email verification
 
-`ADMIN_EMAILS` (case-insensitive) is the bootstrap admin list. Signup with a
-listed address receives the admin role; everyone else is `user`. Admin
-procedures require a verified email. Without email, `SETUP_KEY` creates the
-first administrator through a one-time link and is refused once an active
+`ADMIN_EMAILS` (case-insensitive) is the bootstrap admin list. When SMTP is
+configured, signup with a listed address receives the admin role; everyone else
+is `user`. Admin procedures require a verified email. Without SMTP, the
+`ADMIN_EMAILS` signup marker stays off so an unauthenticated caller cannot
+pre-create an unverified admin row and disrupt first-admin setup; instead, on a
+fresh install the server prints a one-time 30-minute `[bootstrap]` token to
+stdout (stored as a SHA-256 digest only, rate-limited at 5 attempts / 15 minutes
+per IP fail-closed) for the browser `/en-US/setup` page, or `SETUP_KEY` creates
+the first administrator through a one-time link. Both are refused once an active
 administrator exists ([deployment](./deployment.md#first-admin-without-email));
-remove it afterwards.
+remove `SETUP_KEY` afterwards.
 
 Every admin surface decides access with one function,
 `isAdminSessionAuthorized` (live, non-impersonated session; not banned or

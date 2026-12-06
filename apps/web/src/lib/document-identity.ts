@@ -117,6 +117,17 @@ export function markAnonymousOnlyRoute(): void {
   if (typeof window !== "undefined") anonymousOnlyPath = window.location?.pathname;
 }
 
+/**
+ * Clear the anonymous-only marker when a page (such as `/$lang/setup`)
+ * intentionally transitions from anonymous Step 1 to an authenticated Step 2
+ * on the same URL, so a peer-tab broadcast does not reload and discard Step 2.
+ */
+export function clearAnonymousOnlyRoute(): void {
+  if (typeof window !== "undefined" && anonymousOnlyPath === window.location?.pathname) {
+    anonymousOnlyPath = undefined;
+  }
+}
+
 function isAnonymousOnlyRoute(): boolean {
   return anonymousOnlyPath !== undefined && anonymousOnlyPath === window.location?.pathname;
 }

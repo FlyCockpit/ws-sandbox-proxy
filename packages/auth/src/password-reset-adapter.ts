@@ -1,4 +1,5 @@
 import prisma from "@wssp/db";
+import { lockAdminGovernance } from "@wssp/db/admin-governance";
 import { BASE_ERROR_CODES, type BetterAuthOptions } from "better-auth";
 import { prismaAdapter } from "better-auth/adapters/prisma";
 import { APIError } from "better-auth/api";
@@ -13,15 +14,27 @@ import {
   isResetPasswordWrite,
   passwordWriteLockKey,
 } from "./password-write-lock.js";
+import { isAdminRole } from "./roles.js";
+import { BOOTSTRAP_TOKEN_IDENTIFIER, SETUP_TOKEN_PREFIX } from "./user-creation-policy.js";
 
 type Adapter = ReturnType<ReturnType<typeof prismaAdapter>>;
 const RESET_PREFIX = "reset-password:";
 
-async function lockOwner(tx: CredentialTransactionClient, userId: string): Promise<void> {
-  const owners = await tx.$queryRaw<{ id: string }[]>`
-    SELECT id FROM "user" WHERE id = ${userId} FOR NO KEY UPDATE`;
+async function lockOwner(
+  tx: CredentialTransactionClient,
+  userId: string,
+): Promise<{ id: string; role?: string | null; emailVerified?: boolean }> {
+  const owners = await tx.$queryRaw<
+    {
+      id: string;
+      role?: string | null;
+      emailVerified?: boolean;
+    }[]
+  >`
+    SELECT id, role, "emailVerified" FROM "user" WHERE id = ${userId} FOR NO KEY UPDATE`;
   if (owners.length !== 1 || owners[0]?.id !== userId)
     throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_TOKEN);
+  return owners[0];
 }
 
 function deleteResetTokens(tx: CredentialTransactionClient, userId: string) {
@@ -30,10 +43,21 @@ function deleteResetTokens(tx: CredentialTransactionClient, userId: string) {
   });
 }
 
+async function deleteBootstrapSetupTokens(tx: CredentialTransactionClient) {
+  await tx.verification.deleteMany({
+    where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+  });
+  await tx.verification.deleteMany({
+    where: { identifier: { startsWith: SETUP_TOKEN_PREFIX } },
+  });
+}
+
 /**
  * Only BA's reset transaction is real. Signup's locale/SMTP callbacks remain
- * outside transactions. Verification uses the same PW -> owner order in one
- * short transaction; WSSP has no shown-link metadata or IdP activation path.
+ * outside transactions. Verification runs in one short transaction following
+ * global lock order: admin governance (`490049`, only when activating an
+ * unverified admin) -> password-write -> owner row lock; WSSP has no
+ * shown-link metadata or IdP activation path.
  */
 export function createPasswordResetAdapter(database: CredentialTransactionDatabase = prisma) {
   return (options: BetterAuthOptions): Adapter => {
@@ -61,15 +85,33 @@ export function createPasswordResetAdapter(database: CredentialTransactionDataba
           typeof selector.value !== "string"
         )
           throw new Error("Activation requires an exact user selector");
-        const target = await inner.findOne<{ id: string }>({ model: "user", where: args.where });
+        const target = await inner.findOne<{
+          id: string;
+          role?: string | null;
+          emailVerified?: boolean;
+        }>({
+          model: "user",
+          where: args.where,
+        });
         if (!target) return write(inner);
+        const activatesAdmin = isAdminRole(target.role) && target.emailVerified !== true;
         const activate = async (client: CredentialTransactionClient, writer: Adapter) => {
-          if (tx) assertPasswordWriteLocked(target.id);
-          else
+          if (tx) {
+            assertPasswordWriteLocked(target.id);
+          } else {
+            // Admin verification activates an administrator: acquire the admin
+            // governance lock FIRST (before any per-user lock, preserving global
+            // lock order) and purge all first-admin bootstrap tokens atomically.
+            // Replaying a link for an already-verified admin skips 490049.
+            if (activatesAdmin) await lockAdminGovernance(client);
             await client.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${passwordWriteLockKey(target.id)}))`;
-          await lockOwner(client, target.id);
+          }
+          const owner = await lockOwner(client, target.id);
           const result = await write(writer);
           await deleteResetTokens(client, target.id);
+          if (activatesAdmin || (isAdminRole(owner.role) && owner.emailVerified !== true)) {
+            await deleteBootstrapSetupTokens(client);
+          }
           return result;
         };
         if (tx) return activate(tx, inner);
@@ -102,6 +144,33 @@ export function createPasswordResetAdapter(database: CredentialTransactionDataba
             }
             return result;
           });
+        },
+        create: async <T extends Record<string, unknown>, R = T>(args: {
+          model: string;
+          data: T;
+          select?: string[];
+          forceAllowId?: boolean;
+        }): Promise<R> => {
+          if (
+            args.model.toLowerCase() === "user" &&
+            isAdminRole(typeof args.data.role === "string" ? args.data.role : null) &&
+            args.data.emailVerified === true
+          ) {
+            if (tx) throw new Error("Admin user creation cannot nest inside a reset transaction");
+            // Serialize verified Better-Auth admin creation with first-admin
+            // bootstrap issuance/claims under lockAdminGovernance so a racing
+            // `[bootstrap]` or `SETUP_KEY` claim sees either the purged tokens
+            // or finishes first. Unverified sign-up (`emailVerified: false`)
+            // does NOT activate an admin and must leave setup tokens intact;
+            // its later `/verify-email` transition locks 490049 and purges them.
+            return transact(async (client) => {
+              await lockAdminGovernance(client);
+              const result = await make(client).create<T, R>(args);
+              await deleteBootstrapSetupTokens(client);
+              return result;
+            });
+          }
+          return inner.create<T, R>(args);
         },
         deleteMany: async (args) => {
           if (

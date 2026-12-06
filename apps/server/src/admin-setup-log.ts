@@ -10,6 +10,7 @@ export async function logAdminSetupHint(options: {
   hasActiveAdministrator: () => Promise<boolean>;
   adminEmailsConfigured: boolean;
   setupKeyConfigured: boolean;
+  bootstrapTokenIssued?: boolean;
   warn?: (message: string) => void;
 }): Promise<void> {
   const warn = options.warn ?? console.warn;
@@ -39,6 +40,10 @@ export async function logAdminSetupHint(options: {
         "against this server for a one-time link that creates the first administrator (no " +
         "email needed), then remove SETUP_KEY.",
     );
+    return;
+  }
+  if (options.bootstrapTokenIssued) {
+    // `[bootstrap]` already printed the one-time setup token and `/setup` URL above.
     return;
   }
   warn(

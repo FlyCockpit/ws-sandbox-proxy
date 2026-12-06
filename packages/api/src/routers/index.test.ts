@@ -81,7 +81,10 @@ vi.mock("@wssp/mailer", () => ({
 const { appRouter } = await import("./index");
 const { resetAdminPresenceCache } = await import("../lib/admin-presence");
 const { default: prisma } = await import("@wssp/db");
-const db = prisma as unknown as { $queryRaw: MockInstance };
+const db = prisma as unknown as {
+  $queryRaw: MockInstance;
+  verification: { findFirst: MockInstance };
+};
 
 /** The admin-presence reads (`hasActiveAdministrator`) among the raw queries. */
 function adminPresenceReads(): number {
@@ -114,7 +117,10 @@ describe("appConfig", () => {
     envMock.SMTP_FROM = undefined;
     envMock.SIGNUP_ENABLED = true;
     adminEmailsMock.clear();
-    db.$queryRaw.mockClear();
+    db.$queryRaw.mockReset();
+    db.$queryRaw.mockResolvedValue([{ present: true }]);
+    db.verification.findFirst.mockReset();
+    db.verification.findFirst.mockResolvedValue(null);
     resetAdminPresenceCache();
   });
 
@@ -153,55 +159,90 @@ describe("appConfig", () => {
     expect(config).toEqual({
       signupEnabled: false,
       adminBootstrapSignupEnabled: false,
+      bootstrapSetupState: null,
+      bootstrapRequiresAdminEmail: false,
       emailEnabled: true,
     });
   });
 
-  it("offers the admin bootstrap while sign-up is closed and no admin exists yet", async () => {
+  it("offers the admin bootstrap while sign-up is closed, SMTP is configured, and no admin exists yet", async () => {
     envMock.SIGNUP_ENABLED = false;
+    envMock.SMTP_HOST = "smtp.example.com";
+    envMock.SMTP_FROM = "App <no-reply@example.com>";
     adminEmailsMock.add("admin@example.com");
     db.$queryRaw.mockResolvedValueOnce([{ present: false }]);
+    db.verification.findFirst.mockResolvedValueOnce({ id: "v1" });
 
     const client = createRouterClient(appRouter, { context: publicContext });
     const config = await client.appConfig();
 
     expect(config.adminBootstrapSignupEnabled).toBe(true);
+    expect(config.bootstrapSetupState).toBe("available");
+    expect(config.bootstrapRequiresAdminEmail).toBe(true);
     expect(adminPresenceReads()).toBe(1);
   });
 
-  it("turns the bootstrap off once an admin exists, and reuses that answer", async () => {
+  it("keeps adminBootstrapSignupEnabled off when SMTP is not configured even if ADMIN_EMAILS is set", async () => {
+    envMock.SIGNUP_ENABLED = false;
+    adminEmailsMock.add("admin@example.com");
+    db.$queryRaw.mockResolvedValueOnce([{ present: false }]);
+    db.verification.findFirst.mockResolvedValueOnce({ id: "v1" });
+
+    const client = createRouterClient(appRouter, { context: publicContext });
+    const config = await client.appConfig();
+
+    expect(config.emailEnabled).toBe(false);
+    expect(config.adminBootstrapSignupEnabled).toBe(false);
+    expect(config.bootstrapSetupState).toBe("available");
+    expect(config.bootstrapRequiresAdminEmail).toBe(true);
+  });
+
+  it("reports bootstrapSetupState=expired when no admin exists and no active token row is present", async () => {
+    envMock.SIGNUP_ENABLED = false;
+    db.$queryRaw.mockResolvedValueOnce([{ present: false }]);
+    db.verification.findFirst.mockResolvedValueOnce(null);
+
+    const client = createRouterClient(appRouter, { context: publicContext });
+    const config = await client.appConfig();
+
+    expect(config.bootstrapSetupState).toBe("expired");
+    expect(config.bootstrapRequiresAdminEmail).toBe(false);
+  });
+
+  it("turns the bootstrap off once an admin exists, and reuses that answer without checking tokens", async () => {
     envMock.SIGNUP_ENABLED = false;
     adminEmailsMock.add("admin@example.com");
     db.$queryRaw.mockResolvedValueOnce([{ present: true }]);
 
     const client = createRouterClient(appRouter, { context: publicContext });
-    expect((await client.appConfig()).adminBootstrapSignupEnabled).toBe(false);
-    expect((await client.appConfig()).adminBootstrapSignupEnabled).toBe(false);
+    const first = await client.appConfig();
+    const second = await client.appConfig();
+    expect(first.adminBootstrapSignupEnabled).toBe(false);
+    expect(first.bootstrapSetupState).toBeNull();
+    expect(first.bootstrapRequiresAdminEmail).toBe(false);
+    expect(second.adminBootstrapSignupEnabled).toBe(false);
+    expect(second.bootstrapSetupState).toBeNull();
     // A public procedure every landing page asks: "an admin exists" is cached.
     expect(adminPresenceReads()).toBe(1);
+    expect(db.verification.findFirst).not.toHaveBeenCalled();
   });
 
   it("never caches 'no admin yet', so setup flips to closed on the next call", async () => {
     envMock.SIGNUP_ENABLED = false;
+    envMock.SMTP_HOST = "smtp.example.com";
+    envMock.SMTP_FROM = "App <no-reply@example.com>";
     adminEmailsMock.add("admin@example.com");
     db.$queryRaw.mockResolvedValueOnce([{ present: false }]);
     db.$queryRaw.mockResolvedValueOnce([{ present: true }]);
+    db.verification.findFirst.mockResolvedValue({ id: "v1" });
 
     const client = createRouterClient(appRouter, { context: publicContext });
-    expect((await client.appConfig()).adminBootstrapSignupEnabled).toBe(true);
-    expect((await client.appConfig()).adminBootstrapSignupEnabled).toBe(false);
-  });
-
-  it("does not query for an admin when the sign-up rules bootstrap out", async () => {
-    envMock.SIGNUP_ENABLED = true;
-    adminEmailsMock.add("admin@example.com");
-    const client = createRouterClient(appRouter, { context: publicContext });
-    expect((await client.appConfig()).adminBootstrapSignupEnabled).toBe(false);
-
-    envMock.SIGNUP_ENABLED = false;
-    adminEmailsMock.clear();
-    expect((await client.appConfig()).adminBootstrapSignupEnabled).toBe(false);
-    expect(adminPresenceReads()).toBe(0);
+    const before = await client.appConfig();
+    expect(before.adminBootstrapSignupEnabled).toBe(true);
+    expect(before.bootstrapSetupState).toBe("available");
+    const after = await client.appConfig();
+    expect(after.adminBootstrapSignupEnabled).toBe(false);
+    expect(after.bootstrapSetupState).toBeNull();
   });
 });
 

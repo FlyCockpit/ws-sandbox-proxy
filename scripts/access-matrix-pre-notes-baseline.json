@@ -9,6 +9,7 @@
   "settings.updateMyNotificationPreferences": "authenticated",
   "settings.update": "admin",
   "setup.claimFirstAdmin": "public",
+  "setup.bootstrapFirstAdmin": "public",
   "push.subscribe": "authenticated",
   "push.unsubscribe": "authenticated",
   "push.send": "admin",

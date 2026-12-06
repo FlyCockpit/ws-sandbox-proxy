@@ -360,7 +360,15 @@ export async function createApp(
   // immediate-403 vs Better-Auth-processing split (shape + timing) revealed
   // which emails are admins, so it was removed. Do NOT re-add an email-based
   // early reject here.
-  app.use("/api/auth/sign-up/email", adminBootstrapMarker(ADMIN_EMAILS));
+  // Only active when SMTP is configured: without SMTP an email/password signup
+  // cannot complete email verification, and leaving the marker on would let an
+  // unauthenticated caller who knows an ADMIN_EMAILS address pre-create an
+  // unverified admin row and squat on that address (causing email_taken on
+  // first-admin setup).
+  app.use(
+    "/api/auth/sign-up/email",
+    adminBootstrapMarker(ADMIN_EMAILS, { enabled: Boolean(env.SMTP_HOST && env.SMTP_FROM) }),
+  );
 
   // Signup-specific rate limiter — stricter than the general auth limiter.
   // Must be mounted BEFORE the general authLimiter so signup traffic is throttled

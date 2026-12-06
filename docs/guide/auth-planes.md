@@ -22,9 +22,13 @@ sandbox, operation and transfer belongs to exactly one user account.
   also require it of everyone. A required account gets 24 hours from its
   creation to enroll and sees the deadline above every page until then.
   Owner pages and the device-approval page use the same 2FA-gated procedures.
-- Public signup is off by default (`SIGNUP_ENABLED=false`); addresses in
-  `ADMIN_EMAILS` may sign up to bootstrap the first administrator. Without
-  email, a one-time `SETUP_KEY` link creates it instead
+- Public signup is off by default (`SIGNUP_ENABLED=false`). On a fresh
+  install without an administrator, the server prints a one-time 30-minute
+  `[bootstrap]` token to stdout for browser setup at `/{lang}/setup` (no SMTP
+  required). When SMTP is configured, addresses in `ADMIN_EMAILS` may also sign
+  up on `/{lang}/signup` and verify their mailbox to activate the first
+  administrator; for scripted/headless setups, a one-time `SETUP_KEY` link
+  creates it instead
   ([deployment](../operations/deployment.md#first-admin-without-email)).
 - An administrator can invite a person from `/{lang}/admin/users`. The
   invitation mail's **Accept invitation** link confirms the invited address
@@ -86,10 +90,12 @@ sandbox, operation and transfer belongs to exactly one user account.
   peppered hash and all sessions, challenges and standing credentials revoked.
   Recovery requires Forgot password; the error explains that next step.
 
-  Lock order is **password-write → existing owner credential row lock**
+  Lock order is **admin governance (`490049`, only when activating an
+  unverified admin) → password-write → existing owner credential row lock**
   (`FOR NO KEY UPDATE` for revocation, `FOR SHARE` for admission), followed by
-  the existing host → code order where applicable. There is no second competing
-  credential lock and no set-password-link feature or setup lock. The single
+  the existing host → code order where applicable. Never acquire `490049` inside
+  a `password-write` lock. There is no second competing credential lock and no
+  set-password-link feature or setup lock. The single
   `packages/auth/src/lock-slots.ts` counter reserves both the writer's connection
   and its nested revocation slot together, leaving a connection for Better Auth.
   `DATABASE_POOL_MAX` is at least 3. Revocation uses those same slots. Ordinary
@@ -126,8 +132,10 @@ sandbox, operation and transfer belongs to exactly one user account.
   have no total delivery deadline.
 
   `/verify-email` writes mailbox proof and invalidates outstanding reset tokens
-  together in a short transaction, acquiring password-write then the existing
-  owner row lock on the same connection. Its selector must be one exact,
+  together in a short transaction, acquiring admin governance (`490049`, only
+  when activating an unverified administrator so any `[bootstrap]` and
+  `SETUP_KEY` tokens are purged atomically), then password-write, then the
+  existing owner row lock on the same connection. Its selector must be one exact,
   case-sensitive scalar id or email. A reset rechecks token and owner after the
   owner lock; a verification or winning reset invalidates even a competitor
   that read the old token before waiting. Verification never replaces the
@@ -155,11 +163,12 @@ sandbox, operation and transfer belongs to exactly one user account.
   sets `emailVerified` outside `/verify-email`, and account addresses never
   change (every Better Auth user update carrying an `email` field is refused;
   the admin plugin's HTTP routes are off).
-  See `packages/auth/src/mailbox-proof-policy.ts`. The one exception is the
-  `SETUP_KEY` first-administrator claim: on the word of the operator who holds
-  the deploy secret, it creates a new, verified account for the address the
-  operator typed, only while no administrator exists; it never verifies or
-  promotes an existing account.
+  See `packages/auth/src/mailbox-proof-policy.ts`. The two first-administrator
+  exceptions are the boot-log `[bootstrap]` token (`/{lang}/setup`) and the
+  `SETUP_KEY` claim: on the word of the operator who holds the container stdout
+  token or the deploy secret, each creates a new, verified account for the
+  address the operator typed, only while no active administrator exists; neither
+  ever verifies or promotes an existing account.
 - Archiving a user (after confirmation) shows a "User archived" toast with
   **Undo** for about 8 seconds. Undo is the row's **Restore user**: it lifts
   the ban, and the sessions the archive ended stay ended.

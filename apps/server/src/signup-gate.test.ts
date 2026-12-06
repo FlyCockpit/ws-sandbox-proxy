@@ -22,10 +22,14 @@ const MEMBER_SET = new Set([ADMIN]);
 // every rejection must be identical for member and non-member addresses.
 // It stops at Better-Auth's handler: the auth package's after-hook then makes
 // every response address-independent (packages/auth/src/signup-response.pg.test.ts).
-function buildApp(opts: { signupEnabled: boolean; existingEmails?: Set<string> }) {
+function buildApp(opts: {
+  signupEnabled: boolean;
+  existingEmails?: Set<string>;
+  bootstrapMarkerEnabled?: boolean;
+}) {
   const app = new Hono();
   const seenModes: Array<string | undefined> = [];
-  app.use(PATH, adminBootstrapMarker(MEMBER_SET));
+  app.use(PATH, adminBootstrapMarker(MEMBER_SET, { enabled: opts.bootstrapMarkerEnabled }));
   app.post(PATH, async (c) => {
     seenModes.push(getAllowedUserCreationMode());
     const body = (await c.req.json()) as { email?: unknown; password?: unknown };
@@ -87,6 +91,22 @@ describe("adminBootstrapMarker", () => {
       token: "session-token",
       user: { email: ADMIN },
     });
+  });
+
+  it("does not grant admin-bootstrap when disabled (e.g. SMTP not configured)", async () => {
+    const { app, seenModes } = buildApp({
+      signupEnabled: false,
+      bootstrapMarkerEnabled: false,
+    });
+    const memberRes = await post(app, { email: ADMIN, password: "long-enough-password" });
+    const nonMemberRes = await post(app, {
+      email: "stranger@example.com",
+      password: "long-enough-password",
+    });
+    expect(seenModes).toEqual([undefined, undefined]);
+    expect(memberRes.status).toBe(422);
+    expect(nonMemberRes.status).toBe(422);
+    expect(await memberRes.json()).toEqual(await nonMemberRes.json());
   });
 });
 

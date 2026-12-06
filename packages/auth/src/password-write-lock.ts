@@ -44,7 +44,9 @@ import { readBodyFields } from "./request-body-field.js";
  * revoked, and the request fails (`PASSWORD_WRITE_UNCONFIRMED`, no cookie).
  * The account owner recovers with Forgot password.
  *
- * Password-write comes first in the lock order; see docs/guide/auth-planes.md.
+ * Global lock order is admin governance (`490049`, when activating an admin)
+ * -> password-write -> owner row lock; never acquire `490049` inside a
+ * password-write lock. See docs/guide/auth-planes.md.
  * Reserve this transaction's slot and one nested slot up front (lock-slots.ts).
  */
 

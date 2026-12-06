@@ -1,7 +1,8 @@
 /** Explicit operations smoke; owns disposable services and never loads the root .env. */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
@@ -242,10 +243,181 @@ async function verifyCancelCheck() {
   }
 }
 
+/**
+ * Real Postgres + Valkey/Redis integration check for the boot-log `[bootstrap]`
+ * token first-admin flow (`packages/api/src/lib/admin-bootstrap.ts` +
+ * `packages/api/src/routers/setup.ts`):
+ *   - Fresh DB issues one token, stores ONLY its SHA-256 hex digest (never
+ *     plaintext), and prints `[bootstrap]` lines once.
+ *   - Real Redis rate limiter (`rl:setup-bootstrap`): 5 invalid attempts return
+ *     `BOOTSTRAP_TOKEN_INVALID`, 6th returns `TOO_MANY_REQUESTS`.
+ *   - Concurrent valid claims create at most ONE admin under `lockAdminGovernance`;
+ *     that admin signs in immediately through real Better Auth.
+ *   - Replaying the spent token is refused; rebooting prints nothing.
+ */
+async function bootstrapTokenIntegrationCheck() {
+  const apiRequire = createRequire(new URL("../packages/api/package.json", import.meta.url));
+  const [
+    {
+      BOOTSTRAP_TOKEN_IDENTIFIER,
+      SETUP_TOKEN_PREFIX,
+      claimBootstrapAdmin,
+      hasActiveBootstrapToken,
+      issueBootstrapTokenIfNeeded,
+    },
+    { setupRouter },
+    { createRouterClient },
+    { auth, passwordPepper },
+    { handlePasswordAuthRequest },
+    { syncPasswordPepper },
+    { default: prisma },
+  ] = await Promise.all([
+    import("../packages/api/src/lib/admin-bootstrap.ts"),
+    import("../packages/api/src/routers/setup.ts"),
+    import(apiRequire.resolve("@orpc/server")),
+    import("../packages/auth/src/index.ts"),
+    import("../packages/auth/src/password-auth-handler.ts"),
+    import("../packages/auth/src/password-pepper-store.ts"),
+    import("../packages/db/src/index.ts"),
+  ]);
+  const queues = await import("../packages/queue/src/index.ts");
+  const adminPassword = "a-very-long-password-1234";
+  const firstEmail = `first-admin-${randomUUID()}@example.test`;
+  const secondEmail = `second-admin-${randomUUID()}@example.test`;
+  const malloryEmail = `mallory-${randomUUID()}@example.test`;
+  const replayEmail = `replay-${randomUUID()}@example.test`;
+  const rateLimitIp = `198.51.100.${Math.floor(Math.random() * 200) + 10}`;
+  try {
+    await syncPasswordPepper(prisma, passwordPepper);
+    assert.equal(await prisma.user.count(), 0);
+    await prisma.verification.deleteMany({ where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER } });
+
+    const logs = [];
+    const issued = await issueBootstrapTokenIfNeeded({
+      ttlSeconds: 1800,
+      log: (line) => logs.push(line),
+    });
+    assert.equal(issued.kind, "issued");
+    assert.equal(logs.length, 1);
+    const token = /\[bootstrap\] {3}(\S+)/.exec(logs[0])?.[1];
+    assert.ok(token && token.length === 43, "printed 43-char base64url bootstrap token");
+    assert.equal(await hasActiveBootstrapToken(), true);
+
+    const row = await prisma.verification.findFirst({
+      where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+      select: { value: true },
+    });
+    assert.ok(row);
+    assert.equal(row.value, createHash("sha256").update(token, "utf8").digest("hex"));
+    assert.notEqual(row.value, token);
+
+    const rpcClient = createRouterClient(setupRouter, {
+      context: { session: null, clientIp: rateLimitIp },
+    });
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await assert.rejects(
+        rpcClient.bootstrapFirstAdmin({
+          token: "wrong-token",
+          name: "Mallory",
+          email: malloryEmail,
+          password: adminPassword,
+        }),
+        (error) => error?.code === "BOOTSTRAP_TOKEN_INVALID",
+        `attempt ${attempt + 1} fails with BOOTSTRAP_TOKEN_INVALID`,
+      );
+    }
+    await assert.rejects(
+      rpcClient.bootstrapFirstAdmin({
+        token: "wrong-token",
+        name: "Mallory",
+        email: malloryEmail,
+        password: adminPassword,
+      }),
+      (error) => error?.code === "TOO_MANY_REQUESTS",
+      "6th attempt from one IP is rate-limited in Valkey/Redis",
+    );
+    assert.equal(await prisma.user.count(), 0);
+    assert.equal(await hasActiveBootstrapToken(), true);
+
+    const [r1, r2] = await Promise.all([
+      claimBootstrapAdmin({
+        token,
+        name: "First Admin",
+        email: firstEmail,
+        password: adminPassword,
+        locale: "en-US",
+      }),
+      claimBootstrapAdmin({
+        token,
+        name: "Second Admin",
+        email: secondEmail,
+        password: adminPassword,
+        locale: "en-US",
+      }),
+    ]);
+    assert.deepEqual([r1.kind, r2.kind].sort(), ["claimed", "invalid_token"]);
+    assert.equal(await prisma.user.count({ where: { role: "admin", emailVerified: true } }), 1);
+    assert.equal(await hasActiveBootstrapToken(), false);
+
+    const winnerEmail = r1.kind === "claimed" ? firstEmail : secondEmail;
+    const signInResponse = await handlePasswordAuthRequest(
+      auth,
+      new Request(`${process.env.BETTER_AUTH_URL}/api/auth/sign-in/email`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: process.env.BETTER_AUTH_URL,
+        },
+        body: JSON.stringify({ email: winnerEmail, password: adminPassword }),
+      }),
+    );
+    assert.equal(signInResponse.status, 200, "bootstrapped admin signs in via Better Auth");
+    const sessionCookies = signInResponse.headers
+      .getSetCookie()
+      .map((value) => value.split(";")[0])
+      .join("; ");
+    assert.ok(sessionCookies.includes("session_token="), "sign-in issues a session cookie");
+
+    const replay = await claimBootstrapAdmin({
+      token,
+      name: "Replay Admin",
+      email: replayEmail,
+      password: adminPassword,
+    });
+    assert.equal(replay.kind, "invalid_token");
+
+    const rebootLogs = [];
+    const reboot = await issueBootstrapTokenIfNeeded({ log: (line) => rebootLogs.push(line) });
+    assert.equal(reboot.kind, "admin_exists");
+    assert.deepEqual(rebootLogs, []);
+    assert.equal(await hasActiveBootstrapToken(), false);
+
+    console.log(
+      "bootstrap-token: digest-only storage, Valkey rate limit, concurrency lock, Better Auth sign-in, replay refusal, and post-admin silence passed on Postgres+Valkey.",
+    );
+  } finally {
+    await prisma.user.deleteMany({
+      where: { email: { in: [firstEmail, secondEmail, malloryEmail, replayEmail] } },
+    });
+    await prisma.verification.deleteMany({ where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER } });
+    await prisma.verification.deleteMany({
+      where: { identifier: { startsWith: SETUP_TOKEN_PREFIX } },
+    });
+    await Promise.all(
+      Object.values(queues)
+        .filter((value) => value instanceof queues.Queue)
+        .map((queue) => queue.close()),
+    );
+    queues.redisConnection.disconnect();
+    await prisma.$disconnect();
+  }
+}
+
 async function main() {
   if (process.argv[2] === "--runtime-child") {
     assert.equal(process.env.RUNTIME_OPERATIONS_CHILD, "owned-disposable-services");
     if (process.argv[3] === "verify-cancel") await verifyCancelCheck();
+    else if (process.argv[3] === "bootstrap-token") await bootstrapTokenIntegrationCheck();
     else await runtimeCheck(process.argv[3]);
     return;
   }
@@ -315,7 +487,18 @@ async function main() {
       migration.apply();
       console.log(`Canonical migration runner with real Prisma: ${operation} passed.`);
     }
-    for (const mode of ["embedded", "external", "verify-cancel"]) {
+    const bootstrapEnv = {
+      BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
+      BETTER_AUTH_URL: "https://wssp.example",
+      SANDBOX_REQUEST_HMAC_SECRET: randomBytes(32).toString("hex"),
+      SIGNUP_ENABLED: "false",
+    };
+    for (const [mode, extra] of [
+      ["bootstrap-token", bootstrapEnv],
+      ["embedded", {}],
+      ["external", {}],
+      ["verify-cancel", {}],
+    ]) {
       const result = execFileSync(
         process.execPath,
         ["--import", "tsx", file, "--runtime-child", mode],
@@ -323,6 +506,7 @@ async function main() {
           cwd: root,
           env: {
             ...fixtureEnv,
+            ...extra,
             MIGRATE_ON_START: "false",
             RUNTIME_OPERATIONS_CHILD: "owned-disposable-services",
           },
