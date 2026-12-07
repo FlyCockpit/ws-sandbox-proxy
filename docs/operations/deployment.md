@@ -273,9 +273,11 @@ they serialize with each other and with every admin role change.
 
 ## Branding: logo, icons and name
 
-The logo appears only as the favicon, the PWA install and home-screen icons and
-the push-notification icon. The dashboard header has no image logo. All icons
-except the Apple touch icon are generated from `apps/web/assets/logo.png`
+The logo appears as the favicon, the header logo, the PWA install and
+home-screen icons, the push-notification icon, and the TOTP authenticator icon
+(`<origin>/pwa-512x512.png`, using `CORS_ORIGIN` on split-origin deployments and
+`BETTER_AUTH_URL` otherwise). All icons except the Apple touch icon are
+generated from `apps/web/assets/logo.png`
 ([pwa-assets.config.ts](../../apps/web/pwa-assets.config.ts)).
 
 1. Replace `apps/web/assets/logo.png` with a square transparent PNG, at least
@@ -295,14 +297,16 @@ except the Apple touch icon are generated from `apps/web/assets/logo.png`
    in step with `theme-init.ts` and `use-theme-color-meta.ts`.
 
 The display name comes from `VITE_APP_NAME`. It is the PWA manifest name, page
-titles, two-factor authenticator (TOTP) issuer, and `/llms.txt` heading. Vite
-inlines it into the web bundle at build time while the server reads it from the
-runtime environment for `/llms.txt` and TOTP QR codes, so set the same value at
-both build time and container runtime (passing `--build-arg VITE_APP_NAME=…`
-also sets the default `ENV` in the server image, and setting it as a runtime env
-var lets operators update server-side surfaces on restart; updating the web
-bundle still requires a rebuild). Existing authenticator entries keep working
-with their old label until re-added. Colours and fonts use `pnpm theme:apply`.
+titles, two-factor authenticator (TOTP) issuer, and `/llms.txt` heading (TOTP QR
+codes also include the deployment's `/pwa-512x512.png` icon via the `image`
+parameter). Vite inlines it into the web bundle at build time while the server
+reads it from the runtime environment for `/llms.txt` and TOTP QR codes, so set
+the same value at both build time and container runtime (passing
+`--build-arg VITE_APP_NAME=…` also sets the default `ENV` in the server image,
+and setting it as a runtime env var lets operators update server-side surfaces
+on restart; updating the web bundle still requires a rebuild). Existing
+authenticator entries keep working with their old label until re-added. Colours
+and fonts use `pnpm theme:apply`.
 
 ## Upgrading node daemons
 

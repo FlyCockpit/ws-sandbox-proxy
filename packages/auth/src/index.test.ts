@@ -1,11 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { memory, revokeCredentials, adapterOptions, resolveAppName } = vi.hoisted(() => ({
-  memory: {} as Record<string, Record<string, unknown>[]>,
-  revokeCredentials: vi.fn(),
-  adapterOptions: [] as unknown[],
-  resolveAppName: vi.fn(() => "WS Sandbox Proxy"),
-}));
+const { memory, revokeCredentials, adapterOptions, resolveAppName, mockServerEnv } = vi.hoisted(
+  () => ({
+    memory: {} as Record<string, Record<string, unknown>[]>,
+    revokeCredentials: vi.fn(),
+    adapterOptions: [] as unknown[],
+    resolveAppName: vi.fn(() => "WS Sandbox Proxy"),
+    mockServerEnv: {
+      BETTER_AUTH_SECRET: "password-reset-unit-test-secret-at-least-32-chars",
+      BETTER_AUTH_URL: "http://localhost:3000",
+      NODE_ENV: "test",
+      MCP_ENABLED: false,
+    } as Record<string, unknown>,
+  }),
+);
 vi.mock("@wssp/db", async () => {
   const { createMockPrisma } = await import("../../api/src/test/mock-prisma");
   const db = await createMockPrisma();
@@ -26,12 +34,7 @@ vi.mock("@wssp/env/server", () => ({
   ADMIN_EMAILS: new Set(),
   SIGNUP_ENABLED: false,
   resolveAppName,
-  env: {
-    BETTER_AUTH_SECRET: "password-reset-unit-test-secret-at-least-32-chars",
-    BETTER_AUTH_URL: "http://localhost:3000",
-    NODE_ENV: "test",
-    MCP_ENABLED: false,
-  },
+  env: mockServerEnv,
 }));
 vi.mock("@wssp/mailer", () => ({
   isEmailConfigured: () => false,
@@ -1532,7 +1535,7 @@ describe("two-factor TOTP issuer", () => {
       dbClient?: typeof prisma;
       bodyIssuer?: string;
     } = {},
-  ): Promise<{ enableUri: URL; fetchedUri: URL }> {
+  ): Promise<{ enableRaw: string; fetchedRaw: string; enableUri: URL; fetchedUri: URL }> {
     // Wire terminal-hook and sign-in-fence Prisma lookups on the active
     // `@wssp/db` mock instance (needed after `vi.resetModules()`).
     vi.mocked(dbClient.$queryRaw).mockImplementation(
@@ -1631,15 +1634,26 @@ describe("two-factor TOTP issuer", () => {
     expect(fetched).not.toContain("wssp");
     expect(fetched).not.toContain("Better%20Auth");
     expect(fetched).not.toContain("Better+Auth");
-    return { enableUri: new URL(totpURI), fetchedUri: new URL(fetched) };
+    return {
+      enableRaw: totpURI,
+      fetchedRaw: fetched,
+      enableUri: new URL(totpURI),
+      fetchedUri: new URL(fetched),
+    };
   }
 
-  it("uses the default product display name on both enable and get-totp-uri", async () => {
-    const { enableUri, fetchedUri } = await enableAndFetchTotpUris(rawAuth);
+  it("uses the default product display name and encoded logo image on both enable and get-totp-uri", async () => {
+    const { enableRaw, fetchedRaw, enableUri, fetchedUri } = await enableAndFetchTotpUris(rawAuth);
+    for (const raw of [enableRaw, fetchedRaw]) {
+      expect(raw).toContain("issuer=WS%20Sandbox%20Proxy");
+      expect(raw).not.toContain("issuer=WS+Sandbox+Proxy");
+      expect(raw).toContain("image=http%3A%2F%2Flocalhost%3A3000%2Fpwa-512x512.png");
+    }
     for (const uri of [enableUri, fetchedUri]) {
       expect(uri.protocol).toBe("otpauth:");
       expect(uri.host).toBe("totp");
       expect(uri.searchParams.get("issuer")).toBe("WS Sandbox Proxy");
+      expect(uri.searchParams.get("image")).toBe("http://localhost:3000/pwa-512x512.png");
       expect(decodeURIComponent(uri.pathname)).toBe("/WS Sandbox Proxy:owner@example.test");
     }
   });
@@ -1652,6 +1666,7 @@ describe("two-factor TOTP issuer", () => {
       });
       for (const uri of [enableUri, fetchedUri]) {
         expect(uri.searchParams.get("issuer")).toBe("WS Sandbox Proxy");
+        expect(uri.searchParams.get("image")).toBe("http://localhost:3000/pwa-512x512.png");
         expect(decodeURIComponent(uri.pathname)).toBe("/WS Sandbox Proxy:owner@example.test");
       }
     }
@@ -1664,9 +1679,55 @@ describe("two-factor TOTP issuer", () => {
     });
     expect("totpURI" in direct).toBe(true);
     if (!("totpURI" in direct)) throw new Error("expected totpURI");
+    expect(direct.totpURI).toContain("image=http%3A%2F%2Flocalhost%3A3000%2Fpwa-512x512.png");
     const directUri = new URL(direct.totpURI);
     expect(directUri.searchParams.get("issuer")).toBe("WS Sandbox Proxy");
+    expect(directUri.searchParams.get("image")).toBe("http://localhost:3000/pwa-512x512.png");
     expect(decodeURIComponent(directUri.pathname)).toBe("/WS Sandbox Proxy:owner@example.test");
+
+    const directFetched = await rawAuth.api.getTOTPURI({
+      body: { password },
+      headers: new Headers({ cookie }),
+    });
+    expect(directFetched.totpURI).toContain(
+      "image=http%3A%2F%2Flocalhost%3A3000%2Fpwa-512x512.png",
+    );
+    const directFetchedUri = new URL(directFetched.totpURI);
+    expect(directFetchedUri.searchParams.get("issuer")).toBe("WS Sandbox Proxy");
+    expect(directFetchedUri.searchParams.get("image")).toBe(
+      "http://localhost:3000/pwa-512x512.png",
+    );
+
+    memory.twoFactor = [];
+    const enableRes = await rawAuth.api.enableTwoFactor({
+      body: { password, method: "totp", issuer: "wssp" },
+      headers: new Headers({ cookie }),
+      asResponse: true,
+    });
+    expect(enableRes.status).toBe(200);
+    expect(enableRes.headers.get("content-type")).toContain("application/json");
+    const enableResBody = (await enableRes.json()) as { totpURI: string };
+    expect(enableResBody.totpURI).toContain(
+      "image=http%3A%2F%2Flocalhost%3A3000%2Fpwa-512x512.png",
+    );
+    const enableResUri = new URL(enableResBody.totpURI);
+    expect(enableResUri.searchParams.get("issuer")).toBe("WS Sandbox Proxy");
+    expect(enableResUri.searchParams.get("image")).toBe("http://localhost:3000/pwa-512x512.png");
+
+    const fetchedRes = await rawAuth.api.getTOTPURI({
+      body: { password },
+      headers: new Headers({ cookie }),
+      asResponse: true,
+    });
+    expect(fetchedRes.status).toBe(200);
+    expect(fetchedRes.headers.get("content-type")).toContain("application/json");
+    const fetchedResBody = (await fetchedRes.json()) as { totpURI: string };
+    expect(fetchedResBody.totpURI).toContain(
+      "image=http%3A%2F%2Flocalhost%3A3000%2Fpwa-512x512.png",
+    );
+    const fetchedResUri = new URL(fetchedResBody.totpURI);
+    expect(fetchedResUri.searchParams.get("issuer")).toBe("WS Sandbox Proxy");
+    expect(fetchedResUri.searchParams.get("image")).toBe("http://localhost:3000/pwa-512x512.png");
   });
 
   it("flows a custom configured display name into both enable and get-totp-uri", async () => {
@@ -1679,15 +1740,52 @@ describe("two-factor TOTP issuer", () => {
           import("./password-sign-in-fence"),
           import("@wssp/db"),
         ]);
-      const { enableUri, fetchedUri } = await enableAndFetchTotpUris(customAuth, {
-        signInFence: freshFence,
-        dbClient: freshDb,
-      });
+      const { enableRaw, fetchedRaw, enableUri, fetchedUri } = await enableAndFetchTotpUris(
+        customAuth,
+        {
+          signInFence: freshFence,
+          dbClient: freshDb,
+        },
+      );
+      for (const raw of [enableRaw, fetchedRaw]) {
+        expect(raw).toContain("issuer=Acme%20Sandboxes");
+        expect(raw).toContain("image=http%3A%2F%2Flocalhost%3A3000%2Fpwa-512x512.png");
+      }
       for (const uri of [enableUri, fetchedUri]) {
         expect(uri.searchParams.get("issuer")).toBe("Acme Sandboxes");
+        expect(uri.searchParams.get("image")).toBe("http://localhost:3000/pwa-512x512.png");
         expect(decodeURIComponent(uri.pathname)).toBe("/Acme Sandboxes:owner@example.test");
       }
     } finally {
+      vi.resetModules();
+    }
+  });
+
+  it("uses the public web origin (CORS_ORIGIN) for the otpauth image parameter on split-origin deploys", async () => {
+    mockServerEnv.CORS_ORIGIN = "https://sandbox.example.test";
+    vi.resetModules();
+    try {
+      const [{ auth: splitAuth }, { withPasswordSignInFence: freshFence }, { default: freshDb }] =
+        await Promise.all([
+          import("./index"),
+          import("./password-sign-in-fence"),
+          import("@wssp/db"),
+        ]);
+      const { enableRaw, fetchedRaw, enableUri, fetchedUri } = await enableAndFetchTotpUris(
+        splitAuth,
+        {
+          signInFence: freshFence,
+          dbClient: freshDb,
+        },
+      );
+      for (const raw of [enableRaw, fetchedRaw]) {
+        expect(raw).toContain("image=https%3A%2F%2Fsandbox.example.test%2Fpwa-512x512.png");
+      }
+      for (const uri of [enableUri, fetchedUri]) {
+        expect(uri.searchParams.get("image")).toBe("https://sandbox.example.test/pwa-512x512.png");
+      }
+    } finally {
+      delete mockServerEnv.CORS_ORIGIN;
       vi.resetModules();
     }
   });
@@ -1708,6 +1806,7 @@ describe("two-factor TOTP issuer", () => {
       });
       for (const uri of [enableUri, fetchedUri]) {
         expect(uri.searchParams.get("issuer")).toBe("Acme Prod");
+        expect(uri.searchParams.get("image")).toBe("http://localhost:3000/pwa-512x512.png");
         expect(decodeURIComponent(uri.pathname)).toBe("/Acme Prod:owner@example.test");
       }
     } finally {

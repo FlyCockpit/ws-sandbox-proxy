@@ -79,6 +79,8 @@ export const TWO_FACTOR_ENROLLMENT_GRACE_MS = 24 * 60 * 60 * 1000;
  */
 export const TWO_FACTOR_ALLOW_PASSWORDLESS_ENROLLMENT = false;
 
+const TWO_FACTOR_IMAGE_PATH = "/pwa-512x512.png";
+
 /**
  * Normalize the deployment display name for the TOTP `otpauth://` issuer and
  * label prefix.
@@ -95,6 +97,54 @@ export function resolveTwoFactorIssuer(displayName: string, fallback = "WS Sandb
     .replace(/\s+/g, " ")
     .trim();
   return normalized || fallback;
+}
+
+/**
+ * Resolve the absolute logo PNG URL (`<origin>/pwa-512x512.png`) for the
+ * `otpauth://` `image` query parameter. Prefers the public web origin
+ * (`CORS_ORIGIN` on split-origin deploys) over `BETTER_AUTH_URL`, matching
+ * `deviceVerificationUri`.
+ */
+export function resolveTwoFactorImageUrl(
+  apiOrigin: string,
+  webOrigin?: string,
+): string | undefined {
+  const base = webOrigin?.trim() || apiOrigin.trim();
+  if (!base) return undefined;
+  try {
+    const parsed = new URL(TWO_FACTOR_IMAGE_PATH, base);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Attach (or replace) the `image` query parameter on an `otpauth://totp/...`
+ * URI in one shared place, preserving `%20` percent-encoding for spaces across
+ * every query parameter instead of `URLSearchParams`'s `+` form encoding.
+ */
+export function withTwoFactorTotpImage(totpURI: string, imageUrl: string | undefined): string {
+  if (!imageUrl) return totpURI;
+  let normalizedImage: string;
+  try {
+    const parsedImage = new URL(imageUrl);
+    if (parsedImage.protocol !== "https:" && parsedImage.protocol !== "http:") return totpURI;
+    normalizedImage = parsedImage.href;
+  } catch {
+    return totpURI;
+  }
+  try {
+    const parsed = new URL(totpURI);
+    if (parsed.protocol !== "otpauth:" || parsed.host !== "totp") return totpURI;
+    parsed.searchParams.set("image", normalizedImage);
+    const query = [...parsed.searchParams.entries()]
+      .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
+      .join("&");
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}?${query}${parsed.hash}`;
+  } catch {
+    return totpURI;
+  }
 }
 
 export function forcedTwoFactorSettingKeyForRole(role: unknown): ForceTwoFactorSettingKey {

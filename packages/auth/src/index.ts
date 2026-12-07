@@ -11,7 +11,7 @@ import {
   sendEmail,
 } from "@wssp/mailer";
 import { betterAuth } from "better-auth";
-import { APIError, createAuthMiddleware, getSession } from "better-auth/api";
+import { APIError, createAuthMiddleware, getSession, isAPIError } from "better-auth/api";
 import { deleteSessionCookie } from "better-auth/cookies";
 import { admin, deviceAuthorization, twoFactor } from "better-auth/plugins";
 import { resolveAuthCookieConfig } from "./cookie-config.js";
@@ -56,8 +56,10 @@ import {
 } from "./signup-response.js";
 import { createTerminalAuthHooks } from "./terminal-hooks.js";
 import {
+  resolveTwoFactorImageUrl,
   resolveTwoFactorIssuer,
   TWO_FACTOR_ALLOW_PASSWORDLESS_ENROLLMENT,
+  withTwoFactorTotpImage,
 } from "./two-factor-policy.js";
 import {
   getAllowedUserCreationMode,
@@ -92,6 +94,7 @@ const USER_INPUT_ERROR_PATTERN =
   /invalid (password|email|credentials|token|otp|two[- ]?factor)|user not found|email not verified|password is incorrect|account not found|failed to verify|already exists|too many (requests|attempts)/i;
 
 const twoFactorIssuer = resolveTwoFactorIssuer(resolveAppName());
+const twoFactorImageUrl = resolveTwoFactorImageUrl(env.BETTER_AUTH_URL, env.CORS_ORIGIN);
 // Better Auth 1.7.29's `twoFactor()` passes only `options.totpOptions` to its
 // TOTP sub-plugin (not top-level `options.issuer`), so `/two-factor/get-totp-uri`
 // reads `totpOptions.issuer || ctx.context.appName`. Supply the same normalized
@@ -444,6 +447,20 @@ export const auth = betterAuth({
           keepSessionToken: revocationTarget.keepSessionToken,
         });
       if (ctx.path !== "/reset-password") await passwordChangeGuard.after(ctx);
+      if (
+        (ctx.path === "/two-factor/enable" || ctx.path === "/two-factor/get-totp-uri") &&
+        ctx.context.returned &&
+        typeof ctx.context.returned === "object" &&
+        !isAPIError(ctx.context.returned) &&
+        !(ctx.context.returned instanceof Response) &&
+        "totpURI" in ctx.context.returned &&
+        typeof ctx.context.returned.totpURI === "string"
+      ) {
+        return ctx.json({
+          ...ctx.context.returned,
+          totpURI: withTwoFactorTotpImage(ctx.context.returned.totpURI, twoFactorImageUrl),
+        });
+      }
     }),
   },
   disabledPaths: [...DISABLED_BETTER_AUTH_PATHS],

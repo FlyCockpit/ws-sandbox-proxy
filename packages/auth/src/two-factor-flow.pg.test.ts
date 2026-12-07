@@ -122,6 +122,8 @@ async function enrolledUser() {
   expect(backupCodes.length).toBeGreaterThan(0);
   const parsedUri = new URL(totpURI);
   expect(parsedUri.searchParams.get("issuer")).toBe("WS Sandbox Proxy");
+  expect(parsedUri.searchParams.get("image")).toBe(`${BASE_URL}/pwa-512x512.png`);
+  expect(totpURI).toContain(`image=${encodeURIComponent(`${BASE_URL}/pwa-512x512.png`)}`);
   expect(decodeURIComponent(parsedUri.pathname)).toBe(`/WS Sandbox Proxy:${user.email}`);
   const secret = parsedUri.searchParams.get("secret") as string;
   expect(secret).toMatch(/^[A-Z2-7]+=*$/);
@@ -135,6 +137,8 @@ async function enrolledUser() {
   const { totpURI: fetchedUri } = (await uriResponse.json()) as { totpURI: string };
   const parsedFetchedUri = new URL(fetchedUri);
   expect(parsedFetchedUri.searchParams.get("issuer")).toBe("WS Sandbox Proxy");
+  expect(parsedFetchedUri.searchParams.get("image")).toBe(`${BASE_URL}/pwa-512x512.png`);
+  expect(fetchedUri).toContain(`image=${encodeURIComponent(`${BASE_URL}/pwa-512x512.png`)}`);
   expect(decodeURIComponent(parsedFetchedUri.pathname)).toBe(`/WS Sandbox Proxy:${user.email}`);
 
   const verify = await post("/two-factor/verify-totp", { code: totp(secret) }, user.cookie);

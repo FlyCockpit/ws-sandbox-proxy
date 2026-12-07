@@ -6,10 +6,12 @@ import {
   isForcedTwoFactorEnabled,
   isTwoFactorRequirementSatisfied,
   isWithinTwoFactorEnrollmentGrace,
+  resolveTwoFactorImageUrl,
   resolveTwoFactorIssuer,
   TWO_FACTOR_ALLOW_PASSWORDLESS_ENROLLMENT,
   TWO_FACTOR_ENROLLMENT_GRACE_MS,
   twoFactorEnrollmentGraceEndsAt,
+  withTwoFactorTotpImage,
 } from "./two-factor-policy";
 
 const NOW = Date.UTC(2026, 0, 10, 12, 0, 0);
@@ -117,5 +119,58 @@ describe("resolveTwoFactorIssuer", () => {
     expect(resolveTwoFactorIssuer("")).toBe("WS Sandbox Proxy");
     expect(resolveTwoFactorIssuer("   ")).toBe("WS Sandbox Proxy");
     expect(resolveTwoFactorIssuer(":::")).toBe("WS Sandbox Proxy");
+  });
+});
+
+describe("resolveTwoFactorImageUrl", () => {
+  it("resolves /pwa-512x512.png against BETTER_AUTH_URL when same-origin", () => {
+    expect(resolveTwoFactorImageUrl("https://sandbox.kapic.io")).toBe(
+      "https://sandbox.kapic.io/pwa-512x512.png",
+    );
+    expect(resolveTwoFactorImageUrl("https://sandbox.kapic.io/api/auth/")).toBe(
+      "https://sandbox.kapic.io/pwa-512x512.png",
+    );
+  });
+
+  it("prefers the public web origin (CORS_ORIGIN) on split-origin deployments", () => {
+    expect(resolveTwoFactorImageUrl("https://api.example.test", "https://app.example.test")).toBe(
+      "https://app.example.test/pwa-512x512.png",
+    );
+  });
+
+  it("returns undefined for blank or non-http(s) origins", () => {
+    expect(resolveTwoFactorImageUrl("")).toBeUndefined();
+    expect(resolveTwoFactorImageUrl("javascript:alert(1)")).toBeUndefined();
+    expect(resolveTwoFactorImageUrl("not a url")).toBeUndefined();
+  });
+});
+
+describe("withTwoFactorTotpImage", () => {
+  const baseUri =
+    "otpauth://totp/WS%20Sandbox%20Proxy:owner%40example.test?secret=JBSWY3DPEHPK3PXP&issuer=WS%20Sandbox%20Proxy&digits=6&period=30";
+
+  it("appends a URL-encoded image query parameter while preserving issuer label and %20 encoding", () => {
+    const out = withTwoFactorTotpImage(baseUri, "https://sandbox.kapic.io/pwa-512x512.png");
+    expect(out).toBe(`${baseUri}&image=https%3A%2F%2Fsandbox.kapic.io%2Fpwa-512x512.png`);
+    const parsed = new URL(out);
+    expect(decodeURIComponent(parsed.pathname)).toBe("/WS Sandbox Proxy:owner@example.test");
+    expect(parsed.searchParams.get("issuer")).toBe("WS Sandbox Proxy");
+    expect(parsed.searchParams.get("image")).toBe("https://sandbox.kapic.io/pwa-512x512.png");
+  });
+
+  it("replaces an existing image parameter without duplicating it", () => {
+    const withOld = `${baseUri}&image=https%3A%2F%2Fold.example.test%2Fold.png`;
+    const out = withTwoFactorTotpImage(withOld, "https://sandbox.kapic.io/pwa-512x512.png");
+    const parsed = new URL(out);
+    expect(parsed.searchParams.getAll("image")).toEqual([
+      "https://sandbox.kapic.io/pwa-512x512.png",
+    ]);
+  });
+
+  it("leaves non-totp URIs and invalid image URLs untouched", () => {
+    expect(withTwoFactorTotpImage(baseUri, undefined)).toBe(baseUri);
+    expect(withTwoFactorTotpImage(baseUri, "javascript:alert(1)")).toBe(baseUri);
+    const hotp = "otpauth://hotp/WS%20Sandbox%20Proxy:owner%40example.test?secret=ABC";
+    expect(withTwoFactorTotpImage(hotp, "https://sandbox.kapic.io/pwa-512x512.png")).toBe(hotp);
   });
 });
