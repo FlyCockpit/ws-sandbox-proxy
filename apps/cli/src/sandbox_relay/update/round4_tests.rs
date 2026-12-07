@@ -367,7 +367,10 @@ fn update_only_without_agent_stays_connected_and_refuses_offers_with_internal() 
         DaemonControlMessage, HostUpdateOffer, SANDBOX_RELAY_PROTOCOL_VERSION,
         ServerControlMessage, UpdatePhase,
     };
-    use std::net::{TcpListener, TcpStream};
+    use std::{
+        net::{TcpListener, TcpStream},
+        time::Instant,
+    };
     use tungstenite::{Message, stream::MaybeTlsStream};
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -401,11 +404,36 @@ fn update_only_without_agent_stays_connected_and_refuses_offers_with_internal() 
         .unwrap();
         ws.send(Message::Text(offer.into())).unwrap();
 
+        let read_until = |ws: &mut tungstenite::WebSocket<TcpStream>, deadline: Instant| loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            ws.get_ref().set_read_timeout(Some(remaining)).unwrap();
+            match ws.read() {
+                Ok(frame) => return Some(frame),
+                Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return None;
+                }
+                Err(error) => panic!("unexpected server read error: {error}"),
+            }
+        };
+
         let mut saw_disabled_state = false;
         let mut saw_refused = false;
         let mut saw_heartbeat = false;
-        for _ in 0..20 {
-            let Message::Text(text) = ws.read().unwrap() else {
+        let exchange_deadline = Instant::now() + Duration::from_secs(5);
+        while !(saw_disabled_state && saw_refused && saw_heartbeat) {
+            let Some(frame) = read_until(&mut ws, exchange_deadline) else {
+                break;
+            };
+            let Message::Text(text) = frame else {
                 continue;
             };
             match sandbox_protocol::parse_update_only_daemon_control(&text).unwrap() {
@@ -432,23 +460,50 @@ fn update_only_without_agent_stays_connected_and_refuses_offers_with_internal() 
                 }
                 other => panic!("unexpected frame: {other:?}"),
             }
-            if saw_disabled_state && saw_refused && saw_heartbeat {
-                server_shutdown.request();
-                break;
-            }
         }
         assert!(saw_disabled_state && saw_refused && saw_heartbeat);
+
+        // Keep the server socket open until the client observes shutdown and
+        // sends its WebSocket close frame; dropping `ws` early closes the TCP
+        // stream without a closing handshake while the client may still be in
+        // `socket.read()`.
+        server_shutdown.request();
+        let mut saw_close = false;
+        let close_deadline = Instant::now() + Duration::from_secs(5);
+        while let Some(frame) = read_until(&mut ws, close_deadline) {
+            match frame {
+                Message::Close(_) => {
+                    saw_close = true;
+                    break;
+                }
+                Message::Text(text) => {
+                    let frame = sandbox_protocol::parse_update_only_daemon_control(&text).unwrap();
+                    assert!(
+                        matches!(frame, DaemonControlMessage::Heartbeat { .. }),
+                        "unexpected frame during shutdown: {frame:?}"
+                    );
+                }
+                other => panic!("unexpected frame during shutdown: {other:?}"),
+            }
+        }
+        assert!(saw_close, "client did not send WebSocket close on shutdown");
     });
 
     let stream = TcpStream::connect(address).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_millis(20)))
+        .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let (mut socket, _) = tungstenite::client(
         format!("ws://{address}/"),
         MaybeTlsStream::Plain(RelayStream::from(stream)),
     )
     .unwrap();
+    let MaybeTlsStream::Plain(client_stream) = socket.get_ref() else {
+        unreachable!("plain test socket");
+    };
+    client_stream
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
     let mut disconnected = false;
     let welcome = super::session::await_welcome(
         &mut socket,
