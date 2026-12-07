@@ -2,13 +2,17 @@
 
 All notable changes will be documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## 1.2.0 - 2026-12-07
+
+### Added
+
+- First-admin browser setup without SMTP (`/$lang/setup`): on a fresh database with no administrator, the server prints a single-use `[bootstrap]` token in its startup logs (valid for 30 minutes, stored as a SHA-256 digest only) so operators can create the first administrator and optionally enroll an authenticator app in the browser. Existing `SETUP_KEY` (`pnpm deploy:generate-admin`) and SMTP `ADMIN_EMAILS` flows continue to work. See docs/operations/deployment.md#first-admin-without-email.
 
 ### Fixed
 
-- Toast notifications now wrap long messages into stable popover cards under localized status titles (`UiLabelsBridge`, `common:toast.*`), shrink below 350 px on narrow phones (`320 px`) without clipping or collapsing on hover/stacking, lazy-load the sileo viewport via a deferred queue, and announce once at the right politeness through dedicated `sr-only` polite/assertive live regions.
-- Connected expiry observations now hold storage health polls while in flight and derive their observation deadline from the 15-second storage evidence-freshness limit instead of timing out at 4 seconds, allowing slow hosts to report fresh expiry evidence without backing off forever while never reporting stale or partial evidence as fresh.
-- Hosts and sandboxes now show a checking state rather than unavailable while a connected expiry observation is in flight within the 15-second freshness limit.
+- Slow hosts now pause storage health polls while a connected expiry observation is in flight and use the 15-second evidence-freshness limit instead of a 4-second timeout, allowing slow hosts to report fresh expiry evidence without backing off indefinitely while never reporting stale or partial evidence as fresh.
+- Hosts and sandboxes now show a neutral checking status rather than unavailable while a connected expiry observation is in flight within the 15-second freshness limit.
+- Long toast notifications now wrap cleanly into readable cards under localized status titles on narrow phones (`320 px`) without clipping or collapsing, and announce once to screen readers at the appropriate politeness level.
 
 ## 1.1.0 - 2026-12-06
 
