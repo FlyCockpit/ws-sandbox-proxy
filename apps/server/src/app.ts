@@ -229,13 +229,17 @@ export async function createApp(
     await next();
   });
 
-  // Logger — path only (no query string); prepends the request ID for correlation.
+  // Logger — path only (no query string); prepends the request ID for
+  // correlation, and in production omits successful health/readiness probes
+  // and static assets so startup notices (such as `[bootstrap]`) stay visible
+  // in short log views.
+  const quietAccessLogs = env.NODE_ENV === "production";
   app.use("/*", async (c, next) => {
     const logFn = (message: string, ...rest: string[]) => {
       const reqId = c.get("requestId") ?? "-";
       console.log(`[${reqId}] ${message}`, ...rest);
     };
-    return createPathOnlyRequestLogger(logFn)(c, next);
+    return createPathOnlyRequestLogger(logFn, { quietProbesAndAssets: quietAccessLogs })(c, next);
   });
 
   // Last-resort values-free logging for a producer that bypassed its boundary.

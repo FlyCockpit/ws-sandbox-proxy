@@ -51,7 +51,12 @@ vi.mock("@wssp/api/lib/device-code-transitions", () => ({
   transitionDeviceCode: mocks.transition,
 }));
 vi.mock("./lifecycle.js", () => ({
-  createServerLifecycle: () => ({ start: vi.fn(), isShuttingDown: () => false }),
+  createServerLifecycle: () => ({
+    start: vi.fn(),
+    isShuttingDown: () => false,
+    onShutdown: vi.fn(),
+    signal: new AbortController().signal,
+  }),
   withTimeout: vi.fn(),
 }));
 vi.mock("./sandbox-relay/websocket.js", () => ({

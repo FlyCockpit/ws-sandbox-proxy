@@ -294,7 +294,9 @@ describe("setup route — position in the app", () => {
     const mount = source.indexOf("mountSetupRoutes(app,");
     expect(mount).toBeGreaterThan(-1);
     expect(mount).toBeGreaterThan(source.indexOf('c.set("requestId", id)'));
-    expect(mount).toBeGreaterThan(source.indexOf("createPathOnlyRequestLogger(logFn)"));
+    const logger = source.indexOf("createPathOnlyRequestLogger(logFn,");
+    expect(logger).toBeGreaterThan(-1);
+    expect(mount).toBeGreaterThan(logger);
     expect(mount).toBeLessThan(source.indexOf("cors({"));
     expect(mount).toBeLessThan(source.indexOf('app.use("/rpc/*", sessionMiddleware)'));
   });

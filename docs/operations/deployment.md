@@ -199,7 +199,11 @@ setup page** (recommended for one-click Dokploy and fresh VPS deploys) and
 
 When the server starts and no active administrator exists yet, it generates a
 short-lived, single-use setup token, stores only its SHA-256 digest in Postgres
-(never plaintext), and prints it once to stdout under `[bootstrap]`:
+(never plaintext), prints it to stdout under `[bootstrap]`, and re-prints that
+same unclaimed notice every 5 minutes while no administrator exists and the
+token is unexpired (so it stays easy to find in short container log views). In
+production, successful `/health`, `/ready`, and static asset requests are
+omitted from access logs so startup notices are not pushed out of view:
 
 ```text
 [bootstrap] No administrator account exists yet. One-time first-admin setup token:
@@ -231,10 +235,10 @@ short-lived, single-use setup token, stores only its SHA-256 digest in Postgres
    Dokploy runs the control plane only.
 
 Treat the startup logs as secret until setup completes. The token expires after
-30 minutes and is never printed again; if it expires before you use it, restart
-the server container to print a fresh token (replacing the old one). Once an
-active administrator exists, bootstrap closes permanently and future restarts
-print nothing.
+30 minutes and reminders stop permanently as soon as an administrator exists or
+the token expires; if it expires before you use it, restart the server container
+to print a fresh token (replacing the old one). Once an active administrator
+exists, bootstrap closes permanently and future restarts print nothing.
 
 ### With `SETUP_KEY` (scripted / CI deploys, no log access)
 

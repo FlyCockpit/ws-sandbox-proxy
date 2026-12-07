@@ -2,7 +2,10 @@
 import "@wssp/env/load-dotenv";
 
 import { serve } from "@hono/node-server";
-import { issueBootstrapTokenIfNeeded } from "@wssp/api/lib/admin-bootstrap";
+import {
+  issueBootstrapTokenIfNeeded,
+  stopBootstrapNoticeReminder,
+} from "@wssp/api/lib/admin-bootstrap";
 import { templateBuildsConfig } from "@wssp/api/template-builds/config";
 import { loadWebhookConfig } from "@wssp/api/webhooks/config";
 import { passwordPepper } from "@wssp/auth";
@@ -27,6 +30,7 @@ templateBuildsConfig();
 deploymentEgressBlocklist();
 
 const lifecycle = createServerLifecycle();
+lifecycle.onShutdown(() => stopBootstrapNoticeReminder());
 export const app = await createApp(lifecycle);
 
 const sandboxRelayWebsocket = {
@@ -55,11 +59,15 @@ try {
 }
 
 // First-admin bootstrap: when no active administrator exists, issue a
-// short-lived one-time token (stored as SHA-256 digest only) and print it once
-// under `[bootstrap]` for the browser `/setup` flow.
+// short-lived one-time token (stored as SHA-256 digest only), print it under
+// `[bootstrap]` for the browser `/setup` flow, and re-print that same notice
+// every 5 minutes while no admin exists and the token is unexpired.
 let bootstrapTokenIssued = false;
 try {
-  const bootstrapResult = await issueBootstrapTokenIfNeeded();
+  const bootstrapResult = await issueBootstrapTokenIfNeeded({
+    signal: lifecycle.signal,
+    warn: (message) => console.warn(message),
+  });
   bootstrapTokenIssued = bootstrapResult.kind === "issued";
 } catch (err) {
   const errLabel = err instanceof Error ? err.name : typeof err;

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { generateProductCredentialSecret } from "@wssp/db/credential-security";
 import { Hono } from "hono";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -227,4 +228,180 @@ it("stays linear on very long paths", () => {
   expect(requestLogPath(path)).toBe(path);
   expect(requestLogPath(`/api/auth/reset-password/${"t/".repeat(8_000)}`)).not.toContain("t/");
   expect(performance.now() - started).toBeLessThan(1_000);
+});
+
+describe("production access-log hygiene (quietProbesAndAssets)", () => {
+  it("logs probes and static assets when quietProbesAndAssets is off (development)", async () => {
+    const lines: string[] = [];
+    const app = new Hono();
+    app.use(
+      "/*",
+      createPathOnlyRequestLogger((message) => lines.push(message), {
+        quietProbesAndAssets: false,
+      }),
+    );
+    app.get("/health", (c) => c.json({ ok: true }));
+    app.get("/ready", (c) => c.json({ ok: true }));
+    app.get("/assets/app-123.js", (c) => c.text("ok"));
+    app.get("/favicon.ico", (c) => c.text("ico"));
+    app.get("/manifest.webmanifest", (c) => c.text("{}"));
+
+    expect((await app.request("/health")).status).toBe(200);
+    expect((await app.request("/ready")).status).toBe(200);
+    expect((await app.request("/assets/app-123.js")).status).toBe(200);
+    expect((await app.request("/favicon.ico")).status).toBe(200);
+    expect((await app.request("/manifest.webmanifest")).status).toBe(200);
+
+    expect(lines).toHaveLength(10);
+    expect(lines[0]).toBe("<-- GET /health");
+    expect(lines[2]).toBe("<-- GET /ready");
+    expect(lines[4]).toBe("<-- GET /assets/app-123.js");
+    expect(lines[6]).toBe("<-- GET /favicon.ico");
+    expect(lines[8]).toBe("<-- GET /manifest.webmanifest");
+  });
+
+  it("omits successful GET/HEAD probes and static assets in production", async () => {
+    const lines: string[] = [];
+    const app = new Hono();
+    app.use(
+      "/*",
+      createPathOnlyRequestLogger((message) => lines.push(message), {
+        quietProbesAndAssets: true,
+      }),
+    );
+    app.get("/health", (c) => c.json({ ok: true }));
+    app.get("/ready", (c) => c.json({ ok: true }));
+    app.get("/assets/app-abc123.js", (c) => c.text("ok"));
+    app.get("/assets/cached.css", (c) => c.body(null, 304));
+    app.get("/favicon.ico", (c) => c.text("ico"));
+    app.get("/manifest.webmanifest", (c) => c.text("{}"));
+    app.get("/sw.js", (c) => c.text(""));
+    app.get("/registerSW.js", (c) => c.text(""));
+    app.get("/workbox-abc123.js", (c) => c.text(""));
+    app.get("/pwa-192x192.png", (c) => c.text("png"));
+    app.get("/apple-touch-icon-180x180.png", (c) => c.text("png"));
+    app.get("/maskable-icon-512x512.png", (c) => c.text("png"));
+    app.get("/offline.html", (c) => c.text("offline"));
+
+    for (const [method, path] of [
+      ["GET", "/health"],
+      ["HEAD", "/health"],
+      ["GET", "/ready"],
+      ["HEAD", "/ready"],
+      ["GET", "/assets/app-abc123.js"],
+      ["HEAD", "/assets/app-abc123.js"],
+      ["GET", "/assets/cached.css"],
+      ["GET", "/favicon.ico"],
+      ["GET", "/manifest.webmanifest"],
+      ["GET", "/sw.js"],
+      ["GET", "/registerSW.js"],
+      ["GET", "/workbox-abc123.js"],
+      ["GET", "/pwa-192x192.png"],
+      ["GET", "/apple-touch-icon-180x180.png"],
+      ["GET", "/maskable-icon-512x512.png"],
+      ["GET", "/offline.html"],
+    ] as const) {
+      const res = await app.request(path, { method });
+      expect(res.status).toBeLessThan(400);
+    }
+
+    expect(lines).toEqual([]);
+  });
+
+  it("still logs errors on quieted probe and static asset paths in production", async () => {
+    const lines: string[] = [];
+    const app = new Hono();
+    app.use(
+      "/*",
+      createPathOnlyRequestLogger((message) => lines.push(message), {
+        quietProbesAndAssets: true,
+      }),
+    );
+    app.get("/ready", (c) => c.json({ ok: false }, 503));
+    app.get("/health", () => {
+      throw new Error("boom");
+    });
+    app.onError((_err, c) => c.text("Internal Server Error", 500));
+
+    expect((await app.request("/ready")).status).toBe(503);
+    expect((await app.request("/assets/missing.js?secret=nope")).status).toBe(404);
+    expect((await app.request("/assets/wssp_sdk_secretValue")).status).toBe(404);
+    expect((await app.request("/health")).status).toBe(500);
+
+    expect(lines).toHaveLength(4);
+    expect(lines[0]).toMatch(/^--> GET \/ready 503 \d+ms$/);
+    expect(lines[1]).toMatch(/^--> GET \/assets\/missing\.js 404 \d+ms$/);
+    expect(lines[2]).toMatch(/^--> GET \/assets\/\[redacted\] 404 \d+ms$/);
+    expect(lines[3]).toMatch(/^--> GET \/health 500 \d+ms$/);
+    expect(lines.join("\n")).not.toContain("secret=nope");
+    expect(lines.join("\n")).not.toContain("wssp_sdk_secretValue");
+  });
+
+  it("logs a 500 line and rethrows if a downstream handler rejects on a quieted path", async () => {
+    const lines: string[] = [];
+    const middleware = createPathOnlyRequestLogger((message) => lines.push(message), {
+      quietProbesAndAssets: true,
+    });
+    const ctx = {
+      req: { method: "GET", path: "/health" },
+      res: new Response(null, { status: 200 }),
+    };
+
+    await expect(
+      middleware(ctx as Parameters<typeof middleware>[0], async () => {
+        throw new Error("boom");
+      }),
+    ).rejects.toThrow("boom");
+
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^--> GET \/health 500 \d+ms$/);
+  });
+
+  it("still logs non-asset requests, traversal attempts, and non-GET/HEAD probe methods in production", async () => {
+    const lines: string[] = [];
+    const app = new Hono();
+    app.use(
+      "/*",
+      createPathOnlyRequestLogger((message) => lines.push(message), {
+        quietProbesAndAssets: true,
+      }),
+    );
+    app.get("/en-US/setup", (c) => c.text("setup"));
+    app.post("/rpc/setup/status", (c) => c.json({}));
+    app.post("/mcp", (c) => c.json({ ok: true }));
+    app.get("/robots.txt", (c) => c.text("User-agent: *"));
+    app.get("/api/auth/reset-password/:token", (c) => c.text("reset"));
+    app.get("/assets/*", (c) => c.text("asset"));
+    app.post("/health", (c) => c.json({ ok: true }));
+
+    expect((await app.request("/en-US/setup")).status).toBe(200);
+    expect((await app.request("/rpc/setup/status", { method: "POST" })).status).toBe(200);
+    expect((await app.request("/mcp", { method: "POST" })).status).toBe(200);
+    expect((await app.request("/robots.txt")).status).toBe(200);
+    expect((await app.request("/assets/../api/auth/reset-password/tok123")).status).toBe(200);
+    expect((await app.request("/assets/..%2Fsecret")).status).toBe(200);
+    expect((await app.request("/health", { method: "POST" })).status).toBe(200);
+
+    expect(lines).toHaveLength(14);
+    expect(lines[0]).toBe("<-- GET /en-US/setup");
+    expect(lines[2]).toBe("<-- POST /rpc/setup/status");
+    expect(lines[4]).toBe("<-- POST /mcp");
+    expect(lines[6]).toBe("<-- GET /robots.txt");
+    expect(lines[8]).toBe("<-- GET /api/auth/reset-password/[redacted]");
+    expect(lines[10]).toBe("<-- GET /assets/..%2Fsecret");
+    expect(lines[12]).toBe("<-- POST /health");
+    expect(lines.join("\n")).not.toContain("tok123");
+  });
+
+  it("wires quietProbesAndAssets only in production in app.ts and stops reminders on shutdown in index.ts", () => {
+    const appSource = readFileSync(new URL("./app.ts", import.meta.url), "utf8");
+    expect(appSource).toContain('const quietAccessLogs = env.NODE_ENV === "production";');
+    expect(appSource).toContain(
+      "createPathOnlyRequestLogger(logFn, { quietProbesAndAssets: quietAccessLogs })",
+    );
+
+    const indexSource = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
+    expect(indexSource).toContain("lifecycle.onShutdown(() => stopBootstrapNoticeReminder());");
+    expect(indexSource).toContain("signal: lifecycle.signal");
+  });
 });

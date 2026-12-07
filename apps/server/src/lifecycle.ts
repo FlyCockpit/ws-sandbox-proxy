@@ -236,8 +236,16 @@ export function createServerLifecycle() {
     process.exit(1);
   });
   return {
+    signal: startup.signal,
     isShuttingDown: () => startup.signal.aborted,
     isWorkerReady: () => !startup.signal.aborted && (runtime?.isReady() ?? false),
+    onShutdown: (callback: () => void) => {
+      if (startup.signal.aborted) {
+        callback();
+      } else {
+        startup.signal.addEventListener("abort", callback, { once: true });
+      }
+    },
     async start(listen: () => NonNullable<typeof server> | Promise<NonNullable<typeof server>>) {
       if (claimed) throw new Error("Server already started; restart the process to re-enter.");
       claimed = true;

@@ -15,7 +15,11 @@ import {
   passwordWriteLockKey,
 } from "./password-write-lock.js";
 import { isAdminRole } from "./roles.js";
-import { BOOTSTRAP_TOKEN_IDENTIFIER, SETUP_TOKEN_PREFIX } from "./user-creation-policy.js";
+import {
+  BOOTSTRAP_TOKEN_IDENTIFIER,
+  notifyBootstrapTokensInvalidated,
+  SETUP_TOKEN_PREFIX,
+} from "./user-creation-policy.js";
 
 type Adapter = ReturnType<ReturnType<typeof prismaAdapter>>;
 const RESET_PREFIX = "reset-password:";
@@ -95,6 +99,7 @@ export function createPasswordResetAdapter(database: CredentialTransactionDataba
         });
         if (!target) return write(inner);
         const activatesAdmin = isAdminRole(target.role) && target.emailVerified !== true;
+        let purgedBootstrap = false;
         const activate = async (client: CredentialTransactionClient, writer: Adapter) => {
           if (tx) {
             assertPasswordWriteLocked(target.id);
@@ -111,11 +116,18 @@ export function createPasswordResetAdapter(database: CredentialTransactionDataba
           await deleteResetTokens(client, target.id);
           if (activatesAdmin || (isAdminRole(owner.role) && owner.emailVerified !== true)) {
             await deleteBootstrapSetupTokens(client);
+            purgedBootstrap = true;
           }
           return result;
         };
-        if (tx) return activate(tx, inner);
-        return transact((client) => activate(client, make(client)));
+        if (tx) {
+          const result = await activate(tx, inner);
+          if (purgedBootstrap) notifyBootstrapTokensInvalidated();
+          return result;
+        }
+        const result = await transact((client) => activate(client, make(client)));
+        if (purgedBootstrap) notifyBootstrapTokensInvalidated();
+        return result;
       };
       return {
         ...inner,
@@ -163,12 +175,14 @@ export function createPasswordResetAdapter(database: CredentialTransactionDataba
             // or finishes first. Unverified sign-up (`emailVerified: false`)
             // does NOT activate an admin and must leave setup tokens intact;
             // its later `/verify-email` transition locks 490049 and purges them.
-            return transact(async (client) => {
+            const created = await transact(async (client) => {
               await lockAdminGovernance(client);
               const result = await make(client).create<T, R>(args);
               await deleteBootstrapSetupTokens(client);
               return result;
             });
+            notifyBootstrapTokensInvalidated();
+            return created;
           }
           return inner.create<T, R>(args);
         },

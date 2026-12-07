@@ -809,3 +809,19 @@ it("cancels readiness polling at shutdown before a late worker recovery", async 
   expect(instance.ready).not.toHaveBeenCalled();
   expect(process.exit).toHaveBeenCalledWith(0);
 });
+
+it("invokes onShutdown callbacks once when shutting down and immediately if already shutting down", async () => {
+  const { createServerLifecycle } = await import("./lifecycle");
+  const lifecycle = createServerLifecycle();
+  const before = vi.fn();
+  const after = vi.fn();
+  lifecycle.onShutdown(before);
+  await lifecycle.start(() => ({ close: (done) => done() }));
+  expect(before).not.toHaveBeenCalled();
+  listeners.get("SIGTERM")!();
+  expect(before).toHaveBeenCalledOnce();
+  lifecycle.onShutdown(after);
+  expect(after).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(process.exit).toHaveBeenCalledWith(0);
+});

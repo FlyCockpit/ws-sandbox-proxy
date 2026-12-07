@@ -22,6 +22,30 @@ export const SETUP_TOKEN_PREFIX = "setup-admin:";
  */
 export const BOOTSTRAP_TOKEN_IDENTIFIER = "bootstrap-admin:active";
 
+const bootstrapTokenInvalidationListeners = new Set<() => void>();
+
+/**
+ * Subscribe to committed in-process invalidations of first-admin bootstrap
+ * tokens (e.g. Better-Auth SMTP admin activation). Returns an unsubscribe handle.
+ */
+export function onBootstrapTokensInvalidated(listener: () => void): () => void {
+  bootstrapTokenInvalidationListeners.add(listener);
+  return () => {
+    bootstrapTokenInvalidationListeners.delete(listener);
+  };
+}
+
+/** Notify listeners that first-admin bootstrap tokens were invalidated on commit. */
+export function notifyBootstrapTokensInvalidated(): void {
+  for (const listener of bootstrapTokenInvalidationListeners) {
+    try {
+      listener();
+    } catch {
+      // Never let a listener error break a committed auth transaction.
+    }
+  }
+}
+
 // Pure signup-disabled decision: returns the rejection message when user
 // creation is blocked, null when it is allowed. Takes its inputs as params
 // (instead of reading env) so it is unit-testable without env mocking; the

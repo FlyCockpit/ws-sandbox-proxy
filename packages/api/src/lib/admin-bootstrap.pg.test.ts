@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 /**
  * The SETUP_KEY first-admin claim against real PostgreSQL: the unique email
@@ -38,9 +38,11 @@ const {
   claimFirstAdmin,
   hasActiveBootstrapToken,
   issueBootstrapTokenIfNeeded,
+  stopBootstrapNoticeReminder,
 } = await import("./admin-bootstrap");
-const { hasActiveAdministrator } = await import("@wssp/db/admin-governance");
+const { hasActiveAdministrator, lockAdminGovernance } = await import("@wssp/db/admin-governance");
 const { createPasswordResetAdapter } = await import("../../../auth/src/password-reset-adapter");
+afterEach(() => stopBootstrapNoticeReminder());
 afterAll(() => db.close());
 
 const PASSWORD = "a-long-new-password";
@@ -374,5 +376,262 @@ describe("boot-log [bootstrap] token on real PostgreSQL", () => {
       kind: "invalid_token",
     });
     expect(await db.inspect.user.count({ where: { role: "admin" } })).toBe(1);
+  });
+
+  it("serializes reminder ticks against raw SQL admin inserts via SHARE lock on user", async () => {
+    await resetUsersAndTokens();
+    const logs: string[] = [];
+    let tickShareGate: ReturnType<typeof db.pauseAt> | undefined;
+    let resolveSecondLog!: () => void;
+    const secondLog = new Promise<void>((resolve) => {
+      resolveSecondLog = resolve;
+    });
+
+    await db.run("reminder", () =>
+      issueBootstrapTokenIfNeeded({
+        ttlSeconds: 1800,
+        reminderIntervalMs: 25,
+        log: (line) => {
+          logs.push(line);
+          if (logs.length === 1) {
+            tickShareGate = db.pauseAt("reminder", { after: /LOCK TABLE "user" IN SHARE MODE/ });
+          } else if (logs.length === 2) {
+            resolveSecondLog();
+          }
+        },
+      }),
+    );
+
+    // Direction 1: raw SQL admin INSERT blocks while the reminder holds SHARE on "user".
+    await tickShareGate!.waitReached();
+    const rawInsert = db.run("raw-admin-insert", () =>
+      db.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`
+          INSERT INTO "user" ("id", "name", "email", "emailVerified", "role", "createdAt", "updatedAt")
+          VALUES ('raw-admin-1', 'Raw Admin', 'raw-admin-1@example.test', true, 'admin', NOW(), NOW())
+        `;
+      }),
+    );
+    await db.waitUntilBlocked("raw-admin-insert", { by: "reminder" });
+    tickShareGate!.release();
+    await Promise.all([secondLog, rawInsert]);
+    expect(logs).toHaveLength(2);
+    expect(logs[1]).toBe(logs[0]);
+
+    // Next tick sees the committed raw admin, purges bootstrap tokens, and stops silently.
+    await vi.waitFor(async () => {
+      expect(await hasActiveBootstrapToken()).toBe(false);
+    });
+    expect(logs).toHaveLength(2);
+
+    // Direction 2: reminder tick blocks behind an uncommitted raw SQL admin INSERT,
+    // then observes the committed admin and never prints.
+    await resetUsersAndTokens();
+    const dir2Logs: string[] = [];
+    let tickBeforeLock: ReturnType<typeof db.pauseAt> | undefined;
+    await db.run("reminder-2", () =>
+      issueBootstrapTokenIfNeeded({
+        ttlSeconds: 1800,
+        reminderIntervalMs: 25,
+        log: (line) => {
+          dir2Logs.push(line);
+          if (dir2Logs.length === 1) {
+            tickBeforeLock = db.pauseAt("reminder-2", { before: /pg_advisory_xact_lock/ });
+          }
+        },
+      }),
+    );
+    await tickBeforeLock!.waitReached();
+    const rawTxGate = db.pauseAt("raw-admin-tx", { after: /INSERT INTO "user"/ });
+    const rawTx = db.run("raw-admin-tx", () =>
+      db.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`
+          INSERT INTO "user" ("id", "name", "email", "emailVerified", "role", "createdAt", "updatedAt")
+          VALUES ('raw-admin-2', 'Raw Admin 2', 'raw-admin-2@example.test', true, 'admin', NOW(), NOW())
+        `;
+      }),
+    );
+    await rawTxGate.waitReached();
+    tickBeforeLock!.release();
+    await db.waitUntilBlocked("reminder-2", { by: "raw-admin-tx" });
+    rawTxGate.release();
+    await rawTx;
+
+    await vi.waitFor(async () => {
+      expect(await hasActiveBootstrapToken()).toBe(false);
+    });
+    expect(dir2Logs).toHaveLength(1);
+  });
+
+  it("serializes reminder ticks against claimBootstrapAdmin, SMTP activation, token replacement, and expiry", async () => {
+    // 1. Reminder tick parked behind claimBootstrapAdmin never prints after claim commits.
+    await resetUsersAndTokens();
+    const claimLogs: string[] = [];
+    let claimTickGate: ReturnType<typeof db.pauseAt> | undefined;
+    await db.run("reminder-claim", () =>
+      issueBootstrapTokenIfNeeded({
+        ttlSeconds: 1800,
+        reminderIntervalMs: 25,
+        log: (line) => {
+          claimLogs.push(line);
+          if (claimLogs.length === 1) {
+            claimTickGate = db.pauseAt("reminder-claim", { before: /pg_advisory_xact_lock/ });
+          }
+        },
+      }),
+    );
+    const token = /\[bootstrap\] {3}(\S+)/.exec(claimLogs[0] ?? "")?.[1] ?? "";
+    await claimTickGate!.waitReached();
+    const claimGate = db.pauseAt("boot-claim", { after: /pg_advisory_xact_lock/ });
+    const claim = db.run("boot-claim", () =>
+      claimBootstrapAdmin({
+        token,
+        name: "Claimed Admin",
+        email: "claimed-reminder@example.test",
+        password: PASSWORD,
+      }),
+    );
+    await claimGate.waitReached();
+    claimTickGate!.release();
+    await db.waitUntilBlocked("reminder-claim", { by: "boot-claim" });
+    claimGate.release();
+    expect(await claim).toMatchObject({ kind: "claimed" });
+    expect(claimLogs).toHaveLength(1);
+
+    // 2. Reminder tick parked behind Better-Auth SMTP admin activation never prints after commit.
+    await resetUsersAndTokens();
+    const smtpLogs: string[] = [];
+    let smtpTickGate: ReturnType<typeof db.pauseAt> | undefined;
+    await db.run("reminder-smtp", () =>
+      issueBootstrapTokenIfNeeded({
+        ttlSeconds: 1800,
+        reminderIntervalMs: 25,
+        log: (line) => {
+          smtpLogs.push(line);
+          if (smtpLogs.length === 1) {
+            smtpTickGate = db.pauseAt("reminder-smtp", { before: /pg_advisory_xact_lock/ });
+          }
+        },
+      }),
+    );
+    await smtpTickGate!.waitReached();
+    const unverified = await db.inspect.user.create({
+      data: {
+        email: "smtp-reminder@example.test",
+        name: "Pending",
+        emailVerified: false,
+        role: "admin",
+      },
+      select: { id: true },
+    });
+    const adapter = createPasswordResetAdapter(db.prisma as never)({
+      user: { additionalFields: { role: { type: "string", required: false } } },
+    } as never);
+    const verifyGate = db.pauseAt("smtp-verify", { after: /pg_advisory_xact_lock\(490049/ });
+    const verify = db.run("smtp-verify", () =>
+      adapter.update({
+        model: "user",
+        where: [{ field: "id", value: unverified.id }],
+        update: { emailVerified: true },
+      }),
+    );
+    await verifyGate.waitReached();
+    smtpTickGate!.release();
+    await db.waitUntilBlocked("reminder-smtp", { by: "smtp-verify" });
+    verifyGate.release();
+    await verify;
+    expect(smtpLogs).toHaveLength(1);
+    expect(await hasActiveBootstrapToken()).toBe(false);
+
+    // 3. Out-of-band token replacement (another restart replacing the DB digest) stops the reminder silently.
+    await resetUsersAndTokens();
+    const replaceLogs: string[] = [];
+    let replaceTickGate: ReturnType<typeof db.pauseAt> | undefined;
+    await db.run("reminder-replace", () =>
+      issueBootstrapTokenIfNeeded({
+        ttlSeconds: 1800,
+        reminderIntervalMs: 25,
+        log: (line) => {
+          replaceLogs.push(line);
+          if (replaceLogs.length === 1) {
+            replaceTickGate = db.pauseAt("reminder-replace", { before: /pg_advisory_xact_lock/ });
+          }
+        },
+      }),
+    );
+    await replaceTickGate!.waitReached();
+    const replaceGate = db.pauseAt("other-restart", { after: /pg_advisory_xact_lock/ });
+    const otherRestart = db.run("other-restart", () =>
+      db.prisma.$transaction(async (tx) => {
+        await lockAdminGovernance(tx);
+        await tx.verification.deleteMany({ where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER } });
+        await tx.verification.create({
+          data: {
+            identifier: BOOTSTRAP_TOKEN_IDENTIFIER,
+            value: "0".repeat(64),
+            expiresAt: new Date(Date.now() + 1800_000),
+          },
+          select: { id: true },
+        });
+      }),
+    );
+    await replaceGate.waitReached();
+    const replaceTickEntered = db.pauseAt("reminder-replace", {
+      after: /LOCK TABLE "user" IN SHARE MODE/,
+    });
+    replaceTickGate!.release();
+    await db.waitUntilBlocked("reminder-replace", { by: "other-restart" });
+    replaceGate.release();
+    await otherRestart;
+    await replaceTickEntered.waitReached();
+    replaceTickEntered.release();
+    // Wait for reminder-replace's transaction to commit by taking the same lock after it.
+    await db.prisma.$transaction(async (tx) => {
+      await lockAdminGovernance(tx);
+    });
+    expect(replaceLogs).toHaveLength(1);
+
+    // 4. Token expiring while a reminder tick is blocked on the governance lock never prints.
+    await resetUsersAndTokens();
+    let nowMs = Date.now();
+    const expiryLogs: string[] = [];
+    let expiryTickGate: ReturnType<typeof db.pauseAt> | undefined;
+    await db.run("reminder-expiry", () =>
+      issueBootstrapTokenIfNeeded({
+        ttlSeconds: 60,
+        now: new Date(nowMs),
+        clock: () => new Date(nowMs),
+        reminderIntervalMs: 25,
+        log: (line) => {
+          expiryLogs.push(line);
+          if (expiryLogs.length === 1) {
+            expiryTickGate = db.pauseAt("reminder-expiry", { before: /pg_advisory_xact_lock/ });
+          }
+        },
+      }),
+    );
+    await expiryTickGate!.waitReached();
+    const holderGate = db.pauseAt("expiry-holder", { after: /pg_advisory_xact_lock/ });
+    const holder = db.run("expiry-holder", () =>
+      db.prisma.$transaction(async (tx) => {
+        await lockAdminGovernance(tx);
+      }),
+    );
+    await holderGate.waitReached();
+    const expiryTickEntered = db.pauseAt("reminder-expiry", {
+      after: /LOCK TABLE "user" IN SHARE MODE/,
+    });
+    expiryTickGate!.release();
+    await db.waitUntilBlocked("reminder-expiry", { by: "expiry-holder" });
+    // Advance clock past expiry while the tick is blocked on the governance lock.
+    nowMs += 120_000;
+    holderGate.release();
+    await holder;
+    await expiryTickEntered.waitReached();
+    expiryTickEntered.release();
+    await db.prisma.$transaction(async (tx) => {
+      await lockAdminGovernance(tx);
+    });
+    expect(expiryLogs).toHaveLength(1);
   });
 });

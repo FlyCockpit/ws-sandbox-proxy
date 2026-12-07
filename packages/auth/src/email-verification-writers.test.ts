@@ -71,8 +71,9 @@ const reviewed: Record<string, string> = {
   // with atomic reset-token deletion. Reset never writes mailbox proof.
   // Reviewed 12-06 (rel11-wssp): acquires owner fence before Better Auth 1.7.29's duplicate-reset deleteMany; activation/proof unchanged.
   // Reviewed 12-06 (boot-wssp-1206): serializes verified admin create and unverified->verified admin activation under lockAdminGovernance (490049 -> PW -> owner) and purges bootstrap/setup tokens; unverified signup leaves tokens intact; proof policy unchanged.
+  // Reviewed 12-07 (flake-wssp-1207): notifies in-process bootstrap reminder listeners after committed admin activation/creation purges tokens; proof policy unchanged.
   "packages/auth/src/password-reset-adapter.ts":
-    "c0166e535d6a19d555ec0f7130dcdaae0aa241d19282f729bf5ebb74f667317f",
+    "597e862f081bbfbfca8b50225ba4da502f660362900e6968ee8567b48b107160",
   "packages/auth/src/mailbox-proof-policy.ts":
     "b0f9738a039840e2abe1b026b768df4cc4d1d54dbaa3df7dd4d55875e9402c25",
   // Invites: no proof write. The mailed accept link is Better Auth's own
@@ -109,8 +110,9 @@ const reviewed: Record<string, string> = {
   // (SETUP_KEY link or 256-bit boot-log token), only while no active
   // administrator exists under lockAdminGovernance, and never for an existing
   // account. Reviewed 12-06 (boot-wssp-1206).
+  // Reviewed 12-07 (flake-wssp-1207): adds 5-minute unclaimed `[bootstrap]` notice reminder with SHARE lock on `"user"` and immediate scrub on claim/activation/expiry/shutdown; emailVerified write path unchanged.
   "packages/api/src/lib/admin-bootstrap.ts":
-    "7febfb5221825c3d5bbb32c7bdd1ed5fcbaaadff9b9841b15ac54405e82585ff",
+    "bfc814fdb432c72129d68504d72ca3dab7ebb633bd979a1a765b85b8439ce89b",
 };
 function unsafeProofWriters(source: string, reviewedDigest?: string) {
   if (/emailVerified|changeEmail|socialProviders/.test(source) && digest(source) !== reviewedDigest)

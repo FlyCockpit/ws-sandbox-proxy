@@ -1,9 +1,14 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { BOOTSTRAP_TOKEN_IDENTIFIER, SETUP_TOKEN_PREFIX } from "@wssp/auth/user-creation-policy";
+import {
+  BOOTSTRAP_TOKEN_IDENTIFIER,
+  onBootstrapTokensInvalidated,
+  SETUP_TOKEN_PREFIX,
+} from "@wssp/auth/user-creation-policy";
 import { DEFAULT_LOCALE, isSupportedLocale, type Locale } from "@wssp/config/locales";
 import prisma, { type Prisma } from "@wssp/db";
 import { hasActiveAdministrator, lockAdminGovernance } from "@wssp/db/admin-governance";
 import { ADMIN_EMAILS, env } from "@wssp/env/server";
+import { safeErrorLog } from "../sandbox/sensitive-errors";
 import { isPrismaUniqueViolation } from "./prisma-errors";
 
 /**
@@ -50,6 +55,9 @@ export { BOOTSTRAP_TOKEN_IDENTIFIER, SETUP_TOKEN_PREFIX };
 /** How long a boot-log `[bootstrap]` token stays valid before requiring a restart. */
 export const BOOTSTRAP_TOKEN_TTL_SECONDS = 30 * 60;
 
+/** Interval between re-printing an unclaimed `[bootstrap]` notice (5 minutes). */
+export const BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS = 5 * 60_000;
+
 /** Upper bound on presented bootstrap tokens before hashing (real token = 43 base64url chars). */
 export const BOOTSTRAP_TOKEN_MAX_LENGTH = 256;
 
@@ -58,6 +66,14 @@ const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 // Compared against whenever no valid digest is present, so `timingSafeEqual`
 // always compares two 32-byte digests along the same code path.
 const PLACEHOLDER_DIGEST = createHash("sha256").update(randomBytes(BOOTSTRAP_TOKEN_BYTES)).digest();
+
+// Monotonically increasing generation bumped on every issue/claim/invalidation
+// so an in-flight reminder tick can never outlive the token it was started for.
+let bootstrapGeneration = 0;
+// Stored at module scope (never captured in a reminder closure) so claiming,
+// expiry, re-issuance, or shutdown scrubs the plaintext notice immediately.
+let activeReminderNotice: string | null = null;
+let activeReminderStop: (() => void) | null = null;
 
 /** Better-Auth's id for an email/password account (`Account.providerId`). */
 const CREDENTIAL_PROVIDER_ID = "credential";
@@ -159,13 +175,226 @@ export async function hasActiveBootstrapToken(now = new Date()): Promise<boolean
 
 export type IssueBootstrapTokenResult =
   | { kind: "admin_exists" }
+  | { kind: "aborted" }
   | { kind: "issued"; expiresAt: Date };
+
+const BOOTSTRAP_LOCK_TX_OPTIONS = { maxWait: 2_000, timeout: 5_000 } as const;
+
+class BootstrapIssuanceAborted extends Error {}
+
+/**
+ * Serialize bootstrap issuance and reminder checks/output against both
+ * cooperating app writers (via `lockAdminGovernance`, preserving global lock
+ * order) and out-of-band SQL inserts/updates on `"user"` (via a brief SHARE
+ * table lock bounded by a 2 s `lock_timeout`).
+ */
+async function lockBootstrapUserTable(tx: Tx): Promise<void> {
+  await lockAdminGovernance(tx);
+  await tx.$executeRaw`SET LOCAL lock_timeout = '2s'`;
+  await tx.$executeRaw`LOCK TABLE "user" IN SHARE MODE`;
+}
+
+function formatBootstrapNotice(token: string, url: string, ttlSeconds: number): string {
+  const minutes = Math.max(1, Math.round(ttlSeconds / 60));
+  return [
+    "[bootstrap] No administrator account exists yet. One-time first-admin setup token:",
+    `[bootstrap]   ${token}`,
+    `[bootstrap] Open ${url} in your browser and paste this token to create the first administrator.`,
+    `[bootstrap] Valid for ${minutes} minutes, single-use, closed as soon as an admin exists, and replaced on every restart.`,
+  ].join("\n");
+}
+
+/**
+ * Stop any scheduled reminder for the current unclaimed bootstrap token,
+ * invalidate any in-flight issuance, and scrub the in-memory plaintext notice
+ * immediately without revoking the DB digest.
+ */
+export function stopBootstrapNoticeReminder(): void {
+  bootstrapGeneration += 1;
+  activeReminderNotice = null;
+  const stop = activeReminderStop;
+  activeReminderStop = null;
+  stop?.();
+}
+
+function invalidateBootstrapReminder(): number {
+  stopBootstrapNoticeReminder();
+  return bootstrapGeneration;
+}
+
+type EmitOutcome = "logged" | "admin_exists" | "stopped";
+
+/**
+ * Re-verify under `lockBootstrapUserTable` that no active administrator exists
+ * and our committed token digest is still live and unexpired, then emit the
+ * notice while holding the SHARE lock on `"user"`.
+ */
+async function emitBootstrapNoticeIfActive(opts: {
+  digestHex: string;
+  clock: () => Date;
+  isActive: () => boolean;
+  getNotice: () => string | null;
+  log: (message: string) => void;
+}): Promise<EmitOutcome> {
+  return prisma.$transaction(async (tx): Promise<EmitOutcome> => {
+    await lockBootstrapUserTable(tx);
+    if (!opts.isActive()) return "stopped";
+    if (await hasActiveAdministrator(tx)) {
+      // An administrator appeared (claimed in-process, via SMTP signup,
+      // SETUP_KEY, or out-of-band DB change): close bootstrap and never
+      // print the token again.
+      await deleteBootstrapTokens(tx);
+      return "admin_exists";
+    }
+    const current = await tx.verification.findFirst({
+      where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+      orderBy: { createdAt: "desc" },
+      select: { value: true, expiresAt: true },
+    });
+    if (!current || current.value !== opts.digestHex || current.expiresAt <= opts.clock()) {
+      return "stopped";
+    }
+    const noticeToLog = opts.getNotice();
+    if (noticeToLog === null || !opts.isActive()) return "stopped";
+    opts.log(noticeToLog);
+    return "logged";
+  }, BOOTSTRAP_LOCK_TX_OPTIONS);
+}
+
+function startBootstrapNoticeReminder(opts: {
+  generation: number;
+  digestHex: string;
+  expiresAt: Date;
+  intervalMs: number;
+  signal?: AbortSignal;
+  clock: () => Date;
+  log: (message: string) => void;
+  warn?: (message: string) => void;
+}): void {
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+  let unsubscribeInvalidation: (() => void) | undefined;
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    if (expiryTimer !== undefined) {
+      clearTimeout(expiryTimer);
+      expiryTimer = undefined;
+    }
+    unsubscribeInvalidation?.();
+    unsubscribeInvalidation = undefined;
+    opts.signal?.removeEventListener("abort", stop);
+    if (activeReminderStop === stop) {
+      activeReminderStop = null;
+      activeReminderNotice = null;
+    }
+  };
+
+  const isCurrent = () =>
+    !stopped &&
+    !opts.signal?.aborted &&
+    bootstrapGeneration === opts.generation &&
+    activeReminderNotice !== null &&
+    opts.clock() < opts.expiresAt;
+
+  const scheduleNext = () => {
+    if (!isCurrent()) {
+      stop();
+      return;
+    }
+    const remainingMs = opts.expiresAt.getTime() - opts.clock().getTime();
+    if (remainingMs <= 0) {
+      stop();
+      return;
+    }
+    const delayMs = Math.min(opts.intervalMs, remainingMs);
+    timer = setTimeout(() => {
+      timer = undefined;
+      void onTick().catch(() => {
+        if (isCurrent()) {
+          scheduleNext();
+        } else {
+          stop();
+        }
+      });
+    }, delayMs);
+    timer.unref?.();
+  };
+
+  const onTick = async () => {
+    if (!isCurrent()) {
+      stop();
+      return;
+    }
+    try {
+      const outcome = await emitBootstrapNoticeIfActive({
+        digestHex: opts.digestHex,
+        clock: opts.clock,
+        isActive: isCurrent,
+        getNotice: () => activeReminderNotice,
+        log: opts.log,
+      });
+      if (outcome !== "logged") {
+        stop();
+      }
+    } catch (err) {
+      // Fail closed on transient DB/lock/logger errors: never crash the server
+      // via unhandledRejection and never print when admin/token state is unknown.
+      const { errorClass } = safeErrorLog(err, "bootstrap_reminder_failed");
+      try {
+        opts.warn?.(
+          `[bootstrap] Reminder check failed (${errorClass}); retrying on next interval.`,
+        );
+      } catch {
+        // Never let secondary warning output trigger an unhandled rejection.
+      }
+    } finally {
+      if (isCurrent()) {
+        scheduleNext();
+      } else {
+        stop();
+      }
+    }
+  };
+
+  activeReminderStop = stop;
+  unsubscribeInvalidation = onBootstrapTokensInvalidated(() => {
+    invalidateBootstrapReminder();
+  });
+  if (opts.signal) {
+    if (opts.signal.aborted) {
+      stop();
+      return;
+    }
+    opts.signal.addEventListener("abort", stop, { once: true });
+  }
+  // Independent expiry timer scrubs the plaintext notice from memory right at
+  // `expiresAt` even if a reminder tick is awaiting DB work across the boundary.
+  const initialRemainingMs = opts.expiresAt.getTime() - opts.clock().getTime();
+  if (initialRemainingMs <= 0) {
+    stop();
+    return;
+  }
+  expiryTimer = setTimeout(() => {
+    expiryTimer = undefined;
+    stop();
+  }, initialRemainingMs);
+  expiryTimer.unref?.();
+  scheduleNext();
+}
 
 /**
  * Startup step: when no active administrator exists, issue a short-lived
  * single-use `[bootstrap]` setup token, store ONLY its SHA-256 digest in
- * `Verification`, and print the plaintext token ONCE to stdout under the
- * `[bootstrap]` prefix.
+ * `Verification`, print the plaintext token to stdout under the `[bootstrap]`
+ * prefix, and re-print that same unclaimed notice every 5 minutes until an
+ * active administrator exists or the token expires.
  *
  * Replaces any earlier boot-log token (restarting the container while no
  * active admin exists prints a fresh token). Once an active admin exists,
@@ -175,43 +404,96 @@ export async function issueBootstrapTokenIfNeeded(
   opts: {
     ttlSeconds?: number;
     now?: Date;
+    clock?: () => Date;
     setupUrl?: string;
+    signal?: AbortSignal;
     log?: (message: string) => void;
+    warn?: (message: string) => void;
+    reminderIntervalMs?: number | null;
   } = {},
 ): Promise<IssueBootstrapTokenResult> {
+  const generation = invalidateBootstrapReminder();
+  if (opts.signal?.aborted) return { kind: "aborted" };
+
   const ttlSeconds = opts.ttlSeconds ?? BOOTSTRAP_TOKEN_TTL_SECONDS;
-  const now = opts.now ?? new Date();
+  const clock = opts.clock ?? (() => new Date());
+  const now = opts.now ?? clock();
   const log = opts.log ?? ((message: string) => console.info(message));
-
-  const outcome = await prisma.$transaction(async (tx) => {
-    await lockAdminGovernance(tx);
-    if (await hasActiveAdministrator(tx)) {
-      await deleteBootstrapTokens(tx);
-      return { kind: "admin_exists" as const };
-    }
-    const token = randomBytes(BOOTSTRAP_TOKEN_BYTES).toString("base64url");
-    const digestHex = sha256Digest(token).toString("hex");
-    const expiresAt = new Date(now.getTime() + ttlSeconds * 1000);
-    await deleteBootstrapTokens(tx);
-    await tx.verification.create({
-      data: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER, value: digestHex, expiresAt },
-      select: { id: true },
-    });
-    return { kind: "issued" as const, token, expiresAt };
-  });
-
-  if (outcome.kind === "admin_exists") return outcome;
-
-  const minutes = Math.max(1, Math.round(ttlSeconds / 60));
+  const warn = opts.warn ?? ((message: string) => console.warn(message));
   const url = opts.setupUrl ?? bootstrapSetupUrl();
-  log(
-    [
-      "[bootstrap] No administrator account exists yet. One-time first-admin setup token:",
-      `[bootstrap]   ${outcome.token}`,
-      `[bootstrap] Open ${url} in your browser and paste this token to create the first administrator.`,
-      `[bootstrap] Valid for ${minutes} minutes, single-use, closed as soon as an admin exists, and replaced on every restart.`,
-    ].join("\n"),
-  );
+
+  let outcome:
+    | { kind: "admin_exists" }
+    | { kind: "aborted" }
+    | { kind: "issued"; digestHex: string; expiresAt: Date; notice: string };
+  try {
+    outcome = await prisma.$transaction(async (tx) => {
+      await lockBootstrapUserTable(tx);
+      if (opts.signal?.aborted || bootstrapGeneration !== generation) {
+        return { kind: "aborted" as const };
+      }
+      if (await hasActiveAdministrator(tx)) {
+        await deleteBootstrapTokens(tx);
+        return { kind: "admin_exists" as const };
+      }
+      const token = randomBytes(BOOTSTRAP_TOKEN_BYTES).toString("base64url");
+      const digestHex = sha256Digest(token).toString("hex");
+      const expiresAt = new Date(now.getTime() + ttlSeconds * 1000);
+      await deleteBootstrapTokens(tx);
+      await tx.verification.create({
+        data: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER, value: digestHex, expiresAt },
+        select: { id: true },
+      });
+      if (opts.signal?.aborted || bootstrapGeneration !== generation) {
+        throw new BootstrapIssuanceAborted();
+      }
+      const notice = formatBootstrapNotice(token, url, ttlSeconds);
+      return { kind: "issued" as const, digestHex, expiresAt, notice };
+    }, BOOTSTRAP_LOCK_TX_OPTIONS);
+  } catch (err) {
+    if (err instanceof BootstrapIssuanceAborted) return { kind: "aborted" };
+    throw err;
+  }
+
+  if (outcome.kind !== "issued") return outcome;
+
+  // Commit the digest row first, then revalidate and print under a separate
+  // locked transaction so a rolled-back issuance can never advertise a dead token.
+  const initialClock = opts.clock ?? (opts.now ? () => now : clock);
+  const emitted = await emitBootstrapNoticeIfActive({
+    digestHex: outcome.digestHex,
+    clock: initialClock,
+    isActive: () => !opts.signal?.aborted && bootstrapGeneration === generation,
+    getNotice: () => outcome.notice,
+    log,
+  });
+  if (emitted === "admin_exists") return { kind: "admin_exists" };
+  if (emitted !== "logged") return { kind: "aborted" };
+
+  const intervalMs =
+    opts.reminderIntervalMs === undefined
+      ? BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS
+      : opts.reminderIntervalMs;
+  if (
+    typeof intervalMs === "number" &&
+    Number.isFinite(intervalMs) &&
+    intervalMs > 0 &&
+    !opts.signal?.aborted &&
+    bootstrapGeneration === generation &&
+    clock() < outcome.expiresAt
+  ) {
+    activeReminderNotice = outcome.notice;
+    startBootstrapNoticeReminder({
+      generation,
+      digestHex: outcome.digestHex,
+      expiresAt: outcome.expiresAt,
+      intervalMs,
+      signal: opts.signal,
+      clock,
+      log,
+      warn,
+    });
+  }
   return { kind: "issued", expiresAt: outcome.expiresAt };
 }
 
@@ -282,7 +564,8 @@ export async function claimBootstrapAdmin({
   const resolvedLocale: Locale = isSupportedLocale(locale) ? locale : DEFAULT_LOCALE;
 
   try {
-    return await prisma.$transaction(async (tx): Promise<ClaimBootstrapAdminResult> => {
+    let shouldStopReminder = false;
+    const result = await prisma.$transaction(async (tx): Promise<ClaimBootstrapAdminResult> => {
       await lockAdminGovernance(tx);
       const current = await tx.verification.findFirst({
         where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
@@ -296,6 +579,7 @@ export async function claimBootstrapAdmin({
       if (await hasActiveAdministrator(tx)) {
         await deleteBootstrapTokens(tx);
         await deleteSetupLinks(tx);
+        shouldStopReminder = true;
         return { kind: "invalid_token" };
       }
       if (adminEmails.size > 0 && !adminEmails.has(normalizedEmail)) {
@@ -325,8 +609,13 @@ export async function claimBootstrapAdmin({
       });
       await deleteBootstrapTokens(tx);
       await deleteSetupLinks(tx);
+      shouldStopReminder = true;
       return { kind: "claimed", userId: user.id };
     });
+    if (shouldStopReminder) {
+      invalidateBootstrapReminder();
+    }
+    return result;
   } catch (err) {
     if (isPrismaUniqueViolation(err)) return { kind: "email_taken" };
     throw err;
@@ -407,7 +696,7 @@ export async function claimFirstAdmin({
   const passwordHash = await authContext.password.hash(newPassword);
 
   try {
-    return await prisma.$transaction(async (tx): Promise<ClaimFirstAdminResult> => {
+    const result = await prisma.$transaction(async (tx): Promise<ClaimFirstAdminResult> => {
       await lockAdminGovernance(tx);
       const link = await tx.verification.findFirst({
         where: { identifier, expiresAt: { gt: clock() } },
@@ -435,6 +724,10 @@ export async function claimFirstAdmin({
       await deleteSetupLinks(tx);
       return { kind: "claimed", userId: user.id };
     });
+    if (result.kind === "claimed") {
+      invalidateBootstrapReminder();
+    }
+    return result;
   } catch (err) {
     // A sign-up for the same address committed after the check above.
     if (isPrismaUniqueViolation(err)) return { kind: "invalid_token" };
