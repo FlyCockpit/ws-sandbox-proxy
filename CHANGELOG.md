@@ -2,6 +2,13 @@
 
 All notable changes will be documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.2.1 - 2026-12-07
+
+### Fixed
+
+- Production access logs now omit successful `GET`/`HEAD` requests to `/health`, `/ready`, and static assets so startup notices (such as the one-time `[bootstrap]` setup token) remain visible in short container log views; errors (`4xx`/`5xx`) and all other requests are still logged.
+- Unclaimed first-admin `[bootstrap]` notices are now re-printed every 5 minutes while no active administrator exists and the token is unexpired, stopping immediately once an administrator is created, the token expires, or the server shuts down. See docs/operations/deployment.md#first-admin-without-email.
+
 ## 1.2.0 - 2026-12-07
 
 ### Added
