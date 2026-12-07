@@ -21,6 +21,7 @@ vi.mock("@wssp/env/server", () => ({
   },
   ADMIN_EMAILS: new Set(),
   SIGNUP_ENABLED: true,
+  resolveAppName: () => "WS Sandbox Proxy",
 }));
 vi.mock("@wssp/mailer", () => ({
   isEmailConfigured: () => false,

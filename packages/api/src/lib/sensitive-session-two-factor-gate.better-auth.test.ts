@@ -135,7 +135,7 @@ describe("Better Auth retained cookies through Hono session and RPC transport", 
       plugins: [
         admin({ defaultRole: "user" }),
         twoFactor({
-          issuer: "wssp",
+          issuer: "WS Sandbox Proxy",
           allowPasswordless: false,
           otpOptions: { storeOTP: "hashed", sendOTP: async () => {} },
         }),

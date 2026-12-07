@@ -361,23 +361,35 @@ describe("server env — SETUP_KEY", () => {
 });
 
 describe("server env — resolveAppName", () => {
-  it("defaults to WS Sandbox Proxy when unset or empty (Docker exports empty-string ARGs)", async () => {
+  it("defaults to WS Sandbox Proxy when unset, empty, or blank (Docker exports empty-string ARGs)", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const mod = await importServerEnv();
-    expect(mod.resolveAppName(undefined)).toBe("WS Sandbox Proxy");
-    expect(mod.resolveAppName("")).toBe("WS Sandbox Proxy");
+    const { webVars } = await import("./vars/web.js");
+    for (const raw of [undefined, "", "   "]) {
+      expect(webVars.VITE_APP_NAME.parse(raw)).toBeUndefined();
+      expect(mod.resolveAppName(raw)).toBe("WS Sandbox Proxy");
+    }
   });
 
-  it("passes through a configured name via the canonical web schema", async () => {
+  it("passes through and trims a configured name via the canonical web schema", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const mod = await importServerEnv();
+    const { webVars } = await import("./vars/web.js");
+    const maxPadded = `  ${"a".repeat(80)}  `;
     expect(mod.resolveAppName("Acme")).toBe("Acme");
+    expect(mod.resolveAppName("  Acme Sandboxes  ")).toBe("Acme Sandboxes");
+    expect(webVars.VITE_APP_NAME.parse(maxPadded)).toBe("a".repeat(80));
+    expect(mod.resolveAppName(maxPadded)).toBe("a".repeat(80));
   });
 
   it("fails fast on names the client schema rejects", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const mod = await importServerEnv();
-    expect(() => mod.resolveAppName("x".repeat(81))).toThrow();
+    const { webVars } = await import("./vars/web.js");
+    for (const overlong of ["x".repeat(81), `  ${"x".repeat(81)}  `]) {
+      expect(() => webVars.VITE_APP_NAME.parse(overlong)).toThrow();
+      expect(() => mod.resolveAppName(overlong)).toThrow();
+    }
   });
 });
 

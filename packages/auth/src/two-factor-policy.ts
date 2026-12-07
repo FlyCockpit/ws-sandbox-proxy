@@ -79,6 +79,24 @@ export const TWO_FACTOR_ENROLLMENT_GRACE_MS = 24 * 60 * 60 * 1000;
  */
 export const TWO_FACTOR_ALLOW_PASSWORDLESS_ENROLLMENT = false;
 
+/**
+ * Normalize the deployment display name for the TOTP `otpauth://` issuer and
+ * label prefix.
+ *
+ * Authenticator apps match brand names and icons on the issuer string (a short
+ * slug like "wssp" collides with unrelated organizations), so callers pass the
+ * deployment's configured display name (`resolveAppName()`), never a slug. The
+ * Key URI format uses `:` to separate `<issuer>:<account>` in the path label,
+ * so colons and control characters are normalized away.
+ */
+export function resolveTwoFactorIssuer(displayName: string, fallback = "WS Sandbox Proxy"): string {
+  const normalized = displayName
+    .replace(/[:\p{Cc}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return normalized || fallback;
+}
+
 export function forcedTwoFactorSettingKeyForRole(role: unknown): ForceTwoFactorSettingKey {
   return isAdminRole(role)
     ? FORCE_2FA_INTERNAL_USERS_SETTING_KEY

@@ -64,7 +64,8 @@ const reviewed: Record<string, string> = {
   // Reviewed 11-27 (precut-signin-race): cookie cache disabled; mailbox proof configuration and writers unchanged.
   // Reviewed 12-06 (rel11-wssp): wires resolveAuthCookieConfig for __Host- cookies; mailbox proof configuration and writers unchanged.
   // Reviewed 12-06 (rel11-wssp): updates pinned Better Auth version comment to 1.7.29; mailbox proof unchanged.
-  "packages/auth/src/index.ts": "347c895edcea52709950fd9ccf1989f12ff48f9b5180e56aa4ba84fecf4bd877",
+  // Reviewed 12-07 (issuer-wssp-1207): passes resolveTwoFactorIssuer(resolveAppName()) to twoFactor({ issuer, totpOptions }) and enforces it in hooks.before on /two-factor/enable; mailbox proof unchanged.
+  "packages/auth/src/index.ts": "5d880eafd791bd95a5bacea47fe1d52196aaddd7b2a9eff3b5d31de5bb764f09",
   // Refusals only: no Better Auth create with emailVerified=true, no update carrying email,
   // no emailVerified write outside /verify-email. Writes nothing.
   // Activation: only mediates BA verify-email proof writes under PW -> owner,

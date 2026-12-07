@@ -2,7 +2,7 @@ import { createEnv } from "@t3-oss/env-core";
 import { isWeakSecret } from "./secret-strength.js";
 import { env as sharedEnv } from "./shared.js";
 import { serverVars } from "./vars/server.js";
-import { webVars } from "./vars/web.js";
+import { DEFAULT_APP_NAME, webVars } from "./vars/web.js";
 
 // ---------------------------------------------------------------------------
 // Full server environment.
@@ -45,14 +45,16 @@ export const SIGNUP_ENABLED: boolean = env.SIGNUP_ENABLED;
 // Server-side display name (defaults to WS Sandbox Proxy). VITE_APP_NAME is
 // declared exactly once — in ./vars/web.ts (the one-surface rule in scripts/lib/env-schema.ts forbids
 // re-declaring it here) — but the server needs it too (seo.ts renders it into
-// /llms.txt, and the Docker image carries it as a runtime ENV). This helper
-// validates the raw runtime value against that same canonical schema instead
-// of reading process.env inline, so an overlong/mistyped value fails fast at
-// boot like every other env var instead of shipping into public SEO files.
-// Empty string counts as unset: the Dockerfile defaults the build arg to ""
-// and always exports the ENV, so "" is the common "not configured" shape.
+// /llms.txt, packages/auth uses it as the TOTP authenticator issuer, and the
+// Docker image carries it as a runtime ENV). This helper validates the raw
+// runtime value against that same canonical schema instead of reading
+// process.env inline, so an overlong/mistyped value fails fast at boot like
+// every other env var instead of shipping into public SEO files or otpauth URIs.
+// Empty and whitespace-only values count as unset: the Dockerfile defaults the
+// build arg to "" and always exports the ENV, so "" is the common "not
+// configured" shape.
 export function resolveAppName(raw: string | undefined = process.env.VITE_APP_NAME): string {
-  return webVars.VITE_APP_NAME.parse(raw || undefined) ?? "WS Sandbox Proxy";
+  return webVars.VITE_APP_NAME.parse(raw) ?? DEFAULT_APP_NAME;
 }
 
 // ---------------------------------------------------------------------------

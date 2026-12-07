@@ -173,7 +173,9 @@ RUN rm -rf node_modules/.pnpm/typescript@* node_modules/.pnpm/@typescript+typesc
 # Runtime configuration is injected by the platform; no .env is copied.
 FROM base AS runner
 
-ENV NODE_ENV=production
+ARG VITE_APP_NAME=""
+ENV NODE_ENV=production \
+    VITE_APP_NAME=$VITE_APP_NAME
 # Default Node heap cap so the server behaves predictably on small hosts.
 # Deploy-time env always wins (`docker run -e NODE_OPTIONS=…` / the
 # orchestrator's env panel). SSR + Prisma + request handling live on the V8

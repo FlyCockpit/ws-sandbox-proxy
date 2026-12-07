@@ -2,6 +2,12 @@
 
 All notable changes will be documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- Two-factor authentication (`otpauth://`) QR codes now use the deployment's configured display name (`VITE_APP_NAME`, defaulting to `WS Sandbox Proxy`) as the TOTP issuer instead of `wssp`, so authenticator apps display the product or deployment name rather than matching unrelated organizations. Existing authenticator entries keep working with their old label until re-added.
+
 ## 1.2.1 - 2026-12-07
 
 ### Security

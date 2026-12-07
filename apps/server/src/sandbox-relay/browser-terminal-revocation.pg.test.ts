@@ -32,6 +32,7 @@ vi.mock("@wssp/env/server", () => ({
   },
   ADMIN_EMAILS: new Set<string>(),
   SIGNUP_ENABLED: true,
+  resolveAppName: () => "WS Sandbox Proxy",
 }));
 vi.mock("@wssp/env/shared", () => ({ env: { DATABASE_POOL_MAX: 10 } }));
 vi.mock("@wssp/queue", () => ({ redisConnection: {} }));

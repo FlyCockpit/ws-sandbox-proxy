@@ -321,7 +321,8 @@ describe("/$lang/setup", () => {
     fixture.twoFactorEnable.mockResolvedValueOnce({
       data: {
         method: "totp",
-        totpURI: "otpauth://totp/wssp:admin@example.test?secret=JBSWY3DPEHPK3PXP",
+        totpURI:
+          "otpauth://totp/WS%20Sandbox%20Proxy:admin@example.test?secret=JBSWY3DPEHPK3PXP&issuer=WS%20Sandbox%20Proxy",
         backupCodes: ["CODE-1", "CODE-2"],
       },
       error: null,

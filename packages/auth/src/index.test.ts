@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { memory, revokeCredentials, adapterOptions } = vi.hoisted(() => ({
+const { memory, revokeCredentials, adapterOptions, resolveAppName } = vi.hoisted(() => ({
   memory: {} as Record<string, Record<string, unknown>[]>,
   revokeCredentials: vi.fn(),
   adapterOptions: [] as unknown[],
+  resolveAppName: vi.fn(() => "WS Sandbox Proxy"),
 }));
 vi.mock("@wssp/db", async () => {
   const { createMockPrisma } = await import("../../api/src/test/mock-prisma");
@@ -24,6 +25,7 @@ vi.mock("@wssp/env/shared", () => ({ env: { DATABASE_POOL_MAX: 10 } }));
 vi.mock("@wssp/env/server", () => ({
   ADMIN_EMAILS: new Set(),
   SIGNUP_ENABLED: false,
+  resolveAppName,
   env: {
     BETTER_AUTH_SECRET: "password-reset-unit-test-secret-at-least-32-chars",
     BETTER_AUTH_URL: "http://localhost:3000",
@@ -1271,7 +1273,7 @@ describe("__Host- auth cookies", () => {
       },
       emailAndPassword: { enabled: true },
       rateLimit: { enabled: false },
-      plugins: [realAdmin({ defaultRole: "user" }), realTwoFactor({ issuer: "wssp" })],
+      plugins: [realAdmin({ defaultRole: "user" }), realTwoFactor({ issuer: "WS Sandbox Proxy" })],
     });
     const ctx = await httpsAuth.$context;
     for (const cookieKey of ["session_token", "two_factor", "admin_session"]) {
@@ -1490,5 +1492,226 @@ describe("__Host- auth cookies", () => {
       }),
     ).resolves.toBeUndefined();
     expect(resolveSession).not.toHaveBeenCalled();
+  });
+});
+
+describe("two-factor TOTP issuer", () => {
+  async function signInCookie(
+    instance: typeof rawAuth,
+    signInFence: typeof withPasswordSignInFence = withPasswordSignInFence,
+  ): Promise<string> {
+    const request = new Request("http://localhost:3000/api/auth/sign-in/email", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "owner@example.test", password }),
+    });
+    let signIn!: Response;
+    await signInFence(request, async () => {
+      signIn = await instance.api.signInEmail({
+        body: { email: "owner@example.test", password },
+        asResponse: true,
+      });
+      return new Response(null);
+    });
+    expect(signIn.status).toBe(200);
+    return signIn.headers
+      .getSetCookie()
+      .map((header) => header.split(";", 1)[0])
+      .filter(Boolean)
+      .join("; ");
+  }
+
+  async function enableAndFetchTotpUris(
+    instance: typeof rawAuth,
+    {
+      signInFence = withPasswordSignInFence,
+      dbClient = prisma,
+      bodyIssuer,
+    }: {
+      signInFence?: typeof withPasswordSignInFence;
+      dbClient?: typeof prisma;
+      bodyIssuer?: string;
+    } = {},
+  ): Promise<{ enableUri: URL; fetchedUri: URL }> {
+    // Wire terminal-hook and sign-in-fence Prisma lookups on the active
+    // `@wssp/db` mock instance (needed after `vi.resetModules()`).
+    vi.mocked(dbClient.$queryRaw).mockImplementation(
+      (sql, id) =>
+        Promise.resolve(
+          Array.isArray(sql) && sql.join("").includes("FOR NO KEY UPDATE")
+            ? [{ id }]
+            : [{ locked: true }],
+        ) as ReturnType<typeof prisma.$queryRaw>,
+    );
+    vi.mocked(dbClient.session.findFirst).mockImplementation(
+      (args) =>
+        Promise.resolve(
+          memory.session!.find((row) =>
+            matchesWhere({ impersonatedBy: null, ...row }, args?.where),
+          ) ?? null,
+        ) as ReturnType<typeof prisma.session.findFirst>,
+    );
+    vi.mocked(dbClient.account.findFirst).mockImplementation(
+      (args) =>
+        Promise.resolve(
+          memory.account!.find((row) => {
+            const where = args?.where;
+            if (where?.user)
+              return (
+                row.providerId === "credential" &&
+                memory.user!.some(
+                  (user) => user.id === row.userId && user.email === "owner@example.test",
+                )
+              );
+            return matchesWhere(row, where);
+          }) ?? null,
+        ) as ReturnType<typeof prisma.account.findFirst>,
+    );
+    vi.mocked(dbClient.verification.create).mockImplementation((args) => {
+      const row = { id: `fence-${memory.verification!.length}`, ...args.data };
+      memory.verification!.push(row);
+      return Promise.resolve(row) as ReturnType<typeof prisma.verification.create>;
+    });
+    vi.mocked(dbClient.verification.findFirst).mockImplementation(
+      (args) =>
+        Promise.resolve(
+          memory.verification!.find((row) => matchesWhere(row, args?.where)) ?? null,
+        ) as ReturnType<typeof prisma.verification.findFirst>,
+    );
+    vi.mocked(dbClient.verification.deleteMany).mockImplementation((args) => {
+      const before = memory.verification!.length;
+      memory.verification = memory.verification!.filter((row) => !matchesWhere(row, args?.where));
+      return Promise.resolve({ count: before - memory.verification.length }) as ReturnType<
+        typeof prisma.verification.deleteMany
+      >;
+    });
+    vi.mocked(dbClient.user.findUnique).mockImplementation(
+      (args) =>
+        Promise.resolve(
+          memory.user!.find((row) => matchesWhere(row, args?.where)) ?? null,
+        ) as ReturnType<typeof prisma.user.findUnique>,
+    );
+    vi.mocked(dbClient.twoFactor.findUnique).mockImplementation((args) => {
+      const row = memory.twoFactor!.find((entry) => matchesWhere(entry, args?.where));
+      return Promise.resolve(
+        row ? { verified: false, lockedUntil: null, ...row } : null,
+      ) as ReturnType<typeof prisma.twoFactor.findUnique>;
+    });
+    const cookie = await signInCookie(instance, signInFence);
+    const enable = await instance.handler(
+      new Request("http://localhost:3000/api/auth/two-factor/enable", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "http://localhost:3000",
+          cookie,
+        },
+        body: JSON.stringify(
+          bodyIssuer === undefined ? { password } : { password, issuer: bodyIssuer },
+        ),
+      }),
+    );
+    expect(enable.status).toBe(200);
+    const { totpURI } = (await enable.json()) as { totpURI: string };
+    expect(totpURI).not.toContain("wssp");
+
+    const getUri = await instance.handler(
+      new Request("http://localhost:3000/api/auth/two-factor/get-totp-uri", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "http://localhost:3000",
+          cookie,
+        },
+        body: JSON.stringify({ password }),
+      }),
+    );
+    expect(getUri.status).toBe(200);
+    const { totpURI: fetched } = (await getUri.json()) as { totpURI: string };
+    expect(fetched).not.toContain("wssp");
+    expect(fetched).not.toContain("Better%20Auth");
+    expect(fetched).not.toContain("Better+Auth");
+    return { enableUri: new URL(totpURI), fetchedUri: new URL(fetched) };
+  }
+
+  it("uses the default product display name on both enable and get-totp-uri", async () => {
+    const { enableUri, fetchedUri } = await enableAndFetchTotpUris(rawAuth);
+    for (const uri of [enableUri, fetchedUri]) {
+      expect(uri.protocol).toBe("otpauth:");
+      expect(uri.host).toBe("totp");
+      expect(uri.searchParams.get("issuer")).toBe("WS Sandbox Proxy");
+      expect(decodeURIComponent(uri.pathname)).toBe("/WS Sandbox Proxy:owner@example.test");
+    }
+  });
+
+  it("enforces the canonical deployment issuer even when /two-factor/enable carries a body issuer override", async () => {
+    for (const attempted of ["wssp", "Evil:Issuer\r\nInjected"]) {
+      memory.twoFactor = [];
+      const { enableUri, fetchedUri } = await enableAndFetchTotpUris(rawAuth, {
+        bodyIssuer: attempted,
+      });
+      for (const uri of [enableUri, fetchedUri]) {
+        expect(uri.searchParams.get("issuer")).toBe("WS Sandbox Proxy");
+        expect(decodeURIComponent(uri.pathname)).toBe("/WS Sandbox Proxy:owner@example.test");
+      }
+    }
+
+    memory.twoFactor = [];
+    const cookie = await signInCookie(rawAuth);
+    const direct = await rawAuth.api.enableTwoFactor({
+      body: { password, method: "totp", issuer: "wssp" },
+      headers: new Headers({ cookie }),
+    });
+    expect("totpURI" in direct).toBe(true);
+    if (!("totpURI" in direct)) throw new Error("expected totpURI");
+    const directUri = new URL(direct.totpURI);
+    expect(directUri.searchParams.get("issuer")).toBe("WS Sandbox Proxy");
+    expect(decodeURIComponent(directUri.pathname)).toBe("/WS Sandbox Proxy:owner@example.test");
+  });
+
+  it("flows a custom configured display name into both enable and get-totp-uri", async () => {
+    resolveAppName.mockReturnValueOnce("Acme Sandboxes");
+    vi.resetModules();
+    try {
+      const [{ auth: customAuth }, { withPasswordSignInFence: freshFence }, { default: freshDb }] =
+        await Promise.all([
+          import("./index"),
+          import("./password-sign-in-fence"),
+          import("@wssp/db"),
+        ]);
+      const { enableUri, fetchedUri } = await enableAndFetchTotpUris(customAuth, {
+        signInFence: freshFence,
+        dbClient: freshDb,
+      });
+      for (const uri of [enableUri, fetchedUri]) {
+        expect(uri.searchParams.get("issuer")).toBe("Acme Sandboxes");
+        expect(decodeURIComponent(uri.pathname)).toBe("/Acme Sandboxes:owner@example.test");
+      }
+    } finally {
+      vi.resetModules();
+    }
+  });
+
+  it("normalizes colons out of a custom configured display name on both endpoints", async () => {
+    resolveAppName.mockReturnValueOnce("Acme: Prod");
+    vi.resetModules();
+    try {
+      const [{ auth: customAuth }, { withPasswordSignInFence: freshFence }, { default: freshDb }] =
+        await Promise.all([
+          import("./index"),
+          import("./password-sign-in-fence"),
+          import("@wssp/db"),
+        ]);
+      const { enableUri, fetchedUri } = await enableAndFetchTotpUris(customAuth, {
+        signInFence: freshFence,
+        dbClient: freshDb,
+      });
+      for (const uri of [enableUri, fetchedUri]) {
+        expect(uri.searchParams.get("issuer")).toBe("Acme Prod");
+        expect(decodeURIComponent(uri.pathname)).toBe("/Acme Prod:owner@example.test");
+      }
+    } finally {
+      vi.resetModules();
+    }
   });
 });

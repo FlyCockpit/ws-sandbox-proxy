@@ -6,6 +6,7 @@ import {
   isForcedTwoFactorEnabled,
   isTwoFactorRequirementSatisfied,
   isWithinTwoFactorEnrollmentGrace,
+  resolveTwoFactorIssuer,
   TWO_FACTOR_ALLOW_PASSWORDLESS_ENROLLMENT,
   TWO_FACTOR_ENROLLMENT_GRACE_MS,
   twoFactorEnrollmentGraceEndsAt,
@@ -99,5 +100,22 @@ describe("isTwoFactorRequirementSatisfied", () => {
 
   it("allows an unenrolled user when the policy does not apply to them", () => {
     expect(isTwoFactorRequirementSatisfied(established, false, NOW)).toBe(true);
+  });
+});
+
+describe("resolveTwoFactorIssuer", () => {
+  it("preserves the default and custom deployment display names verbatim", () => {
+    expect(resolveTwoFactorIssuer("WS Sandbox Proxy")).toBe("WS Sandbox Proxy");
+    expect(resolveTwoFactorIssuer("Acme Sandboxes")).toBe("Acme Sandboxes");
+  });
+
+  it("strips Key URI colons, control characters, and extra whitespace", () => {
+    expect(resolveTwoFactorIssuer("  Acme:   Prod\r\nSandboxes  ")).toBe("Acme Prod Sandboxes");
+  });
+
+  it("falls back to the product display name when normalization yields an empty string", () => {
+    expect(resolveTwoFactorIssuer("")).toBe("WS Sandbox Proxy");
+    expect(resolveTwoFactorIssuer("   ")).toBe("WS Sandbox Proxy");
+    expect(resolveTwoFactorIssuer(":::")).toBe("WS Sandbox Proxy");
   });
 });

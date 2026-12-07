@@ -2,7 +2,7 @@ import prisma from "@wssp/db";
 import { AccountDeletionConflictError, requestAccountDeletion } from "@wssp/db/account-deletion";
 import { LastAdminError } from "@wssp/db/admin-governance";
 import { withAuthorityChange } from "@wssp/db/authority";
-import { ADMIN_EMAILS, env } from "@wssp/env/server";
+import { ADMIN_EMAILS, env, resolveAppName } from "@wssp/env/server";
 import {
   isEmailConfigured,
   renderResetPassword,
@@ -55,7 +55,10 @@ import {
   SIGN_UP_EMAIL_PATH,
 } from "./signup-response.js";
 import { createTerminalAuthHooks } from "./terminal-hooks.js";
-import { TWO_FACTOR_ALLOW_PASSWORDLESS_ENROLLMENT } from "./two-factor-policy.js";
+import {
+  resolveTwoFactorIssuer,
+  TWO_FACTOR_ALLOW_PASSWORDLESS_ENROLLMENT,
+} from "./two-factor-policy.js";
 import {
   getAllowedUserCreationMode,
   getUserCreationBlockReason,
@@ -87,6 +90,19 @@ const cookieConfig = resolveAuthCookieConfig({
 // signal-y. Anything we don't recognize keeps its original level.
 const USER_INPUT_ERROR_PATTERN =
   /invalid (password|email|credentials|token|otp|two[- ]?factor)|user not found|email not verified|password is incorrect|account not found|failed to verify|already exists|too many (requests|attempts)/i;
+
+const twoFactorIssuer = resolveTwoFactorIssuer(resolveAppName());
+// Better Auth 1.7.29's `twoFactor()` passes only `options.totpOptions` to its
+// TOTP sub-plugin (not top-level `options.issuer`), so `/two-factor/get-totp-uri`
+// reads `totpOptions.issuer || ctx.context.appName`. Supply the same normalized
+// issuer on both surfaces so enable and URI retrieval never drift or fall back
+// to "Better Auth"; `digits: 6, period: 30` also pins the defaults matched by
+// `matchedTotpSteps` in `./terminal-proof.ts`.
+const twoFactorTotpOptions = {
+  digits: 6 as const,
+  period: 30,
+  issuer: twoFactorIssuer,
+};
 
 export const passwordPepper = createPasswordPepper({
   secret: env.BETTER_AUTH_SECRET,
@@ -399,6 +415,12 @@ export const auth = betterAuth({
           }
         }
       }
+      if (ctx.path === "/two-factor/enable" && ctx.body && typeof ctx.body === "object") {
+        // Better Auth prioritizes an optional request-body `issuer` over the
+        // plugin option on `/two-factor/enable`. Enforce the server's canonical
+        // normalized display name so callers cannot inject a slug or raw label.
+        Object.assign(ctx.body, { issuer: twoFactorIssuer });
+      }
       await deviceIssuanceGuard(ctx);
       await terminalHooks.before(ctx);
       return passwordChangeGuard.before(ctx);
@@ -431,7 +453,8 @@ export const auth = betterAuth({
       defaultRole: "user",
     }),
     twoFactor({
-      issuer: "wssp",
+      issuer: twoFactorIssuer,
+      totpOptions: twoFactorTotpOptions,
       allowPasswordless: TWO_FACTOR_ALLOW_PASSWORDLESS_ENROLLMENT,
       // Email OTP as a second factor — only wired when SMTP is configured.
       // TOTP + backup codes always remain available regardless.

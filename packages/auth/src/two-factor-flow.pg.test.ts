@@ -30,6 +30,7 @@ vi.mock("@wssp/env/server", () => ({
   },
   ADMIN_EMAILS: new Set<string>(),
   SIGNUP_ENABLED: true,
+  resolveAppName: () => "WS Sandbox Proxy",
 }));
 vi.mock("@wssp/mailer", () => ({
   isEmailConfigured: () => false,
@@ -119,12 +120,22 @@ async function enrolledUser() {
     backupCodes: string[];
   };
   expect(backupCodes.length).toBeGreaterThan(0);
-  const secret = new URL(totpURI).searchParams.get("secret") as string;
+  const parsedUri = new URL(totpURI);
+  expect(parsedUri.searchParams.get("issuer")).toBe("WS Sandbox Proxy");
+  expect(decodeURIComponent(parsedUri.pathname)).toBe(`/WS Sandbox Proxy:${user.email}`);
+  const secret = parsedUri.searchParams.get("secret") as string;
   expect(secret).toMatch(/^[A-Z2-7]+=*$/);
   const pending = await db.inspect.twoFactor.findUniqueOrThrow({
     where: { userId: user.userId },
   });
   expect(pending).toMatchObject({ verified: false, failedVerificationCount: 0, lockedUntil: null });
+
+  const uriResponse = await post("/two-factor/get-totp-uri", { password: PASSWORD }, user.cookie);
+  expect(uriResponse.status, await uriResponse.clone().text()).toBe(200);
+  const { totpURI: fetchedUri } = (await uriResponse.json()) as { totpURI: string };
+  const parsedFetchedUri = new URL(fetchedUri);
+  expect(parsedFetchedUri.searchParams.get("issuer")).toBe("WS Sandbox Proxy");
+  expect(decodeURIComponent(parsedFetchedUri.pathname)).toBe(`/WS Sandbox Proxy:${user.email}`);
 
   const verify = await post("/two-factor/verify-totp", { code: totp(secret) }, user.cookie);
   expect(verify.status, await verify.clone().text()).toBe(200);
