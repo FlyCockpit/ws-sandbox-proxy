@@ -4,6 +4,10 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## 1.2.1 - 2026-12-07
 
+### Security
+
+- Update `serde_json` from `1.0.154` to `1.0.157` in the Rust workspace lockfile to address `RUSTSEC-2026-0649` (`wssp` was not exposed, as its `RawValue` journal envelopes deserialize directly from JSON bytes rather than a `serde_json::Map`).
+
 ### Fixed
 
 - Production access logs now omit successful `GET`/`HEAD` requests to `/health`, `/ready`, and static assets so startup notices (such as the one-time `[bootstrap]` setup token) remain visible in short container log views; errors (`4xx`/`5xx`) and all other requests are still logged.
