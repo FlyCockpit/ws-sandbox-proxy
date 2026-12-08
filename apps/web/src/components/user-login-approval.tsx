@@ -53,6 +53,7 @@ function draftSchema(t: TFunction<"auth">) {
         .min(1, t("device.user.nameRequired"))
         .max(120, t("device.user.nameTooLong")),
       access: z.enum(ACCESS),
+      templates: z.boolean(),
       poolMode: z.enum(POOL_MODES),
       poolIds: z.array(z.string()),
       ownSandboxesOnly: z.boolean(),
@@ -212,7 +213,10 @@ export function UserLoginApproval({
               aria-labelledby={accessLabelId}
               name="access"
               value={field.state.value}
-              onValueChange={(value: UserLoginDraft["access"]) => field.handleChange(value)}
+              onValueChange={(value: UserLoginDraft["access"]) => {
+                if (value === "read") form.setFieldValue("templates", false);
+                field.handleChange(value);
+              }}
             >
               {ACCESS.map((option) => (
                 <label
@@ -245,6 +249,23 @@ export function UserLoginApproval({
           </div>
         )}
       </form.Field>
+
+      {draft.access === "write" ? (
+        <form.Field name="templates">
+          {(field) => (
+            <div className="flex min-w-0 flex-col gap-1">
+              <label className="flex min-h-11 cursor-pointer items-center gap-3 text-sm">
+                <Checkbox
+                  checked={field.state.value}
+                  onCheckedChange={(value) => field.handleChange(value === true)}
+                />
+                <span>{t("device.user.templates")}</span>
+              </label>
+              <p className="text-xs text-muted-foreground">{t("device.user.templatesHint")}</p>
+            </div>
+          )}
+        </form.Field>
+      ) : null}
 
       <form.Field name="poolMode">
         {(field) => (
@@ -512,6 +533,7 @@ function RequestedLoginNote({ requested }: { requested?: UserLoginRequested }) {
   const items = requested
     ? [
         requested.access ? t(`device.user.requestAccess.${requested.access}`) : null,
+        requested.templates ? t("device.user.templates") : null,
         requested.pools
           ? t("device.user.summaryPools", {
               pools: requested.pools

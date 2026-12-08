@@ -236,6 +236,7 @@ it("preselects the request and requires a fresh confirmation after widening chan
     confirmWiden: true,
     grant: {
       access: "write",
+      templates: false,
       poolMode: "ALL_USABLE",
       poolIds: [],
       ownSandboxesOnly: true,

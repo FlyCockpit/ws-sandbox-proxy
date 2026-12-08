@@ -70,6 +70,7 @@ wssp login [OPTIONS]
 | `--server <URL>` | Server origin, e.g. `https://wssp.example.com` (default: the origin of the current login) |  |
 | `--ca-file <PATH>` | Add PEM CA certificates to webpki roots for this server (saved with the login; `WSSP_CA_FILE` overrides) |  |
 | `--access <ACCESS>` | Request read or write access | one of `read`, `write` |
+| `--templates` | Request template creation, builds and capture (requires --access write) |  |
 | `--pools <REF>` | Request up to 50 distinct pool IDs or slugs, separated by commas |  |
 | `--own-only` | Request access only to sandboxes created by this login |  |
 | `--limit <N>` | Request a live sandbox limit (1 to 1000) |  |

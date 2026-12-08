@@ -5,7 +5,7 @@ import { z } from "zod";
  * optionally followed by what the CLI requests (`wssp login --access write
  * --pools build,gpu --own-only --limit 3 --expires 90`), one space-separated
  * token each: `access:read|write`, `pools:<ref>[,<ref>…]` (pool ids or slugs),
- * `own-only`, `limit:<n>`, `expires:<days>`.
+ * `templates` (write access only), `own-only`, `limit:<n>`, `expires:<days>`.
  *
  * A request only pre-selects the approval page. The approver may narrow it;
  * a grant wider than the request needs the approver's explicit confirmation
@@ -33,6 +33,7 @@ export type UserLoginExpiryDays = (typeof USER_LOGIN_EXPIRY_DAYS)[number];
 /** What `wssp login` asked for; every field is optional (absent: no request). */
 export type UserLoginRequest = {
   access?: UserLoginAccess;
+  templates?: true;
   /** Pool ids or slugs, distinct, in the CLI's order. */
   pools?: string[];
   ownSandboxesOnly?: true;
@@ -72,6 +73,7 @@ export function parseUserDeviceLoginScope(
     if (seen.has(key)) return null;
     seen.add(key);
     if (key === "own-only" && value === null) request.ownSandboxesOnly = true;
+    else if (key === "templates" && value === null) request.templates = true;
     else if (key === "access" && (value === "read" || value === "write")) request.access = value;
     else if (key === "pools" && value !== null) {
       const pools = value.split(",");
@@ -92,6 +94,7 @@ export function parseUserDeviceLoginScope(
       request.expiresInDays = days;
     } else return null;
   }
+  if (request.templates && request.access !== "write") return null;
   return request;
 }
 
@@ -99,6 +102,7 @@ export function parseUserDeviceLoginScope(
 export function userDeviceLoginScope(request: UserLoginRequest): string {
   const tokens = [USER_DEVICE_LOGIN_SCOPE];
   if (request.access) tokens.push(`access:${request.access}`);
+  if (request.templates) tokens.push("templates");
   if (request.pools?.length) tokens.push(`pools:${request.pools.join(",")}`);
   if (request.ownSandboxesOnly) tokens.push("own-only");
   if (request.maxLiveSandboxes !== undefined) tokens.push(`limit:${request.maxLiveSandboxes}`);
@@ -131,8 +135,9 @@ export const USER_LOGIN_READ_SCOPES = [
 
 /**
  * `write`: read plus sandbox lifecycle, commands, file writes, cancellation,
- * preview tunnels and CLI shells (`sandboxes:connect`). Never host access, template writes/builds, webhooks or
- * CLI-login (`credentials:*`) scopes.
+ * preview tunnels and CLI shells (`sandboxes:connect`). Template writes/builds
+ * only when the approver opts in. Never host access, webhooks or CLI-login
+ * (`credentials:*`) scopes.
  */
 export const USER_LOGIN_WRITE_SCOPES = [
   ...USER_LOGIN_READ_SCOPES,
@@ -148,14 +153,21 @@ export const USER_LOGIN_WRITE_SCOPES = [
 
 export type UserLoginAccess = "read" | "write";
 
-export function userLoginScopes(access: UserLoginAccess): readonly string[] {
-  return access === "write" ? USER_LOGIN_WRITE_SCOPES : USER_LOGIN_READ_SCOPES;
+/** Optional template authoring, granted only with write access and approver opt-in. */
+export const USER_LOGIN_TEMPLATE_SCOPES = ["templates:write", "templates:build"] as const;
+
+export function userLoginScopes(access: UserLoginAccess, templates: boolean): readonly string[] {
+  if (access === "read") return USER_LOGIN_READ_SCOPES;
+  return templates
+    ? [...USER_LOGIN_WRITE_SCOPES, ...USER_LOGIN_TEMPLATE_SCOPES]
+    : USER_LOGIN_WRITE_SCOPES;
 }
 
 /** The grant an approver chose, stored on `DeviceCode.loginGrant` and re-validated at mint. */
 export const userLoginGrantSchema = z
   .object({
     access: z.enum(["read", "write"]),
+    templates: z.boolean().default(false),
     poolMode: z.enum(["ALL_USABLE", "SELECTED"]),
     poolIds: z.array(z.string().min(1).max(191)).max(USER_LOGIN_POOL_IDS_MAX),
     ownSandboxesOnly: z.boolean(),
@@ -165,6 +177,12 @@ export const userLoginGrantSchema = z
   })
   .strict()
   .superRefine((grant, ctx) => {
+    if (grant.templates && grant.access !== "write")
+      ctx.addIssue({
+        code: "custom",
+        path: ["templates"],
+        message: "Template authoring requires write access.",
+      });
     if (grant.poolMode === "ALL_USABLE" && grant.poolIds.length > 0)
       ctx.addIssue({
         code: "custom",
@@ -186,6 +204,7 @@ export type UserLoginGrant = z.infer<typeof userLoginGrantSchema>;
 /** A part of a grant that gives more than `wssp login` asked for. */
 export type UserLoginWidening =
   | "access"
+  | "templates"
   | "pools"
   | "ownSandboxesOnly"
   | "maxLiveSandboxes"
@@ -194,7 +213,8 @@ export type UserLoginWidening =
 /**
  * Where `grant` gives more than `request`. `requestedPoolIds`: the ids the
  * request's pool refs resolved to for this approver (`null` when the request
- * named no pools). A field the request left out never counts as widened.
+ * named no pools). Template authoring always needs confirmation when not
+ * requested; other fields left out never count as widened.
  */
 export function userLoginGrantWidening(
   request: UserLoginRequest,
@@ -202,6 +222,7 @@ export function userLoginGrantWidening(
   requestedPoolIds: readonly string[] | null,
 ): UserLoginWidening[] {
   const widened: UserLoginWidening[] = [];
+  if (grant.templates && !request.templates) widened.push("templates");
   if (request.access === "read" && grant.access === "write") widened.push("access");
   if (
     request.pools !== undefined &&

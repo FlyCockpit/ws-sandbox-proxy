@@ -35,6 +35,10 @@ pub struct Args {
     #[arg(long, value_enum)]
     pub access: Option<Access>,
 
+    /// Request template creation, builds and capture (requires --access write).
+    #[arg(long, requires = "access")]
+    pub templates: bool,
+
     /// Request up to 50 distinct pool IDs or slugs, separated by commas.
     #[arg(long, value_delimiter = ',', value_name = "REF", value_parser = parse_pool)]
     pub pools: Vec<String>,
@@ -97,6 +101,10 @@ fn parse_pool(value: &str) -> Result<String, String> {
 
 impl Args {
     fn validate(&self) -> Result<()> {
+        if self.templates && self.access != Some(Access::Write) {
+            return Err(anyhow::anyhow!("--templates requires --access write"))
+                .context(CodedError::new(ExitCode::Usage));
+        }
         let distinct: std::collections::HashSet<_> = self.pools.iter().collect();
         if self.pools.len() > 50 || distinct.len() != self.pools.len() {
             return Err(anyhow::anyhow!(
@@ -115,6 +123,9 @@ impl Args {
         let mut tokens = vec![USER_LOGIN_SCOPE.to_owned()];
         if let Some(access) = self.access {
             tokens.push(format!("access:{}", access.label()));
+        }
+        if self.templates {
+            tokens.push("templates".into());
         }
         if !self.pools.is_empty() {
             tokens.push(format!("pools:{}", self.pools.join(",")));
@@ -135,6 +146,9 @@ impl Args {
         let mut parts = Vec::new();
         if let Some(access) = self.access {
             parts.push(format!("{} access", access.label()));
+        }
+        if self.templates {
+            parts.push("template authoring".into());
         }
         if !self.pools.is_empty() {
             parts.push(format!("pools {}", self.pools.join(", ")));
@@ -204,6 +218,7 @@ pub struct Granted<'a> {
     pub user_email: &'a str,
     pub access: &'static str,
     pub scopes: &'a [String],
+    pub templates: bool,
     pub pool_mode: &'a str,
     pub pool_ids: &'a [String],
     pub own_sandboxes_only: bool,
@@ -221,6 +236,7 @@ impl<'a> Granted<'a> {
             user_email: &login.user_email,
             access: login.access(),
             scopes: &login.scopes,
+            templates: can_author_templates(&login.scopes),
             pool_mode: &login.pool_mode,
             pool_ids: &login.pool_ids,
             own_sandboxes_only: login.own_sandboxes_only,
@@ -237,6 +253,7 @@ impl<'a> Granted<'a> {
         output::line(format!("user: {}", self.user_email))?;
         output::line(format!("login: {} ({})", self.name, self.key_id))?;
         output::line(format!("access: {}", self.access))?;
+        output::line(format!("template authoring: {}", self.templates))?;
         let pools = pools_line(self.pool_mode, self.pool_ids, pool_slugs);
         output::line(format!("pools: {pools}"))?;
         output::line(format!(
@@ -254,6 +271,13 @@ impl<'a> Granted<'a> {
         ))?;
         output::line(format!("expires: {}", self.expires_at.unwrap_or("never")))
     }
+}
+
+/// Template authoring needs both template mutation scopes.
+pub fn can_author_templates(scopes: &[String]) -> bool {
+    ["templates:write", "templates:build"]
+        .iter()
+        .all(|required| scopes.iter().any(|scope| scope == required))
 }
 
 /// `GET /v1/key` (packages/sandbox-contracts/src/keys.ts `keyInfoSchema`).
@@ -512,6 +536,9 @@ fn grant_warnings(
             login.access(),
             access.label()
         ));
+    }
+    if args.templates && !can_author_templates(&login.scopes) {
+        warnings.push("you asked for templates; the approval did not grant them".into());
     }
     if !args.pools.is_empty() {
         if !login.pool_mode.eq_ignore_ascii_case("selected") {

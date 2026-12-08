@@ -246,7 +246,7 @@ pub(crate) fn write_error(error: anyhow::Error) -> anyhow::Error {
             && (api.code.eq_ignore_ascii_case("forbidden")
                 || api.code.to_ascii_lowercase().contains("insufficient_scope"))
     }) {
-        error.context("this login cannot create, build or capture templates (that needs templates:write and templates:build); use an SDK key that holds them through WSSP_SERVER and WSSP_API_KEY (docs/guide/cli.md#ci-and-scripts)")
+        error.context("this login cannot create, build or capture templates; log in again with 'wssp login --access write --templates' and tick \"Also create, build and capture templates\" on the approval page (or use an SDK key that holds templates:write and templates:build)")
     } else {
         error
     }

@@ -109,6 +109,7 @@ vi.mock("./signup-gate.js", () => ({
 const { app } = await import("./index");
 const loginGrant = {
   access: "write",
+  templates: false,
   poolMode: "ALL_USABLE",
   poolIds: [],
   ownSandboxesOnly: false,
@@ -170,6 +171,19 @@ describe("production server device mounts", () => {
       grant: loginGrant,
       confirmWiden: true,
     });
+  });
+
+  it("passes template authoring through and rejects it with read access", async () => {
+    const grant = { ...loginGrant, templates: true };
+    expect((await approveBody({ grant, confirmWiden: true })).status).toBe(200);
+    expect(mocks.transition).toHaveBeenCalledWith(
+      expect.objectContaining({ grant, confirmWiden: true }),
+    );
+    mocks.transition.mockClear();
+    expect(
+      (await approveBody({ grant: { ...grant, access: "read" }, confirmWiden: true })).status,
+    ).toBe(400);
+    expect(mocks.transition).not.toHaveBeenCalled();
   });
 
   it.each([false, "true", 1, null])("refuses invalid confirmWiden %s", async (confirmWiden) => {

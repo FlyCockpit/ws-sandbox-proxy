@@ -30,6 +30,7 @@ describe("user login request defaults", () => {
   it("preselects every request field and excludes unresolved pools", () => {
     expect(userLoginGrantFromDraft(draftFromRequest(requested))).toEqual({
       access: "write",
+      templates: false,
       poolMode: "SELECTED",
       poolIds: ["pool-1"],
       ownSandboxesOnly: true,
@@ -58,6 +59,7 @@ describe("userLoginGrantFromDraft", () => {
     const grant = userLoginGrantFromDraft(DEFAULT_USER_LOGIN_DRAFT);
     expect(grant).toEqual({
       access: "read",
+      templates: false,
       poolMode: "ALL_USABLE",
       poolIds: [],
       ownSandboxesOnly: false,
@@ -78,6 +80,7 @@ describe("userLoginGrantFromDraft", () => {
       userLoginGrantFromDraft({
         name: "  laptop  ",
         access: "write",
+        templates: false,
         poolMode: "SELECTED",
         poolIds: ["pool-1", "pool-2"],
         ownSandboxesOnly: true,
@@ -86,6 +89,7 @@ describe("userLoginGrantFromDraft", () => {
       }),
     ).toEqual({
       access: "write",
+      templates: false,
       poolMode: "SELECTED",
       poolIds: ["pool-1", "pool-2"],
       ownSandboxesOnly: true,
@@ -117,4 +121,13 @@ describe("draftMaxLiveSandboxes", () => {
     expect(draftMaxLiveSandboxes("12")).toBe(12);
     expect(draftMaxLiveSandboxes("1e2")).toBeUndefined();
   });
+});
+
+it("preselects template authoring only when explicitly requested with write access", () => {
+  expect(draftFromRequest().templates).toBe(false);
+  expect(draftFromRequest({ access: "write" }).templates).toBe(false);
+  const draft = draftFromRequest({ access: "write", templates: true });
+  expect(draft.templates).toBe(true);
+  expect(userLoginGrantFromDraft(draft)?.templates).toBe(true);
+  expect(userLoginGrantFromDraft({ ...draft, access: "read" })).toBeNull();
 });

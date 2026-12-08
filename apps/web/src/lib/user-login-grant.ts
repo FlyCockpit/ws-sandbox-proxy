@@ -20,6 +20,7 @@ import { z } from "zod";
 export type UserLoginDraft = {
   name: string;
   access: UserLoginGrant["access"];
+  templates: boolean;
   poolMode: UserLoginGrant["poolMode"];
   poolIds: string[];
   ownSandboxesOnly: boolean;
@@ -31,6 +32,7 @@ export type UserLoginDraft = {
 export const DEFAULT_USER_LOGIN_DRAFT: UserLoginDraft = {
   name: USER_LOGIN_DEFAULT_NAME,
   access: "read",
+  templates: false,
   poolMode: "ALL_USABLE",
   poolIds: [],
   ownSandboxesOnly: false,
@@ -58,6 +60,7 @@ export function userLoginGrantFromDraft(draft: UserLoginDraft): UserLoginGrant |
   if (maxLiveSandboxes === undefined) return null;
   const parsed = userLoginGrantSchema.safeParse({
     access: draft.access,
+    templates: draft.templates,
     poolMode: draft.poolMode,
     poolIds: draft.poolMode === "SELECTED" ? draft.poolIds : [],
     ownSandboxesOnly: draft.ownSandboxesOnly,
@@ -71,6 +74,7 @@ export function userLoginGrantFromDraft(draft: UserLoginDraft): UserLoginGrant |
 /** Narrow wire summary, parsed defensively while the router rolls out `requested`. */
 const requestedSchema = z.object({
   access: z.enum(["read", "write"]).optional(),
+  templates: z.literal(true).optional(),
   pools: z
     .array(
       z.object({
@@ -112,6 +116,7 @@ export function draftFromRequest(requested?: UserLoginRequested): UserLoginDraft
   return {
     ...DEFAULT_USER_LOGIN_DRAFT,
     access: requested?.access ?? "read",
+    templates: requested?.access === "write" && requested.templates === true,
     poolMode: requested?.pools ? "SELECTED" : "ALL_USABLE",
     poolIds: resolvedRequestedPoolIds(requested) ?? [],
     ownSandboxesOnly: requested?.ownSandboxesOnly ?? false,
@@ -130,6 +135,7 @@ export function userLoginGrantSummary(
   const pools = draft.poolIds.map((id) => poolNames.get(id) ?? id);
   return [
     t(`device.user.access.${draft.access}`),
+    t(draft.templates ? "device.user.templates" : "device.user.noTemplates"),
     draft.poolMode === "ALL_USABLE"
       ? t("device.user.poolMode.ALL_USABLE")
       : t("device.user.summaryPools", { pools: pools.join(", ") }),

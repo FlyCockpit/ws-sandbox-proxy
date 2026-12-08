@@ -97,6 +97,9 @@ explicitly confirm anything wider. With no access request, read is pre-selected.
 Request options are:
 
 - `--access read|write`: request read or write access.
+- `--templates`: with `--access write`, request template creation, builds and
+  capture. The approval checkbox is unchecked unless you request this; enabling
+  it adds `templates:write` and `templates:build` within your account.
 - `--pools a,b`: request up to 50 distinct pool IDs or slugs.
 - `--own-only`: request access only to sandboxes this login creates.
 - `--limit N`: request a live sandbox limit from 1 to 1000.
@@ -119,7 +122,7 @@ used inside sandboxes, see [Tool sign-ins for sandboxes](./cli-logins.md).
 
 Approve only a request you started yourself. The exact scopes and limits are
 in [authentication planes](./auth-planes.md). A login never holds host access,
-template writes or builds, webhooks or credential-vault scopes. Your account
+webhooks or credential-vault scopes. Your account
 holds at most 20 active CLI logins.
 
 `--server` defaults to the origin of the current login, so `wssp login` alone
@@ -416,8 +419,9 @@ wssp sandbox capture <sandbox-id> --template my-tools --wait   # a new revision 
 ```
 
 These need `templates:write` and `templates:build` (capture: `templates:write`
-and `sandboxes:manage`). A `wssp login` key does not hold them yet; use an SDK
-key that does (see [CI and scripts](#ci-and-scripts)). Without them the
+and `sandboxes:manage`). Run `wssp login --access write --templates` and tick
+**Also create, build and capture templates** on the approval page, or use an SDK
+key with those scopes (see [CI and scripts](#ci-and-scripts)). Without them the
 command fails with exit 8 and says so.
 
 - `template create --community` creates your wssp-managed template for a

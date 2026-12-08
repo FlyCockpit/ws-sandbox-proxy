@@ -2,14 +2,20 @@ import { describe, expect, it } from "vitest";
 import {
   isUserDeviceLoginScope,
   parseUserDeviceLoginScope,
+  USER_LOGIN_READ_SCOPES,
+  USER_LOGIN_TEMPLATE_SCOPES,
+  USER_LOGIN_WRITE_SCOPES,
   type UserLoginGrant,
   type UserLoginRequest,
   userDeviceLoginScope,
+  userLoginGrantSchema,
   userLoginGrantWidening,
+  userLoginScopes,
 } from "./user-device-login";
 
 const grant: UserLoginGrant = {
   access: "write",
+  templates: false,
   poolMode: "SELECTED",
   poolIds: ["pool-1"],
   ownSandboxesOnly: false,
@@ -23,6 +29,7 @@ describe("user device login scope", () => {
     {},
     { access: "read" },
     { access: "write" },
+    { access: "write", templates: true },
     { pools: ["build", "gpu", "pool_ID-1"] },
     { pools: ["a".repeat(191)] },
     { ownSandboxesOnly: true },
@@ -46,11 +53,11 @@ describe("user device login scope", () => {
 
   it("serializes tokens in a stable order and accepts other token orders", () => {
     const request = parseUserDeviceLoginScope(
-      "user-login expires:90 limit:3 own-only pools:build,gpu access:write",
+      "user-login templates expires:90 limit:3 own-only pools:build,gpu access:write",
     );
     expect(request).not.toBeNull();
     expect(userDeviceLoginScope(request ?? {})).toBe(
-      "user-login access:write pools:build,gpu own-only limit:3 expires:90",
+      "user-login access:write templates pools:build,gpu own-only limit:3 expires:90",
     );
   });
 
@@ -67,6 +74,11 @@ describe("user device login scope", () => {
         (token) => `user-login ${token}${suffix}`,
       ),
     ),
+    "user-login templates",
+    "user-login access:read templates",
+    "user-login templates access:read",
+    "user-login access:write templates:true",
+    "user-login access:write templates templates",
     "user-login unknown",
     "user-login unknown:value",
     "user-login access:read access:write",
@@ -185,5 +197,41 @@ describe("userLoginGrantWidening", () => {
         ["pool-1", "pool-2"],
       ),
     ).toEqual([]);
+  });
+});
+
+describe("template authoring grants", () => {
+  it("defaults stored grants from before template opt-in to false", () => {
+    const { templates: _templates, ...stored } = grant;
+    expect(userLoginGrantSchema.parse(stored)).toEqual(grant);
+  });
+
+  it("requires write access and a boolean opt-in", () => {
+    expect(userLoginGrantSchema.safeParse({ ...grant, templates: true }).success).toBe(true);
+    expect(
+      userLoginGrantSchema.safeParse({ ...grant, access: "read", templates: true }).success,
+    ).toBe(false);
+    expect(userLoginGrantSchema.safeParse({ ...grant, templates: "true" }).success).toBe(false);
+  });
+
+  it("adds exactly the two template scopes only to opted-in write access", () => {
+    expect(USER_LOGIN_TEMPLATE_SCOPES).toEqual(["templates:write", "templates:build"]);
+    expect(userLoginScopes("write", true)).toEqual([
+      ...USER_LOGIN_WRITE_SCOPES,
+      ...USER_LOGIN_TEMPLATE_SCOPES,
+    ]);
+    expect(userLoginScopes("write", false)).toEqual(USER_LOGIN_WRITE_SCOPES);
+    expect(userLoginScopes("read", false)).toEqual(USER_LOGIN_READ_SCOPES);
+    expect(userLoginScopes("read", true)).toEqual(USER_LOGIN_READ_SCOPES);
+  });
+
+  it("requires confirmation for unrequested authoring even on a bare request", () => {
+    const authoring = { ...grant, templates: true };
+    expect(userLoginGrantWidening({}, authoring, null)).toEqual(["templates"]);
+    expect(userLoginGrantWidening({ access: "write" }, authoring, null)).toEqual(["templates"]);
+    expect(userLoginGrantWidening({ access: "write", templates: true }, authoring, null)).toEqual(
+      [],
+    );
+    expect(userLoginGrantWidening({ access: "write", templates: true }, grant, null)).toEqual([]);
   });
 });

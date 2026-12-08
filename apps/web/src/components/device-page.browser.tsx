@@ -564,6 +564,7 @@ async function run() {
           mode === "user-selected"
             ? {
                 access: "write",
+                templates: false,
                 poolMode: "SELECTED",
                 poolIds: ["pool-2"],
                 ownSandboxesOnly: true,
@@ -573,6 +574,7 @@ async function run() {
               }
             : {
                 access: "read",
+                templates: false,
                 poolMode: "ALL_USABLE",
                 poolIds: [],
                 ownSandboxesOnly: false,
@@ -759,6 +761,7 @@ async function run() {
     await until(() => requests.length === 2);
     const expected = {
       access: mode === "user-narrow" ? "read" : "write",
+      templates: false,
       poolMode: mode === "user-requested" ? "SELECTED" : "ALL_USABLE",
       poolIds: mode === "user-requested" ? ["pool-1"] : [],
       ownSandboxesOnly: mode === "user-requested",

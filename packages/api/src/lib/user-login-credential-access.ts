@@ -98,7 +98,7 @@ export async function mintUserLoginFromApprovedDeviceCode({
     throw new ORPCError("CONFLICT", { message: "Device request has no approved login grant." });
   const grant = parsedGrant.data;
   const userId = row.userId;
-  const scopes = parseServiceScopeSet(userLoginScopes(grant.access));
+  const scopes = parseServiceScopeSet(userLoginScopes(grant.access, grant.templates));
   assertMintableGrant(scopes, {
     resourceMode: "ALL_OWNED",
     poolMode: grant.poolMode,

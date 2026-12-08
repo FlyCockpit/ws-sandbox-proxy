@@ -307,6 +307,7 @@ it.each(["P2034", "40P01", "40001"])(
 
 const grant = {
   access: "read",
+  templates: false,
   poolMode: "ALL_USABLE",
   poolIds: [],
   ownSandboxesOnly: false,
@@ -443,4 +444,37 @@ it("takes the owner and live-session locks before approving a host enrollment", 
   expect(store.events.indexOf("share:session:approver-session")).toBeLessThan(
     store.events.indexOf("lock:deviceCode:code-1"),
   );
+});
+
+it.each([undefined, false])(
+  "unrequested template authoring needs confirmation (%s)",
+  async (confirm) => {
+    await expect(
+      approveLogin(
+        "user-login access:write",
+        { ...grant, access: "write", templates: true },
+        confirm,
+      ),
+    ).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+      data: { code: "user_login.widens_request", widened: ["templates"] },
+    });
+    expect(store.db.$transaction).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ["user-login access:write", true],
+  ["user-login access:write templates", undefined],
+] as const)("stores opted-in authoring with request %s", async (scope, confirm) => {
+  const chosen = { ...grant, access: "write", templates: true };
+  await approveLogin(scope, chosen, confirm);
+  expect(store.state.deviceCode.get("code-1")?.loginGrant).toEqual(chosen);
+});
+
+it("refuses read with template authoring even with widening confirmation", async () => {
+  await expect(
+    approveLogin("user-login", { ...grant, templates: true }, true),
+  ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+  expect(store.db.$transaction).not.toHaveBeenCalled();
 });

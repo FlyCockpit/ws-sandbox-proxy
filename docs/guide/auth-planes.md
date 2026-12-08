@@ -247,9 +247,13 @@ CLI logins of the credential vault, which are tool sign-ins inside sandboxes.)
   accept `templates:read` or `templates:build`); build step output still
   needs `templates:build`. **write** adds `sandboxes:create`, `sandboxes:manage`,
   `sandboxes:destroy`, `commands:execute`, `files:write`, `operations:cancel`,
-  `sandboxes:tunnel` and `sandboxes:connect` (CLI shells). Neither ever holds host access (`hosts:execute`,
-  `hosts:files`), template writes or builds, `webhooks:write` or any
-  `credentials:*` scope.
+  `sandboxes:tunnel` and `sandboxes:connect` (CLI shells). With write access,
+  opt in to **Also create, build and capture templates** to add `templates:write`
+  and `templates:build`, scoped to your account. This is never preselected unless
+  the CLI requested `wssp login --access write --templates`; granting it without
+  a request requires explicit widening confirmation. Read access cannot hold it.
+  Neither access level ever holds host access (`hosts:execute`, `hosts:files`),
+  `webhooks:write` or any `credentials:*` scope.
 - The exchange (`userLogins.exchangeDeviceCode`) mints an ordinary `wssp_sdk_`
   key over all owned resources, marked as a CLI login. It re-checks the
   selected pools and your account's credential policy at that moment, so a pool

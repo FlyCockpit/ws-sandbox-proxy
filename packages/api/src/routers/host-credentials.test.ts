@@ -70,8 +70,9 @@ function deviceCodeRow(overrides: Record<string, unknown> = {}) {
 }
 
 function buildContext(sessionOverride?: Partial<Session["user"]> | null) {
-  if (sessionOverride === null) return { session: null };
+  if (sessionOverride === null) return { session: null, clientIp: undefined };
   return {
+    clientIp: undefined,
     session: {
       user: {
         id: "user-1",
@@ -115,6 +116,8 @@ beforeEach(() => {
     role: "user",
     banned: false,
     banExpires: null,
+    deletionRequestedAt: null,
+    mustChangePassword: false,
     createdAt: new Date("2020-01-01"),
   });
   db.user.findUnique.mockResolvedValue({ emailVerified: true });
@@ -208,7 +211,7 @@ describe("hostCredentialsRouter", () => {
       deviceCodeRow({
         status: "pending",
         scope:
-          "user-login access:write pools:missing,shared-id,build,ambiguous,foreign,id-wins own-only limit:3 expires:90",
+          "user-login access:write templates pools:missing,shared-id,build,ambiguous,foreign,id-wins own-only limit:3 expires:90",
       }),
     );
     const pool = (id: string, slug: string, userId: string, name: string) => ({
@@ -243,6 +246,7 @@ describe("hostCredentialsRouter", () => {
       status: "pending",
       requested: {
         access: "write",
+        templates: true,
         ownSandboxesOnly: true,
         maxLiveSandboxes: 3,
         expiresInDays: 90,
@@ -405,7 +409,7 @@ describe("hostCredentialsRouter", () => {
   it("deviceLoginRequest requires authentication", async () => {
     const client = createRouterClient(hostCredentialsRouter, { context: buildContext(null) });
     await expect(client.deviceLoginRequest({ userCode: "ABCDEFGH" })).rejects.toSatisfy(
-      (error: ORPCError) => error.code === "UNAUTHORIZED",
+      (error: ORPCError<string, unknown>) => error.code === "UNAUTHORIZED",
     );
   });
 
@@ -416,6 +420,8 @@ describe("hostCredentialsRouter", () => {
       role: "user",
       banned: false,
       banExpires: null,
+      deletionRequestedAt: null,
+      mustChangePassword: false,
       createdAt: new Date("2020-01-01"),
     });
     const client = createRouterClient(hostCredentialsRouter, { context: buildContext() });

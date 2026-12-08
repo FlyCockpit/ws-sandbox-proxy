@@ -5,7 +5,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::api::Client;
-use crate::commands::login::{Granted, KeyInfo};
+use crate::commands::login::{Granted, KeyInfo, can_author_templates};
 use crate::output;
 use crate::user_state::{CredentialSource, require_credential};
 
@@ -26,6 +26,8 @@ struct WhoAmI<'a> {
     source: CredentialSource,
     server: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    templates: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     login: Option<Granted<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     key: Option<KeyInfo>,
@@ -43,6 +45,15 @@ pub fn run(args: &Args) -> Result<()> {
         source: credential.source,
         server: &credential.origin,
         login: credential.login.as_ref().map(Granted::of),
+        templates: key
+            .as_ref()
+            .map(|key| can_author_templates(&key.scopes))
+            .or_else(|| {
+                credential
+                    .login
+                    .as_ref()
+                    .map(|login| can_author_templates(&login.scopes))
+            }),
         key,
     };
     if args.json {
@@ -59,6 +70,11 @@ pub fn run(args: &Args) -> Result<()> {
             output::line(format!("server: {}", view.server))?;
             output::line("login: `WSSP_API_KEY` from the environment")?;
         }
+    }
+    if let Some(templates) = view.templates
+        && (view.key.is_some() || view.login.is_none())
+    {
+        output::line(format!("key template authoring: {templates}"))?;
     }
     if let Some(key) = &view.key {
         output::line(format!(

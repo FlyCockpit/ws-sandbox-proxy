@@ -3838,7 +3838,7 @@ fn template_mutation_usage_rejects_missing_exclusive_options_and_invalid_slugs()
 
 #[test]
 fn template_write_scope_hint_is_limited_to_forbidden_scope_and_keeps_json_code() {
-    const HINT: &str = "this login cannot create, build or capture templates (that needs templates:write and templates:build); use an SDK key that holds them through WSSP_SERVER and WSSP_API_KEY (docs/guide/cli.md#ci-and-scripts)";
+    const HINT: &str = "this login cannot create, build or capture templates; log in again with 'wssp login --access write --templates' and tick \"Also create, build and capture templates\" on the approval page (or use an SDK key that holds templates:write and templates:build)";
     for (status, code, has_hint) in [
         (403, "FORBIDDEN", true),
         (403, "insufficient_scope", true),
@@ -4375,4 +4375,138 @@ fn build_logs_follow_exits_for_failed_step_without_an_output_watermark() {
     );
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(out.stdout, b"failed\n");
+}
+
+#[test]
+fn login_templates_requires_explicit_write_access_before_network() {
+    for flags in [vec!["--templates"], vec!["--access", "read", "--templates"]] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut args = vec!["login", "--server", "http://127.0.0.1:1"];
+        args.extend(flags);
+        let out = wssp(tmp.path(), &args);
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("--access"));
+        assert!(!login_file(tmp.path()).exists());
+    }
+}
+
+#[test]
+fn login_templates_scope_warning_and_whoami_follow_the_granted_scopes() {
+    for template_scopes in [
+        vec![],
+        vec!["templates:write"],
+        vec!["templates:build"],
+        vec!["templates:write", "templates:build"],
+    ] {
+        let granted = template_scopes.len() == 2;
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = sdk_key('T');
+        let mut scopes = vec!["sandboxes:read", "sandboxes:create"];
+        scopes.extend(template_scopes);
+        let server = Server::new(move |i, request| match i {
+            0 => {
+                assert_eq!(request.json()["scope"], "user-login access:write templates");
+                reply(200, issued(600, 1))
+            }
+            1 => {
+                let mut response = minted(&secret);
+                response["json"]["scopes"] = json!(scopes);
+                reply(200, response)
+            }
+            _ => {
+                assert!(request.is("GET", "/v1/key"));
+                let mut response = key_info();
+                response["scopes"] = json!(scopes);
+                reply(200, response)
+            }
+        });
+        let out = wssp(
+            tmp.path(),
+            &[
+                "login",
+                "--server",
+                &server.url,
+                "--access",
+                "write",
+                "--templates",
+                "--json",
+            ],
+        );
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let lines: Vec<Value> = text(&out.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["requested"], "user-login access:write templates");
+        assert_eq!(lines[1]["templates"], granted);
+        assert_eq!(
+            lines[1]["warnings"]
+                .to_string()
+                .contains("you asked for templates; the approval did not grant them"),
+            !granted
+        );
+        for flags in [
+            vec!["whoami", "--offline", "--json"],
+            vec!["whoami", "--json"],
+        ] {
+            let out = wssp(tmp.path(), &flags);
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(body["templates"], granted);
+            assert_eq!(body["login"]["templates"], granted);
+        }
+        let out = wssp(tmp.path(), &["whoami"]);
+        assert!(out.status.success());
+        assert!(text(&out.stdout).contains(&format!("key template authoring: {granted}")));
+    }
+}
+
+#[test]
+fn login_templates_falls_back_on_an_old_server_and_warns_about_missing_authoring() {
+    let tmp = tempfile::tempdir().unwrap();
+    let secret = sdk_key('T');
+    let server = Server::new(move |i, request| match i {
+        0 => {
+            assert_eq!(request.json()["scope"], "user-login access:write templates");
+            reply(400, json!({"error":"invalid_scope"}))
+        }
+        1 => {
+            assert_eq!(request.json()["scope"], "user-login");
+            reply(200, issued(600, 1))
+        }
+        2 => reply(200, minted(&secret)),
+        _ => panic!("unexpected request"),
+    });
+    let out = wssp(
+        tmp.path(),
+        &[
+            "login",
+            "--server",
+            &server.url,
+            "--access",
+            "write",
+            "--templates",
+            "--json",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let lines: Vec<Value> = text(&out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let warnings = lines[1]["warnings"].to_string();
+    assert!(warnings.contains("this server does not accept login requests"));
+    assert!(warnings.contains("you asked for templates; the approval did not grant them"));
+}
+
+#[test]
+fn whoami_offline_with_environment_credentials_does_not_guess_template_authority() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = command(tmp.path(), &["whoami", "--offline", "--json"]);
+    cmd.env("WSSP_SERVER", "http://127.0.0.1:1");
+    cmd.env("WSSP_API_KEY", sdk_key('T'));
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(body.get("templates").is_none());
 }

@@ -2,6 +2,12 @@
 
 All notable changes will be documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- `wssp login --access write --templates` requests owner-scoped template creation, builds and capture. The approval page offers a write-only opt-in, unchecked unless requested, adding `templates:write` and `templates:build`.
+
 ## 1.3.0 - 2026-12-08
 
 ### Upgrade notes
