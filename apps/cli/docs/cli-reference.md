@@ -192,7 +192,7 @@ wssp sandbox exec [OPTIONS] <ID> -- <ARGV>...
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or name | required |
 | `--timeout <DUR>` | Command timeout, e.g. `90s` or `10m` (at most 30m; default 2m) |  |
 | `--cwd <P>` | Working directory in the guest (absolute) |  |
 | `--env <K=V>` | Environment variable `KEY=VALUE` for the command (repeatable) |  |
@@ -325,7 +325,7 @@ wssp sandbox files ls [OPTIONS] <ID> <PATH>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or name | required |
 | `<PATH>` | Absolute guest directory path | required |
 | `--depth <N>` | Levels to list below the directory, 1–8 |  |
 | `--limit <N>` | Page size, 1–100 (default 100) |  |
@@ -342,7 +342,7 @@ wssp sandbox files stat [OPTIONS] <ID> <PATH>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or name | required |
 | `<PATH>` | Absolute guest path | required |
 | `--json` | Emit JSON instead of human-readable text |  |
 
@@ -356,7 +356,7 @@ wssp sandbox files read [OPTIONS] <ID> <PATH>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or name | required |
 | `<PATH>` | Absolute guest file path | required |
 | `-o`, `--output <FILE>` | Write the bytes to this local file instead of stdout |  |
 | `--json` | With `--output`: print `{path, bytes, sha256}` as JSON |  |
@@ -371,7 +371,7 @@ wssp sandbox files write [OPTIONS] --from <FILE|-> <ID> <PATH>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or name | required |
 | `<PATH>` | Absolute guest file path | required |
 | `--from <FILE|->` | Local file to upload, or `-` for stdin | required |
 | `--json` | Emit JSON instead of human-readable text |  |
@@ -386,7 +386,7 @@ wssp sandbox files mkdir [OPTIONS] <ID> <PATH>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or name | required |
 | `<PATH>` | Absolute guest path | required |
 | `--json` | Emit JSON instead of human-readable text |  |
 
@@ -400,7 +400,7 @@ wssp sandbox files mv [OPTIONS] <ID> <PATH> <DEST>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or name | required |
 | `<PATH>` | Absolute guest source path | required |
 | `<DEST>` | Absolute guest destination path | required |
 | `--json` | Emit JSON instead of human-readable text |  |
@@ -415,7 +415,7 @@ wssp sandbox files rm [OPTIONS] <ID> <PATH>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or name | required |
 | `<PATH>` | Absolute guest path | required |
 | `-r`, `--recursive` | Remove a directory and everything in it |  |
 | `--json` | Emit JSON instead of human-readable text |  |

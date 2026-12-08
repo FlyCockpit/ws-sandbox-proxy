@@ -17,6 +17,9 @@
 //! Optional env: `WSSP_INCUS_IMAGE` (default local alias `wssp-base`),
 //! `WSSP_INCUS_BINARY`, `WSSP_INCUS_PROJECT` (ignored; default project is used
 //! for the lifecycle suite so we do not trash a configured host project).
+//! Uses the installed host guard at `/run/wssp-guard/guard.sock`.
+//! `WSSP_SURFACE_GUARD_SOCKET` overrides that socket for qualification shims
+//! only, alongside `WSSP_INCUS_BINARY`; retirement still requires a guard reply.
 
 fn main() {
     std::process::exit(run());
@@ -51,10 +54,12 @@ mod linux {
     #[cfg(test)]
     use std::process::Command;
     use std::process::Output;
+    use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
 
     use sandbox_protocol::{OperationState, SandboxErrorCode, SandboxLifecycleState};
+    use sandbox_runtime::guard::{client::SocketGuardProbe, probe::GuardProbe};
     use sandbox_runtime::{
         BoundInstance, CreateSandboxRequest, ForkSandboxRequest, GuestIdentity, GuestPathKind,
         IncusClient, IncusConfig, IncusKvmRuntime, KillSandboxRequest, ListDirRequest,
@@ -255,6 +260,7 @@ mod linux {
 
     struct Harness {
         binary: String,
+        guard_probe: Arc<dyn GuardProbe>,
         image: String,
         run_id: String,
         prefix: String,
@@ -371,7 +377,11 @@ mod linux {
             let binary = std::env::var("WSSP_INCUS_BINARY").unwrap_or_else(|_| "incus".to_string());
             let image =
                 std::env::var("WSSP_INCUS_IMAGE").unwrap_or_else(|_| IMAGE_DEFAULT.to_string());
-            Self::with(binary, image, run_id)
+            let mut h = Self::with(binary, image, run_id);
+            if let Some(socket) = std::env::var_os("WSSP_SURFACE_GUARD_SOCKET") {
+                h.guard_probe = Arc::new(SocketGuardProbe::new(socket));
+            }
+            h
         }
 
         fn with(binary: String, image: String, run_id: String) -> Self {
@@ -385,6 +395,7 @@ mod linux {
             ));
             Self {
                 binary,
+                guard_probe: Arc::new(SocketGuardProbe::default()),
                 image,
                 prefix: format!("wssp-sbx-s{run_id}"),
                 probe_project: format!("{PROJECT_PROBE_PREFIX}-{run_id}"),
@@ -405,6 +416,7 @@ mod linux {
             })
             .map_err(|err| err.to_string())?;
             runtime.set_host_state_dir(self.state_dir.clone());
+            runtime.set_guard_probe(self.guard_probe.clone());
             if project != "default" {
                 // The ephemeral-project probe path is not yet operator-qualified.
                 // See docs/operations/host-isolation-qualification.md. Explicit
@@ -513,7 +525,9 @@ mod linux {
         }
 
         fn client(&self, project: &str) -> IncusClient {
-            IncusClient::new(self.binary.clone(), project.to_string())
+            let mut client = IncusClient::new(self.binary.clone(), project.to_string());
+            client.set_guard_probe(self.guard_probe.clone());
+            client
         }
 
         fn raw(&self, project: Option<&str>, args: &[&str]) -> Result<Output, String> {
@@ -3121,6 +3135,7 @@ exit 0
                 IMAGE_DEFAULT.to_string(),
                 RUN.to_string(),
             );
+            h.guard_probe = Arc::new(sandbox_runtime::guard::probe::FakeGuardProbe::healthy());
             // Isolate the harness state dir per test: it defaults to a
             // pid-keyed temp path, which parallel tests in one process would
             // share (one test's successful cleanup would remove another's

@@ -5323,12 +5323,17 @@ fn post_issue_inventory_never_mints_terminal_failed_for_mutations() {
 
 #[test]
 fn lifecycle_post_attempt_query_errors_are_unknown() {
-    let client = client_for("lifecycle_post_query_denied");
+    let (client, log) = client_for_with_log("lifecycle_post_query_denied");
     // C37: start is fenced on verified network enforcement; apply first so
     // the start reaches the post-issue observation this test exercises.
     client
         .apply_sandbox_network(&super::network::test_plan("sbx-1"))
         .expect("apply");
+    // The running instance already carries the nesting mask, so the start is
+    // not refused before issue for a missing virtualization policy.
+    if let Some((key, value)) = client.nesting_off_config() {
+        fs::write(log.parent().unwrap().join("config").join(key), value).unwrap();
+    }
     for err in [
         bound_call!(
             client,

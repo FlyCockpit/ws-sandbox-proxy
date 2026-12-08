@@ -9,10 +9,89 @@ mod support {
     pub mod managed_child;
 }
 use std::fs;
+use std::os::unix::net::UnixListener;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use sandbox_runtime::guard::protocol::{self, ErrorCode, Reply, Request};
 use support::managed_child::ManagedChild;
 
 const RUN: &str = "b2c3d4e5f6a1";
+
+/// The spawned qualification binary uses its real socket client, while this
+/// stand-in acknowledges only retirement of the shim's owned, detached bridge.
+struct GuardShim {
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GuardShim {
+    fn new(dir: &std::path::Path, run: &str) -> Self {
+        let listener = UnixListener::bind(dir.join("guard.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let dir = dir.to_path_buf();
+        let (network, _) = sandbox_runtime::sandbox_network_names(&format!("s{run}-a"));
+        let worker = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Acquire) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(err) => panic!("guard accept: {err}"),
+                };
+                let body = protocol::read_frame(
+                    &mut stream,
+                    protocol::MAX_FRAME_BYTES,
+                    Instant::now() + protocol::REQUEST_TIMEOUT,
+                )
+                .unwrap();
+                let Request::RetireBridge { bridge, .. } = protocol::decode_request(&body).unwrap()
+                else {
+                    panic!("cleanup must only ask the guard to retire a bridge");
+                };
+                assert_eq!(bridge, network);
+                assert!(
+                    !dir.join("vm-a").exists(),
+                    "VM deletion precedes retirement"
+                );
+                assert!(dir.join(format!("net-{bridge}")).exists());
+                let reply = if dir.join("fail-guard-retire").exists() {
+                    Reply::error(ErrorCode::Internal, "injected retirement failure")
+                } else {
+                    Reply::BridgeRetired {}
+                };
+                stream
+                    .set_write_timeout(Some(protocol::REQUEST_TIMEOUT))
+                    .unwrap();
+                protocol::write_frame(&mut stream, &serde_json::to_vec(&reply).unwrap()).unwrap();
+            }
+        });
+        Self {
+            stop,
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for GuardShim {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let joined = self.worker.take().map(std::thread::JoinHandle::join);
+        // Report a guard-side assertion failure, but never panic again while
+        // the test is already unwinding (that would abort the test binary).
+        if !std::thread::panicking()
+            && let Some(Err(panic)) = joined
+        {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
 
 /// Installs an executable without this process ever holding a writable
 /// descriptor to it: a concurrent test thread's fork would inherit one written
@@ -107,6 +186,7 @@ fn run_cleanup_for(
     Command::new(env!("CARGO_BIN_EXE_incus-surface"))
         .args(["cleanup", run])
         .env("WSSP_INCUS_BINARY", shim)
+        .env("WSSP_SURFACE_GUARD_SOCKET", dir.join("guard.sock"))
         .env("WSSP_SURFACE_ROOT", dir.join("surfroot"))
         .current_dir(dir)
         .output()
@@ -118,6 +198,7 @@ fn cleanup_command_reports_failure_and_never_claims_cleaned() {
     let dir = std::env::temp_dir().join(format!("surface-cleanup-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let shim = shim(&dir, RUN);
+    let guard = GuardShim::new(&dir, RUN);
     // An owned bridge+ACL for this run in the default project.
     let (network, acl) = sandbox_runtime::sandbox_network_names(&format!("s{RUN}-a"));
     for name in [&network, &acl] {
@@ -147,6 +228,19 @@ fn cleanup_command_reports_failure_and_never_claims_cleaned() {
     let canonical = dir.join("surfroot").join(format!("state-{RUN}"));
     assert!(canonical.exists(), "the canonical state dir is retained");
     fs::remove_file(dir.join("fail-net-delete")).unwrap();
+
+    // A guard refusal must preserve both network resources and the journal,
+    // even when Incus itself would now accept the deletion.
+    fs::write(dir.join("fail-guard-retire"), "").unwrap();
+    let out = run_cleanup(&dir, &shim);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("cleaned"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("injected retirement failure"));
+    for name in [&network, &acl] {
+        assert!(dir.join(format!("net-{name}")).exists());
+    }
+    assert!(canonical.join("network-cleanups").exists());
+    fs::remove_file(dir.join("fail-guard-retire")).unwrap();
 
     // VM deletion failure: the command fails even though network teardown
     // can succeed (the stopped VM may not reference the managed bridge).
@@ -235,6 +329,7 @@ fn cleanup_command_reports_failure_and_never_claims_cleaned() {
         !canonical.exists(),
         "a successful cleanup removes the canonical state dir"
     );
+    drop(guard);
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -307,6 +402,7 @@ fn concurrent_cleanup_of_the_same_run_id_is_refused() {
     let dir = std::env::temp_dir().join(format!("incus-surface-it2-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let shim = shim(&dir, RUN2);
+    let guard = GuardShim::new(&dir, RUN2);
     // Give the first claimant real work and make it slow.
     let (network, acl) = sandbox_runtime::sandbox_network_names(&format!("s{RUN2}-a"));
     for name in [&network, &acl] {
@@ -326,6 +422,7 @@ fn concurrent_cleanup_of_the_same_run_id_is_refused() {
         Command::new(env!("CARGO_BIN_EXE_incus-surface"))
             .args(["cleanup", RUN2])
             .env("WSSP_INCUS_BINARY", &shim)
+            .env("WSSP_SURFACE_GUARD_SOCKET", dir.join("guard.sock"))
             .env("WSSP_SURFACE_ROOT", dir.join("surfroot"))
             .current_dir(&dir)
             .stdout(std::process::Stdio::null())
@@ -362,5 +459,6 @@ fn concurrent_cleanup_of_the_same_run_id_is_refused() {
         Some(0),
         "the first cleanup completes unharmed"
     );
+    drop(guard);
     fs::remove_dir_all(&dir).unwrap();
 }

@@ -1196,6 +1196,12 @@ impl IncusClient {
         self.state_dir = Some(dir.into());
     }
 
+    /// Install the guard used for start attestation and bridge retirement.
+    /// Standalone clients otherwise fail closed with no guard configured.
+    pub fn set_guard_probe(&mut self, probe: std::sync::Arc<dyn crate::guard::probe::GuardProbe>) {
+        self.guard_probe = probe;
+    }
+
     /// Resolve an egress grant domain: test override when present, else the
     /// bounded, cancellation-aware system resolver.
     /// `wait` clamps this lookup to the remaining compilation budget.
@@ -2288,11 +2294,12 @@ impl IncusClient {
                     && let Some((key, value)) = self.nesting_off_config()
                 {
                     if !bound.is_stopped() {
-                        return Err(RuntimeError::new(
+                        // Nothing has been issued yet: the start is refused
+                        // before issue, like every other preparation check.
+                        return Err(crate::before_issue::not_issued(RuntimeError::new(
                             SandboxErrorCode::StateConflict,
                             "stop the instance before applying its virtualization policy",
-                        )
-                        .into());
+                        )));
                     }
                     self.config_set(bound, key, value)?;
                     if !pre::launch_config(&before, self, name, vm_size)? {
