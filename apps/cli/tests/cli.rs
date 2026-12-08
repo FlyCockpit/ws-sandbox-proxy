@@ -301,6 +301,58 @@ fn config_show_fake_reports_effective_capacity_without_new_arguments() {
     assert!(std::str::from_utf8(&output).unwrap().contains("4096"));
 }
 
+/// An Incus outside the tested series is a warning on stderr plus a read-only
+/// comment, never a failure; a tested one is quiet.
+#[cfg(target_os = "linux")]
+#[test]
+fn config_show_warns_on_an_untested_incus_version() {
+    use std::os::unix::fs::PermissionsExt;
+    let tested = &sandbox_protocol::incus_tested_series()[0];
+    for (version, untested) in [("999.0", true), (tested.as_str(), false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("incus");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = query ] && [ \"$3\" = /1.0 ] || exit 1\nprintf '%s\\n' '{{\"type\":\"sync\",\"status_code\":200,\"error_code\":0,\"metadata\":{{\"environment\":{{\"server_version\":\"{version}\"}}}}}}'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = cli(dir.path())
+            .env_remove("WSSP_RUNTIME")
+            .env("WSSP_INCUS_BINARY", &shim)
+            .args(["host", "config", "show"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let _: toml::Value = toml::from_str(&stdout).unwrap();
+        assert_eq!(
+            stderr.contains(&format!("warning: incus {version} is not a version")),
+            untested,
+            "{stderr}"
+        );
+        assert_eq!(stdout.contains("NOT TESTED"), untested, "{stdout}");
+        assert!(stdout.contains(&format!("# incus_version = {version}")));
+        let mut json = cli(dir.path());
+        json.env_remove("WSSP_RUNTIME")
+            .env("WSSP_INCUS_BINARY", &shim)
+            .args(["host", "config", "show", "--json"]);
+        let value = json_stdout(json);
+        assert_eq!(value["incus"]["version"], version);
+        assert_eq!(value["incus"]["tested"], !untested);
+        assert!(
+            value["incus"]["docs"]
+                .as_str()
+                .unwrap()
+                .ends_with("#tested-incus-versions")
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn config_show_daemon_totals_and_overrides_match_the_shared_resolver() {

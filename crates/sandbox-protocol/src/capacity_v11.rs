@@ -606,7 +606,7 @@ impl TryFrom<serde_json::Value> for DaemonCapabilitiesV11 {
         })
     }
 }
-fn optional_daemon_version<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn optional_daemon_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
@@ -622,6 +622,13 @@ pub struct DaemonHelloV11 {
         deserialize_with = "optional_daemon_version"
     )]
     pub version: Option<String>,
+    /// Display-only Incus server version (`crate::valid_incus_version`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_daemon_version"
+    )]
+    pub incus_version: Option<String>,
     pub capabilities: DaemonCapabilitiesV11,
 }
 checked!(HostHelloV11, RawHostHelloV11, {
@@ -637,7 +644,7 @@ checked!(HostHelloV11, RawHostHelloV11, {
     update: Option<crate::HelloUpdate>,
     // WP7: a reconnect while quiescing; only with the `quiesce` capability.
     quiescing: bool,
-}, v, v.update.as_ref().is_none_or(crate::HelloUpdate::is_valid) && (!v.quiescing || v.daemon.capabilities.quiesce) && v.r#type == "hello" && !v.id.is_empty() && v.id.chars().count() <= 128 && v.supported_protocol_versions.len() == 1 && v.daemon.host_id == v.inventory.host_id && v.daemon.label.chars().count() <= 256 && v.daemon.version.as_ref().is_none_or(|v| v.chars().count() <= 128) && vm_size_limits().is_ok_and(|l| v.storage_pools.len() <= l.storage_pool_max) && unique_pools(v.storage_pools.iter().map(|p| (p.name.as_str(), p.marker.as_str()))));
+}, v, v.update.as_ref().is_none_or(crate::HelloUpdate::is_valid) && (!v.quiescing || v.daemon.capabilities.quiesce) && v.r#type == "hello" && !v.id.is_empty() && v.id.chars().count() <= 128 && v.supported_protocol_versions.len() == 1 && v.daemon.host_id == v.inventory.host_id && v.daemon.label.chars().count() <= 256 && v.daemon.version.as_ref().is_none_or(|v| v.chars().count() <= 128) && v.daemon.incus_version.as_deref().is_none_or(crate::valid_incus_version) && vm_size_limits().is_ok_and(|l| v.storage_pools.len() <= l.storage_pool_max) && unique_pools(v.storage_pools.iter().map(|p| (p.name.as_str(), p.marker.as_str()))));
 
 fn is_zero_agent_policy_revision(value: &u64) -> bool {
     *value == 0
@@ -692,6 +699,40 @@ mod tests {
         let mut revision = VmSizeV11::defaults().unwrap();
         revision.disk_gi_b = 0;
         assert!(overrides.resolve(revision).is_err());
+    }
+    #[test]
+    fn hello_incus_version_is_optional_bounded_display_metadata() {
+        let mut hello: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/control_hello_daemon.json")).unwrap();
+        hello["daemon"]["incusVersion"] = "7.7".into();
+        let parsed = serde_json::from_value::<HostHelloV11>(hello.clone()).unwrap();
+        assert_eq!(parsed.daemon.incus_version.as_deref(), Some("7.7"));
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["daemon"]["incusVersion"],
+            "7.7"
+        );
+        let message = crate::parse_daemon_control_for_version(&hello.to_string(), "1.0").unwrap();
+        let crate::DaemonControlMessage::Hello { daemon, .. } = &message else {
+            panic!("not a hello");
+        };
+        assert_eq!(daemon.incus_version.as_deref(), Some("7.7"));
+        for bad in [
+            serde_json::json!(""),
+            serde_json::json!("7.6 beta"),
+            serde_json::json!("9".repeat(33)),
+            serde_json::json!(null),
+            serde_json::json!(7),
+        ] {
+            hello["daemon"]["incusVersion"] = bad.clone();
+            assert!(
+                serde_json::from_value::<HostHelloV11>(hello.clone()).is_err(),
+                "{bad}"
+            );
+            assert!(
+                crate::parse_daemon_control_for_version(&hello.to_string(), "1.0").is_err(),
+                "{bad}"
+            );
+        }
     }
     #[test]
     fn capacity_v11_fixture_is_active() {

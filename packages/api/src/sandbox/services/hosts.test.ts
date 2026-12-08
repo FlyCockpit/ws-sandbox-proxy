@@ -1,3 +1,4 @@
+import { INCUS_TESTED_SERIES } from "@wssp/sandbox-contracts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@wssp/db", async () => {
@@ -289,4 +290,28 @@ it("omits the update badge when the cached release lacks an artifact for the hos
   expect(listed.items[0]?.update).toMatchObject({ badge: null, availableVersion: null });
   const detail = await getHost({ kind: "session", ownerId: "owner" }, { id: "h" });
   expect(detail.update).toMatchObject({ badge: null, availableVersion: null });
+});
+
+it.each([
+  [null, null],
+  ["999.0", false],
+  ["7.6-rc1", false],
+  [INCUS_TESTED_SERIES[0]!, true],
+  [`${INCUS_TESTED_SERIES[0]!}.3`, true],
+] as const)("projects Incus %j as tested=%j (a warning, never a gate)", async (version, tested) => {
+  db.sandboxHost.findMany.mockResolvedValue([
+    {
+      id: "h",
+      userId: "owner",
+      StoragePools: [],
+      Updates: [],
+      createdAt: new Date(),
+      daemonIncusVersion: version,
+    },
+  ] as never);
+  const result = await listHosts({ kind: "session", ownerId: "owner" }, { limit: 10 });
+  expect(result.items[0]).toMatchObject({
+    daemonIncusVersion: version,
+    incusVersionTested: tested,
+  });
 });

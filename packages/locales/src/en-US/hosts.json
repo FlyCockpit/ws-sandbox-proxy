@@ -102,12 +102,15 @@
     "label": "Daemon",
     "notReported": "Not reported yet",
     "version": "Version {{version}}",
+    "incusVersion": "Incus {{version}}",
     "runtime": {
       "FAKE": "Fake runtime (no VMs)",
       "INCUS_KVM": "Incus KVM",
       "UNSUPPORTED": "Unsupported runtime"
     },
-    "unsupportedHint": "This daemon cannot run sandboxes on this machine."
+    "unsupportedHint": "This daemon cannot run sandboxes on this machine.",
+    "incusUntested": "Incus {{version}} has not been tested with this wssp release (tested: {{tested}}). Sandboxes may still work. Hold the Incus package on your hosts and upgrade one host first.",
+    "incusUntestedLink": "Tested Incus versions"
   },
   "egress": {
     "badge": "No egress enforcement",

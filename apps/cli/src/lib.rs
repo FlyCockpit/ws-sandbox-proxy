@@ -22,6 +22,7 @@ pub mod guard_report;
 #[doc(hidden)]
 pub mod host_process;
 pub mod host_role;
+pub mod incus_version;
 pub mod logging;
 pub mod output;
 pub mod paths;

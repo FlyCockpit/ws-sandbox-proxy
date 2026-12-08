@@ -3,6 +3,7 @@ import { credentialCapabilitiesV11Schema } from "./credential-wire";
 import { egressCapabilitiesV11Schema } from "./egress-wire";
 import { helloUpdateSchema } from "./host-update";
 import { imageAdmissionV11Schema, imageCapabilitiesV11Schema } from "./image-wire";
+import { INCUS_VERSION_MAX_LENGTH, INCUS_VERSION_PATTERN } from "./incus-versions";
 import { LEASE_FINITE_MAX_MS, LEASE_LIMIT_MIN_MS } from "./lease-limits";
 import { tunnelCapabilityV11Schema } from "./tunnel-wire";
 import limits from "./vm-size-limits.json";
@@ -389,6 +390,13 @@ export const hostHelloV11Schema = z
       hostId: z.string().min(1).max(128),
       label: z.string().max(256),
       version: z.string().max(128).optional(),
+      /** The node's Incus server version (display only; see incus-versions.ts). */
+      incusVersion: z
+        .string()
+        .min(1)
+        .max(INCUS_VERSION_MAX_LENGTH)
+        .regex(INCUS_VERSION_PATTERN)
+        .optional(),
       capabilities: daemonCapabilitiesV11Schema,
     }),
     inventory: hostInventoryV11Schema,

@@ -122,11 +122,11 @@ pub(super) fn server_egress_support(metadata: &serde_json::Value) -> EgressSuppo
 
 /// Daemon-reported version text, bounded and reduced to version characters
 /// before it reaches operator copy.
-fn display_version(version: &str) -> String {
+pub(super) fn display_version(version: &str) -> String {
     version
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '~'))
-        .take(32)
+        .take(sandbox_protocol::INCUS_VERSION_MAX_LEN)
         .collect()
 }
 
@@ -687,10 +687,15 @@ impl IncusClient {
 
     /// The daemon's typed egress verdict (one `incus query /1.0`).
     pub(crate) fn egress_support(&self) -> Result<EgressSupport, RuntimeError> {
-        let metadata = self.query_raw(&with_query_params(
-            "/1.0",
-            &[("project", self.project.as_str())],
-        ))?;
+        // The same body carries the release the relay hello reports; a failed
+        // read forgets it rather than report a version from before an upgrade.
+        let metadata = self
+            .query_raw(&with_query_params(
+                "/1.0",
+                &[("project", self.project.as_str())],
+            ))
+            .inspect_err(|_| self.record_server_version(&serde_json::Value::Null))?;
+        self.record_server_version(&metadata);
         Ok(server_egress_support(&metadata))
     }
 
@@ -4597,6 +4602,19 @@ mod host_readiness_tests {
             super::acl_etag(&empty).is_err(),
             "unreadable state fails closed"
         );
+    }
+
+    /// A failed capability read forgets the recorded version, so a hello
+    /// after an Incus upgrade never reports the release from before it.
+    #[test]
+    fn failed_capability_read_forgets_the_recorded_incus_version() {
+        let client = IncusClient::new("/nonexistent/wssp-test-incus", "default");
+        client.record_server_version(&daemon(Some("7.6"), true));
+        assert_eq!(client.cached_server_version().as_deref(), Some("7.6"));
+        let clone = client.clone();
+        assert!(client.egress_support().is_err());
+        assert_eq!(client.cached_server_version(), None);
+        assert_eq!(clone.cached_server_version(), None, "shared by clones");
     }
 
     fn daemon(version: Option<&str>, acl: bool) -> serde_json::Value {

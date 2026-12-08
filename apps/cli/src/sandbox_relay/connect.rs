@@ -2458,6 +2458,15 @@ fn relay_session_loop(
     if !egress_policy {
         warn_egress_unavailable(runtime.as_ref());
     }
+    // Display metadata from the capability query above (no extra Incus
+    // call): an untested Incus is a warning, never a refusal.
+    let incus_version = runtime.incus_version();
+    if let Some(warning) = incus_version
+        .as_deref()
+        .and_then(crate::incus_version::untested_warning)
+    {
+        tracing::warn!("{warning}");
+    }
     // B12: advertised only on the runtime's own word; refusals are reported
     // only on a session that advertised it.
     let egress_refused_hints = runtime.refused_dns_hints_capability();
@@ -2483,10 +2492,11 @@ fn relay_session_loop(
         id: "hello-1".to_string(),
         protocol_version: SANDBOX_RELAY_PROTOCOL_VERSION.to_string(),
         supported_protocol_versions: vec![SANDBOX_RELAY_PROTOCOL_VERSION.to_owned()],
-        daemon: DaemonHello {
+        daemon: Box::new(DaemonHello {
             host_id: options.host_id.clone(),
             label: options.label.clone(),
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            incus_version,
             capabilities: DaemonCapabilities {
                 host_terminal: local_policy.enabled
                     && matches!(protocol_runtime, sandbox_protocol::RuntimeKind::IncusKvm),
@@ -2525,7 +2535,7 @@ fn relay_session_loop(
                 ),
                 ..daemon_capabilities(protocol_runtime.clone(), egress_policy)
             },
-        },
+        }),
         inventory: HostInventorySnapshot {
             host_id: options.host_id.clone(),
             // WP2: a latched journal is reported, so placement skips the host.

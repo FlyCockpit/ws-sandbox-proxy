@@ -14,6 +14,7 @@ export * from "./guest-path";
 export * from "./host-update";
 export * from "./hosts";
 export * from "./image-wire";
+export * from "./incus-versions";
 export * from "./ip";
 export * from "./keys";
 export * from "./lease-limits";

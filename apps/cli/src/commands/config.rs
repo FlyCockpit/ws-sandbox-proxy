@@ -517,6 +517,10 @@ pub fn run(args: &Args) -> Result<()> {
             )?;
             let pools = crate::storage_capacity::inspect(&config);
             let guard = crate::guard_report::GuardReport::local();
+            let incus = crate::incus_version::IncusReport::local(kind);
+            if let Some(warning) = incus.warning() {
+                output::warning(warning)?;
+            }
             if args.json {
                 output::json(&ConfigJson {
                     remote_updates: config.remote_updates,
@@ -556,6 +560,7 @@ pub fn run(args: &Args) -> Result<()> {
                     egress_block_external_dns: config.egress_block_external_dns,
                     egress_dns_upstreams: &config.egress_dns_upstreams,
                     guard: &guard,
+                    incus: &incus,
                 })?;
             } else {
                 output::text(toml::to_string_pretty(&config)?)?;
@@ -576,6 +581,8 @@ pub fn run(args: &Args) -> Result<()> {
                 }
                 // Effective egress values (defaults are not written to the
                 // file) and the guard's per-source state, never contents.
+                output::line("# incus (read-only)")?;
+                output::line(incus.comment())?;
                 output::line("# egress (read-only, effective)")?;
                 output::line(format!(
                     "# allow_open_egress_for_others = {}",
@@ -786,6 +793,8 @@ struct ConfigJson<'a> {
     egress_block_external_dns: bool,
     egress_dns_upstreams: &'a [std::net::Ipv4Addr],
     guard: &'a crate::guard_report::GuardReport,
+    /// The local Incus version against the tested series (warning only).
+    incus: &'a crate::incus_version::IncusReport,
 }
 
 fn set_bool(json: bool, key: &'static str, on: bool, what: &str) -> Result<()> {

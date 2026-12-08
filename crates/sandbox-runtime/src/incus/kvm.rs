@@ -520,6 +520,11 @@ impl SandboxRuntime for IncusKvmRuntime {
         self.client.egress_enforcement_capability()
     }
 
+    fn incus_version(&self) -> Option<String> {
+        // No Incus call: the egress capability query already read `/1.0`.
+        self.client.cached_server_version()
+    }
+
     fn egress_open_capability(
         &self,
         settings: &crate::egress::EgressSettings,

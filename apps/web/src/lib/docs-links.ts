@@ -15,6 +15,7 @@ export const DOC_PAGES = {
   hostsQuickStart: "guide/hosts.md#quick-start-your-first-host",
   hostsUpdates: "guide/hosts.md#dashboard-updates",
   hostsService: "guide/hosts.md#run-as-a-service",
+  hostsIncusVersions: "guide/hosts.md#tested-incus-versions",
   guide: "guide/README.md",
   sdkKeys: "guide/auth-planes.md#sdk-plane",
   cli: "guide/cli.md#install",

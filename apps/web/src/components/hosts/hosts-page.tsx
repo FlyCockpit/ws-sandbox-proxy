@@ -1,7 +1,7 @@
 import { useForm } from "@tanstack/react-form";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { VM_SIZE_LIMITS } from "@wssp/api/sandbox/contracts";
+import { INCUS_TESTED_SERIES, VM_SIZE_LIMITS } from "@wssp/api/sandbox/contracts";
 import { env } from "@wssp/env/web";
 import {
   AlertDialog,
@@ -57,6 +57,7 @@ import { SkeletonList } from "@/components/skeleton-list";
 import { useHostUpdateOverview } from "@/hooks/use-host-update-overview";
 import { useRerenderAt } from "@/hooks/use-rerender-at";
 import { useStatusClock } from "@/hooks/use-status-clock";
+import { docsUrl } from "@/lib/docs-links";
 import { formatBytes } from "@/lib/format-bytes";
 import { dateTimeTitle } from "@/lib/format-date-time";
 import {
@@ -505,9 +506,29 @@ export function HostCard({
               {host.daemonVersion
                 ? ` · ${t("hosts:daemon.version", { version: host.daemonVersion })}`
                 : ""}
+              {host.daemonIncusVersion
+                ? ` · ${t("hosts:daemon.incusVersion", { version: host.daemonIncusVersion })}`
+                : ""}
             </dd>
           </div>
         </dl>
+        {host.daemonIncusVersion && host.incusVersionTested === false ? (
+          <p
+            className="rounded-lg border border-state-warning/50 bg-state-warning-bg p-3 text-sm"
+            data-host-incus-untested=""
+          >
+            {t("hosts:daemon.incusUntested", {
+              version: host.daemonIncusVersion,
+              tested: INCUS_TESTED_SERIES.join(", "),
+            })}{" "}
+            <a
+              className="inline-flex min-h-11 items-center underline"
+              href={docsUrl(env.VITE_DOCS_URL, "hostsIncusVersions")}
+            >
+              {t("hosts:daemon.incusUntestedLink")}
+            </a>
+          </p>
+        ) : null}
         {host.daemonRuntime === "UNSUPPORTED" ? (
           <p className="text-sm text-destructive">{t("hosts:daemon.unsupportedHint")}</p>
         ) : null}

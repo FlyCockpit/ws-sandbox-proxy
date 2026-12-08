@@ -38,6 +38,11 @@ pub use egress::{
     valid_egress_guard_instance_id, valid_egress_guard_reason,
 };
 mod capabilities;
+mod incus_version;
+pub use incus_version::{
+    INCUS_VERSION_MAX_LEN, incus_tested_series, incus_tested_versions_doc, is_tested_incus_version,
+    valid_incus_version,
+};
 mod channel;
 pub use channel::{
     CHANNEL_ARGV_MAX_BYTES, CHANNEL_ARGV_MAX_ITEMS, CHANNEL_BULK_DATA_MAX_BYTES,

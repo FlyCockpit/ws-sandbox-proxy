@@ -15,8 +15,9 @@ the details; the dashboard's **Settings → Hosts → Add host** shows the same
 steps with copyable commands.
 
 1. **Check the machine** ([requirements](#requirements)): Linux with KVM and
-   Incus 6.14 or newer (tested through Incus 7.7) with the `network_acl`
-   extension. The user that will run the daemon must be an Incus admin.
+   Incus 6.14 or newer with the `network_acl` extension (preferably a
+   [tested series](#tested-incus-versions), with the package held). The user
+   that will run the daemon must be an Incus admin.
 2. **Install `wssp`** ([install](#install)) as that user, from your server:
    `curl --proto '=https' --tlsv1.2 -fsSL --max-time 120 <server-origin>/install.sh | sh`.
 3. **Enroll** ([enroll](#enroll)): `wssp host enroll --slug <name> --server
@@ -312,7 +313,9 @@ sudo apt-get update && sudo apt-get install incus
 ```
 
 Restart the daemon after upgrading Incus; the next connection advertises the
-capability and the badge disappears.
+capability and the badge disappears. Then hold the package
+(`sudo apt-mark hold incus`); see
+[tested Incus versions](#tested-incus-versions).
 
 The rest of the setup:
 
@@ -476,6 +479,67 @@ control plane is loopback (`localhost`, 127.0.0.0/8 or `::1`), refuses to
 start with any other value or server, and logs a `TEST-ONLY OVERRIDE`
 warning at startup. Image fingerprints and bridge names can still collide
 under it.
+
+## Tested Incus versions
+
+Each wssp release lists the Incus release series it was tested on. The list
+lives in one file,
+[`packages/sandbox-contracts/src/incus-versions.json`](../../packages/sandbox-contracts/src/incus-versions.json);
+the server, the dashboard and the `wssp` daemon all read it, and a test keeps
+this table equal to it. A series covers its patch releases (`7.6` covers
+`7.6.2`).
+
+| Incus series | Notes                                      |
+| ------------ | ------------------------------------------ |
+| 7.5          | Reference host qualification (2026-11-01). |
+| 7.6          | Production hosts until 2026-12-05.         |
+| 7.7          | Needs the guard v2 from this release.      |
+
+The minimum is separate and is enforced: Incus 6.14 with `network_acl` (see
+[requirements](#requirements)). A version above that floor but outside this
+list is **not refused**. It is a warning:
+
+- the daemon reports its Incus server version in its hello, and the
+  dashboard's host card shows it next to the daemon version, with a warning
+  and a link here when it is untested;
+- `wssp host config show` prints `# incus_version = 7.8 (NOT TESTED; …)` and
+  a `warning:` line on stderr (`--json`: `incus.version`, `incus.tested`,
+  `incus.testedSeries`, `incus.docs`);
+- `wssp host run` logs the same warning each time it connects.
+
+Sandboxes on an untested Incus may still work, but Incus changes its packet
+path, image handling and API between releases, and the egress guard checks
+the packet path strictly. On 2026-12-05 an unattended upgrade from 7.6 to 7.7
+added an Incus `netdev` filter chain that the guard treated as a bypass, so
+those hosts stopped starting sandboxes until wssp was fixed (guard v2, in this
+release).
+
+**Hold the Incus package and upgrade deliberately.** On Debian and Ubuntu:
+
+```sh
+sudo apt-mark hold incus
+dpkg -l 'incus*' | grep '^ii'   # hold any other installed incus-* package too
+apt-mark showhold
+```
+
+To upgrade later:
+
+1. Check this list (or the CHANGELOG of the wssp release you run) for the
+   new series.
+2. Upgrade **one** host first: drain it (`wssp host drain` or **Drain** in
+   the dashboard) and wait until it shows **Drained** (no live sandboxes;
+   `drain` returns at once and only stops new work, so stop or destroy the
+   sandboxes still running there, or wait for their leases to end). Then
+   `sudo apt-mark unhold incus && sudo apt-get install --only-upgrade incus && sudo apt-mark hold incus`
+   (name every other held `incus-*` package in all three commands too).
+3. Restart the daemon (`systemctl --user restart wssp-host`) so the next
+   hello reports the new version, undrain it (`wssp host undrain`), and
+   create and destroy a test sandbox there. Check that the guard stays healthy
+   (`wssp host guard status`).
+4. Only then upgrade the other hosts the same way.
+
+Unattended upgrades (`unattended-upgrades`, or a Zabbly source in an
+automatic upgrade job) skip held packages.
 
 ## Install
 

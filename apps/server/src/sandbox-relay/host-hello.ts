@@ -92,6 +92,8 @@ export async function commitHostHello(input: {
         // egress capability is an admission gate, refreshed per hello.
         daemonRuntime: DAEMON_RUNTIME[message.daemon.capabilities.runtimeKind],
         daemonVersion: message.daemon.version ?? null,
+        // Display only: the dashboard warns outside the tested series.
+        daemonIncusVersion: message.daemon.incusVersion ?? null,
         // Prior-epoch telemetry is not a report from this new connection.
         policyReconcilerHealth: {},
         egressEnforcement: message.daemon.capabilities.egressPolicy,

@@ -177,3 +177,15 @@ it("accepts an optional, strict, duplicate-free channels hello capability", () =
       false,
     );
 });
+
+it("accepts an optional, bounded incusVersion in the hello daemon block", () => {
+  const withIncus = (incusVersion: unknown) => ({
+    ...helloV11,
+    daemon: { ...helloV11.daemon, incusVersion },
+  });
+  expect(hostHelloV11Schema.parse(withIncus("7.7")).daemon.incusVersion).toBe("7.7");
+  for (const ok of ["6.0.5", "7.6-rc1", "1.2+git~x"])
+    expect(hostHelloV11Schema.safeParse(withIncus(ok)).success, ok).toBe(true);
+  for (const bad of ["", "7.6 beta", "<b>", "9".repeat(33), 7.7, null])
+    expect(hostHelloV11Schema.safeParse(withIncus(bad)).success, JSON.stringify(bad)).toBe(false);
+});

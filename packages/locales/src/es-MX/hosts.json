@@ -16,12 +16,15 @@
     "label": "Daemon",
     "notReported": "Aún no reportado",
     "version": "Versión {{version}}",
+    "incusVersion": "Incus {{version}}",
     "runtime": {
       "FAKE": "Runtime simulado (sin VMs)",
       "INCUS_KVM": "Incus KVM",
       "UNSUPPORTED": "Runtime no compatible"
     },
-    "unsupportedHint": "Este daemon no puede ejecutar sandboxes en esta máquina."
+    "unsupportedHint": "Este daemon no puede ejecutar sandboxes en esta máquina.",
+    "incusUntested": "Incus {{version}} no se ha probado con esta versión de wssp (probadas: {{tested}}). Los sandboxes pueden seguir funcionando. Retén el paquete de Incus en tus hosts y actualiza primero un solo host.",
+    "incusUntestedLink": "Versiones de Incus probadas"
   },
   "delete": {
     "action": "Eliminar",

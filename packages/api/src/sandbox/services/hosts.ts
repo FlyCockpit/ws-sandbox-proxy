@@ -12,6 +12,7 @@ import {
   type HostAgentAccess,
   helloUpdateSchema,
   hostStoragePoolSchema,
+  isTestedIncusVersion,
   policyReconcilerHealthSchema,
   VM_SIZE_LIMITS,
 } from "@wssp/sandbox-contracts";
@@ -168,6 +169,7 @@ const hostSelect = {
   policyReconcilerHealth: true,
   daemonRuntime: true,
   daemonVersion: true,
+  daemonIncusVersion: true,
   createdAt: true,
   updatedAt: true,
 } satisfies Prisma.SandboxHostSelect;
@@ -265,6 +267,9 @@ function hostView(
         age <= HOST_HEARTBEAT_STALE_AFTER_MS,
     },
     retainedRootCount: row.rootCount,
+    // Warning only (never an admission input); null until a daemon reports one.
+    incusVersionTested:
+      row.daemonIncusVersion == null ? null : isTestedIncusVersion(row.daemonIncusVersion),
     // Default-open egress: capability, node-owner consent and guard lease.
     egressOpen: admissionEpoch === connectionEpoch && features.egressOpen === true,
     openEgressForOthers: daemonOpenEgressForOthers,

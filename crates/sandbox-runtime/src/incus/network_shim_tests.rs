@@ -462,6 +462,22 @@ fn capability_reflects_daemon_evidence() {
     }
 }
 
+/// The hello's `incusVersion` comes from the capability query's own `/1.0`
+/// body: reading it makes no further Incus call, so it cannot delay the hello.
+#[test]
+fn incus_version_is_recorded_by_the_capability_query_without_another_call() {
+    for (mode, version) in [("running", "6.14"), ("egress_vulnerable_6_13", "6.13.1")] {
+        let (runtime, log) = runtime_for(mode);
+        assert_eq!(runtime.incus_version(), None, "{mode}: nothing read yet");
+        let _ = runtime
+            .egress_enforcement_capability()
+            .expect("capability query");
+        let calls = log_lines(&log).len();
+        assert_eq!(runtime.incus_version().as_deref(), Some(version), "{mode}");
+        assert_eq!(log_lines(&log).len(), calls, "{mode}: no extra incus call");
+    }
+}
+
 #[test]
 fn unsupported_daemon_fails_create_closed() {
     for mode in [

@@ -231,6 +231,9 @@ model SandboxHost {
   /// never an admission input). The owner-set `label` is not overwritten.
   daemonRuntime               NodeDaemonRuntime?
   daemonVersion               String?
+  /// The node's Incus server version from the last full hello (display only;
+  /// the dashboard warns outside the tested series, never refuses).
+  daemonIncusVersion          String?
   /// Bounded host-reported reconciler observations with server reportedAt.
   /// Display-only: never admission, lifecycle or packet-isolation authority.
   policyReconcilerHealth      Json?

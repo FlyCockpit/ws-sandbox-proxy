@@ -18,6 +18,11 @@ describe("docs links", () => {
     );
   });
 
+  it("links the same tested-Incus-versions page the server and daemon use", async () => {
+    const { INCUS_TESTED_VERSIONS_DOC } = await import("@wssp/api/sandbox/contracts");
+    expect(DOC_PAGES.hostsIncusVersions).toBe(INCUS_TESTED_VERSIONS_DOC);
+  });
+
   it("every referenced doc page exists in the repository", async () => {
     const { existsSync } = await import("node:fs");
     const { fileURLToPath } = await import("node:url");

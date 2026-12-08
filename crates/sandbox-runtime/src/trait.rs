@@ -1499,6 +1499,14 @@ pub trait SandboxRuntime: Send + Sync {
         Ok(false)
     }
 
+    /// The relay hello's display metadata (`incusVersion`): the local Incus
+    /// server's release as last seen by `egress_enforcement_capability`
+    /// (call that first), `None` elsewhere or when unknown. Never does IO and
+    /// never an admission input.
+    fn incus_version(&self) -> Option<String> {
+        None
+    }
+
     /// `egressOpen` (§2.5, static per daemon run): this runtime enforces
     /// recorded policies and the open-mode guest resolver has an upstream
     /// (configured `dns_upstreams`, or an IPv4 nameserver in the host

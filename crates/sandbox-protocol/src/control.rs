@@ -262,7 +262,7 @@ daemon_control! {
         id: String,
         protocol_version: String,
         supported_protocol_versions: Vec<String>,
-        daemon: DaemonHello,
+        daemon: Box<DaemonHello>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         update: Option<Box<crate::HelloUpdate>>,
         inventory: HostInventorySnapshot,
@@ -713,6 +713,15 @@ pub struct DaemonHello {
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// The local Incus server's reported version (`incus_kvm` runtime only).
+    /// Display metadata: the dashboard warns when it is outside the tested
+    /// series (`incus_tested_series`); it never gates admission.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::capacity_v11::optional_daemon_version"
+    )]
+    pub incus_version: Option<String>,
     pub capabilities: DaemonCapabilities,
 }
 

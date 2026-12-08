@@ -564,6 +564,9 @@ pub struct IncusClient {
     pub(crate) loss_lifecycle: std::sync::Arc<
         std::sync::Mutex<Option<std::sync::Arc<dyn crate::EnforcementLossLifecycle>>>,
     >,
+    /// `environment.server_version` from the last `GET /1.0` this client
+    /// made (the egress capability query), shared by clones. Display only.
+    pub(crate) server_version: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     pub guest: crate::GuestIdentity,
     /// D1: this scoped client executes as guest root (template-build steps
     /// only). Set solely by the command supervisor from `run_as_root`.
@@ -1108,6 +1111,7 @@ impl IncusClient {
             dns_stubs: Default::default(),
             owed_refusals: Default::default(),
             loss_lifecycle: Default::default(),
+            server_version: Default::default(),
             guest: crate::GuestIdentity::default(),
             exec_as_root: false,
             proc_root: std::path::PathBuf::from("/proc"),
@@ -1364,6 +1368,33 @@ impl IncusClient {
             METADATA_CREATE_IDEMPOTENCY,
             METADATA_TEMPLATE_DIGEST,
         )
+    }
+
+    /// The Incus server's reported release (`environment.server_version` of
+    /// `GET /1.0`), reduced to bounded version characters, with a short
+    /// deadline. `Ok(None)` when the daemon reports none. Display metadata
+    /// only: the egress floor is `egress_support`, and an untested release is
+    /// a warning, never a refusal.
+    pub fn server_version(&self) -> Result<Option<String>, RuntimeError> {
+        let metadata = self.query_raw_timed("/1.0", SERVER_VERSION_TIMEOUT)?;
+        self.record_server_version(&metadata);
+        Ok(self.cached_server_version())
+    }
+
+    /// Remember the version a `GET /1.0` body reports (see `server_version`).
+    pub(super) fn record_server_version(&self, metadata: &serde_json::Value) {
+        *self
+            .server_version
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = server_version_of(metadata);
+    }
+
+    /// The last recorded version, without any Incus call (relay hello path).
+    pub(crate) fn cached_server_version(&self) -> Option<String> {
+        self.server_version
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn ping(&self) -> Result<(), RuntimeError> {
@@ -3752,6 +3783,21 @@ pub(crate) fn refuse_root(path: &str) -> Result<(), RuntimeError> {
     Ok(())
 }
 
+/// Deadline for the standalone version read (`wssp host config show`).
+const SERVER_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `environment.server_version` of a `GET /1.0` body, as bounded version
+/// characters; `None` when absent or empty after reduction.
+fn server_version_of(metadata: &serde_json::Value) -> Option<String> {
+    let version = super::acl::display_version(
+        metadata
+            .get("environment")?
+            .get("server_version")?
+            .as_str()?,
+    );
+    sandbox_protocol::valid_incus_version(&version).then_some(version)
+}
+
 fn instance_query_url(name: &str, project: &str) -> Result<String, RuntimeError> {
     validate_managed_instance_name(name)?;
     Ok(with_query_params(
@@ -4843,6 +4889,24 @@ fn map_output(output: Output) -> IncusCommandOutput {
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn server_version_is_bounded_display_metadata() {
+        let body = |version: serde_json::Value| serde_json::json!({ "environment": { "server_version": version } });
+        assert_eq!(
+            server_version_of(&body("7.7".into())).as_deref(),
+            Some("7.7")
+        );
+        assert_eq!(
+            server_version_of(&body("6.0.5 <b>".into())).as_deref(),
+            Some("6.0.5b")
+        );
+        assert_eq!(server_version_of(&body("<>".into())), None);
+        assert_eq!(server_version_of(&body(7.into())), None);
+        assert_eq!(server_version_of(&serde_json::json!({})), None);
+        let long = server_version_of(&body("9".repeat(200).into())).unwrap();
+        assert_eq!(long.len(), sandbox_protocol::INCUS_VERSION_MAX_LEN);
+    }
 
     /// C55 kill scoping: the host group kill can never target init, every
     /// process (`-1`), the caller's own group (`-0`), the daemon itself or the

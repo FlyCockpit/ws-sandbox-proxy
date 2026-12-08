@@ -8,6 +8,7 @@ vi.mock("@wssp/api/sandbox/budgets", () => ({
 import { QueryClient, QueryClientProvider, useInfiniteQuery } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { INCUS_TESTED_SERIES } from "@wssp/api/sandbox/contracts";
 import enCommon from "@wssp/locales/src/en-US/common.json";
 import enDashboard from "@wssp/locales/src/en-US/dashboard.json";
 import enHosts from "@wssp/locales/src/en-US/hosts.json";
@@ -64,6 +65,8 @@ type FakeHost = {
   egressGuard: { ok: boolean; reason: string | null; leaseActive: boolean };
   daemonRuntime: "FAKE" | "INCUS_KVM" | "UNSUPPORTED" | null;
   daemonVersion: string | null;
+  daemonIncusVersion?: string | null;
+  incusVersionTested?: boolean | null;
   createdAt: Date;
   updatedAt: Date;
 };
@@ -546,6 +549,31 @@ describe("egress enforcement (E-06)", () => {
       expect(card(id).querySelector("[data-host-egress]"), id).toBeNull();
       expect(card(id).querySelector("[data-host-egress-hint]"), id).toBeNull();
     }
+  });
+});
+
+describe("tested Incus versions", () => {
+  it("warns (never blocks) on an untested Incus and links the docs", async () => {
+    server.hosts = [
+      fakeHost({ id: "untested", daemonIncusVersion: "9.9", incusVersionTested: false }),
+      fakeHost({ id: "tested", daemonIncusVersion: "7.6", incusVersionTested: true }),
+      fakeHost({ id: "unknown", daemonIncusVersion: null, incusVersionTested: null }),
+    ];
+    mount();
+    await screen.findByRole("list", { name: enHosts.listRegion });
+    const warning = card("untested").querySelector<HTMLElement>("[data-host-incus-untested]")!;
+    expect(warning.textContent).toContain("Incus 9.9 has not been tested");
+    expect(warning.textContent).toContain(`(tested: ${INCUS_TESTED_SERIES.join(", ")})`);
+    const link = within(warning).getByRole("link", { name: enHosts.daemon.incusUntestedLink });
+    expect(link.getAttribute("href")).toMatch(/\/guide\/hosts\.md#tested-incus-versions$/);
+    expect(within(card("untested")).getByText(/Incus 9\.9$/)).toBeTruthy();
+    expect(within(card("tested")).getByText(/Incus 7\.6$/)).toBeTruthy();
+    for (const id of ["tested", "unknown"])
+      expect(card(id).querySelector("[data-host-incus-untested]"), id).toBeNull();
+    // A warning only: the untested host keeps its drain action.
+    expect(
+      within(card("untested")).getByRole("button", { name: enHosts.drain.drain }),
+    ).toBeTruthy();
   });
 });
 
