@@ -2,19 +2,25 @@
 
 All notable changes will be documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased
+## 1.3.1 - 2026-12-08
 
-### Changed
+### Upgrade notes
 
-- MCP tool input schemas now stay inside the JSON Schema subset every model provider accepts (no `$schema`, `const`, `oneOf`, `default`, `x-*` or open maps; closed objects), so Gemini and strict-mode clients no longer reject a whole request because of one wssp tool. `envs` and `metadata` are advertised as `[{name, value}]` lists (the map form still works) and `offload` as one object with `mode` and `afterMs`. A refused tool argument returns `BAD_REQUEST` with `issues` (field paths and messages). See docs/mcp.md.
+- **Host operators: reinstall the root guard.** After upgrading `wssp` on a host, run `sudo wssp host guard install --daemon-user <user>` once. The guard version stays 2, so the host does not report `guard_outdated`; until you reinstall, the old guard keeps its 1.3.0 teardown behavior, where destroying one sandbox can quarantine the whole host.
+- **Hosts running NetBird must keep the `NB_SKIP_NFTABLES_CHECK=true` [systemd drop-in](docs/guide/hosts.md#foreign-rules-in-the-guard-table)** for `netbird.service`. The guard now tolerates NetBird rules off the sandbox path, but rules on a live sandbox path still quarantine the host.
+- **Nested virtualization is now off in guests** (workload sandboxes, template builds and capture helpers) on Incus 7.3 and later, which covers every tested Incus version, and on older x86 hosts. Running sandboxes keep their current CPU flags until their next cold start; stopped sandboxes get the mask when they next start. An opt-in for nested virtualization is planned for 1.4.
+- **Template capture no longer deletes symlink targets.** The scrub removes the link itself; a credential stored at the link's target is removed only if a scrub path covers that real path, so add it to `scrubPaths` or the template's extra scrub paths.
+- **SDK:** update your `@wssp/sdk` copy together with the server, as for every release. Capture operations can now include `symlinkedPaths`, which an older SDK's strict response schemas reject.
 
 ### Fixed
 
-- Destroying a sandbox or template build removes its bridge and tap admission before Incus tears down the network, so partial ACL removal leaves other sandboxes connected. Reinstall the root guard when updating the node daemon.
-- The guard warns about off-path verdict rules in unrelated Incus bridge chains and still quarantines foreign rules on live sandbox paths. NetBird hosts require the `NB_SKIP_NFTABLES_CHECK=true` [systemd drop-in](docs/guide/hosts.md#foreign-rules-in-the-guard-table).
-- Cold VM boots mask the x86 virtualization flags, including for template builds and capture helpers. Existing VMs pick up the change on their next cold start.
-- Template capture removes symlinks without deleting their targets and lists the removed links in the capture operation and CLI output.
-- Guest commands and terminals get `USER`, `LOGNAME`, and `HOME` from the guest account. `wssp sandbox exec` and `wssp sandbox files` also accept exact sandbox names and report ambiguous matches.
+- Destroying a sandbox or template build no longer quarantines the host: the guard drops the sandbox's bridge and tap from its admission sets before Incus deletes the network, so a half-removed Incus ACL chain no longer looks like tampering.
+- The guard logs and tolerates foreign verdict rules (such as NetBird's) that stay off the sandbox path in unrelated Incus bridge chains, and still quarantines on foreign rules in a live sandbox path.
+- Guests no longer get nested virtualization by accident: wssp sets `security.nesting=false` on Incus 7.3 and later and masks the SVM/VMX CPU flags with a fixed QEMU CPU mask on older x86 hosts.
+- Template capture unlinks symlinks instead of following them, fails if a scrub path goes through a symlinked parent directory, and lists the removed links in the capture operation (`symlinkedPaths`) and in `wssp sandbox capture --wait` output. See docs/operations/templates.md#capture.
+- Guest commands and terminals get `USER`, `LOGNAME` and `HOME` from the guest account.
+- `wssp sandbox exec` and `wssp sandbox files` accept an exact sandbox name as well as an ID, and list the matches when a name is ambiguous.
+- MCP tool input schemas stay inside the JSON Schema subset every model provider accepts, so Gemini and strict-mode clients no longer reject a whole request because of one wssp tool. `envs` and `metadata` are advertised as `[{name, value}]` lists (the map form still works) and `offload` as one object with `mode` and `afterMs`. A refused tool argument returns `BAD_REQUEST` with `issues` (field paths and messages). See docs/mcp.md.
 
 ## 1.3.0 - 2026-12-08
 
