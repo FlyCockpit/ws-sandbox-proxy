@@ -40,6 +40,7 @@ function PlacingReason({ target, lang }: { target: Build["target"]; lang: string
   const host = useQuery({
     ...orpc.sandboxHosts.getHost.queryOptions({ input: { id: target.hostId ?? "" } }),
     enabled: target.hostId !== null,
+    refetchIntervalInBackground: false,
     refetchInterval: HOST_STATUS_REFETCH_MS,
     staleTime: 0,
     meta: { skipGlobalErrorToast: true },

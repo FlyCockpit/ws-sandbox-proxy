@@ -298,6 +298,7 @@ function CaptureProgress({
   const { t } = useTranslation(["sandboxes", "common"]);
   const operation = useQuery({
     ...orpc.sandboxes.getOperationView.queryOptions({ input: { operationId } }),
+    refetchIntervalInBackground: false,
     refetchInterval: (current) =>
       current.state.data && !ACTIVE.has(current.state.data.state) ? false : PROGRESS_REFETCH_MS,
     meta: { skipGlobalErrorToast: true },

@@ -218,6 +218,7 @@ function RegisterTemplateForm({
     }),
     // A picker left open must not judge a live host by an old heartbeat.
     staleTime: 0,
+    refetchIntervalInBackground: false,
     refetchInterval: HOSTS_REFETCH_MS,
     meta: { skipGlobalErrorToast: true },
   });

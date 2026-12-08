@@ -62,6 +62,7 @@ import {
   nextExpiryObservationChangeAt,
   nextHostStateChangeAt,
 } from "@/lib/host-status";
+import { createIdleBackoff } from "@/lib/poll-backoff";
 import { isQueryAccessError } from "@/lib/query-access-error";
 import {
   isNotFound,
@@ -91,14 +92,48 @@ import { SaveAsTemplateDialog } from "./save-as-template-dialog";
  * NOT_FOUND).
  */
 
+const SANDBOX_DETAIL_CONNECTED_MAX_REFETCH_MS = 20_000;
+const SANDBOX_DETAIL_IDLE_MAX_REFETCH_MS = 60_000;
+
+const sandboxDetailRefetchInterval = createIdleBackoff<SandboxView>({
+  baseMs: SANDBOX_IDLE_REFETCH_MS,
+  maxMs: SANDBOX_DETAIL_IDLE_MAX_REFETCH_MS,
+  busyMs: SANDBOX_BUSY_REFETCH_MS,
+  isBusy: (data) => Boolean(data && isSandboxBusy(data)),
+  maxMsFor: (data) => {
+    if (data?.expiryObservation?.state === "checking" && data.hostExpiryConfirmedAt == null) {
+      return SANDBOX_IDLE_REFETCH_MS;
+    }
+    return data?.host?.status === "CONNECTED"
+      ? SANDBOX_DETAIL_CONNECTED_MAX_REFETCH_MS
+      : SANDBOX_DETAIL_IDLE_MAX_REFETCH_MS;
+  },
+  fingerprint: (data) =>
+    data
+      ? JSON.stringify([
+          data.id,
+          data.name,
+          data.state,
+          data.leaseExpiresAt,
+          data.disk?.location ?? null,
+          data.disk?.offloadState ?? null,
+          data.host?.id ?? null,
+          data.host?.status ?? null,
+          data.host?.deletionRequestedAt ?? null,
+          data.lastLifecycleOperation?.id ?? null,
+          data.lastLifecycleOperation?.state ?? null,
+          data.hostExpiryConfirmedAt ?? null,
+          data.expiryObservation?.state ?? null,
+        ])
+      : "",
+});
+
 export function SandboxDetailPage({ lang, sandboxId }: { lang: string; sandboxId: string }) {
   const { t, i18n } = useTranslation(["sandboxes", "dashboard", "common", "hosts"]);
   const query = useQuery({
     ...orpc.sandboxes.getSandbox.queryOptions({ input: { id: sandboxId } }),
-    refetchInterval: (current) =>
-      current.state.data && isSandboxBusy(current.state.data)
-        ? SANDBOX_BUSY_REFETCH_MS
-        : SANDBOX_IDLE_REFETCH_MS,
+    refetchIntervalInBackground: false,
+    refetchInterval: sandboxDetailRefetchInterval,
     // A 404 is an answer (missing, or not yours); anything else is retried once.
     retry: (count, error) => !isNotFound(error) && count < 1,
     meta: { skipGlobalErrorToast: true },

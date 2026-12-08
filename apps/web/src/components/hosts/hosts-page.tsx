@@ -85,6 +85,7 @@ import {
   toMs,
 } from "@/lib/host-status";
 import type { HostUpdateView } from "@/lib/host-update";
+import { createIdleBackoff } from "@/lib/poll-backoff";
 import { isQueryAccessError } from "@/lib/query-access-error";
 import { orpc } from "@/utils/orpc";
 import { HostUpdateAllCard } from "./host-update-all-card";
@@ -100,6 +101,42 @@ import { HostUpdateBadges } from "./host-update-badges";
 
 /** Refetch cadence; the stale transition itself is timer-driven (see useRerenderAt). */
 const HOSTS_REFETCH_MS = HOST_STATUS_REFETCH_MS;
+/** Backed-off ceiling while a live host needs heartbeats inside the 30 s window. */
+const HOSTS_CONNECTED_MAX_REFETCH_MS = 20_000;
+/** Backed-off ceiling when no host is connected, reconnecting, or deleting. */
+const HOSTS_IDLE_MAX_REFETCH_MS = 120_000;
+
+function hostMeaningfulFingerprint(host: HostItem): string {
+  return JSON.stringify([
+    host.id,
+    host.label,
+    host.status,
+    host.draining,
+    host.drainOffload,
+    host.liveSandboxCount,
+    host.deletionRequestedAt,
+    host.quarantinedAt,
+    host.expiryObservation?.state ?? null,
+    host.storagePools.map((p) => [p.id, p.health, p.draining, p.diskReservedGiB, p.reason]),
+  ]);
+}
+
+function hostHasPendingTransition(host: HostItem): boolean {
+  return host.deletionRequestedAt != null || host.expiryObservation?.state === "checking";
+}
+
+const hostsListRefetchInterval = createIdleBackoff<{ pages: readonly { items: HostItem[] }[] }>({
+  baseMs: HOSTS_REFETCH_MS,
+  maxMs: HOSTS_IDLE_MAX_REFETCH_MS,
+  busyMs: HOSTS_REFETCH_MS,
+  isBusy: (data) => data?.pages.some((page) => page.items.some(hostHasPendingTransition)) ?? false,
+  maxMsFor: (data) =>
+    data?.pages.some((page) => page.items.some((host) => host.status === "CONNECTED"))
+      ? HOSTS_CONNECTED_MAX_REFETCH_MS
+      : HOSTS_IDLE_MAX_REFETCH_MS,
+  fingerprint: (data) =>
+    data ? data.pages.flatMap((page) => page.items.map(hostMeaningfulFingerprint)).join("|") : "",
+});
 
 const QUARANTINE_REASONS = [
   "released_instance_present",
@@ -131,10 +168,10 @@ export function HostsPage({ lang }: { lang: string }) {
       getNextPageParam: (lastPage: { nextCursor: string | null }) =>
         lastPage.nextCursor ?? undefined,
     }),
-    refetchInterval: HOSTS_REFETCH_MS,
+    refetchIntervalInBackground: false,
+    refetchInterval: hostsListRefetchInterval,
     // Coming back from a host's page shows current counts, never the
-    // five-minute cached page (the detail polls every five seconds, so a
-    // cached list disagreed with it: "0 live" here, "1 live" there).
+    // five-minute cached page.
     staleTime: 0,
     refetchOnMount: "always",
   });
@@ -164,7 +201,7 @@ export function HostsPage({ lang }: { lang: string }) {
         }
       />
       <HostsTabs lang={lang} />
-      <HostUpdateAllCard lang={lang} />
+      <HostUpdateAllCard lang={lang} overview={updates} />
       <QueryBoundary
         query={{
           data: hosts,

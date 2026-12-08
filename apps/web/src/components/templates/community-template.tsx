@@ -111,6 +111,7 @@ export function CreateCommunityTemplateDialog({
   const hosts = useQuery({
     ...orpc.sandboxHosts.listHosts.queryOptions({ input: { limit: PICKER_LIMIT } }),
     // Connection is judged from heartbeat age: poll like the Hosts page.
+    refetchIntervalInBackground: false,
     refetchInterval: HOST_STATUS_REFETCH_MS,
     staleTime: 0,
     meta: { skipGlobalErrorToast: true },
@@ -403,6 +404,7 @@ export function CommunityTemplateControls({
   const [retryKey, setRetryKey] = useState(() => newIntentKey("community-retry"));
   const latest = useQuery({
     ...orpc.templateBuilds.list.queryOptions({ input: { templateId: template.id, limit: 1 } }),
+    refetchIntervalInBackground: false,
     refetchInterval: (current) =>
       current.state.data?.items.some((build) => isBuildActive(build.state))
         ? BUILD_LIST_REFETCH_MS

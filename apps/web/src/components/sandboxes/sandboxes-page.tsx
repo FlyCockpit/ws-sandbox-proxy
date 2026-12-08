@@ -30,6 +30,7 @@ import { useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
 import { translateText } from "@/i18n/translate-text";
 import { dateTimeTitle } from "@/lib/format-date-time";
 import { hostConnectionState, nextHostStateChangeAt } from "@/lib/host-status";
+import { createIdleBackoff } from "@/lib/poll-backoff";
 import {
   isOperationActive,
   isTransitional,
@@ -56,6 +57,8 @@ import { formatRelativeTime } from "@/utils/relative-time";
 /** Poll cadence while something is in flight, and otherwise. */
 export const SANDBOX_BUSY_REFETCH_MS = 3_000;
 export const SANDBOX_IDLE_REFETCH_MS = 15_000;
+const SANDBOX_CONNECTED_MAX_REFETCH_MS = 20_000;
+const SANDBOX_IDLE_MAX_REFETCH_MS = 120_000;
 
 export function isSandboxBusy(sandbox: {
   state: SandboxListItem["state"];
@@ -67,6 +70,41 @@ export function isSandboxBusy(sandbox: {
       isOperationActive(sandbox.lastLifecycleOperation.state))
   );
 }
+
+const sandboxesListRefetchInterval = createIdleBackoff<{
+  pages: readonly { items: SandboxListItem[] }[];
+}>({
+  baseMs: SANDBOX_IDLE_REFETCH_MS,
+  maxMs: SANDBOX_IDLE_MAX_REFETCH_MS,
+  busyMs: SANDBOX_BUSY_REFETCH_MS,
+  isBusy: (data) => data?.pages.some((page) => page.items.some(isSandboxBusy)) ?? false,
+  maxMsFor: (data) =>
+    data?.pages.some((page) => page.items.some((sandbox) => sandbox.host?.status === "CONNECTED"))
+      ? SANDBOX_CONNECTED_MAX_REFETCH_MS
+      : SANDBOX_IDLE_MAX_REFETCH_MS,
+  fingerprint: (data) =>
+    data
+      ? data.pages
+          .flatMap((page) =>
+            page.items.map((sandbox) =>
+              JSON.stringify([
+                sandbox.id,
+                sandbox.name,
+                sandbox.state,
+                sandbox.leaseExpiresAt,
+                sandbox.disk?.location ?? null,
+                sandbox.disk?.offloadState ?? null,
+                sandbox.host?.id ?? null,
+                sandbox.host?.status ?? null,
+                sandbox.host?.deletionRequestedAt ?? null,
+                sandbox.lastLifecycleOperation?.id ?? null,
+                sandbox.lastLifecycleOperation?.state ?? null,
+              ]),
+            ),
+          )
+          .join("|")
+      : "",
+});
 
 /** How long typing pauses before the name filter asks the server. */
 const NAME_FILTER_DEBOUNCE_MS = 300;
@@ -125,10 +163,8 @@ export function SandboxesPage({
     }),
     // A name nobody can have matches nothing: no request.
     enabled: !filter.invalid,
-    refetchInterval: (current) =>
-      current.state.data?.pages.some((page) => page.items.some(isSandboxBusy))
-        ? SANDBOX_BUSY_REFETCH_MS
-        : SANDBOX_IDLE_REFETCH_MS,
+    refetchIntervalInBackground: false,
+    refetchInterval: sandboxesListRefetchInterval,
     meta: { skipGlobalErrorToast: true },
   });
   useTwoFactorRedirectOnError(lang, [query.error]);

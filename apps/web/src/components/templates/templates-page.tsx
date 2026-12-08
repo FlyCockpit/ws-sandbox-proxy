@@ -52,6 +52,7 @@ import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-t
 import { docsUrl } from "@/lib/docs-links";
 import { dateTimeTitle } from "@/lib/format-date-time";
 import { toMs } from "@/lib/host-status";
+import { createIdleBackoff } from "@/lib/poll-backoff";
 import { isLaunchableRevision } from "@/lib/template-build-rules";
 import {
   registrableHosts,
@@ -86,8 +87,14 @@ import { invalidateTemplates } from "./template-queries";
 
 /** Refetch cadence of the list. */
 const TEMPLATES_REFETCH_MS = 15_000;
+const TEMPLATES_MAX_REFETCH_MS = 120_000;
 /** The revision sheet's host picker pages with Load more (procedure maximum per page). */
 const HOST_PICKER_LIMIT = 100;
+
+const templatesRefetchInterval = createIdleBackoff({
+  baseMs: TEMPLATES_REFETCH_MS,
+  maxMs: TEMPLATES_MAX_REFETCH_MS,
+});
 
 type TemplatePage = Awaited<ReturnType<AppRouterClient["sandboxTemplates"]["listTemplates"]>>;
 type TemplateItem = TemplatePage["items"][number];
@@ -125,7 +132,8 @@ export function TemplatesPage({
       ...cursorPages,
       input: (cursor: string | undefined) => ({ limit: DASHBOARD_PAGE_LIMIT, cursor, status }),
     }),
-    refetchInterval: TEMPLATES_REFETCH_MS,
+    refetchIntervalInBackground: false,
+    refetchInterval: templatesRefetchInterval,
     meta: { skipGlobalErrorToast: true },
   });
   useTwoFactorRedirectOnError(lang, [query.error]);

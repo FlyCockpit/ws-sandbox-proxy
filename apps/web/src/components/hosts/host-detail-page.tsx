@@ -20,6 +20,7 @@ import { useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
 import { formatDateTime } from "@/lib/format-date-time";
 import { nextHostStateChangeAt, nextHostsExpiryObservationChangeAt } from "@/lib/host-status";
 import { formatLeaseDuration, isUnlimitedLeaseEnd } from "@/lib/lease-duration";
+import { createIdleBackoff } from "@/lib/poll-backoff";
 import { isQueryAccessError } from "@/lib/query-access-error";
 import { orpc } from "@/utils/orpc";
 import { HostAgentAccess, QueuedHostCommands } from "./host-agent-access";
@@ -31,17 +32,60 @@ import { HostCard } from "./hosts-page";
 
 /** The detail page's sections, in page order; "On this page" links to each. */
 const HOST_SECTIONS = ["overview", "capacity", "network", "update", "access", "images"] as const;
+const HOST_DETAIL_BUSY_MS = 5_000;
+/** Connected hosts with storage pools keep reports inside the 15 s freshness window. */
+const HOST_DETAIL_STORAGE_CONNECTED_MAX_MS = 10_000;
+const HOST_DETAIL_CONNECTED_MAX_MS = 20_000;
+const HOST_DETAIL_IDLE_MAX_MS = 60_000;
+
+type HostDetailData = Awaited<ReturnType<typeof orpc.sandboxHosts.getHost.call>>;
+
+const hostDetailRefetchInterval = createIdleBackoff<HostDetailData>({
+  baseMs: HOST_DETAIL_STORAGE_CONNECTED_MAX_MS,
+  maxMs: HOST_DETAIL_IDLE_MAX_MS,
+  busyMs: HOST_DETAIL_BUSY_MS,
+  isBusy: (data) =>
+    Boolean(
+      data &&
+        (data.deletionRequestedAt != null ||
+          data.draining ||
+          data.expiryObservation?.state === "checking"),
+    ),
+  maxMsFor: (data) => {
+    if (data?.status !== "CONNECTED") return HOST_DETAIL_IDLE_MAX_MS;
+    return data.storagePools.length > 0
+      ? HOST_DETAIL_STORAGE_CONNECTED_MAX_MS
+      : HOST_DETAIL_CONNECTED_MAX_MS;
+  },
+  fingerprint: (data) =>
+    data
+      ? JSON.stringify([
+          data.id,
+          data.label,
+          data.status,
+          data.draining,
+          data.drainOffload,
+          data.liveSandboxCount,
+          data.deletionRequestedAt,
+          data.quarantinedAt,
+          data.expiryObservation?.state ?? null,
+          data.storagePools.map((p) => [p.id, p.health, p.draining, p.diskReservedGiB, p.reason]),
+          data.recentAudit.length,
+        ])
+      : "",
+});
 
 export function HostDetailPage({ hostId, lang }: { hostId: string; lang: string }) {
   const { t } = useTranslation(["hosts", "terminal"]);
   const host = useQuery({
     ...orpc.sandboxHosts.getHost.queryOptions({ input: { id: hostId } }),
-    refetchInterval: 5000,
+    refetchIntervalInBackground: false,
+    refetchInterval: hostDetailRefetchInterval,
     meta: { skipGlobalErrorToast: true },
   });
   useTwoFactorRedirectOnError(lang, [host.error]);
   const updates = useHostUpdateOverview();
-  const now = useStatusClock(host.dataUpdatedAt);
+  const now = useStatusClock(host.dataUpdatedAt, host.isFetching);
   const observationNow = Date.now();
   useRerenderAt(nextHostStateChangeAt(host.data ? [host.data] : [], now));
   useRerenderAt(nextHostsExpiryObservationChangeAt(host.data ? [host.data] : [], observationNow));
@@ -100,7 +144,7 @@ export function HostDetailPage({ hostId, lang }: { hostId: string; lang: string 
         />
       </ul>
       <div id="host-update" className="min-w-0 scroll-mt-4">
-        <HostUpdateCard hostId={hostId} />
+        <HostUpdateCard hostId={hostId} overview={updates} />
       </div>
       <section
         id="host-access"

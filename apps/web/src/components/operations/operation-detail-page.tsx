@@ -100,6 +100,7 @@ export function OperationDetailPage({
     ...orpc.sandboxes.getOperationView.queryOptions({ input: { operationId } }),
     // In flight: fast. Uncertain: slower, until reconciled. Final: only for
     // the host metadata; the output view handles the watermark.
+    refetchIntervalInBackground: false,
     refetchInterval: (current) => {
       const state = current.state.data?.state;
       if (state === undefined) return false;

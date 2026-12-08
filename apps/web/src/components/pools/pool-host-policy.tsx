@@ -6,6 +6,7 @@ import { CodeSnippet } from "@wssp/ui/components/code-snippet";
 import { useTranslation } from "react-i18next";
 import { QueryBoundary } from "@/components/query-boundary";
 import { docsUrl } from "@/lib/docs-links";
+import { createIdleBackoff } from "@/lib/poll-backoff";
 import { orpc } from "@/utils/orpc";
 
 /**
@@ -29,6 +30,12 @@ const STEP_COMMANDS: Record<Exclude<Capability, "images">, string> = {
 
 /** How often a shown pool host policy is re-read. */
 export const POOL_HOST_POLICY_REFRESH_MS = 30_000;
+const POOL_HOST_POLICY_MAX_REFRESH_MS = 120_000;
+
+const poolHostPolicyRefetchInterval = createIdleBackoff<PoolHostPolicy>({
+  baseMs: POOL_HOST_POLICY_REFRESH_MS,
+  maxMs: POOL_HOST_POLICY_MAX_REFRESH_MS,
+});
 
 export function usePoolHostPolicy(poolId: string) {
   return useQuery({
@@ -36,9 +43,10 @@ export function usePoolHostPolicy(poolId: string) {
     enabled: poolId !== "",
     staleTime: POOL_HOST_POLICY_REFRESH_MS,
     // A host owner changes these at the node and restarts it, from outside
-    // this page: poll, so a corrected host unblocks the member's build (and
-    // the notice) without a reload.
-    refetchInterval: POOL_HOST_POLICY_REFRESH_MS,
+    // this page: poll (backing off while unchanged), so a corrected host
+    // unblocks the member's build (and the notice) without a reload.
+    refetchIntervalInBackground: false,
+    refetchInterval: poolHostPolicyRefetchInterval,
     meta: { skipGlobalErrorToast: true },
   });
 }

@@ -5,11 +5,41 @@ import { useTranslation } from "react-i18next";
 import { GettingStarted, type GettingStartedStep } from "@/components/home/getting-started";
 import { useGettingStartedHidden } from "@/hooks/use-getting-started-hidden";
 import { hostConnectionState, hostGuardState } from "@/lib/host-status";
+import { createIdleBackoff } from "@/lib/poll-backoff";
 import { orpc } from "@/utils/orpc";
 
 /** Hosts read for the first step: enough for a personal fleet, still bounded. */
 const HOSTS_CHECKED = 20;
 const HOSTS_REFETCH_MS = 15_000;
+const ONBOARDING_HOSTS_CONNECTED_MAX_MS = 20_000;
+const ONBOARDING_HOSTS_IDLE_MAX_MS = 60_000;
+const ONBOARDING_SANDBOX_MAX_MS = 120_000;
+
+const onboardingAnySandboxRefetchInterval = createIdleBackoff<{ items: readonly unknown[] }>({
+  baseMs: HOSTS_REFETCH_MS,
+  maxMs: ONBOARDING_SANDBOX_MAX_MS,
+  enabled: (data) => data?.items.length === 0,
+  fingerprint: (data) => String(data?.items.length ?? "none"),
+});
+
+type OnboardingHostsPage = Awaited<ReturnType<typeof orpc.sandboxHosts.listHosts.call>>;
+
+const onboardingHostsRefetchInterval = createIdleBackoff<OnboardingHostsPage>({
+  baseMs: HOSTS_REFETCH_MS,
+  maxMs: ONBOARDING_HOSTS_IDLE_MAX_MS,
+  maxMsFor: (data) =>
+    data?.items.some((host) => host.status === "CONNECTED")
+      ? ONBOARDING_HOSTS_CONNECTED_MAX_MS
+      : ONBOARDING_HOSTS_IDLE_MAX_MS,
+  fingerprint: (data) =>
+    data
+      ? data.items
+          .map((host) =>
+            JSON.stringify([host.id, host.status, host.deletionRequestedAt, hostGuardState(host)]),
+          )
+          .join("|")
+      : "",
+});
 
 /**
  * Sandboxes' getting-started checklist (the generic `GettingStarted`): the
@@ -60,10 +90,17 @@ export function OnboardingChecklist({
   const anySandbox = useQuery({
     ...anySandboxOptions,
     enabled: !hidden && hasSandboxRows === false,
-    // While it says "none", keep asking at the host step's pace: the first
-    // sandbox may come from the CLI while a filter (Deleted) shows no rows,
-    // and the checklist must not keep offering a step that is already done.
-    refetchInterval: (query) => (query.state.data?.items.length === 0 ? HOSTS_REFETCH_MS : false),
+    // Switching between empty filters briefly toggles `hasSandboxRows` through
+    // `undefined`; keep the cached "none" fresh for one poll interval instead
+    // of re-querying immediately on every filter click (`resetQueries` below
+    // still clears it the moment real rows appear).
+    staleTime: HOSTS_REFETCH_MS,
+    // While it says "none", keep asking at the host step's pace (backing off
+    // while unchanged): the first sandbox may come from the CLI while a filter
+    // (Deleted) shows no rows, and the checklist must not keep offering a step
+    // that is already done.
+    refetchIntervalInBackground: false,
+    refetchInterval: onboardingAnySandboxRefetchInterval,
     meta: { skipGlobalErrorToast: true },
   });
   const anySandboxKey = anySandboxOptions.queryKey;
@@ -86,7 +123,8 @@ export function OnboardingChecklist({
     // Connection state depends on a fresh heartbeat: never judge from a cached
     // page, and follow the host while the checklist is shown (as Hosts does).
     refetchOnMount: "always",
-    refetchInterval: firstRun ? HOSTS_REFETCH_MS : false,
+    refetchIntervalInBackground: false,
+    refetchInterval: firstRun ? onboardingHostsRefetchInterval : false,
     meta: { skipGlobalErrorToast: true },
   });
   const pools = useQuery({

@@ -13,11 +13,28 @@ import { WideSheet } from "@/components/wide-sheet";
 import { useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
 import { formatDateTime } from "@/lib/format-date-time";
 import { formatLeaseDuration } from "@/lib/lease-duration";
+import { createIdleBackoff } from "@/lib/poll-backoff";
 import { orpc } from "@/utils/orpc";
 
 /** One capacity read per 30 s per open panel stays well inside the owner's
  * 30 reads/minute capacity budget, even with a few pools open. */
 const CAPACITY_REFETCH_MS = 30_000;
+const CAPACITY_MAX_REFETCH_MS = 120_000;
+const QUEUE_BUSY_REFETCH_MS = 15_000;
+
+const poolCapacityRefetchInterval = createIdleBackoff({
+  baseMs: CAPACITY_REFETCH_MS,
+  maxMs: CAPACITY_MAX_REFETCH_MS,
+});
+
+const poolQueueRefetchInterval = createIdleBackoff<{
+  pages: readonly { items: readonly unknown[] }[];
+}>({
+  baseMs: CAPACITY_REFETCH_MS,
+  maxMs: CAPACITY_MAX_REFETCH_MS,
+  busyMs: QUEUE_BUSY_REFETCH_MS,
+  isBusy: (data) => data?.pages.some((page) => page.items.length > 0) ?? false,
+});
 /** Templates offered in the "what fits" picker (the first page of active ones). */
 const TEMPLATE_PICKER_LIMIT = 100;
 /** The picker's "no template" choice (a select item needs a value). */
@@ -131,7 +148,8 @@ export function PoolCapacityDialog({
     ...orpc.sandboxPools.capacity.queryOptions({
       input: { id: poolId, ...(template ? { template } : {}) },
     }),
-    refetchInterval: CAPACITY_REFETCH_MS,
+    refetchIntervalInBackground: false,
+    refetchInterval: poolCapacityRefetchInterval,
     meta: { skipGlobalErrorToast: true },
   });
   const queue = useInfiniteQuery({
@@ -140,7 +158,8 @@ export function PoolCapacityDialog({
       input: (cursor: string | undefined) => ({ poolId, cursor, limit: 20 }),
     }),
     enabled: owner,
-    refetchInterval: CAPACITY_REFETCH_MS,
+    refetchIntervalInBackground: false,
+    refetchInterval: poolQueueRefetchInterval,
     meta: { skipGlobalErrorToast: true },
   });
   useTwoFactorRedirectOnError(lang, [capacity.error]);

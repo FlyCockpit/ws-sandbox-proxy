@@ -33,6 +33,7 @@ import {
   hostConnectionState,
   nextHostStateChangeAt,
 } from "@/lib/host-status";
+import { createIdleBackoff } from "@/lib/poll-backoff";
 import {
   NEW_TERMINAL_TARGETS_LIMIT,
   TERMINAL_KIND_FILTERS,
@@ -42,11 +43,52 @@ import { orpc } from "@/utils/orpc";
 
 /** Live terminals come from relay memory; poll so other tabs' terminals show up. */
 const TERMINALS_REFETCH_MS = 10_000;
+const TERMINALS_IDLE_BASE_MS = 15_000;
+const TERMINALS_IDLE_MAX_MS = 60_000;
 /** The picker follows sandboxes starting elsewhere. */
 const TARGETS_REFETCH_MS = 30_000;
+const TARGETS_MAX_REFETCH_MS = 120_000;
+const HOST_TARGETS_CONNECTED_MAX_MS = 20_000;
+const HOST_TARGETS_IDLE_MAX_MS = 60_000;
 const NEW_TERMINAL_ID = "new-terminal";
 
 type LiveTerminal = Awaited<ReturnType<typeof orpc.terminals.list.call>>["terminals"][number];
+type HostTargetsData = Awaited<ReturnType<typeof orpc.terminals.hostTargets.call>>;
+
+const terminalsListRefetchInterval = createIdleBackoff<{ terminals: readonly LiveTerminal[] }>({
+  baseMs: TERMINALS_IDLE_BASE_MS,
+  maxMs: TERMINALS_IDLE_MAX_MS,
+  busyMs: TERMINALS_REFETCH_MS,
+  isBusy: (data) => (data?.terminals.length ?? 0) > 0,
+});
+
+const terminalSandboxTargetsRefetchInterval = createIdleBackoff({
+  baseMs: TARGETS_REFETCH_MS,
+  maxMs: TARGETS_MAX_REFETCH_MS,
+});
+
+const terminalHostTargetsRefetchInterval = createIdleBackoff<HostTargetsData>({
+  baseMs: HOST_STATUS_REFETCH_MS,
+  maxMs: HOST_TARGETS_IDLE_MAX_MS,
+  maxMsFor: (data) =>
+    data?.hosts.some((host) => host.status === "CONNECTED")
+      ? HOST_TARGETS_CONNECTED_MAX_MS
+      : HOST_TARGETS_IDLE_MAX_MS,
+  fingerprint: (data) =>
+    data
+      ? data.hosts
+          .map((host) =>
+            JSON.stringify([
+              host.id,
+              host.label,
+              host.status,
+              host.deletionRequestedAt,
+              host.quarantinedAt,
+            ]),
+          )
+          .join("|")
+      : "",
+});
 
 const ROW_CLASS =
   "flex min-w-0 flex-col gap-3 rounded-xl border bg-card p-4 text-card-foreground sm:flex-row sm:items-center";
@@ -73,7 +115,8 @@ export function TerminalsPage({
   const { t, i18n } = useTranslation(["terminal", "dashboard", "common"]);
   const query = useQuery({
     ...orpc.terminals.list.queryOptions(),
-    refetchInterval: TERMINALS_REFETCH_MS,
+    refetchIntervalInBackground: false,
+    refetchInterval: terminalsListRefetchInterval,
     meta: { skipGlobalErrorToast: true },
   });
   useTwoFactorRedirectOnError(lang, [query.error]);
@@ -352,7 +395,8 @@ function NewTerminal({
       input: { limit: NEW_TERMINAL_TARGETS_LIMIT, states: ["READY"] },
     }),
     enabled: kind !== "host",
-    refetchInterval: TARGETS_REFETCH_MS,
+    refetchIntervalInBackground: false,
+    refetchInterval: terminalSandboxTargetsRefetchInterval,
     meta: { skipGlobalErrorToast: true },
   });
   const hosts = useQuery({
@@ -360,11 +404,12 @@ function NewTerminal({
     enabled: kind !== "sandbox",
     // Heartbeats are judged against a 30 s window: a list cached while the
     // filter hid it (or from an earlier visit) is refetched as soon as it
-    // shows, and polled at the host-status cadence, never the five-minute
-    // default staleTime.
+    // shows, and polled at the host-status cadence (backing off while idle),
+    // never the five-minute default staleTime.
     staleTime: 0,
     refetchOnMount: "always",
-    refetchInterval: HOST_STATUS_REFETCH_MS,
+    refetchIntervalInBackground: false,
+    refetchInterval: terminalHostTargetsRefetchInterval,
     meta: { skipGlobalErrorToast: true },
   });
   // Until that refetch lands, the cached rows are judged as of their fetch.

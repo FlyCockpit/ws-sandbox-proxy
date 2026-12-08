@@ -48,6 +48,7 @@ export function TemplateBuildsPage({
         lastPage.nextCursor ?? undefined,
       input: (cursor: string | undefined) => buildsListInput(search, DASHBOARD_PAGE_LIMIT, cursor),
     }),
+    refetchIntervalInBackground: false,
     refetchInterval: (current) =>
       current.state.data?.pages.some((page) =>
         page.items.some((build) => isBuildActive(build.state)),

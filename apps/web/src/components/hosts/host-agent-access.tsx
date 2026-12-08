@@ -27,6 +27,7 @@ import { QueryBoundary } from "@/components/query-boundary";
 import { SkeletonList } from "@/components/skeleton-list";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
 import { formatDateTime } from "@/lib/format-date-time";
+import { createIdleBackoff } from "@/lib/poll-backoff";
 import { pretypeRefusal } from "@/lib/terminal-client";
 import { orpc } from "@/utils/orpc";
 import { HostTerminal } from "./host-detail-page";
@@ -274,6 +275,18 @@ export function queuedCommandCopyReason(
 }
 /** A long or multi-line command scrolls inside its box: every line can be reviewed. */
 const COMMAND_PRE_CLASS = "max-h-[min(20rem,40svh)] overflow-y-auto overscroll-y-contain";
+const QUEUED_COMMANDS_BUSY_MS = 5_000;
+const QUEUED_COMMANDS_IDLE_BASE_MS = 15_000;
+const QUEUED_COMMANDS_IDLE_MAX_MS = 60_000;
+
+const queuedCommandsRefetchInterval = createIdleBackoff<{
+  pages: readonly { items: readonly unknown[] }[];
+}>({
+  baseMs: QUEUED_COMMANDS_IDLE_BASE_MS,
+  maxMs: QUEUED_COMMANDS_IDLE_MAX_MS,
+  busyMs: QUEUED_COMMANDS_BUSY_MS,
+  isBusy: (data) => Boolean(data?.pages.some((page) => page.items.length > 0)),
+});
 export function QueuedHostCommands({
   hostId,
   lang,
@@ -298,7 +311,8 @@ export function QueuedHostCommands({
       initialPageParam: undefined as string | undefined,
       getNextPageParam: (page) => page.nextCursor ?? undefined,
     }),
-    refetchInterval: 5000,
+    refetchIntervalInBackground: false,
+    refetchInterval: queuedCommandsRefetchInterval,
     meta: { skipGlobalErrorToast: true },
   });
   useTwoFactorRedirectOnError(lang, [queued.error]);

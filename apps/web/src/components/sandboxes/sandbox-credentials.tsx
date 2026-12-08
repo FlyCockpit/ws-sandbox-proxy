@@ -40,6 +40,7 @@ import { QueryBoundary } from "@/components/query-boundary";
 import { SkeletonList } from "@/components/skeleton-list";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
 import { credentialErrorCode } from "@/lib/credential-errors";
+import { createIdleBackoff } from "@/lib/poll-backoff";
 import { IntentKeys } from "@/lib/sandbox-rules";
 import { friendly } from "@/utils/friendly-error";
 import { orpc } from "@/utils/orpc";
@@ -62,6 +63,16 @@ const ATTACHABLE_STATES = new Set(["READY", "STOPPED"]);
 /** Poll cadence while some lease is moving, and otherwise. */
 export const CREDENTIALS_BUSY_REFETCH_MS = 5_000;
 export const CREDENTIALS_IDLE_REFETCH_MS = 15_000;
+const CREDENTIALS_IDLE_MAX_REFETCH_MS = 120_000;
+
+const sandboxCredentialsRefetchInterval = createIdleBackoff<{
+  pages: readonly { items: readonly Pick<SandboxCredential, "lease">[] }[];
+}>({
+  baseMs: CREDENTIALS_IDLE_REFETCH_MS,
+  maxMs: CREDENTIALS_IDLE_MAX_REFETCH_MS,
+  busyMs: CREDENTIALS_BUSY_REFETCH_MS,
+  isBusy: (data) => credentialsRefetchInterval(data?.pages) === CREDENTIALS_BUSY_REFETCH_MS,
+});
 
 /** Lease states an attach, free or recovery is still moving. */
 const MOVING_LEASE_STATES = new Set(["RESERVED", "INSTALLING", "RELEASING", "RECOVERING"]);
@@ -137,8 +148,9 @@ function SandboxCredentialsPanel({
         lastPage.nextCursor ?? undefined,
     }),
     // Lease states move with attach/free operations: poll quickly only while
-    // one is in flight.
-    refetchInterval: (current) => credentialsRefetchInterval(current.state.data?.pages),
+    // one is in flight, and back off when unchanged.
+    refetchIntervalInBackground: false,
+    refetchInterval: sandboxCredentialsRefetchInterval,
     meta: { skipGlobalErrorToast: true },
   });
   useTwoFactorRedirectOnError(lang, [attached.error]);

@@ -11,6 +11,7 @@ import {
 import type { SandboxListItem, SandboxView } from "@/components/sandboxes/sandbox-parts";
 import { useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
 import { translateText } from "@/i18n/translate-text";
+import { createIdleBackoff } from "@/lib/poll-backoff";
 import { isQueryAccessError } from "@/lib/query-access-error";
 import { sandboxActions } from "@/lib/sandbox-rules";
 import { sandboxDisplayOverride } from "@/lib/sandbox-status";
@@ -31,6 +32,25 @@ type QuickDialog = Extract<LifecycleDialog, "startCold" | "stop">;
 
 /** How often a loaded full view is read again while its row is on screen. */
 const FULL_VIEW_REFRESH_MS = 15_000;
+const FULL_VIEW_MAX_REFRESH_MS = 60_000;
+
+const quickActionRefetchInterval = createIdleBackoff<SandboxView>({
+  baseMs: FULL_VIEW_REFRESH_MS,
+  maxMs: FULL_VIEW_MAX_REFRESH_MS,
+  fingerprint: (data) =>
+    data
+      ? JSON.stringify([
+          data.id,
+          data.state,
+          data.leaseExpiresAt,
+          data.leaseLimit.finiteMaxMs,
+          data.leaseLimit.unlimited,
+          data.rememberedLeaseTimeoutMs,
+          data.lastLifecycleOperation?.id ?? null,
+          data.lastLifecycleOperation?.state ?? null,
+        ])
+      : "",
+});
 
 function quickDialog(sandbox: {
   state: SandboxListItem["state"];
@@ -95,7 +115,8 @@ export function SandboxQuickAction({
     ...orpc.sandboxes.getSandbox.queryOptions({ input: { id: sandbox.id } }),
     enabled: first !== null,
     staleTime: FULL_VIEW_REFRESH_MS,
-    refetchInterval: first !== null ? FULL_VIEW_REFRESH_MS : false,
+    refetchIntervalInBackground: false,
+    refetchInterval: first !== null ? quickActionRefetchInterval : false,
     meta: { skipGlobalErrorToast: true },
   });
   useTwoFactorRedirectOnError(lang, [detail.error]);

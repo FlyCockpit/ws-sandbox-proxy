@@ -204,6 +204,7 @@ import {
   GUARD_INSTALL_COMMAND,
   HOST_HEARTBEAT_STALE_AFTER_MS,
 } from "@/lib/host-status";
+import { resetUpdateServer, updateServer } from "@/test/host-update";
 import { orpc } from "@/utils/orpc";
 import { HostCard, HostsPage } from "./hosts-page";
 
@@ -1317,5 +1318,77 @@ it("ages host checking badge to unavailable at 15 s even when the browser goes o
     online = true;
     window.dispatchEvent(new Event("online"));
     onLineSpy.mockRestore();
+  }
+});
+
+it("HostsPage shares a single host-update overview query with HostUpdateAllCard", async () => {
+  resetUpdateServer();
+  server.hosts = [fakeHost({ id: "host-1", status: "CONNECTED" })];
+  await i18n.changeLanguage("en-US");
+  mountPage();
+  await screen.findByRole("list", { name: enHosts.listRegion });
+  const overviewCalls = updateServer.calls.mock.calls.filter(([name]) => name === "overview");
+  expect(overviewCalls).toHaveLength(1);
+});
+
+it("HostsPage backs off idle polling and pauses while the tab is hidden", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  resetUpdateServer();
+  const base = Date.now();
+  server.hosts = [
+    fakeHost({
+      id: "host-offline",
+      status: "DISCONNECTED",
+      lastConnectedAt: new Date(base - 10 * 60_000),
+      lastHeartbeatAt: new Date(base - 10 * 60_000),
+    }),
+  ];
+  let hidden = false;
+  const visibilitySpy = vi
+    .spyOn(document, "visibilityState", "get")
+    .mockImplementation(() => (hidden ? "hidden" : "visible"));
+  try {
+    await i18n.changeLanguage("en-US");
+    mountPage();
+    await screen.findByRole("list", { name: enHosts.listRegion });
+    const afterMount = listCalls();
+    expect(afterMount).toBe(1);
+
+    // First idle poll happens at baseMs (15 s).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_100);
+    });
+    expect(listCalls()).toBe(2);
+
+    // Unchanged offline snapshot backs off to 30 s: no refetch at +20 s, fires by +30.5 s.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    expect(listCalls()).toBe(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_500);
+    });
+    expect(listCalls()).toBe(3);
+
+    // Hiding the tab stops both listHosts and update.overview polling completely.
+    hidden = true;
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    const listBeforeHidden = listCalls();
+    const overviewBeforeHidden = updateServer.calls.mock.calls.filter(
+      ([name]) => name === "overview",
+    ).length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+    });
+    expect(listCalls()).toBe(listBeforeHidden);
+    expect(updateServer.calls.mock.calls.filter(([name]) => name === "overview").length).toBe(
+      overviewBeforeHidden,
+    );
+  } finally {
+    hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    visibilitySpy.mockRestore();
   }
 });

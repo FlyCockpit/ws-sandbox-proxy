@@ -84,6 +84,7 @@ export function LoginSessionPage({ lang, sessionId }: { lang: string; sessionId:
   const { t } = useTranslation(["logins", "dashboard"]);
   const session = useQuery({
     ...orpc.logins.getLoginSession.queryOptions({ input: { id: sessionId } }),
+    refetchIntervalInBackground: false,
     refetchInterval: (query) => sessionPollMs(query.state.data?.state),
     meta: { skipGlobalErrorToast: true },
   });
@@ -174,6 +175,7 @@ function SessionBody({ lang, session }: { lang: string; session: LoginSession })
     ...orpc.sandboxes.getOperationView.queryOptions({
       input: verifyOperationId ? { operationId: verifyOperationId } : skipToken,
     }),
+    refetchIntervalInBackground: false,
     refetchInterval: (query) =>
       query.state.data && !ACTIVE_OPERATION_STATES.has(query.state.data.state) ? false : 2_000,
     meta: { skipGlobalErrorToast: true },

@@ -32,6 +32,7 @@ import {
   type OperationsSearch,
   operationsListInput,
 } from "@/lib/operation-rules";
+import { createIdleBackoff } from "@/lib/poll-backoff";
 import { orpc } from "@/utils/orpc";
 import { formatRelativeTime } from "@/utils/relative-time";
 
@@ -48,9 +49,20 @@ import { formatRelativeTime } from "@/utils/relative-time";
 
 const OPERATIONS_BUSY_REFETCH_MS = 3_000;
 const OPERATIONS_IDLE_REFETCH_MS = 15_000;
+const OPERATIONS_IDLE_MAX_REFETCH_MS = 120_000;
 /** Loaded pages × page size never exceeds this. */
 const OPERATIONS_MAX_PAGES = 5;
 export const OPERATIONS_MAX_ROWS = OPERATIONS_MAX_PAGES * DASHBOARD_PAGE_LIMIT;
+
+const operationsRefetchInterval = createIdleBackoff<{
+  pages: readonly { items: OperationListItem[] }[];
+}>({
+  baseMs: OPERATIONS_IDLE_REFETCH_MS,
+  maxMs: OPERATIONS_IDLE_MAX_REFETCH_MS,
+  busyMs: OPERATIONS_BUSY_REFETCH_MS,
+  isBusy: (data) =>
+    data?.pages.some((page) => page.items.some((item) => isOperationPending(item.state))) ?? false,
+});
 
 const STATE_GROUPS = ["active", "settled"] as const;
 
@@ -74,12 +86,8 @@ export function OperationsPage({
       input: (cursor: string | undefined) =>
         operationsListInput(search, DASHBOARD_PAGE_LIMIT, cursor),
     }),
-    refetchInterval: (current) =>
-      current.state.data?.pages.some((page) =>
-        page.items.some((item) => isOperationPending(item.state)),
-      )
-        ? OPERATIONS_BUSY_REFETCH_MS
-        : OPERATIONS_IDLE_REFETCH_MS,
+    refetchIntervalInBackground: false,
+    refetchInterval: operationsRefetchInterval,
     meta: { skipGlobalErrorToast: true },
   });
   useTwoFactorRedirectOnError(lang, [query.error]);

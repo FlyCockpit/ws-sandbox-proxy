@@ -54,6 +54,7 @@ import {
   selectableHosts,
 } from "@/lib/credential-rules";
 import { hostCommands } from "@/lib/host-status";
+import { createIdleBackoff } from "@/lib/poll-backoff";
 import { orpc } from "@/utils/orpc";
 
 /**
@@ -66,8 +67,18 @@ import { orpc } from "@/utils/orpc";
 
 /** Same cadence as the Hosts page: a revoked live host's status catches up. */
 const CREDENTIALS_REFETCH_MS = 15_000;
+const CREDENTIALS_MAX_REFETCH_MS = 120_000;
 /** One read of hosts for the mint form's picker (the procedure's maximum). */
 const HOST_PICKER_LIMIT = 100;
+
+const hostTokensRefetchInterval = createIdleBackoff({
+  baseMs: CREDENTIALS_REFETCH_MS,
+  maxMs: CREDENTIALS_MAX_REFETCH_MS,
+});
+const hostDevicesRefetchInterval = createIdleBackoff({
+  baseMs: CREDENTIALS_REFETCH_MS,
+  maxMs: CREDENTIALS_MAX_REFETCH_MS,
+});
 
 type TokenPage = Awaited<ReturnType<AppRouterClient["sandboxHosts"]["listHostTokens"]>>;
 type TokenItem = TokenPage["items"][number];
@@ -90,12 +101,14 @@ export function HostCredentialsPage({ lang }: { lang: string }) {
   const { t, i18n } = useTranslation(["hostCredentials", "credentials", "dashboard", "common"]);
   const tokens = useInfiniteQuery({
     ...orpc.sandboxHosts.listHostTokens.infiniteOptions(cursorPage),
-    refetchInterval: CREDENTIALS_REFETCH_MS,
+    refetchIntervalInBackground: false,
+    refetchInterval: hostTokensRefetchInterval,
     meta: { skipGlobalErrorToast: true },
   });
   const devices = useInfiniteQuery({
     ...orpc.sandboxHosts.listDeviceCredentials.infiniteOptions(cursorPage),
-    refetchInterval: CREDENTIALS_REFETCH_MS,
+    refetchIntervalInBackground: false,
+    refetchInterval: hostDevicesRefetchInterval,
     meta: { skipGlobalErrorToast: true },
   });
   useTwoFactorRedirectOnError(lang, [tokens.error, devices.error]);

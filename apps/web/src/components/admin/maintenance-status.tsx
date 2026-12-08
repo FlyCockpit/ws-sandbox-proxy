@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
 import { InlineRetry } from "@/components/inline-retry";
 import { WideContent } from "@/components/wide-content";
 import { formatDateTime } from "@/lib/format-date-time";
+import { createIdleBackoff } from "@/lib/poll-backoff";
 import { orpc } from "@/utils/orpc";
 
 import { BackupStatusCard } from "./backup-status-card";
@@ -13,6 +14,13 @@ import { DataKeyCard } from "./data-key-card";
 
 /** Most recent failed maintenance jobs shown (server maximum is 100). */
 const FAILED_JOB_LIMIT = 50;
+const FAILED_JOBS_BASE_REFETCH_MS = 30_000;
+const FAILED_JOBS_MAX_REFETCH_MS = 120_000;
+
+const failedJobsRefetchInterval = createIdleBackoff({
+  baseMs: FAILED_JOBS_BASE_REFETCH_MS,
+  maxMs: FAILED_JOBS_MAX_REFETCH_MS,
+});
 
 /**
  * Maintenance status inside admin observability: backup freshness, the
@@ -105,7 +113,8 @@ function FailedJobs() {
   const failed = useQuery({
     ...orpc.queue.listFailed.queryOptions({ input: { limit: FAILED_JOB_LIMIT } }),
     // Polls with its own inline state; a toast per failed poll would spam.
-    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
+    refetchInterval: failedJobsRefetchInterval,
     meta: { skipGlobalErrorToast: true },
   });
   const description = failed.isPending

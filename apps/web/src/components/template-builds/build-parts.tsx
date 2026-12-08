@@ -326,6 +326,7 @@ export function EmptyTemplateNote({
   const { t } = useTranslation(["templates"]);
   const latest = useQuery({
     ...orpc.templateBuilds.list.queryOptions({ input: { templateId, limit: 1 } }),
+    refetchIntervalInBackground: false,
     refetchInterval: (current) =>
       current.state.data?.items.some((build) => isBuildActive(build.state))
         ? BUILD_LIST_REFETCH_MS
@@ -389,6 +390,7 @@ export function TemplateBuildsSection({ templateId, lang }: { templateId: string
       input: (cursor: string | undefined) => ({ templateId, cursor, limit: 5 }),
     }),
     // Poll only while a listed build is still running.
+    refetchIntervalInBackground: false,
     refetchInterval: (current) =>
       current.state.data?.pages.some((page) =>
         page.items.some((build) => isBuildActive(build.state)),

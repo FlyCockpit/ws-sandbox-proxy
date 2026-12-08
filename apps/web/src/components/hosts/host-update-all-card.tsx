@@ -14,9 +14,16 @@ import {
 import { orpc } from "@/utils/orpc";
 import { HostUpdateConfirm } from "./host-update-confirm";
 
-export function HostUpdateAllCard({ lang }: { lang: string }) {
+export function HostUpdateAllCard({
+  lang,
+  overview: providedOverview,
+}: {
+  lang: string;
+  overview?: ReturnType<typeof useHostUpdateOverview>;
+}) {
   const { t } = useTranslation("hosts");
-  const overview = useHostUpdateOverview();
+  const ownOverview = useHostUpdateOverview({ enabled: providedOverview === undefined });
+  const overview = providedOverview ?? ownOverview;
   return (
     <section
       aria-labelledby="host-update-all-title"

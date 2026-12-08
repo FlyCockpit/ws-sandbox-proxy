@@ -230,6 +230,7 @@ export function BuildTemplateForm({
     ...orpc.sandboxHosts.listHosts.queryOptions({ input: { limit: PICKER_LIMIT } }),
     // Connection is judged from heartbeat age, so the list polls like the
     // Hosts page; a list read once called every host disconnected 30 s later.
+    refetchIntervalInBackground: false,
     refetchInterval: HOST_STATUS_REFETCH_MS,
     staleTime: 0,
     refetchOnMount: "always",

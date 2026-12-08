@@ -57,6 +57,7 @@ export function useSandboxObservation(operationId: string | null) {
     gcTime: 0,
     staleTime: 0,
     refetchOnWindowFocus: false,
+    refetchIntervalInBackground: false,
     refetchInterval: (query) => {
       if (query.state.status === "error")
         return observationProblem(query.state.error) === "pending" ? 2_000 : false;

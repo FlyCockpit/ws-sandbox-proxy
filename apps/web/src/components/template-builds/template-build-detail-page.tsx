@@ -64,6 +64,7 @@ export function TemplateBuildDetailPage({
   const { t, i18n } = useTranslation(["templates"]);
   const query = useQuery({
     ...orpc.templateBuilds.get.queryOptions({ input: { id: buildId } }),
+    refetchIntervalInBackground: false,
     refetchInterval: (current) => {
       const state = current.state.data?.state;
       if (state === undefined) return false;

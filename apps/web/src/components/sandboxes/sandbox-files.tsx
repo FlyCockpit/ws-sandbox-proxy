@@ -129,6 +129,7 @@ function UploadForm({ sandboxId, lang }: { sandboxId: string; lang: string }) {
     ...orpc.sandboxes.getOperation.queryOptions({
       input: phase.kind === "accepted" ? { operationId: phase.operationId } : skipToken,
     }),
+    refetchIntervalInBackground: false,
     refetchInterval: operationRefetch,
     meta: { skipGlobalErrorToast: true },
   });
@@ -309,6 +310,7 @@ function DownloadForm({ sandboxId, lang }: { sandboxId: string; lang: string }) 
     ...orpc.sandboxes.getOperation.queryOptions({
       input: operationId ? { operationId } : skipToken,
     }),
+    refetchIntervalInBackground: false,
     refetchInterval: operationRefetch,
     meta: { skipGlobalErrorToast: true },
   });

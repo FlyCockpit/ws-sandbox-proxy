@@ -117,6 +117,7 @@ function AuthorizedProcesses({ sandboxId }: { sandboxId: string }) {
     retry: false,
     gcTime: 0,
     refetchOnWindowFocus: false,
+    refetchIntervalInBackground: false,
     refetchInterval: (query) =>
       query.state.status === "error"
         ? false
@@ -414,6 +415,7 @@ function ProcessOutput({ process }: { process: ProcessRef }) {
     ...orpc.sandboxes.connectProcess.queryOptions({ input: { process } }),
     retry: false,
     gcTime: 0,
+    refetchIntervalInBackground: false,
     refetchInterval: (query) =>
       query.state.status === "error"
         ? false

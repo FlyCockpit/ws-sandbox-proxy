@@ -69,7 +69,11 @@ export function getRouter() {
   if (typeof window !== "undefined") capturePoolInviteFragment();
   const queryClient = new QueryClient({
     defaultOptions: {
-      queries: { staleTime: 1000 * 60 * 5, retry: retryQueryAfterFailure },
+      queries: {
+        staleTime: 1000 * 60 * 5,
+        retry: retryQueryAfterFailure,
+        refetchIntervalInBackground: false,
+      },
     },
     queryCache: new QueryCache({
       onError: (error, query) => {

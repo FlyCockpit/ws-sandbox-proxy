@@ -320,6 +320,7 @@ export function CreateSandboxPage({
       ...cursorPages,
       input: (cursor: string | undefined) => ({ limit: PICKER_LIMIT, cursor }),
     }),
+    refetchIntervalInBackground: false,
     refetchInterval: HOSTS_REFETCH_MS,
     meta: { skipGlobalErrorToast: true },
   });

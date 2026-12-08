@@ -2,14 +2,24 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import type { HostItem } from "@/components/hosts/host-row";
 import { hostConnectionState } from "@/lib/host-status";
+import { createIdleBackoff } from "@/lib/poll-backoff";
 import { orpc } from "@/utils/orpc";
 
 /** How often the Add host page looks for the new host. */
 export const ENROLMENT_POLL_MS = 5_000;
+/** Backed-off ceiling while waiting on an idle Add host page. */
+const ENROLMENT_POLL_MAX_MS = 15_000;
 /** The watch stops polling after this long; "Check again" restarts it. */
 export const ENROLMENT_WATCH_MS = 30 * 60_000;
 /** The newest hosts are enough: a host enrolled now is first in createdAt order. */
 const WATCH_LIMIT = 20;
+
+const enrolmentBackoff = createIdleBackoff<{ items: readonly HostItem[] }>({
+  baseMs: ENROLMENT_POLL_MS,
+  maxMs: ENROLMENT_POLL_MAX_MS,
+  fingerprint: (data) =>
+    data ? data.items.map((host) => `${host.id}:${host.status}`).join("|") : "",
+});
 
 export type EnrolmentWatch =
   | { phase: "loading" }
@@ -23,8 +33,9 @@ export type EnrolmentWatch =
  * Watches the owner's newest hosts while they follow the Add host steps.
  * The first answer is the baseline: a host that was not there then (or was
  * there but not connected, and connects now) is "yours". Polls every five
- * seconds, stops once it is connected or after thirty minutes, and never
- * reads anything the Hosts list does not already show.
+ * seconds (backing off to 15 s while unchanged), stops once it is connected or
+ * after thirty minutes, and never reads anything the Hosts list does not
+ * already show.
  */
 export function useHostEnrolmentWatch(): EnrolmentWatch & { restart: () => void } {
   const [startedAt, setStartedAt] = useState(() => Date.now());
@@ -34,10 +45,11 @@ export function useHostEnrolmentWatch(): EnrolmentWatch & { restart: () => void 
     ...orpc.sandboxHosts.listHosts.queryOptions({ input: { limit: WATCH_LIMIT } }),
     staleTime: 0,
     refetchOnMount: "always",
-    refetchInterval: () =>
+    refetchIntervalInBackground: false,
+    refetchInterval: (current) =>
       connectedId !== null || Date.now() - startedAt > ENROLMENT_WATCH_MS
         ? false
-        : ENROLMENT_POLL_MS,
+        : enrolmentBackoff(current),
     meta: { skipGlobalErrorToast: true },
   });
   const restart = () => {

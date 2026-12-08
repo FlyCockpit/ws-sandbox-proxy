@@ -50,6 +50,7 @@ export function TunnelServerCard() {
     ...orpc.adminTunnel.get.queryOptions(),
     meta: { skipGlobalErrorToast: true },
     // Turning off finishes in the background: follow it until the setting goes.
+    refetchIntervalInBackground: false,
     refetchInterval: (current) => (current.state.data?.turningOff ? 5_000 : false),
   });
   const [problem, setProblem] = useState<string | null>(null);
