@@ -283,3 +283,31 @@ describe("transient database overload", () => {
     expect(caught(lookalike).code).toBe("INTERNAL_SERVER_ERROR");
   });
 });
+
+describe("build_no_builder hints", () => {
+  const refuse = (data: Record<string, unknown>) => {
+    try {
+      rethrowSensitiveSandboxError(new ORPCError("CONFLICT", { message: sentinel, data }));
+    } catch (error) {
+      return (error as ORPCError<string, Record<string, unknown>>).data;
+    }
+    throw new Error("expected a refusal");
+  };
+
+  it("keeps the boolean builder hints, including failed_attempt", () => {
+    const skipped = { builder: false, capture_policy: false, failed_attempt: true, lease: false };
+    expect(refuse({ code: "template.build_no_builder", skipped })).toEqual({
+      code: "template.build_no_builder",
+      skipped,
+    });
+  });
+
+  it("drops hints that are not exactly the boolean shape", () => {
+    expect(
+      refuse({
+        code: "template.build_no_builder",
+        skipped: { builder: false, capture_policy: false, lease: false, hostId: sentinel },
+      }),
+    ).toEqual({ code: "template.build_no_builder" });
+  });
+});

@@ -7,6 +7,7 @@ import {
   imageDistributionMode,
 } from "../sandbox/image-store/config";
 import { buildAuthorityLost } from "./build-authority";
+import { placementFailuresOf } from "./decide";
 
 /**
  * Placement inputs of a build create (plan template-builds §4). Read in the
@@ -17,6 +18,7 @@ import { buildAuthorityLost } from "./build-authority";
 export type BuildPlacement = {
   /** `AccountImagePolicy.allowForeignBuilds` of the build owner. */
   allowForeign: boolean;
+  avoidHostIds: string[];
   /** `effectiveImagePlacement` of the build's target template. */
   targetPlacement: EffectivePlacement;
   /** Deployment image distribution mode. */
@@ -52,10 +54,10 @@ export async function loadBuildPlacement(
 ): Promise<BuildPlacement | null> {
   const build = await tx.sandboxTemplateBuild.findFirst({
     where: { id: buildId, userId: ownerId },
-    select: { templateId: true, state: true, cancelRequestedAt: true },
+    select: { templateId: true, state: true, cancelRequestedAt: true, placementFailures: true },
   });
   if (!build || !buildPlaceable(build)) return null;
-  return buildPlacementOf(tx, ownerId, build.templateId);
+  return buildPlacementOf(tx, ownerId, build.templateId, build.placementFailures);
 }
 
 /** The placement inputs of a build of `templateId` by `ownerId`, read now:
@@ -65,12 +67,14 @@ export async function buildPlacementOf(
   tx: Prisma.TransactionClient,
   ownerId: string,
   templateId: string,
+  failures: unknown = [],
 ): Promise<BuildPlacement> {
   const policy = await tx.accountImagePolicy.findUnique({
     where: { userId: ownerId },
     select: { allowForeignBuilds: true },
   });
   return {
+    avoidHostIds: [...new Set(placementFailuresOf(failures).map((failure) => failure.hostId))],
     allowForeign: policy?.allowForeignBuilds === true,
     targetPlacement: await effectiveImagePlacement(tx, ownerId, templateId),
     imageMode: imageDistributionMode(),
@@ -108,7 +112,9 @@ export function builderSql(ownerId: string, build: BuildPlacement) {
   const foreignBuilds = PrismaValue.sql`COALESCE((h."daemonFeatures"->'image'->'acceptForeignBuilds') = 'true'::jsonb, false)`;
   const foreignImages = PrismaValue.sql`COALESCE((h."daemonFeatures"->'image'->'acceptForeign') = 'true'::jsonb, false)`;
   const offers = PrismaValue.sql`(${capable} AND (${own} OR ${foreignBuilds}))`;
-  const admits = PrismaValue.sql`(${capable} AND (${own}
+  const notFailed = PrismaValue.sql`NOT (h.id = ANY(${build.avoidHostIds}::text[]))`;
+  const policy = PrismaValue.sql`(${capable} AND (${own}
       OR (${foreignBuildsPermitted(build)} AND ${foreignBuilds} AND ${foreignImages})))`;
-  return { offers, admits };
+  const admits = PrismaValue.sql`(${policy} AND ${notFailed})`;
+  return { offers, policy, notFailed, capable, admits };
 }

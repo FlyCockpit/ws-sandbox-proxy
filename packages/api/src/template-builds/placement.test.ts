@@ -13,12 +13,18 @@ const { effectiveImagePlacement } = await import("../sandbox/image-store/config"
 
 const placement = (over: Partial<Parameters<typeof foreignBuildsPermitted>[0]> = {}) => ({
   allowForeign: true,
+  avoidHostIds: [],
   targetPlacement: "ANY_NODE" as const,
   imageMode: "s3" as const,
   ...over,
 });
 
-type BuildRow = { templateId: string; state?: string; cancelRequestedAt?: Date | null };
+type BuildRow = {
+  templateId: string;
+  state?: string;
+  cancelRequestedAt?: Date | null;
+  placementFailures?: unknown;
+};
 function txWith(row: BuildRow | null, allowForeignBuilds?: boolean) {
   const build = row && { state: "QUEUED", cancelRequestedAt: null, ...row };
   return {
@@ -65,7 +71,7 @@ describe("loadBuildPlacement", () => {
     await expect(loadBuildPlacement(tx as never, "owner-1", "build-1")).resolves.toBeNull();
     expect(tx.sandboxTemplateBuild.findFirst).toHaveBeenCalledWith({
       where: { id: "build-1", userId: "owner-1" },
-      select: { templateId: true, state: true, cancelRequestedAt: true },
+      select: { templateId: true, state: true, cancelRequestedAt: true, placementFailures: true },
     });
     expect(tx.accountImagePolicy.findUnique).not.toHaveBeenCalled();
   });
@@ -74,6 +80,7 @@ describe("loadBuildPlacement", () => {
     const tx = txWith({ templateId: "tpl-1" }, true);
     await expect(loadBuildPlacement(tx as never, "owner-1", "build-1")).resolves.toEqual({
       allowForeign: true,
+      avoidHostIds: [],
       targetPlacement: "ANY_NODE",
       imageMode: "s3",
     });
@@ -115,5 +122,27 @@ describe("loadBuildPlacement", () => {
     await expect(
       requireBuildPlacement(txWith(null) as never, "owner-1", "build-1"),
     ).rejects.toMatchObject({ code: "FORBIDDEN", data: { code: "build.authority_lost" } });
+  });
+});
+
+it("excludes failed hosts in the builder stage without blaming capture policy", () => {
+  const sql = builderSql("owner-1", placement({ avoidHostIds: ["failed-host"] }));
+  expect(sql.admits.sql).toContain("NOT (h.id = ANY(");
+  expect(sql.admits.values).toContainEqual(["failed-host"]);
+  expect(sql.policy.values).not.toContainEqual(["failed-host"]);
+});
+it("reads distinct failed hosts from the build row", async () => {
+  const failure = {
+    attempt: 0,
+    hostId: "failed-host",
+    errorCode: "timeout",
+    at: new Date().toISOString(),
+  };
+  const tx = txWith({
+    templateId: "tpl-1",
+    placementFailures: [failure, { ...failure, attempt: 1 }],
+  });
+  await expect(loadBuildPlacement(tx as never, "owner-1", "build-1")).resolves.toMatchObject({
+    avoidHostIds: ["failed-host"],
   });
 });

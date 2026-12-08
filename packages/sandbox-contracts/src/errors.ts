@@ -404,6 +404,7 @@ export const TEMPLATE_BUILD_ERROR_EXTRAS = {
     skipped: z.strictObject({
       builder: z.boolean(),
       capture_policy: z.boolean(),
+      failed_attempt: z.boolean().optional(),
       lease: z.boolean(),
     }),
   }),

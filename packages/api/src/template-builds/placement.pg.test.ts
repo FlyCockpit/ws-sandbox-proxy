@@ -19,22 +19,34 @@ vi.mock("../sandbox/image-store/config", async (original) => ({
   imageDistributionMode: () => image.mode,
 }));
 
+import { randomUUID } from "node:crypto";
+import { pgTestDatabase } from "@wssp/db/testing/pg";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 /**
  * Template builds pg 9: the `builder` placement stage, the target
  * policy, the `lease` skip reason, the opt-in read under owner placement, and
  * the capacity queue's build head (`headEligibleHosts`, r2 N11).
  */
-import { randomUUID } from "node:crypto";
-import { pgTestDatabase } from "@wssp/db/testing/pg";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { authenticateSdkKeySecret } from "../lib/sdk-key-access";
 import { HEAD_BYPASS_LIMIT } from "../sandbox/capacity-limits";
 import { reservedHostIds } from "../sandbox/capacity-queue";
 import { lockOwnerPlacement } from "../sandbox/direct-placement";
-import { requireBuildTarget, resolvePlacement } from "../sandbox/pool-placement";
+import {
+  explainBuildPlacement,
+  poolPlacementQuery,
+  requireBuildTarget,
+  resolvePlacement,
+} from "../sandbox/pool-placement";
 import { createSandbox } from "../sandbox/services/sandboxes";
+import { createSdkKey } from "../sandbox/services/sdk-keys";
 import { lockPlacementPrincipals } from "../sandbox/sharing-authority";
 import { poolFixture } from "../sandbox/testing/pool-fixtures";
-import { seedLaunchHost, seedTemplateRevision } from "../sandbox/testing/resource-fixtures";
+import {
+  seedLaunchHost,
+  seedSandboxInstance,
+  seedTemplateRevision,
+} from "../sandbox/testing/resource-fixtures";
+import { buildPlacementView } from "./placement-view";
 
 const db = await pgTestDatabase();
 afterAll(() => db.close());
@@ -488,7 +500,7 @@ describe("capacity queue build head (r2 N11)", () => {
       const buildId = await seedBuild(f.id, f.revision.templateId, f.revision.id, f.pool.id);
       await db.inspect.sandbox.update({
         where: { id: queued.id },
-        data: { purpose: "TEMPLATE_BUILD", buildId },
+        data: { purpose: "TEMPLATE_BUILD", buildId, buildAttempt: 0 },
       });
     }
     // Capacity frees (no pinned lease holds it): the head may use either host again.
@@ -517,4 +529,159 @@ describe("capacity queue build head (r2 N11)", () => {
     const f = await strictHead(true);
     expect(await reserved(f.pool.id)).toEqual([f.host.id]);
   });
+});
+
+it("explains stale guard leases before memory and memory after admission passes", async () => {
+  const f = await poolFixture(db);
+  const buildId = await seedBuild(f.id, f.revision.templateId, f.revision.id, f.pool.id);
+  for (const host of f.hosts) await setFlags(host.id, { build: true });
+  await db.inspect.sandboxHost.update({
+    where: { id: f.host.id },
+    data: {
+      daemonEgressGuardLeaseUntil: new Date(0),
+      memoryReservedMiB: 65536,
+    },
+  });
+  await db.inspect.sandboxHost.update({
+    where: { id: f.other.id },
+    data: { memoryReservedMiB: 65536 },
+  });
+  const explanations = await db.prisma.$transaction(async (tx) => {
+    await lockOwnerPlacement(tx, f.id);
+    const query = await poolPlacementQuery(
+      tx,
+      f.owner,
+      {
+        poolId: f.pool.id,
+        template: `revision/${f.revision.id}`,
+        cpuCount: 1,
+        memoryMiB: 1024,
+        diskGiB: 8,
+        timeoutMs: 3_600_000,
+      },
+      buildId,
+    );
+    return explainBuildPlacement(tx, query, { hostRead: true, poolRead: true });
+  });
+  expect(explanations.hosts?.find((host) => host.hostId === f.host.id)).toMatchObject({
+    status: "skipped",
+    reason: "egress_guard",
+  });
+  expect(explanations.hosts?.find((host) => host.hostId === f.other.id)).toMatchObject({
+    status: "skipped",
+    reason: "memory",
+  });
+  await db.inspect.sandboxTemplateBuild.update({
+    where: { id: buildId },
+    data: {
+      placementAttempt: 1,
+      placementFailures: [
+        {
+          attempt: 0,
+          hostId: f.host.id,
+          errorCode: "guest_network_unavailable",
+          at: new Date().toISOString(),
+        },
+      ],
+    },
+  });
+  // Failed-attempt exclusion precedes even a stale guard lease in the actual cascade.
+  const retried = await db.prisma.$transaction(async (tx) => {
+    await lockOwnerPlacement(tx, f.id);
+    const query = await poolPlacementQuery(
+      tx,
+      f.owner,
+      { poolId: f.pool.id, template: `revision/${f.revision.id}`, timeoutMs: 3_600_000 },
+      buildId,
+    );
+    return explainBuildPlacement(tx, query, { hostRead: true, poolRead: true });
+  });
+  expect(retried.hosts?.find((host) => host.hostId === f.host.id)?.reason).toBe("failed_attempt");
+});
+
+it("shared-pool diagnostics aggregate foreign reasons without foreign rows or labels", async () => {
+  const s = await sharedPool();
+  await s.foreignReady();
+  await db.inspect.sandboxPoolMember.update({
+    where: { poolId_sandboxHostId: { poolId: s.f.pool.id, sandboxHostId: s.f.host.id } },
+    data: { enabled: false },
+  });
+  await db.inspect.sandboxHost.update({
+    where: { id: s.f.other.id },
+    data: { status: "DISCONNECTED" },
+  });
+  await db.inspect.sandboxTemplateBuild.update({
+    where: { id: s.buildId },
+    data: {
+      placementAttempt: 1,
+      placementFailures: [
+        {
+          attempt: 0,
+          hostId: s.f.host.id,
+          errorCode: "guest_network_unavailable",
+          at: new Date().toISOString(),
+        },
+      ],
+    },
+  });
+  const view = await buildPlacementView(s.principal, s.buildId);
+  expect(view?.hosts).toEqual([expect.objectContaining({ hostId: s.own.id })]);
+  expect(view?.otherHostReasons).toEqual(["disabled", "offline"]);
+  expect(view?.failures).toEqual([expect.objectContaining({ hostId: null, hostLabel: null })]);
+  const wire = JSON.stringify(view);
+  for (const host of s.f.hosts) {
+    expect(wire).not.toContain(host.id);
+    expect(view?.hosts?.some((row) => row.label === host.label)).toBe(false);
+  }
+});
+
+it("an actual pools:read key without hosts:read gets no pool-owner host identities", async () => {
+  const f = await poolFixture(db);
+  const buildId = await seedBuild(f.id, f.revision.templateId, f.revision.id, f.pool.id);
+  for (const host of f.hosts) await setFlags(host.id, { build: true });
+  const key = await createSdkKey(f.owner, {
+    name: "build-reader",
+    resourceMode: "ALL_OWNED",
+    hostIds: [],
+    templateRevisionIds: [],
+    poolIds: [],
+    scopes: ["templates:read", "templates:build", "pools:read"],
+  });
+  const principal = await authenticateSdkKeySecret(key.secret);
+  if (!principal) throw new Error("Fixture key must authenticate");
+  await db.inspect.sandboxTemplateBuild.update({
+    where: { id: buildId },
+    data: {
+      placementAttempt: 1,
+      placementFailures: [
+        {
+          attempt: 0,
+          hostId: f.host.id,
+          errorCode: "guest_network_unavailable",
+          at: new Date().toISOString(),
+        },
+      ],
+    },
+  });
+  const pending = await buildPlacementView(principal, buildId);
+  expect(pending?.hosts).toEqual([]);
+  expect(pending?.otherHostReasons).toEqual(["failed_attempt"]);
+  expect(pending?.failures).toEqual([expect.objectContaining({ hostId: null, hostLabel: null })]);
+  await seedSandboxInstance(db.inspect, {
+    data: {
+      userId: f.id,
+      templateId: f.revision.templateId,
+      templateRevisionId: f.revision.id,
+      originalSelector: "base",
+      purpose: "TEMPLATE_BUILD",
+      buildId,
+      buildAttempt: 1,
+      sandboxHostId: f.other.id,
+      originHostId: f.other.id,
+      hostOwnerId: f.id,
+    },
+  });
+  const starting = await buildPlacementView(principal, buildId);
+  expect(starting?.host).toEqual({ id: null, label: null });
+  expect(starting?.failures).toEqual([expect.objectContaining({ hostId: null, hostLabel: null })]);
 });

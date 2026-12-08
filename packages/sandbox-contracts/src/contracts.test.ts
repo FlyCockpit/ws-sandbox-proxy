@@ -30,6 +30,7 @@ import {
   sandboxSchema,
   sdkErrorEnvelopeSchema,
   statBodySchema,
+  templateBuildPlacementSchema,
   transferCreateSchema,
 } from "./index";
 import { buildSdkOpenApiDocument } from "./openapi";
@@ -603,4 +604,57 @@ it("stages independent revision disk inputs without inheriting a previous revisi
     minDiskGiB: 8,
   });
   expect(vmRevisionSizeSchema.safeParse({ defaultDiskGiB: 8, minDiskGiB: 16 }).success).toBe(false);
+});
+
+it("validates bounded build placement diagnostics and anonymous shared hosts", () => {
+  const placement = {
+    attempt: 1,
+    maxAttempts: 3,
+    failures: [
+      {
+        attempt: 0,
+        hostId: null,
+        hostLabel: null,
+        errorCode: "guest_network_unavailable",
+        at: "2026-12-07T12:00:00.000Z",
+      },
+    ],
+    host: { id: null, label: null },
+    waiting: false,
+    hosts: [{ hostId: "host-a", label: "Halo 0", status: "skipped", reason: "failed_attempt" }],
+    otherHostReasons: ["disabled", "offline"],
+  };
+  expect(templateBuildPlacementSchema.parse(placement)).toEqual(placement);
+  expect(
+    templateBuildPlacementSchema.safeParse({
+      ...placement,
+      hosts: [{ hostId: null, label: null, status: "skipped", reason: "offline" }],
+    }).success,
+  ).toBe(false);
+  expect(
+    templateBuildPlacementSchema.safeParse({ ...placement, otherHostReasons: ["private_metadata"] })
+      .success,
+  ).toBe(false);
+  expect(templateBuildPlacementSchema.safeParse({ ...placement, attempt: 3 }).success).toBe(false);
+  expect(
+    templateBuildPlacementSchema.safeParse({
+      ...placement,
+      hosts: Array(251).fill(placement.hosts[0]),
+    }).success,
+  ).toBe(false);
+  expect(
+    templateBuildPlacementSchema.safeParse({
+      ...placement,
+      failures: [{ ...placement.failures[0], errorCode: "host message text" }],
+    }).success,
+  ).toBe(false);
+  const error = sdkErrorEnvelopeSchema.parse({
+    error: {
+      code: "template.build_no_builder",
+      message: "No builder",
+      requestId: "0b7c8f5e-2a4d-4c1e-9f3a-6d5e4c3b2a19",
+      skipped: { builder: false, capture_policy: false, lease: false, failed_attempt: true },
+    },
+  });
+  expect(error.error).toMatchObject({ skipped: { failed_attempt: true } });
 });

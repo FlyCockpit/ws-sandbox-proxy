@@ -163,7 +163,7 @@ describe("concurrent name writes serialize on lock 31", () => {
 });
 
 describe("index and backstop", () => {
-  it("4: a real P2002 on the name index maps; one on buildId or currentPlacementId does not", async () => {
+  it("4: a real P2002 on the name index maps; one on a build attempt or currentPlacementId does not", async () => {
     const f = await poolFixture(db);
     const one = await seed(f, { name: "same-name" });
     const caught = await db.inspect.sandbox
@@ -180,10 +180,12 @@ describe("index and backstop", () => {
     });
     expect(isSandboxNameViolation(caught)).toBe(true);
     const build = randomUUID();
-    await seed(f, { purpose: "TEMPLATE_BUILD", buildId: build });
-    const buildDup = await seed(f, { purpose: "TEMPLATE_BUILD", buildId: build }).catch(
-      (error: unknown) => error,
-    );
+    await seed(f, { purpose: "TEMPLATE_BUILD", buildId: build, buildAttempt: 0 });
+    const buildDup = await seed(f, {
+      purpose: "TEMPLATE_BUILD",
+      buildId: build,
+      buildAttempt: 0,
+    }).catch((error: unknown) => error);
     expect(buildDup).toMatchObject({ code: "P2002" });
     expect(isSandboxNameViolation(buildDup)).toBe(false);
     const placed = await seedSandboxInstance(db.inspect, {

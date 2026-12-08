@@ -82,7 +82,9 @@ async function toCaptured(f: Awaited<ReturnType<typeof owner>>) {
   const buildId = created.build!.id;
   const advance = () => advanceTemplateBuild({ id: buildId, userId: f.id });
   await advance(); // build VM create
-  const vm = await db.inspect.sandbox.findUniqueOrThrow({ where: { buildId } });
+  const vm = await db.inspect.sandbox.findUniqueOrThrow({
+    where: { buildId_buildAttempt: { buildId: buildId, buildAttempt: 0 } },
+  });
   await daemon.ready(buildId);
   await advance(); // READY → RUNNING
   for (let op = await currentOperation(db, buildId); op?.kind === "RUN_COMMAND"; ) {
@@ -227,7 +229,9 @@ describe("bootstrap build VM (S7, I12)", () => {
     );
     const buildId = created.build!.id;
     await advanceTemplateBuild({ id: buildId, userId: f.id });
-    const vm = await db.inspect.sandbox.findUniqueOrThrow({ where: { buildId } });
+    const vm = await db.inspect.sandbox.findUniqueOrThrow({
+      where: { buildId_buildAttempt: { buildId: buildId, buildAttempt: 0 } },
+    });
     expect(vm).toMatchObject({ purpose: "TEMPLATE_BUILD", guestSudo: false, guestRoot: false });
     const event = await db.inspect.outboxEvent.findFirstOrThrow({
       where: { aggregateId: vm.id, eventType: "sandbox.create_requested" },

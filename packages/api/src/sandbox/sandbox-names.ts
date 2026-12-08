@@ -380,7 +380,7 @@ function namesNameIndex(value: unknown): boolean {
  * `[userId, name]`; the Prisma 7 driver adapter reports the same under
  * `meta.driverAdapterError.cause.constraint` (`index`, or `fields` with
  * quoted identifiers; pinned by sandbox-name.pg.test.ts). A P2002
- * on any other unique (buildId, currentPlacementId, idempotency) is not one.
+ * on any other unique (build attempt, currentPlacementId, idempotency) is not one.
  */
 export function isSandboxNameViolation(error: unknown): boolean {
   if (!isPrismaUniqueViolation(error) || !error || typeof error !== "object" || !("meta" in error))

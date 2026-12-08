@@ -44,9 +44,12 @@ export function buildVmMustDie(
     captureState: TemplateCaptureState | null;
     captureCancelMarked: boolean;
     verifyRequired: boolean;
+    placementAttempt?: number;
   } | null,
+  vmAttempt?: number,
 ): boolean {
   if (build === null) return true;
+  if (vmAttempt !== undefined && vmAttempt !== build.placementAttempt) return true;
   if (build.state === "CANCELLING")
     return !(
       !build.verifyRequired &&
@@ -83,6 +86,7 @@ export function buildVmMustDieSql() {
           OR (c."buildId" = b.id AND c."buildAttempt" = b."captureAttempt"))
         AND c."userId" = b."userId"`;
   return PrismaValue.sql`(b.id IS NULL
+    OR s."buildAttempt" IS DISTINCT FROM b."placementAttempt"
     OR b.state::text IN (${PrismaValue.join(ENDED_BUILD_STATES)})
     OR (b.state::text = 'CANCELLING' AND (b."verifyRequired" OR NOT EXISTS (
       SELECT 1 FROM sandbox_template_capture c
@@ -134,7 +138,7 @@ export function cleanupCandidatesSql(
 ) {
   return PrismaValue.sql`
     SELECT s.id, s."userId", COALESCE(s."buildId", s."verifyBuildId") AS "buildId",
-      s.state::text AS state, b.id AS "liveBuildId", (s."verifyBuildId" IS NOT NULL) AS verify
+      s."buildAttempt", s.state::text AS state, b.id AS "liveBuildId", (s."verifyBuildId" IS NOT NULL) AS verify
     FROM sandbox_instance s
     LEFT JOIN sandbox_template_build b
       ON b.id = COALESCE(s."buildId", s."verifyBuildId") AND b."userId" = s."userId"

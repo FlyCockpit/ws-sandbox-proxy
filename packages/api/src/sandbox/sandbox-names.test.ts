@@ -141,12 +141,16 @@ describe("isSandboxNameViolation", () => {
     expect(isSandboxNameViolation(p2002(meta))).toBe(true);
   });
   it.each([
-    { target: ["buildId"] },
+    { target: ["buildId", "buildAttempt"] },
     { target: ["currentPlacementId"] },
     { target: ["userId", "idempotencyKey"] },
     { target: ["userId", "name", "x"] },
-    { driverAdapterError: { cause: { constraint: { fields: ["buildId"] } } } },
-    { driverAdapterError: { cause: { constraint: { index: "sandbox_instance_buildId_key" } } } },
+    { driverAdapterError: { cause: { constraint: { fields: ["buildId", "buildAttempt"] } } } },
+    {
+      driverAdapterError: {
+        cause: { constraint: { index: "sandbox_instance_buildId_buildAttempt_key" } },
+      },
+    },
     null,
   ])("ignores another unique %j", (meta) => {
     expect(isSandboxNameViolation(p2002(meta))).toBe(false);

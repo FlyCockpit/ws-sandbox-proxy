@@ -1,6 +1,7 @@
 import { ORPCError } from "@orpc/server";
 import type { OperationState, TemplateBuildState, TemplateCaptureState } from "@wssp/db";
 import type { TemplateBuildCaptureDetailErrorCode } from "@wssp/sandbox-contracts";
+import { waitableBlocker } from "../sandbox/errors";
 import { CAPTURE_STORING, isBuildAuthorityLost } from "./build-authority";
 import { BuildContextPortError } from "./context-port";
 
@@ -78,10 +79,51 @@ const CONTEXT_ERROR_CODES: ReadonlySet<string> = new Set([
 ]);
 
 /** A code-shaped detail (CHECK `^[a-z0-9_.]{1,64}$`), never message text. */
-function errorDetailOf(code: unknown): string | null {
+export function errorDetailOf(code: unknown): string | null {
   if (typeof code !== "string") return null;
   const detail = code.toLowerCase().slice(0, 64);
   return /^[a-z0-9_.]{1,64}$/.test(detail) ? detail : null;
+}
+
+/** One initial placement and at most two host failovers. */
+export const MAX_BUILD_PLACEMENT_ATTEMPTS = 3;
+export const HOST_RETRYABLE_CREATE_CODES: ReadonlySet<string> = new Set([
+  "guest_network_unavailable",
+  "guest_unavailable",
+  "unknown_outcome",
+  "host_disconnect_expired",
+  "disconnected",
+  "transport",
+  "host_capacity",
+  "host_effect_not_issued",
+  "image_cache_full",
+  "image_corrupt",
+  "image_fetch_timeout",
+  "image_rejected",
+  "startup_timeout",
+  "timeout",
+  "internal",
+]);
+export type PlacementFailure = { attempt: number; hostId: string; errorCode: string; at: string };
+/** Reject malformed persisted evidence; never project arbitrary host message text. */
+export function placementFailuresOf(value: unknown): PlacementFailure[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter(
+      (row): row is PlacementFailure =>
+        row !== null &&
+        typeof row === "object" &&
+        Number.isInteger(row.attempt) &&
+        row.attempt >= 0 &&
+        row.attempt < MAX_BUILD_PLACEMENT_ATTEMPTS &&
+        typeof row.hostId === "string" &&
+        /^[A-Za-z0-9_-]{1,64}$/.test(row.hostId) &&
+        typeof row.errorCode === "string" &&
+        errorDetailOf(row.errorCode) === row.errorCode &&
+        typeof row.at === "string" &&
+        Number.isFinite(Date.parse(row.at)),
+    )
+    .slice(0, MAX_BUILD_PLACEMENT_ATTEMPTS);
 }
 
 /** Capture rows whose host result is recorded: the result wins over cancel
@@ -203,6 +245,8 @@ export type BuildView = {
   execSteps: number;
   /** The current capture attempt (raised by the claim of a retry). */
   captureAttempt: number;
+  placementAttempt: number;
+  poolId: string | null;
   /** Community verify (D-D); absent/false for user builds. */
   verifyRequired?: boolean;
   verifyDeadlineAt?: Date | null;
@@ -218,7 +262,7 @@ type OperationView = {
 export type Observed = {
   /** The operation of the current phase (create, PUT_FILE, step n, lease, stop). */
   op: OperationView | null;
-  sandbox: { state: string; leaseExpiresAt: Date | null } | null;
+  sandbox: { state: string; leaseExpiresAt: Date | null; sandboxHostId?: string | null } | null;
   capture: {
     state: TemplateCaptureState;
     errorCode: string | null;
@@ -293,6 +337,7 @@ export type Decision =
       state?: TemplateBuildState;
       phase: BuildPhase;
     }
+  | { kind: "retryPlacement"; failure: { hostId: string; errorCode: string } }
   | { kind: "fail"; failure: BuildFailure }
   /** CANCELLING with nothing left to wait for: settle and end CANCELLED. */
   | { kind: "cancelled" }
@@ -344,6 +389,17 @@ export function quiesceHeldMs(
     quiescingSince.getTime() + QUIESCE_HOLD_MAX_MS,
   );
   return Math.max(0, end - start);
+}
+
+/** A terminal create's recorded cause wins over a simultaneous placing timeout. */
+function createFailure(build: Pick<BuildView, "verifyRequired">, op: OperationView): BuildFailure {
+  return {
+    errorCode:
+      build.verifyRequired && op.errorCode === "image_unavailable"
+        ? "build_upstream_unavailable"
+        : "build_placement_failed",
+    errorDetail: errorDetailOf(op.errorCode),
+  };
 }
 
 /**
@@ -402,7 +458,12 @@ export function deadlineFailure(
     (build.state === "QUEUED" || build.state === "PLACING") &&
     now > placingDeadline(build, limits)
   )
-    return { errorCode: "build_placement_failed", errorDetail: "placement_timeout" };
+    return build.state === "PLACING" &&
+      obs.op &&
+      isTerminalOp(obs.op) &&
+      obs.op.state !== "SUCCEEDED"
+      ? createFailure(build, obs.op)
+      : { errorCode: "build_placement_failed", errorDetail: "placement_timeout" };
   return null;
 }
 
@@ -470,13 +531,20 @@ export function decide(build: BuildView, obs: Observed, limits: DecideLimits): D
         kind: "claim",
         action: "create",
         n: 0,
-        attempt: 0,
+        attempt: build.placementAttempt,
         state: "PLACING",
         phase: "placing",
       };
     case "PLACING": {
       const op = obs.op;
-      if (!op) return { kind: "claim", action: "create", n: 0, attempt: 0, phase: "placing" };
+      if (!op)
+        return {
+          kind: "claim",
+          action: "create",
+          n: 0,
+          attempt: build.placementAttempt,
+          phase: "placing",
+        };
       if (op.state === "SUCCEEDED" && obs.sandbox?.state === "READY")
         return build.hasContext
           ? {
@@ -495,19 +563,28 @@ export function decide(build: BuildView, obs: Observed, limits: DecideLimits): D
               ready: true,
               clearOperation: true,
             };
-      if (isTerminalOp(op) && op.state !== "SUCCEEDED")
-        return {
-          kind: "fail",
-          failure: {
-            // A community build VM fetches its pin from the index host only:
-            // a pin gone upstream (404/410) is its own code (S11).
-            errorCode:
-              build.verifyRequired && op.errorCode === "image_unavailable"
-                ? "build_upstream_unavailable"
-                : "build_placement_failed",
-            errorDetail: errorDetailOf(op.errorCode),
-          },
-        };
+      if (isTerminalOp(op) && op.state !== "SUCCEEDED") {
+        const detail = errorDetailOf(op.errorCode);
+        const upstreamGone = build.verifyRequired && op.errorCode === "image_unavailable";
+        if (
+          build.poolId &&
+          obs.sandbox?.sandboxHostId &&
+          !upstreamGone &&
+          build.placementAttempt + 1 < MAX_BUILD_PLACEMENT_ATTEMPTS &&
+          now < placingDeadline(build, limits) &&
+          (HOST_RETRYABLE_CREATE_CODES.has(op.errorCode ?? "") ||
+            op.errorCode === "image_unavailable" ||
+            obs.sandbox.state === "HOST_LOST")
+        )
+          return {
+            kind: "retryPlacement",
+            failure: {
+              hostId: obs.sandbox.sandboxHostId,
+              errorCode: detail ?? "unknown_outcome",
+            },
+          };
+        return { kind: "fail", failure: createFailure(build, op) };
+      }
       return {
         kind: "wait",
         phase: obs.sandbox?.state === "WAITING_FOR_CAPACITY" ? "waiting_for_capacity" : "placing",
@@ -771,7 +848,11 @@ function failureCodeFor(action: AdvanceAction): BuildErrorCode {
  * typed `data.code === "build.authority_lost"` (r2 N12): a FORBIDDEN without
  * it ("Authority changed during request") is ambiguous, never terminal.
  */
-export function classifyServiceError(action: AdvanceAction, error: unknown): ErrorClass {
+export function classifyServiceError(
+  action: AdvanceAction,
+  error: unknown,
+  build?: Pick<BuildView, "placementAttempt" | "poolId">,
+): ErrorClass {
   if (isBuildAuthorityLost(error))
     return { kind: "terminal", failure: { errorCode: "build_authority_lost" } };
   if (error instanceof BuildContextPortError) {
@@ -788,8 +869,19 @@ export function classifyServiceError(action: AdvanceAction, error: unknown): Err
     };
   }
   if (!(error instanceof ORPCError)) return { kind: "ambiguous" };
-  const data = error.data as { code?: unknown } | undefined;
+  const data = error.data as { code?: unknown; retryable?: unknown } | undefined;
   const code = typeof data?.code === "string" ? data.code : null;
+  // A previous VM may retain its reservations until teardown is proven.
+  // Keep the failover claim within the original placing deadline.
+  if (
+    action === "create" &&
+    build?.poolId &&
+    build.placementAttempt > 0 &&
+    // An explicit classification wins: `retryable: false` means placement
+    // proved the request can never fit (e.g. every remaining host failed).
+    (data?.retryable === true || (data?.retryable === undefined && waitableBlocker(error) !== null))
+  )
+    return { kind: "retryable", phase: "waiting_for_capacity" };
   if (error.code === "SERVICE_UNAVAILABLE" || error.code === "TOO_MANY_REQUESTS")
     return { kind: "retryable" };
   // The build VM's host is reconnecting (a daemon restart): refused inside

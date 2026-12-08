@@ -24,6 +24,7 @@ const {
   BUILD_COPY_ARGV,
   callWithDeadline,
   freezeInput,
+  retryPlacementData,
   stepTimeoutMs,
   TEMPLATE_BUILD_CLAIM_TTL_MS,
   TEMPLATE_BUILD_SERVICE_CALL_TIMEOUT_MS,
@@ -68,6 +69,8 @@ const build = {
   cpuCount: 2,
   memoryMiB: 2048,
   diskGiB: 16,
+  defaultDiskGiB: 16,
+  verifySandboxId: null,
   egressRequest: { mode: "allowlist", domains: ["pypi.org"], cidrs: [] },
   timeoutMinutes: 30,
   waitForCapacityMs: 60_000,
@@ -266,4 +269,34 @@ describe("TemplateBuildScheduler shutdown", () => {
     await expect(failing.stop()).resolves.toBeUndefined();
     error.mockRestore();
   });
+});
+
+it("applies host failover without changing the deadline or reserved minutes, then freezes attempt 1", () => {
+  const failure = { hostId: "host-a", errorCode: "guest_network_unavailable" };
+  const update = retryPlacementData({ placementAttempt: 0, placementFailures: [] }, failure, NOW);
+  expect(update).toEqual({
+    placementFailures: [{ attempt: 0, ...failure, at: NOW.toISOString() }],
+    placementAttempt: 1,
+    state: "QUEUED",
+    phase: "placing",
+    buildSandboxId: null,
+    currentOperationId: null,
+    hostId: null,
+    hostOwnerId: null,
+    foreignHost: false,
+    pendingAction: expect.anything(),
+    nextAttemptAt: NOW,
+  });
+  const create = freezeInput(build, exec, "create", 0, Number(update.placementAttempt), NOW, 60);
+  expect(create.key).toBe("tb:b1:create:0:1");
+  expect(create.input.idempotencyKey).toBe(create.key);
+  const second = retryPlacementData(
+    { placementAttempt: 1, placementFailures: update.placementFailures as never },
+    { hostId: "host-b", errorCode: "timeout" },
+    NOW,
+  );
+  expect(second.placementFailures).toEqual([
+    ...(update.placementFailures as []),
+    { attempt: 1, hostId: "host-b", errorCode: "timeout", at: NOW.toISOString() },
+  ]);
 });

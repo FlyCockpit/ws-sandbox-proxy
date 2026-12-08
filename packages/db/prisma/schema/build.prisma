@@ -117,6 +117,10 @@ model SandboxTemplateBuild {
   buildSandboxId        String?                    @unique
   currentOperationId    String?
   captureOperationId    String?                    @unique
+  /// Current build VM create attempt; all attempts share the placing deadline and minutes.
+  placementAttempt      Int                        @default(0)
+  /// Append-only [{attempt, hostId, errorCode, at}], code-shaped causes, at most 3.
+  placementFailures     Json                       @default("[]")
   /// The current capture attempt (SandboxTemplateCapture.buildAttempt):
   /// raised, with `captureOperationId` cleared, in the claim of a retried
   /// capture, so the current attempt's row is always unambiguous.
@@ -163,6 +167,7 @@ model SandboxTemplateBuild {
   // @check template_build_recipe: octet_length("recipe"::text) <= 65536 AND "recipeDigest" ~ '^[0-9a-f]{64}$' AND "buildDigest" ~ '^[0-9a-f]{64}$' AND ("sourceFormat"::text = 'DOCKERFILE') = ("dockerfileText" IS NOT NULL) AND ("dockerfileText" IS NULL OR octet_length("dockerfileText") <= 65536) AND jsonb_typeof("buildArgs") = 'object' AND cardinality("egressPresets") <= 16
   // @check template_build_context: ("contextSha256" IS NULL) = ("contextBytes" IS NULL) AND ("contextSha256" IS NULL OR "contextSha256" ~ '^[0-9a-f]{64}$') AND ("contextBytes" IS NULL OR "contextBytes" > 0)
   // @check template_build_progress: "stepIndex" >= -1 AND jsonb_typeof("steps") = 'array' AND jsonb_array_length("steps") <= 256 AND ("phase" IS NULL OR length("phase") <= 64) AND ("failureStepIndex" IS NULL OR "failureStepIndex" >= 0) AND ("failureTail" IS NULL OR octet_length("failureTail") <= 8192)
+  // @check template_build_placement_attempt: "placementAttempt" BETWEEN 0 AND 2 AND jsonb_typeof("placementFailures") = 'array' AND jsonb_array_length("placementFailures") <= 3
   // @check template_build_capture_attempt: "captureAttempt" BETWEEN 0 AND 16
   // @check template_build_egress_hints: jsonb_typeof("egressHints") = 'array' AND jsonb_array_length("egressHints") <= 64
   // @check template_build_host: ("hostId" IS NULL) = ("hostOwnerId" IS NULL) AND (NOT "foreignHost" OR ("hostOwnerId" IS NOT NULL AND "hostOwnerId" <> "userId"))

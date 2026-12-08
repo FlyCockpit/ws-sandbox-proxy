@@ -5,6 +5,8 @@ vi.mock("@wssp/db", () => ({ default: {} }));
 
 const {
   BUILD_ACTIONS,
+  HOST_RETRYABLE_CREATE_CODES,
+  placementFailuresOf,
   buildActionKey,
   buildKeyAttempt,
   chargedMinutes,
@@ -38,6 +40,8 @@ const view = (over: Partial<View> = {}): View => ({
   waitForCapacityMs: null,
   execSteps: 2,
   captureAttempt: 0,
+  placementAttempt: 0,
+  poolId: null,
   ...over,
 });
 const obs = (over: Partial<Obs> = {}): Obs => ({
@@ -883,4 +887,118 @@ describe("host reconnecting (daemon restart during a step)", () => {
     for (const action of ["create", "run", "stop", "capture", "vcreate", "vrun"] as const)
       expect(classifyServiceError(action, error)).toEqual({ kind: "retryable" });
   });
+});
+
+describe("build VM host failover", () => {
+  const placing = (over: Partial<View> = {}) => view({ state: "PLACING", poolId: "pool", ...over });
+  const failed = (code: string, state = "ERROR", hostId: string | null = "host-a") =>
+    obs({
+      op: op("FAILED", { errorCode: code }),
+      sandbox: { state, leaseExpiresAt: null, sandboxHostId: hostId },
+    });
+  it.each([...HOST_RETRYABLE_CREATE_CODES, "image_unavailable"])(
+    "retries %s on a pool host",
+    (code) => {
+      expect(decide(placing(), failed(code), limits)).toEqual({
+        kind: "retryPlacement",
+        failure: { hostId: "host-a", errorCode: code },
+      });
+    },
+  );
+  it("retries a HOST_LOST sandbox even with another code", () => {
+    expect(decide(placing(), failed("other_code", "HOST_LOST"), limits).kind).toBe(
+      "retryPlacement",
+    );
+  });
+  it.each([
+    ["pinned", { poolId: null }, "host-a"],
+    ["exhausted", { placementAttempt: 2 }, "host-a"],
+    ["unknown host", {}, null],
+  ] as const)("fails %s and retains the operation cause", (_name, over, hostId) => {
+    expect(
+      decide(placing(over), failed("guest_network_unavailable", "ERROR", hostId), limits),
+    ).toEqual({
+      kind: "fail",
+      failure: { errorCode: "build_placement_failed", errorDetail: "guest_network_unavailable" },
+    });
+  });
+  it("does not retry a community pin missing upstream, even on HOST_LOST", () => {
+    expect(
+      decide(placing({ verifyRequired: true }), failed("image_unavailable", "HOST_LOST"), limits),
+    ).toEqual({
+      kind: "fail",
+      failure: { errorCode: "build_upstream_unavailable", errorDetail: "image_unavailable" },
+    });
+  });
+  it("keeps the shared placing deadline", () => {
+    expect(
+      decide(placing({ createdAt: minutes(-400) }), failed("guest_network_unavailable"), limits),
+    ).toEqual({
+      kind: "fail",
+      failure: { errorCode: "build_placement_failed", errorDetail: "guest_network_unavailable" },
+    });
+  });
+  it("claims create with the current placement attempt in both placing states", () => {
+    for (const state of ["QUEUED", "PLACING"] as const)
+      expect(decide(placing({ state, placementAttempt: 1 }), obs(), limits)).toMatchObject({
+        kind: "claim",
+        action: "create",
+        attempt: 1,
+      });
+  });
+  it("keeps non-host failures terminal and sanitizes failure history", () => {
+    expect(decide(placing(), failed("cancelled"), limits).kind).toBe("fail");
+    const valid = { attempt: 0, hostId: "host-a", errorCode: "timeout", at: NOW.toISOString() };
+    expect(
+      placementFailuresOf([
+        valid,
+        { ...valid, errorCode: "host said secret text" },
+        { ...valid, attempt: 3 },
+      ]),
+    ).toEqual([valid]);
+  });
+});
+
+it.each([
+  { code: "sandbox.share_quota" },
+  { code: "sandbox.member_quota" },
+  { code: "sandbox.pool_full", reason: "reserved" },
+  { code: "UNSUPPORTED_CAPABILITY", reason: "egress_guard_unavailable" },
+  { code: "sandbox.host_capacity", retryable: true },
+  { code: "sandbox.capacity_queue_full", retryable: true },
+])("keeps a failover claim waiting for capacity: %j", (data) => {
+  const error = new ORPCError("CONFLICT", { data });
+  expect(classifyServiceError("create", error, { poolId: "pool", placementAttempt: 1 })).toEqual({
+    kind: "retryable",
+    phase: "waiting_for_capacity",
+  });
+  expect(classifyServiceError("create", error, { poolId: "pool", placementAttempt: 0 }).kind).toBe(
+    "terminal",
+  );
+  expect(classifyServiceError("create", error, { poolId: null, placementAttempt: 1 }).kind).toBe(
+    "terminal",
+  );
+});
+it("still terminates non-waitable failover refusals", () => {
+  expect(
+    classifyServiceError(
+      "create",
+      new ORPCError("CONFLICT", {
+        data: { code: "sandbox.pool_no_compatible_host", retryable: false },
+      }),
+      { poolId: "pool", placementAttempt: 1 },
+    ).kind,
+  ).toBe("terminal");
+});
+it.each([
+  { code: "sandbox.share_quota", retryable: false },
+  { code: "sandbox.member_quota", retryable: false },
+  { code: "sandbox.pool_full", reason: "reserved", retryable: false },
+])("an explicit retryable:false ends a failover claim: %j", (data) => {
+  expect(
+    classifyServiceError("create", new ORPCError("CONFLICT", { data }), {
+      poolId: "pool",
+      placementAttempt: 1,
+    }).kind,
+  ).toBe("terminal");
 });

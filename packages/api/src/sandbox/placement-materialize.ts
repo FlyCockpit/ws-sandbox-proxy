@@ -66,22 +66,33 @@ export type CreateIntent = {
  * VM (`purpose = TEMPLATE_BUILD`, immutable `buildId`); every other create is
  * an ordinary workload. Never derived from ambient state.
  */
-export function buildSandboxFields(
+export async function buildSandboxFields(
+  tx: Prisma.TransactionClient,
   owner: Principal,
   role: BuildRole | null,
-):
-  | { purpose: "TEMPLATE_BUILD"; buildId: string }
+): Promise<
+  | { purpose: "TEMPLATE_BUILD"; buildId: string; buildAttempt: number }
   | { purpose: "TEMPLATE_VERIFY"; verifyBuildId: string }
-  | Record<string, never> {
+  | Record<string, never>
+> {
   const buildId = buildIdOf(owner);
   // The role is required (community-base L1): a build principal's create is
   // its build VM or its community verify VM, never a workload, and nobody
   // else's create is either.
   if ((buildId === null) !== (role === null)) throw sandboxStateConflict();
   if (buildId === null) return {};
-  return role === "verify"
-    ? { purpose: "TEMPLATE_VERIFY", verifyBuildId: buildId }
-    : { purpose: "TEMPLATE_BUILD", buildId };
+  if (role === "verify") return { purpose: "TEMPLATE_VERIFY", verifyBuildId: buildId };
+  // The build row is the authority for the attempt (the create claim keyed
+  // the same value). A release before attempts existed writes the column
+  // default 0: replaying a failover create there hits the (buildId,
+  // buildAttempt) unique index and rolls back before any operation or host
+  // effect, so the claim backs off until a current instance replays it,
+  // within the placing deadline.
+  const build = await tx.sandboxTemplateBuild.findFirstOrThrow({
+    where: { id: buildId, userId: owner.ownerId },
+    select: { placementAttempt: true },
+  });
+  return { purpose: "TEMPLATE_BUILD", buildId, buildAttempt: build.placementAttempt };
 }
 
 /** The `sandbox.create` image field of a fetch plan (relay 1.0). */
@@ -295,7 +306,7 @@ export async function materializePlacement(
         ...tunnelFields,
         ...(ids.fresh?.offloadPolicy ?? {}),
         incusName: defaultIncusInstanceName(sandboxId),
-        ...buildSandboxFields(owner, role),
+        ...(await buildSandboxFields(tx, owner, role)),
         ...(ids.fresh?.managed ? { purpose: ids.fresh.managed.purpose } : {}),
         ...placementFields,
       },

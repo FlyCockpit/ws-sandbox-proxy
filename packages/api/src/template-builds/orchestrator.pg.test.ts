@@ -40,10 +40,15 @@ vi.mock("../sandbox/image-store/config", async (original) => ({
  * VM: the create/cancel race and the cleanup invariant), pg 4 (cancel vs
  * finalizer, both orders), and minutes settled once and clamped.
  */
+import { randomUUID } from "node:crypto";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
+import { vmLiveMemoryChargeMiB } from "@wssp/sandbox-contracts";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { checkAcceptedDispatchAuthority } from "../lib/sdk-key-access";
-import { assertHostDeletable } from "../sandbox/host-admission";
+import {
+  assertHostDeletable,
+  releaseLiveResourcesOnInventoryProof,
+} from "../sandbox/host-admission";
 import { recordCaptureResult } from "../sandbox/image-store/capture-result";
 import { finalizeCapture } from "../sandbox/image-store/captures";
 import { originImagesToRelease } from "../sandbox/image-store/jobs";
@@ -52,7 +57,12 @@ import { endTemplateUpload } from "../sandbox/image-store/store-failure";
 import { lockHostByEpoch } from "../sandbox/relay-fence";
 import { sdkListHosts } from "../sandbox/sdk-reads";
 import { SandboxIntegrityError } from "../sandbox/sensitive-errors";
-import { seedSandboxInstance } from "../sandbox/testing/resource-fixtures";
+import { poolFixture } from "../sandbox/testing/pool-fixtures";
+import {
+  seedMintSession,
+  seedSandboxInstance,
+  seedTemplateRevision,
+} from "../sandbox/testing/resource-fixtures";
 import { parseStepRecords } from "./exec-plan";
 import { recordBuildEgressHints } from "./hints";
 import { advanceTemplateBuild, runTemplateBuildCleanup } from "./orchestrator";
@@ -164,7 +174,9 @@ describe("no orphan build VM (pg 22, N18)", () => {
     const f = await buildOwnerFixture(db);
     const buildId = await accepted(f);
     await advance(f, buildId);
-    const sandbox = await db.inspect.sandbox.findUniqueOrThrow({ where: { buildId } });
+    const sandbox = await db.inspect.sandbox.findUniqueOrThrow({
+      where: { buildId_buildAttempt: { buildId: buildId, buildAttempt: 0 } },
+    });
     expect(sandbox).toMatchObject({ purpose: "TEMPLATE_BUILD", buildId });
     await requestTemplateBuildCancel(f.session, buildId);
     await advance(f, buildId);
@@ -214,6 +226,7 @@ describe("no orphan build VM (pg 22, N18)", () => {
         originPoolId: null,
         state: "READY",
         purpose: "TEMPLATE_BUILD",
+        buildAttempt: 0,
         buildId,
       },
     });
@@ -278,6 +291,7 @@ describe("cleanup fairness (§3.10)", () => {
       egressRequest: undefined,
       pendingAction: undefined,
       egressHints: undefined,
+      placementFailures: data.placementFailures ?? [],
       state: "CANCELLED" as const,
       cancelRequestedAt: new Date(),
       completedAt: new Date(),
@@ -299,6 +313,7 @@ describe("cleanup fairness (§3.10)", () => {
           originPoolId: null,
           state: "STOPPING",
           purpose: "TEMPLATE_BUILD",
+          buildAttempt: 0,
           buildId: build.id,
         },
       });
@@ -1095,3 +1110,268 @@ describe("minutes (§3.3, r2 N15)", () => {
     expect(Buffer.from(failed.failureTail!).toString()).toBe("E: Unable to locate package jq\n");
   });
 });
+
+describe("pool build create failover", () => {
+  // Earlier tests leave a full batch of ended builds whose VMs cannot die
+  // yet; fresh cursors and a wide page reach this build in one pass.
+  const cleanupAll = () =>
+    runTemplateBuildCleanup(new Date(), {
+      batch: 1024,
+      cursors: { vms: { after: null }, contexts: { after: null } },
+    });
+  it.each([false, true])(
+    "retries a network failure (only one enabled builder: %s)",
+    async (onlyOne) => {
+      const f = await poolFixture(db);
+      const ordered = [...f.hosts].sort((a, b) => a.id.localeCompare(b.id));
+      const first = ordered[0]!;
+      const second = ordered[1]!;
+      for (const host of f.hosts) {
+        await db.inspect.sandboxHost.update({
+          where: { id: host.id },
+          data: {
+            daemonFeatures: {
+              egressPolicy: true,
+              terminal: true,
+              image: {
+                fetch: true,
+                serve: true,
+                publish: true,
+                capture: true,
+                build: true,
+                acceptForeign: false,
+                leaseFromReady: false,
+                formats: ["unified"],
+                captureStorageMarkers: [],
+              },
+            },
+            imageCacheEpoch: host.connectionEpoch,
+          },
+        });
+      }
+      if (onlyOne)
+        await db.inspect.sandboxPoolMember.update({
+          where: { poolId_sandboxHostId: { poolId: f.pool.id, sandboxHostId: second.id } },
+          data: { enabled: false },
+        });
+      const accepted = await acceptTemplateBuild(f.owner, {
+        idempotencyKey: `failover-${Math.random()}`,
+        template: { slug: "built" },
+        recipe: RECIPE,
+        poolId: f.pool.id,
+        timeoutMinutes: 30,
+      });
+      const id = accepted.build.id;
+      const advance = () => advanceTemplateBuild({ id, userId: f.id });
+      await advance();
+      const vm0 = await db.inspect.sandbox.findUniqueOrThrow({
+        where: { buildId_buildAttempt: { buildId: id, buildAttempt: 0 } },
+      });
+      expect(vm0.sandboxHostId).toBe(first.id);
+      const create = await currentOperation(db, id);
+      await db.inspect.sandboxOperation.update({
+        where: { id: create!.id },
+        data: {
+          state: "FAILED",
+          errorCode: "guest_network_unavailable",
+          completedAt: new Date(),
+        },
+      });
+      await db.inspect.sandbox.update({ where: { id: vm0.id }, data: { state: "ERROR" } });
+      const before = await row(id);
+      await advance();
+      const after = await row(id);
+      expect(after.placementAttempt).toBe(1);
+      expect(after.placementFailures).toEqual([
+        expect.objectContaining({
+          attempt: 0,
+          hostId: first.id,
+          errorCode: "guest_network_unavailable",
+        }),
+      ]);
+      expect(after.reservedMinutes).toBe(before.reservedMinutes);
+      if (onlyOne) {
+        expect(after).toMatchObject({
+          state: "FAILED",
+          errorCode: "build_placement_failed",
+          errorDetail: "guest_network_unavailable",
+        });
+        expect(await db.inspect.sandbox.count({ where: { buildId: id } })).toBe(1);
+      } else {
+        const vm1 = await db.inspect.sandbox.findUniqueOrThrow({
+          where: { buildId_buildAttempt: { buildId: id, buildAttempt: 1 } },
+        });
+        expect(vm1.sandboxHostId).toBe(second.id);
+        expect(after.buildSandboxId).toBe(vm1.id);
+        expect((await currentOperation(db, id))?.idempotencyKey).toBe(`tb:${id}:create:0:1`);
+        await cleanupAll();
+        expect(
+          await db.inspect.sandboxOperation.count({
+            where: { sandboxId: vm1.id, kind: "KILL_SANDBOX" },
+          }),
+        ).toBe(0);
+        expect(
+          await db.inspect.sandboxOperation.count({
+            where: { sandboxId: vm0.id, kind: "KILL_SANDBOX" },
+          }),
+        ).toBe(1);
+        await requestTemplateBuildCancel(f.owner, id);
+        await advance();
+      }
+      await cleanupAll();
+      expect((await row(id)).cleanupState).toBe("PENDING");
+      await daemon.killed(vm0.id);
+      if (!onlyOne) {
+        const vm1 = await db.inspect.sandbox.findUniqueOrThrow({
+          where: { buildId_buildAttempt: { buildId: id, buildAttempt: 1 } },
+        });
+        await daemon.killed(vm1.id);
+      }
+      await cleanupAll();
+      expect((await row(id)).cleanupState).toBe("DONE");
+    },
+  );
+});
+
+it.each([true, false])(
+  "a failover waits for its previous VM's share quota (release: %s)",
+  async (release) => {
+    imageMode.value = "s3";
+    const f = await poolFixture(db);
+    const userId = randomUUID();
+    await db.inspect.user.create({
+      data: {
+        id: userId,
+        name: "Builder",
+        email: `${userId}@example.test`,
+        emailVerified: true,
+        twoFactorEnabled: true,
+      },
+    });
+    const session = await seedMintSession(db.inspect, {
+      kind: "session" as const,
+      ownerId: userId,
+    });
+    await db.inspect.share.create({
+      data: {
+        poolId: f.pool.id,
+        ownerUserId: f.id,
+        granteeUserId: userId,
+        maxMemoryMiB: vmLiveMemoryChargeMiB(1024),
+      },
+    });
+    const revision = await seedTemplateRevision(db.inspect, {
+      data: {
+        userId,
+        sandboxHostId: f.host.id,
+        slug: "base",
+        label: "Base",
+        incusFingerprint: f.revision.incusFingerprint,
+      },
+    });
+    const availability = await db.inspect.sandboxTemplateAvailability.findFirstOrThrow({
+      where: { revisionId: revision.id, hostId: f.host.id },
+    });
+    const { id: _availabilityId, ...copy } = availability;
+    await db.inspect.sandboxTemplateAvailability.create({ data: { ...copy, hostId: f.other.id } });
+    await db.inspect.accountImagePolicy.create({ data: { userId, allowForeignBuilds: true } });
+    for (const host of f.hosts) {
+      await db.inspect.sandboxHost.update({
+        where: { id: host.id },
+        data: {
+          daemonFeatures: {
+            egressPolicy: true,
+            terminal: true,
+            image: {
+              fetch: true,
+              serve: true,
+              publish: true,
+              capture: true,
+              build: true,
+              acceptForeign: true,
+              acceptForeignBuilds: true,
+              leaseFromReady: false,
+              formats: ["unified"],
+              captureStorageMarkers: [],
+            },
+          },
+          imageCacheEpoch: host.connectionEpoch,
+        },
+      });
+    }
+    const accepted = await acceptTemplateBuild(session, {
+      idempotencyKey: randomUUID(),
+      template: { slug: "built" },
+      recipe: RECIPE,
+      poolId: f.pool.id,
+      memoryMiB: 1024,
+      timeoutMinutes: 30,
+    });
+    const id = accepted.build.id;
+    const advance = (at = new Date()) => advanceTemplateBuild({ id, userId }, () => at);
+    await advance();
+    const vm0 = await db.inspect.sandbox.findUniqueOrThrow({
+      where: { buildId_buildAttempt: { buildId: id, buildAttempt: 0 } },
+    });
+    const create = await currentOperation(db, id);
+    await db.inspect.sandboxOperation.update({
+      where: { id: create!.id },
+      data: {
+        state: "FAILED",
+        errorCode: "guest_network_unavailable",
+        completedAt: new Date(),
+      },
+    });
+    await db.inspect.sandbox.update({ where: { id: vm0.id }, data: { state: "ERROR" } });
+    const retryAt = new Date();
+    await advance(retryAt);
+    const waiting = await row(id);
+    expect(waiting).toMatchObject({
+      state: "PLACING",
+      placementAttempt: 1,
+      phase: "waiting_for_capacity",
+    });
+    expect(waiting.pendingAction).toMatchObject({
+      kind: "create",
+      key: `tb:${id}:create:0:1`,
+      failures: 1,
+      lastErrorDetail: "sandbox.share_quota",
+    });
+    expect(waiting.nextAttemptAt!.getTime()).toBe(retryAt.getTime() + 2_000);
+    expect(await db.inspect.sandbox.count({ where: { buildId: id } })).toBe(1);
+    expect(
+      (await db.inspect.sandbox.findUniqueOrThrow({ where: { id: vm0.id } })).liveResourcesHeld,
+    ).toBe(true);
+    if (release) {
+      await runTemplateBuildCleanup();
+      await daemon.killed(vm0.id);
+      await db.prisma.$transaction(async (tx) => {
+        await lockHostByEpoch(
+          tx,
+          vm0.sandboxHostId!,
+          f.hosts.find((host) => host.id === vm0.sandboxHostId)!.connectionEpoch,
+          f.id,
+        );
+        await releaseLiveResourcesOnInventoryProof(tx, {
+          hostId: vm0.sandboxHostId!,
+          ownerId: userId,
+          sandboxId: vm0.id,
+        });
+      });
+      await advance(new Date(waiting.nextAttemptAt!.getTime() + 1));
+      const vm1 = await db.inspect.sandbox.findUniqueOrThrow({
+        where: { buildId_buildAttempt: { buildId: id, buildAttempt: 1 } },
+      });
+      expect(vm1.sandboxHostId).not.toBe(vm0.sandboxHostId);
+      expect(await row(id)).toMatchObject({ buildSandboxId: vm1.id, placementAttempt: 1 });
+      expect((await currentOperation(db, id))?.idempotencyKey).toBe(`tb:${id}:create:0:1`);
+    } else {
+      await advance(new Date(waiting.createdAt.getTime() + 7 * 3_600_000));
+      expect(await row(id)).toMatchObject({
+        state: "FAILED",
+        errorCode: "build_placement_failed",
+        errorDetail: "sandbox.share_quota",
+      });
+    }
+  },
+);

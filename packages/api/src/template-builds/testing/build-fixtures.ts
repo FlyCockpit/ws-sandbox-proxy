@@ -83,7 +83,12 @@ export function fakeDaemon(db: PgTestDatabase) {
   return {
     /** Create accepted and the guest is READY. */
     async ready(buildId: string) {
-      const sandbox = await inspect.sandbox.findUniqueOrThrow({ where: { buildId } });
+      const build = await inspect.sandboxTemplateBuild.findUniqueOrThrow({
+        where: { id: buildId },
+      });
+      const sandbox = await inspect.sandbox.findUniqueOrThrow({
+        where: { buildId_buildAttempt: { buildId, buildAttempt: build.placementAttempt } },
+      });
       const create = await inspect.sandboxOperation.findFirstOrThrow({
         where: { sandboxId: sandbox.id, kind: "CREATE_SANDBOX" },
       });

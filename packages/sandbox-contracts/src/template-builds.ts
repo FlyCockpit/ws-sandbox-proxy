@@ -96,6 +96,74 @@ export const templateBuildStepSchema = z
   .strict();
 export type TemplateBuildStepDto = z.infer<typeof templateBuildStepSchema>;
 
+/** First failed placement predicate, in the placement cascade's order. */
+export const TEMPLATE_BUILD_HOST_REASONS = [
+  "disabled",
+  "incompatible",
+  "not_builder",
+  "foreign_builds_off",
+  "failed_attempt",
+  "startup_unsupported",
+  "image_unknown",
+  "offline",
+  "egress_guard",
+  "credential",
+  "image_not_current",
+  "lease",
+  "too_small",
+  "no_storage",
+  "memory",
+  "ceiling",
+  "vcpu",
+  "disk",
+  "member_memory",
+  "member_vcpu",
+  "reserved",
+] as const;
+export type TemplateBuildHostReason = (typeof TEMPLATE_BUILD_HOST_REASONS)[number];
+export const templateBuildPlacementSchema = z
+  .object({
+    attempt: z.number().int().min(0).max(2),
+    maxAttempts: z.literal(3),
+    failures: z
+      .array(
+        z
+          .object({
+            attempt: z.number().int().min(0).max(2),
+            /** Identity is null unless the viewer may read this host through the pool member view. */
+            hostId: resourceIdSchema.nullable(),
+            hostLabel: z.string().nullable(),
+            errorCode: z.string().regex(/^[a-z0-9_.]{1,64}$/),
+            at: isoDateTimeSchema,
+          })
+          .strict(),
+      )
+      .max(3),
+    host: z
+      .object({ id: resourceIdSchema.nullable(), label: z.string().nullable() })
+      .strict()
+      .nullable(),
+    waiting: z.boolean(),
+    otherHostReasons: z
+      .array(z.enum(TEMPLATE_BUILD_HOST_REASONS))
+      .max(TEMPLATE_BUILD_HOST_REASONS.length),
+    hosts: z
+      .array(
+        z
+          .object({
+            hostId: resourceIdSchema,
+            label: z.string(),
+            status: z.enum(["eligible", "skipped"]),
+            reason: z.enum(TEMPLATE_BUILD_HOST_REASONS).optional(),
+          })
+          .strict(),
+      )
+      .max(250)
+      .nullable(),
+  })
+  .strict();
+export type TemplateBuildPlacementDto = z.infer<typeof templateBuildPlacementSchema>;
+
 export const templateBuildSchema = z
   .object({
     id: buildIdSchema,
@@ -145,6 +213,8 @@ export const templateBuildSchema = z
      * sandbox row, the only store of effective egress; null otherwise.
      */
     egressModeReason: z.enum(SANDBOX_EGRESS_MODE_REASONS).nullable(),
+    /** Detail reads only; omitted by lists and older servers. */
+    placement: templateBuildPlacementSchema.optional(),
     createdAt: isoDateTimeSchema,
     updatedAt: isoDateTimeSchema,
     completedAt: isoDateTimeSchema.nullable(),

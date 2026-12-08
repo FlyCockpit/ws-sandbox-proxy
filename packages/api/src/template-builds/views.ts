@@ -9,7 +9,10 @@
  * `grantOf`/`viewerOf`/`recordedKeyIdOf`, never on a kind comparison.
  */
 import { ORPCError } from "@orpc/server";
-import prisma, { type Prisma } from "@wssp/db";
+import prisma, {
+  type Prisma,
+  type SandboxEgressModeReason as StoredEgressModeReason,
+} from "@wssp/db";
 import {
   PAGE_SIZE_DEFAULT,
   type SandboxEgressModeReason,
@@ -17,6 +20,7 @@ import {
   TEMPLATE_BUILD_STATES,
   type TemplateBuildDto,
   type TemplateBuildErrorCode,
+  type TemplateBuildPlacementDto,
   type TemplateBuildStateDto,
   type TemplateBuildStepDto,
 } from "@wssp/sandbox-contracts";
@@ -33,6 +37,7 @@ import { templateBuildCapabilities } from "./config";
 import { ACTIVE_BUILD_STATES } from "./decide";
 import { parseStepRecords } from "./exec-plan";
 import { stepHints } from "./hints";
+import { buildPlacementView } from "./placement-view";
 import { loadBuildPrincipal } from "./principal";
 import {
   acceptTemplateBuild,
@@ -74,11 +79,15 @@ export async function buildEgressModeReasons(
   buildIds: readonly string[],
 ): Promise<Map<string, SandboxEgressModeReason>> {
   if (buildIds.length === 0) return new Map();
-  const rows = await prisma.sandbox.findMany({
-    where: { userId: ownerId, buildId: { in: [...buildIds] }, egressModeReason: { not: null } },
-    select: { buildId: true, egressModeReason: true },
-    take: buildIds.length,
-  });
+  const rows = await prisma.$queryRaw<
+    { buildId: string; egressModeReason: StoredEgressModeReason | null }[]
+  >`
+    SELECT b.id AS "buildId", s."egressModeReason"::text AS "egressModeReason"
+    FROM sandbox_template_build b JOIN sandbox_instance s
+      ON s."userId" = b."userId" AND s."buildId" = b.id
+      AND s."buildAttempt" = b."placementAttempt"
+    WHERE b."userId" = ${ownerId} AND b.id = ANY(${[...buildIds]}::text[])
+    LIMIT ${buildIds.length}`;
   const out = new Map<string, SandboxEgressModeReason>();
   for (const row of rows) {
     const reason = egressModeReasonDto(row.egressModeReason);
@@ -90,6 +99,7 @@ export async function buildEgressModeReasons(
 export function toTemplateBuildDto(
   row: TemplateBuildSummary,
   egressModeReason: SandboxEgressModeReason | null = null,
+  placement?: TemplateBuildPlacementDto,
 ): TemplateBuildDto {
   return {
     id: row.id,
@@ -127,6 +137,7 @@ export function toTemplateBuildDto(
     updatedAt: row.updatedAt.toISOString(),
     completedAt: row.completedAt?.toISOString() ?? null,
     egressModeReason,
+    ...(placement ? { placement } : {}),
   };
 }
 
@@ -243,7 +254,11 @@ const readTemplateBuild = async (
   });
   if (!row) throw templateBuildNotFound();
   const reasons = await buildEgressModeReasons(principal.ownerId, [row.id]);
-  return toTemplateBuildDto(row, reasons.get(row.id) ?? null);
+  return toTemplateBuildDto(
+    row,
+    reasons.get(row.id) ?? null,
+    await buildPlacementView(principal, row.id),
+  );
 };
 
 const readTemplateBuilds = async (

@@ -419,6 +419,21 @@ it (`fromTemplate("ubuntu-26-04")`) like any other base.
 See [template builds](../guide/template-builds.md#community-base-builds) for
 the build phases and codes.
 
+## Build placement
+
+Pool builds retry host-side VM create failures on another host, up to three
+placement attempts. Network or guest unavailability, lost or disconnected hosts,
+transport errors, host capacity, unissued effects, image cache/fetch/corruption
+errors, startup timeouts, timeouts and internal host errors can retry. An unavailable
+image can retry for ordinary builds; a community pin missing upstream fails with
+`build_upstream_unavailable`. Hosts that already failed the build are skipped.
+Host-pinned builds never retry on another host. One placing deadline bounds all
+attempts, and the original minutes reservation covers the whole build.
+
+The build detail shows the current VM's host while it starts, each failed attempt
+and its cause, and per-host placement blockers while waiting for capacity. Shared
+hosts remain anonymous where the viewer cannot read their identity.
+
 ## Availability and archiving
 
 Logical activity, revision retirement and host availability are separate. The
@@ -686,6 +701,17 @@ sandbox into a new revision of its template (or another template you own).
   published image. Root code in the guest could already read those secrets
   while the sandbox ran; treat a template captured from a sandbox that ran
   untrusted code with root as possibly carrying its secrets.
+- **Root disk of the new revision.** The published image is the source
+  sandbox's whole root disk, so its size is the new revision's floor:
+  `minDiskGiB` is the source sandbox's disk, and a create below it would fail
+  on the host (Incus never creates a root smaller than its image). The default
+  (`defaultDiskGiB`) is the one the capture asks for, else the source
+  revision's default, raised to the floor only when it is smaller. So capture
+  from a sandbox created at the smallest root you want every sandbox from the
+  template to be able to use (for example 32 GiB): capturing a 100 GiB
+  sandbox makes 100 GiB the minimum for every sandbox from that revision,
+  however little of it is used. Larger creates grow the root at create time.
+  A capture does not shrink the image to its used bytes.
 - **Tags and retention.** Over the SDK a capture may only move `latest`; a
   browser session may name another tag. Each template keeps the newest
   `captureKeep` (default 3) captures per tag and retires older ones

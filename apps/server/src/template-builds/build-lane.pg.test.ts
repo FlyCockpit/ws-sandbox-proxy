@@ -159,7 +159,9 @@ describe("lane C e2e: a COPY build end to end, then a cancel mid-RUNNING", () =>
     // QUEUED → PLACING: the create carries the build binding.
     await advance();
     expect(await row()).toMatchObject({ state: "PLACING", phase: "placing" });
-    const vm = await db.inspect.sandbox.findUniqueOrThrow({ where: { buildId } });
+    const vm = await db.inspect.sandbox.findUniqueOrThrow({
+      where: { buildId_buildAttempt: { buildId: buildId, buildAttempt: 0 } },
+    });
     expect(vm).toMatchObject({ purpose: "TEMPLATE_BUILD" });
     // A session build stores no key on its work (keyed builds store the real one).
     expect(

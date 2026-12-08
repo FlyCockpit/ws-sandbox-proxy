@@ -406,9 +406,16 @@ for (const scope of ["templates:read", "templates:build", null] as const) {
       updatedAt: now,
       completedAt: null,
     } satisfies import("@wssp/api/template-builds/views").TemplateBuildSummary;
-    db.sandboxTemplateBuild.findFirst.mockResolvedValue(build as never);
+    // The detail's placement view reads the attempt columns from the same row.
+    db.sandboxTemplateBuild.findFirst.mockResolvedValue({
+      ...build,
+      placementAttempt: 0,
+      placementFailures: [],
+    } as never);
     db.sandboxTemplateBuild.findMany.mockResolvedValue([build] as never);
     db.sandbox.findMany.mockResolvedValue([]);
+    // Egress-mode reasons of the builds' current-attempt VMs (raw join): none here.
+    db.$queryRaw.mockResolvedValue([]);
     const app = new Hono().route("/v1", createSandboxApi());
     for (const suffix of ["", "/b1"]) {
       const response = await app.request(`/v1/template-builds${suffix}`, {

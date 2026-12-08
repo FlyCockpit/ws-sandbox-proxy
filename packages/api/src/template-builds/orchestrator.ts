@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import prisma, { type Prisma, type TemplateBuildState } from "@wssp/db";
 import { AccountDeletionConflictError, lockOwnerForAdmission } from "@wssp/db/account-deletion";
 import { Prisma as PrismaValue } from "@wssp/db/client";
-import { CAPACITY_WAIT_MAX_MS } from "@wssp/sandbox-contracts";
 import { noteCapacityChanged } from "../sandbox/capacity-queue-wake";
 import type { Principal } from "../sandbox/contracts";
 import { SANDBOX_COMMAND_TIMEOUT_MAX_MS } from "../sandbox/contracts";
@@ -27,7 +26,6 @@ import {
 import { startCommunityRefreshSchedule } from "./community/refresh-schedule";
 import {
   TEMPLATE_BUILD_CONTEXT_SEALED_MAX_MS,
-  templateBuildLeaseMs,
   templateBuildReserveMinutes,
   templateBuildsConfig,
 } from "./config";
@@ -38,6 +36,7 @@ import {
   buildContextImportKey,
   buildContextPort,
 } from "./context-port";
+import { buildCreateInput } from "./create-input";
 import {
   type AdvanceAction,
   type BuildFailure,
@@ -50,7 +49,9 @@ import {
   type Decision,
   deadlineFailure,
   decide,
+  errorDetailOf,
   type Observed,
+  placementFailuresOf,
   quiesceHeldMs,
   retryBackoffMs,
   TERMINAL_BUILD_STATES,
@@ -140,6 +141,8 @@ export type PendingAction = {
   claimedUntil: number;
   /** Thrown errors so far (backoff only; never raises `attempt`). */
   failures: number;
+  /** Last code-shaped refusal, retained if placement reaches its deadline. */
+  lastErrorDetail?: string | null;
 };
 
 function parsePending(value: Prisma.JsonValue | null): PendingAction | null {
@@ -182,6 +185,8 @@ const buildSelect = {
   currentOperationId: true,
   captureOperationId: true,
   captureAttempt: true,
+  placementAttempt: true,
+  placementFailures: true,
   cancelRequestedAt: true,
   deadlineAt: true,
   captureDeadlineAt: true,
@@ -273,7 +278,13 @@ async function observe(tx: Prisma.TransactionClient, build: BuildRow) {
           idempotencyKey: op.idempotencyKey,
         }
       : null,
-    sandbox: sandbox ? { state: sandbox.state, leaseExpiresAt: sandbox.leaseExpiresAt } : null,
+    sandbox: sandbox
+      ? {
+          state: sandbox.state,
+          leaseExpiresAt: sandbox.leaseExpiresAt,
+          sandboxHostId: sandbox.sandboxHostId,
+        }
+      : null,
     capture: current
       ? {
           state: current.state,
@@ -365,6 +376,8 @@ function viewOf(build: BuildRow, exec: ExecPlan | null): BuildView {
     waitForCapacityMs: build.waitForCapacityMs,
     execSteps: exec?.steps.length ?? 0,
     captureAttempt: build.captureAttempt,
+    placementAttempt: build.placementAttempt,
+    poolId: build.poolId,
     verifyRequired: build.verifyRequired,
     verifyDeadlineAt: build.verifyDeadlineAt,
   };
@@ -443,44 +456,7 @@ export function freezeInput(
   const id = build.buildSandboxId;
   switch (action) {
     case "create": {
-      const egress = build.egressRequest as {
-        mode?: string;
-        domains?: string[];
-        cidrs?: string[];
-      } | null;
-      return {
-        key,
-        input: {
-          template: `revision/${build.baseRevisionId}`,
-          ...(build.poolId ? { poolId: build.poolId } : { sandboxHostId: build.requestedHostId }),
-          cpuCount: build.cpuCount,
-          memoryMiB: build.memoryMiB,
-          diskGiB: build.diskGiB,
-          idempotencyKey: key,
-          timeoutMs: templateBuildLeaseMs(build.timeoutMinutes, captureWindowMinutes),
-          lifecycle: { onTimeout: "kill" },
-          // DG-6: a build VM never has guestSudo (root steps are D1 only).
-          guestSudo: false,
-          ...(build.waitForCapacityMs !== null
-            ? {
-                waitForCapacityMs: Math.min(build.waitForCapacityMs, CAPACITY_WAIT_MAX_MS),
-              }
-            : {}),
-          // The stored REQUEST (§6.3); placement and materialization resolve
-          // the effective policy (and any downgrade reason, recorded on this
-          // VM's sandbox row) exactly as for a plain create. Absent is the
-          // plain create default: open, no fallback grants.
-          ...(egress
-            ? {
-                egress: {
-                  mode: egress.mode === "open" ? "open" : "allowlist",
-                  domains: egress.domains ?? [],
-                  cidrs: egress.cidrs ?? [],
-                },
-              }
-            : {}),
-        },
-      };
+      return { key, input: buildCreateInput(build, key, captureWindowMinutes) };
     }
     case "import":
       return { key, input: {} };
@@ -694,6 +670,34 @@ async function applyFailure(
   });
 }
 
+/** Applied under owner admission → owner placement → build row, once per failed create. */
+export function retryPlacementData(
+  build: Pick<BuildRow, "placementAttempt" | "placementFailures">,
+  failure: { hostId: string; errorCode: string },
+  now: Date,
+): Prisma.SandboxTemplateBuildUpdateInput {
+  return {
+    placementFailures: [
+      ...placementFailuresOf(build.placementFailures),
+      {
+        attempt: build.placementAttempt,
+        ...failure,
+        at: now.toISOString(),
+      },
+    ],
+    placementAttempt: build.placementAttempt + 1,
+    state: "QUEUED",
+    phase: "placing",
+    buildSandboxId: null,
+    currentOperationId: null,
+    hostId: null,
+    hostOwnerId: null,
+    foreignHost: false,
+    pendingAction: PrismaNull(),
+    nextAttemptAt: now,
+  };
+}
+
 function PrismaNull() {
   return PrismaValue.DbNull;
 }
@@ -785,7 +789,13 @@ async function claimNext(candidate: { id: string; userId: string }, now: Date) {
         // token (§3.3), unless a bound has ended the build meanwhile.
         const deadline = deadlineFailure(view, observed, limits);
         if (deadline) {
-          await applyFailure(tx, build, deadline, now, exec);
+          const failure =
+            pending.kind === "create" &&
+            deadline.errorDetail === "placement_timeout" &&
+            pending.lastErrorDetail
+              ? { ...deadline, errorDetail: pending.lastErrorDetail }
+              : deadline;
+          await applyFailure(tx, build, failure, now, exec);
           return null;
         }
         const replay: PendingAction = {
@@ -817,6 +827,13 @@ async function claimNext(candidate: { id: string; userId: string }, now: Date) {
             },
           });
           return null;
+        case "retryPlacement":
+          build = await tx.sandboxTemplateBuild.update({
+            where: { id: build.id },
+            data: retryPlacementData(build, decision.failure, now),
+            select: buildSelect,
+          });
+          continue;
         case "fail":
           await applyFailure(tx, build, decision.failure, now, exec);
           return null;
@@ -1104,7 +1121,7 @@ async function recordOutcome(
       await tx.sandboxTemplateBuild.update({ where: { id: build.id }, data });
       return;
     }
-    const verdict = classifyServiceError(pending.kind, outcome.error);
+    const verdict = classifyServiceError(pending.kind, outcome.error, build);
     if (verdict.kind === "terminal" && build.state !== "CANCELLING") {
       let exec: ExecPlan | null = null;
       try {
@@ -1112,7 +1129,26 @@ async function recordOutcome(
       } catch {
         exec = null;
       }
-      await applyFailure(tx, build, verdict.failure, now, exec);
+      const previous = placementFailuresOf(build.placementFailures).at(-1);
+      const refusal =
+        outcome.error instanceof Error && "data" in outcome.error
+          ? (outcome.error.data as {
+              code?: unknown;
+              skipped?: { failed_attempt?: unknown; capture_policy?: unknown; lease?: unknown };
+            })
+          : null;
+      // Only when the builders this build could use all failed it already (no
+      // policy or lease reason left) is the earlier host error the real cause.
+      const exhausted =
+        refusal?.code === "template.build_no_builder" &&
+        refusal.skipped?.failed_attempt === true &&
+        refusal.skipped.capture_policy !== true &&
+        refusal.skipped.lease !== true;
+      const failure =
+        pending.kind === "create" && exhausted && previous
+          ? { errorCode: "build_placement_failed" as const, errorDetail: previous.errorCode }
+          : verdict.failure;
+      await applyFailure(tx, build, failure, now, exec);
       return;
     }
     if (verdict.kind === "terminal") {
@@ -1133,6 +1169,14 @@ async function recordOutcome(
           ...pending,
           claimedUntil: now.getTime(),
           failures: pending.failures + 1,
+          lastErrorDetail:
+            errorDetailOf(
+              outcome.error instanceof Error && "data" in outcome.error
+                ? (outcome.error.data as { code?: unknown } | undefined)?.code
+                : null,
+            ) ??
+            pending.lastErrorDetail ??
+            null,
         } as unknown as Prisma.InputJsonValue,
         nextAttemptAt: new Date(now.getTime() + retryBackoffMs(pending.failures)),
       },
@@ -1376,6 +1420,7 @@ export async function runTemplateBuildCleanup(
         state: string;
         liveBuildId: string | null;
         verify: boolean;
+        buildAttempt: number;
       }[]
     >(cleanupCandidatesSql(bounds)),
   );
@@ -1408,7 +1453,7 @@ export async function runTemplateBuildCleanup(
       await callWithDeadline(() =>
         killSandbox(principal, {
           id: vm.id,
-          idempotencyKey: buildActionKey(vm.buildId, killAction, 0, attempt),
+          idempotencyKey: buildActionKey(vm.buildId, killAction, vm.buildAttempt, attempt),
         }),
       );
       killed++;

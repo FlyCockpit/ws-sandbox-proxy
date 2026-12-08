@@ -802,7 +802,9 @@ model Sandbox {
   /// and refused for ordinary actions (packages/api/src/sandbox/managed-sandbox.ts).
   purpose                    SandboxPurpose            @default(WORKLOAD)
   /// The template build this managed sandbox runs (history, no FK; §3.10).
-  buildId                    String?                   @unique
+  buildId                    String?
+  /// Immutable placement attempt, meaningful only with buildId.
+  buildAttempt               Int                       @default(0)
   /// The community build this verify VM verifies (TEMPLATE_VERIFY only;
   /// immutable, one verify VM per build; never grants root).
   verifyBuildId              String?                   @unique
@@ -942,6 +944,7 @@ model Sandbox {
   @@index([leaseExpiresAt])
   /// Preview tunnels: the controller's scan for unacknowledged port changes.
   @@index([sandboxHostId], map: "sandbox_instance_tunnel_idx", where: raw("\"tunnelEnabled\""))
+  @@unique([buildId, buildAttempt])
   /// Cleanup invariant scan (template builds §3.10): live build VMs only.
   @@index([state], map: "sandbox_instance_build_cleanup_idx", where: raw("(\"buildId\" IS NOT NULL)"))
   /// The same scan for verify VMs (community-base T2).

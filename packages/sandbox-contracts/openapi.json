@@ -39859,6 +39859,9 @@
                       "capture_policy": {
                         "type": "boolean"
                       },
+                      "failed_attempt": {
+                        "type": "boolean"
+                      },
                       "lease": {
                         "type": "boolean"
                       }
@@ -41270,6 +41273,207 @@
                 "type": "null"
               }
             ]
+          },
+          "placement": {
+            "type": "object",
+            "properties": {
+              "attempt": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 2
+              },
+              "maxAttempts": {
+                "type": "number",
+                "const": 3
+              },
+              "failures": {
+                "maxItems": 3,
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "attempt": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 2
+                    },
+                    "hostId": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "hostLabel": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "errorCode": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9_.]{1,64}$"
+                    },
+                    "at": {
+                      "type": "string",
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                    }
+                  },
+                  "required": [
+                    "attempt",
+                    "hostId",
+                    "hostLabel",
+                    "errorCode",
+                    "at"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "host": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "label": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "label"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "waiting": {
+                "type": "boolean"
+              },
+              "otherHostReasons": {
+                "maxItems": 21,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "disabled",
+                    "incompatible",
+                    "not_builder",
+                    "foreign_builds_off",
+                    "failed_attempt",
+                    "startup_unsupported",
+                    "image_unknown",
+                    "offline",
+                    "egress_guard",
+                    "credential",
+                    "image_not_current",
+                    "lease",
+                    "too_small",
+                    "no_storage",
+                    "memory",
+                    "ceiling",
+                    "vcpu",
+                    "disk",
+                    "member_memory",
+                    "member_vcpu",
+                    "reserved"
+                  ]
+                }
+              },
+              "hosts": {
+                "anyOf": [
+                  {
+                    "maxItems": 250,
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "hostId": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                        },
+                        "label": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "eligible",
+                            "skipped"
+                          ]
+                        },
+                        "reason": {
+                          "type": "string",
+                          "enum": [
+                            "disabled",
+                            "incompatible",
+                            "not_builder",
+                            "foreign_builds_off",
+                            "failed_attempt",
+                            "startup_unsupported",
+                            "image_unknown",
+                            "offline",
+                            "egress_guard",
+                            "credential",
+                            "image_not_current",
+                            "lease",
+                            "too_small",
+                            "no_storage",
+                            "memory",
+                            "ceiling",
+                            "vcpu",
+                            "disk",
+                            "member_memory",
+                            "member_vcpu",
+                            "reserved"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "hostId",
+                        "label",
+                        "status"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "attempt",
+              "maxAttempts",
+              "failures",
+              "host",
+              "waiting",
+              "otherHostReasons",
+              "hosts"
+            ],
+            "additionalProperties": false
           },
           "createdAt": {
             "type": "string",

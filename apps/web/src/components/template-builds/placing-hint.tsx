@@ -20,18 +20,149 @@ import {
 const PLACING_HINT_AFTER_MS = 30_000;
 const WAITING = new Set(["QUEUED", "PLACING"]);
 
+/** The build detail's `placement` (server diagnostics), as this hint reads it. */
+type Placement = {
+  maxAttempts: number;
+  failures: readonly { attempt: number; hostLabel: string | null; errorCode: string }[];
+  host: { label: string | null } | null;
+  waiting: boolean;
+  hosts: readonly { hostId: string; label: string; reason?: string }[] | null;
+  otherHostReasons: readonly string[];
+};
+
 type Build = {
   state: string;
   createdAt: string;
   target: { poolId: string | null; hostId: string | null };
+  placement?: Placement;
 };
 
 export function PlacingHint({ build, lang }: { build: Build; lang: string }) {
   const waiting = WAITING.has(build.state);
   const showAt = new Date(build.createdAt).getTime() + PLACING_HINT_AFTER_MS;
   useRerenderAt(waiting ? showAt : null);
-  if (!waiting || Date.now() < showAt) return null;
-  return <PlacingReason target={build.target} lang={lang} />;
+  if (!waiting) return null;
+  const placement = build.placement;
+  const serverActionable =
+    placement &&
+    (placement.host ||
+      placement.failures.length > 0 ||
+      (!build.target.hostId &&
+        (placement.waiting ||
+          (placement.hosts?.length ?? 0) > 0 ||
+          placement.otherHostReasons.length > 0)));
+  if (placement && serverActionable) {
+    if (
+      !placement.host &&
+      !placement.waiting &&
+      placement.failures.length === 0 &&
+      Date.now() < showAt
+    )
+      return null;
+    return (
+      <ServerPlacingReason
+        placement={placement}
+        poolId={build.target.poolId}
+        hostId={build.target.hostId}
+        lang={lang}
+      />
+    );
+  }
+  if (Date.now() < showAt) return null;
+  return (
+    <PlacingReason
+      target={build.target.hostId ? { poolId: null, hostId: build.target.hostId } : build.target}
+      lang={lang}
+    />
+  );
+}
+
+function ServerPlacingReason({
+  placement,
+  poolId,
+  hostId,
+  lang,
+}: {
+  placement: Placement;
+  poolId: string | null;
+  hostId: string | null;
+  lang: string;
+}) {
+  const { t } = useTranslation(["templates", "operations"]);
+  const pool = useQuery({
+    ...orpc.sandboxPools.getUsable.queryOptions({ input: { id: poolId ?? "" } }),
+    enabled: poolId !== null && !placement.host,
+    meta: { skipGlobalErrorToast: true },
+  });
+  const shared = t("templates:placing.sharedHost");
+  return (
+    <div
+      role="status"
+      data-build-placing={placement.host ? "starting" : "waiting"}
+      className="flex min-w-0 flex-col gap-1 rounded-md border border-amber-600/40 bg-amber-600/10 p-3 text-sm break-words text-amber-800 dark:text-amber-300"
+    >
+      {placement.failures.map((failure) => (
+        <p key={failure.attempt}>
+          {t("templates:placing.retry", {
+            host: failure.hostLabel ?? shared,
+            reason: t(`operations:error.${failure.errorCode}`, {
+              defaultValue: t("templates:placing.startFailed"),
+            }),
+            n: Math.min(failure.attempt + 2, placement.maxAttempts),
+            max: placement.maxAttempts,
+          })}
+        </p>
+      ))}
+      {placement.host ? (
+        <p>{t("templates:placing.starting", { host: placement.host.label ?? shared })}</p>
+      ) : hostId ? null : (
+        <>
+          <p>
+            {t("templates:placing.waiting", {
+              pool: pool.data?.label ?? t("templates:placing.selectedPool"),
+            })}
+          </p>
+          {placement.hosts && placement.hosts.length > 0 ? (
+            <ul className="min-w-0 space-y-1">
+              {placement.hosts.map((host) => (
+                <li key={host.hostId} className="min-w-0">
+                  {t("templates:placing.hostReason", {
+                    host: host.label ?? shared,
+                    reason: t(`templates:placing.reasons.${host.reason ?? "eligible"}`),
+                  })}
+                  {host.reason && (
+                    <CheckLink
+                      kind={
+                        host.reason === "foreign_builds_off"
+                          ? "poolForeignBuildsOff"
+                          : ["disabled", "failed_attempt", "member_memory", "member_vcpu"].includes(
+                                host.reason,
+                              )
+                            ? "poolDisabled"
+                            : "hostOffline"
+                      }
+                      lang={lang}
+                    />
+                  )}
+                </li>
+              ))}
+            </ul>
+          ) : placement.otherHostReasons.length === 0 ? (
+            <p>{t("templates:placing.unknown")}</p>
+          ) : null}
+          {placement.otherHostReasons.length > 0 && (
+            <p>
+              {t("templates:placing.otherHostReasons", {
+                reasons: placement.otherHostReasons
+                  .map((reason) => t(`templates:placing.reasons.${reason}`))
+                  .join(", "),
+              })}
+            </p>
+          )}
+        </>
+      )}
+    </div>
+  );
 }
 
 function PlacingReason({ target, lang }: { target: Build["target"]; lang: string }) {

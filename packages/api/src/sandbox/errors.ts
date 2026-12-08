@@ -511,12 +511,17 @@ export function memberQuota(
  * these are true/false hints, never counts and never host ids, so a pool
  * reveals nothing about other owners' members.
  */
-export type BuildSkipped = { builder: boolean; capture_policy: boolean; lease: boolean };
+export type BuildSkipped = {
+  builder: boolean;
+  capture_policy: boolean;
+  lease: boolean;
+  failed_attempt?: boolean;
+};
 export function buildNoBuilder(skipped: BuildSkipped) {
   return new ORPCError("CONFLICT", {
     message:
       "No host can run this build for you. Builds run on a host you own with builds on, or, after you turn on foreign builds in Settings, on another account's host whose owner accepts builds and images from other accounts. Add a builder host of your own, or ask the pool's owner.",
-    data: { code: "template.build_no_builder", skipped: { ...skipped } },
+    data: { code: "template.build_no_builder", skipped: { failed_attempt: false, ...skipped } },
   });
 }
 /** The template revision is on no eligible host in the pool (any epoch). */
@@ -608,4 +613,52 @@ export function sandboxNameInvalid() {
     message: SDK_ERRORS["sandbox.name_invalid"][1],
     data: { code: "sandbox.name_invalid" },
   });
+}
+
+/** Last blocker recorded on a waiting entry (`lastBlocker`). */
+export type CapacityBlocker =
+  | "ram"
+  | "vcpu"
+  | "disk"
+  | "storage"
+  | "ceiling"
+  | "reserved"
+  | "member_quota"
+  | "share_quota"
+  | "unavailable"
+  /** The image is gone everywhere and a rebuild of its recipe runs (§3.9). */
+  | "image_rebuilding";
+
+/** The waitable classification of a pool refusal (§4.1), or null. */
+export function waitableBlocker(error: unknown): CapacityBlocker | null {
+  if (!(error instanceof ORPCError)) return null;
+  const data = error.data as { code?: unknown; reason?: unknown } | undefined;
+  switch (data?.code) {
+    case "sandbox.pool_full":
+      return (
+        (["ram", "vcpu", "disk", "storage", "ceiling", "reserved"] as const).find(
+          (reason) => reason === data.reason,
+        ) ?? null
+      );
+    case "sandbox.member_quota":
+      return "member_quota";
+    case "sandbox.share_quota":
+      return "share_quota";
+    case "UNSUPPORTED_CAPABILITY":
+      return isEgressGuardRefusal(error) ? "unavailable" : null;
+    case "sandbox.pool_unavailable":
+    case "sandbox.template_image_missing":
+    case "lease_exceeds_policy":
+    case "sandbox.vm_size_unsupported":
+      return "unavailable";
+    default:
+      return null;
+  }
+}
+
+/** The pool-level guard refusal (`egressRefused("egress_guard_unavailable")`). */
+export function isEgressGuardRefusal(error: unknown): boolean {
+  if (!(error instanceof ORPCError)) return false;
+  const data = error.data as { code?: unknown; reason?: unknown } | undefined;
+  return data?.code === "UNSUPPORTED_CAPABILITY" && data.reason === "egress_guard_unavailable";
 }

@@ -17,8 +17,10 @@ const reviewed: Record<string, string> = {
   // Pool invitations: acceptance and its preview require (read) a verified email.
   // Reviewed 11-26 (e2e5-fups): listPoolShares counts contributed hosts and the pool host-policy read; the emailVerified reads are unchanged, read only.
   // Reviewed 12-08 (login-wssp-1208): adds resolveUsablePoolRefs (fenced pool read for `wssp login --pools`); the emailVerified reads are unchanged, read only.
+  // Reviewed 12-08 (build-wssp-1208): only `readableMembers` became an export (reused by the
+  // template-build placement view); the emailVerified reads are unchanged, read only.
   "packages/api/src/sandbox/services/sharing.ts":
-    "54621ec67153fbafa96877ac43736e320c1fabdfe85a7b50913843df47aa29f9",
+    "c262797d8f34f4a38c2ed4c56613c7f4a65efc915af2b8e7ee07f3fb57b94dab",
   "apps/web/src/hooks/use-admin-navigation.ts":
     "edda6b0dc1e47f7ce522201510c3d5a4e16c14de20fc3d5652b2ee94eb39235e",
   // Reviewed 11-26 (home-nav): decideRootLanding removed; the emailVerified reads are unchanged, read only.

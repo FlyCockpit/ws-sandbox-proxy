@@ -6,6 +6,8 @@ import {
   type EgressMode,
   isRetryableRefusalCode,
   resolveVmSize,
+  type TemplateBuildHostReason,
+  type TemplateBuildPlacementDto,
   VM_SIZE_LIMITS,
   type VmSize,
   type VmSizeOverrides,
@@ -30,6 +32,7 @@ import { lockOwnerPlacement, resolveDirectPlacement } from "./direct-placement";
 import {
   type BuildSkipped,
   buildNoBuilder,
+  type CapacityBlocker,
   egressRefused,
   hostNotFound,
   leaseExceedsPolicy,
@@ -42,6 +45,7 @@ import {
   tunnelRefused,
   unsupportedCapability,
   vmSizeUnsupported,
+  waitableBlocker,
   withRetryable,
 } from "./errors";
 import { STORAGE_HEALTH_STALE_MS } from "./host-admission";
@@ -76,6 +80,8 @@ import { requirePlacementPrincipals } from "./sharing-authority";
 import { requirePoolMemberAcquisition, requirePoolShareAcquisition } from "./sharing-quota";
 import { resolveTemplateRevision } from "./template-resolution";
 import { assertDiskFitsImage } from "./vm-size-input";
+
+export { type CapacityBlocker, isEgressGuardRefusal, waitableBlocker } from "./errors";
 
 export class PlacementChanged extends Error {}
 
@@ -383,6 +389,88 @@ export function placementSql(q: PlacementQuery) {
   };
 }
 
+/** First-failing stage of every visible pool member, from the placement fragments.
+ * Foreign identities follow the member view: only a pool owner sees them.
+ * No host identity is disclosed to a key lacking both relevant read scopes. */
+export async function explainBuildPlacement(
+  tx: Prisma.TransactionClient,
+  query: PlacementQuery,
+  disclosure: { hostRead: boolean; poolRead: boolean },
+): Promise<Pick<TemplateBuildPlacementDto, "hosts" | "otherHostReasons">> {
+  const sql = placementSql({ ...query, excludedHostIds: [] });
+  const reasons: Record<PlacementStage, TemplateBuildHostReason> = {
+    enabled: "disabled",
+    compatible: "incompatible",
+    builder: "not_builder",
+    startup: "startup_unsupported",
+    tunnel: "incompatible",
+    credentialOwner: "credential",
+    templateKnown: "image_unknown",
+    online: "offline",
+    guard: "egress_guard",
+    credentialCapability: "credential",
+    templateCurrent: "image_not_current",
+    lease: "lease",
+    perVm: "too_small",
+    storagePresent: "no_storage",
+    ram: "memory",
+    ceiling: "ceiling",
+    vcpu: "vcpu",
+    disk: "disk",
+    memberMemory: "member_memory",
+    memberVcpu: "member_vcpu",
+  };
+  const builderReason = sql.builder
+    ? PrismaValue.sql`CASE
+    WHEN NOT COALESCE((${sql.builder.capable}), false) THEN 'not_builder'
+    WHEN NOT COALESCE((${sql.builder.policy}), false) THEN 'foreign_builds_off'
+    ELSE 'failed_attempt' END`
+    : PrismaValue.sql`'not_builder'`;
+  const failures = PLACEMENT_STAGES.map(
+    (stage) => PrismaValue.sql`
+    WHEN NOT COALESCE((${sql.stages[stage]}), false) THEN ${stage === "builder" ? builderReason : PrismaValue.sql`${reasons[stage]}::text`}`,
+  );
+  const visibleIdentity = PrismaValue.sql`((h."userId" = ${query.viewer.ownerId} AND ${disclosure.hostRead})
+    OR (pool."userId" = ${query.viewer.ownerId} AND ${disclosure.poolRead} AND ${disclosure.hostRead}))`;
+  const rows = await tx.$queryRaw<
+    {
+      hostId: string | null;
+      label: string | null;
+      reason: TemplateBuildHostReason | null;
+    }[]
+  >`SELECT CASE WHEN ${visibleIdentity} THEN h.id ELSE NULL END AS "hostId",
+    CASE WHEN ${visibleIdentity} THEN h.label ELSE NULL END AS label,
+    CASE ${PrismaValue.join(failures, " ")}
+      WHEN h.id = ANY(${[...(query.excludedHostIds ?? [])]}::text[]) THEN 'reserved'
+      ELSE NULL END AS reason
+    ${sql.from} WHERE ${sql.visible}
+      AND h."deletionRequestedAt" IS NULL
+      AND (m."hostOwnerId" = pool."userId" OR (m."contributeWitness" AND NOT m."ownHostsOnlyWitness"))
+    ORDER BY h.id LIMIT ${MAX_ACTIVE_POOL_MEMBERSHIPS}`;
+  return {
+    hosts: rows.flatMap(({ hostId, label, reason }) =>
+      hostId === null || label === null
+        ? []
+        : [
+            {
+              hostId,
+              label,
+              status: reason === null ? ("eligible" as const) : ("skipped" as const),
+              ...(reason ? { reason } : {}),
+            },
+          ],
+    ),
+    // Foreign members contribute flags only, never rows, counts or host ordering.
+    otherHostReasons: [
+      ...new Set(
+        rows
+          .filter((host) => host.hostId === null)
+          .flatMap((host) => (host.reason ? [host.reason] : [])),
+      ),
+    ].sort(),
+  };
+}
+
 /** Best host: own-hosts tier (pool preference), then (open requests only)
  * hosts that would grant open egress, then hosts that already have
  * the image on their current connection, then the lowest dominant
@@ -519,20 +607,29 @@ async function buildSkipped(
   q: PlacementQuery,
 ): Promise<BuildSkipped> {
   const sql = placementSql({ ...q, selectedId: null, excludedHostIds: [] });
-  if (!sql.builder) return { builder: false, capture_policy: false, lease: false };
+  if (!sql.builder)
+    return { builder: false, capture_policy: false, failed_attempt: false, lease: false };
   const offers = PrismaValue.sql`COALESCE((${sql.builder.offers}), false)`;
-  const admits = PrismaValue.sql`COALESCE((${sql.builder.admits}), false)`;
+  const admits = PrismaValue.sql`COALESCE((${sql.builder.policy}), false)`;
+  const notFailed = sql.builder.notFailed;
   const lease = PrismaValue.sql`COALESCE((${sql.stages.lease}), false)`;
   const rows = await tx.$queryRaw<
-    { builder: boolean | null; policy: boolean | null; lease: boolean | null }[]
+    {
+      builder: boolean | null;
+      policy: boolean | null;
+      failed: boolean | null;
+      lease: boolean | null;
+    }[]
   >`SELECT bool_or(NOT ${offers}) AS builder,
       bool_or(${offers} AND NOT ${admits}) AS policy,
-      bool_or(${admits} AND NOT ${lease}) AS lease
+      bool_or(${admits} AND NOT ${notFailed}) AS failed,
+      bool_or(${admits} AND ${notFailed} AND NOT ${lease}) AS lease
     ${sql.from} WHERE ${sql.where(["enabled", "compatible"])}`;
   const row = rows[0];
   return {
     builder: row?.builder === true,
     capture_policy: row?.policy === true,
+    failed_attempt: row?.failed === true,
     lease: row?.lease === true,
   };
 }
@@ -606,60 +703,12 @@ export type PlacementGate = (
   accept(hostId: string): Promise<void>;
 }>;
 
-/** Last blocker recorded on a waiting entry (`lastBlocker`). */
-export type CapacityBlocker =
-  | "ram"
-  | "vcpu"
-  | "disk"
-  | "storage"
-  | "ceiling"
-  | "reserved"
-  | "member_quota"
-  | "share_quota"
-  | "unavailable"
-  /** The image is gone everywhere and a rebuild of its recipe runs (§3.9). */
-  | "image_rebuilding";
-
 export type WaitablePlacement = {
   kind: "waitable";
   refusal: ORPCError<string, unknown>;
   blocker: CapacityBlocker;
   context: PoolPlacementContext;
 };
-
-/** The waitable classification of a pool refusal (§4.1), or null. */
-export function waitableBlocker(error: unknown): CapacityBlocker | null {
-  if (!(error instanceof ORPCError)) return null;
-  const data = error.data as { code?: unknown; reason?: unknown } | undefined;
-  switch (data?.code) {
-    case "sandbox.pool_full":
-      return (
-        (["ram", "vcpu", "disk", "storage", "ceiling", "reserved"] as const).find(
-          (reason) => reason === data.reason,
-        ) ?? null
-      );
-    case "sandbox.member_quota":
-      return "member_quota";
-    case "sandbox.share_quota":
-      return "share_quota";
-    case "UNSUPPORTED_CAPABILITY":
-      return isEgressGuardRefusal(error) ? "unavailable" : null;
-    case "sandbox.pool_unavailable":
-    case "sandbox.template_image_missing":
-    case "lease_exceeds_policy":
-    case "sandbox.vm_size_unsupported":
-      return "unavailable";
-    default:
-      return null;
-  }
-}
-
-/** The pool-level guard refusal (`egressRefused("egress_guard_unavailable")`). */
-export function isEgressGuardRefusal(error: unknown): boolean {
-  if (!(error instanceof ORPCError)) return false;
-  const data = error.data as { code?: unknown; reason?: unknown } | undefined;
-  return data?.code === "UNSUPPORTED_CAPABILITY" && data.reason === "egress_guard_unavailable";
-}
 
 /** Refusals a waiting request can never outwait (not waitable, or
  * statically infeasible): the queue ends the wait instead of retrying. */
@@ -813,22 +862,13 @@ export async function resolvePlacement(
       data: { code: "sandbox.pool_policy_changed" },
       message: "Pool grace decreased. Review the policy before retrying.",
     });
-  const revision = await resolveTemplateRevision(tx, owner, input.template);
-  const size = resolveVmSize(
-    {
-      cpuCount: revision.cpuCount,
-      memoryMiB: revision.memoryMiB,
-      diskGiB: revision.defaultDiskGiB,
-    },
-    inputSizeOverrides(input),
-  );
-  assertDiskFitsImage(revision, size.diskGiB);
+  const query = await poolPlacementQuery(tx, owner, { ...input, poolId }, options.buildId);
+  const { revision, size, now: sampledAt } = query;
   const added = {
     memoryMiB: BigInt(vmLiveMemoryChargeMiB(size.memoryMiB)),
     vcpu: BigInt(size.cpuCount),
     diskGiB: BigInt(vmRootChargeGiB(size.diskGiB)),
   };
-  const sampledAt = await hostDatabaseNow(tx);
   const placementContext: PoolPlacementContext = {
     poolId,
     pool: context.pool,
@@ -838,21 +878,6 @@ export async function resolvePlacement(
     added,
     leaseRequest,
     sampledAt,
-  };
-  const query: PlacementQuery = {
-    viewer: viewerOf(owner),
-    poolId,
-    revision,
-    size,
-    now: sampledAt,
-    lease: leaseRequest,
-    plan: await imageFetchPlan(tx, owner.ownerId, revision),
-    // Read under owner placement (held since above), like every placement input.
-    build: options.buildId ? await requireBuildPlacement(tx, owner.ownerId, options.buildId) : null,
-    startup: await revisionNeedsStartup(tx, owner.ownerId, revision.id, options.buildId),
-    credential: input.credential ?? null,
-    egressMode: input.egressMode,
-    tunnel: input.tunnel === true,
   };
   let feasible: Promise<boolean> | undefined;
   /** Static feasibility (§4.1), read at most once per placement attempt. */
@@ -968,6 +993,39 @@ export async function resolvePlacement(
     originShareId: context.share?.id ?? null,
     acceptedGraceSeconds: context.pool.disconnectGraceSeconds,
   };
+}
+
+/** Shared create/read construction, after the caller has established pool visibility. */
+export async function poolPlacementQuery(
+  tx: Prisma.TransactionClient,
+  owner: Principal,
+  input: PlacementInput & { poolId: string },
+  buildId?: string | null,
+) {
+  const revision = await resolveTemplateRevision(tx, owner, input.template);
+  const size = resolveVmSize(
+    {
+      cpuCount: revision.cpuCount,
+      memoryMiB: revision.memoryMiB,
+      diskGiB: revision.defaultDiskGiB,
+    },
+    inputSizeOverrides(input),
+  );
+  assertDiskFitsImage(revision, size.diskGiB);
+  return {
+    viewer: viewerOf(owner),
+    poolId: input.poolId,
+    revision,
+    size,
+    now: await hostDatabaseNow(tx),
+    lease: leaseRequestOf(input.timeoutMs ?? LEASE_DEFAULT_MS),
+    plan: await imageFetchPlan(tx, owner.ownerId, revision),
+    build: buildId ? await requireBuildPlacement(tx, owner.ownerId, buildId) : null,
+    startup: await revisionNeedsStartup(tx, owner.ownerId, revision.id, buildId),
+    credential: input.credential ?? null,
+    egressMode: input.egressMode,
+    tunnel: input.tunnel === true,
+  } satisfies PlacementQuery;
 }
 
 /** The static stages a build's placement refuses with `template.build_no_builder`. */

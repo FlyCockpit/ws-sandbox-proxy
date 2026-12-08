@@ -5,6 +5,7 @@ import { act, cleanup, configure, render, screen, waitFor } from "@testing-libra
 import userEvent from "@testing-library/user-event";
 import { TEMPLATE_BUILD_CAPTURE_DETAIL_ERROR_CODES } from "@wssp/api/sandbox/contracts";
 import enCommon from "@wssp/locales/src/en-US/common.json";
+import enOperations from "@wssp/locales/src/en-US/operations.json";
 import enTemplates from "@wssp/locales/src/en-US/templates.json";
 import { createInstance, type i18n as I18n } from "i18next";
 import type { ReactNode } from "react";
@@ -179,7 +180,7 @@ beforeAll(async () => {
     fallbackLng: false,
     ns: ["common", "templates"],
     defaultNS: "common",
-    resources: { "en-US": { common: enCommon, templates: enTemplates } },
+    resources: { "en-US": { common: enCommon, templates: enTemplates, operations: enOperations } },
     interpolation: { escapeValue: false },
     react: { useSuspense: false },
   });
@@ -501,5 +502,205 @@ describe("TemplateBuildDetailPage", () => {
     await screen.findByText("Build of tpl_1:latest");
     expect(view.container.querySelector("[data-build-placing]")).toBeNull();
     expect(server.calls.some((call) => call.procedure === "getUsable")).toBe(false);
+  });
+  it.each([false, true])(
+    "keeps the host fallback with empty diagnostics (waiting: %s)",
+    async (waiting) => {
+      server.host = {
+        id: "host_1",
+        label: "Host A",
+        status: "DISCONNECTED",
+        draining: false,
+      };
+      server.build = build({
+        state: "PLACING",
+        phase: "placing",
+        stepIndex: -1,
+        createdAt: new Date(Date.now() - 60_000).toISOString(),
+        target: { poolId: null, hostId: "host_1" },
+        placement: {
+          attempt: 0,
+          maxAttempts: 3,
+          failures: [],
+          host: null,
+          waiting,
+          hosts: null,
+          otherHostReasons: [],
+        },
+      });
+      renderPage();
+      expect(await screen.findByText(/^Still waiting: Host A isn't connected/)).toBeTruthy();
+      expect(document.body.textContent).not.toContain("Waiting for a host in");
+    },
+  );
+  it("delays the fallback when diagnostics are empty", async () => {
+    server.build = build({
+      state: "PLACING",
+      phase: "placing",
+      stepIndex: -1,
+      createdAt: new Date(Date.now() - 5_000).toISOString(),
+      target: { poolId: null, hostId: "host_1" },
+      placement: {
+        attempt: 0,
+        maxAttempts: 3,
+        failures: [],
+        host: null,
+        waiting: false,
+        hosts: [],
+        otherHostReasons: [],
+      },
+    });
+    const rendered = renderPage();
+    await screen.findByText("Build of tpl_1:latest");
+    expect(rendered.container.querySelector("[data-build-placing]")).toBeNull();
+  });
+  it("falls back to pool guidance with empty diagnostics after 30 seconds", async () => {
+    server.build = build({
+      state: "PLACING",
+      phase: "placing",
+      stepIndex: -1,
+      createdAt: new Date(Date.now() - 60_000).toISOString(),
+      target: { poolId: "pool_1", hostId: null },
+      placement: {
+        attempt: 0,
+        maxAttempts: 3,
+        failures: [],
+        host: null,
+        waiting: false,
+        hosts: [],
+        otherHostReasons: [],
+      },
+    });
+    renderPage();
+    expect(await screen.findByText(/Still waiting for a host in Pool A/)).toBeTruthy();
+  });
+  it("renders anonymous pool reasons as one aggregate line", async () => {
+    server.build = build({
+      state: "PLACING",
+      phase: "waiting_for_capacity",
+      stepIndex: -1,
+      target: { poolId: "pool_1", hostId: null },
+      placement: {
+        attempt: 0,
+        maxAttempts: 3,
+        failures: [],
+        host: null,
+        waiting: true,
+        hosts: [],
+        otherHostReasons: ["egress_guard", "memory"],
+      },
+    });
+    renderPage();
+    expect(
+      await screen.findByText(
+        "Other hosts in this pool: egress guard unavailable, not enough free memory.",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(enTemplates.placing.unknown)).toBeNull();
+  });
+
+  it("immediately names a booting VM's host instead of guessing that the pool lacks room", async () => {
+    server.build = build({
+      state: "PLACING",
+      phase: "placing",
+      stepIndex: -1,
+      placement: {
+        attempt: 0,
+        maxAttempts: 3,
+        failures: [],
+        host: { id: "halo1", label: "Halo 1" },
+        waiting: false,
+        hosts: null,
+        otherHostReasons: [],
+      },
+    });
+    renderPage();
+    expect(await screen.findByText("Starting the build VM on Halo 1.")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("with room for the build VM");
+  });
+
+  it("shows failed attempts immediately and anonymizes shared hosts", async () => {
+    server.build = build({
+      state: "PLACING",
+      phase: "placing",
+      stepIndex: -1,
+      placement: {
+        attempt: 1,
+        maxAttempts: 3,
+        failures: [
+          {
+            attempt: 0,
+            hostId: null,
+            hostLabel: null,
+            errorCode: "guest_network_unavailable",
+            at: new Date().toISOString(),
+          },
+        ],
+        host: { id: "halo0", label: "Halo 0" },
+        waiting: false,
+        hosts: null,
+        otherHostReasons: [],
+      },
+    });
+    renderPage();
+    expect(await screen.findByText(/a shared host could not start the build VM/)).toBeTruthy();
+    expect(document.body.textContent).toContain("Trying another host (attempt 2 of 3)");
+    expect(document.body.textContent).toContain(enOperations.error.guest_network_unavailable);
+    expect(screen.getByText("Starting the build VM on Halo 0.")).toBeTruthy();
+  });
+
+  it("shows pinned-target failures without the pool waiting message", async () => {
+    server.build = build({
+      state: "PLACING",
+      phase: "placing",
+      stepIndex: -1,
+      target: { poolId: null, hostId: "host_1" },
+      placement: {
+        attempt: 1,
+        maxAttempts: 3,
+        failures: [
+          {
+            attempt: 0,
+            hostId: "host_1",
+            hostLabel: "Host A",
+            errorCode: "guest_network_unavailable",
+            at: new Date().toISOString(),
+          },
+        ],
+        host: null,
+        waiting: true,
+        hosts: [],
+        otherHostReasons: [],
+      },
+    });
+    renderPage();
+    expect(await screen.findByText(/Host A could not start the build VM/)).toBeTruthy();
+    expect(document.body.textContent).not.toContain("Waiting for a host in");
+  });
+
+  it("shows server capacity blockers and next steps without the generic delay", async () => {
+    server.build = build({
+      state: "PLACING",
+      phase: "waiting_for_capacity",
+      stepIndex: -1,
+      target: { poolId: "pool_1", hostId: null },
+      placement: {
+        attempt: 0,
+        maxAttempts: 3,
+        failures: [],
+        host: null,
+        waiting: true,
+        otherHostReasons: [],
+        hosts: [
+          { hostId: "halo0", label: "Halo 0", status: "skipped", reason: "memory" },
+          { hostId: "halo1", label: "Halo 1", status: "skipped", reason: "egress_guard" },
+        ],
+      },
+    });
+    renderPage();
+    expect(await screen.findByText("Waiting for a host in Pool A:")).toBeTruthy();
+    expect(screen.getByText(/Halo 0 — not enough free memory/)).toBeTruthy();
+    expect(screen.getByText(/Halo 1 — egress guard unavailable/)).toBeTruthy();
+    expect(screen.getAllByText("Open Hosts")).toHaveLength(2);
   });
 });

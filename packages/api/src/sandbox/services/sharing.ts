@@ -434,7 +434,7 @@ export const listSharedPools = serviceProcedure(
   },
 );
 
-function readableMembers(
+export function readableMembers(
   owner: Principal,
   poolId: string,
   poolOwnerId: string,

@@ -12,6 +12,7 @@ import {
   poolFullReasonSchema,
   SDK_ERRORS,
   skippedHostReasonsSchema,
+  TEMPLATE_BUILD_ERROR_EXTRAS,
   tunnelRefusalReasonSchema,
 } from "@wssp/sandbox-contracts";
 import resultErrors from "../../../config/src/sandbox-result-errors.json";
@@ -102,6 +103,14 @@ export function rethrowSensitiveSandboxError(error: unknown): never {
       "skipped" in data
         ? skippedHostReasonsSchema.safeParse(data.skipped)
         : null;
+    // A build create's builder hints (booleans only); the orchestrator reads
+    // `failed_attempt` to report a failover that ran out of hosts.
+    const builderSkipped =
+      code === "template.build_no_builder" && data && typeof data === "object"
+        ? TEMPLATE_BUILD_ERROR_EXTRAS["template.build_no_builder"].safeParse({
+            skipped: "skipped" in data ? data.skipped : undefined,
+          })
+        : null;
     const resource =
       data &&
       typeof data === "object" &&
@@ -167,6 +176,7 @@ export function rethrowSensitiveSandboxError(error: unknown): never {
               ...(resource ? { resource } : {}),
               ...(maxTimeoutMs?.success ? { maxTimeoutMs: maxTimeoutMs.data } : {}),
               ...(skipped?.success ? { skipped: skipped.data } : {}),
+              ...(builderSkipped?.success ? builderSkipped.data : {}),
               ...(maxWaitMs?.success ? { maxWaitMs: maxWaitMs.data } : {}),
               ...(scope ? { scope } : {}),
               ...(keyLimit?.success ? keyLimit.data : {}),

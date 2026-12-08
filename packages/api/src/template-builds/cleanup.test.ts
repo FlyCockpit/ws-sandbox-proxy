@@ -82,7 +82,7 @@ describe("cleanup predicate (§3.10, r3 N18)", () => {
       "STORING",
       "FINALIZED",
     ]);
-    // A live build never matches: no live state is a parameter.
+    // A live current attempt never matches: no live state is a parameter.
     for (const live of ["AWAITING_CONTEXT", "QUEUED", "PLACING", "RUNNING", "STOPPING"])
       expect(sql.values).not.toContain(live);
   });
@@ -176,4 +176,18 @@ describe("verify-VM cleanup (community-base T2, review4 U2)", () => {
       `(s."verifyBuildId" IS NOT NULL AND (b.id IS NULL OR b.state::text IN`,
     );
   });
+});
+
+it("cleans replaced attempts while retaining the current attempt's active VM", () => {
+  const sql = cleanupCandidatesSql();
+  expect(sql.sql).toContain('s."buildAttempt" IS DISTINCT FROM b."placementAttempt"');
+  const build = {
+    state: "PLACING" as const,
+    captureState: null,
+    captureCancelMarked: false,
+    verifyRequired: false,
+    placementAttempt: 1,
+  };
+  expect(buildVmMustDie(build, 0)).toBe(true);
+  expect(buildVmMustDie(build, 1)).toBe(false);
 });

@@ -275,7 +275,9 @@ it.each(["templates:read", "templates:build"] as const)(
       scope === "templates:build" ? views.listTemplateBuilds : views.listTemplateBuildsForRead;
     const dto = await get(principal, { id: "b1" });
     expect(dto).toMatchObject({ poolId: "owner-pool", hostId: "owner-host" });
-    expect(await list(principal, {})).toMatchObject({ items: [dto], nextCursor: null });
+    // The list carries the same DTO minus the detail-only placement diagnostics.
+    const { placement: _detailOnly, ...summary } = dto;
+    expect(await list(principal, {})).toMatchObject({ items: [summary], nextCursor: null });
     const visibility = {
       userId: "owner-1",
       principalKind: "sdkKey",
@@ -305,4 +307,139 @@ it("read procedures refuse a key with neither scope", async () => {
   await expect(views.listTemplateBuildsForRead(principal, {})).rejects.toMatchObject({
     code: "FORBIDDEN",
   });
+});
+
+describe("detail placement projection", () => {
+  const failure = {
+    attempt: 0,
+    hostId: "host-a",
+    errorCode: "guest_network_unavailable",
+    at: "2026-12-07T12:00:00.000Z",
+  };
+  const placing = (poolId: string | null = null) => ({
+    id: "b1",
+    userId: "owner-1",
+    state: "PLACING",
+    poolId,
+    requestedHostId: "host-a",
+    buildSandboxId: "vm1",
+    placementAttempt: 1,
+    placementFailures: [failure],
+    cancelRequestedAt: null,
+  });
+  const setup = () => {
+    vi.clearAllMocks();
+    db.$transaction.mockImplementation(async (work: (tx: typeof db) => Promise<unknown>) =>
+      work(db),
+    );
+    db.sandboxTemplateBuild.findFirst.mockResolvedValue({ ...placing(), buildSandboxId: null });
+    db.sandbox.findFirst.mockResolvedValue({ sandboxHostId: "host-b", state: "PROVISIONING" });
+    db.sandboxHost.findMany.mockResolvedValue([
+      { id: "host-a", label: "Halo 1" },
+      { id: "host-b", label: "Halo 0" },
+    ]);
+  };
+  it("shows the current VM and failed host labels in detail, without a pool host scan", async () => {
+    setup();
+    const { buildPlacementView } = await import("./placement-view");
+    await expect(buildPlacementView(sessionPrincipal("owner-1"), "b1")).resolves.toEqual({
+      attempt: 1,
+      maxAttempts: 3,
+      failures: [{ ...failure, hostLabel: "Halo 1" }],
+      host: { id: "host-b", label: "Halo 0" },
+      waiting: false,
+      hosts: null,
+      otherHostReasons: [],
+    });
+    expect(db.sandboxPool.findFirst).not.toHaveBeenCalled();
+    expect(db.sandbox.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ buildAttempt: 1 }) }),
+    );
+  });
+  it("redacts identities when the viewer cannot see them", async () => {
+    setup();
+    db.sandboxHost.findMany.mockResolvedValue([]);
+    const { buildPlacementView } = await import("./placement-view");
+    await expect(buildPlacementView(sessionPrincipal("owner-1"), "b1")).resolves.toMatchObject({
+      failures: [{ hostId: null, hostLabel: null }],
+      host: { id: null, label: null },
+    });
+  });
+  it("reports a capacity wait, with no hosts for a pool the viewer no longer sees", async () => {
+    setup();
+    db.sandboxTemplateBuild.findFirst.mockResolvedValue(placing("pool-a"));
+    db.sandboxPool.findFirst.mockResolvedValue(null);
+    db.sandbox.findFirst.mockResolvedValue({ sandboxHostId: null, state: "WAITING_FOR_CAPACITY" });
+    const { buildPlacementView } = await import("./placement-view");
+    await expect(buildPlacementView(sessionPrincipal("owner-1"), "b1")).resolves.toMatchObject({
+      waiting: true,
+      host: null,
+      hosts: null,
+      otherHostReasons: [],
+    });
+  });
+  it("requires hosts:read even for the pool owner's current and failed hosts", async () => {
+    setup();
+    db.sandboxTemplateBuild.findFirst.mockResolvedValue(placing("pool-a"));
+    db.sandboxPool.findFirst.mockResolvedValue({ userId: "owner-1" });
+    db.sandboxHost.findMany.mockResolvedValue([]);
+    const { buildPlacementView } = await import("./placement-view");
+    const result = await buildPlacementView(
+      key("ALL_OWNED", ["templates:build", "pools:read"]),
+      "b1",
+    );
+    expect(result).toMatchObject({
+      host: { id: null, label: null },
+      failures: [{ hostId: null, hostLabel: null }],
+    });
+    expect(db.sandboxHost.findMany).not.toHaveBeenCalled();
+  });
+  it("intersects the host identity lookup with the viewer's own host allowlist", async () => {
+    setup();
+    const { buildPlacementView } = await import("./placement-view");
+    await buildPlacementView(key("ALLOWLIST", ["templates:build", "hosts:read"]), "b1");
+    const query = db.sandboxHost.findMany.mock.calls[0]![0];
+    expect(query.where.AND).toContainEqual({
+      OR: [{ userId: { not: "owner-1" } }, { id: { in: ["h"] } }],
+    });
+  });
+  it("degrades diagnostic failures without taking the placement lock", async () => {
+    setup();
+    db.sandboxTemplateBuild.findFirst
+      .mockResolvedValueOnce(placing("pool-a"))
+      .mockRejectedValueOnce(new Error("diagnostics unavailable"));
+    db.sandboxPool.findFirst.mockResolvedValue({ userId: "owner-1" });
+    db.sandbox.findFirst.mockResolvedValue({ sandboxHostId: null, state: "WAITING_FOR_CAPACITY" });
+    const { buildPlacementView } = await import("./placement-view");
+    await expect(buildPlacementView(sessionPrincipal("owner-1"), "b1")).resolves.toMatchObject({
+      waiting: true,
+      hosts: null,
+      otherHostReasons: [],
+    });
+    expect(db.$queryRaw).not.toHaveBeenCalled();
+  });
+  it("omits expensive placement from the list DTO projection", () => {
+    const row = {
+      id: "b1",
+      steps: [],
+      errorCode: null,
+      contextBytes: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      cancelRequestedAt: null,
+      completedAt: null,
+    };
+    expect(views.toTemplateBuildDto(row as never)).not.toHaveProperty("placement");
+    expect(views.buildViewSelect).not.toHaveProperty("placementFailures");
+  });
+});
+
+it("reads effective egress only from the current placement attempt", async () => {
+  db.$queryRaw.mockResolvedValueOnce([{ buildId: "b1", egressModeReason: "NODE_POLICY" }]);
+  expect(await views.buildEgressModeReasons("owner-1", ["b1"])).toEqual(
+    new Map([["b1", "node_policy"]]),
+  );
+  const [parts] = db.$queryRaw.mock.calls.at(-1)!;
+  expect(parts.join("?")).toContain('s."buildAttempt" = b."placementAttempt"');
+  expect(parts.join("?")).toContain('s."buildId" = b.id');
 });

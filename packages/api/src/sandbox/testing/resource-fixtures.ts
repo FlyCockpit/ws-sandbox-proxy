@@ -136,6 +136,7 @@ export async function seedSandboxInstance(
             diskReservationHeld: data.state !== "DELETED",
           }
         : {}),
+      buildAttempt: 0,
       ...data,
       templateId: revision.templateId,
       templateRevisionId: revision.id,

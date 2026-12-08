@@ -248,7 +248,10 @@ describe("build identity sites (§8.2)", () => {
     const sites: Record<string, number> = {};
     for (const { path, lines } of sources())
       for (const line of lines)
-        if (/buildIdOf\(|buildSandboxFields\(/.test(line) && !/export function/.test(line))
+        if (
+          /buildIdOf\(|buildSandboxFields\(/.test(line) &&
+          !/export (?:async )?function/.test(line)
+        )
           sites[path] = (sites[path] ?? 0) + 1;
     expect(sites).toEqual(
       Object.fromEntries(Object.entries(BUILD_ID_SITES).map(([path, v]) => [path, v.count])),

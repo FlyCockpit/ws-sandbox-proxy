@@ -289,7 +289,13 @@ it("fresh committed migration, repeat no-op and current domain invariants", asyn
 
       const sandbox = (id: string, purpose: string, buildId: string) =>
         `INSERT INTO sandbox_instance (id,"userId","templateId","templateRevisionId","originalSelector",purpose,"buildId","updatedAt") VALUES ('${id}','owner','tpl','rev','tpl','${purpose}',${buildId},now())`;
+      // Previous-release writer omits buildAttempt: the database supplies attempt 0.
       await inspector.query(sandbox("vm", "TEMPLATE_BUILD", "'d5'"));
+      await inspector.query(sandbox("workload-vm", "WORKLOAD", "NULL"));
+      const attempts = await inspector.query(
+        `SELECT "buildAttempt" FROM sandbox_instance WHERE id IN ('vm', 'workload-vm')`,
+      );
+      expect(attempts.rows).toEqual([{ buildAttempt: 0 }, { buildAttempt: 0 }]);
       await refused(sandbox("vm2", "TEMPLATE_BUILD", "NULL"), /sandbox_instance_build/);
       await refused(sandbox("vm3", "WORKLOAD", "'d2'"), /sandbox_instance_build/);
 

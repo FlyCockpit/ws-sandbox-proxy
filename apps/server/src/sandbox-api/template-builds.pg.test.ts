@@ -188,7 +188,9 @@ async function drive(f: Fixture, stop: () => boolean) {
       const now = await db.inspect.sandboxTemplateBuild.findUniqueOrThrow({
         where: { id: build.id },
       });
-      const vm = await db.inspect.sandbox.findUnique({ where: { buildId: build.id } });
+      const vm = await db.inspect.sandbox.findUnique({
+        where: { buildId_buildAttempt: { buildId: build.id, buildAttempt: 0 } },
+      });
       const op = await currentOperation(db, build.id);
       const open =
         op && !["SUCCEEDED", "FAILED", "CANCELLED", "UNKNOWN_OUTCOME"].includes(op.state);
@@ -260,7 +262,9 @@ describe("lane C e2e over /v1: an SDK keyed COPY build with streamed logs", () =
     expect(context.state).toBe("ADOPTED");
     expect(context.keyId).toBe(key.key.id);
     // A keyed build runs end to end under the real accepting key.
-    const vm = await db.inspect.sandbox.findUniqueOrThrow({ where: { buildId: build.id } });
+    const vm = await db.inspect.sandbox.findUniqueOrThrow({
+      where: { buildId_buildAttempt: { buildId: build.id, buildAttempt: 0 } },
+    });
     const ops = await db.inspect.sandboxOperation.findMany({ where: { sandboxId: vm.id } });
     expect(ops.length).toBeGreaterThan(3);
     for (const op of ops) expect(op.authorizingKeyId, op.kind).toBe(key.key.id);

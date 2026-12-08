@@ -237,7 +237,7 @@ export async function enqueueCapacityWait(
       tunnelPorts: intent.tunnelPorts ?? [],
       ...(ids.offloadPolicy ?? {}),
       incusName: defaultIncusInstanceName(sandboxId),
-      ...buildSandboxFields(owner, buildIdOf(owner) === null ? null : "build"),
+      ...(await buildSandboxFields(tx, owner, buildIdOf(owner) === null ? null : "build")),
     },
     select: { generation: true },
   });
