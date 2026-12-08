@@ -1,9 +1,10 @@
 #!/bin/sh
 # Smoke-tests a macOS or Windows wssp release binary, which carries the user commands only:
 #   sh scripts/release/smoke-user-cli.sh <path to wssp or wssp.exe>
-# It must report the apps/cli/Cargo.toml version, list its commands, print completions, and
-# refuse every `wssp host` command (exit 2, the one Linux-only message) before touching any
-# file. .github/workflows/release.yml runs it on the macOS and Windows build runners.
+# It must report the apps/cli/Cargo.toml version, list its commands, print completions, say in
+# `wssp host --help` that `list` and `get` work here, and refuse every local `wssp host` command
+# (exit 2, the one Linux-only message) before touching any file. .github/workflows/release.yml
+# runs it on the macOS and Windows build runners.
 set -eu
 
 binary=${1:?usage: smoke-user-cli.sh <wssp binary>}
@@ -34,7 +35,12 @@ done
 "$binary" completions bash >"$tmp/completions" || fail "$binary completions bash failed."
 grep -q _wssp "$tmp/completions" || fail "$binary completions bash printed no completion function."
 
-for args in "host" "host enroll --slug smoke" "host run" "host --help-all"; do
+"$binary" host --help >"$tmp/host-help" || fail "$binary host --help failed."
+for word in list get Linux; do
+  grep -q "$word" "$tmp/host-help" || fail "$binary host --help does not mention '$word'."
+done
+
+for args in "host" "host enroll --slug smoke" "host run" "host guard status"; do
   status=0
   # Word splitting of $args is intended: each entry is a whole command line.
   # shellcheck disable=SC2086
@@ -45,4 +51,4 @@ done
 [ ! -e "$tmp/config" ] && [ ! -e "$tmp/data" ] ||
   fail "a refused 'wssp host' command created config or data files."
 
-echo "smoke-user-cli.sh: $binary is wssp $version (user commands; wssp host refused)."
+echo "smoke-user-cli.sh: $binary is wssp $version (user commands; local wssp host commands refused)."

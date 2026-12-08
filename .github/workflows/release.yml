@@ -759,7 +759,7 @@ jobs:
 
       # macOS builds carry the user commands only: each binary is the expected architecture,
       # links only system libraries, and (natively on the Apple Silicon runner) runs and
-      # refuses `wssp host`.
+      # refuses the local `wssp host` commands (`host list|get` work on every platform).
       - name: Verify macOS binaries
         if: runner.os == 'macOS'
         shell: bash
@@ -786,8 +786,8 @@ jobs:
             fi
           done
 
-      # Windows builds carry the user commands only: the binary runs, refuses `wssp host`, and
-      # the CLI's unit and black-box tests pass on Windows.
+      # Windows builds carry the user commands only: the binary runs, refuses the local
+      # `wssp host` commands, and the CLI's unit and black-box tests pass on Windows.
       - name: Verify Windows binary
         if: runner.os == 'Windows'
         shell: bash

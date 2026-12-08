@@ -2,12 +2,6 @@
 
 All notable changes will be documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
-
-### Added
-
-- `wssp login --access write --templates` requests owner-scoped template creation, builds and capture. The approval page offers a write-only opt-in, unchecked unless requested, adding `templates:write` and `templates:build`.
-
 ## 1.3.0 - 2026-12-08
 
 ### Upgrade notes
@@ -21,11 +15,12 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 ### Added
 
 - `wssp pool list|get`, `wssp host list|get` (any platform, no enrollment needed) and `wssp template builds [get <id> --wait]` show your pools, hosts and template builds, as text or `--json`. See docs/guide/cli.md#pools-and-hosts.
-- `wssp template create --community`, `wssp template builds start|cancel|logs` and `wssp sandbox capture --template|--new-template` create, build and capture templates from the CLI (an SDK key with `templates:write` and `templates:build`; capture needs `templates:write` and `sandboxes:manage`; the CLI does not upload `COPY` build contexts yet). See docs/guide/cli.md#creating-building-and-capturing-templates.
+- `wssp template create --community`, `wssp template builds start|cancel|logs` and `wssp sandbox capture --template|--new-template` create, build and capture templates from the CLI (a key with `templates:write` and `templates:build`; capture needs `templates:write` and `sandboxes:manage`; the CLI does not upload `COPY` build contexts yet). See docs/guide/cli.md#creating-building-and-capturing-templates.
 - Every `--pool`, `--host` and `--template` flag, and `pool get`, `host get` and `template get`, accept an id, a slug or a name; an ambiguous name lists its matches and exits 10. See docs/guide/cli.md#names-and-ids.
 - `GET /v1/template-builds` and `GET /v1/template-builds/{id}` also accept `templates:read`; build logs, create and cancel still need `templates:build`. Build DTOs carry the placement target (`poolId`, `hostId`).
 - Capture a sandbox into a new private template: `POST /v1/sandboxes/{id}/capture` (and the SDK) accept `newTemplate: { slug, label }` instead of `templateId`. See docs/operations/templates.md#capture.
 - `wssp login` asks for the access it needs (`--access read|write`, `--pools`, `--own-only`, `--limit`, `--expires`). The approval page pre-selects the request; the approver can narrow it, and granting more than asked needs an explicit confirmation. `wssp login` warns when the grant differs from the request, and against an older server it falls back to a plain login where you choose the access on the approval page. Older CLIs keep logging in as before. See docs/guide/cli.md#log-the-cli-in.
+- `wssp login --access write --templates` also asks for template authoring (`templates:write`, `templates:build`): the approval page offers it as a write-only opt-in, unchecked unless requested.
 - Settings → wssp CLI shows the install and `wssp login` commands for this server and your active CLI logins, with revoke.
 - Hosts report their Incus version: the dashboard host card shows it and warns (with a docs link) outside the tested series (Incus 7.5, 7.6, 7.7), `wssp host config show` prints it, and `wssp host run` logs the warning. An untested version is never refused. See docs/guide/hosts.md#tested-incus-versions.
 - New optional env var `RATE_LIMIT_RPC_USER_POINTS`: the per-signed-in-user `/rpc/*` budget per `RATE_LIMIT_RPC_WINDOW_SECONDS` (default 3× `RATE_LIMIT_RPC_POINTS`, i.e. 300 / 60 s).
