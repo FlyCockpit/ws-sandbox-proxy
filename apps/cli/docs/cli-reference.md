@@ -134,6 +134,25 @@ wssp sandbox create [OPTIONS] --template <SEL>
 | `--wait` | Wait until the sandbox is READY (or fails) |  |
 | `--json` | Emit JSON instead of human-readable text |  |
 
+### `wssp sandbox capture`
+
+Capture a sandbox into an existing or new private template.
+
+```text
+wssp sandbox capture [OPTIONS] <--template <T>|--new-template <SLUG>> <ID>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<ID>` | Sandbox id | required |
+| `--template <T>` | Existing template id, slug or name |  |
+| `--new-template <SLUG>` | Create a private template with this slug; choose --template or --new-template |  |
+| `--label <LABEL>` | New template label (default: the slug) |  |
+| `--scrub <GUEST_PATH>` | Extra absolute guest path to scrub (repeatable) |  |
+| `--default-disk <GiB>` | Revision default disk in GiB |  |
+| `--wait` | Wait for capture to finish and print the resulting revision |  |
+| `--json` | Emit JSON instead of human-readable text |  |
+
 ### `wssp sandbox list`
 
 List sandboxes (newest first, one bounded page).
@@ -520,6 +539,23 @@ wssp template get [OPTIONS] <TEMPLATE>
 | `--cursor <C>` | Continue the revision list after a previous page (`revisionsNextCursor`) |  |
 | `--json` | Emit JSON instead of human-readable text |  |
 
+### `wssp template create`
+
+Create a template from a tested community source.
+
+```text
+wssp template create [OPTIONS] --community <SOURCE>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `--community <SOURCE>` | Tested community source, e.g. ubuntu-26.04 | required |
+| `--pool <POOL>` | Pool id, slug or name |  |
+| `--host <HOST>` | Host id, slug or name |  |
+| `--label <LABEL>` | Template display label (default: the catalog label) |  |
+| `--wait` | Follow the prep build until it finishes |  |
+| `--json` | Emit JSON instead of human-readable text |  |
+
 ### `wssp template builds`
 
 List template builds or inspect one build.
@@ -549,6 +585,59 @@ wssp template builds get [OPTIONS] <ID>
 | `<ID>` | Build id | required |
 | `--json` | Emit the API JSON (with --wait, only the final build) |  |
 | `--wait` | Follow state/phase changes until SUCCEEDED, FAILED or CANCELLED |  |
+
+### `wssp template builds start`
+
+Start a Dockerfile or JSON recipe build (COPY contexts need the SDK or dashboard).
+
+```text
+wssp template builds start [OPTIONS] --template <T>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `--template <T>` | Existing template id, slug or name; a missing valid slug creates a template | required |
+| `--dockerfile <FILE>` | Dockerfile subset, at most 65536 bytes |  |
+| `--recipe <FILE>` | JSON recipe object, at most 65536 bytes |  |
+| `--pool <POOL>` | Pool id, slug or name |  |
+| `--host <HOST>` | Host id, slug or name |  |
+| `--build-arg <K=V>` | Build argument KEY=VALUE (repeatable) |  |
+| `--cpu <N>` | Build VM vCPUs |  |
+| `--memory <MiB>` | Build VM memory in MiB |  |
+| `--disk <GiB>` | Build VM disk in GiB |  |
+| `--default-disk <GiB>` | Revision default disk in GiB |  |
+| `--timeout-minutes <N>` | Step time budget, 1–1440 minutes |  |
+| `--no-cache` | Do not reuse or join an identical build |  |
+| `--wait` | Follow the build until it finishes |  |
+| `--json` | Emit JSON instead of human-readable text (with --wait, the final build) |  |
+
+### `wssp template builds cancel`
+
+Request cancellation of a build.
+
+```text
+wssp template builds cancel [OPTIONS] <ID>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<ID>` | Build id | required |
+| `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp template builds logs`
+
+Read step output, or list the available steps.
+
+```text
+wssp template builds logs [OPTIONS] <ID>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<ID>` | Build id | required |
+| `--step <N>` | Executed step number, 0–255; omit to list steps |  |
+| `--follow` | Long-poll until the step finishes, draining its output |  |
+| `--json` | Emit each API log page as a JSON line (or the steps when --step is omitted) |  |
 
 ### `wssp pool`
 

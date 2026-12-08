@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+
+mod logs;
 use serde_json::Value;
 
 use crate::commands::resolve::{self, Resource, field};
@@ -34,6 +36,12 @@ pub struct Args {
 pub enum BuildCommand {
     /// Show one build, optionally following it until it finishes.
     Get(GetArgs),
+    /// Start a Dockerfile or JSON recipe build (COPY contexts need the SDK or dashboard).
+    Start(StartArgs),
+    /// Request cancellation of a build.
+    Cancel(CancelArgs),
+    /// Read step output, or list the available steps.
+    Logs(logs::Args),
 }
 
 #[derive(Debug, clap::Args)]
@@ -72,6 +80,9 @@ fn parse_state(value: &str) -> Result<String, String> {
 pub(crate) fn run(args: &Args) -> Result<()> {
     match &args.command {
         Some(BuildCommand::Get(args)) => get(args),
+        Some(BuildCommand::Start(args)) => start(args),
+        Some(BuildCommand::Cancel(args)) => cancel(args),
+        Some(BuildCommand::Logs(args)) => logs::run(args),
         None => list(&args.list),
     }
 }
@@ -229,6 +240,10 @@ fn print_build(build: &Value) -> Result<()> {
 
 fn get(args: &GetArgs) -> Result<()> {
     let client = client(args.json)?;
+    get_with_client(&client, args)
+}
+
+pub(crate) fn get_with_client(client: &crate::api::Client, args: &GetArgs) -> Result<()> {
     let path = format!("/v1/template-builds/{}", segment(&args.id)?);
     let mut previous = None;
     let mut wait_ms = 30_000;
@@ -286,4 +301,199 @@ fn get(args: &GetArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[derive(Debug, clap::Args)]
+pub struct StartArgs {
+    /// Existing template id, slug or name; a missing valid slug creates a template.
+    #[arg(long, value_name = "T")]
+    pub template: String,
+    /// Dockerfile subset, at most 65536 bytes.
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with = "recipe",
+        required_unless_present = "recipe"
+    )]
+    pub dockerfile: Option<std::path::PathBuf>,
+    /// JSON recipe object, at most 65536 bytes.
+    #[arg(long, value_name = "FILE")]
+    pub recipe: Option<std::path::PathBuf>,
+    #[command(flatten)]
+    pub target: crate::commands::template::TargetArgs,
+    /// Build argument KEY=VALUE (repeatable).
+    #[arg(long, value_name = "K=V", value_parser = crate::commands::sandbox::parse_key_value)]
+    pub build_arg: Vec<(String, String)>,
+    /// Build VM vCPUs.
+    #[arg(long, value_name = "N")]
+    pub cpu: Option<u32>,
+    /// Build VM memory in MiB.
+    #[arg(long, value_name = "MiB")]
+    pub memory: Option<u32>,
+    /// Build VM disk in GiB.
+    #[arg(long, value_name = "GiB")]
+    pub disk: Option<u32>,
+    /// Revision default disk in GiB.
+    #[arg(long, value_name = "GiB")]
+    pub default_disk: Option<u32>,
+    /// Step time budget, 1–1440 minutes.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=1440))]
+    pub timeout_minutes: Option<u16>,
+    /// Do not reuse or join an identical build.
+    #[arg(long)]
+    pub no_cache: bool,
+    /// Follow the build until it finishes.
+    #[arg(long)]
+    pub wait: bool,
+    /// Emit JSON instead of human-readable text (with --wait, the final build).
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct CancelArgs {
+    /// Build id.
+    pub id: String,
+    /// Emit JSON instead of human-readable text.
+    #[arg(long)]
+    pub json: bool,
+}
+
+pub(crate) fn cancel_build(client: &crate::api::Client, id: &str) -> Result<Value> {
+    client
+        .send(
+            crate::api::Method::Post,
+            &format!("/v1/template-builds/{}/cancel", segment(id)?),
+            Some(&serde_json::json!({})),
+        )
+        .map_err(crate::commands::template::write_error)
+}
+
+fn cancel(args: &CancelArgs) -> Result<()> {
+    let client = client(args.json)?;
+    let build = cancel_build(&client, &args.id)?;
+    if args.json {
+        output::json(&build)
+    } else {
+        print_build(&build)
+    }
+}
+
+fn read_source(path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    const MAX_BYTES: u64 = 65536;
+    let file = std::fs::File::open(path).context("opening the build source")?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("reading the build source")?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_BYTES,
+        "build source exceeds 65536 bytes"
+    );
+    String::from_utf8(bytes).context("build source must be UTF-8")
+}
+
+const COPY_HINT: &str = "COPY builds need the SDK or dashboard for now";
+
+fn start(args: &StartArgs) -> Result<()> {
+    let client = client(args.json)?;
+    let mut body = serde_json::json!({});
+    if let Some(path) = &args.dockerfile {
+        let source = read_source(path)?;
+        anyhow::ensure!(!source.is_empty(), "the Dockerfile is empty");
+        body["dockerfile"] = source.into();
+    }
+    if let Some(path) = &args.recipe {
+        let recipe: Value =
+            serde_json::from_str(&read_source(path)?).context("parsing the JSON recipe")?;
+        anyhow::ensure!(recipe.is_object(), "the JSON recipe must be an object");
+        body["recipe"] = recipe;
+    }
+    body["template"] = match resolve::resolve(&client, Resource::Template, &args.template) {
+        Ok(template) => {
+            serde_json::json!({"id": resolve::id_or_value(template.as_ref(), &args.template)?})
+        }
+        Err(error)
+            if crate::api::api_error_of(&error).is_none()
+                && crate::exit::code_for(&error) == crate::exit::ExitCode::NotFound
+                && crate::commands::template::parse_slug(&args.template).is_ok() =>
+        {
+            serde_json::json!({"slug": args.template})
+        }
+        Err(error) => return Err(error),
+    };
+    args.target.apply(&client, &mut body)?;
+    for (key, value) in [
+        ("cpuCount", args.cpu),
+        ("memoryMiB", args.memory),
+        ("diskGiB", args.disk),
+        ("defaultDiskGiB", args.default_disk),
+        ("timeoutMinutes", args.timeout_minutes.map(u32::from)),
+    ] {
+        if let Some(value) = value {
+            body[key] = value.into();
+        }
+    }
+    if !args.build_arg.is_empty() {
+        // A later `--build-arg` of the same name wins, as with Docker.
+        let mut build_args = serde_json::Map::new();
+        for (name, value) in &args.build_arg {
+            build_args.insert(name.clone(), Value::from(value.clone()));
+        }
+        body["buildArgs"] = Value::Object(build_args);
+    }
+    if args.no_cache {
+        body["noCache"] = true.into();
+    }
+    let created: Value = client
+        .mutate(crate::api::Method::Post, "/v1/template-builds", &body)
+        .map_err(|error| {
+            if crate::api::api_error_of(&error).is_some_and(|api| {
+                api.code.contains("build_context")
+                    || api
+                        .data
+                        .as_ref()
+                        .is_some_and(|data| data.to_string().contains("build_context"))
+            }) {
+                error.context(COPY_HINT)
+            } else {
+                crate::commands::template::write_error(error)
+            }
+        })?;
+    let build = &created["build"];
+    let id = resolve::id(build)?;
+    if present(&created, "contextUpload")
+        || build.get("state").and_then(Value::as_str) == Some("AWAITING_CONTEXT")
+        || build.get("phase").and_then(Value::as_str) == Some("build_context")
+    {
+        // A joined build belongs to its original submitter. Never cancel it.
+        if created.get("joined").and_then(Value::as_bool) != Some(true) {
+            cancel_build(&client, id).with_context(|| {
+                format!(
+                    "{COPY_HINT}; cancelling accepted build `{}`",
+                    output::remote_message(id)
+                )
+            })?;
+        }
+        anyhow::bail!("{COPY_HINT}");
+    }
+    if !args.json {
+        output::line(format!("joined: {}", field(&created, "joined")))?;
+        output::line(format!("cacheHit: {}", field(&created, "cacheHit")))?;
+    }
+    if args.wait {
+        get_with_client(
+            &client,
+            &GetArgs {
+                id: id.to_owned(),
+                wait: true,
+                json: args.json,
+            },
+        )
+    } else if args.json {
+        output::json(&created)
+    } else {
+        print_build(build)
+    }
 }

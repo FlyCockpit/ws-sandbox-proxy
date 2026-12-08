@@ -6,6 +6,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ### Added
 
+- `wssp template create --community`, `wssp template builds start|cancel|logs` and `wssp sandbox capture --template|--new-template` create, build and capture templates from the CLI. They need an SDK key with `templates:write` and `templates:build`; `COPY` build contexts are not uploaded by the CLI yet. See docs/guide/cli.md#creating-building-and-capturing-templates.
 - `wssp pool list|get` and `wssp host list|get` show the pools and hosts your user login can see (human output or `--json`). `wssp host list|get` work on every platform and need no host enrollment. See docs/guide/cli.md#pools-and-hosts.
 - Every `--pool`, `--host` and `--template` flag, and `pool get`, `host get` and `template get`, accept an id, a slug or a name. An ambiguous name lists its matches and exits 10. For example, `wssp sandbox create --pool flycockpit` no longer fails with `sandbox.pool_not_found`. See docs/guide/cli.md#names-and-ids.
 - `wssp template builds [--template] [--state]` and `wssp template builds get <id> [--wait]` show template builds: state, phase, placement target and failure code and detail (for example `guest_network_unavailable`).

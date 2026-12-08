@@ -1992,8 +1992,8 @@ fn help_lists_user_commands_first_whether_or_not_this_is_a_host() {
         assert_eq!(top_level_commands(&top), order, "{top}");
         let sandbox = help(root, &["sandbox", "--help"]);
         for sub in [
-            "create", "list", "get", "exec", "ps", "logs", "stop", "start", "destroy", "files",
-            "ports",
+            "create", "capture", "list", "get", "exec", "ps", "logs", "stop", "start", "destroy",
+            "files", "ports",
         ] {
             assert!(
                 top_level_commands(&sandbox).contains(&sub.to_owned()),
@@ -2003,7 +2003,7 @@ fn help_lists_user_commands_first_whether_or_not_this_is_a_host() {
         let template = help(root, &["template", "--help"]);
         assert_eq!(
             top_level_commands(&template),
-            ["list", "get", "builds", "help"]
+            ["list", "get", "create", "builds", "help"]
         );
     }
     let not_enrolled = help(plain.path(), &["--help"]);
@@ -3125,4 +3125,1254 @@ fn login_request_falls_back_on_old_server() {
     assert!(warnings.contains("this server does not accept login requests"));
     assert!(warnings.contains("granted write access; you asked for read"));
     assert!(warnings.contains("could not verify the granted expiry against your request (--expires 90); check `expires:` below"));
+}
+
+// Increment 2 template mutations use the same resolver and API client as reads.
+fn mutation_resolution(request: &Request) -> Option<Reply> {
+    for (path, rows) in [
+        (
+            "/v1/templates",
+            json!([{"id":"tpl-1","slug":"base","label":"Base"}]),
+        ),
+        (
+            "/v1/pools",
+            json!([{"id":"pool-1","slug":"builders","label":"Builders"}]),
+        ),
+        (
+            "/v1/hosts",
+            json!([{"id":"host-1","slug":"local","label":"Local"}]),
+        ),
+    ] {
+        if request.is("GET", path) {
+            assert!(request.target.contains("limit=100"));
+            return Some(reply(200, json!({"items": rows,"nextCursor":null})));
+        }
+    }
+    None
+}
+
+#[test]
+fn new_mutations_use_literal_selectors_when_discovery_is_forbidden() {
+    for command in ["community", "build", "capture"] {
+        for target in ["--pool", "--host"] {
+            if command == "capture" && target == "--host" {
+                continue;
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let source = tmp.path().join("Dockerfile");
+            fs::write(&source, "FROM base").unwrap();
+            let server = Server::new(move |_, request| {
+                if request.method == "GET" {
+                    return api_error(403, "FORBIDDEN", "missing discovery scope", None);
+                }
+                let target_key = if target == "--pool" {
+                    "poolId"
+                } else {
+                    "sandboxHostId"
+                };
+                match command {
+                    "community" => {
+                        assert!(request.is("POST", "/v1/templates/community"));
+                        assert_eq!(request.json()[target_key], "literal-target");
+                        reply(
+                            201,
+                            json!({"template":{"id":"tpl-1","slug":"base","label":"Base"},"existing":true,"build":null}),
+                        )
+                    }
+                    "build" => {
+                        assert!(request.is("POST", "/v1/template-builds"));
+                        assert_eq!(request.json()[target_key], "literal-target");
+                        assert_eq!(request.json()["template"], json!({"id":"new-slug"}));
+                        reply(
+                            201,
+                            json!({"build":build_row("QUEUED", json!("queued")),"joined":false,"cacheHit":false,"contextUpload":null}),
+                        )
+                    }
+                    _ => {
+                        assert!(request.is("POST", "/v1/sandboxes/sbx-1/capture"));
+                        assert_eq!(request.json()["templateId"], "literal-template");
+                        reply(
+                            202,
+                            json!({"operationId":"op-1","state":"QUEUED","location":"/v1/operations/op-1"}),
+                        )
+                    }
+                }
+            });
+            save_login(tmp.path(), &server.url, &sdk_key('B'));
+            let args = match command {
+                "community" => vec![
+                    "template",
+                    "create",
+                    "--community",
+                    "ubuntu-26.04",
+                    target,
+                    "literal-target",
+                ],
+                "build" => vec![
+                    "template",
+                    "build",
+                    "start",
+                    "--template",
+                    "new-slug",
+                    "--dockerfile",
+                    source.to_str().unwrap(),
+                    target,
+                    "literal-target",
+                ],
+                _ => vec![
+                    "sandbox",
+                    "capture",
+                    "sbx-1",
+                    "--template",
+                    "literal-template",
+                ],
+            };
+            let out = wssp(tmp.path(), &args);
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            assert_eq!(
+                server.requests().len(),
+                if command == "build" { 3 } else { 2 }
+            );
+        }
+    }
+}
+
+#[test]
+fn community_create_resolves_targets_sends_idempotency_and_follows_prep() {
+    for target in ["--pool", "--host"] {
+        for wait in [false, true] {
+            for json in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let polls = Arc::new(Mutex::new(0));
+                let count = polls.clone();
+                let server = Server::new(move |_, request| {
+                    if let Some(answer) = mutation_resolution(request) {
+                        return answer;
+                    }
+                    if request.is("POST", "/v1/templates/community") {
+                        assert!(request.header("idempotency-key").is_some());
+                        assert_eq!(
+                            request.json(),
+                            if target == "--pool" {
+                                json!({"source":"ubuntu-26.04","poolId":"pool-1","label":"My Ubuntu"})
+                            } else {
+                                json!({"source":"ubuntu-26.04","sandboxHostId":"host-1","label":"My Ubuntu"})
+                            }
+                        );
+                        return reply(
+                            201,
+                            json!({"template":{"id":"tpl-1","slug":"ubuntu","label":"My Ubuntu"},"existing":true,"build":build_row("QUEUED",json!("queued"))}),
+                        );
+                    }
+                    assert!(request.is("GET", "/v1/template-builds/build-1"));
+                    assert!(request.target.contains("waitMs=30000"));
+                    let mut count = count.lock().unwrap();
+                    *count += 1;
+                    reply(
+                        200,
+                        build_row(
+                            if *count == 1 { "RUNNING" } else { "SUCCEEDED" },
+                            Value::Null,
+                        ),
+                    )
+                });
+                save_login(tmp.path(), &server.url, &sdk_key('B'));
+                let mut args = vec![
+                    "template",
+                    "create",
+                    "--community",
+                    "ubuntu-26.04",
+                    target,
+                    if target == "--pool" {
+                        "Builders"
+                    } else {
+                        "Local"
+                    },
+                    "--label",
+                    "My Ubuntu",
+                ];
+                if wait {
+                    args.push("--wait");
+                }
+                if json {
+                    args.push("--json");
+                }
+                let out = wssp(tmp.path(), &args);
+                assert!(out.status.success(), "{}", text(&out.stderr));
+                assert_eq!(*polls.lock().unwrap(), if wait { 2 } else { 0 });
+                if json {
+                    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+                    assert_eq!(
+                        if wait {
+                            result["state"].clone()
+                        } else {
+                            result["existing"].clone()
+                        },
+                        if wait {
+                            json!("SUCCEEDED")
+                        } else {
+                            json!(true)
+                        }
+                    );
+                } else {
+                    for expected in [
+                        "id: tpl-1",
+                        "slug: ubuntu",
+                        "label: My Ubuntu",
+                        "existing: true",
+                        "prep build: build-1 (QUEUED)",
+                    ] {
+                        assert!(
+                            text(&out.stdout).contains(expected),
+                            "{}",
+                            text(&out.stdout)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn community_create_wait_handles_an_existing_ready_template_without_a_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, request| {
+        if let Some(answer) = mutation_resolution(request) {
+            return answer;
+        }
+        assert_eq!(
+            request.json(),
+            json!({"source":"ubuntu-26.04","poolId":"pool-1"})
+        );
+        reply(
+            201,
+            json!({"template":{"id":"tpl-1"},"existing":true,"build":null}),
+        )
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('B'));
+    let out = wssp(
+        tmp.path(),
+        &[
+            "template",
+            "create",
+            "--community",
+            "ubuntu-26.04",
+            "--pool",
+            "builders",
+            "--wait",
+            "--json",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
+fn build_start_sends_recipe_or_dockerfile_resources_args_and_resolved_or_new_template() {
+    for recipe in [false, true] {
+        for existing in [false, true] {
+            for wait in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let source = tmp.path().join("build-source");
+                fs::write(
+                    &source,
+                    if recipe {
+                        r#"{"version":1,"base":"base","steps":[]}"#
+                    } else {
+                        "FROM base\nRUN true\n"
+                    },
+                )
+                .unwrap();
+                let server = Server::new(move |i, request| {
+                    if let Some(answer) = mutation_resolution(request) {
+                        return answer;
+                    }
+                    if request.is("POST", "/v1/template-builds") {
+                        assert!(request.header("idempotency-key").is_some());
+                        let mut expected = json!({"template":if existing {json!({"id":"tpl-1"})} else {json!({"slug":"brand-new"})},"sandboxHostId":"host-1","cpuCount":2,"memoryMiB":1024,"diskGiB":8,"defaultDiskGiB":12,"timeoutMinutes":10,"noCache":true,"buildArgs":{"A":"last=part","B":""}});
+                        if recipe {
+                            expected["recipe"] = json!({"version":1,"base":"base","steps":[]});
+                        } else {
+                            expected["dockerfile"] = json!("FROM base\nRUN true\n");
+                        }
+                        assert_eq!(request.json(), expected);
+                        return reply(
+                            201,
+                            json!({"build":build_row("QUEUED",json!("queued")),"joined":true,"cacheHit":false,"contextUpload":null}),
+                        );
+                    }
+                    assert!(request.is("GET", "/v1/template-builds/build-1"));
+                    assert!(request.target.contains("waitMs=30000"));
+                    reply(
+                        200,
+                        build_row(if i == 3 { "RUNNING" } else { "SUCCEEDED" }, Value::Null),
+                    )
+                });
+                save_login(tmp.path(), &server.url, &sdk_key('B'));
+                let mut args = vec![
+                    "template",
+                    "build",
+                    "start",
+                    "--template",
+                    if existing { "Base" } else { "brand-new" },
+                    if recipe { "--recipe" } else { "--dockerfile" },
+                    source.to_str().unwrap(),
+                    "--host",
+                    "Local",
+                    "--cpu",
+                    "2",
+                    "--memory",
+                    "1024",
+                    "--disk",
+                    "8",
+                    "--default-disk",
+                    "12",
+                    "--timeout-minutes",
+                    "10",
+                    "--no-cache",
+                    "--build-arg",
+                    "A=first",
+                    "--build-arg",
+                    "A=last=part",
+                    "--build-arg",
+                    "B=",
+                    "--json",
+                ];
+                if wait {
+                    args.push("--wait");
+                }
+                let out = wssp(tmp.path(), &args);
+                assert!(out.status.success(), "{}", text(&out.stderr));
+                let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+                if wait {
+                    assert_eq!(result["state"], "SUCCEEDED");
+                } else {
+                    assert_eq!(result["joined"], true);
+                    assert_eq!(result["cacheHit"], false);
+                }
+                assert_eq!(server.requests().len(), if wait { 5 } else { 3 });
+            }
+        }
+    }
+}
+
+#[test]
+fn build_slug_fallback_requires_resolver_not_found_and_valid_slug() {
+    for case in [
+        "ambiguous",
+        "invalid",
+        "server-not-found",
+        "transport-error",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("Dockerfile");
+        fs::write(&source, "FROM base").unwrap();
+        let server = Server::new(move |_, request| {
+            assert!(request.is("GET", "/v1/templates"));
+            match case {
+                "ambiguous" => reply(
+                    200,
+                    json!({"items":[{"id":"a","slug":"new"},{"id":"b","slug":"new"}],"nextCursor":null}),
+                ),
+                "server-not-found" => api_error(404, "NOT_FOUND", "missing route", None),
+                "transport-error" => api_error(500, "INTERNAL_SERVER_ERROR", "failed", None),
+                _ => reply(200, json!({"items":[],"nextCursor":null})),
+            }
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('B'));
+        let out = wssp(
+            tmp.path(),
+            &[
+                "template",
+                "builds",
+                "start",
+                "--template",
+                if case == "invalid" { "UPPER" } else { "new" },
+                "--dockerfile",
+                source.to_str().unwrap(),
+                "--pool",
+                "builders",
+            ],
+        );
+        assert!(!out.status.success());
+        assert_eq!(server.requests().len(), 1);
+        assert!(!text(&out.stderr).contains("this login cannot write templates"));
+    }
+}
+
+#[test]
+fn build_source_validation_precedes_network_calls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, request| panic!("unexpected {request:?}"));
+    save_login(tmp.path(), &server.url, &sdk_key('B'));
+    let source = tmp.path().join("source");
+    for (flag, contents, message) in [
+        ("--dockerfile", "x".repeat(65537), "exceeds 65536"),
+        ("--dockerfile", String::new(), "Dockerfile is empty"),
+        ("--recipe", "x".repeat(65537), "exceeds 65536"),
+        ("--recipe", "[]".into(), "must be an object"),
+        ("--recipe", "{broken".into(), "parsing the JSON recipe"),
+    ] {
+        fs::write(&source, contents).unwrap();
+        let out = wssp(
+            tmp.path(),
+            &[
+                "template",
+                "builds",
+                "start",
+                "--template",
+                "base",
+                flag,
+                source.to_str().unwrap(),
+                "--pool",
+                "builders",
+            ],
+        );
+        assert!(!out.status.success());
+        assert!(text(&out.stderr).contains(message), "{}", text(&out.stderr));
+    }
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn build_context_needed_cancels_accepted_build_but_never_a_join() {
+    for signal in ["contextUpload", "state", "phase", "refusal", "joined"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("Dockerfile");
+        fs::write(&source, "FROM base\nCOPY file /file").unwrap();
+        let server = Server::new(move |_, request| {
+            if let Some(answer) = mutation_resolution(request) {
+                return answer;
+            }
+            if request.is("POST", "/v1/template-builds") {
+                if signal == "refusal" {
+                    return api_error(400, "template.build_context_required", "need context", None);
+                }
+                let mut answer = json!({"build":build_row("QUEUED",Value::Null),"joined":signal=="joined","cacheHit":false,"contextUpload":null});
+                match signal {
+                    "contextUpload" => answer["contextUpload"] = json!({"buildId":"build-1"}),
+                    "phase" => answer["build"]["phase"] = json!("build_context"),
+                    _ => answer["build"]["state"] = json!("AWAITING_CONTEXT"),
+                }
+                return reply(201, answer);
+            }
+            assert!(request.is("POST", "/v1/template-builds/build-1/cancel"));
+            assert_eq!(request.json(), json!({}));
+            assert!(request.header("idempotency-key").is_none());
+            reply(200, build_row("CANCELLED", Value::Null))
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('B'));
+        let out = wssp(
+            tmp.path(),
+            &[
+                "template",
+                "builds",
+                "start",
+                "--template",
+                "base",
+                "--dockerfile",
+                source.to_str().unwrap(),
+                "--pool",
+                "builders",
+                "--wait",
+                "--json",
+            ],
+        );
+        assert!(!out.status.success());
+        assert!(text(&out.stderr).contains("COPY builds need the SDK or dashboard for now"));
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .filter(|r| r.is("POST", "/v1/template-builds/build-1/cancel"))
+                .count(),
+            usize::from(!matches!(signal, "refusal" | "joined"))
+        );
+    }
+}
+
+#[test]
+fn build_cancel_has_no_idempotency_header_and_prints_the_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, request| {
+        assert!(request.is("POST", "/v1/template-builds/build-1/cancel"));
+        assert_eq!(request.json(), json!({}));
+        assert!(request.header("idempotency-key").is_none());
+        reply(200, build_row("CANCELLING", Value::Null))
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('B'));
+    for json in [false, true] {
+        let mut args = vec!["template", "builds", "cancel", "build-1"];
+        if json {
+            args.push("--json");
+        }
+        let out = wssp(tmp.path(), &args);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(text(&out.stdout).contains("CANCELLING"));
+    }
+}
+
+#[test]
+fn capture_resolves_template_or_creates_private_template_and_waits_for_revision() {
+    for new in [false, true] {
+        for wait in [false, true] {
+            for json in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let polls = Arc::new(Mutex::new(0));
+                let count = polls.clone();
+                let server = Server::new(move |_, request| {
+                    if let Some(answer) = mutation_resolution(request) {
+                        return answer;
+                    }
+                    if request.is("POST", "/v1/sandboxes/sbx-1/capture") {
+                        assert!(request.header("idempotency-key").is_some());
+                        let mut expected = json!({"scrubPaths":["/home/guest/.cache","/tmp/*.secret"],"defaultDiskGiB":16});
+                        if new {
+                            expected["newTemplate"] = json!({"slug":"my-image","label":"my-image"});
+                        } else {
+                            expected["templateId"] = json!("tpl-1");
+                        }
+                        assert_eq!(request.json(), expected);
+                        return reply(
+                            202,
+                            json!({"operationId":"op-1","state":"QUEUED","location":"/v1/operations/op-1"}),
+                        );
+                    }
+                    assert!(request.is("GET", "/v1/operations/op-1"));
+                    assert!(request.target.contains("waitMs=20000"));
+                    let mut count = count.lock().unwrap();
+                    *count += 1;
+                    reply(
+                        200,
+                        if *count == 1 {
+                            json!({"outcome":"pending","state":"RUNNING"})
+                        } else {
+                            json!({"outcome":"succeeded","state":"SUCCEEDED","capturedRevisionId":"rev-new"})
+                        },
+                    )
+                });
+                save_login(tmp.path(), &server.url, &sdk_key('B'));
+                let mut args = vec![
+                    "sandbox",
+                    "capture",
+                    "sbx-1",
+                    if new { "--new-template" } else { "--template" },
+                    if new { "my-image" } else { "Base" },
+                    "--scrub",
+                    "/home/guest/.cache",
+                    "--scrub",
+                    "/tmp/*.secret",
+                    "--default-disk",
+                    "16",
+                ];
+                if wait {
+                    args.push("--wait");
+                }
+                if json {
+                    args.push("--json");
+                }
+                let out = wssp(tmp.path(), &args);
+                assert!(out.status.success(), "{}", text(&out.stderr));
+                assert_eq!(*polls.lock().unwrap(), if wait { 2 } else { 0 });
+                if json {
+                    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+                    if wait {
+                        assert_eq!(result["capturedRevisionId"], "rev-new");
+                    } else {
+                        assert_eq!(result["operationId"], "op-1");
+                    }
+                } else if wait {
+                    assert!(text(&out.stdout).contains("revision: rev-new"));
+                    assert!(text(&out.stdout).contains(if new {
+                        "wssp template get my-image"
+                    } else {
+                        "wssp template get tpl-1"
+                    }));
+                } else {
+                    assert!(text(&out.stdout).contains("operation op-1"));
+                    assert!(text(&out.stdout).contains("GET /v1/operations/op-1"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn capture_new_template_label_and_community_refusal_hint_preserve_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, request| {
+        if let Some(answer) = mutation_resolution(request) {
+            return answer;
+        }
+        if request.json().get("newTemplate").is_some() {
+            assert_eq!(
+                request.json(),
+                json!({"newTemplate":{"slug":"my-image","label":"My Image"}})
+            );
+            reply(
+                202,
+                json!({"operationId":"op-1","state":"QUEUED","location":"/v1/operations/op-1"}),
+            )
+        } else {
+            api_error(409, "template.community_managed", "managed by wssp", None)
+        }
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('B'));
+    let out = wssp(
+        tmp.path(),
+        &[
+            "sandbox",
+            "capture",
+            "sbx-1",
+            "--new-template",
+            "my-image",
+            "--label",
+            "My Image",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let out = wssp(
+        tmp.path(),
+        &[
+            "sandbox",
+            "capture",
+            "sbx-1",
+            "--template",
+            "base",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(10));
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "template.community_managed");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("use --new-template <slug>")
+    );
+}
+
+#[test]
+fn template_mutation_usage_rejects_missing_exclusive_options_and_invalid_slugs() {
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["sandbox", "capture", "sbx-1"],
+        vec![
+            "sandbox",
+            "capture",
+            "sbx-1",
+            "--template",
+            "base",
+            "--new-template",
+            "new",
+        ],
+        vec![
+            "sandbox",
+            "capture",
+            "sbx-1",
+            "--template",
+            "base",
+            "--label",
+            "wrong",
+        ],
+        vec!["sandbox", "capture", "sbx-1", "--new-template", "Upper"],
+        vec!["sandbox", "capture", "sbx-1", "--new-template", "a--b"],
+        vec!["sandbox", "capture", "sbx-1", "--new-template", "-a"],
+        vec!["template", "create", "--community", "ubuntu-26.04"],
+        vec![
+            "template",
+            "create",
+            "--community",
+            "ubuntu-26.04",
+            "--host",
+            "local",
+            "--pool",
+            "builders",
+        ],
+        vec![
+            "template",
+            "builds",
+            "start",
+            "--template",
+            "base",
+            "--pool",
+            "builders",
+        ],
+        vec![
+            "template",
+            "builds",
+            "start",
+            "--template",
+            "base",
+            "--pool",
+            "builders",
+            "--dockerfile",
+            "a",
+            "--recipe",
+            "b",
+        ],
+    ] {
+        let out = wssp(tmp.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+        if args.len() == 3 {
+            for needle in ["--template", "--new-template"] {
+                assert!(text(&out.stderr).contains(needle));
+            }
+        }
+    }
+    for slug in ["a".repeat(64), "a-".into(), "".into(), "a_b".into()] {
+        let out = wssp(
+            tmp.path(),
+            &["sandbox", "capture", "sbx-1", "--new-template", &slug],
+        );
+        assert_eq!(out.status.code(), Some(2));
+    }
+}
+
+#[test]
+fn template_write_scope_hint_is_limited_to_forbidden_scope_and_keeps_json_code() {
+    const HINT: &str = "this login cannot create, build or capture templates (that needs templates:write and templates:build); use an SDK key that holds them through WSSP_SERVER and WSSP_API_KEY (docs/guide/cli.md#ci-and-scripts)";
+    for (status, code, has_hint) in [
+        (403, "FORBIDDEN", true),
+        (403, "insufficient_scope", true),
+        (403, "template.community_key_scope", false),
+        (409, "template.build_disabled", false),
+        (401, "UNAUTHORIZED", false),
+    ] {
+        for command_kind in ["community", "start", "cancel", "capture", "logs"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let source = tmp.path().join("Dockerfile");
+            fs::write(&source, "FROM base").unwrap();
+            let server = Server::new(move |_, request| {
+                if let Some(answer) = mutation_resolution(request) {
+                    return answer;
+                }
+                api_error(status, code, "scope refusal", None)
+            });
+            save_login(tmp.path(), &server.url, &sdk_key('B'));
+            let mut args = match command_kind {
+                "community" => vec![
+                    "template",
+                    "create",
+                    "--community",
+                    "ubuntu-26.04",
+                    "--pool",
+                    "builders",
+                ],
+                "start" => vec![
+                    "template",
+                    "builds",
+                    "start",
+                    "--template",
+                    "base",
+                    "--dockerfile",
+                    source.to_str().unwrap(),
+                    "--host",
+                    "local",
+                ],
+                "cancel" => vec!["template", "builds", "cancel", "build-1"],
+                "logs" => vec!["template", "builds", "logs", "build-1", "--step", "0"],
+                _ => vec!["sandbox", "capture", "sbx-1", "--new-template", "new"],
+            };
+            args.push("--json");
+            let out = wssp(tmp.path(), &args);
+            assert!(!out.status.success());
+            let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(error["error"]["code"], code);
+            assert_eq!(
+                error["error"]["message"].as_str().unwrap().contains(HINT),
+                has_hint,
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn build_logs_without_step_lists_steps_and_prompts_for_step() {
+    for json in [false, true] {
+        let out = against(
+            reply(200, build_row("RUNNING", Value::Null)),
+            if json {
+                &["template", "builds", "logs", "build-1", "--json"]
+            } else {
+                &["template", "builds", "logs", "build-1"]
+            },
+        );
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("pass --step <n>"));
+        if json {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap()["steps"][0]["n"],
+                0
+            );
+        } else {
+            assert!(text(&out.stdout).contains("0  run  failed  1"));
+        }
+    }
+}
+
+#[test]
+fn build_logs_pages_raw_bytes_deduplicates_hints_and_long_polls_until_drained() {
+    for follow in [false, true] {
+        for json in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let pages = std::sync::atomic::AtomicUsize::new(0);
+            let server = Server::new(move |_, request| {
+                if request.is("GET", "/v1/template-builds/build-1") {
+                    return reply(200, build_row("RUNNING", Value::Null));
+                }
+                let i = pages.fetch_add(1, Ordering::SeqCst);
+                assert!(request.is("GET", "/v1/template-builds/build-1/logs"));
+                assert!(request.target.contains("step=0"));
+                assert_eq!(request.target.contains("waitMs=25000"), follow);
+                if i > 0 {
+                    assert!(request.target.contains(&format!("cursor=c{i}")));
+                }
+                let mut output = match i {
+                    0 => output_page_at(0, &[("stdout", b"a\0\x1b[31m")], None, false),
+                    1 => output_page_at(
+                        0,
+                        &[("stdout", b"a\0\x1b[31m"), ("stderr", b"b\xff")],
+                        Some(0),
+                        !follow,
+                    ),
+                    _ => output_page_at(9, &[("stdout", b"end")], Some(0), true),
+                };
+                output["nextCursor"] = json!(format!("c{}", i + 1));
+                output["hasMore"] = json!(i == 0);
+                reply(
+                    200,
+                    json!({"buildId":"build-1","step":{"n":0,"kind":"run","state":if follow && i<2 {"running"} else {"succeeded"},"exitCode":0},"output":output,"hints":[{"message":"host\u{1b}[31m blocked name","source":"foreign_node"}]}),
+                )
+            });
+            save_login(tmp.path(), &server.url, &sdk_key('B'));
+            let mut args = vec!["template", "builds", "logs", "build-1", "--step", "0"];
+            if follow {
+                args.push("--follow");
+            }
+            if json {
+                args.push("--json");
+            }
+            let out = wssp(tmp.path(), &args);
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            assert_eq!(server.requests().len(), if follow { 4 } else { 2 });
+            if json {
+                assert_eq!(
+                    text(&out.stdout).lines().count(),
+                    if follow { 3 } else { 2 }
+                );
+                assert!(out.stderr.is_empty());
+            } else {
+                let mut expected = b"a\0\x1b[31mb\xff".to_vec();
+                if follow {
+                    expected.extend_from_slice(b"end");
+                }
+                assert_eq!(out.stdout, expected);
+                assert_eq!(text(&out.stderr).matches("# hint:").count(), 1);
+                assert!(!out.stderr.contains(&0x1b));
+            }
+        }
+    }
+}
+
+#[test]
+fn build_logs_rejects_repeated_cursor_and_wrong_build_or_step() {
+    for case in ["cursor", "build", "step"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(move |_, _| {
+            let mut output = output_page(&[("stdout", b"hello")], None, false);
+            output["hasMore"] = json!(true);
+            reply(
+                200,
+                json!({"buildId":if case=="build" {"wrong"} else {"build-1"},"step":{"n":if case=="step" {1} else {0},"state":"running"},"output":output,"hints":[]}),
+            )
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('B'));
+        let out = wssp(
+            tmp.path(),
+            &["template", "builds", "logs", "build-1", "--step", "0"],
+        );
+        assert!(!out.status.success());
+        assert!(server.requests().len() <= 2);
+    }
+}
+
+#[test]
+fn new_template_submission_waits_preserve_build_and_operation_failure_exits() {
+    for kind in ["community", "build", "capture"] {
+        for terminal in ["FAILED", "CANCELLED"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let source = tmp.path().join("Dockerfile");
+            fs::write(&source, "FROM base").unwrap();
+            let server = Server::new(move |_, request| {
+                if let Some(answer) = mutation_resolution(request) {
+                    return answer;
+                }
+                if request.is("POST", "/v1/templates/community") {
+                    return reply(
+                        201,
+                        json!({"template":{"id":"tpl-1"},"existing":false,"build":build_row("QUEUED",Value::Null)}),
+                    );
+                }
+                if request.is("POST", "/v1/template-builds") {
+                    assert_eq!(
+                        request.json(),
+                        json!({"template":{"id":"tpl-1"},"dockerfile":"FROM base","poolId":"pool-1"})
+                    );
+                    return reply(
+                        201,
+                        json!({"build":build_row("QUEUED",Value::Null),"joined":false,"cacheHit":false,"contextUpload":null}),
+                    );
+                }
+                if request.is("POST", "/v1/sandboxes/sbx-1/capture") {
+                    return reply(
+                        202,
+                        json!({"operationId":"op-1","state":"QUEUED","location":"/v1/operations/op-1"}),
+                    );
+                }
+                if kind == "capture" {
+                    assert!(request.is("GET", "/v1/operations/op-1"));
+                    reply(
+                        200,
+                        json!({"outcome":terminal.to_ascii_lowercase(),"state":terminal,"errorCode":"capture_failed"}),
+                    )
+                } else {
+                    assert!(request.is("GET", "/v1/template-builds/build-1"));
+                    reply(200, build_row(terminal, Value::Null))
+                }
+            });
+            save_login(tmp.path(), &server.url, &sdk_key('B'));
+            let mut args = match kind {
+                "community" => vec![
+                    "template",
+                    "create",
+                    "--community",
+                    "ubuntu-26.04",
+                    "--pool",
+                    "builders",
+                ],
+                "build" => vec![
+                    "template",
+                    "builds",
+                    "start",
+                    "--template",
+                    "base",
+                    "--dockerfile",
+                    source.to_str().unwrap(),
+                    "--pool",
+                    "builders",
+                ],
+                _ => vec!["sandbox", "capture", "sbx-1", "--new-template", "new"],
+            };
+            args.extend(["--wait", "--json"]);
+            let out = wssp(tmp.path(), &args);
+            assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+            let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(
+                error["error"]["code"],
+                if kind == "capture" {
+                    "capture_failed"
+                } else {
+                    "build_placement_failed"
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn build_cache_hit_human_output_shows_join_and_cache_flags() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("Dockerfile");
+    fs::write(&source, "FROM base").unwrap();
+    let server = Server::new(|_, request| {
+        if let Some(answer) = mutation_resolution(request) {
+            return answer;
+        }
+        assert!(request.is("POST", "/v1/template-builds"));
+        let mut build = build_row("SUCCEEDED", Value::Null);
+        build["cacheHitRevisionId"] = json!("rev-cached");
+        reply(
+            201,
+            json!({"build":build,"joined":false,"cacheHit":true,"contextUpload":null}),
+        )
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('B'));
+    let out = wssp(
+        tmp.path(),
+        &[
+            "template",
+            "builds",
+            "start",
+            "--template",
+            "base",
+            "--dockerfile",
+            source.to_str().unwrap(),
+            "--pool",
+            "builders",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    for expected in [
+        "joined: false",
+        "cacheHit: true",
+        "cacheHitRevisionId: rev-cached",
+    ] {
+        assert!(text(&out.stdout).contains(expected));
+    }
+}
+
+#[test]
+fn build_logs_reports_gaps_and_dispatch_restarts_and_waits_before_output_exists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pages = std::sync::atomic::AtomicUsize::new(0);
+    let server = Server::new(move |_, request| {
+        if request.is("GET", "/v1/template-builds/build-1") {
+            return reply(200, build_row("RUNNING", Value::Null));
+        }
+        assert!(request.is("GET", "/v1/template-builds/build-1/logs"));
+        let i = pages.fetch_add(1, Ordering::SeqCst);
+        assert!(request.target.contains("waitMs=25000"));
+        let mut output = match i {
+            0 => Value::Null,
+            1 => output_page_at(0, &[("stdout", b"head")], None, false),
+            2 => output_page_at(0, &[("stdout", b"again")], None, false),
+            _ => output_page_at(9, &[("stdout", b"tail")], Some(0), true),
+        };
+        if i > 0 {
+            output["nextCursor"] = json!(format!("c{i}"));
+            output["attempt"] = json!(if i == 1 { 1 } else { 2 });
+            output["hasMore"] = json!(i < 3);
+        }
+        if i == 3 {
+            output["gaps"] = json!([{"start":5,"end":9}]);
+        }
+        reply(
+            200,
+            json!({"buildId":"build-1","step":{"n":0,"state":if i==3 {"succeeded"} else {"running"}},"output":output,"hints":[]}),
+        )
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('B'));
+    let out = wssp(
+        tmp.path(),
+        &[
+            "template", "builds", "logs", "build-1", "--step", "0", "--follow",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(out.stdout, b"headagaintail");
+    assert!(text(&out.stderr).contains("command restarted"));
+    assert!(text(&out.stderr).contains("output bytes 5–9 were not retained"));
+    assert_eq!(server.requests().len(), 5);
+}
+
+#[test]
+fn build_logs_follow_paces_immediate_empty_idle_cycles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let times = Arc::new(Mutex::new(Vec::new()));
+    let observed = times.clone();
+    let server = Server::new(move |_, request| {
+        if request.is("GET", "/v1/template-builds/build-1") {
+            return reply(200, build_row("RUNNING", Value::Null));
+        }
+        assert!(request.is("GET", "/v1/template-builds/build-1/logs"));
+        assert!(request.target.contains("waitMs=25000"));
+        let mut times = observed.lock().unwrap();
+        times.push(Instant::now());
+        assert!(times.len() <= 4);
+        reply(
+            200,
+            json!({"buildId":"build-1","step":{"n":0,"state":if times.len()==4 {"succeeded"} else {"running"}},"output":null,"hints":[]}),
+        )
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('B'));
+    let out = wssp(
+        tmp.path(),
+        &[
+            "template", "builds", "logs", "build-1", "--step", "0", "--follow",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let times = times.lock().unwrap();
+    assert_eq!(times.len(), 4);
+    // A cycle under 500 ms sleeps for one second; allow scheduling slack.
+    for pair in times.windows(2) {
+        let interval = pair[1].duration_since(pair[0]);
+        assert!(
+            interval >= Duration::from_millis(400),
+            "idle interval: {interval:?}"
+        );
+    }
+}
+
+#[test]
+fn build_logs_follow_drains_and_exits_when_the_build_ends_before_the_step() {
+    for (build_state, step_state, failure_step) in [
+        ("CANCELLED", "pending", None),
+        ("CANCELLED", "running", None),
+        ("FAILED", "pending", Some(0)),
+        ("FAILED", "pending", None),
+        ("FAILED", "running", None),
+        ("SUCCEEDED", "pending", None),
+        ("SUCCEEDED", "running", None),
+    ] {
+        for json in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = Server::new(move |i, request| {
+                if i == 1 {
+                    assert!(request.is("GET", "/v1/template-builds/build-1"));
+                    let mut build = build_row(build_state, Value::Null);
+                    build["failureStepIndex"] = json!(failure_step);
+                    return reply(200, build);
+                }
+                assert!(request.is("GET", "/v1/template-builds/build-1/logs"));
+                assert!(request.target.contains("step=1"));
+                assert_eq!(request.target.contains("waitMs="), i == 0);
+                let output = if step_state == "pending" {
+                    assert!(i <= 2, "follow did not stop for an unstarted step");
+                    Value::Null
+                } else if i == 0 {
+                    output_page_at(0, &[("stdout", b"head\n")], None, false)
+                } else {
+                    assert!(i <= 3, "follow did not stop after draining");
+                    if i == 3 {
+                        assert!(request.target.contains("cursor=tail-1"));
+                    }
+                    let mut output =
+                        output_page_at((i - 1) * 5, &[("stdout", b"tail\n")], None, false);
+                    output["hasMore"] = json!(i == 2);
+                    output["nextCursor"] = json!(format!("tail-{}", i - 1));
+                    output
+                };
+                reply(
+                    200,
+                    json!({"buildId":"build-1","step":{"n":1,"state":step_state},"output":output,"hints":[]}),
+                )
+            });
+            save_login(tmp.path(), &server.url, &sdk_key('B'));
+            let mut args = vec![
+                "template", "builds", "logs", "build-1", "--step", "1", "--follow",
+            ];
+            if json {
+                args.push("--json");
+            }
+            let out = wssp(tmp.path(), &args);
+            assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+            assert_eq!(
+                text(&out.stderr),
+                format!("# build {build_state}; step 1 did not finish\n")
+            );
+            if json {
+                let pages: Vec<Value> = text(&out.stdout)
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(pages.len(), if step_state == "pending" { 2 } else { 3 });
+                if step_state == "running" {
+                    let head = output_page_at(0, &[("stdout", b"head\n")], None, false);
+                    assert_eq!(pages[0]["output"], head);
+                    for (index, page) in pages.iter().enumerate().skip(1) {
+                        let mut expected =
+                            output_page_at(index * 5, &[("stdout", b"tail\n")], None, false);
+                        expected["hasMore"] = json!(index == 1);
+                        expected["nextCursor"] = json!(format!("tail-{index}"));
+                        assert_eq!(page["output"], expected);
+                    }
+                } else {
+                    assert!(pages.iter().all(|page| page["output"].is_null()));
+                }
+            } else if step_state == "pending" {
+                assert!(out.stdout.is_empty());
+            } else {
+                assert_eq!(out.stdout, b"head\ntail\ntail\n");
+            }
+            assert_eq!(
+                server.requests().len(),
+                if step_state == "pending" { 3 } else { 4 }
+            );
+        }
+    }
+}
+
+#[test]
+fn build_logs_follow_finishes_the_step_during_the_final_drain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|i, request| {
+        if i == 1 {
+            assert!(request.is("GET", "/v1/template-builds/build-1"));
+            return reply(200, build_row("SUCCEEDED", Value::Null));
+        }
+        assert!(request.is("GET", "/v1/template-builds/build-1/logs"));
+        assert!(i <= 2);
+        reply(
+            200,
+            json!({"buildId":"build-1","step":{"n":0,"state":if i==0 {"running"} else {"succeeded"}},"output":null,"hints":[]}),
+        )
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('B'));
+    let out = wssp(
+        tmp.path(),
+        &[
+            "template", "builds", "logs", "build-1", "--step", "0", "--follow",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(out.stderr.is_empty());
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[test]
+fn build_logs_into_a_closed_stdout_exit_141() {
+    for json in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(|_, request| {
+            assert!(request.is("GET", "/v1/template-builds/build-1/logs"));
+            // Keep producing output so a closed reader must be detected.
+            let mut output = output_page(&[("stdout", b"chunk\n")], None, false);
+            output["hasMore"] = json!(true);
+            reply(
+                200,
+                json!({"buildId":"build-1","step":{"n":0,"state":"running"},"output":output,"hints":[]}),
+            )
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('B'));
+        let mut args = vec![
+            "template", "builds", "logs", "build-1", "--step", "0", "--follow",
+        ];
+        if json {
+            args.push("--json");
+        }
+        let out = run_with(command(tmp.path(), &args), true);
+        assert_eq!(out.status.code(), Some(141), "{}", text(&out.stderr));
+        if json {
+            let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(error["error"]["code"], "output_closed");
+        }
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[test]
+fn build_logs_follow_exits_for_failed_step_without_an_output_watermark() {
+    let mut output = output_page(&[("stdout", b"failed\n")], None, false);
+    output["state"] = json!("UNKNOWN_OUTCOME");
+    let out = against(
+        reply(
+            200,
+            json!({"buildId":"build-1","step":{"n":0,"state":"failed"},"output":output,"hints":[]}),
+        ),
+        &[
+            "template", "builds", "logs", "build-1", "--step", "0", "--follow",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(out.stdout, b"failed\n");
 }

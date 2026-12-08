@@ -5,7 +5,8 @@
 //! answer is transient (`Client::mutate`). Accepted operations are followed
 //! with held reads (`waitMs`) of `GET /v1/operations/{id}`.
 
-mod exec;
+mod capture;
+pub(crate) mod exec;
 mod files;
 mod forward;
 mod ports;
@@ -36,6 +37,8 @@ pub struct Args {
 pub enum SandboxCommand {
     /// Create a sandbox from a template on a pool or one of your hosts.
     Create(CreateArgs),
+    /// Capture a sandbox into an existing or new private template.
+    Capture(capture::Args),
     /// List sandboxes (newest first, one bounded page).
     List(ListArgs),
     /// Show one sandbox.
@@ -172,6 +175,7 @@ pub struct StartArgs {
 pub fn run(args: &Args) -> Result<()> {
     match &args.command {
         SandboxCommand::Create(args) => create(args),
+        SandboxCommand::Capture(args) => capture::run(args),
         SandboxCommand::List(args) => list(args),
         SandboxCommand::Get(args) => get(args),
         SandboxCommand::Exec(args) => exec::exec(args),

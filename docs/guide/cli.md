@@ -402,6 +402,44 @@ egress guard could not give the build VM a network: check `wssp host get
 printing each state change, and exits non-zero if it ends FAILED or CANCELLED. Build
 step output (`/v1/template-builds/{id}/logs`) still needs `templates:build`.
 
+### Creating, building and capturing templates
+
+```sh
+wssp template create --community ubuntu-26.04 --pool my-pool --wait
+wssp template builds start --template my-base --dockerfile Dockerfile --pool my-pool --wait
+wssp template builds start --template my-base --recipe recipe.json --host halo-1 --build-arg VERSION=2
+wssp template builds logs <build-id>                    # the build's steps
+wssp template builds logs <build-id> --step 1 --follow  # one step's output, live
+wssp template builds cancel <build-id>
+wssp sandbox capture <sandbox-id> --new-template my-tools --label "My tools" --wait
+wssp sandbox capture <sandbox-id> --template my-tools --wait   # a new revision of your template
+```
+
+These need `templates:write` and `templates:build` (capture: `templates:write`
+and `sandboxes:manage`). A `wssp login` key does not hold them yet; use an SDK
+key that does (see [CI and scripts](#ci-and-scripts)). Without them the
+command fails with exit 8 and says so.
+
+- `template create --community` creates your wssp-managed template for a
+  tested community image and starts its first build on the pool or host you
+  name. Running it again returns the same template and its active build.
+- `builds start` takes a Dockerfile (the supported subset, at most 64 KiB) or
+  a recipe JSON file. `--template` names an existing template (id, slug or
+  name) or, when nothing matches, a new slug, which the server creates.
+  Builds with `COPY` need a build context, which the CLI does not upload yet:
+  the CLI cancels a build it just started that waits for one (never a joined
+  build) and points to the SDK or the dashboard.
+  An identical earlier build is reused (`cacheHit`) unless you pass
+  `--no-cache`. A running identical build is joined.
+- `builds logs` without `--step` lists the steps; with `--step` it prints that
+  step's output and, with `--follow`, keeps reading until the step or the
+  build ends.
+- `sandbox capture` turns the sandbox into a revision of a template you own
+  (`--template`) or into a new private template (`--new-template`, revision 1
+  tagged `latest`). A sandbox started from a community template must use one
+  of the two: community templates only take wssp-managed builds. See
+  [Capture](../operations/templates.md#capture) for what is scrubbed.
+
 ## JSON output
 
 Every user command takes `--json`: stdout carries one JSON document, the

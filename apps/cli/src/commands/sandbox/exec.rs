@@ -94,16 +94,16 @@ pub struct PsArgs {
 /// `GET /v1/operations/{id}/output` (packages/sandbox-contracts/src/output.ts).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct OutputPage {
+pub(crate) struct OutputPage {
     operation_id: String,
     state: String,
     exit_code: Option<i64>,
     /// Dispatch attempt whose bytes these are; a new one restarts at 0.
-    attempt: u64,
+    pub(crate) attempt: u64,
     chunks: Vec<OutputChunk>,
     gaps: Vec<OutputGap>,
-    next_cursor: String,
-    has_more: bool,
+    pub(crate) next_cursor: String,
+    pub(crate) has_more: bool,
     truncated: bool,
     complete: bool,
 }
@@ -155,6 +155,45 @@ enum Range {
     Bytes { stderr: bool, bytes: Vec<u8> },
 }
 
+/// A decoded output range, shared by sandbox logs and template build logs.
+pub(crate) enum OutputRange {
+    Gap { start: u64, end: u64 },
+    Bytes { stderr: bool, bytes: Vec<u8> },
+}
+
+pub(crate) fn output_ranges(page: &OutputPage, delivered: &mut u64) -> Result<Vec<OutputRange>> {
+    let mut decoded = Vec::new();
+    let mut ranges: Vec<(u64, u64, Range)> = page
+        .gaps
+        .iter()
+        .map(|gap| (gap.start, gap.end, Range::Gap))
+        .collect();
+    for chunk in &page.chunks {
+        let bytes = decode_base64(&chunk.data)?;
+        let end = chunk.offset.saturating_add(bytes.len() as u64);
+        let stderr = chunk.stream == "stderr";
+        ranges.push((chunk.offset, end, Range::Bytes { stderr, bytes }));
+    }
+    ranges.sort_by_key(|(start, _, _)| *start);
+    for (start, end, range) in ranges {
+        if end <= *delivered {
+            continue;
+        }
+        let from = start.max(*delivered);
+        let event = match range {
+            Range::Gap => OutputRange::Gap { start: from, end },
+            Range::Bytes { stderr, mut bytes } => {
+                let skip = usize::try_from(from - start).context("output offset")?;
+                bytes.drain(..skip);
+                OutputRange::Bytes { stderr, bytes }
+            }
+        };
+        decoded.push(event);
+        *delivered = end;
+    }
+    Ok(decoded)
+}
+
 /// Read output pages until caught up (`follow`: until the completion
 /// watermark), sending every byte, gap and restart as an event. Like the
 /// TypeScript SDK, a range already delivered is never sent twice (a page may
@@ -188,37 +227,16 @@ fn follow_output(
             send(events, Event::Restart)?;
         }
         attempt = Some(page.attempt);
-        let mut ranges: Vec<(u64, u64, Range)> = page
-            .gaps
-            .iter()
-            .map(|gap| (gap.start, gap.end, Range::Gap))
-            .collect();
-        for chunk in &page.chunks {
-            let bytes = decode_base64(&chunk.data)?;
-            let end = chunk.offset.saturating_add(bytes.len() as u64);
-            let stderr = chunk.stream == "stderr";
-            ranges.push((chunk.offset, end, Range::Bytes { stderr, bytes }));
-        }
-        ranges.sort_by_key(|(start, _, _)| *start);
-        for (start, end, range) in ranges {
-            if end <= delivered {
-                continue;
-            }
-            let from = start.max(delivered);
+        for range in output_ranges(&page, &mut delivered)? {
             let event = match range {
-                Range::Gap => Event::Gap(OutputGap { start: from, end }),
-                Range::Bytes { stderr, mut bytes } => {
-                    let skip = usize::try_from(from - start).context("output offset")?;
-                    bytes.drain(..skip);
-                    if stderr {
-                        Event::Stderr(bytes)
-                    } else {
-                        Event::Stdout(bytes)
-                    }
-                }
+                OutputRange::Gap { start, end } => Event::Gap(OutputGap { start, end }),
+                OutputRange::Bytes {
+                    stderr: true,
+                    bytes,
+                } => Event::Stderr(bytes),
+                OutputRange::Bytes { bytes, .. } => Event::Stdout(bytes),
             };
             send(events, event)?;
-            delivered = end;
         }
         truncated |= page.truncated;
         anyhow::ensure!(

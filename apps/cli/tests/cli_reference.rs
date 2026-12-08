@@ -349,6 +349,16 @@ fn check_invocation(root: &Command, tokens: &[&str]) -> Vec<String> {
             continue;
         }
         if command.has_subcommands() {
+            // Prose may abbreviate alternatives as `wssp host list|get`.
+            // Validate every expanded invocation, including trailing flags.
+            if token.contains('|') {
+                for alternative in token.split('|') {
+                    let mut expanded = tokens.to_vec();
+                    expanded[index - 1] = alternative;
+                    problems.extend(check_invocation(root, &expanded));
+                }
+                return problems;
+            }
             match command
                 .get_subcommands()
                 .find(|sub| sub.get_name() == token && sub.get_name() != "help")
@@ -448,6 +458,9 @@ fn invocation_checker_rejects_unknown_commands_and_flags() {
             .flat_map(|tokens| check_invocation(&root, &tokens))
             .collect::<Vec<_>>()
     };
+    assert!(check("wssp host list|get").is_empty());
+    assert!(!check("wssp host list|nonexistent").is_empty());
+    assert!(!check("wssp host list|get --nonexistent").is_empty());
     assert!(check("wssp host run --server https://x --host-id h").is_empty());
     assert!(check("cargo run -p wssp -- host config --json show").is_empty());
     assert!(check("wssp host enroll --token-env WSSP_HOST_TOKEN").is_empty());

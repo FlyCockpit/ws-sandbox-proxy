@@ -21,6 +21,8 @@ pub enum TemplateCommand {
     List(ListArgs),
     /// Show one template and its revisions.
     Get(GetArgs),
+    /// Create a template from a tested community source.
+    Create(CreateArgs),
     /// List template builds or inspect one build.
     #[command(visible_alias = "build")]
     Builds(crate::commands::template_builds::Args),
@@ -54,6 +56,7 @@ pub struct GetArgs {
 
 pub fn run(args: &Args) -> Result<()> {
     match &args.command {
+        TemplateCommand::Create(args) => create(args),
         TemplateCommand::List(args) => list(args),
         TemplateCommand::Get(args) => get(args),
         TemplateCommand::Builds(args) => crate::commands::template_builds::run(args),
@@ -164,6 +167,124 @@ fn get(args: &GetArgs) -> Result<()> {
             "more revisions: wssp template get {id} --cursor {}",
             crate::commands::sandbox::shell_quote(&output::remote_message(cursor))
         ))?;
+    }
+    Ok(())
+}
+
+/// Placement shared by community preparation and recipe builds.
+#[derive(Debug, clap::Args)]
+pub struct TargetArgs {
+    /// Pool id, slug or name.
+    #[arg(
+        long,
+        value_name = "POOL",
+        conflicts_with = "host",
+        required_unless_present = "host"
+    )]
+    pub pool: Option<String>,
+    /// Host id, slug or name.
+    #[arg(long, value_name = "HOST")]
+    pub host: Option<String>,
+}
+
+impl TargetArgs {
+    pub(crate) fn apply(&self, client: &crate::api::Client, body: &mut Value) -> Result<()> {
+        if let Some(pool) = &self.pool {
+            let resolved = resolve::resolve(client, Resource::Pool, pool)?;
+            body["poolId"] = resolve::id_or_value(resolved.as_ref(), pool)?.into();
+        }
+        if let Some(host) = &self.host {
+            let resolved = resolve::resolve(client, Resource::Host, host)?;
+            body["sandboxHostId"] = resolve::id_or_value(resolved.as_ref(), host)?.into();
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, clap::Args)]
+pub struct CreateArgs {
+    /// Tested community source, e.g. ubuntu-26.04.
+    #[arg(long, value_name = "SOURCE")]
+    pub community: String,
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Template display label (default: the catalog label).
+    #[arg(long)]
+    pub label: Option<String>,
+    /// Follow the prep build until it finishes.
+    #[arg(long)]
+    pub wait: bool,
+    /// Emit JSON instead of human-readable text.
+    #[arg(long)]
+    pub json: bool,
+}
+
+pub(crate) fn parse_slug(value: &str) -> Result<String, String> {
+    let valid = !value.is_empty()
+        && value.len() <= 63
+        && value.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        });
+    if valid {
+        Ok(value.to_owned())
+    } else {
+        Err(
+            "expected a template slug of at most 63 lowercase letters, digits and single hyphens"
+                .into(),
+        )
+    }
+}
+
+/// Keep the original API error (and JSON code), adding advice only for a
+/// missing write/build scope on these template routes.
+pub(crate) fn write_error(error: anyhow::Error) -> anyhow::Error {
+    if crate::api::api_error_of(&error).is_some_and(|api| {
+        api.status == 403
+            && (api.code.eq_ignore_ascii_case("forbidden")
+                || api.code.to_ascii_lowercase().contains("insufficient_scope"))
+    }) {
+        error.context("this login cannot create, build or capture templates (that needs templates:write and templates:build); use an SDK key that holds them through WSSP_SERVER and WSSP_API_KEY (docs/guide/cli.md#ci-and-scripts)")
+    } else {
+        error
+    }
+}
+
+fn create(args: &CreateArgs) -> Result<()> {
+    let client = client(args.json)?;
+    let mut body = serde_json::json!({"source": args.community});
+    args.target.apply(&client, &mut body)?;
+    if let Some(label) = &args.label {
+        body["label"] = label.clone().into();
+    }
+    let created: Value = client
+        .mutate(crate::api::Method::Post, "/v1/templates/community", &body)
+        .map_err(write_error)?;
+    if !args.json {
+        for key in ["id", "slug", "label"] {
+            output::line(format!("{key}: {}", field(&created["template"], key)))?;
+        }
+        output::line(format!("existing: {}", field(&created, "existing")))?;
+        output::line(format!(
+            "prep build: {} ({})",
+            field(&created["build"], "id"),
+            field(&created["build"], "state")
+        ))?;
+    }
+    if args.wait && !created["build"].is_null() {
+        return crate::commands::template_builds::get_with_client(
+            &client,
+            &crate::commands::template_builds::GetArgs {
+                id: resolve::id(&created["build"])?.to_owned(),
+                wait: true,
+                json: args.json,
+            },
+        );
+    }
+    if args.json {
+        output::json(&created)?;
     }
     Ok(())
 }
