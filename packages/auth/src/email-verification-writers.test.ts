@@ -16,8 +16,9 @@ const reviewed: Record<string, string> = {
     "bf4b4b4c2fb714b5af88c6e071ba70ec68980f58ad3c00ab886d201ea4967905",
   // Pool invitations: acceptance and its preview require (read) a verified email.
   // Reviewed 11-26 (e2e5-fups): listPoolShares counts contributed hosts and the pool host-policy read; the emailVerified reads are unchanged, read only.
+  // Reviewed 12-08 (login-wssp-1208): adds resolveUsablePoolRefs (fenced pool read for `wssp login --pools`); the emailVerified reads are unchanged, read only.
   "packages/api/src/sandbox/services/sharing.ts":
-    "ec4631603e5809d0f276f75bb30f0c937fa7553cf0b2ac4c1ee095794ec4d5df",
+    "54621ec67153fbafa96877ac43736e320c1fabdfe85a7b50913843df47aa29f9",
   "apps/web/src/hooks/use-admin-navigation.ts":
     "edda6b0dc1e47f7ce522201510c3d5a4e16c14de20fc3d5652b2ee94eb39235e",
   // Reviewed 11-26 (home-nav): decideRootLanding removed; the emailVerified reads are unchanged, read only.
@@ -103,8 +104,9 @@ const reviewed: Record<string, string> = {
   "packages/api/src/lib/host-device-credential-access.ts":
     "7287f6e4b29bd4d638f783cd86b4a1aac08749cb662caf2224fa175b2221c871",
   // `wssp login` mint: reads the owner's emailVerified for the credential policy (read only).
+  // Reviewed 12-08 (login-wssp-1208): returns the approved expiresInDays; the emailVerified read is unchanged, read only.
   "packages/api/src/lib/user-login-credential-access.ts":
-    "c31f23df0cdfa739d5e27306c9b79ab7e26d664386ccf6e4c52f3084564aa086",
+    "7d38be84dfce447fafd4af0b3465a071da81d76fa82665c6fd749f9f1900cce9",
   // First-admin bootstrap (`SETUP_KEY` claimFirstAdmin + boot-log `[bootstrap]`
   // claimBootstrapAdmin): the one non-Better-Auth writer. Creates the first
   // administrator with emailVerified=true on the word of the operator secret

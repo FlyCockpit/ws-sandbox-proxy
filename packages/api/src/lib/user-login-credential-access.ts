@@ -2,6 +2,7 @@ import { ORPCError } from "@orpc/server";
 import {
   isUserDeviceLoginScope,
   USER_LOGIN_ACTIVE_KEY_LIMIT,
+  type UserLoginExpiryDays,
   userLoginGrantSchema,
   userLoginScopes,
 } from "@wssp/config/user-device-login";
@@ -38,6 +39,7 @@ export type MintedUserLogin = {
   poolIds: string[];
   ownSandboxesOnly: boolean;
   expiresAt: Date;
+  expiresInDays: UserLoginExpiryDays;
   maxLiveSandboxes: number | null;
 };
 
@@ -183,6 +185,7 @@ export async function mintUserLoginFromApprovedDeviceCode({
         poolIds: (created.PoolAllowlist ?? []).map((entry) => entry.poolId),
         ownSandboxesOnly: created.ownSandboxesOnly,
         expiresAt: created.expiresAt,
+        expiresInDays: grant.expiresInDays,
         maxLiveSandboxes: created.maxLiveSandboxes,
       };
     });

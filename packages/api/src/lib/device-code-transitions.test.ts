@@ -2,6 +2,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { deviceRow, deviceStore, gate } from "./device-code-test-harness";
 
 vi.mock("@wssp/env/server", () => ({ env: {} }));
+vi.mock("@wssp/queue", () => ({ redisConnection: {}, QUEUE_NAMES: {} }));
 vi.mock("@wssp/db", async () => ({
   default: await (await import("../test/mock-prisma")).createMockPrisma(),
 }));
@@ -17,6 +18,9 @@ const decide = (action: "claim" | "approve" | "deny", userId = "user-1") =>
     sessionId: userId === "user-1" ? "approver-session" : "second-session",
   });
 beforeEach(() => {
+  vi.mocked(prisma.sandboxPool.findMany).mockReset().mockResolvedValue([]);
+  vi.mocked(prisma.sandboxPool.findFirst).mockReset().mockResolvedValue(null);
+  vi.mocked(prisma.user.count).mockReset().mockResolvedValue(1);
   store = deviceStore();
   Object.assign(prisma, store.db);
   store.state.deviceCode.set("code-1", deviceRow({ status: "pending" }));
@@ -34,6 +38,160 @@ beforeEach(() => {
     expiresAt: new Date("2099-01-01"),
     impersonatedBy: null,
   });
+});
+
+const approveLogin = (scope: string, chosen: unknown, confirmWiden?: boolean) => {
+  store.state.deviceCode.set(
+    "code-1",
+    deviceRow({ status: "pending", scope, enrollmentIntent: null }),
+  );
+  return transitionDeviceCode({
+    userCode: "ABCDEFGH",
+    userId: "user-1",
+    sessionId: "approver-session",
+    action: "approve",
+    grant: chosen,
+    confirmWiden,
+  });
+};
+
+it.each([undefined, false])(
+  "refuses unconfirmed widening (%s) before any transaction",
+  async (confirm) => {
+    await expect(
+      approveLogin(
+        "user-login access:read own-only limit:1 expires:1",
+        { ...grant, access: "write" },
+        confirm,
+      ),
+    ).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+      data: {
+        code: "user_login.widens_request",
+        widened: ["access", "ownSandboxesOnly", "maxLiveSandboxes", "expiresInDays"],
+      },
+    });
+    expect(store.db.$transaction).not.toHaveBeenCalled();
+    expect(store.state.deviceCode.get("code-1")).toMatchObject({ status: "pending" });
+    expect(store.state.deviceCode.get("code-1")?.loginGrant).toBeUndefined();
+  },
+);
+
+it("explicit confirmation stores exactly the wider chosen grant", async () => {
+  const chosen = { ...grant, access: "write", maxLiveSandboxes: null };
+  await approveLogin("user-login access:read own-only limit:1 expires:1", chosen, true);
+  expect(store.state.deviceCode.get("code-1")).toMatchObject({
+    status: "approved",
+    loginGrant: chosen,
+    enrollmentIntent: null,
+  });
+});
+
+it.each([undefined, true])("narrowing needs no confirmation (%s)", async (confirm) => {
+  const chosen = { ...grant, ownSandboxesOnly: true, maxLiveSandboxes: 1, expiresInDays: 1 };
+  await approveLogin("user-login access:write limit:3 expires:90", chosen, confirm);
+  expect(store.state.deviceCode.get("code-1")).toMatchObject({
+    status: "approved",
+    loginGrant: chosen,
+  });
+});
+
+it("resolves requested slugs to IDs before comparing the selected grant", async () => {
+  const pool = {
+    id: "pool-1",
+    slug: "build",
+    label: "Build",
+    userId: "user-1",
+    User: { id: "user-1", name: "Owner" },
+  };
+  vi.mocked(prisma.sandboxPool.findMany)
+    .mockResolvedValueOnce([{ id: pool.id, slug: pool.slug, userId: pool.userId }] as never)
+    .mockResolvedValueOnce([pool] as never)
+    .mockResolvedValueOnce([pool] as never)
+    .mockResolvedValueOnce([{ id: pool.id }] as never);
+  vi.mocked(prisma.sandboxPool.findFirst).mockResolvedValue({ userId: "user-1" } as never);
+  const chosen = { ...grant, poolMode: "SELECTED", poolIds: ["pool-1"] };
+  await approveLogin("user-login pools:build", chosen);
+  expect(store.state.deviceCode.get("code-1")?.loginGrant).toEqual(chosen);
+  expect(prisma.sandboxPool.findMany).toHaveBeenCalledTimes(4);
+});
+
+it.each(["user-login pools:missing", "user-login pools:ambiguous"])(
+  "unresolved or ambiguous refs cannot silently authorize selected pools (%s)",
+  async (scope) => {
+    vi.mocked(prisma.sandboxPool.findMany).mockResolvedValue([
+      { id: "shared-1", slug: "ambiguous", userId: "other-1", User: { name: "Other" } },
+      { id: "shared-2", slug: "ambiguous", userId: "other-2", User: { name: "Other" } },
+    ] as never);
+    vi.mocked(prisma.sandboxPool.findFirst).mockResolvedValue({ userId: "user-1" } as never);
+    await expect(
+      approveLogin(scope, { ...grant, poolMode: "SELECTED", poolIds: ["pool-1"] }),
+    ).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+      data: { code: "user_login.widens_request", widened: ["pools"] },
+    });
+    expect(store.db.$transaction).not.toHaveBeenCalled();
+  },
+);
+
+it("all-usable pools widen an explicit pool request even with no other changes", async () => {
+  await expect(approveLogin("user-login pools:build", grant)).rejects.toMatchObject({
+    data: { code: "user_login.widens_request", widened: ["pools"] },
+  });
+  expect(store.db.$transaction).not.toHaveBeenCalled();
+});
+
+it("confirmation permits all-usable pools beyond an unresolved requested pool", async () => {
+  await approveLogin("user-login pools:missing", grant, true);
+  expect(store.state.deviceCode.get("code-1")).toMatchObject({
+    status: "approved",
+    loginGrant: grant,
+  });
+});
+
+it("a selected subset of requested pools narrows without confirmation", async () => {
+  const pools = [
+    {
+      id: "pool-1",
+      slug: "build",
+      label: "Build",
+      userId: "user-1",
+      User: { id: "user-1", name: "Owner" },
+    },
+    {
+      id: "pool-2",
+      slug: "gpu",
+      label: "GPU",
+      userId: "user-1",
+      User: { id: "user-1", name: "Owner" },
+    },
+  ];
+  vi.mocked(prisma.sandboxPool.findMany)
+    .mockResolvedValueOnce(pools.map(({ id, slug, userId }) => ({ id, slug, userId })) as never)
+    .mockResolvedValueOnce(pools as never)
+    .mockResolvedValueOnce(pools as never)
+    .mockResolvedValueOnce(pools.map(({ id }) => ({ id })) as never);
+  vi.mocked(prisma.sandboxPool.findFirst).mockResolvedValue({ userId: "user-1" } as never);
+  const chosen = { ...grant, poolMode: "SELECTED", poolIds: ["pool-2"] };
+  await approveLogin("user-login pools:build,gpu", chosen);
+  expect(store.state.deviceCode.get("code-1")?.loginGrant).toEqual(chosen);
+});
+
+it("confirmation is harmless on a host approval", async () => {
+  await transitionDeviceCode({
+    userCode: "ABCDEFGH",
+    userId: "user-1",
+    sessionId: "approver-session",
+    action: "approve",
+    intent: { kind: "create" },
+    confirmWiden: true,
+  });
+  expect(store.state.deviceCode.get("code-1")).toMatchObject({
+    status: "approved",
+    enrollmentIntent: "create",
+  });
+  expect(store.state.deviceCode.get("code-1")?.loginGrant).toBeUndefined();
+  expect(prisma.sandboxPool.findMany).not.toHaveBeenCalled();
 });
 it.each(["approve", "deny"] as const)(
   "interleaved %s cannot overwrite a committed opposite decision",
@@ -182,6 +340,7 @@ it.each([
   ["host row with a grant", "host-slug:desk-01", { intent: { kind: "create" } as const, grant }],
   ["host row with only a grant", "host-slug:desk-01", { grant }],
   ["row of neither kind", "openid", { grant }],
+  ["malformed extended user-login scope", "user-login access:admin", { grant }],
 ])("approval refuses a %s", async (_name, scope, decision) => {
   store.state.deviceCode.set("code-1", deviceRow({ status: "pending", scope }));
   await expect(

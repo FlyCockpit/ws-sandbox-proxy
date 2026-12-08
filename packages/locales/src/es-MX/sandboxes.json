@@ -175,7 +175,7 @@
     "labelsAdd": "Agregar etiqueta",
     "networkTitle": "Red",
     "accessTitle": "Acceso",
-    "loginsTitle": "Inicios de sesión de CLI",
+    "loginsTitle": "Inicios de sesión de herramientas",
     "versionTitle": "Versión de la plantilla",
     "chooseTemplateFirst": "Primero elige una plantilla.",
     "lifetimeHint": "Se cuenta cuando el servidor acepta tu solicitud. Una hora de forma predeterminada; el host o el grupo pueden permitir menos.",
@@ -233,7 +233,7 @@
     "labelKeyInvalid": "{{key}} no puede ser un nombre de etiqueta: sin espacios, comillas ni =."
   },
   "credentials": {
-    "heading": "Inicios de sesión de CLI",
+    "heading": "Inicios de sesión de herramientas",
     "description": "Inicios de sesión instalados en este sandbox. Adjunta uno para instalarlo ahora; libera uno para copiar de vuelta sus tokens y quitarlo.",
     "stoppedHint": "El sandbox está detenido: adjuntar registra el inicio de sesión para el próximo arranque, y liberar lo termina de inmediato.",
     "label": "Inicios de sesión adjuntos",
@@ -854,14 +854,14 @@
   },
   "restoreLoginWait": {
     "inUse": "La restauración esperó, pero todas las instancias de inicio de sesión coincidentes siguieron en uso. Detén un sandbox que use una o agrega una instancia, luego inicia de nuevo.",
-    "busy": "La restauración esperó, pero un inicio de sesión que necesita siguió ocupado por un sandbox en ejecución o una sesión de inicio de sesión. Inicia de nuevo cuando esté libre, o revísalo en la página Inicios de sesión de CLI.",
+    "busy": "La restauración esperó, pero un inicio de sesión que necesita siguió ocupado por un sandbox en ejecución o una sesión de inicio de sesión. Inicia de nuevo cuando esté libre, o revísalo en la página Inicios de sesión de herramientas.",
     "pendingDrain": "La restauración esperó, pero un inicio de sesión que necesita aún se estaba liberando en otro lugar. Inicia de nuevo en un momento.",
-    "needsLogin": "La restauración esperó, pero ninguna instancia de inicio de sesión coincidente estaba lista. Inicia sesión o carga un valor en la página Inicios de sesión de CLI, luego inicia de nuevo.",
-    "accountPaused": "La restauración esperó, pero una cuenta de inicio de sesión que necesita siguió pausada. Reanuda la cuenta en la página Inicios de sesión de CLI, luego inicia de nuevo.",
+    "needsLogin": "La restauración esperó, pero ninguna instancia de inicio de sesión coincidente estaba lista. Inicia sesión o carga un valor en la página Inicios de sesión de herramientas, luego inicia de nuevo.",
+    "accountPaused": "La restauración esperó, pero una cuenta de inicio de sesión que necesita siguió pausada. Reanuda la cuenta en la página Inicios de sesión de herramientas, luego inicia de nuevo.",
     "limitReached": "La restauración esperó, pero se siguió alcanzando un límite de inicio de sesión. Libera una instancia de inicio de sesión o aumenta el límite, luego inicia de nuevo.",
-    "hostForbidden": "La restauración esperó, pero ningún host con espacio puede usar un inicio de sesión adjunto. Revisa la configuración de hosts del inicio de sesión en la página Inicios de sesión de CLI, luego inicia de nuevo.",
-    "recoveryRequired": "La restauración esperó, pero un inicio de sesión que necesita debe recuperarse primero. Revisa el inicio de sesión en la página Inicios de sesión de CLI, luego inicia de nuevo.",
-    "logins": "Abrir inicios de sesión de CLI"
+    "hostForbidden": "La restauración esperó, pero ningún host con espacio puede usar un inicio de sesión adjunto. Revisa la configuración de hosts del inicio de sesión en la página Inicios de sesión de herramientas, luego inicia de nuevo.",
+    "recoveryRequired": "La restauración esperó, pero un inicio de sesión que necesita debe recuperarse primero. Revisa el inicio de sesión en la página Inicios de sesión de herramientas, luego inicia de nuevo.",
+    "logins": "Abrir inicios de sesión de herramientas"
   },
   "restoreOverride": {
     "action": "Restaurar fuera de los hosts de la clave…",

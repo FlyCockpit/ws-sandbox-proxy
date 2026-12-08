@@ -81,15 +81,28 @@ the dashboard workflow and manual upgrades.
 - `wssp host config set-remote-updates allowed|off` changes the host gate. Allowing updates requires a local TTY.
 - `wssp host config set-update-release-base <url>|default` pins a release mirror or restores the default. Changing it requires a local TTY; use HTTPS except for loopback HTTP.
 
-## Log in
+## Log the CLI in
+
+Install the CLI and request a login from your server:
 
 ```sh
-wssp login --server https://wssp.example.com
+curl --proto '=https' --tlsv1.2 -fsSL --max-time 120 https://<your-server>/install.sh | sh
+wssp login --server https://<your-server> --access write
 ```
 
-`wssp login` runs a device authorization with the scope `user-login`. It
-prints a user code and a URL; open the URL in a browser that is signed in to
-your account. The approval page, not the CLI, chooses the key:
+Replace `<your-server>` with your server's hostname. The CLI prints a user code
+and a URL; open the URL in a browser signed in to your account. The approval
+page pre-selects the request; the approver can narrow it freely and must
+explicitly confirm anything wider. With no access request, read is pre-selected.
+Request options are:
+
+- `--access read|write`: request read or write access.
+- `--pools a,b`: request up to 50 distinct pool IDs or slugs.
+- `--own-only`: request access only to sandboxes this login creates.
+- `--limit N`: request a live sandbox limit from 1 to 1000.
+- `--expires 1|7|30|90`: request an expiry in days.
+
+The approval page chooses the key's final grant:
 
 - a **name** (default `wssp login`);
 - **access**: `read` (list and read sandboxes, command output and files) or
@@ -100,6 +113,9 @@ your account. The approval page, not the CLI, chooses the key:
 - **only sandboxes this login creates** (off by default);
 - an optional **live sandbox limit** (1 to 1000);
 - an **expiry** of 1, 7, 30 (default) or 90 days.
+
+CLI logins authorize this CLI to access wssp. For third-party tool credentials
+used inside sandboxes, see [Tool sign-ins for sandboxes](./cli-logins.md).
 
 Approve only a request you started yourself. The exact scopes and limits are
 in [authentication planes](./auth-planes.md). A login never holds host access,
@@ -120,8 +136,7 @@ the end, whose `warnings` array carries what human mode prints as
 `warning: …` on stderr; the key itself is never printed.
 
 Logging in again replaces the saved login; the previous key stays valid until
-it expires or you revoke it on the dashboard's **SDK keys** page, where CLI
-logins carry a "CLI login" badge. If the approved login cannot be saved,
+it expires or you revoke it under **Settings → wssp CLI**. If the approved login cannot be saved,
 `wssp login` revokes the new key again and says so. When `WSSP_API_KEY` or
 `WSSP_SERVER` is set, `wssp login` warns that commands in that environment
 use them instead of the saved login.

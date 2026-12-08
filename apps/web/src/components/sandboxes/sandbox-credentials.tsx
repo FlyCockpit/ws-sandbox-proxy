@@ -207,7 +207,7 @@ function SandboxCredentialsPanel({
                 >
                   <div className="flex min-w-0 flex-col gap-1">
                     <Link
-                      to="/$lang/settings/logins/$loginId"
+                      to="/$lang/settings/tool-sign-ins/$loginId"
                       params={{ lang, loginId: row.credentialId }}
                       className="inline-flex min-h-11 items-center break-words font-medium underline underline-offset-4"
                     >

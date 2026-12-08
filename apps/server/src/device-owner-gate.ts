@@ -65,6 +65,7 @@ const deviceDecisionInput = z.object({
     .optional(),
   /** A `user-login` approval's chosen grant; the transition refuses it on a host row. */
   grant: userLoginGrantSchema.optional(),
+  confirmWiden: z.literal(true).optional(),
 });
 
 // Parse the body before entering the registered gate: a slow body cannot carry

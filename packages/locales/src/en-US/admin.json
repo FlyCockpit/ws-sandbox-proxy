@@ -36,8 +36,8 @@
     },
     "dataKey": {
       "title": "Data encryption key",
-      "ok": "Set. Webhooks, CLI logins and preview tunnels can store their secrets.",
-      "missing": "Not set. Webhooks, CLI logins and preview tunnels stay off. Set DATA_ENCRYPTION_KEY (64 hex characters, the same on server and worker)."
+      "ok": "Set. Webhooks, tool sign-ins and preview tunnels can store their secrets.",
+      "missing": "Not set. Webhooks, tool sign-ins and preview tunnels stay off. Set DATA_ENCRYPTION_KEY (64 hex characters, the same on server and worker)."
     },
     "backups": {
       "title": "Database backups",
@@ -129,8 +129,8 @@
       "archiveDescription": "They are signed out everywhere and can't sign in. Their SDK keys and host credentials stop working and connected hosts are disconnected. Their hosts, sandboxes and data are kept, and restoring the account lets them sign in again.",
       "archiveAction": "Archive"
     },
-    "cliLogins_one": "{{count}} CLI login · {{instances}} instances",
-    "cliLogins_other": "{{count}} CLI logins · {{instances}} instances"
+    "cliLogins_one": "{{count}} tool sign-in · {{instances}} instances",
+    "cliLogins_other": "{{count}} tool sign-ins · {{instances}} instances"
   },
   "observability": {
     "title": "Observability",
@@ -512,7 +512,7 @@
     "title": "Data encryption key",
     "description": "Which root key new encrypted data is sealed under, how many rows each key still holds, and the return keys hosts seal login captures to. Key ids only; key values never reach this page.",
     "loadFailed": "Failed to load the data-key status.",
-    "notConfigured": "DATA_ENCRYPTION_KEY is not set on this server: webhooks and CLI logins are off.",
+    "notConfigured": "DATA_ENCRYPTION_KEY is not set on this server: webhooks and tool sign-ins are off.",
     "epoch": "Epoch {{epoch}}: writers seal under {{kid}}.",
     "previous": "Previous key: {{kid}}",
     "switchedAt": "Switched {{at}}",

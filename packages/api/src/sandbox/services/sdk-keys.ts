@@ -49,7 +49,10 @@ const scopeSchema = z
 
 export const listSdkKeysInput = cursorPageInput.extend({
   includeRevoked: z.boolean().default(false),
+  origin: z.enum(["CLI_LOGIN"]).optional(),
+  activeOnly: z.boolean().default(false),
 });
+export type ListSdkKeysInputRaw = z.input<typeof listSdkKeysInput>;
 export type ListSdkKeysInput = z.infer<typeof listSdkKeysInput>;
 
 export const createSdkKeyInput = z
@@ -153,17 +156,21 @@ function serializeSdkKey(row: Prisma.SdkKeyGetPayload<{ select: typeof sdkKeyLis
 
 export const listCredentialKeys = serviceProcedure(
   { sessionOnly: true },
-  async (owner: Principal, input: ListSdkKeysInput, kind: "API" | "AGENT_TOKEN") => {
-    const parsed = listSdkKeysInput.safeParse(input);
+  async (owner: Principal, raw: ListSdkKeysInputRaw, kind: "API" | "AGENT_TOKEN") => {
+    const parsed = listSdkKeysInput.safeParse(raw);
     if (!parsed.success)
       throw new ORPCError("BAD_REQUEST", { message: "Invalid SDK key list input." });
-    input = parsed.data;
+    const input = parsed.data;
     const rows = await prisma.sdkKey.findMany({
       where: withCursor(
         {
           userId: owner.ownerId,
           kind,
-          ...(input.includeRevoked ? {} : { revokedAt: null }),
+          ...(input.includeRevoked && !input.activeOnly ? {} : { revokedAt: null }),
+          ...(input.origin ? { origin: input.origin } : {}),
+          ...(input.activeOnly
+            ? { OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] }
+            : {}),
         },
         "createdAt",
         input.cursor,
@@ -286,7 +293,7 @@ export const revokeCredentialKey = serviceProcedure(
 
 export const listSdkKeys = serviceProcedure(
   { sessionOnly: true },
-  (owner: Principal, input: ListSdkKeysInput) => listCredentialKeys(owner, input, "API"),
+  (owner: Principal, input: ListSdkKeysInputRaw) => listCredentialKeys(owner, input, "API"),
 );
 export const createSdkKey = serviceProcedure(
   { sessionOnly: true },

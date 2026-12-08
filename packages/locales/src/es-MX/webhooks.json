@@ -189,6 +189,6 @@
   "eventGroup": {
     "sandbox": "Sandboxes",
     "operation": "Operaciones",
-    "credential": "Inicios de sesión de CLI"
+    "credential": "Inicios de sesión de herramientas"
   }
 }

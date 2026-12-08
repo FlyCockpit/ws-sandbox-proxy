@@ -118,6 +118,27 @@ describe("sdkKeysRouter", () => {
     );
   });
 
+  it("filters active CLI logins on the server even when revoked keys are requested", async () => {
+    db.sdkKey.findMany.mockResolvedValue([]);
+    await client().list({ limit: 20, includeRevoked: true, origin: "CLI_LOGIN", activeOnly: true });
+    expect(db.sdkKey.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          AND: [
+            {
+              userId: "user-a",
+              kind: "API",
+              revokedAt: null,
+              origin: "CLI_LOGIN",
+              OR: [{ expiresAt: null }, { expiresAt: { gt: expect.any(Date) } }],
+            },
+          ],
+        },
+        take: 21,
+      }),
+    );
+  });
+
   it("each listed key carries its last CLI connect from one bounded, owner-scoped aggregate", async () => {
     const at = new Date("2030-01-01T00:00:00Z");
     db.sdkKey.findMany.mockResolvedValue([keyRow()]);

@@ -577,7 +577,7 @@ function SandboxNotices({
         >
           <p className="min-w-0 py-2">{t(`sandboxes:restoreLoginWait.${loginWait}`)}</p>
           <Link
-            to="/$lang/settings/logins"
+            to="/$lang/settings/tool-sign-ins"
             params={{ lang }}
             className="inline-flex min-h-11 items-center font-medium underline underline-offset-4"
           >

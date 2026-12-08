@@ -2,13 +2,16 @@ import { ORPCError } from "@orpc/server";
 import { hostSlugFromDeviceLoginScope } from "@wssp/config/host-device-login";
 import {
   isUserDeviceLoginScope,
+  parseUserDeviceLoginScope,
   type UserLoginGrant,
   userLoginGrantSchema,
+  userLoginGrantWidening,
 } from "@wssp/config/user-device-login";
 import prisma, { type Prisma } from "@wssp/db";
 import { sessionPrincipal } from "../sandbox/contracts";
 import { precheckOwnerHostCapacity } from "../sandbox/owner-host-cap";
 import { requireCredentialMintSession } from "../sandbox/sdk-key-mint";
+import { resolveUsablePoolRefs } from "../sandbox/services/sharing";
 import { requirePoolUse } from "../sandbox/sharing-authority";
 
 export function userCodeCandidates(userCode: string): string[] {
@@ -58,6 +61,7 @@ export async function transitionDeviceCode(input: {
   action: "claim" | "approve" | "deny";
   intent?: EnrollmentIntent;
   grant?: unknown;
+  confirmWiden?: boolean;
 }) {
   const row = await prisma.deviceCode.findFirst({
     where: { userCode: { in: userCodeCandidates(input.userCode) } },
@@ -92,6 +96,23 @@ export async function transitionDeviceCode(input: {
     input.action === "approve" && kind === "user"
       ? await requireApprovableLoginGrant(input.userId, input.grant)
       : null;
+  if (loginGrant) {
+    const request = parseUserDeviceLoginScope(row.scope);
+    if (request === null) throw new ORPCError("BAD_REQUEST", { message: "Invalid login request." });
+    const pools = request.pools
+      ? await resolveUsablePoolRefs(sessionPrincipal(input.userId), request.pools)
+      : null;
+    const widened = userLoginGrantWidening(
+      request,
+      loginGrant,
+      pools?.flatMap(({ pool }) => (pool ? [pool.id] : [])) ?? null,
+    );
+    if (widened.length > 0 && input.confirmWiden !== true)
+      throw new ORPCError("BAD_REQUEST", {
+        message: "Confirm a login grant wider than the CLI requested.",
+        data: { code: "user_login.widens_request", widened },
+      });
+  }
   return prisma
     .$transaction(async (tx) => {
       if (kind === "user" || kind === "host") {

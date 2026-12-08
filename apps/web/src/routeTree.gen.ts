@@ -38,6 +38,7 @@ import { Route as LangAppAuthDashboardTemplatesRouteImport } from './routes/$lan
 import { Route as LangAppAuthDashboardTerminalsRouteImport } from './routes/$lang/_app/_auth/dashboard/terminals'
 import { Route as LangAppAuthSettingsIndexRouteImport } from './routes/$lang/_app/_auth/settings/index'
 import { Route as LangAppAuthSettingsAgentTokensRouteImport } from './routes/$lang/_app/_auth/settings/agent-tokens'
+import { Route as LangAppAuthSettingsCliRouteImport } from './routes/$lang/_app/_auth/settings/cli'
 import { Route as LangAppAuthSettingsHostCredentialsRouteImport } from './routes/$lang/_app/_auth/settings/host-credentials'
 import { Route as LangAppAuthSettingsHostsRouteImport } from './routes/$lang/_app/_auth/settings/hosts'
 import { Route as LangAppAuthSettingsImagesRouteImport } from './routes/$lang/_app/_auth/settings/images'
@@ -46,6 +47,7 @@ import { Route as LangAppAuthSettingsPoolsRouteImport } from './routes/$lang/_ap
 import { Route as LangAppAuthSettingsProfileRouteImport } from './routes/$lang/_app/_auth/settings/profile'
 import { Route as LangAppAuthSettingsSdkKeysRouteImport } from './routes/$lang/_app/_auth/settings/sdk-keys'
 import { Route as LangAppAuthSettingsSecurityRouteImport } from './routes/$lang/_app/_auth/settings/security'
+import { Route as LangAppAuthSettingsToolSignInsRouteImport } from './routes/$lang/_app/_auth/settings/tool-sign-ins'
 import { Route as LangAppAuthSettingsWebhooksRouteImport } from './routes/$lang/_app/_auth/settings/webhooks'
 import { Route as LangAppAuthDashboardOperationsIndexRouteImport } from './routes/$lang/_app/_auth/dashboard/operations/index'
 import { Route as LangAppAuthDashboardOperationsOperationIdRouteImport } from './routes/$lang/_app/_auth/dashboard/operations/$operationId'
@@ -60,6 +62,8 @@ import { Route as LangAppAuthSettingsLoginsIndexRouteImport } from './routes/$la
 import { Route as LangAppAuthSettingsLoginsLoginIdRouteImport } from './routes/$lang/_app/_auth/settings/logins/$loginId'
 import { Route as LangAppAuthSettingsPoolsIndexRouteImport } from './routes/$lang/_app/_auth/settings/pools/index'
 import { Route as LangAppAuthSettingsPoolsInviteRouteImport } from './routes/$lang/_app/_auth/settings/pools/invite'
+import { Route as LangAppAuthSettingsToolSignInsIndexRouteImport } from './routes/$lang/_app/_auth/settings/tool-sign-ins/index'
+import { Route as LangAppAuthSettingsToolSignInsLoginIdRouteImport } from './routes/$lang/_app/_auth/settings/tool-sign-ins/$loginId'
 import { Route as LangAppAuthSettingsWebhooksIndexRouteImport } from './routes/$lang/_app/_auth/settings/webhooks/index'
 import { Route as LangAppAuthSettingsWebhooksEndpointIdRouteImport } from './routes/$lang/_app/_auth/settings/webhooks/$endpointId'
 import { Route as LangAppAuthSettingsWebhooksNewRouteImport } from './routes/$lang/_app/_auth/settings/webhooks/new'
@@ -68,6 +72,7 @@ import { Route as LangAppAuthDashboardTemplatesBuildsBuildIdRouteImport } from '
 import { Route as LangAppAuthDashboardTemplatesNewBuildRouteImport } from './routes/$lang/_app/_auth/dashboard/templates/new/build'
 import { Route as LangAppAuthDashboardTemplatesNewRegisterRouteImport } from './routes/$lang/_app/_auth/dashboard/templates/new/register'
 import { Route as LangAppAuthSettingsLoginsSessionsSessionIdRouteImport } from './routes/$lang/_app/_auth/settings/logins/sessions/$sessionId'
+import { Route as LangAppAuthSettingsToolSignInsSessionsSessionIdRouteImport } from './routes/$lang/_app/_auth/settings/tool-sign-ins/sessions/$sessionId'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -219,6 +224,11 @@ const LangAppAuthSettingsAgentTokensRoute =
     path: '/agent-tokens',
     getParentRoute: () => LangAppAuthSettingsRoute,
   } as any)
+const LangAppAuthSettingsCliRoute = LangAppAuthSettingsCliRouteImport.update({
+  id: '/cli',
+  path: '/cli',
+  getParentRoute: () => LangAppAuthSettingsRoute,
+} as any)
 const LangAppAuthSettingsHostCredentialsRoute =
   LangAppAuthSettingsHostCredentialsRouteImport.update({
     id: '/host-credentials',
@@ -265,6 +275,12 @@ const LangAppAuthSettingsSecurityRoute =
   LangAppAuthSettingsSecurityRouteImport.update({
     id: '/security',
     path: '/security',
+    getParentRoute: () => LangAppAuthSettingsRoute,
+  } as any)
+const LangAppAuthSettingsToolSignInsRoute =
+  LangAppAuthSettingsToolSignInsRouteImport.update({
+    id: '/tool-sign-ins',
+    path: '/tool-sign-ins',
     getParentRoute: () => LangAppAuthSettingsRoute,
   } as any)
 const LangAppAuthSettingsWebhooksRoute =
@@ -351,6 +367,18 @@ const LangAppAuthSettingsPoolsInviteRoute =
     path: '/invite',
     getParentRoute: () => LangAppAuthSettingsPoolsRoute,
   } as any)
+const LangAppAuthSettingsToolSignInsIndexRoute =
+  LangAppAuthSettingsToolSignInsIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => LangAppAuthSettingsToolSignInsRoute,
+  } as any)
+const LangAppAuthSettingsToolSignInsLoginIdRoute =
+  LangAppAuthSettingsToolSignInsLoginIdRouteImport.update({
+    id: '/$loginId',
+    path: '/$loginId',
+    getParentRoute: () => LangAppAuthSettingsToolSignInsRoute,
+  } as any)
 const LangAppAuthSettingsWebhooksIndexRoute =
   LangAppAuthSettingsWebhooksIndexRouteImport.update({
     id: '/',
@@ -399,6 +427,12 @@ const LangAppAuthSettingsLoginsSessionsSessionIdRoute =
     path: '/sessions/$sessionId',
     getParentRoute: () => LangAppAuthSettingsLoginsRoute,
   } as any)
+const LangAppAuthSettingsToolSignInsSessionsSessionIdRoute =
+  LangAppAuthSettingsToolSignInsSessionsSessionIdRouteImport.update({
+    id: '/sessions/$sessionId',
+    path: '/sessions/$sessionId',
+    getParentRoute: () => LangAppAuthSettingsToolSignInsRoute,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -425,6 +459,7 @@ export interface FileRoutesByFullPath {
   '/$lang/dashboard/templates': typeof LangAppAuthDashboardTemplatesRouteWithChildren
   '/$lang/dashboard/terminals': typeof LangAppAuthDashboardTerminalsRoute
   '/$lang/settings/agent-tokens': typeof LangAppAuthSettingsAgentTokensRoute
+  '/$lang/settings/cli': typeof LangAppAuthSettingsCliRoute
   '/$lang/settings/host-credentials': typeof LangAppAuthSettingsHostCredentialsRoute
   '/$lang/settings/hosts': typeof LangAppAuthSettingsHostsRouteWithChildren
   '/$lang/settings/images': typeof LangAppAuthSettingsImagesRoute
@@ -433,6 +468,7 @@ export interface FileRoutesByFullPath {
   '/$lang/settings/profile': typeof LangAppAuthSettingsProfileRoute
   '/$lang/settings/sdk-keys': typeof LangAppAuthSettingsSdkKeysRoute
   '/$lang/settings/security': typeof LangAppAuthSettingsSecurityRoute
+  '/$lang/settings/tool-sign-ins': typeof LangAppAuthSettingsToolSignInsRouteWithChildren
   '/$lang/settings/webhooks': typeof LangAppAuthSettingsWebhooksRouteWithChildren
   '/$lang/dashboard/': typeof LangAppAuthDashboardIndexRoute
   '/$lang/settings/': typeof LangAppAuthSettingsIndexRoute
@@ -443,6 +479,7 @@ export interface FileRoutesByFullPath {
   '/$lang/settings/hosts/add': typeof LangAppAuthSettingsHostsAddRoute
   '/$lang/settings/logins/$loginId': typeof LangAppAuthSettingsLoginsLoginIdRoute
   '/$lang/settings/pools/invite': typeof LangAppAuthSettingsPoolsInviteRoute
+  '/$lang/settings/tool-sign-ins/$loginId': typeof LangAppAuthSettingsToolSignInsLoginIdRoute
   '/$lang/settings/webhooks/$endpointId': typeof LangAppAuthSettingsWebhooksEndpointIdRoute
   '/$lang/settings/webhooks/new': typeof LangAppAuthSettingsWebhooksNewRoute
   '/$lang/dashboard/operations/': typeof LangAppAuthDashboardOperationsIndexRoute
@@ -451,11 +488,13 @@ export interface FileRoutesByFullPath {
   '/$lang/settings/hosts/': typeof LangAppAuthSettingsHostsIndexRoute
   '/$lang/settings/logins/': typeof LangAppAuthSettingsLoginsIndexRoute
   '/$lang/settings/pools/': typeof LangAppAuthSettingsPoolsIndexRoute
+  '/$lang/settings/tool-sign-ins/': typeof LangAppAuthSettingsToolSignInsIndexRoute
   '/$lang/settings/webhooks/': typeof LangAppAuthSettingsWebhooksIndexRoute
   '/$lang/dashboard/templates/builds/$buildId': typeof LangAppAuthDashboardTemplatesBuildsBuildIdRoute
   '/$lang/dashboard/templates/new/build': typeof LangAppAuthDashboardTemplatesNewBuildRoute
   '/$lang/dashboard/templates/new/register': typeof LangAppAuthDashboardTemplatesNewRegisterRoute
   '/$lang/settings/logins/sessions/$sessionId': typeof LangAppAuthSettingsLoginsSessionsSessionIdRoute
+  '/$lang/settings/tool-sign-ins/sessions/$sessionId': typeof LangAppAuthSettingsToolSignInsSessionsSessionIdRoute
   '/$lang/dashboard/templates/builds/': typeof LangAppAuthDashboardTemplatesBuildsIndexRoute
 }
 export interface FileRoutesByTo {
@@ -476,6 +515,7 @@ export interface FileRoutesByTo {
   '/$lang/admin': typeof LangAppAdminIndexRoute
   '/$lang/dashboard/terminals': typeof LangAppAuthDashboardTerminalsRoute
   '/$lang/settings/agent-tokens': typeof LangAppAuthSettingsAgentTokensRoute
+  '/$lang/settings/cli': typeof LangAppAuthSettingsCliRoute
   '/$lang/settings/host-credentials': typeof LangAppAuthSettingsHostCredentialsRoute
   '/$lang/settings/images': typeof LangAppAuthSettingsImagesRoute
   '/$lang/settings/profile': typeof LangAppAuthSettingsProfileRoute
@@ -490,6 +530,7 @@ export interface FileRoutesByTo {
   '/$lang/settings/hosts/add': typeof LangAppAuthSettingsHostsAddRoute
   '/$lang/settings/logins/$loginId': typeof LangAppAuthSettingsLoginsLoginIdRoute
   '/$lang/settings/pools/invite': typeof LangAppAuthSettingsPoolsInviteRoute
+  '/$lang/settings/tool-sign-ins/$loginId': typeof LangAppAuthSettingsToolSignInsLoginIdRoute
   '/$lang/settings/webhooks/$endpointId': typeof LangAppAuthSettingsWebhooksEndpointIdRoute
   '/$lang/settings/webhooks/new': typeof LangAppAuthSettingsWebhooksNewRoute
   '/$lang/dashboard/operations': typeof LangAppAuthDashboardOperationsIndexRoute
@@ -498,11 +539,13 @@ export interface FileRoutesByTo {
   '/$lang/settings/hosts': typeof LangAppAuthSettingsHostsIndexRoute
   '/$lang/settings/logins': typeof LangAppAuthSettingsLoginsIndexRoute
   '/$lang/settings/pools': typeof LangAppAuthSettingsPoolsIndexRoute
+  '/$lang/settings/tool-sign-ins': typeof LangAppAuthSettingsToolSignInsIndexRoute
   '/$lang/settings/webhooks': typeof LangAppAuthSettingsWebhooksIndexRoute
   '/$lang/dashboard/templates/builds/$buildId': typeof LangAppAuthDashboardTemplatesBuildsBuildIdRoute
   '/$lang/dashboard/templates/new/build': typeof LangAppAuthDashboardTemplatesNewBuildRoute
   '/$lang/dashboard/templates/new/register': typeof LangAppAuthDashboardTemplatesNewRegisterRoute
   '/$lang/settings/logins/sessions/$sessionId': typeof LangAppAuthSettingsLoginsSessionsSessionIdRoute
+  '/$lang/settings/tool-sign-ins/sessions/$sessionId': typeof LangAppAuthSettingsToolSignInsSessionsSessionIdRoute
   '/$lang/dashboard/templates/builds': typeof LangAppAuthDashboardTemplatesBuildsIndexRoute
 }
 export interface FileRoutesById {
@@ -534,6 +577,7 @@ export interface FileRoutesById {
   '/$lang/_app/_auth/dashboard/templates': typeof LangAppAuthDashboardTemplatesRouteWithChildren
   '/$lang/_app/_auth/dashboard/terminals': typeof LangAppAuthDashboardTerminalsRoute
   '/$lang/_app/_auth/settings/agent-tokens': typeof LangAppAuthSettingsAgentTokensRoute
+  '/$lang/_app/_auth/settings/cli': typeof LangAppAuthSettingsCliRoute
   '/$lang/_app/_auth/settings/host-credentials': typeof LangAppAuthSettingsHostCredentialsRoute
   '/$lang/_app/_auth/settings/hosts': typeof LangAppAuthSettingsHostsRouteWithChildren
   '/$lang/_app/_auth/settings/images': typeof LangAppAuthSettingsImagesRoute
@@ -542,6 +586,7 @@ export interface FileRoutesById {
   '/$lang/_app/_auth/settings/profile': typeof LangAppAuthSettingsProfileRoute
   '/$lang/_app/_auth/settings/sdk-keys': typeof LangAppAuthSettingsSdkKeysRoute
   '/$lang/_app/_auth/settings/security': typeof LangAppAuthSettingsSecurityRoute
+  '/$lang/_app/_auth/settings/tool-sign-ins': typeof LangAppAuthSettingsToolSignInsRouteWithChildren
   '/$lang/_app/_auth/settings/webhooks': typeof LangAppAuthSettingsWebhooksRouteWithChildren
   '/$lang/_app/_auth/dashboard/': typeof LangAppAuthDashboardIndexRoute
   '/$lang/_app/_auth/settings/': typeof LangAppAuthSettingsIndexRoute
@@ -552,6 +597,7 @@ export interface FileRoutesById {
   '/$lang/_app/_auth/settings/hosts/add': typeof LangAppAuthSettingsHostsAddRoute
   '/$lang/_app/_auth/settings/logins/$loginId': typeof LangAppAuthSettingsLoginsLoginIdRoute
   '/$lang/_app/_auth/settings/pools/invite': typeof LangAppAuthSettingsPoolsInviteRoute
+  '/$lang/_app/_auth/settings/tool-sign-ins/$loginId': typeof LangAppAuthSettingsToolSignInsLoginIdRoute
   '/$lang/_app/_auth/settings/webhooks/$endpointId': typeof LangAppAuthSettingsWebhooksEndpointIdRoute
   '/$lang/_app/_auth/settings/webhooks/new': typeof LangAppAuthSettingsWebhooksNewRoute
   '/$lang/_app/_auth/dashboard/operations/': typeof LangAppAuthDashboardOperationsIndexRoute
@@ -560,11 +606,13 @@ export interface FileRoutesById {
   '/$lang/_app/_auth/settings/hosts/': typeof LangAppAuthSettingsHostsIndexRoute
   '/$lang/_app/_auth/settings/logins/': typeof LangAppAuthSettingsLoginsIndexRoute
   '/$lang/_app/_auth/settings/pools/': typeof LangAppAuthSettingsPoolsIndexRoute
+  '/$lang/_app/_auth/settings/tool-sign-ins/': typeof LangAppAuthSettingsToolSignInsIndexRoute
   '/$lang/_app/_auth/settings/webhooks/': typeof LangAppAuthSettingsWebhooksIndexRoute
   '/$lang/_app/_auth/dashboard/templates/builds/$buildId': typeof LangAppAuthDashboardTemplatesBuildsBuildIdRoute
   '/$lang/_app/_auth/dashboard/templates/new/build': typeof LangAppAuthDashboardTemplatesNewBuildRoute
   '/$lang/_app/_auth/dashboard/templates/new/register': typeof LangAppAuthDashboardTemplatesNewRegisterRoute
   '/$lang/_app/_auth/settings/logins/sessions/$sessionId': typeof LangAppAuthSettingsLoginsSessionsSessionIdRoute
+  '/$lang/_app/_auth/settings/tool-sign-ins/sessions/$sessionId': typeof LangAppAuthSettingsToolSignInsSessionsSessionIdRoute
   '/$lang/_app/_auth/dashboard/templates/builds/': typeof LangAppAuthDashboardTemplatesBuildsIndexRoute
 }
 export interface FileRouteTypes {
@@ -594,6 +642,7 @@ export interface FileRouteTypes {
     | '/$lang/dashboard/templates'
     | '/$lang/dashboard/terminals'
     | '/$lang/settings/agent-tokens'
+    | '/$lang/settings/cli'
     | '/$lang/settings/host-credentials'
     | '/$lang/settings/hosts'
     | '/$lang/settings/images'
@@ -602,6 +651,7 @@ export interface FileRouteTypes {
     | '/$lang/settings/profile'
     | '/$lang/settings/sdk-keys'
     | '/$lang/settings/security'
+    | '/$lang/settings/tool-sign-ins'
     | '/$lang/settings/webhooks'
     | '/$lang/dashboard/'
     | '/$lang/settings/'
@@ -612,6 +662,7 @@ export interface FileRouteTypes {
     | '/$lang/settings/hosts/add'
     | '/$lang/settings/logins/$loginId'
     | '/$lang/settings/pools/invite'
+    | '/$lang/settings/tool-sign-ins/$loginId'
     | '/$lang/settings/webhooks/$endpointId'
     | '/$lang/settings/webhooks/new'
     | '/$lang/dashboard/operations/'
@@ -620,11 +671,13 @@ export interface FileRouteTypes {
     | '/$lang/settings/hosts/'
     | '/$lang/settings/logins/'
     | '/$lang/settings/pools/'
+    | '/$lang/settings/tool-sign-ins/'
     | '/$lang/settings/webhooks/'
     | '/$lang/dashboard/templates/builds/$buildId'
     | '/$lang/dashboard/templates/new/build'
     | '/$lang/dashboard/templates/new/register'
     | '/$lang/settings/logins/sessions/$sessionId'
+    | '/$lang/settings/tool-sign-ins/sessions/$sessionId'
     | '/$lang/dashboard/templates/builds/'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -645,6 +698,7 @@ export interface FileRouteTypes {
     | '/$lang/admin'
     | '/$lang/dashboard/terminals'
     | '/$lang/settings/agent-tokens'
+    | '/$lang/settings/cli'
     | '/$lang/settings/host-credentials'
     | '/$lang/settings/images'
     | '/$lang/settings/profile'
@@ -659,6 +713,7 @@ export interface FileRouteTypes {
     | '/$lang/settings/hosts/add'
     | '/$lang/settings/logins/$loginId'
     | '/$lang/settings/pools/invite'
+    | '/$lang/settings/tool-sign-ins/$loginId'
     | '/$lang/settings/webhooks/$endpointId'
     | '/$lang/settings/webhooks/new'
     | '/$lang/dashboard/operations'
@@ -667,11 +722,13 @@ export interface FileRouteTypes {
     | '/$lang/settings/hosts'
     | '/$lang/settings/logins'
     | '/$lang/settings/pools'
+    | '/$lang/settings/tool-sign-ins'
     | '/$lang/settings/webhooks'
     | '/$lang/dashboard/templates/builds/$buildId'
     | '/$lang/dashboard/templates/new/build'
     | '/$lang/dashboard/templates/new/register'
     | '/$lang/settings/logins/sessions/$sessionId'
+    | '/$lang/settings/tool-sign-ins/sessions/$sessionId'
     | '/$lang/dashboard/templates/builds'
   id:
     | '__root__'
@@ -702,6 +759,7 @@ export interface FileRouteTypes {
     | '/$lang/_app/_auth/dashboard/templates'
     | '/$lang/_app/_auth/dashboard/terminals'
     | '/$lang/_app/_auth/settings/agent-tokens'
+    | '/$lang/_app/_auth/settings/cli'
     | '/$lang/_app/_auth/settings/host-credentials'
     | '/$lang/_app/_auth/settings/hosts'
     | '/$lang/_app/_auth/settings/images'
@@ -710,6 +768,7 @@ export interface FileRouteTypes {
     | '/$lang/_app/_auth/settings/profile'
     | '/$lang/_app/_auth/settings/sdk-keys'
     | '/$lang/_app/_auth/settings/security'
+    | '/$lang/_app/_auth/settings/tool-sign-ins'
     | '/$lang/_app/_auth/settings/webhooks'
     | '/$lang/_app/_auth/dashboard/'
     | '/$lang/_app/_auth/settings/'
@@ -720,6 +779,7 @@ export interface FileRouteTypes {
     | '/$lang/_app/_auth/settings/hosts/add'
     | '/$lang/_app/_auth/settings/logins/$loginId'
     | '/$lang/_app/_auth/settings/pools/invite'
+    | '/$lang/_app/_auth/settings/tool-sign-ins/$loginId'
     | '/$lang/_app/_auth/settings/webhooks/$endpointId'
     | '/$lang/_app/_auth/settings/webhooks/new'
     | '/$lang/_app/_auth/dashboard/operations/'
@@ -728,11 +788,13 @@ export interface FileRouteTypes {
     | '/$lang/_app/_auth/settings/hosts/'
     | '/$lang/_app/_auth/settings/logins/'
     | '/$lang/_app/_auth/settings/pools/'
+    | '/$lang/_app/_auth/settings/tool-sign-ins/'
     | '/$lang/_app/_auth/settings/webhooks/'
     | '/$lang/_app/_auth/dashboard/templates/builds/$buildId'
     | '/$lang/_app/_auth/dashboard/templates/new/build'
     | '/$lang/_app/_auth/dashboard/templates/new/register'
     | '/$lang/_app/_auth/settings/logins/sessions/$sessionId'
+    | '/$lang/_app/_auth/settings/tool-sign-ins/sessions/$sessionId'
     | '/$lang/_app/_auth/dashboard/templates/builds/'
   fileRoutesById: FileRoutesById
 }
@@ -946,6 +1008,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof LangAppAuthSettingsAgentTokensRouteImport
       parentRoute: typeof LangAppAuthSettingsRoute
     }
+    '/$lang/_app/_auth/settings/cli': {
+      id: '/$lang/_app/_auth/settings/cli'
+      path: '/cli'
+      fullPath: '/$lang/settings/cli'
+      preLoaderRoute: typeof LangAppAuthSettingsCliRouteImport
+      parentRoute: typeof LangAppAuthSettingsRoute
+    }
     '/$lang/_app/_auth/settings/host-credentials': {
       id: '/$lang/_app/_auth/settings/host-credentials'
       path: '/host-credentials'
@@ -1000,6 +1069,13 @@ declare module '@tanstack/react-router' {
       path: '/security'
       fullPath: '/$lang/settings/security'
       preLoaderRoute: typeof LangAppAuthSettingsSecurityRouteImport
+      parentRoute: typeof LangAppAuthSettingsRoute
+    }
+    '/$lang/_app/_auth/settings/tool-sign-ins': {
+      id: '/$lang/_app/_auth/settings/tool-sign-ins'
+      path: '/tool-sign-ins'
+      fullPath: '/$lang/settings/tool-sign-ins'
+      preLoaderRoute: typeof LangAppAuthSettingsToolSignInsRouteImport
       parentRoute: typeof LangAppAuthSettingsRoute
     }
     '/$lang/_app/_auth/settings/webhooks': {
@@ -1100,6 +1176,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof LangAppAuthSettingsPoolsInviteRouteImport
       parentRoute: typeof LangAppAuthSettingsPoolsRoute
     }
+    '/$lang/_app/_auth/settings/tool-sign-ins/': {
+      id: '/$lang/_app/_auth/settings/tool-sign-ins/'
+      path: '/'
+      fullPath: '/$lang/settings/tool-sign-ins/'
+      preLoaderRoute: typeof LangAppAuthSettingsToolSignInsIndexRouteImport
+      parentRoute: typeof LangAppAuthSettingsToolSignInsRoute
+    }
+    '/$lang/_app/_auth/settings/tool-sign-ins/$loginId': {
+      id: '/$lang/_app/_auth/settings/tool-sign-ins/$loginId'
+      path: '/$loginId'
+      fullPath: '/$lang/settings/tool-sign-ins/$loginId'
+      preLoaderRoute: typeof LangAppAuthSettingsToolSignInsLoginIdRouteImport
+      parentRoute: typeof LangAppAuthSettingsToolSignInsRoute
+    }
     '/$lang/_app/_auth/settings/webhooks/': {
       id: '/$lang/_app/_auth/settings/webhooks/'
       path: '/'
@@ -1155,6 +1245,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/$lang/settings/logins/sessions/$sessionId'
       preLoaderRoute: typeof LangAppAuthSettingsLoginsSessionsSessionIdRouteImport
       parentRoute: typeof LangAppAuthSettingsLoginsRoute
+    }
+    '/$lang/_app/_auth/settings/tool-sign-ins/sessions/$sessionId': {
+      id: '/$lang/_app/_auth/settings/tool-sign-ins/sessions/$sessionId'
+      path: '/sessions/$sessionId'
+      fullPath: '/$lang/settings/tool-sign-ins/sessions/$sessionId'
+      preLoaderRoute: typeof LangAppAuthSettingsToolSignInsSessionsSessionIdRouteImport
+      parentRoute: typeof LangAppAuthSettingsToolSignInsRoute
     }
   }
 }
@@ -1301,6 +1398,27 @@ const LangAppAuthSettingsPoolsRouteWithChildren =
     LangAppAuthSettingsPoolsRouteChildren,
   )
 
+interface LangAppAuthSettingsToolSignInsRouteChildren {
+  LangAppAuthSettingsToolSignInsLoginIdRoute: typeof LangAppAuthSettingsToolSignInsLoginIdRoute
+  LangAppAuthSettingsToolSignInsIndexRoute: typeof LangAppAuthSettingsToolSignInsIndexRoute
+  LangAppAuthSettingsToolSignInsSessionsSessionIdRoute: typeof LangAppAuthSettingsToolSignInsSessionsSessionIdRoute
+}
+
+const LangAppAuthSettingsToolSignInsRouteChildren: LangAppAuthSettingsToolSignInsRouteChildren =
+  {
+    LangAppAuthSettingsToolSignInsLoginIdRoute:
+      LangAppAuthSettingsToolSignInsLoginIdRoute,
+    LangAppAuthSettingsToolSignInsIndexRoute:
+      LangAppAuthSettingsToolSignInsIndexRoute,
+    LangAppAuthSettingsToolSignInsSessionsSessionIdRoute:
+      LangAppAuthSettingsToolSignInsSessionsSessionIdRoute,
+  }
+
+const LangAppAuthSettingsToolSignInsRouteWithChildren =
+  LangAppAuthSettingsToolSignInsRoute._addFileChildren(
+    LangAppAuthSettingsToolSignInsRouteChildren,
+  )
+
 interface LangAppAuthSettingsWebhooksRouteChildren {
   LangAppAuthSettingsWebhooksEndpointIdRoute: typeof LangAppAuthSettingsWebhooksEndpointIdRoute
   LangAppAuthSettingsWebhooksNewRoute: typeof LangAppAuthSettingsWebhooksNewRoute
@@ -1323,6 +1441,7 @@ const LangAppAuthSettingsWebhooksRouteWithChildren =
 
 interface LangAppAuthSettingsRouteChildren {
   LangAppAuthSettingsAgentTokensRoute: typeof LangAppAuthSettingsAgentTokensRoute
+  LangAppAuthSettingsCliRoute: typeof LangAppAuthSettingsCliRoute
   LangAppAuthSettingsHostCredentialsRoute: typeof LangAppAuthSettingsHostCredentialsRoute
   LangAppAuthSettingsHostsRoute: typeof LangAppAuthSettingsHostsRouteWithChildren
   LangAppAuthSettingsImagesRoute: typeof LangAppAuthSettingsImagesRoute
@@ -1331,12 +1450,14 @@ interface LangAppAuthSettingsRouteChildren {
   LangAppAuthSettingsProfileRoute: typeof LangAppAuthSettingsProfileRoute
   LangAppAuthSettingsSdkKeysRoute: typeof LangAppAuthSettingsSdkKeysRoute
   LangAppAuthSettingsSecurityRoute: typeof LangAppAuthSettingsSecurityRoute
+  LangAppAuthSettingsToolSignInsRoute: typeof LangAppAuthSettingsToolSignInsRouteWithChildren
   LangAppAuthSettingsWebhooksRoute: typeof LangAppAuthSettingsWebhooksRouteWithChildren
   LangAppAuthSettingsIndexRoute: typeof LangAppAuthSettingsIndexRoute
 }
 
 const LangAppAuthSettingsRouteChildren: LangAppAuthSettingsRouteChildren = {
   LangAppAuthSettingsAgentTokensRoute: LangAppAuthSettingsAgentTokensRoute,
+  LangAppAuthSettingsCliRoute: LangAppAuthSettingsCliRoute,
   LangAppAuthSettingsHostCredentialsRoute:
     LangAppAuthSettingsHostCredentialsRoute,
   LangAppAuthSettingsHostsRoute: LangAppAuthSettingsHostsRouteWithChildren,
@@ -1346,6 +1467,8 @@ const LangAppAuthSettingsRouteChildren: LangAppAuthSettingsRouteChildren = {
   LangAppAuthSettingsProfileRoute: LangAppAuthSettingsProfileRoute,
   LangAppAuthSettingsSdkKeysRoute: LangAppAuthSettingsSdkKeysRoute,
   LangAppAuthSettingsSecurityRoute: LangAppAuthSettingsSecurityRoute,
+  LangAppAuthSettingsToolSignInsRoute:
+    LangAppAuthSettingsToolSignInsRouteWithChildren,
   LangAppAuthSettingsWebhooksRoute:
     LangAppAuthSettingsWebhooksRouteWithChildren,
   LangAppAuthSettingsIndexRoute: LangAppAuthSettingsIndexRoute,

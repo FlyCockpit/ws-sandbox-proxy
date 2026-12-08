@@ -1,3 +1,4 @@
+import { ORPCError } from "@orpc/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -106,6 +107,27 @@ vi.mock("./signup-gate.js", () => ({
   adminBootstrapMarker: () => async (_c: unknown, next: () => Promise<void>) => next(),
 }));
 const { app } = await import("./index");
+const loginGrant = {
+  access: "write",
+  poolMode: "ALL_USABLE",
+  poolIds: [],
+  ownSandboxesOnly: false,
+  maxLiveSandboxes: null,
+  expiresInDays: 90,
+  name: "wssp login",
+};
+
+function approveBody(body: Record<string, unknown>) {
+  return app.request("https://api.example.test/api/auth/device/approve", {
+    method: "POST",
+    headers: {
+      origin: "https://console.other.test",
+      "sec-fetch-site": "same-site",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ userCode: "ABCDEFGH", ...body }),
+  });
+}
 function request(
   path = "/api/auth/device/approve",
   method = "POST",
@@ -137,6 +159,47 @@ beforeEach(() => {
   mocks.handler.mockResolvedValue(new Response("plugin", { status: 200 }));
 });
 describe("production server device mounts", () => {
+  it("passes a user grant and explicit widening confirmation through the owner gate", async () => {
+    const response = await approveBody({ grant: loginGrant, confirmWiden: true });
+    expect(response.status).toBe(200);
+    expect(mocks.transition).toHaveBeenCalledWith({
+      userCode: "ABCDEFGH",
+      userId: "owner",
+      sessionId: "approver-session",
+      action: "approve",
+      grant: loginGrant,
+      confirmWiden: true,
+    });
+  });
+
+  it.each([false, "true", 1, null])("refuses invalid confirmWiden %s", async (confirmWiden) => {
+    expect((await approveBody({ grant: loginGrant, confirmWiden })).status).toBe(400);
+    expect(mocks.transition).not.toHaveBeenCalled();
+  });
+
+  it("returns structured widening refusal from the transition as HTTP 400", async () => {
+    mocks.transition.mockRejectedValueOnce(
+      new ORPCError("BAD_REQUEST", {
+        message: "Confirm a login grant wider than the CLI requested.",
+        data: { code: "user_login.widens_request", widened: ["access", "pools"] },
+      }),
+    );
+    const response = await approveBody({ grant: loginGrant });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: "BAD_REQUEST",
+      error_description: "Confirm a login grant wider than the CLI requested.",
+      data: { code: "user_login.widens_request", widened: ["access", "pools"] },
+    });
+  });
+
+  it("passes harmless confirmation through on host decisions", async () => {
+    const response = await approveBody({ intent: { kind: "create" }, confirmWiden: true });
+    expect(response.status).toBe(200);
+    expect(mocks.transition).toHaveBeenCalledWith(
+      expect.objectContaining({ intent: { kind: "create" }, confirmWiden: true }),
+    );
+  });
   it.each(["", "/approve", "/deny"])("owner gate protects %s", async (suffix) => {
     mocks.getSession.mockResolvedValue(null);
     expect((await request(`/api/auth/device${suffix}`)).status).toBe(401);

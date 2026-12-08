@@ -171,7 +171,7 @@
     "credential.host_forbidden": "La espera de la restauración terminó mientras un inicio de sesión adjunto no estaba permitido en ningún host con espacio disponible",
     "credential.recovery_required": "La espera de la restauración terminó mientras un inicio de sesión que necesita requería recuperación",
     "credential.path_conflict": "Los archivos de dos inicios de sesión adjuntos se superponen; desvincula uno y luego comienza de nuevo",
-    "credential.unavailable": "Los inicios de sesión de CLI no están disponibles en este servidor; la restauración no puede instalar sus inicios de sesión",
+    "credential.unavailable": "Los inicios de sesión de herramientas no están disponibles en este servidor; la restauración no puede instalar sus inicios de sesión",
     "placement_infeasible": "Ya no se puede colocar en este grupo"
   },
   "exitCode": "Salida {{code}}",

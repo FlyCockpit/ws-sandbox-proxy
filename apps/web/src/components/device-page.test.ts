@@ -417,6 +417,11 @@ it.concurrent.for([
   "user-invalid",
   "user-deny",
   "user-refetch-error",
+  "user-requested",
+  "user-widen",
+  "user-narrow",
+  "user-enter",
+  "user-refocus",
   // The vitest timeout also covers waiting for a Chromium slot; each launch has
   // its own LAUNCH_TIMEOUT_MS.
 ])("DevicePage DOM: %s", { timeout: 120_000 }, async (mode, { expect }) => {

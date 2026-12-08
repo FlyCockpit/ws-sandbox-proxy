@@ -41,6 +41,9 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Log in to a wssp server as yourself (device flow; the browser chooses what this login may do).
+    #[command(
+        after_long_help = "Recommended: wssp login --server https://wssp.example.com --access write"
+    )]
     Login(crate::commands::login::Args),
 
     /// Revoke this machine's user login on the server and remove it here.

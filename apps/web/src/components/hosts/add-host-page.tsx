@@ -149,7 +149,7 @@ function Step({
   );
 }
 
-function Command({ value }: { value: string }) {
+export function Command({ value }: { value: string }) {
   const { t } = useTranslation("hosts");
   return (
     <CodeSnippet data-enroll-command="" code={value} copyLabel={t("enroll.copyCommand")} wrap />

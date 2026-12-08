@@ -231,10 +231,10 @@ sandbox, operation and transfer belongs to exactly one user account.
 approval, so you never paste a key into a terminal. (This is unrelated to the
 CLI logins of the credential vault, which are tool sign-ins inside sandboxes.)
 
-- The CLI starts a device authorization with the scope `user-login`. You open
-  the approval page in a browser that is signed in to your account and choose
-  the key there; the CLI supplies nothing that is shown on the page. Approve
-  only a request you started yourself on the other device.
+- The CLI starts a device authorization with `user-login` and any requested
+  access, pools, sandbox restrictions, limit and expiry. The approval page
+  pre-selects those choices; you can narrow them, and must explicitly confirm
+  a wider grant. Approve only a request you started yourself on the other device.
 - You choose a name (default `wssp login`), access **read** or **write**, all
   usable pools or selected ones, whether the key sees only the sandboxes it
   creates, an optional limit on its live sandboxes, and an expiry of 1, 7, 30
@@ -255,8 +255,8 @@ CLI logins of the credential vault, which are tool sign-ins inside sandboxes.)
   selected pools and your account's credential policy at that moment, so a pool
   you lost access to after approving refuses the login. One account holds at
   most 20 active CLI-login keys; revoke an old one to log in again.
-- Revoke a CLI login like any key on the **SDK keys** page, where it carries a
-  "CLI login" badge, or from the device itself: `wssp logout` calls
+- Revoke a CLI login under **Settings → wssp CLI**, or from the device itself:
+  `wssp logout` calls
   `DELETE /v1/key`, which only a CLI-login key may call on itself (any other
   key gets `key.self_revoke_forbidden`). `GET /v1/key` describes the calling
   key (name, scopes, pools, expiry, limit), never the account email.

@@ -78,11 +78,24 @@ describe("standing credential revocation", () => {
     }
     // No status filter: both claimed pending codes and approved codes are ended.
     expect(prisma.deviceCode.deleteMany).toHaveBeenCalledExactlyOnceWith({
-      where: { userId: "owner", scope: "user-login" },
+      where: {
+        userId: "owner",
+        OR: [{ scope: "user-login" }, { scope: { startsWith: "user-login " } }],
+      },
     });
     expect(prisma.session.deleteMany).toHaveBeenCalledExactlyOnceWith({
       where: { impersonatedBy: "owner" },
     });
+  });
+
+  it("selects extended user-login scopes for revocation", async () => {
+    await revokeCredentialsAfterPasswordChange("owner");
+    const where = vi.mocked(prisma.deviceCode.deleteMany).mock.calls[0]?.[0]?.where;
+    expect(where).toEqual({
+      userId: "owner",
+      OR: [{ scope: "user-login" }, { scope: { startsWith: "user-login " } }],
+    });
+    expect("user-login access:write".startsWith("user-login ")).toBe(true);
   });
 
   it("a signed-in password change preserves machine enrollments and host credentials", async () => {
@@ -94,7 +107,10 @@ describe("standing credential revocation", () => {
       expect(model.delete).not.toHaveBeenCalled();
     }
     expect(prisma.deviceCode.deleteMany).toHaveBeenCalledExactlyOnceWith({
-      where: { userId: "owner", scope: "user-login" },
+      where: {
+        userId: "owner",
+        OR: [{ scope: "user-login" }, { scope: { startsWith: "user-login " } }],
+      },
     });
   });
 

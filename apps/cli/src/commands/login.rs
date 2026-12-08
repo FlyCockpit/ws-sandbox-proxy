@@ -1,10 +1,4 @@
-//! `wssp login`: a user login through the device flow (scope `user-login`).
-//!
-//! The browser approval chooses everything the minted `/v1` key may do (name,
-//! read or write access, pools, own sandboxes only, live sandbox limit,
-//! expiry); this command sends only the scope. The exchange
-//! (`userLogins.exchangeDeviceCode`) follows the same poll contract as host
-//! enrollment (`crate::auth::poll_device_flow`).
+//! `wssp login`: request a user login through the device flow.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -37,9 +31,129 @@ pub struct Args {
     #[arg(long, value_name = "PATH")]
     pub ca_file: Option<PathBuf>,
 
+    /// Request read or write access.
+    #[arg(long, value_enum)]
+    pub access: Option<Access>,
+
+    /// Request up to 50 distinct pool IDs or slugs, separated by commas.
+    #[arg(long, value_delimiter = ',', value_name = "REF", value_parser = parse_pool)]
+    pub pools: Vec<String>,
+
+    /// Request access only to sandboxes created by this login.
+    #[arg(long)]
+    pub own_only: bool,
+
+    /// Request a live sandbox limit (1 to 1000).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=1000))]
+    pub limit: Option<u32>,
+
+    /// Request an expiry in days (1, 7, 30, or 90).
+    #[arg(long, value_name = "DAYS", value_parser = parse_expiry)]
+    pub expires: Option<u32>,
+
     /// Emit JSON instead of human-readable text.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+}
+
+impl Access {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+}
+
+fn parse_expiry(value: &str) -> Result<u32, String> {
+    match value {
+        "1" => Ok(1),
+        "7" => Ok(7),
+        "30" => Ok(30),
+        "90" => Ok(90),
+        _ => Err("expiry must be 1, 7, 30, or 90 days".into()),
+    }
+}
+
+fn parse_pool(value: &str) -> Result<String, String> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 191
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+    {
+        return Err("pool refs must start with a letter or digit and contain at most 191 letters, digits, underscores or hyphens".into());
+    }
+    Ok(value.to_owned())
+}
+
+impl Args {
+    fn validate(&self) -> Result<()> {
+        let distinct: std::collections::HashSet<_> = self.pools.iter().collect();
+        if self.pools.len() > 50 || distinct.len() != self.pools.len() {
+            return Err(anyhow::anyhow!(
+                "--pools accepts at most 50 distinct pool refs"
+            ))
+            .context(CodedError::new(ExitCode::Usage));
+        }
+        if self.expires.is_some_and(|d| ![1, 7, 30, 90].contains(&d)) {
+            return Err(anyhow::anyhow!("--expires must be 1, 7, 30, or 90 days"))
+                .context(CodedError::new(ExitCode::Usage));
+        }
+        Ok(())
+    }
+
+    fn scope(&self) -> String {
+        let mut tokens = vec![USER_LOGIN_SCOPE.to_owned()];
+        if let Some(access) = self.access {
+            tokens.push(format!("access:{}", access.label()));
+        }
+        if !self.pools.is_empty() {
+            tokens.push(format!("pools:{}", self.pools.join(",")));
+        }
+        if self.own_only {
+            tokens.push("own-only".into());
+        }
+        if let Some(n) = self.limit {
+            tokens.push(format!("limit:{n}"));
+        }
+        if let Some(n) = self.expires {
+            tokens.push(format!("expires:{n}"));
+        }
+        tokens.join(" ")
+    }
+
+    fn description(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(access) = self.access {
+            parts.push(format!("{} access", access.label()));
+        }
+        if !self.pools.is_empty() {
+            parts.push(format!("pools {}", self.pools.join(", ")));
+        }
+        if self.own_only {
+            parts.push("only sandboxes this login creates".into());
+        }
+        if let Some(n) = self.limit {
+            parts.push(format!("at most {n} live sandboxes"));
+        }
+        if let Some(n) = self.expires {
+            parts.push(format!("expires after {n} days"));
+        }
+        if parts.is_empty() {
+            "nothing specific (the approval page pre-selects read access; pass --access write for write access)".into()
+        } else {
+            parts.join(", ")
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -55,6 +169,8 @@ struct Exchanged {
     own_sandboxes_only: bool,
     expires_at: Option<String>,
     max_live_sandboxes: Option<u32>,
+    #[serde(default)]
+    expires_in_days: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -66,6 +182,7 @@ struct Started<'a> {
     verification_uri_complete: Option<&'a str>,
     expires_in: u64,
     interval: u64,
+    requested: &'a str,
 }
 
 /// The `--json` success object of `wssp login`.
@@ -181,7 +298,7 @@ fn pools_line(pool_mode: &str, pool_ids: &[String], pool_slugs: Option<&[String]
 /// One best-effort `GET /v1/key` with the login just saved (never the
 /// environment's credentials), for the pool slugs. Single attempt, short
 /// timeout; any failure falls back to the saved pool ids.
-fn lookup_pool_slugs(login: &UserLogin, ca_file: Option<PathBuf>) -> Option<Vec<String>> {
+fn lookup_pools(login: &UserLogin, ca_file: Option<PathBuf>) -> Option<Vec<KeyPool>> {
     if !login.pool_mode.eq_ignore_ascii_case("selected") {
         return None;
     }
@@ -204,11 +321,12 @@ fn lookup_pool_slugs(login: &UserLogin, ca_file: Option<PathBuf>) -> Option<Vec<
             )
         })
         .ok()?;
-    Some(key.pools.into_iter().map(|pool| pool.slug).collect())
+    Some(key.pools)
 }
 
 pub fn run(args: &Args, role: HostRole) -> Result<()> {
     output::set_json_errors(args.json);
+    args.validate()?;
     let store = UserStore::open()?;
     let previous = store.read().ok().flatten();
     drop(store);
@@ -251,12 +369,20 @@ pub fn run(args: &Args, role: HostRole) -> Result<()> {
     };
 
     let login_started = Instant::now();
-    let started = start_device_authorization(
-        &trust,
-        &origin,
-        USER_LOGIN_SCOPE,
-        login_started + MAX_LOGIN_DURATION,
-    )?;
+    let scope = args.scope();
+    let deadline = login_started + MAX_LOGIN_DURATION;
+    let started = match start_device_authorization(&trust, &origin, &scope, deadline) {
+        Err(error) if scope != USER_LOGIN_SCOPE && is_invalid_scope_refusal(&error) => {
+            let warning = "this server does not accept login requests; choose the access on the approval page";
+            if args.json {
+                warnings.push(warning.to_owned());
+            } else {
+                output::warning(warning)?;
+            }
+            start_device_authorization(&trust, &origin, USER_LOGIN_SCOPE, deadline)?
+        }
+        result => result?,
+    };
     let approval = approval_url(&started)?;
     let timing = DeviceFlowTiming::new(&started, login_started);
     if args.json {
@@ -266,8 +392,10 @@ pub fn run(args: &Args, role: HostRole) -> Result<()> {
             verification_uri_complete: started.verification_uri_complete.as_deref(),
             expires_in: timing.expires_in.as_secs(),
             interval: timing.interval.as_secs(),
+            requested: &scope,
         })?;
     } else {
+        output::line(format!("requesting: {}", args.description()))?;
         output::line(format!("user code: {}", started.user_code))?;
         output::line(format!("open this URL in a signed-in browser: {approval}"))?;
         output::diagnostic(
@@ -290,6 +418,7 @@ pub fn run(args: &Args, role: HostRole) -> Result<()> {
     validate_sdk_key(&exchanged.secret)
         .context("the server returned a credential that is not a `wssp_sdk_` key")?;
     let key_id = exchanged.key_id.clone();
+    let expires_in_days = exchanged.expires_in_days;
     let login = UserLogin {
         origin: origin.clone(),
         key_id: exchanged.key_id,
@@ -318,7 +447,7 @@ pub fn run(args: &Args, role: HostRole) -> Result<()> {
     let mut late = Vec::new();
     if let Some(previous) = previous.filter(|p| p.key_id != login.key_id) {
         late.push(format!(
-            "replaced the previous login `{}` ({}); it stays valid until it expires or you revoke it on the dashboard's SDK keys page",
+            "replaced the previous login `{}` ({}); it stays valid until it expires or you revoke it under Settings → wssp CLI",
             previous.name, previous.key_id
         ));
     }
@@ -329,6 +458,17 @@ pub fn run(args: &Args, role: HostRole) -> Result<()> {
             crate::user_state::SERVER_ENV
         ));
     }
+    let pools = if !args.json || !args.pools.is_empty() {
+        lookup_pools(&login, selected)
+    } else {
+        None
+    };
+    late.extend(grant_warnings(
+        args,
+        &login,
+        pools.as_deref(),
+        expires_in_days,
+    ));
     let granted = Granted::of(&login);
     if args.json {
         warnings.extend(late);
@@ -338,9 +478,95 @@ pub fn run(args: &Args, role: HostRole) -> Result<()> {
             output::warning(warning)?;
         }
         output::line("logged in")?;
-        let slugs = lookup_pool_slugs(&login, selected);
+        let slugs = pools.map(|pools| pools.into_iter().map(|pool| pool.slug).collect::<Vec<_>>());
         granted.print(slugs.as_deref())
     }
+}
+
+fn is_invalid_scope_refusal(error: &anyhow::Error) -> bool {
+    const PREFIX: &str = "device authorization failed with HTTP status 400: ";
+    error.chain().any(|cause| {
+        cause.to_string().strip_prefix(PREFIX).is_some_and(|body| {
+            match serde_json::from_str::<serde_json::Value>(body) {
+                Ok(value) => value.get("error").and_then(|e| e.as_str()) == Some("invalid_scope"),
+                // `remote_message` truncates long bodies to 512 characters:
+                // accept only the exact JSON member, never a mention in prose.
+                Err(_) => body.starts_with(r#"{"error":"invalid_scope""#),
+            }
+        })
+    })
+}
+
+fn grant_warnings(
+    args: &Args,
+    login: &UserLogin,
+    pools: Option<&[KeyPool]>,
+    expires_in_days: Option<u32>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(access) = args.access
+        && access.label() != login.access()
+    {
+        warnings.push(format!(
+            "the approver granted {} access; you asked for {}",
+            login.access(),
+            access.label()
+        ));
+    }
+    if !args.pools.is_empty() {
+        if !login.pool_mode.eq_ignore_ascii_case("selected") {
+            warnings
+                .push("the approver granted all usable pools; you asked for selected pools".into());
+        } else if let Some(pools) = pools {
+            let matches = args.pools.iter().all(|requested| {
+                pools
+                    .iter()
+                    .any(|pool| &pool.id == requested || &pool.slug == requested)
+            }) && pools.iter().all(|pool| {
+                args.pools
+                    .iter()
+                    .any(|requested| &pool.id == requested || &pool.slug == requested)
+            });
+            if !matches {
+                warnings.push("the approver granted different pools than you requested".into());
+            }
+        } else if !args
+            .pools
+            .iter()
+            .all(|requested| login.pool_ids.contains(requested))
+            || args.pools.len() != login.pool_ids.len()
+        {
+            warnings.push(
+                "could not verify whether the granted pools match the requested pool refs".into(),
+            );
+        }
+    }
+    if args.own_only && !login.own_sandboxes_only {
+        warnings.push("the approver granted access to all your sandboxes; you asked for only sandboxes this login creates".into());
+    }
+    if let Some(requested) = args.limit
+        && login.max_live_sandboxes != Some(requested)
+    {
+        let actual = login.max_live_sandboxes.map_or_else(
+            || "no live sandbox limit".to_owned(),
+            |n| format!("a live sandbox limit of {n}"),
+        );
+        warnings.push(format!(
+            "the approver granted {actual}; you asked for {requested}"
+        ));
+    }
+    if let Some(requested) = args.expires {
+        match expires_in_days {
+            Some(actual) if requested != actual => warnings.push(format!(
+                "the approver granted an expiry of {actual} days; you asked for {requested}"
+            )),
+            None => warnings.push(format!(
+                "could not verify the granted expiry against your request (--expires {requested}); check `expires:` below"
+            )),
+            _ => {}
+        }
+    }
+    warnings
 }
 
 /// Best effort: revoke a minted key that could not be saved (`DELETE /v1/key`
@@ -378,5 +604,187 @@ fn revoke_unsaved(
             "saving the login failed and revoking {label} also failed ({}); revoke it on the dashboard's SDK keys page",
             crate::exit::message_for(&revoke)
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    fn args(values: &[&str]) -> Args {
+        TestCli::try_parse_from(values).unwrap().args
+    }
+
+    #[test]
+    fn login_request_scope_vectors() {
+        assert_eq!(args(&["test"]).scope(), "user-login");
+        for (flags, expected) in [
+            (vec!["--access", "read"], "user-login access:read"),
+            (vec!["--access", "write"], "user-login access:write"),
+            (
+                vec!["--pools", "build,gpu,pool_ID-1"],
+                "user-login pools:build,gpu,pool_ID-1",
+            ),
+            (vec!["--own-only"], "user-login own-only"),
+            (vec!["--limit", "1"], "user-login limit:1"),
+            (vec!["--limit", "1000"], "user-login limit:1000"),
+            (vec!["--expires", "1"], "user-login expires:1"),
+            (vec!["--expires", "7"], "user-login expires:7"),
+            (vec!["--expires", "30"], "user-login expires:30"),
+            (vec!["--expires", "90"], "user-login expires:90"),
+        ] {
+            let mut input = vec!["test"];
+            input.extend(flags);
+            assert_eq!(args(&input).scope(), expected);
+        }
+        let pools = (0..50)
+            .map(|n| format!("pool-{n}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let max = args(&["test", "--pools", &pools]);
+        assert!(max.validate().is_ok());
+        assert_eq!(max.scope(), format!("user-login pools:{pools}"));
+        let all = args(&[
+            "test",
+            "--access",
+            "write",
+            "--pools",
+            "build,gpu",
+            "--own-only",
+            "--limit",
+            "3",
+            "--expires",
+            "90",
+        ]);
+        assert!(all.validate().is_ok());
+        assert_eq!(
+            all.scope(),
+            "user-login access:write pools:build,gpu own-only limit:3 expires:90"
+        );
+        assert_eq!(
+            all.description(),
+            "write access, pools build, gpu, only sandboxes this login creates, at most 3 live sandboxes, expires after 90 days"
+        );
+    }
+
+    #[test]
+    fn login_request_validation() {
+        for values in [
+            vec!["test", "--access", "admin"],
+            vec!["test", "--pools", "bad.pool"],
+            vec!["test", "--pools", "a,,b"],
+            vec!["test", "--limit", "0"],
+            vec!["test", "--limit", "1001"],
+        ] {
+            assert!(TestCli::try_parse_from(values).is_err());
+        }
+        assert!(TestCli::try_parse_from(["test", "--expires", "2"]).is_err());
+        assert!(args(&["test", "--pools", "a,a"]).validate().is_err());
+        let many = (0..51)
+            .map(|n| format!("p{n}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(args(&["test", "--pools", &many]).validate().is_err());
+    }
+
+    #[test]
+    fn invalid_scope_refusal_requires_exact_status_and_json_error() {
+        let prefix = "device authorization failed with HTTP status";
+        let yes = anyhow::anyhow!(
+            r#"{prefix} 400: {{"error":"invalid_scope","error_description":"not supported"}}"#
+        )
+        .context("outer context");
+        assert!(is_invalid_scope_refusal(&yes));
+        // A body truncated by `remote_message` still carries the exact member.
+        let truncated = anyhow::anyhow!(
+            r#"{prefix} 400: {{"error":"invalid_scope","error_description":"Device authoriz"#
+        );
+        assert!(is_invalid_scope_refusal(&truncated));
+        for message in [
+            format!(
+                r#"{prefix} 400: {{"error":"invalid_client","error_description":"see \"error\":\"invalid_scope\" docs"#
+            ),
+            format!(
+                r#"{prefix} 400: {{"error":"invalid_client","details":{{"error":"invalid_scope"}},"more":"truncated"#
+            ),
+            format!(r#"{prefix} 401: {{"error":"invalid_scope"}}"#),
+            format!(
+                r#"{prefix} 400: {{"error":"invalid_client","error_description":"invalid_scope"}}"#
+            ),
+            format!("{prefix} 400: invalid_scope"),
+        ] {
+            assert!(!is_invalid_scope_refusal(&anyhow::anyhow!(message)));
+        }
+    }
+
+    #[test]
+    fn login_request_grant_warnings() {
+        let request = args(&[
+            "test",
+            "--access",
+            "write",
+            "--pools",
+            "build",
+            "--own-only",
+            "--limit",
+            "3",
+            "--expires",
+            "7",
+        ]);
+        let login: UserLogin = serde_json::from_value(serde_json::json!({"origin":"http://localhost/", "keyId":"id", "name":"name", "secret":"secret", "scopes":["sandboxes:read"], "poolMode":"ALL_USABLE", "poolIds":[], "ownSandboxesOnly":false, "maxLiveSandboxes":1, "expiresAt":null, "userEmail":"a", "createdAt":""})).unwrap();
+        let warnings = grant_warnings(&request, &login, None, None);
+        assert_eq!(warnings.len(), 5, "{warnings:?}");
+        assert!(warnings.contains(&"could not verify the granted expiry against your request (--expires 7); check `expires:` below".to_owned()));
+        assert!(warnings[0].contains("granted read access; you asked for write"));
+        for actual in [1, 30] {
+            let warnings = grant_warnings(&request, &login, None, Some(actual));
+            assert!(warnings.contains(&format!(
+                "the approver granted an expiry of {actual} days; you asked for 7"
+            )));
+        }
+        assert_eq!(grant_warnings(&request, &login, None, Some(7)).len(), 4);
+    }
+    #[test]
+    fn requested_pool_refs_compare_as_sets() {
+        let mut login: UserLogin = serde_json::from_value(serde_json::json!({"origin":"http://localhost/", "keyId":"id", "name":"name", "secret":"secret", "scopes":["sandboxes:read"], "poolMode":"SELECTED", "poolIds":["a"], "ownSandboxesOnly":false, "maxLiveSandboxes":null, "expiresAt":null, "userEmail":"a", "createdAt":""})).unwrap();
+        let a = KeyPool {
+            id: "a".into(),
+            slug: "build".into(),
+            label: "A".into(),
+        };
+        let b = KeyPool {
+            id: "b".into(),
+            slug: "gpu".into(),
+            label: "B".into(),
+        };
+        let request = args(&["test", "--pools", "a,build"]);
+        assert!(
+            grant_warnings(&request, &login, Some(&[a, b]), None)
+                .iter()
+                .any(|w| w.contains("different pools"))
+        );
+        let a = KeyPool {
+            id: "a".into(),
+            slug: "build".into(),
+            label: "A".into(),
+        };
+        assert!(grant_warnings(&request, &login, Some(std::slice::from_ref(&a)), None).is_empty());
+        login.pool_ids = vec!["a".into()];
+        assert!(
+            grant_warnings(
+                &args(&["test", "--pools", "build"]),
+                &login,
+                Some(&[a]),
+                None
+            )
+            .is_empty()
+        );
     }
 }

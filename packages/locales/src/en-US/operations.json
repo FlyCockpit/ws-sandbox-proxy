@@ -181,7 +181,7 @@
     "credential.host_forbidden": "The restore's wait ended while an attached login was not allowed on any host with room",
     "credential.recovery_required": "The restore's wait ended while a login it needs required recovery",
     "credential.path_conflict": "Two attached logins' files overlap; detach one, then start again",
-    "credential.unavailable": "CLI logins are not available on this server; the restore cannot install its logins"
+    "credential.unavailable": "Tool sign-ins are not available on this server; the restore cannot install its logins"
   },
   "detail": {
     "back": "All operations",

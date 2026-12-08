@@ -1,10 +1,13 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { LoginsPage } from "@/components/logins/logins-page";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 export const Route = createFileRoute("/$lang/_app/_auth/settings/logins/")({
   staticData: { pendingShape: "list" },
-  component: LoginsRoute,
+  beforeLoad: ({ params, location }) => {
+    throw redirect({
+      to: "/$lang/settings/tool-sign-ins",
+      params: { lang: params.lang },
+      search: location.search,
+      hash: location.hash,
+      replace: true,
+    });
+  },
 });
-function LoginsRoute() {
-  const { lang } = Route.useParams();
-  return <LoginsPage lang={lang} />;
-}

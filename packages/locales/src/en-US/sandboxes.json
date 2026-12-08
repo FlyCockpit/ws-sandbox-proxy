@@ -452,7 +452,7 @@
     "labelsAdd": "Add label",
     "networkTitle": "Network",
     "accessTitle": "Access",
-    "loginsTitle": "CLI logins",
+    "loginsTitle": "Tool sign-ins",
     "versionTitle": "Template version",
     "chooseTemplateFirst": "Choose a template first.",
     "lifetimeHint": "Counted when the server accepts your request. One hour by default; the host or pool may allow less.",
@@ -714,7 +714,7 @@
     "noDeadline": "no limit"
   },
   "credentials": {
-    "heading": "CLI logins",
+    "heading": "Tool sign-ins",
     "description": "Logins installed in this sandbox. Attach one to install it now; free one to copy its tokens back and remove it.",
     "stoppedHint": "The sandbox is stopped: attaching records the login for the next start, and freeing ends it at once.",
     "label": "Attached logins",
@@ -842,14 +842,14 @@
   },
   "restoreLoginWait": {
     "inUse": "The restore waited, but every matching login instance stayed in use. Stop a sandbox that holds one or add an instance, then start again.",
-    "busy": "The restore waited, but a login it needs stayed held by a running sandbox or a login session. Start again once it is free, or check it on the CLI logins page.",
+    "busy": "The restore waited, but a login it needs stayed held by a running sandbox or a login session. Start again once it is free, or check it on the Tool sign-ins page.",
     "pendingDrain": "The restore waited, but a login it needs was still being released elsewhere. Start again in a moment.",
-    "needsLogin": "The restore waited, but no matching login instance was ready. Log in or upload a value on the CLI logins page, then start again.",
-    "accountPaused": "The restore waited, but a login account it needs stayed paused. Resume the account on the CLI logins page, then start again.",
+    "needsLogin": "The restore waited, but no matching login instance was ready. Log in or upload a value on the Tool sign-ins page, then start again.",
+    "accountPaused": "The restore waited, but a login account it needs stayed paused. Resume the account on the Tool sign-ins page, then start again.",
     "limitReached": "The restore waited, but a login limit stayed reached. Free a login instance or raise the limit, then start again.",
-    "hostForbidden": "The restore waited, but no host with room may hold an attached login. Check the login's host settings on the CLI logins page, then start again.",
-    "recoveryRequired": "The restore waited, but a login it needs must be recovered first. Check the login on the CLI logins page, then start again.",
-    "logins": "Open CLI logins"
+    "hostForbidden": "The restore waited, but no host with room may hold an attached login. Check the login's host settings on the Tool sign-ins page, then start again.",
+    "recoveryRequired": "The restore waited, but a login it needs must be recovered first. Check the login on the Tool sign-ins page, then start again.",
+    "logins": "Open Tool sign-ins"
   },
   "disk": {
     "title": "Disk",

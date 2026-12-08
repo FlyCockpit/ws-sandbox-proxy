@@ -54,6 +54,7 @@ const DASHBOARD_PAGES = [
 
 const SETTINGS_PAGES = [
   "agent-tokens",
+  "cli",
   "host-credentials",
   "hosts",
   "hosts/$hostId",
@@ -71,6 +72,10 @@ const SETTINGS_PAGES = [
   "profile",
   "sdk-keys",
   "security",
+  "tool-sign-ins",
+  "tool-sign-ins/$loginId",
+  "tool-sign-ins/index",
+  "tool-sign-ins/sessions/$sessionId",
   "webhooks",
   "webhooks/$endpointId",
   "webhooks/index",

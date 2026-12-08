@@ -223,7 +223,7 @@ export function StartLoginDialog({
         invalidateLogins(queryClient);
         onClose();
         void navigate({
-          to: "/$lang/settings/logins/sessions/$sessionId",
+          to: "/$lang/settings/tool-sign-ins/sessions/$sessionId",
           params: { lang, sessionId: started.sessionId },
         });
       } catch (error) {

@@ -179,10 +179,11 @@ describe("nav-items", () => {
     expect(paths).toEqual([
       "/settings/hosts",
       "/settings/pools",
+      "/settings/cli",
       "/settings/sdk-keys",
       "/settings/agent-tokens",
       "/settings/webhooks",
-      "/settings/logins",
+      "/settings/tool-sign-ins",
       "/settings/profile",
       "/settings/security",
       "/settings/images",

@@ -58,7 +58,7 @@ import {
 import { orpc } from "@/utils/orpc";
 
 /**
- * CLI logins overview (owner-scoped): the logins list and the definition
+ * Tool sign-ins overview (owner-scoped): the logins list and the definition
  * versions they pin. Definitions are pasted JSON, validated live with the
  * server's parser; logins are created from a definition in a Dialog. Values
  * never appear here: they are write-only and managed per instance on the
@@ -90,7 +90,7 @@ export function LoginsPage({ lang }: { lang: string }) {
     <div className="flex min-w-0 flex-col gap-6">
       <PageHeader
         back={<SettingsBackLink lang={lang} />}
-        title={t("logins:title")}
+        title={t("logins:pageTitle")}
         description={t("logins:description")}
         actions={
           writable ? (
@@ -101,6 +101,17 @@ export function LoginsPage({ lang }: { lang: string }) {
           ) : null
         }
       />
+      <p className="text-sm text-muted-foreground">
+        {t("logins:subtitle")}{" "}
+        <Link
+          className="inline-flex min-h-11 items-center underline"
+          to="/$lang/settings/cli"
+          params={{ lang }}
+        >
+          {t("logins:cliLink")}
+        </Link>
+        .
+      </p>
       {availability === "pending" ? (
         <SkeletonList layout="resource" count={2} className="rounded-xl border" />
       ) : availability === "unavailable" ? (
@@ -154,7 +165,7 @@ export function LoginsPage({ lang }: { lang: string }) {
                       >
                         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
                           <Link
-                            to="/$lang/settings/logins/$loginId"
+                            to="/$lang/settings/tool-sign-ins/$loginId"
                             params={{ lang, loginId: login.id }}
                             className="inline-flex min-h-11 min-w-0 items-center break-all font-medium underline underline-offset-4"
                           >

@@ -33,7 +33,7 @@
     "title": "Clave de cifrado de datos",
     "description": "Con qué clave raíz se sellan los nuevos datos cifrados, cuántas filas conserva cada clave y las claves de retorno con las que los hosts sellan las capturas de inicio de sesión. Solo identificadores de clave; los valores de las claves nunca llegan a esta página.",
     "loadFailed": "No se pudo cargar el estado de la clave de datos.",
-    "notConfigured": "DATA_ENCRYPTION_KEY no está configurada en este servidor: los webhooks y los inicios de sesión de CLI están desactivados.",
+    "notConfigured": "DATA_ENCRYPTION_KEY no está configurada en este servidor: los webhooks y los inicios de sesión de herramientas están desactivados.",
     "epoch": "Época {{epoch}}: las escrituras se sellan con {{kid}}.",
     "previous": "Clave anterior: {{kid}}",
     "switchedAt": "Cambiada {{at}}",
@@ -345,8 +345,8 @@
     },
     "dataKey": {
       "title": "Clave de cifrado de datos",
-      "ok": "Definida. Los webhooks, los inicios de sesión de CLI y los túneles de vista previa pueden guardar sus secretos.",
-      "missing": "No definida. Los webhooks, los inicios de sesión de CLI y los túneles de vista previa siguen desactivados. Define DATA_ENCRYPTION_KEY (64 caracteres hexadecimales, el mismo valor en el servidor y el worker)."
+      "ok": "Definida. Los webhooks, los inicios de sesión de herramientas y los túneles de vista previa pueden guardar sus secretos.",
+      "missing": "No definida. Los webhooks, los inicios de sesión de herramientas y los túneles de vista previa siguen desactivados. Define DATA_ENCRYPTION_KEY (64 caracteres hexadecimales, el mismo valor en el servidor y el worker)."
     },
     "backups": {
       "title": "Respaldos de la base de datos",
@@ -598,7 +598,7 @@
       "archiveDescription": "Se cierra su sesión en todas partes y no puede iniciar sesión. Sus claves de SDK y credenciales de host dejan de funcionar y sus hosts conectados se desconectan. Sus hosts, sandboxes y datos se conservan, y al restaurar la cuenta puede volver a iniciar sesión.",
       "archiveAction": "Archivar"
     },
-    "cliLogins_one": "{{count}} inicio de sesión de CLI · {{instances}} instancias",
-    "cliLogins_other": "{{count}} inicios de sesión de CLI · {{instances}} instancias"
+    "cliLogins_one": "{{count}} inicio de sesión de herramientas · {{instances}} instancias",
+    "cliLogins_other": "{{count}} inicios de sesión de herramientas · {{instances}} instancias"
   }
 }

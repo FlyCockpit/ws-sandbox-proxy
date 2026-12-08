@@ -80,7 +80,7 @@ describe("Better Auth device code response shape", () => {
     }
   });
 
-  it("accepts exactly `user-login` or one host slug as the scope", async () => {
+  it("accepts bare and extended user-login requests or one host slug", async () => {
     const before = db.deviceCode?.length ?? 0;
     const request = (scope: string | undefined) =>
       auth.handler(
@@ -92,6 +92,9 @@ describe("Better Auth device code response shape", () => {
       );
     expect((await request("user-login")).status).toBe(200);
     expect(db.deviceCode?.at(-1)?.scope).toBe("user-login");
+    const extended = "user-login access:write pools:build,gpu own-only limit:3 expires:90";
+    expect((await request(extended)).status).toBe(200);
+    expect(db.deviceCode?.at(-1)?.scope).toBe(extended);
     for (const scope of [
       undefined,
       "",
@@ -99,9 +102,20 @@ describe("Better Auth device code response shape", () => {
       "user-login:extra",
       "USER-LOGIN",
       "host-slug:Bad_Slug",
+      "user-login unknown:value",
+      "user-login access:read access:write",
+      "user-login  access:write",
+      "user-login access:write ",
+      "user-login pools:bad/ref",
+      `user-login pools:${Array.from({ length: 51 }, (_, i) => `p${i}`).join(",")}`,
+      "user-login pools:build,build",
+      "user-login limit:0",
+      "user-login limit:1001",
+      "user-login limit:01",
+      "user-login expires:2",
     ])
       expect((await request(scope)).status, String(scope)).toBe(400);
-    expect(db.deviceCode).toHaveLength(before + 1);
+    expect(db.deviceCode).toHaveLength(before + 2);
   });
 });
 

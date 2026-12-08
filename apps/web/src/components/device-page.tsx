@@ -26,6 +26,7 @@ import {
   isDocumentReplaced,
   withExpectedIdentity,
 } from "@/lib/document-identity";
+import { parseUserLoginRequested } from "@/lib/user-login-grant";
 import { friendly } from "@/utils/friendly-error";
 import { orpc } from "@/utils/orpc";
 
@@ -45,12 +46,17 @@ function requestGoneError(error: unknown): boolean {
   );
 }
 
-type Decision = { outcome: "approved" | "denied"; kind: RequestKind };
+type Decision = {
+  outcome: "approved" | "denied";
+  kind: RequestKind;
+  grant?: UserLoginGrant;
+  summary?: string;
+};
 
 /** Host approvals send the reviewed intent; user logins send the approver's grant. */
 type ApproveBody =
   | { intent: { kind: "create" } | { kind: "replace"; hostId: string } }
-  | { grant: UserLoginGrant };
+  | { grant: UserLoginGrant; confirmWiden?: true };
 
 type DeviceClaimResult = { deviceRequestId: string };
 
@@ -71,6 +77,8 @@ class DeviceDecisionError extends Error {
     super(message);
   }
 }
+
+class DeviceWideningError extends Error {}
 
 class DevicePoolNotFoundError extends Error {
   constructor() {
@@ -114,9 +122,11 @@ async function deviceDecision(
     let message: string | undefined;
     let hostLimit: number | null = null;
     let poolNotFound = false;
+    let widensRequest = false;
     try {
       const body = (await response.json()) as { error_description?: unknown; message?: unknown };
       hostLimit = hostLimitFromBody(body);
+      widensRequest = errorData(body)?.code === "user_login.widens_request";
       poolNotFound = errorData(body)?.code === "sandbox.pool_not_found";
       message =
         typeof body.error_description === "string"
@@ -128,6 +138,7 @@ async function deviceDecision(
       message = undefined;
     }
     if (hostLimit !== null) throw new DeviceHostLimitError(hostLimit);
+    if (widensRequest) throw new DeviceWideningError();
     if (poolNotFound) throw new DevicePoolNotFoundError();
     throw new DeviceDecisionError(message ?? fallbackMessage, response.status);
   }
@@ -172,6 +183,7 @@ function DevicePageRequest({
     staleTime: 0,
     refetchOnMount: "always",
     refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     meta: { skipGlobalErrorToast: true },
   });
 
@@ -192,6 +204,8 @@ function DevicePageRequest({
       { userCode },
     ],
     enabled: claimQuery.isSuccess && !!boundRequestId,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     retry: false,
     meta: { skipGlobalErrorToast: true },
   });
@@ -206,7 +220,9 @@ function DevicePageRequest({
     requestSummary?.requestId === boundRequestId;
 
   const approveMutation = useMutation({
-    mutationFn: async (grant: UserLoginGrant | undefined): Promise<RequestKind> => {
+    mutationFn: async (
+      approval: { grant: UserLoginGrant; confirmWiden?: true } | undefined,
+    ): Promise<RequestKind> => {
       const request = requestQuery.data;
       if (!summarySettled || !request || !boundRequestId) {
         throw new Error(t("device.request.loadError"));
@@ -216,8 +232,8 @@ function DevicePageRequest({
       }
       // Each kind sends only its own field: the server refuses the other one.
       if (request.kind === "user") {
-        if (!grant) throw new Error(t("device.approveError"));
-        await deviceDecision("approve", userCode, t("device.approveError"), { grant });
+        if (!approval) throw new Error(t("device.approveError"));
+        await deviceDecision("approve", userCode, t("device.approveError"), approval);
         return "user";
       }
       const host: DeviceLoginRequestSummary = request;
@@ -259,28 +275,44 @@ function DevicePageRequest({
   const settledKind: RequestKind | null =
     summarySettled && requestSummary ? requestSummary.kind : null;
 
-  const approve = (grant?: UserLoginGrant) => {
+  const requested = parseUserLoginRequested(
+    requestSummary && "requested" in requestSummary ? requestSummary.requested : undefined,
+  );
+
+  const approve = (grant?: UserLoginGrant, confirmWiden?: true, summary?: string) => {
     setRefusal(null);
-    approveMutation.mutate(grant, {
-      onSuccess: (kind) => {
-        setDecision({ outcome: "approved", kind });
-        toast.success(t(kind === "user" ? "device.user.approveSuccess" : "device.approveSuccess"));
+    approveMutation.mutate(
+      grant ? { grant, ...(confirmWiden ? { confirmWiden } : {}) } : undefined,
+      {
+        onSuccess: (kind) => {
+          setDecision({
+            outcome: "approved",
+            kind,
+            grant,
+            summary,
+          });
+          toast.success(
+            t(kind === "user" ? "device.user.approveSuccess" : "device.approveSuccess"),
+          );
+        },
+        onError: (err: unknown) => {
+          console.error("[device.approve]", err);
+          if (err instanceof DevicePoolNotFoundError)
+            void queryClient.invalidateQueries({ queryKey: orpc.sandboxPools.listUsable.key() });
+          setRefusal({
+            requestId: boundRequestId,
+            message:
+              err instanceof DeviceHostLimitError
+                ? t("device.hostLimit", { count: err.limit })
+                : err instanceof DevicePoolNotFoundError
+                  ? t("device.user.poolNotFound")
+                  : err instanceof DeviceWideningError
+                    ? t("device.user.widenRefused")
+                    : friendly(err, t("device.approveError")),
+          });
+        },
       },
-      onError: (err: unknown) => {
-        console.error("[device.approve]", err);
-        if (err instanceof DevicePoolNotFoundError)
-          void queryClient.invalidateQueries({ queryKey: orpc.sandboxPools.listUsable.key() });
-        setRefusal({
-          requestId: boundRequestId,
-          message:
-            err instanceof DeviceHostLimitError
-              ? t("device.hostLimit", { count: err.limit })
-              : err instanceof DevicePoolNotFoundError
-                ? t("device.user.poolNotFound")
-                : friendly(err, t("device.approveError")),
-        });
-      },
-    });
+    );
   };
 
   const deny = () => {
@@ -329,6 +361,11 @@ function DevicePageRequest({
           </CardDescription>
         </CardHeader>
         <CardContent>
+          {user && decision.grant ? (
+            <p data-approved-grant="" className="mb-4 break-words text-sm">
+              {t("device.user.approved.summary", { summary: decision.summary })}
+            </p>
+          ) : null}
           <Link
             to={user ? "/$lang/settings/sdk-keys" : "/$lang/settings/hosts"}
             params={{ lang }}
@@ -389,6 +426,7 @@ function DevicePageRequest({
         {userLogin ? (
           <UserLoginApproval
             key={boundRequestId}
+            requested={requested}
             actionsEnabled={actionsEnabled}
             approving={approveMutation.isPending}
             denying={denyMutation.isPending}

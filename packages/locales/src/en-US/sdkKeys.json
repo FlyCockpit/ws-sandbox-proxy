@@ -68,11 +68,11 @@
     },
     "ownedPool": "Owned by you",
     "credentialsUseDisclosure": "This credential can put login values into sandboxes (credentials:use) and run commands or read files there. Whoever holds it can read those values back. Grant it only to code you trust with the logins themselves.",
-    "logins": "CLI logins",
+    "logins": "Tool sign-ins",
     "loginsHint": "The logins this credential may use, read or change. Leave empty for none.",
     "loginsRequired": "With credentials:use, choose at least one login this credential may use.",
     "loginsFailed": "Couldn't load your logins.",
-    "noLogins": "You have no CLI logins yet.",
+    "noLogins": "You have no Tool sign-ins yet.",
     "moreLogins": "Load more logins",
     "ownSandboxesOnly": "Own sandboxes only",
     "ownSandboxesOnlyHint": "Only sandboxes originally created with this credential, including commands, files and operations. Host commands are not limited by this option.",
@@ -89,7 +89,7 @@
       },
       "fullAccess": {
         "title": "Full access",
-        "description": "Everything except host access, CLI shells and pool setup: also templates, preview links, webhooks and CLI logins."
+        "description": "Everything except host access, CLI shells and pool setup: also templates, preview links, webhooks and Tool sign-ins."
       },
       "custom": {
         "title": "Custom",
@@ -124,7 +124,7 @@
     "operations": "Operations",
     "pools": "Pools",
     "webhooks": "Webhooks",
-    "credentials": "CLI logins",
+    "credentials": "Tool sign-ins",
     "connect": "CLI connections",
     "setup": "Setup (agents only)"
   },
@@ -256,12 +256,14 @@
       "write": "Manage webhooks"
     },
     "credentials": {
-      "read": "View CLI logins",
-      "write": "Manage CLI logins",
-      "use": "Use CLI logins in sandboxes"
+      "read": "View Tool sign-ins",
+      "write": "Manage Tool sign-ins",
+      "use": "Use Tool sign-ins in sandboxes"
     },
     "setup": {
       "write": "Set up pools and templates"
     }
-  }
+  },
+  "cliHint": "Includes wssp CLI logins (badge \"CLI login\"). Manage them on",
+  "cliHintLink": "wssp CLI"
 }

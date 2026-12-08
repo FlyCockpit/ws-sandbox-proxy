@@ -39,7 +39,7 @@
     "account_paused": "That login account is paused. Resume it or choose another account.",
     "needs_login": "No matching login instance is ready. Log in or upload a value first.",
     "limit_reached": "A login limit was reached (for example, too many login sessions at once).",
-    "unavailable": "CLI logins are not available on this server right now.",
+    "unavailable": "Tool sign-ins are not available on this server right now.",
     "repin_blocked": "The definition version can't change while a sandbox uses this login or tokens still need recovering.",
     "repin_confirm_erase": "This version change erases the stored proxied values; confirm it to continue.",
     "value_invalid": "The value doesn't match the login's definition.",

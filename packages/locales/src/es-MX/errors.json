@@ -13,7 +13,7 @@
     "account_paused": "Esa cuenta de inicio de sesión está en pausa. Reanúdala o elige otra cuenta.",
     "needs_login": "Ninguna instancia que coincide está lista. Inicia sesión o sube un valor primero.",
     "limit_reached": "Se alcanzó un límite de inicios de sesión (por ejemplo, demasiadas sesiones de inicio a la vez).",
-    "unavailable": "Los inicios de sesión de CLI no están disponibles en este servidor ahora.",
+    "unavailable": "Los inicios de sesión de herramientas no están disponibles en este servidor ahora.",
     "repin_blocked": "La versión de la definición no puede cambiar mientras un sandbox use este inicio de sesión o falten tokens por recuperar.",
     "repin_confirm_erase": "Este cambio de versión borra los valores con proxy guardados; confírmalo para continuar.",
     "value_invalid": "El valor no coincide con la definición del inicio de sesión.",

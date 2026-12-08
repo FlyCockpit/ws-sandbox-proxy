@@ -1,6 +1,8 @@
-# CLI logins
+# Tool sign-ins for sandboxes
 
-CLI logins let your sandboxes use command-line tools that you are signed in
+This is not how you log the wssp CLI in — for that see [the CLI guide](./cli.md#log-the-cli-in).
+
+Tool sign-ins let your sandboxes use command-line tools that you are signed in
 to (an AI coding CLI, a cloud CLI, a package registry) without signing in
 inside every sandbox. You sign a tool in once per token set, WS Sandbox Proxy keeps the
 result encrypted in a write-only vault, and the host installs it in the
@@ -78,7 +80,7 @@ When logins are available, `GET /v1/capabilities` lists the features
 
 ## Getting started
 
-1. **Add a definition** (dashboard **Settings › CLI logins**, or
+1. **Add a definition** (dashboard **Settings › Tool sign-ins**, or
    `POST /v1/credential-definitions`). Start from an
    [example](#example-definitions-user-owned) and check it against the CLI's
    current documentation.

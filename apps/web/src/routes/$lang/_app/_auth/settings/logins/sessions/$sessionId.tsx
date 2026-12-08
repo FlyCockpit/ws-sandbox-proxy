@@ -1,10 +1,13 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { LoginSessionPage } from "@/components/logins/login-session-page";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 export const Route = createFileRoute("/$lang/_app/_auth/settings/logins/sessions/$sessionId")({
   staticData: { pendingShape: "detail" },
-  component: LoginSessionRoute,
+  beforeLoad: ({ params, location }) => {
+    throw redirect({
+      to: "/$lang/settings/tool-sign-ins/sessions/$sessionId",
+      params: { lang: params.lang, sessionId: params.sessionId },
+      search: location.search,
+      hash: location.hash,
+      replace: true,
+    });
+  },
 });
-function LoginSessionRoute() {
-  const { lang, sessionId } = Route.useParams();
-  return <LoginSessionPage lang={lang} sessionId={sessionId} />;
-}

@@ -2,9 +2,56 @@ import { userLoginGrantSchema } from "@wssp/config/user-device-login";
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_USER_LOGIN_DRAFT,
+  draftFromRequest,
   draftMaxLiveSandboxes,
+  parseUserLoginRequested,
+  requestAsUserLoginRequest,
+  resolvedRequestedPoolIds,
   userLoginGrantFromDraft,
 } from "./user-login-grant";
+
+const requested = {
+  access: "write" as const,
+  pools: [
+    { ref: "build", pool: { id: "pool-1", slug: "build", label: "Build farm", ownerName: null } },
+    { ref: "gpu", pool: null },
+  ],
+  ownSandboxesOnly: true as const,
+  maxLiveSandboxes: 3,
+  expiresInDays: 90 as const,
+};
+
+describe("user login request defaults", () => {
+  it("keeps old CLI defaults and gives each draft its own pool selection", () => {
+    expect(draftFromRequest()).toEqual(DEFAULT_USER_LOGIN_DRAFT);
+    expect(draftFromRequest({})).toEqual(DEFAULT_USER_LOGIN_DRAFT);
+    expect(draftFromRequest().poolIds).not.toBe(draftFromRequest().poolIds);
+  });
+  it("preselects every request field and excludes unresolved pools", () => {
+    expect(userLoginGrantFromDraft(draftFromRequest(requested))).toEqual({
+      access: "write",
+      poolMode: "SELECTED",
+      poolIds: ["pool-1"],
+      ownSandboxesOnly: true,
+      maxLiveSandboxes: 3,
+      expiresInDays: 90,
+      name: "wssp login",
+    });
+    expect(resolvedRequestedPoolIds(requested)).toEqual(["pool-1"]);
+    expect(requestAsUserLoginRequest(requested)).toEqual({ ...requested, pools: ["build", "gpu"] });
+  });
+  it("never turns an entirely unresolved pool request into all pools", () => {
+    const draft = draftFromRequest({ pools: [{ ref: "gpu", pool: null }] });
+    expect(draft.poolMode).toBe("SELECTED");
+    expect(userLoginGrantFromDraft(draft)).toBeNull();
+  });
+  it("defensively parses the wire summary", () => {
+    expect(parseUserLoginRequested(requested)).toEqual(requested);
+    expect(parseUserLoginRequested(undefined)).toBeUndefined();
+    expect(parseUserLoginRequested({ access: "admin" })).toBeUndefined();
+    expect(parseUserLoginRequested({ pools: [{ ref: "gpu" }] })).toBeUndefined();
+  });
+});
 
 describe("userLoginGrantFromDraft", () => {
   it("maps the defaults to a read-only, all-pools, 30-day grant with no limit", () => {

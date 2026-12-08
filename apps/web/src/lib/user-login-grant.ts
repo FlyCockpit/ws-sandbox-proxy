@@ -1,9 +1,16 @@
 import {
+  isUserLoginPoolRef,
   USER_LOGIN_DEFAULT_EXPIRY_DAYS,
   USER_LOGIN_DEFAULT_NAME,
+  USER_LOGIN_MAX_LIVE_SANDBOXES,
+  USER_LOGIN_REQUEST_POOLS_MAX,
   type UserLoginGrant,
+  type UserLoginRequest,
   userLoginGrantSchema,
 } from "@wssp/config/user-device-login";
+
+import type { TFunction } from "i18next";
+import { z } from "zod";
 
 /**
  * The `wssp login` approval form's draft. Inputs keep their raw text (the
@@ -59,4 +66,80 @@ export function userLoginGrantFromDraft(draft: UserLoginDraft): UserLoginGrant |
     name: draft.name,
   });
   return parsed.success ? parsed.data : null;
+}
+
+/** Narrow wire summary, parsed defensively while the router rolls out `requested`. */
+const requestedSchema = z.object({
+  access: z.enum(["read", "write"]).optional(),
+  pools: z
+    .array(
+      z.object({
+        ref: z.string().refine(isUserLoginPoolRef),
+        pool: z
+          .object({
+            id: z.string(),
+            slug: z.string(),
+            label: z.string(),
+            ownerName: z.string().nullable(),
+          })
+          .nullable(),
+      }),
+    )
+    .max(USER_LOGIN_REQUEST_POOLS_MAX)
+    .optional(),
+  ownSandboxesOnly: z.literal(true).optional(),
+  maxLiveSandboxes: z.number().int().min(1).max(USER_LOGIN_MAX_LIVE_SANDBOXES).optional(),
+  expiresInDays: z.union([z.literal(1), z.literal(7), z.literal(30), z.literal(90)]).optional(),
+});
+export type UserLoginRequested = z.infer<typeof requestedSchema>;
+
+export function parseUserLoginRequested(value: unknown): UserLoginRequested | undefined {
+  const parsed = requestedSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
+}
+
+export function resolvedRequestedPoolIds(requested?: UserLoginRequested): string[] | null {
+  return requested?.pools
+    ? [...new Set(requested.pools.flatMap(({ pool }) => (pool ? [pool.id] : [])))]
+    : null;
+}
+
+export function requestAsUserLoginRequest(requested?: UserLoginRequested): UserLoginRequest {
+  return { ...requested, pools: requested?.pools?.map(({ ref }) => ref) };
+}
+
+export function draftFromRequest(requested?: UserLoginRequested): UserLoginDraft {
+  return {
+    ...DEFAULT_USER_LOGIN_DRAFT,
+    access: requested?.access ?? "read",
+    poolMode: requested?.pools ? "SELECTED" : "ALL_USABLE",
+    poolIds: resolvedRequestedPoolIds(requested) ?? [],
+    ownSandboxesOnly: requested?.ownSandboxesOnly ?? false,
+    maxLiveSandboxes:
+      requested?.maxLiveSandboxes === undefined ? "" : String(requested.maxLiveSandboxes),
+    expiresInDays: String(requested?.expiresInDays ?? USER_LOGIN_DEFAULT_EXPIRY_DAYS),
+  };
+}
+
+/** Shared by the live review and success card so every approved restriction is visible. */
+export function userLoginGrantSummary(
+  t: TFunction<"auth">,
+  draft: UserLoginDraft,
+  poolNames: ReadonlyMap<string, string> = new Map(),
+): string {
+  const pools = draft.poolIds.map((id) => poolNames.get(id) ?? id);
+  return [
+    t(`device.user.access.${draft.access}`),
+    draft.poolMode === "ALL_USABLE"
+      ? t("device.user.poolMode.ALL_USABLE")
+      : t("device.user.summaryPools", { pools: pools.join(", ") }),
+    draft.ownSandboxesOnly
+      ? t("device.user.ownSandboxesOnly")
+      : t("device.user.summaryAllSandboxes"),
+    draft.maxLiveSandboxes.trim()
+      ? t("device.user.requestLimit", { count: Number(draft.maxLiveSandboxes) })
+      : t("device.user.summaryNoLimit"),
+    t("device.user.summaryExpiry", { count: Number(draft.expiresInDays) }),
+    t("device.user.summaryName", { name: draft.name.trim() }),
+  ].join(" · ");
 }

@@ -3073,3 +3073,56 @@ fn template_build_wait_falls_back_to_the_existing_25_second_server_limit() {
     );
     assert_eq!(server.requests().len(), 3);
 }
+
+#[test]
+fn login_request_falls_back_on_old_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let secret = sdk_key('R');
+    let server = Server::new(move |i, request| match i {
+        0 => {
+            assert_eq!(
+                request.json()["scope"],
+                "user-login access:read pools:build,gpu own-only limit:3 expires:90"
+            );
+            reply(400, json!({"error":"invalid_scope"}))
+        }
+        1 => {
+            assert_eq!(request.json()["scope"], "user-login");
+            reply(200, issued(600, 1))
+        }
+        2 => reply(200, minted(&secret)),
+        3 => reply(200, selected_key_info()),
+        _ => panic!("unexpected request"),
+    });
+    let out = wssp(
+        tmp.path(),
+        &[
+            "login",
+            "--server",
+            &server.url,
+            "--access",
+            "read",
+            "--pools",
+            "build,gpu",
+            "--own-only",
+            "--limit",
+            "3",
+            "--expires",
+            "90",
+            "--json",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let lines: Vec<Value> = text(&out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        lines[0]["requested"],
+        "user-login access:read pools:build,gpu own-only limit:3 expires:90"
+    );
+    let warnings = lines[1]["warnings"].to_string();
+    assert!(warnings.contains("this server does not accept login requests"));
+    assert!(warnings.contains("granted write access; you asked for read"));
+    assert!(warnings.contains("could not verify the granted expiry against your request (--expires 90); check `expires:` below"));
+}

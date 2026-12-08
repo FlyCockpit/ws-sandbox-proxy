@@ -35,11 +35,11 @@
     },
     "ownedPool": "De tu propiedad",
     "credentialsUseDisclosure": "Esta credencial puede poner valores de inicio de sesión en sandboxes (credentials:use) y ejecutar comandos o leer archivos ahí. Quien la tenga puede leer esos valores. Otórgala solo a código al que confiarías los inicios de sesión mismos.",
-    "logins": "Inicios de sesión de CLI",
+    "logins": "Inicios de sesión de herramientas",
     "loginsHint": "Los inicios de sesión que esta credencial puede usar, leer o cambiar. Déjalo vacío para ninguno.",
     "loginsRequired": "Con credentials:use, elige al menos un inicio de sesión que esta credencial pueda usar.",
     "loginsFailed": "No se pudieron cargar tus inicios de sesión.",
-    "noLogins": "Todavía no tienes inicios de sesión de CLI.",
+    "noLogins": "Todavía no tienes inicios de sesión de herramientas.",
     "moreLogins": "Cargar más inicios de sesión",
     "ownSandboxesOnly": "Solo sandboxes propios",
     "ownSandboxesOnlyHint": "Solo sandboxes creados originalmente con esta credencial, incluidos comandos, archivos y operaciones. Esta opción no limita los comandos del host.",
@@ -56,7 +56,7 @@
       },
       "fullAccess": {
         "title": "Acceso completo",
-        "description": "Todo excepto el acceso al host, los shells de la CLI y la configuración de grupos: también plantillas, enlaces de vista previa, webhooks e inicios de sesión de CLI."
+        "description": "Todo excepto el acceso al host, los shells de la CLI y la configuración de grupos: también plantillas, enlaces de vista previa, webhooks e inicios de sesión de herramientas."
       },
       "custom": {
         "title": "Personalizado",
@@ -177,7 +177,7 @@
     "operations": "Operaciones",
     "pools": "Grupos",
     "webhooks": "Webhooks",
-    "credentials": "Inicios de sesión de CLI",
+    "credentials": "Inicios de sesión de herramientas",
     "connect": "Conexiones de la CLI",
     "setup": "Configuración (solo agentes)"
   },
@@ -256,12 +256,14 @@
       "write": "Administrar webhooks"
     },
     "credentials": {
-      "read": "Ver inicios de sesión de CLI",
-      "write": "Administrar inicios de sesión de CLI",
-      "use": "Usar inicios de sesión de CLI en sandboxes"
+      "read": "Ver inicios de sesión de herramientas",
+      "write": "Administrar inicios de sesión de herramientas",
+      "use": "Usar inicios de sesión de herramientas en sandboxes"
     },
     "setup": {
       "write": "Configurar grupos y plantillas"
     }
-  }
+  },
+  "cliHint": "Incluye sesiones de wssp CLI (con la etiqueta «Inicio de sesión de la CLI»). Adminístralas en",
+  "cliHintLink": "wssp CLI"
 }

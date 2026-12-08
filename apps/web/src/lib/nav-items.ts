@@ -47,7 +47,8 @@ type SettingsNavPath =
   | "/settings/sdk-keys"
   | "/settings/agent-tokens"
   | "/settings/webhooks"
-  | "/settings/logins"
+  | "/settings/tool-sign-ins"
+  | "/settings/cli"
   | "/settings/profile"
   | "/settings/security"
   | "/settings/images";
@@ -190,6 +191,7 @@ export function primarySectionFor(pathname: string): AppNavId | null {
 
 type SettingsHubItem = RouteNavItem & {
   id:
+    | "cli"
     | "agentTokens"
     | "hosts"
     | "pools"
@@ -242,6 +244,14 @@ export const settingsHubGroups: readonly SettingsHubGroup[] = [
     labelKey: "settings:hub.groups.developer",
     items: [
       {
+        id: "cli",
+        path: "/settings/cli",
+        labelKey: "settings:hub.items.cli.label",
+        descriptionKey: "settings:hub.items.cli.description",
+        icon: SquareTerminal,
+        exact: false,
+      },
+      {
         id: "sdkKeys",
         path: "/settings/sdk-keys",
         labelKey: "settings:hub.items.sdkKeys.label",
@@ -273,7 +283,7 @@ export const settingsHubGroups: readonly SettingsHubGroup[] = [
     items: [
       {
         id: "logins",
-        path: "/settings/logins",
+        path: "/settings/tool-sign-ins",
         labelKey: "settings:hub.items.logins.label",
         descriptionKey: "settings:hub.items.logins.description",
         icon: LogIn,

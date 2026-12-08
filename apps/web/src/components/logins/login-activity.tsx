@@ -76,7 +76,7 @@ export function OpenLoginSessions({ lang, login }: { lang: string; login: LoginI
           <li key={item.id} className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
             <Badge variant="outline">{t(`logins:session.state.${item.state}`)}</Badge>
             <Link
-              to="/$lang/settings/logins/sessions/$sessionId"
+              to="/$lang/settings/tool-sign-ins/sessions/$sessionId"
               params={{ lang, sessionId: item.id }}
               className="inline-flex min-h-11 items-center underline underline-offset-4"
             >

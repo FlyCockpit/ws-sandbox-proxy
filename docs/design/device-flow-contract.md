@@ -65,7 +65,18 @@ Device codes are created at `POST /api/auth/device/code` (Better Auth, snake_cas
 
 ## User login exchange (`userLogins.exchangeDeviceCode`)
 
-`wssp login` asks for the device scope `user-login` and redeems it at
+`wssp login` sends `user-login`, followed by optional space-separated tokens in
+order: `access:read|write`, `pools:<ref>[,<ref>…]`, `own-only`, `limit:<n>`,
+`expires:<days>`. Pool refs are distinct IDs or slugs matching
+`[A-Za-z0-9][A-Za-z0-9_-]{0,190}`, at most 50; the limit is 1–1000 and
+the expiry is 1, 7, 30, or 90 days. For example:
+`user-login access:write pools:build,gpu own-only limit:3 expires:90`.
+The approval page pre-selects these requests. Narrowing is allowed; widening
+requires explicit confirmation in the approval request. An older server that
+returns HTTP 400 `invalid_scope` for an extended scope can be retried once
+with `user-login` alone, informing the user to choose access on the page.
+
+The CLI redeems the code at
 `POST /rpc/userLogins/exchangeDeviceCode` with `{ "json": { "deviceCode": string } }`
 (same headers, same per-IP budget). Polling, `authorization_pending`,
 `slow_down`, `expired_token`, `access_denied`, 404 consume-on-success and the

@@ -9,8 +9,10 @@ import { admin } from "better-auth/plugins";
  * approval page can show what approving authorizes:
  * - `host-slug:<slug>` (`wssp host enroll`): the host exchange mints a device
  *   credential for that slug only;
- * - `user-login` (`wssp login`): the approver chooses the `/v1` key's grant on
- *   the approval page and the user-login exchange mints exactly that.
+ * - `user-login [access:read|write] [pools:<refs>] [own-only] [limit:<n>]
+ *   [expires:1|7|30|90]` (`wssp login`): pre-selects the CLI's request on the
+ *   approval page; the approver chooses the `/v1` grant, confirms any widening,
+ *   and the user-login exchange mints exactly the approved grant.
  */
 export function requireDeviceLoginScope(clientId: string, scope: string | undefined): void {
   if (clientId.length > 64 || clientId !== "wssp") {
@@ -23,7 +25,7 @@ export function requireDeviceLoginScope(clientId: string, scope: string | undefi
   throw new APIError("BAD_REQUEST", {
     error: "invalid_scope",
     error_description:
-      "Device authorization must name `user-login` or one host slug as `host-slug:<slug>`; upgrade wssp.",
+      "Device authorization must name `user-login` (optionally with request tokens) or one host slug as `host-slug:<slug>`; upgrade wssp.",
   });
 }
 

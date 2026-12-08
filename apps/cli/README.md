@@ -18,7 +18,7 @@ As a user, log in once and work with your sandboxes over the `/v1` API
 ([CLI guide](../../docs/guide/cli.md)):
 
 ```sh
-wssp login --server https://api.example.com   # device flow; the browser chooses the key's access
+wssp login --server https://api.example.com --access write   # request write access in the device flow
 wssp whoami                      # the saved login and what its key may do
 wssp sandbox create --template ubuntu --pool <pool-id> --wait
 wssp sandbox list
@@ -81,6 +81,13 @@ advertise egress enforcement it does not perform; with
 `WSSP_FAKE_FAIL_CREATE_FILE=<path>`, new creates fail while that file exists.
 Both are for local stacks only, and `host run` refuses to start Incus with
 either set.
+`wssp login` accepts `--access read|write`, `--pools a,b` (up to 50
+pool IDs or slugs), `--own-only`, `--limit N` (1–1000), and `--expires`
+(1, 7, 30, or 90 days). The approval page pre-selects the request; the
+approver may narrow it and must explicitly confirm a wider grant. Manage or
+revoke CLI logins under **Settings → wssp CLI**. These logins are separate
+from [tool sign-ins for sandboxes](../../docs/guide/cli-logins.md).
+
 Device login prints a verification URI and code; it never opens a browser or
 reads stdin. `--slug` is always required, even after `host config set-slug`. The server
 must be explicit or set with `host config set-server`. HTTPS/WSS is required except

@@ -213,7 +213,7 @@
     "SHAREABLE": "Compartible"
   },
   "picker": {
-    "heading": "Inicios de sesión de CLI",
+    "heading": "Inicios de sesión de herramientas",
     "hint": "Instala hasta 8 inicios de sesión en el sandbox nuevo. Las cuentas e instancias elegidas aplican solo a esta creación.",
     "login": "Inicio de sesión",
     "chooseLogin": "Elige un inicio de sesión",
@@ -245,12 +245,12 @@
     "schemaVersionUnsupported": "Este schemaVersion no es compatible.",
     "definitionCorrupt": "La definición guardada ya no coincide con su resumen. Cambia el inicio de sesión a una versión nueva.",
     "limit": "Se alcanzó un límite de inicios de sesión.",
-    "unavailable": "Los inicios de sesión de CLI no están disponibles en este servidor por ahora.",
+    "unavailable": "Los inicios de sesión de herramientas no están disponibles en este servidor por ahora.",
     "rateLimited": "Demasiados cambios en poco tiempo. Espera un momento y vuelve a intentarlo.",
     "forbidden": "Este cambio requiere un inicio de sesión vigente del propietario de la cuenta. Vuelve a iniciar sesión e inténtalo de nuevo.",
     "generic": "Algo salió mal. Inténtalo de nuevo."
   },
-  "readOnly": "Los inicios de sesión de CLI están desactivados en este servidor. Puedes revisar y eliminar inicios de sesión, pero no crearlos ni cambiarlos.",
+  "readOnly": "Los inicios de sesión de herramientas están desactivados en este servidor. Puedes revisar y eliminar inicios de sesión, pero no crearlos ni cambiarlos.",
   "rejected": {
     "heading": "Capturas rechazadas",
     "description": "Las capturas de tokens que no pasaron las comprobaciones se conservan cifradas en el host hasta que las descartes.",
@@ -388,10 +388,10 @@
     "foreignConfirm": "Permitir",
     "saved": "Configuración guardada."
   },
-  "title": "Inicios de sesión de CLI",
+  "title": "Inicios de sesión de herramientas",
   "unavailable": {
-    "title": "Los inicios de sesión de CLI no están disponibles",
-    "description": "Este servidor no ha habilitado los inicios de sesión de CLI. Pide al operador que los habilite."
+    "title": "Los inicios de sesión de herramientas no están disponibles",
+    "description": "Este servidor no ha habilitado los inicios de sesión de herramientas. Pide al operador que los habilite."
   },
   "upload": {
     "action": "Subir",
@@ -412,5 +412,8 @@
   "warning": {
     "shareRotation": "Este inicio de sesión es compartible y su definición indica que los tokens pueden rotar. Los sandboxes que comparten una instancia pueden cerrarse la sesión entre sí; es mejor usar instancias separadas.",
     "foreign": "Los hosts que no son tuyos recibirán los valores de este inicio de sesión, y sus operadores podrían leerlos. Permítelo solo para hosts cuyos operadores sean de tu confianza."
-  }
+  },
+  "subtitle": "Inicios de sesión para herramientas como Claude Code, Codex o gh que usan tus sandboxes. Para iniciar sesión en wssp CLI, consulta",
+  "cliLink": "wssp CLI",
+  "pageTitle": "Inicios de sesión de herramientas para sandboxes"
 }

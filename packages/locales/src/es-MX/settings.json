@@ -23,7 +23,7 @@
     "groups": {
       "infrastructure": "Infraestructura",
       "developer": "Desarrollo",
-      "logins": "Inicios de sesión de CLI",
+      "logins": "Inicios de sesión de herramientas",
       "account": "Cuenta"
     },
     "items": {
@@ -44,7 +44,7 @@
         "description": "Llamadas firmadas cuando cambia el estado de sandboxes y operaciones."
       },
       "logins": {
-        "label": "Inicios de sesión de CLI",
+        "label": "Inicios de sesión de herramientas",
         "description": "Inicios de sesión de herramientas que tus sandboxes pueden usar, guardados solo para escritura."
       },
       "profile": {
@@ -62,6 +62,10 @@
       "agentTokens": {
         "label": "Tokens de agentes",
         "description": "Tokens de agentes y aplicaciones MCP conectadas"
+      },
+      "cli": {
+        "label": "wssp CLI",
+        "description": "Instala wssp CLI, inicia sesión y revoca sus sesiones."
       }
     }
   },
@@ -123,7 +127,7 @@
     "currentPasswordLabel": "Contraseña actual",
     "newPasswordLabel": "Nueva contraseña",
     "confirmPasswordLabel": "Confirma la nueva contraseña",
-    "passwordSessionRevocation": "Después de cambiar tu contraseña, se cerrará la sesión en todos los demás dispositivos. Se revocarán los accesos de la CLI, las claves de API, los tokens de acceso personal y el acceso de los clientes MCP. Vuelve a iniciar sesión en la CLI y configura tus integraciones con credenciales nuevas. La sesión de este dispositivo seguirá abierta.",
+    "passwordSessionRevocation": "Después de cambiar tu contraseña, se cerrará la sesión en todos los demás dispositivos. Se revocarán las sesiones de wssp CLI, las claves de API, los tokens de acceso personal y el acceso de los clientes MCP. Vuelve a iniciar sesión en la CLI y configura tus integraciones con credenciales nuevas. La sesión de este dispositivo seguirá abierta.",
     "changePassword": "Cambiar contraseña",
     "changingPassword": "Cambiando contraseña…",
     "passwordChangedSuccess": "Contraseña cambiada. Los otros dispositivos han cerrado sesión.",
@@ -135,5 +139,19 @@
     "passwordReused": "Elige una contraseña distinta de la temporal.",
     "passwordChangeError": "No se pudo cambiar tu contraseña. Intenta de nuevo."
   },
-  "title": "Configuración"
+  "title": "Configuración",
+  "cli": {
+    "title": "wssp CLI",
+    "intro": "Usa la línea de comandos de wssp en tu computadora: instálala, inicia sesión y revoca las sesiones que ya no uses.",
+    "install": "1. Instala",
+    "login": "2. Inicia sesión",
+    "guidance": "¿Solo necesitas lectura? Usa --access read. También puedes limitar grupos (--pools), sandboxes (--own-only, --limit) y vigencia (--expires). La página de aprobación muestra exactamente lo que pide la CLI.",
+    "sessions": "3. Tus sesiones de CLI",
+    "empty": "Aún no hay sesiones de CLI. Ejecuta el comando anterior para iniciar sesión.",
+    "access": "Acceso",
+    "read": "Lectura",
+    "write": "Escritura",
+    "pools": "Grupos",
+    "allPools": "Todos los grupos disponibles"
+  }
 }

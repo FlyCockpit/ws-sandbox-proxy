@@ -1,11 +1,11 @@
 {
-  "title": "CLI logins",
+  "title": "Tool sign-ins",
   "description": "Log in to a CLI once per token set; WS Sandbox Proxy keeps each value encrypted and write-only, and installs it in the sandboxes you attach it to.",
   "unavailable": {
-    "title": "CLI logins are not available",
-    "description": "This server has not enabled CLI logins. Ask the operator to enable them."
+    "title": "Tool sign-ins are not available",
+    "description": "This server has not enabled Tool sign-ins. Ask the operator to enable them."
   },
-  "readOnly": "CLI logins are switched off on this server. You can review and delete logins, but not create or change them.",
+  "readOnly": "Tool sign-ins are switched off on this server. You can review and delete logins, but not create or change them.",
   "empty": {
     "title": "No logins yet",
     "description": "Add a definition below, then create a login from it."
@@ -223,13 +223,13 @@
     "schemaVersionUnsupported": "This schemaVersion is not supported.",
     "definitionCorrupt": "The stored definition no longer matches its digest. Re-pin the login to a fresh version.",
     "limit": "A login limit was reached.",
-    "unavailable": "CLI logins are not available on this server right now.",
+    "unavailable": "Tool sign-ins are not available on this server right now.",
     "rateLimited": "Too many changes in a short time. Wait a moment and try again.",
     "forbidden": "This change needs a current sign-in by the account owner. Sign in again and retry.",
     "generic": "Something went wrong. Try again."
   },
   "picker": {
-    "heading": "CLI logins",
+    "heading": "Tool sign-ins",
     "hint": "Install up to 8 logins in the new sandbox. Account and instance choices apply to this create only.",
     "login": "Login",
     "chooseLogin": "Choose a login",
@@ -412,5 +412,8 @@
       "bundle_redelivered": "Login sent again after a host reconnect",
       "bundle_redelivery_refused": "Repeated login request refused"
     }
-  }
+  },
+  "subtitle": "Sign-ins for tools like Claude Code, Codex or gh that your sandboxes use. To log the wssp CLI in, see",
+  "cliLink": "wssp CLI",
+  "pageTitle": "Tool sign-ins for sandboxes"
 }

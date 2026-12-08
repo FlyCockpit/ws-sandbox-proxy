@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import userEvent from "@testing-library/user-event";
 import en from "@wssp/locales/src/en-US/auth.json";
 import enCommon from "@wssp/locales/src/en-US/common.json";
 import { createInstance } from "i18next";
@@ -223,7 +224,10 @@ async function run() {
         </I18nextProvider>,
       );
     const button = (text: string) =>
-      [...container.querySelectorAll("button")].find((element) => element.textContent === text);
+      [...container.querySelectorAll("button")].find(
+        (element) =>
+          element.textContent === text || (text === en.device.approve && element.type === "submit"),
+      );
     render("FIRSTAAA");
     await until(() => button(en.device.approve)?.disabled === false);
     const deny = mode === "reentry-denied" || mode === "late-deny";
@@ -378,7 +382,10 @@ async function run() {
       </I18nextProvider>,
     );
     const button = (text: string) =>
-      [...container.querySelectorAll("button")].find((element) => element.textContent === text);
+      [...container.querySelectorAll("button")].find(
+        (element) =>
+          element.textContent === text || (text === en.device.approve && element.type === "submit"),
+      );
     const form = () => container.querySelector('input[name="name"]');
     await until(() => button(en.device.approve)?.disabled === false);
     // A failed pool refetch keeps the loaded pools selectable, with a retry.
@@ -456,7 +463,10 @@ async function run() {
       </I18nextProvider>,
     );
     const button = (text: string) =>
-      [...container.querySelectorAll("button")].find((element) => element.textContent === text);
+      [...container.querySelectorAll("button")].find(
+        (element) =>
+          element.textContent === text || (text === en.device.approve && element.type === "submit"),
+      );
     const labelled = (text: string) =>
       [...container.querySelectorAll("label")].find((label) => label.textContent?.includes(text));
     const setInput = (input: HTMLInputElement, value: string) => {
@@ -590,6 +600,192 @@ async function run() {
         assert(client.getQueryState(["sdk-keys"])?.isInvalidated, "approval invalidates SDK keys");
       }
     }
+    root.unmount();
+    client.clear();
+    container.remove();
+    output.push(mode);
+  }
+  for (const mode of [
+    "user-requested",
+    "user-widen",
+    "user-narrow",
+    "user-enter",
+    "user-refocus",
+  ] as const) {
+    if (Reflect.get(globalThis, "deviceTestMode") !== mode) continue;
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const requested =
+      mode === "user-requested"
+        ? {
+            access: "write",
+            pools: [
+              {
+                ref: "build",
+                pool: { id: "pool-1", slug: "build", label: "Build farm", ownerName: null },
+              },
+              { ref: "gpu", pool: null },
+            ],
+            ownSandboxesOnly: true,
+            maxLiveSandboxes: 3,
+            expiresInDays: 90,
+          }
+        : mode === "user-widen"
+          ? { access: "read" }
+          : mode === "user-narrow"
+            ? { access: "write" }
+            : undefined;
+    Reflect.set(globalThis, "deviceTestSummary", {
+      kind: "user",
+      requestId: "request-row-u",
+      status: "pending",
+      requested,
+    });
+    Reflect.set(globalThis, "deviceTestQueries", 0);
+    Reflect.set(globalThis, "deviceTestPoolQueries", 0);
+    Reflect.set(globalThis, "deviceTestPools", [
+      { id: "pool-1", slug: "build", label: "Build farm" },
+    ]);
+    const requests: Record<string, unknown>[] = [];
+    globalThis.fetch = async (_url, options) => {
+      requests.push(JSON.parse(String(options?.body ?? "{}")));
+      return Response.json({ success: true, deviceRequestId: "request-row-u" });
+    };
+    root.render(
+      <I18nextProvider i18n={i18n}>
+        <QueryClientProvider client={client}>
+          <DevicePage lang="en-US" ownerId="owner-1" userCode="USERCODE" />
+        </QueryClientProvider>
+      </I18nextProvider>,
+    );
+    const approve = () => container.querySelector<HTMLButtonElement>('button[type="submit"]');
+    const access = (value: string) =>
+      container.querySelector<HTMLElement>(`[data-access-option="${value}"] [role="radio"]`);
+    await until(() => approve()?.disabled === false);
+    if (mode === "user-requested") {
+      await until(() => !!container.querySelector('[data-pool-id="pool-1"]'));
+      assert(
+        access("write")?.getAttribute("aria-checked") === "true",
+        "requested write is preselected",
+      );
+      assert(
+        container
+          .querySelector('[data-pool-id="pool-1"] [role="checkbox"]')
+          ?.getAttribute("aria-checked") === "true",
+        "requested pool is preselected",
+      );
+      const notes = [...container.querySelectorAll('[role="note"]')]
+        .map((note) => note.textContent)
+        .join(" ");
+      assert(notes.includes(en.device.user.requestTitle), "asked-for note");
+      for (const text of [
+        "Read and write access",
+        "Build farm (build)",
+        "gpu",
+        "At most 3 live sandboxes",
+        "Expires after 90 days",
+      ])
+        assert(notes.includes(text), `request note includes ${text}`);
+      assert(
+        notes.includes("which you can't use or which is ambiguous; it won't be included."),
+        "unresolved pool warning",
+      );
+      assert(
+        approve()?.textContent === en.device.user.approveAccess.write,
+        "approve label names write",
+      );
+    } else if (mode === "user-narrow") {
+      access("read")?.click();
+      await until(() => access("read")?.getAttribute("aria-checked") === "true");
+    } else {
+      access("write")?.click();
+      await until(() => access("write")?.getAttribute("aria-checked") === "true");
+    }
+    if (mode === "user-widen") {
+      approve()?.click();
+      await until(
+        () => container.textContent?.includes(en.device.user.confirmWidenRequired) ?? false,
+      );
+      assert(requests.length === 1, "widening without confirmation sends nothing");
+      const confirm = container.querySelector<HTMLElement>(
+        '[role="checkbox"][aria-required="true"]',
+      );
+      assert(document.activeElement === confirm, "confirmation error focuses checkbox");
+      confirm?.click();
+      await tick();
+    }
+    if (mode === "user-enter") {
+      const user = userEvent.setup();
+      const name = container.querySelector<HTMLInputElement>('input[name="name"]');
+      assert(name, "name input");
+      await user.clear(name);
+      await user.type(name, "laptop{Enter}");
+      await tick();
+      assert(requests.length === 1, "Enter in Name must never approve");
+      const limit = container.querySelector<HTMLInputElement>('input[name="maxLiveSandboxes"]');
+      assert(limit, "limit input");
+      await user.type(limit, "3{Enter}");
+      await tick();
+      assert(requests.length === 1, "Enter in limit must never approve");
+    }
+    if (mode === "user-refocus") {
+      const initialQueries = Reflect.get(globalThis, "deviceTestQueries");
+      Reflect.set(globalThis, "deviceTestSummaryError", { code: "NOT_FOUND", status: 404 });
+      window.dispatchEvent(new Event("blur"));
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("offline"));
+      await tick();
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("online"));
+      await tick();
+      await tick();
+      assert(
+        Reflect.get(globalThis, "deviceTestQueries") === initialQueries,
+        "returning to browser never refetches request summary",
+      );
+      assert(requests.length === 1, "reconnect never reclaims request");
+      assert(
+        access("write")?.getAttribute("aria-checked") === "true",
+        "refocus preserves write selection",
+      );
+      Reflect.set(globalThis, "deviceTestSummaryError", undefined);
+    }
+    approve()?.click();
+    await until(() => requests.length === 2);
+    const expected = {
+      access: mode === "user-narrow" ? "read" : "write",
+      poolMode: mode === "user-requested" ? "SELECTED" : "ALL_USABLE",
+      poolIds: mode === "user-requested" ? ["pool-1"] : [],
+      ownSandboxesOnly: mode === "user-requested",
+      maxLiveSandboxes: mode === "user-requested" || mode === "user-enter" ? 3 : null,
+      expiresInDays: mode === "user-requested" ? 90 : 30,
+      name: mode === "user-enter" ? "laptop" : "wssp login",
+    };
+    assert(
+      JSON.stringify(requests[1]) ===
+        JSON.stringify({
+          userCode: "USERCODE",
+          grant: expected,
+          ...(mode === "user-widen" ? { confirmWiden: true } : {}),
+        }),
+      `exact approved body: ${JSON.stringify(requests[1])}`,
+    );
+    await until(() => !!container.querySelector("[data-approved-grant]"));
+    const echoed = container.querySelector("[data-approved-grant]")?.textContent ?? "";
+    for (const text of [
+      mode === "user-narrow" ? en.device.user.access.read : en.device.user.access.write,
+      expected.name,
+      String(expected.expiresInDays),
+    ])
+      assert(echoed.includes(text), `success echoes ${text}`);
+    if (mode === "user-requested")
+      for (const text of ["build", "Only sandboxes this login creates", "At most 3 live sandboxes"])
+        assert(echoed.includes(text), `success echoes ${text}`);
     root.unmount();
     client.clear();
     container.remove();

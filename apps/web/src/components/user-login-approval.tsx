@@ -5,6 +5,7 @@ import {
   USER_LOGIN_MAX_LIVE_SANDBOXES,
   USER_LOGIN_POOL_IDS_MAX,
   type UserLoginGrant,
+  userLoginGrantWidening,
 } from "@wssp/config/user-device-login";
 import { Button } from "@wssp/ui/components/button";
 import { Checkbox } from "@wssp/ui/components/checkbox";
@@ -15,7 +16,7 @@ import { Skeleton } from "@wssp/ui/components/skeleton";
 import { FieldError, TextField } from "@wssp/ui/components/text-field";
 import type { TFunction } from "i18next";
 import { TriangleAlert } from "lucide-react";
-import { useId } from "react";
+import { useId, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { z } from "zod";
 import { FormSelect } from "@/components/form-select";
@@ -23,10 +24,14 @@ import { InlineRetry } from "@/components/inline-retry";
 import { LoadMore } from "@/components/load-more";
 import { ResourceIdentity } from "@/components/resource-identity";
 import {
-  DEFAULT_USER_LOGIN_DRAFT,
+  draftFromRequest,
   draftMaxLiveSandboxes,
+  requestAsUserLoginRequest,
+  resolvedRequestedPoolIds,
   type UserLoginDraft,
+  type UserLoginRequested,
   userLoginGrantFromDraft,
+  userLoginGrantSummary,
 } from "@/lib/user-login-grant";
 import { orpc } from "@/utils/orpc";
 
@@ -87,15 +92,17 @@ export type UserLoginApprovalProps = {
   denying: boolean;
   refusal?: string | null;
   /** Called with a grant that parses with `userLoginGrantSchema`. */
-  onApprove: (grant: UserLoginGrant) => void;
+  onApprove: (grant: UserLoginGrant, confirmWiden: true | undefined, summary: string) => void;
+  requested?: UserLoginRequested;
   onDeny: () => void;
 };
 
 /**
  * `wssp login` (user login) approval: the approver alone chooses what the
- * minted `/v1` key may do. Nothing the CLI sent is shown or preselected.
+ * minted `/v1` key may do, starting from the CLI request.
  */
 export function UserLoginApproval({
+  requested,
   actionsEnabled,
   approving,
   denying,
@@ -107,26 +114,61 @@ export function UserLoginApproval({
   const expiryId = useId();
   const accessLabelId = useId();
   const poolModeLabelId = useId();
+  const [confirmedGrant, setConfirmedGrant] = useState<string | null>(null);
+  const [confirmError, setConfirmError] = useState(false);
+  const confirmRef = useRef<HTMLButtonElement>(null);
+  const confirmErrorId = useId();
+  const requestedPoolIds = resolvedRequestedPoolIds(requested);
+  const request = requestAsUserLoginRequest(requested);
   const form = useForm({
-    defaultValues: DEFAULT_USER_LOGIN_DRAFT,
+    defaultValues: draftFromRequest(requested),
     validators: { onSubmit: draftSchema(t) },
     onSubmit: ({ value }) => {
       const grant = userLoginGrantFromDraft(value);
-      if (grant) onApprove(grant);
+      if (!grant) return;
+      const wider = userLoginGrantWidening(request, grant, requestedPoolIds);
+      if (wider.length && confirmedGrant !== JSON.stringify(grant)) {
+        setConfirmError(true);
+        confirmRef.current?.focus();
+        return;
+      }
+      setConfirmError(false);
+      onApprove(grant, wider.length ? true : undefined, userLoginGrantSummary(t, value, poolNames));
     },
   });
-  const poolMode = useStore(form.store, (state) => state.values.poolMode);
+  const draft = useStore(form.store, (state) => state.values);
+  const { poolMode } = draft;
+  const pools = useUsablePools(poolMode === "SELECTED");
+  const poolNames = new Map<string, string>();
+  for (const { pool } of requested?.pools ?? []) {
+    if (pool) poolNames.set(pool.id, `${pool.label} (${pool.slug})`);
+  }
+  for (const pool of pools.data?.pages.flatMap((page) => page.items) ?? []) {
+    poolNames.set(pool.id, `${pool.label} (${pool.slug})`);
+  }
+  const grant = userLoginGrantFromDraft(draft);
+  const widened = grant ? userLoginGrantWidening(request, grant, requestedPoolIds) : [];
+  const confirmed = grant !== null && confirmedGrant === JSON.stringify(grant);
 
   return (
     <form
       noValidate
       className="flex min-w-0 flex-col gap-5"
+      onKeyDown={(event) => {
+        if (
+          event.key === "Enter" &&
+          event.target instanceof HTMLInputElement &&
+          !["checkbox", "radio", "submit", "button"].includes(event.target.type)
+        )
+          event.preventDefault();
+      }}
       onSubmit={(event) => {
         event.preventDefault();
         event.stopPropagation();
         if (actionsEnabled) void form.handleSubmit();
       }}
     >
+      <RequestedLoginNote requested={requested} />
       <div
         role="note"
         data-user-login-warning=""
@@ -166,6 +208,7 @@ export function UserLoginApproval({
               {t("device.user.accessLabel")}
             </p>
             <RadioGroup
+              className="gap-2"
               aria-labelledby={accessLabelId}
               name="access"
               value={field.state.value}
@@ -175,11 +218,18 @@ export function UserLoginApproval({
                 <label
                   key={option}
                   data-access-option={option}
-                  className="flex min-h-11 items-start gap-3 py-1 text-sm"
+                  className="flex min-h-11 cursor-pointer items-start gap-3 rounded-md border p-3 text-sm has-[[data-checked]]:border-primary has-[[data-checked]]:bg-primary/10"
                 >
                   <RadioGroupItem value={option} className="mt-1" />
                   <span className="min-w-0">
-                    <span className="block">{t(`device.user.access.${option}`)}</span>
+                    <span className="block">
+                      {t(`device.user.access.${option}`)}{" "}
+                      {requested?.access === option ? (
+                        <span className="rounded border px-1 text-xs">
+                          {t("device.user.requestedBadge")}
+                        </span>
+                      ) : null}
+                    </span>
                     <span className="block text-xs text-muted-foreground">
                       <Trans
                         t={t}
@@ -203,15 +253,26 @@ export function UserLoginApproval({
               {t("device.user.poolsLabel")}
             </p>
             <RadioGroup
+              className="gap-2"
               aria-labelledby={poolModeLabelId}
               name="poolMode"
               value={field.state.value}
               onValueChange={(value: UserLoginDraft["poolMode"]) => field.handleChange(value)}
             >
               {POOL_MODES.map((option) => (
-                <label key={option} className="flex min-h-11 items-center gap-3 text-sm">
+                <label
+                  key={option}
+                  className="flex min-h-11 cursor-pointer items-center gap-3 rounded-md border p-3 text-sm has-[[data-checked]]:border-primary has-[[data-checked]]:bg-primary/10"
+                >
                   <RadioGroupItem value={option} />
-                  <span className="min-w-0">{t(`device.user.poolMode.${option}`)}</span>
+                  <span className="min-w-0">
+                    {t(`device.user.poolMode.${option}`)}{" "}
+                    {requested?.pools && option === "SELECTED" ? (
+                      <span className="rounded border px-1 text-xs">
+                        {t("device.user.requestedBadge")}
+                      </span>
+                    ) : null}
+                  </span>
                 </label>
               ))}
             </RadioGroup>
@@ -223,6 +284,7 @@ export function UserLoginApproval({
         <form.Field name="poolIds">
           {(field) => (
             <UserLoginPoolPicker
+              pools={pools}
               selected={field.state.value}
               onChange={field.handleChange}
               errors={field.state.meta.errors}
@@ -282,6 +344,38 @@ export function UserLoginApproval({
         )}
       </form.Field>
 
+      <p aria-live="polite" className="break-words text-sm" data-grant-summary="">
+        {t("device.user.willApprove", { summary: userLoginGrantSummary(t, draft, poolNames) })}
+      </p>
+      {widened.length > 0 ? (
+        <div className="space-y-2 rounded-md border border-destructive p-3 text-sm">
+          <p>{t("device.user.widenWarning")}</p>
+          <ul className="list-inside list-disc">
+            {widened.map((item) => (
+              <li key={item}>{t(`device.user.widening.${item}`)}</li>
+            ))}
+          </ul>
+          <label className="flex min-h-11 cursor-pointer items-center gap-3">
+            <Checkbox
+              ref={confirmRef}
+              checked={confirmed}
+              aria-required="true"
+              aria-invalid={confirmError && !confirmed}
+              aria-describedby={confirmError && !confirmed ? confirmErrorId : undefined}
+              onCheckedChange={(checked) => {
+                setConfirmedGrant(checked && grant ? JSON.stringify(grant) : null);
+                setConfirmError(false);
+              }}
+            />
+            <span>{t("device.user.confirmWiden")}</span>
+          </label>
+          {confirmError && !confirmed ? (
+            <p id={confirmErrorId} role="alert" className="text-destructive">
+              {t("device.user.confirmWidenRequired")}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
       {refusal ? (
         <p role="alert" aria-live="assertive" className="text-sm text-destructive">
           {refusal}
@@ -289,7 +383,7 @@ export function UserLoginApproval({
       ) : null}
       <div className="flex flex-wrap gap-2">
         <Button type="submit" className="min-h-[44px]" disabled={!actionsEnabled}>
-          {approving ? t("device.approving") : t("device.approve")}
+          {approving ? t("device.approving") : t(`device.user.approveAccess.${draft.access}`)}
         </Button>
         <Button
           type="button"
@@ -305,26 +399,32 @@ export function UserLoginApproval({
   );
 }
 
+function useUsablePools(enabled: boolean) {
+  return useInfiniteQuery({
+    ...orpc.sandboxPools.listUsable.infiniteOptions({
+      input: (cursor: string | undefined) => ({ limit: POOL_PAGE_LIMIT, cursor }),
+      initialPageParam: undefined as string | undefined,
+      getNextPageParam: (page: { nextCursor: string | null }) => page.nextCursor ?? undefined,
+    }),
+    enabled,
+    meta: { skipGlobalErrorToast: true },
+  });
+}
+
 /** Usable pools, loaded only once "Only selected pools" is chosen. */
 function UserLoginPoolPicker({
+  pools,
   selected,
   onChange,
   errors,
 }: {
+  pools: ReturnType<typeof useUsablePools>;
   selected: readonly string[];
   onChange: (value: string[]) => void;
   errors: readonly unknown[];
 }) {
   const { t } = useTranslation("auth");
   const errorId = useId();
-  const pools = useInfiniteQuery({
-    ...orpc.sandboxPools.listUsable.infiniteOptions({
-      input: (cursor: string | undefined) => ({ limit: POOL_PAGE_LIMIT, cursor }),
-      initialPageParam: undefined as string | undefined,
-      getNextPageParam: (page: { nextCursor: string | null }) => page.nextCursor ?? undefined,
-    }),
-    meta: { skipGlobalErrorToast: true },
-  });
   const items = pools.data?.pages.flatMap((page) => page.items) ?? [];
   const toggle = (id: string, on: boolean) =>
     onChange(
@@ -403,5 +503,59 @@ function UserLoginPoolPicker({
       />
       <FieldError id={errorId} errors={errors} />
     </fieldset>
+  );
+}
+
+function RequestedLoginNote({ requested }: { requested?: UserLoginRequested }) {
+  const { t } = useTranslation("auth");
+  const specific = requested && Object.values(requested).some((value) => value !== undefined);
+  const items = requested
+    ? [
+        requested.access ? t(`device.user.requestAccess.${requested.access}`) : null,
+        requested.pools
+          ? t("device.user.summaryPools", {
+              pools: requested.pools
+                .map(({ ref, pool }) => (pool ? `${pool.label} (${pool.slug})` : ref))
+                .join(", "),
+            })
+          : null,
+        requested.ownSandboxesOnly ? t("device.user.ownSandboxesOnly") : null,
+        requested.maxLiveSandboxes !== undefined
+          ? t("device.user.requestLimit", { count: requested.maxLiveSandboxes })
+          : null,
+        requested.expiresInDays !== undefined
+          ? t("device.user.requestExpiry", { count: requested.expiresInDays })
+          : null,
+      ].filter((item) => item !== null)
+    : [];
+  return (
+    <div role="note" className="space-y-2 rounded-md border bg-muted/40 p-3 text-sm">
+      {specific ? (
+        <>
+          <p className="font-medium">{t("device.user.requestTitle")}</p>
+          <ul className="list-inside list-disc">
+            {items.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        </>
+      ) : (
+        <p>
+          <Trans t={t} i18nKey="device.user.noRequest" components={{ code: <code /> }} />
+        </p>
+      )}
+      {requested?.pools
+        ?.filter(({ pool }) => pool === null)
+        .map(({ ref }) => (
+          <p key={ref} className="text-destructive">
+            <Trans
+              t={t}
+              i18nKey="device.user.unresolvedPool"
+              values={{ ref }}
+              components={{ code: <code /> }}
+            />
+          </p>
+        ))}
+    </div>
   );
 }

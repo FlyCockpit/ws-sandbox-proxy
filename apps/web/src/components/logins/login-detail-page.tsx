@@ -80,7 +80,7 @@ export function LoginDetailPage({ lang, loginId }: { lang: string; loginId: stri
   return (
     <div className="flex min-w-0 flex-col gap-6">
       <Link
-        to="/$lang/settings/logins"
+        to="/$lang/settings/tool-sign-ins"
         params={{ lang }}
         className="inline-flex min-h-11 items-center gap-2 text-sm underline underline-offset-4"
       >
@@ -222,7 +222,7 @@ function LoginBody({
             toast.success(t("logins:delete.done"));
             invalidateLogins(queryClient);
             setDeleting(false);
-            void navigate({ to: "/$lang/settings/logins", params: { lang } });
+            void navigate({ to: "/$lang/settings/tool-sign-ins", params: { lang } });
           } catch (error) {
             setDeleting(false);
             if (!redirect(error)) setProblem(loginProblem(error));

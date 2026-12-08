@@ -25,6 +25,7 @@ const minted = {
   poolIds: [],
   ownSandboxesOnly: false,
   expiresAt: new Date("2026-12-18T00:00:00.000Z"),
+  expiresInDays: 30,
   maxLiveSandboxes: null,
 };
 const client = () =>

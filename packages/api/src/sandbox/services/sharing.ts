@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { ORPCError } from "@orpc/server";
+import { USER_LOGIN_REQUEST_POOLS_MAX } from "@wssp/config/user-device-login";
 import prisma, { type Prisma } from "@wssp/db";
 import { authorityTicket } from "@wssp/db/authority";
 import { env } from "@wssp/env/server";
@@ -342,6 +343,70 @@ export const listUsablePools = serviceProcedure(
     };
   },
 );
+
+/**
+ * Resolve `wssp login --pools` refs (ids or slugs) against the pools this
+ * principal can use now, in ref order. An id matches first; a slug matching
+ * several usable pools resolves to the principal's own pool when exactly one is
+ * own, else stays unresolved. The display fields come from the fenced
+ * `readPools`: if any resolved pool stops being readable meanwhile (share
+ * revoked, pool deleted, owner banned), every ref is reported unresolved
+ * rather than disclosing a stale projection.
+ */
+export async function resolveUsablePoolRefs(owner: Principal, refs: readonly string[]) {
+  if (refs.length > USER_LOGIN_REQUEST_POOLS_MAX)
+    throw new ORPCError("BAD_REQUEST", { message: "Too many requested pools." });
+  if (refs.length === 0) return [];
+  const unresolved = refs.map((ref) => ({ ref, pool: null }));
+  const candidates = await prisma.sandboxPool.findMany({
+    where: {
+      AND: [readablePools(owner), { OR: [{ id: { in: [...refs] } }, { slug: { in: [...refs] } }] }],
+    },
+    take: RESOLVE_POOL_CANDIDATES_MAX + 1,
+    select: { id: true, slug: true, userId: true } satisfies Prisma.SandboxPoolSelect,
+  });
+  // A truncated candidate set cannot prove that a shared slug is unambiguous.
+  if (candidates.length > RESOLVE_POOL_CANDIDATES_MAX)
+    throw new ORPCError("BAD_REQUEST", {
+      message: "Too many usable pools match this login request; use pool IDs.",
+    });
+  const resolved = refs.map((ref) => {
+    const bySlug = candidates.filter((row) => row.slug === ref);
+    const own = bySlug.filter((row) => row.userId === owner.ownerId);
+    return (
+      candidates.find((row) => row.id === ref)?.id ??
+      (own.length === 1 ? own[0]?.id : bySlug.length === 1 ? bySlug[0]?.id : undefined)
+    );
+  });
+  const ids = resolved.filter((id): id is string => id !== undefined);
+  if (ids.length === 0) return unresolved;
+  try {
+    const { pools, check } = await readPools(owner, ids);
+    await check();
+    const byId = new Map(pools.map((pool) => [pool.id, pool]));
+    return refs.map((ref, index) => {
+      const id = resolved[index];
+      const pool = id === undefined ? undefined : byId.get(id);
+      return {
+        ref,
+        pool: pool
+          ? {
+              id: pool.id,
+              slug: pool.slug,
+              label: pool.label,
+              ownerName: pool.userId === owner.ownerId ? null : pool.User.name,
+            }
+          : null,
+      };
+    });
+  } catch (error) {
+    if (error instanceof ORPCError && error.data?.code === "sandbox.pool_not_found")
+      return unresolved;
+    throw error;
+  }
+}
+/** Bound of the candidate read in `resolveUsablePoolRefs`. */
+const RESOLVE_POOL_CANDIDATES_MAX = 1000;
 /** Browser shared tab includes independent contribute-only consent. No roster/host relation. */
 export const listSharedPools = serviceProcedure(
   { sessionOnly: true },

@@ -1610,7 +1610,7 @@ describe("disk offload (C8)", () => {
       within(banner as HTMLElement)
         .getByRole("link", { name: enSandboxes.restoreLoginWait.logins })
         .getAttribute("href"),
-    ).toBe("/en-US/settings/logins");
+    ).toBe("/en-US/settings/tool-sign-ins");
     // A login refusal is not a host problem: no creator-key override.
     expect(await offered(enSandboxes.restoreOverride.action)).toBe(false);
   });

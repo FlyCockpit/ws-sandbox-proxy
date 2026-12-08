@@ -189,6 +189,6 @@
   "eventGroup": {
     "sandbox": "Sandboxes",
     "operation": "Operations",
-    "credential": "CLI logins"
+    "credential": "Tool sign-ins"
   }
 }

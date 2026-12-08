@@ -95,7 +95,7 @@ export function LoginSessionPage({ lang, sessionId }: { lang: string; sessionId:
   return (
     <div className="flex min-w-0 flex-col gap-6">
       <Link
-        to="/$lang/settings/logins"
+        to="/$lang/settings/tool-sign-ins"
         params={{ lang }}
         className="inline-flex min-h-11 items-center gap-2 text-sm underline underline-offset-4"
       >
@@ -231,7 +231,7 @@ function SessionBody({ lang, session }: { lang: string; session: LoginSession })
         ) : null}
         {state === "SAVED" || state === "CANCELLED" || state === "EXPIRED" ? (
           <Link
-            to="/$lang/settings/logins/$loginId"
+            to="/$lang/settings/tool-sign-ins/$loginId"
             params={{ lang, loginId: session.credentialId }}
             className="inline-flex min-h-11 items-center text-sm underline underline-offset-4"
           >

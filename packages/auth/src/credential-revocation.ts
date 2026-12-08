@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
+import { userDeviceLoginScopeWhere } from "@wssp/config/user-device-login";
 import prisma, { type Prisma } from "@wssp/db";
 import {
   type AuthorityChangeHold,
@@ -191,7 +192,7 @@ export async function revokeCredentialsAfterPasswordChange(
             await tx.deviceCode.deleteMany({ where: { userId } });
           } else {
             // A signed-in password change keeps the owner's enrolled hosts.
-            await tx.deviceCode.deleteMany({ where: { userId, scope: "user-login" } });
+            await tx.deviceCode.deleteMany({ where: { userId, ...userDeviceLoginScopeWhere } });
           }
           await tx.oauthAccessToken.deleteMany({ where: { userId } });
           await tx.oauthRefreshToken.deleteMany({ where: { userId } });

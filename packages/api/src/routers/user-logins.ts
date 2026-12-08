@@ -25,6 +25,7 @@ export const userLoginsRouter = {
         poolIds: minted.poolIds,
         ownSandboxesOnly: minted.ownSandboxesOnly,
         expiresAt: minted.expiresAt,
+        expiresInDays: minted.expiresInDays,
         maxLiveSandboxes: minted.maxLiveSandboxes,
       };
     }),
