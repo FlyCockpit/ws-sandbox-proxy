@@ -606,7 +606,7 @@ fn interval_of(element: &Value) -> Option<(u64, u64)> {
     }
 }
 
-fn name_of(element: &Value) -> Option<String> {
+pub(super) fn name_of(element: &Value) -> Option<String> {
     match element {
         Value::String(name) => Some(name.clone()),
         Value::Object(map) => map.get("elem").and_then(|inner| name_of(&inner["val"])),

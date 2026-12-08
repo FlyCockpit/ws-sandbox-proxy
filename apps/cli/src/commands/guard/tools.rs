@@ -387,7 +387,7 @@ pub fn coalesce<T>(
     rx: &mpsc::Receiver<T>,
     timeout: Duration,
     settle: Duration,
-    monitor_died: impl Fn(T) -> Option<&'static str>,
+    mut monitor_died: impl FnMut(T) -> Option<&'static str>,
 ) -> Triggers {
     let mut summary = Triggers::default();
     let Ok(first) = rx.recv_timeout(timeout) else {

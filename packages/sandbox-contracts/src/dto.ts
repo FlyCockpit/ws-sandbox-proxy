@@ -937,6 +937,8 @@ export const operationSchema = z
     progress: operationProgressSchema.optional(),
     /** CAPTURE_TEMPLATE only: the revision the capture produced. */
     capturedRevisionId: resourceIdSchema.optional(),
+    /** CAPTURE_TEMPLATE only: guest paths where the scrub removed a symlink. */
+    symlinkedPaths: z.array(z.string().max(1024)).max(80).optional(),
   })
   .strict()
   .refine(

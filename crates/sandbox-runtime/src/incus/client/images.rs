@@ -106,7 +106,7 @@ fn scrub_failure_summary(stdout: &str, manifest_paths: &[String]) -> Option<Stri
         "present after scrub" => "still_present",
         "not empty after scrub" | "missing after scrub" => "truncate_unverified",
         "a network device is attached" => "network_attached",
-        _ if reason.starts_with("link target is protected") => "protected_link",
+        "Too many levels of symbolic links" | "Not a directory" => "unsafe_parent",
         _ if path == "<freeze>" => "freeze",
         _ => "other",
     };
@@ -655,7 +655,23 @@ impl IncusClient {
                 let _ = self.image_run(&["config", "unset", vm, key], CAPTURE_STEP_TIMEOUT);
             }
         }
-        for (key, value) in [("limits.cpu", "1"), ("limits.memory", "1024MiB")] {
+        if instance["expanded_config"]
+            .get("raw.qemu")
+            .or_else(|| instance["config"].get("raw.qemu"))
+            .is_some_and(|value| {
+                !cfg!(target_arch = "x86_64") || value.as_str() != Some(super::NESTING_OFF_QEMU)
+            })
+        {
+            return Err(RuntimeError::new(
+                SandboxErrorCode::ImageRejected,
+                "capture copy carries an unaudited QEMU override",
+            ));
+        }
+        let nesting = self.nesting_off_config();
+        for (key, value) in [("limits.cpu", "1"), ("limits.memory", "1024MiB")]
+            .into_iter()
+            .chain(nesting)
+        {
             let out = self.image_run(&["config", "set", vm, key, value], CAPTURE_STEP_TIMEOUT)?;
             require_success(&out, "config set")?;
         }
@@ -708,11 +724,7 @@ impl IncusClient {
                 None => error,
             });
         }
-        let symlinked_paths = serde_json::from_str::<serde_json::Value>(out.stdout.trim())
-            .ok()
-            .and_then(|v| v.get("symlinked").cloned())
-            .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
-            .unwrap_or_default();
+        let symlinked_paths = crate::capture::reported_symlinks(&out.stdout);
         // The scrub left every guest task frozen by the cgroup v2 freezer,
         // PID 1 included, after scrubbing, syncing and verifying while
         // frozen (round-3 P1-1). Nothing thaws them: a clean shutdown would,
@@ -721,6 +733,16 @@ impl IncusClient {
         // unfrozen agent (even `sync`) could undo what it proved.
         let out = self.image_run(&["stop", vm, "--force"], CAPTURE_STEP_TIMEOUT)?;
         require_success(&out, "stop")?;
+        // The capture copy needs the mask only for its scrub boot. The
+        // published image's metadata must remain free of launch overrides.
+        for key in ["security.nesting", "raw.qemu"] {
+            if nesting.is_some_and(|(setting, _)| setting == key)
+                || instance["config"].get(key).is_some()
+            {
+                let out = self.image_run(&["config", "unset", vm, key], CAPTURE_STEP_TIMEOUT)?;
+                require_success(&out, "config unset")?;
+            }
+        }
         progress(crate::CapturePhase::Publishing);
         // And again before the publish writes the shared image store.
         crate::guard::probe::refuse_shared_incus_server(self.guard_probe.as_ref())?;

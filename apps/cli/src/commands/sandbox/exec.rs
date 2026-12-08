@@ -31,7 +31,7 @@ use crate::output;
 
 #[derive(Debug, clap::Args)]
 pub struct ExecArgs {
-    /// Sandbox id.
+    /// Sandbox id or name.
     pub id: String,
 
     /// Command timeout, e.g. `90s` or `10m` (at most 30m; default 2m).
@@ -663,6 +663,9 @@ fn submit(
             Ok(receipt) => return Ok(receipt),
             Err(error) => error,
         };
+        if ambiguous && crate::api::sandbox_id_refused(&error, crate::api::SANDBOX_NOT_FOUND) {
+            return Err(error.context(crate::api::EarlierSubmissionUnknown(key)));
+        }
         ambiguous |= may_have_been_accepted(&error);
         let Some(delay) = crate::api::retry_delay(&error, &mut backoff, Instant::now(), deadline)
         else {
@@ -724,7 +727,12 @@ fn run_exec(client: &Client, id: &str, args: &ExecArgs) -> Result<()> {
     // Installed before the start: a Ctrl-C while it is in flight cancels the
     // command as soon as its operation id is known.
     let interrupted = interrupt_flag()?;
-    let receipt = submit(client, id, &body, &interrupted)?;
+    let receipt = crate::commands::resolve::sandbox_action(
+        client,
+        id,
+        crate::api::SANDBOX_NOT_FOUND,
+        |id| submit(client, id, &body, &interrupted),
+    )?;
     if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(stop(
             client,

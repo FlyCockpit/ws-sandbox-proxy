@@ -71,6 +71,8 @@ struct Host {
     stuck_up: Vec<&'static str>,
     /// Extra `nft -j list ruleset` items (a host firewall).
     ruleset: Vec<Value>,
+    incomplete_acl: Option<&'static str>,
+    retiring: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone, Default)]
@@ -114,6 +116,9 @@ impl FakeOps {
                         "flags": if l.up { json!(["BROADCAST", "UP"]) } else { json!(["BROADCAST"]) },
                         "linkinfo": {"info_kind": l.kind},
                     });
+                    if host.retiring.contains(l.name) {
+                        entry["ifalias"] = RETIRING_BRIDGE_ALIAS.into();
+                    }
                     if let Some(master) = l.master {
                         entry["master"] = json!(master);
                     }
@@ -182,6 +187,20 @@ impl Ops for FakeOps {
             bail!("`ip -j route` printed malformed JSON");
         }
         let mut ruleset_items = base_incus_acl_items();
+        if let Some(bridge) = host.incomplete_acl {
+            ruleset_items.retain(|entry| {
+                !entry
+                    .pointer("/rule/chain")
+                    .and_then(Value::as_str)
+                    .is_some_and(|chain| chain.ends_with(bridge) && chain.starts_with("aclfwd."))
+            });
+        }
+        if let Some(table) = &host.table {
+            ruleset_items.push(json!({"set":{
+                "family":"inet","table":"wssp_guard","name":"live_bridges",
+                "elem": table.live_bridges
+            }}));
+        }
         ruleset_items.extend(host.ruleset.clone());
         Ok(Snapshot {
             routes: json!([
@@ -433,6 +452,10 @@ impl Ops for FakeOps {
         if !(stuck && !up) {
             link.up = up;
         }
+        Ok(())
+    }
+    fn mark_bridge_retiring(&self, name: &str) -> Result<()> {
+        self.host().retiring.insert(name.to_string());
         Ok(())
     }
 }
@@ -1204,6 +1227,121 @@ fn foreign_rule_repair_never_reports_healthy_when_conntrack_cleanup_fails() {
         ops.host().netdev_full_applies,
         1,
         "recovery stays in-place on netdev"
+    );
+}
+
+#[test]
+fn bridge_retirement_keeps_other_guests_live_even_with_partial_incus_acl_removal() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    let ifindex = ops
+        .host()
+        .links
+        .iter()
+        .find(|link| link.name == bridge)
+        .unwrap()
+        .ifindex;
+    // A direct or premature teardown request cannot retire a running guest.
+    assert!(
+        rig.daemon
+            .retire_bridge(
+                bridge,
+                Some(ifindex),
+                Instant::now() + Duration::from_secs(5)
+            )
+            .is_err()
+    );
+    assert_eq!(ops.live(), LIVE);
+
+    // The VM deletion (workload or build) removes its tap before network teardown.
+    ops.host().links.retain(|link| link.master != Some(bridge));
+    assert!(
+        rig.daemon
+            .retire_bridge(
+                bridge,
+                Some(ifindex + 1),
+                Instant::now() + Duration::from_secs(5)
+            )
+            .is_err()
+    );
+    assert!(!ops.host().retiring.contains(bridge));
+    rig.daemon
+        .retire_bridge(
+            bridge,
+            Some(ifindex),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+    assert!(ops.host().retiring.contains(bridge));
+    assert_eq!(ops.live(), LIVE[1..]);
+    let gate = ops.host().bridge_gate.clone().unwrap();
+    assert!(!gate.iter().any(|port| port == "tapa"));
+    assert!(gate.iter().any(|port| port == "tapb"));
+
+    // The same snapshot with a still-admitted bridge is checked in the next test.
+    // Incus is now free to remove ACL plumbing non-atomically.
+    ops.host().incomplete_acl = Some(bridge);
+    rig.daemon.resync(false);
+    assert!(status(&rig).ok);
+    assert_eq!(ops.live(), LIVE[1..]);
+    assert!(ops.link_up(LIVE[1]));
+    assert_eq!(ops.host().deletes, 0, "unrelated conntrack was flushed");
+    let mut restarted = rig_with(&ops, Some(PolicyContent::default()), |_| {});
+    restarted.daemon.resync(true);
+    assert!(status(&restarted).ok);
+    assert_eq!(
+        ops.live(),
+        LIVE[1..],
+        "link retirement survives a guard restart"
+    );
+}
+
+#[test]
+fn partial_incus_acl_removal_quarantines_a_still_admitted_bridge_without_a_tap() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    ops.host().links.retain(|link| link.master != Some(bridge));
+    ops.host().incomplete_acl = Some(bridge);
+    assert_eq!(ops.live(), LIVE);
+    rig.daemon.resync(false);
+    assert!(!status(&rig).ok);
+    assert!(
+        status(&rig)
+            .quarantined
+            .as_deref()
+            .unwrap()
+            .contains("foreign_rules_in_incus_table")
+    );
+    assert!(ops.live().is_empty());
+}
+
+#[test]
+fn netbird_verdicts_in_an_unrelated_incus_base_chain_keep_guests_live() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    ops.host().ruleset = vec![
+        json!({"chain":{"family":"inet","table":"incus","name":"in.incusbr0","hook":"input","prio":0,"type":"filter","policy":"accept"}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":"in.incusbr0","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wt0"}},
+            {"counter":{"packets":0,"bytes":0}},
+            {"accept":null}
+        ]}}),
+    ];
+    rig.daemon.resync(true);
+    assert!(status(&rig).ok);
+    assert_eq!(ops.live(), LIVE);
+    assert_eq!(ops.host().deletes, 0);
+    assert_eq!(
+        rig.daemon
+            .last_good_report
+            .as_ref()
+            .unwrap()
+            .off_path_incus_chains,
+        ["inet/incus/in.incusbr0"]
     );
 }
 

@@ -89,6 +89,17 @@ pub(super) fn run(args: &Args) -> Result<()> {
         "revision: {}",
         field(&operation, "capturedRevisionId")
     ))?;
+    for path in operation["symlinkedPaths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        output::diagnostic(format!(
+            "scrub removed symlink `{}`",
+            output::remote_message(path)
+        ))?;
+    }
     output::line(format!(
         "template: {}; inspect: wssp template get {}",
         output::remote_message(&template),

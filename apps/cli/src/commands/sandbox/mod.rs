@@ -315,6 +315,10 @@ pub(crate) fn result_operation<B: Serialize>(
     body: &B,
 ) -> Result<Value> {
     let receipt: MutationReceipt = client.mutate(Method::Post, path, body)?;
+    read_operation_result(client, &receipt)
+}
+
+fn read_operation_result(client: &Client, receipt: &MutationReceipt) -> Result<Value> {
     await_operation(client, &receipt.operation_id)?;
     let result_path = format!("/v1/operations/{}/result", segment(&receipt.operation_id)?);
     let deadline = Instant::now() + Duration::from_secs(120);

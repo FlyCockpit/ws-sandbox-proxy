@@ -15,7 +15,7 @@ use std::time::Duration;
 use sandbox_protocol::SandboxErrorCode;
 
 use super::ceiling::EgressCeiling;
-use super::protocol::{PolicyAnswer, Reply, Request};
+use super::protocol::{ErrorCode, PolicyAnswer, Reply, Request};
 use crate::RuntimeError;
 use crate::egress::DomainBlocklist;
 use crate::guard::probe::{
@@ -76,6 +76,62 @@ impl GuardProbe for SocketGuardProbe {
         match self.call(&Request::Status {})? {
             Reply::Status { status } => Ok(*status),
             Reply::Error { message, .. } => Err(unreachable(message)),
+            _ => Err(unreachable("unexpected guard reply")),
+        }
+    }
+
+    fn bridge_is_retiring(&self, bridge: &str) -> Result<bool, RuntimeError> {
+        if !super::anti_spoof::is_canonical_sandbox_bridge(bridge) {
+            return Err(GuardUnhealthy::BridgeNotCovered.error());
+        }
+        match std::fs::read_to_string(format!("/sys/class/net/{bridge}/ifalias")) {
+            Ok(alias) => Ok(alias.trim_end() == super::path::RETIRING_BRIDGE_ALIAS),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(unreachable(format!(
+                "cannot check sandbox bridge retirement: {err}"
+            ))),
+        }
+    }
+
+    fn retire_bridge(&self, bridge: &str) -> Result<(), RuntimeError> {
+        if !super::anti_spoof::is_canonical_sandbox_bridge(bridge) {
+            return Err(GuardUnhealthy::BridgeNotCovered.error());
+        }
+        // Pin the kernel incarnation before the request can queue. A late
+        // request must never lower a same-named replacement.
+        let ifindex = match std::fs::read_to_string(format!("/sys/class/net/{bridge}/ifindex")) {
+            Ok(value) => Some(
+                value
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| unreachable("sandbox bridge has an invalid ifindex"))?,
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(unreachable(format!(
+                    "cannot read sandbox bridge ifindex: {err}"
+                )));
+            }
+        };
+        let request = Request::RetireBridge {
+            bridge: bridge.into(),
+            ifindex,
+        };
+        match super::protocol::call(&self.socket, &request, Duration::from_secs(15))
+            .map_err(|err| unreachable(format!("egress guard unreachable: {err}")))?
+        {
+            Reply::BridgeRetired {} => Ok(()),
+            // The pre-1.3.1 guard rejects the operation at decoding. Keep
+            // its original audited teardown behavior during a rolling
+            // upgrade. A guard that understood the request must verify it.
+            Reply::Error {
+                code: ErrorCode::InvalidRequest,
+                message,
+                line: None,
+            } if message == "malformed guard request" => Ok(()),
+            Reply::Error { message, .. } => Err(unreachable(format!(
+                "egress guard could not retire sandbox bridge: {message}; check the installed guard"
+            ))),
             _ => Err(unreachable("unexpected guard reply")),
         }
     }
@@ -172,6 +228,7 @@ mod tests {
     impl Handler for Answer {
         fn handle(&self, request: Request) -> Reply {
             match request {
+                Request::RetireBridge { .. } => Reply::BridgeRetired {},
                 Request::Status {} => Reply::Status {
                     status: Box::new(self.0.clone()),
                 },
@@ -224,15 +281,17 @@ mod tests {
     }
 
     fn serve_n(answer: GuardStatus, n: usize) -> (PathBuf, std::thread::JoinHandle<()>) {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("wssp-gc-{}-{nanos}.sock", std::process::id()));
+        serve_handler(Answer(answer), n)
+    }
+
+    fn serve_handler(
+        handler: impl Handler + 'static,
+        n: usize,
+    ) -> (PathBuf, std::thread::JoinHandle<()>) {
+        let id = crate::guard::status::new_instance_id().unwrap();
+        let path = std::env::temp_dir().join(format!("wssp-gc-{id}.sock"));
         let listener = UnixListener::bind(&path).unwrap();
         let handle = std::thread::spawn(move || {
-            let handler = Answer(answer);
             for _ in 0..n {
                 let (stream, _) = listener.accept().unwrap();
                 serve_connection(stream, Some(1000), ServerConfig::new(1000), &handler);
@@ -285,6 +344,46 @@ mod tests {
         }
         // Unreachable: no ceiling.
         assert!(probe.egress_ceiling().is_err());
+    }
+
+    #[test]
+    fn retire_bridge_accepts_ack_and_legacy_decoder_refusal_but_requires_a_verified_cut() {
+        struct ReplyOnce(Reply);
+        impl Handler for ReplyOnce {
+            fn handle(&self, request: Request) -> Reply {
+                assert!(matches!(request, Request::RetireBridge { .. }));
+                self.0.clone()
+            }
+        }
+        for (reply, permitted) in [
+            (Reply::BridgeRetired {}, true),
+            (
+                Reply::error(ErrorCode::InvalidRequest, "malformed guard request"),
+                true,
+            ),
+            (
+                Reply::error(ErrorCode::InvalidRequest, "invalid sandbox bridge"),
+                false,
+            ),
+            (
+                Reply::error(ErrorCode::Internal, "sandbox bridge is still admitted"),
+                false,
+            ),
+            (
+                Reply::error(ErrorCode::Timeout, "bridge retirement timed out"),
+                false,
+            ),
+        ] {
+            let (path, server) = serve_handler(ReplyOnce(reply), 1);
+            assert_eq!(
+                SocketGuardProbe::new(&path)
+                    .retire_bridge("wsn-0000000000")
+                    .is_ok(),
+                permitted
+            );
+            server.join().unwrap();
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]

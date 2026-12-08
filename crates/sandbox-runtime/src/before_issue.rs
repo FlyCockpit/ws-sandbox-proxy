@@ -483,7 +483,7 @@ pub(crate) mod incus {
         client: &IncusClient,
         instance_name: &str,
         vm_size: sandbox_protocol::VmSize,
-    ) -> EffectResult<()> {
+    ) -> EffectResult<bool> {
         client
             .verify_launch_config(instance_name, vm_size)
             .map_err(NotIssuedProof::failed)

@@ -10,8 +10,11 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{await_operation, client, result_operation, segment, str_field};
-use crate::api::{Client, Method, MutationReceipt, hex};
+use super::{await_operation, client, read_operation_result, segment, str_field};
+use crate::api::{
+    Client, Method, MutationReceipt, SANDBOX_NOT_FOUND, UPLOAD_SANDBOX_NOT_FOUND, hex,
+};
+use crate::commands::resolve::sandbox_action;
 use crate::exit::{CodedError, ExitCode};
 use crate::output;
 
@@ -41,7 +44,7 @@ pub enum FilesCommand {
 
 #[derive(Debug, clap::Args)]
 pub struct PathArgs {
-    /// Sandbox id.
+    /// Sandbox id or name.
     pub id: String,
     /// Absolute guest path.
     pub path: String,
@@ -52,7 +55,7 @@ pub struct PathArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct LsArgs {
-    /// Sandbox id.
+    /// Sandbox id or name.
     pub id: String,
     /// Absolute guest directory path.
     pub path: String,
@@ -72,7 +75,7 @@ pub struct LsArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct ReadArgs {
-    /// Sandbox id.
+    /// Sandbox id or name.
     pub id: String,
     /// Absolute guest file path.
     pub path: String,
@@ -86,7 +89,7 @@ pub struct ReadArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct WriteArgs {
-    /// Sandbox id.
+    /// Sandbox id or name.
     pub id: String,
     /// Absolute guest file path.
     pub path: String,
@@ -100,7 +103,7 @@ pub struct WriteArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct MvArgs {
-    /// Sandbox id.
+    /// Sandbox id or name.
     pub id: String,
     /// Absolute guest source path.
     pub path: String,
@@ -113,7 +116,7 @@ pub struct MvArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct RmArgs {
-    /// Sandbox id.
+    /// Sandbox id or name.
     pub id: String,
     /// Absolute guest path.
     pub path: String,
@@ -185,14 +188,13 @@ struct RemoveBody<'a> {
 
 fn ls(args: &LsArgs) -> Result<()> {
     let client = client(args.json)?;
-    let id = segment(&args.id)?;
     let body = ListBody {
         path: &args.path,
         depth: args.depth,
         limit: args.limit,
         cursor: args.cursor.as_deref(),
     };
-    let result = result_operation(&client, &format!("/v1/sandboxes/{id}/files/list"), &body)?;
+    let result = file_result(&client, &args.id, "list", &body)?;
     if args.json {
         return output::json(&result);
     }
@@ -218,14 +220,25 @@ fn ls(args: &LsArgs) -> Result<()> {
     super::print_next_cursor(&result, &command)
 }
 
+fn file_result<B: Serialize>(
+    client: &Client,
+    selector: &str,
+    action: &str,
+    body: &B,
+) -> Result<Value> {
+    let receipt = sandbox_action(client, selector, SANDBOX_NOT_FOUND, |id| {
+        client.mutate(
+            Method::Post,
+            &format!("/v1/sandboxes/{id}/files/{action}"),
+            body,
+        )
+    })?;
+    read_operation_result(client, &receipt)
+}
+
 fn metadata(args: &PathArgs, action: &str) -> Result<()> {
     let client = client(args.json)?;
-    let id = segment(&args.id)?;
-    let result = result_operation(
-        &client,
-        &format!("/v1/sandboxes/{id}/files/{action}"),
-        &json!({ "path": args.path }),
-    )?;
+    let result = file_result(&client, &args.id, action, &json!({ "path": args.path }))?;
     if args.json {
         return output::json(&result);
     }
@@ -240,10 +253,10 @@ fn metadata(args: &PathArgs, action: &str) -> Result<()> {
 
 fn mv(args: &MvArgs) -> Result<()> {
     let client = client(args.json)?;
-    let id = segment(&args.id)?;
-    let result = result_operation(
+    let result = file_result(
         &client,
-        &format!("/v1/sandboxes/{id}/files/move"),
+        &args.id,
+        "move",
         &json!({ "path": args.path, "destPath": args.dest }),
     )?;
     if args.json {
@@ -254,12 +267,11 @@ fn mv(args: &MvArgs) -> Result<()> {
 
 fn rm(args: &RmArgs) -> Result<()> {
     let client = client(args.json)?;
-    let id = segment(&args.id)?;
     let body = RemoveBody {
         path: &args.path,
         recursive: args.recursive.then_some(true),
     };
-    let result = result_operation(&client, &format!("/v1/sandboxes/{id}/files/remove"), &body)?;
+    let result = file_result(&client, &args.id, "remove", &body)?;
     if args.json {
         return output::json(&result);
     }
@@ -276,12 +288,13 @@ struct Saved {
 
 fn read(args: &ReadArgs) -> Result<()> {
     let client = client(args.json)?;
-    let id = segment(&args.id)?;
-    let receipt: MutationReceipt = client.mutate(
-        Method::Post,
-        &format!("/v1/sandboxes/{id}/files/download"),
-        &json!({ "path": args.path }),
-    )?;
+    let receipt: MutationReceipt = sandbox_action(&client, &args.id, SANDBOX_NOT_FOUND, |id| {
+        client.mutate(
+            Method::Post,
+            &format!("/v1/sandboxes/{id}/files/download"),
+            &json!({ "path": args.path }),
+        )
+    })?;
     await_operation(&client, &receipt.operation_id)?;
     let content = format!("/v1/operations/{}/content", segment(&receipt.operation_id)?);
     let Some(target) = &args.output else {
@@ -422,7 +435,7 @@ fn spool(reader: &mut dyn Read, label: &str) -> Result<std::fs::File> {
 
 fn write(args: &WriteArgs) -> Result<()> {
     let client = client(args.json)?;
-    let id = segment(&args.id)?;
+    segment(&args.id)?;
     let mut file = source(&args.from)?;
     let total = file.metadata()?.len();
     anyhow::ensure!(
@@ -441,11 +454,13 @@ fn write(args: &WriteArgs) -> Result<()> {
     }
     let sha256 = hex(digest.finish().as_ref());
 
-    let transfer: Value = client.mutate(
-        Method::Post,
-        "/v1/transfers",
-        &json!({ "sandboxId": id, "guestPath": args.path, "totalBytes": total }),
-    )?;
+    let transfer: Value = sandbox_action(&client, &args.id, UPLOAD_SANDBOX_NOT_FOUND, |id| {
+        client.mutate(
+            Method::Post,
+            "/v1/transfers",
+            &json!({ "sandboxId": id, "guestPath": args.path, "totalBytes": total }),
+        )
+    })?;
     let transfer_id = transfer
         .get("id")
         .and_then(Value::as_str)

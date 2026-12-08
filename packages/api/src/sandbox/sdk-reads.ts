@@ -21,10 +21,11 @@ import {
 } from "@wssp/sandbox-contracts";
 import type { z } from "zod";
 import { decodeCursor } from "../lib/pagination";
-import type { ServiceScope } from "../lib/service-scopes";
+import { SERVICE_ACTION_REQUIREMENTS, type ServiceScope } from "../lib/service-scopes";
 import { getActionReceipt } from "./action-receipts";
 import { poolCapacityLimits } from "./capacity-limits";
 import type { Principal, SandboxListStatus, UpdateSandboxInput } from "./contracts";
+import { grantOf } from "./principal-kinds";
 import { toOperationDto, toSandboxDto } from "./public-dto";
 import { getKeyGrant, type KeyGrant } from "./services/capabilities";
 import { listHosts } from "./services/hosts";
@@ -241,7 +242,14 @@ export async function sdkUpdateSandbox(
 export async function sdkGetOperation(principal: Principal, id: string) {
   const receipt = await getActionReceipt(principal, { id });
   if (receipt) return receipt;
-  return toOperationDto(await getOperation(principal, { operationId: id }));
+  const operation = await getOperation(principal, { operationId: id });
+  // Operation access establishes ownership and sandbox visibility. Guest
+  // filenames additionally need file read access or the capture grant.
+  const scopes = grantOf(principal);
+  const includeScrubReport =
+    scopes.has("files:read") ||
+    SERVICE_ACTION_REQUIREMENTS["sandboxes.capture"].scopes.every((scope) => scopes.has(scope));
+  return toOperationDto(operation, includeScrubReport);
 }
 
 export async function sdkGetKeyGrant(principal: Principal): Promise<KeyGrant> {

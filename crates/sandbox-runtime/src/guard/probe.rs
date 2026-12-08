@@ -270,6 +270,16 @@ pub trait GuardProbe: Send + Sync + std::fmt::Debug {
     fn shared_incus_server(&self) -> Option<String> {
         None
     }
+    /// Remove a detached sandbox bridge from both guard admission gates.
+    /// A failed or absent acknowledgement leaves network cleanup pending.
+    fn retire_bridge(&self, _bridge: &str) -> Result<(), RuntimeError> {
+        Err(GuardUnhealthy::Unreachable.error())
+    }
+    /// Kernel marker left by an interrupted retirement. A create retry
+    /// must leave that incarnation to the existing cleanup obligation.
+    fn bridge_is_retiring(&self, _bridge: &str) -> Result<bool, RuntimeError> {
+        Ok(false)
+    }
     /// Notification that a start fence is about to attest this bridge. Real
     /// probes ignore it; the fake uses it to model a guard that sees every
     /// link event at once.
@@ -435,6 +445,8 @@ struct FakeGuardState {
     pushes: Vec<bool>,
     /// Fence asks recorded as `(bridge, gateway)`.
     asked: Vec<(String, Ipv4Addr)>,
+    #[cfg(test)]
+    retiring_bridge: Option<String>,
 }
 
 /// Settable test / fake-stack guard. Healthy by default.
@@ -457,6 +469,8 @@ impl FakeGuardProbe {
                 status_calls: 0,
                 pushes: Vec::new(),
                 asked: Vec::new(),
+                #[cfg(test)]
+                retiring_bridge: None,
             })),
         }
     }
@@ -469,6 +483,11 @@ impl FakeGuardProbe {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, FakeGuardState> {
         self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_retiring_bridge(&self, bridge: &str) {
+        self.lock().retiring_bridge = Some(bridge.into());
     }
 
     pub fn set_healthy(&self, healthy: bool) {
@@ -545,6 +564,15 @@ impl GuardProbe for FakeGuardProbe {
             status.reasons = vec!["guard_stopped".into()];
         }
         Ok(status)
+    }
+
+    #[cfg(test)]
+    fn bridge_is_retiring(&self, bridge: &str) -> Result<bool, RuntimeError> {
+        Ok(self.lock().retiring_bridge.as_deref() == Some(bridge))
+    }
+
+    fn retire_bridge(&self, _bridge: &str) -> Result<(), RuntimeError> {
+        Ok(())
     }
 
     fn expectations(&self) -> Result<GuardExpectations, RuntimeError> {

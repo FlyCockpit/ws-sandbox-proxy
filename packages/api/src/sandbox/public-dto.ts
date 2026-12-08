@@ -217,7 +217,11 @@ export type OperationRow = {
   progressBytesDone?: bigint | null;
   progressBytesTotal?: bigint | null;
   progressAt?: Date | null;
-  Capture?: { revisionId: string | null; errorDetail?: string | null } | null;
+  Capture?: {
+    revisionId: string | null;
+    errorDetail?: string | null;
+    symlinkedPaths?: string[];
+  } | null;
 };
 
 /**
@@ -267,16 +271,17 @@ export const operationPublicSelect = {
   progressBytesDone: true,
   progressBytesTotal: true,
   progressAt: true,
-  Capture: { select: { revisionId: true, errorDetail: true } },
+  Capture: { select: { revisionId: true, errorDetail: true, symlinkedPaths: true } },
   dispatchedAt: true,
   completedAt: true,
   createdAt: true,
   updatedAt: true,
 } satisfies Prisma.SandboxOperationSelect;
 
-export function toOperationDto(row: OperationRow): OperationDto {
+export function toOperationDto(row: OperationRow, includeScrubReport = false): OperationDto {
   const failure = failureSchema.safeParse(row.failure).data;
   const captureDetail = captureErrorDetail(row);
+  const symlinkedPaths = row.Capture?.symlinkedPaths?.filter((path) => path.length <= 1024);
   return {
     id: row.id,
     sandboxId: row.sandboxId,
@@ -338,6 +343,11 @@ export function toOperationDto(row: OperationRow): OperationDto {
           },
         }
       : {}),
-    ...(row.Capture?.revisionId ? { capturedRevisionId: row.Capture.revisionId } : {}),
+    ...(row.Capture?.revisionId
+      ? {
+          capturedRevisionId: row.Capture.revisionId,
+          ...(includeScrubReport && symlinkedPaths?.length ? { symlinkedPaths } : {}),
+        }
+      : {}),
   };
 }

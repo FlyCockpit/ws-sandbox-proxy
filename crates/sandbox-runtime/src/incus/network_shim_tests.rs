@@ -500,6 +500,31 @@ fn unsupported_daemon_fails_create_closed() {
 }
 
 #[test]
+fn create_retry_leaves_a_retiring_bridge_to_fenced_cleanup() {
+    let (mut client, log) = client_for_with_log("running");
+    let plan = test_plan("sbx-1");
+    client.apply_sandbox_network(&plan).expect("provision");
+    let calls = log_lines(&log).len();
+    let guard = crate::guard::probe::FakeGuardProbe::healthy();
+    guard.set_retiring_bridge(&plan.network_name);
+    client.guard_probe = std::sync::Arc::new(guard);
+    let error = client
+        .apply_sandbox_network(&plan)
+        .expect_err("retiring bridge");
+    assert!(
+        error.message.contains("pending network cleanup"),
+        "{error:?}"
+    );
+    assert!(
+        log_lines(&log)[calls..]
+            .iter()
+            .all(|line| !line.starts_with("network set")
+                && !line.starts_with("network acl set")
+                && !line.starts_with("network delete"))
+    );
+}
+
+#[test]
 fn kill_tears_down_the_sandbox_network_and_acl() {
     let (runtime, log) = runtime_for("running");
     runtime.create_bound(&create_with_policy()).expect("create");
@@ -3761,7 +3786,38 @@ fn readiness_fails_closed_when_enforcement_breaks_during_boot() {
 /// deletion alone.
 #[test]
 fn kill_tears_down_network_only_after_confirmed_destroy() {
-    let (runtime, log) = runtime_for("running");
+    #[derive(Debug)]
+    struct RetireProbe {
+        base: crate::guard::probe::FakeGuardProbe,
+        log: std::path::PathBuf,
+    }
+    impl crate::guard::probe::GuardProbe for RetireProbe {
+        fn status(&self) -> Result<crate::guard::probe::GuardStatus, crate::RuntimeError> {
+            self.base.status()
+        }
+        fn expectations(
+            &self,
+        ) -> Result<crate::guard::probe::GuardExpectations, crate::RuntimeError> {
+            self.base.expectations()
+        }
+        fn will_attest(&self, bridge: &str, gateway: std::net::Ipv4Addr) {
+            self.base.will_attest(bridge, gateway);
+        }
+        fn retire_bridge(&self, bridge: &str) -> Result<(), crate::RuntimeError> {
+            use std::io::Write;
+            writeln!(
+                fs::OpenOptions::new().append(true).open(&self.log).unwrap(),
+                "retired {bridge}"
+            )
+            .unwrap();
+            Ok(())
+        }
+    }
+    let (mut runtime, log) = runtime_for("running");
+    runtime.set_guard_probe(std::sync::Arc::new(RetireProbe {
+        base: crate::guard::probe::FakeGuardProbe::healthy(),
+        log: log.clone(),
+    }));
     runtime.create_bound(&create_with_policy()).expect("create");
     runtime
         .kill_bound(&crate::KillSandboxRequest {
@@ -3783,12 +3839,16 @@ fn kill_tears_down_network_only_after_confirmed_destroy() {
         .position(|line| line.contains("/1.0/instances/wssp-sbx-sbx-1"))
         .map(|i| delete_at + 1 + i)
         .expect("the absence observation follows the delete");
+    let retired_at = lines
+        .iter()
+        .position(|line| line == &format!("retired {network}"))
+        .expect("guard retirement acknowledgement");
     let network_delete_at = lines
         .iter()
         .position(|line| line.contains(&format!("network delete {network}")))
         .expect("network delete");
     assert!(
-        delete_at < confirmed_at && confirmed_at < network_delete_at,
+        delete_at < confirmed_at && confirmed_at < retired_at && retired_at < network_delete_at,
         "teardown follows the CONFIRMED destroy:\n{}",
         lines.join("\n")
     );

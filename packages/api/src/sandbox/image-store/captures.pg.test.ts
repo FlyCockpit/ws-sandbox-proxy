@@ -244,7 +244,9 @@ describe("capture lifecycle against real PostgreSQL", () => {
     ).toMatchObject({ revisionId });
     const done = await db.inspect.sandboxOperation.findUniqueOrThrow({
       where: { id: first },
-      include: { Capture: { select: { revisionId: true } } },
+      include: {
+        Capture: { select: { revisionId: true, errorDetail: true, symlinkedPaths: true } },
+      },
     });
     expect(done.state).toBe("SUCCEEDED");
     expect(toOperationDto(done).capturedRevisionId).toBe(revisionId);

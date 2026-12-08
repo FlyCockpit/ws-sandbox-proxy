@@ -303,6 +303,39 @@ fn chains_strictly_after_the_guard_or_off_path_are_fine() {
 }
 
 #[test]
+fn only_off_path_verdict_rules_are_tolerated_in_unrelated_incus_base_chains() {
+    for (iface, op, verdict, tolerated) in [
+        ("wt0", "==", json!({"accept":null}), true),
+        ("wlan0", "==", json!({"accept":null}), false),
+        ("wsn-000000000a", "==", json!({"accept":null}), false),
+        ("tap00000001", "==", json!({"accept":null}), false),
+        ("wt*", "==", json!({"accept":null}), false),
+        ("wt0", "!=", json!({"accept":null}), false),
+        ("wt0", "==", json!({"jump":{"target":"acl.wsn-gq0"}}), false),
+        (
+            "wt0",
+            "==",
+            json!({"mangle":{"key":{"meta":{"key":"mark"}},"value":1}}),
+            false,
+        ),
+    ] {
+        let rules = with_items(vec![
+            json!({"chain":{"family":"inet","table":"incus","name":"in.incusbr0","hook":"input","prio":0,"type":"filter","policy":"accept"}}),
+            json!({"rule":{"family":"inet","table":"incus","chain":"in.incusbr0","expr":[
+                {"match":{"op":op,"left":{"meta":{"key":"iifname"}},"right":iface}}, verdict
+            ]}}),
+        ]);
+        let report = run(&rules, &links(), &addrs(), &qdiscs());
+        assert_eq!(
+            report.foreign_incus_chains.is_empty(),
+            tolerated,
+            "{iface}, {op}, {verdict}"
+        );
+        assert_eq!(!report.off_path_incus_chains.is_empty(), tolerated);
+    }
+}
+
+#[test]
 fn foreign_accept_rules_in_inet_incus_are_detected() {
     // NetBird injects `iifname "wt0" counter accept` into every foreign inet
     // input/forward filter base chain, including `inet incus` ACL chains.
@@ -320,10 +353,9 @@ fn foreign_accept_rules_in_inet_incus_are_detected() {
         ]}}),
     ]);
     let report = run(&netbird_in_incus, &links(), &addrs(), &qdiscs());
-    assert_eq!(
-        report.foreign_incus_chains,
-        ["inet/incus/aclfwd.wsn-gq0", "inet/incus/fwd.incusbr0"]
-    );
+    assert_eq!(report.foreign_incus_chains, ["inet/incus/aclfwd.wsn-gq0"]);
+
+    assert_eq!(report.off_path_incus_chains, ["inet/incus/fwd.incusbr0"]);
 
     // Unconditional accept inserted into non-base `acl.wsn-gq0` chain is detected.
     let acl_body_bypass = with_items(vec![

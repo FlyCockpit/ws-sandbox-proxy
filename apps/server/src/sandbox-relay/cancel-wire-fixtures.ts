@@ -903,7 +903,7 @@ export async function bootstrapHostLease(
  * It listens at `<root>/run/wssp-guard/guard.sock`; a debug daemon started with
  * `WSSP_TEST_GUARD_ROOT=<root>` asks it instead of the machine's guard. Every
  * `wsn-*` bridge the incus shim recorded under `networksDir` is reported as
- * covered with its `.1` gateway, so the start fence attests it. Like a guard
+ * covered with its `.1` gateway until that network attempt is retired. Like a guard
  * that just started, its deployment source is `unknown` until the daemon's
  * first `push_deployment`; the daemon admits no create before that push.
  */
@@ -920,6 +920,7 @@ export async function startFakeGuard(root: string, networksDir: string): Promise
   let deployment: boolean | undefined;
   let pushes = 0;
   const digest = "sha256:deployment";
+  const retired = new Map<string, string>();
 
   /** CLOCK_BOOTTIME in ns, as a decimal string (`/proc/uptime` is boottime). */
   async function boottimeNs(): Promise<bigint> {
@@ -935,9 +936,11 @@ export async function startFakeGuard(root: string, networksDir: string): Promise
       const text = await readListedFile(join(networksDir, name));
       if (text === undefined) continue;
       const config = JSON.parse(text);
+      const bridge = name.slice(0, -".json".length);
+      if (retired.get(bridge) === String(config["user.wssp.attempt"] ?? "")) continue;
       const address = String(config["ipv4.address"] ?? "");
       const gateway = address.split("/")[0];
-      if (gateway) pairs.push({ bridge: name.slice(0, -".json".length), gateway });
+      if (gateway) pairs.push({ bridge, gateway });
     }
     return pairs;
   }
@@ -980,6 +983,20 @@ export async function startFakeGuard(root: string, networksDir: string): Promise
           ? { state: "valid", digest, cidrs: 0, domains: 0 }
           : { state: "not_configured", digest };
         return JSON.stringify({ result: "pushed", digest, state });
+      }
+      case "retire_bridge": {
+        const { bridge, ifindex } = request;
+        // The shim has network records but no kernel links.
+        if (typeof bridge !== "string" || !/^wsn-[0-9a-f]{10}$/.test(bridge) || ifindex !== null)
+          return JSON.stringify({
+            result: "error",
+            code: "invalid_request",
+            message: "invalid fixture bridge retirement",
+          });
+        const text = await readListedFile(join(networksDir, `${bridge}.json`));
+        if (text !== undefined)
+          retired.set(bridge, String(JSON.parse(text)["user.wssp.attempt"] ?? ""));
+        return JSON.stringify({ result: "bridge_retired" });
       }
       case "policy": {
         const empty = (source: string) => ({

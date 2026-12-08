@@ -1473,6 +1473,11 @@ impl IncusClient {
         if plan.settings.is_none() || !self.egress_enforcement_capability()? {
             return Err(unsupported_egress());
         }
+        let bridge_existed = self.read_network_config(&plan.network_name)?.is_some();
+        if bridge_existed && self.guard_probe.bridge_is_retiring(&plan.network_name)? {
+            return Err(crate::EgressRefusal::GuardUnavailable
+                .error("sandbox bridge is retiring; retry after the pending network cleanup"));
+        }
         // Process autonomous DNS expiry obligations BEFORE any ACL
         // equality check (C36 r19 F5): an expiry the lease enforced —
         // or that came due while the daemon was down — is a legitimate
@@ -1486,7 +1491,6 @@ impl IncusClient {
         // alone is the reference — never a fresh compile against node
         // settings that may have changed since materialization. A fresh
         // compile is used only to create a brand-new bridge and ACL.
-        let bridge_existed = self.read_network_config(&plan.network_name)?.is_some();
         if bridge_existed {
             self.overlay_recorded_plan(plan)?;
         }
@@ -3710,7 +3714,7 @@ impl IncusClient {
         &self,
         instance_name: &str,
         vm_size: sandbox_protocol::VmSize,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<bool, RuntimeError> {
         crate::resources::validate_vm_size(vm_size)?;
         let metadata = self.query_instance_metadata(instance_name)?;
         let config = metadata
@@ -3725,11 +3729,15 @@ impl IncusClient {
                 ),
             ));
         };
-        for key in config.keys() {
+        for (key, value) in config {
             let allowed = key.starts_with("user.flycockpit.")
                 || key.starts_with("volatile.")
                 || key.starts_with("image.")
                 || key == "security.agent.metrics"
+                || (key == "security.nesting" && value.as_str() == Some("false"))
+                || (cfg!(target_arch = "x86_64")
+                    && key == "raw.qemu"
+                    && value.as_str() == Some(super::client::NESTING_OFF_QEMU))
                 || key == "boot.autostart"
                 || key == "limits.cpu"
                 || key == "limits.memory";
@@ -3743,7 +3751,10 @@ impl IncusClient {
             }
         }
         crate::resources::verify_vm_size(config, vm_size, false)?;
-        self.verify_expected_root(instance_name)
+        self.verify_expected_root(instance_name)?;
+        Ok(self.nesting_off_config().is_none_or(|(key, value)| {
+            config.get(key).and_then(serde_json::Value::as_str) == Some(value)
+        }))
     }
 
     /// Recorded-policy immutability on reconnect (C37 R2): with the
@@ -3888,6 +3899,10 @@ impl IncusClient {
         // before its subnet can be released and reused.
         crate::teardown_hook::before_network_teardown(sandbox_id)?;
         if network.is_some() {
+            // Kill (including template builds), rollback and journal retries
+            // all converge here. The guard must verify the cut before Incus
+            // starts removing ACL chains for the bridge.
+            self.guard_probe.retire_bridge(&network_name)?;
             #[cfg(test)]
             if let Some(barrier) = &self.fence_barrier {
                 // Test hook: widen the fence-to-delete window so tests can

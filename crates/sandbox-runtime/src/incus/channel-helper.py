@@ -176,6 +176,7 @@ def inner(argv):
         os.setuid(uid)
         if os.getuid() != uid or os.geteuid() != uid:
             raise ValueError()
+        os.environ.update(USER=account.pw_name, LOGNAME=account.pw_name, HOME=account.pw_dir)
         os.execvp(tail[0], tail)
     except Exception:
         pass

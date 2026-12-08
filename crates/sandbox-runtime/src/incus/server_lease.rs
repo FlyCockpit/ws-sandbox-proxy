@@ -1086,6 +1086,12 @@ impl GuardProbe for LeaseFencedProbe {
     fn shared_incus_server(&self) -> Option<String> {
         self.shared.state().conflict.clone()
     }
+    fn bridge_is_retiring(&self, bridge: &str) -> Result<bool, RuntimeError> {
+        self.inner.bridge_is_retiring(bridge)
+    }
+    fn retire_bridge(&self, bridge: &str) -> Result<(), RuntimeError> {
+        self.inner.retire_bridge(bridge)
+    }
     fn will_attest(&self, bridge: &str, gateway: std::net::Ipv4Addr) {
         self.inner.will_attest(bridge, gateway);
     }

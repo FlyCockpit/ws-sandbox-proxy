@@ -14,6 +14,7 @@ pub(crate) enum Resource {
     Pool,
     Host,
     Template,
+    Sandbox,
 }
 
 impl Resource {
@@ -22,11 +23,17 @@ impl Resource {
             Self::Pool => "pool",
             Self::Host => "host",
             Self::Template => "template",
+            Self::Sandbox => "sandbox",
         }
     }
 
-    fn path(self) -> String {
-        format!("/v1/{}s", self.name())
+    fn plural(self) -> &'static str {
+        match self {
+            Self::Pool => "pools",
+            Self::Host => "hosts",
+            Self::Template => "templates",
+            Self::Sandbox => "sandboxes",
+        }
     }
 }
 
@@ -56,10 +63,14 @@ pub(crate) fn id(value: &Value) -> Result<&str> {
 
 fn page(client: &Client, resource: Resource, cursor: Option<&str>) -> Result<Value> {
     let mut query = vec![("limit", "100".to_owned())];
+    if matches!(resource, Resource::Sandbox) {
+        // The V1 default only lists READY sandboxes.
+        query.push(("states", "REQUESTED,SCHEDULED,PROVISIONING,READY,STOPPING,STOPPED,RECLAIMING,UNREACHABLE,RECOVERED,HOST_LOST,ERROR,WAITING_FOR_CAPACITY,OFFLOADED".to_owned()));
+    }
     if let Some(cursor) = cursor {
         query.push(("cursor", cursor.to_owned()));
     }
-    client.get(&resource.path(), &query)
+    client.get(&format!("/v1/{}", resource.plural()), &query)
 }
 
 /// Scan all pages, or stop as soon as the visitor finds an exact id. Repeated
@@ -94,9 +105,10 @@ fn scan(
         cursor = Some(next.to_owned());
     }
     let name = resource.name();
+    let plural = resource.plural();
     if let Some(value) = searching {
         anyhow::bail!(
-            "searched {searched} {name}s without finding {name} `{}` (the search stops after {MAX_PAGES} pages)",
+            "searched {searched} {plural} without finding {name} `{}` (the search stops after {MAX_PAGES} pages)",
             output::remote_message(value)
         );
     }
@@ -136,6 +148,27 @@ pub(crate) fn id_or_value<'a>(resolved: Option<&'a Value>, value: &'a str) -> Re
     }
 }
 
+/// Preserve direct ID requests and credentials that cannot list sandboxes.
+/// A typed refusal from submission is the only reason to retry with a name.
+pub(crate) fn sandbox_action<T>(
+    client: &Client,
+    selector: &str,
+    not_found_code: &str,
+    mut submit: impl FnMut(&str) -> Result<T>,
+) -> Result<T> {
+    let selector = crate::commands::sandbox::segment(selector)?;
+    match submit(selector) {
+        Err(error) if crate::api::sandbox_id_refused(&error, not_found_code) => {
+            let found = resolve(client, Resource::Sandbox, selector)?;
+            match found.as_ref() {
+                Some(found) if id(found)? != selector => submit(id(found)?),
+                _ => Err(error),
+            }
+        }
+        result => result,
+    }
+}
+
 fn resolve_with(
     resource: Resource,
     value: &str,
@@ -168,10 +201,21 @@ fn resolve_with(
             if item.get("slug").and_then(Value::as_str) == Some(value) {
                 slugs.push(item.clone());
             }
+            let label_key = if matches!(resource, Resource::Sandbox) {
+                "name"
+            } else {
+                "label"
+            };
             if item
-                .get("label")
+                .get(label_key)
                 .and_then(Value::as_str)
-                .is_some_and(|text| text.trim().to_lowercase() == label)
+                .is_some_and(|text| {
+                    if matches!(resource, Resource::Sandbox) {
+                        text == value
+                    } else {
+                        text.trim().to_lowercase() == label
+                    }
+                })
             {
                 labels.push(item.clone());
             }
@@ -184,32 +228,44 @@ fn resolve_with(
     }
     let matches = if slugs.is_empty() { labels } else { slugs };
     let name = resource.name();
+    let plural = resource.plural();
     match matches.as_slice() {
         [found] => Ok(found.clone()),
         [] => Err(anyhow::anyhow!(
-            "{name} `{}` not found; run 'wssp {name} list' to see your {name}s",
+            "{name} `{}` not found; run 'wssp {name} list' to see your {plural}",
             output::remote_message(value)
         ))
         .context(CodedError::new(ExitCode::NotFound)),
         _ => {
             let mut message = format!(
-                "{name} \"{}\" is ambiguous; it matches {} {name}s:",
+                "{name} \"{}\" is ambiguous; it matches {} {plural}:",
                 output::remote_message(value),
                 matches.len()
             );
-            for item in &matches {
+            if matches!(resource, Resource::Sandbox) {
+                for item in &matches {
+                    message.push_str(&format!(
+                        "\n  {}  {}",
+                        field(item, "id"),
+                        field(item, "name")
+                    ));
+                }
+                message.push_str("\npass the sandbox id instead");
+            } else {
+                for item in &matches {
+                    message.push_str(&format!(
+                        "\n  {}  {}  {}  (owner: {})",
+                        field(item, "id"),
+                        field(item, "slug"),
+                        field(item, "label"),
+                        owner(item)
+                    ));
+                }
                 message.push_str(&format!(
-                    "\n  {}  {}  {}  (owner: {})",
-                    field(item, "id"),
-                    field(item, "slug"),
-                    field(item, "label"),
-                    owner(item)
+                    "\npass the id instead, e.g. --{name} {}",
+                    field(&matches[0], "id")
                 ));
             }
-            message.push_str(&format!(
-                "\npass the id instead, e.g. --{name} {}",
-                field(&matches[0], "id")
-            ));
             Err(anyhow::anyhow!(message)).context(CodedError::new(ExitCode::Conflict))
         }
     }
@@ -249,6 +305,25 @@ mod tests {
         assert_eq!(
             resolve_with(Resource::Host, " NaMe ", |_| Ok(items.clone())).unwrap()["id"],
             "a"
+        );
+    }
+
+    #[test]
+    fn sandbox_name_is_exact_and_duplicate_names_are_ambiguous_across_pages() {
+        let find = |value| {
+            resolve_with(Resource::Sandbox, value, |cursor| match cursor {
+                None => Ok(json!({"items":[{"id":"sbx-1","name":"test-vm"}],"nextCursor":"more"})),
+                Some("more") => Ok(rows(json!([{"id":"sbx-2","name":"test-vm"}]))),
+                other => panic!("unexpected cursor: {other:?}"),
+            })
+        };
+        let error = find("test-vm").unwrap_err();
+        assert_eq!(crate::exit::code_for(&error), ExitCode::Conflict);
+        assert!(format!("{error:#}").contains("pass the sandbox id instead"));
+        assert_eq!(find("sbx-1").unwrap()["id"], "sbx-1");
+        assert_eq!(
+            crate::exit::code_for(&find("TEST-VM").unwrap_err()),
+            ExitCode::NotFound
         );
     }
 

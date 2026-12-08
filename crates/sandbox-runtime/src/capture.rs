@@ -130,8 +130,42 @@ pub struct CaptureOutcome {
     pub fingerprint: String,
     pub size_bytes: u64,
     pub architecture: String,
-    /// Scrubbed paths that were symlinks (link and target both removed).
+    /// Paths where the scrub removed a symlink entry.
     pub symlinked_paths: Vec<String>,
+}
+
+/// Keep the scrub report within one quarter of the relay control-frame
+/// budget, including JSON escaping. The operation receipt also carries
+/// identifiers and other capture metadata.
+pub(crate) fn reported_symlinks(stdout: &str) -> Vec<String> {
+    let Ok(report) = serde_json::from_str::<serde_json::Value>(stdout.trim()) else {
+        return Vec::new();
+    };
+    let mut remaining = sandbox_protocol::json_control_max_bytes() / 4;
+    report["symlinked"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|value| {
+            let path = value.as_str()?;
+            if path.len() > 1024 {
+                return None;
+            }
+            // Use an upper bound for JSON string bytes. Control bytes can
+            // occupy six bytes (\u00xx), and quotes and backslashes double.
+            let escaped_bytes: usize = path
+                .bytes()
+                .map(|byte| match byte {
+                    0..=31 => 6,
+                    b'"' | b'\\' => 2,
+                    _ => 1,
+                })
+                .sum();
+            remaining = remaining.checked_sub(escaped_bytes + 3)?;
+            Some(path.to_owned())
+        })
+        .take(80)
+        .collect()
 }
 
 /// Capture VM / snapshot names for one operation (never `wssp-sbx-`, so the
@@ -216,15 +250,11 @@ finally:
 /// at a time with `O_NOFOLLOW | O_DIRECTORY` (`dir_fd`), its `fstat` must
 /// match the entry seen before opening, and every unlink/rmdir re-checks the
 /// entry's device, inode and type first. A replacement is reported and fails
-/// the capture instead of being followed. A symlink found at a scrubbed path,
-/// or anywhere below a scrubbed directory, is removed together with the
-/// target it resolves to (never `rmtree`); system roots and virtual
-/// filesystems are never removed through a link; cycles terminate. A link to
-/// a truncate target (Ubuntu's `/var/lib/dbus/machine-id` →
-/// `/etc/machine-id`) is unlinked and its target kept: every truncate target
-/// ends present and empty (created 0444 when missing), so systemd generates
-/// a fresh machine id on first boot. `*`
-/// matches within the last segment only (dotfiles included).
+/// the capture instead of being followed. A symlink found at or below a
+/// scrub path is unlinked and reported without resolving its target. All
+/// entries physically inside a scrubbed directory are visited independently.
+/// Every truncate target ends present and empty (created 0444 when missing).
+/// `*` matches within the last segment only (dotfiles included).
 ///
 /// Login paths after `--credential` are literal, except the fixed
 /// credential restore-staging pattern, and
@@ -247,16 +277,8 @@ pub const SCRUB_HELPER: &str = concat!(
     "import errno, fnmatch, json, os, stat, sys, time\n",
     include_str!("incus/dirfd_walk.py"),
     include_str!("incus/guest_freeze.py"),
-    r#"PROTECTED = {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib32", "/lib64",
-             "/libx32", "/media", "/mnt", "/opt", "/proc", "/root", "/run", "/sbin",
-             "/srv", "/sys", "/tmp", "/usr", "/var"}
-VIRTUAL = ("/proc/", "/sys/", "/dev/", "/run/")
-linked = []
-seen_targets = set()
+    r#"linked = []
 seen_dirs = set()
-# Truncate targets: kept present and emptied, never removed through a link
-# (Ubuntu's /var/lib/dbus/machine-id links to /etc/machine-id).
-truncated = set()
 def network_detached():
     try:
         with open("/proc/self/net/dev") as f:
@@ -265,7 +287,7 @@ def network_detached():
         return False
     names = [line.split(":", 1)[0].strip() for line in lines if ":" in line]
     return all(name == "lo" for name in names)
-def remove_at(dfd, dpath, name, follow=True):
+def remove_at(dfd, dpath, name, report_link=True):
     shown = dpath.rstrip("/") + "/" + name
     try:
         st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
@@ -275,26 +297,15 @@ def remove_at(dfd, dpath, name, follow=True):
         fail(shown, e.strerror or "lstat")
         return
     if stat.S_ISLNK(st.st_mode):
-        try:
-            raw = os.readlink(name, dir_fd=dfd)
-        except OSError as e:
-            fail(shown, e.strerror or "readlink")
-            return
-        target = os.path.realpath(os.path.join(dpath, raw))
         checked_remove(dfd, name, st, shown, False)
-        if not follow:
-            # Credential paths: the link is unlinked, its target never touched.
-            return
-        linked.append(shown)
-        if target in truncated:
-            return
-        if target in seen_targets:
-            return
-        seen_targets.add(target)
-        if target in PROTECTED or target.startswith(VIRTUAL):
-            fail(shown, "link target is protected: " + target)
-            return
-        remove_path(target)
+        if report_link and len(linked) < 80:
+            try:
+                if len(shown.encode("utf-8")) <= 1024:
+                    linked.append(shown)
+            except UnicodeEncodeError:
+                # The directory entry was removed. This path cannot be
+                # represented in the UTF-8 control protocol.
+                pass
     elif stat.S_ISDIR(st.st_mode):
         _race_window("descend", shown)
         try:
@@ -313,7 +324,7 @@ def remove_at(dfd, dpath, name, follow=True):
             with os.scandir(cfd) as it:
                 children = [entry.name for entry in it]
             for child in children:
-                remove_at(cfd, shown, child, follow)
+                remove_at(cfd, shown, child, report_link)
         finally:
             os.close(cfd)
         checked_remove(dfd, name, st, shown, True)
@@ -323,16 +334,15 @@ def remove_path(path):
     head, tail = os.path.split(path)
     if not tail:
         return
-    parent = os.path.realpath(head)
     try:
-        pfd = open_dir(parent)
+        pfd = open_dir(head)
     except FileNotFoundError:
         return
     except OSError as e:
         fail(path, e.strerror or "open")
         return
     try:
-        remove_at(pfd, parent, tail)
+        remove_at(pfd, head, tail)
     finally:
         os.close(pfd)
 def expand(pattern):
@@ -341,28 +351,36 @@ def expand(pattern):
         return []
     if "*" not in tail:
         return [pattern]
-    parent = os.path.realpath(head)
     try:
-        pfd = open_dir(parent)
-    except OSError:
+        pfd = open_dir(head)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        fail(pattern, e.strerror or "open")
         return []
     try:
         with os.scandir(pfd) as it:
             names = sorted(entry.name for entry in it)
     finally:
         os.close(pfd)
-    return [parent.rstrip("/") + "/" + n for n in names if fnmatch.fnmatchcase(n, tail)]
+    return [head.rstrip("/") + "/" + n for n in names if fnmatch.fnmatchcase(n, tail)]
 def present(path):
     head, tail = os.path.split(path)
     try:
-        pfd = open_dir(os.path.realpath(head))
-    except OSError:
+        pfd = open_dir(head)
+    except FileNotFoundError:
         return False
+    except OSError as e:
+        fail(path, e.strerror or "verify")
+        return True
     try:
         os.stat(tail, dir_fd=pfd, follow_symlinks=False)
         return True
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError as e:
+        fail(path, e.strerror or "verify")
+        return True
     finally:
         os.close(pfd)
 def emptied(path):
@@ -371,7 +389,7 @@ def emptied(path):
     never regenerated, an empty one is, on first boot)."""
     head, tail = os.path.split(path)
     try:
-        pfd = open_dir(os.path.realpath(head))
+        pfd = open_dir(head)
     except FileNotFoundError:
         return "missing after scrub"
     except OSError:
@@ -392,7 +410,7 @@ def truncate_at(path):
     is missing. Never follows a link at `path`."""
     head, tail = os.path.split(path)
     try:
-        pfd = open_dir(os.path.realpath(head))
+        pfd = open_dir(head)
     except FileNotFoundError:
         return
     except OSError as e:
@@ -408,11 +426,7 @@ def truncate_at(path):
         os.close(pfd)
 def scrub(paths, truncate):
     """Remove and truncate; returns every path that must stay absent."""
-    seen_targets.clear()
     seen_dirs.clear()
-    truncated.clear()
-    truncated.update(truncate)
-    truncated.update(os.path.realpath(p) for p in truncate)
     removed = []
     for pattern in paths:
         for p in expand(pattern):
@@ -420,8 +434,7 @@ def scrub(paths, truncate):
             removed.append(p)
     for p in truncate:
         truncate_at(p)
-    return [p for p in removed + sorted(seen_targets)
-            if p not in PROTECTED and not p.startswith(VIRTUAL)]
+    return removed
 def cred_parent(path):
     """fd of the directory holding a credential path, opened without ever
     following a link; None when it is missing or runs through a link (no
@@ -529,6 +542,20 @@ if __name__ == "__main__":
 mod tests {
     use super::*;
     use crate::managed_child::ManagedChild;
+
+    #[test]
+    fn reported_symlinks_fit_the_control_budget_after_json_escaping() {
+        let paths: Vec<_> = (0..80)
+            .map(|i| format!("/link-{i}/{}", "\x01".repeat(1000)))
+            .collect();
+        let report = serde_json::json!({"symlinked": paths}).to_string();
+        let reported = reported_symlinks(&report);
+        assert_eq!(reported, paths[..2]);
+        assert!(
+            serde_json::to_vec(&reported).unwrap().len()
+                <= sandbox_protocol::json_control_max_bytes() / 4
+        );
+    }
 
     #[test]
     fn manifest_parses_and_covers_the_scrub_requirements() {
@@ -1182,71 +1209,64 @@ ns.update(CGROUP=ROOT, FREEZE_DEADLINE_S=0.3, network_detached=lambda: True,
         }
     }
 
-    /// A link nested anywhere under a scrubbed directory has its target
-    /// scrubbed too; link cycles terminate; everything removed is reported.
     #[test]
-    fn scrub_follows_nested_links_to_their_targets_with_cycle_protection() {
+    fn scrub_removes_nested_and_top_level_links_but_preserves_external_targets() {
         use std::os::unix::fs::symlink;
         let dir = Scratch::new();
         let home = dir.path().join("home");
-        let data = dir.path().join("data");
-        std::fs::create_dir_all(home.join(".aws/nested")).unwrap();
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(data.join("credentials"), "secret").unwrap();
-        std::fs::write(data.join("token"), "secret").unwrap();
-        std::fs::write(data.join("keep"), "public").unwrap();
-        symlink(data.join("credentials"), home.join(".aws/credentials")).unwrap();
-        symlink(data.join("token"), home.join(".aws/nested/token")).unwrap();
-        // Cycles back to the scrubbed directory and to itself.
-        symlink(home.join(".aws"), home.join(".aws/nested/loop")).unwrap();
-        symlink(home.join(".aws/nested/self"), home.join(".aws/nested/self")).unwrap();
-        let (code, report) = run_scrub(&[&home.join(".aws")]);
+        let arg0 = home.join(".codex/tmp/arg0-linux");
+        let installed = home.join(".local/bin/codex");
+        let secret = dir.path().join("secret");
+        std::fs::create_dir_all(&arg0).unwrap();
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::write(&installed, "installed binary").unwrap();
+        std::fs::write(&secret, "stored elsewhere").unwrap();
+        symlink(&installed, arg0.join("codex")).unwrap();
+        symlink(&secret, home.join(".netrc")).unwrap();
+        symlink(&arg0, arg0.join("loop")).unwrap();
+        symlink("/usr", arg0.join("usr")).unwrap();
+        symlink("/proc/self/environ", arg0.join("environ")).unwrap();
+        std::fs::write(arg0.join("history"), "scrub me").unwrap();
+
+        let (code, report) = run_scrub(&[&home.join(".codex"), &home.join(".netrc")]);
         assert_eq!(code, 0, "{report}");
-        assert!(!home.join(".aws").exists());
-        assert!(
-            !data.join("credentials").exists(),
-            "nested link target survived"
+        assert!(!home.join(".codex").exists());
+        assert!(std::fs::symlink_metadata(home.join(".netrc")).is_err());
+        assert_eq!(
+            std::fs::read_to_string(installed).unwrap(),
+            "installed binary"
         );
-        assert!(
-            !data.join("token").exists(),
-            "doubly nested link target survived"
-        );
-        assert!(data.join("keep").exists(), "unrelated file removed");
-        let linked: Vec<String> = serde_json::from_value(report["symlinked"].clone()).unwrap();
-        assert!(
-            linked.iter().any(|p| p.ends_with(".aws/credentials")),
-            "{linked:?}"
-        );
-        assert!(
-            linked.iter().any(|p| p.ends_with("nested/token")),
-            "{linked:?}"
-        );
-        assert_eq!(report["errors"], serde_json::json!([]));
+        assert_eq!(std::fs::read_to_string(secret).unwrap(), "stored elsewhere");
+        let links = report["symlinked"].as_array().unwrap();
+        for suffix in [
+            ".netrc",
+            "arg0-linux/codex",
+            "arg0-linux/loop",
+            "arg0-linux/usr",
+            "arg0-linux/environ",
+        ] {
+            assert!(
+                links
+                    .iter()
+                    .any(|path| path.as_str().unwrap().ends_with(suffix)),
+                "{report}"
+            );
+        }
     }
 
-    /// A link into a system root is never followed: the capture fails
-    /// (exit 1, reported) instead of deleting `/usr` or publishing silently.
     #[test]
-    fn scrub_refuses_links_into_system_roots_and_fails_the_capture() {
+    fn scrub_fails_if_an_explicit_or_glob_parent_is_a_symlink() {
         use std::os::unix::fs::symlink;
         let dir = Scratch::new();
-        let cache = dir.path().join("cache");
-        std::fs::create_dir_all(&cache).unwrap();
-        symlink("/usr", cache.join("usr")).unwrap();
-        symlink("/proc/self/environ", cache.join("environ")).unwrap();
-        let (code, report) = run_scrub(&[&cache]);
+        let data = dir.path().join("data");
+        let alias = dir.path().join("alias");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("installed"), "keep").unwrap();
+        symlink(&data, &alias).unwrap();
+        let (code, report) = run_scrub(&[&alias.join("installed"), &alias.join("*")]);
         assert_eq!(code, 1, "{report}");
-        assert!(std::path::Path::new("/usr/bin").exists());
-        let errors = report["errors"].as_array().unwrap();
-        assert_eq!(
-            errors.len(),
-            2,
-            "both protected targets are reported: {report}"
-        );
-        assert!(
-            !cache.join("usr").exists(),
-            "the link itself is still removed"
-        );
+        assert_eq!(report["errors"].as_array().unwrap().len(), 2);
+        assert!(data.join("installed").exists());
     }
 
     /// Login paths after `--credential` are

@@ -24,6 +24,9 @@ use crate::r#trait::validate_managed_instance_name;
 
 mod images;
 
+/// Audited x86 fallback for Incus releases before 7.3.
+pub(super) const NESTING_OFF_QEMU: &str = "-cpu host,-svm,-vmx";
+
 pub const METADATA_SANDBOX_ID: &str = "user.flycockpit.sandbox_id";
 const METADATA_CREATE_IDEMPOTENCY: &str = "user.flycockpit.create_idempotency_key";
 const METADATA_TEMPLATE_DIGEST: &str = "user.flycockpit.template_digest";
@@ -1987,6 +1990,29 @@ impl IncusClient {
         }
     }
 
+    /// Incus 7.3 adds VM semantics for security.nesting. Older supported
+    /// x86 Incus appends raw.qemu after its generated options, and QEMU's
+    /// final -cpu option selects the model. This exact compatibility value
+    /// applies only to older x86 releases.
+    pub(super) fn nesting_off_config(&self) -> Option<(&'static str, &'static str)> {
+        let native = self.cached_server_version().is_some_and(|version| {
+            let mut parts = version.split(['.', '-', '+']);
+            match (
+                parts.next().and_then(|v| v.parse::<u64>().ok()),
+                parts.next().and_then(|v| v.parse::<u64>().ok()),
+            ) {
+                (Some(7), Some(minor)) => minor >= 3,
+                (Some(major), _) => major > 7,
+                _ => false,
+            }
+        });
+        if native {
+            Some(("security.nesting", "false"))
+        } else {
+            cfg!(target_arch = "x86_64").then_some(("raw.qemu", NESTING_OFF_QEMU))
+        }
+    }
+
     pub(crate) fn create_vm(
         &self,
         request: &crate::CreateSandboxRequest,
@@ -2034,6 +2060,7 @@ impl IncusClient {
                     (METADATA_READINESS, &spec),
                     ("user.flycockpit.lease", &lease),
                 ];
+                config.extend(self.nesting_off_config());
                 // A restore tags its base image and pins the
                 // stored copy's cloud-init instance id (no first boot rerun).
                 if let Some(restore) = &request.restore {
@@ -2257,7 +2284,25 @@ impl IncusClient {
                 // template/profile-injected keys is refused whether the
                 // start comes from a fresh create, an existing-instance
                 // retry, a reconnect resume, or a direct call.
-                pre::launch_config(&before, self, name, vm_size)?;
+                if !pre::launch_config(&before, self, name, vm_size)?
+                    && let Some((key, value)) = self.nesting_off_config()
+                {
+                    if !bound.is_stopped() {
+                        return Err(RuntimeError::new(
+                            SandboxErrorCode::StateConflict,
+                            "stop the instance before applying its virtualization policy",
+                        )
+                        .into());
+                    }
+                    self.config_set(bound, key, value)?;
+                    if !pre::launch_config(&before, self, name, vm_size)? {
+                        return Err(RuntimeError::new(
+                            SandboxErrorCode::IdempotencyConflict,
+                            "instance virtualization policy could not be verified",
+                        )
+                        .into());
+                    }
+                }
                 // C37: start is a verified-policy-only transition. The
                 // readback against the persisted recorded policy runs
                 // pre-issue on EVERY start, so no runtime entry point
@@ -4889,6 +4934,28 @@ fn map_output(output: Output) -> IncusCommandOutput {
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn vm_nesting_mask_uses_native_incus_support_and_fixed_x86_fallback() {
+        let client = IncusClient::new("/nonexistent/wssp-test-incus", "default");
+        for (version, native) in [
+            ("6.14", false),
+            ("7.2.1", false),
+            ("7.3", true),
+            ("7.7", true),
+            ("8.0", true),
+        ] {
+            client.record_server_version(
+                &serde_json::json!({"environment":{"server_version":version}}),
+            );
+            let expected = if native {
+                Some(("security.nesting", "false"))
+            } else {
+                cfg!(target_arch = "x86_64").then_some(("raw.qemu", "-cpu host,-svm,-vmx"))
+            };
+            assert_eq!(client.nesting_off_config(), expected, "{version}");
+        }
+    }
 
     #[test]
     fn server_version_is_bounded_display_metadata() {

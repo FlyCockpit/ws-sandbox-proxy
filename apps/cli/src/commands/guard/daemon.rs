@@ -50,7 +50,7 @@ use sandbox_runtime::guard::net::Ipv4Net;
 use sandbox_runtime::guard::net::protected4;
 use sandbox_runtime::guard::path::{
     ExcludedBridge, FOREIGN_INCUS_REASON, HOST_FIREWALL_REASON, PathInputs, PathReport,
-    SandboxLink, sandbox_links,
+    RETIRING_BRIDGE_ALIAS, SandboxLink, sandbox_links,
 };
 use sandbox_runtime::guard::probe::{
     GuardGateway, GuardSourceState, GuardSourceStatus, GuardSources, GuardStatus,
@@ -71,11 +71,17 @@ use sandbox_runtime::guard::{
 use super::paths::Paths;
 use super::{GuardConfig, preflight, tools};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum Event {
     Changed,
     MonitorDied(&'static str),
     Pushed,
+    RetireBridge {
+        bridge: String,
+        ifindex: Option<u64>,
+        deadline: Instant,
+        reply: mpsc::SyncSender<Reply>,
+    },
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -132,6 +138,27 @@ impl Handler for Shared {
                     status: Box::new(published.status.clone()),
                     ceiling: published.ceiling.clone(),
                 }
+            }
+            Request::RetireBridge { bridge, ifindex } => {
+                if !sandbox_runtime::guard::anti_spoof::is_canonical_sandbox_bridge(&bridge) {
+                    return Reply::error(ErrorCode::InvalidRequest, "invalid sandbox bridge");
+                }
+                let (reply, result) = mpsc::sync_channel(1);
+                let timeout = Duration::from_secs(10);
+                if lock(&self.events)
+                    .send(Event::RetireBridge {
+                        bridge,
+                        ifindex,
+                        deadline: Instant::now() + timeout,
+                        reply,
+                    })
+                    .is_err()
+                {
+                    return Reply::error(ErrorCode::Internal, "guard loop is unavailable");
+                }
+                result.recv_timeout(timeout).unwrap_or_else(|_| {
+                    Reply::error(ErrorCode::Timeout, "bridge retirement timed out")
+                })
             }
             Request::PushDeployment {
                 configured,
@@ -357,6 +384,8 @@ pub(super) trait Ops {
     fn links(&self) -> Result<serde_json::Value>;
     /// `ip link set dev <name> up|down`.
     fn set_link(&self, name: &str, up: bool) -> Result<()>;
+    /// Pin a detached bridge out of subsequent guard classifications.
+    fn mark_bridge_retiring(&self, name: &str) -> Result<()>;
 }
 
 pub(super) struct SystemOps;
@@ -589,6 +618,20 @@ impl Ops for SystemOps {
         }
         Ok(())
     }
+    fn mark_bridge_retiring(&self, name: &str) -> Result<()> {
+        let output = tools::run(
+            "ip",
+            &["link", "set", "dev", name, "alias", RETIRING_BRIDGE_ALIAS],
+            None,
+            CHILD_TIMEOUT,
+        )?;
+        anyhow::ensure!(
+            output.success,
+            "cannot mark sandbox bridge retiring: {}",
+            output.stderr_line()
+        );
+        Ok(())
+    }
 }
 
 const CONNTRACK_UNAVAILABLE: &str = "conntrack_unavailable";
@@ -609,7 +652,7 @@ enum ApplyOutcome {
 }
 
 enum AdmitResult {
-    Done(Option<Vec<String>>, Option<PathReport>),
+    Done(Option<Vec<String>>),
     RetryDeviceRace,
 }
 
@@ -959,6 +1002,18 @@ impl Daemon {
                 (inputs, path, node4)
             }
         };
+        for chain in &path.off_path_incus_chains {
+            if self
+                .last_good_report
+                .as_ref()
+                .is_none_or(|last| !last.off_path_incus_chains.contains(chain))
+            {
+                tracing::warn!(%chain, "tolerating off-path foreign verdict in Incus base chain");
+            }
+        }
+        for chain in &path.detached_incus_chains {
+            tracing::debug!(%chain, "tolerating incomplete Incus ACL for detached bridge");
+        }
         if !path.foreign_incus_chains.is_empty() {
             return Err(Box::new(Refusal {
                 reason: format!(
@@ -1431,6 +1486,62 @@ impl Daemon {
         Ok(())
     }
 
+    /// The runtime holds the sandbox lock. A kernel link alias survives
+    /// guard restarts and keeps this incarnation excluded until Incus
+    /// deletes the link. Incus creates a replacement with a fresh link.
+    fn retire_bridge(
+        &mut self,
+        bridge: &str,
+        ifindex: Option<u64>,
+        deadline: Instant,
+    ) -> Result<()> {
+        let listing = self.ops.links()?;
+        let links = sandbox_links(&listing).map_err(anyhow::Error::msg)?;
+        let current = links.iter().find(|link| link.bridge && link.name == bridge);
+        anyhow::ensure!(
+            !listing
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|link| link["master"] == bridge),
+            "sandbox bridge still has an attached port"
+        );
+        if let Some(current) = current {
+            anyhow::ensure!(Some(current.ifindex) == ifindex, "sandbox bridge changed");
+            anyhow::ensure!(
+                listing
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|link| link["ifname"] == bridge
+                        && link
+                            .pointer("/linkinfo/info_kind")
+                            .is_some_and(|kind| kind == "bridge")),
+                "sandbox network link is not a bridge"
+            );
+            anyhow::ensure!(Instant::now() < deadline, "bridge retirement expired");
+            self.ops.mark_bridge_retiring(bridge)?;
+        }
+        self.resync(false);
+        let cut = self
+            .last_applied
+            .as_ref()
+            .context("no verified guard ruleset")?;
+        anyhow::ensure!(
+            !cut.live_bridges.iter().any(|name| name == bridge)
+                && cut
+                    .anti_spoof
+                    .iter()
+                    .all(|port| port.bridge != bridge || port.allow.is_none()),
+            "sandbox bridge is still admitted"
+        );
+        anyhow::ensure!(
+            self.ops.readback(cut)? == ReadbackState::Exact,
+            "sandbox bridge cut is unverified"
+        );
+        self.ops.readback_bridge_gate(&cut.anti_spoof)
+    }
+
     /// One pass. `renew` forces an apply (periodic dead-man renewal).
     pub(super) fn resync(&mut self, renew: bool) {
         self.refresh_root();
@@ -1444,7 +1555,7 @@ impl Daemon {
                 Ok((inputs, path, node4)) => {
                     match self.admit(
                         inputs,
-                        path,
+                        &path,
                         node4,
                         renew,
                         attempt < MAX_DEVICE_RACE_RETRIES,
@@ -1456,7 +1567,7 @@ impl Daemon {
                             );
                             continue;
                         }
-                        AdmitResult::Done(q, r) => (q, r),
+                        AdmitResult::Done(q) => (q, Some(path)),
                     }
                 }
             };
@@ -1470,7 +1581,7 @@ impl Daemon {
     fn admit(
         &mut self,
         inputs: GuardInputs,
-        path: PathReport,
+        path: &PathReport,
         node4: Vec<Ipv4Net>,
         renew: bool,
         allow_device_retry: bool,
@@ -1484,7 +1595,7 @@ impl Daemon {
             // established, only the owed cleanup holds the cut.
             let reasons = self.quarantine(reason, Some(inputs.clone()), true);
             if self.cleanup_pending {
-                return AdmitResult::Done(Some(reasons), Some(path));
+                return AdmitResult::Done(Some(reasons));
             }
             // If foreign rules were observed during cleanup and extended the
             // cooldown, stay quarantined rather than lifting the fence.
@@ -1492,7 +1603,7 @@ impl Daemon {
                 && Instant::now() < until
             {
                 let reasons = self.quarantine(q_reason, Some(inputs), false);
-                return AdmitResult::Done(Some(reasons), Some(path));
+                return AdmitResult::Done(Some(reasons));
             }
         }
         match self.apply_and_verify(&inputs, renew, allow_device_retry) {
@@ -1500,7 +1611,7 @@ impl Daemon {
             Ok(ApplyOutcome::RetryDeviceRace) => return AdmitResult::RetryDeviceRace,
             Ok(ApplyOutcome::ForeignRulesQuarantine(reason)) => {
                 let reasons = self.quarantine(reason, Some(inputs), false);
-                return AdmitResult::Done(Some(reasons), Some(path));
+                return AdmitResult::Done(Some(reasons));
             }
             Err(err) => {
                 tracing::error!(error = %format!("{err:#}"), "apply or readback failed");
@@ -1508,7 +1619,7 @@ impl Daemon {
                 // (e.g. cleanup-marker persistence failed before repair).
                 let path_ok = !self.cleanup_pending;
                 let reasons = self.quarantine("readback_failed".into(), Some(inputs), path_ok);
-                return AdmitResult::Done(Some(reasons), Some(path));
+                return AdmitResult::Done(Some(reasons));
             }
         }
         if let Err(err) = self.lift_fence() {
@@ -1516,7 +1627,7 @@ impl Daemon {
             self.ceiling = None;
             self.verified_ns = None;
             self.lease_ns = None;
-            return AdmitResult::Done(Some(vec!["fence_restore_failed".into()]), Some(path));
+            return AdmitResult::Done(Some(vec!["fence_restore_failed".into()]));
         }
         if self.quarantine_reason.take().is_some() {
             tracing::info!("guard recovered: sandbox forwarding restored");
@@ -1525,7 +1636,7 @@ impl Daemon {
         self.ceiling = Some(EgressCeiling::new(&inputs, node4));
         self.generation += 1;
         self.last_good_report = Some(path.clone());
-        AdmitResult::Done(None, Some(path))
+        AdmitResult::Done(None)
     }
 
     fn sync_bridge_gate(&self, ports: &[AntiSpoofPort]) -> Result<()> {
@@ -2011,8 +2122,13 @@ pub fn run() -> Result<()> {
         let wait = next_periodic
             .saturating_duration_since(Instant::now())
             .min(Duration::from_secs(1));
+        let mut retirements = Vec::new();
         let events = tools::coalesce(&rx, wait, Duration::from_millis(100), |event| match event {
             Event::MonitorDied(name) => Some(name),
+            retirement @ Event::RetireBridge { .. } => {
+                retirements.push(retirement);
+                None
+            }
             _ => None,
         });
         if let Some(name) = events.died.first() {
@@ -2027,6 +2143,21 @@ pub fn run() -> Result<()> {
             daemon.resync(periodic);
             if periodic {
                 next_periodic = Instant::now() + RESYNC_INTERVAL;
+            }
+        }
+        for retirement in retirements {
+            if let Event::RetireBridge {
+                bridge,
+                ifindex,
+                deadline,
+                reply,
+            } = retirement
+            {
+                let result = match daemon.retire_bridge(&bridge, ifindex, deadline) {
+                    Ok(()) => Reply::BridgeRetired {},
+                    Err(err) => Reply::error(ErrorCode::Internal, err.to_string()),
+                };
+                let _ = reply.send(result);
             }
         }
         if daemon.has_monitor_failure() {

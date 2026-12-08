@@ -23,7 +23,9 @@ export async function recordCaptureResult(
   )
     return false;
   const symlinked = Array.isArray(result.symlinkedPaths)
-    ? result.symlinkedPaths.filter((p): p is string => typeof p === "string").slice(0, 80)
+    ? result.symlinkedPaths
+        .filter((p): p is string => typeof p === "string" && p.length <= 1024)
+        .slice(0, 80)
     : [];
   const written = await tx.sandboxTemplateCapture.updateMany({
     where: { operationId: input.operationId, hostId: input.hostId, state: "PENDING" },

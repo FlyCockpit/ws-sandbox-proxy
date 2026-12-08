@@ -239,6 +239,7 @@ try:
     os.initgroups(account.pw_name, gid)
     os.setgid(gid)
     os.setuid(uid)
+    os.environ.update(USER=account.pw_name, LOGNAME=account.pw_name, HOME=account.pw_dir)
     os.execvp(sys.argv[3], sys.argv[3:])
 except Exception:
     os._exit(1)
@@ -2669,13 +2670,14 @@ import os, pwd, sys, types
 {IN_SCOPE}
 calls = []
 os.access = lambda path, mode: False
-pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_name='guest', pw_gid=2345)
+pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_name='guest', pw_gid=2345, pw_dir='/srv/guest')
 os.initgroups = lambda name, gid: calls.append(('groups', name, gid))
 os.setgid = lambda gid: calls.append(('gid', gid))
 os.setuid = lambda uid: calls.append(('uid', uid))
 def execute(program, argv):
     assert calls == [('groups', 'guest', 2345), ('gid', 2345), ('uid', 1234)]
     assert program == '/bin/true' and argv == ['/bin/true']
+    assert [os.environ[key] for key in ('USER', 'LOGNAME', 'HOME')] == ['guest', 'guest', '/srv/guest']
     print('groups-before-exec')
 os.execvp = execute
 source = sys.argv[1]
@@ -2685,6 +2687,7 @@ exec(source)
         );
         let out = std::process::Command::new("python3")
             .args(["-I", "-S", "-c", &harness, IDENTITY_HELPER])
+            .envs([("USER", "root"), ("LOGNAME", "root"), ("HOME", "/root")])
             .output()
             .unwrap();
         assert!(
@@ -2932,7 +2935,7 @@ def version(argv, **kwargs):
                 b'systemd 254 (254.1)\n' if m('minimum-version') else
                 b'garbage' if m('bad-version') else b'systemd 255 (255.4)\n'))
 subprocess.run = version
-pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_name='guest', pw_gid=2345)
+pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_name='guest', pw_gid=2345, pw_dir='/srv/guest')
 def groups(name, gid):
     # Also observe attempted retries whose identity-order assertion would fail.
     os.write(1, b'identity\n')

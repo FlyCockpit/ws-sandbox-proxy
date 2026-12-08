@@ -1010,6 +1010,63 @@ fn exec_without_an_exit_code_or_with_a_refusal_exits_125() {
 }
 
 #[test]
+fn exec_and_files_resolve_sandbox_names_after_a_typed_refusal() {
+    for command in ["exec", "files"] {
+        let temp = tempfile::tempdir().unwrap();
+        let action = if command == "exec" {
+            "commands"
+        } else {
+            "files/stat"
+        };
+        let server = Server::new(move |_, request| {
+            if request.is("POST", &format!("/v1/sandboxes/quiet-otter/{action}")) {
+                return api_error(404, "sandbox.not_found", "Sandbox not found.", None);
+            }
+            if request.is("GET", "/v1/sandboxes") {
+                return reply(
+                    200,
+                    json!({"items":[{"id":"sbx-1","name":"quiet-otter"}],"nextCursor":null}),
+                );
+            }
+            if request.is("POST", &format!("/v1/sandboxes/sbx-1/{action}")) {
+                return reply(
+                    202,
+                    json!({"operationId":"op-1","state":"QUEUED","location":"/v1/operations/op-1"}),
+                );
+            }
+            if request.is("GET", "/v1/operations/op-1") {
+                return reply(200, json!({"outcome":"succeeded","state":"SUCCEEDED"}));
+            }
+            assert!(
+                request.is("GET", "/v1/operations/op-1/result"),
+                "{}",
+                request.target
+            );
+            reply(200, json!({"result":{"entry":{"path":"/etc/os-release"}}}))
+        });
+        save_login(temp.path(), &server.url, &sdk_key('B'));
+        let args = if command == "exec" {
+            vec!["sandbox", "exec", "quiet-otter", "--detach", "--", "true"]
+        } else {
+            vec![
+                "sandbox",
+                "files",
+                "stat",
+                "quiet-otter",
+                "/etc/os-release",
+                "--json",
+            ]
+        };
+        let out = wssp(temp.path(), &args);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(
+            server.requests().len(),
+            if command == "exec" { 3 } else { 5 }
+        );
+    }
+}
+
+#[test]
 fn exec_detach_prints_the_operation_id() {
     let (server, tmp) = exec_server(json!({}), None);
     let out = wssp(
@@ -1893,7 +1950,7 @@ fn files_read_output_never_widens_an_existing_file_and_new_files_follow_the_umas
 }
 
 #[test]
-fn files_write_spools_a_fifo_like_stdin() {
+fn files_write_resolves_a_sandbox_name_and_spools_a_fifo_like_stdin() {
     let tmp = tempfile::tempdir().unwrap();
     let fifo = tmp.path().join("pipe");
     assert!(
@@ -1906,10 +1963,20 @@ fn files_write_spools_a_fifo_like_stdin() {
     const TRANSFER: &str = "00000000-0000-4000-8000-000000000001";
     let server = Server::new(|_, request| {
         if request.is("POST", "/v1/transfers") {
+            if request.json()["sandboxId"] == "quiet-otter" {
+                return api_error(404, "NOT_FOUND", "Sandbox not found.", None);
+            }
+            assert_eq!(request.json()["sandboxId"], "sbx-1", "{request:?}");
             assert_eq!(request.json()["totalBytes"], 10, "{request:?}");
             return reply(
                 201,
                 json!({"id":TRANSFER,"chunkBytes":1_048_576,"receivedBytes":0}),
+            );
+        }
+        if request.is("GET", "/v1/sandboxes") {
+            return reply(
+                200,
+                json!({"items":[{"id":"sbx-1","name":"quiet-otter"}],"nextCursor":null}),
             );
         }
         if request.is("PUT", &format!("/v1/transfers/{TRANSFER}")) {
@@ -1946,7 +2013,7 @@ fn files_write_spools_a_fifo_like_stdin() {
             "sandbox",
             "files",
             "write",
-            "sbx-1",
+            "quiet-otter",
             "/home/user/in.txt",
             "--from",
             fifo.to_str().unwrap(),
@@ -1957,6 +2024,45 @@ fn files_write_spools_a_fifo_like_stdin() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     let body: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["bytes"], 10);
+}
+
+#[test]
+fn files_write_keeps_the_original_target_after_an_uncertain_reservation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("input");
+    fs::write(&source, b"upload").unwrap();
+    let server = Server::new(|attempt, request| {
+        assert!(request.is("POST", "/v1/transfers"), "{request:?}");
+        assert_eq!(request.json()["sandboxId"], "quiet-otter");
+        if attempt == 0 {
+            return api_error(503, "SERVICE_UNAVAILABLE", "Try again.", None);
+        }
+        api_error(404, "NOT_FOUND", "Sandbox not found.", None)
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('R'));
+    let out = wssp(
+        tmp.path(),
+        &[
+            "sandbox",
+            "files",
+            "write",
+            "quiet-otter",
+            "/home/user/input",
+            "--from",
+            source.to_str().unwrap(),
+        ],
+    );
+    assert!(!out.status.success());
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let key = requests[0].header("idempotency-key").unwrap();
+    assert_eq!(requests[1].header("idempotency-key"), Some(key));
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("an earlier submission may have been accepted"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(key), "{stderr}");
 }
 
 fn help(root: &Path, args: &[&str]) -> String {

@@ -480,6 +480,13 @@ start with any other value or server, and logs a `TEST-ONLY OVERRIDE`
 warning at startup. Image fingerprints and bridge names can still collide
 under it.
 
+### Nested virtualization
+
+On x86 hosts, wssp masks SVM and VMX when it starts workload VMs, build VMs,
+and capture helpers. Incus 7.3 and later use `security.nesting=false`. Older
+supported x86 hosts use an explicit QEMU CPU mask. Already-running VMs pick
+up the mask on their next cold start.
+
 ## Tested Incus versions
 
 Each wssp release lists the Incus release series it was tested on. The list
@@ -736,10 +743,11 @@ two nftables tables:
   before they reach the bridge. Ports on excluded bridges or quarantined hosts
   get a drop-all `netdev` ingress chain.
 
-It reads only root-owned files and its own socket, and
-the daemon (checked by `SO_PEERCRED`) can only push the deployment-wide
-blocklist, never remove a root entry or alter anti-spoof identities. While
-healthy it also publishes that same ceiling on its socket, so the daemon's own
+It reads root-owned files and serves its own socket. The guard checks
+`SO_PEERCRED` before accepting a deployment-wide blocklist push or a request
+to retire a detached sandbox bridge. Root controls the host blocklist and the
+guard derives anti-spoof identities from the bridge and its port. While healthy
+it publishes the egress ceiling on its socket, so the daemon's own
 credential-proxy connections obey it; an unhealthy or unreachable guard means
 no proxied connections. The daemon itself stays unprivileged. See
 [network egress](./network.md#what-is-always-blocked) for what the sandboxes
@@ -830,32 +838,32 @@ guard install --daemon-user <user>` refuses to overwrite a v1 guard while active
 v1 sandboxes still carry Incus `netdev incus`/`bridge incus` anti-spoof chains.
 Stopped v1 sandboxes automatically migrate their NIC to v2 on next start.
 
-Some VPN or firewall managers — notably **NetBird** (`netbird.service`,
-interface `wt0`) — watch nftables table-creation and chain-creation events and insert
-`accept` rules into every foreign `inet` `filter` `input`/`forward` base chain
-they find (`iifname "wt0" accept`, `oifname "wt0" ct state established,related
-accept`), including both `inet wssp_guard` and `inet incus`. Because an `accept`
-at the top of `inet wssp_guard forward` or `inet incus aclfwd.wsn-*` would
-bypass sandbox enforcement, `wssp-guard` detects foreign rules as a distinct
-finding, logs the offending process name from PID-correlated `nft monitor`,
-cuts forwarding, repairs `inet wssp_guard` chains in-place (without recreating
-tables or chains), flushes and verifies bi-directional conntrack state,
-and quarantines immediately with `foreign_rules_in_incus_table:<chain>` if
-foreign rules appear in `inet incus` `input`/`forward` base chains. If foreign
-rules are injected repeatedly into `inet wssp_guard` (3 or more times within
-60 s), the guard quarantines with `foreign_rules_in_guard_table:<process>` and
-fences sandbox links down until a full quiet 60 s window passes.
+Some VPN and firewall managers watch for new nftables tables and chains.
+NetBird's default backend inserts `wt0` verdict rules into foreign `inet`
+filter chains. The guard logs and tolerates verdict-only rules positively
+scoped off the sandbox path in `in.<bridge>` and `fwd.<bridge>` chains for
+non-sandbox bridges. Foreign rules on live sandbox paths still quarantine the
+host. The guard repairs its own `inet wssp_guard` chains in place and quarantines
+after three injections within 60 seconds.
 
-On hosts running NetBird, switch NetBird's Linux firewall backend to
-iptables-nft so it never mutates foreign nftables tables (`inet wssp_guard`
-or `inet incus`):
+When a workload or template build is destroyed, the guard verifies that its
+bridge and ports have left the admission sets before Incus deletes the
+network. Incomplete Incus ACL chains for detached bridges outside those sets
+are logged at debug level. Upgrade the installed root guard with
+`sudo wssp host guard install --daemon-user <user>` when upgrading the node
+daemon to 1.3.1 so it can acknowledge the cut. A pre-1.3.1 guard uses its
+original teardown behavior until it is reinstalled.
 
-```sh
-sudo mkdir -p /etc/systemd/system/netbird.service.d
-printf '[Service]\nEnvironment=NB_SKIP_NFTABLES_CHECK=true\n' | \
-  sudo tee /etc/systemd/system/netbird.service.d/wssp-guard.conf
-sudo systemctl daemon-reload && sudo systemctl restart netbird
+**NetBird hosts require `NB_SKIP_NFTABLES_CHECK=true`.** This selects the
+iptables-nft backend and keeps NetBird from inserting rules into the guard's
+or Incus's nftables chains. Run `sudo systemctl edit netbird.service` and add:
+
+```ini
+[Service]
+Environment=NB_SKIP_NFTABLES_CHECK=true
 ```
+
+Restart NetBird with `sudo systemctl restart netbird.service`.
 
 **Uninstall.** `sudo wssp host guard uninstall` disables and stops the service and
 confirms it stopped. It then empties the table's live set and reads it back, so

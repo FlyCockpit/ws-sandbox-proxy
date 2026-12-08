@@ -37077,6 +37077,14 @@
               "capturedRevisionId": {
                 "type": "string",
                 "pattern": "^[A-Za-z0-9_-]{1,64}$"
+              },
+              "symlinkedPaths": {
+                "maxItems": 80,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 1024
+                }
               }
             },
             "required": [

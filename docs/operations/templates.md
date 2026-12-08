@@ -647,7 +647,7 @@ sandbox into a new revision of its template (or another template you own).
   and a fresh Ubuntu 26.04 instance reboots once during first boot. A
   failed capture logs its cause on the host (`template capture failed …
   error=…`). A scrub failure names the helper's first error as a fixed
-  class (`read_only_fs`, `protected_link`, ...) and its path only when that
+  class (`read_only_fs`, `unsafe_parent`, ...) and its path only when that
   is a fixed manifest path; a link target, a guest-chosen path or the
   helper's own text is never logged. The server only sees `capture_failed`.
 - **Frozen scrub.** Before anything is removed, the scrub helper checks that
@@ -684,11 +684,14 @@ sandbox into a new revision of its template (or another template you own).
   `/var/log/cloud-init.log*`, `/var/log/cloud-init-output.log*`), removed by
   the helper itself. Add
   paths per template (**Template settings → Extra scrub paths**) or per
-  request (`scrubPaths`). A symlinked path, and any symlink found anywhere
-  inside a scrubbed directory, is removed together with its target (link
-  cycles are detected), and the capture result lists such paths. A link into
-  a system directory (`/usr`, `/etc`, ...) or a virtual filesystem is never
-  followed: the capture fails instead of publishing an unscrubbed image.
+  request (`scrubPaths`). The scrub unlinks symlinks. Targets are removed
+  only when independently covered by a scrub path. The capture operation lists
+  removed links as `symlinkedPaths` for callers with file read or capture access,
+  within the relay byte budget and up to 80 paths.
+  `wssp sandbox capture --wait` prints them. If a
+  credential lives at a separate target, include the target's real path
+  in `scrubPaths` as well. Capture fails if a regular scrub path traverses a
+  symlinked parent directory.
   **Scrubbing is best effort: never bake secrets into a sandbox you intend to
   capture.** The scrub runs on the guest image's own kernel, Incus agent and
   `python3` interpreter with its standard library, which stay trusted; it

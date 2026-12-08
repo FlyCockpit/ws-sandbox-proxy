@@ -214,12 +214,16 @@ client's own backoff (1, 2, 4 … 16 s) is capped.
 ### Commands
 
 ```sh
-wssp sandbox exec <sandbox-id> -- uname -a
+wssp sandbox exec quiet-otter -- uname -a
 wssp sandbox exec <sandbox-id> --cwd /home/user/app --env NODE_ENV=test --timeout 10m -- npm test
 wssp sandbox exec <sandbox-id> --detach -- ./long-job.sh   # prints the operation id
 wssp sandbox logs <operation-id> --follow
 wssp sandbox ps <sandbox-id>
 ```
+
+`sandbox exec` and all `sandbox files` commands accept an ID or an exact sandbox
+name. Name lookup uses the login's sandbox list access. If more than one
+visible sandbox matches, the CLI lists the matches and asks for an ID.
 
 `exec` streams the command's stdout and stderr as they arrive and exits with
 the command's own exit code once the operation SUCCEEDED. Ctrl-C requests the

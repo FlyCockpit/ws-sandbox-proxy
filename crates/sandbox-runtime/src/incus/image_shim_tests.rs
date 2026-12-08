@@ -703,10 +703,8 @@ fn a_failed_scrub_never_carries_guest_chosen_text() {
     const MARKER: &str = "WSSPSECRETMARKER0123";
     for (report, class, shown) in [
         (
-            format!(
-                r#"{{"symlinked":["/home/user/.bash_history"],"errors":[{{"path":"/home/user/.bash_history","error":"link target is protected: /run/{MARKER}"}}]}}"#
-            ),
-            "protected_link",
+            r#"{"symlinked":["/home/user/.bash_history"],"errors":[{"path":"/home/user/.bash_history","error":"Too many levels of symbolic links"}]}"#.to_string(),
+            "unsafe_parent",
             "/home/user/.bash_history",
         ),
         (

@@ -270,25 +270,51 @@ it("projects a failed capture's code-shaped storage detail, as builds show it (p
     updatedAt: T,
     dispatchedAt: T,
     completedAt: T,
-    Capture: { revisionId: null, errorDetail: "upload_timeout" },
+    Capture: { revisionId: null, symlinkedPaths: [], errorDetail: "upload_timeout" },
   };
   const projected = toOperationDto(row);
   expect(projected).toMatchObject({
     errorCode: "capture_store_failed",
     captureDetail: "upload_timeout",
   });
+  const captured = {
+    ...row,
+    state: "SUCCEEDED" as const,
+    errorCode: null,
+    Capture: {
+      revisionId: "rev-1",
+      errorDetail: null,
+      symlinkedPaths: ["/home/user/.netrc", "x".repeat(1025)],
+    },
+  };
+  expect(operationSchema.parse(toOperationDto(captured, true))).toMatchObject({
+    capturedRevisionId: "rev-1",
+    symlinkedPaths: ["/home/user/.netrc"],
+  });
+  expect(toOperationDto(captured)).not.toHaveProperty("symlinkedPaths");
   // Never under the operation's own (private, free-text) `errorDetail` key.
   expect(projected).not.toHaveProperty("errorDetail");
   expect(operationSchema.parse(projected)).toEqual(projected);
   expect(
     toOperationDto({
       ...row,
-      Capture: { revisionId: null, errorDetail: "upload_refused.image_quota_exceeded" },
+      Capture: {
+        revisionId: null,
+        symlinkedPaths: [],
+        errorDetail: "upload_refused.image_quota_exceeded",
+      },
     }).captureDetail,
   ).toBe("upload_refused.image_quota_exceeded");
   // Never message text, another code or another kind.
   for (const other of [
-    { ...row, Capture: { revisionId: null, errorDetail: "Upload failed: https://s3/x?X-Amz=1" } },
+    {
+      ...row,
+      Capture: {
+        revisionId: null,
+        symlinkedPaths: [],
+        errorDetail: "Upload failed: https://s3/x?X-Amz=1",
+      },
+    },
     { ...row, errorCode: "capture_failed" },
     { ...row, kind: "CREATE_SANDBOX" as const },
     { ...row, Capture: null },

@@ -18,11 +18,13 @@
 //!   {"op":"ceiling"}
 //!   {"op":"push_deployment","configured":true,"entries":["203.0.113.0/24","bad.example"]}
 //!   {"op":"push_deployment","configured":false}
+//!   {"op":"retire_bridge","bridge":"wsn-0123456789","ifindex":42}
 //! Replies (`result` tag):
 //!   {"result":"status","status":{…GuardStatus…}}
 //!   {"result":"policy","policy":{"root":{…},"deployment":{…}}}
 //!   {"result":"ceiling","status":{…GuardStatus…},"ceiling":{…}|null}
 //!   {"result":"pushed","digest":"sha256:…","state":{"state":"valid",…}}
+//!   {"result":"bridge_retired"}
 //!   {"result":"error","code":"forbidden","message":"…","line":7}
 
 use std::io::{self, Read, Write};
@@ -44,6 +46,10 @@ pub enum Request {
     Status {},
     Policy {},
     Ceiling {},
+    RetireBridge {
+        bridge: String,
+        ifindex: Option<u64>,
+    },
     PushDeployment {
         configured: bool,
         #[serde(default)]
@@ -54,7 +60,10 @@ pub enum Request {
 impl Request {
     /// State-changing requests need the daemon uid.
     pub fn is_write(&self) -> bool {
-        matches!(self, Self::PushDeployment { .. })
+        matches!(
+            self,
+            Self::PushDeployment { .. } | Self::RetireBridge { .. }
+        )
     }
 }
 
@@ -103,6 +112,7 @@ pub enum Reply {
         status: Box<GuardStatus>,
         ceiling: Option<EgressCeiling>,
     },
+    BridgeRetired {},
     Pushed {
         digest: String,
         state: SourceState,

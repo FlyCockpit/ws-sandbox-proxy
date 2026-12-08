@@ -209,6 +209,29 @@ pub fn api_error_of(err: &anyhow::Error) -> Option<&ApiError> {
         .find_map(|cause| cause.downcast_ref::<ApiError>())
 }
 
+/// The action was refused on its last attempt, but an earlier attempt's
+/// outcome could not be confirmed. Do not retry against a different resource.
+#[derive(Debug)]
+pub(crate) struct EarlierSubmissionUnknown(pub String);
+
+impl std::fmt::Display for EarlierSubmissionUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "an earlier submission may have been accepted (idempotency key `{}`)",
+            self.0
+        )
+    }
+}
+
+pub(crate) const SANDBOX_NOT_FOUND: &str = "sandbox.not_found";
+pub(crate) const UPLOAD_SANDBOX_NOT_FOUND: &str = "NOT_FOUND";
+
+pub(crate) fn sandbox_id_refused(err: &anyhow::Error, code: &str) -> bool {
+    err.downcast_ref::<EarlierSubmissionUnknown>().is_none()
+        && api_error_of(err).is_some_and(|api| api.status == 404 && api.code == code)
+}
+
 /// Whether an error is worth retrying unchanged: 429/503/504, or a transport
 /// failure that a later attempt can cure (a timeout after the name resolved,
 /// a refused, reset or dropped connection). TLS and certificate failures, DNS
@@ -535,15 +558,27 @@ impl Client {
     ) -> Result<T> {
         let body = encode_body(body)?;
         let key = idempotency_key()?;
+        let mut uncertain = false;
         retry_transient(Instant::now() + Duration::from_secs(120), || {
-            self.request(
+            let result = self.request(
                 method,
                 path,
                 &[],
                 Body::Json(&body),
                 Some(&key),
                 REQUEST_TIMEOUT,
-            )
+            );
+            if let Err(error) = &result {
+                if uncertain
+                    && (sandbox_id_refused(error, SANDBOX_NOT_FOUND)
+                        || sandbox_id_refused(error, UPLOAD_SANDBOX_NOT_FOUND))
+                {
+                    return result.context(EarlierSubmissionUnknown(key.clone()));
+                }
+                uncertain |=
+                    is_transient(error) && api_error_of(error).is_none_or(|api| api.status != 429);
+            }
+            result
         })
     }
 

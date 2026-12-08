@@ -41,20 +41,26 @@ fn requests_decode_strictly() {
 }
 
 #[test]
-fn only_the_daemon_uid_may_push() {
+fn only_the_daemon_uid_may_mutate_guard_state() {
     let push = Request::PushDeployment {
         configured: true,
         entries: vec![],
     };
-    assert!(authorize(&push, Some(DAEMON), DAEMON).is_ok());
-    for uid in [Some(0), Some(DAEMON + 1), None] {
-        assert!(matches!(
-            authorize(&push, uid, DAEMON).map_err(|r| *r),
-            Err(Reply::Error {
-                code: ErrorCode::Forbidden,
-                ..
-            })
-        ));
+    let retire = Request::RetireBridge {
+        bridge: "wsn-0000000001".into(),
+        ifindex: Some(8),
+    };
+    for write in [push, retire] {
+        assert!(authorize(&write, Some(DAEMON), DAEMON).is_ok());
+        for uid in [Some(0), Some(DAEMON + 1), None] {
+            assert!(matches!(
+                authorize(&write, uid, DAEMON).map_err(|r| *r),
+                Err(Reply::Error {
+                    code: ErrorCode::Forbidden,
+                    ..
+                })
+            ));
+        }
     }
     for read in [Request::Status {}, Request::Policy {}, Request::Ceiling {}] {
         for uid in [Some(0), Some(DAEMON), Some(4242), None] {
