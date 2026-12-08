@@ -77,8 +77,7 @@ fn help_lists_commands() {
         .stdout(predicate::str::contains("completions"));
 }
 
-/// Every `wssp host …` command refuses with one message and exit 2 before it
-/// touches a file, and `wssp host --help` says hosts are Linux-only.
+/// Local `wssp host …` commands refuse before touching state outside Linux.
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn host_refuses_on_this_platform() {
@@ -115,17 +114,63 @@ fn host_refuses_on_this_platform() {
         std::fs::read_dir(tmp.path()).unwrap().next().is_none(),
         "the refusal creates no state"
     );
-    cli(tmp.path())
+    let out = cli(tmp.path())
         .args(["host", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains(
-            "Linux only in this version (Mac nodes are planned)",
-        ))
-        .stdout(predicate::str::contains("Mac nodes are planned"));
-    cli(tmp.path())
+        .get_output()
+        .stdout
+        .clone();
+    // clap wraps help text at the terminal width: compare it with spaces collapsed.
+    let help = String::from_utf8_lossy(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        help.contains("Linux only in this version (Mac nodes are planned)"),
+        "{help}"
+    );
+    assert!(help.contains("`list` and `get` show your hosts"), "{help}");
+    let out = cli(tmp.path())
         .arg("--help")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Linux only in this version"));
+        .get_output()
+        .stdout
+        .clone();
+    let top = String::from_utf8_lossy(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(top.contains("Linux only in this version"), "{top}");
+}
+
+#[test]
+fn remote_host_reads_use_user_login_on_every_platform() {
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["host", "list", "--json"],
+        vec!["host", "get", "builder", "--json"],
+    ] {
+        let output = cli(tmp.path())
+            .env_remove("WSSP_API_KEY")
+            .env_remove("WSSP_SERVER")
+            .env_remove("WSSP_USER_DIR")
+            .args(args)
+            .assert()
+            .code(7)
+            .get_output()
+            .clone();
+        assert!(output.stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["code"], "not_logged_in");
+        assert!(!tmp.path().join("data/auth.lock").exists());
+    }
+    for args in [["host", "list", "--help"], ["host", "get", "--help"]] {
+        cli(tmp.path())
+            .args(args)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("user login"));
+    }
 }

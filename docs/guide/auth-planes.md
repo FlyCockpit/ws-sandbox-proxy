@@ -242,7 +242,10 @@ CLI logins of the credential vault, which are tool sign-ins inside sandboxes.)
 - **read** holds `hosts:read`, `pools:read`, `templates:read`,
   `sandboxes:read`, `commands:read`, `files:read` and `operations:read`. Read
   access still lets that device read files and command output in your
-  sandboxes. **write** adds `sandboxes:create`, `sandboxes:manage`,
+  sandboxes. `templates:read` also lists and reads template builds (state,
+  placement target, failure codes; `GET /v1/template-builds[/{id}]`, which
+  accept `templates:read` or `templates:build`); build step output still
+  needs `templates:build`. **write** adds `sandboxes:create`, `sandboxes:manage`,
   `sandboxes:destroy`, `commands:execute`, `files:write`, `operations:cancel`,
   `sandboxes:tunnel` and `sandboxes:connect` (CLI shells). Neither ever holds host access (`hosts:execute`,
   `hosts:files`), template writes or builds, `webhooks:write` or any

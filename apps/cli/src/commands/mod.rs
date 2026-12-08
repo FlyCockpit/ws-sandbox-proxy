@@ -25,12 +25,16 @@ pub mod images;
 pub mod login;
 #[cfg(target_os = "linux")]
 pub mod logout;
+pub mod pool;
+pub(crate) mod remote_host;
+pub(crate) mod resolve;
 #[cfg(target_os = "linux")]
 pub mod run;
 pub mod sandbox;
 #[cfg(target_os = "linux")]
 pub mod service;
 pub mod template;
+pub(crate) mod template_builds;
 #[cfg(target_os = "linux")]
 pub mod tunnel;
 pub mod user_logout;

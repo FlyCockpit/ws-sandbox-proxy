@@ -118,8 +118,8 @@ const actions = {
   getWebhookDelivery: "webhooks.getDelivery",
   redeliverWebhook: "webhooks.redeliver",
   createTemplateBuild: "templates.build",
-  listTemplateBuilds: "templates.build",
-  getTemplateBuild: "templates.build",
+  listTemplateBuilds: "templates.buildsRead",
+  getTemplateBuild: "templates.buildsRead",
   cancelTemplateBuild: "templates.build",
   getTemplateBuildLogs: "templates.build",
   createCommunityTemplate: ["templates.create", "templates.build"],
@@ -231,6 +231,13 @@ it("maps every route to the scope union of its native service actions", () => {
   for (const id of SDK_ROUTE_IDS) {
     const value = actions[id];
     const mapped = typeof value === "string" ? [value] : value;
+    if (id === "listTemplateBuilds" || id === "getTemplateBuild") {
+      expect(SDK_ROUTES[id].scopes).toEqual([]);
+      expect(SDK_ROUTES[id].scopesAnyOf).toEqual([["templates:read"], ["templates:build"]]);
+      expect(SERVICE_ACTION_REQUIREMENTS[actions[id]].scopes).toEqual(["templates:read"]);
+      expect(SERVICE_ACTION_REQUIREMENTS["templates.build"].scopes).toEqual(["templates:build"]);
+      continue;
+    }
     expect(
       [...new Set(mapped.flatMap((action) => SERVICE_ACTION_REQUIREMENTS[action].scopes))].sort(),
       id,
@@ -364,3 +371,76 @@ for (const id of SDK_ROUTE_IDS) {
       expect(((await response.json()) as { error: { code: string } }).error.code).toBe("FORBIDDEN");
     });
 }
+
+for (const scope of ["templates:read", "templates:build", null] as const) {
+  it(`build list/get accept ${scope ?? "neither scope"} through Hono`, async () => {
+    scopes = scope ? [scope] : ["sandboxes:read"];
+    const now = new Date(0);
+    const build = {
+      id: "b1",
+      templateId: "t1",
+      poolId: "pool-chosen",
+      requestedHostId: null,
+      tag: "latest",
+      principalKind: "sdkKey",
+      state: "QUEUED",
+      phase: null,
+      stepIndex: -1,
+      steps: [],
+      recipeDigest: "a".repeat(64),
+      buildDigest: "b".repeat(64),
+      contextSha256: null,
+      contextBytes: null,
+      timeoutMinutes: 30,
+      reservedMinutes: 30,
+      chargedMinutes: null,
+      revisionId: null,
+      cacheHitRevisionId: null,
+      errorCode: null,
+      errorDetail: null,
+      failureStepIndex: null,
+      failureExitCode: null,
+      cancelRequestedAt: null,
+      cleanupState: "PENDING",
+      createdAt: now,
+      updatedAt: now,
+      completedAt: null,
+    } satisfies import("@wssp/api/template-builds/views").TemplateBuildSummary;
+    db.sandboxTemplateBuild.findFirst.mockResolvedValue(build as never);
+    db.sandboxTemplateBuild.findMany.mockResolvedValue([build] as never);
+    db.sandbox.findMany.mockResolvedValue([]);
+    const app = new Hono().route("/v1", createSandboxApi());
+    for (const suffix of ["", "/b1"]) {
+      const response = await app.request(`/v1/template-builds${suffix}`, {
+        headers: { Authorization: `Bearer ${credential.raw}` },
+      });
+      expect(response.status, await response.clone().text()).toBe(scope ? 200 : 403);
+      if (scope) {
+        const body = await response.json();
+        const dto = suffix
+          ? SDK_ROUTES.getTemplateBuild.response.schema.parse(body)
+          : SDK_ROUTES.listTemplateBuilds.response.schema.parse(body).items[0];
+        expect(dto).toMatchObject({
+          poolId: "pool-chosen",
+          hostId: null,
+        });
+      }
+    }
+  });
+}
+
+it("capture rejects both template selectors with its documented error", async () => {
+  scopes = ["templates:write", "sandboxes:manage"];
+  const app = new Hono().route("/v1", createSandboxApi());
+  const response = await app.request("/v1/sandboxes/resource/capture", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${credential.raw}`,
+      "Idempotency-Key": "capture-both",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ templateId: "t1", newTemplate: { slug: "new", label: "New" } }),
+  });
+  expect(response.status).toBe(400);
+  expect(await response.json()).toMatchObject({ error: { code: "sandbox.capture_invalid" } });
+});

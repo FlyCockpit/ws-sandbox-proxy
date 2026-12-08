@@ -104,8 +104,12 @@ it("admission inventory routes every new guest and template through the drain ch
   // build VM is placed (resolvePlacement) and captured (the capture path).
   // A community template (template-builds/community/service.ts) is the same:
   // its UPSTREAM pin has no availability and boots only as its build VM.
+  // A capture into a new template (`newTemplate`) likewise creates an empty
+  // logical template; the capture VM is admitted by the existing capture path
+  // and the revision appears only when that capture is finalized.
   expect(writers.sort()).toEqual([
     "capacity-queue.ts:sandbox",
+    "captures.ts:sandboxTemplate",
     "placement-materialize.ts:sandbox",
     "service.ts:sandboxTemplate",
     "service.ts:sandboxTemplate",

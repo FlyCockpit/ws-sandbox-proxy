@@ -2368,6 +2368,7 @@ export const SERVICE_ACTION_CUSTODY: Readonly<Record<ServiceAction, "retained" |
   "templates.append": "custody",
   "templates.associate": "custody",
   "templates.build": "custody",
+  "templates.buildsRead": "custody",
   "sandboxes.list": "retained",
   "sandboxes.get": "retained",
   "sandboxes.probe": "custody",

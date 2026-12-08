@@ -419,6 +419,9 @@ function operation(id: string, route: SdkRoute): JsonObject {
     operationId: id,
     summary: route.summary,
     "x-wssp-scopes": [...route.scopes],
+    ...(route.scopesAnyOf
+      ? { "x-wssp-scopes-any-of": route.scopesAnyOf.map((scopes) => [...scopes]) }
+      : {}),
     ...(route.feature ? { "x-wssp-feature": route.feature } : {}),
     parameters: parameters(route),
     responses,

@@ -513,7 +513,7 @@
     },
     "template.community_managed": {
       "status": 409,
-      "message": "This community template is managed by wssp."
+      "message": "This community template is managed by wssp. To capture a sandbox, pass newTemplate or an owned private templateId."
     },
     "credential.not_found": {
       "status": 404,
@@ -7701,9 +7701,15 @@
       },
       "get": {
         "operationId": "listTemplateBuilds",
-        "summary": "List visible template builds, newest first.",
-        "x-wssp-scopes": [
-          "templates:build"
+        "summary": "List visible template builds, newest first. Requires templates:read OR templates:build.",
+        "x-wssp-scopes": [],
+        "x-wssp-scopes-any-of": [
+          [
+            "templates:read"
+          ],
+          [
+            "templates:build"
+          ]
         ],
         "x-wssp-feature": "templates.build",
         "parameters": [
@@ -7757,7 +7763,7 @@
         ],
         "responses": {
           "200": {
-            "description": "List visible template builds, newest first.",
+            "description": "List visible template builds, newest first. Requires templates:read OR templates:build.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -7976,9 +7982,15 @@
     "/v1/template-builds/{id}": {
       "get": {
         "operationId": "getTemplateBuild",
-        "summary": "Read one template build. `waitMs` holds the read until the build changes or is terminal (long-poll).",
-        "x-wssp-scopes": [
-          "templates:build"
+        "summary": "Read one template build. Requires templates:read OR templates:build. `waitMs` holds the read until the build changes or is terminal (long-poll).",
+        "x-wssp-scopes": [],
+        "x-wssp-scopes-any-of": [
+          [
+            "templates:read"
+          ],
+          [
+            "templates:build"
+          ]
         ],
         "x-wssp-feature": "templates.build",
         "parameters": [
@@ -8003,7 +8015,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Read one template build. `waitMs` holds the read until the build changes or is terminal (long-poll).",
+            "description": "Read one template build. Requires templates:read OR templates:build. `waitMs` holds the read until the build changes or is terminal (long-poll).",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -26025,6 +26037,28 @@
                     "type": "string",
                     "pattern": "^[A-Za-z0-9_-]{1,64}$"
                   },
+                  "newTemplate": {
+                    "description": "Create a new private template; mutually exclusive with templateId. Its first revision uses latest.",
+                    "type": "object",
+                    "properties": {
+                      "slug": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 63,
+                        "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+                      },
+                      "label": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 160
+                      }
+                    },
+                    "required": [
+                      "slug",
+                      "label"
+                    ],
+                    "additionalProperties": false
+                  },
                   "tag": {
                     "type": "string",
                     "const": "latest"
@@ -40992,6 +41026,28 @@
             "type": "string",
             "pattern": "^[A-Za-z0-9_-]{1,64}$"
           },
+          "poolId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hostId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "tag": {
             "type": "string"
           },
@@ -41241,6 +41297,8 @@
         "required": [
           "id",
           "templateId",
+          "poolId",
+          "hostId",
           "tag",
           "acceptedBy",
           "state",

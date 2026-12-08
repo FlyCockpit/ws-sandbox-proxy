@@ -186,7 +186,10 @@ export const SDK_ERRORS = {
     "Community templates need a key that can see every template and revision.",
   ],
   "template.community_unavailable": [409, "No tested community image is available right now."],
-  "template.community_managed": [409, "This community template is managed by wssp."],
+  "template.community_managed": [
+    409,
+    "This community template is managed by wssp. To capture a sandbox, pass newTemplate or an owned private templateId.",
+  ],
   "credential.not_found": [404, "Login not found."],
   "credential.account_not_found": [404, "Login account not found."],
   "credential.instance_not_found": [404, "Login instance not found."],

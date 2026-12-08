@@ -31,7 +31,7 @@ principal cache.
 | `hosts:execute`     | Start/read host commands, write stdin, cancel; queue commands for a person                                          |
 | `hosts:files`       | Read, list, write and edit text files inside node-configured roots                                                  |
 | `pools:read`        | List/read allowed pools; members also need `hosts:read`                                                             |
-| `templates:read`    | Read templates and revisions                                                                                        |
+| `templates:read`    | Read templates, revisions and build metadata                                                                        |
 | `templates:write`   | Register templates and revisions; capture also needs `sandboxes:manage`                                             |
 | `templates:build`   | Build revisions, read build logs and cancel builds; creating a named template also needs `templates:write`          |
 | `sandboxes:read`    | Read sandboxes and effective capabilities; liveness probe                                                           |
@@ -537,7 +537,19 @@ if (first.nextCursor) {
   });
   console.log(next.items.map((item) => item.id));
 }
+
+// Capture into a new private template (templates:write + sandboxes:manage).
+const captured = await wssp.sandboxes.captureTemplate(sandboxId, {
+  newTemplate: { slug: "my-capture", label: "My capture" },
+});
+console.log(captured.revisionId);
 ```
+
+Capture accepts either `templateId` or `newTemplate: { slug, label }`. The latter
+creates an owned private template and publishes revision 1 as `latest`. If the
+capture later fails, the empty template remains available for another capture
+by `templateId` or retirement. A community sandbox needs one of these private
+targets. Capture requires `templates:write` and `sandboxes:manage`.
 
 - Stop is accepted during boot (`REQUESTED`, `SCHEDULED`, `PROVISIONING`) and
   for `READY` or `RECOVERED`. Issued create effects settle before teardown;

@@ -90,3 +90,20 @@ it("keeps the exact output-page structure, with identity supplied only by start/
     ].sort(),
   );
 });
+
+it("documents alternative scopes for build metadata only", async () => {
+  const { buildSdkOpenApiDocument } = await import("./openapi");
+  const doc = buildSdkOpenApiDocument();
+  for (const id of ["listTemplateBuilds", "getTemplateBuild"] as const) {
+    const route = SDK_ROUTES[id];
+    expect(route.scopes).toEqual([]);
+    expect(route.scopesAnyOf).toEqual([["templates:read"], ["templates:build"]]);
+    const paths = doc.paths as Record<string, Record<string, Record<string, unknown>>>;
+    expect(paths[route.path]?.get?.["x-wssp-scopes-any-of"]).toEqual(route.scopesAnyOf);
+    expect(paths[route.path]?.get?.["x-wssp-scopes"]).toEqual([]);
+  }
+  for (const id of ["createTemplateBuild", "cancelTemplateBuild", "getTemplateBuildLogs"] as const)
+    expect(SDK_ROUTES[id].scopes).toEqual(["templates:build"]);
+  expect(SDK_ROUTES.captureSandbox.errors).toContain("sandbox.template_revision_exists");
+  expect(SDK_ROUTES.captureSandbox.errors).toContain("template.community_managed");
+});

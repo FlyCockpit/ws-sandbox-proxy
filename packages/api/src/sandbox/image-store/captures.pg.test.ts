@@ -35,6 +35,7 @@ import { randomUUID } from "node:crypto";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { lockOwnerPlacement } from "../direct-placement";
+import * as outbox from "../outbox";
 import { toOperationDto } from "../sdk-reads";
 import {
   seedAcceptedOperation,
@@ -842,5 +843,164 @@ describe("the storage wait ends every capture with a cause (I1)", () => {
         if (ours.includes(operationId)) expect(outcome).toEqual({ kind: "waiting" });
       }
     expect(ours.filter((id) => !seen.has(id))).toEqual([]);
+  });
+});
+
+describe("capture into a new private template", () => {
+  it("commits the template and acceptance together, rolls both back on refusal, and replays one operation", async () => {
+    const f = await fixture();
+    const input = {
+      id: f.sandbox.id,
+      idempotencyKey: randomUUID(),
+      newTemplate: { slug: "private-capture", label: "Private capture" },
+    };
+    // This refusal happens after template insertion and before acceptance.
+    await expect(captureSandbox(f.owner, { ...input, defaultDiskGiB: 8 })).rejects.toMatchObject({
+      data: { code: "sandbox.disk_below_image" },
+    });
+    expect(
+      await db.inspect.sandboxTemplate.count({
+        where: { userId: f.ownerId, slug: input.newTemplate.slug },
+      }),
+    ).toBe(0);
+    expect(await db.inspect.sandboxTemplateCapture.count({ where: { userId: f.ownerId } })).toBe(0);
+    expect(
+      await db.inspect.sandboxOperation.count({
+        where: { userId: f.ownerId, idempotencyKey: input.idempotencyKey },
+      }),
+    ).toBe(0);
+
+    const accepted = await captureSandbox(f.owner, input);
+    expect(await captureSandbox(f.owner, input)).toEqual(accepted);
+    const template = await db.inspect.sandboxTemplate.findUniqueOrThrow({
+      where: { userId_slug: { userId: f.ownerId, slug: input.newTemplate.slug } },
+    });
+    expect(template).toMatchObject({
+      userId: f.ownerId,
+      communitySource: null,
+      archivedAt: null,
+      label: "Private capture",
+    });
+    expect(
+      await db.inspect.sandboxTemplate.count({
+        where: { userId: f.ownerId, slug: input.newTemplate.slug },
+      }),
+    ).toBe(1);
+    expect(
+      await db.inspect.sandboxTemplateCapture.findUniqueOrThrow({
+        where: { operationId: accepted.operationId },
+      }),
+    ).toMatchObject({ templateId: template.id, tag: "latest" });
+    await expect(
+      captureSandbox(f.owner, {
+        ...input,
+        newTemplate: { ...input.newTemplate, label: "Changed" },
+      }),
+    ).rejects.toMatchObject({ data: { code: "sandbox.idempotency_conflict" } });
+
+    await db.inspect.sandboxOperation.update({
+      where: { id: accepted.operationId },
+      data: { state: "ACCEPTED" },
+    });
+    expect(await hostResult(f, accepted.operationId, 923)).toBe(true);
+    expect(await finalizeCapture(accepted.operationId)).toMatchObject({ kind: "finalized" });
+    const revision = await db.inspect.sandboxTemplateRevision.findFirstOrThrow({
+      where: { templateId: template.id, userId: f.ownerId },
+    });
+    expect(revision.revision).toBe(1);
+    expect(
+      await db.inspect.sandboxTemplateTag.findUniqueOrThrow({
+        where: { templateId_tag: { templateId: template.id, tag: "latest" } },
+      }),
+    ).toMatchObject({ revisionId: revision.id });
+  });
+
+  it("rolls back the template, operation, capture and holds if the final outbox write fails", async () => {
+    const f = await fixture();
+    const before = await f.counters();
+    const key = randomUUID();
+    const enqueue = vi
+      .spyOn(outbox, "createSandboxOutboxEvent")
+      .mockImplementationOnce(async (tx) => {
+        const template = await tx.sandboxTemplate.findUniqueOrThrow({
+          where: { userId_slug: { userId: f.ownerId, slug: "rollback-capture" } },
+        });
+        const capture = await tx.sandboxTemplateCapture.findFirstOrThrow({
+          where: { userId: f.ownerId, templateId: template.id },
+        });
+        expect(
+          await tx.sandboxOperation.findUniqueOrThrow({ where: { id: capture.operationId } }),
+        ).toMatchObject({ idempotencyKey: key });
+        throw new Error("capture-outbox-refused");
+      });
+    try {
+      // The service masks the injected cause as an internal error; the single
+      // outbox call below proves this rejection came from that write.
+      await expect(
+        captureSandbox(f.owner, {
+          id: f.sandbox.id,
+          idempotencyKey: key,
+          newTemplate: { slug: "rollback-capture", label: "Rollback capture" },
+        }),
+      ).rejects.toThrow();
+      expect(enqueue).toHaveBeenCalledOnce();
+    } finally {
+      enqueue.mockRestore();
+    }
+    expect(
+      await db.inspect.sandboxTemplate.count({
+        where: { userId: f.ownerId, slug: "rollback-capture" },
+      }),
+    ).toBe(0);
+    expect(await db.inspect.sandboxTemplateCapture.count({ where: { userId: f.ownerId } })).toBe(0);
+    expect(
+      await db.inspect.sandboxOperation.count({
+        where: { userId: f.ownerId, idempotencyKey: key },
+      }),
+    ).toBe(0);
+    expect(await f.counters()).toEqual(before);
+  });
+
+  it("two concurrent captures of the same owner slug create one template and one conflict", async () => {
+    const f = await fixture();
+    const results = await Promise.allSettled(
+      [0, 1].map(() =>
+        captureSandbox(f.owner, {
+          id: f.sandbox.id,
+          idempotencyKey: randomUUID(),
+          newTemplate: { slug: "same-slug", label: "Same" },
+        }),
+      ),
+    );
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    const failures = results.filter((result) => result.status === "rejected");
+    expect(failures).toHaveLength(1);
+    expect(failures[0]?.reason).toMatchObject({
+      data: { code: "sandbox.template_revision_exists" },
+    });
+    expect(
+      await db.inspect.sandboxTemplate.count({ where: { userId: f.ownerId, slug: "same-slug" } }),
+    ).toBe(1);
+    expect(await db.inspect.sandboxTemplateCapture.count({ where: { userId: f.ownerId } })).toBe(1);
+    expect(
+      await db.inspect.sandboxOperation.count({
+        where: { userId: f.ownerId, kind: "CAPTURE_TEMPLATE" },
+      }),
+    ).toBe(1);
+  });
+
+  it("an archived template retains its slug", async () => {
+    const f = await fixture();
+    await db.inspect.sandboxTemplate.update({
+      where: { id: f.revision.templateId },
+      data: { archivedAt: new Date() },
+    });
+    await expect(
+      captureSandbox(f.owner, {
+        id: f.sandbox.id,
+        idempotencyKey: randomUUID(),
+        newTemplate: { slug: "base", label: "Base again" },
+      }),
+    ).rejects.toMatchObject({ data: { code: "sandbox.template_revision_exists" } });
   });
 });

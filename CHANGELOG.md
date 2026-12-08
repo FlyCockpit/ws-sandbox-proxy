@@ -4,11 +4,20 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## [Unreleased]
 
+### Added
+
+- `wssp pool list|get` and `wssp host list|get` show the pools and hosts your user login can see (human output or `--json`). `wssp host list|get` work on every platform and need no host enrollment. See docs/guide/cli.md#pools-and-hosts.
+- Every `--pool`, `--host` and `--template` flag, and `pool get`, `host get` and `template get`, accept an id, a slug or a name. An ambiguous name lists its matches and exits 10. For example, `wssp sandbox create --pool flycockpit` no longer fails with `sandbox.pool_not_found`. See docs/guide/cli.md#names-and-ids.
+- `wssp template builds [--template] [--state]` and `wssp template builds get <id> [--wait]` show template builds: state, phase, placement target and failure code and detail (for example `guest_network_unavailable`).
+- `GET /v1/template-builds` and `GET /v1/template-builds/{id}` now also accept `templates:read`, so read-only keys and CLI logins can see build status. Build logs, create and cancel still need `templates:build`. Build DTOs carry the owner's placement target (`poolId`, `hostId`).
+- Capture into a new private template: `POST /v1/sandboxes/{id}/capture` (and the SDK) accept `newTemplate: { slug, label }` instead of `templateId`. A capture from a community base that names no target now says to use it. See docs/operations/templates.md#capture.
+
 ### Fixed
 
 - Dashboard polling now pauses completely while browser tabs are hidden (`refetchIntervalInBackground: false` globally and on every polling query), backs off exponentially when consecutive responses report unchanged state (staying within heartbeat freshness windows for connected hosts while dropping idle/offline lists up to 120 s), and shares a single `sandboxHosts.update.overview` query between Hosts / Host Detail and their update cards instead of mounting duplicate observers.
 - Authenticated `/rpc/*` requests now run behind a fail-closed coarse per-IP pre-session admission guard (`rl:rpc:pre`, default `1000 / 60 s`) before resolving the Better-Auth cookie session, then charge a dedicated fail-closed per-user Redis bucket (`rl:rpc:user`, default `300 / 60 s`, overridable independently via `RATE_LIMIT_RPC_USER_POINTS` over `RATE_LIMIT_RPC_WINDOW_SECONDS`), while anonymous `/rpc/*` calls (including `wssp login` / `wssp host enroll` device-code exchanges and invalid/expired cookies) keep their own fail-closed per-client-IP bucket (`rl:rpc:ip`, `RATE_LIMIT_RPC_POINTS`, default `100 / 60 s`). Signed-in dashboard polling behind a shared home/office NAT can no longer starve anonymous CLI device-code exchanges on the same IP, and cookie floods cannot drive unbounded session DB lookups.
 - The `/rpc/*` HTTP rate limiter now returns the typed oRPC `TOO_MANY_REQUESTS` error envelope (with `data.retryAfterSeconds` alongside `Retry-After`), and the `wssp` CLI treats any HTTP 429 across device-code flows (`wssp login`, `wssp host enroll`) and native/host HTTP calls as rate-limited regardless of response body shape, honoring `Retry-After` within bounded retry windows.
+- The `install.sh` installer now prints the exact fix (`chmod go-w '<dir>'`) and the reason when the install directory is writable by other users, and names the owner when another user owns it, instead of only refusing.
 - Two-factor authentication (`otpauth://`) QR codes now use the deployment's configured display name (`VITE_APP_NAME`, defaulting to `WS Sandbox Proxy`) as the TOTP issuer instead of `wssp` and include an `image` parameter pointing to the deployment's `/pwa-512x512.png` logo, so authenticator apps display the product or deployment name and icon rather than matching unrelated organizations. Existing authenticator entries keep working with their old label until re-added.
 
 ## 1.2.1 - 2026-12-07

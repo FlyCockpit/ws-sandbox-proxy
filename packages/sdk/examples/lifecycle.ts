@@ -75,3 +75,9 @@ if (first.nextCursor) {
   });
   console.log(next.items.map((item) => item.id));
 }
+
+// Capture into a new private template (templates:write + sandboxes:manage).
+const captured = await wssp.sandboxes.captureTemplate(sandboxId, {
+  newTemplate: { slug: "my-capture", label: "My capture" },
+});
+console.log(captured.revisionId);

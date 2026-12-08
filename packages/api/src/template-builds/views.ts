@@ -94,6 +94,8 @@ export function toTemplateBuildDto(
   return {
     id: row.id,
     templateId: row.templateId,
+    poolId: row.poolId,
+    hostId: row.requestedHostId,
     tag: row.tag,
     acceptedBy: row.principalKind,
     state: row.state,
@@ -230,47 +232,62 @@ export function isTemplateBuildTerminal(build: { state: TemplateBuildStateDto })
   return TERMINAL.has(build.state);
 }
 
-export const getTemplateBuild = serviceProcedure(
-  { action: "templates.build" },
-  async (principal: Principal, input: z.input<typeof templateBuildIdInput>) => {
-    const { id } = parse(templateBuildIdInput, input);
-    const row = await prisma.sandboxTemplateBuild.findFirst({
-      where: { AND: [visibleBuildWhere(principal), { id }] },
-      select: buildViewSelect,
-    });
-    if (!row) throw templateBuildNotFound();
-    const reasons = await buildEgressModeReasons(principal.ownerId, [row.id]);
-    return toTemplateBuildDto(row, reasons.get(row.id) ?? null);
-  },
-);
+const readTemplateBuild = async (
+  principal: Principal,
+  input: z.input<typeof templateBuildIdInput>,
+) => {
+  const { id } = parse(templateBuildIdInput, input);
+  const row = await prisma.sandboxTemplateBuild.findFirst({
+    where: { AND: [visibleBuildWhere(principal), { id }] },
+    select: buildViewSelect,
+  });
+  if (!row) throw templateBuildNotFound();
+  const reasons = await buildEgressModeReasons(principal.ownerId, [row.id]);
+  return toTemplateBuildDto(row, reasons.get(row.id) ?? null);
+};
 
+const readTemplateBuilds = async (
+  principal: Principal,
+  input: z.input<typeof listTemplateBuildsInput>,
+) => {
+  const page = parse(listTemplateBuildsInput, input);
+  const where: Prisma.SandboxTemplateBuildWhereInput = {
+    AND: [
+      visibleBuildWhere(principal),
+      ...(page.templateId ? [{ templateId: page.templateId }] : []),
+      ...(page.state ? [{ state: page.state }] : []),
+    ],
+  };
+  const rows = await prisma.sandboxTemplateBuild.findMany({
+    where: withCursor(where, "createdAt", page.cursor, "desc"),
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    take: pageTake(page.limit),
+    select: buildViewSelect,
+  });
+  const result = cursorPage(rows, page.limit, "createdAt");
+  const reasons = await buildEgressModeReasons(
+    principal.ownerId,
+    result.items.map((row) => row.id),
+  );
+  return {
+    items: result.items.map((row) => toTemplateBuildDto(row, reasons.get(row.id) ?? null)),
+    nextCursor: result.nextCursor,
+  };
+};
+
+// Keep dashboard/build callers on their existing action; /v1 chooses the read action.
+export const getTemplateBuild = serviceProcedure({ action: "templates.build" }, readTemplateBuild);
 export const listTemplateBuilds = serviceProcedure(
   { action: "templates.build" },
-  async (principal: Principal, input: z.input<typeof listTemplateBuildsInput>) => {
-    const page = parse(listTemplateBuildsInput, input);
-    const where: Prisma.SandboxTemplateBuildWhereInput = {
-      AND: [
-        visibleBuildWhere(principal),
-        ...(page.templateId ? [{ templateId: page.templateId }] : []),
-        ...(page.state ? [{ state: page.state }] : []),
-      ],
-    };
-    const rows = await prisma.sandboxTemplateBuild.findMany({
-      where: withCursor(where, "createdAt", page.cursor, "desc"),
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      take: pageTake(page.limit),
-      select: buildViewSelect,
-    });
-    const result = cursorPage(rows, page.limit, "createdAt");
-    const reasons = await buildEgressModeReasons(
-      principal.ownerId,
-      result.items.map((row) => row.id),
-    );
-    return {
-      items: result.items.map((row) => toTemplateBuildDto(row, reasons.get(row.id) ?? null)),
-      nextCursor: result.nextCursor,
-    };
-  },
+  readTemplateBuilds,
+);
+export const getTemplateBuildForRead = serviceProcedure(
+  { action: "templates.buildsRead" },
+  readTemplateBuild,
+);
+export const listTemplateBuildsForRead = serviceProcedure(
+  { action: "templates.buildsRead" },
+  readTemplateBuilds,
 );
 
 /**

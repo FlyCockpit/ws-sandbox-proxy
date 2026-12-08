@@ -456,13 +456,17 @@ describe("visibility, ownership and scope over /v1", () => {
     ).toBe(404);
   });
 
-  it("scope gating: templates:build for every route, templates:write to create by slug", async () => {
+  it("scope gating: templates:build for every route but the metadata reads, templates:write to create by slug", async () => {
     const f = await buildOwnerFixture(db);
     const noBuild = await mintKey(f, "ALL_OWNED", ["templates:read"]);
+    const noTemplates = await mintKey(f, "ALL_OWNED", ["sandboxes:read"]);
     const built = await createOverHttp((await mintKey(f, "ALL_OWNED")).secret, f);
+    // List and get accept templates:read or templates:build; nothing else does.
+    for (const path of ["/v1/template-builds", `/v1/template-builds/${built.build.id}`]) {
+      expect((await call(noBuild.secret, "GET", path)).status, `read ${path}`).toBe(200);
+      expect((await call(noTemplates.secret, "GET", path)).status, `none ${path}`).toBe(403);
+    }
     for (const [method, path, body] of [
-      ["GET", "/v1/template-builds", undefined],
-      ["GET", `/v1/template-builds/${built.build.id}`, undefined],
       ["GET", `/v1/template-builds/${built.build.id}/logs?step=0`, undefined],
       ["POST", `/v1/template-builds/${built.build.id}/cancel`, {}],
       ["POST", `/v1/template-builds/${built.build.id}/context`, {}],

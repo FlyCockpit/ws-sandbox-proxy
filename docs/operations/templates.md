@@ -598,6 +598,22 @@ be fetched there right away; hosts that already have it rank first.
 **Save as template** (dashboard) or `POST /v1/sandboxes/{id}/capture` turns a
 sandbox into a new revision of its template (or another template you own).
 
+- **Into a new template.** Pass `newTemplate: { "slug": "…", "label": "…" }`
+  instead of `templateId` to create a private template you own and capture
+  into it as revision 1, tagged `latest`. The template is created when the
+  capture is accepted, in the same transaction. A slug you already use (an
+  archived template's included) is refused with the same error as any other
+  template create, and an idempotent retry of the request creates nothing
+  more. If the capture fails later, the template stays, with no revisions:
+  capture into it again (`templateId`) or retire it. `templateId` and
+  `newTemplate` cannot be combined, and a template build's own capture never
+  takes either.
+- **Community bases.** A community template (`community` set) only takes
+  revisions from its own wssp-managed builds. A sandbox started from one is
+  captured into a new template (`newTemplate`) or into a template you own
+  (`templateId`). A capture that names neither is refused, and the error says
+  so.
+
 - **READY** sandboxes are captured live: the guest root filesystem is frozen
   for a moment, snapshotted, and thawed. This needs copy-on-write storage
   (btrfs, ZFS or LVM-thin); a `dir` pool refuses with

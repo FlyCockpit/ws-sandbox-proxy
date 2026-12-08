@@ -1,12 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 
-const db = vi.hoisted(() => ({
-  sandboxTemplateBuild: { findFirst: vi.fn(), findMany: vi.fn() },
-  sdkKey: { findUnique: vi.fn() },
-  $transaction: vi.fn(),
-  $queryRaw: vi.fn(),
+vi.mock("@wssp/db", async () => ({
+  default: await (await import("../test/mock-prisma")).createMockPrisma(),
 }));
-vi.mock("@wssp/db", () => ({ default: db }));
+const { default: prisma } = await import("@wssp/db");
+const db = prisma as unknown as import("../test/mock-prisma").MockPrisma;
 vi.mock("@wssp/env/server", () => ({ env: {} }));
 vi.mock("@wssp/queue", () => ({ redisConnection: {} }));
 const budget = vi.hoisted(() => vi.fn(async () => {}));
@@ -19,12 +17,15 @@ function storeKey(mode: "ALL_OWNED" | "ALLOWLIST", scopes: readonly string[]) {
   db.sdkKey.findUnique.mockResolvedValue({
     id: `key-${mode}`,
     userId: "owner-1",
+    kind: "API",
+    ownSandboxesOnly: false,
     resourceMode: mode,
     poolMode: mode === "ALL_OWNED" ? "ALL_USABLE" : "SELECTED",
     scopes: [...scopes],
     revokedAt: null,
     expiresAt: null,
-    HostAllowlist: mode === "ALL_OWNED" ? [] : [{ sandboxHostId: "h" }],
+    HostAllowlist:
+      mode === "ALL_OWNED" ? [] : [{ sandboxHostId: "h", SandboxHost: { userId: "owner-1" } }],
     RevisionAllowlist: mode === "ALL_OWNED" ? [] : [{ templateRevisionId: "r" }],
     PoolAllowlist: [],
     User: {
@@ -34,7 +35,7 @@ function storeKey(mode: "ALL_OWNED" | "ALLOWLIST", scopes: readonly string[]) {
       createdAt: new Date("2020-01-01"),
       role: "user",
     },
-  });
+  } as never);
 }
 
 const { visibleBuildWhere } = await import("./visibility");
@@ -47,6 +48,8 @@ type Scope = (typeof SERVICE_SCOPES)[number];
 function key(mode: "ALL_OWNED" | "ALLOWLIST", scopes: readonly Scope[] = SERVICE_SCOPES) {
   const principal = {
     kind: "sdkKey" as const,
+    credentialKind: "API" as const,
+    ownSandboxesOnly: false,
     ownerId: "owner-1",
     keyId: `key-${mode}`,
     expiresAt: null,
@@ -102,13 +105,13 @@ describe("visibleBuildWhere (r3 N20)", () => {
     expect(visible(where)).toEqual(["by-allowlist"]);
   });
 
-  it("a key without templates:build sees nothing", () => {
+  it("a key without either build-read scope sees nothing", () => {
     for (const mode of ["ALL_OWNED", "ALLOWLIST"] as const)
       expect(
         visibleBuildWhere(
           key(
             mode,
-            SERVICE_SCOPES.filter((s) => s !== "templates:build"),
+            SERVICE_SCOPES.filter((s) => s !== "templates:build" && s !== "templates:read"),
           ),
         ),
       ).toEqual(NOTHING);
@@ -119,7 +122,7 @@ describe("visibleBuildWhere (r3 N20)", () => {
       id: "b1",
       userId: "owner-1",
       authorizingKeyId: null,
-    });
+    } as never);
     const build = await loadBuildPrincipal(db as never, "b1", "owner-1");
     expect(build).not.toBeNull();
     expect(visibleBuildWhere(build!)).toEqual(NOTHING);
@@ -190,7 +193,7 @@ describe("getTemplateBuildFailureTail (owner-only projection, plan §5)", () => 
     vi.clearAllMocks();
     db.sandboxTemplateBuild.findFirst.mockResolvedValue({
       failureTail: new TextEncoder().encode("E: Unable to locate package nope\n"),
-    });
+    } as never);
     await expect(
       views.getTemplateBuildFailureTail(sessionPrincipal("owner-1"), { id: "b1" }),
     ).resolves.toEqual({ tail: "E: Unable to locate package nope\n" });
@@ -202,7 +205,7 @@ describe("getTemplateBuildFailureTail (owner-only projection, plan §5)", () => 
 
   it("returns null when the build kept no tail", async () => {
     vi.clearAllMocks();
-    db.sandboxTemplateBuild.findFirst.mockResolvedValue({ failureTail: null });
+    db.sandboxTemplateBuild.findFirst.mockResolvedValue({ failureTail: null } as never);
     await expect(
       views.getTemplateBuildFailureTail(sessionPrincipal("owner-1"), { id: "b1" }),
     ).resolves.toEqual({ tail: null });
@@ -223,5 +226,83 @@ describe("getTemplateBuildFailureTail (owner-only projection, plan §5)", () => 
       views.getTemplateBuildFailureTail(key("ALL_OWNED") as never, { id: "b1" }),
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
     expect(db.sandboxTemplateBuild.findFirst).not.toHaveBeenCalled();
+  });
+});
+
+const buildRow = {
+  id: "b1",
+  templateId: "t1",
+  poolId: "owner-pool",
+  requestedHostId: "owner-host",
+  tag: "latest",
+  principalKind: "sdkKey",
+  state: "QUEUED",
+  phase: null,
+  stepIndex: -1,
+  steps: [],
+  recipeDigest: "a".repeat(64),
+  buildDigest: "b".repeat(64),
+  contextSha256: null,
+  contextBytes: null,
+  timeoutMinutes: 30,
+  reservedMinutes: 30,
+  chargedMinutes: null,
+  revisionId: null,
+  cacheHitRevisionId: null,
+  errorCode: null,
+  errorDetail: null,
+  failureStepIndex: null,
+  failureExitCode: null,
+  cancelRequestedAt: null,
+  cleanupState: "PENDING",
+  createdAt: new Date(0),
+  updatedAt: new Date(0),
+  completedAt: null,
+} satisfies import("./visibility").TemplateBuildSummary;
+
+it.each(["templates:read", "templates:build"] as const)(
+  "%s reads builds with the same placement DTO and ALLOWLIST visibility",
+  async (scope) => {
+    vi.clearAllMocks();
+    const principal = key("ALLOWLIST", [scope]);
+    storeKey("ALLOWLIST", [scope]);
+    db.sandbox.findMany.mockResolvedValue([]);
+    db.sandboxTemplateBuild.findFirst.mockResolvedValue(buildRow as never);
+    db.sandboxTemplateBuild.findMany.mockResolvedValue([buildRow] as never);
+    const get =
+      scope === "templates:build" ? views.getTemplateBuild : views.getTemplateBuildForRead;
+    const list =
+      scope === "templates:build" ? views.listTemplateBuilds : views.listTemplateBuildsForRead;
+    const dto = await get(principal, { id: "b1" });
+    expect(dto).toMatchObject({ poolId: "owner-pool", hostId: "owner-host" });
+    expect(await list(principal, {})).toMatchObject({ items: [dto], nextCursor: null });
+    const visibility = {
+      userId: "owner-1",
+      principalKind: "sdkKey",
+      authorizingKeyId: "key-ALLOWLIST",
+    };
+    expect(visibleBuildWhere(principal)).toEqual(visibility);
+    expect(db.sandboxTemplateBuild.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { AND: [visibility, { id: "b1" }] },
+      }),
+    );
+    expect(db.sandboxTemplateBuild.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { AND: [{ AND: [visibility] }] },
+        take: 21,
+      }),
+    );
+  },
+);
+
+it("read procedures refuse a key with neither scope", async () => {
+  const principal = key("ALL_OWNED", []);
+  storeKey("ALL_OWNED", []);
+  await expect(views.getTemplateBuildForRead(principal, { id: "b1" })).rejects.toMatchObject({
+    code: "FORBIDDEN",
+  });
+  await expect(views.listTemplateBuildsForRead(principal, {})).rejects.toMatchObject({
+    code: "FORBIDDEN",
   });
 });

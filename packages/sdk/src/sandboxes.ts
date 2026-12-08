@@ -728,6 +728,7 @@ export function createSandboxesApi(
           params: { id },
           body: {
             ...(input.templateId ? { templateId: input.templateId } : {}),
+            ...(input.newTemplate ? { newTemplate: input.newTemplate } : {}),
             ...(input.scrubPaths ? { scrubPaths: input.scrubPaths } : {}),
             ...(input.defaultDiskGiB !== undefined ? { defaultDiskGiB: input.defaultDiskGiB } : {}),
           },
@@ -1168,9 +1169,11 @@ export function createSandboxesApi(
   };
 }
 
-/** `sandbox.captureTemplate` input: defaults to the sandbox's own template. */
+/** Capture into an owned template, a new private template, or the sandbox's own template. */
 export type CaptureTemplateInput = {
   templateId?: string;
+  /** Create a private template; mutually exclusive with templateId. */
+  newTemplate?: { slug: string; label: string };
   scrubPaths?: string[];
   /** The new revision's `defaultDiskGiB` (>= this sandbox's disk, its minimum). */
   defaultDiskGiB?: number;

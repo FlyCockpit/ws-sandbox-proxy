@@ -102,6 +102,7 @@ export const SERVICE_ACTIONS = [
   "templates.append",
   "templates.associate",
   "templates.build",
+  "templates.buildsRead",
   "sandboxes.list",
   "sandboxes.get",
   "sandboxes.probe",
@@ -309,6 +310,7 @@ export const SERVICE_ACTION_REQUIREMENTS: Record<ServiceAction, ActionRequiremen
   // upload). The build's own steps are authorized by the build action classes,
   // which re-check this scope on the accepting key.
   "templates.build": { scopes: ["templates:build"] },
+  "templates.buildsRead": { scopes: ["templates:read"] },
   "sandboxes.list": { scopes: ["sandboxes:read"] },
   "sandboxes.get": { scopes: ["sandboxes:read"], requiresSandbox: true },
   "sandboxes.probe": { scopes: ["sandboxes:read"], requiresSandbox: true },

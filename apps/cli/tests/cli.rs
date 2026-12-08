@@ -1160,8 +1160,8 @@ fn host_access_raises_refuse_non_ttys_and_command_marker_but_lowering_is_unatten
 
 #[cfg(target_os = "linux")]
 const HOST_SUBCOMMANDS: &[&str] = &[
-    "enroll", "run", "logout", "drain", "undrain", "images", "config", "daemon", "update",
-    "status", "guard", "tunnel", "service",
+    "list", "get", "enroll", "run", "logout", "drain", "undrain", "images", "config", "daemon",
+    "update", "status", "guard", "tunnel", "service",
 ];
 
 #[cfg(target_os = "linux")]
@@ -1185,7 +1185,7 @@ fn listed_subcommands(help: &str) -> Vec<String> {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn not_enrolled_help_lists_only_enroll_until_all_is_requested() {
+fn not_enrolled_help_lists_remote_reads_and_enroll_until_all_is_requested() {
     let tmp = tempfile::tempdir().unwrap();
     let top = help_text({
         let mut cmd = cli(tmp.path());
@@ -1201,7 +1201,11 @@ fn not_enrolled_help_lists_only_enroll_until_all_is_requested() {
         cmd.args(["host", "--help"]);
         cmd
     });
-    assert_eq!(listed_subcommands(&host), ["enroll"], "{host}");
+    assert_eq!(
+        listed_subcommands(&host),
+        ["list", "get", "enroll"],
+        "{host}"
+    );
     assert!(host.contains("docs/guide/hosts.md"), "{host}");
     assert!(host.contains("wssp host --help --all"), "{host}");
     for args in [["host", "--help", "--all"], ["host", "--all", "--help"]] {

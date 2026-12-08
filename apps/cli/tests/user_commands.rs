@@ -700,6 +700,12 @@ fn user_commands_without_a_login_exit_7_before_any_network_or_state() {
         vec!["sandbox", "files", "read", "sbx-1", "/etc/hostname"],
         vec!["sandbox", "ports", "get", "sbx-1"],
         vec!["template", "list"],
+        vec!["pool", "list"],
+        vec!["pool", "get", "pool-1"],
+        vec!["host", "list"],
+        vec!["host", "get", "host-1"],
+        vec!["template", "builds"],
+        vec!["template", "builds", "get", "build-1"],
         vec!["whoami"],
         vec!["logout"],
     ] {
@@ -1976,7 +1982,7 @@ fn help_lists_user_commands_first_whether_or_not_this_is_a_host() {
     let host = tempfile::tempdir().unwrap();
     fs::create_dir_all(host.path().join("data")).unwrap();
     fs::write(host.path().join("data/device-auth.json"), "{}").unwrap();
-    let mut order = vec!["login", "logout", "whoami", "sandbox", "template"];
+    let mut order = vec!["login", "logout", "whoami", "sandbox", "template", "pool"];
     if cfg!(feature = "ssh") {
         order.extend(["ssh", "ssh-config"]);
     }
@@ -1995,7 +2001,10 @@ fn help_lists_user_commands_first_whether_or_not_this_is_a_host() {
             );
         }
         let template = help(root, &["template", "--help"]);
-        assert_eq!(top_level_commands(&template), ["list", "get", "help"]);
+        assert_eq!(
+            top_level_commands(&template),
+            ["list", "get", "builds", "help"]
+        );
     }
     let not_enrolled = help(plain.path(), &["--help"]);
     let enrolled = help(host.path(), &["--help"]);
@@ -2005,7 +2014,9 @@ fn help_lists_user_commands_first_whether_or_not_this_is_a_host() {
     } else {
         // Hosts are Linux-only: `host` says so, enrolled or not.
         for top in [&not_enrolled, &enrolled] {
-            assert!(top.contains("Linux only in this version"), "{top}");
+            // clap wraps the `about` at the terminal width.
+            let flat = top.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(flat.contains("Linux only in this version"), "{top}");
             assert!(!top.contains("not enrolled here"), "{top}");
         }
     }
@@ -2257,4 +2268,808 @@ fn native_get_retries_non_envelope_429_and_bounds_oversized_retry_after() {
     assert_eq!(out.status.code(), Some(11), "{}", text(&out.stderr));
     assert_eq!(server2.requests().len(), 1);
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+fn pool_row() -> Value {
+    json!({"id":"pool-1","slug":"shared","label":"Shared pool","owner":{"id":"owner-1","name":"Alice"},"memberCount":2,"share":{"maxVcpu":4,"maxMemoryMiB":8192,"maxDiskGiB":40},"disconnectGraceSeconds":60,"lease":{"maxTimeoutMs":300000,"timeoutZero":false}})
+}
+
+fn host_row() -> Value {
+    json!({"id":"host-1","slug":"builder","label":"My builder","status":"ONLINE","draining":false,"egressGuard":{"ok":false,"reason":"guard_unavailable","leaseActive":false},"capacity":{"cpuCount":8,"memoryMiB":16384},"egressOpen":true,"openEgressForOthers":false,"guestSudoForOthers":true,"lastHeartbeatAt":"2026-12-01T00:00:00Z","agentAccess":{"owned":true,"hostCommands":false,"hostFiles":false}})
+}
+
+#[test]
+fn pools_and_remote_hosts_list_get_human_json_without_host_state() {
+    for (group, row) in [("pool", pool_row()), ("host", host_row())] {
+        let tmp = tempfile::tempdir().unwrap();
+        let result = row.clone();
+        let list_path = format!("/v1/{group}s");
+        let detail_path = format!("{list_path}/{}", row["id"].as_str().unwrap());
+        let server = Server::new(move |_, request| {
+            if request.is("GET", &list_path) {
+                assert!(request.target.contains("limit="), "{request:?}");
+                return reply(200, json!({"items":[result],"nextCursor":null}));
+            }
+            assert!(request.is("GET", &detail_path), "{request:?}");
+            reply(200, result.clone())
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('P'));
+        for json in [false, true] {
+            let mut args = vec![group, "list", "--limit", "5", "--cursor", "before"];
+            if json {
+                args.push("--json");
+            }
+            let out = wssp(tmp.path(), &args);
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+            if json {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&out.stdout).unwrap()["items"][0],
+                    row
+                );
+            } else {
+                let human = text(&out.stdout);
+                for key in ["ID", "SLUG", "LABEL", row["label"].as_str().unwrap()] {
+                    assert!(human.contains(key), "{human}");
+                }
+                let columns: &[&str] = if group == "pool" {
+                    &["OWNER", "Alice"]
+                } else {
+                    &["STATUS", "DRAINING", "GUARD", "guard_unavailable"]
+                };
+                for column in columns {
+                    assert!(human.contains(column), "{human}");
+                }
+            }
+            let mut args = vec![group, "get", row["slug"].as_str().unwrap()];
+            if json {
+                args.push("--json");
+            }
+            let out = wssp(tmp.path(), &args);
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+            if json {
+                assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap(), row);
+            } else {
+                let human = text(&out.stdout);
+                let fields: &[&str] = if group == "pool" {
+                    &[
+                        "memberCount: 2",
+                        "share:",
+                        "disconnectGraceSeconds: 60",
+                        "lease:",
+                        "owner: Alice",
+                    ]
+                } else {
+                    &[
+                        "capacity:",
+                        "egressOpen: true",
+                        "openEgressForOthers: false",
+                        "guestSudoForOthers: true",
+                        "lastHeartbeatAt:",
+                        "agentAccess:",
+                        "GUARD: guard_unavailable, lease expired",
+                    ]
+                };
+                for field in fields {
+                    assert!(human.contains(field), "{human}");
+                }
+            }
+        }
+        assert!(!tmp.path().join("config").exists());
+        assert!(!tmp.path().join("data/auth.lock").exists());
+        assert!(!tmp.path().join("data/device-auth.json").exists());
+        for request in server.requests() {
+            assert_eq!(
+                request.header("authorization"),
+                Some(format!("Bearer {}", sdk_key('P')).as_str())
+            );
+        }
+    }
+}
+
+#[test]
+fn remote_host_guard_requires_an_active_lease_in_list_and_get() {
+    for (ok, lease_active, reason, expected) in [
+        (true, true, Value::Null, "ok"),
+        (true, false, Value::Null, "lease expired"),
+        (false, true, Value::Null, "not ok"),
+        (false, false, Value::Null, "not ok, lease expired"),
+        (false, true, json!("guard_unavailable"), "guard_unavailable"),
+        (
+            false,
+            false,
+            json!("guard_unavailable"),
+            "guard_unavailable, lease expired",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut row = host_row();
+        row["egressGuard"] = json!({"ok":ok,"leaseActive":lease_active,"reason":reason});
+        let server = Server::new(move |_, request| {
+            if request.is("GET", "/v1/hosts") {
+                return reply(200, json!({"items":[row],"nextCursor":null}));
+            }
+            assert!(request.is("GET", "/v1/hosts/host-1"), "{request:?}");
+            reply(200, row.clone())
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('G'));
+        for args in [vec!["host", "list"], vec!["host", "get", "host-1"]] {
+            let out = wssp(tmp.path(), &args);
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+            let human = text(&out.stdout);
+            if args[1] == "list" {
+                assert!(
+                    human
+                        .lines()
+                        .nth(1)
+                        .unwrap()
+                        .ends_with(&format!(" {expected}")),
+                    "{human}"
+                );
+            } else {
+                assert!(
+                    human
+                        .lines()
+                        .any(|line| line == format!("GUARD: {expected}")),
+                    "{human}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn forbidden_discovery_preserves_literal_create_placement_and_template() {
+    for placement in ["--pool", "--host"] {
+        for selector in ["tpl-1", "ubuntu"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = Server::new(move |_, request| {
+                if request.is("GET", "/v1/pools")
+                    || request.is("GET", "/v1/hosts")
+                    || request.is("GET", "/v1/templates")
+                {
+                    return api_error(403, "FORBIDDEN", "missing discovery scope", None);
+                }
+                if request.is("GET", "/v1/operations/op-1") {
+                    return reply(
+                        200,
+                        json!({"id":"op-1","sandboxId":"sbx-1","state":"QUEUED"}),
+                    );
+                }
+                assert!(request.is("POST", "/v1/sandboxes"), "{request:?}");
+                let body = request.json();
+                assert_eq!(body["template"], selector);
+                if placement == "--pool" {
+                    assert_eq!(body["poolId"], "literal-id");
+                    assert!(body.get("sandboxHostId").is_none());
+                } else {
+                    assert_eq!(body["sandboxHostId"], "literal-id");
+                    assert!(body.get("poolId").is_none());
+                }
+                reply(
+                    202,
+                    json!({"operationId":"op-1","state":"QUEUED","location":"/v1/operations/op-1"}),
+                )
+            });
+            save_login(tmp.path(), &server.url, &sdk_key('F'));
+            let out = wssp(
+                tmp.path(),
+                &[
+                    "sandbox",
+                    "create",
+                    placement,
+                    "literal-id",
+                    "--template",
+                    selector,
+                    "--json",
+                ],
+            );
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+            assert_eq!(server.requests().len(), 4);
+        }
+    }
+}
+
+#[test]
+fn forbidden_discovery_preserves_literal_get_routes() {
+    for (group, row, detail_path) in [
+        ("pool", pool_row(), "/v1/pools/pool-1"),
+        ("host", host_row(), "/v1/hosts/host-1"),
+        (
+            "template",
+            template_row("tpl-1"),
+            "/v1/templates/tpl-1/revisions",
+        ),
+    ] {
+        for json in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let id = row["id"].as_str().unwrap().to_owned();
+            let list_path = format!("/v1/{group}s");
+            let result = row.clone();
+            let server = Server::new(move |_, request| {
+                if request.is("GET", &list_path) {
+                    // Bare HTTP errors must also retain their status for fallback.
+                    return reply(403, Value::Null);
+                }
+                assert!(request.is("GET", detail_path), "{request:?}");
+                reply(
+                    200,
+                    if group == "template" {
+                        json!({"items":[{"id":"rev-1"}],"nextCursor":null})
+                    } else {
+                        result.clone()
+                    },
+                )
+            });
+            save_login(tmp.path(), &server.url, &sdk_key('F'));
+            let mut args = vec![group, "get", &id];
+            if json {
+                args.push("--json");
+            }
+            let out = wssp(tmp.path(), &args);
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+            if json {
+                let detail: Value = serde_json::from_slice(&out.stdout).unwrap();
+                if group == "template" {
+                    assert_eq!(detail["template"], json!({"id":id}));
+                    assert_eq!(detail["revisions"][0]["id"], "rev-1");
+                } else {
+                    assert_eq!(detail, row);
+                }
+            } else {
+                assert!(text(&out.stdout).contains(&format!("id: {id}")));
+            }
+            assert_eq!(server.requests().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn forbidden_discovery_preserves_literal_build_filter() {
+    for json in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(|_, request| {
+            if request.is("GET", "/v1/templates") {
+                return api_error(403, "insufficient_scope", "missing templates:read", None);
+            }
+            assert!(request.is("GET", "/v1/template-builds"), "{request:?}");
+            assert!(request.target.contains("templateId=tpl-1"), "{request:?}");
+            reply(
+                200,
+                json!({"items":[build_row("FAILED", Value::Null)],"nextCursor":null}),
+            )
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('F'));
+        let mut args = vec!["template", "builds", "--template", "tpl-1"];
+        if json {
+            args.push("--json");
+        }
+        let out = wssp(tmp.path(), &args);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+        assert!(text(&out.stdout).contains("tpl-1"));
+        assert_eq!(server.requests().len(), 2);
+    }
+}
+
+#[test]
+fn discovery_failures_other_than_forbidden_never_fall_back() {
+    for args in [
+        vec!["pool", "get", "same"],
+        vec!["host", "get", "same"],
+        vec!["template", "get", "same"],
+        vec!["template", "builds", "--template", "same"],
+        vec![
+            "sandbox",
+            "create",
+            "--pool",
+            "same",
+            "--template",
+            "revision/rev-1",
+        ],
+        vec![
+            "sandbox",
+            "create",
+            "--host",
+            "same",
+            "--template",
+            "revision/rev-1",
+        ],
+        vec![
+            "sandbox",
+            "create",
+            "--template",
+            "same",
+            "--host",
+            "host-1",
+        ],
+    ] {
+        for failure in ["ambiguous", "missing", "no progress", "401", "404", "500"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let template_create = args[0] == "sandbox" && args[2] == "--template";
+            let server = Server::new(move |_, request| {
+                if request.is("GET", "/v1/hosts")
+                    && request.target.contains("limit=100")
+                    && template_create
+                {
+                    return reply(200, json!({"items":[host_row()],"nextCursor":null}));
+                }
+                assert!(
+                    request.is("GET", "/v1/pools")
+                        || request.is("GET", "/v1/hosts")
+                        || request.is("GET", "/v1/templates"),
+                    "unexpected fallback: {request:?}"
+                );
+                match failure {
+                    "ambiguous" => reply(
+                        200,
+                        json!({"items":[{"id":"a","slug":"same"},{"id":"b","slug":"same"}],"nextCursor":null}),
+                    ),
+                    "missing" => reply(200, json!({"items":[],"nextCursor":null})),
+                    "no progress" => reply(200, json!({"items":[],"nextCursor":"again"})),
+                    status => api_error(
+                        status.parse().unwrap(),
+                        "LOOKUP_ERROR",
+                        "lookup failed",
+                        None,
+                    ),
+                }
+            });
+            save_login(tmp.path(), &server.url, &sdk_key('F'));
+            let out = wssp(tmp.path(), &args);
+            let expected = match failure {
+                "ambiguous" => 10,
+                "missing" | "404" => 3,
+                "401" => 7,
+                _ => 1,
+            };
+            assert_eq!(
+                out.status.code(),
+                Some(expected),
+                "{args:?} / {failure}: {}",
+                text(&out.stderr)
+            );
+            if failure == "ambiguous" {
+                assert!(text(&out.stderr).contains("is ambiguous"));
+            }
+        }
+    }
+}
+
+#[test]
+fn remote_hosts_ignore_broken_host_config_auth_and_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, request| {
+        if request.is("GET", "/v1/hosts") {
+            reply(200, json!({"items":[host_row()],"nextCursor":null}))
+        } else {
+            assert!(request.is("GET", "/v1/hosts/host-1"));
+            reply(200, host_row())
+        }
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('H'));
+    fs::create_dir_all(tmp.path().join("config")).unwrap();
+    fs::write(tmp.path().join("config/config.toml"), "invalid = [").unwrap();
+    fs::write(tmp.path().join("data/device-auth.json"), "invalid").unwrap();
+    fs::create_dir(tmp.path().join("data/auth.lock")).unwrap();
+    for args in [
+        vec!["host", "list", "--json"],
+        vec!["host", "get", "host-1", "--json"],
+    ] {
+        let out = wssp(tmp.path(), &args);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+    }
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("data/device-auth.json")).unwrap(),
+        "invalid"
+    );
+}
+
+#[test]
+fn sandbox_create_resolves_names_once_before_idempotent_retries_and_preserves_selectors() {
+    for (placement, value, selector, expected) in [
+        ("--pool", "shared", "Ubuntu", "template/tpl-1"),
+        ("--host", " MY BUILDER ", "ubuntu:stable", "ubuntu:stable"),
+        ("--host", "builder", "template/tpl-1", "template/tpl-1"),
+        ("--pool", "shared", "revision/rev-1", "revision/rev-1"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mutations = Arc::new(Mutex::new(Vec::<Request>::new()));
+        let recorded = mutations.clone();
+        let server = Server::new(move |_, request| {
+            for (path, row) in [
+                ("/v1/pools", pool_row()),
+                ("/v1/hosts", host_row()),
+                (
+                    "/v1/templates",
+                    json!({"id":"tpl-1","slug":"ubuntu","label":"Ubuntu"}),
+                ),
+            ] {
+                if request.is("GET", path) {
+                    assert!(
+                        recorded.lock().unwrap().is_empty(),
+                        "resolved again after POST"
+                    );
+                    assert!(request.target.contains("limit=100"));
+                    return reply(200, json!({"items":[row],"nextCursor":null}));
+                }
+            }
+            if request.is("POST", "/v1/sandboxes") {
+                let mut mutations = recorded.lock().unwrap();
+                mutations.push(request.clone());
+                if mutations.len() == 1 {
+                    let mut error = api_error(503, "SERVICE_UNAVAILABLE", "busy", None);
+                    error.headers.push(("Retry-After".into(), "0".into()));
+                    return error;
+                }
+                return reply(
+                    202,
+                    json!({"operationId":"op-1","state":"QUEUED","location":"/v1/operations/op-1"}),
+                );
+            }
+            assert!(request.is("GET", "/v1/operations/op-1"), "{request:?}");
+            reply(
+                200,
+                json!({"id":"op-1","sandboxId":"sbx-1","state":"QUEUED"}),
+            )
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('C'));
+        let out = wssp(
+            tmp.path(),
+            &[
+                "sandbox",
+                "create",
+                placement,
+                value,
+                "--template",
+                selector,
+                "--json",
+            ],
+        );
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let mutations = mutations.lock().unwrap();
+        assert_eq!(mutations.len(), 2);
+        assert_eq!(mutations[0].body, mutations[1].body);
+        assert_eq!(
+            mutations[0].header("idempotency-key"),
+            mutations[1].header("idempotency-key")
+        );
+        assert!(mutations[0].header("idempotency-key").is_some());
+        let body = mutations[0].json();
+        assert_eq!(body["template"], expected);
+        if placement == "--pool" {
+            assert_eq!(body["poolId"], "pool-1");
+            assert!(body.get("sandboxHostId").is_none());
+        } else {
+            assert_eq!(body["sandboxHostId"], "host-1");
+            assert!(body.get("poolId").is_none());
+        }
+        let template_reads = server
+            .requests()
+            .iter()
+            .filter(|request| request.is("GET", "/v1/templates"))
+            .count();
+        assert_eq!(template_reads, usize::from(selector == "Ubuntu"));
+    }
+}
+
+#[test]
+fn template_get_resolves_slug_before_reading_revisions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|i, request| {
+        if i == 0 {
+            assert!(request.is("GET", "/v1/templates"));
+            reply(
+                200,
+                json!({"items":[{"id":"tpl-1","slug":"ubuntu","label":"Ubuntu"}],"nextCursor":null}),
+            )
+        } else {
+            assert!(request.is("GET", "/v1/templates/tpl-1/revisions"));
+            reply(200, json!({"items":[{"id":"rev-1"}],"nextCursor":null}))
+        }
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('T'));
+    let out = wssp(tmp.path(), &["template", "get", "ubuntu", "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let detail: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(detail["template"]["id"], "tpl-1");
+    assert_eq!(detail["revisions"][0]["id"], "rev-1");
+}
+
+fn build_row(state: &str, phase: Value) -> Value {
+    json!({"id":"build-1","templateId":"tpl-1","tag":"latest","state":state,"phase":phase,"poolId":null,"hostId":"host-1","steps":[{"n":0,"kind":"run","state":"failed","exitCode":1}],"revisionId":null,"cacheHitRevisionId":null,"errorCode":"build_placement_failed","errorDetail":"guest_network_unavailable","failureStepIndex":0,"failureExitCode":1,"egressModeReason":null,"createdAt":"2026-12-01T00:00:00Z","completedAt":"2026-12-01T00:01:00Z"})
+}
+
+#[test]
+fn template_builds_list_filters_resolve_template_and_normalize_state() {
+    for json in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(|_, request| {
+            if request.is("GET", "/v1/templates") {
+                return reply(
+                    200,
+                    json!({"items":[{"id":"tpl-1","slug":"ubuntu","label":"Ubuntu"}],"nextCursor":null}),
+                );
+            }
+            assert!(request.is("GET", "/v1/template-builds"), "{request:?}");
+            for query in [
+                "templateId=tpl-1",
+                "state=FAILED",
+                "limit=5",
+                "cursor=before",
+            ] {
+                assert!(request.target.contains(query), "{request:?}");
+            }
+            reply(
+                200,
+                json!({"items":[build_row("FAILED", Value::Null)],"nextCursor":"after"}),
+            )
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('B'));
+        let mut args = vec![
+            "template",
+            "builds",
+            "--template",
+            "ubuntu",
+            "--state",
+            "failed",
+            "--limit",
+            "5",
+            "--cursor",
+            "before",
+        ];
+        if json {
+            args.push("--json");
+        }
+        let out = wssp(tmp.path(), &args);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        if json {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap()["items"][0],
+                build_row("FAILED", Value::Null)
+            );
+        } else {
+            let human = text(&out.stdout);
+            for expected in [
+                "TEMPLATE",
+                "ubuntu",
+                "PHASE",
+                "CREATED",
+                "RESULT",
+                "build_placement_failed:guest_network_unavailable",
+                "--template ubuntu --state FAILED --limit 5 --cursor after",
+            ] {
+                assert!(human.contains(expected), "{human}");
+            }
+        }
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .filter(|r| r.is("GET", "/v1/templates"))
+                .count(),
+            1
+        );
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let out = wssp(
+        tmp.path(),
+        &["template", "builds", "--state", "invalid", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        serde_json::from_slice::<Value>(&out.stderr).unwrap()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("expected one of")
+    );
+}
+
+#[test]
+fn template_builds_get_human_json_and_missing_targets() {
+    for target in [Some(("hostId", "host-1")), Some(("poolId", "pool-1")), None] {
+        for json in [false, true] {
+            let mut row = build_row("FAILED", Value::Null);
+            row.as_object_mut().unwrap().remove("hostId");
+            row.as_object_mut().unwrap().remove("poolId");
+            if let Some((key, value)) = target {
+                row[key] = json!(value);
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let answer = row.clone();
+            let server = Server::new(move |_, request| {
+                assert!(request.is("GET", "/v1/template-builds/build-1"));
+                assert!(!request.target.contains("waitMs"));
+                reply(200, answer.clone())
+            });
+            save_login(tmp.path(), &server.url, &sdk_key('B'));
+            let mut args = vec!["template", "build", "get", "build-1"];
+            if json {
+                args.push("--json");
+            }
+            let out = wssp(tmp.path(), &args);
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            if json {
+                assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap(), row);
+            } else {
+                let human = text(&out.stdout);
+                for field in [
+                    "id: build-1",
+                    "template: tpl-1",
+                    "tag: latest",
+                    "steps: n  kind  state  exitCode",
+                    "0  run  failed  1",
+                    "failureStepIndex: 0",
+                    "failureExitCode: 1",
+                    "egressModeReason:",
+                    "createdAt:",
+                    "completedAt:",
+                    "egress guard could not give the build VM a network",
+                    "failed: build_placement_failed (guest_network_unavailable)",
+                ] {
+                    assert!(human.contains(field), "{human}");
+                }
+                let target = match target {
+                    Some(("hostId", _)) => "target: host host-1",
+                    Some(_) => "target: pool pool-1",
+                    None => "target: -",
+                };
+                assert!(human.contains(target), "{human}");
+            }
+        }
+    }
+}
+
+#[test]
+fn template_builds_wait_reports_changes_and_fails_or_cancels_with_operation_exit_code() {
+    for state in ["FAILED", "CANCELLED", "SUCCEEDED"] {
+        for json in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = Server::new(move |i, request| {
+                assert!(request.is("GET", "/v1/template-builds/build-1"));
+                assert!(request.target.contains("waitMs=30000"));
+                let build = match i {
+                    0 | 1 => build_row("RUNNING", json!("step")),
+                    2 => build_row("RUNNING", json!("lease")),
+                    _ => build_row(state, Value::Null),
+                };
+                reply(200, build)
+            });
+            save_login(tmp.path(), &server.url, &sdk_key('B'));
+            let mut args = vec!["template", "builds", "get", "build-1", "--wait"];
+            if json {
+                args.push("--json");
+            }
+            let out = wssp(tmp.path(), &args);
+            assert_eq!(
+                out.status.code(),
+                Some(i32::from(state != "SUCCEEDED")),
+                "{}",
+                text(&out.stderr)
+            );
+            assert_eq!(server.requests().len(), 4);
+            if json {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                    build_row(state, Value::Null)
+                );
+                assert_eq!(
+                    text(&out.stderr).lines().count(),
+                    usize::from(state != "SUCCEEDED")
+                );
+            } else {
+                let stderr = text(&out.stderr);
+                assert_eq!(stderr.matches("RUNNING step").count(), 1, "{stderr}");
+                assert_eq!(stderr.matches("RUNNING lease").count(), 1, "{stderr}");
+                if state == "FAILED" {
+                    assert!(
+                        text(&out.stdout).ends_with(
+                            "failed: build_placement_failed (guest_network_unavailable)\n"
+                        )
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn template_build_routes_preserve_scope_errors_from_older_servers() {
+    for args in [
+        vec!["template", "builds", "--json"],
+        vec!["template", "builds", "get", "build-1", "--json"],
+    ] {
+        let out = against(
+            api_error(403, "FORBIDDEN", "missing templates:build scope", None),
+            &args,
+        );
+        assert_eq!(out.status.code(), Some(8));
+        assert!(text(&out.stderr).contains("missing templates:build scope"));
+    }
+}
+
+#[test]
+fn template_build_list_enriches_from_one_scan_and_falls_back_to_ids() {
+    for readable in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(move |_, request| {
+            if request.is("GET", "/v1/templates") {
+                if !readable {
+                    return api_error(403, "FORBIDDEN", "missing templates:read", None);
+                }
+                assert!(request.target.contains("limit=100"));
+                return reply(
+                    200,
+                    json!({"items":[{"id":"tpl-1","slug":"ubuntu"}],"nextCursor":null}),
+                );
+            }
+            assert!(request.is("GET", "/v1/template-builds"));
+            let mut captured = build_row("SUCCEEDED", Value::Null);
+            captured["revisionId"] = json!("rev-captured");
+            let mut cached = build_row("SUCCEEDED", Value::Null);
+            cached["id"] = json!("build-2");
+            cached["templateId"] = json!("tpl-unknown");
+            cached["cacheHitRevisionId"] = json!("rev-cached");
+            reply(200, json!({"items":[captured,cached],"nextCursor":null}))
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('B'));
+        let out = wssp(tmp.path(), &["template", "builds"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+        let human = text(&out.stdout);
+        for expected in [
+            if readable { "ubuntu" } else { "tpl-1" },
+            "tpl-unknown",
+            "rev-captured",
+            "rev-cached",
+        ] {
+            assert!(human.contains(expected), "{human}");
+        }
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .filter(|r| r.is("GET", "/v1/templates"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn template_build_wait_falls_back_to_the_existing_25_second_server_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|i, request| {
+        assert!(request.is("GET", "/v1/template-builds/build-1"));
+        if i == 0 {
+            assert!(request.target.contains("waitMs=30000"));
+            return api_error(400, "BAD_REQUEST", "waitMs must be at most 25000", None);
+        }
+        assert!(request.target.contains("waitMs=25000"));
+        reply(
+            200,
+            if i == 1 {
+                build_row("RUNNING", json!("step"))
+            } else {
+                build_row("SUCCEEDED", Value::Null)
+            },
+        )
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('B'));
+    let out = wssp(
+        tmp.path(),
+        &["template", "builds", "get", "build-1", "--wait", "--json"],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["state"],
+        "SUCCEEDED"
+    );
+    assert_eq!(server.requests().len(), 3);
 }

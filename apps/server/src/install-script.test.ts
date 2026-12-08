@@ -1051,7 +1051,11 @@ describe.skipIf(!canRun)("install.sh behaviour", () => {
     expect(noUser.stdout).toContain("host run");
     // The stub says uid 0, but the directory belongs to the real user: the owner check refuses.
     expect(out.status).not.toBe(0);
-    expect(out.output).toMatch(/belongs to another user/);
+    const realOwner = execFileSync("id", ["-un"], { encoding: "utf8" }).trim();
+    const realUid = execFileSync("id", ["-u"], { encoding: "utf8" }).trim();
+    expect(out.output).toContain(
+      `belongs to another user (owner ${realOwner}, uid ${realUid}); pass --install-dir with a directory you own.`,
+    );
     const dir = join(work, `own-${runs}`);
     const ok = run({ args: [`--install-dir=${dir}`] });
     expect(ok.status).toBe(0);
@@ -1066,6 +1070,7 @@ describe.skipIf(!canRun)("install.sh behaviour", () => {
     const open = join(work, `open-${runs}`);
     mkdirSync(join(open, "bin"), { recursive: true });
     chmodSync(open, 0o777);
+    chmodSync(join(open, "bin"), 0o755);
     const out = run({ args: ["--install-dir", join(open, "bin")] });
     expect(out.status).not.toBe(0);
     expect(out.output).toMatch(/other users can write to .*open-/);
@@ -1084,13 +1089,23 @@ describe.skipIf(!canRun)("install.sh behaviour", () => {
   it("refuses an install directory that is relative, quoted or writable by others", () => {
     refused(run({ args: ["--install-dir", "relative/bin"] }), /must be an absolute path/);
     refused(run({ args: ["--install-dir", join(work, "it's")] }), /must not contain quotes/);
-    const shared = join(work, `shared-${runs}`);
-    mkdirSync(shared);
-    chmodSync(shared, 0o777);
-    const out = run({ args: ["--install-dir", shared] });
-    expect(out.status).not.toBe(0);
-    expect(out.output).toMatch(/other users can write/);
-    expect(existsSync(join(shared, "wssp"))).toBe(false);
+    for (const [mode, lsMode] of [
+      [0o775, "drwxrwxr-x"],
+      [0o757, "drwxr-xrwx"],
+    ] as const) {
+      const shared = join(work, `shared-${runs}`);
+      mkdirSync(shared);
+      chmodSync(shared, mode);
+      const out = run({ args: ["--install-dir", shared] });
+      expect(out.status).not.toBe(0);
+      expect(out.output).toContain(
+        `'${shared}' is writable by other users (mode ${lsMode}), so another user could swap the wssp binary while it is installed. Fix it with: chmod go-w '${shared}'  (or pass --install-dir <a directory only you can write>)`,
+      );
+      expect(execFileSync("ls", ["-ld", shared], { encoding: "utf8" })).toMatch(
+        new RegExp(`^${lsMode}`),
+      );
+      expect(existsSync(join(shared, "wssp"))).toBe(false);
+    }
     refused(run({ args: ["--bogus"] }), /unknown option --bogus/);
     refused(run({ env: { HOME: "" } }), /set HOME/);
   });

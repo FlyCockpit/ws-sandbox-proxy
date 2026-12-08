@@ -5,6 +5,7 @@ import { lockOwnerForAdmission } from "@wssp/db/account-deletion";
 import { Prisma as PrismaValue } from "@wssp/db/client";
 import {
   CAPTURE_SCRUB_PATHS_MAX,
+  templateIdentitySchema,
   validScrubPath,
   vmDiskGiBSchema,
   vmLiveMemoryChargeMiB,
@@ -18,6 +19,7 @@ import {
   encodeCredentialSpec,
   writeOperationSpec,
 } from "../../credentials/specs";
+import { isPrismaUniqueViolation } from "../../lib/prisma-errors";
 import { entityId } from "../../lib/schemas";
 import { serviceProcedure } from "../../lib/sdk-key-access";
 import { buildAuthorityLost, buildStepAllowed } from "../../template-builds/build-authority";
@@ -45,6 +47,7 @@ import {
   imageQuotaExceeded,
   sandboxStateConflict,
   templateNotFound,
+  templateRevisionExists,
   templateStoreUnavailable,
 } from "../errors";
 import { lockHostForSandboxOperation } from "../host-admission";
@@ -94,6 +97,7 @@ export type CaptureSandboxInput = {
   id: string;
   idempotencyKey: string;
   templateId?: string;
+  newTemplate?: z.infer<typeof templateIdentitySchema>;
   tag?: string;
   scrubPaths?: string[];
   /** The new revision's default disk (at least the sandbox's disk). */
@@ -153,11 +157,13 @@ export const captureSessionInput = z
     id: entityId,
     idempotencyKey,
     templateId: entityId.optional(),
+    newTemplate: templateIdentitySchema.optional(),
     tag: z.string().regex(TAG_PATTERN).optional(),
     scrubPaths: z.array(z.string().min(1).max(4096).refine(validScrubPath)).max(16).optional(),
     defaultDiskGiB: vmDiskGiBSchema.optional(),
   })
   .strict();
+// Selector conflicts are checked by the service so session calls retain capture_invalid.
 
 export function captureHold(diskGiB: number) {
   return {
@@ -179,6 +185,18 @@ export const captureSandbox = serviceProcedure(
     // were fixed at acceptance (the SDK `latest`-only rule applied there), so
     // they come from the build row, never from the input.
     const buildId = buildIdOf(owner);
+    const parsedTemplate =
+      input.newTemplate === undefined
+        ? undefined
+        : templateIdentitySchema.safeParse(input.newTemplate);
+    if (
+      (input.templateId !== undefined && input.newTemplate !== undefined) ||
+      (buildId !== null && input.newTemplate !== undefined) ||
+      (parsedTemplate && !parsedTemplate.success) ||
+      (input.newTemplate !== undefined && input.tag !== undefined && input.tag !== "latest")
+    )
+      throw new ORPCError("BAD_REQUEST", { data: { code: "sandbox.capture_invalid" } });
+    const newTemplate = parsedTemplate?.success ? parsedTemplate.data : undefined;
     const build =
       buildId === null
         ? null
@@ -205,6 +223,8 @@ export const captureSandbox = serviceProcedure(
         intent: {
           sandboxId: input.id,
           templateId: build?.templateId ?? input.templateId ?? null,
+          // Preserve existing capture digests when the new selector is absent.
+          ...(newTemplate ? { newTemplate } : {}),
           tag,
           scrubPaths: input.scrubPaths ?? [],
           defaultDiskGiB: input.defaultDiskGiB ?? null,
@@ -226,7 +246,31 @@ export const captureSandbox = serviceProcedure(
         // C7: an OFFLOADED disk is only in the image store;
         // capture copies a host root, so the sandbox must be started first.
         if (located.state === "OFFLOADED") throw diskOffloaded();
-        const templateId = build?.templateId ?? input.templateId ?? located.templateId;
+        let templateId = build?.templateId ?? input.templateId ?? located.templateId;
+        if (newTemplate) {
+          const existing = await tx.sandboxTemplate.findFirst({
+            where: { userId: owner.ownerId, slug: newTemplate.slug },
+            select: { id: true } satisfies Prisma.SandboxTemplateSelect,
+          });
+          if (existing) throw templateRevisionExists();
+          // Owner admission and placement are held, and no template/H/S/O lock
+          // has been taken: inserting our own new row before its FOR UPDATE
+          // preserves the lock order and serializes competing owner slugs.
+          // Use registration's private, non-community Prisma defaults. If the
+          // capture fails after acceptance, this template has no revisions; the
+          // caller can capture into its id again or retire it.
+          try {
+            const created = await tx.sandboxTemplate.create({
+              data: { userId: owner.ownerId, ...newTemplate },
+              select: { id: true } satisfies Prisma.SandboxTemplateSelect,
+            });
+            templateId = created.id;
+          } catch (error) {
+            // Throw out of the transaction; never query an aborted insert.
+            if (isPrismaUniqueViolation(error)) throw templateRevisionExists();
+            throw error;
+          }
+        }
         const [template] = await tx.$queryRaw<
           { id: string; archivedAt: Date | null; captureScrubPaths: string[] }[]
         >`SELECT id, "archivedAt", "captureScrubPaths" FROM sandbox_logical_template

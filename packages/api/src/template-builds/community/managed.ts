@@ -10,7 +10,8 @@ import type { Prisma } from "@wssp/db";
  */
 export function communityManaged(): ORPCError<"CONFLICT", { code: "template.community_managed" }> {
   return new ORPCError("CONFLICT", {
-    message: "This community template is managed by wssp.",
+    message:
+      "This community template is managed by wssp. To capture a sandbox, pass newTemplate or an owned private templateId.",
     data: { code: "template.community_managed" },
   });
 }

@@ -69,6 +69,7 @@ Each is a documented exclusion (see docs/mcp.md).
 - templates.append: not part of the CLI's sandbox surface
 - templates.associate: not part of the CLI's sandbox surface
 - templates.build: not part of the CLI's sandbox surface
+- templates.buildsRead: template-build metadata; no MCP build tool is exposed
 - sandboxes.probe: not part of the CLI's sandbox surface
 - sandboxes.update: rename and offload policy; not part of the CLI's sandbox surface
 - sandboxes.capture: template capture; not part of the CLI's sandbox surface

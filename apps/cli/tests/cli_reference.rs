@@ -13,7 +13,7 @@
 //!    command it reaches, so prose cannot document a command or flag the CLI
 //!    does not have.
 // The reference documents the Linux CLI (with every `wssp host` command);
-// other platforms build `wssp host` as a refusal stub.
+// other platforms expose remote host reads and refuse local host commands.
 #![cfg(target_os = "linux")]
 
 use std::fmt::Write as _;

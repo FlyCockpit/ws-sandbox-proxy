@@ -1,56 +1,72 @@
 //! `wssp host …`: everything that makes this machine a wssp host — enrollment,
 //! the node daemon (`host run`) and the node-local settings and tools.
 //!
-//! Hosts are Linux-only in this version. On other platforms (macOS) `wssp
-//! host` is a stub that accepts any arguments and refuses with
-//! [`UNSUPPORTED_PLATFORM_MESSAGE`]; the host implementation is not compiled
-//! there.
+//! Server reads (`list`/`get`) work everywhere through the user login.
+//! Commands acting on this machine require Linux.
 
-#[cfg(target_os = "linux")]
 use anyhow::Result;
+#[cfg(not(target_os = "linux"))]
+use std::ffi::OsString;
 
 /// `about` for `wssp host` on a machine that is not enrolled.
 pub const ABOUT_NOT_ENROLLED: &str = "Run this machine as a wssp host — not enrolled here";
 
 /// After-help shown under `wssp host --help` on a machine that is not enrolled.
-pub const NOT_ENROLLED_AFTER_HELP: &str = "This machine is not an enrolled host, so only `enroll` is listed (`wssp host --help --all` shows every host command). Hosts guide: https://github.com/FlyCockpit/ws-sandbox-proxy/blob/main/docs/guide/hosts.md";
+pub const NOT_ENROLLED_AFTER_HELP: &str = "This machine is not an enrolled host, so `list`, `get` (server hosts through your user login) and `enroll` are listed (`wssp host --help --all` shows every host command). Hosts guide: https://github.com/FlyCockpit/ws-sandbox-proxy/blob/main/docs/guide/hosts.md";
 
 /// Error for a `wssp host` command that needs an enrollment (exit 6).
 pub const NOT_ENROLLED_HOST_MESSAGE: &str = "this device is not an enrolled host; run `wssp host enroll --slug <slug>` or `wssp host enroll --token-env <ENV>` (or pass `--host-token-env`)";
 
-#[cfg(target_os = "linux")]
 #[derive(Debug, clap::Args)]
+#[cfg_attr(not(target_os = "linux"), command(after_help = UNSUPPORTED_PLATFORM_AFTER_HELP))]
 pub struct Args {
     /// With `--help`: list every host subcommand, also on a machine that is not enrolled.
     #[arg(long)]
     pub all: bool,
 
+    #[cfg(target_os = "linux")]
     #[command(subcommand)]
     pub command: HostCommand,
+    #[cfg(not(target_os = "linux"))]
+    #[command(subcommand)]
+    pub command: Option<HostCommand>,
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Debug, clap::Subcommand)]
 pub enum HostCommand {
+    /// List your hosts on the server through your user login (no local enrollment needed).
+    List(crate::commands::template::ListArgs),
+    /// Show a server host through your user login by id, slug or name (no local enrollment needed).
+    Get(crate::commands::remote_host::GetArgs),
+    #[cfg(not(target_os = "linux"))]
+    #[command(external_subcommand)]
+    Unsupported(Vec<OsString>),
     /// Enroll this machine as a host: device login for a host slug, or a dashboard host token's environment variable.
+    #[cfg(target_os = "linux")]
     Enroll(crate::commands::enroll::Args),
 
     /// Run the node daemon: connect to the sandbox host relay and execute dispatched operations.
+    #[cfg(target_os = "linux")]
     Run(crate::commands::run::RunArgs),
 
     /// Clear the stored host device credential and, best effort, any configured host token binding.
+    #[cfg(target_os = "linux")]
     Logout(crate::commands::logout::Args),
 
     /// Refuse new guest work on this host; running guests keep running.
+    #[cfg(target_os = "linux")]
     Drain(crate::commands::drain::Args),
 
     /// Restore admission on this host.
+    #[cfg(target_os = "linux")]
     Undrain(crate::commands::drain::Args),
 
     /// Inspect or prune the managed template image cache.
+    #[cfg(target_os = "linux")]
     Images(crate::commands::images::Args),
 
     /// Inspect and change node settings, the configuration file and resolved paths.
+    #[cfg(target_os = "linux")]
     Config(crate::commands::config::Args),
 
     /// Manage the running node daemon (graceful restart for upgrades).
@@ -58,8 +74,10 @@ pub enum HostCommand {
     Daemon(crate::commands::daemon::Args),
 
     /// Inspect dashboard-driven updates and pending owner actions.
+    #[cfg(target_os = "linux")]
     Update(crate::commands::host_update::Args),
     /// Show the local update mode and any pending owner action.
+    #[cfg(target_os = "linux")]
     Status(crate::commands::host_update::StatusArgs),
 
     /// Root-owned egress guard: install, uninstall and status.
@@ -99,6 +117,7 @@ impl HostCommand {
     ///   machine is not enrolled yet.
     pub fn allowed_without_enrollment(&self) -> bool {
         match self {
+            Self::List(_) | Self::Get(_) => true,
             Self::Run(args) => args.host_token_env.is_some(),
             Self::Drain(args) | Self::Undrain(args) => args.host_token_env.is_some(),
             Self::Enroll(_)
@@ -115,6 +134,7 @@ impl HostCommand {
     /// Whether this command touches the daemon user's host auth store.
     pub fn uses_auth_store(&self) -> bool {
         match self {
+            Self::List(_) | Self::Get(_) => false,
             // The guard runs as root under `ProtectHome=yes`: it never touches
             // the daemon user's auth store.
             #[cfg(target_os = "linux")]
@@ -128,17 +148,36 @@ impl HostCommand {
     }
 }
 
-#[cfg(target_os = "linux")]
 pub fn run(args: &Args) -> Result<()> {
-    match &args.command {
+    #[cfg(target_os = "linux")]
+    let command = &args.command;
+    #[cfg(not(target_os = "linux"))]
+    let command = match &args.command {
+        Some(command) => command,
+        None => return unsupported(),
+    };
+    match command {
+        HostCommand::List(args) => crate::commands::remote_host::list(args),
+        HostCommand::Get(args) => crate::commands::remote_host::get(args),
+        #[cfg(not(target_os = "linux"))]
+        HostCommand::Unsupported(_) => unsupported(),
+        #[cfg(target_os = "linux")]
         HostCommand::Update(args) => crate::commands::host_update::run(args),
+        #[cfg(target_os = "linux")]
         HostCommand::Status(args) => crate::commands::host_update::status(args),
+        #[cfg(target_os = "linux")]
         HostCommand::Enroll(args) => crate::commands::enroll::run(args),
+        #[cfg(target_os = "linux")]
         HostCommand::Run(args) => crate::commands::run::run(args),
+        #[cfg(target_os = "linux")]
         HostCommand::Logout(args) => crate::commands::logout::run(args),
+        #[cfg(target_os = "linux")]
         HostCommand::Drain(args) => crate::commands::drain::run(args, true),
+        #[cfg(target_os = "linux")]
         HostCommand::Undrain(args) => crate::commands::drain::run(args, false),
+        #[cfg(target_os = "linux")]
         HostCommand::Images(args) => crate::commands::images::run(args),
+        #[cfg(target_os = "linux")]
         HostCommand::Config(args) => crate::commands::config::run(args),
         #[cfg(target_os = "linux")]
         HostCommand::Daemon(args) => crate::commands::daemon::run(args),
@@ -152,30 +191,39 @@ pub fn run(args: &Args) -> Result<()> {
 }
 
 /// `about` for `wssp host` where hosts are not supported (macOS).
-pub const ABOUT_UNSUPPORTED_PLATFORM: &str =
-    "Run this machine as a wssp host — Linux only in this version (Mac nodes are planned)";
+pub const ABOUT_UNSUPPORTED_PLATFORM: &str = "Show server hosts (list/get, user login); local host commands are Linux only in this version (Mac nodes are planned)";
 
 /// After-help of `wssp host --help` where hosts are not supported.
-pub const UNSUPPORTED_PLATFORM_AFTER_HELP: &str = "Host commands (enroll, run, guard, service, …) need Linux in this version; Mac nodes are planned. Hosts guide: https://github.com/FlyCockpit/ws-sandbox-proxy/blob/main/docs/guide/hosts.md";
+pub const UNSUPPORTED_PLATFORM_AFTER_HELP: &str = "`list` and `get` show your hosts on the server through your user login on every platform. Local host commands (enroll, run, guard, service, …) need Linux in this version; Mac nodes are planned. Hosts guide: https://github.com/FlyCockpit/ws-sandbox-proxy/blob/main/docs/guide/hosts.md";
 
-/// Error for every `wssp host …` command where hosts are not supported
+/// Error for local `wssp host …` commands where hosts are not supported
 /// (exit 2, before any file, lock or network access).
 pub const UNSUPPORTED_PLATFORM_MESSAGE: &str = "`wssp host` is Linux-only in this version (Mac nodes are planned); run hosts on Linux. On this machine use the user commands: `wssp login`, `wssp sandbox`, `wssp template`, `wssp ssh`";
 
-/// `wssp host` on a platform without host support: takes any arguments
-/// (so every former host command reaches the one refusal) and refuses.
-#[cfg(not(target_os = "linux"))]
-#[derive(Debug, clap::Args)]
-#[command(after_help = UNSUPPORTED_PLATFORM_AFTER_HELP)]
-pub struct Args {
-    /// Ignored: every `wssp host` command refuses on this platform.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
-    pub args: Vec<std::ffi::OsString>,
+impl HostCommand {
+    /// Remote reads never inspect local host configuration or credentials.
+    pub fn is_user_command(&self) -> bool {
+        matches!(self, Self::List(_) | Self::Get(_))
+    }
 }
 
-/// Refuse: hosts are Linux-only in this version.
+impl Args {
+    pub fn is_user_command(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.command.is_user_command()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.command
+                .as_ref()
+                .is_some_and(HostCommand::is_user_command)
+        }
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
-pub fn run(_args: &Args) -> anyhow::Result<()> {
+fn unsupported() -> Result<()> {
     use anyhow::Context as _;
     Err(anyhow::Error::msg(UNSUPPORTED_PLATFORM_MESSAGE))
         .context(crate::exit::CodedError::new(crate::exit::ExitCode::Usage))

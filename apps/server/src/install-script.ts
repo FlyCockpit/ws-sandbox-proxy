@@ -213,9 +213,10 @@ choose_dir() {
   plain "$dir" || die "the install directory must not contain quotes or control characters."
   owner=$(ls -ldn "$dir" | awk '{ print $3 }')
   [ "$owner" = "$(id -u)" ] ||
-    die "$dir belongs to another user; pass --install-dir with a directory you own."
-  case "$(ls -ld "$dir" | cut -c6,9)" in
-    *w*) die "other users can write to $dir; pass --install-dir with a directory only you can write." ;;
+    die "'$dir' belongs to another user (owner $(ls -ld "$dir" | awk '{ print $3 }'), uid $owner); pass --install-dir with a directory you own."
+  mode=$(ls -ld "$dir" | awk '{ print $1 }')
+  case "$(printf '%s' "$mode" | cut -c6,9)" in
+    *w*) die "'$dir' is writable by other users (mode $mode), so another user could swap the wssp binary while it is installed. Fix it with: chmod go-w '$dir'  (or pass --install-dir <a directory only you can write>)" ;;
   esac
   # Every directory above it, too: one another user can write to (unless sticky, like /tmp) or
   # owns would let them swap the install directory for theirs while the binary is checked.

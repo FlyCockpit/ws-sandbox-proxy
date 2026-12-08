@@ -2005,3 +2005,19 @@ it("a capture forwards its defaultDiskGiB for the new revision", async () => {
     defaultDiskGiB: 64,
   });
 });
+
+it("a capture forwards newTemplate", async () => {
+  const { client, calls } = harness(envelope("sandbox.template_revision_exists"));
+  await expect(
+    client.sandboxes.captureTemplate(
+      "sbx_1",
+      {
+        newTemplate: { slug: "my-capture", label: "My capture" },
+      },
+      { idempotencyKey: "capture-new" },
+    ),
+  ).rejects.toMatchObject({ code: "sandbox.template_revision_exists" });
+  expect(JSON.parse(String(calls[0]!.init.body))).toEqual({
+    newTemplate: { slug: "my-capture", label: "My capture" },
+  });
+});

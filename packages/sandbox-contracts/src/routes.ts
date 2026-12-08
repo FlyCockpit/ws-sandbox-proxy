@@ -169,6 +169,8 @@ export type SdkRoute = {
   feature: SdkFeature | null;
   /** Scopes the calling key needs, all of them. Informational; the server enforces its own table. */
   scopes: readonly SdkScope[];
+  /** In addition to scopes, at least one of these scope sets is required. */
+  scopesAnyOf?: readonly (readonly SdkScope[])[];
   params: ObjectSchema | null;
   query: ObjectSchema;
   /** Component name and schema of the 200 body. */
@@ -844,9 +846,11 @@ const TEMPLATE_BUILD_ROUTES = {
   listTemplateBuilds: {
     method: "get",
     path: "/v1/template-builds",
-    summary: "List visible template builds, newest first.",
+    summary:
+      "List visible template builds, newest first. Requires templates:read OR templates:build.",
     feature: "templates.build",
-    scopes: buildScopes,
+    scopes: [],
+    scopesAnyOf: [["templates:read"], ["templates:build"]],
     params: null,
     query: templateBuildListQuerySchema,
     response: { name: "TemplateBuildPage", schema: templateBuildPageSchema },
@@ -857,9 +861,10 @@ const TEMPLATE_BUILD_ROUTES = {
     method: "get",
     path: "/v1/template-builds/{id}",
     summary:
-      "Read one template build. `waitMs` holds the read until the build changes or is terminal (long-poll).",
+      "Read one template build. Requires templates:read OR templates:build. `waitMs` holds the read until the build changes or is terminal (long-poll).",
     feature: "templates.build",
-    scopes: buildScopes,
+    scopes: [],
+    scopesAnyOf: [["templates:read"], ["templates:build"]],
     params: resourceIdParamsSchema,
     query: templateBuildGetQuerySchema,
     response: { name: "TemplateBuild", schema: templateBuildSchema },
@@ -1547,12 +1552,19 @@ export const JSON_ROUTES = {
     ["sandboxes:manage"],
     renewBodySchema,
   ),
-  captureSandbox: mutation(
-    "/v1/sandboxes/{id}/capture",
-    "templates.capture",
-    ["sandboxes:manage", "templates:write"],
-    captureBodySchema,
-  ),
+  captureSandbox: {
+    ...mutation(
+      "/v1/sandboxes/{id}/capture",
+      "templates.capture",
+      ["sandboxes:manage", "templates:write"],
+      captureBodySchema,
+    ),
+    errors: [
+      "sandbox.capture_invalid",
+      "sandbox.template_revision_exists",
+      "template.community_managed",
+    ],
+  },
   probeSandbox: mutation(
     "/v1/sandboxes/{id}/probe",
     "sandboxes.probe",

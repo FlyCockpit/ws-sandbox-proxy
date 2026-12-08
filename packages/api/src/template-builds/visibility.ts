@@ -20,7 +20,8 @@ export function visibleBuildWhere(principal: Principal): Prisma.SandboxTemplateB
   // A build principal acts on its own VM through the action classes; it never
   // reads builds through these routes.
   if (buildIdOf(principal) !== null) return NOTHING;
-  if (!grantOf(principal).has(TEMPLATE_BUILD_SCOPE)) return NOTHING;
+  const grant = grantOf(principal);
+  if (!grant.has(TEMPLATE_BUILD_SCOPE) && !grant.has("templates:read")) return NOTHING;
   if (viewerOf(principal).resourceMode === "ALL_OWNED") return { userId: principal.ownerId };
   const keyId = recordedKeyIdOf(principal);
   if (keyId === null) return NOTHING;
@@ -32,6 +33,8 @@ export function visibleBuildWhere(principal: Principal): Prisma.SandboxTemplateB
 export const buildViewSelect = {
   id: true,
   templateId: true,
+  poolId: true,
+  requestedHostId: true,
   tag: true,
   principalKind: true,
   state: true,

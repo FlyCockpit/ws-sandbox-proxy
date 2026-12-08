@@ -52,8 +52,11 @@ pub enum Command {
     /// Create, inspect, run commands in and manage sandboxes through the `/v1` API.
     Sandbox(crate::commands::sandbox::Args),
 
-    /// List templates and their revisions.
+    /// List templates, revisions and builds.
     Template(crate::commands::template::Args),
+
+    /// List and inspect pools visible through your user login.
+    Pool(crate::commands::pool::Args),
 
     /// Open an ssh session to a sandbox with the system `ssh` (no keys); `--stdio` is the ProxyCommand endpoint.
     #[cfg(feature = "ssh")]
@@ -63,7 +66,7 @@ pub enum Command {
     #[cfg(feature = "ssh")]
     SshConfig(crate::commands::sandbox::ssh::SshConfigArgs),
 
-    /// Run this machine as a wssp host: enroll, run the node daemon, manage node settings.
+    /// Show your server hosts (list/get, user login), or manage this Linux machine as a host.
     #[cfg_attr(
         not(target_os = "linux"),
         command(about = crate::commands::host::ABOUT_UNSUPPORTED_PLATFORM)

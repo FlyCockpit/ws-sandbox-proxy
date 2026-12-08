@@ -1,12 +1,15 @@
 import { withOperationWait } from "@wssp/api/sandbox/operation-waiters";
+import { grantOf } from "@wssp/api/sandbox/principal-kinds";
 import { createCommunityTemplateForSdk } from "@wssp/api/template-builds/community/sdk";
 import {
   cancelTemplateBuild,
   createTemplateBuild,
   getTemplateBuild,
+  getTemplateBuildForRead,
   getTemplateBuildLogs,
   isTemplateBuildTerminal,
   listTemplateBuilds,
+  listTemplateBuildsForRead,
   templateBuildInputFromBody,
   templateBuildWatchKey,
   toTemplateBuildDto,
@@ -16,9 +19,9 @@ import { buildContextStore } from "../template-builds/runtime.js";
 import { outputPageReady, type RouteHandlers } from "./reads.js";
 
 /**
- * `/v1` template-build adapters (scope `templates:build`, checked by the
- * shared services). Acceptance commits only the build row; for a COPY build
- * this request accepted, the route then opens the staged context and returns
+ * `/v1` template-build adapters. Metadata reads accept `templates:read` or
+ * `templates:build`; writes, logs and context require `templates:build`.
+ * Acceptance commits only the build row; for a COPY build this request accepted, the route then opens the staged context and returns
  * its handle. A join never gets it.
  */
 export const templateBuildHandlers = {
@@ -45,12 +48,15 @@ export const templateBuildHandlers = {
   createCommunityTemplate: (principal, { body, idempotencyKey }) =>
     createCommunityTemplateForSdk(principal, body, idempotencyKey),
   listTemplateBuilds: (principal, { query }) =>
-    listTemplateBuilds(principal, {
-      cursor: query.cursor,
-      limit: query.limit ?? PAGE_SIZE_DEFAULT,
-      templateId: query.templateId,
-      state: query.state,
-    }),
+    (grantOf(principal).has("templates:build") ? listTemplateBuilds : listTemplateBuildsForRead)(
+      principal,
+      {
+        cursor: query.cursor,
+        limit: query.limit ?? PAGE_SIZE_DEFAULT,
+        templateId: query.templateId,
+        state: query.state,
+      },
+    ),
   getTemplateBuild: async (principal, { params, query }, context) => {
     // Long-poll: hold until the build row changes or is terminal. Orchestrator
     // advances, cancel and capture finalization wake the hold; other writers
@@ -62,7 +68,10 @@ export const templateBuildHandlers = {
       waitMs: query.waitMs,
       signal: context?.signal,
       read: async () => {
-        const build = await getTemplateBuild(principal, { id: params.id });
+        const read = grantOf(principal).has("templates:build")
+          ? getTemplateBuild
+          : getTemplateBuildForRead;
+        const build = await read(principal, { id: params.id });
         first ??= build.updatedAt;
         return build;
       },

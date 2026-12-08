@@ -808,6 +808,7 @@ export const MCP_EXCLUDED_ACTIONS = {
   "templates.append": notCli,
   "templates.associate": notCli,
   "templates.build": notCli,
+  "templates.buildsRead": "template-build metadata; no MCP build tool is exposed",
   "sandboxes.probe": notCli,
   "sandboxes.update": `rename and offload policy; ${notCli}`,
   "sandboxes.capture": `template capture; ${notCli}`,

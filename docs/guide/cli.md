@@ -2,7 +2,7 @@
 
 The `wssp` binary has two sides. **Host commands** (`wssp host …`) make a
 Linux machine a wssp host; see the [hosts guide](./hosts.md). **User commands**
-(`login`, `logout`, `whoami`, `sandbox`, `template`, `ssh`, `ssh-config`) let
+(`login`, `logout`, `whoami`, `sandbox`, `template`, `pool`, `host list|get`, `ssh`, `ssh-config`) let
 you, a person or a script, work with your sandboxes from a shell through the
 `/v1` API (and open [shells in them, forward ports to them and reach them with
 plain ssh](./connect.md)), with the
@@ -150,7 +150,7 @@ time, after which every command exits 7.
 ## Sandboxes
 
 ```sh
-wssp sandbox create --template ubuntu --pool <pool-id> --name build-1 --timeout 2h --wait
+wssp sandbox create --template ubuntu --pool my-pool --name build-1 --timeout 2h --wait
 wssp sandbox create --template ubuntu:latest --host <host-id> --cpu 2 --memory 4096 --disk 20 --metadata team=ci
 wssp sandbox list                       # READY sandboxes, newest first, one page
 wssp sandbox list --state STOPPED --state READY --limit 50
@@ -162,8 +162,9 @@ wssp sandbox start <sandbox-id> --timeout 4h --wait  # same, with a new lease th
 wssp sandbox destroy <sandbox-id> --wait
 ```
 
-`create` needs a template selector (slug, `slug:tag`, `template/<id>` or
-`revision/<id>`) and exactly one placement target: `--pool` or `--host`.
+`create` needs a template selector (id, slug or name, `slug:tag`, `template/<id>` or
+`revision/<id>`) and exactly one placement target: `--pool` or `--host`, each
+an id, slug or name (see [Names and ids](#names-and-ids)).
 Without `--wait` it prints the accepted operation and the new sandbox id;
 with `--wait` it follows the operation and then the sandbox until it is
 READY. `--timeout` is the lease (`30m`, `2h`, `1d`; `0` only where policy
@@ -327,16 +328,64 @@ wssp sandbox ports close <sandbox-id>
 `link` prints a short-lived access URL (single use unless `--multi-use`). Treat
 it as a secret.
 
+## Pools and hosts
+
+```sh
+wssp pool list                    # pools you own or that are shared with you
+wssp pool get flycockpit          # one pool: owner, members, share limits
+wssp host list                    # your hosts on the server: status, draining, egress guard
+wssp host get halo-1              # one host: capacity, egress and guest-sudo policy, guard
+```
+
+These read the server through your user login (`pools:read`, `hosts:read`;
+every login has them). `wssp host list` and `wssp host get` work on every platform and need no
+enrollment. The other `wssp host` commands act on this machine as a host (see
+the [hosts guide](./hosts.md)). A host whose guard column is not `ok` cannot
+start sandboxes or template builds until its egress guard is healthy again.
+`ok` requires a healthy guard and an active lease; an expired lease displays
+`lease expired`.
+
+## Names and ids
+
+Every `--pool`, `--host` and `--template` flag, and the argument of `pool get`,
+`host get` and `template get`, takes an id, a slug or a name. The CLI looks
+the value up in your pools, hosts or templates through the list endpoints and
+sends the id to the server:
+
+1. an exact id wins;
+2. otherwise an exact slug;
+3. otherwise a name (label), ignoring case.
+
+The first rule with any match decides. If it matches more than one, for
+example your pool and a shared pool that both use the slug `flycockpit`, the
+command lists the matches and exits 10; pass the id instead. If nothing
+matches it exits 3 and names the list command to run. Archived templates match
+only by id. `--template` values in the server's selector syntax (`slug:tag`,
+`template/<id>`, `revision/<id>`) are sent as they are. The lookup reads at
+most 100 pages of 100. If discovery returns HTTP 403, the CLI passes your
+value through as an id (or leaves a bare sandbox `--template` selector unchanged
+for the server to resolve). Other lookup failures still stop the command.
+
 ## Templates
 
 ```sh
 wssp template list
-wssp template get <template-id>   # the template and its revisions
+wssp template get ubuntu-26-04    # the template and its revisions (id, slug or name)
+wssp template builds              # template builds, newest first
+wssp template builds --template ubuntu-26-04 --state FAILED
+wssp template builds get <build-id>          # state, phase, target, steps, failure
+wssp template builds get <build-id> --wait   # follow it until it finishes
 ```
 
-`get` pages through the template list to find the template (at most 100 pages
-of 100); a template whose revisions exist but that is not found within that
-bound is reported as such (exit 1), not as not-found.
+`template builds` (also `template build`) needs `templates:read`, which
+every login has, or `templates:build`. It shows each build's state and phase,
+the pool or host the build was placed through, and, when it failed, its
+`errorCode` and typed `errorDetail`. For example,
+`build_placement_failed (guest_network_unavailable)` means the builder host's
+egress guard could not give the build VM a network: check `wssp host get
+<host>`. `--wait` long-polls until the build is SUCCEEDED, FAILED or CANCELLED,
+printing each state change, and exits non-zero if it ends FAILED or CANCELLED. Build
+step output (`/v1/template-builds/{id}/logs`) still needs `templates:build`.
 
 ## JSON output
 

@@ -366,6 +366,11 @@ export function registerSdkReadRoutes(
         }
         const parsed = route.body.safeParse(raw);
         if (!parsed.success) {
+          if (
+            route.errors?.includes("sandbox.capture_invalid") &&
+            parsed.error.issues.some((issue) => issue.message === "sandbox.capture_invalid")
+          )
+            throw new ORPCError("BAD_REQUEST", { data: { code: "sandbox.capture_invalid" } });
           // Route-scoped: a credential account's or instance's `name` keeps
           // its own error; only the sandbox create and rename routes map it.
           if (

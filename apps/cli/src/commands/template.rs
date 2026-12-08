@@ -1,18 +1,13 @@
 //! `wssp template list|get`: templates visible to the login's key
 //! (`GET /v1/templates`, `GET /v1/templates/{id}/revisions`).
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::commands::sandbox::{client, print_next_cursor, segment};
-use crate::exit::{CodedError, ExitCode};
+use crate::commands::resolve::{self, Resource, field};
+use crate::commands::sandbox::{client, print_next_cursor};
 use crate::output;
-
-/// `template get` pages through `GET /v1/templates` (100 a page) for at most
-/// this many pages; past it the search stops with its own error.
-const GET_MAX_PAGES: usize = 100;
-const GET_PAGE_SIZE: usize = 100;
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -26,6 +21,9 @@ pub enum TemplateCommand {
     List(ListArgs),
     /// Show one template and its revisions.
     Get(GetArgs),
+    /// List template builds or inspect one build.
+    #[command(visible_alias = "build")]
+    Builds(crate::commands::template_builds::Args),
 }
 
 #[derive(Debug, clap::Args)]
@@ -43,7 +41,8 @@ pub struct ListArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct GetArgs {
-    /// Template id.
+    /// Template id, slug or name.
+    #[arg(value_name = "TEMPLATE")]
     pub id: String,
     /// Continue the revision list after a previous page (`revisionsNextCursor`).
     #[arg(long, value_name = "C")]
@@ -57,14 +56,7 @@ pub fn run(args: &Args) -> Result<()> {
     match &args.command {
         TemplateCommand::List(args) => list(args),
         TemplateCommand::Get(args) => get(args),
-    }
-}
-
-fn field(value: &Value, key: &str) -> String {
-    match value.get(key) {
-        Some(Value::String(text)) => output::remote_message(text),
-        Some(Value::Null) | None => "-".to_owned(),
-        Some(other) => other.to_string(),
+        TemplateCommand::Builds(args) => crate::commands::template_builds::run(args),
     }
 }
 
@@ -119,56 +111,13 @@ struct TemplateDetail {
     revisions_next_cursor: Option<String>,
 }
 
-/// The list row of template `id`: every page until it is found or the list
-/// ends (not found, exit 3), at most [`GET_MAX_PAGES`] pages (a distinct
-/// error, never a false not-found).
-fn find_template(client: &crate::api::Client, id: &str) -> Result<Value> {
-    let mut cursor: Option<String> = None;
-    let mut searched = 0_usize;
-    for _ in 0..GET_MAX_PAGES {
-        let mut query = vec![("limit", GET_PAGE_SIZE.to_string())];
-        if let Some(cursor) = &cursor {
-            query.push(("cursor", cursor.clone()));
-        }
-        let page: Value = client.get("/v1/templates", &query)?;
-        let items = page
-            .get("items")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        searched += items.len();
-        if let Some(found) = items
-            .iter()
-            .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
-        {
-            return Ok(found.clone());
-        }
-        let next = page
-            .get("nextCursor")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        match next {
-            None => {
-                return Err(anyhow::anyhow!("template `{id}` not found"))
-                    .context(CodedError::new(ExitCode::NotFound));
-            }
-            Some(next) => {
-                anyhow::ensure!(
-                    cursor.as_deref() != Some(next.as_str()),
-                    "the template list made no progress"
-                );
-                cursor = Some(next);
-            }
-        }
-    }
-    anyhow::bail!(
-        "searched {searched} templates without finding template `{id}` (the search stops after {GET_MAX_PAGES} pages)"
-    )
-}
-
 fn get(args: &GetArgs) -> Result<()> {
     let client = client(args.json)?;
-    let id = segment(&args.id)?;
+    // Without discovery permission, only the supplied id is known; the
+    // revisions route remains authoritative for access and existence.
+    let template = resolve::resolve(&client, Resource::Template, &args.id)?
+        .unwrap_or_else(|| serde_json::json!({"id": args.id}));
+    let id = resolve::id(&template)?.to_owned();
     // The revisions route answers `sandbox.template_not_found` (404, exit 3)
     // for a template the key cannot see: the authoritative not-found.
     let mut query = vec![("limit", "100".to_owned())];
@@ -176,8 +125,6 @@ fn get(args: &GetArgs) -> Result<()> {
         query.push(("cursor", cursor.clone()));
     }
     let page: Value = client.get(&format!("/v1/templates/{id}/revisions"), &query)?;
-    // There is no single-template route: find the list row, page by page.
-    let template = find_template(&client, id)?;
     let detail = TemplateDetail {
         template,
         revisions: page

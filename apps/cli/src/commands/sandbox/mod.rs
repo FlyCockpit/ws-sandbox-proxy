@@ -64,11 +64,11 @@ pub enum SandboxCommand {
 
 #[derive(Debug, clap::Args)]
 pub struct CreateArgs {
-    /// Template selector: a template slug or id, `slug:tag`, `template/<id>` or `revision/<id>`.
+    /// Template id, slug or name, `slug:tag`, `template/<id>` or `revision/<id>`.
     #[arg(long, value_name = "SEL")]
     pub template: String,
 
-    /// Place the sandbox through this pool.
+    /// Pool id, slug or name; place the sandbox through this pool.
     #[arg(
         long,
         value_name = "ID",
@@ -77,7 +77,7 @@ pub struct CreateArgs {
     )]
     pub pool: Option<String>,
 
-    /// Place the sandbox on this host (one of yours).
+    /// Host id, slug or name; place the sandbox on this host (one of yours).
     #[arg(long, value_name = "ID")]
     pub host: Option<String>,
 
@@ -416,14 +416,42 @@ struct Accepted<'a> {
 
 fn create(args: &CreateArgs) -> Result<()> {
     let client = client(args.json)?;
+    use crate::commands::resolve::{self, Resource};
+    let pool = args
+        .pool
+        .as_deref()
+        .map(|value| resolve::resolve(&client, Resource::Pool, value))
+        .transpose()?
+        .flatten();
+    let host = args
+        .host
+        .as_deref()
+        .map(|value| resolve::resolve(&client, Resource::Host, value))
+        .transpose()?
+        .flatten();
+    let template = if args.template.contains(':')
+        || args.template.starts_with("template/")
+        || args.template.starts_with("revision/")
+    {
+        args.template.clone()
+    } else {
+        match resolve::resolve(&client, Resource::Template, &args.template)? {
+            Some(found) => format!("template/{}", resolve::id(&found)?),
+            None => args.template.clone(),
+        }
+    };
     let body = CreateBody {
-        template: &args.template,
-        pool_id: args.pool.as_deref(),
-        sandbox_host_id: if args.pool.is_some() {
-            None
-        } else {
-            args.host.as_deref()
-        },
+        template: &template,
+        pool_id: args
+            .pool
+            .as_deref()
+            .map(|value| resolve::id_or_value(pool.as_ref(), value))
+            .transpose()?,
+        sandbox_host_id: args
+            .host
+            .as_deref()
+            .map(|value| resolve::id_or_value(host.as_ref(), value))
+            .transpose()?,
         name: args.name.as_deref(),
         timeout_ms: args.timeout,
         cpu_count: args.cpu,

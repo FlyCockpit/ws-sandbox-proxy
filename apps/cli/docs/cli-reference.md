@@ -117,9 +117,9 @@ wssp sandbox create [OPTIONS] --template <SEL>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `--template <SEL>` | Template selector: a template slug or id, `slug:tag`, `template/<id>` or `revision/<id>` | required |
-| `--pool <ID>` | Place the sandbox through this pool |  |
-| `--host <ID>` | Place the sandbox on this host (one of yours) |  |
+| `--template <SEL>` | Template id, slug or name, `slug:tag`, `template/<id>` or `revision/<id>` | required |
+| `--pool <ID>` | Pool id, slug or name; place the sandbox through this pool |  |
+| `--host <ID>` | Host id, slug or name; place the sandbox on this host (one of yours) |  |
 | `--name <N>` | Sandbox name (default: a generated adjective-noun name) |  |
 | `--timeout <DUR>` | Lease, e.g. `30m`, `2h`, `1d` (`0`: no lease timer where policy allows it; default 5m) |  |
 | `--cpu <N>` | vCPUs (default: the template revision's) |  |
@@ -479,7 +479,7 @@ wssp sandbox ports link [OPTIONS] <ID> <PORT>
 
 ### `wssp template`
 
-List templates and their revisions.
+List templates, revisions and builds.
 
 ```text
 wssp template [OPTIONS] <COMMAND>
@@ -506,14 +506,81 @@ wssp template list [OPTIONS]
 Show one template and its revisions.
 
 ```text
-wssp template get [OPTIONS] <ID>
+wssp template get [OPTIONS] <TEMPLATE>
 ```
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Template id | required |
+| `<TEMPLATE>` | Template id, slug or name | required |
 | `--cursor <C>` | Continue the revision list after a previous page (`revisionsNextCursor`) |  |
 | `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp template builds`
+
+List template builds or inspect one build.
+
+```text
+wssp template builds [OPTIONS] [COMMAND]
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `--template <T>` | Template id, slug or name |  |
+| `--state <STATE>` | Only builds in this state (case-insensitive) |  |
+| `--limit <N>` | Page size, 1–100 (default 20) |  |
+| `--cursor <C>` | Continue after a previous page (`nextCursor`) |  |
+| `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp template builds get`
+
+Show one build, optionally following it until it finishes.
+
+```text
+wssp template builds get [OPTIONS] <ID>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<ID>` | Build id | required |
+| `--json` | Emit the API JSON (with --wait, only the final build) |  |
+| `--wait` | Follow state/phase changes until SUCCEEDED, FAILED or CANCELLED |  |
+
+### `wssp pool`
+
+List and inspect pools visible through your user login.
+
+```text
+wssp pool [OPTIONS] <COMMAND>
+```
+
+No command-specific options.
+
+### `wssp pool list`
+
+List pools visible through your user login.
+
+```text
+wssp pool list [OPTIONS]
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `--limit <N>` | Page size, 1–100 (default 20) |  |
+| `--cursor <C>` | Continue after a previous page (`nextCursor`) |  |
+| `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp pool get`
+
+Show one pool by id, slug or name.
+
+```text
+wssp pool get [OPTIONS] <POOL>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<POOL>` | Pool id, slug or name | required |
+| `--json` | Emit the API JSON instead of human-readable text |  |
 
 ### `wssp ssh`
 
@@ -546,7 +613,7 @@ wssp ssh-config [OPTIONS]
 
 ### `wssp host`
 
-Run this machine as a wssp host: enroll, run the node daemon, manage node settings.
+Show your server hosts (list/get, user login), or manage this Linux machine as a host.
 
 ```text
 wssp host [OPTIONS] <COMMAND>
@@ -555,6 +622,33 @@ wssp host [OPTIONS] <COMMAND>
 | Argument | Description | Notes |
 | --- | --- | --- |
 | `--all` | With `--help`: list every host subcommand, also on a machine that is not enrolled |  |
+
+### `wssp host list`
+
+List your hosts on the server through your user login (no local enrollment needed).
+
+```text
+wssp host list [OPTIONS]
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `--limit <N>` | Page size, 1–100 (default 20) |  |
+| `--cursor <C>` | Continue after a previous page (`nextCursor`) |  |
+| `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp host get`
+
+Show a server host through your user login by id, slug or name (no local enrollment needed).
+
+```text
+wssp host get [OPTIONS] <HOST>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<HOST>` | Host id, slug or name on the server (uses your user login) | required |
+| `--json` | Emit the API JSON instead of human-readable text |  |
 
 ### `wssp host enroll`
 

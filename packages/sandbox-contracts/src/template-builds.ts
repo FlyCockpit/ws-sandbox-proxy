@@ -100,6 +100,9 @@ export const templateBuildSchema = z
   .object({
     id: buildIdSchema,
     templateId: resourceIdSchema,
+    /** Owner-chosen placement target; never the host assigned through a pool. */
+    poolId: resourceIdSchema.nullable(),
+    hostId: resourceIdSchema.nullable(),
     tag: z.string(),
     /** Who accepted the build: a browser session, an SDK key, or wssp itself (rebuild). */
     acceptedBy: z.enum(["session", "sdkKey", "system"]),

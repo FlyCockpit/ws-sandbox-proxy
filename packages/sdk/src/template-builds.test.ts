@@ -20,6 +20,8 @@ function build(state: TemplateBuildDto["state"]): TemplateBuildDto {
   return {
     id: "build_1",
     templateId: "tpl_1",
+    poolId: null,
+    hostId: "host_1",
     tag: "latest",
     acceptedBy: "sdkKey",
     state,

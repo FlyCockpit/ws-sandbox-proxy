@@ -1,7 +1,11 @@
-import { defaultEnvSchema, revisionSizeOverridesSchema } from "@wssp/sandbox-contracts";
+import {
+  defaultEnvSchema,
+  revisionSizeOverridesSchema,
+  templateIdentitySchema,
+} from "@wssp/sandbox-contracts";
 import { z } from "zod";
 import { cursorPageInput } from "../lib/pagination";
-import { entityId, resourceSlugSchema, shortText } from "../lib/schemas";
+import { entityId } from "../lib/schemas";
 import { guestIdentityInput } from "./guest-identity";
 import { isIncusImageRef } from "./incus-image";
 
@@ -27,8 +31,7 @@ const templateDefinitionInput = z
     memberId: entityId.optional(),
     ...revisionSizeOverridesSchema.shape,
     envs: defaultEnvSchema.optional(),
-    slug: resourceSlugSchema,
-    label: shortText.max(TEMPLATE_LABEL_MAX),
+    ...templateIdentitySchema.shape,
     imageRef: z
       .string()
       .min(2)

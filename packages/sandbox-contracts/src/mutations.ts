@@ -240,14 +240,44 @@ export const sandboxCredentialParamsSchema = z
 export const renewBodySchema = z.object({ timeoutMs: sandboxTimeoutSchema }).strict();
 /** Most extra scrub paths one capture (or template recipe) may name. */
 export const CAPTURE_EXTRA_SCRUB_PATHS_MAX = 16;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: one-line template labels reject C0 and DEL.
+const TEMPLATE_LABEL_CONTROL = /[\u0000-\u001f\u007f]/;
+
+/** Logical template identity, shared with template registration and capture. */
+export const templateIdentitySchema = z
+  .object({
+    slug: z
+      .string()
+      .trim()
+      .min(1)
+      .max(63)
+      .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+    label: z
+      .string()
+      .refine(
+        (value) => !TEMPLATE_LABEL_CONTROL.test(value),
+        "Control characters are not permitted.",
+      )
+      .trim()
+      .min(1)
+      .max(160),
+  })
+  .strict();
+
 /**
  * Save a sandbox as a template revision. Over the SDK the capture may only
- * move `latest`; other tags need a browser session. `templateId` defaults to
- * the sandbox's own template. Extra scrub paths are absolute guest paths.
+ * move `latest`; other tags need a browser session. Choose an own `templateId`
+ * or a `newTemplate`; omitted, the target is the sandbox's own template.
+ * Extra scrub paths are absolute guest paths.
  */
 export const captureBodySchema = z
   .object({
     templateId: resourceIdSchema.optional(),
+    newTemplate: templateIdentitySchema
+      .optional()
+      .describe(
+        "Create a new private template; mutually exclusive with templateId. Its first revision uses latest.",
+      ),
     tag: z.literal("latest").optional(),
     scrubPaths: z
       .array(
@@ -266,7 +296,8 @@ export const captureBodySchema = z
      */
     defaultDiskGiB: vmDiskGiBSchema.optional(),
   })
-  .strict();
+  .strict()
+  .refine((input) => !(input.templateId && input.newTemplate), "sandbox.capture_invalid");
 /** Command duration only; observation and lease budgets stay strictly positive. */
 export const commandTimeoutSchema = z
   .number()
@@ -359,12 +390,7 @@ const templateDefinitionBodySchema = z
     memberId: resourceIdSchema.optional(),
     /** `minDiskGiB` defaults to `defaultDiskGiB`; set it to the image's real root to allow smaller creates. */
     ...revisionSizeOverridesSchema.shape,
-    slug: z
-      .string()
-      .min(1)
-      .max(63)
-      .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
-    label: z.string().min(1).max(160),
+    ...templateIdentitySchema.shape,
     imageRef: z.string().min(2).max(128),
     envs: defaultEnvSchema.optional(),
     architecture: z.string().min(1).max(32).optional(),

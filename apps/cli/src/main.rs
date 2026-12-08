@@ -38,7 +38,12 @@ fn main() {
             finish(commands::guard::run_service());
         }
     }
-    let role = HostRole::detect();
+    let raw_args: Vec<_> = std::env::args_os().skip(1).collect();
+    let role = if remote_host_in(&raw_args) {
+        HostRole::NotEnrolled
+    } else {
+        HostRole::detect()
+    };
     let cli = match parse(role) {
         Ok(cli) => cli,
         Err(error) => {
@@ -62,7 +67,11 @@ fn main() {
     // User commands (login, sandbox, …) talk to agents and scripts: their
     // stderr carries only errors (one JSON line with `--json`) unless `-v`
     // asks for logs. Host commands keep their info-level operator logs.
-    let user_command = !matches!(cli.command, Command::Host(_) | Command::Completions(_));
+    let user_command = match &cli.command {
+        Command::Host(args) => args.is_user_command(),
+        Command::Completions(_) => false,
+        _ => true,
+    };
     logging::init(
         cli.log_format,
         cli.verbose,
@@ -95,18 +104,17 @@ fn finish(result: anyhow::Result<()>) -> ! {
 }
 
 /// Parse argv. On a Linux machine that is not an enrolled host, `wssp host` help
-/// lists only `enroll` unless `--all` accompanies `--help`/`-h`. Completions
+/// lists remote reads and `enroll` unless `--all` accompanies `--help`/`-h`. Completions
 /// and the generated reference use the unmodified `Cli::command()`.
 fn parse(role: HostRole) -> Result<Cli, clap::Error> {
     let mut command = Cli::command();
-    // Only Linux has host subcommands to hide; elsewhere `wssp host` is the
-    // refusal stub (`commands::host`).
+    // Only Linux has local host subcommands to hide.
     if cfg!(target_os = "linux") && !role.is_enrolled() && !help_all_requested() {
         command = command.mut_subcommand("host", |host| {
             let names: Vec<String> = host
                 .get_subcommands()
                 .map(|sub| sub.get_name().to_owned())
-                .filter(|name| name != "enroll")
+                .filter(|name| !["enroll", "list", "get"].contains(&name.as_str()))
                 .collect();
             let mut host = host
                 .about(ABOUT_NOT_ENROLLED)
@@ -150,8 +158,35 @@ fn help_all_in(args: &[std::ffi::OsString]) -> bool {
     all && (help || args.iter().any(|arg| arg == "--help" || arg == "-h"))
 }
 
+/// Identify remote host reads before role detection, skipping global flags.
+fn remote_host_in(args: &[std::ffi::OsString]) -> bool {
+    let mut rest = args.iter();
+    let mut host = false;
+    while let Some(arg) = rest.next() {
+        if arg == "--log-format" {
+            rest.next();
+            continue;
+        }
+        if arg == "--" {
+            return false;
+        }
+        if arg.to_string_lossy().starts_with('-') {
+            continue;
+        }
+        if !host {
+            if arg != "host" {
+                return false;
+            }
+            host = true;
+        } else {
+            return arg == "list" || arg == "get";
+        }
+    }
+    false
+}
+
 /// Whether argv names a user command (`login`, `logout`, `whoami`,
-/// `sandbox`, `template`, `ssh-config`) as its subcommand and carries `--json` before any
+/// `sandbox`, `template`, `pool`, `host list/get`, `ssh-config`) as its subcommand and carries `--json` before any
 /// `--` (after it the words are the guest argv of `sandbox exec`).
 fn user_json_in(args: &[std::ffi::OsString]) -> bool {
     let mut rest = args.iter();
@@ -173,10 +208,12 @@ fn user_json_in(args: &[std::ffi::OsString]) -> bool {
         "whoami",
         "sandbox",
         "template",
+        "pool",
         "ssh-config",
     ]
     .iter()
     .any(|name| command == name)
+        && !remote_host_in(args)
     {
         return false;
     }
@@ -196,6 +233,7 @@ fn run(cli: &Cli, role: HostRole) -> anyhow::Result<()> {
         Command::Whoami(args) => commands::whoami::run(args),
         Command::Sandbox(args) => commands::sandbox::run(args),
         Command::Template(args) => commands::template::run(args),
+        Command::Pool(args) => commands::pool::run(args),
         #[cfg(feature = "ssh")]
         Command::Ssh(args) => commands::sandbox::ssh::ssh(args),
         #[cfg(feature = "ssh")]
@@ -207,6 +245,9 @@ fn run(cli: &Cli, role: HostRole) -> anyhow::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn run_host(args: &commands::host::Args, role: HostRole) -> anyhow::Result<()> {
+    if args.is_user_command() {
+        return commands::host::run(args);
+    }
     // Fail fast, before any network call or auth store.
     if !role.is_enrolled() && !args.command.allowed_without_enrollment() {
         return Err(anyhow::Error::msg(NOT_ENROLLED_HOST_MESSAGE))
@@ -218,8 +259,7 @@ fn run_host(args: &commands::host::Args, role: HostRole) -> anyhow::Result<()> {
     commands::host::run(args)
 }
 
-/// Hosts are Linux-only in this version: refuse before any file, lock or
-/// network access.
+/// Remote reads work everywhere; other host commands refuse outside Linux.
 #[cfg(not(target_os = "linux"))]
 fn run_host(args: &commands::host::Args, _role: HostRole) -> anyhow::Result<()> {
     commands::host::run(args)
@@ -240,9 +280,33 @@ mod tests {
         assert!(json(&["login", "--json", "--bogus"]));
         assert!(!json(&["sandbox", "list", "--limit", "0"]));
         assert!(!json(&["host", "images", "--json"]));
+        assert!(json(&["host", "list", "--json", "--limit", "0"]));
+        assert!(json(&[
+            "host",
+            "--log-format",
+            "json",
+            "get",
+            "h",
+            "--json"
+        ]));
+        assert!(json(&["pool", "get", "p", "--json"]));
         assert!(!json(&["--json", "help", "sandbox"]));
         assert!(!json(&["sandbox", "exec", "s", "--", "echo", "--json"]));
         assert!(!json(&["--log-format", "sandbox", "host", "--json"]));
+    }
+
+    #[test]
+    fn remote_host_reads_skip_role_detection_only_for_their_own_commands() {
+        let remote = |args: &[&str]| {
+            let args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+            super::remote_host_in(&args)
+        };
+        assert!(remote(&["host", "list"]));
+        assert!(remote(&["-v", "host", "--log-format", "json", "get", "h"]));
+        assert!(!remote(&["host", "run", "list"]));
+        assert!(!remote(&["sandbox", "exec", "s", "--", "host", "list"]));
+        assert!(!remote(&["host", "--", "get"]));
+        assert!(!remote(&["--log-format", "host", "list"]));
     }
 
     fn requested(args: &[&str]) -> bool {

@@ -99,6 +99,7 @@ const expected = {
   "templates.registerFromAgent": { scopes: ["templates:write", "setup:write"], requiresHost: true },
   "templates.retire": { scopes: ["templates:write", "setup:write"], requiresTemplate: true },
   "templates.build": { scopes: ["templates:build"] },
+  "templates.buildsRead": { scopes: ["templates:read"] },
   "templates.revisions": { scopes: ["templates:read"] },
   "templates.availability": { scopes: ["templates:read", "hosts:read"], requiresTemplate: true },
   "templates.append": { scopes: ["templates:write"], requiresHost: true },
@@ -632,9 +633,9 @@ describe("independent SDK scope and service inventory", () => {
         "operations.getReceipt",
         "files.write",
         "operations.downloadFile",
-        // Every template-build entry (both planes and the context routes)
-        // shares one action; template-builds/views.test.ts covers its gate.
+        // Template-build gates are covered by template-builds/views.test.ts.
         "templates.build",
+        "templates.buildsRead",
         // Staged typed result readers; intentionally not mounted before 6C.
         "operations.getFileResult",
         "operations.getFileMutationResult",
