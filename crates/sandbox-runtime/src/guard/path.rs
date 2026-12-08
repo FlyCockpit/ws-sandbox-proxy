@@ -8,9 +8,15 @@
 //! - any flowtable, in any family, and any rule with a `flow` statement;
 //! - an `ip`/`inet` base chain on prerouting/input/forward at or below the
 //!   guard's priority (other than the guard's own);
-//! - a `netdev` chain or an `inet` ingress chain on a sandbox bridge, one of
-//!   its ports or an uplink (or bound to no named device), and any `bridge`
-//!   table other than Incus's own `bridge incus`;
+//! - any `netdev` chain (other than the guard's own `netdev wssp_guard`) or
+//!   any `inet` ingress chain (regardless of bound device, because `fwd to` can
+//!   inject frames straight into a sandbox tap), any `bridge` table other than
+//!   the guard's own `bridge wssp_guard` and Incus's `bridge incus`, and any
+//!   `bridge incus` chain/rule that is not positively scoped to a non-sandbox
+//!   interface with filter-only statements;
+//! - any foreign rule injected into `table inet incus` `input`/`forward` base
+//!   chains (such as NetBird's `wt0` `accept` rules ahead of Incus's sandbox
+//!   ACLs);
 //! - XDP or an `ingress`/`clsact` qdisc on a sandbox bridge, a port or an
 //!   uplink (a tc `mirred` or XDP redirect transmits straight to its target
 //!   device, past every netfilter hook, so the guard's table cannot stop it;
@@ -22,15 +28,21 @@
 //! DHCP, DNS and forwarding, so a sandbox would boot with no network. The
 //! guard reports it as unhealthy (`host_firewall_blocks_sandboxes`).
 //!
-//! A malformed `wsn-*` bridge (not a bridge, zero or several IPv4 addresses,
-//! not a /24, gateway not `.1`, a non-`tap` port) is only excluded: it gets
-//! no `live_bridges`/`gateways` entry; other bridges are unaffected.
+//! A malformed `wsn-*` bridge (non-canonical name, not a bridge, zero or
+//! several IPv4 addresses, not a /24, gateway not `.1`, a non-`tap` port, or
+//! multiple ports) is only excluded: it gets no `live_bridges`/`gateways`
+//! entry and any port enslaved to it gets a drop-all `netdev` ingress chain;
+//! other bridges are unaffected.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
 use serde_json::Value;
 
+use super::anti_spoof::{
+    AntiSpoofAllow, AntiSpoofPort, is_canonical_sandbox_bridge, sandbox_bridge_mac,
+    sandbox_guest_ipv4,
+};
 use super::net::Ipv4Net;
 use super::ruleset::{GatewayPair, is_sandbox_bridge, valid_ifname};
 use super::{FORWARD_PRIORITY, INPUT_PRIORITY, PRE_PRIORITY, TABLE};
@@ -57,6 +69,10 @@ pub struct PathReport {
     pub findings: Vec<String>,
     /// Well-formed sandbox bridges: their `(bridge, .1)` pair.
     pub bridges: Vec<GatewayPair>,
+    /// Per-port L2/L3 anti-spoof rules to enforce in `table netdev wssp_guard`
+    /// (pinned MAC+IPv4 on healthy bridges' taps; drop-all on excluded bridges'
+    /// ports).
+    pub anti_spoof: Vec<AntiSpoofPort>,
     pub excluded: Vec<ExcludedBridge>,
     /// Every IPv4 network configured on any `wsn-*` interface (valid or
     /// not): the conntrack deletion scope on packet-path quarantine.
@@ -65,10 +81,17 @@ pub struct PathReport {
     /// bridge traffic by default and admit no `wsn-*` traffic: see
     /// [`host_firewall_blocks`].
     pub host_firewall: Vec<String>,
+    /// `table inet incus` `input`/`forward` base chains containing foreign
+    /// rules not scoped to their bridge (e.g. NetBird's `wt0` `accept` rules
+    /// bypassing Incus sandbox ACLs).
+    pub foreign_incus_chains: Vec<String>,
 }
 
 /// Reason code (and `wssp host guard status` prefix) for [`PathReport::host_firewall`].
 pub const HOST_FIREWALL_REASON: &str = "host_firewall_blocks_sandboxes";
+
+/// Reason code prefix for [`PathReport::foreign_incus_chains`].
+pub const FOREIGN_INCUS_REASON: &str = "foreign_rules_in_incus_table";
 
 /// The operator's fix for [`HOST_FIREWALL_REASON`] (docs/guide/hosts.md#host-firewall-ufwfirewalld).
 pub const HOST_FIREWALL_FIX: &str = "\
@@ -105,18 +128,434 @@ fn has_flow_statement(value: &Value) -> bool {
     }
 }
 
-fn chain_devices(chain: &Value) -> Vec<String> {
-    let mut devices = Vec::new();
-    for key in ["dev", "devs"] {
-        match chain.get(key) {
-            Some(Value::String(dev)) => devices.push(dev.clone()),
-            Some(Value::Array(items)) => {
-                devices.extend(items.iter().filter_map(Value::as_str).map(str::to_string));
+/// Allowed read-only/filter statement keys in `bridge incus` rules (for
+/// non-sandbox Incus instances sharing the host). Anything else (mangle/broute,
+/// fwd, dup, queue, notrack, flow, vmap, xt, nat, etc.) is rejected.
+const BRIDGE_INCUS_FILTER_STMTS: &[&str] = &[
+    "match", "accept", "drop", "reject", "return", "counter", "log", "jump", "goto",
+];
+
+fn is_literal_non_sandbox_ifname(name: &str, sensitive: &BTreeSet<String>) -> bool {
+    !name.is_empty()
+        && !name.starts_with('@')
+        && !name.contains('*')
+        && !sensitive.contains(name)
+        && !is_sandbox_bridge(name)
+        && !name.starts_with("wsn")
+}
+
+fn bridge_rule_is_safe_off_path(expr: &Value, sensitive: &BTreeSet<String>) -> bool {
+    let Some(stmts) = expr.as_array() else {
+        return false;
+    };
+    let mut positively_scoped_off_path = false;
+    for stmt in stmts {
+        let Some(map) = stmt.as_object() else {
+            return false;
+        };
+        if map.len() != 1 {
+            return false;
+        }
+        let (key, val) = map.iter().next().unwrap();
+        if !BRIDGE_INCUS_FILTER_STMTS.contains(&key.as_str()) {
+            return false;
+        }
+        if key == "match" {
+            if match_references_sensitive_ifname(val, sensitive) {
+                return false;
             }
-            _ => {}
+            if val.pointer("/left/meta/key").and_then(Value::as_str) == Some("iifname")
+                && matches!(val.get("op").and_then(Value::as_str), None | Some("=="))
+                && let Some(port) = val.get("right").and_then(Value::as_str)
+                && is_literal_non_sandbox_ifname(port, sensitive)
+            {
+                positively_scoped_off_path = true;
+            }
         }
     }
-    devices
+    positively_scoped_off_path
+}
+
+fn match_references_sensitive_ifname(matched: &Value, sensitive: &BTreeSet<String>) -> bool {
+    let meta_key = matched.pointer("/left/meta/key").and_then(Value::as_str);
+    if !matches!(
+        meta_key,
+        Some("iifname" | "oifname" | "iif" | "oif" | "ibrname" | "obrname")
+    ) {
+        return false;
+    }
+    if matches!(matched.get("op").and_then(Value::as_str), Some("!=")) {
+        return true;
+    }
+    let names: Vec<&str> = match &matched["right"] {
+        Value::String(name) => vec![name.as_str()],
+        Value::Object(map) => {
+            let Some(items) = map.get("set").and_then(Value::as_array) else {
+                return true;
+            };
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return true;
+                };
+                out.push(s);
+            }
+            out
+        }
+        _ => return true, // Fail closed on unrecognized interface match right-hand side.
+    };
+    names.iter().any(|name| {
+        name.starts_with('@')
+            || sensitive.contains(*name)
+            || is_sandbox_bridge(name)
+            || name.starts_with("wsn")
+            || (name.ends_with('*')
+                && sensitive
+                    .iter()
+                    .any(|s| s.starts_with(name.trim_end_matches('*'))))
+    })
+}
+
+/// Bridge name and kind encoded in an `inet incus` filter or ACL chain name
+/// (`aclfwd.<br>`, `aclin.<br>`, `aclout.<br>`, `acl.<br>`, `fwd.<br>`, `in.<br>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncusChainKind {
+    AclFwd,
+    AclIn,
+    AclOut,
+    AclBody,
+    Fwd,
+    In,
+}
+
+fn incus_chain_kind(chain: &str) -> Option<(IncusChainKind, &str)> {
+    let (prefix, bridge) = chain.split_once('.')?;
+    if bridge.is_empty() {
+        return None;
+    }
+    let kind = match prefix {
+        "aclfwd" => IncusChainKind::AclFwd,
+        "aclin" => IncusChainKind::AclIn,
+        "aclout" => IncusChainKind::AclOut,
+        "acl" => IncusChainKind::AclBody,
+        "fwd" => IncusChainKind::Fwd,
+        "in" => IncusChainKind::In,
+        _ => return None,
+    };
+    Some((kind, bridge))
+}
+
+fn has_nonempty_flags(object: &Value) -> bool {
+    object
+        .get("flags")
+        .is_some_and(|f| !f.is_null() && f.as_array().is_none_or(|items| !items.is_empty()))
+}
+
+/// Whether a rule positively matches `iifname == <bridge>` or `oifname == <bridge>`.
+fn incus_rule_scoped_to_bridge(stmts: &[Value], bridge: &str) -> bool {
+    stmts.iter().any(|stmt| {
+        let Some(matched) = stmt.get("match") else {
+            return false;
+        };
+        let key = matched.pointer("/left/meta/key").and_then(Value::as_str);
+        matches!(key, Some("iifname" | "oifname"))
+            && matches!(matched.get("op").and_then(Value::as_str), None | Some("=="))
+            && matched.get("right").and_then(Value::as_str) == Some(bridge)
+    })
+}
+
+/// Whether a rule in `acl.<bridge>` is Incus's standard
+/// `ct state { established, related } accept` preamble rule.
+fn is_incus_ct_established_accept(stmts: &[Value]) -> bool {
+    if stmts.len() != 2 {
+        return false;
+    }
+    let Some(matched) = stmts[0].get("match") else {
+        return false;
+    };
+    let is_ct_state = matched.pointer("/left/ct/key").and_then(Value::as_str) == Some("state")
+        && matched.get("op").and_then(Value::as_str) == Some("in");
+    let right_ok = matched
+        .get("right")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            let mut items: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            items.sort_unstable();
+            items == ["established", "related"]
+        });
+    is_ct_state && right_ok && stmts[1].get("accept").is_some()
+}
+
+fn is_exact_acl_jump(stmts: &[Value], meta_key: &str, bridge: &str, target: &str) -> bool {
+    if stmts.len() != 2 {
+        return false;
+    }
+    let Some(matched) = stmts[0].get("match") else {
+        return false;
+    };
+    matched.pointer("/left/meta/key").and_then(Value::as_str) == Some(meta_key)
+        && matches!(matched.get("op").and_then(Value::as_str), None | Some("=="))
+        && matched.get("right").and_then(Value::as_str) == Some(bridge)
+        && stmts[1].pointer("/jump/target").and_then(Value::as_str) == Some(target)
+}
+
+fn all_strings_in(right: &Value, allowed: &[&str]) -> bool {
+    match right {
+        Value::String(s) => allowed.contains(&s.as_str()),
+        Value::Object(m) if m.len() == 1 => {
+            let Some(items) = m.get("set").and_then(Value::as_array) else {
+                return false;
+            };
+            !items.is_empty()
+                && items
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|s| allowed.contains(&s)))
+        }
+        _ => false,
+    }
+}
+
+fn is_exact_acl_terminal_drop(stmts: &[Value], meta_key: &str, bridge: &str) -> bool {
+    if stmts.len() != 2 {
+        return false;
+    }
+    let Some(matched) = stmts[0].get("match") else {
+        return false;
+    };
+    let is_drop_or_reject = stmts[1].get("drop").is_some() || stmts[1].get("reject").is_some();
+    matched.pointer("/left/meta/key").and_then(Value::as_str) == Some(meta_key)
+        && matches!(matched.get("op").and_then(Value::as_str), None | Some("=="))
+        && matched.get("right").and_then(Value::as_str) == Some(bridge)
+        && is_drop_or_reject
+}
+
+fn statements_in_allowlist(stmts: &[Value], allowed: &[&str]) -> bool {
+    stmts.iter().all(|stmt| {
+        stmt.as_object()
+            .is_some_and(|m| m.len() == 1 && m.keys().all(|k| allowed.contains(&k.as_str())))
+    })
+}
+
+fn is_allowed_incus_infra_accept(kind: IncusChainKind, bridge: &str, stmts: &[Value]) -> bool {
+    // Incus emits strictly 3 statements: [iifname/oifname == bridge, proto/port/icmp match, accept].
+    if stmts.len() != 3 || stmts[2].get("accept").is_none() {
+        return false;
+    }
+    let expected_if_key = match kind {
+        IncusChainKind::AclIn => "iifname",
+        IncusChainKind::AclOut => "oifname",
+        _ => return false,
+    };
+    let Some(if_match) = stmts[0].get("match") else {
+        return false;
+    };
+    if if_match.pointer("/left/meta/key").and_then(Value::as_str) != Some(expected_if_key)
+        || !matches!(
+            if_match.get("op").and_then(Value::as_str),
+            None | Some("==")
+        )
+        || if_match.get("right").and_then(Value::as_str) != Some(bridge)
+    {
+        return false;
+    }
+    let Some(proto_match) = stmts[1].get("match") else {
+        return false;
+    };
+    if !matches!(
+        proto_match.get("op").and_then(Value::as_str),
+        None | Some("==" | "in")
+    ) {
+        return false;
+    }
+    let proto = proto_match
+        .pointer("/left/payload/protocol")
+        .and_then(Value::as_str);
+    let field = proto_match
+        .pointer("/left/payload/field")
+        .and_then(Value::as_str);
+    let right = &proto_match["right"];
+    match (kind, proto, field) {
+        (IncusChainKind::AclIn, Some("tcp"), Some("dport")) => right.as_u64() == Some(53),
+        (IncusChainKind::AclIn, Some("udp"), Some("dport")) => {
+            matches!(right.as_u64(), Some(53 | 67 | 547))
+        }
+        (IncusChainKind::AclOut, Some("udp"), Some("sport")) => {
+            matches!(right.as_u64(), Some(67 | 547))
+        }
+        (IncusChainKind::AclIn | IncusChainKind::AclOut, Some("icmp"), Some("type")) => {
+            const ALLOWED_ICMP: &[&str] = &[
+                "destination-unreachable",
+                "time-exceeded",
+                "parameter-problem",
+            ];
+            all_strings_in(right, ALLOWED_ICMP)
+        }
+        (IncusChainKind::AclIn, Some("icmpv6"), Some("type")) => {
+            const ALLOWED_ICMPV6_IN: &[&str] = &[
+                "destination-unreachable",
+                "packet-too-big",
+                "time-exceeded",
+                "parameter-problem",
+                "nd-router-solicit",
+                "nd-neighbor-solicit",
+                "nd-neighbor-advert",
+                "mld2-listener-report",
+            ];
+            all_strings_in(right, ALLOWED_ICMPV6_IN)
+        }
+        (IncusChainKind::AclOut, Some("icmpv6"), Some("type")) => {
+            const ALLOWED_ICMPV6_OUT: &[&str] = &[
+                "destination-unreachable",
+                "packet-too-big",
+                "time-exceeded",
+                "parameter-problem",
+                "echo-request",
+                "nd-router-advert",
+                "nd-neighbor-solicit",
+                "nd-neighbor-advert",
+                "mld2-listener-report",
+            ];
+            all_strings_in(right, ALLOWED_ICMPV6_OUT)
+        }
+        _ => false,
+    }
+}
+
+/// Allowed top-level statement keys in `inet incus` `acl.<bridge>` chains for
+/// unrelated (non-sandbox) networks — allows Incus's `log` statement on logged
+/// defaults while positively excluding `return`, `jump`, `goto`, `vmap`, etc.
+const INCUS_UNRELATED_ACL_BODY_STMTS: &[&str] =
+    &["match", "accept", "drop", "reject", "counter", "log"];
+
+/// Allowed top-level statement keys in `inet incus` `acl.<wsn-*>` sandbox chains
+/// (wssp never configures logged defaults on sandbox bridges).
+const INCUS_SANDBOX_ACL_BODY_STMTS: &[&str] = &["match", "accept", "drop", "reject", "counter"];
+
+/// Allowed top-level statement keys in `inet incus` `fwd.<bridge>` / `in.<bridge>`
+/// chains (`mangle` is used by Incus for UDP checksum-0 on DHCP).
+const INCUS_BASE_FILTER_STMTS: &[&str] = &[
+    "match", "accept", "drop", "reject", "counter", "log", "mangle",
+];
+
+fn is_wildcard_ip_value(val: &Value) -> bool {
+    if let Some(prefix) = val.get("prefix") {
+        return prefix.get("len").and_then(Value::as_u64) == Some(0);
+    }
+    if let Some(range) = val.get("range").and_then(Value::as_array)
+        && range.len() == 2
+    {
+        return matches!(
+            (range[0].as_str(), range[1].as_str()),
+            (Some("0.0.0.0"), Some("255.255.255.255"))
+                | (Some("::"), Some("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"))
+        );
+    }
+    if let Some(items) = val.get("set").and_then(Value::as_array) {
+        return items.is_empty() || items.iter().any(is_wildcard_ip_value);
+    }
+    false
+}
+
+/// True when the rule includes at least one explicit non-wildcard `ip`/`ip6`
+/// `saddr`/`daddr` equality/set predicate (every wssp sandbox ACL allow rule
+/// binds an explicit destination or gateway/guest address, never bare
+/// `iifname "<bridge>" accept` or `ip daddr 0.0.0.0/0 accept`).
+fn has_explicit_ip_addr_match(stmts: &[Value]) -> bool {
+    stmts.iter().any(|stmt| {
+        let Some(matched) = stmt.get("match") else {
+            return false;
+        };
+        if !matches!(
+            matched.get("op").and_then(Value::as_str),
+            None | Some("==" | "in")
+        ) {
+            return false;
+        }
+        let proto = matched
+            .pointer("/left/payload/protocol")
+            .and_then(Value::as_str);
+        let field = matched
+            .pointer("/left/payload/field")
+            .and_then(Value::as_str);
+        if !matches!(proto, Some("ip" | "ip6")) || !matches!(field, Some("saddr" | "daddr")) {
+            return false;
+        }
+        let right = &matched["right"];
+        !right.is_null() && !is_wildcard_ip_value(right)
+    })
+}
+
+/// Validate one rule in an audited `inet incus` chain against foreign
+/// injections (NetBird `wt0` accepts, ACL-skipping `return`/`vmap`/jumps,
+/// bare bridge-wide `accept` in sandbox `acl.<wsn-*>`, non-infrastructure
+/// `accept` in ACL base chains, or unscoped rules in `acl.<bridge>`).
+fn incus_chain_rule_is_valid(kind: IncusChainKind, bridge: &str, expr: &Value) -> bool {
+    let Some(stmts) = expr.as_array() else {
+        return false;
+    };
+    let acl_target = format!("acl.{bridge}");
+    match kind {
+        IncusChainKind::AclBody => {
+            if is_sandbox_bridge(bridge) {
+                if !statements_in_allowlist(stmts, INCUS_SANDBOX_ACL_BODY_STMTS) {
+                    return false;
+                }
+                if is_incus_ct_established_accept(stmts) {
+                    return true;
+                }
+                if !incus_rule_scoped_to_bridge(stmts, bridge) {
+                    return false;
+                }
+                let has_accept = stmts.iter().any(|stmt| stmt.get("accept").is_some());
+                !has_accept || has_explicit_ip_addr_match(stmts)
+            } else {
+                if !statements_in_allowlist(stmts, INCUS_UNRELATED_ACL_BODY_STMTS) {
+                    return false;
+                }
+                is_incus_ct_established_accept(stmts) || incus_rule_scoped_to_bridge(stmts, bridge)
+            }
+        }
+        IncusChainKind::AclFwd => {
+            is_exact_acl_jump(stmts, "iifname", bridge, &acl_target)
+                || is_exact_acl_jump(stmts, "oifname", bridge, &acl_target)
+        }
+        IncusChainKind::AclIn => {
+            is_exact_acl_jump(stmts, "iifname", bridge, &acl_target)
+                || is_allowed_incus_infra_accept(kind, bridge, stmts)
+        }
+        IncusChainKind::AclOut => {
+            is_exact_acl_jump(stmts, "oifname", bridge, &acl_target)
+                || is_allowed_incus_infra_accept(kind, bridge, stmts)
+        }
+        IncusChainKind::Fwd | IncusChainKind::In => {
+            if !statements_in_allowlist(stmts, INCUS_BASE_FILTER_STMTS) {
+                return false;
+            }
+            incus_rule_scoped_to_bridge(stmts, bridge)
+        }
+    }
+}
+
+fn incus_chain_header_valid(kind: IncusChainKind, chain: &Value) -> bool {
+    if has_nonempty_flags(chain) {
+        return false;
+    }
+    let hook = chain.get("hook").and_then(Value::as_str);
+    let expected_hook = match kind {
+        IncusChainKind::AclFwd | IncusChainKind::Fwd => Some("forward"),
+        IncusChainKind::AclIn | IncusChainKind::In => Some("input"),
+        IncusChainKind::AclOut => Some("output"),
+        IncusChainKind::AclBody => None,
+    };
+    if hook != expected_hook {
+        return false;
+    }
+    if expected_hook.is_some() {
+        chain.get("type").and_then(Value::as_str) == Some("filter")
+            && chain.get("policy").and_then(Value::as_str) == Some("accept")
+    } else {
+        true
+    }
 }
 
 fn str_field<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -145,12 +584,21 @@ pub fn check(inputs: &PathInputs<'_>) -> Result<PathReport, String> {
         .as_array()
         .ok_or("ruleset listing has no `nftables` array")?;
 
-    // Interfaces: sandbox bridges, their ports, uplinks.
+    // Interfaces: sandbox bridges, their ports, ifindexes, uplinks.
     let mut kinds = BTreeMap::new();
+    let mut ifindexes: BTreeMap<String, u32> = BTreeMap::new();
     let mut ports: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut xdp = BTreeSet::new();
     for link in links {
         let name = str_field(link, "ifname")?.to_string();
+        if let Some(idx) = link
+            .get("ifindex")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+        {
+            ifindexes.insert(name.clone(), idx);
+        }
         if let Some(master) = link.get("master").and_then(Value::as_str)
             && is_sandbox_bridge(master)
         {
@@ -188,6 +636,48 @@ pub fn check(inputs: &PathInputs<'_>) -> Result<PathReport, String> {
         }
     }
 
+    // Collect `inet incus` filter/ACL chains (`input`/`forward`/`output` base
+    // chains and `acl.<bridge>` target chains) so rules and headers can be
+    // audited for foreign injections (NetBird `wt0` accepts, unqualified ACL
+    // accepts, or dormant table/chain flags).
+    let mut incus_audited_chains: BTreeMap<String, Option<(IncusChainKind, String)>> =
+        BTreeMap::new();
+    let mut incus_dispatch_seen: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+    let mut incus_acl_drops_seen: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+    let mut foreign_incus_chains = BTreeSet::new();
+    for item in items {
+        if let Some(table_obj) = item.get("table")
+            && table_obj.get("family").and_then(Value::as_str) == Some("inet")
+            && table_obj.get("name").and_then(Value::as_str) == Some("incus")
+            && has_nonempty_flags(table_obj)
+        {
+            foreign_incus_chains.insert("inet/incus".to_string());
+        }
+        if let Some(chain) = item.get("chain")
+            && chain.get("family").and_then(Value::as_str) == Some("inet")
+            && chain.get("table").and_then(Value::as_str) == Some("incus")
+            && let Some(name) = chain.get("name").and_then(Value::as_str)
+        {
+            let hook = chain.get("hook").and_then(Value::as_str);
+            let parsed = incus_chain_kind(name).map(|(k, b)| (k, b.to_string()));
+            if let Some((kind, _)) = &parsed {
+                // Select recognized Incus filter/ACL chains by name regardless
+                // of their current hook, then require exact hook + header.
+                if !incus_chain_header_valid(*kind, chain) {
+                    foreign_incus_chains.insert(format!("inet/incus/{name}"));
+                }
+                incus_audited_chains.insert(name.to_string(), parsed);
+            } else if matches!(hook, Some("input" | "forward")) {
+                if chain.get("type").and_then(Value::as_str) != Some("filter")
+                    || has_nonempty_flags(chain)
+                {
+                    foreign_incus_chains.insert(format!("inet/incus/{name}"));
+                }
+                incus_audited_chains.insert(name.to_string(), None);
+            }
+        }
+    }
+
     for item in items {
         let Some((kind, body)) = item.as_object().and_then(|m| m.iter().next()) else {
             return Err("ruleset item is not an object".into());
@@ -201,7 +691,7 @@ pub fn check(inputs: &PathInputs<'_>) -> Result<PathReport, String> {
             }
             "table" => {
                 let name = body.get("name").and_then(Value::as_str).unwrap_or("?");
-                if family == "bridge" && name != "incus" {
+                if family == "bridge" && name != "incus" && name != TABLE {
                     findings.insert(format!("bridge_table:{name}"));
                 }
             }
@@ -210,9 +700,10 @@ pub fn check(inputs: &PathInputs<'_>) -> Result<PathReport, String> {
                     continue;
                 };
                 let name = body.get("name").and_then(Value::as_str).unwrap_or("?");
-                let ours = family == "inet" && table == TABLE;
+                let ours_inet = family == "inet" && table == TABLE;
+                let ours_netdev = family == "netdev" && table == TABLE;
                 if matches!(family, "ip" | "inet")
-                    && !ours
+                    && !ours_inet
                     && let Some(limit) = guard_priority(hook)
                 {
                     let prio = body
@@ -223,22 +714,144 @@ pub fn check(inputs: &PathInputs<'_>) -> Result<PathReport, String> {
                         findings.insert(format!("early_chain:{family}/{table}/{name}@{prio}"));
                     }
                 }
-                let device_hook =
-                    family == "netdev" || (family == "inet" && hook == "ingress" && !ours);
-                if device_hook {
-                    let devices = chain_devices(body);
-                    if devices.is_empty() || devices.iter().any(|d| sensitive.contains(d)) {
-                        findings.insert(format!("{family}_chain:{table}/{name}/{hook}"));
+                if family == "bridge" && table == "incus" {
+                    let valid_bridge_chain = body.get("type").and_then(Value::as_str)
+                        == Some("filter")
+                        && matches!(hook, "input" | "forward" | "output")
+                        && body.get("policy").and_then(Value::as_str) == Some("accept")
+                        && body.get("flags").is_none_or(Value::is_null);
+                    if !valid_bridge_chain {
+                        findings.insert(format!("bridge_chain:{table}/{name}/{hook}"));
                     }
                 }
+                // Every non-guard `netdev` chain or `inet` ingress chain is a
+                // finding regardless of bound device (an "off-path" ingress
+                // chain can `fwd to` directly into a sandbox tap).
+                let foreign_device_hook = (family == "netdev" && !ours_netdev)
+                    || (family == "inet" && hook == "ingress" && !ours_inet);
+                if foreign_device_hook {
+                    findings.insert(format!("{family}_chain:{table}/{name}/{hook}"));
+                }
             }
-            "rule" if has_flow_statement(&body["expr"]) => {
+            "rule" => {
                 let chain = body.get("chain").and_then(Value::as_str).unwrap_or("?");
-                findings.insert(format!("flow_offload:{family}/{table}/{chain}"));
+                if has_flow_statement(&body["expr"]) {
+                    findings.insert(format!("flow_offload:{family}/{table}/{chain}"));
+                }
+                if family == "bridge"
+                    && table == "incus"
+                    && !bridge_rule_is_safe_off_path(&body["expr"], &sensitive)
+                {
+                    findings.insert(format!("bridge_chain:{table}/{chain}"));
+                }
+                if family == "inet"
+                    && table == "incus"
+                    && let Some(maybe_kind) = incus_audited_chains.get(chain)
+                {
+                    let ok = match maybe_kind {
+                        Some((kind, bridge)) => {
+                            let valid = incus_chain_rule_is_valid(*kind, bridge, &body["expr"]);
+                            if valid && let Some(stmts) = body["expr"].as_array() {
+                                let acl_target = format!("acl.{bridge}");
+                                let seen =
+                                    incus_dispatch_seen.entry(chain.to_string()).or_default();
+                                if is_exact_acl_jump(stmts, "iifname", bridge, &acl_target) {
+                                    seen.0 = true;
+                                }
+                                if is_exact_acl_jump(stmts, "oifname", bridge, &acl_target) {
+                                    seen.1 = true;
+                                }
+                                if *kind == IncusChainKind::AclBody {
+                                    let drops =
+                                        incus_acl_drops_seen.entry(chain.to_string()).or_default();
+                                    if is_exact_acl_terminal_drop(stmts, "iifname", bridge) {
+                                        drops.0 = true;
+                                    }
+                                    if is_exact_acl_terminal_drop(stmts, "oifname", bridge) {
+                                        drops.1 = true;
+                                    }
+                                }
+                            }
+                            valid
+                        }
+                        None => false,
+                    };
+                    if !ok {
+                        foreign_incus_chains.insert(format!("inet/incus/{chain}"));
+                    }
+                }
             }
             _ => {}
         }
     }
+
+    // Verify required ACL dispatch coverage: flushed or missing dispatch chains/jumps
+    // on any Incus ACL bridge must fail closed.
+    for (chain, maybe_kind) in &incus_audited_chains {
+        let Some((kind, bridge)) = maybe_kind else {
+            continue;
+        };
+        let (has_in, has_out) = incus_dispatch_seen.get(chain).copied().unwrap_or_default();
+        match kind {
+            IncusChainKind::AclFwd => {
+                if !(has_in && has_out) {
+                    foreign_incus_chains.insert(format!("inet/incus/{chain}"));
+                }
+            }
+            IncusChainKind::AclIn => {
+                if !has_in {
+                    foreign_incus_chains.insert(format!("inet/incus/{chain}"));
+                }
+            }
+            IncusChainKind::AclOut => {
+                if !has_out {
+                    foreign_incus_chains.insert(format!("inet/incus/{chain}"));
+                }
+            }
+            IncusChainKind::AclBody => {
+                if is_sandbox_bridge(bridge) {
+                    let (drop_in, drop_out) =
+                        incus_acl_drops_seen.get(chain).copied().unwrap_or_default();
+                    if !(drop_in && drop_out) {
+                        foreign_incus_chains.insert(format!("inet/incus/{chain}"));
+                    }
+                }
+                for req in [
+                    format!("aclfwd.{bridge}"),
+                    format!("aclin.{bridge}"),
+                    format!("aclout.{bridge}"),
+                ] {
+                    if !incus_audited_chains.contains_key(&req) {
+                        foreign_incus_chains.insert(format!("inet/incus/{req}"));
+                    }
+                }
+            }
+            IncusChainKind::Fwd | IncusChainKind::In => {}
+        }
+    }
+
+    // A sandbox bridge may be admitted only when its complete `inet incus` ACL
+    // chain group (`acl`, `aclfwd`, `aclin`, `aclout`) is present and passed
+    // rule/drop/dispatch auditing. Deleting an entire bridge's ACL group
+    // excludes that bridge fail-closed without quarantining unrelated bridges
+    // during benign `incus network create`/`delete` races.
+    let incus_table_dormant = foreign_incus_chains.contains("inet/incus");
+    let has_complete_incus_acl = |bridge: &str| -> bool {
+        if incus_table_dormant {
+            return false;
+        }
+        [
+            format!("acl.{bridge}"),
+            format!("aclfwd.{bridge}"),
+            format!("aclin.{bridge}"),
+            format!("aclout.{bridge}"),
+        ]
+        .iter()
+        .all(|chain| {
+            incus_audited_chains.get(chain).is_some_and(Option::is_some)
+                && !foreign_incus_chains.contains(&format!("inet/incus/{chain}"))
+        })
+    };
 
     // Per-bridge single-address /24 .1 invariant (m14).
     let v4 = ipv4_by_interface(addresses)?;
@@ -246,16 +859,21 @@ pub fn check(inputs: &PathInputs<'_>) -> Result<PathReport, String> {
         findings: findings.into_iter().collect(),
         sandbox_subnets: subnets_of(&v4),
         host_firewall: host_firewall_blocks(items),
+        foreign_incus_chains: foreign_incus_chains.iter().cloned().collect(),
         ..PathReport::default()
     };
     for bridge in bridges {
         let addrs = v4.get(bridge).map(Vec::as_slice).unwrap_or(&[]);
-        let foreign_port = ports
-            .get(bridge)
-            .into_iter()
-            .flatten()
-            .find(|port| !port.starts_with("tap"));
-        let reason = if !valid_ifname(bridge) {
+        let bridge_ports = ports.get(bridge).map(Vec::as_slice).unwrap_or(&[]);
+        let foreign_port = bridge_ports.iter().find(|port| {
+            !port.starts_with("tap")
+                || !valid_ifname(port)
+                || kinds.get(*port).map(String::as_str) != Some("tun")
+        });
+        let missing_ifindex = bridge_ports
+            .first()
+            .is_some_and(|port| !ifindexes.contains_key(port));
+        let reason = if !valid_ifname(bridge) || !is_canonical_sandbox_bridge(bridge) {
             Some("unsupported_name".to_string())
         } else if kinds.get(bridge).map(String::as_str) != Some("bridge") {
             Some("not_a_bridge".to_string())
@@ -267,20 +885,64 @@ pub fn check(inputs: &PathInputs<'_>) -> Result<PathReport, String> {
             Some("prefix_not_24".to_string())
         } else if addrs[0].0.octets()[3] != 1 {
             Some("gateway_not_dot1".to_string())
+        } else if let Some(port) = foreign_port {
+            Some(format!("foreign_port:{port}"))
+        } else if bridge_ports.len() > 1 {
+            Some("multiple_ports".to_string())
+        } else if missing_ifindex {
+            Some("missing_port_ifindex".to_string())
+        } else if !has_complete_incus_acl(bridge) {
+            Some("missing_incus_acl".to_string())
         } else {
-            foreign_port.map(|port| format!("foreign_port:{port}"))
+            None
         };
         match reason {
-            Some(reason) => report.excluded.push(ExcludedBridge {
-                bridge: bridge.clone(),
-                reason,
-            }),
-            None => report.bridges.push(GatewayPair {
-                bridge: bridge.clone(),
-                gateway: addrs[0].0,
-            }),
+            Some(reason) => {
+                report.excluded.push(ExcludedBridge {
+                    bridge: bridge.clone(),
+                    reason,
+                });
+                if valid_ifname(bridge) {
+                    for port in bridge_ports {
+                        if valid_ifname(port) {
+                            report.anti_spoof.push(AntiSpoofPort {
+                                port: port.clone(),
+                                ifindex: ifindexes.get(port).copied().unwrap_or(0),
+                                bridge: bridge.clone(),
+                                allow: None,
+                            });
+                        }
+                    }
+                }
+            }
+            None => {
+                let gateway = addrs[0].0;
+                report.bridges.push(GatewayPair {
+                    bridge: bridge.clone(),
+                    gateway,
+                });
+                if let Some(port) = bridge_ports.first() {
+                    let mac = sandbox_bridge_mac(bridge).ok_or_else(|| {
+                        format!("canonical bridge `{bridge}` has no deterministic MAC")
+                    })?;
+                    let ifindex = *ifindexes
+                        .get(port)
+                        .ok_or_else(|| format!("port `{port}` has no ifindex"))?;
+                    report.anti_spoof.push(AntiSpoofPort {
+                        port: port.clone(),
+                        ifindex,
+                        bridge: bridge.clone(),
+                        allow: Some(AntiSpoofAllow {
+                            mac,
+                            guest_ip: sandbox_guest_ipv4(gateway),
+                            gateway,
+                        }),
+                    });
+                }
+            }
         }
     }
+    report.anti_spoof.sort();
     Ok(report)
 }
 

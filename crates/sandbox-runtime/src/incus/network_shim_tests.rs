@@ -235,10 +235,16 @@ fn golden_incus_argv_and_config_for_policy_launch() {
         .find(|line| line.contains("config device add"))
         .expect("device add line")
         .clone();
+    let mac = crate::guard::anti_spoof::format_mac(
+        crate::guard::anti_spoof::sandbox_bridge_mac(&network).unwrap(),
+    );
     let device = format!(
-        "eth0 nic network={network} security.mac_filtering=true security.ipv4_filtering=true security.ipv6_filtering=true security.port_isolation=true"
+        "eth0 nic network={network} security.port_isolation=true hwaddr={mac} ipv4.address="
     );
     assert!(add.contains(&device), "{add}");
+    assert!(!add.contains("security.mac_filtering"), "{add}");
+    assert!(!add.contains("security.ipv4_filtering"), "{add}");
+    assert!(!add.contains("security.ipv6_filtering"), "{add}");
     // The audited profile is selected explicitly; an image's own profile
     // list is never trusted.
     assert!(init.contains("--profile default"), "{init}");
@@ -3151,7 +3157,10 @@ fn repair_replaces_a_local_legacy_nic_wholesale() {
         spec.contains(&format!("network={}", plan.network_name)),
         "the repaired NIC is on the sandbox bridge: {spec}"
     );
-    assert!(spec.contains("security.mac_filtering=true"), "{spec}");
+    assert!(spec.contains("security.port_isolation=true"), "{spec}");
+    assert!(spec.contains("hwaddr=02:"), "{spec}");
+    assert!(spec.contains("ipv4.address=10."), "{spec}");
+    assert!(!spec.contains("security.mac_filtering"), "{spec}");
 }
 
 /// R20-F2 (inherited legacy NIC): a VM whose eth0 comes ONLY from the
@@ -3268,7 +3277,10 @@ fn fresh_create_shadows_a_legacy_profile_nic_wholesale() {
         !spec.contains("parent="),
         "no inherited property survives: {spec}"
     );
-    assert!(spec.contains("security.mac_filtering=true"), "{spec}");
+    assert!(spec.contains("security.port_isolation=true"), "{spec}");
+    assert!(spec.contains("hwaddr=02:"), "{spec}");
+    assert!(spec.contains("ipv4.address=10."), "{spec}");
+    assert!(!spec.contains("security.mac_filtering"), "{spec}");
 }
 
 // ---------------------------------------------------------------------------
@@ -6000,7 +6012,19 @@ fn concurrent_creates_pause_outside_allocation(phase: &'static str, egress: bool
         let root = log.parent().unwrap();
         fs::write(root.join("config/user.flycockpit.sandbox_id"), &id).unwrap();
         let (network, _) = sandbox_network_names(&id);
-        fs::write(root.join("device-eth0"), format!("eth0,network={network},security.mac_filtering=true,security.ipv4_filtering=true,security.ipv6_filtering=true,security.port_isolation=true")).unwrap();
+        let mac = crate::guard::anti_spoof::format_mac(
+            crate::guard::anti_spoof::sandbox_bridge_mac(&network).unwrap(),
+        );
+        let guest_ip = crate::guard::anti_spoof::sandbox_guest_ipv4(
+            super::network::allocate_gateway(&id, &[]).unwrap(),
+        );
+        fs::write(
+            root.join("device-eth0"),
+            format!(
+                "eth0,network={network},security.port_isolation=true,hwaddr={mac},ipv4.address={guest_ip}"
+            ),
+        )
+        .unwrap();
         runtime.client_mut().daemon_lock_dir_override = Some(shared_lock_dir.clone());
         let ready = entered_tx.clone();
         let pause_gate = gate.clone();

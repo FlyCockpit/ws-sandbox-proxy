@@ -46,7 +46,7 @@ const update = {
   method: "self-replace" as const,
   underService: true,
   target: "x86_64-unknown-linux-musl",
-  guardVersion: 1,
+  guardVersion: 2,
   pendingAction: null,
 };
 async function fixture() {

@@ -337,10 +337,16 @@ fn seed_local_nic_override(statedir: &Path, mode: &str) {
         return;
     }
     let (network, _) = super::network::sandbox_network_names("sbx-1");
+    let mac = crate::guard::anti_spoof::format_mac(
+        crate::guard::anti_spoof::sandbox_bridge_mac(&network).unwrap(),
+    );
+    let guest_ip = crate::guard::anti_spoof::sandbox_guest_ipv4(
+        super::network::allocate_gateway("sbx-1", &[]).unwrap(),
+    );
     fs::write(
         statedir.join("device-eth0"),
         format!(
-            "eth0,network={network},security.mac_filtering=true,security.ipv4_filtering=true,security.ipv6_filtering=true,security.port_isolation=true"
+            "eth0,network={network},security.port_isolation=true,hwaddr={mac},ipv4.address={guest_ip}"
         ),
     )
     .unwrap();
@@ -6841,10 +6847,17 @@ fn c14_crash_reconciliation_requires_persisted_readiness_and_live_guest_evidence
         // Recovery verifies egress enforcement: the fixture's effective
         // devices carry the audited pinned NIC on the sandbox bridge.
         let (network, _) = super::network::sandbox_network_names("sbx-1");
+        let mac = crate::guard::anti_spoof::format_mac(
+            crate::guard::anti_spoof::sandbox_bridge_mac(&network).unwrap(),
+        );
+        let guest_ip = crate::guard::anti_spoof::sandbox_guest_ipv4(
+            super::network::allocate_gateway("sbx-1", &[]).unwrap(),
+        )
+        .to_string();
         let pinned_nic = serde_json::json!({
             "type": "nic", "network": network,
-            "security.mac_filtering": "true", "security.ipv4_filtering": "true",
-            "security.ipv6_filtering": "true", "security.port_isolation": "true",
+            "hwaddr": mac, "ipv4.address": guest_ip,
+            "security.port_isolation": "true",
         });
         let metadata = serde_json::json!({
             "name": "wssp-sbx-sbx-1", "status": "Running", "status_code": 103,

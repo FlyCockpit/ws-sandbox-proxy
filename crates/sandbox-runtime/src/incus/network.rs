@@ -121,9 +121,10 @@ pub(crate) fn parse_policy_cidr(raw: &str) -> Result<GrantCidr, RuntimeError> {
         .parse()
         .map_err(|_| protocol_error("egress CIDR prefix is not canonical"))?;
     if address.contains(':') {
-        // Sandbox bridges run IPv4-only (`ipv6.address=none` plus
-        // `security.ipv6_filtering=true`); an IPv6 grant cannot be enforced,
-        // so the launch fails closed instead of silently dropping the grant.
+        // Sandbox bridges run IPv4-only (`ipv6.address=none` plus guard-owned
+        // L2/L3 anti-spoofing dropping non-ARP/IPv4 frames); an IPv6 grant
+        // cannot be enforced, so the launch fails closed instead of silently
+        // dropping the grant.
         return Err(error(
             SandboxErrorCode::UnsupportedCapability,
             "IPv6 egress grants are not enforceable on sandbox bridges",
@@ -811,11 +812,27 @@ impl SandboxNetworkPlan {
             .collect()
     }
 
-    /// The pinned guest address: present only on a tunnel sandbox's plan
-    /// with a real gateway (never on the identity-only plan).
+    /// The pinned guest address for preview tunnels: present only on a tunnel
+    /// sandbox's plan with a real gateway (never on the identity-only plan).
     pub(crate) fn pinned_guest_address(&self) -> Option<Ipv4Addr> {
         (self.tunnel_enabled() && !self.gateway.is_unspecified())
             .then(|| tunnel_guest_address(self.gateway))
+    }
+
+    /// Deterministic guest IPv4 address (`<gateway>.2`) pinned on every
+    /// sandbox NIC so the guard can enforce L3 anti-spoofing independently of
+    /// Incus's `security.ipv4_filtering`. `None` only on the identity-only plan.
+    pub(crate) fn guest_ipv4(&self) -> Option<Ipv4Addr> {
+        (!self.gateway.is_unspecified())
+            .then(|| crate::guard::anti_spoof::sandbox_guest_ipv4(self.gateway))
+    }
+
+    /// Deterministic locally-administered guest MAC (`02:<bridge hex>`) pinned
+    /// on every sandbox NIC so the guard can enforce L2 anti-spoofing
+    /// independently of Incus's `security.mac_filtering`.
+    pub(crate) fn guest_mac(&self) -> Option<String> {
+        crate::guard::anti_spoof::sandbox_bridge_mac(&self.network_name)
+            .map(crate::guard::anti_spoof::format_mac)
     }
 
     /// Ordered `key=value` config for `incus network create`. Dedicated bridge,
@@ -841,27 +858,27 @@ impl SandboxNetworkPlan {
 
     /// The pinned NIC as `key=value` arguments, installed post-init as a
     /// COMPLETE local device (`config device add`) and used by repair.
-    /// Only options supported by BRIDGED NICs are set: per the installed
-    /// Incus 6.0.0 documentation (devices_nic.md, "nictype: bridged"),
-    /// `security.acls*` are OVN-NIC-only options and a supported host REJECTS
-    /// them on a bridged NIC — the deny-default ACL actions live on the
-    /// bridge network itself (network_config), where they are supported.
+    ///
+    /// L2/L3 anti-spoofing (MAC, ARP, DHCP chaddr, IPv4 source, non-ARP/IPv4
+    /// drop including IPv6) is owned by the root egress guard in
+    /// `table netdev wssp_guard` using the deterministic `hwaddr` and
+    /// `ipv4.address` pinned here, so Incus's `security.mac_filtering`,
+    /// `security.ipv4_filtering` and `security.ipv6_filtering` stay off and
+    /// `wssp` never depends on how Incus implements per-NIC nftables chains.
+    /// `security.port_isolation=true` sets the kernel bridge port `BR_ISOLATED`
+    /// netlink attribute (no nftables chains).
     pub(crate) fn nic_device_args(&self) -> Vec<String> {
-        [
+        let mut args = vec![
             format!("network={}", self.network_name),
-            "security.mac_filtering=true".to_string(),
-            "security.ipv4_filtering=true".to_string(),
-            "security.ipv6_filtering=true".to_string(),
             "security.port_isolation=true".to_string(),
-        ]
-        .into_iter()
-        // Preview tunnels: the host's client dials the pinned address the
-        // recorded plan names, never a guest-reported one.
-        .chain(
-            self.pinned_guest_address()
-                .map(|address| format!("ipv4.address={address}")),
-        )
-        .collect()
+        ];
+        if let Some(mac) = self.guest_mac() {
+            args.push(format!("hwaddr={mac}"));
+        }
+        if let Some(address) = self.guest_ipv4() {
+            args.push(format!("ipv4.address={address}"));
+        }
+        args
     }
 }
 
@@ -1649,9 +1666,6 @@ pub(crate) fn devices_match_plan(
     }
     let expected = [
         ("network", plan.network_name.as_str()),
-        ("security.mac_filtering", "true"),
-        ("security.ipv4_filtering", "true"),
-        ("security.ipv6_filtering", "true"),
         ("security.port_isolation", "true"),
     ];
     for (key, want) in expected {
@@ -1659,44 +1673,50 @@ pub(crate) fn devices_match_plan(
             return Err(mismatch());
         }
     }
-    // Preview tunnels: a tunnel plan requires exactly its pinned address;
-    // every other plan (the identity-only one too) allows none.
-    let address = eth0.get("ipv4.address");
-    match plan.pinned_guest_address() {
+    let expected_mac = plan.guest_mac().ok_or_else(mismatch)?;
+    let actual_mac = eth0
+        .get("hwaddr")
+        .and_then(|v| v.as_str())
+        .ok_or_else(mismatch)?;
+    if !actual_mac.eq_ignore_ascii_case(&expected_mac) {
+        return Err(mismatch());
+    }
+    // Every sandbox pins `<gateway>.2` so the guard's `netdev` anti-spoof
+    // chain matches the exact IPv4 source. The identity-only plan carries an
+    // unspecified gateway, so there any valid `.2` IPv4 address is accepted.
+    let actual_address = eth0
+        .get("ipv4.address")
+        .and_then(|v| v.as_str())
+        .ok_or_else(mismatch)?;
+    match plan.guest_ipv4() {
         Some(pinned) => {
-            if address.and_then(|v| v.as_str()) != Some(pinned.to_string().as_str()) {
+            if actual_address != pinned.to_string() {
                 return Err(mismatch());
             }
         }
         None => {
-            if address.is_some() {
+            let parsed: Ipv4Addr = actual_address.parse().map_err(|_| mismatch())?;
+            if parsed.octets()[3] != 2 {
                 return Err(mismatch());
             }
         }
     }
-    // Reject every OTHER security-relevant NIC property: a device-level
-    // `security.acls` list, permissive default actions, routes or VLAN
-    // membership would widen (or reroute around) the deny-default policy
-    // while the five pinning checks above still pass. Benign daemon-filled
-    // properties (nictype, mtu, hwaddr, host_name, queues, ...) stay allowed.
-    let expected_keys: std::collections::BTreeSet<&str> =
-        expected.iter().map(|(key, _)| *key).collect();
-    let benign_prefixes = [
-        "type",
-        "name",
-        "nictype",
-        "mtu",
-        "hwaddr",
-        "host_name",
-        "queues",
-    ];
+    // Reject every OTHER security-relevant NIC property — including Incus's
+    // `security.mac_filtering`/`ipv4_filtering`/`ipv6_filtering` (which would
+    // make Incus install competing `netdev`/`bridge` chains that the guard
+    // fails closed on), device-level `security.acls`, permissive defaults,
+    // routes or VLAN membership. Benign daemon-filled properties (nictype,
+    // mtu, host_name, queues, ...) stay allowed.
+    let expected_keys: std::collections::BTreeSet<&str> = expected
+        .iter()
+        .map(|(key, _)| *key)
+        .chain(["hwaddr", "ipv4.address"])
+        .collect();
+    let benign_prefixes = ["type", "name", "nictype", "mtu", "host_name", "queues"];
     if let Some(properties) = eth0.as_object() {
         for key in properties.keys() {
             let key = key.as_str();
-            if expected_keys.contains(key)
-                || key == "ipv4.address"
-                || benign_prefixes.iter().any(|p| key.starts_with(p))
-            {
+            if expected_keys.contains(key) || benign_prefixes.iter().any(|p| key.starts_with(p)) {
                 continue;
             }
             return Err(mismatch());
@@ -1813,7 +1833,7 @@ pub(crate) fn test_plan(sandbox_id: &str) -> SandboxNetworkPlan {
         None,
         None,
         &|_, _| panic!("deny-all test plan must not resolve domains"),
-        Ipv4Addr::new(10, 9, 9, 1),
+        allocate_gateway(sandbox_id, &[]).expect("gateway"),
         &CompileLimits {
             deadline: std::time::Instant::now() + COMPILE_BUDGET,
             cancelled: None,
@@ -2638,13 +2658,24 @@ mod tests {
         let plan = deny_all();
         let args = plan.nic_device_args();
         assert!(args.contains(&format!("network={}", plan.network_name)));
-        for option in [
-            "security.mac_filtering=true",
-            "security.ipv4_filtering=true",
-            "security.ipv6_filtering=true",
-            "security.port_isolation=true",
+        assert!(args.iter().any(|arg| arg == "security.port_isolation=true"));
+        assert!(
+            args.iter()
+                .any(|arg| arg == &format!("hwaddr={}", plan.guest_mac().unwrap()))
+        );
+        assert!(
+            args.iter()
+                .any(|arg| arg == &format!("ipv4.address={}", plan.guest_ipv4().unwrap()))
+        );
+        for forbidden in [
+            "security.mac_filtering",
+            "security.ipv4_filtering",
+            "security.ipv6_filtering",
         ] {
-            assert!(args.iter().any(|arg| arg == option), "{option}");
+            assert!(
+                args.iter().all(|a| !a.starts_with(forbidden)),
+                "guard owns anti-spoofing, not Incus: {args:?}"
+            );
         }
     }
 
@@ -2998,14 +3029,15 @@ br0\t0000FEA9\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
     #[test]
     fn devices_match_plan_accepts_only_the_audited_set() {
         let plan = deny_all();
+        let mac = plan.guest_mac().unwrap();
+        let ip = plan.guest_ipv4().unwrap().to_string();
         let good = serde_json::json!({
             "root": {"type": "disk", "path": "/", "pool": "default"},
             "eth0": {
                 "type": "nic",
                 "network": plan.network_name,
-                "security.mac_filtering": "true",
-                "security.ipv4_filtering": "true",
-                "security.ipv6_filtering": "true",
+                "hwaddr": mac,
+                "ipv4.address": ip,
                 "security.port_isolation": "true",
             }
         });
@@ -3022,9 +3054,8 @@ br0\t0000FEA9\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
                 "eth0": {
                     "type": "nic",
                     "network": plan.network_name,
-                    "security.mac_filtering": "true",
-                    "security.ipv4_filtering": "true",
-                    "security.ipv6_filtering": "true",
+                    "hwaddr": mac,
+                    "ipv4.address": ip,
                     "security.port_isolation": "true",
                 },
                 "eth1": {"type": "nic", "network": "incusbr0"}
@@ -3033,6 +3064,29 @@ br0\t0000FEA9\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
             serde_json::json!({
                 "root": {"type": "disk", "path": "/", "pool": "default"},
                 "eth0": {"type": "nic", "network": plan.network_name}
+            }),
+            // Wrong MAC breaks guard-owned anti-spoofing.
+            serde_json::json!({
+                "root": {"type": "disk", "path": "/", "pool": "default"},
+                "eth0": {
+                    "type": "nic",
+                    "network": plan.network_name,
+                    "hwaddr": "02:ff:ff:ff:ff:ff",
+                    "ipv4.address": ip,
+                    "security.port_isolation": "true",
+                }
+            }),
+            // Legacy Incus filtering keys still set (would trigger guard netdev finding).
+            serde_json::json!({
+                "root": {"type": "disk", "path": "/", "pool": "default"},
+                "eth0": {
+                    "type": "nic",
+                    "network": plan.network_name,
+                    "hwaddr": mac,
+                    "ipv4.address": ip,
+                    "security.mac_filtering": "true",
+                    "security.port_isolation": "true",
+                }
             }),
             // Host mount instead of the override NIC.
             serde_json::json!({
@@ -3045,9 +3099,8 @@ br0\t0000FEA9\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
                 "eth0": {
                     "type": "nic",
                     "network": plan.network_name,
-                    "security.mac_filtering": "true",
-                    "security.ipv4_filtering": "true",
-                    "security.ipv6_filtering": "true",
+                    "hwaddr": mac,
+                    "ipv4.address": ip,
                     "security.port_isolation": "true",
                     "security.acls.default.ingress.action": "drop",
                     "security.acls.default.egress.action": "drop",
@@ -3060,9 +3113,8 @@ br0\t0000FEA9\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
                 "eth0": {
                     "type": "nic",
                     "network": plan.network_name,
-                    "security.mac_filtering": "true",
-                    "security.ipv4_filtering": "true",
-                    "security.ipv6_filtering": "true",
+                    "hwaddr": mac,
+                    "ipv4.address": ip,
                     "security.port_isolation": "true",
                     "security.acls.default.ingress.action": "drop",
                     "security.acls.default.egress.action": "allow",
@@ -3074,12 +3126,9 @@ br0\t0000FEA9\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
                 "eth0": {
                     "type": "nic",
                     "network": plan.network_name,
-                    "security.mac_filtering": "true",
-                    "security.ipv4_filtering": "true",
-                    "security.ipv6_filtering": "true",
+                    "hwaddr": mac,
+                    "ipv4.address": ip,
                     "security.port_isolation": "true",
-                    "security.acls.default.ingress.action": "drop",
-                    "security.acls.default.egress.action": "drop",
                     "ipv4.routes": "0.0.0.0/0",
                 }
             }),
@@ -3095,9 +3144,8 @@ br0\t0000FEA9\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
         let nic = serde_json::json!({
             "type": "nic",
             "network": plan.network_name,
-            "security.mac_filtering": "true",
-            "security.ipv4_filtering": "true",
-            "security.ipv6_filtering": "true",
+            "hwaddr": plan.guest_mac().unwrap(),
+            "ipv4.address": plan.guest_ipv4().unwrap().to_string(),
             "security.port_isolation": "true",
         });
         // A valid profile may name its root disk "rootfs" (or anything):
@@ -3169,8 +3217,7 @@ br0\t0000FEA9\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
         assert!(
             plain
                 .nic_device_args()
-                .iter()
-                .all(|arg| !arg.starts_with("ipv4.address"))
+                .contains(&format!("ipv4.address={}", plain.guest_ipv4().unwrap()))
         );
         // Invalid port sets never compile.
         let err = compile_network_plan_with(
@@ -3259,9 +3306,7 @@ br0\t0000FEA9\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
             let mut eth0 = serde_json::json!({
                 "type": "nic",
                 "network": plan.network_name,
-                "security.mac_filtering": "true",
-                "security.ipv4_filtering": "true",
-                "security.ipv6_filtering": "true",
+                "hwaddr": plan.guest_mac().unwrap(),
                 "security.port_isolation": "true",
             });
             if let Some(address) = address {
@@ -3278,13 +3323,16 @@ br0\t0000FEA9\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
             devices_match_plan(&nic(&tunnel, bad), &tunnel).expect_err("wrong pin");
         }
         let plain = deny_all();
-        devices_match_plan(&nic(&plain, None), &plain).expect("plain");
-        devices_match_plan(&nic(&plain, Some("10.9.9.2")), &plain).expect_err("unexpected pin");
-        // The identity-only plan allows no pin (a tunnel sandbox's drain
-        // uses its recorded plan instead).
+        devices_match_plan(&nic(&plain, Some("10.9.9.2")), &plain).expect("plain pinned");
+        for bad in [None, Some("10.9.9.3"), Some("10.9.9.1")] {
+            devices_match_plan(&nic(&plain, bad), &plain).expect_err("wrong plain pin");
+        }
+        // The identity-only plan has an unspecified gateway, so any `.2` IPv4
+        // address is accepted while missing or non-`.2` addresses fail.
         let identity = enforcement_identity_plan("sbx-1");
-        devices_match_plan(&nic(&identity, None), &identity).expect("identity, no pin");
-        devices_match_plan(&nic(&identity, Some("10.9.9.2")), &identity)
-            .expect_err("identity, pinned");
+        devices_match_plan(&nic(&identity, Some("10.9.9.2")), &identity).expect("identity, .2");
+        for bad in [None, Some("10.9.9.3"), Some("10.9.9.1")] {
+            devices_match_plan(&nic(&identity, bad), &identity).expect_err("identity bad pin");
+        }
     }
 }

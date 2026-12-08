@@ -3,9 +3,10 @@
 //! process group, stdin body never on argv, hard timeout with kill and
 //! reap, bounded output.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdout, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -149,6 +150,9 @@ fn run_command(
     let mut child = command
         .spawn()
         .with_context(|| format!("cannot run `{program}`"))?;
+    if program == "nft" {
+        record_own_nft_pid(child.id());
+    }
     let writer = stdin.map(|body| {
         let mut pipe = child.stdin.take();
         let body = body.to_vec();
@@ -212,13 +216,13 @@ pub fn json(program: &str, args: &[&str], timeout: Duration) -> Result<serde_jso
         .with_context(|| format!("`{program} {}` printed malformed JSON", args.join(" ")))
 }
 
-/// A long-running monitor (`ip monitor …`, `nft monitor`): every output
-/// line sends `on_line`; EOF or a read error sends `on_exit` once. The
-/// child is returned so the caller can kill it.
-pub fn monitor(
+/// A long-running monitor (`ip monitor …`, `nft monitor`): every UTF-8 lossy
+/// output line (without trailing newline) sends `on_line`; EOF or a read error
+/// sends `on_exit` once. The child is returned so the caller can kill it.
+pub fn monitor_lines(
     program: &str,
     args: &[&str],
-    on_line: impl Fn() + Send + 'static,
+    on_line: impl Fn(&str) + Send + 'static,
     on_exit: impl FnOnce() + Send + 'static,
 ) -> Result<Child> {
     let mut child = command(program)
@@ -237,13 +241,130 @@ pub fn monitor(
                 line.clear();
                 match std::io::BufRead::read_until(&mut lines, b'\n', &mut line) {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => on_line(),
+                    Ok(_) => {
+                        let text = String::from_utf8_lossy(&line);
+                        on_line(text.trim_end_matches(['\r', '\n']));
+                    }
                 }
             }
         }
         on_exit();
     });
     Ok(child)
+}
+
+const OWN_NFT_PID_CAP: usize = 64;
+const OWN_NFT_PID_TTL: Duration = Duration::from_secs(10);
+
+fn own_nft_pids() -> &'static Mutex<VecDeque<(u32, Instant)>> {
+    static PIDS: OnceLock<Mutex<VecDeque<(u32, Instant)>>> = OnceLock::new();
+    PIDS.get_or_init(|| Mutex::new(VecDeque::with_capacity(OWN_NFT_PID_CAP)))
+}
+
+/// Record a child `nft` PID spawned by this guard process so `nft monitor`
+/// attribution ignores our own writes without blinding external `nft` callers
+/// or suppressing unrelated processes after PID reuse.
+pub fn record_own_nft_pid(pid: u32) {
+    let now = Instant::now();
+    let mut guard = own_nft_pids()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while guard
+        .front()
+        .is_some_and(|(_, ts)| now.saturating_duration_since(*ts) > OWN_NFT_PID_TTL)
+    {
+        guard.pop_front();
+    }
+    if guard.len() >= OWN_NFT_PID_CAP {
+        guard.pop_front();
+    }
+    guard.push_back((pid, now));
+}
+
+fn is_own_nft_pid(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    let now = Instant::now();
+    let mut guard = own_nft_pids()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while guard
+        .front()
+        .is_some_and(|(_, ts)| now.saturating_duration_since(*ts) > OWN_NFT_PID_TTL)
+    {
+        guard.pop_front();
+    }
+    guard.iter().any(|(p, _)| *p == pid)
+}
+
+/// Parse the `(family, table)` mutated by one `nft monitor` action line
+/// (`add|delete|insert|replace|flush table|chain|rule|set|element <family> <table> ...`),
+/// ignoring comments or arbitrary payload substrings.
+fn parse_nft_mutation_table(line: &str) -> Option<(&str, &str)> {
+    let mut tokens = line.split_whitespace();
+    let verb = tokens.next()?;
+    if !matches!(verb, "add" | "delete" | "insert" | "replace" | "flush") {
+        return None;
+    }
+    let object = tokens.next()?;
+    if !matches!(object, "table" | "chain" | "rule" | "set" | "element") {
+        return None;
+    }
+    let family = tokens.next()?;
+    let table = tokens.next()?;
+    Some((family, table))
+}
+
+/// Parse `# new generation <N> by process <PID> (<comm>)` lines emitted by
+/// `nft monitor`, returning `(pid, sanitized_comm)`.
+pub fn parse_nft_generation_line(line: &str) -> Option<(u32, String)> {
+    let rest = line.trim().strip_prefix("# new generation ")?;
+    let (_, after_by) = rest.split_once(" by process ")?;
+    let (pid_text, in_parens) = after_by.split_once('(')?;
+    let pid: u32 = pid_text.trim().parse().ok()?;
+    let comm = in_parens.strip_suffix(')')?.trim();
+    if comm.is_empty() {
+        return None;
+    }
+    let clean: String = comm
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(32)
+        .collect();
+    (!clean.is_empty()).then_some((pid, clean))
+}
+
+/// Correlates `nft monitor` mutation lines with their trailing `# new generation`
+/// header so only external processes that actually mutated `wssp_guard`
+/// (`inet`/`bridge`/`netdev`) or `inet incus` are attributed as foreign modifiers.
+#[derive(Debug, Default)]
+pub struct NftMonitorTracker {
+    touched_guard_table: bool,
+}
+
+impl NftMonitorTracker {
+    pub fn observe(&mut self, line: &str) -> Option<String> {
+        self.observe_with_filter(line, is_own_nft_pid)
+    }
+
+    fn observe_with_filter(&mut self, line: &str, is_own: impl Fn(u32) -> bool) -> Option<String> {
+        if let Some((pid, comm)) = parse_nft_generation_line(line) {
+            let touched = std::mem::take(&mut self.touched_guard_table);
+            if touched && !is_own(pid) {
+                return Some(comm);
+            }
+            return None;
+        }
+        if let Some((family, table)) = parse_nft_mutation_table(line)
+            && ((matches!(family, "inet" | "bridge" | "netdev")
+                && table == sandbox_runtime::guard::TABLE)
+                || (family == "inet" && table == "incus"))
+        {
+            self.touched_guard_table = true;
+        }
+        None
+    }
 }
 
 /// Is `program` present on the fixed system PATH?
@@ -364,5 +485,60 @@ mod tests {
         assert_eq!(summary.died, vec!["ip"]);
         consumer.join().unwrap();
         producer.join().unwrap();
+    }
+
+    #[test]
+    fn nft_monitor_tracker_correlates_table_and_excludes_only_own_pids() {
+        let mut tracker = NftMonitorTracker::default();
+        let own = |pid: u32| pid == 5678;
+
+        // Unrelated table edit whose comment mentions `wssp_guard` must NOT be attributed.
+        assert_eq!(
+            tracker.observe_with_filter(
+                r#"add rule ip netbird acl-forward counter accept comment "not wssp_guard""#,
+                own
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.observe_with_filter("# new generation 41 by process 1234 (netbird)", own),
+            None
+        );
+
+        // NetBird touching wssp_guard IS attributed.
+        assert_eq!(
+            tracker.observe_with_filter(
+                r#"insert rule inet wssp_guard forward iifname "wt0" counter accept"#,
+                own
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.observe_with_filter("# new generation 42 by process 1234 (netbird)", own),
+            Some("netbird".to_string())
+        );
+
+        // Guard's own spawned nft PID is ignored.
+        assert_eq!(
+            tracker.observe_with_filter("flush set inet wssp_guard live_bridges", own),
+            None
+        );
+        assert_eq!(
+            tracker.observe_with_filter("# new generation 43 by process 5678 (nft)", own),
+            None
+        );
+
+        // External operator running `nft` against wssp_guard IS attributed as `nft`.
+        assert_eq!(
+            tracker.observe_with_filter(
+                r#"insert rule inet wssp_guard forward iifname "eth0" accept"#,
+                own
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.observe_with_filter("# new generation 44 by process 9999 (nft)", own),
+            Some("nft".to_string())
+        );
     }
 }

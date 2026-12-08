@@ -20,6 +20,32 @@ struct Link {
 struct Host {
     /// The installed `inet wssp_guard` table.
     table: Option<GuardInputs>,
+    /// The installed `netdev wssp_guard` anti-spoof ports.
+    netdev: Option<Vec<AntiSpoofPort>>,
+    /// The installed `bridge wssp_guard` admitted port names (ports with `allow.is_some()`).
+    bridge_gate: Option<Vec<String>>,
+    /// Simulated foreign rules injected into `inet wssp_guard` (e.g. NetBird).
+    foreign_rules: Vec<String>,
+    /// Count of full `delete table` + recreate calls on `inet` (emits `NEW_TABLE`/`NEW_CHAIN`).
+    full_applies: usize,
+    /// Count of in-place set refreshes on `inet` (no `NEW_TABLE`/`NEW_CHAIN`).
+    set_refreshes: usize,
+    /// Count of in-place chain+set repairs on `inet` (no `NEW_TABLE`/`NEW_CHAIN`).
+    in_place_repairs: usize,
+    /// Count of full `table netdev` recreates vs in-place chain updates.
+    netdev_full_applies: usize,
+    netdev_in_place_applies: usize,
+    /// Count of full `table bridge` recreates vs in-place set refreshes.
+    bridge_full_applies: usize,
+    bridge_set_refreshes: usize,
+    /// Optional one-shot simulated tap disappearance: removes the named link
+    /// and fails the next `apply_netdev` with ENOENT.
+    vanish_tap_on_netdev_apply: Option<&'static str>,
+    /// Optional one-shot simulated tap disappearance right before
+    /// `readback_bridge_gate`: removes the named link and returns a stale-ifindex
+    /// readback mismatch (no ENOENT string).
+    vanish_tap_on_bridge_readback: Option<&'static str>,
+    /// All inet inputs ever applied (full, set refresh, or in-place repair).
     applies: Vec<GuardInputs>,
     links: Vec<Link>,
     uplink_clsact: bool,
@@ -36,6 +62,11 @@ struct Host {
     readback_fails: bool,
     /// Per delete: whether any sandbox link was still up when it ran.
     sandbox_up_at_delete: Vec<bool>,
+    /// Subnets passed to each `conntrack_delete` call.
+    deleted_subnets: Vec<Vec<Ipv4Net>>,
+    /// When true, `addresses()` omits all `wsn-*` bridge addresses (simulating
+    /// a sandbox bridge disappearing before retry/restart).
+    hide_sandbox_addresses: bool,
     /// Links that ignore `ip link set … down` (fence readback must catch it).
     stuck_up: Vec<&'static str>,
     /// Extra `nft -j list ruleset` items (a host firewall).
@@ -93,12 +124,54 @@ impl FakeOps {
     }
 }
 
+fn base_incus_acl_items() -> Vec<Value> {
+    let mut items = vec![json!({"table":{"family":"inet","name":"incus"}})];
+    for bridge in LIVE {
+        let acl = format!("acl.{bridge}");
+        items.extend([
+            json!({"chain":{"family":"inet","table":"incus","name":acl}}),
+            json!({"chain":{"family":"inet","table":"incus","name":format!("aclin.{bridge}"),"type":"filter","hook":"input","prio":0,"policy":"accept"}}),
+            json!({"chain":{"family":"inet","table":"incus","name":format!("aclout.{bridge}"),"type":"filter","hook":"output","prio":0,"policy":"accept"}}),
+            json!({"chain":{"family":"inet","table":"incus","name":format!("aclfwd.{bridge}"),"type":"filter","hook":"forward","prio":0,"policy":"accept"}}),
+            json!({"rule":{"family":"inet","table":"incus","chain":format!("aclin.{bridge}"),"expr":[
+                {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":bridge}},
+                {"jump":{"target":acl}}
+            ]}}),
+            json!({"rule":{"family":"inet","table":"incus","chain":format!("aclout.{bridge}"),"expr":[
+                {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":bridge}},
+                {"jump":{"target":acl}}
+            ]}}),
+            json!({"rule":{"family":"inet","table":"incus","chain":format!("aclfwd.{bridge}"),"expr":[
+                {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":bridge}},
+                {"jump":{"target":acl}}
+            ]}}),
+            json!({"rule":{"family":"inet","table":"incus","chain":format!("aclfwd.{bridge}"),"expr":[
+                {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":bridge}},
+                {"jump":{"target":acl}}
+            ]}}),
+            json!({"rule":{"family":"inet","table":"incus","chain":acl,"expr":[
+                {"match":{"op":"in","left":{"ct":{"key":"state"}},"right":["established","related"]}},
+                {"accept":null}
+            ]}}),
+            json!({"rule":{"family":"inet","table":"incus","chain":acl,"expr":[
+                {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":bridge}},
+                {"drop":null}
+            ]}}),
+            json!({"rule":{"family":"inet","table":"incus","chain":acl,"expr":[
+                {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":bridge}},
+                {"drop":null}
+            ]}}),
+        ]);
+    }
+    items
+}
+
 fn addresses() -> Value {
     json!([
         {"ifname":"eth0","addr_info":[{"family":"inet","local":"192.0.2.10","prefixlen":24}]},
-        {"ifname":"wsn-a","addr_info":[{"family":"inet","local":"10.250.1.1","prefixlen":24}]},
-        {"ifname":"wsn-b","addr_info":[{"family":"inet","local":"10.250.2.1","prefixlen":24}]},
-        {"ifname":"wsn-c","addr_info":[{"family":"inet","local":"10.250.3.1","prefixlen":24}]}
+        {"ifname":"wsn-000000000a","addr_info":[{"family":"inet","local":"10.250.1.1","prefixlen":24}]},
+        {"ifname":"wsn-000000000b","addr_info":[{"family":"inet","local":"10.250.2.1","prefixlen":24}]},
+        {"ifname":"wsn-000000000c","addr_info":[{"family":"inet","local":"10.250.3.1","prefixlen":24}]}
     ])
 }
 
@@ -108,18 +181,24 @@ impl Ops for FakeOps {
         if host.snapshot_fails {
             bail!("`ip -j route` printed malformed JSON");
         }
+        let mut ruleset_items = base_incus_acl_items();
+        ruleset_items.extend(host.ruleset.clone());
         Ok(Snapshot {
             routes: json!([
                 {"dst":"default","gateway":"192.0.2.1","dev":"eth0","flags":[]},
                 {"dst":"192.0.2.0/24","dev":"eth0","flags":[]},
-                {"dst":"10.250.1.0/24","dev":"wsn-a","flags":[]},
-                {"dst":"10.250.2.0/24","dev":"wsn-b","flags":[]},
+                {"dst":"10.250.1.0/24","dev":"wsn-000000000a","flags":[]},
+                {"dst":"10.250.2.0/24","dev":"wsn-000000000b","flags":[]},
                 {"dst":"203.0.114.0/24","dev":"eth0","flags":[]},
                 {"type":"local","dst":"45.33.0.7","dev":"eth0","table":"local","flags":[]}
             ]),
             links: Self::link_listing(&host),
-            addresses: addresses(),
-            ruleset: json!({"nftables": host.ruleset.clone()}),
+            addresses: if host.hide_sandbox_addresses {
+                json!([{"ifname":"eth0","addr_info":[{"family":"inet","local":"192.0.2.10","prefixlen":24}]}])
+            } else {
+                addresses()
+            },
+            ruleset: json!({"nftables": ruleset_items}),
             qdiscs: if host.uplink_clsact {
                 json!([{"kind":"clsact","handle":"ffff:","dev":"eth0","parent":"ffff:fff1"}])
             } else {
@@ -131,15 +210,160 @@ impl Ops for FakeOps {
     fn apply(&self, inputs: &GuardInputs, _live_timeout_secs: u64) -> Result<()> {
         let mut host = self.host();
         host.table = Some(inputs.clone());
+        host.foreign_rules.clear();
+        host.full_applies += 1;
         host.applies.push(inputs.clone());
         Ok(())
     }
 
-    fn readback(&self, inputs: &GuardInputs) -> Result<()> {
-        if self.host().table.as_ref() == Some(inputs) {
+    fn apply_sets(&self, inputs: &GuardInputs, _live_timeout_secs: u64) -> Result<()> {
+        let mut host = self.host();
+        if host.table.is_none() {
+            bail!("cannot refresh sets on missing table");
+        }
+        host.table = Some(inputs.clone());
+        host.set_refreshes += 1;
+        host.applies.push(inputs.clone());
+        Ok(())
+    }
+
+    fn apply_in_place_repair(&self, inputs: &GuardInputs, _live_timeout_secs: u64) -> Result<()> {
+        let mut host = self.host();
+        if host.table.is_none() {
+            bail!("cannot repair missing table");
+        }
+        host.table = Some(inputs.clone());
+        host.foreign_rules.clear();
+        host.in_place_repairs += 1;
+        host.applies.push(inputs.clone());
+        Ok(())
+    }
+
+    fn readback(&self, inputs: &GuardInputs) -> Result<ReadbackState> {
+        let host = self.host();
+        let Some(installed) = &host.table else {
+            return Ok(ReadbackState::StructuralDrift("guard table missing".into()));
+        };
+        if !host.foreign_rules.is_empty() {
+            return Ok(ReadbackState::ForeignRules {
+                chains: vec!["input".into(), "forward".into()],
+                extra_rules: host.foreign_rules.clone(),
+            });
+        }
+        let same_inet = installed.protected4 == inputs.protected4
+            && installed.scope4 == inputs.scope4
+            && installed.deny4 == inputs.deny4
+            && installed.uplinks == inputs.uplinks
+            && installed.gateways == inputs.gateways
+            && installed.live_bridges == inputs.live_bridges;
+        if same_inet {
+            Ok(ReadbackState::Exact)
+        } else {
+            Ok(ReadbackState::SetsOnlyDrift("set contents".into()))
+        }
+    }
+
+    fn apply_netdev(&self, ports: &[AntiSpoofPort]) -> Result<()> {
+        let mut host = self.host();
+        if let Some(vanish) = host.vanish_tap_on_netdev_apply.take()
+            && ports.iter().any(|p| p.port == vanish)
+        {
+            host.links.retain(|l| l.name != vanish);
+            bail!("`nft -f -` failed: Error: Could not process rule: No such file or directory");
+        }
+        host.netdev = Some(ports.to_vec());
+        host.netdev_full_applies += 1;
+        Ok(())
+    }
+
+    fn apply_netdev_in_place(&self, ports: &[AntiSpoofPort]) -> Result<()> {
+        let mut host = self.host();
+        if host.netdev.is_none() {
+            bail!("cannot update netdev in place on missing table");
+        }
+        host.netdev = Some(ports.to_vec());
+        host.netdev_in_place_applies += 1;
+        Ok(())
+    }
+
+    fn readback_netdev(&self, ports: &[AntiSpoofPort]) -> Result<()> {
+        if self.host().netdev.as_deref() == Some(ports) {
             Ok(())
         } else {
-            bail!("readback mismatch")
+            bail!("netdev readback mismatch")
+        }
+    }
+
+    fn apply_bridge_gate(&self, ports: &[AntiSpoofPort]) -> Result<()> {
+        let mut host = self.host();
+        let admitted: Vec<String> = ports
+            .iter()
+            .filter(|p| p.allow.is_some())
+            .map(|p| p.port.clone())
+            .collect();
+        // Major 1 invariant: never admit a port before its netdev anti-spoof chain is installed.
+        for port in &admitted {
+            assert!(
+                host.netdev
+                    .as_ref()
+                    .is_some_and(|n| n.iter().any(|p| p.port == *port && p.allow.is_some())),
+                "bridge gate admitted `{port}` before netdev anti-spoof was verified"
+            );
+        }
+        host.bridge_gate = Some(admitted);
+        host.bridge_full_applies += 1;
+        Ok(())
+    }
+
+    fn apply_bridge_gate_sets(&self, ports: &[AntiSpoofPort]) -> Result<()> {
+        let mut host = self.host();
+        if host.bridge_gate.is_none() {
+            bail!("cannot refresh bridge gate sets on missing table");
+        }
+        let admitted: Vec<String> = ports
+            .iter()
+            .filter(|p| p.allow.is_some())
+            .map(|p| p.port.clone())
+            .collect();
+        for port in &admitted {
+            assert!(
+                host.netdev
+                    .as_ref()
+                    .is_some_and(|n| n.iter().any(|p| p.port == *port && p.allow.is_some())),
+                "bridge gate admitted `{port}` before netdev anti-spoof was verified"
+            );
+        }
+        host.bridge_gate = Some(admitted);
+        host.bridge_set_refreshes += 1;
+        Ok(())
+    }
+
+    fn readback_bridge_gate(&self, ports: &[AntiSpoofPort]) -> Result<()> {
+        let mut host = self.host();
+        if let Some(vanish) = host.vanish_tap_on_bridge_readback.take()
+            && ports.iter().any(|p| p.port == vanish)
+        {
+            host.links.retain(|l| l.name != vanish);
+            bail!("bridge gate readback mismatch: admitted_ifindexes mismatch (got {{\"4\"}})");
+        }
+        // Mirror real kernel `nft -j`: a deleted tap's ifindex no longer resolves
+        // to its live port name, so readback fails closed whenever an admitted
+        // port is absent from `host.links`.
+        let want: Vec<String> = ports
+            .iter()
+            .filter(|p| p.allow.is_some())
+            .map(|p| p.port.clone())
+            .collect();
+        if want
+            .iter()
+            .any(|p| !host.links.iter().any(|l| l.name == *p))
+        {
+            bail!("bridge gate readback mismatch: stale numeric ifindex");
+        }
+        if host.bridge_gate.as_deref() == Some(want.as_slice()) {
+            Ok(())
+        } else {
+            bail!("bridge gate readback mismatch")
         }
     }
 
@@ -163,6 +387,7 @@ impl Ops for FakeOps {
             bail!("conntrack delete failed: Operation not permitted");
         }
         host.deletes += 1;
+        host.deleted_subnets.push(subnets.to_vec());
         let up = host
             .links
             .iter()
@@ -184,7 +409,13 @@ impl Ops for FakeOps {
     }
 
     fn addresses(&self) -> Result<Value> {
-        Ok(addresses())
+        if self.host().hide_sandbox_addresses {
+            Ok(
+                json!([{"ifname":"eth0","addr_info":[{"family":"inet","local":"192.0.2.10","prefixlen":24}]}]),
+            )
+        } else {
+            Ok(addresses())
+        }
     }
 
     fn links(&self) -> Result<Value> {
@@ -206,8 +437,8 @@ impl Ops for FakeOps {
     }
 }
 
-/// eth0 uplink; wsn-a with a VM tap, wsn-b with a VM tap, wsn-c an
-/// administratively down bridge (the guard must never bring it up).
+/// eth0 uplink; wsn-000000000a with a VM tap, wsn-000000000b with a VM tap,
+/// wsn-000000000c an administratively down bridge (the guard must never bring it up).
 fn host() -> FakeOps {
     let ops = FakeOps::default();
     ops.host().links = vec![
@@ -219,7 +450,7 @@ fn host() -> FakeOps {
             up: true,
         },
         Link {
-            name: "wsn-a",
+            name: "wsn-000000000a",
             ifindex: 10,
             master: None,
             kind: "bridge",
@@ -228,12 +459,12 @@ fn host() -> FakeOps {
         Link {
             name: "tapa",
             ifindex: 11,
-            master: Some("wsn-a"),
+            master: Some("wsn-000000000a"),
             kind: "tun",
             up: true,
         },
         Link {
-            name: "wsn-b",
+            name: "wsn-000000000b",
             ifindex: 20,
             master: None,
             kind: "bridge",
@@ -242,12 +473,12 @@ fn host() -> FakeOps {
         Link {
             name: "tapb",
             ifindex: 21,
-            master: Some("wsn-b"),
+            master: Some("wsn-000000000b"),
             kind: "tun",
             up: true,
         },
         Link {
-            name: "wsn-c",
+            name: "wsn-000000000c",
             ifindex: 30,
             master: None,
             kind: "bridge",
@@ -259,7 +490,7 @@ fn host() -> FakeOps {
 
 /// Every well-formed bridge is live, whatever its admin state (the guard's
 /// table does not care; the fence is a separate, recorded cut).
-const LIVE: [&str; 3] = ["wsn-a", "wsn-b", "wsn-c"];
+const LIVE: [&str; 3] = ["wsn-000000000a", "wsn-000000000b", "wsn-000000000c"];
 
 struct Rig {
     _dir: tempfile::TempDir,
@@ -300,9 +531,15 @@ fn status(rig: &Rig) -> GuardStatus {
 }
 
 fn all_sandbox_links_down(ops: &FakeOps) -> bool {
-    ["wsn-a", "tapa", "wsn-b", "tapb", "wsn-c"]
-        .iter()
-        .all(|name| !ops.link_up(name))
+    [
+        "wsn-000000000a",
+        "tapa",
+        "wsn-000000000b",
+        "tapb",
+        "wsn-000000000c",
+    ]
+    .iter()
+    .all(|name| !ops.link_up(name))
 }
 
 #[test]
@@ -314,8 +551,15 @@ fn a_healthy_node_forwards_and_touches_no_link() {
     let status = status(&rig);
     assert_eq!(status.quarantined, None, "{:?}", status.reasons);
     assert!(status.lease_until_boottime_ns > 0);
-    assert!(ops.link_up("tapa") && ops.link_up("wsn-b"));
+    assert!(ops.link_up("tapa") && ops.link_up("wsn-000000000b"));
     assert_eq!(ops.host().deletes, 0);
+    let netdev = ops
+        .host()
+        .netdev
+        .clone()
+        .expect("netdev anti-spoof applied");
+    assert_eq!(netdev.len(), 2);
+    assert!(netdev.iter().all(|p| p.allow.is_some()));
 }
 
 /// The credential proxy's egress ceiling is published only from a healthy
@@ -367,7 +611,7 @@ fn a_host_firewall_that_drops_bridge_traffic_is_unhealthy_but_not_quarantined() 
         blocked.reasons
     );
     assert_eq!(ops.live(), LIVE);
-    assert!(ops.link_up("tapa") && ops.link_up("wsn-b"));
+    assert!(ops.link_up("tapa") && ops.link_up("wsn-000000000b"));
 
     // `sudo ufw allow in on wsn+`: healthy on the next pass.
     ops.host().ruleset.push(
@@ -438,11 +682,11 @@ fn packet_path_quarantine_fences_sandbox_links_until_the_path_is_healthy() {
     let healthy = status(&rig);
     assert_eq!(healthy.quarantined, None, "{:?}", healthy.reasons);
     assert_eq!(ops.live(), LIVE);
-    for name in ["wsn-a", "tapa", "wsn-b", "tapb"] {
+    for name in ["wsn-000000000a", "tapa", "wsn-000000000b", "tapb"] {
         assert!(ops.link_up(name), "{name} restored");
     }
     assert!(
-        !ops.link_up("wsn-c"),
+        !ops.link_up("wsn-000000000c"),
         "never brought up a link it did not fence"
     );
     assert!(!rig.paths.fenced().exists());
@@ -561,7 +805,7 @@ fn a_restart_never_replays_a_historical_healthy_table() {
             "boot_id": "b",
             "verified_boottime_ns": 1,
             "inputs": GuardInputs {
-                live_bridges: vec!["wsn-a".into(), "wsn-b".into()],
+                live_bridges: vec!["wsn-000000000a".into(), "wsn-000000000b".into()],
                 ..quarantine_table.clone()
             },
         });
@@ -597,7 +841,7 @@ fn a_restart_never_replays_a_historical_healthy_table() {
 fn a_restarted_guard_lifts_a_recorded_fence_only_after_a_healthy_pass() {
     let ops = host();
     ops.set_up("tapa", false);
-    ops.set_up("wsn-a", false);
+    ops.set_up("wsn-000000000a", false);
     ops.host().uplink_clsact = true;
     let record = FenceRecord {
         links: vec![
@@ -608,14 +852,14 @@ fn a_restarted_guard_lifts_a_recorded_fence_only_after_a_healthy_pass() {
                 up: true,
             },
             SandboxLink {
-                name: "wsn-a".into(),
+                name: "wsn-000000000a".into(),
                 ifindex: 10,
                 bridge: true,
                 up: true,
             },
             // Same name, different ifindex: not ours to bring up.
             SandboxLink {
-                name: "wsn-c".into(),
+                name: "wsn-000000000c".into(),
                 ifindex: 99,
                 bridge: true,
                 up: true,
@@ -627,13 +871,13 @@ fn a_restarted_guard_lifts_a_recorded_fence_only_after_a_healthy_pass() {
     });
     rig.daemon.resync(true);
     assert!(status(&rig).quarantined.is_some());
-    assert!(!ops.link_up("tapa") && !ops.link_up("wsn-a"));
+    assert!(!ops.link_up("tapa") && !ops.link_up("wsn-000000000a"));
 
     ops.host().uplink_clsact = false;
     rig.daemon.resync(true);
     assert_eq!(status(&rig).quarantined, None, "{:?}", status(&rig).reasons);
-    assert!(ops.link_up("tapa") && ops.link_up("wsn-a"));
-    assert!(!ops.link_up("wsn-c"));
+    assert!(ops.link_up("tapa") && ops.link_up("wsn-000000000a"));
+    assert!(!ops.link_up("wsn-000000000c"));
     assert!(ops.host().deletes >= 1);
     assert!(!rig.paths.fenced().exists());
 }
@@ -678,7 +922,7 @@ fn an_unknown_packet_path_fences_even_when_table_and_cleanup_succeed() {
     ops.host().snapshot_fails = false;
     rig.daemon.resync(true);
     assert_eq!(status(&rig).quarantined, None, "{:?}", status(&rig).reasons);
-    for name in ["wsn-a", "tapa", "wsn-b", "tapb"] {
+    for name in ["wsn-000000000a", "tapa", "wsn-000000000b", "tapb"] {
         assert!(ops.link_up(name), "{name} restored");
     }
 }
@@ -823,4 +1067,381 @@ fn concurrent_durable_writes_use_independent_exclusive_temp_files() {
     assert_eq!(bytes.len(), 8192);
     assert!(bytes.iter().all(|byte| *byte == bytes[0]));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn netbird_foreign_rules_repair_in_place_without_table_recreate_loop() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    assert_eq!(
+        ops.host().full_applies,
+        1,
+        "initial creation emits NEW_TABLE once"
+    );
+    assert_eq!(ops.host().in_place_repairs, 0);
+
+    // Simulate NetBird's externalChainMonitor inserting accept rules into our
+    // table after seeing the initial NEW_TABLE.
+    *lock(&rig.daemon.last_nft_modifier) = Some(("netbird".into(), Instant::now()));
+    ops.host().foreign_rules = vec![
+        "input: meta:iifname == wt0; counter; !accept".into(),
+        "forward: meta:iifname == wt0; counter; !accept".into(),
+    ];
+    rig.daemon.resync(false);
+    assert_eq!(
+        ops.host().full_applies,
+        1,
+        "in-place repair must NOT recreate the table (would re-trigger NetBird)"
+    );
+    assert_eq!(ops.host().in_place_repairs, 1);
+    assert!(ops.host().foreign_rules.is_empty());
+    assert_eq!(
+        ops.host().deletes,
+        1,
+        "conntrack flushed after foreign accept rules"
+    );
+    let s = status(&rig);
+    assert!(s.ok, "{:?}", s.reasons);
+    assert_eq!(s.counts.get("foreign_rule_repairs"), Some(&1));
+
+    // Periodic dead-man renewal uses in-place set refresh (no NEW_TABLE).
+    let refreshes_before = ops.host().set_refreshes;
+    rig.daemon.resync(true);
+    assert_eq!(ops.host().full_applies, 1);
+    assert_eq!(ops.host().set_refreshes, refreshes_before + 1);
+}
+
+#[test]
+fn repeated_foreign_rules_quarantine_with_process_name_and_fence() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    assert_eq!(ops.host().netdev_full_applies, 1);
+    assert_eq!(ops.host().bridge_full_applies, 1);
+
+    for attempt in 1..=3 {
+        *lock(&rig.daemon.last_nft_modifier) = Some(("netbird".into(), Instant::now()));
+        ops.host().foreign_rules = vec!["forward: meta:iifname == wt0; counter; !accept".into()];
+        rig.daemon.resync(false);
+        if attempt < 3 {
+            assert_eq!(status(&rig).quarantined, None);
+        }
+    }
+    let s = status(&rig);
+    assert_eq!(
+        s.quarantined.as_deref(),
+        Some("foreign_rules_in_guard_table:netbird")
+    );
+    assert!(ops.live().is_empty());
+    assert!(ops.host().bridge_gate.as_deref() == Some(&[]));
+    assert!(all_sandbox_links_down(&ops));
+    assert!(
+        ops.host()
+            .netdev
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|p| p.allow.is_none()),
+        "netdev anti-spoof switches to drop-all on quarantine"
+    );
+    assert_eq!(
+        ops.host().full_applies,
+        1,
+        "even quarantine stays in-place on inet"
+    );
+    assert_eq!(
+        ops.host().netdev_full_applies,
+        1,
+        "quarantine switches netdev to drop-all in-place (zero NEW_TABLE/NEW_CHAIN)"
+    );
+    assert_eq!(ops.host().netdev_in_place_applies, 1);
+    assert_eq!(
+        ops.host().bridge_full_applies,
+        1,
+        "quarantine empties bridge gate in-place (zero NEW_TABLE/NEW_CHAIN)"
+    );
+
+    // Continuing interference during quarantine extends the cooldown window.
+    let before_until = rig.daemon.foreign_rule_quarantine.as_ref().unwrap().0;
+    std::thread::sleep(Duration::from_millis(20));
+    ops.host().foreign_rules = vec!["forward: meta:iifname == wt0; counter; !accept".into()];
+    rig.daemon.resync(false);
+    let after_until = rig.daemon.foreign_rule_quarantine.as_ref().unwrap().0;
+    assert!(
+        after_until > before_until,
+        "foreign rules observed during quarantine must extend the quiet cooldown"
+    );
+}
+
+#[test]
+fn foreign_rule_repair_never_reports_healthy_when_conntrack_cleanup_fails() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    assert!(status(&rig).ok);
+
+    // Conntrack delete silently fails while an entry remains.
+    ops.host().entries = 2;
+    ops.host().delete_silently_fails = true;
+    ops.host().foreign_rules = vec!["forward: meta:iifname == wt0; counter; !accept".into()];
+    rig.daemon.resync(false);
+    let s = status(&rig);
+    assert!(
+        !s.ok,
+        "must NOT report healthy when conntrack entries survived"
+    );
+    assert!(s.quarantined.is_some());
+    assert!(ops.live().is_empty());
+    assert!(ops.host().bridge_gate.as_deref() == Some(&[]));
+    assert!(all_sandbox_links_down(&ops));
+
+    // Once conntrack delete actually removes the entries, recovery succeeds.
+    ops.host().delete_silently_fails = false;
+    rig.daemon.resync(false);
+    assert!(status(&rig).ok, "{:?}", status(&rig).reasons);
+    assert_eq!(
+        ops.host().netdev_full_applies,
+        1,
+        "recovery stays in-place on netdev"
+    );
+}
+
+#[test]
+fn foreign_rules_in_inet_incus_quarantine_host() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    assert!(status(&rig).ok);
+
+    // Simulate NetBird injecting `iifname "wt0" counter accept` into Incus's
+    // sandbox ACL forward chain.
+    ops.host().ruleset = vec![
+        json!({"chain":{"family":"inet","table":"incus","name":"aclfwd.wsn-000000000a","hook":"forward","prio":0,"type":"filter","policy":"accept"}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":"aclfwd.wsn-000000000a","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wt0"}},
+            {"counter":{"packets":0,"bytes":0}},
+            {"accept":null}
+        ]}}),
+    ];
+    rig.daemon.resync(false);
+    let s = status(&rig);
+    assert!(!s.ok);
+    assert_eq!(
+        s.quarantined.as_deref(),
+        Some("foreign_rules_in_incus_table:inet/incus/aclfwd.wsn-000000000a")
+    );
+    assert!(all_sandbox_links_down(&ops));
+}
+
+#[test]
+fn tap_disappearing_mid_netdev_apply_retries_without_quarantining_survivors() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    // Simulate `tapb` vanishing right as `apply_netdev` runs on the first pass.
+    ops.host().vanish_tap_on_netdev_apply = Some("tapb");
+    rig.daemon.resync(true);
+    let s = status(&rig);
+    assert!(
+        s.ok,
+        "surviving sandboxes must stay healthy: {:?}",
+        s.reasons
+    );
+    assert_eq!(s.quarantined, None);
+    assert!(ops.link_up("tapa"));
+    assert_eq!(
+        ops.host().bridge_gate.as_deref(),
+        Some(&["tapa".to_string()][..])
+    );
+}
+
+#[test]
+fn tap_disappearing_during_bridge_readback_retries_without_recreating_bridge_table() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge_full_before = ops.host().bridge_full_applies;
+
+    // Force bridge readback mismatch caused by `tapb` disappearing right before readback.
+    ops.host().bridge_gate = Some(vec![]);
+    ops.host().vanish_tap_on_bridge_readback = Some("tapb");
+    rig.daemon.resync(false);
+    let s = status(&rig);
+    assert!(
+        s.ok,
+        "tap vanishing during bridge readback must not quarantine survivors: {:?}",
+        s.reasons
+    );
+    assert_eq!(ops.host().bridge_full_applies, bridge_full_before);
+    assert_eq!(
+        ops.host().bridge_gate.as_deref(),
+        Some(&["tapa".to_string()][..])
+    );
+}
+
+#[test]
+fn crash_durable_cleanup_marker_survives_restart_without_fenced_json() {
+    let ops = host();
+    ops.host().entries = 3;
+    ops.host().delete_silently_fails = true;
+
+    // Simulate a crash after in-place repair persisted `cleanup-pending` (no `fenced.json`).
+    let mut rig = rig_with(&ops, Some(PolicyContent::default()), |paths| {
+        std::fs::write(paths.cleanup_pending(), b"1\n").unwrap();
+    });
+    rig.daemon.resync(true);
+    assert!(
+        !status(&rig).ok,
+        "restart with cleanup-pending marker must NOT admit until conntrack cleanup confirms zero"
+    );
+    assert!(rig.paths.cleanup_pending().exists());
+
+    // Once conntrack delete succeeds, cleanup confirms zero and removes the durable marker.
+    ops.host().delete_silently_fails = false;
+    rig.daemon.resync(false);
+    assert!(status(&rig).ok, "{:?}", status(&rig).reasons);
+    assert!(!rig.paths.cleanup_pending().exists());
+}
+
+#[test]
+fn foreign_rule_observed_at_cooldown_expiry_extends_quarantine_instead_of_lifting() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+
+    // Put daemon in foreign-rule quarantine whose deadline has just elapsed,
+    // with a fresh foreign rule present (simulating injection right before expiry).
+    let expired = Instant::now() - Duration::from_secs(1);
+    rig.daemon.foreign_rule_quarantine =
+        Some((expired, "foreign_rules_in_guard_table:netbird".into()));
+    rig.daemon.foreign_rule_repairs.clear();
+    ops.host().foreign_rules = vec!["forward: meta:iifname == wt0; counter; !accept".into()];
+    rig.daemon.resync(false);
+
+    let s = status(&rig);
+    assert!(!s.ok);
+    assert_eq!(
+        s.quarantined.as_deref(),
+        Some("foreign_rules_in_guard_table:netbird")
+    );
+    assert!(
+        rig.daemon.foreign_rule_quarantine.as_ref().unwrap().0 > Instant::now(),
+        "foreign rule at cooldown expiry must extend the quiet window"
+    );
+
+    // If cooldown expires while cleanup is still pending, foreign rules seen
+    // during cleanup extend the cooldown and must NOT be cleared by admission.
+    rig.daemon.foreign_rule_quarantine =
+        Some((expired, "foreign_rules_in_guard_table:netbird".into()));
+    rig.daemon.cleanup_pending = true;
+    ops.host().entries = 1;
+    ops.host().foreign_rules = vec!["forward: meta:iifname == wt0; counter; !accept".into()];
+    rig.daemon.resync(false);
+    let s2 = status(&rig);
+    assert!(
+        !s2.ok && s2.quarantined.as_deref() == Some("foreign_rules_in_guard_table:netbird"),
+        "freshly extended cooldown during cleanup must hold quarantine: {:?}",
+        s2
+    );
+    assert!(rig.daemon.foreign_rule_quarantine.as_ref().unwrap().0 > Instant::now());
+}
+
+#[test]
+fn idle_host_periodic_renewal_performs_zero_nft_writes() {
+    let ops = host();
+    // Remove all sandbox bridges/taps to simulate an idle host (like Halo 0).
+    ops.host().links.retain(|l| l.name == "eth0");
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    assert_eq!(ops.host().full_applies, 1);
+    assert_eq!(ops.host().set_refreshes, 0);
+
+    // Subsequent periodic renewals verify readback without rewriting nft.
+    rig.daemon.resync(true);
+    rig.daemon.resync(false);
+    assert_eq!(ops.host().full_applies, 1);
+    assert_eq!(ops.host().set_refreshes, 0);
+    assert!(status(&rig).ok);
+}
+
+#[test]
+fn durable_cleanup_marker_retains_original_subnets_after_bridge_disappears() {
+    let ops = host();
+    ops.host().entries = 2;
+    ops.host().delete_silently_fails = true;
+    let persisted_subnet = Ipv4Net::parse_cidr("10.250.1.0/24").unwrap();
+
+    // Simulate a crash/restart after cleanup-pending recorded `10.250.1.0/24`,
+    // and the sandbox bridge subsequently disappeared before recovery runs.
+    ops.host().links.retain(|l| l.name == "eth0");
+    ops.host().hide_sandbox_addresses = true;
+    let mut rig = rig_with(&ops, Some(PolicyContent::default()), |paths| {
+        std::fs::write(
+            paths.cleanup_pending(),
+            b"# cleanup-pending-v2\n10.250.1.0/24\n",
+        )
+        .unwrap();
+    });
+
+    rig.daemon.resync(true);
+    assert!(
+        !status(&rig).ok,
+        "must stay quarantined while surviving entries remain on vanished bridge subnet"
+    );
+    assert!(
+        ops.host()
+            .deleted_subnets
+            .last()
+            .is_some_and(|s| s.contains(&persisted_subnet)),
+        "conntrack delete must include persisted subnet even when bridge is gone: {:?}",
+        ops.host().deleted_subnets
+    );
+    assert!(rig.paths.cleanup_pending().exists());
+
+    // Once delete succeeds on the persisted subnet, readback confirms zero and
+    // clears the durable obligation.
+    ops.host().delete_silently_fails = false;
+    rig.daemon.resync(false);
+    assert!(status(&rig).ok, "{:?}", status(&rig).reasons);
+    assert!(!rig.paths.cleanup_pending().exists());
+}
+
+#[test]
+fn unreadable_or_corrupt_cleanup_marker_blocks_admission_fail_closed() {
+    // Case 1: non-NotFound read error (a directory where the marker file belongs).
+    let ops = host();
+    ops.host().links.retain(|l| l.name == "eth0");
+    ops.host().hide_sandbox_addresses = true;
+    let mut rig = rig_with(&ops, Some(PolicyContent::default()), |paths| {
+        std::fs::create_dir_all(paths.cleanup_pending()).unwrap();
+    });
+    rig.daemon.resync(true);
+    let s = status(&rig);
+    assert!(
+        !s.ok,
+        "non-NotFound read error on marker must refuse admission"
+    );
+    assert!(
+        s.reasons.iter().any(|r| r == "cleanup_marker_unreadable"),
+        "expected cleanup_marker_unreadable, got {:?}",
+        s.reasons
+    );
+    assert!(rig.paths.cleanup_pending().exists());
+
+    // Case 2: corrupt marker content refuses admission and does not clear marker.
+    let ops2 = host();
+    ops2.host().links.retain(|l| l.name == "eth0");
+    ops2.host().hide_sandbox_addresses = true;
+    let mut rig2 = rig_with(&ops2, Some(PolicyContent::default()), |paths| {
+        std::fs::write(paths.cleanup_pending(), b"corrupt-data\n").unwrap();
+    });
+    rig2.daemon.resync(true);
+    let s2 = status(&rig2);
+    assert!(!s2.ok, "corrupt cleanup marker must refuse admission");
+    assert!(
+        s2.reasons.iter().any(|r| r == "cleanup_marker_unreadable"),
+        "expected cleanup_marker_unreadable, got {:?}",
+        s2.reasons
+    );
+    assert!(rig2.paths.cleanup_pending().exists());
 }

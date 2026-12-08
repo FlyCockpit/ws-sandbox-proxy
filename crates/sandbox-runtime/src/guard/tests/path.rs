@@ -9,20 +9,63 @@ use super::*;
 /// documentation ranges.
 const SAMPLE_HOST_RULESET: &str = include_str!("fixtures/ruleset-before.json");
 
+fn incus_acl_items(bridge: &str) -> Vec<Value> {
+    let acl = format!("acl.{bridge}");
+    vec![
+        json!({"chain":{"family":"inet","table":"incus","name":acl}}),
+        json!({"chain":{"family":"inet","table":"incus","name":format!("aclin.{bridge}"),"type":"filter","hook":"input","prio":0,"policy":"accept"}}),
+        json!({"chain":{"family":"inet","table":"incus","name":format!("aclout.{bridge}"),"type":"filter","hook":"output","prio":0,"policy":"accept"}}),
+        json!({"chain":{"family":"inet","table":"incus","name":format!("aclfwd.{bridge}"),"type":"filter","hook":"forward","prio":0,"policy":"accept"}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":format!("aclin.{bridge}"),"expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":bridge}},
+            {"jump":{"target":acl}}
+        ]}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":format!("aclout.{bridge}"),"expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":bridge}},
+            {"jump":{"target":acl}}
+        ]}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":format!("aclfwd.{bridge}"),"expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":bridge}},
+            {"jump":{"target":acl}}
+        ]}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":format!("aclfwd.{bridge}"),"expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":bridge}},
+            {"jump":{"target":acl}}
+        ]}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":acl,"expr":[
+            {"match":{"op":"in","left":{"ct":{"key":"state"}},"right":["established","related"]}},
+            {"accept":null}
+        ]}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":acl,"expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":bridge}},
+            {"drop":null}
+        ]}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":acl,"expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":bridge}},
+            {"drop":null}
+        ]}}),
+    ]
+}
+
 fn sample_host_ruleset() -> Value {
-    serde_json::from_str(SAMPLE_HOST_RULESET).unwrap()
+    let mut ruleset: Value = serde_json::from_str(SAMPLE_HOST_RULESET).unwrap();
+    let arr = ruleset["nftables"].as_array_mut().unwrap();
+    arr.extend(incus_acl_items("wsn-0000000000"));
+    arr.extend(incus_acl_items("wsn-0000000001"));
+    ruleset
 }
 
 fn links() -> Value {
     json!([
-        {"ifname":"lo"},
-        {"ifname":"wlan0"},
-        {"ifname":"wt0","linkinfo":{"info_kind":"wireguard"}},
-        {"ifname":"incusbr0","linkinfo":{"info_kind":"bridge"}},
-        {"ifname":"veth3ca695be","master":"incusbr0","linkinfo":{"info_kind":"veth"}},
-        {"ifname":"wsn-gq0","linkinfo":{"info_kind":"bridge"}},
-        {"ifname":"tap517db40c","master":"wsn-gq0","linkinfo":{"info_kind":"tun"}},
-        {"ifname":"wsn-gq1","linkinfo":{"info_kind":"bridge"}}
+        {"ifindex":1,"ifname":"lo"},
+        {"ifindex":2,"ifname":"wlan0"},
+        {"ifindex":3,"ifname":"wt0","linkinfo":{"info_kind":"wireguard"}},
+        {"ifindex":4,"ifname":"incusbr0","linkinfo":{"info_kind":"bridge"}},
+        {"ifindex":5,"ifname":"veth3ca695be","master":"incusbr0","linkinfo":{"info_kind":"veth"}},
+        {"ifindex":6,"ifname":"tap517db40c","master":"incusbr0","linkinfo":{"info_kind":"tun"}},
+        {"ifindex":7,"ifname":"wsn-0000000000","linkinfo":{"info_kind":"bridge"}},
+        {"ifindex":8,"ifname":"tap00000001","master":"wsn-0000000000","linkinfo":{"info_kind":"tun"}},
+        {"ifindex":9,"ifname":"wsn-0000000001","linkinfo":{"info_kind":"bridge"}}
     ])
 }
 
@@ -32,8 +75,8 @@ fn addrs() -> Value {
         {"ifname":"wlan0","addr_info":[{"family":"inet","local":"192.0.2.88","prefixlen":24}]},
         {"ifname":"wt0","addr_info":[{"family":"inet","local":"100.64.0.10","prefixlen":16}]},
         {"ifname":"incusbr0","addr_info":[{"family":"inet","local":"10.71.136.1","prefixlen":24}]},
-        {"ifname":"wsn-gq0","addr_info":[{"family":"inet","local":"10.250.77.1","prefixlen":24}]},
-        {"ifname":"wsn-gq1","addr_info":[{"family":"inet","local":"10.250.78.1","prefixlen":24}]}
+        {"ifname":"wsn-0000000000","addr_info":[{"family":"inet","local":"10.250.77.1","prefixlen":24}]},
+        {"ifname":"wsn-0000000001","addr_info":[{"family":"inet","local":"10.250.78.1","prefixlen":24}]}
     ])
 }
 
@@ -41,7 +84,7 @@ fn qdiscs() -> Value {
     json!([
         {"kind":"noqueue","handle":"0:","dev":"lo","root":true},
         {"kind":"fq_codel","handle":"0:","dev":"wlan0","root":true},
-        {"kind":"noqueue","handle":"0:","dev":"wsn-gq0","root":true}
+        {"kind":"noqueue","handle":"0:","dev":"wsn-0000000000","root":true}
     ])
 }
 
@@ -79,15 +122,29 @@ fn sample_host_shape_is_healthy() {
         report.bridges,
         [
             GatewayPair {
-                bridge: "wsn-gq0".into(),
+                bridge: "wsn-0000000000".into(),
                 gateway: "10.250.77.1".parse().unwrap()
             },
             GatewayPair {
-                bridge: "wsn-gq1".into(),
+                bridge: "wsn-0000000001".into(),
                 gateway: "10.250.78.1".parse().unwrap()
             }
         ]
     );
+    assert_eq!(
+        report.anti_spoof,
+        [AntiSpoofPort {
+            port: "tap00000001".into(),
+            ifindex: 8,
+            bridge: "wsn-0000000000".into(),
+            allow: Some(AntiSpoofAllow {
+                mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x00],
+                guest_ip: "10.250.77.2".parse().unwrap(),
+                gateway: "10.250.77.1".parse().unwrap(),
+            }),
+        }]
+    );
+    assert!(report.foreign_incus_chains.is_empty());
     let subnets: Vec<String> = report
         .sandbox_subnets
         .iter()
@@ -97,11 +154,17 @@ fn sample_host_shape_is_healthy() {
 }
 
 #[test]
-fn our_own_chains_never_count_as_early() {
+fn our_own_chains_never_count_as_early_or_foreign_netdev() {
     let report = run(
         &with_items(vec![
             json!({"chain":{"family":"inet","table":"wssp_guard","name":"pre","hook":"prerouting","prio":-310,"type":"filter","policy":"accept"}}),
             json!({"chain":{"family":"inet","table":"wssp_guard","name":"input","hook":"input","prio":-300,"type":"filter","policy":"accept"}}),
+            json!({"chain":{"family":"netdev","table":"wssp_guard","name":"ingress_tap00000001","hook":"ingress","prio":-310,"type":"filter","policy":"drop","dev":"tap00000001"}}),
+            // nft 1.0.9 omits `"dev"` on our own netdev table; still ours (verified by verify_netdev_readback).
+            json!({"chain":{"family":"netdev","table":"wssp_guard","name":"ingress_tap00000001","hook":"ingress","prio":-310,"type":"filter","policy":"drop"}}),
+            json!({"table":{"family":"bridge","name":"wssp_guard"}}),
+            json!({"chain":{"family":"bridge","table":"wssp_guard","name":"pre","hook":"prerouting","prio":-310,"type":"filter","policy":"accept"}}),
+            json!({"chain":{"family":"bridge","table":"wssp_guard","name":"input","hook":"input","prio":-310,"type":"filter","policy":"accept"}}),
         ]),
         &links(),
         &addrs(),
@@ -138,24 +201,77 @@ fn each_unsupported_path_is_a_finding() {
             "early_chain:inet/x/nat@-300",
         ),
         (
-            json!({"chain":{"family":"netdev","table":"n","name":"in","hook":"ingress","prio":0,"dev":"wsn-gq0"}}),
+            json!({"chain":{"family":"netdev","table":"n","name":"in","hook":"ingress","prio":0,"dev":"wsn-0000000000"}}),
             "netdev_chain:n/in/ingress",
         ),
         (
-            json!({"chain":{"family":"netdev","table":"n","name":"port","hook":"egress","prio":0,"dev":["eth9","tap517db40c"]}}),
+            json!({"chain":{"family":"netdev","table":"n","name":"port","hook":"egress","prio":0,"dev":["eth9","tap00000001"]}}),
             "netdev_chain:n/port/egress",
+        ),
+        (
+            // Incus 7.7 `netdev incus` srcmac chain on a sandbox tap stays a finding: the guard owns anti-spoofing.
+            json!({"chain":{"family":"netdev","table":"incus","name":"srcmac.wssp_wssp-sbx-11da0bbc-617e-4396-bd99-89da9aecea99.eth0","hook":"ingress","prio":-100,"type":"filter","policy":"accept","dev":"tap00000001"}}),
+            "netdev_chain:incus/srcmac.wssp_wssp-sbx-11da0bbc-617e-4396-bd99-89da9aecea99.eth0/ingress",
         ),
         (
             json!({"chain":{"family":"netdev","table":"n","name":"up","hook":"ingress","prio":0,"dev":"wlan0"}}),
             "netdev_chain:n/up/ingress",
         ),
         (
-            json!({"chain":{"family":"inet","table":"n","name":"ing","hook":"ingress","prio":0,"dev":"wsn-gq1"}}),
+            // An apparently "off-path" foreign netdev chain on enp193s0 can `fwd to`
+            // directly into a sandbox tap and MUST still be a finding.
+            json!({"chain":{"family":"netdev","table":"n","name":"other","hook":"ingress","prio":0,"dev":"enp193s0"}}),
+            "netdev_chain:n/other/ingress",
+        ),
+        (
+            json!({"chain":{"family":"inet","table":"n","name":"ing","hook":"ingress","prio":0,"dev":"enp193s0"}}),
             "inet_chain:n/ing/ingress",
         ),
         (
             json!({"table":{"family":"bridge","name":"docker"}}),
             "bridge_table:docker",
+        ),
+        (
+            // A bridge prerouting (broute) chain inside `bridge incus` is a finding.
+            json!({"chain":{"family":"bridge","table":"incus","name":"broute","hook":"prerouting","prio":-300,"type":"filter","policy":"accept"}}),
+            "bridge_chain:incus/broute/prerouting",
+        ),
+        (
+            // A policy-drop chain inside `bridge incus` is not positively off-path.
+            json!({"chain":{"family":"bridge","table":"incus","name":"in.other","hook":"input","prio":-200,"type":"filter","policy":"drop"}}),
+            "bridge_chain:incus/in.other/input",
+        ),
+        (
+            // A `bridge incus` rule referencing a sandbox tap port is a finding (guard owns anti-spoofing).
+            json!({"rule":{"family":"bridge","table":"incus","chain":"in.wssp_wssp-sbx-1.eth0","expr":[
+                {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"tap00000001"}},
+                {"drop":null}
+            ]}}),
+            "bridge_chain:incus/in.wssp_wssp-sbx-1.eth0",
+        ),
+        (
+            // A `bridge incus` rule matching a set `@sandbox_ports` is not positively off-path.
+            json!({"rule":{"family":"bridge","table":"incus","chain":"in.other.eth0","expr":[
+                {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"@sandbox_ports"}},
+                {"drop":null}
+            ]}}),
+            "bridge_chain:incus/in.other.eth0",
+        ),
+        (
+            // An unconditional/MAC-only `bridge incus` rule lacks positive non-sandbox iifname scoping.
+            json!({"rule":{"family":"bridge","table":"incus","chain":"in.other.eth0","expr":[
+                {"match":{"op":"==","left":{"payload":{"protocol":"ether","field":"saddr"}},"right":"02:00:00:00:00:01"}},
+                {"drop":null}
+            ]}}),
+            "bridge_chain:incus/in.other.eth0",
+        ),
+        (
+            // A non-filter statement (mangle/fwd/dup) inside `bridge incus` is a finding.
+            json!({"rule":{"family":"bridge","table":"incus","chain":"in.other.eth0","expr":[
+                {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"tap517db40c"}},
+                {"mangle":{"key":{"meta":{"key":"mark"}},"value":1}}
+            ]}}),
+            "bridge_chain:incus/in.other.eth0",
         ),
     ];
     for (item, want) in cases {
@@ -176,14 +292,303 @@ fn chains_strictly_after_the_guard_or_off_path_are_fine() {
             json!({"chain":{"family":"ip","table":"raw","name":"PREROUTING","hook":"prerouting","prio":-300,"type":"filter"}}),
             json!({"chain":{"family":"inet","table":"x","name":"out","hook":"output","prio":-500,"type":"filter"}}),
             json!({"chain":{"family":"ip6","table":"x","name":"pre","hook":"prerouting","prio":-500,"type":"filter"}}),
-            json!({"chain":{"family":"netdev","table":"n","name":"other","hook":"ingress","prio":0,"dev":"enp193s0"}}),
             json!({"table":{"family":"bridge","name":"incus"}}),
+            json!({"table":{"family":"bridge","name":"wssp_guard"}}),
         ]),
         &links(),
         &addrs(),
         &qdiscs(),
     );
     assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn foreign_accept_rules_in_inet_incus_are_detected() {
+    // NetBird injects `iifname "wt0" counter accept` into every foreign inet
+    // input/forward filter base chain, including `inet incus` ACL chains.
+    let netbird_in_incus = with_items(vec![
+        json!({"rule":{"family":"inet","table":"incus","chain":"aclfwd.wsn-gq0","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wt0"}},
+            {"counter":{"packets":0,"bytes":0}},
+            {"accept":null}
+        ]}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":"fwd.incusbr0","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"wt0"}},
+            {"match":{"op":"in","left":{"ct":{"key":"state"}},"right":["established","related"]}},
+            {"counter":{"packets":0,"bytes":0}},
+            {"accept":null}
+        ]}}),
+    ]);
+    let report = run(&netbird_in_incus, &links(), &addrs(), &qdiscs());
+    assert_eq!(
+        report.foreign_incus_chains,
+        ["inet/incus/aclfwd.wsn-gq0", "inet/incus/fwd.incusbr0"]
+    );
+
+    // Unconditional accept inserted into non-base `acl.wsn-gq0` chain is detected.
+    let acl_body_bypass = with_items(vec![
+        json!({"rule":{"family":"inet","table":"incus","chain":"acl.wsn-gq0","expr":[
+            {"accept":null}
+        ]}}),
+    ]);
+    assert_eq!(
+        run(&acl_body_bypass, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        ["inet/incus/acl.wsn-gq0"]
+    );
+
+    // Bridge-scoped `accept` inserted directly into `aclfwd.wsn-gq0` (which only jumps to `acl.wsn-gq0`) is detected.
+    let aclfwd_bypass = with_items(vec![
+        json!({"rule":{"family":"inet","table":"incus","chain":"aclfwd.wsn-gq0","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wsn-gq0"}},
+            {"accept":null}
+        ]}}),
+    ]);
+    assert_eq!(
+        run(&aclfwd_bypass, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        ["inet/incus/aclfwd.wsn-gq0"]
+    );
+
+    // Bare `oifname "<bridge>" accept` inserted into `aclout.wsn-gq0` is detected.
+    let aclout_bypass = with_items(vec![
+        json!({"rule":{"family":"inet","table":"incus","chain":"aclout.wsn-gq0","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"wsn-gq0"}},
+            {"accept":null}
+        ]}}),
+    ]);
+    assert_eq!(
+        run(&aclout_bypass, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        ["inet/incus/aclout.wsn-gq0"]
+    );
+
+    // ACL-skipping `return` inserted into `aclin.wsn-gq0` is detected.
+    let aclin_return_bypass = with_items(vec![
+        json!({"rule":{"family":"inet","table":"incus","chain":"aclin.wsn-gq0","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wsn-gq0"}},
+            {"return":null}
+        ]}}),
+    ]);
+    assert_eq!(
+        run(&aclin_return_bypass, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        ["inet/incus/aclin.wsn-gq0"]
+    );
+
+    // Moving `aclfwd.wsn-gq0` off the `forward` hook (e.g. to a regular chain) is detected.
+    let mut moved_aclfwd = sample_host_ruleset();
+    for item in moved_aclfwd["nftables"].as_array_mut().unwrap() {
+        if item.pointer("/chain/table").and_then(Value::as_str) == Some("incus")
+            && item.pointer("/chain/name").and_then(Value::as_str) == Some("aclfwd.wsn-gq0")
+        {
+            item["chain"].as_object_mut().unwrap().remove("hook");
+        }
+    }
+    assert_eq!(
+        run(&moved_aclfwd, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        ["inet/incus/aclfwd.wsn-gq0"]
+    );
+
+    // Bridge-scoped `return` inside `acl.wsn-gq0` (skipping terminal drop) is detected.
+    let acl_body_return = with_items(vec![
+        json!({"rule":{"family":"inet","table":"incus","chain":"acl.wsn-gq0","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wsn-gq0"}},
+            {"return":null}
+        ]}}),
+    ]);
+    assert_eq!(
+        run(&acl_body_return, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        ["inet/incus/acl.wsn-gq0"]
+    );
+
+    // Non-infrastructure `tcp dport 22 accept` in `aclin.wsn-gq0` is detected.
+    let aclin_ssh_accept = with_items(vec![
+        json!({"rule":{"family":"inet","table":"incus","chain":"aclin.wsn-gq0","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wsn-gq0"}},
+            {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":22}},
+            {"accept":null}
+        ]}}),
+    ]);
+    assert_eq!(
+        run(&aclin_ssh_accept, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        ["inet/incus/aclin.wsn-gq0"]
+    );
+
+    // Flushed `aclfwd.wsn-gq0` (missing its two ACL jump rules) is detected.
+    let mut flushed_aclfwd = sample_host_ruleset();
+    flushed_aclfwd["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|item| {
+            !(item.pointer("/rule/table").and_then(Value::as_str) == Some("incus")
+                && item.pointer("/rule/chain").and_then(Value::as_str) == Some("aclfwd.wsn-gq0"))
+        });
+    assert_eq!(
+        run(&flushed_aclfwd, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        ["inet/incus/aclfwd.wsn-gq0"]
+    );
+
+    // Nested verdict map (`vmap { tcp : return }`) inside `acl.wsn-gq0` is detected.
+    let acl_vmap_bypass = with_items(vec![
+        json!({"rule":{"family":"inet","table":"incus","chain":"acl.wsn-gq0","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wsn-gq0"}},
+            {"vmap":{"key":{"meta":{"key":"l4proto"}},"data":{"set":[["tcp",{"return":null}]]}}}
+        ]}}),
+    ]);
+    assert_eq!(
+        run(&acl_vmap_bypass, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        ["inet/incus/acl.wsn-gq0"]
+    );
+
+    // Flushed `acl.wsn-gq0` (missing its terminal directional drops) is detected.
+    let mut flushed_acl_body = sample_host_ruleset();
+    flushed_acl_body["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|item| {
+            !(item.pointer("/rule/table").and_then(Value::as_str) == Some("incus")
+                && item.pointer("/rule/chain").and_then(Value::as_str) == Some("acl.wsn-gq0"))
+        });
+    assert_eq!(
+        run(&flushed_acl_body, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        ["inet/incus/acl.wsn-gq0"]
+    );
+
+    // Non-string member in an ICMP set (e.g. numeric type 42) in `aclin.wsn-gq0` is detected.
+    let icmp_numeric_bypass = with_items(vec![
+        json!({"rule":{"family":"inet","table":"incus","chain":"aclin.wsn-gq0","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wsn-gq0"}},
+            {"match":{"op":"==","left":{"payload":{"protocol":"icmp","field":"type"}},"right":{"set":["destination-unreachable",42]}}},
+            {"accept":null}
+        ]}}),
+    ]);
+    assert_eq!(
+        run(&icmp_numeric_bypass, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        ["inet/incus/aclin.wsn-gq0"]
+    );
+
+    // Wrong-direction ICMPv6 `nd-router-advert` in `aclin.wsn-gq0` is detected.
+    let icmpv6_dir_bypass = with_items(vec![
+        json!({"rule":{"family":"inet","table":"incus","chain":"aclin.wsn-gq0","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wsn-gq0"}},
+            {"match":{"op":"==","left":{"payload":{"protocol":"icmpv6","field":"type"}},"right":"nd-router-advert"}},
+            {"accept":null}
+        ]}}),
+    ]);
+    assert_eq!(
+        run(&icmpv6_dir_bypass, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        ["inet/incus/aclin.wsn-gq0"]
+    );
+
+    // Dormant `table inet incus` is detected.
+    let mut dormant_incus = sample_host_ruleset();
+    for item in dormant_incus["nftables"].as_array_mut().unwrap() {
+        if item.pointer("/table/family").and_then(Value::as_str) == Some("inet")
+            && item.pointer("/table/name").and_then(Value::as_str) == Some("incus")
+        {
+            item["table"]["flags"] = json!(["dormant"]);
+        }
+    }
+    assert_eq!(
+        run(&dormant_incus, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        ["inet/incus"]
+    );
+
+    // Prepending a bare bridge-scoped `accept` (or wildcard `0.0.0.0/0` accept)
+    // to a sandbox `acl.<wsn-*>` chain is detected.
+    let bare_accept = with_items(vec![
+        json!({"rule":{"family":"inet","table":"incus","chain":"acl.wsn-0000000000","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wsn-0000000000"}},
+            {"accept":null}
+        ]}}),
+    ]);
+    assert_eq!(
+        run(&bare_accept, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        ["inet/incus/acl.wsn-0000000000"]
+    );
+    let wildcard_accept = with_items(vec![
+        json!({"rule":{"family":"inet","table":"incus","chain":"acl.wsn-0000000000","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wsn-0000000000"}},
+            {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":{"prefix":{"addr":"0.0.0.0","len":0}}}},
+            {"accept":null}
+        ]}}),
+    ]);
+    assert_eq!(
+        run(&wildcard_accept, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        ["inet/incus/acl.wsn-0000000000"]
+    );
+
+    // Deleting an entire sandbox bridge's ACL chain group excludes that bridge
+    // fail-closed (`missing_incus_acl`, drop-all anti-spoof) without affecting
+    // other healthy sandbox bridges.
+    let mut missing_acl_group = sample_host_ruleset();
+    missing_acl_group["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|item| {
+            let chain_name = item
+                .pointer("/chain/name")
+                .or_else(|| item.pointer("/rule/chain"))
+                .and_then(Value::as_str);
+            !matches!(
+                chain_name,
+                Some(
+                    "acl.wsn-0000000000"
+                        | "aclin.wsn-0000000000"
+                        | "aclout.wsn-0000000000"
+                        | "aclfwd.wsn-0000000000"
+                )
+            )
+        });
+    let missing_report = run(&missing_acl_group, &links(), &addrs(), &qdiscs());
+    assert!(missing_report.foreign_incus_chains.is_empty());
+    assert_eq!(
+        missing_report.excluded,
+        [ExcludedBridge {
+            bridge: "wsn-0000000000".into(),
+            reason: "missing_incus_acl".into(),
+        }]
+    );
+    assert_eq!(missing_report.bridges.len(), 1);
+    assert_eq!(missing_report.bridges[0].bridge, "wsn-0000000001");
+    assert_eq!(missing_report.anti_spoof[0].allow, None);
+
+    // Unrelated Incus bridges (e.g. `incusbr0`) with default-allow or logged
+    // drops must NOT false-positive into `foreign_incus_chains`.
+    let unrelated_incus_acl = with_items(vec![
+        json!({"chain":{"family":"inet","table":"incus","name":"acl.incusbr0"}}),
+        json!({"chain":{"family":"inet","table":"incus","name":"aclin.incusbr0","type":"filter","hook":"input","prio":0,"policy":"accept"}}),
+        json!({"chain":{"family":"inet","table":"incus","name":"aclout.incusbr0","type":"filter","hook":"output","prio":0,"policy":"accept"}}),
+        json!({"chain":{"family":"inet","table":"incus","name":"aclfwd.incusbr0","type":"filter","hook":"forward","prio":0,"policy":"accept"}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":"aclin.incusbr0","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"incusbr0"}},
+            {"jump":{"target":"acl.incusbr0"}}
+        ]}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":"aclout.incusbr0","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"incusbr0"}},
+            {"jump":{"target":"acl.incusbr0"}}
+        ]}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":"aclfwd.incusbr0","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"incusbr0"}},
+            {"jump":{"target":"acl.incusbr0"}}
+        ]}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":"aclfwd.incusbr0","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"incusbr0"}},
+            {"jump":{"target":"acl.incusbr0"}}
+        ]}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":"acl.incusbr0","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"incusbr0"}},
+            {"accept":null}
+        ]}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":"acl.incusbr0","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"incusbr0"}},
+            {"log":{"prefix":"incusbr0-drop"}},
+            {"drop":null}
+        ]}}),
+    ]);
+    let unrelated_report = run(&unrelated_incus_acl, &links(), &addrs(), &qdiscs());
+    assert!(
+        unrelated_report.foreign_incus_chains.is_empty(),
+        "unrelated incusbr0 default-allow/logged ACL must not quarantine: {:?}",
+        unrelated_report.foreign_incus_chains
+    );
 }
 
 #[test]
@@ -196,17 +601,17 @@ fn xdp_and_tc_ingress_on_the_sandbox_path() {
     let mut q = qdiscs();
     q.as_array_mut()
         .unwrap()
-        .push(json!({"kind":"clsact","handle":"ffff:","dev":"tap517db40c","parent":"ffff:fff1"}));
+        .push(json!({"kind":"clsact","handle":"ffff:","dev":"tap00000001","parent":"ffff:fff1"}));
     let report = run(&sample_host_ruleset(), &links(), &addrs(), &q);
-    assert_eq!(report.findings, ["tc_clsact:tap517db40c"]);
+    assert_eq!(report.findings, ["tc_clsact:tap00000001"]);
 
     let mut q = qdiscs();
     q.as_array_mut()
         .unwrap()
-        .push(json!({"kind":"ingress","handle":"ffff:","dev":"wsn-gq1"}));
+        .push(json!({"kind":"ingress","handle":"ffff:","dev":"wsn-0000000001"}));
     assert_eq!(
         run(&sample_host_ruleset(), &links(), &addrs(), &q).findings,
-        ["tc_ingress:wsn-gq1"]
+        ["tc_ingress:wsn-0000000001"]
     );
 
     // Off-path devices are not the guard's concern.
@@ -224,8 +629,8 @@ fn xdp_and_tc_ingress_on_the_sandbox_path() {
 fn excluded_reason(links: &Value, addrs: &Value) -> Vec<(String, String)> {
     let report = run(&sample_host_ruleset(), links, addrs, &qdiscs());
     assert!(report.findings.is_empty());
-    // wsn-gq1 is untouched in every case: one bad bridge never affects another.
-    assert!(report.bridges.iter().any(|p| p.bridge == "wsn-gq1"));
+    // wsn-0000000001 is untouched in every case: one bad bridge never affects another.
+    assert!(report.bridges.iter().any(|p| p.bridge == "wsn-0000000001"));
     report
         .excluded
         .into_iter()
@@ -235,7 +640,7 @@ fn excluded_reason(links: &Value, addrs: &Value) -> Vec<(String, String)> {
 
 #[test]
 fn malformed_bridges_are_excluded_alone() {
-    let gq0 = |reason: &str| vec![("wsn-gq0".to_string(), reason.to_string())];
+    let gq0 = |reason: &str| vec![("wsn-0000000000".to_string(), reason.to_string())];
 
     let mut a = addrs();
     a[4]["addr_info"]
@@ -262,11 +667,58 @@ fn malformed_bridges_are_excluded_alone() {
     let mut l = links();
     l.as_array_mut()
         .unwrap()
-        .push(json!({"ifname":"veth9","master":"wsn-gq0","linkinfo":{"info_kind":"veth"}}));
+        .push(json!({"ifname":"veth9","master":"wsn-0000000000","linkinfo":{"info_kind":"veth"}}));
     assert_eq!(excluded_reason(&l, &addrs()), gq0("foreign_port:veth9"));
 
+    // Multiple tap ports on one sandbox bridge are excluded and both ports get drop-all anti-spoof.
     let mut l = links();
-    l[5]["linkinfo"]["info_kind"] = json!("dummy");
+    l.as_array_mut().unwrap().push(
+        json!({"ifindex":10,"ifname":"tap00000002","master":"wsn-0000000000","linkinfo":{"info_kind":"tun"}}),
+    );
+    let report = run(&sample_host_ruleset(), &l, &addrs(), &qdiscs());
+    assert_eq!(
+        report.excluded,
+        [ExcludedBridge {
+            bridge: "wsn-0000000000".into(),
+            reason: "multiple_ports".into(),
+        }]
+    );
+    assert_eq!(
+        report.anti_spoof,
+        [
+            AntiSpoofPort {
+                port: "tap00000001".into(),
+                ifindex: 8,
+                bridge: "wsn-0000000000".into(),
+                allow: None,
+            },
+            AntiSpoofPort {
+                port: "tap00000002".into(),
+                ifindex: 10,
+                bridge: "wsn-0000000000".into(),
+                allow: None,
+            },
+        ]
+    );
+
+    // A tap port without a kernel ifindex excludes its bridge so the bridge gate cannot fail open.
+    let mut l = links();
+    l[7].as_object_mut().unwrap().remove("ifindex");
+    assert_eq!(excluded_reason(&l, &addrs()), gq0("missing_port_ifindex"));
+
+    // Non-canonical `wsn-*` bridge name is excluded with unsupported_name.
+    let mut l = links();
+    l[6]["ifname"] = json!("wsn-nonhex");
+    l[7]["master"] = json!("wsn-nonhex");
+    let mut a = addrs();
+    a[4]["ifname"] = json!("wsn-nonhex");
+    assert_eq!(
+        excluded_reason(&l, &a),
+        vec![("wsn-nonhex".into(), "unsupported_name".into())]
+    );
+
+    let mut l = links();
+    l[6]["linkinfo"]["info_kind"] = json!("dummy");
     assert_eq!(excluded_reason(&l, &addrs()), gq0("not_a_bridge"));
 }
 

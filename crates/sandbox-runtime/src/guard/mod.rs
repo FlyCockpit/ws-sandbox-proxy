@@ -19,6 +19,7 @@
 
 use std::time::Duration;
 
+pub mod anti_spoof;
 pub mod ceiling;
 #[cfg(unix)]
 pub mod client;
@@ -35,7 +36,8 @@ pub mod status;
 pub const TABLE: &str = "wssp_guard";
 /// Compatibility level of the guard (ruleset shape, socket protocol and
 /// status). The daemon requires at least its own build's value.
-pub const GUARD_VERSION: u32 = 1;
+/// v2 adds guard-owned per-sandbox `netdev wssp_guard` anti-spoofing.
+pub const GUARD_VERSION: u32 = 2;
 /// Socket protocol revision carried in every status answer.
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -70,6 +72,28 @@ pub const INSTALL_DIR: &str = "/usr/local/lib/wssp";
 pub const INSTALLED_BINARY: &str = "/usr/local/lib/wssp/wssp-guard";
 pub const UNIT_NAME: &str = "wssp-guard.service";
 pub const UNIT_PATH: &str = "/etc/systemd/system/wssp-guard.service";
+
+/// Validation or compilation error for `inet wssp_guard` and `netdev wssp_guard`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RulesetError(pub String);
+
+impl std::fmt::Display for RulesetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RulesetError {}
+
+/// Linux interface names: 1..=15 bytes. The guard only ever quotes names
+/// from this alphabet into nft text, so no name can inject syntax.
+pub fn valid_ifname(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
 
 /// NSS lookup of a user's uid (`wssp host guard install --daemon-user`).
 #[cfg(target_os = "linux")]

@@ -235,7 +235,7 @@ it.each([
                 method: "self-replace",
                 underService: true,
                 target: "x86_64-unknown-linux-musl",
-                guardVersion: 1,
+                guardVersion: 2,
                 ...changed,
               },
       },
@@ -278,7 +278,7 @@ it("omits the update badge when the cached release lacks an artifact for the hos
       method: "self-replace",
       underService: true,
       target: "x86_64-unknown-linux-musl",
-      guardVersion: 1,
+      guardVersion: 2,
     },
   };
   db.sandboxHost.findMany.mockResolvedValue([hostRow] as never);

@@ -74,6 +74,11 @@ impl Paths {
     pub fn fenced(&self) -> PathBuf {
         self.state_dir().join("fenced.json")
     }
+    /// Durable marker persisted whenever a conntrack cleanup obligation is owed
+    /// (survives crashes between in-place repair and confirmed zero readback).
+    pub fn cleanup_pending(&self) -> PathBuf {
+        self.state_dir().join("cleanup-pending")
+    }
     pub fn root_source(&self) -> PathBuf {
         self.state_dir().join("sources/root.json")
     }

@@ -23,9 +23,10 @@ use sandbox_protocol::SandboxErrorCode;
 use crate::EgressRefusal;
 use crate::RuntimeError;
 
-/// The minimum guard protocol/ruleset version this runtime accepts. An older
-/// guard reports `guard_outdated` ("run `sudo wssp host guard install --daemon-user <user>`").
-pub const MIN_GUARD_VERSION: u32 = 1;
+/// The minimum guard protocol/ruleset version this runtime accepts (v2 owns
+/// per-sandbox `netdev` anti-spoofing). An older guard reports `guard_outdated`
+/// ("run `sudo wssp host guard install --daemon-user <user>`").
+pub const MIN_GUARD_VERSION: u32 = 2;
 
 /// Provenance state of one guard policy source (§2.0.4). Only `valid` and
 /// `not_configured` are healthy; `invalid`, `missing` and `unknown` keep the

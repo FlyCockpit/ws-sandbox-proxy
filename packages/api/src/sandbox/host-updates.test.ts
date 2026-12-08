@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import type { Prisma, SandboxHost } from "@wssp/db";
-import { helloUpdateSchema } from "@wssp/sandbox-contracts";
+import { helloUpdateSchema, RELEASE_GUARD_VERSION } from "@wssp/sandbox-contracts";
 import { beforeEach, expect, it, vi } from "vitest";
 import { mockDeep } from "vitest-mock-extended";
 
@@ -34,7 +34,7 @@ const ad = helloUpdateSchema.parse({
   target: "x86_64-unknown-linux-musl",
   disabled: false,
   disabledReason: null,
-  guardVersion: 1,
+  guardVersion: RELEASE_GUARD_VERSION,
   pendingAction: null,
 });
 const release = {
@@ -108,7 +108,7 @@ it("claims before offering and rechecks the committed host and session", async (
     expect.objectContaining({
       type: "host.update.offer",
       updateId: result.updateId,
-      requiredGuardVersion: 1,
+      requiredGuardVersion: RELEASE_GUARD_VERSION,
     }),
   );
   expect(db.sandboxHostUpdate.create.mock.invocationCallOrder[0]).toBeLessThan(

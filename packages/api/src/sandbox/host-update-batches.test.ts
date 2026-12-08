@@ -219,7 +219,7 @@ it("Update all snapshots only eligible owned hosts with the canary first and cre
     target: "x86_64-unknown-linux-musl",
     disabled: false,
     disabledReason: null,
-    guardVersion: 1,
+    guardVersion: 2,
     pendingAction: null,
   };
   const row = (id: string, liveCount: number) =>
@@ -335,7 +335,7 @@ it("resumes an offline host without changing the frozen release and clears the o
     target: "x86_64-unknown-linux-musl",
     disabled: false,
     disabledReason: null,
-    guardVersion: 1,
+    guardVersion: 2,
     pendingAction: null,
   };
   port.release.mockResolvedValue({ ...release, artifacts: { [ad.target]: "a".repeat(64) } });
@@ -452,7 +452,7 @@ const readyHost = (now: Date) =>
       target: "x86_64-unknown-linux-musl",
       disabled: false,
       disabledReason: null,
-      guardVersion: 1,
+      guardVersion: 2,
       pendingAction: null,
     },
   });
@@ -470,7 +470,7 @@ function readyBatchHost(now: Date) {
       target: "x86_64-unknown-linux-musl",
       disabled: false,
       disabledReason: null,
-      guardVersion: 1,
+      guardVersion: 2,
       pendingAction: null,
     },
   });
@@ -673,7 +673,7 @@ it.each(["opted_out", "disabled", "unsupported_method", "not_under_service"])(
         target: "x86_64-unknown-linux-musl",
         disabled: false,
         disabledReason: null,
-        guardVersion: 1,
+        guardVersion: 2,
         ...changed,
       },
     });

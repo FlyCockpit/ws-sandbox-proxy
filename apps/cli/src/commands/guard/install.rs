@@ -389,8 +389,139 @@ fn has_host_firewall_reason(status: &GuardStatus) -> bool {
     })
 }
 
+/// Refuse upgrading the root guard from v1 to v2 while legacy v1 sandboxes are
+/// actively running with Incus-owned `netdev incus` / `bridge incus` anti-spoof
+/// chains on `wsn-*` tap ports. Upgrading while those chains exist would
+/// immediately quarantine the host and fence the running VMs; stopped v1 VMs
+/// migrate their NIC to v2 automatically on next start/reconnect.
+fn check_no_active_v1_sandboxes() -> Result<()> {
+    let links = tools::json(
+        "ip",
+        &["-j", "-d", "link", "show"],
+        sandbox_runtime::guard::CHILD_TIMEOUT,
+    )
+    .context("cannot inspect network links before guard upgrade")?;
+    let ruleset = tools::json(
+        "nft",
+        &["-j", "list", "ruleset"],
+        sandbox_runtime::guard::CHILD_TIMEOUT,
+    )
+    .context("cannot inspect nftables ruleset before guard upgrade")?;
+    let active_taps: std::collections::BTreeSet<String> =
+        sandbox_runtime::guard::path::sandbox_links(&links)
+            .map_err(anyhow::Error::msg)
+            .context("cannot parse sandbox links before guard upgrade")?
+            .into_iter()
+            .filter(|l| !l.bridge && l.up)
+            .map(|l| l.name)
+            .collect();
+    let Some(items) = ruleset["nftables"].as_array() else {
+        bail!("cannot inspect nftables ruleset before guard upgrade: missing `nftables` array");
+    };
+    let mut has_legacy_incus_anti_spoof = false;
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            bail!("cannot inspect nftables ruleset before guard upgrade: malformed listing item");
+        };
+        if obj.len() != 1 {
+            bail!("cannot inspect nftables ruleset before guard upgrade: multi-key listing item");
+        }
+        let (kind, body) = obj.iter().next().unwrap();
+        if !body.is_object() {
+            bail!("cannot inspect nftables ruleset before guard upgrade: non-object `{kind}`");
+        }
+        if kind == "metainfo" {
+            continue;
+        }
+        if kind == "chain" {
+            let valid = body
+                .get("family")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+                && body
+                    .get("table")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
+                && body
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some();
+            if !valid {
+                bail!(
+                    "cannot inspect nftables ruleset before guard upgrade: malformed `chain` item"
+                );
+            }
+        }
+        if kind == "rule" {
+            let valid = body
+                .get("family")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+                && body
+                    .get("table")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
+                && body
+                    .get("chain")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
+                && body
+                    .get("expr")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some();
+            if !valid {
+                bail!(
+                    "cannot inspect nftables ruleset before guard upgrade: malformed `rule` item"
+                );
+            }
+        }
+        if active_taps.is_empty() {
+            continue;
+        }
+        if kind == "chain"
+            && body.get("family").and_then(serde_json::Value::as_str) == Some("netdev")
+            && body.get("table").and_then(serde_json::Value::as_str) == Some("incus")
+        {
+            has_legacy_incus_anti_spoof = true;
+        }
+        if kind == "rule"
+            && body.get("family").and_then(serde_json::Value::as_str) == Some("bridge")
+            && body.get("table").and_then(serde_json::Value::as_str) == Some("incus")
+        {
+            let expr = body["expr"].as_array().expect("validated above");
+            if expr.iter().any(|stmt| {
+                stmt.pointer("/match/left/meta/key")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("iifname")
+                    && stmt
+                        .pointer("/match/right")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|port| active_taps.contains(port))
+            }) {
+                has_legacy_incus_anti_spoof = true;
+            }
+        }
+    }
+    if active_taps.is_empty() {
+        return Ok(());
+    }
+    if has_legacy_incus_anti_spoof {
+        bail!(
+            "cannot upgrade wssp-guard to v2 while legacy v1 sandboxes are running \
+             ({} active sandbox tap(s) still carry Incus `netdev`/`bridge` anti-spoof chains, \
+             which v2 rejects fail-closed). Drain or stop running sandboxes first \
+             (`wssp host drain`), upgrade the host `wssp` binary and re-run \
+             `sudo wssp host guard install --daemon-user <user>`. Stopped sandboxes \
+             migrate their NICs to v2 automatically on next start.",
+            active_taps.len()
+        );
+    }
+    Ok(())
+}
+
 fn install_live(args: &InstallArgs, source_binary: PathBuf) -> Result<()> {
     require_root("install")?;
+    check_no_active_v1_sandboxes()?;
     survive_hangup();
     let paths = Paths::system();
     let unit = sandbox_runtime::guard::UNIT_NAME;
@@ -595,6 +726,7 @@ fn stop_service(paths: &Paths) -> Result<()> {
 }
 
 /// `live_bridges` has no element in an `nft -j list set` listing.
+#[cfg(test)]
 pub fn live_bridges_empty(listing: &serde_json::Value) -> Result<bool> {
     let set = listing["nftables"]
         .as_array()
@@ -612,40 +744,245 @@ pub fn live_bridges_empty(listing: &serde_json::Value) -> Result<bool> {
     })
 }
 
-/// With the service stopped nothing renews the dead-man; cut forwarding
-/// now instead of after its 30 s timeout, and read the set back.
+/// Best-effort link fence when uninstall cannot verify nftables containment:
+/// takes every UP `wsn-*` bridge and port administratively down so traffic
+/// cannot continue while the guard service is disabled.
+fn fence_sandbox_links_on_uninstall() {
+    let Ok(links) = tools::json(
+        "ip",
+        &["-j", "-d", "link", "show"],
+        sandbox_runtime::guard::CHILD_TIMEOUT,
+    ) else {
+        return;
+    };
+    let Ok(targets) = sandbox_runtime::guard::path::sandbox_links(&links) else {
+        return;
+    };
+    for link in targets.iter().filter(|l| l.up) {
+        let _ = tools::run(
+            "ip",
+            &["link", "set", "dev", &link.name, "down"],
+            None,
+            sandbox_runtime::guard::CHILD_TIMEOUT,
+        );
+    }
+}
+
+/// With the service stopped nothing renews the dead-man; establish and verify
+/// an L2 cut (`bridge wssp_guard` and `netdev wssp_guard`) FIRST regardless of
+/// `inet wssp_guard` state, then quarantine and verify `inet wssp_guard`
+/// (stripping any foreign rules). Attempt every containment layer even if one
+/// fails; if any present table cannot be verified, fence sandbox links down
+/// and return an error so files are not removed.
 fn quarantine_table() -> Result<TableState> {
     let table = sandbox_runtime::guard::TABLE;
-    let present = tools::run(
+    let mut any_present = false;
+    let mut errors: Vec<String> = Vec::new();
+
+    // 1. Cut L2 on `bridge wssp_guard` first (independent of `inet wssp_guard`).
+    match tools::run(
+        "nft",
+        &["list", "table", "bridge", table],
+        None,
+        sandbox_runtime::guard::CHILD_TIMEOUT,
+    ) {
+        Ok(out) if out.success => {
+            any_present = true;
+            let cut = tools::run(
+                "nft",
+                &[
+                    "flush",
+                    "set",
+                    "bridge",
+                    table,
+                    sandbox_runtime::guard::anti_spoof::BRIDGE_ADMITTED_SET,
+                ],
+                None,
+                sandbox_runtime::guard::CHILD_TIMEOUT,
+            )
+            .and_then(|r| {
+                if !r.success {
+                    bail!("flush failed: {}", r.stderr_line());
+                }
+                let listing = tools::json(
+                    "nft",
+                    &["-j", "list", "table", "bridge", table],
+                    sandbox_runtime::guard::CHILD_TIMEOUT,
+                )?;
+                sandbox_runtime::guard::anti_spoof::verify_bridge_gate_empty(&listing)
+                    .map_err(anyhow::Error::msg)
+            })
+            .or_else(|_| {
+                let fresh = sandbox_runtime::guard::anti_spoof::compile_bridge_gate(&[])
+                    .map_err(anyhow::Error::msg)?;
+                let apply = tools::run(
+                    "nft",
+                    &["-f", "-"],
+                    Some(fresh.as_bytes()),
+                    sandbox_runtime::guard::CHILD_TIMEOUT,
+                )?;
+                if !apply.success {
+                    bail!("recreate failed: {}", apply.stderr_line());
+                }
+                let listing = tools::json(
+                    "nft",
+                    &["-j", "list", "table", "bridge", table],
+                    sandbox_runtime::guard::CHILD_TIMEOUT,
+                )?;
+                sandbox_runtime::guard::anti_spoof::verify_bridge_gate_empty(&listing)
+                    .map_err(anyhow::Error::msg)
+            });
+            if let Err(err) = cut {
+                errors.push(format!("`bridge {table}` quarantine unverified: {err:#}"));
+            }
+        }
+        Ok(out) if out.stderr_line().contains("No such file or directory") => {}
+        Ok(out) => errors.push(format!(
+            "cannot list `bridge {table}`: {}",
+            out.stderr_line()
+        )),
+        Err(err) => errors.push(format!("cannot list `bridge {table}`: {err:#}")),
+    }
+
+    // 2. Flush every `netdev wssp_guard` chain and verify policy-drop + zero rules.
+    match tools::run(
+        "nft",
+        &["-j", "list", "table", "netdev", table],
+        None,
+        sandbox_runtime::guard::CHILD_TIMEOUT,
+    ) {
+        Ok(out) if out.success => {
+            any_present = true;
+            let cut = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+                .context("malformed netdev JSON")
+                .and_then(|listing| {
+                    let mut flush_script = String::new();
+                    if let Some(items) = listing["nftables"].as_array() {
+                        for item in items {
+                            if let Some(name) = item
+                                .pointer("/chain/name")
+                                .and_then(serde_json::Value::as_str)
+                                && sandbox_runtime::guard::valid_ifname(
+                                    name.strip_prefix("ingress_").unwrap_or(""),
+                                )
+                            {
+                                flush_script
+                                    .push_str(&format!("flush chain netdev {table} {name}\n"));
+                            }
+                        }
+                    }
+                    if !flush_script.is_empty() {
+                        let flushed = tools::run(
+                            "nft",
+                            &["-f", "-"],
+                            Some(flush_script.as_bytes()),
+                            sandbox_runtime::guard::CHILD_TIMEOUT,
+                        )?;
+                        if !flushed.success {
+                            bail!("flush failed: {}", flushed.stderr_line());
+                        }
+                    }
+                    let verify_listing = tools::json(
+                        "nft",
+                        &["-j", "list", "table", "netdev", table],
+                        sandbox_runtime::guard::CHILD_TIMEOUT,
+                    )?;
+                    sandbox_runtime::guard::anti_spoof::verify_netdev_all_drop_empty(
+                        &verify_listing,
+                    )
+                    .map_err(anyhow::Error::msg)
+                });
+            if let Err(err) = cut {
+                errors.push(format!("`netdev {table}` quarantine unverified: {err:#}"));
+            }
+        }
+        Ok(out) if out.stderr_line().contains("No such file or directory") => {}
+        Ok(out) => errors.push(format!(
+            "cannot list `netdev {table}`: {}",
+            out.stderr_line()
+        )),
+        Err(err) => errors.push(format!("cannot list `netdev {table}`: {err:#}")),
+    }
+
+    // 3. Quarantine `inet wssp_guard` (flush `live_bridges` + strip foreign rules;
+    //    if structurally corrupted, replace with a fresh quarantined table).
+    match tools::run(
         "nft",
         &["list", "table", "inet", table],
         None,
         sandbox_runtime::guard::CHILD_TIMEOUT,
-    )?;
-    if !present.success {
-        if present.stderr_line().contains("No such file or directory") {
-            return Ok(TableState::Absent);
+    ) {
+        Ok(out) if out.success => {
+            any_present = true;
+            let repair_script = sandbox_runtime::guard::ruleset::compile_quarantined_chain_repair();
+            let cut = tools::run(
+                "nft",
+                &["-f", "-"],
+                Some(repair_script.as_bytes()),
+                sandbox_runtime::guard::CHILD_TIMEOUT,
+            )
+            .and_then(|r| {
+                if !r.success {
+                    bail!("repair failed: {}", r.stderr_line());
+                }
+                let listing = tools::json(
+                    "nft",
+                    &["-j", "list", "table", "inet", table],
+                    sandbox_runtime::guard::CHILD_TIMEOUT,
+                )?;
+                sandbox_runtime::guard::ruleset::verify_quarantined_inet_chains(&listing)
+                    .map_err(anyhow::Error::msg)
+            })
+            .or_else(|_| {
+                let fallback_inputs = sandbox_runtime::guard::ruleset::GuardInputs {
+                    protected4: sandbox_runtime::guard::net::protected4()
+                        .map_err(anyhow::Error::msg)?
+                        .to_vec(),
+                    ..sandbox_runtime::guard::ruleset::GuardInputs::default()
+                };
+                let fallback = sandbox_runtime::guard::ruleset::compile(
+                    &fallback_inputs,
+                    sandbox_runtime::guard::LIVE_TIMEOUT.as_secs(),
+                )
+                .map_err(anyhow::Error::msg)?;
+                let apply = tools::run(
+                    "nft",
+                    &["-f", "-"],
+                    Some(fallback.as_bytes()),
+                    sandbox_runtime::guard::CHILD_TIMEOUT,
+                )?;
+                if !apply.success {
+                    bail!("recreate failed: {}", apply.stderr_line());
+                }
+                let listing = tools::json(
+                    "nft",
+                    &["-j", "list", "table", "inet", table],
+                    sandbox_runtime::guard::CHILD_TIMEOUT,
+                )?;
+                sandbox_runtime::guard::ruleset::verify_quarantined_inet_chains(&listing)
+                    .map_err(anyhow::Error::msg)
+            });
+            if let Err(err) = cut {
+                errors.push(format!("`inet {table}` quarantine unverified: {err:#}"));
+            }
         }
-        bail!("cannot list `inet {table}`: {}", present.stderr_line());
+        Ok(out) if out.stderr_line().contains("No such file or directory") => {}
+        Ok(out) => errors.push(format!("cannot list `inet {table}`: {}", out.stderr_line())),
+        Err(err) => errors.push(format!("cannot list `inet {table}`: {err:#}")),
     }
-    let flush = tools::run(
-        "nft",
-        &["flush", "set", "inet", table, "live_bridges"],
-        None,
-        sandbox_runtime::guard::CHILD_TIMEOUT,
-    )?;
-    if !flush.success {
-        bail!("cannot flush `live_bridges`: {}", flush.stderr_line());
+
+    if !errors.is_empty() {
+        fence_sandbox_links_on_uninstall();
+        bail!(
+            "uninstall quarantine verification failed (sandbox links fenced down): {}",
+            errors.join("; ")
+        );
     }
-    let listing = tools::json(
-        "nft",
-        &["-j", "list", "set", "inet", table, "live_bridges"],
-        sandbox_runtime::guard::CHILD_TIMEOUT,
-    )?;
-    if !live_bridges_empty(&listing)? {
-        bail!("`live_bridges` still has elements after the flush");
+    if any_present {
+        Ok(TableState::Quarantined)
+    } else {
+        Ok(TableState::Absent)
     }
-    Ok(TableState::Quarantined)
 }
 
 pub fn run_uninstall(args: &UninstallArgs) -> Result<()> {
@@ -676,10 +1013,11 @@ pub fn run_uninstall(args: &UninstallArgs) -> Result<()> {
     }
     output::line(match table {
         TableState::Quarantined => {
-            "stopped the guard and quarantined the `inet wssp_guard` table (verified): sandbox \
-             forwarding on this node is cut now and this node takes no new sandboxes. Kept \
-             /etc/wssp/egress-blocklist and /var/lib/wssp-guard. Once no sandboxes run here, remove \
-             the table with: sudo nft delete table inet wssp_guard"
+            "stopped the guard and quarantined `inet wssp_guard`, `bridge wssp_guard` and \
+             `netdev wssp_guard` (verified, foreign rules stripped): sandbox traffic on this node \
+             is cut now and this node takes no new sandboxes. Kept /etc/wssp/egress-blocklist and \
+             /var/lib/wssp-guard. Once no sandboxes run here, remove the tables with: \
+             sudo nft delete table inet wssp_guard && sudo nft delete table bridge wssp_guard && sudo nft delete table netdev wssp_guard"
         }
         TableState::Absent => {
             "stopped the guard; no `inet wssp_guard` table was loaded, so nothing on this node \

@@ -40,11 +40,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use sandbox_runtime::guard::anti_spoof::{
+    AntiSpoofPort, compile_bridge_gate, compile_bridge_gate_set_refresh, compile_netdev,
+    compile_netdev_in_place_update, sandbox_guest_ipv4, verify_bridge_gate_readback,
+    verify_netdev_readback,
+};
 use sandbox_runtime::guard::ceiling::EgressCeiling;
 use sandbox_runtime::guard::net::Ipv4Net;
 use sandbox_runtime::guard::net::protected4;
 use sandbox_runtime::guard::path::{
-    ExcludedBridge, HOST_FIREWALL_REASON, PathInputs, PathReport, SandboxLink, sandbox_links,
+    ExcludedBridge, FOREIGN_INCUS_REASON, HOST_FIREWALL_REASON, PathInputs, PathReport,
+    SandboxLink, sandbox_links,
 };
 use sandbox_runtime::guard::probe::{
     GuardGateway, GuardSourceState, GuardSourceStatus, GuardSources, GuardStatus,
@@ -52,7 +58,10 @@ use sandbox_runtime::guard::probe::{
 use sandbox_runtime::guard::protocol::{
     ErrorCode, Handler, PolicyAnswer, Reply, Request, ServerConfig, SourcePolicy,
 };
-use sandbox_runtime::guard::ruleset::{GatewayPair, GuardInputs, compile, verify_readback};
+use sandbox_runtime::guard::ruleset::{
+    GatewayPair, GuardInputs, ReadbackState, classify_readback, compile, compile_in_place_repair,
+    compile_set_refresh,
+};
 use sandbox_runtime::guard::sources::{self, PolicyContent, Source, deny4, domain_union_fits};
 use sandbox_runtime::guard::status::{new_instance_id, source_reason, source_status};
 use sandbox_runtime::guard::{
@@ -293,6 +302,7 @@ fn classify(
         uplinks: routes.uplinks,
         gateways: report.bridges.clone(),
         live_bridges: report.bridges.iter().map(|p| p.bridge.clone()).collect(),
+        anti_spoof: report.anti_spoof.clone(),
     }
     .canonical();
     Ok(if report.findings.is_empty() {
@@ -303,14 +313,33 @@ fn classify(
 }
 
 /// Host side effects of a resync. Behind a trait so the quarantine state
-/// machine (cleanup obligation, fence, restart) is unit-tested without root
-/// (`daemon_tests.rs`); [`SystemOps`] is the only production impl.
+/// machine (cleanup obligation, fence, restart, foreign-rule repair) is
+/// unit-tested without root (`daemon_tests.rs`); [`SystemOps`] is the only
+/// production impl.
 pub(super) trait Ops {
     fn snapshot(&self) -> Result<Snapshot>;
-    /// Replace the whole table in one `nft -f -` transaction.
+    /// Replace the whole `inet wssp_guard` table in one `nft -f -` transaction.
     fn apply(&self, inputs: &GuardInputs, live_timeout_secs: u64) -> Result<()>;
-    /// Semantic readback of the installed table against `inputs`.
-    fn readback(&self, inputs: &GuardInputs) -> Result<()>;
+    /// Refresh `inet wssp_guard` sets in-place without emitting `NEW_TABLE`/`NEW_CHAIN`.
+    fn apply_sets(&self, inputs: &GuardInputs, live_timeout_secs: u64) -> Result<()>;
+    /// Flush and repopulate `inet wssp_guard` chains and sets in-place without
+    /// emitting `NEW_TABLE`/`NEW_CHAIN`.
+    fn apply_in_place_repair(&self, inputs: &GuardInputs, live_timeout_secs: u64) -> Result<()>;
+    /// Semantic readback classification of the installed `inet wssp_guard` table.
+    fn readback(&self, inputs: &GuardInputs) -> Result<ReadbackState>;
+    /// Replace `table netdev wssp_guard` (per-tap anti-spoof) in one `nft -f -` transaction.
+    fn apply_netdev(&self, ports: &[AntiSpoofPort]) -> Result<()>;
+    /// Update `table netdev wssp_guard` rules in-place (when port chains are unchanged)
+    /// without emitting `NEW_TABLE`/`NEW_CHAIN`.
+    fn apply_netdev_in_place(&self, ports: &[AntiSpoofPort]) -> Result<()>;
+    /// Semantic readback of `table netdev wssp_guard`.
+    fn readback_netdev(&self, ports: &[AntiSpoofPort]) -> Result<()>;
+    /// Replace `table bridge wssp_guard` (L2 unadmitted-port gate) in one transaction.
+    fn apply_bridge_gate(&self, ports: &[AntiSpoofPort]) -> Result<()>;
+    /// Refresh `bridge wssp_guard` `@admitted_ifindexes` in-place without `NEW_TABLE`/`NEW_CHAIN`.
+    fn apply_bridge_gate_sets(&self, ports: &[AntiSpoofPort]) -> Result<()>;
+    /// Semantic readback of `table bridge wssp_guard`.
+    fn readback_bridge_gate(&self, ports: &[AntiSpoofPort]) -> Result<()>;
     /// The conntrack cleanup capability is present and works (ctnetlink).
     fn conntrack_probe(&self) -> Result<()>;
     /// Delete every conntrack entry whose original source is in `subnets`.
@@ -332,6 +361,14 @@ pub(super) trait Ops {
 
 pub(super) struct SystemOps;
 
+fn apply_nft_script(text: &str) -> Result<()> {
+    let output = tools::run("nft", &["-f", "-"], Some(text.as_bytes()), CHILD_TIMEOUT)?;
+    if !output.success {
+        bail!("`nft -f -` failed: {}", output.stderr_line());
+    }
+    Ok(())
+}
+
 impl Ops for SystemOps {
     fn snapshot(&self) -> Result<Snapshot> {
         read_snapshot()
@@ -339,20 +376,122 @@ impl Ops for SystemOps {
 
     fn apply(&self, inputs: &GuardInputs, live_timeout_secs: u64) -> Result<()> {
         let text = compile(inputs, live_timeout_secs).map_err(anyhow::Error::msg)?;
-        let output = tools::run("nft", &["-f", "-"], Some(text.as_bytes()), CHILD_TIMEOUT)?;
-        if !output.success {
-            bail!("`nft -f -` failed: {}", output.stderr_line());
-        }
-        Ok(())
+        apply_nft_script(&text)
     }
 
-    fn readback(&self, inputs: &GuardInputs) -> Result<()> {
-        let listing = tools::json(
+    fn apply_sets(&self, inputs: &GuardInputs, live_timeout_secs: u64) -> Result<()> {
+        let text = compile_set_refresh(inputs, live_timeout_secs).map_err(anyhow::Error::msg)?;
+        apply_nft_script(&text)
+    }
+
+    fn apply_in_place_repair(&self, inputs: &GuardInputs, live_timeout_secs: u64) -> Result<()> {
+        let text =
+            compile_in_place_repair(inputs, live_timeout_secs).map_err(anyhow::Error::msg)?;
+        apply_nft_script(&text)
+    }
+
+    fn readback(&self, inputs: &GuardInputs) -> Result<ReadbackState> {
+        let output = tools::run(
             "nft",
             &["-j", "list", "table", "inet", TABLE],
+            None,
             CHILD_TIMEOUT,
         )?;
-        verify_readback(inputs, &listing).map_err(anyhow::Error::msg)
+        if !output.success {
+            let err = output.stderr_line();
+            if err.contains("No such file or directory") {
+                return Ok(ReadbackState::StructuralDrift("guard table missing".into()));
+            }
+            bail!("`nft -j list table inet {TABLE}` failed: {err}");
+        }
+        let listing: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .with_context(|| format!("`nft -j list table inet {TABLE}` printed malformed JSON"))?;
+        Ok(classify_readback(inputs, &listing))
+    }
+
+    fn apply_netdev(&self, ports: &[AntiSpoofPort]) -> Result<()> {
+        let text = compile_netdev(ports).map_err(anyhow::Error::msg)?;
+        apply_nft_script(&text)
+    }
+
+    fn apply_netdev_in_place(&self, ports: &[AntiSpoofPort]) -> Result<()> {
+        let text = compile_netdev_in_place_update(ports).map_err(anyhow::Error::msg)?;
+        apply_nft_script(&text)
+    }
+
+    fn readback_netdev(&self, ports: &[AntiSpoofPort]) -> Result<()> {
+        let output = tools::run(
+            "nft",
+            &["-j", "list", "table", "netdev", TABLE],
+            None,
+            CHILD_TIMEOUT,
+        )?;
+        if !output.success {
+            bail!(
+                "`nft -j list table netdev {TABLE}` failed: {}",
+                output.stderr_line()
+            );
+        }
+        let listing: serde_json::Value =
+            serde_json::from_slice(&output.stdout).with_context(|| {
+                format!("`nft -j list table netdev {TABLE}` printed malformed JSON")
+            })?;
+        // nftables 1.0.9 omits `"dev"` in JSON listings for netdev chains; fall
+        // back to the text listing to verify exact device bindings there.
+        let needs_text = listing["nftables"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("chain")
+                    .is_some_and(|chain| chain.get("dev").is_none() && chain.get("devs").is_none())
+            })
+        });
+        let text_listing = if needs_text {
+            let text_out = tools::run(
+                "nft",
+                &["list", "table", "netdev", TABLE],
+                None,
+                CHILD_TIMEOUT,
+            )?;
+            if !text_out.success {
+                bail!(
+                    "`nft list table netdev {TABLE}` failed: {}",
+                    text_out.stderr_line()
+                );
+            }
+            Some(String::from_utf8_lossy(&text_out.stdout).into_owned())
+        } else {
+            None
+        };
+        verify_netdev_readback(ports, &listing, text_listing.as_deref()).map_err(anyhow::Error::msg)
+    }
+
+    fn apply_bridge_gate(&self, ports: &[AntiSpoofPort]) -> Result<()> {
+        let text = compile_bridge_gate(ports).map_err(anyhow::Error::msg)?;
+        apply_nft_script(&text)
+    }
+
+    fn apply_bridge_gate_sets(&self, ports: &[AntiSpoofPort]) -> Result<()> {
+        let text = compile_bridge_gate_set_refresh(ports).map_err(anyhow::Error::msg)?;
+        apply_nft_script(&text)
+    }
+
+    fn readback_bridge_gate(&self, ports: &[AntiSpoofPort]) -> Result<()> {
+        let output = tools::run(
+            "nft",
+            &["-j", "list", "table", "bridge", TABLE],
+            None,
+            CHILD_TIMEOUT,
+        )?;
+        if !output.success {
+            bail!(
+                "`nft -j list table bridge {TABLE}` failed: {}",
+                output.stderr_line()
+            );
+        }
+        let listing: serde_json::Value =
+            serde_json::from_slice(&output.stdout).with_context(|| {
+                format!("`nft -j list table bridge {TABLE}` printed malformed JSON")
+            })?;
+        verify_bridge_gate_readback(ports, &listing).map_err(anyhow::Error::msg)
     }
 
     fn conntrack_probe(&self) -> Result<()> {
@@ -368,10 +507,9 @@ impl Ops for SystemOps {
         Ok(())
     }
 
-    /// ctnetlink delete of every conntrack entry whose original source is a
-    /// sandbox subnet (§2.0.1): removes any (software or hardware)
-    /// flowtable entry for those flows; the quarantined guard then drops the
-    /// next packet before conntrack can confirm (or re-offload) it.
+    /// ctnetlink delete of every conntrack entry touching a sandbox subnet in
+    /// either direction (original source/destination subnet plus pinned `.2`
+    /// guest reply source/destination for NAT/DNAT flows).
     fn conntrack_delete(&self, subnets: &[Ipv4Net]) -> Result<()> {
         if subnets.is_empty() {
             return Ok(());
@@ -380,27 +518,25 @@ impl Ops for SystemOps {
             bail!(CONNTRACK_UNAVAILABLE);
         }
         for net in subnets {
-            let (address, mask) = source_filter(net);
-            let output = tools::run(
-                "conntrack",
-                &["-D", "-f", "ipv4", "-s", &address, "--mask-src", &mask],
-                None,
-                CHILD_TIMEOUT,
-            )?;
-            // Exit 1 is ambiguous (nothing matched, or an operational
-            // error): tolerated here, settled by `conntrack_remaining`.
-            if !output.success && output.code != Some(1) {
-                bail!(
-                    "conntrack delete for `{net}` failed: {}",
-                    output.stderr_line()
-                );
+            for args in conntrack_filter_args(net) {
+                let mut argv = vec!["-D", "-f", "ipv4"];
+                argv.extend(args.iter().map(String::as_str));
+                let output = tools::run("conntrack", &argv, None, CHILD_TIMEOUT)?;
+                // Exit 1 is ambiguous (nothing matched, or an operational
+                // error): tolerated here, settled by `conntrack_remaining`.
+                if !output.success && output.code != Some(1) {
+                    bail!(
+                        "conntrack delete for `{net}` failed: {}",
+                        output.stderr_line()
+                    );
+                }
             }
         }
         Ok(())
     }
 
-    /// `conntrack -L` with the same source filter: exits 0 on a successful
-    /// dump (also when it is empty) and prints one entry per line.
+    /// `conntrack -L` across the same bi-directional filters: exits 0 on a
+    /// successful dump (also when empty) and prints one entry per line.
     fn conntrack_remaining(&self, subnets: &[Ipv4Net]) -> Result<usize> {
         if subnets.is_empty() {
             return Ok(0);
@@ -410,23 +546,21 @@ impl Ops for SystemOps {
         }
         let mut remaining = 0;
         for net in subnets {
-            let (address, mask) = source_filter(net);
-            let output = tools::run(
-                "conntrack",
-                &["-L", "-f", "ipv4", "-s", &address, "--mask-src", &mask],
-                None,
-                CHILD_TIMEOUT,
-            )?;
-            if !output.success {
-                bail!(
-                    "conntrack readback for `{net}` failed: {}",
-                    output.stderr_line()
-                );
+            for args in conntrack_filter_args(net) {
+                let mut argv = vec!["-L", "-f", "ipv4"];
+                argv.extend(args.iter().map(String::as_str));
+                let output = tools::run("conntrack", &argv, None, CHILD_TIMEOUT)?;
+                if !output.success {
+                    bail!(
+                        "conntrack readback for `{net}` failed: {}",
+                        output.stderr_line()
+                    );
+                }
+                remaining += String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .count();
             }
-            remaining += String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .count();
         }
         Ok(remaining)
     }
@@ -458,6 +592,26 @@ impl Ops for SystemOps {
 }
 
 const CONNTRACK_UNAVAILABLE: &str = "conntrack_unavailable";
+const FOREIGN_RULE_WINDOW: Duration = Duration::from_secs(60);
+const FOREIGN_RULE_QUARANTINE_THRESHOLD: usize = 3;
+const MODIFIER_FRESHNESS: Duration = Duration::from_secs(15);
+const MAX_DEVICE_RACE_RETRIES: usize = 3;
+
+enum ApplyOutcome {
+    Verified,
+    /// Persistent foreign-rule tampering in `inet wssp_guard`: quarantine and
+    /// fence links instead of fighting the external process in a loop.
+    ForeignRulesQuarantine(String),
+    /// A sandbox tap disappeared or was replaced between snapshot and netdev
+    /// apply: take a fresh snapshot and retry cleanly without quarantining
+    /// unrelated surviving sandboxes.
+    RetryDeviceRace,
+}
+
+enum AdmitResult {
+    Done(Option<Vec<String>>, Option<PathReport>),
+    RetryDeviceRace,
+}
 
 /// `-s <address> --mask-src <mask>` for an original-source subnet filter.
 fn source_filter(net: &Ipv4Net) -> (String, String) {
@@ -467,6 +621,42 @@ fn source_filter(net: &Ipv4Net) -> (String, String) {
         u32::MAX << (32 - u32::from(net.prefix()))
     });
     (net.address().to_string(), mask.to_string())
+}
+
+/// Bi-directional conntrack filter arguments for one sandbox subnet: covers
+/// original-source, original-destination, and (for `/24` sandbox subnets) the
+/// pinned `.2` guest address in NAT reply tuples (`-r` reply-src, `-q` reply-dst).
+fn conntrack_filter_args(net: &Ipv4Net) -> Vec<Vec<String>> {
+    let (address, mask) = source_filter(net);
+    let mut filters = vec![
+        vec![
+            "-s".into(),
+            address.clone(),
+            "--mask-src".into(),
+            mask.clone(),
+        ],
+        vec!["-d".into(), address, "--mask-dst".into(), mask],
+    ];
+    if net.prefix() == 24 {
+        let guest_ip = sandbox_guest_ipv4(net.address()).to_string();
+        filters.push(vec!["-r".into(), guest_ip.clone()]);
+        filters.push(vec!["-q".into(), guest_ip]);
+    }
+    filters
+}
+
+fn same_port_identities(a: &[AntiSpoofPort], b: &[AntiSpoofPort]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.port == y.port && x.ifindex == y.ifindex)
+}
+
+fn is_device_not_found(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    text.contains("No such file or directory")
+        || text.contains("No such device")
+        || text.contains("device not found")
 }
 
 /// Why a pass cannot admit forwarding.
@@ -518,6 +708,92 @@ fn load_fence(path: &Path) -> Vec<SandboxLink> {
     }
 }
 
+const CLEANUP_PENDING_HEADER: &str = "# cleanup-pending-v2";
+
+enum CleanupMarkerState {
+    Absent,
+    Loaded(std::collections::BTreeSet<Ipv4Net>),
+    /// The marker failed to read with a non-NotFound error or contained
+    /// corrupt/unparseable scope: stay fail-closed and never clear or overwrite
+    /// until the persisted scope is recovered.
+    Unreadable,
+}
+
+fn load_cleanup_pending(path: &Path) -> CleanupMarkerState {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return CleanupMarkerState::Absent;
+        }
+        Err(err) => {
+            tracing::error!(
+                path = %path.display(),
+                error = %err,
+                "cannot read cleanup-pending record; refusing admission until recovered"
+            );
+            return CleanupMarkerState::Unreadable;
+        }
+    };
+    if bytes.trim_ascii() == b"1" {
+        // Legacy v1 marker without persisted subnet list: keep pending so
+        // current subnets are swept before admission.
+        return CleanupMarkerState::Loaded(std::collections::BTreeSet::new());
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        tracing::error!(
+            path = %path.display(),
+            "non-UTF-8 cleanup-pending record; refusing admission until recovered"
+        );
+        return CleanupMarkerState::Unreadable;
+    };
+    let mut lines = text.lines();
+    if lines.next() != Some(CLEANUP_PENDING_HEADER) {
+        tracing::error!(
+            path = %path.display(),
+            "invalid cleanup-pending record header; refusing admission until recovered"
+        );
+        return CleanupMarkerState::Unreadable;
+    }
+    let mut subnets = std::collections::BTreeSet::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(net) = Ipv4Net::parse_cidr(trimmed) else {
+            tracing::error!(
+                path = %path.display(),
+                entry = trimmed,
+                "unparseable subnet in cleanup-pending record; refusing admission until recovered"
+            );
+            return CleanupMarkerState::Unreadable;
+        };
+        subnets.insert(net);
+    }
+    CleanupMarkerState::Loaded(subnets)
+}
+
+fn format_cleanup_pending(subnets: &std::collections::BTreeSet<Ipv4Net>) -> String {
+    let mut out = String::from(CLEANUP_PENDING_HEADER);
+    out.push('\n');
+    for net in subnets {
+        out.push_str(&net.to_string());
+        out.push('\n');
+    }
+    out
+}
+
+fn subnets_from_inputs(inputs: &GuardInputs) -> Vec<Ipv4Net> {
+    inputs
+        .gateways
+        .iter()
+        .filter_map(|g| {
+            let [a, b, c, _] = g.gateway.octets();
+            Ipv4Net::new(std::net::Ipv4Addr::new(a, b, c, 0), 24)
+        })
+        .collect()
+}
+
 pub(super) struct Daemon {
     shared: Arc<Shared>,
     ops: Box<dyn Ops>,
@@ -525,6 +801,10 @@ pub(super) struct Daemon {
     boot_id: String,
     generation: u64,
     repairs: u64,
+    foreign_rule_repairs_total: u64,
+    foreign_rule_repairs: Vec<Instant>,
+    foreign_rule_quarantine: Option<(Instant, String)>,
+    last_nft_modifier: Arc<Mutex<Option<(String, Instant)>>>,
     root: Source,
     last_applied: Option<GuardInputs>,
     last_good_report: Option<PathReport>,
@@ -539,6 +819,16 @@ pub(super) struct Daemon {
     /// on every pass, cleared only by a confirmed delete under a verified
     /// quarantine table. Forwarding is never restored while it is owed.
     cleanup_pending: bool,
+    /// Union of all sandbox `/24` subnets that still owe confirmed conntrack
+    /// delete + readback (persisted durably in `cleanup-pending` so a bridge
+    /// disappearing before retry/restart cannot silently drop its flows).
+    cleanup_subnets: std::collections::BTreeSet<Ipv4Net>,
+    /// True when an existing `cleanup-pending` marker could not be read or
+    /// parsed: blocks cleanup confirmation and marker overwrite until recovered.
+    cleanup_scope_unreadable: bool,
+    /// Last observed sandbox `/24` subnets from snapshots/addresses, so a
+    /// quarantine triggered while `addresses()` fails still persists scope.
+    last_known_subnets: std::collections::BTreeSet<Ipv4Net>,
     cleanup_error: Option<&'static str>,
     /// Sandbox links this guard took administratively down (persisted in
     /// `fenced.json` BEFORE they go down). Brought back up only after a
@@ -560,10 +850,20 @@ impl Daemon {
         // left exactly as the previous instance installed it.
         let _ = std::fs::remove_file(shared.paths.state_dir().join("applied.json"));
         let fenced = load_fence(&shared.paths.fenced());
+        let (marker_present, cleanup_subnets, cleanup_scope_unreadable) =
+            match load_cleanup_pending(&shared.paths.cleanup_pending()) {
+                CleanupMarkerState::Absent => (false, std::collections::BTreeSet::new(), false),
+                CleanupMarkerState::Loaded(subnets) => (true, subnets, false),
+                CleanupMarkerState::Unreadable => (true, std::collections::BTreeSet::new(), true),
+            };
+        let cleanup_pending = !fenced.is_empty() || marker_present;
         Self {
-            // A previous instance fenced links: it was in a quarantine whose
-            // cleanup may not have been confirmed.
-            cleanup_pending: !fenced.is_empty(),
+            // A previous instance fenced links or left a durable cleanup
+            // marker: conntrack cleanup must be confirmed before admission.
+            cleanup_pending,
+            cleanup_subnets,
+            cleanup_scope_unreadable,
+            last_known_subnets: std::collections::BTreeSet::new(),
             fenced,
             shared,
             ops,
@@ -571,6 +871,10 @@ impl Daemon {
             boot_id,
             generation: 0,
             repairs: 0,
+            foreign_rule_repairs_total: 0,
+            foreign_rule_repairs: Vec::new(),
+            foreign_rule_quarantine: None,
+            last_nft_modifier: Arc::new(Mutex::new(None)),
             root,
             last_applied: None,
             last_good_report: None,
@@ -607,6 +911,20 @@ impl Daemon {
         }
     }
 
+    fn recent_nft_modifier(&self) -> Option<String> {
+        let guard = lock(&self.last_nft_modifier);
+        guard.as_ref().and_then(|(proc_name, at)| {
+            (at.elapsed() <= MODIFIER_FRESHNESS).then(|| proc_name.clone())
+        })
+    }
+
+    fn foreign_rule_reason(process: Option<&str>) -> String {
+        match process {
+            Some(name) if !name.is_empty() => format!("foreign_rules_in_guard_table:{name}"),
+            _ => "foreign_rules_in_guard_table".to_string(),
+        }
+    }
+
     /// Classify the CURRENT node. `Ok` only when forwarding may be admitted.
     /// The packet path is classified first, so every later refusal knows
     /// whether the quarantine table alone can cut running traffic.
@@ -628,6 +946,7 @@ impl Daemon {
                 return Err(Box::new(Refusal::unknown_path("classification_failed")));
             }
             Ok(Classified::UnsupportedPath(inputs, path)) => {
+                self.last_known_subnets = path.sandbox_subnets.iter().copied().collect();
                 return Err(Box::new(Refusal {
                     reason: format!("unsupported_packet_path:{}", path.findings.join(",")),
                     base: Some(inputs),
@@ -635,8 +954,32 @@ impl Daemon {
                     path_established: false,
                 }));
             }
-            Ok(Classified::Healthy(inputs, path, node4)) => (inputs, path, node4),
+            Ok(Classified::Healthy(inputs, path, node4)) => {
+                self.last_known_subnets = path.sandbox_subnets.iter().copied().collect();
+                (inputs, path, node4)
+            }
         };
+        if !path.foreign_incus_chains.is_empty() {
+            return Err(Box::new(Refusal {
+                reason: format!(
+                    "{FOREIGN_INCUS_REASON}:{}",
+                    path.foreign_incus_chains.join(",")
+                ),
+                base: Some(inputs),
+                report: Some(path),
+                path_established: false,
+            }));
+        }
+        if let Some((until, reason)) = self.foreign_rule_quarantine.clone()
+            && Instant::now() < until
+        {
+            return Err(Box::new(Refusal {
+                reason,
+                base: Some(inputs),
+                report: Some(path),
+                path_established: false,
+            }));
+        }
         let refuse = |reason: String, inputs: GuardInputs, path: PathReport| {
             Box::new(Refusal {
                 reason,
@@ -669,11 +1012,31 @@ impl Daemon {
         base: Option<GuardInputs>,
         path_established: bool,
     ) -> Vec<String> {
+        let mut marker_failed = false;
+        let mut scope_subnets: Vec<Ipv4Net> = self.last_known_subnets.iter().copied().collect();
+        if let Some(base_inputs) = base.as_ref() {
+            scope_subnets.extend(subnets_from_inputs(base_inputs));
+        }
+        if let Some(applied_inputs) = self.last_applied.as_ref() {
+            scope_subnets.extend(subnets_from_inputs(applied_inputs));
+        }
         if self.quarantine_reason.as_deref() != Some(reason.as_str()) {
             tracing::error!(%reason, "guard quarantine: sandbox forwarding cut");
-            // Every quarantine entry owes a cleanup: an established or
-            // offloaded flow must not outlive the cut.
-            self.cleanup_pending = true;
+            // Every quarantine entry owes a crash-durable cleanup covering the
+            // affected subnets: an established or offloaded flow must not
+            // outlive the cut even if its bridge disappears before retry.
+            if let Err(err) = self.set_cleanup_pending(true, &scope_subnets) {
+                tracing::error!(error = %err, "cannot persist cleanup-pending marker");
+                marker_failed = true;
+            }
+        } else if self.cleanup_pending
+            && scope_subnets
+                .iter()
+                .any(|net| !self.cleanup_subnets.contains(net))
+            && let Err(err) = self.set_cleanup_pending(true, &scope_subnets)
+        {
+            tracing::error!(error = %err, "cannot expand cleanup-pending marker");
+            marker_failed = true;
         }
         let deployment = lock(&self.shared.deployment).clone();
         let mut inputs = base
@@ -685,36 +1048,147 @@ impl Daemon {
         inputs.deny4 = deny4(&self.root, &deployment);
         let quarantined = inputs.quarantined().canonical();
         let mut reasons = vec![reason.clone()];
+        if marker_failed {
+            reasons.push("cleanup_marker_failed".into());
+        }
         // The fence is independent of the table and of conntrack: no XDP or
         // tc redirect, and no surviving (offloaded) flow, crosses a link
-        // that is administratively down. With the path unknown it goes up
-        // FIRST, before the table and the cleanup: a bypass must not keep
-        // recreating entries while the cleanup runs.
+        // that is administratively down. With the path unknown (or when the
+        // durable cleanup marker could not be persisted) it goes up FIRST.
         let mut fenced = false;
-        if !path_established {
+        if !path_established || marker_failed {
             self.fence(&mut reasons);
             fenced = true;
         }
-        // No dead-man to renew while quarantined: re-apply only when the
-        // quarantine table changed or is missing/altered (our own apply
-        // events must not re-trigger an apply). Either way it is verified.
-        let in_place = self.last_applied.as_ref() == Some(&quarantined)
-            && self.ops.readback(&quarantined).is_ok();
-        let table_ok = in_place
-            || {
-                let applied = self.ops.apply(&quarantined, LIVE_TIMEOUT.as_secs());
-                if applied.is_ok() {
-                    self.last_applied = Some(quarantined.clone());
+        // Cut L2 traffic on sandbox bridges FIRST via `bridge wssp_guard`
+        // (in-place set flush when intact -> zero `NEW_TABLE`/`NEW_CHAIN`).
+        let bridge_ok = self
+            .ops
+            .readback_bridge_gate(&quarantined.anti_spoof)
+            .is_ok()
+            || self
+                .ops
+                .apply_bridge_gate_sets(&quarantined.anti_spoof)
+                .and_then(|()| self.ops.readback_bridge_gate(&quarantined.anti_spoof))
+                .is_ok()
+            || self
+                .ops
+                .apply_bridge_gate(&quarantined.anti_spoof)
+                .and_then(|()| self.ops.readback_bridge_gate(&quarantined.anti_spoof))
+                .is_ok();
+        // No dead-man to renew while quarantined: repair in-place where
+        // possible so we never trigger NetBird's `NEW_TABLE`/`NEW_CHAIN`
+        // monitor, and verify `bridge`, `inet` and `netdev` tables.
+        let inet_ok = match self.ops.readback(&quarantined) {
+            Ok(ReadbackState::Exact) => true,
+            Ok(ReadbackState::SetsOnlyDrift(_)) => self
+                .ops
+                .apply_sets(&quarantined, LIVE_TIMEOUT.as_secs())
+                .and_then(|()| match self.ops.readback(&quarantined)? {
+                    ReadbackState::Exact => Ok(()),
+                    other => bail!("quarantine set refresh mismatch: {other:?}"),
+                })
+                .is_ok(),
+            Ok(ReadbackState::ForeignRules { .. }) => {
+                // Continuing interference during quarantine extends the
+                // quiet cooldown window so recovery never lifts prematurely.
+                let now = Instant::now();
+                self.foreign_rule_repairs
+                    .retain(|t| now.saturating_duration_since(*t) <= FOREIGN_RULE_WINDOW);
+                self.foreign_rule_repairs.push(now);
+                self.foreign_rule_repairs_total += 1;
+                if let Some((_, existing_reason)) = self.foreign_rule_quarantine.clone() {
+                    self.foreign_rule_quarantine =
+                        Some((now + FOREIGN_RULE_WINDOW, existing_reason));
+                } else if self.foreign_rule_repairs.len() >= FOREIGN_RULE_QUARANTINE_THRESHOLD {
+                    let process = self.recent_nft_modifier();
+                    let q_reason = Self::foreign_rule_reason(process.as_deref());
+                    self.foreign_rule_quarantine = Some((now + FOREIGN_RULE_WINDOW, q_reason));
                 }
-                match applied.and_then(|()| self.ops.readback(&quarantined)) {
-                    Ok(()) => true,
-                    Err(err) => {
-                        tracing::error!(error = %format!("{err:#}"), "quarantine apply or readback failed");
-                        reasons.push("quarantine_unverified".into());
+                self.ops
+                    .apply_in_place_repair(&quarantined, LIVE_TIMEOUT.as_secs())
+                    .and_then(|()| match self.ops.readback(&quarantined)? {
+                        ReadbackState::Exact => Ok(()),
+                        other => bail!("quarantine in-place repair mismatch: {other:?}"),
+                    })
+                    .is_ok()
+            }
+            Ok(ReadbackState::StructuralDrift(_)) | Err(_) => self
+                .ops
+                .apply(&quarantined, LIVE_TIMEOUT.as_secs())
+                .and_then(|()| match self.ops.readback(&quarantined)? {
+                    ReadbackState::Exact => Ok(()),
+                    other => bail!("quarantine readback mismatch: {other:?}"),
+                })
+                .is_ok(),
+        };
+        let mut netdev_ports = quarantined.anti_spoof.clone();
+        let can_netdev_in_place = self
+            .last_applied
+            .as_ref()
+            .is_some_and(|prev| same_port_identities(&prev.anti_spoof, &netdev_ports));
+        let netdev_ok = self.ops.readback_netdev(&netdev_ports).is_ok()
+            || (can_netdev_in_place
+                && self
+                    .ops
+                    .apply_netdev_in_place(&netdev_ports)
+                    .and_then(|()| self.ops.readback_netdev(&netdev_ports))
+                    .is_ok())
+            || match self
+                .ops
+                .apply_netdev(&netdev_ports)
+                .and_then(|()| self.ops.readback_netdev(&netdev_ports))
+            {
+                Ok(()) => true,
+                Err(err) if is_device_not_found(&err) => {
+                    // A tap may have vanished while entering quarantine:
+                    // drop only ports confirmed absent from live links and
+                    // retry so surviving ports still get verified drop-all.
+                    if let Ok(live) = self
+                        .ops
+                        .links()
+                        .and_then(|l| sandbox_links(&l).map_err(anyhow::Error::msg))
+                    {
+                        let filtered: Vec<AntiSpoofPort> = netdev_ports
+                            .iter()
+                            .filter(|p| {
+                                live.iter().any(|l| {
+                                    !l.bridge
+                                        && l.name == p.port
+                                        && (p.ifindex == 0 || l.ifindex == u64::from(p.ifindex))
+                                })
+                            })
+                            .cloned()
+                            .collect();
+                        if filtered.len() != netdev_ports.len() {
+                            netdev_ports = filtered;
+                            self.ops
+                                .apply_netdev(&netdev_ports)
+                                .and_then(|()| self.ops.readback_netdev(&netdev_ports))
+                                .is_ok()
+                        } else {
+                            false
+                        }
+                    } else {
                         false
                     }
                 }
+                Err(_) => false,
             };
+        let mut applied_quarantined = quarantined;
+        applied_quarantined.anti_spoof = netdev_ports;
+        let table_ok = bridge_ok && inet_ok && netdev_ok;
+        if table_ok {
+            self.last_applied = Some(applied_quarantined);
+        } else {
+            tracing::error!(
+                bridge_ok,
+                inet_ok,
+                netdev_ok,
+                "quarantine apply or readback failed"
+            );
+            reasons.push("quarantine_unverified".into());
+        }
         if self.cleanup_pending {
             self.settle_cleanup(table_ok);
         }
@@ -743,6 +1217,21 @@ impl Daemon {
     /// quarantine table: otherwise the next packet would recreate (and
     /// could re-offload) the entry.
     fn settle_cleanup(&mut self, table_ok: bool) {
+        if self.cleanup_scope_unreadable {
+            match load_cleanup_pending(&self.shared.paths.cleanup_pending()) {
+                CleanupMarkerState::Loaded(subnets) => {
+                    self.cleanup_subnets.extend(subnets);
+                    self.cleanup_scope_unreadable = false;
+                }
+                CleanupMarkerState::Absent => {
+                    self.cleanup_scope_unreadable = false;
+                }
+                CleanupMarkerState::Unreadable => {
+                    self.cleanup_error = Some("cleanup_marker_unreadable");
+                    return;
+                }
+            }
+        }
         let result = if !table_ok {
             Err("conntrack_cleanup_blocked")
         } else {
@@ -754,42 +1243,113 @@ impl Daemon {
                     tracing::error!(error = %format!("{err:#}"), "cannot read the sandbox subnets");
                     Err("conntrack_cleanup_failed")
                 }
-                Ok(subnets) => self
-                    .ops
-                    .conntrack_delete(&subnets)
-                    .map_err(|err| {
-                        tracing::error!(error = %format!("{err:#}"), "conntrack delete failed");
-                        if err.to_string() == CONNTRACK_UNAVAILABLE {
-                            CONNTRACK_UNAVAILABLE
-                        } else {
-                            "conntrack_delete_failed"
-                        }
-                    })
-                    // A delete that did not error is not proof (conntrack
-                    // exits 1 for "nothing matched" and for operational
-                    // errors alike): only a successful filtered readback of
-                    // zero entries confirms the cleanup.
-                    .and_then(|()| match self.ops.conntrack_remaining(&subnets) {
-                        Ok(0) => Ok(()),
-                        Ok(remaining) => {
-                            tracing::error!(remaining, "conntrack entries survived the delete");
-                            Err("conntrack_cleanup_unconfirmed")
-                        }
-                        Err(err) => {
-                            tracing::error!(error = %format!("{err:#}"), "conntrack readback failed");
-                            Err("conntrack_cleanup_unconfirmed")
-                        }
-                    }),
+                Ok(current_subnets) => {
+                    self.last_known_subnets = current_subnets.iter().copied().collect();
+                    let mut target = self.cleanup_subnets.clone();
+                    target.extend(current_subnets.iter().copied());
+                    if target != self.cleanup_subnets
+                        && let Err(err) = self.set_cleanup_pending(true, &current_subnets)
+                    {
+                        tracing::error!(error = %err, "cannot persist expanded cleanup-pending scope");
+                        return self.cleanup_error = Some("cleanup_marker_failed");
+                    }
+                    let target_vec: Vec<Ipv4Net> = target.into_iter().collect();
+                    self.ops
+                        .conntrack_delete(&target_vec)
+                        .map_err(|err| {
+                            tracing::error!(error = %format!("{err:#}"), "conntrack delete failed");
+                            if err.to_string() == CONNTRACK_UNAVAILABLE {
+                                CONNTRACK_UNAVAILABLE
+                            } else {
+                                "conntrack_delete_failed"
+                            }
+                        })
+                        // A delete that did not error is not proof (conntrack
+                        // exits 1 for "nothing matched" and for operational
+                        // errors alike): only a successful filtered readback of
+                        // zero entries confirms the cleanup across both live
+                        // and originally affected subnets.
+                        .and_then(|()| match self.ops.conntrack_remaining(&target_vec) {
+                            Ok(0) => Ok(()),
+                            Ok(remaining) => {
+                                tracing::error!(remaining, "conntrack entries survived the delete");
+                                Err("conntrack_cleanup_unconfirmed")
+                            }
+                            Err(err) => {
+                                tracing::error!(error = %format!("{err:#}"), "conntrack readback failed");
+                                Err("conntrack_cleanup_unconfirmed")
+                            }
+                        })
+                }
             }
         };
         match result {
             Ok(()) => {
                 tracing::info!("quarantine conntrack cleanup confirmed");
-                self.cleanup_pending = false;
-                self.cleanup_error = None;
+                if let Err(err) = self.set_cleanup_pending(false, &[]) {
+                    tracing::error!(error = %err, "cannot remove cleanup-pending marker");
+                    self.cleanup_error = Some("cleanup_marker_failed");
+                } else {
+                    self.cleanup_error = None;
+                }
             }
             Err(code) => self.cleanup_error = Some(code),
         }
+    }
+
+    fn set_cleanup_pending(
+        &mut self,
+        pending: bool,
+        extra_subnets: &[Ipv4Net],
+    ) -> std::io::Result<()> {
+        let path = self.shared.paths.cleanup_pending();
+        if pending {
+            self.cleanup_pending = true;
+            if self.cleanup_scope_unreadable {
+                return Err(std::io::Error::other(
+                    "existing cleanup-pending marker is unreadable; refusing to overwrite scope",
+                ));
+            }
+            self.cleanup_subnets.extend(extra_subnets.iter().copied());
+            self.cleanup_subnets
+                .extend(self.last_known_subnets.iter().copied());
+            if let Ok(listing) = self.ops.addresses()
+                && let Ok(live) = sandbox_runtime::guard::path::sandbox_subnets(&listing)
+            {
+                self.cleanup_subnets.extend(live);
+            }
+            let body = format_cleanup_pending(&self.cleanup_subnets);
+            durable_write(&path, body.as_bytes(), 0o600)?;
+        } else {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+            self.cleanup_pending = false;
+            self.cleanup_subnets.clear();
+            self.cleanup_scope_unreadable = false;
+        }
+        Ok(())
+    }
+
+    fn live_taps_differ_from(&self, expected: &[AntiSpoofPort]) -> bool {
+        let Ok(links) = self.ops.links() else {
+            return false;
+        };
+        let Ok(live) = sandbox_links(&links) else {
+            return false;
+        };
+        let live_ports: std::collections::BTreeSet<(String, u64)> = live
+            .into_iter()
+            .filter(|l| !l.bridge)
+            .map(|l| (l.name, l.ifindex))
+            .collect();
+        let expected_ports: std::collections::BTreeSet<(String, u64)> = expected
+            .iter()
+            .map(|p| (p.port.clone(), u64::from(p.ifindex)))
+            .collect();
+        live_ports != expected_ports
     }
 
     fn persist_fence(&self) -> std::io::Result<()> {
@@ -875,14 +1435,34 @@ impl Daemon {
     pub(super) fn resync(&mut self, renew: bool) {
         self.refresh_root();
         let deployment = lock(&self.shared.deployment).clone();
-        let (quarantine, report) = match self.evaluate(&deployment) {
-            Err(refusal) => (
-                Some(self.quarantine(refusal.reason, refusal.base, refusal.path_established)),
-                refusal.report,
-            ),
-            Ok((inputs, path, node4)) => self.admit(inputs, path, node4, renew),
-        };
-        self.publish(quarantine, report, &deployment);
+        for attempt in 0..=MAX_DEVICE_RACE_RETRIES {
+            let (quarantine, report) = match self.evaluate(&deployment) {
+                Err(refusal) => (
+                    Some(self.quarantine(refusal.reason, refusal.base, refusal.path_established)),
+                    refusal.report,
+                ),
+                Ok((inputs, path, node4)) => {
+                    match self.admit(
+                        inputs,
+                        path,
+                        node4,
+                        renew,
+                        attempt < MAX_DEVICE_RACE_RETRIES,
+                    ) {
+                        AdmitResult::RetryDeviceRace => {
+                            tracing::info!(
+                                attempt = attempt + 1,
+                                "sandbox tap changed during anti-spoof apply; retrying fresh snapshot"
+                            );
+                            continue;
+                        }
+                        AdmitResult::Done(q, r) => (q, r),
+                    }
+                }
+            };
+            self.publish(quarantine, report, &deployment);
+            return;
+        }
     }
 
     /// A current healthy classification: settle an owed cleanup (still
@@ -893,7 +1473,8 @@ impl Daemon {
         path: PathReport,
         node4: Vec<Ipv4Net>,
         renew: bool,
-    ) -> (Option<Vec<String>>, Option<PathReport>) {
+        allow_device_retry: bool,
+    ) -> AdmitResult {
         if self.cleanup_pending {
             let reason = self
                 .quarantine_reason
@@ -903,20 +1484,39 @@ impl Daemon {
             // established, only the owed cleanup holds the cut.
             let reasons = self.quarantine(reason, Some(inputs.clone()), true);
             if self.cleanup_pending {
-                return (Some(reasons), Some(path));
+                return AdmitResult::Done(Some(reasons), Some(path));
+            }
+            // If foreign rules were observed during cleanup and extended the
+            // cooldown, stay quarantined rather than lifting the fence.
+            if let Some((until, q_reason)) = self.foreign_rule_quarantine.clone()
+                && Instant::now() < until
+            {
+                let reasons = self.quarantine(q_reason, Some(inputs), false);
+                return AdmitResult::Done(Some(reasons), Some(path));
             }
         }
-        if let Err(err) = self.apply_and_verify(&inputs, renew) {
-            tracing::error!(error = %format!("{err:#}"), "apply or readback failed");
-            let reasons = self.quarantine("readback_failed".into(), Some(inputs), true);
-            return (Some(reasons), Some(path));
+        match self.apply_and_verify(&inputs, renew, allow_device_retry) {
+            Ok(ApplyOutcome::Verified) => {}
+            Ok(ApplyOutcome::RetryDeviceRace) => return AdmitResult::RetryDeviceRace,
+            Ok(ApplyOutcome::ForeignRulesQuarantine(reason)) => {
+                let reasons = self.quarantine(reason, Some(inputs), false);
+                return AdmitResult::Done(Some(reasons), Some(path));
+            }
+            Err(err) => {
+                tracing::error!(error = %format!("{err:#}"), "apply or readback failed");
+                // Fail closed with `path_established: false` if cleanup is owed
+                // (e.g. cleanup-marker persistence failed before repair).
+                let path_ok = !self.cleanup_pending;
+                let reasons = self.quarantine("readback_failed".into(), Some(inputs), path_ok);
+                return AdmitResult::Done(Some(reasons), Some(path));
+            }
         }
         if let Err(err) = self.lift_fence() {
             tracing::error!(error = %format!("{err:#}"), "cannot lift the quarantine fence");
             self.ceiling = None;
             self.verified_ns = None;
             self.lease_ns = None;
-            return (Some(vec!["fence_restore_failed".into()]), Some(path));
+            return AdmitResult::Done(Some(vec!["fence_restore_failed".into()]), Some(path));
         }
         if self.quarantine_reason.take().is_some() {
             tracing::info!("guard recovered: sandbox forwarding restored");
@@ -925,27 +1525,241 @@ impl Daemon {
         self.ceiling = Some(EgressCeiling::new(&inputs, node4));
         self.generation += 1;
         self.last_good_report = Some(path.clone());
-        (None, Some(path))
+        AdmitResult::Done(None, Some(path))
     }
 
-    fn apply_and_verify(&mut self, inputs: &GuardInputs, renew: bool) -> Result<()> {
+    fn sync_bridge_gate(&self, ports: &[AntiSpoofPort]) -> Result<()> {
+        if self.ops.readback_bridge_gate(ports).is_ok() {
+            return Ok(());
+        }
+        if self
+            .ops
+            .apply_bridge_gate_sets(ports)
+            .and_then(|()| self.ops.readback_bridge_gate(ports))
+            .is_ok()
+        {
+            return Ok(());
+        }
+        self.ops.apply_bridge_gate(ports)?;
+        self.ops.readback_bridge_gate(ports)
+    }
+
+    fn apply_and_verify(
+        &mut self,
+        inputs: &GuardInputs,
+        renew: bool,
+        allow_device_retry: bool,
+    ) -> Result<ApplyOutcome> {
         let unchanged = self.last_applied.as_ref() == Some(inputs);
-        if unchanged && !renew && self.ops.readback(inputs).is_ok() {
-            // Verified without touching the table.
-        } else {
+        let ensure_exact = |ops: &dyn Ops, inputs: &GuardInputs| -> Result<()> {
+            match ops.readback(inputs)? {
+                ReadbackState::Exact => Ok(()),
+                other => bail!("inet readback mismatch after apply: {other:?}"),
+            }
+        };
+
+        // 1. Install and verify `table netdev wssp_guard` BEFORE admitting any
+        //    port in `table bridge wssp_guard` or `table inet wssp_guard`.
+        if self.ops.readback_netdev(&inputs.anti_spoof).is_err() {
             let repaired = unchanged && !renew;
-            self.ops.apply(inputs, LIVE_TIMEOUT.as_secs())?;
-            self.last_applied = Some(inputs.clone());
-            self.ops.readback(inputs)?;
+            let can_in_place = self
+                .last_applied
+                .as_ref()
+                .is_some_and(|prev| same_port_identities(&prev.anti_spoof, &inputs.anti_spoof));
+            let netdev_res = if can_in_place {
+                self.ops
+                    .apply_netdev_in_place(&inputs.anti_spoof)
+                    .and_then(|()| self.ops.readback_netdev(&inputs.anti_spoof))
+                    .or_else(|_| {
+                        self.ops
+                            .apply_netdev(&inputs.anti_spoof)
+                            .and_then(|()| self.ops.readback_netdev(&inputs.anti_spoof))
+                    })
+            } else {
+                self.ops
+                    .apply_netdev(&inputs.anti_spoof)
+                    .and_then(|()| self.ops.readback_netdev(&inputs.anti_spoof))
+            };
+            if let Err(err) = netdev_res {
+                if allow_device_retry && is_device_not_found(&err) {
+                    return Ok(ApplyOutcome::RetryDeviceRace);
+                }
+                return Err(err);
+            }
             if repaired {
                 self.repairs += 1;
-                tracing::warn!("guard table was missing or altered; re-applied");
+                tracing::warn!("netdev anti-spoof table was missing or altered; re-applied");
             }
         }
+
+        // 2. Admit ONLY ports whose `netdev` anti-spoof chain is now verified
+        //    in `table bridge wssp_guard` (in-place set refresh when intact).
+        if self.ops.readback_bridge_gate(&inputs.anti_spoof).is_err() {
+            let repaired = unchanged && !renew;
+            let set_res = self
+                .ops
+                .apply_bridge_gate_sets(&inputs.anti_spoof)
+                .and_then(|()| self.ops.readback_bridge_gate(&inputs.anti_spoof));
+            if let Err(set_err) = set_res {
+                // If a tap vanished or changed ifindex between netdev verify
+                // and bridge readback, retry a fresh snapshot without
+                // recreating `bridge wssp_guard` or quarantining survivors.
+                if allow_device_retry
+                    && (is_device_not_found(&set_err)
+                        || self.live_taps_differ_from(&inputs.anti_spoof))
+                {
+                    return Ok(ApplyOutcome::RetryDeviceRace);
+                }
+                if let Err(err) = self
+                    .ops
+                    .apply_bridge_gate(&inputs.anti_spoof)
+                    .and_then(|()| self.ops.readback_bridge_gate(&inputs.anti_spoof))
+                {
+                    if allow_device_retry
+                        && (is_device_not_found(&err)
+                            || self.live_taps_differ_from(&inputs.anti_spoof))
+                    {
+                        return Ok(ApplyOutcome::RetryDeviceRace);
+                    }
+                    return Err(err);
+                }
+            }
+            if repaired {
+                self.repairs += 1;
+                tracing::warn!("bridge port-gate table was missing or altered; re-applied");
+            }
+        }
+
+        // 3. Verify/update `table inet wssp_guard` (in-place for dead-man
+        //    renewals, set drift, and foreign-rule repairs).
+        match self.ops.readback(inputs)? {
+            ReadbackState::Exact => {
+                // Renew live_bridges dead-man in-place only when there are live
+                // bridges; an idle host with verified tables needs zero nft writes.
+                if renew && !inputs.live_bridges.is_empty() {
+                    self.ops.apply_sets(inputs, LIVE_TIMEOUT.as_secs())?;
+                    ensure_exact(self.ops.as_ref(), inputs)?;
+                }
+            }
+            ReadbackState::SetsOnlyDrift(reason) => {
+                let repaired = unchanged && !renew;
+                self.ops.apply_sets(inputs, LIVE_TIMEOUT.as_secs())?;
+                ensure_exact(self.ops.as_ref(), inputs)?;
+                if repaired {
+                    self.repairs += 1;
+                    tracing::warn!(%reason, "guard table sets were altered; refreshed in-place");
+                }
+            }
+            ReadbackState::ForeignRules {
+                chains,
+                extra_rules,
+            } => {
+                let now = Instant::now();
+                self.foreign_rule_repairs
+                    .retain(|t| now.saturating_duration_since(*t) <= FOREIGN_RULE_WINDOW);
+                self.foreign_rule_repairs.push(now);
+                self.foreign_rule_repairs_total += 1;
+                let process = self.recent_nft_modifier();
+                let reason = Self::foreign_rule_reason(process.as_deref());
+                let hint = match process.as_deref() {
+                    Some("netbird") => {
+                        "set NB_SKIP_NFTABLES_CHECK=true in netbird.service so NetBird does not insert rules into foreign nftables tables"
+                    }
+                    _ => {
+                        "configure external firewall/VPN managers (for NetBird: NB_SKIP_NFTABLES_CHECK=true) not to mutate `inet wssp_guard`"
+                    }
+                };
+                tracing::warn!(
+                    process = process.as_deref().unwrap_or("unknown"),
+                    chains = %chains.join(","),
+                    extra_rule_count = extra_rules.len(),
+                    recent_count = self.foreign_rule_repairs.len(),
+                    %hint,
+                    "foreign rules detected in `inet wssp_guard`; cutting forwarding, repairing chains in-place, and verifying conntrack cleanup"
+                );
+                if self.foreign_rule_quarantine.is_some()
+                    || self.foreign_rule_repairs.len() >= FOREIGN_RULE_QUARANTINE_THRESHOLD
+                {
+                    let q_reason = if process.is_some() {
+                        reason
+                    } else if let Some((_, existing)) = &self.foreign_rule_quarantine {
+                        existing.clone()
+                    } else {
+                        reason
+                    };
+                    tracing::error!(
+                        reason = %q_reason,
+                        recent_count = self.foreign_rule_repairs.len(),
+                        %hint,
+                        "repeated foreign rules in `inet wssp_guard`; quarantining to stop tampering loop"
+                    );
+                    self.foreign_rule_quarantine =
+                        Some((now + FOREIGN_RULE_WINDOW, q_reason.clone()));
+                    return Ok(ApplyOutcome::ForeignRulesQuarantine(q_reason));
+                }
+                // Persist a crash-durable cleanup obligation (with the full
+                // affected subnet scope) BEFORE cutting and repairing; if
+                // persistence fails, abort fail-closed before erasing the
+                // foreign-rule evidence.
+                let mut repair_subnets = subnets_from_inputs(inputs);
+                if let Ok(listing) = self.ops.addresses()
+                    && let Ok(live) = sandbox_runtime::guard::path::sandbox_subnets(&listing)
+                {
+                    repair_subnets.extend(live);
+                }
+                self.set_cleanup_pending(true, &repair_subnets).context(
+                    "persisting durable cleanup-pending marker before foreign-rule repair",
+                )?;
+                let cut = inputs.quarantined().canonical();
+                self.sync_bridge_gate(&cut.anti_spoof)?;
+                self.ops
+                    .apply_in_place_repair(&cut, LIVE_TIMEOUT.as_secs())?;
+                ensure_exact(self.ops.as_ref(), &cut)?;
+                let current_subnets = self.ops.addresses().and_then(|listing| {
+                    sandbox_runtime::guard::path::sandbox_subnets(&listing)
+                        .map_err(anyhow::Error::msg)
+                })?;
+                let mut target_subnets = self.cleanup_subnets.clone();
+                target_subnets.extend(current_subnets);
+                if !target_subnets.is_empty() {
+                    let target_vec: Vec<Ipv4Net> = target_subnets.into_iter().collect();
+                    self.ops.conntrack_delete(&target_vec)?;
+                    let remaining = self.ops.conntrack_remaining(&target_vec)?;
+                    if remaining > 0 {
+                        bail!("conntrack cleanup after foreign rules left {remaining} entries");
+                    }
+                }
+                self.set_cleanup_pending(false, &[])
+                    .context("clearing cleanup-pending marker after confirmed conntrack cleanup")?;
+                // Restore admitted ports and `live_bridges` in-place (zero NEW_TABLE/NEW_CHAIN).
+                self.sync_bridge_gate(&inputs.anti_spoof)?;
+                self.ops.apply_sets(inputs, LIVE_TIMEOUT.as_secs())?;
+                ensure_exact(self.ops.as_ref(), inputs)?;
+                self.repairs += 1;
+            }
+            ReadbackState::StructuralDrift(reason) => {
+                let repaired = unchanged && !renew;
+                self.ops.apply(inputs, LIVE_TIMEOUT.as_secs())?;
+                ensure_exact(self.ops.as_ref(), inputs)?;
+                if repaired {
+                    self.repairs += 1;
+                    tracing::warn!(%reason, "guard table was missing or altered; re-applied");
+                }
+            }
+        }
+        // Only clear an expired foreign-rule quarantine once fresh readback is clean.
+        if self
+            .foreign_rule_quarantine
+            .as_ref()
+            .is_some_and(|(until, _)| Instant::now() >= *until)
+        {
+            self.foreign_rule_quarantine = None;
+        }
+        self.last_applied = Some(inputs.clone());
         let now = boottime_ns()?;
         self.verified_ns = Some(now);
         self.lease_ns = Some(now + LEASE.as_nanos() as u64);
-        Ok(())
+        Ok(ApplyOutcome::Verified)
     }
 
     fn publish(
@@ -993,8 +1807,13 @@ impl Daemon {
             ("uplinks", applied.uplinks.len()),
             ("gateways", applied.gateways.len()),
             ("live_bridges", applied.live_bridges.len()),
+            ("anti_spoof_ports", applied.anti_spoof.len()),
             ("excluded_bridges", excluded.len()),
             ("repairs", self.repairs as usize),
+            (
+                "foreign_rule_repairs",
+                self.foreign_rule_repairs_total as usize,
+            ),
             ("fenced_links", self.fenced.len()),
         ]
         .into_iter()
@@ -1080,8 +1899,26 @@ fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
         .map_err(std::io::Error::from)
 }
 
+impl Daemon {
+    fn spawn_monitors(&mut self, events: &mpsc::Sender<Event>) -> Vec<std::process::Child> {
+        let mut failed = None;
+        let children = spawn_monitors(events, &self.last_nft_modifier, &mut failed);
+        self.monitor_failed = failed;
+        children
+    }
+
+    fn set_monitor_failed(&mut self, name: &'static str) {
+        self.monitor_failed = Some(name);
+    }
+
+    fn has_monitor_failure(&self) -> bool {
+        self.monitor_failed.is_some()
+    }
+}
+
 fn spawn_monitors(
     events: &mpsc::Sender<Event>,
+    last_nft_modifier: &Arc<Mutex<Option<(String, Instant)>>>,
     failed: &mut Option<&'static str>,
 ) -> Vec<std::process::Child> {
     let mut children = Vec::new();
@@ -1091,10 +1928,17 @@ fn spawn_monitors(
     ] {
         let line_tx = events.clone();
         let exit_tx = events.clone();
-        match tools::monitor(
+        let modifier = (name == "nft").then(|| last_nft_modifier.clone());
+        let tracker = (name == "nft").then(|| Mutex::new(tools::NftMonitorTracker::default()));
+        match tools::monitor_lines(
             program,
             args,
-            move || {
+            move |line| {
+                if let (Some(slot), Some(tracker)) = (&modifier, &tracker)
+                    && let Some(proc_name) = lock(tracker).observe(line)
+                {
+                    *lock(slot) = Some((proc_name, Instant::now()));
+                }
                 let _ = line_tx.send(Event::Changed);
             },
             move || {
@@ -1154,7 +1998,7 @@ pub fn run() -> Result<()> {
         }
     });
 
-    let mut monitors = spawn_monitors(&tx, &mut daemon.monitor_failed);
+    let mut monitors = daemon.spawn_monitors(&tx);
     tracing::info!(
         instance = %daemon.instance_id,
         daemon_uid = config.daemon_uid,
@@ -1173,7 +2017,7 @@ pub fn run() -> Result<()> {
         });
         if let Some(name) = events.died.first() {
             tracing::error!(monitor = name, "monitor exited");
-            daemon.monitor_failed = Some(name);
+            daemon.set_monitor_failed(name);
         }
         let current = root_fingerprint(&paths.root_blocklist());
         let root_changed = current != fingerprint;
@@ -1185,7 +2029,7 @@ pub fn run() -> Result<()> {
                 next_periodic = Instant::now() + RESYNC_INTERVAL;
             }
         }
-        if daemon.monitor_failed.is_some() {
+        if daemon.has_monitor_failure() {
             for mut child in monitors.drain(..) {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1193,11 +2037,9 @@ pub fn run() -> Result<()> {
             // Drain stale exit notices from the killed monitors before
             // restarting, so they do not re-quarantine the new ones.
             std::thread::sleep(Duration::from_millis(200));
-            let mut failed = None;
-            monitors = spawn_monitors(&tx, &mut failed);
+            monitors = daemon.spawn_monitors(&tx);
             while rx.try_recv().is_ok() {}
-            daemon.monitor_failed = failed;
-            if failed.is_none() {
+            if !daemon.has_monitor_failure() {
                 let _ = tx.send(Event::Changed);
             }
         }

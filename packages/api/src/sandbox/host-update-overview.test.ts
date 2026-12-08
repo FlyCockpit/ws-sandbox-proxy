@@ -9,6 +9,7 @@ vi.mock("@wssp/queue", () => ({ redisConnection: {} }));
 vi.mock("@wssp/env/server", () => ({ env: {} }));
 
 import prisma from "@wssp/db";
+import { RELEASE_GUARD_VERSION } from "@wssp/sandbox-contracts";
 import { hostUpdateOverview } from "./host-update-overview";
 import { bindHostUpdates } from "./host-updates";
 
@@ -23,7 +24,7 @@ it("paginates only owned hosts and returns active, ended and pending owner actio
     target: "x86_64-unknown-linux-musl",
     disabled: false,
     disabledReason: null,
-    guardVersion: 1,
+    guardVersion: RELEASE_GUARD_VERSION,
     pendingAction: {
       kind: "guard_install",
       binary: "/opt/wssp-1.1.0",
@@ -74,7 +75,7 @@ it("paginates only owned hosts and returns active, ended and pending owner actio
     updateAvailable: true,
     badge: "guard",
     pendingAction: ad.pendingAction,
-    guardVersion: 1,
+    guardVersion: RELEASE_GUARD_VERSION,
     manualUpdate: false,
     disabledReason: null,
     lastEnded: { phase: "REFUSED", detail: "Display text only" },
@@ -130,7 +131,7 @@ it("projects the current disabled advertisement with a distinct blocked reason",
     method: "self-replace" as const,
     underService: true,
     target: "x86_64-unknown-linux-musl",
-    guardVersion: 1,
+    guardVersion: RELEASE_GUARD_VERSION,
     pendingAction: null,
     disabled: true,
     disabledReason: "state unavailable",
@@ -162,7 +163,7 @@ it("projects the current disabled advertisement with a distinct blocked reason",
     updateAvailable: true,
     badge: "disabled",
     disabledReason: "state unavailable",
-    guardVersion: 1,
+    guardVersion: RELEASE_GUARD_VERSION,
   });
 });
 
@@ -180,7 +181,7 @@ it.each([
       method: "self-replace" as const,
       underService: true,
       target: "x86_64-unknown-linux-musl",
-      guardVersion: 1,
+      guardVersion: RELEASE_GUARD_VERSION,
       pendingAction: null,
       disabled: false,
       disabledReason: null,

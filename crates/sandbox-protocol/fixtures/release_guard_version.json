@@ -1,4 +1,4 @@
 {
   "_comment": "The root guard version this release needs (sandbox_runtime::guard::GUARD_VERSION). The server offers it as host.update.offer.requiredGuardVersion (RELEASE_GUARD_VERSION in packages/sandbox-contracts); tests on both sides compare against this file.",
-  "releaseGuardVersion": 1
+  "releaseGuardVersion": 2
 }

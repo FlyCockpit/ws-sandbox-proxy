@@ -1955,8 +1955,9 @@ fn owed_mode_still_runs_and_convicts_every_non_dns_check() {
             "acl-foreign-tag",
             "ingress-allow",
             "static-allow-cidr",
-            "eth0-ipv4-filter-off",
-            "eth0-mac-filter-off",
+            "eth0-ipv4-address-tamper",
+            "eth0-hwaddr-tamper",
+            "eth0-incus-mac-filter-on",
             "eth0-port-isolation-off",
             "eth0-extra-routes",
             "eth0-repoint",
@@ -2003,16 +2004,13 @@ fn owed_mode_still_runs_and_convicts_every_non_dns_check() {
                     &fx,
                     "action=allow destination=128.66.1.0/24 description=wssp-grant",
                 ),
-                "eth0-ipv4-filter-off" => edit(
-                    &dev,
-                    "security.ipv4_filtering=true",
-                    "security.ipv4_filtering=false",
-                ),
-                "eth0-mac-filter-off" => edit(
-                    &dev,
-                    "security.mac_filtering=true",
-                    "security.mac_filtering=false",
-                ),
+                "eth0-ipv4-address-tamper" => edit(&dev, ".2", ".9"),
+                "eth0-hwaddr-tamper" => edit(&dev, "hwaddr=02:", "hwaddr=06:"),
+                "eth0-incus-mac-filter-on" => {
+                    let mut body = fs::read_to_string(&dev).unwrap();
+                    body.push_str(",security.mac_filtering=true");
+                    fs::write(&dev, body).unwrap();
+                }
                 "eth0-port-isolation-off" => edit(
                     &dev,
                     "security.port_isolation=true",

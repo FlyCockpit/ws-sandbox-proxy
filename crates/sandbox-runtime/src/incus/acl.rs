@@ -2872,12 +2872,12 @@ impl IncusClient {
                         .is_ok()
                 });
                 if bound {
-                    // Preview tunnels: a tunnel sandbox's NIC carries its
-                    // pinned address, which only its recorded plan names;
-                    // every other sandbox keeps the identity-only plan.
+                    // Every sandbox pins its `<gateway>.2` address (named in
+                    // its recorded plan); fall back to the identity-only plan
+                    // only when no recorded plan exists.
                     let plan = cleanup
                         .persisted_enforcement_plan(&sandbox_id)
-                        .filter(|plan| plan.pinned_guest_address().is_some())
+                        .filter(|plan| plan.guest_ipv4().is_some())
                         .unwrap_or_else(|| super::network::enforcement_identity_plan(&sandbox_id));
                     let _ = cleanup.ensure_instance_egress_device(&name, &plan);
                     if cleanup.verify_provisioned_enforcement(&sandbox_id).is_ok() {

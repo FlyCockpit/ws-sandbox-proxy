@@ -14,10 +14,9 @@ The steps a new node owner follows, in order. Each links to the section with
 the details; the dashboard's **Settings → Hosts → Add host** shows the same
 steps with copyable commands.
 
-1. **Check the machine** ([requirements](#requirements)): Linux with KVM,
-   Incus 6.14 or newer with the `network_acl` extension, and the
-   `br_netfilter` module loaded with `net.bridge.bridge-nf-call-ip6tables=1`.
-   The user that will run the daemon must be an Incus admin.
+1. **Check the machine** ([requirements](#requirements)): Linux with KVM and
+   Incus 6.14 or newer (tested through Incus 7.7) with the `network_acl`
+   extension. The user that will run the daemon must be an Incus admin.
 2. **Install `wssp`** ([install](#install)) as that user, from your server:
    `curl --proto '=https' --tlsv1.2 -fsSL --max-time 120 <server-origin>/install.sh | sh`.
 3. **Enroll** ([enroll](#enroll)): `wssp host enroll --slug <name> --server
@@ -185,20 +184,19 @@ sandbox:
   clones. Until restart, the daemon keeps the inline query fallback and its
   size limit; allowlisted names and resolved addresses also remain visible
   in the query process's arguments to host users permitted to read them.
-- **The `br_netfilter` kernel module, loaded and persisted, with
-  `net.bridge.bridge-nf-call-ip6tables=1`.** Sandbox NICs set
-  `security.ipv6_filtering`, which Incus cannot start without bridge
-  netfilter. `wssp host run --runtime incus` checks for `/proc/sys/net/bridge`
-  and that `bridge-nf-call-ip6tables` reads `1`, and refuses to start
-  otherwise:
-
-  ```sh
-  sudo modprobe br_netfilter
-  echo br_netfilter | sudo tee /etc/modules-load.d/wssp-br_netfilter.conf
-  # only if the sysctl was turned off (the module loads it as 1):
-  sudo sysctl -w net.bridge.bridge-nf-call-ip6tables=1
-  echo net.bridge.bridge-nf-call-ip6tables=1 | sudo tee /etc/sysctl.d/90-wssp-bridge-nf.conf
-  ```
+- **No `br_netfilter` kernel module required.** The root egress guard owns
+  per-sandbox L2/L3 anti-spoofing (MAC, ARP, DHCP `chaddr`, IPv4 source, and
+  dropping IPv6 and non-ARP/IPv4 frames) directly in `table netdev wssp_guard`,
+  so sandbox NICs no longer enable Incus's `security.mac_filtering`,
+  `security.ipv4_filtering` or `security.ipv6_filtering` and do not depend on
+  `br_netfilter` or how Incus implements per-NIC nftables chains across Incus
+  6.14–7.7+.
+- **External VPN / firewall managers (NetBird).** Do not run a manager that
+  injects rules into foreign `inet` nftables tables alongside `wssp-guard`.
+  NetBird's default nftables backend inserts `wt0` `accept` rules into every
+  foreign `inet` `input`/`forward` filter chain it finds; set
+  `NB_SKIP_NFTABLES_CHECK=true` in `netbird.service` (see
+  [foreign rules in the guard table](#foreign-rules-in-the-guard-table)).
 
   A first create whose start is definitely refused and whose VM is confirmed
   absent after cleanup fails with `sandbox_not_running`. Its dashboard error
@@ -661,16 +659,32 @@ command when the guard is not healthy, and `wssp host guard status [--json]` sho
 the health lease, policy sources and bridges. The daemon never runs `sudo`.
 
 **What it is.** The guard is the only WS Sandbox Proxy component that runs as root. It owns
-one nftables table, `inet wssp_guard`, that contains **drops only**: the
-protected ranges, every address of the host, its routed internal prefixes, and
-the operator blocklist. It reads only root-owned files and its own socket, and
+two nftables tables:
+
+- `inet wssp_guard`, which contains **drops only**: the protected ranges, every
+  address of the host, its routed internal prefixes, the operator blocklist,
+  and the 30 s `live_bridges` dead-man.
+- `netdev wssp_guard`, which enforces fail-closed (`policy drop`) L2/L3
+  anti-spoofing at `ingress` (priority −310) on every sandbox tap port: exact
+  pinned source MAC (`02:<bridge hex>`), ARP sender MAC and IPv4, DHCPv4
+  `chaddr` (dropping fragmented or truncated DHCP), pinned IPv4 source
+  (`<gateway>.2`), and dropping all IPv6, VLAN-tagged, and non-ARP/IPv4 frames
+  before they reach the bridge. Ports on excluded bridges or quarantined hosts
+  get a drop-all `netdev` ingress chain.
+
+It reads only root-owned files and its own socket, and
 the daemon (checked by `SO_PEERCRED`) can only push the deployment-wide
-blocklist, never remove a root entry. While healthy it also publishes that
-same ceiling on its socket, so the daemon's own credential-proxy connections
-obey it; an unhealthy or unreachable guard means no proxied connections. The
-daemon itself stays unprivileged. See
+blocklist, never remove a root entry or alter anti-spoof identities. While
+healthy it also publishes that same ceiling on its socket, so the daemon's own
+credential-proxy connections obey it; an unhealthy or unreachable guard means
+no proxied connections. The daemon itself stays unprivileged. See
 [network egress](./network.md#what-is-always-blocked) for what the sandboxes
 can and cannot reach.
+
+Guard v2 (`GUARD_VERSION = 2`) adds `netdev wssp_guard`. Upgrading the daemon
+from 1.2.1 or earlier requires upgrading the root guard once with
+`sudo wssp host guard install --daemon-user <user>`; until upgraded, the host
+reports `guard_outdated` and takes no new sandboxes.
 
 **Dead-man.** The guard renews its rules every few seconds. Sandbox forwarding
 exists only while it keeps renewing: if the service stops or hangs, forwarding
@@ -719,15 +733,65 @@ file clears it. The deployment-wide list
 unioned with this file.
 
 **Unsupported packet paths.** The guard checks that nothing can let a sandbox
-packet skip or precede it. These make the host **unhealthy** (it takes no new
-sandboxes and the guard quarantines): any nftables **flowtable** or flow
-offload rule, in any family; another `ip`/`inet` base chain at or before the
-guard's priority on prerouting, input or forward; a `netdev` chain, XDP program
-or `ingress`/`clsact` qdisc on a sandbox bridge, its ports or an uplink; and any
-`bridge` table other than Incus's own. The guard also takes the sandbox
-bridges and ports down (see Quarantine). Remove the offending configuration,
-then check `wssp host guard status`. Forwarding comes back on its own once the host
-checks healthy.
+packet skip or precede it. It accepts only its own `inet wssp_guard` and
+`netdev wssp_guard` tables on the sandbox path, plus Incus's `inet incus`
+(bridge NAT/ACL chains after the guard's priority) and off-path filter-only
+`bridge incus` chains for non-sandbox instances on other bridges. These make
+the host **unhealthy** (it takes no new sandboxes and the guard quarantines):
+any nftables **flowtable** or flow offload rule, in any family; another
+`ip`/`inet` base chain at or before the guard's priority on prerouting, input
+or forward; any `netdev` chain other than `netdev wssp_guard` (including Incus
+7.6/7.7+ `netdev incus` `srcmac.*` chains if `security.mac_filtering`,
+`security.ipv4_filtering` or `security.ipv6_filtering` are enabled on a sandbox
+NIC); any `inet` ingress chain, XDP program or `ingress`/`clsact` qdisc on a
+sandbox bridge, its ports or an uplink; any `bridge` table other than `bridge
+incus`; and any `bridge incus` chain with an unsafe hook/type (`prerouting`),
+non-filter statement or rule referencing a sandbox bridge or tap port. The
+guard also takes the sandbox bridges and ports down (see Quarantine). Remove
+the offending configuration, then check `wssp host guard status`. Forwarding
+comes back on its own once the host checks healthy.
+
+### Foreign rules in the guard table
+
+The guard verifies `inet wssp_guard`, `bridge wssp_guard` (the L2 unadmitted-port
+gate on both bridge `prerouting` and `input`, closing tap-creation and link-local
+races without `br_netfilter`), and `netdev wssp_guard` semantically and refuses
+any foreign rule inside them. Periodic dead-man renewals and set updates run
+in-place (`flush set` + `add element`) without deleting or recreating the table
+or chains.
+
+**Upgrading from guard v1 to v2.** Drain or stop running legacy v1 sandboxes
+(`wssp host drain`) before upgrading `wssp-guard` from v1 to v2. `sudo wssp host
+guard install --daemon-user <user>` refuses to overwrite a v1 guard while active
+v1 sandboxes still carry Incus `netdev incus`/`bridge incus` anti-spoof chains.
+Stopped v1 sandboxes automatically migrate their NIC to v2 on next start.
+
+Some VPN or firewall managers — notably **NetBird** (`netbird.service`,
+interface `wt0`) — watch nftables table-creation and chain-creation events and insert
+`accept` rules into every foreign `inet` `filter` `input`/`forward` base chain
+they find (`iifname "wt0" accept`, `oifname "wt0" ct state established,related
+accept`), including both `inet wssp_guard` and `inet incus`. Because an `accept`
+at the top of `inet wssp_guard forward` or `inet incus aclfwd.wsn-*` would
+bypass sandbox enforcement, `wssp-guard` detects foreign rules as a distinct
+finding, logs the offending process name from PID-correlated `nft monitor`,
+cuts forwarding, repairs `inet wssp_guard` chains in-place (without recreating
+tables or chains), flushes and verifies bi-directional conntrack state,
+and quarantines immediately with `foreign_rules_in_incus_table:<chain>` if
+foreign rules appear in `inet incus` `input`/`forward` base chains. If foreign
+rules are injected repeatedly into `inet wssp_guard` (3 or more times within
+60 s), the guard quarantines with `foreign_rules_in_guard_table:<process>` and
+fences sandbox links down until a full quiet 60 s window passes.
+
+On hosts running NetBird, switch NetBird's Linux firewall backend to
+iptables-nft so it never mutates foreign nftables tables (`inet wssp_guard`
+or `inet incus`):
+
+```sh
+sudo mkdir -p /etc/systemd/system/netbird.service.d
+printf '[Service]\nEnvironment=NB_SKIP_NFTABLES_CHECK=true\n' | \
+  sudo tee /etc/systemd/system/netbird.service.d/wssp-guard.conf
+sudo systemctl daemon-reload && sudo systemctl restart netbird
+```
 
 **Uninstall.** `sudo wssp host guard uninstall` disables and stops the service and
 confirms it stopped. It then empties the table's live set and reads it back, so
@@ -739,7 +803,7 @@ fails closed and takes no new sandboxes. Links the guard took down during a
 quarantine stay down. Once no sandboxes run on the host, remove the table with:
 
 ```sh
-sudo nft delete table inet wssp_guard
+sudo nft delete table inet wssp_guard && sudo nft delete table bridge wssp_guard && sudo nft delete table netdev wssp_guard
 ```
 
 **Host egress settings** (saved in the host config, changed with `wssp host config`):

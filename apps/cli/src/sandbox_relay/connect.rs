@@ -5586,9 +5586,7 @@ fn init_runtime(
             // use (shim-driven harness); acquisition still validates the
             // directory at every use regardless.
             if std::env::var_os("WSSP_INCUS_BINARY").is_none() {
-                incus_host_preflight(std::path::Path::new(
-                    sandbox_runtime::IncusClient::BRIDGE_NETFILTER_PROC,
-                ))?;
+                incus_host_preflight()?;
             }
             // One wssp daemon per Incus server: check before the runtime
             // touches Incus (project setup included). Only this daemon path
@@ -5631,13 +5629,11 @@ fn init_runtime(
     }
 }
 
-/// Incus host prerequisites, checked before the relay serves any create
-/// (E-11). Each failure names the exact operator command. Bridge netfilter
-/// is checked first: it needs no daemon or lock-directory access.
+/// Incus host prerequisites, checked before the relay serves any create.
+/// Anti-spoofing (including IPv6 drop) is owned by `wssp-guard` in
+/// `table netdev wssp_guard`, so `br_netfilter` is no longer required.
 #[cfg(target_os = "linux")]
-fn incus_host_preflight(bridge_netfilter_proc: &std::path::Path) -> Result<()> {
-    sandbox_runtime::IncusClient::preflight_bridge_netfilter(bridge_netfilter_proc)
-        .map_err(|err| anyhow::anyhow!("{err}"))?;
+fn incus_host_preflight() -> Result<()> {
     sandbox_runtime::IncusClient::ensure_daemon_lock_dir_provisioned()
         .map_err(|err| anyhow::anyhow!("{err}"))
 }
@@ -7847,24 +7843,6 @@ mod tests {
         assert_eq!(SHARED_INCUS_TEST_ENV, "WSSP_TEST_SHARED_INCUS");
     }
 
-    /// E-11: `wssp host run --runtime incus` refuses before the relay
-    /// starts when bridge netfilter is missing, naming the exact commands;
-    /// the bridge check runs before any daemon-lock provisioning.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn incus_preflight_refuses_without_bridge_netfilter() {
-        let missing =
-            std::env::temp_dir().join(format!("wssp-no-bridge-{}-{}", std::process::id(), line!()));
-        let err = incus_host_preflight(&missing).expect_err("refused");
-        let text = format!("{err:#}");
-        assert!(
-            text.contains("`sudo modprobe br_netfilter`")
-                && text.contains("/etc/modules-load.d/wssp-br_netfilter.conf")
-                && !text.contains("daemon lock directory"),
-            "{text}"
-        );
-    }
-
     /// E2E-P2-1 / E2E-P3-1: the connect-time Incus preflight provisions
     /// and validates the directory named by `WSSP_INCUS_DAEMON_LOCK_DIR`,
     /// never the fixed `/var/lib` path. A fresh override is created 2770
@@ -7883,11 +7861,8 @@ mod tests {
                 std::env::var_os("WSSP_INCUS_DAEMON_LOCK_DIR").expect("override set"),
             );
             let root = lock_dir.parent().expect("parent").to_path_buf();
-            let proc_dir = root.join("proc-bridge");
-            std::fs::create_dir_all(&proc_dir).unwrap();
-            std::fs::write(proc_dir.join("bridge-nf-call-ip6tables"), "1\n").unwrap();
             let fixed_before = std::fs::symlink_metadata(fixed).is_ok();
-            let result = incus_host_preflight(&proc_dir);
+            let result = incus_host_preflight();
             assert_eq!(std::fs::symlink_metadata(fixed).is_ok(), fixed_before);
             let mode = |path: &std::path::Path| {
                 std::fs::symlink_metadata(path)

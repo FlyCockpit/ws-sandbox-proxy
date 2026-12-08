@@ -1,4 +1,4 @@
-import { helloUpdateSchema } from "@wssp/sandbox-contracts";
+import { helloUpdateSchema, RELEASE_GUARD_VERSION } from "@wssp/sandbox-contracts";
 import { expect, it } from "vitest";
 import type { HostUpdateFacts, HostUpdateRelease } from "./host-update-rules";
 import {
@@ -17,7 +17,7 @@ const update = helloUpdateSchema.parse({
   method: "self-replace",
   underService: true,
   target: "x86_64-unknown-linux-musl",
-  guardVersion: 1,
+  guardVersion: RELEASE_GUARD_VERSION,
   pendingAction: null,
 });
 const row: HostUpdateFacts = {

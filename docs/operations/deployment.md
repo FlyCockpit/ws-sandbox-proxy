@@ -398,16 +398,12 @@ Every sandbox host needs, before it can create a single sandbox (details and
 Ubuntu 24.04 steps in [host requirements](../guide/hosts.md#requirements)):
 
 - Linux with KVM.
-- Incus 6.14 or newer. Earlier releases cannot reliably enforce the
-  per-sandbox network ACLs (CVE-2025-52890), so the daemon never advertises
-  egress enforcement on them and every create is refused with
-  `UNSUPPORTED_CAPABILITY`. Ubuntu 24.04 ships Incus 6.0.0; install the
-  Zabbly stable packages instead.
-- The `br_netfilter` kernel module, loaded (`sudo modprobe br_netfilter`) and
-  persisted (`echo br_netfilter | sudo tee /etc/modules-load.d/wssp-br_netfilter.conf`).
-  `wssp host run --runtime incus` refuses to start without it, or while
-  `net.bridge.bridge-nf-call-ip6tables` is not `1`
-  (`sudo sysctl -w net.bridge.bridge-nf-call-ip6tables=1`).
+- Incus 6.14 or newer (tested through Incus 7.7). Earlier releases cannot
+  reliably enforce the per-sandbox network ACLs (CVE-2025-52890), so the daemon
+  never advertises egress enforcement on them and every create is refused with
+  `UNSUPPORTED_CAPABILITY`. Ubuntu 24.04 ships Incus 6.0.0; install the Zabbly
+  stable packages instead. (`br_netfilter` is no longer required because the
+  egress guard enforces L2/L3 anti-spoofing directly in `netdev wssp_guard`.)
 
 ### Reverse proxy transfer bodies
 

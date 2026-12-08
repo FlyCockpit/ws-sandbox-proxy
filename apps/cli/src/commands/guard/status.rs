@@ -80,6 +80,30 @@ pub fn print_text(status: &GuardStatus, source: &str) -> Result<()> {
     ))?;
     if let Some(reason) = &status.quarantined {
         output::line(format!("  quarantined: {reason}"))?;
+        if let Some(suffix) = reason.strip_prefix("foreign_rules_in_guard_table") {
+            let process = suffix.strip_prefix(':').filter(|s| !s.is_empty());
+            match process {
+                Some("netbird") => {
+                    output::line(
+                        "  fix: NetBird is inserting accept rules into `inet wssp_guard`. Set NB_SKIP_NFTABLES_CHECK=true in netbird.service (so NetBird uses iptables-nft instead of mutating foreign nftables tables) and restart netbird. See docs/guide/hosts.md#foreign-rules-in-the-guard-table",
+                    )?;
+                }
+                Some(proc_name) => {
+                    output::line(format!(
+                        "  fix: external process `{proc_name}` is inserting rules into `inet wssp_guard`. Configure `{proc_name}` not to modify foreign nftables tables. See docs/guide/hosts.md#foreign-rules-in-the-guard-table"
+                    ))?;
+                }
+                None => {
+                    output::line(
+                        "  fix: an external process is inserting rules into `inet wssp_guard`. Configure external firewall/VPN managers (e.g. NetBird: NB_SKIP_NFTABLES_CHECK=true) not to modify foreign nftables tables. See docs/guide/hosts.md#foreign-rules-in-the-guard-table",
+                    )?;
+                }
+            }
+        } else if reason.starts_with(sandbox_runtime::guard::path::FOREIGN_INCUS_REASON) {
+            output::line(
+                "  fix: an external process (e.g. NetBird) inserted foreign rules into `inet incus` filter chains, which can bypass Incus sandbox ACLs. For NetBird, set NB_SKIP_NFTABLES_CHECK=true in netbird.service and restart netbird so it removes its injected rules and stops mutating foreign nftables tables. See docs/guide/hosts.md#foreign-rules-in-the-guard-table",
+            )?;
+        }
     }
     for reason in &status.reasons {
         output::line(format!("  reason: {reason}"))?;

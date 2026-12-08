@@ -128,8 +128,10 @@ narrow) and records a warning.
 
 ## Requirements
 
-- A host must prove it can enforce policies: Incus 6.14+ with network ACLs (see
-  [host requirements](./hosts.md#requirements)) **and a healthy egress guard**.
+- A host must prove it can enforce policies: Incus 6.14+ (tested through Incus
+  7.7) with network ACLs (see [host requirements](./hosts.md#requirements))
+  **and a healthy egress guard (v2+)**, which owns per-sandbox L2/L3
+  anti-spoofing as well as L3 egress drops.
   Otherwise the create, or a cold boot, fails with `UNSUPPORTED_CAPABILITY`
   before any VM is allocated. A host without a healthy guard takes no new
   sandboxes in either mode. Read `egressEnforcement` on `GET /v1/hosts` first;
@@ -166,10 +168,15 @@ The policy is immutable; recreate the sandbox with narrower, allowed CIDRs.
 
 Each sandbox gets its own Incus bridge and network ACL on its host, with
 `drop` as the default in both directions. The only permitted traffic is DHCP,
-DNS to the bridge's own resolver, and one allow per granted destination. The
-guest has exactly one NIC with MAC, IPv4 and IPv6 filtering and port
-isolation; there are no forwards, proxy devices or host mounts. The bridge is
-IPv4-only. A sandbox cannot reach other sandboxes, other owners' guests or the
+DNS to the bridge's own resolver, and one allow per granted destination. The guest has exactly one NIC pinned to its deterministic MAC and IPv4 address
+with `security.port_isolation=true`; there are no forwards, proxy devices or
+host mounts. L2/L3 anti-spoofing (MAC, ARP, DHCP `chaddr`, IPv4 source, and
+dropping all IPv6 and non-ARP/IPv4 frames) is enforced directly by the root
+egress guard in `table netdev wssp_guard` at tap ingress — paired with a
+`table bridge wssp_guard` L2 port gate that drops frames from any brand-new or
+recreated sandbox tap until its `netdev` chain is verified — rather than through
+Incus's `security.mac_filtering`/`ipv4_filtering`/`ipv6_filtering` keys. The
+bridge is IPv4-only. A sandbox cannot reach other sandboxes, other owners' guests or the
 host's services through its bridge unless a CIDR grant names them.
 All of this is host-side: root inside the guest
 ([`guestSudo`](sandboxes.md#root-in-the-guest)) cannot change it.

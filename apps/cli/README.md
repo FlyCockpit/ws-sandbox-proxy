@@ -201,25 +201,15 @@ A host that misses one of these connects but cannot run a sandbox. Full steps,
 including Ubuntu 24.04, are in the [hosts guide](../../docs/guide/hosts.md#requirements).
 
 - **Linux with KVM.** Sandboxes are Incus virtual machines only.
-- **Incus 6.14 or newer** with the `network_acl` API extension. Releases before
-  6.14 cannot reliably enforce the per-sandbox network ACLs (CVE-2025-52890),
-  so the daemon advertises no egress enforcement, logs `egress enforcement
-  unavailable; this host cannot create sandboxes: incus <version> is older
-  than 6.14 …`, and the server refuses every create with
-  `UNSUPPORTED_CAPABILITY`. Ubuntu 24.04's archive package is 6.0.0; use the
-  [Zabbly](https://github.com/zabbly/incus) stable packages.
-- **`br_netfilter` loaded and persisted, with
-  `net.bridge.bridge-nf-call-ip6tables=1`.** Sandbox NICs use
-  `security.ipv6_filtering`, which needs bridge netfilter. `wssp host run
-  --runtime incus` refuses to start while `/proc/sys/net/bridge` is missing
-  or `bridge-nf-call-ip6tables` is not `1`:
-
-  ```sh
-  sudo modprobe br_netfilter
-  echo br_netfilter | sudo tee /etc/modules-load.d/wssp-br_netfilter.conf
-  # only if the sysctl was turned off:
-  sudo sysctl -w net.bridge.bridge-nf-call-ip6tables=1
-  ```
+- **Incus 6.14 or newer** (tested through Incus 7.7) with the `network_acl` API
+  extension. Releases before 6.14 cannot reliably enforce the per-sandbox
+  network ACLs (CVE-2025-52890), so the daemon advertises no egress
+  enforcement, logs `egress enforcement unavailable; this host cannot create
+  sandboxes: incus <version> is older than 6.14 …`, and the server refuses
+  every create with `UNSUPPORTED_CAPABILITY`. Ubuntu 24.04's archive package is
+  6.0.0; use the [Zabbly](https://github.com/zabbly/incus) stable packages.
+  (`br_netfilter` is no longer required because `wssp-guard` owns per-sandbox
+  anti-spoofing directly in `netdev wssp_guard`.)
 - **One `wssp` daemon per Incus server.** `wssp host run --runtime incus`
   keeps a marker in Incus (profile `wssp-daemon-lease-<n>-<id>` in the `default`
   project, renewed every 15 s, live for 60 s) and refuses to start while

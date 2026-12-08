@@ -2,7 +2,7 @@ import { z } from "zod";
 
 export const UPDATE_CHANNEL_VERSION = 1;
 /** Must equal sandbox_runtime::guard::GUARD_VERSION of this release. */
-export const RELEASE_GUARD_VERSION = 1;
+export const RELEASE_GUARD_VERSION = 2;
 export const updateVersionSchema = z
   .string()
   .max(64)

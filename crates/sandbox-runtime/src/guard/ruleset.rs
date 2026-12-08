@@ -14,6 +14,7 @@ use std::net::Ipv4Addr;
 
 use serde_json::Value;
 
+use super::anti_spoof::AntiSpoofPort;
 use super::net::{Ipv4Net, interval_union, normalize};
 use super::{BRIDGE_PREFIX, FORWARD_PRIORITY, INPUT_PRIORITY, PRE_PRIORITY, TABLE};
 
@@ -37,6 +38,9 @@ pub struct GuardInputs {
     pub uplinks: Vec<String>,
     pub gateways: Vec<GatewayPair>,
     pub live_bridges: Vec<String>,
+    /// Per-port L2/L3 anti-spoof rules enforced in `table netdev wssp_guard`.
+    #[serde(default)]
+    pub anti_spoof: Vec<AntiSpoofPort>,
 }
 
 impl GuardInputs {
@@ -53,6 +57,8 @@ impl GuardInputs {
         }
         self.gateways.sort();
         self.gateways.dedup();
+        self.anti_spoof.sort();
+        self.anti_spoof.dedup();
         self
     }
 
@@ -68,35 +74,28 @@ impl GuardInputs {
         ]
     }
 
-    /// The same table with the dead-man set empty (§2.0.3 quarantine).
+    /// The same table with the dead-man set empty (§2.0.3 quarantine) and
+    /// every sandbox tap port switched to drop-all anti-spoof.
     pub fn quarantined(&self) -> Self {
+        let anti_spoof = self
+            .anti_spoof
+            .iter()
+            .map(|entry| AntiSpoofPort {
+                port: entry.port.clone(),
+                ifindex: entry.ifindex,
+                bridge: entry.bridge.clone(),
+                allow: None,
+            })
+            .collect();
         Self {
             live_bridges: Vec::new(),
+            anti_spoof,
             ..self.clone()
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RulesetError(pub String);
-
-impl std::fmt::Display for RulesetError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for RulesetError {}
-
-/// Linux interface names: 1..=15 bytes. The guard only ever quotes names
-/// from this alphabet into nft text, so no name can inject syntax.
-pub fn valid_ifname(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 15
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
+pub use super::{RulesetError, valid_ifname};
 
 pub fn is_sandbox_bridge(name: &str) -> bool {
     name.starts_with(BRIDGE_PREFIX)
@@ -381,6 +380,116 @@ pub fn compile(inputs: &GuardInputs, live_timeout_secs: u64) -> Result<String, R
     Ok(out)
 }
 
+fn write_set_updates(out: &mut String, inputs: &GuardInputs, live_timeout_secs: u64) {
+    for (name, nets) in inputs.drop_sets() {
+        let _ = writeln!(out, "flush set inet {TABLE} {name}");
+        if !nets.is_empty() {
+            let items: Vec<String> = nets.iter().map(ToString::to_string).collect();
+            let _ = writeln!(
+                out,
+                "add element inet {TABLE} {name} {{ {} }}",
+                items.join(", ")
+            );
+        }
+    }
+    let _ = writeln!(out, "flush set inet {TABLE} uplinks");
+    if !inputs.uplinks.is_empty() {
+        let items: Vec<String> = inputs.uplinks.iter().map(|n| format!("\"{n}\"")).collect();
+        let _ = writeln!(
+            out,
+            "add element inet {TABLE} uplinks {{ {} }}",
+            items.join(", ")
+        );
+    }
+    let _ = writeln!(out, "flush set inet {TABLE} gateways");
+    if !inputs.gateways.is_empty() {
+        let items: Vec<String> = inputs
+            .gateways
+            .iter()
+            .map(|pair| format!("\"{}\" . {}", pair.bridge, pair.gateway))
+            .collect();
+        let _ = writeln!(
+            out,
+            "add element inet {TABLE} gateways {{ {} }}",
+            items.join(", ")
+        );
+    }
+    let _ = writeln!(out, "flush set inet {TABLE} live_bridges");
+    if !inputs.live_bridges.is_empty() {
+        let items: Vec<String> = inputs
+            .live_bridges
+            .iter()
+            .map(|n| format!("\"{n}\" timeout {live_timeout_secs}s"))
+            .collect();
+        let _ = writeln!(
+            out,
+            "add element inet {TABLE} live_bridges {{ {} }}",
+            items.join(", ")
+        );
+    }
+}
+
+/// Atomic in-place set refresh (`flush set` + `add element`) without deleting
+/// or recreating `table inet wssp_guard` or its chains. Used for dead-man
+/// renewal and set-only updates so netlink watchers subscribed to new tables
+/// or chains (such as NetBird's `externalChainMonitor`) are never re-triggered.
+pub fn compile_set_refresh(
+    inputs: &GuardInputs,
+    live_timeout_secs: u64,
+) -> Result<String, RulesetError> {
+    let inputs = inputs.clone().canonical();
+    validate(&inputs)?;
+    if !(1..=3600).contains(&live_timeout_secs) {
+        return Err(RulesetError("live_bridges timeout out of range".into()));
+    }
+    let mut out = String::new();
+    out.push_str("# wssp egress guard: in-place set refresh\n");
+    write_set_updates(&mut out, &inputs, live_timeout_secs);
+    Ok(out)
+}
+
+/// Atomic in-place chain + set repair (`flush chain` + re-add every expected
+/// rule + refresh sets) without deleting or recreating `table inet wssp_guard`
+/// or its chains. Used when an external process inserted foreign rules into
+/// intact guard chains, removing them atomically without emitting `NEW_TABLE`
+/// or `NEW_CHAIN`.
+pub fn compile_in_place_repair(
+    inputs: &GuardInputs,
+    live_timeout_secs: u64,
+) -> Result<String, RulesetError> {
+    let inputs = inputs.clone().canonical();
+    validate(&inputs)?;
+    if !(1..=3600).contains(&live_timeout_secs) {
+        return Err(RulesetError("live_bridges timeout out of range".into()));
+    }
+    let mut out = String::new();
+    out.push_str("# wssp egress guard: in-place chain and set repair\n");
+    write_set_updates(&mut out, &inputs, live_timeout_secs);
+    for (chain, _) in CHAINS {
+        let _ = writeln!(out, "flush chain inet {TABLE} {chain}");
+    }
+    for (chain, text, _) in RULES {
+        let _ = writeln!(out, "add rule inet {TABLE} {chain} {text}");
+    }
+    Ok(out)
+}
+
+/// Atomic in-place quarantine repair for `wssp host guard uninstall`: flushes
+/// `live_bridges` and strips any foreign rules from every guard chain without
+/// needing dynamic blocklist/route inputs.
+pub fn compile_quarantined_chain_repair() -> String {
+    let mut out = String::new();
+    out.push_str("# wssp egress guard: uninstall quarantine repair\n");
+    let _ = writeln!(out, "flush set inet {TABLE} live_bridges");
+    for (chain, _) in CHAINS {
+        let _ = writeln!(out, "flush chain inet {TABLE} {chain}");
+    }
+    for (chain, text, _) in RULES {
+        let _ = writeln!(out, "add rule inet {TABLE} {chain} {text}");
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Readback (`nft -j list table inet wssp_guard`), compared semantically.
 // ---------------------------------------------------------------------------
@@ -537,24 +646,253 @@ fn flags(set: &Value) -> BTreeSet<String> {
     }
 }
 
-/// Verify a `nft -j list table inet wssp_guard` listing against the inputs
-/// it was compiled from. Any difference (missing or extra object, a chain
-/// header, a rule, a set's addresses or names) is an error, which the
-/// daemon turns into quarantine.
-pub fn verify_readback(expected: &GuardInputs, listing: &Value) -> Result<(), RulesetError> {
+/// Classification of a `nft -j list table inet wssp_guard` readback against
+/// expected [`GuardInputs`]. Distinguishes set-only drift (in-place set
+/// refresh), foreign rules inserted into intact guard chains (e.g. NetBird's
+/// external-chain injector; repaired in-place without `NEW_TABLE`/`NEW_CHAIN`),
+/// and structural drift (full table recreate).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadbackState {
+    Exact,
+    SetsOnlyDrift(String),
+    ForeignRules {
+        chains: Vec<String>,
+        extra_rules: Vec<String>,
+    },
+    StructuralDrift(String),
+}
+
+/// Classify a `nft -j list table inet wssp_guard` listing against `expected`.
+pub fn classify_readback(expected: &GuardInputs, listing: &Value) -> ReadbackState {
     let expected = expected.clone().canonical();
-    let fail = |message: String| Err(RulesetError(format!("readback mismatch: {message}")));
+    let structural = |message: String| ReadbackState::StructuralDrift(message);
     let Some(items) = listing["nftables"].as_array() else {
-        return fail("listing has no `nftables` array".into());
+        return structural("listing has no `nftables` array".into());
     };
     let mut tables = 0usize;
     let mut sets = std::collections::BTreeMap::new();
     let mut chains = std::collections::BTreeMap::new();
     let mut rules: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for item in items {
-        let Some((kind, body)) = item.as_object().and_then(|m| m.iter().next()) else {
+        let Some(obj) = item.as_object() else {
+            return structural("listing item is not an object".into());
+        };
+        if obj.len() != 1 {
+            return structural("listing item has multiple keys".into());
+        }
+        let (kind, body) = obj.iter().next().unwrap();
+        if kind == "metainfo" {
+            continue;
+        }
+        if body["family"] != "inet" || (kind != "table" && body["table"] != TABLE) {
+            return structural(format!("foreign {kind} in the guard listing"));
+        }
+        match kind.as_str() {
+            "table" if body["name"] == TABLE => {
+                if body.get("flags").is_some_and(|f| {
+                    !f.is_null() && f.as_array().is_none_or(|items| !items.is_empty())
+                }) {
+                    return structural("guard table has unexpected flags".into());
+                }
+                tables += 1;
+            }
+            "set" => {
+                let name = body["name"].as_str().unwrap_or_default().to_string();
+                if sets.insert(name.clone(), body.clone()).is_some() {
+                    return structural(format!("duplicate set `{name}`"));
+                }
+            }
+            "chain" => {
+                let name = body["name"].as_str().unwrap_or_default().to_string();
+                if chains.insert(name.clone(), body.clone()).is_some() {
+                    return structural(format!("duplicate chain `{name}`"));
+                }
+            }
+            "rule" => rules
+                .entry(body["chain"].as_str().unwrap_or_default().to_string())
+                .or_default()
+                .push(rule_signature(body)),
+            other => return structural(format!("unexpected `{other}` object")),
+        }
+    }
+    if tables != 1 {
+        return structural(format!("{tables} guard tables"));
+    }
+    // Sets: exact names, types and flags are structural; element diffs are set-only.
+    let expected_sets: BTreeSet<&str> = PREFIX_SETS
+        .into_iter()
+        .chain(["uplinks", "gateways", "live_bridges"])
+        .collect();
+    let actual_sets: BTreeSet<&str> = sets.keys().map(String::as_str).collect();
+    if actual_sets != expected_sets {
+        return structural(format!("sets {actual_sets:?}"));
+    }
+    let mut set_drift: Option<String> = None;
+    for (name, nets) in expected.drop_sets() {
+        let set = &sets[name];
+        if set["type"] != "ipv4_addr" || flags(set) != BTreeSet::from(["interval".to_string()]) {
+            return structural(format!("set `{name}` type or flags"));
+        }
+        let mut actual = Vec::new();
+        for element in elements(set) {
+            match interval_of(element) {
+                Some(interval) => actual.push(interval),
+                None => return structural(format!("set `{name}` has an unreadable element")),
+            }
+        }
+        if interval_union(actual) != interval_union(nets.iter().map(|n| n.interval()))
+            && set_drift.is_none()
+        {
+            set_drift = Some(format!("set `{name}` contents"));
+        }
+    }
+    for (name, want_flags, names) in [
+        ("uplinks", BTreeSet::new(), &expected.uplinks),
+        (
+            "live_bridges",
+            BTreeSet::from(["timeout".to_string()]),
+            &expected.live_bridges,
+        ),
+    ] {
+        let set = &sets[name];
+        if set["type"] != "ifname" || flags(set) != want_flags {
+            return structural(format!("set `{name}` type or flags"));
+        }
+        let actual: Option<BTreeSet<String>> = elements(set).iter().map(name_of).collect();
+        let want: BTreeSet<String> = names.iter().cloned().collect();
+        if actual.as_ref() != Some(&want) && set_drift.is_none() {
+            set_drift = Some(format!("set `{name}` contents"));
+        }
+    }
+    let gateways = &sets["gateways"];
+    if gateways["type"] != serde_json::json!(["ifname", "ipv4_addr"]) || !flags(gateways).is_empty()
+    {
+        return structural("set `gateways` type or flags".into());
+    }
+    let actual: Option<BTreeSet<GatewayPair>> = elements(gateways).iter().map(pair_of).collect();
+    let want: BTreeSet<GatewayPair> = expected.gateways.iter().cloned().collect();
+    if actual.as_ref() != Some(&want) && set_drift.is_none() {
+        set_drift = Some("set `gateways` contents".into());
+    }
+    // Chains: exact names and base headers are structural.
+    let actual_chains: BTreeSet<&str> = chains.keys().map(String::as_str).collect();
+    let want_chains: BTreeSet<&str> = CHAINS.iter().map(|(name, _)| *name).collect();
+    if actual_chains != want_chains {
+        return structural(format!("chains {actual_chains:?}"));
+    }
+    if rules.keys().any(|chain| !chains.contains_key(chain)) {
+        return structural("rule in an unknown chain".into());
+    }
+    let mut foreign_chains = Vec::new();
+    let mut foreign_rules = Vec::new();
+    let mut altered_chain: Option<&str> = None;
+    for (name, base) in CHAINS {
+        let chain = &chains[*name];
+        if chain.get("flags").is_some_and(|f| !f.is_null()) {
+            return structural(format!("chain `{name}` has unexpected flags"));
+        }
+        match base {
+            Some((hook, _, priority)) => {
+                if chain["type"] != "filter"
+                    || chain["hook"] != *hook
+                    || chain["prio"].as_i64() != Some(i64::from(*priority))
+                    || chain["policy"] != "accept"
+                {
+                    return structural(format!("chain `{name}` header"));
+                }
+            }
+            None => {
+                if chain.get("hook").is_some() {
+                    return structural(format!("chain `{name}` became a base chain"));
+                }
+            }
+        }
+        let want: Vec<&str> = RULES
+            .iter()
+            .filter(|(c, _, _)| c == name)
+            .map(|(_, _, sig)| *sig)
+            .collect();
+        let actual: Vec<&str> = rules
+            .get(*name)
+            .map(|r| r.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        if actual != want {
+            let extras: Vec<String> = actual
+                .iter()
+                .filter(|sig| !want.contains(sig))
+                .map(|sig| format!("{name}: {sig}"))
+                .collect();
+            if !extras.is_empty() {
+                foreign_chains.push((*name).to_string());
+                foreign_rules.extend(extras);
+            } else if altered_chain.is_none() {
+                altered_chain = Some(*name);
+            }
+        }
+    }
+    if !foreign_rules.is_empty() {
+        return ReadbackState::ForeignRules {
+            chains: foreign_chains,
+            extra_rules: foreign_rules,
+        };
+    }
+    if let Some(chain) = altered_chain {
+        return structural(format!("chain `{chain}` rules"));
+    }
+    if let Some(reason) = set_drift {
+        return ReadbackState::SetsOnlyDrift(reason);
+    }
+    ReadbackState::Exact
+}
+
+/// Verify a `nft -j list table inet wssp_guard` listing against the inputs
+/// it was compiled from. Any difference (missing or extra object, a chain
+/// header, a rule, a set's addresses or names) is an error, which the
+/// daemon turns into quarantine.
+pub fn verify_readback(expected: &GuardInputs, listing: &Value) -> Result<(), RulesetError> {
+    match classify_readback(expected, listing) {
+        ReadbackState::Exact => Ok(()),
+        ReadbackState::SetsOnlyDrift(message) | ReadbackState::StructuralDrift(message) => {
+            Err(RulesetError(format!("readback mismatch: {message}")))
+        }
+        ReadbackState::ForeignRules {
+            chains,
+            extra_rules,
+        } => Err(RulesetError(format!(
+            "readback mismatch: foreign rules in chains [{}] ({} extra)",
+            chains.join(", "),
+            extra_rules.len()
+        ))),
+    }
+}
+
+/// Verify a `nft -j list table inet wssp_guard` listing is an intact,
+/// foreign-rule-free quarantined guard table (empty `live_bridges`, no
+/// unexpected table/chain flags, exact chain headers and exact static rules).
+/// Used by `wssp host guard uninstall` so uninstall cannot declare forwarding
+/// cut while foreign `accept` rules (such as NetBird's `wt0` rules) remain
+/// ahead of `from_sandbox`/`to_sandbox`.
+pub fn verify_quarantined_inet_chains(listing: &Value) -> Result<(), RulesetError> {
+    let fail = |message: String| {
+        Err(RulesetError(format!(
+            "quarantine readback mismatch: {message}"
+        )))
+    };
+    let Some(items) = listing["nftables"].as_array() else {
+        return fail("listing has no `nftables` array".into());
+    };
+    let mut tables = 0usize;
+    let mut live_bridges: Option<Value> = None;
+    let mut chains = std::collections::BTreeMap::new();
+    let mut rules: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for item in items {
+        let Some(obj) = item.as_object() else {
             return fail("listing item is not an object".into());
         };
+        if obj.len() != 1 {
+            return fail("listing item has multiple keys".into());
+        }
+        let (kind, body) = obj.iter().next().unwrap();
         if kind == "metainfo" {
             continue;
         }
@@ -562,11 +900,17 @@ pub fn verify_readback(expected: &GuardInputs, listing: &Value) -> Result<(), Ru
             return fail(format!("foreign {kind} in the guard listing"));
         }
         match kind.as_str() {
-            "table" if body["name"] == TABLE => tables += 1,
+            "table" if body["name"] == TABLE => {
+                if body.get("flags").is_some_and(|f| {
+                    !f.is_null() && f.as_array().is_none_or(|items| !items.is_empty())
+                }) {
+                    return fail("guard table has unexpected flags".into());
+                }
+                tables += 1;
+            }
             "set" => {
-                let name = body["name"].as_str().unwrap_or_default().to_string();
-                if sets.insert(name.clone(), body.clone()).is_some() {
-                    return fail(format!("duplicate set `{name}`"));
+                if body["name"].as_str() == Some("live_bridges") {
+                    live_bridges = Some(body.clone());
                 }
             }
             "chain" => {
@@ -585,67 +929,28 @@ pub fn verify_readback(expected: &GuardInputs, listing: &Value) -> Result<(), Ru
     if tables != 1 {
         return fail(format!("{tables} guard tables"));
     }
-    // Sets: exact names, types, flags and contents.
-    let expected_sets: BTreeSet<&str> = PREFIX_SETS
-        .into_iter()
-        .chain(["uplinks", "gateways", "live_bridges"])
-        .collect();
-    let actual_sets: BTreeSet<&str> = sets.keys().map(String::as_str).collect();
-    if actual_sets != expected_sets {
-        return fail(format!("sets {actual_sets:?}"));
-    }
-    for (name, nets) in expected.drop_sets() {
-        let set = &sets[name];
-        if set["type"] != "ipv4_addr" || flags(set) != BTreeSet::from(["interval".to_string()]) {
-            return fail(format!("set `{name}` type or flags"));
-        }
-        let mut actual = Vec::new();
-        for element in elements(set) {
-            match interval_of(element) {
-                Some(interval) => actual.push(interval),
-                None => return fail(format!("set `{name}` has an unreadable element")),
-            }
-        }
-        if interval_union(actual) != interval_union(nets.iter().map(|n| n.interval())) {
-            return fail(format!("set `{name}` contents"));
-        }
-    }
-    for (name, want_flags, names) in [
-        ("uplinks", BTreeSet::new(), &expected.uplinks),
-        (
-            "live_bridges",
-            BTreeSet::from(["timeout".to_string()]),
-            &expected.live_bridges,
-        ),
-    ] {
-        let set = &sets[name];
-        if set["type"] != "ifname" || flags(set) != want_flags {
-            return fail(format!("set `{name}` type or flags"));
-        }
-        let actual: Option<BTreeSet<String>> = elements(set).iter().map(name_of).collect();
-        let want: BTreeSet<String> = names.iter().cloned().collect();
-        if actual.as_ref() != Some(&want) {
-            return fail(format!("set `{name}` contents"));
-        }
-    }
-    let gateways = &sets["gateways"];
-    if gateways["type"] != serde_json::json!(["ifname", "ipv4_addr"]) || !flags(gateways).is_empty()
+    let Some(live_set) = live_bridges else {
+        return fail("missing `live_bridges` set".into());
+    };
+    if live_set["type"] != "ifname"
+        || flags(&live_set) != BTreeSet::from(["timeout".to_string()])
+        || !elements(&live_set).is_empty()
     {
-        return fail("set `gateways` type or flags".into());
+        return fail("`live_bridges` is not empty".into());
     }
-    let actual: Option<BTreeSet<GatewayPair>> = elements(gateways).iter().map(pair_of).collect();
-    let want: BTreeSet<GatewayPair> = expected.gateways.iter().cloned().collect();
-    if actual.as_ref() != Some(&want) {
-        return fail("set `gateways` contents".into());
-    }
-    // Chains: exact names and base headers.
     let actual_chains: BTreeSet<&str> = chains.keys().map(String::as_str).collect();
     let want_chains: BTreeSet<&str> = CHAINS.iter().map(|(name, _)| *name).collect();
     if actual_chains != want_chains {
         return fail(format!("chains {actual_chains:?}"));
     }
+    if rules.keys().any(|chain| !chains.contains_key(chain)) {
+        return fail("rule in an unknown chain".into());
+    }
     for (name, base) in CHAINS {
         let chain = &chains[*name];
+        if chain.get("flags").is_some_and(|f| !f.is_null()) {
+            return fail(format!("chain `{name}` has unexpected flags"));
+        }
         match base {
             Some((hook, _, priority)) => {
                 if chain["type"] != "filter"
@@ -672,11 +977,10 @@ pub fn verify_readback(expected: &GuardInputs, listing: &Value) -> Result<(), Ru
             .map(|r| r.iter().map(String::as_str).collect())
             .unwrap_or_default();
         if actual != want {
-            return fail(format!("chain `{name}` rules"));
+            return fail(format!(
+                "chain `{name}` rules altered or contain foreign rules"
+            ));
         }
-    }
-    if rules.keys().any(|chain| !chains.contains_key(chain)) {
-        return fail("rule in an unknown chain".into());
     }
     Ok(())
 }

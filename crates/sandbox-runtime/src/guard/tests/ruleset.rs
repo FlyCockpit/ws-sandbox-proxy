@@ -42,6 +42,7 @@ fn sample_host_inputs() -> GuardInputs {
             pair("wsn-gq1", [10, 250, 78, 1]),
         ],
         live_bridges: vec!["wsn-gq0".into(), "wsn-gq1".into()],
+        anti_spoof: Vec::new(),
     }
 }
 
@@ -281,6 +282,125 @@ fn readback_detects_every_kind_of_drift() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn classify_readback_distinguishes_sets_only_foreign_rules_and_structural_drift() {
+    let listing: Value = serde_json::from_str(READBACK).unwrap();
+    let inputs = readback_inputs();
+    assert_eq!(classify_readback(&inputs, &listing), ReadbackState::Exact);
+
+    // Set-only drift (e.g. a deny4 update or live_bridges expiry).
+    let mut changed_sets = inputs.clone();
+    changed_sets
+        .deny4
+        .push(Ipv4Net::parse_cidr("8.8.8.8/32").unwrap());
+    assert!(matches!(
+        classify_readback(&changed_sets, &listing),
+        ReadbackState::SetsOnlyDrift(_)
+    ));
+
+    // NetBird foreign accept rules inserted at top of `input` and `forward`.
+    let mut netbird = listing.clone();
+    let items = netbird["nftables"].as_array_mut().unwrap();
+    items.push(serde_json::json!({
+        "rule": {
+            "family": "inet",
+            "table": "wssp_guard",
+            "chain": "input",
+            "expr": [
+                {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "wt0"}},
+                {"counter": {"packets": 0, "bytes": 0}},
+                {"accept": null}
+            ]
+        }
+    }));
+    items.push(serde_json::json!({
+        "rule": {
+            "family": "inet",
+            "table": "wssp_guard",
+            "chain": "forward",
+            "expr": [
+                {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "wt0"}},
+                {"counter": {"packets": 0, "bytes": 0}},
+                {"accept": null}
+            ]
+        }
+    }));
+    match classify_readback(&inputs, &netbird) {
+        ReadbackState::ForeignRules {
+            chains,
+            extra_rules,
+        } => {
+            assert_eq!(chains, ["input", "forward"]);
+            assert_eq!(extra_rules.len(), 2);
+        }
+        other => panic!("expected ForeignRules, got {other:?}"),
+    }
+
+    // In-place compilers never delete or recreate the table or chains.
+    let refresh = compile_set_refresh(&inputs, 30).unwrap();
+    assert!(!refresh.contains("delete table"));
+    assert!(!refresh.contains("table inet wssp_guard"));
+    assert!(refresh.contains("flush set inet wssp_guard live_bridges"));
+    assert!(refresh.contains(
+        r#"add element inet wssp_guard live_bridges { "wsn-gq0" timeout 30s, "wsn-gq1" timeout 30s }"#
+    ));
+
+    let repair = compile_in_place_repair(&inputs, 30).unwrap();
+    assert!(!repair.contains("delete table"));
+    assert!(!repair.contains("table inet wssp_guard"));
+    assert!(repair.contains("flush chain inet wssp_guard forward"));
+    assert!(
+        repair.contains(r#"add rule inet wssp_guard forward iifname "wsn-*" jump from_sandbox"#)
+    );
+
+    // A dormant guard table is structural drift even when every rule is intact.
+    let mut dormant = listing.clone();
+    dormant["nftables"][1]["table"]["flags"] = serde_json::json!(["dormant"]);
+    assert!(matches!(
+        classify_readback(&inputs, &dormant),
+        ReadbackState::StructuralDrift(reason) if reason.contains("flags")
+    ));
+
+    // Uninstall quarantine verifier: rejects non-empty live_bridges, foreign
+    // rules (NetBird accept), and dormant tables, and accepts an intact
+    // quarantined table.
+    let uninstall_repair = compile_quarantined_chain_repair();
+    assert!(uninstall_repair.contains("flush set inet wssp_guard live_bridges"));
+    assert!(uninstall_repair.contains("flush chain inet wssp_guard forward"));
+    assert!(verify_quarantined_inet_chains(&listing).is_err());
+
+    let mut quarantined_listing = listing.clone();
+    for item in quarantined_listing["nftables"].as_array_mut().unwrap() {
+        if item.pointer("/set/name").and_then(Value::as_str) == Some("live_bridges") {
+            item["set"].as_object_mut().unwrap().remove("elem");
+        }
+    }
+    verify_quarantined_inet_chains(&quarantined_listing).unwrap();
+
+    // NetBird `iifname "wt0" accept` in quarantined table MUST fail uninstall verification.
+    let mut tampered_q = quarantined_listing.clone();
+    tampered_q["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "rule": {
+                "family": "inet",
+                "table": "wssp_guard",
+                "chain": "forward",
+                "expr": [
+                    {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "wt0"}},
+                    {"counter": {"packets": 0, "bytes": 0}},
+                    {"accept": null}
+                ]
+            }
+        }));
+    assert!(verify_quarantined_inet_chains(&tampered_q).is_err());
+
+    let mut dormant_q = quarantined_listing;
+    dormant_q["nftables"][1]["table"]["flags"] = serde_json::json!(["dormant"]);
+    assert!(verify_quarantined_inet_chains(&dormant_q).is_err());
 }
 
 // ---------------------------------------------------------------------------

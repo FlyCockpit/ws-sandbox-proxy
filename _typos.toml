@@ -43,6 +43,8 @@ extend-ignore-re = [
   'look-alikes', 'context-ful', '\bOTPs\b',
   # The English prefix "mis-" (mis-sized, mis-mapped), also in snake_case names.
   '\b[Mm]is[-_]',
+  # ICMPv6 Neighbor Discovery (ND) type names emitted by Incus nftables rulesets.
+  '\bnd-(?:router|neighbor)-(?:solicit|advert)\b',
 ]
 
 [default.extend-words]

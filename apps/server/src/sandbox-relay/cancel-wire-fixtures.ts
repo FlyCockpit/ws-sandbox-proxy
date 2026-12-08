@@ -948,7 +948,7 @@ export async function startFakeGuard(root: string, networksDir: string): Promise
         const now = await boottimeNs();
         const covered = await gateways();
         const status = {
-          guard_version: 1,
+          guard_version: 2,
           instance_id: instanceId,
           boot_id: bootId,
           generation,
@@ -1087,8 +1087,12 @@ def metadata_stat(argv):
 _device = root / "device-eth0"
 if not _device.exists():
     import hashlib
-    _bridge = "wsn-" + hashlib.sha256(b"sbx-1").hexdigest()[:10]
-    _device.write_text("eth0,network=" + _bridge + ",security.mac_filtering=true,security.ipv4_filtering=true,security.ipv6_filtering=true,security.port_isolation=true")
+    _digest = hashlib.sha256(b"sbx-1").digest()
+    _hex = _digest.hex()[:10]
+    _bridge = "wsn-" + _hex
+    _mac = "02:" + ":".join(_hex[i:i+2] for i in range(0, 10, 2))
+    _guest_ip = f"10.{_digest[6]}.{_digest[7]}.2"
+    _device.write_text("eth0,network=" + _bridge + ",security.port_isolation=true,hwaddr=" + _mac + ",ipv4.address=" + _guest_ip)
 
 def instance_devices(sandbox_id):
     """(local, expanded) devices with real Incus semantics: devices holds
