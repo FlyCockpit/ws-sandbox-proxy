@@ -60,11 +60,19 @@ export const serverVars = {
   // offices share these budgets — size for several concurrent humans.
   RATE_LIMIT_AUTH_POINTS: z.coerce.number().int().positive().default(30),
   RATE_LIMIT_AUTH_WINDOW_SECONDS: z.coerce.number().int().positive().default(60),
-  // RPC family — ordinary request volume: /rpc/* (this reference, 100/60 s),
-  // /ready (60), and the SSR catch-all (300). Native /v1 has its own
-  // per-dimension budgets below.
+  // RPC family — ordinary request volume: anonymous /rpc/* per client IP
+  // (this reference, 100/60 s, fail-closed), authenticated /rpc/* per signed-in
+  // user (default 3× = 300/60 s, fail-closed, or overridden independently via
+  // RATE_LIMIT_RPC_USER_POINTS below), /ready (60), /api/auth/get-session
+  // (100), /sw/* (100), /api/dashboard/* (100), and the SSR catch-all (300).
+  // Native /v1 has its own per-dimension budgets below.
   RATE_LIMIT_RPC_POINTS: z.coerce.number().int().positive().default(100),
   RATE_LIMIT_RPC_WINDOW_SECONDS: z.coerce.number().int().positive().default(60),
+  // Optional override for authenticated /rpc/* requests per signed-in user per
+  // RATE_LIMIT_RPC_WINDOW_SECONDS (fail-closed, separate rl:rpc:user bucket).
+  // Unset defaults to 3× RATE_LIMIT_RPC_POINTS (300/60 s), allowing signed-in
+  // dashboards to scale independently without relaxing the anonymous IP budget.
+  RATE_LIMIT_RPC_USER_POINTS: z.coerce.number().int().positive().optional(),
   // Native SDK API (/v1) — one absolute budget per dimension, each over a
   // fixed 60 s window, independent of the RPC family (these do NOT scale with
   // RATE_LIMIT_RPC_*). The IP budget is charged before authentication (it

@@ -30,6 +30,7 @@ const BASE_ENV: EnvMap = {
   SMTP_HOST: undefined,
   SMTP_FROM: undefined,
   DATABASE_POOL_MAX: undefined,
+  RATE_LIMIT_RPC_USER_POINTS: undefined,
   RATE_LIMIT_SDK_IP_POINTS: undefined,
   RATE_LIMIT_SDK_KEY_POINTS: undefined,
   RATE_LIMIT_SDK_OWNER_POINTS: undefined,
@@ -84,6 +85,7 @@ describe("server env — rate-limit budget defaults", () => {
     expect(mod.env.RATE_LIMIT_AUTH_WINDOW_SECONDS).toBe(60);
     expect(mod.env.RATE_LIMIT_RPC_POINTS).toBe(100);
     expect(mod.env.RATE_LIMIT_RPC_WINDOW_SECONDS).toBe(60);
+    expect(mod.env.RATE_LIMIT_RPC_USER_POINTS).toBeUndefined();
     expect(mod.env.RATE_LIMIT_EMAIL_POINTS).toBe(3);
     expect(mod.env.RATE_LIMIT_EMAIL_WINDOW_SECONDS).toBe(3600);
   });
@@ -98,6 +100,15 @@ describe("server env — rate-limit budget defaults", () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     await expect(importServerEnv({ RATE_LIMIT_AUTH_POINTS: "0" })).rejects.toThrow();
     await expect(importServerEnv({ RATE_LIMIT_AUTH_WINDOW_SECONDS: "0" })).rejects.toThrow();
+    await expect(importServerEnv({ RATE_LIMIT_RPC_USER_POINTS: "0" })).rejects.toThrow();
+    await expect(importServerEnv({ RATE_LIMIT_RPC_USER_POINTS: "-5" })).rejects.toThrow();
+    await expect(importServerEnv({ RATE_LIMIT_RPC_USER_POINTS: "1.5" })).rejects.toThrow();
+  });
+
+  it("accepts a positive integer override for RATE_LIMIT_RPC_USER_POINTS", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const mod = await importServerEnv({ RATE_LIMIT_RPC_USER_POINTS: "450" });
+    expect(mod.env.RATE_LIMIT_RPC_USER_POINTS).toBe(450);
   });
 });
 

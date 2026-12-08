@@ -66,11 +66,15 @@ import { createMcpOauthFlagGate, isMcpOauthRawPath } from "./mcp-oauth-route-mat
 import { cloneRequestOntoPublicOrigin } from "./public-request-url.js";
 import {
   authLimiter,
+  createPrincipalRateLimiterMiddleware,
   createRateLimiterMiddleware,
   credentialBurstLimiter,
   credentialLimiter,
   readyLimiter,
+  rpcAnonLimiter,
   rpcLimiter,
+  rpcPreSessionGuardLimiter,
+  rpcUserLimiter,
   signinRecipientLimiter,
   signupLimiter,
   signupRecipientLimiter,
@@ -503,18 +507,41 @@ export async function createApp(
     }
   });
 
+  // Coarse per-IP admission guard BEFORE `sessionMiddleware` so a flood of
+  // forged, expired, or rate-limited cookies from one IP cannot drive
+  // unbounded session database lookups. Sized for shared NATs (default
+  // 1000 / 60 s) so normal multi-user + CLI traffic hits the split budgets
+  // below without tripping this outer guard.
+  app.use(
+    "/rpc/*",
+    createRateLimiterMiddleware(rpcPreSessionGuardLimiter, {
+      failClosed: true,
+      resolveKey: resolveClientIp,
+      format: "orpc",
+    }),
+  );
+
   // Resolve the Better-Auth session once per request on paths that need it.
-  // Mounted BEFORE the rate limiters so they can key on the user id without
-  // each making their own getSession() call. Not mounted on /api/auth/*
-  // (Better-Auth does its own lookup) or /health / SSR / dev-only routes.
+  // Mounted BEFORE the split principal rate limiter so it can key on the user
+  // id without each consumer making its own getSession() call. Not mounted on
+  // /api/auth/* (Better-Auth does its own lookup) or /health / SSR / dev-only
+  // routes.
   app.use("/rpc/*", sessionMiddleware);
   app.use("/sw/*", sessionMiddleware);
 
-  // Rate limit RPC endpoint — general API traffic.
-  // Uses Redis-backed limiter with in-memory insurance fallback (fail-open).
-  // Emit oRPC error envelopes on /rpc/* so oRPC and CLI clients see typed
-  // TOO_MANY_REQUESTS errors with retryAfterSeconds alongside Retry-After.
-  app.use("/rpc/*", createRateLimiterMiddleware(rpcLimiter, { failClosed: false, format: "orpc" }));
+  // Rate limit RPC endpoint with split per-principal / per-IP fail-closed
+  // budgets AFTER `sessionMiddleware` has resolved cookie authentication:
+  // signed-in calls charge `rpcUserLimiter` (`uid:<userId>`), while anonymous
+  // calls (device-code exchanges, public procedures, invalid/expired cookies)
+  // charge `rpcAnonLimiter` (`<clientIp>`). Emit oRPC error envelopes so oRPC
+  // and CLI clients see typed TOO_MANY_REQUESTS / SERVICE_UNAVAILABLE errors.
+  app.use(
+    "/rpc/*",
+    createPrincipalRateLimiterMiddleware(
+      { user: rpcUserLimiter, anon: rpcAnonLimiter },
+      { failClosed: true, format: "orpc" },
+    ),
+  );
   app.use("/api-reference/*", createRateLimiterMiddleware(rpcLimiter, { failClosed: false }));
   app.use("/rpc/*", expectedIdentity);
   app.use("/sw/*", expectedIdentity);

@@ -55,7 +55,9 @@ vi.mock("rate-limiter-flexible", async (importOriginal) => {
   };
 });
 
-const { createRateLimiterMiddleware } = await import("./rate-limit.js");
+const { createPrincipalRateLimiterMiddleware, createRateLimiterMiddleware } = await import(
+  "./rate-limit.js"
+);
 
 // ---------------------------------------------------------------------------
 // Test: rate limiter middleware returns 429 with correct headers
@@ -323,14 +325,148 @@ describe("createRateLimiterMiddleware — Redis outage handling", () => {
 
 describe("surface limiters", () => {
   it("do not share a key prefix or a budget", async () => {
-    const { rpcLimiter, ssrLimiter } = await import("./rate-limit.js");
-    const limiters = [rpcLimiter, ssrLimiter];
+    const { rpcAnonLimiter, rpcLimiter, rpcPreSessionGuardLimiter, rpcUserLimiter, ssrLimiter } =
+      await import("./rate-limit.js");
+    const limiters = [
+      rpcLimiter,
+      rpcPreSessionGuardLimiter,
+      rpcAnonLimiter,
+      rpcUserLimiter,
+      ssrLimiter,
+    ];
     const prefixes = limiters.map((l) => (l as unknown as { keyPrefix: string }).keyPrefix);
     expect(new Set(prefixes).size).toBe(limiters.length);
 
     const key = "same-caller";
     for (let i = 0; i < rpcLimiter.points; i++) await rpcLimiter.consume(key);
     await expect(rpcLimiter.consume(key)).rejects.toBeInstanceOf(RateLimiterRes);
+  });
+});
+
+describe("createPrincipalRateLimiterMiddleware", () => {
+  function makePrincipalApp(options?: {
+    userLimit?: number;
+    anonLimit?: number;
+    session?: {
+      user: { id: string; banned?: boolean | null; banExpires?: Date | string | null };
+    } | null;
+  }) {
+    const user = new RateLimiterMemory({
+      keyPrefix: "test:rpc:user",
+      points: options?.userLimit ?? 2,
+      duration: 60,
+    });
+    const anon = new RateLimiterMemory({
+      keyPrefix: "test:rpc:ip",
+      points: options?.anonLimit ?? 2,
+      duration: 60,
+    });
+    const app = new Hono<{ Variables: { session: unknown } }>();
+    let currentSession: unknown = options?.session ?? null;
+    app.use("/*", async (c, next) => {
+      c.set("session", currentSession);
+      await next();
+    });
+    app.use(
+      "/*",
+      createPrincipalRateLimiterMiddleware({ user, anon }, { failClosed: true, format: "orpc" }),
+    );
+    app.get("/ping", (c) => c.text("pong"));
+    return {
+      app,
+      setSession: (next: unknown) => {
+        currentSession = next;
+      },
+    };
+  }
+
+  it("isolates signed-in users from the shared client IP budget and from each other", async () => {
+    mockGetConnInfo.mockReturnValue({ remote: { address: "198.51.100.10" } });
+    const { app, setSession } = makePrincipalApp({
+      userLimit: 2,
+      anonLimit: 2,
+      session: { user: { id: "user-1" } },
+    });
+
+    // Exhaust user-1's per-user budget from the shared IP.
+    expect((await app.request("/ping")).status).toBe(200);
+    expect((await app.request("/ping")).status).toBe(200);
+    const userBlocked = await app.request("/ping");
+    expect(userBlocked.status).toBe(429);
+    expect(await userBlocked.json()).toMatchObject({
+      json: { code: "TOO_MANY_REQUESTS", status: 429 },
+    });
+
+    // Anonymous caller (e.g. wssp login / host enroll) on the SAME IP still has its full IP budget.
+    setSession(null);
+    expect((await app.request("/ping")).status).toBe(200);
+    expect((await app.request("/ping")).status).toBe(200);
+    expect((await app.request("/ping")).status).toBe(429);
+
+    // Another signed-in user on the SAME IP still has their own full per-user budget.
+    setSession({ user: { id: "user-2" } });
+    expect((await app.request("/ping")).status).toBe(200);
+    expect((await app.request("/ping")).status).toBe(200);
+    expect((await app.request("/ping")).status).toBe(429);
+  });
+
+  it("charges active and permanent bans to the anonymous IP bucket, but honors expired temporary bans as signed-in users", async () => {
+    mockGetConnInfo.mockReturnValue({ remote: { address: "198.51.100.11" } });
+    const { app, setSession } = makePrincipalApp({
+      userLimit: 5,
+      anonLimit: 2,
+      session: { user: { id: "perm-banned", banned: true, banExpires: null } },
+    });
+    // Permanent ban spends anon IP bucket (1/2).
+    expect((await app.request("/ping")).status).toBe(200);
+
+    // Active temporary ban also spends anon IP bucket (2/2) and then blocks.
+    setSession({
+      user: { id: "temp-banned", banned: true, banExpires: new Date(Date.now() + 60_000) },
+    });
+    expect((await app.request("/ping")).status).toBe(200);
+    expect((await app.request("/ping")).status).toBe(429);
+
+    // Unset session (e.g. missing upstream middleware) also falls back to the exhausted IP bucket.
+    setSession(undefined);
+    expect((await app.request("/ping")).status).toBe(429);
+
+    // Expired temporary ban is no longer banned: uses the per-user bucket, not the exhausted IP bucket.
+    setSession({
+      user: { id: "unbanned-user", banned: true, banExpires: new Date(Date.now() - 60_000) },
+    });
+    expect((await app.request("/ping")).status).toBe(200);
+  });
+
+  it("fails closed with 503 oRPC envelope on store errors and refuses insurance limiters", async () => {
+    const throwing = { points: 2, consume: vi.fn().mockRejectedValue(new Error("redis down")) };
+    const app = new Hono<{ Variables: { session: unknown } }>();
+    app.use("/*", async (c, next) => {
+      c.set("session", { user: { id: "user-1" } });
+      await next();
+    });
+    app.use(
+      "/*",
+      createPrincipalRateLimiterMiddleware(
+        { user: throwing, anon: throwing },
+        { failClosed: true, format: "orpc" },
+      ),
+    );
+    app.get("/ping", (c) => c.text("pong"));
+    const res = await app.request("/ping");
+    expect(res.status).toBe(503);
+    expect(res.headers.get("Retry-After")).toBe("5");
+    expect(await res.json()).toMatchObject({
+      json: { code: "SERVICE_UNAVAILABLE", status: 503, data: { retryAfterSeconds: 5 } },
+    });
+
+    const withInsurance = { points: 2, consume: vi.fn(), insuranceLimiter: {} };
+    expect(() =>
+      createPrincipalRateLimiterMiddleware(
+        { user: withInsurance, anon: throwing },
+        { failClosed: true },
+      ),
+    ).toThrow(/insurance limiter/);
   });
 });
 
@@ -346,6 +482,7 @@ describe("rate-limit budget families", () => {
       RATE_LIMIT_AUTH_WINDOW_SECONDS: 60,
       RATE_LIMIT_RPC_POINTS: 100,
       RATE_LIMIT_RPC_WINDOW_SECONDS: 60,
+      RATE_LIMIT_RPC_USER_POINTS: undefined,
       RATE_LIMIT_EMAIL_POINTS: 3,
       RATE_LIMIT_EMAIL_WINDOW_SECONDS: 3600,
     });
@@ -367,6 +504,10 @@ describe("rate-limit budget families", () => {
     expect(l.emailRecipientLimiter).toHaveProperty("blockDuration", 0);
 
     expect(l.rpcLimiter.points).toBe(100);
+    expect(l.rpcAnonLimiter.points).toBe(100);
+    expect(l.rpcAnonLimiter).toHaveProperty("keyPrefix", "rl:rpc:ip");
+    expect(l.rpcUserLimiter.points).toBe(300);
+    expect(l.rpcUserLimiter).toHaveProperty("keyPrefix", "rl:rpc:user");
     expect(l.readyLimiter.points).toBe(60);
     expect(l.ssrLimiter.points).toBe(300);
     expect(l.hostRelayLimiter).toHaveProperty("keyPrefix", "rl:host-relay");
@@ -426,5 +567,17 @@ describe("rate-limit budget families", () => {
     expect(l.emailRecipientLimiter.points).toBe(0);
     expect(l.signupRecipientLimiter.points).toBe(0);
     expect(l.signinRecipientLimiter.points).toBe(0);
+  });
+
+  it("RATE_LIMIT_RPC_USER_POINTS overrides per-user RPC points independently of anonymous IP points", async () => {
+    envMock.RATE_LIMIT_RPC_USER_POINTS = 500;
+    envMock.RATE_LIMIT_RPC_WINDOW_SECONDS = 120;
+    const l = await importLimiters();
+    expect(l.rpcAnonLimiter.points).toBe(100);
+    expect(l.rpcAnonLimiter).toHaveProperty("duration", 120);
+    expect(l.rpcUserLimiter.points).toBe(500);
+    expect(l.rpcUserLimiter).toHaveProperty("duration", 120);
+    expect(l.rpcPreSessionGuardLimiter.points).toBe(1600);
+    expect(l.rpcPreSessionGuardLimiter).toHaveProperty("duration", 120);
   });
 });

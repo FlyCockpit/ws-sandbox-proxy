@@ -65,6 +65,29 @@ Spend-bearing oRPC procedures need a procedure-level budget
 (`createProcedureBudget`). `/rpc` counts HTTP requests, and one request
 carries `ORPC_BATCH_MAX_SIZE` procedures.
 
+`/rpc/*` applies a fail-closed coarse per-IP admission guard (`rl:rpc:pre`,
+default 1000 requests per `RATE_LIMIT_RPC_WINDOW_SECONDS`, scaling with
+`RATE_LIMIT_RPC_POINTS` and `RATE_LIMIT_RPC_USER_POINTS`) before session
+resolution so forged or replayed cookie floods cannot drive unbounded database
+session lookups, then resolves Better-Auth cookie sessions before charging its
+fail-closed split Redis buckets:
+
+- **Authenticated calls** (valid, non-banned session) charge `rl:rpc:user` keyed
+  by `uid:<userId>` (default 300 requests per `RATE_LIMIT_RPC_WINDOW_SECONDS`,
+  i.e. 3× `RATE_LIMIT_RPC_POINTS`, or set independently with
+  `RATE_LIMIT_RPC_USER_POINTS`).
+- **Anonymous calls** (no cookie, invalid/expired cookie, banned user, or a
+  failed session lookup — including CLI device-code exchanges) charge
+  `rl:rpc:ip` keyed by client IP (default 100 requests per 60 s via
+  `RATE_LIMIT_RPC_POINTS` / `RATE_LIMIT_RPC_WINDOW_SECONDS`).
+
+Because the split buckets are separate, signed-in dashboard traffic behind a shared
+home or office NAT cannot exhaust the anonymous per-IP budget needed by
+`wssp login` or `wssp host enroll`, and sending a bogus cookie cannot bypass IP
+limiting or spend another user's budget. All three buckets fail closed (HTTP 503 with
+`Retry-After: 5` and an oRPC `SERVICE_UNAVAILABLE` envelope) if Redis is
+unavailable.
+
 Three named env budgets (AUTH, RPC, EMAIL) rescale their families.
 Tighter is not safer. Defaults live in `packages/env`; override only when a
 real user action costs that many requests.

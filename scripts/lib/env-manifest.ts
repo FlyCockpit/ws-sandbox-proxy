@@ -1593,7 +1593,7 @@ export const ENV_VARS: EnvVar[] = [
     advanced: true,
     source: "default",
     default: "100",
-    hint: "RPC family reference: requests per user (per IP signed out) per window on /rpc/*. /ready (60) and SSR (300) scale with it. Native /v1 does not; it has its own RATE_LIMIT_SDK_* budgets. One batched request can carry up to ORPC_BATCH_MAX_SIZE procedures.",
+    hint: "RPC family reference: anonymous requests per client IP per window on /rpc/* (fail-closed). Scales authenticated /rpc/* per user (300 when RATE_LIMIT_RPC_USER_POINTS is unset), /ready (60) and SSR (300). Native /v1 has its own RATE_LIMIT_SDK_* budgets. One batched request carries up to ORPC_BATCH_MAX_SIZE procedures.",
   },
   {
     key: "RATE_LIMIT_RPC_WINDOW_SECONDS",
@@ -1601,7 +1601,14 @@ export const ENV_VARS: EnvVar[] = [
     advanced: true,
     source: "default",
     default: "60",
-    hint: "Window (seconds) for the RPC family reference; scales the /ready and SSR windows with it.",
+    hint: "Window (seconds) for the RPC family reference; scales anonymous and per-user /rpc/*, /ready and SSR windows with it.",
+  },
+  {
+    key: "RATE_LIMIT_RPC_USER_POINTS",
+    group: "ratelimit",
+    hidden: true,
+    source: "manual",
+    hint: "Optional override for authenticated /rpc/* requests per signed-in user per RATE_LIMIT_RPC_WINDOW_SECONDS (fail-closed, separate from the anonymous IP budget). Unset defaults to 3× RATE_LIMIT_RPC_POINTS (300/60 s).",
   },
   {
     key: "RATE_LIMIT_SDK_IP_POINTS",

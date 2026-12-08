@@ -3,10 +3,13 @@ import { ORPCError } from "@orpc/server";
 import {
   authRateFamily,
   emailRateFamily,
+  rpcPreSessionGuardBudget,
   rpcRateFamily,
+  rpcUserRateBudget,
   type ScaledMember,
 } from "@wssp/api/lib/rate-limit-families";
 import type { Session } from "@wssp/auth";
+import { isUserBanned } from "@wssp/auth/ban";
 import { redisConnection } from "@wssp/queue";
 import type { Context, Next } from "hono";
 import { RateLimiterMemory, RateLimiterRedis, RateLimiterRes } from "rate-limiter-flexible";
@@ -70,6 +73,8 @@ const emailRecipientBudget = emailRateFamily({ points: 3, windowSeconds: 3600, b
 const signupRecipientBudget = emailRateFamily({ points: 6, windowSeconds: 3600, blockSeconds: 0 });
 const signinRecipientBudget = emailRateFamily({ points: 10, windowSeconds: 3600, blockSeconds: 0 });
 const rpcBudget = rpcRateFamily({ points: 100, windowSeconds: 60 });
+const rpcUserBudget = rpcUserRateBudget();
+const rpcPreSessionBudget = rpcPreSessionGuardBudget();
 const readyBudget = rpcRateFamily({ points: 60, windowSeconds: 60 });
 const ssrBudget = rpcRateFamily({ points: 300, windowSeconds: 60 });
 const terminalUpgradeBudget = rpcRateFamily({ points: 30, windowSeconds: 60 });
@@ -520,25 +525,60 @@ function createSurfaceLimiter(
 }
 
 /**
- * RPC limiter — applied to /rpc/*, /api-reference/*, /sw/* and
- * /api/auth/get-session and the dashboard transfer/context subapp
- * (/api/dashboard/*) for normal API traffic. 100 requests / 60 s per key.
+ * General API limiter — applied to /api-reference/*, /sw/*,
+ * /api/auth/get-session, and the dashboard transfer/context subapp
+ * (/api/dashboard/*). 100 requests / 60 s per key.
  *
- * That list is exhaustive. If you mount this on a sixth surface, update this
- * line — a stale docstring here is how the shared-bucket bug got missed the
- * first time. In general, mount a NEW limiter rather than reusing this one:
- * see `createSurfaceLimiter` above for why.
+ * `/rpc/*` does NOT use this bucket: it uses the separate fail-closed
+ * `rpcAnonLimiter` (`rl:rpc:ip`) and `rpcUserLimiter` (`rl:rpc:user`) pair
+ * below so signed-in dashboard polling and `/api/auth/get-session` never
+ * exhaust the anonymous `/rpc/*` client-IP bucket (e.g. device-code exchanges
+ * behind a shared home NAT).
  *
- * One request here can carry up to `ORPC_BATCH_MAX_SIZE` procedures via the
- * oRPC batch plugin, so the effective procedure ceiling is ~10× this number.
- * That is intended — batching exists to reduce round trips — but keep it in
- * mind before lowering this budget.
- *
- * Deliberately fail-soft with memory insurance: ordinary API/session traffic
- * must remain available during a Redis blip; spend-bearing actions have their
- * own fail-closed procedure budgets.
+ * Deliberately fail-soft with memory insurance: session probes and static
+ * docs stay available during a Redis blip.
  */
 export const rpcLimiter = createSurfaceLimiter("rpc", rpcBudget, { failClosed: false });
+
+/**
+ * Coarse pre-session `/rpc/*` admission guard — per-client-IP bucket mounted
+ * BEFORE `sessionMiddleware` so replayed expired/forged/exhausted cookies from
+ * one IP cannot keep driving Postgres `getSession` lookups after the split
+ * anonymous/user budgets are spent. Sized for shared NATs (default 1000 / 60 s,
+ * scaling with `RATE_LIMIT_RPC_POINTS` and `RATE_LIMIT_RPC_USER_POINTS`).
+ * Fail-closed with no insurance limiter.
+ */
+export const rpcPreSessionGuardLimiter = createSurfaceLimiter("rpc:pre", rpcPreSessionBudget, {
+  failClosed: true,
+});
+
+/**
+ * Anonymous `/rpc/*` limiter — per-client-IP bucket for unauthenticated RPC
+ * calls (device-code exchanges, public procedures, or requests with an
+ * invalid/expired session cookie or failed session lookup). 100 requests /
+ * 60 s per IP by default (`RATE_LIMIT_RPC_POINTS` /
+ * `RATE_LIMIT_RPC_WINDOW_SECONDS`).
+ *
+ * Fail-closed with no insurance limiter: a Redis outage refuses admission
+ * with 503 + `Retry-After: 5` rather than letting anonymous RPC traffic run
+ * unthrottled across replicas.
+ */
+export const rpcAnonLimiter = createSurfaceLimiter("rpc:ip", rpcBudget, { failClosed: true });
+
+/**
+ * Authenticated `/rpc/*` limiter — per-user bucket for signed-in browser RPC
+ * calls, charged only AFTER `sessionMiddleware` resolves a valid, non-banned
+ * Better-Auth session. 300 requests / 60 s per user by default (3×
+ * `RATE_LIMIT_RPC_POINTS`, or explicit `RATE_LIMIT_RPC_USER_POINTS` over
+ * `RATE_LIMIT_RPC_WINDOW_SECONDS`).
+ *
+ * Separate `keyPrefix` (`rl:rpc:user`) so authenticated dashboard traffic
+ * never spends the shared client IP's anonymous budget. Fail-closed with no
+ * insurance limiter.
+ */
+export const rpcUserLimiter = createSurfaceLimiter("rpc:user", rpcUserBudget, {
+  failClosed: true,
+});
 
 /**
  * Readiness limiter — /ready.
@@ -669,6 +709,67 @@ export function setRateLimitHeaders(
  * session is on the context, else client IP. Pass an override only when a
  * route cannot use `sessionMiddleware`.
  */
+async function consumeAndProceed(
+  c: Context,
+  next: Next,
+  limiter: RateLimiter,
+  key: string,
+  options: { failClosed: boolean; format: "json" | "orpc" },
+) {
+  try {
+    const res = await limiter.consume(key);
+    setRateLimitHeaders(c, limiter, res);
+    await next();
+  } catch (rlResult: unknown) {
+    if (rlResult instanceof RateLimiterRes) {
+      // Rate limit exceeded — reject with 429
+      setRateLimitHeaders(c, limiter, rlResult);
+      const retryAfter = Math.max(1, Math.ceil(rlResult.msBeforeNext / 1000));
+      c.header("Retry-After", String(retryAfter));
+      const message = "Too many attempts. Please wait a moment and try again.";
+      if (options.format === "orpc") {
+        return c.json(
+          {
+            json: new ORPCError("TOO_MANY_REQUESTS", {
+              message,
+              data: { retryAfterSeconds: retryAfter },
+            }).toJSON(),
+          },
+          429,
+        );
+      }
+      return c.json({ error: message }, 429);
+    }
+
+    // Any other error means the backing store (Redis) is unavailable or threw
+    // unexpectedly.
+    if (options.failClosed) {
+      // Fail-closed: refuse the request. Better to 503 than to let traffic
+      // through unthrottled when the shared store is down.
+      console.error("[rate-limit] Redis error, failing closed:", rlResult);
+      c.header("Retry-After", String(FAIL_CLOSED_RETRY_AFTER_SECONDS));
+      const message = "Service temporarily unavailable. Please try again in a moment.";
+      if (options.format === "orpc") {
+        return c.json(
+          {
+            json: new ORPCError("SERVICE_UNAVAILABLE", {
+              message,
+              data: { retryAfterSeconds: FAIL_CLOSED_RETRY_AFTER_SECONDS },
+            }).toJSON(),
+          },
+          503,
+        );
+      }
+      return c.json({ error: message }, 503);
+    }
+
+    // Fail-open: log and let the request through so a Redis blip doesn't take
+    // down the entire API. The limiter's in-memory insurance still applies.
+    console.error("[rate-limit] Redis error, failing open:", rlResult);
+    await next();
+  }
+}
+
 export function createRateLimiterMiddleware(
   limiter: RateLimiter,
   options?: {
@@ -683,60 +784,33 @@ export function createRateLimiterMiddleware(
     throw new Error("Fail-closed rate limiters must not have an insurance limiter.");
   }
   const keyFor = options?.resolveKey ?? resolveKey;
+  return async (c: Context, next: Next) =>
+    consumeAndProceed(c, next, limiter, keyFor(c), { failClosed, format });
+}
+
+/**
+ * Enforce split per-principal (authenticated) and per-IP (anonymous) rate
+ * limiters. Must be mounted AFTER `sessionMiddleware`:
+ * - Valid, non-banned session (`c.get("session")?.user?.id`) → charges
+ *   `limiters.user` under `uid:<userId>` (never spends the IP budget).
+ * - Missing, invalid, expired, banned, or failed session lookup → charges
+ *   `limiters.anon` under `resolveClientIp(c)` (never spends any user budget,
+ *   and sending a bogus cookie cannot escape IP limiting).
+ */
+export function createPrincipalRateLimiterMiddleware(
+  limiters: { readonly user: RateLimiter; readonly anon: RateLimiter },
+  options?: { failClosed?: boolean; format?: "json" | "orpc" },
+) {
+  const failClosed = options?.failClosed ?? true;
+  const format = options?.format ?? "json";
+  if (failClosed && (limiters.user.insuranceLimiter || limiters.anon.insuranceLimiter)) {
+    throw new Error("Fail-closed rate limiters must not have an insurance limiter.");
+  }
   return async (c: Context, next: Next) => {
-    const key = keyFor(c);
-
-    try {
-      const res = await limiter.consume(key);
-      setRateLimitHeaders(c, limiter, res);
-      await next();
-    } catch (rlResult: unknown) {
-      if (rlResult instanceof RateLimiterRes) {
-        // Rate limit exceeded — reject with 429
-        setRateLimitHeaders(c, limiter, rlResult);
-        const retryAfter = Math.max(1, Math.ceil(rlResult.msBeforeNext / 1000));
-        c.header("Retry-After", String(retryAfter));
-        const message = "Too many attempts. Please wait a moment and try again.";
-        if (format === "orpc") {
-          return c.json(
-            {
-              json: new ORPCError("TOO_MANY_REQUESTS", {
-                message,
-                data: { retryAfterSeconds: retryAfter },
-              }).toJSON(),
-            },
-            429,
-          );
-        }
-        return c.json({ error: message }, 429);
-      }
-
-      // Any other error means the backing store (Redis) is unavailable or threw
-      // unexpectedly.
-      if (failClosed) {
-        // Fail-closed: refuse the request. Better to 503 the auth surface than
-        // to let credential-stuffing / signup-spam through unthrottled.
-        console.error("[rate-limit] Redis error, failing closed:", rlResult);
-        c.header("Retry-After", String(FAIL_CLOSED_RETRY_AFTER_SECONDS));
-        const message = "Service temporarily unavailable. Please try again in a moment.";
-        if (format === "orpc") {
-          return c.json(
-            {
-              json: new ORPCError("SERVICE_UNAVAILABLE", {
-                message,
-                data: { retryAfterSeconds: FAIL_CLOSED_RETRY_AFTER_SECONDS },
-              }).toJSON(),
-            },
-            503,
-          );
-        }
-        return c.json({ error: message }, 503);
-      }
-
-      // Fail-open: log and let the request through so a Redis blip doesn't take
-      // down the entire API. The limiter's in-memory insurance still applies.
-      console.error("[rate-limit] Redis error, failing open:", rlResult);
-      await next();
-    }
+    const session = c.get("session") as Session | null | undefined;
+    const userId = session?.user?.id && !isUserBanned(session.user) ? session.user.id : null;
+    const limiter = userId ? limiters.user : limiters.anon;
+    const key = userId ? `uid:${userId}` : resolveClientIp(c);
+    return consumeAndProceed(c, next, limiter, key, { failClosed, format });
   };
 }

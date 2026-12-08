@@ -1319,6 +1319,7 @@ it.each([
   ["/api/auth/request-password-reset", "rl:auth", "POST"],
   ["/api/sandbox-host/drain", "rl:auth", "POST"],
   ["/ws/sandbox-host", "rl:host-relay", "GET"],
+  ["/rpc/nonexistent", "rl:rpc:pre", "POST"],
 ])(
   "mounted strict route %s refuses store faults before side effects",
   async (path, prefix, method) => {
@@ -1351,4 +1352,138 @@ it("returns an oRPC TOO_MANY_REQUESTS envelope with Retry-After when /rpc/* hits
       data: { retryAfterSeconds: retryAfter },
     },
   });
+});
+
+it("charges signed-in /rpc/* calls to rl:rpc:user without spending the shared IP budget, and treats bogus cookies as anonymous", async () => {
+  state.peer = "198.51.100.241";
+  const headers = { "content-type": "application/json", "x-csrf-token": "orpc" };
+  const body = JSON.stringify({ json: {} });
+
+  // Signed-in caller resolves session BEFORE charging and hits rl:rpc:user only.
+  state.getSession.mockResolvedValue({
+    user: { id: "home-owner-1", role: "user", banned: false },
+    session: { id: "sess-1" },
+  });
+  for (let i = 0; i < 300; i++) {
+    const res = await app.request("/rpc/nonexistent", {
+      method: "POST",
+      headers: { ...headers, cookie: "better-auth.session_token=valid" },
+      body,
+    });
+    expect(res.status).toBe(404);
+  }
+  const userLimited = await app.request("/rpc/nonexistent", {
+    method: "POST",
+    headers: { ...headers, cookie: "better-auth.session_token=valid" },
+    body,
+  });
+  expect(userLimited.status).toBe(429);
+  expect(
+    state.charges
+      .filter((charge) => charge.prefix !== "rl:rpc:pre")
+      .every((c) => c.prefix === "rl:rpc:user"),
+  ).toBe(true);
+  expect(state.charges.some((charge) => charge.prefix === "rl:rpc:ip")).toBe(false);
+
+  // Anonymous call (e.g. device-code exchange) from the SAME IP is unaffected.
+  state.charges.length = 0;
+  state.getSession.mockResolvedValue(null);
+  const anonRes = await app.request("/rpc/nonexistent", { method: "POST", headers, body });
+  expect(anonRes.status).toBe(404);
+  expect(state.charges).toEqual([
+    { prefix: "rl:rpc:pre", key: "198.51.100.241" },
+    { prefix: "rl:rpc:ip", key: "198.51.100.241" },
+  ]);
+
+  // A bogus cookie resolves to null and still spends the IP bucket, never a user bucket.
+  state.charges.length = 0;
+  const bogusRes = await app.request("/rpc/nonexistent", {
+    method: "POST",
+    headers: { ...headers, cookie: "better-auth.session_token=bogus-forged" },
+    body,
+  });
+  expect(bogusRes.status).toBe(404);
+  expect(state.charges).toEqual([
+    { prefix: "rl:rpc:pre", key: "198.51.100.241" },
+    { prefix: "rl:rpc:ip", key: "198.51.100.241" },
+  ]);
+
+  // An Authorization header is stripped before session lookup, so bearer tokens stay IP-budgeted on /rpc/*.
+  state.charges.length = 0;
+  state.getSession.mockImplementationOnce(async ({ headers: h }: { headers: Headers }) =>
+    h.has("authorization") ? session : null,
+  );
+  const bearerOnRpc = await app.request("/rpc/nonexistent", {
+    method: "POST",
+    headers: { ...headers, authorization: "Bearer forged-token" },
+    body,
+  });
+  expect(bearerOnRpc.status).toBe(404);
+  expect(state.charges).toEqual([
+    { prefix: "rl:rpc:pre", key: "198.51.100.241" },
+    { prefix: "rl:rpc:ip", key: "198.51.100.241" },
+  ]);
+
+  // A session-lookup failure falls back to anonymous IP limiting.
+  state.charges.length = 0;
+  state.getSession.mockRejectedValueOnce(new Error("db hiccup"));
+  const failedLookup = await app.request("/rpc/nonexistent", {
+    method: "POST",
+    headers: { ...headers, cookie: "better-auth.session_token=valid" },
+    body,
+  });
+  expect(failedLookup.status).toBe(404);
+  expect(state.charges).toEqual([
+    { prefix: "rl:rpc:pre", key: "198.51.100.241" },
+    { prefix: "rl:rpc:ip", key: "198.51.100.241" },
+  ]);
+
+  // Authenticated /rpc/* also fails closed with an oRPC 503 envelope on Redis outage
+  // BEFORE hitting session lookup.
+  state.getSession.mockClear();
+  state.getSession.mockResolvedValue({
+    user: { id: "home-owner-2", role: "user", banned: false },
+    session: { id: "sess-2" },
+  });
+  state.budgetFailure = new Error("Redis unavailable");
+  const authOutage = await app.request("/rpc/nonexistent", {
+    method: "POST",
+    headers: { ...headers, cookie: "better-auth.session_token=valid-2" },
+    body,
+  });
+  expect(authOutage.status).toBe(503);
+  expect(authOutage.headers.get("Retry-After")).toBe("5");
+  expect(state.getSession).not.toHaveBeenCalled();
+  expect(await authOutage.json()).toMatchObject({
+    json: { code: "SERVICE_UNAVAILABLE", status: 503, data: { retryAfterSeconds: 5 } },
+  });
+});
+
+it("cuts off cookie floods at the coarse pre-session /rpc/* IP guard without invoking getSession", async () => {
+  state.peer = "198.51.100.242";
+  const headers = {
+    "content-type": "application/json",
+    "x-csrf-token": "orpc",
+    cookie: "better-auth.session_token=expired-replay",
+  };
+  const body = JSON.stringify({ json: {} });
+  state.getSession.mockResolvedValue(null);
+  state.getSession.mockClear();
+
+  // Exhaust the 1000/60s coarse pre-session admission guard from one IP.
+  for (let i = 0; i < 1000; i++) {
+    await app.request("/rpc/nonexistent", { method: "POST", headers, body });
+  }
+  const lookupsBeforeBlock = state.getSession.mock.calls.length;
+  expect(lookupsBeforeBlock).toBe(1000);
+
+  // Subsequent requests from the same IP are rejected with oRPC 429 BEFORE sessionMiddleware runs.
+  for (let i = 0; i < 5; i++) {
+    const blocked = await app.request("/rpc/nonexistent", { method: "POST", headers, body });
+    expect(blocked.status).toBe(429);
+    expect(await blocked.json()).toMatchObject({
+      json: { code: "TOO_MANY_REQUESTS", status: 429 },
+    });
+  }
+  expect(state.getSession.mock.calls.length).toBe(lookupsBeforeBlock);
 });

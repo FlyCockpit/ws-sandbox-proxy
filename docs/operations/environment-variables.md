@@ -120,6 +120,22 @@ reverse proxies you run between the client and the server.
   append the address it received the request from. A value above your real
   proxy count lets clients choose their own key again, so count exactly.
 
+### RPC rate-limit budgets
+
+`/rpc/*` splits traffic after resolving Better-Auth cookie sessions into two
+fail-closed Redis buckets:
+
+- `RATE_LIMIT_RPC_POINTS` (default `100`) and `RATE_LIMIT_RPC_WINDOW_SECONDS`
+  (default `60`): per-client-IP budget (`rl:rpc:ip`) for anonymous `/rpc/*`
+  calls (CLI device-code exchanges, public procedures, and requests with a
+  missing, invalid, expired, or banned session). Also scales the RPC family
+  (`/ready`, SSR, terminal upgrades, and the default per-user `/rpc/*` ratio).
+- `RATE_LIMIT_RPC_USER_POINTS` (optional, positive integer, not in
+  `.env.example`): per-signed-in-user budget (`rl:rpc:user`, keyed by
+  `uid:<userId>`) over `RATE_LIMIT_RPC_WINDOW_SECONDS`. When unset, defaults to
+  3× `RATE_LIMIT_RPC_POINTS` (`300 / 60 s`). Setting it tunes signed-in
+  dashboard throughput independently without relaxing anonymous IP protection.
+
 ## Host and connection caps
 
 Server-only resource caps, both in the `sandbox-relay` group:

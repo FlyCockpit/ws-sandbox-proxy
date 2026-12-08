@@ -41,6 +41,9 @@ const closed = [
   ["hostRelayLimiter", "/ws/sandbox-host"],
   ["terminalUpgradeLimiter", "/api/dashboard/sandboxes/sandbox/terminal/ws"],
   ["imageRelayLimiter", "/host/image-relay/v1/parts/link"],
+  ["rpcPreSessionGuardLimiter", "/rpc/sandboxes/list"],
+  ["rpcAnonLimiter", "/rpc/hostCredentials/exchangeDeviceCode"],
+  ["rpcUserLimiter", "/rpc/sandboxes/list"],
 ] as const;
 
 describe("production limiter policies with Redis unreachable", () => {

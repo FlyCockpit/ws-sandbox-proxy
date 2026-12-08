@@ -120,16 +120,57 @@ export const authRateFamily = lazyFamily({ points: 30, windowSeconds: 60 }, () =
 }));
 
 /**
- * RPC family — ordinary request volume. Reference is `/rpc/*` (100/60 s);
- * `/ready` (60) and the SSR catch-all (300) scale with it. Native `/v1` is
- * NOT a member: its IP/key/owner budgets are absolute per-dimension values
- * (`RATE_LIMIT_SDK_*_POINTS`, fixed 60 s window) set in
+ * RPC family — ordinary request volume. Reference is anonymous `/rpc/*` per
+ * client IP (100/60 s); authenticated `/rpc/*` per signed-in user defaults to
+ * 300/60 s (or an explicit `RATE_LIMIT_RPC_USER_POINTS` over the same window),
+ * `/ready` (60), terminal upgrades (30), and the SSR catch-all (300) scale
+ * with it. Native `/v1` is NOT a member: its IP/key/owner budgets are absolute
+ * per-dimension values (`RATE_LIMIT_SDK_*_POINTS`, fixed 60 s window) set in
  * apps/server/src/sandbox-api/middleware.ts.
  */
 export const rpcRateFamily = lazyFamily({ points: 100, windowSeconds: 60 }, () => ({
   points: env.RATE_LIMIT_RPC_POINTS,
   windowSeconds: env.RATE_LIMIT_RPC_WINDOW_SECONDS,
 }));
+
+/**
+ * Authenticated `/rpc/*` per-user budget: 300/60 s scaled with the RPC family
+ * by default, or overridden independently via `RATE_LIMIT_RPC_USER_POINTS`
+ * (keeping the RPC family's window) without loosening anonymous per-IP limits.
+ */
+export function rpcUserRateBudget(): ScaledMember {
+  const scaled = rpcRateFamily({ points: 300, windowSeconds: 60 });
+  const explicit = env.RATE_LIMIT_RPC_USER_POINTS;
+  if (explicit === undefined) return scaled;
+  if (!Number.isInteger(explicit) || explicit <= 0) {
+    throw new TypeError(
+      `[rate-limit] RATE_LIMIT_RPC_USER_POINTS must be a positive integer, got ${explicit}.`,
+    );
+  }
+  return {
+    points: explicit,
+    durationSeconds: scaled.durationSeconds,
+    blockSeconds: 0,
+  };
+}
+
+/**
+ * Coarse pre-session `/rpc/*` admission guard per client IP. Mounted BEFORE
+ * `sessionMiddleware` so a flood of forged, expired, or rate-limited cookies
+ * from one IP cannot drive unbounded Postgres `getSession` lookups. Sized
+ * above several concurrent signed-in users plus anonymous callers behind a
+ * shared NAT (default `1000 / 60 s`), scaling automatically when operators
+ * raise `RATE_LIMIT_RPC_POINTS` or `RATE_LIMIT_RPC_USER_POINTS`.
+ */
+export function rpcPreSessionGuardBudget(): ScaledMember {
+  const anon = rpcRateFamily({ points: 100, windowSeconds: 60 });
+  const user = rpcUserRateBudget();
+  return {
+    points: Math.max(1000, user.points * 3 + anon.points),
+    durationSeconds: anon.durationSeconds,
+    blockSeconds: 0,
+  };
+}
 
 /**
  * EMAIL family — the per-RECIPIENT mail caps (the control rotating IPs cannot

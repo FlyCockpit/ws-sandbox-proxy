@@ -71,13 +71,18 @@ vi.mock("./rate-limit.js", () => {
     credentialBurstLimiter: limiter,
     credentialLimiter: limiter,
     readyLimiter: limiter,
+    rpcAnonLimiter: limiter,
     rpcLimiter: limiter,
+    rpcPreSessionGuardLimiter: limiter,
+    rpcUserLimiter: limiter,
     signinRecipientLimiter: limiter,
     signupLimiter: limiter,
     signupRecipientLimiter: limiter,
     ssrLimiter: limiter,
     terminalUpgradeLimiter: limiter,
     imageRelayLimiter: limiter,
+    createPrincipalRateLimiterMiddleware: () => async (_c: unknown, next: () => Promise<void>) =>
+      next(),
     createRateLimiterMiddleware: () => async (_c: unknown, next: () => Promise<void>) => next(),
   };
 });
