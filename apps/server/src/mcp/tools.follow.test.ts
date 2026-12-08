@@ -50,15 +50,26 @@ it("registers a JSON schema in which every tool input property is described", ()
     for (const [property, value] of Object.entries(schema.properties ?? {}))
       expect(value.description, `${tool.name}.${property}`).toEqual(expect.any(String));
   }
+  // Validation stays the zod schema's, run by callMcpTool: the SDK's validator passes input through.
   const create = MCP_TOOLS.find((tool) => tool.name === "template_create")!;
-  const input = describedInput(create);
-  // Validation is still the zod schema's: a fingerprint is accepted shape-wise, a typo is refused.
-  expect(input["~standard"].validate({ ...template, idempotencyKey: "key-1" })).toMatchObject({
-    value: expect.anything(),
+  expect(describedInput(create)["~standard"].validate({ guestUID: 1 })).toEqual({
+    value: { guestUID: 1 },
   });
-  expect(input["~standard"].validate({ ...template, guestUID: 1 })).toMatchObject({
-    issues: expect.any(Array),
+});
+
+it("refuses a misspelt template_create field with its path before dispatch", async () => {
+  const refused = await callMcpTool(
+    p,
+    "template_create",
+    { ...template, guestUID: 1, idempotencyKey: "tc-typo" },
+    { setupQuota: vi.fn() },
+  );
+  expect(refused).toMatchObject({
+    isError: true,
+    structuredContent: { error: { code: "BAD_REQUEST", issues: [{ path: [] }] } },
   });
+  expect(JSON.stringify(refused)).toContain("guestUID");
+  expect(dispatch).not.toHaveBeenCalled();
 });
 
 it("a FAILED template_create receipt carries the public errorCode and catalog message", async () => {

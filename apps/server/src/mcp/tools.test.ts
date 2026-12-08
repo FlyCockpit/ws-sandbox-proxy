@@ -305,3 +305,157 @@ it("hides every setup tool from a credential without setup:write", async () => {
   }
   expect(dispatch).not.toHaveBeenCalled();
 });
+
+const creator: ServicePrincipal = {
+  ...p,
+  scopes: new Set(["sandboxes:create", "sandboxes:manage"]),
+};
+it("accepts advertised name/value lists and the old map form for envs and metadata", async () => {
+  const createQuota = vi.fn();
+  const listed = await callMcpTool(
+    creator,
+    "sandbox_create",
+    {
+      template: "base",
+      poolId: "pool",
+      envs: [
+        { name: "A", value: "1" },
+        { name: "B", value: "2" },
+      ],
+      metadata: [{ name: "team", value: "x" }],
+      offload: { mode: "after", afterMs: 60_000 },
+      waitForCapacityMs: "unlimited",
+    },
+    { createQuota },
+  );
+  expect(listed).not.toHaveProperty("isError");
+  expect(dispatch.mock.calls[0]![2]).toMatchObject({
+    envs: { A: "1", B: "2" },
+    metadata: { team: "x" },
+    offload: { mode: "after", afterMs: 60_000 },
+  });
+  await callMcpTool(
+    creator,
+    "sandbox_create",
+    { template: "base", poolId: "pool", envs: { A: "1" }, metadata: { team: "x" } },
+    { createQuota },
+  );
+  expect(dispatch.mock.calls[1]![2]).toMatchObject({ envs: { A: "1" }, metadata: { team: "x" } });
+});
+it("answers BAD_REQUEST with the zod issue paths, never the refused values", async () => {
+  const createQuota = vi.fn();
+  const duplicate = await callMcpTool(
+    creator,
+    "sandbox_create",
+    {
+      template: "base",
+      poolId: "pool",
+      envs: [
+        { name: "A", value: "secret-one" },
+        { name: "A", value: "secret-two" },
+      ],
+    },
+    { createQuota },
+  );
+  expect(duplicate).toMatchObject({
+    isError: true,
+    structuredContent: {
+      error: {
+        code: "BAD_REQUEST",
+        issues: [{ path: ["envs", 1, "name"], message: expect.any(String) }],
+      },
+    },
+  });
+  expect(JSON.stringify(duplicate)).not.toContain("secret-");
+  // The flat advertised offload still meets zod's exact branch: a mode without a delay refuses one.
+  const refused = await callMcpTool(
+    creator,
+    "sandbox_create",
+    { template: "base", poolId: "pool", offload: { mode: "on_stop", afterMs: 60_000 } },
+    { createQuota },
+  );
+  expect(refused).toMatchObject({
+    structuredContent: {
+      error: {
+        code: "BAD_REQUEST",
+        issues: expect.arrayContaining([expect.objectContaining({ path: ["offload"] })]),
+      },
+    },
+  });
+  // A rule only the description states (exactly one placement target) is still enforced.
+  expect(
+    await callMcpTool(
+      creator,
+      "sandbox_create",
+      { template: "base", poolId: "pool", sandboxHostId: "host" },
+      { createQuota },
+    ),
+  ).toMatchObject({
+    structuredContent: {
+      error: {
+        code: "BAD_REQUEST",
+        issues: [{ path: [], message: "Choose exactly one placement target." }],
+      },
+    },
+  });
+  const badKey = await callMcpTool(creator, "sandbox_create", {
+    template: "base",
+    poolId: "pool",
+    idempotencyKey: "bad key",
+  });
+  expect(badKey).toMatchObject({
+    structuredContent: { error: { code: "BAD_REQUEST", issues: [{ path: ["idempotencyKey"] }] } },
+  });
+  expect(JSON.stringify(badKey)).not.toContain("bad key");
+  expect(dispatch).not.toHaveBeenCalled();
+});
+it("accepts a strict-mode client's call with nulls for omitted fields", async () => {
+  const createQuota = vi.fn();
+  const result = await callMcpTool(
+    creator,
+    "sandbox_create",
+    {
+      template: "base",
+      poolId: "pool",
+      sandboxHostId: null,
+      name: null,
+      envs: null,
+      metadata: null,
+      offload: { mode: "on_stop", afterMs: null },
+      network: null,
+      waitForCapacityMs: null,
+      idempotencyKey: null,
+    },
+    { createQuota },
+  );
+  expect(result).not.toHaveProperty("isError");
+  const sent = dispatch.mock.calls[0]![2] as Record<string, unknown>;
+  expect(sent).toMatchObject({ template: "base", poolId: "pool", offload: { mode: "on_stop" } });
+  for (const field of ["sandboxHostId", "name", "envs", "metadata", "network", "waitForCapacityMs"])
+    expect(sent, field).not.toHaveProperty(field);
+  expect(sent.idempotencyKey).toEqual(expect.any(String));
+});
+it("points a refused list entry at the position the caller sent", async () => {
+  const refused = await callMcpTool(
+    creator,
+    "sandbox_create",
+    {
+      template: "base",
+      poolId: "pool",
+      envs: [
+        { name: "GOOD", value: "1" },
+        { name: "1BAD", value: "2" },
+      ],
+    },
+    { createQuota: vi.fn() },
+  );
+  expect(refused).toMatchObject({
+    structuredContent: {
+      error: {
+        code: "BAD_REQUEST",
+        issues: expect.arrayContaining([expect.objectContaining({ path: ["envs", 1] })]),
+      },
+    },
+  });
+  expect(dispatch).not.toHaveBeenCalled();
+});

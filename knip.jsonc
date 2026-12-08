@@ -31,6 +31,9 @@
         "scripts/vitest-test-io-guard-fixture.config.ts!",
         // S3 integration Vitest config — passed by path from scripts/test-s3.mjs.
         "vitest.s3.config.ts",
+        // Live model-provider Vitest config — passed by path by hand
+        // (apps/server/src/mcp/tools.live.test.ts header).
+        "vitest.live.config.ts",
         // Kept identical to the template's: its mock-mode sign-in
         // (`mockSession`) has no caller in wssp, which has no mock mode.
         "scripts/browser-check-lib.ts"

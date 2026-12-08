@@ -137,3 +137,20 @@ it("keeps a validated maxTimeoutMs on lease_exceeds_policy, like /v1, and nothin
   );
   expect(JSON.stringify(valid)).not.toMatch(/private/);
 });
+it("bounds BAD_REQUEST issues and drops malformed ones", () => {
+  const issues = [
+    { path: ["x".repeat(500), 1], message: "m".repeat(1000) },
+    { path: "not-an-array", message: "dropped" },
+    { path: [{ nested: true }], message: "dropped" },
+    ...Array.from({ length: 30 }, (_, index) => ({ path: ["field", index], message: "bad" })),
+  ];
+  const error = mcpError(new ORPCError("BAD_REQUEST", { data: { issues } })).structuredContent
+    .error as unknown as { issues: { path: (string | number)[]; message: string }[] };
+  // At most 20 inputs are looked at; malformed ones are dropped, not repaired.
+  expect(error.issues).toHaveLength(18);
+  expect(error.issues[0]).toEqual({ path: ["x".repeat(128), 1], message: "m".repeat(300) });
+  expect(JSON.stringify(error)).not.toContain("dropped");
+  expect(
+    mcpError(new ORPCError("CONFLICT", { data: { issues } })).structuredContent.error,
+  ).not.toHaveProperty("issues");
+});

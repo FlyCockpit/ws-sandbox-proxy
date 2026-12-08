@@ -16,6 +16,7 @@ import { validScrubPath } from "./image-wire";
 import { LEASE_FINITE_MAX_MS } from "./lease-limits";
 import { isSafeMapText } from "./map-primitives";
 import { metadataSchema } from "./metadata";
+import { withOpenApiExtensions } from "./openapi-extensions";
 import { sandboxNameSchema } from "./sandbox-name";
 import { templateSelectorSchema } from "./template-selector";
 import { tunnelDeclaredPortsSchema } from "./tunnels";
@@ -353,8 +354,8 @@ export const commandBodySchema = z
       { required: ["argv"], not: { required: ["script"] } },
       { required: ["script"], not: { required: ["argv"] } },
     ],
-    "x-wssp-maxCommandBytes": COMMAND_PAYLOAD_MAX_BYTES,
   });
+withOpenApiExtensions(commandBodySchema, { "x-wssp-maxCommandBytes": COMMAND_PAYLOAD_MAX_BYTES });
 /**
  * One stdin write, decoded at most 32 KiB. The same bound applies to the
  * browser `runCommand` initial stdin: stdin travels in the durable outbox

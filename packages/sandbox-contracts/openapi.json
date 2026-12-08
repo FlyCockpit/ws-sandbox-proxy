@@ -19541,10 +19541,7 @@
                   },
                   "envs": {
                     "maxProperties": 64,
-                    "x-wssp-maxKeyBytes": 128,
-                    "x-wssp-maxValueBytes": 4096,
-                    "x-wssp-maxCanonicalJsonBytes": 16384,
-                    "description": "Unique POSIX names and string values; limits count UTF-8 bytes of sorted escaped JSON. NUL, malformed Unicode and prototype names are rejected. Stored defaults and create envs reject reserved HOME, SHELL and TERM names.",
+                    "description": "At most 64 unique POSIX names (each at most 128 UTF-8 bytes) with string values (each at most 4096 bytes); the sorted escaped JSON is at most 16384 bytes. NUL, malformed Unicode and prototype names are rejected. Stored defaults and create envs reject reserved HOME, SHELL and TERM names.",
                     "type": "object",
                     "propertyNames": {
                       "type": "string",
@@ -19552,7 +19549,10 @@
                     },
                     "additionalProperties": {
                       "type": "string"
-                    }
+                    },
+                    "x-wssp-maxKeyBytes": 128,
+                    "x-wssp-maxValueBytes": 4096,
+                    "x-wssp-maxCanonicalJsonBytes": 16384
                   },
                   "architecture": {
                     "type": "string",
@@ -20180,10 +20180,7 @@
                   },
                   "envs": {
                     "maxProperties": 64,
-                    "x-wssp-maxKeyBytes": 128,
-                    "x-wssp-maxValueBytes": 4096,
-                    "x-wssp-maxCanonicalJsonBytes": 16384,
-                    "description": "Unique POSIX names and string values; limits count UTF-8 bytes of sorted escaped JSON. NUL, malformed Unicode and prototype names are rejected. Stored defaults and create envs reject reserved HOME, SHELL and TERM names.",
+                    "description": "At most 64 unique POSIX names (each at most 128 UTF-8 bytes) with string values (each at most 4096 bytes); the sorted escaped JSON is at most 16384 bytes. NUL, malformed Unicode and prototype names are rejected. Stored defaults and create envs reject reserved HOME, SHELL and TERM names.",
                     "type": "object",
                     "propertyNames": {
                       "type": "string",
@@ -20191,7 +20188,10 @@
                     },
                     "additionalProperties": {
                       "type": "string"
-                    }
+                    },
+                    "x-wssp-maxKeyBytes": 128,
+                    "x-wssp-maxValueBytes": 4096,
+                    "x-wssp-maxCanonicalJsonBytes": 16384
                   },
                   "architecture": {
                     "type": "string",
@@ -21457,10 +21457,7 @@
                   },
                   "envs": {
                     "maxProperties": 64,
-                    "x-wssp-maxKeyBytes": 128,
-                    "x-wssp-maxValueBytes": 4096,
-                    "x-wssp-maxCanonicalJsonBytes": 16384,
-                    "description": "Unique POSIX names and string values; limits count UTF-8 bytes of sorted escaped JSON. NUL, malformed Unicode and prototype names are rejected. Stored defaults and create envs reject reserved HOME, SHELL and TERM names.",
+                    "description": "At most 64 unique POSIX names (each at most 128 UTF-8 bytes) with string values (each at most 4096 bytes); the sorted escaped JSON is at most 16384 bytes. NUL, malformed Unicode and prototype names are rejected. Stored defaults and create envs reject reserved HOME, SHELL and TERM names.",
                     "type": "object",
                     "propertyNames": {
                       "type": "string",
@@ -21468,7 +21465,10 @@
                     },
                     "additionalProperties": {
                       "type": "string"
-                    }
+                    },
+                    "x-wssp-maxKeyBytes": 128,
+                    "x-wssp-maxValueBytes": 4096,
+                    "x-wssp-maxCanonicalJsonBytes": 16384
                   },
                   "metadata": {
                     "type": "object",
@@ -21482,8 +21482,8 @@
                       "maxLength": 1024
                     },
                     "maxProperties": 32,
-                    "x-wssp-maxSerializedBytes": 8192,
-                    "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused."
+                    "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused.",
+                    "x-wssp-maxSerializedBytes": 8192
                   },
                   "egress": {
                     "type": "object",
@@ -26683,10 +26683,7 @@
                   },
                   "envs": {
                     "maxProperties": 64,
-                    "x-wssp-maxKeyBytes": 128,
-                    "x-wssp-maxValueBytes": 4096,
-                    "x-wssp-maxCanonicalJsonBytes": 16384,
-                    "description": "Unique POSIX names and string values; limits count UTF-8 bytes of sorted escaped JSON. NUL, malformed Unicode and prototype names are rejected. Command HOME/SHELL overrides are ignored.",
+                    "description": "At most 64 unique POSIX names (each at most 128 UTF-8 bytes) with string values (each at most 4096 bytes); the sorted escaped JSON is at most 16384 bytes. NUL, malformed Unicode and prototype names are rejected. Command HOME/SHELL overrides are ignored.",
                     "type": "object",
                     "propertyNames": {
                       "type": "string",
@@ -26694,7 +26691,10 @@
                     },
                     "additionalProperties": {
                       "type": "string"
-                    }
+                    },
+                    "x-wssp-maxKeyBytes": 128,
+                    "x-wssp-maxValueBytes": 4096,
+                    "x-wssp-maxCanonicalJsonBytes": 16384
                   },
                   "timeoutMs": {
                     "type": "integer",
@@ -36234,8 +36234,8 @@
               "maxLength": 1024
             },
             "maxProperties": 32,
-            "x-wssp-maxSerializedBytes": 8192,
-            "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused."
+            "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused.",
+            "x-wssp-maxSerializedBytes": 8192
           },
           "egress": {
             "type": "object",
@@ -42793,8 +42793,8 @@
                       "maxLength": 1024
                     },
                     "maxProperties": 32,
-                    "x-wssp-maxSerializedBytes": 8192,
-                    "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused."
+                    "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused.",
+                    "x-wssp-maxSerializedBytes": 8192
                   }
                 },
                 "required": [
@@ -42956,8 +42956,8 @@
                       "maxLength": 1024
                     },
                     "maxProperties": 32,
-                    "x-wssp-maxSerializedBytes": 8192,
-                    "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused."
+                    "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused.",
+                    "x-wssp-maxSerializedBytes": 8192
                   }
                 },
                 "required": [
@@ -43119,8 +43119,8 @@
                       "maxLength": 1024
                     },
                     "maxProperties": 32,
-                    "x-wssp-maxSerializedBytes": 8192,
-                    "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused."
+                    "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused.",
+                    "x-wssp-maxSerializedBytes": 8192
                   }
                 },
                 "required": [
@@ -43411,8 +43411,8 @@
                       "maxLength": 1024
                     },
                     "maxProperties": 32,
-                    "x-wssp-maxSerializedBytes": 8192,
-                    "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused."
+                    "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused.",
+                    "x-wssp-maxSerializedBytes": 8192
                   }
                 },
                 "required": [
@@ -43574,8 +43574,8 @@
                       "maxLength": 1024
                     },
                     "maxProperties": 32,
-                    "x-wssp-maxSerializedBytes": 8192,
-                    "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused."
+                    "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused.",
+                    "x-wssp-maxSerializedBytes": 8192
                   }
                 },
                 "required": [

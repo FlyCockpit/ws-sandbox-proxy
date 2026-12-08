@@ -101,7 +101,7 @@ const MCP_COMMON_PARAMS: Readonly<Record<string, string>> = {
   waitMs:
     "How long to wait for a result, in milliseconds (0-60000, default 60000). The call returns as soon as the result is ready; 0 returns at once.",
   cursor: "Opaque `nextCursor` from the previous page; omit for the first page.",
-  limit: "Most items per page (the schema gives the default and maximum).",
+  limit: "Most items per page.",
   hostId:
     "The host's `id` from host_list: an opaque id, not the host's name or slug. Call host_list first to find it.",
   poolId: "Pool id from pool_list.",
@@ -188,7 +188,7 @@ export const MCP_TOOLS = [
     ["sandboxes.createIntent", "sandboxes.create", "sandboxes.replayCreate"],
     retryableInput(createSandboxInput),
     true,
-    "Create a sandbox (a KVM VM) from a template, in a pool or on one of your hosts. Returns at once with `sandboxId`, `name`, `operationId` and the create operation's `state` (usually QUEUED); the VM is not ready yet. Next call sandbox_wait_ready with id = sandboxId until it is READY, then command_run. operation_get with the operationId shows progress and, if it failed, `errorCode`.",
+    "Create a sandbox (a KVM VM) from a template, in a pool (poolId) or on one of your hosts (sandboxHostId); give exactly one of poolId or sandboxHostId. Returns at once with `sandboxId`, `name`, `operationId` and the create operation's `state` (usually QUEUED); the VM is not ready yet. Next call sandbox_wait_ready with id = sandboxId until it is READY, then command_run. operation_get with the operationId shows progress and, if it failed, `errorCode`.",
     {
       template:
         "Template to start from: a template slug or id from template_list (its latest revision), `slug:tag`, `template/<templateId>` or `revision/<revisionId>`.",
@@ -329,7 +329,7 @@ export const MCP_TOOLS = [
     ],
     retryableInput(runCommandInput).safeExtend({ waitMs: wait }),
     true,
-    "Run a command in a READY sandbox and wait up to waitMs for it to finish. Returns output pages and, when done, `result` with the exit code. If it is still running (`complete: false`), continue with command_output using the returned operationId and cursor; the command is not started again.",
+    "Run a command in a READY sandbox and wait up to waitMs for it to finish. Give exactly one of argv (a program and its arguments) or script (bash text). Returns output pages and, when done, `result` with the exit code. If it is still running (`complete: false`), continue with command_output using the returned operationId and cursor; the command is not started again.",
     {
       ...commandFields,
       waitMs:
@@ -342,7 +342,7 @@ export const MCP_TOOLS = [
     ["commands.run"],
     retryableInput(runCommandInput),
     true,
-    "Start a command in a READY sandbox without waiting (for long-running or interactive commands). Returns `operationId`; read output with command_output, send input with command_stdin, stop it with command_cancel.",
+    "Start a command in a READY sandbox without waiting (for long-running or interactive commands). Give exactly one of argv or script. Returns `operationId`; read output with command_output, send input with command_stdin, stop it with command_cancel.",
     commandFields,
   ),
   tool(
@@ -368,7 +368,7 @@ export const MCP_TOOLS = [
     ["commands.writeStdin"],
     retryableInput(writeStdinInput),
     true,
-    "Send standard input to a running command that was started without `stdinBase64` (usually with command_start). Set `eof` to close its input.",
+    "Send standard input to a running command that was started without `stdinBase64` (usually with command_start). Set `eof` to close its input; empty contentBase64 is only allowed with `eof: true`.",
     {
       operationId: "The command's `operationId` from command_start.",
       contentBase64: "Bytes to write, base64-encoded.",
@@ -538,7 +538,7 @@ export const MCP_TOOLS = [
     ["hostCommands.run"],
     hostCommandBodySchema.safeExtend({ ...host, ...key }),
     true,
-    `Run a command on one of your hosts as the wssp daemon user (needs agent host access enabled at the node). Returns status and base64 stdout/stderr with byte offsets; if it is still running, poll host_command_get with the commandId and offsets. ${hostRef}`,
+    `Run a command on one of your hosts as the wssp daemon user (needs agent host access enabled at the node). Give exactly one of argv or script. Returns status and base64 stdout/stderr with byte offsets; if it is still running, poll host_command_get with the commandId and offsets. ${hostRef}`,
     {
       argv: "Program and arguments, run without a shell. Give exactly one of argv or script.",
       script: "Shell script text. Give exactly one of argv or script.",
@@ -674,22 +674,23 @@ export const MCP_TOOLS = [
     ["pools.update"],
     updatePoolInput.omit({ id: true, unlimitedLeaseForShares: true }).extend({ ...pool, ...key }),
     true,
-    "Change a pool you own. slug and label are required (send the current values to keep them); other omitted fields stay unchanged. Lowering maxLeaseMs also shortens sandboxes already running in the pool.",
+    "Change a pool you own. slug and label are required (send the current values to keep them); other omitted fields stay unchanged, but null clears a limit, so never send null for a field you mean to keep. Lowering maxLeaseMs also shortens sandboxes already running in the pool.",
     {
       slug: "The pool's slug (send the current one to keep it).",
       label: "The pool's display name (send the current one to keep it).",
-      maxLeaseMs: "Longest sandbox lease in milliseconds; null removes the limit.",
+      maxLeaseMs:
+        "Longest sandbox lease in milliseconds; null removes the limit. Omitted: unchanged; send the current value to keep it (strict-mode clients must send every field).",
       ownHostsOnly: "true places sandboxes only on your own member hosts.",
       preferOwnHosts: "true tries your own member hosts first.",
       capacityWaitMaxMs:
-        "Longest a create may wait for capacity, in milliseconds; null uses the deployment limit.",
+        "Longest a create may wait for capacity, in milliseconds; null uses the deployment limit. Omitted: unchanged; send the current value to keep it (strict-mode clients must send every field).",
       capacityQueuePerKeyMax:
-        "Most creates one credential may have waiting for capacity; null uses the deployment limit.",
+        "Most creates one credential may have waiting for capacity; null uses the deployment limit. Omitted: unchanged; send the current value to keep it (strict-mode clients must send every field).",
       capacityQueuePerOwnerMax:
-        "Most creates one user may have waiting for capacity; null uses the deployment limit.",
+        "Most creates one user may have waiting for capacity; null uses the deployment limit. Omitted: unchanged; send the current value to keep it (strict-mode clients must send every field).",
       disconnectGraceSeconds: "Seconds a sandbox survives a disconnect of its host.",
       memberImageCacheMaxGiB:
-        "GiB of other accounts' images each contributed member may cache; null means no pool limit.",
+        "GiB of other accounts' images each contributed member may cache; null means no pool limit. Omitted: unchanged; send the current value to keep it (strict-mode clients must send every field).",
     },
   ),
   tool(
@@ -749,7 +750,7 @@ export const MCP_TOOLS = [
     ["templates.registerFromAgent"],
     retryableInput(createTemplateInput.safeExtend({ idempotencyKey })),
     true,
-    "Register a template from an Incus virtual-machine image that already exists on one of your hosts (hostId) or on a pool member (poolId and memberId). Returns an operation receipt like POST /v1/templates; a FAILED receipt carries `errorCode` and `errorMessage` (e.g. sandbox.template_image_missing when the alias is not on that host). Then use the template's slug with sandbox_create.",
+    "Register a template from an Incus virtual-machine image that already exists on one of your hosts (hostId) or on a pool member (poolId and memberId); give hostId, or poolId with memberId, not both. Returns an operation receipt like POST /v1/templates; a FAILED receipt carries `errorCode` and `errorMessage` (e.g. sandbox.template_image_missing when the alias is not on that host). Then use the template's slug with sandbox_create.",
     {
       hostId:
         "Your host whose local Incus image store has the image (id from host_list). Give hostId, or poolId with memberId.",

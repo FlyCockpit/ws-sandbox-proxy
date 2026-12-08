@@ -2,6 +2,12 @@
 
 All notable changes will be documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Changed
+
+- MCP tool input schemas now stay inside the JSON Schema subset every model provider accepts (no `$schema`, `const`, `oneOf`, `default`, `x-*` or open maps; closed objects), so Gemini and strict-mode clients no longer reject a whole request because of one wssp tool. `envs` and `metadata` are advertised as `[{name, value}]` lists (the map form still works) and `offload` as one object with `mode` and `afterMs`. A refused tool argument returns `BAD_REQUEST` with `issues` (field paths and messages). See docs/mcp.md.
+
 ## 1.3.0 - 2026-12-08
 
 ### Upgrade notes

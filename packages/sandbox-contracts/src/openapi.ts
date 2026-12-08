@@ -40,6 +40,7 @@ import {
 import { SDK_ERRORS, sdkErrorCodesForStatus, sdkErrorEnvelopeSchema } from "./errors";
 import { keyInfoSchema, keyRevokedSchema } from "./keys";
 import { idempotencyKeySchema, mutationReceiptSchema } from "./mutations";
+import { applyOpenApiExtensions } from "./openapi-extensions";
 import { processConnectionSchema, processInfoSchema, processRefSchema } from "./processes";
 import { entryInfoSchema, failureSchema, operationResultSchema } from "./results";
 import { SDK_ROUTES, type SdkRoute, sdkRouteErrorStatuses } from "./routes";
@@ -236,6 +237,7 @@ function componentSchemas(): Record<string, JsonObject> {
   for (const [id, schema] of COMPONENTS) registry.add(schema, { id });
   const generated = z.toJSONSchema(registry, {
     target: "draft-2020-12",
+    override: applyOpenApiExtensions,
     uri: (id) => `#/components/schemas/${id}`,
   }).schemas as Record<string, JsonObject>;
   const out: Record<string, JsonObject> = {};
@@ -257,7 +259,9 @@ function parameters(route: SdkRoute): JsonObject[] {
         name,
         in: location,
         required: location === "path" || !schema.safeParse(undefined).success,
-        schema: stripMeta(z.toJSONSchema(schema, { io: "input" }) as JsonObject),
+        schema: stripMeta(
+          z.toJSONSchema(schema, { io: "input", override: applyOpenApiExtensions }) as JsonObject,
+        ),
       });
     }
   };
@@ -268,7 +272,7 @@ function parameters(route: SdkRoute): JsonObject[] {
       name: "Idempotency-Key",
       in: "header",
       required: true,
-      schema: z.toJSONSchema(idempotencyKeySchema),
+      schema: z.toJSONSchema(idempotencyKeySchema, { override: applyOpenApiExtensions }),
     });
   if (route.binary && !route.chunkOffsetInPath)
     out.push({
@@ -411,7 +415,12 @@ function operation(id: string, route: SdkRoute): JsonObject {
           requestBody: {
             required: false,
             content: {
-              "application/json": { schema: z.toJSONSchema(route.body, { io: "output" }) },
+              "application/json": {
+                schema: z.toJSONSchema(route.body, {
+                  io: "output",
+                  override: applyOpenApiExtensions,
+                }),
+              },
             },
           },
         }

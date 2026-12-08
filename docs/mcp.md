@@ -166,10 +166,28 @@ Every tool has a description that says what it does and what to call next,
 and every parameter is described in the tool's input schema (a contract test
 refuses a tool or parameter without one).
 
+Input schemas stay inside the JSON Schema subset every model provider accepts,
+because a client sends the whole tool list with every model request:
+one `type` per node, string `enum`s instead of `const`, closed objects
+(`additionalProperties: false`), no `$schema`, `oneOf`, `$ref`, `default` or
+`x-*` keywords, and no open maps. `envs` and `metadata` are therefore
+advertised as lists of `{name, value}` pairs; the map form `{"NAME": "value"}`
+is still accepted. `offload` is one object (`mode`, plus `afterMs` only with
+`mode: "after"`). Rules a schema cannot express (exactly one of `argv` or
+`script`, of `poolId` or `sandboxHostId`) are in the descriptions, and the
+server still validates every call against the full `/v1` contract
+(`apps/server/src/mcp/portable-schema.test.ts` lints the advertised schemas).
+A strict-mode client that sends `null` for an omitted optional field is read as
+omitting it; where `null` means "clear" (`pool_update` limits), resend the
+current value instead.
+
 Success responses contain text plus `structuredContent.result`. Errors contain
 `structuredContent.error` with `code`, a public `message`, and applicable
 `reason`, `retryable`, `retryAfterSeconds`, `idempotencyKey`, and, for
-`lease_exceeds_policy`, the allowed `maxTimeoutMs`. Internal exception
+`lease_exceeds_policy`, the allowed `maxTimeoutMs`. A refused argument is
+`BAD_REQUEST` with at most 20 `issues`, each a field `path` (map keys included)
+and the validation `message`, never an argument value; an unknown argument is
+reported on its parent object, with its name in the `message`. Internal exception
 messages are never returned. Host file text/output is masked by the daemon.
 
 Host tools (`host_get`, `host_command_*`, `host_file_*`) take a host `id` from

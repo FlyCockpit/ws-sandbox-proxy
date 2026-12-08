@@ -44,6 +44,8 @@ export default defineConfig({
       "**/*.pg.test.ts",
       // `*.s3.test.ts` needs the disposable S3 gateway (`pnpm test:s3`).
       "**/*.s3.test.ts",
+      // `*.live.test.ts` calls real model providers; opt-in only (vitest.live.config.ts).
+      "**/*.live.test.ts",
     ],
   },
 });

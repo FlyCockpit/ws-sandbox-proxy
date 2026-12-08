@@ -1,5 +1,6 @@
 import limits from "./env-limits.json";
 import { envShapeSchema } from "./env-shape";
+import { withOpenApiExtensions } from "./openapi-extensions";
 
 export const ENV_LIMITS = Object.freeze(limits);
 const encoder = new TextEncoder();
@@ -14,6 +15,8 @@ export function canonicalEnvJson(envs: Record<string, string>): string {
     ),
   );
 }
+
+const ENV_LIMITS_TEXT = `At most ${ENV_LIMITS.maxEntries} unique POSIX names (each at most ${ENV_LIMITS.keyBytes} UTF-8 bytes) with string values (each at most ${ENV_LIMITS.valueBytes} bytes); the sorted escaped JSON is at most ${ENV_LIMITS.jsonBytes} bytes. NUL, malformed Unicode and prototype names are rejected.`;
 
 export const envSchema = envShapeSchema
   .refine((envs) => {
@@ -30,11 +33,7 @@ export const envSchema = envShapeSchema
   }, "sandbox.env_invalid")
   .meta({
     maxProperties: ENV_LIMITS.maxEntries,
-    "x-wssp-maxKeyBytes": ENV_LIMITS.keyBytes,
-    "x-wssp-maxValueBytes": ENV_LIMITS.valueBytes,
-    "x-wssp-maxCanonicalJsonBytes": ENV_LIMITS.jsonBytes,
-    description:
-      "Unique POSIX names and string values; limits count UTF-8 bytes of sorted escaped JSON. NUL, malformed Unicode and prototype names are rejected. Command HOME/SHELL overrides are ignored.",
+    description: `${ENV_LIMITS_TEXT} Command HOME/SHELL overrides are ignored.`,
   });
 
 export const defaultEnvSchema = envSchema
@@ -44,9 +43,16 @@ export const defaultEnvSchema = envSchema
   )
   .meta({
     ...envSchema.meta(),
-    description:
-      "Unique POSIX names and string values; limits count UTF-8 bytes of sorted escaped JSON. NUL, malformed Unicode and prototype names are rejected. Stored defaults and create envs reject reserved HOME, SHELL and TERM names.",
+    description: `${ENV_LIMITS_TEXT} Stored defaults and create envs reject reserved HOME, SHELL and TERM names.`,
   });
+
+const envOpenApiExtensions = {
+  "x-wssp-maxKeyBytes": ENV_LIMITS.keyBytes,
+  "x-wssp-maxValueBytes": ENV_LIMITS.valueBytes,
+  "x-wssp-maxCanonicalJsonBytes": ENV_LIMITS.jsonBytes,
+};
+withOpenApiExtensions(envSchema, envOpenApiExtensions);
+withOpenApiExtensions(defaultEnvSchema, envOpenApiExtensions);
 
 /** Size the private four-field tuple envelope without changing the public map. */
 export function commandPayloadBytes(parts: {

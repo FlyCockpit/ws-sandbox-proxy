@@ -137,6 +137,7 @@ export const ROOT_SKIP_PATHS = [
   "vitest.config.ts",
   "vitest.pg.config.ts",
   "vitest.s3.config.ts",
+  "vitest.live.config.ts",
 ] as const;
 
 const MODULE_RE = /\.(?:[cm]?[jt]s|tsx|jsx)$/;
