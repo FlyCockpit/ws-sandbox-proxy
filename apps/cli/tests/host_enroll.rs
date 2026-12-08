@@ -40,6 +40,7 @@ struct Reply {
     status: u16,
     body: String,
     location: Option<String>,
+    retry_after: Option<String>,
     stall: Option<&'static str>,
 }
 fn reply(status: u16, body: Value) -> Reply {
@@ -47,6 +48,7 @@ fn reply(status: u16, body: Value) -> Reply {
         status,
         body: body.to_string(),
         location: None,
+        retry_after: None,
         stall: None,
     }
 }
@@ -91,8 +93,12 @@ impl Server {
                         .location
                         .map(|url| format!("Location: {url}\r\n"))
                         .unwrap_or_default();
+                    let retry_after = response
+                        .retry_after
+                        .map(|value| format!("Retry-After: {value}\r\n"))
+                        .unwrap_or_default();
                     let header = format!(
-                        "HTTP/1.1 {} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{location}Connection: close\r\n\r\n",
+                        "HTTP/1.1 {} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{location}{retry_after}Connection: close\r\n\r\n",
                         response.status,
                         response.body.len()
                     );
@@ -441,7 +447,7 @@ fn every_contract_row_runs_over_http_and_unlisted_rows_stop_after_one_exchange()
             false,
         ),
         (400, "FORBIDDEN", Some("authorization_pending"), false),
-        (429, "TOO_MANY_REQUESTS", Some("access_denied"), false),
+        (429, "TOO_MANY_REQUESTS", Some("access_denied"), true),
         (503, "SERVICE_UNAVAILABLE", None, false),
     ];
     for (status, code, tag, retries) in cases {
@@ -484,11 +490,6 @@ fn malformed_success_and_invalid_rate_limits_never_publish() {
         (200, success()["json"].clone()),
         (200, missing),
         (200, wrong_secret),
-        (429, json!({"json":{"code":"TOO_MANY_REQUESTS"}})),
-        (
-            429,
-            json!({"json":{"code":"TOO_MANY_REQUESTS","data":{"retryAfterSeconds":0}}}),
-        ),
     ] {
         let server = Server::new(move |i, _| {
             if i == 0 {
@@ -741,6 +742,7 @@ fn http_and_websocket_redirects_never_forward_requests_or_credentials() {
                     status: 302,
                     body: "{}".into(),
                     location: Some(location.clone()),
+                    retry_after: None,
                     stall: None,
                 }
             });
@@ -1101,6 +1103,7 @@ fn exchange_redirect_and_huge_retry_after_stop_at_deadline() {
                     status: 302,
                     body: "{}".into(),
                     location: Some(location.clone()),
+                    retry_after: None,
                     stall: None,
                 }
             } else {
@@ -1135,6 +1138,7 @@ fn explicit_token_override_and_same_origin_websocket_redirect_are_bounded() {
                 status: 302,
                 body: "{}".into(),
                 location: Some(location.lock().unwrap().clone()),
+                retry_after: None,
                 stall: None,
             }
         }
@@ -1846,4 +1850,74 @@ fn logout_json_reports_token_binding_when_config_cleanup_fails() {
             .unwrap()
             .contains("host_token_env")
     );
+}
+
+#[test]
+fn non_envelope_429_on_exchange_and_start_honors_retry_after_and_succeeds() {
+    let server = Server::new(|i, _| match i {
+        // Start endpoint hits a plain middleware 429 with Retry-After first.
+        0 => Reply {
+            status: 429,
+            body: r#"{"error":"Too many attempts. Please wait a moment and try again."}"#.into(),
+            location: None,
+            retry_after: Some("3".into()),
+            stall: None,
+        },
+        1 => reply(200, issued(120, 1)),
+        // Exchange hits a plain middleware 429 with Retry-After.
+        2 => Reply {
+            status: 429,
+            body: r#"{"error":"Too many attempts. Please wait a moment and try again."}"#.into(),
+            location: None,
+            retry_after: Some("4".into()),
+            stall: None,
+        },
+        // Exchange then hits a bare HTML proxy 429 without Retry-After.
+        3 => Reply {
+            status: 429,
+            body: "<html>429 Too Many Requests</html>".into(),
+            location: None,
+            retry_after: None,
+            stall: None,
+        },
+        // Exchange then hits an oversized (> 64 KiB) 429 body with Retry-After.
+        4 => Reply {
+            status: 429,
+            body: "x".repeat(70 * 1024),
+            location: None,
+            retry_after: Some("6".into()),
+            stall: None,
+        },
+        _ => reply(200, success()),
+    });
+    let root = tempfile::tempdir().unwrap();
+    let sleep_log = root.path().join("sleep.log");
+    let mut cmd = command(
+        root.path(),
+        &[
+            "host",
+            "enroll",
+            "--slug",
+            "desk-01",
+            "--server",
+            &server.url,
+        ],
+    );
+    cmd.env("WSSP_TEST_RECORD_SLEEP", &sleep_log);
+    let out = run(cmd);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(server.count(), 6);
+    assert!(root.path().join("data/device-auth.json").exists());
+    let sleeps: Vec<u64> = fs::read_to_string(&sleep_log)
+        .unwrap()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect();
+    // Start 429 waited 3 s; first exchange waited 1 s; middleware 429 waited 4 s;
+    // headerless HTML 429 applied local backoff (2 s); oversized 429 waited 6 s.
+    assert_eq!(sleeps, [3, 1, 4, 2, 6]);
 }

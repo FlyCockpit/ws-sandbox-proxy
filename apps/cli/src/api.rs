@@ -174,10 +174,15 @@ fn parse_envelope(status: u16, body: &str, retry_after: Option<u64>) -> Option<A
         _ => String::new(),
     };
     error.remove("requestId");
-    let retry_after_seconds = error
+    let body_retry = error
         .get("retryAfterSeconds")
         .and_then(Value::as_u64)
-        .or(retry_after);
+        .filter(|&n| n > 0);
+    let header_retry = retry_after.filter(|&n| n > 0);
+    let retry_after_seconds = match (body_retry, header_retry) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
     let data = match error.remove("data") {
         Some(data) => Some(data),
         None if error.is_empty() => None,
@@ -341,13 +346,20 @@ impl Client {
         &self.origin
     }
 
-    fn agent(&self, timeout: Duration) -> Result<ureq::Agent> {
+    fn agent(
+        &self,
+        timeout: Duration,
+        recv_response_timeout: Option<Duration>,
+    ) -> Result<ureq::Agent> {
         let mut builder = ureq::Agent::config_builder()
             .max_redirects(0)
             .http_status_as_error(false)
             .timeout_global(Some(timeout))
-            .timeout_resolve(Some(Duration::from_secs(10)))
-            .timeout_connect(Some(Duration::from_secs(10)));
+            .timeout_resolve(Some(timeout.min(Duration::from_secs(10))))
+            .timeout_connect(Some(timeout.min(Duration::from_secs(10))));
+        if let Some(recv) = recv_response_timeout {
+            builder = builder.timeout_recv_response(Some(recv));
+        }
         if self.direct {
             builder = builder.proxy(None);
         }
@@ -367,6 +379,7 @@ impl Client {
     }
 
     /// Send one request; a 2xx answer is returned with its body unread.
+    #[allow(clippy::too_many_arguments)]
     fn exchange(
         &self,
         method: Method,
@@ -375,6 +388,7 @@ impl Client {
         body: Body<'_>,
         idempotency_key: Option<&str>,
         timeout: Duration,
+        recv_response_timeout: Option<Duration>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
         let url = self.url(path, query)?;
         let mut request = ureq::http::Request::builder()
@@ -410,7 +424,7 @@ impl Client {
         };
         let request = request.body(payload).context("building the request")?;
         let mut response = self
-            .agent(timeout)?
+            .agent(timeout, recv_response_timeout)?
             .run(request)
             .map_err(|error| crate::tls::control_plane_error(&self.origin, error))
             .with_context(|| format!("request to `{}` failed", self.origin))?;
@@ -422,7 +436,14 @@ impl Client {
             .headers()
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok());
+            .and_then(crate::auth::parse_retry_after_header)
+            .filter(|&secs| secs > 0);
+        // Long-timeout streaming downloads bound headers via
+        // `recv_response_timeout` while keeping a 1 h global timeout for a 200
+        // body; do not block up to 1 h reading a potentially stalled 429 body.
+        if status == 429 && recv_response_timeout.is_some() {
+            return Err(into_error(bare_error(429, retry_after)));
+        }
         let text = response
             .body_mut()
             .with_config()
@@ -442,7 +463,8 @@ impl Client {
         idempotency_key: Option<&str>,
         timeout: Duration,
     ) -> Result<T> {
-        let mut response = self.exchange(method, path, query, body, idempotency_key, timeout)?;
+        let mut response =
+            self.exchange(method, path, query, body, idempotency_key, timeout, None)?;
         let text = response
             .body_mut()
             .with_config()
@@ -453,7 +475,16 @@ impl Client {
     }
 
     pub fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T> {
-        self.request(Method::Get, path, query, Body::None, None, REQUEST_TIMEOUT)
+        retry_rate_limited(Instant::now() + RATE_LIMIT_RETRY_WINDOW, |left| {
+            self.request(
+                Method::Get,
+                path,
+                query,
+                Body::None,
+                None,
+                left.min(REQUEST_TIMEOUT),
+            )
+        })
     }
 
     /// A long-poll read held up to `wait_ms` by the server.
@@ -478,7 +509,8 @@ impl Client {
         )
     }
 
-    /// A JSON request without an idempotency key (resource routes).
+    /// A JSON request without an idempotency key (resource routes). Retries
+    /// HTTP 429 only (the server rejected the request before executing it).
     pub fn send<T: DeserializeOwned, B: Serialize + ?Sized>(
         &self,
         method: Method,
@@ -486,8 +518,10 @@ impl Client {
         body: Option<&B>,
     ) -> Result<T> {
         let bytes = body.map(encode_body).transpose()?;
-        let body = bytes.as_deref().map_or(Body::None, Body::Json);
-        self.request(method, path, &[], body, None, REQUEST_TIMEOUT)
+        retry_rate_limited(Instant::now() + RATE_LIMIT_RETRY_WINDOW, |left| {
+            let body = bytes.as_deref().map_or(Body::None, Body::Json);
+            self.request(method, path, &[], body, None, left.min(REQUEST_TIMEOUT))
+        })
     }
 
     /// An idempotent mutation: one key, re-sent unchanged while the answer is
@@ -534,14 +568,17 @@ impl Client {
     /// Stream a completed capture (`GET /v1/operations/{id}/content`) into
     /// `out`, verifying its length and the SHA-256 of its strong ETag.
     pub fn download(&self, path: &str, out: &mut dyn std::io::Write) -> Result<Downloaded> {
-        let mut response = self.exchange(
-            Method::Get,
-            path,
-            &[],
-            Body::None,
-            None,
-            Duration::from_secs(3600),
-        )?;
+        let mut response = retry_rate_limited(Instant::now() + RATE_LIMIT_RETRY_WINDOW, |left| {
+            self.exchange(
+                Method::Get,
+                path,
+                &[],
+                Body::None,
+                None,
+                Duration::from_secs(3600),
+                Some(left.min(REQUEST_TIMEOUT)),
+            )
+        })?;
         let header = |name: &str| {
             response
                 .headers()
@@ -680,6 +717,8 @@ pub fn hex(bytes: &[u8]) -> String {
 pub const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 /// Cap of the locally generated backoff (never of a server-requested delay).
 pub const MAX_BACKOFF: Duration = Duration::from_secs(16);
+/// Bounded retry window for HTTP 429 on single-shot `/v1` calls.
+const RATE_LIMIT_RETRY_WINDOW: Duration = Duration::from_secs(60);
 
 /// The wait before retrying `error`, or `None` when it must be returned: it
 /// is not transient, or its wait would end at or after `deadline`. A delay
@@ -697,6 +736,7 @@ pub fn retry_delay(
     }
     let requested = api_error_of(error)
         .and_then(|e| e.retry_after_seconds)
+        .filter(|&secs| secs > 0)
         .map(Duration::from_secs);
     let delay = requested.unwrap_or(*backoff);
     if requested.is_none() {
@@ -739,6 +779,31 @@ pub fn retry_transient<T>(deadline: Instant, mut attempt: impl FnMut() -> Result
                 std::thread::sleep(delay);
             }
         }
+    }
+}
+
+/// Retry `attempt` only on HTTP 429 until `deadline`, honoring `Retry-After`
+/// (bounded by `deadline`), passing the remaining retry budget to each
+/// attempt, and leaving non-429 errors untouched.
+pub fn retry_rate_limited<T>(
+    deadline: Instant,
+    mut attempt: impl FnMut(Duration) -> Result<T>,
+) -> Result<T> {
+    let mut backoff = INITIAL_BACKOFF;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let error = match attempt(left.max(Duration::from_millis(1))) {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        if !api_error_of(&error).is_some_and(|e| e.status == 429) {
+            return Err(error);
+        }
+        let Some(delay) = retry_delay(&error, &mut backoff, Instant::now(), deadline) else {
+            return Err(error);
+        };
+        tracing::debug!(?delay, "retrying a rate-limited /v1 answer");
+        std::thread::sleep(delay);
     }
 }
 
@@ -930,6 +995,130 @@ mod tests {
             ),
             None
         );
+        // Zero Retry-After does not spin with 0 s; it falls back to local backoff.
+        let mut backoff = INITIAL_BACKOFF;
+        let zero = into_error(parse_error(
+            429,
+            r#"{"error":{"code":"TOO_MANY_REQUESTS","message":"busy","retryAfterSeconds":0}}"#,
+            Some(0),
+        ));
+        assert_eq!(
+            retry_delay(&zero, &mut backoff, now, far),
+            Some(INITIAL_BACKOFF)
+        );
+        // Conflicting body retryAfterSeconds and Retry-After header take the stricter floor.
+        let body =
+            r#"{"error":{"code":"TOO_MANY_REQUESTS","message":"busy","retryAfterSeconds":1}}"#;
+        assert_eq!(
+            parse_error(429, body, Some(60)).retry_after_seconds,
+            Some(60)
+        );
+        let body =
+            r#"{"error":{"code":"TOO_MANY_REQUESTS","message":"busy","retryAfterSeconds":60}}"#;
+        assert_eq!(
+            parse_error(429, body, Some(1)).retry_after_seconds,
+            Some(60)
+        );
+    }
+
+    #[test]
+    fn retry_rate_limited_retries_only_429_and_survives_non_envelope_bodies() {
+        let mut attempts = 0usize;
+        let mut observed_left = Vec::new();
+        let out = retry_rate_limited(Instant::now() + Duration::from_secs(10), |left| {
+            attempts += 1;
+            observed_left.push(left);
+            if attempts == 1 {
+                Err(into_error(parse_error(
+                    429,
+                    r#"{"error":"Too many attempts. Please wait a moment and try again."}"#,
+                    None,
+                )))
+            } else {
+                Ok("ok")
+            }
+        })
+        .unwrap();
+        assert_eq!(out, "ok");
+        assert_eq!(attempts, 2);
+        assert!(observed_left[1] < observed_left[0]);
+
+        // Non-429 transient errors (503) are not retried by retry_rate_limited.
+        let mut attempts = 0usize;
+        let err = retry_rate_limited(
+            Instant::now() + Duration::from_secs(10),
+            |_| -> Result<()> {
+                attempts += 1;
+                Err(into_error(parse_error(503, "unavailable", Some(1))))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(api_error_of(&err).unwrap().status, 503);
+    }
+
+    #[test]
+    fn download_skips_stalled_429_body_and_retries_using_retry_after() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = b"captured archive bytes";
+        let sha = hex(ring::digest::digest(&ring::digest::SHA256, payload).as_ref());
+        let server_sha = sha.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_flag = done.clone();
+        let server = std::thread::spawn(move || {
+            let mut stalled_stream = None;
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf);
+                if attempt == 0 {
+                    // Send 429 headers with a declared body that never arrives.
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 100\r\n\r\n",
+                    );
+                    stalled_stream = Some(stream);
+                } else {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"{server_sha}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(payload);
+                }
+            }
+            while !done_flag.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(stalled_stream);
+        });
+        let credential = crate::user_state::UserCredential {
+            origin: format!("http://{addr}"),
+            secret: format!("wssp_sdk_{}", "A".repeat(43)),
+            source: crate::user_state::CredentialSource::File,
+            login: None,
+            ca_file: None,
+        };
+        let client = Client::new(&credential).unwrap();
+        let mut out = Vec::new();
+        let started = Instant::now();
+        let downloaded = client
+            .download("/v1/operations/op-1/content", &mut out)
+            .unwrap();
+        let elapsed = started.elapsed();
+        done.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        assert_eq!(out, payload);
+        assert_eq!(downloaded.bytes, payload.len() as u64);
+        assert_eq!(downloaded.sha256, sha);
+        assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
     }
 
     #[test]

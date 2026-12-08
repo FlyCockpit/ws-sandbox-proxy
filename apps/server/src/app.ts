@@ -512,7 +512,9 @@ export async function createApp(
 
   // Rate limit RPC endpoint — general API traffic.
   // Uses Redis-backed limiter with in-memory insurance fallback (fail-open).
-  app.use("/rpc/*", createRateLimiterMiddleware(rpcLimiter, { failClosed: false }));
+  // Emit oRPC error envelopes on /rpc/* so oRPC and CLI clients see typed
+  // TOO_MANY_REQUESTS errors with retryAfterSeconds alongside Retry-After.
+  app.use("/rpc/*", createRateLimiterMiddleware(rpcLimiter, { failClosed: false, format: "orpc" }));
   app.use("/api-reference/*", createRateLimiterMiddleware(rpcLimiter, { failClosed: false }));
   app.use("/rpc/*", expectedIdentity);
   app.use("/sw/*", expectedIdentity);

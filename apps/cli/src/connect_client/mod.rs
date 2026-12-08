@@ -1007,7 +1007,8 @@ fn refusal(response: &tungstenite::http::Response<Option<Vec<u8>>>) -> anyhow::E
         .headers()
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok());
+        .and_then(crate::auth::parse_retry_after_header)
+        .filter(|&secs| secs > 0);
     let body = response
         .body()
         .as_deref()
@@ -1069,6 +1070,21 @@ mod tests {
         assert_eq!(code(429, "TOO_MANY_REQUESTS"), ExitCode::Retryable);
         assert_eq!(code(503, "SERVICE_UNAVAILABLE"), ExitCode::Retryable);
         assert_eq!(code(400, "UNSUPPORTED_CAPABILITY"), ExitCode::Usage);
+
+        // Non-envelope 429 upgrade refusal keeps ExitCode::Retryable and parses Retry-After.
+        let response = tungstenite::http::Response::builder()
+            .status(429)
+            .header("Retry-After", "9")
+            .body(Some(
+                br#"{"error":"Too many attempts. Please wait a moment and try again."}"#.to_vec(),
+            ))
+            .unwrap();
+        let err = refusal(&response);
+        let api = crate::api::api_error_of(&err).unwrap();
+        assert_eq!(api.status, 429);
+        assert_eq!(api.code, "TOO_MANY_REQUESTS");
+        assert_eq!(api.retry_after_seconds, Some(9));
+        assert_eq!(crate::exit::code_for(&err), ExitCode::Retryable);
     }
 
     #[test]

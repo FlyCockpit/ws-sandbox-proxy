@@ -242,6 +242,74 @@ describe("createRateLimiterMiddleware — Redis outage handling", () => {
       error: "Too many attempts. Please wait a moment and try again.",
     });
   });
+
+  it("emits oRPC TOO_MANY_REQUESTS and SERVICE_UNAVAILABLE envelopes when format is orpc", async () => {
+    const overLimit = new RateLimiterRes(0, 2_500, LIMIT, undefined);
+    const limitedApp = new Hono();
+    limitedApp.use(
+      "/*",
+      createRateLimiterMiddleware(
+        { points: LIMIT, consume: vi.fn().mockRejectedValue(overLimit) },
+        { format: "orpc" },
+      ),
+    );
+    limitedApp.get("/ping", (c) => c.text("pong"));
+    const res429 = await limitedApp.request("/ping");
+    expect(res429.status).toBe(429);
+    expect(res429.headers.get("Retry-After")).toBe("3");
+    expect(res429.headers.get("X-RateLimit-Limit")).toBe(String(LIMIT));
+    expect(res429.headers.get("X-RateLimit-Remaining")).toBe("0");
+    expect(await res429.json()).toMatchObject({
+      json: {
+        defined: false,
+        code: "TOO_MANY_REQUESTS",
+        status: 429,
+        message: "Too many attempts. Please wait a moment and try again.",
+        data: { retryAfterSeconds: 3 },
+      },
+    });
+
+    // Zero msBeforeNext still floors Retry-After and retryAfterSeconds to 1.
+    const zeroFloorApp = new Hono();
+    zeroFloorApp.use(
+      "/*",
+      createRateLimiterMiddleware(
+        {
+          points: LIMIT,
+          consume: vi.fn().mockRejectedValue(new RateLimiterRes(0, 0, LIMIT, undefined)),
+        },
+        { format: "orpc" },
+      ),
+    );
+    zeroFloorApp.get("/ping", (c) => c.text("pong"));
+    const resFloor = await zeroFloorApp.request("/ping");
+    expect(resFloor.status).toBe(429);
+    expect(resFloor.headers.get("Retry-After")).toBe("1");
+    expect(await resFloor.json()).toMatchObject({
+      json: { code: "TOO_MANY_REQUESTS", data: { retryAfterSeconds: 1 } },
+    });
+
+    const unavailableApp = new Hono();
+    unavailableApp.use(
+      "/*",
+      createRateLimiterMiddleware(
+        { points: LIMIT, consume: vi.fn().mockRejectedValue(new Error("redis down")) },
+        { failClosed: true, format: "orpc" },
+      ),
+    );
+    unavailableApp.get("/ping", (c) => c.text("pong"));
+    const res503 = await unavailableApp.request("/ping");
+    expect(res503.status).toBe(503);
+    expect(res503.headers.get("Retry-After")).toBe("5");
+    expect(await res503.json()).toMatchObject({
+      json: {
+        defined: false,
+        code: "SERVICE_UNAVAILABLE",
+        status: 503,
+        data: { retryAfterSeconds: 5 },
+      },
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------

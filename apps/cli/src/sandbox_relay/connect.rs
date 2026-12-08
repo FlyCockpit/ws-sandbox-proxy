@@ -1182,14 +1182,12 @@ fn upgrade_retry_after(error: &tungstenite::Error) -> Option<Duration> {
     if !matches!(response.status().as_u16(), 429 | 503) {
         return None;
     }
-    let seconds: u64 = response
+    let seconds = response
         .headers()
         .get(tungstenite::http::header::RETRY_AFTER)?
         .to_str()
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
+        .ok()
+        .and_then(crate::auth::parse_retry_after_header)?;
     Some(Duration::from_secs(seconds.min(300)))
 }
 

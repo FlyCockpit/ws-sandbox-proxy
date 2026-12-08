@@ -1330,3 +1330,25 @@ it.each([
     expect(state.passwordFence).not.toHaveBeenCalled();
   },
 );
+
+it("returns an oRPC TOO_MANY_REQUESTS envelope with Retry-After when /rpc/* hits its rate limit", async () => {
+  state.peer = "198.51.100.240";
+  const headers = { "content-type": "application/json", "x-csrf-token": "orpc" };
+  const body = JSON.stringify({ json: {} });
+  for (let i = 0; i < 100; i++) {
+    const res = await app.request("/rpc/nonexistent", { method: "POST", headers, body });
+    expect(res.status).toBe(404);
+  }
+  const limited = await app.request("/rpc/nonexistent", { method: "POST", headers, body });
+  expect(limited.status).toBe(429);
+  const retryAfter = Number(limited.headers.get("Retry-After"));
+  expect(Number.isInteger(retryAfter) && retryAfter >= 1).toBe(true);
+  expect(await limited.json()).toMatchObject({
+    json: {
+      defined: false,
+      code: "TOO_MANY_REQUESTS",
+      status: 429,
+      data: { retryAfterSeconds: retryAfter },
+    },
+  });
+});

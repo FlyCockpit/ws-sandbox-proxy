@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { ORPCError } from "@orpc/server";
 import {
   authRateFamily,
   emailRateFamily,
@@ -670,9 +671,14 @@ export function setRateLimitHeaders(
  */
 export function createRateLimiterMiddleware(
   limiter: RateLimiter,
-  options?: { failClosed?: boolean; resolveKey?: (c: Context) => string },
+  options?: {
+    failClosed?: boolean;
+    resolveKey?: (c: Context) => string;
+    format?: "json" | "orpc";
+  },
 ) {
   const failClosed = options?.failClosed ?? false;
+  const format = options?.format ?? "json";
   if (failClosed && limiter.insuranceLimiter) {
     throw new Error("Fail-closed rate limiters must not have an insurance limiter.");
   }
@@ -688,9 +694,21 @@ export function createRateLimiterMiddleware(
       if (rlResult instanceof RateLimiterRes) {
         // Rate limit exceeded — reject with 429
         setRateLimitHeaders(c, limiter, rlResult);
-        const retryAfter = Math.ceil(rlResult.msBeforeNext / 1000);
+        const retryAfter = Math.max(1, Math.ceil(rlResult.msBeforeNext / 1000));
         c.header("Retry-After", String(retryAfter));
-        return c.json({ error: "Too many attempts. Please wait a moment and try again." }, 429);
+        const message = "Too many attempts. Please wait a moment and try again.";
+        if (format === "orpc") {
+          return c.json(
+            {
+              json: new ORPCError("TOO_MANY_REQUESTS", {
+                message,
+                data: { retryAfterSeconds: retryAfter },
+              }).toJSON(),
+            },
+            429,
+          );
+        }
+        return c.json({ error: message }, 429);
       }
 
       // Any other error means the backing store (Redis) is unavailable or threw
@@ -700,10 +718,19 @@ export function createRateLimiterMiddleware(
         // to let credential-stuffing / signup-spam through unthrottled.
         console.error("[rate-limit] Redis error, failing closed:", rlResult);
         c.header("Retry-After", String(FAIL_CLOSED_RETRY_AFTER_SECONDS));
-        return c.json(
-          { error: "Service temporarily unavailable. Please try again in a moment." },
-          503,
-        );
+        const message = "Service temporarily unavailable. Please try again in a moment.";
+        if (format === "orpc") {
+          return c.json(
+            {
+              json: new ORPCError("SERVICE_UNAVAILABLE", {
+                message,
+                data: { retryAfterSeconds: FAIL_CLOSED_RETRY_AFTER_SECONDS },
+              }).toJSON(),
+            },
+            503,
+          );
+        }
+        return c.json({ error: message }, 503);
       }
 
       // Fail-open: log and let the request through so a Redis blip doesn't take

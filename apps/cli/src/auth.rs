@@ -1,16 +1,25 @@
 //! Device flow wire contract and credential resolution. No compatibility shapes.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use url::{Host, Url};
 
 use crate::config::validate_env_name;
+use crate::exit::{CodedError, ExitCode};
 use crate::state::{AuthStore, CredentialKind, DeviceCredential};
 
 pub const MAX_LOGIN_DURATION: Duration = Duration::from_secs(600);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Starting backoff when a 429 carries no positive `Retry-After` / `retryAfterSeconds`.
+const INITIAL_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(2);
+/// Upper bound on locally generated 429 backoff (server-requested waits stay bounded by expiry).
+const MAX_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(60);
+/// Maximum wall-clock retry window when starting a device flow hits HTTP 429.
+const MAX_START_RETRY_DURATION: Duration = Duration::from_secs(60);
+/// Maximum retries on HTTP 429 when starting a device flow (bounds sleep-recorded tests too).
+const MAX_START_RATE_LIMIT_RETRIES: usize = 5;
 
 #[derive(Debug)]
 pub struct ResolvedConnect {
@@ -121,7 +130,6 @@ struct RpcErrorBody {
 #[serde(rename_all = "camelCase")]
 struct RpcErrorData {
     device_flow_error: Option<String>,
-    retry_after_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,13 +143,128 @@ pub enum DeviceFlowState {
 #[derive(Debug)]
 pub enum ExchangeError {
     DeviceFlow(DeviceFlowState),
-    RateLimited(Duration),
+    /// Server answered HTTP 429. `Some(delay)` when the server gave a positive
+    /// `retryAfterSeconds` or `Retry-After` floor; `None` when no floor was
+    /// provided (the poll loop applies bounded exponential backoff).
+    RateLimited(Option<Duration>),
     Other(anyhow::Error),
 }
 impl From<anyhow::Error> for ExchangeError {
     fn from(error: anyhow::Error) -> Self {
         Self::Other(error)
     }
+}
+
+/// Parse an HTTP `Retry-After` header value (RFC 9110 §10.2.3: delta-seconds
+/// or IMF-fixdate) into a delay in seconds. Returns `None` for past dates or
+/// unparseable values; numeric values that overflow `u64` saturate to
+/// `u64::MAX` so callers treat them as exceeding their deadline.
+pub(crate) fn parse_retry_after_header(value: &str) -> Option<u64> {
+    parse_retry_after_header_at(value, SystemTime::now())
+}
+
+fn parse_retry_after_header_at(value: &str, now: SystemTime) -> Option<u64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(trimmed.parse::<u64>().unwrap_or(u64::MAX));
+    }
+    parse_imf_fixdate_seconds(trimmed, now)
+}
+
+/// Parse an IMF-fixdate (`Wed, 21 Oct 2015 07:28:00 GMT`) into positive seconds
+/// from `now`.
+fn parse_imf_fixdate_seconds(value: &str, now: SystemTime) -> Option<u64> {
+    let parts: Vec<&str> = value.split_ascii_whitespace().collect();
+    if parts.len() != 6 || !parts[0].ends_with(',') || parts[5] != "GMT" {
+        return None;
+    }
+    let day: u32 = parts[1].parse().ok()?;
+    let month: u32 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0 || day > max_day {
+        return None;
+    }
+    let mut hms = parts[4].split(':');
+    let hour: u32 = hms.next()?.parse().ok()?;
+    let min: u32 = hms.next()?.parse().ok()?;
+    let sec: u32 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let sec = sec.min(59);
+    let days = days_from_civil(year, month, day);
+    let target = days * 86_400 + i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec);
+    let now_secs = i64::try_from(now.duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()?;
+    if target <= now_secs {
+        return None;
+    }
+    u64::try_from(target - now_secs).ok()
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Positive retry delay from either the HTTP `Retry-After` header or a JSON
+/// `retryAfterSeconds` field; when both are present, takes the stricter floor.
+fn extract_retry_after(header_retry_after: Option<u64>, body: &str) -> Option<Duration> {
+    let body_retry_after = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|wire| {
+            wire.pointer("/json/data/retryAfterSeconds")
+                .or_else(|| wire.pointer("/error/retryAfterSeconds"))
+                .or_else(|| wire.pointer("/retryAfterSeconds"))
+                .and_then(serde_json::Value::as_u64)
+        })
+        .filter(|&n| n > 0);
+    let header_retry_after = header_retry_after.filter(|&n| n > 0);
+    let seconds = match (body_retry_after, header_retry_after) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    seconds.map(Duration::from_secs)
+}
+
+struct PostResponse {
+    status: u16,
+    retry_after: Option<u64>,
+    body: String,
 }
 
 pub fn device_login_scope(host_slug: &str) -> String {
@@ -161,7 +284,7 @@ fn post(
     path: &str,
     request: serde_json::Value,
     deadline: Instant,
-) -> Result<(u16, String)> {
+) -> Result<PostResponse> {
     let url = control_plane_url(server)?.join(path)?;
     let timeout = remaining(deadline)?.min(REQUEST_TIMEOUT);
     let mut builder = ureq::Agent::config_builder()
@@ -187,40 +310,91 @@ fn post(
         .map_err(|error| crate::tls::control_plane_error(server, error))
         .context("device authorization HTTP request failed")?;
     let status = response.status().as_u16();
-    let body = response
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_retry_after_header)
+        .filter(|&secs| secs > 0);
+    // On HTTP 429 the status and `Retry-After` header are enough to keep the
+    // device flow alive; an oversized or truncated proxy body must not turn
+    // a 429 into a terminal body-read error.
+    let body_read = response
         .body_mut()
         .with_config()
         .limit(64 * 1024)
-        .read_to_string()
-        .context("reading device authorization response")?;
+        .read_to_string();
+    let body = if status == 429 {
+        body_read.unwrap_or_default()
+    } else {
+        body_read.context("reading device authorization response")?
+    };
     remaining(deadline)?;
-    Ok((status, body))
+    Ok(PostResponse {
+        status,
+        retry_after,
+        body,
+    })
 }
 
 /// Start a device authorization for `scope` (`host-slug:<slug>` for a host
-/// enrollment, `user-login` for `wssp login`).
+/// enrollment, `user-login` for `wssp login`). Retries HTTP 429 within a
+/// bounded window, honoring `Retry-After` regardless of response body shape.
 pub fn start_device_authorization(
     trust: &crate::tls::Trust,
     server: &str,
     scope: &str,
     deadline: Instant,
 ) -> Result<DeviceCodeStartResponse> {
-    let (status, body) = post(
-        trust,
-        server,
-        "/api/auth/device/code",
-        serde_json::json!({
-            "client_id": "wssp", "scope": scope,
-        }),
-        deadline,
-    )?;
+    let start_deadline = deadline.min(Instant::now() + MAX_START_RETRY_DURATION);
+    let mut backoff = INITIAL_RATE_LIMIT_BACKOFF;
+    let mut retries = 0usize;
+    let response = loop {
+        let response = post(
+            trust,
+            server,
+            "/api/auth/device/code",
+            serde_json::json!({
+                "client_id": "wssp", "scope": scope,
+            }),
+            start_deadline,
+        )?;
+        if response.status != 429 {
+            break response;
+        }
+        let requested = extract_retry_after(response.retry_after, &response.body);
+        let delay = match requested {
+            Some(delay) => delay,
+            None => {
+                let delay = backoff;
+                backoff = (backoff * 2).min(MAX_RATE_LIMIT_BACKOFF);
+                delay
+            }
+        };
+        let left = start_deadline.saturating_duration_since(Instant::now());
+        if retries < MAX_START_RATE_LIMIT_RETRIES && delay < left {
+            retries += 1;
+            tracing::debug!(?delay, retries, "device authorization start rate limited");
+            poll_sleep(delay);
+            continue;
+        }
+        let detail = match requested {
+            Some(d) => format!("try again in {} s", d.as_secs()),
+            None => "try again later".to_owned(),
+        };
+        return Err(anyhow::anyhow!(
+            "device authorization rate limited (HTTP 429); {detail}"
+        ))
+        .context(CodedError::new(ExitCode::Retryable));
+    };
     anyhow::ensure!(
-        status == 200,
-        "device authorization failed with HTTP status {status}: {}",
-        crate::output::remote_message(&body)
+        response.status == 200,
+        "device authorization failed with HTTP status {}: {}",
+        response.status,
+        crate::output::remote_message(&response.body)
     );
     let started: DeviceCodeStartResponse =
-        serde_json::from_str(&body).context("parsing device authorization response")?;
+        serde_json::from_str(&response.body).context("parsing device authorization response")?;
     anyhow::ensure!(
         !started.device_code.is_empty() && !started.user_code.is_empty() && started.expires_in > 0,
         "invalid device authorization response"
@@ -233,7 +407,8 @@ pub fn start_device_authorization(
 }
 
 /// One oRPC device-code exchange: `json` is the request input, the answer is
-/// the oRPC `json` payload on 200, else classified by `ERROR_CONTRACT`.
+/// the oRPC `json` payload on 200, else classified by `ERROR_CONTRACT` (with
+/// any HTTP 429 treated as rate-limited regardless of body shape).
 /// `again` names the command to run after a terminal refusal.
 pub fn exchange<T: serde::de::DeserializeOwned>(
     trust: &crate::tls::Trust,
@@ -243,18 +418,23 @@ pub fn exchange<T: serde::de::DeserializeOwned>(
     again: &str,
     deadline: Instant,
 ) -> std::result::Result<T, ExchangeError> {
-    let (status, body) = post(
+    let response = post(
         trust,
         server,
         path,
         serde_json::json!({ "json": json }),
         deadline,
     )?;
-    if status != 200 {
-        return Err(classify_exchange_error(status, &body, again));
+    if response.status != 200 {
+        return Err(classify_exchange_error(
+            response.status,
+            response.retry_after,
+            &response.body,
+            again,
+        ));
     }
     let RpcResponse { json: parsed }: RpcResponse<T> =
-        serde_json::from_str(&body).context("parsing device credential response")?;
+        serde_json::from_str(&response.body).context("parsing device credential response")?;
     Ok(parsed)
 }
 
@@ -317,6 +497,7 @@ pub fn poll_device_flow<T>(
     let deadline = timing.deadline;
     let mut interval = timing.interval;
     let mut next_rate_limit_floor: Option<Duration> = None;
+    let mut rate_limit_backoff = INITIAL_RATE_LIMIT_BACKOFF;
     loop {
         let mut wait = interval;
         if let Some(retry_floor) = next_rate_limit_floor.take() {
@@ -329,13 +510,23 @@ pub fn poll_device_flow<T>(
         match attempt() {
             Ok(value) => return Ok(value),
             Err(ExchangeError::DeviceFlow(DeviceFlowState::Pending)) => {
+                rate_limit_backoff = INITIAL_RATE_LIMIT_BACKOFF;
                 tracing::debug!("device authorization pending");
             }
             Err(ExchangeError::DeviceFlow(DeviceFlowState::SlowDown)) => {
+                rate_limit_backoff = INITIAL_RATE_LIMIT_BACKOFF;
                 interval = slowed_down_interval(interval);
                 tracing::debug!(?interval, "device authorization polling too fast");
             }
-            Err(ExchangeError::RateLimited(delay)) => {
+            Err(ExchangeError::RateLimited(requested)) => {
+                let delay = match requested {
+                    Some(delay) => delay,
+                    None => {
+                        let delay = rate_limit_backoff;
+                        rate_limit_backoff = (rate_limit_backoff * 2).min(MAX_RATE_LIMIT_BACKOFF);
+                        delay
+                    }
+                };
                 if delay > remaining(deadline)? {
                     anyhow::bail!("device authorization expired");
                 }
@@ -376,10 +567,10 @@ fn poll_sleep(duration: Duration) {
 #[derive(Clone, Copy)]
 enum ContractOutcome {
     Flow(DeviceFlowState),
-    RateLimited,
     Terminal,
 }
 // Mirrors docs/design/device-flow-contract.md, including terminal rows.
+// HTTP 429 is always rate-limited before consulting this table.
 const ERROR_CONTRACT: &[(u16, &str, Option<&str>, ContractOutcome)] = &[
     (
         400,
@@ -409,7 +600,6 @@ const ERROR_CONTRACT: &[(u16, &str, Option<&str>, ContractOutcome)] = &[
     (403, "FORBIDDEN", None, ContractOutcome::Terminal),
     (404, "NOT_FOUND", None, ContractOutcome::Terminal),
     (409, "CONFLICT", None, ContractOutcome::Terminal),
-    (429, "TOO_MANY_REQUESTS", None, ContractOutcome::RateLimited),
     (
         503,
         "SERVICE_UNAVAILABLE",
@@ -418,7 +608,15 @@ const ERROR_CONTRACT: &[(u16, &str, Option<&str>, ContractOutcome)] = &[
     ),
 ];
 
-fn classify_exchange_error(status: u16, body: &str, again: &str) -> ExchangeError {
+fn classify_exchange_error(
+    status: u16,
+    retry_after: Option<u64>,
+    body: &str,
+    again: &str,
+) -> ExchangeError {
+    if status == 429 {
+        return ExchangeError::RateLimited(extract_retry_after(retry_after, body));
+    }
     let terminal = |message: &str| {
         ExchangeError::Other(anyhow::anyhow!(
             "device credential exchange failed (HTTP {status}): {}; run `{again}` again",
@@ -448,14 +646,6 @@ fn classify_exchange_error(status: u16, body: &str, again: &str) -> ExchangeErro
         .map(|row| row.3);
     match outcome {
         Some(ContractOutcome::Flow(state)) => ExchangeError::DeviceFlow(state),
-        Some(ContractOutcome::RateLimited) => match error
-            .data
-            .and_then(|d| d.retry_after_seconds)
-            .filter(|n| *n > 0)
-        {
-            Some(seconds) => ExchangeError::RateLimited(Duration::from_secs(seconds)),
-            None => terminal("invalid retryAfterSeconds"),
-        },
         _ => terminal(error.message.as_deref().unwrap_or(&error.code)),
     }
 }
@@ -568,21 +758,22 @@ mod tests {
                         data["deviceFlowError"] = tag.into();
                     }
                     let body = serde_json::json!({"json":{"code":code,"data":data}}).to_string();
-                    let actual = match classify_exchange_error(status, &body, "wssp host enroll") {
-                        ExchangeError::DeviceFlow(state) => format!("{state:?}"),
-                        ExchangeError::RateLimited(delay) => {
-                            assert_eq!(delay.as_secs(), 2);
-                            "RateLimited".into()
-                        }
-                        ExchangeError::Other(_) => "Terminal".into(),
-                    };
+                    let actual =
+                        match classify_exchange_error(status, None, &body, "wssp host enroll") {
+                            ExchangeError::DeviceFlow(state) => format!("{state:?}"),
+                            ExchangeError::RateLimited(delay) => {
+                                assert_eq!(delay, Some(Duration::from_secs(2)));
+                                "RateLimited".into()
+                            }
+                            ExchangeError::Other(_) => "Terminal".into(),
+                        };
                     let expected = match (status, code, tag) {
                         (400, "BAD_REQUEST", Some("authorization_pending"))
                         | (503, "SERVICE_UNAVAILABLE", Some("authorization_pending")) => "Pending",
                         (400, "BAD_REQUEST", Some("slow_down")) => "SlowDown",
                         (400, "BAD_REQUEST", Some("expired_token")) => "Expired",
                         (403, "FORBIDDEN", Some("access_denied")) => "Denied",
-                        (429, "TOO_MANY_REQUESTS", None) => "RateLimited",
+                        (429, _, _) => "RateLimited",
                         _ => "Terminal",
                     };
                     assert_eq!(actual, expected, "{status}/{code}/{tag:?}");
@@ -591,7 +782,7 @@ mod tests {
         }
     }
     #[test]
-    fn rate_limit_requires_positive_integer_and_honors_server_floor() {
+    fn any_429_is_rate_limited_regardless_of_body_shape() {
         for retry in [
             serde_json::Value::Null,
             serde_json::json!(0),
@@ -601,14 +792,69 @@ mod tests {
         ] {
             let body = serde_json::json!({"json":{"code":"TOO_MANY_REQUESTS","data":{"retryAfterSeconds":retry}}}).to_string();
             assert!(matches!(
-                classify_exchange_error(429, &body, "wssp host enroll"),
-                ExchangeError::Other(_)
+                classify_exchange_error(429, None, &body, "wssp host enroll"),
+                ExchangeError::RateLimited(None)
+            ));
+            assert!(matches!(
+                classify_exchange_error(429, Some(7), &body, "wssp host enroll"),
+                ExchangeError::RateLimited(Some(d)) if d == Duration::from_secs(7)
             ));
         }
+        // Plain middleware JSON, proxy HTML, or empty body with HTTP 429 all stay alive.
+        for body in [
+            r#"{"error":"Too many attempts. Please wait a moment and try again."}"#,
+            "<html>429 Too Many Requests</html>",
+            "",
+        ] {
+            assert!(matches!(
+                classify_exchange_error(429, Some(5), body, "wssp login"),
+                ExchangeError::RateLimited(Some(d)) if d == Duration::from_secs(5)
+            ));
+            assert!(matches!(
+                classify_exchange_error(429, None, body, "wssp login"),
+                ExchangeError::RateLimited(None)
+            ));
+        }
+        // When both header and envelope give a positive delay, the stricter floor wins.
         let body = serde_json::json!({"json":{"code":"TOO_MANY_REQUESTS","data":{"retryAfterSeconds":120}}}).to_string();
-        assert!(
-            matches!(classify_exchange_error(429, &body, "wssp host enroll"), ExchangeError::RateLimited(d) if d == Duration::from_secs(120))
+        assert!(matches!(
+            classify_exchange_error(429, Some(10), &body, "wssp host enroll"),
+            ExchangeError::RateLimited(Some(d)) if d == Duration::from_secs(120)
+        ));
+        assert!(matches!(
+            classify_exchange_error(429, Some(150), &body, "wssp host enroll"),
+            ExchangeError::RateLimited(Some(d)) if d == Duration::from_secs(150)
+        ));
+    }
+    #[test]
+    fn parses_retry_after_delta_seconds_and_http_dates() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_445_412_470); // 2015-10-21 07:27:50 GMT
+        assert_eq!(parse_retry_after_header_at("5", now), Some(5));
+        assert_eq!(parse_retry_after_header_at(" 12 ", now), Some(12));
+        assert_eq!(parse_retry_after_header_at("0", now), Some(0));
+        assert_eq!(parse_retry_after_header_at("-5", now), None);
+        assert_eq!(parse_retry_after_header_at("", now), None);
+        assert_eq!(
+            parse_retry_after_header_at("999999999999999999999999999999", now),
+            Some(u64::MAX)
         );
+        assert_eq!(
+            parse_retry_after_header_at("Wed, 21 Oct 2015 07:28:00 GMT", now),
+            Some(10)
+        );
+        assert_eq!(
+            parse_retry_after_header_at("Wed, 21 Oct 2015 07:27:50 GMT", now),
+            None
+        );
+        assert_eq!(
+            parse_retry_after_header_at("Wed, 21 Oct 2015 07:27:00 GMT", now),
+            None
+        );
+        assert_eq!(
+            parse_retry_after_header_at("Thu, 30 Feb 2024 00:00:00 GMT", now),
+            None
+        );
+        assert_eq!(parse_retry_after_header_at("not-a-date", now), None);
     }
     #[test]
     fn slow_down_adds_five_seconds_without_an_artificial_cap() {

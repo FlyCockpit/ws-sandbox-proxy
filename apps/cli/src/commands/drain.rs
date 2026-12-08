@@ -1,10 +1,17 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{control_plane_url, direct_loopback_cleartext, resolve_connect};
+use crate::auth::{
+    control_plane_url, direct_loopback_cleartext, parse_retry_after_header, resolve_connect,
+};
 use crate::exit::{CodedError, ExitCode};
+
+/// Bounded retry window when `POST /api/sandbox-host/drain` returns HTTP 429.
+const DRAIN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(30);
+const DRAIN_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const DRAIN_MAX_BACKOFF: Duration = Duration::from_secs(16);
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -55,38 +62,81 @@ pub fn run(args: &Args, draining: bool) -> Result<()> {
         args.host_token_env.as_deref(),
     )?;
     let url = control_plane_url(&resolved.server_url)?.join("/api/sandbox-host/drain")?;
-    let mut builder = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(10)));
-    if direct_loopback_cleartext(&resolved.server_url)? {
-        builder = builder.proxy(None);
-    }
-    let agent = trust.http_agent(builder.build())?;
-    let mut response = agent
-        .post(url.as_str())
-        .header("Authorization", format!("Bearer {}", resolved.secret))
-        .header("Content-Type", "application/json")
-        .send_json(serde_json::json!({
-            "id": resolved.host_id,
-            "draining": draining,
-            "offload": offload,
-        }))
-        .map_err(|error| crate::tls::control_plane_error(&resolved.server_url, error))
-        .context("host drain request failed")?;
-    let status = response.status().as_u16();
-    if status != 200 {
-        let code = match status {
-            401 | 403 => ExitCode::CredentialInactive,
-            404 => ExitCode::NotFound,
-            429 | 500..=599 => ExitCode::RelayUnavailable,
-            _ => ExitCode::Failure,
-        };
-        return Err(anyhow::anyhow!(
-            "host drain request failed with HTTP status {status}"
-        ))
-        .context(CodedError::new(code));
-    }
+    let direct = direct_loopback_cleartext(&resolved.server_url)?;
+    let payload = serde_json::json!({
+        "id": resolved.host_id,
+        "draining": draining,
+        "offload": offload,
+    });
+    let deadline = Instant::now() + DRAIN_RATE_LIMIT_WINDOW;
+    let mut backoff = DRAIN_INITIAL_BACKOFF;
+    let mut response = loop {
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(10))
+            .max(Duration::from_millis(1));
+        let mut builder = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(timeout));
+        if direct {
+            builder = builder.proxy(None);
+        }
+        let agent = trust.http_agent(builder.build())?;
+        let response = agent
+            .post(url.as_str())
+            .header("Authorization", format!("Bearer {}", resolved.secret))
+            .header("Content-Type", "application/json")
+            .send_json(&payload)
+            .map_err(|error| crate::tls::control_plane_error(&resolved.server_url, error))
+            .context("host drain request failed")?;
+        let status = response.status().as_u16();
+        if status == 429 {
+            let requested = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_retry_after_header)
+                .filter(|&secs| secs > 0);
+            let delay = match requested {
+                Some(secs) => Duration::from_secs(secs),
+                None => {
+                    let delay = backoff;
+                    backoff = (backoff * 2).min(DRAIN_MAX_BACKOFF);
+                    delay
+                }
+            };
+            if Instant::now()
+                .checked_add(delay)
+                .is_some_and(|at| at < deadline)
+            {
+                tracing::debug!(?delay, "retrying rate-limited host drain request");
+                std::thread::sleep(delay);
+                continue;
+            }
+            let detail = match requested {
+                Some(secs) => format!("; try again in {secs} s"),
+                None => String::new(),
+            };
+            return Err(anyhow::anyhow!(
+                "host drain request rate limited (HTTP 429){detail}"
+            ))
+            .context(CodedError::new(ExitCode::RelayUnavailable));
+        }
+        if status != 200 {
+            let code = match status {
+                401 | 403 => ExitCode::CredentialInactive,
+                404 => ExitCode::NotFound,
+                500..=599 => ExitCode::RelayUnavailable,
+                _ => ExitCode::Failure,
+            };
+            return Err(anyhow::anyhow!(
+                "host drain request failed with HTTP status {status}"
+            ))
+            .context(CodedError::new(code));
+        }
+        break response;
+    };
     let body = response
         .body_mut()
         .with_config()

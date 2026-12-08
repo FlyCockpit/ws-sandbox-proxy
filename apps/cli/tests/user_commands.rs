@@ -2190,3 +2190,71 @@ fn json_usage_errors_of_user_commands_are_one_json_line_and_exit_2() {
     assert!(text(&out.stdout).contains("Usage"), "{}", text(&out.stdout));
     assert!(out.stderr.is_empty());
 }
+
+#[test]
+fn login_survives_non_envelope_429_responses_and_honors_retry_after() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let secret = sdk_key('R');
+    let minted_secret = secret.clone();
+    let server = Server::new(move |i, _| match i {
+        0 => Reply {
+            status: 429,
+            body: r#"{"error":"Too many attempts. Please wait a moment and try again."}"#.into(),
+            headers: vec![("Retry-After".into(), "2".into())],
+        },
+        1 => reply(200, issued(120, 1)),
+        2 => Reply {
+            status: 429,
+            body: r#"{"error":"Too many attempts. Please wait a moment and try again."}"#.into(),
+            headers: vec![("Retry-After".into(), "5".into())],
+        },
+        3 => Reply {
+            status: 429,
+            body: "<html>rate limited</html>".into(),
+            headers: Vec::new(),
+        },
+        _ => reply(200, minted(&minted_secret)),
+    });
+    let out = wssp(root, &["login", "--server", &server.url, "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(server.requests().len(), 5);
+    assert_eq!(sleeps(root), [2, 1, 5, 2]);
+    assert!(login_file(root).exists());
+}
+
+#[test]
+fn native_get_retries_non_envelope_429_and_bounds_oversized_retry_after() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|i, request| {
+        assert!(request.is("GET", "/v1/sandboxes"), "{request:?}");
+        if i == 0 {
+            Reply {
+                status: 429,
+                body: r#"{"error":"Too many attempts. Please wait a moment and try again."}"#
+                    .into(),
+                headers: vec![("Retry-After".into(), "1".into())],
+            }
+        } else {
+            reply(200, json!({"items": [], "nextCursor": null}))
+        }
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('Q'));
+    let out = wssp(tmp.path(), &["sandbox", "list", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(server.requests().len(), 2);
+
+    // An oversized Retry-After exceeds the retry window and fails promptly with exit 11.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let server2 = Server::new(|_, _| Reply {
+        status: 429,
+        body: "<html>429 Too Many Requests</html>".into(),
+        headers: vec![("Retry-After".into(), "300".into())],
+    });
+    save_login(tmp2.path(), &server2.url, &sdk_key('Q'));
+    let started = Instant::now();
+    let out = wssp(tmp2.path(), &["sandbox", "list"]);
+    assert_eq!(out.status.code(), Some(11), "{}", text(&out.stderr));
+    assert_eq!(server2.requests().len(), 1);
+    assert!(started.elapsed() < Duration::from_secs(10));
+}

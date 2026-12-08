@@ -6,6 +6,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ### Fixed
 
+- The `/rpc/*` HTTP rate limiter now returns the typed oRPC `TOO_MANY_REQUESTS` error envelope (with `data.retryAfterSeconds` alongside `Retry-After`), and the `wssp` CLI treats any HTTP 429 across device-code flows (`wssp login`, `wssp host enroll`) and native/host HTTP calls as rate-limited regardless of response body shape, honoring `Retry-After` within bounded retry windows.
 - Two-factor authentication (`otpauth://`) QR codes now use the deployment's configured display name (`VITE_APP_NAME`, defaulting to `WS Sandbox Proxy`) as the TOTP issuer instead of `wssp` and include an `image` parameter pointing to the deployment's `/pwa-512x512.png` logo, so authenticator apps display the product or deployment name and icon rather than matching unrelated organizations. Existing authenticator entries keep working with their old label until re-added.
 
 ## 1.2.1 - 2026-12-07

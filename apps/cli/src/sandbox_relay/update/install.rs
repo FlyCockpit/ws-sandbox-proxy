@@ -29,7 +29,10 @@ impl Downloader for HttpDownloader {
     fn fetch_until(&self, url: &str, into: &Path, max_bytes: u64, deadline: Instant) -> Result<()> {
         let mut url = url::Url::parse(url)?;
         gate::validate_url(&url)?;
-        for redirects in 0..=5 {
+        let mut redirects = 0usize;
+        let mut rate_limit_retries = 0usize;
+        let mut rate_limit_backoff = Duration::from_secs(2);
+        loop {
             let agent = crate::tls::Trust::default().http_agent(
                 ureq::Agent::config_builder()
                     .max_redirects(0)
@@ -53,7 +56,36 @@ impl Downloader for HttpDownloader {
                         .to_str()?,
                     redirects,
                 )?;
+                redirects += 1;
                 continue;
+            }
+            if code == 429 {
+                let requested = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(crate::auth::parse_retry_after_header)
+                    .filter(|&secs| secs > 0)
+                    .map(Duration::from_secs);
+                let delay = match requested {
+                    Some(delay) => delay,
+                    None => {
+                        let delay = rate_limit_backoff;
+                        rate_limit_backoff = (rate_limit_backoff * 2).min(Duration::from_secs(60));
+                        delay
+                    }
+                };
+                if rate_limit_retries < 5
+                    && Instant::now()
+                        .checked_add(delay)
+                        .is_some_and(|at| at < deadline)
+                {
+                    rate_limit_retries += 1;
+                    tracing::debug!(?delay, rate_limit_retries, "update download rate limited");
+                    std::thread::sleep(delay);
+                    continue;
+                }
+                anyhow::bail!("update download rate limited (HTTP 429)");
             }
             anyhow::ensure!(code == 200, "update download returned HTTP {code}");
             if let Some(n) = response.headers().get("content-length") {
@@ -78,7 +110,6 @@ impl Downloader for HttpDownloader {
             file.sync_all()?;
             return Ok(());
         }
-        anyhow::bail!("too many update redirects")
     }
 }
 pub(super) fn redirect_target(

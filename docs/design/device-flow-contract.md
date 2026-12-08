@@ -49,7 +49,7 @@ All errors use the oRPC envelope `{ "json": { "code", "message", "status?", "dat
 
 1. **`authorization_pending` (400 or 503)** — sleep at least the issued `interval` (seconds) between attempts; 503 is not terminal.
 2. **`slow_down` (400)** — increase spacing; do not tight-loop. The server records `lastPolledAt` under row lock.
-3. **`TOO_MANY_REQUESTS` (429)** — wait `data.retryAfterSeconds` before the next exchange attempt (per-IP procedure budget).
+3. **`TOO_MANY_REQUESTS` (429)** — wait `data.retryAfterSeconds` or the HTTP `Retry-After` header before the next exchange attempt. Both the procedure budget and the `/rpc/*` rate-limit middleware return this oRPC envelope alongside `Retry-After`. Clients must treat any HTTP 429 — regardless of body shape (for example a reverse-proxy or middleware error body) — as rate-limited, honoring `Retry-After` (or applying bounded backoff when absent) while within the device code's expiry.
 4. **Terminal rows** (`access_denied`, `expired_token`, 404, 409 without pending signal, 400 without `deviceFlowError`) — stop polling; user must start a new device code flow.
 5. **Any response not listed in the error table** (for example a 500, a 401, a non-JSON body, or a listed status whose `data.deviceFlowError` is not one of the documented values) — treat as **terminal**: stop polling, surface the message, and have the user start a new device login. Only the documented `authorization_pending` and `slow_down` tags and 429 are retryable; clients must never retry on an unrecognized response.
 
