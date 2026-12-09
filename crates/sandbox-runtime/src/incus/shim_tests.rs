@@ -2399,6 +2399,7 @@ PYIMAGE
         ;;
       *)
         if [ -f "$statedir/fail-instance-read" ]; then emit_error 503 "Temporarily unavailable"; fi
+        if [ -f "$statedir/fail-after-nesting-readback" ]; then emit_error 403 "Forbidden"; fi
         # Instance metadata (the binding refresh) stalls once the test armed it.
         if [ -f "$statedir/slow-metadata" ]; then sleep "$(cat "$statedir/slow-metadata")"; fi
         if [ -f "$statedir/deleted-instance" ]; then
@@ -2585,6 +2586,12 @@ PYIMAGE
     if [ "$sub" = "get" ]; then
       if [ -f "$statedir/config/$key" ]; then
         cat "$statedir/config/$key"
+      fi
+      if [ "$mode" = "nesting_readback_denied" ] && [ "$key" = "security.nesting" ]; then
+        : > "$statedir/fail-after-nesting-readback"
+      fi
+      if [ "$mode" = "autostart_readback_removes_cli" ] && [ "$key" = "boot.autostart" ]; then
+        rm "$0"
       fi
       exit 0
     fi
@@ -5325,28 +5332,105 @@ fn post_issue_inventory_never_mints_terminal_failed_for_mutations() {
 
 #[test]
 fn lifecycle_post_attempt_query_errors_are_unknown() {
-    let (client, log) = client_for_with_log("lifecycle_post_query_denied");
-    // C37: start is fenced on verified network enforcement; apply first so
-    // the start reaches the post-issue observation this test exercises.
+    for operation in ["start", "stop", "delete"] {
+        let (client, log) = client_for_with_log("lifecycle_post_query_denied");
+        let err = match operation {
+            "start" => {
+                client
+                    .apply_sandbox_network(&super::network::test_plan("sbx-1"))
+                    .expect("apply");
+                if let Some((key, value)) = client.nesting_off_config() {
+                    fs::write(log.parent().unwrap().join("config").join(key), value).unwrap();
+                }
+                bound_call!(
+                    client,
+                    start_bound(sandbox_protocol::VmSize::defaults().unwrap())
+                )
+                .expect_err("start")
+            }
+            "stop" => bound_call!(client, stop_force()).expect_err("stop"),
+            _ => bound_call!(client, delete_force()).expect_err("delete"),
+        };
+        assert!(log_invoked(&log, operation), "{operation} was never issued");
+        assert!(matches!(err, crate::EffectError::Unknown(_)), "{err:?}");
+    }
+}
+
+#[test]
+fn start_readback_failure_after_confirmed_nesting_write_is_unknown() {
+    let (client, log) = client_for_with_log("nesting_readback_denied");
+    let dir = log.parent().unwrap();
+    fs::write(dir.join("stopped-instance"), "").unwrap();
+    client.record_server_version(&serde_json::json!({"environment":{"server_version":"7.7"}}));
+    let error = bound_call!(
+        client,
+        start_bound(sandbox_protocol::VmSize::defaults().unwrap())
+    )
+    .expect_err("the launch audit cannot verify the nesting write");
+    assert_eq!(
+        fs::read_to_string(dir.join("config/security.nesting")).unwrap(),
+        "false"
+    );
+    assert!(dir.join("fail-after-nesting-readback").exists());
+    assert!(matches!(error, crate::EffectError::Unknown(_)), "{error:?}");
+    assert!(!log_invoked(&log, "start"));
+}
+
+#[test]
+fn start_spawn_refusal_after_confirmed_autostart_write_is_unknown() {
+    let (client, log) = client_for_with_log("autostart_readback_removes_cli");
     client
         .apply_sandbox_network(&super::network::test_plan("sbx-1"))
         .expect("apply");
-    // The running instance already carries the nesting mask, so the start is
-    // not refused before issue for a missing virtualization policy.
+    let config = log.parent().unwrap().join("config");
     if let Some((key, value)) = client.nesting_off_config() {
-        fs::write(log.parent().unwrap().join("config").join(key), value).unwrap();
+        fs::write(config.join(key), value).unwrap();
     }
+    let error = bound_call!(
+        client,
+        start_bound(sandbox_protocol::VmSize::defaults().unwrap())
+    )
+    .expect_err("Incus executable disappeared after boot.autostart read-back");
+    assert_eq!(
+        fs::read_to_string(config.join("boot.autostart")).unwrap(),
+        "false"
+    );
+    assert!(!Path::new(&client.binary).exists());
+    assert!(matches!(error, crate::EffectError::Unknown(_)), "{error:?}");
+    assert!(!log_invoked(&log, "start"));
+}
+
+#[test]
+fn empty_argv_is_not_issued_by_either_exec_adapter() {
+    let (client, log) = client_for_with_log("running");
     for err in [
-        bound_call!(
-            client,
-            start_bound(sandbox_protocol::VmSize::defaults().unwrap())
-        )
-        .expect_err("start"),
-        bound_call!(client, stop_force()).expect_err("stop"),
-        bound_call!(client, delete_force()).expect_err("delete"),
+        bound_call!(client, exec_argv_effect(&[], None, None)).expect_err("direct exec"),
+        bound_call!(client, spawn_exec("scope", &[], None, false)).expect_err("supervised exec"),
     ] {
-        assert!(matches!(err, crate::EffectError::Unknown(_)));
+        assert!(matches!(err, crate::EffectError::NotIssued(_)), "{err:?}");
+        assert_eq!(err.code, SandboxErrorCode::ProtocolError);
     }
+    assert!(!log_invoked(&log, "exec"));
+}
+
+#[test]
+fn revoked_exec_authority_before_spawn_is_not_issued() {
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let (client, log) = client_for_with_log("running");
+    let supervisor = ExecSupervisor::new(client);
+    let request = run_req("revoked-before-spawn");
+    let error = run_bound!(
+        supervisor,
+        run_with_admission(&request, || Ok((Arc::new(AtomicBool::new(true)), ())))
+    )
+    .expect_err("revoked authority");
+    assert!(
+        matches!(error, crate::EffectError::NotIssued(_)),
+        "{error:?}"
+    );
+    assert_eq!(error.code, SandboxErrorCode::Cancelled);
+    assert!(!log_invoked(&log, "exec"));
 }
 
 #[test]

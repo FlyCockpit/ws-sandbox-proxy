@@ -76,7 +76,7 @@ pub enum HostCommand {
     /// Inspect dashboard-driven updates and pending owner actions.
     #[cfg(target_os = "linux")]
     Update(crate::commands::host_update::Args),
-    /// Show the local update mode and any pending owner action.
+    /// Show the local update mode, Incus version and any pending owner action.
     #[cfg(target_os = "linux")]
     Status(crate::commands::host_update::StatusArgs),
 

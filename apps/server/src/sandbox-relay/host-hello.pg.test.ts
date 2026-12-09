@@ -1,4 +1,5 @@
 import { requestDigestMetadata } from "@wssp/api/sandbox/idempotency";
+import { INCUS_TESTED_SERIES } from "@wssp/sandbox-contracts";
 import { seedLaunchHost } from "../../../../packages/api/src/sandbox/testing/resource-fixtures";
 import { capacityFixture, helloFixture } from "./capacity-fixtures";
 
@@ -150,6 +151,55 @@ describe("B4 hello capacity lifecycle (real PostgreSQL)", () => {
 });
 
 describe("2A hello observations remain inactive", () => {
+  it("reports Incus compatibility across admission and clears it on a new hello without a version", async () => {
+    const { recordHostAdmission } = await import("./inventory-reconcile.js");
+    const f = await seed(4, 0);
+    const identity = { hostId: f.hostId, userId: f.ownerId };
+    const row = () => db.inspect.sandboxHost.findUniqueOrThrow({ where: { id: f.hostId } });
+    const now = new Date();
+    for (const [version, tested] of [
+      [`${INCUS_TESTED_SERIES[0]}.1`, true],
+      ["999.0", false],
+    ] as const) {
+      const message = helloFixture(f.hostId);
+      message.daemon.capabilities.runtimeKind = "incus_kvm";
+      message.daemon.incusVersion = version;
+      const connectionEpoch = await commitHostHello({ identity, message, now });
+      const feature = { incusVersion: version, incusVersionTested: tested };
+      expect(await row()).toMatchObject({
+        daemonIncusVersion: version,
+        daemonFeatures: feature,
+        daemonSchedulable: null,
+      });
+      expect(
+        await recordHostAdmission(
+          { ...identity, connectionEpoch },
+          {
+            ...capacityFixture(f.hostId),
+            type: "host.admission",
+            connectionEpoch,
+            journalId: "a".repeat(32),
+            runtimeKind: "incus_kvm",
+            schedulable: true,
+            egressPolicy: true,
+            terminal: false,
+          },
+          now,
+          {},
+        ),
+      ).toBe(true);
+      expect(await row()).toMatchObject({
+        daemonFeatures: feature,
+        daemonSchedulable: true,
+      });
+    }
+    await hello(f.hostId, f.ownerId, 4);
+    const replacement = await row();
+    expect(replacement.daemonIncusVersion).toBeNull();
+    expect(replacement.daemonFeatures).not.toHaveProperty("incusVersion");
+    expect(replacement.daemonFeatures).not.toHaveProperty("incusVersionTested");
+  });
+
   it("hello_epoch_clears_prior_admission_and_census_and_preserves_last_budget", async () => {
     const f = await seed(4, 1);
     const epoch = await hello(f.hostId, f.ownerId, 4, ["1.0"], false);

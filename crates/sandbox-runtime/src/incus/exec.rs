@@ -663,11 +663,10 @@ impl ExecSupervisor {
                 // No child waits, pipe reads or Incus response waits in this critical section.
                 let (cancelled, admission_guard) = pre::supervised_admission(&before, admit)?;
                 if cancelled.load(Ordering::Acquire) {
-                    return Err(RuntimeError::new(
+                    return Err(crate::before_issue::not_issued(RuntimeError::new(
                         SandboxErrorCode::Cancelled,
                         "exec authority revoked before spawn",
-                    )
-                    .into());
+                    )));
                 }
                 let mut active = self.active.lock().unwrap_or_else(|err| err.into_inner());
                 if active.contains_key(&request.operation_id) {
@@ -2364,11 +2363,10 @@ impl IncusClient {
                 crate::validate_managed_instance_name(name.name())?;
                 pre::guest(&before, &self.guest)?;
                 if argv.is_empty() {
-                    return Err(RuntimeError::new(
+                    return Err(crate::before_issue::not_issued(RuntimeError::new(
                         SandboxErrorCode::ProtocolError,
                         "exec requires at least one argv entry",
-                    )
-                    .into());
+                    )));
                 }
                 if let Some(cwd) = cwd {
                     super::client::validate_guest_path(cwd)?;

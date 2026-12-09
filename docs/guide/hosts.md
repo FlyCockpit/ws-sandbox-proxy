@@ -496,22 +496,32 @@ the server, the dashboard and the `wssp` daemon all read it, and a test keeps
 this table equal to it. A series covers its patch releases (`7.6` covers
 `7.6.2`).
 
+During wssp release prep, qualify the Incus series on a test host using the
+[host isolation qualification](../operations/host-isolation-qualification.md).
+Update the manifest and mirror the series in this table in the release prep
+commit. Record the qualification in the release notes. Keep a series in the
+list only while it is covered by the release's qualification.
+
 | Incus series | Notes                                      |
 | ------------ | ------------------------------------------ |
 | 7.5          | Reference host qualification (2026-11-01). |
 | 7.6          | Production hosts until 2026-12-05.         |
 | 7.7          | Needs the guard v2 from this release.      |
 
-The minimum is separate and is enforced: Incus 6.14 with `network_acl` (see
-[requirements](#requirements)). A version above that floor but outside this
-list is **not refused**. It is a warning:
+The runtime requires Incus 6.14 or later with `network_acl` (see
+[requirements](#requirements)). The tested list is advisory for a running
+host. A version warning leaves existing work running and does not change
+sandbox admission.
 
-- the daemon reports its Incus server version in its hello, and the
+- The daemon reports its Incus server version in its hello. The control
+  plane records the version and tested flag in `daemonFeatures`, and the
   dashboard's host card shows it next to the daemon version, with a warning
-  and a link here when it is untested;
-- `wssp host config show` prints `# incus_version = 7.8 (NOT TESTED; …)` and
+  and a link here when it is untested.
+- `wssp host status`, `wssp host update status`, and `wssp host config show`
+  print `# incus_version = 7.8 (NOT TESTED; …)` and
   a `warning:` line on stderr (`--json`: `incus.version`, `incus.tested`,
-  `incus.testedSeries`, `incus.docs`);
+  `incus.testedSeries`, `incus.docs`). An unreadable version and tested flag
+  both appear as `null` in JSON.
 - `wssp host run` logs the same warning each time it connects.
 
 Sandboxes on an untested Incus may still work, but Incus changes its packet
@@ -531,14 +541,21 @@ apt-mark showhold
 
 To upgrade later:
 
-1. Check this list (or the CHANGELOG of the wssp release you run) for the
-   new series.
+1. Use `apt-cache policy incus` to find the exact package version. Check its
+   upstream Incus release with `wssp host update check-incus 7.7.1`, replacing
+   `7.7.1` with the release you intend to install. The command exits nonzero
+   for an untested release. To qualify a new series on one host, pass
+   `--allow-untested-incus` explicitly. The check is read-only. The
+   dashboard's host update channel updates wssp itself.
 2. Upgrade **one** host first: drain it (`wssp host drain` or **Drain** in
    the dashboard) and wait until it shows **Drained** (no live sandboxes;
    `drain` returns at once and only stops new work, so stop or destroy the
    sandboxes still running there, or wait for their leases to end). Then
-   `sudo apt-mark unhold incus && sudo apt-get install --only-upgrade incus && sudo apt-mark hold incus`
-   (name every other held `incus-*` package in all three commands too).
+   use APT to upgrade to the exact package version you checked. Use
+   `sudo apt-mark unhold incus`, then
+   `sudo apt-get install --only-upgrade incus=<package-version>`, and restore
+   the hold with `sudo apt-mark hold incus` even if the install fails. Include
+   any other held `incus-*` packages in the same steps.
 3. Restart the daemon (`systemctl --user restart wssp-host`) so the next
    hello reports the new version, undrain it (`wssp host undrain`), and
    create and destroy a test sandbox there. Check that the guard stays healthy

@@ -215,7 +215,8 @@ impl GuardProbe for SocketGuardProbe {
     }
 }
 
-#[cfg(test)]
+// The guard socket integration tests use the Linux host boot clock and boot ID.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::guard::probe::{FakeGuardProbe, check_guard};

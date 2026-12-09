@@ -75,6 +75,7 @@ import {
   digestContextSnapshot,
   ENV_FREE_DIGEST_DOMAIN,
 } from "../../../../packages/api/src/sandbox/digest-context";
+import { incusVersionFeatures } from "./host-hello.js";
 import type { RelaySender } from "./operation-handlers.js";
 import type { CensusEntryResult, DaemonControlMessage, InventoryEntry } from "./protocol.js";
 
@@ -2260,17 +2261,15 @@ export async function recordHostAdmission(
     }
     await initializeHostMemoryReservation(tx, sender.hostId, sender.userId);
     const receivedAt = await hostDatabaseNow(tx);
-    const helloFeatures =
-      (
-        await tx.sandboxHost.findFirst({
-          where: {
-            id: sender.hostId,
-            userId: sender.userId,
-            connectionEpoch: sender.connectionEpoch,
-          },
-          select: { daemonFeatures: true },
-        })
-      )?.daemonFeatures ?? null;
+    const host = await tx.sandboxHost.findFirst({
+      where: {
+        id: sender.hostId,
+        userId: sender.userId,
+        connectionEpoch: sender.connectionEpoch,
+      },
+      select: { daemonFeatures: true, daemonIncusVersion: true },
+    });
+    const helloFeatures = host?.daemonFeatures ?? null;
     const helloImage = admittedImageFeatures(helloFeatures, message.image);
     const helloCredentials = admittedCredentialFeatures(helloFeatures);
     const templateStartup =
@@ -2299,6 +2298,7 @@ export async function recordHostAdmission(
         admissionReportedAt: receivedAt,
         daemonSchedulable: message.schedulable,
         daemonFeatures: {
+          ...incusVersionFeatures(host?.daemonIncusVersion),
           egressPolicy: message.egressPolicy,
           // Static open-egress capability (§2.5): open requests downgrade to
           // allowlist (HOST_UNSUPPORTED) on a host without it.

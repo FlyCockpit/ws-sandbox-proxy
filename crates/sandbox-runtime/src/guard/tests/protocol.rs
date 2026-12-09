@@ -1,10 +1,5 @@
 //! Security-critical: socket framing, authentication and bounds (M17).
 
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
 use super::*;
 
 const DAEMON: u32 = 1000;
@@ -105,9 +100,21 @@ fn limiter_caps_concurrent_connections() {
     assert!(limiter.try_acquire().is_some());
 }
 
+// The installed egress guard serves sockets only on Linux.
+#[cfg(target_os = "linux")]
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Mutex};
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
+
 /// Records every request it handles and the peer it was attributed to.
+#[cfg(target_os = "linux")]
 struct Recorder(Mutex<Vec<Request>>);
 
+#[cfg(target_os = "linux")]
 impl Handler for Recorder {
     fn handle(&self, request: Request) -> Reply {
         let reply = match &request {
@@ -124,6 +131,7 @@ impl Handler for Recorder {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn exchange(peer_uid: Option<u32>, body: &[u8]) -> (Reply, Vec<Request>) {
     let (mut client, server) = UnixStream::pair().unwrap();
     let recorder = Recorder(Mutex::new(Vec::new()));
@@ -144,6 +152,7 @@ fn exchange(peer_uid: Option<u32>, body: &[u8]) -> (Reply, Vec<Request>) {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn push_from_another_uid_never_reaches_the_handler() {
     let body = br#"{"op":"push_deployment","configured":true,"entries":["1.1.1.1"]}"#;
     let (reply, handled) = exchange(Some(DAEMON + 1), body);
@@ -161,12 +170,14 @@ fn push_from_another_uid_never_reaches_the_handler() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn status_from_any_uid_is_answered() {
     let (_, handled) = exchange(Some(4242), br#"{"op":"status"}"#);
     assert_eq!(handled, [Request::Status {}]);
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn oversize_frame_is_refused_before_reading_the_body() {
     let (mut client, server) = UnixStream::pair().unwrap();
     client
@@ -194,6 +205,7 @@ fn oversize_frame_is_refused_before_reading_the_body() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn slow_client_times_out_on_the_total_deadline() {
     let (mut client, server) = UnixStream::pair().unwrap();
     let config = ServerConfig {
@@ -224,6 +236,7 @@ fn slow_client_times_out_on_the_total_deadline() {
     assert!(recorder.0.lock().unwrap().is_empty());
 }
 
+#[cfg(target_os = "linux")]
 fn temp_socket() -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -233,12 +246,14 @@ fn temp_socket() -> std::path::PathBuf {
 }
 
 /// Handler that blocks until released, to hold connection slots open.
+#[cfg(target_os = "linux")]
 struct Gate {
     open: Mutex<bool>,
     cv: std::sync::Condvar,
     entered: AtomicUsize,
 }
 
+#[cfg(target_os = "linux")]
 impl Handler for Gate {
     fn handle(&self, _request: Request) -> Reply {
         self.entered.fetch_add(1, Ordering::AcqRel);
@@ -251,6 +266,7 @@ impl Handler for Gate {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn fifth_concurrent_connection_is_refused_busy() {
     let path = temp_socket();
     let listener = UnixListener::bind(&path).unwrap();
@@ -324,6 +340,7 @@ fn fifth_concurrent_connection_is_refused_busy() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn client_round_trip() {
     let path = temp_socket();
     let listener = UnixListener::bind(&path).unwrap();

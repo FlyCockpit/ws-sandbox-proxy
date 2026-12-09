@@ -6,7 +6,11 @@ import { notifySharingAccessChanged } from "@wssp/api/sandbox/sharing-access";
 import type { NodeDaemonRuntime } from "@wssp/db";
 import { lockOwnerForAdmission } from "@wssp/db/account-deletion";
 import { Prisma } from "@wssp/db/client";
-import { type frozenRelayHelloSchema, knownRelayProtocolVersion } from "@wssp/sandbox-contracts";
+import {
+  type frozenRelayHelloSchema,
+  isTestedIncusVersion,
+  knownRelayProtocolVersion,
+} from "@wssp/sandbox-contracts";
 import type { z } from "zod";
 import { type DaemonControlMessage, type DaemonRuntimeKind } from "./protocol.js";
 
@@ -15,6 +19,13 @@ const DAEMON_RUNTIME = {
   incus_kvm: "INCUS_KVM",
   unsupported: "UNSUPPORTED",
 } as const satisfies Record<DaemonRuntimeKind, NodeDaemonRuntime>;
+
+/** Display metadata derived from the server's tested-series manifest. */
+export function incusVersionFeatures(version: string | null | undefined) {
+  return version == null
+    ? {}
+    : { incusVersion: version, incusVersionTested: isTestedIncusVersion(version) };
+}
 
 /**
  * The durable half of a host hello: one transaction that refreshes the
@@ -64,6 +75,7 @@ export async function commitHostHello(input: {
         // folds them into the admitted feature set for this epoch.
         // B9 start/ready support rides along the same way.
         daemonFeatures: {
+          ...incusVersionFeatures(message.daemon.incusVersion),
           ...(message.daemon.capabilities.image
             ? { helloImage: message.daemon.capabilities.image }
             : {}),

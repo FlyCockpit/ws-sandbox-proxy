@@ -2299,9 +2299,12 @@ impl IncusClient {
                 // template/profile-injected keys is refused whether the
                 // start comes from a fresh create, an existing-instance
                 // retry, a reconnect resume, or a direct call.
-                if !pre::launch_config(&before, self, name, vm_size)?
-                    && let Some((key, value)) = self.nesting_config(nested)?
-                {
+                let nesting_update = if pre::launch_config(&before, self, name, vm_size)? {
+                    None
+                } else {
+                    self.nesting_config(nested)?
+                };
+                if let Some((key, value)) = nesting_update {
                     if !bound.is_stopped() {
                         // Nothing has been issued yet: the start is refused
                         // before issue, like every other preparation check.
@@ -2311,30 +2314,40 @@ impl IncusClient {
                         )));
                     }
                     self.config_set(bound, key, value)?;
-                    if !pre::launch_config(&before, self, name, vm_size)? {
+                }
+                let prepared = (|| {
+                    if nesting_update.is_some()
+                        && !pre::launch_config(&before, self, name, vm_size)?
+                    {
                         return Err(RuntimeError::new(
                             SandboxErrorCode::IdempotencyConflict,
                             "instance virtualization policy could not be verified",
                         )
                         .into());
                     }
-                }
-                // C37: start is a verified-policy-only transition. The
-                // readback against the persisted recorded policy runs
-                // pre-issue on EVERY start, so no runtime entry point
-                // (create, adoption, reconnect, or a direct call) can resume
-                // an instance whose bridge/ACL/DNS enforcement is lost,
-                // modified, or unverifiable.
-                pre::verified_enforcement(&before, self, name)?;
+                    // C37: every start requires verified enforcement, including
+                    // create, adoption, reconnect, and direct start.
+                    pre::verified_enforcement(&before, self, name)?;
 
-                self.config_set(bound, "boot.autostart", "false")?;
-                // And again after all configuration I/O, right before the
-                // start: a conflict published while it ran refuses it.
-                crate::guard::probe::refuse_shared_incus_server(self.guard_probe.as_ref())?;
-                if nested {
-                    self.check_nested_boot()?;
+                    self.config_set(bound, "boot.autostart", "false")
+                })();
+                // A later refusal cannot erase the confirmed nesting write.
+                if nesting_update.is_some() {
+                    prepared.map_err(EffectError::after_issue)?;
+                } else {
+                    prepared?;
                 }
-                before.issue(|| self.run_effect(&["start", name], false))
+                // Recheck after configuration I/O. Any refusal from here
+                // follows a successful boot.autostart write.
+                before
+                    .issue(|| {
+                        crate::guard::probe::refuse_shared_incus_server(self.guard_probe.as_ref())?;
+                        if nested {
+                            self.check_nested_boot()?;
+                        }
+                        self.run_effect(&["start", name], false)
+                    })
+                    .map_err(EffectError::after_issue)
             },
             |issued| effect_completion::running(self, bound, Some(&issued)),
         )
@@ -2547,11 +2560,10 @@ impl IncusClient {
                 pre::name(&before, name)?;
                 pre::guest(&before, &self.guest)?;
                 if argv.is_empty() {
-                    return Err(RuntimeError::new(
+                    return Err(crate::before_issue::not_issued(RuntimeError::new(
                         SandboxErrorCode::ProtocolError,
                         "exec requires at least one argv entry",
-                    )
-                    .into());
+                    )));
                 }
                 if let Some(cwd) = cwd {
                     pre::path(&before, cwd, false)?;
@@ -4629,14 +4641,12 @@ fn run_process_cancellable_with_stdin(
 ) -> EffectResult<Output> {
     pre::phase(
         |before| {
-            if cancelled.is_some_and(|c| c.is_cancelled()) {
-                return Err(RuntimeError::new(
-                    SandboxErrorCode::UnknownOutcome,
-                    "runtime work preempted",
-                )
-                .into());
-            }
-            let spawn_guard = cancelled.map(|c| c.admit()).transpose()?;
+            let spawn_guard = cancelled.map(|c| c.admit()).transpose().map_err(|_| {
+                crate::before_issue::not_issued(RuntimeError::new(
+                    SandboxErrorCode::HostEffectNotIssued,
+                    "runtime work preempted before spawn",
+                ))
+            })?;
             command.process_group(0);
             let spawned = match children {
                 Some(children) => children
@@ -5379,7 +5389,10 @@ mod tests {
         fs::remove_file(&started).unwrap();
         let mut forbidden = Command::new("/bin/sh");
         forbidden.args(["-c", "touch \"$1\"", "test"]).arg(&started);
-        assert!(run_process_cancellable(forbidden, Duration::from_secs(1), Some(&permit)).is_err());
+        let err = run_process_cancellable(forbidden, Duration::from_secs(1), Some(&permit))
+            .expect_err("revoked before spawn");
+        assert!(matches!(err, EffectError::NotIssued(_)), "{err:?}");
+        assert_eq!(err.code, SandboxErrorCode::HostEffectNotIssued);
         assert!(
             !started.exists(),
             "revoked permit must prevent a subsequent spawn"

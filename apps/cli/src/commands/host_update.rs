@@ -1,4 +1,5 @@
 use crate::{
+    incus_version::IncusReport,
     output,
     sandbox_relay::update::{deadman, state::Store},
 };
@@ -12,8 +13,17 @@ pub struct Args {
 }
 #[derive(Debug, clap::Subcommand)]
 pub enum Command {
-    /// Show durable update state and the pending guard-install command, if any.
+    /// Show local update state, the Incus version and any pending guard install.
     Status(StatusArgs),
+    /// Check an Incus target version before upgrading the package.
+    CheckIncus {
+        /// Upstream Incus version to install (for example, 7.7.1).
+        #[arg(value_name = "VERSION")]
+        target: String,
+        /// Approve a target outside this release's tested Incus series.
+        #[arg(long)]
+        allow_untested_incus: bool,
+    },
     /// Internal persistent dead-man entry point. Restore only this unconfirmed update.
     #[command(hide = true)]
     Rollback {
@@ -28,9 +38,14 @@ pub struct StatusArgs {
     #[arg(long)]
     pub json: bool,
 }
+
 pub fn run(args: &Args) -> Result<()> {
     match &args.command {
         Command::Status(args) => status(args),
+        Command::CheckIncus {
+            target,
+            allow_untested_incus,
+        } => crate::incus_version::check_upgrade_target(target, *allow_untested_incus),
         Command::Rollback {
             if_unconfirmed,
             state_dir,
@@ -62,19 +77,19 @@ pub fn status(args: &StatusArgs) -> Result<()> {
         )?;
     }
     let state = store.read()?;
-    let config = crate::config::Config::read_local().unwrap_or_default();
-    let nested = config.nested_virt_report(|| {
-        let incus = crate::incus_version::IncusReport::local(
-            sandbox_runtime::HostRuntimeKind::default_for_target(),
-        );
-        sandbox_runtime::nested_virt_preflight(incus.version.as_deref())
-    });
+    let incus = IncusReport::local(sandbox_runtime::HostRuntimeKind::default_for_target());
+    let nested = crate::config::Config::current_nested_virt_report(incus.version.as_deref());
+    if let Some(warning) = incus.warning() {
+        output::warning(warning)?;
+    }
     if args.json {
         return output::json(&HostStatus {
             update: &state,
             nested,
+            incus,
         });
     }
+    output::line(incus.comment())?;
     output::line(format!(
         "nested virtualization: {} (other owners: {}){}",
         nested.nested_virt,
@@ -122,4 +137,5 @@ struct HostStatus<'a, T> {
     update: &'a T,
     #[serde(flatten)]
     nested: crate::incus_version::NestedVirtReport,
+    incus: IncusReport,
 }

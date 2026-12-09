@@ -1263,7 +1263,7 @@ No command-specific options.
 
 ### `wssp host update status`
 
-Show durable update state and the pending guard-install command, if any.
+Show local update state, the Incus version and any pending guard install.
 
 ```text
 wssp host update status [OPTIONS]
@@ -1273,9 +1273,22 @@ wssp host update status [OPTIONS]
 | --- | --- | --- |
 | `--json` |  |  |
 
+### `wssp host update check-incus`
+
+Check an Incus target version before upgrading the package.
+
+```text
+wssp host update check-incus [OPTIONS] <VERSION>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<VERSION>` | Upstream Incus version to install (for example, 7.7.1) | required |
+| `--allow-untested-incus` | Approve a target outside this release's tested Incus series |  |
+
 ### `wssp host status`
 
-Show the local update mode and any pending owner action.
+Show the local update mode, Incus version and any pending owner action.
 
 ```text
 wssp host status [OPTIONS]

@@ -6,6 +6,8 @@ fn cli(dir: &std::path::Path) -> Command {
     let mut c = Command::cargo_bin("wssp").unwrap();
     c.env("WSSP_CONFIG_DIR", dir)
         .env("WSSP_DATA_DIR", dir.join("data"))
+        .env("WSSP_INCUS_BINARY", dir.join("absent-incus"))
+        .env_remove("WSSP_RUNTIME")
         .env_remove("WSSP_HOST_COMMAND")
         .env_remove("WSSP_HOST_TERMINAL");
     c
@@ -27,11 +29,94 @@ fn update_status_empty_state_is_structured_and_local() {
     assert_eq!(v["nestedVirt"], false);
     assert_eq!(v["nestedVirtForOthers"], false);
     assert_eq!(v["nestedVirtReason"], "node_policy");
+    assert_eq!(v["incus"]["version"], serde_json::Value::Null);
+    assert_eq!(v["incus"]["tested"], serde_json::Value::Null);
+    assert!(v["incus"]["testedSeries"].is_array());
     cli(d.path())
         .args(["host", "status"])
         .assert()
         .success()
         .stdout(predicate::str::contains("no host update recorded"));
+}
+
+#[test]
+fn host_status_reports_the_local_incus_version_and_tested_flag() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = tempfile::tempdir().unwrap();
+    let shim = d.path().join("incus");
+    let tested = &sandbox_protocol::incus_tested_series()[0];
+    for (version, is_tested) in [(tested.as_str(), true), ("999.0", false)] {
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = query ] && [ \"$3\" = /1.0 ] || exit 1\nprintf '%s\\n' '{{\"type\":\"sync\",\"status_code\":200,\"error_code\":0,\"metadata\":{{\"environment\":{{\"server_version\":\"{version}\"}}}}}}'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let json = cli(d.path())
+            .env("WSSP_INCUS_BINARY", &shim)
+            .args(["host", "status", "--json"])
+            .assert()
+            .success();
+        let v: serde_json::Value = serde_json::from_slice(&json.get_output().stdout).unwrap();
+        assert_eq!(v["incus"]["version"], version);
+        assert_eq!(v["incus"]["tested"], is_tested);
+        let warning = predicate::str::contains(format!("warning: incus {version}"));
+        if is_tested {
+            json.stderr(warning.not());
+        } else {
+            json.stderr(warning);
+        }
+        cli(d.path())
+            .env("WSSP_INCUS_BINARY", &shim)
+            .args(["host", "status"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!(
+                "# incus_version = {version}"
+            )));
+    }
+}
+
+#[test]
+fn check_incus_requires_explicit_approval_of_an_untested_target() {
+    let d = tempfile::tempdir().unwrap();
+    let tested = format!("{}.1", sandbox_protocol::incus_tested_series()[0]);
+    cli(d.path())
+        .args(["host", "update", "check-incus", &tested])
+        .assert()
+        .success();
+    cli(d.path())
+        .args(["host", "update", "check-incus", "999.0"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("pass --allow-untested-incus"));
+    cli(d.path())
+        .args([
+            "host",
+            "update",
+            "check-incus",
+            "999.0",
+            "--allow-untested-incus",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("warning: incus 999.0"));
+    cli(d.path())
+        .args([
+            "host",
+            "update",
+            "check-incus",
+            "latest",
+            "--allow-untested-incus",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "expected an upstream incus release version",
+        ));
 }
 #[test]
 fn remote_off_is_free_but_raising_requires_local_ttys() {

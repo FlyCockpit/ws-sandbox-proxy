@@ -26,6 +26,11 @@ cancel-wire and relay-chaos one).
 | Script, migration and backup tooling | `pnpm test:setup`, `pnpm db:test-unit`, `pnpm backup:test-unit`, `pnpm db:test-migrations`, `pnpm backup:test`                                                                                                                                                                                                                                                                                                                                                                      |
 | Rust                                 | `cargo test --workspace -j4`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`                                                                                                                                                                                                                                                                                                                                                                    |
 
+Run `cargo test --workspace --locked` on macOS as well. The workspace keeps
+portable runtime tests, including the egress guard's wire and authorization
+tests. The Linux Incus adapter and the installed guard's socket integration
+tests compile only on Linux, where the guard uses Linux boot and socket behavior.
+
 `pnpm verify` chains all of the TypeScript rows with `&&`; it stops at the
 first red step, so to see every result run the steps one by one. A full check
 that lists its steps by hand runs every step named above, in the

@@ -1,7 +1,7 @@
 //! Operator copy for the local Incus server's version against the tested
-//! series (`sandbox_protocol::incus_tested_series`). A warning only: an
-//! untested Incus alone never stops the daemon or refuses a sandbox. Nested
-//! virtualization separately requires local consent and runtime preflight.
+//! series (`sandbox_protocol::incus_tested_series`). An untested running
+//! version only warns. An untested upgrade target needs explicit approval.
+//! Nested virtualization requires local consent and runtime preflight.
 
 const DOCS_BASE: &str = "https://github.com/FlyCockpit/ws-sandbox-proxy/blob/main/docs";
 
@@ -29,7 +29,31 @@ pub fn untested_warning(version: &str) -> Option<String> {
     })
 }
 
-/// `wssp host config show`'s read-only view of the local Incus version.
+/// Refuse an untested upgrade target unless explicitly authorized.
+#[cfg(target_os = "linux")]
+pub fn check_upgrade_target(version: &str, allow_untested: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        sandbox_protocol::valid_incus_version(version)
+            && version.split_once('.').is_some_and(|(major, rest)| {
+                !major.is_empty()
+                    && major.bytes().all(|byte| byte.is_ascii_digit())
+                    && rest.starts_with(|c: char| c.is_ascii_digit())
+            }),
+        "expected an upstream incus release version such as 7.7.1"
+    );
+    if let Some(warning) = untested_warning(version) {
+        anyhow::ensure!(
+            allow_untested,
+            "refusing untested incus target {version} (tested: {}); pass --allow-untested-incus to proceed: {}",
+            tested_series_text(),
+            tested_versions_url()
+        );
+        crate::output::warning(warning)?;
+    }
+    Ok(())
+}
+
+/// Read-only view of the local Incus version for host status and config.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IncusReport {

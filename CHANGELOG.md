@@ -9,9 +9,12 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 - Opted-in sandboxes can use nested KVM on supported hosts. The host owner enables it locally, with a separate opt-in for shared pools, and the sandbox or its template revision requests it. See [nested virtualization](docs/guide/hosts.md#nested-virtualization).
 - Upgrade the server before the daemons. Update `@wssp/sdk` with the server to read the new sandbox and template revision fields.
 - Keep an updated daemon on any host that has recorded a nested-virtualization lease or refusal. Older daemons cannot read those journal entries, and older servers cannot admit a hello carrying the new capability fields.
+- `wssp host status` shows the local Incus server version and warns outside the tested series. `wssp host update check-incus` requires `--allow-untested-incus` to approve an untested upgrade target. The dashboard warning leaves sandbox work running. See [tested Incus versions](docs/guide/hosts.md#tested-incus-versions).
 
 ### Fixed
 
+- Failed launch verification after a confirmed nesting write reports an unknown outcome. Exec requests refused before spawn report that the effect was never issued.
+- macOS CLI CI runs the Rust workspace tests. Linux guard socket tests run on Linux.
 - Device login approvals require an access choice when the CLI omitted one, identify expired and used requests, and bind each approval or denial to the device request shown.
 - Settings use “Sandbox tool sign-ins” for credentials used in sandboxes and “wssp CLI sessions” for keys issued through `wssp login`.
 - The template guide and browser recipe document default-open sandbox egress. The recipe explicitly requests allowlist mode.
