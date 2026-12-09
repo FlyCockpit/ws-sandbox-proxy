@@ -675,6 +675,16 @@ pub struct IncusClient {
     /// waits retain this finite budget.
     #[cfg(test)]
     pub(crate) policy_observation_budget_override: Option<Duration>,
+    /// Test hook run immediately after `pre::bound` inside a readiness-budgeted
+    /// guest sudo step so tests can advance `readiness_clock` or revoke a
+    /// permit during preparation without sleeping.
+    #[cfg(test)]
+    pub(crate) guest_sudo_prep_hook: Option<TestGuestSudoPrepHook>,
+    /// Test hook replacing the OS spawn/wait of `guest-sudo-helper.py` so
+    /// tests can deterministically verify the exact exec deadline and simulate
+    /// timeouts or cancellations without wall-clock sleeps.
+    #[cfg(test)]
+    pub(crate) guest_sudo_exec_hook: Option<TestGuestSudoExecHook>,
     /// Observe the actual withdrawal boundary's destination and caller budget.
     #[cfg(test)]
     pub(crate) dns_withdrawal_budgets: Option<DnsWithdrawalBudgets>,
@@ -786,6 +796,36 @@ impl std::fmt::Debug for TestGuestSpawnHook {
 #[cfg(test)]
 #[derive(Clone)]
 pub struct TestMutationCommitHook(pub std::sync::Arc<dyn Fn() + Send + Sync>);
+
+#[cfg(test)]
+type GuestSudoPrepFn = std::sync::Arc<dyn Fn() -> Result<(), RuntimeError> + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestGuestSudoPrepHook(pub GuestSudoPrepFn);
+
+#[cfg(test)]
+impl std::fmt::Debug for TestGuestSudoPrepHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestGuestSudoPrepHook(..)")
+    }
+}
+
+#[cfg(test)]
+type GuestSudoExecFn = std::sync::Arc<
+    dyn Fn(&str, Duration) -> Result<IncusCommandOutput, crate::effect::Observation> + Send + Sync,
+>;
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestGuestSudoExecHook(pub GuestSudoExecFn);
+
+#[cfg(test)]
+impl std::fmt::Debug for TestGuestSudoExecHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestGuestSudoExecHook(..)")
+    }
+}
 
 #[cfg(test)]
 impl std::fmt::Debug for TestMutationCommitHook {
@@ -970,6 +1010,21 @@ pub(super) enum PassValidation {
     /// The host state or the boot id could not be read. Never READY: a passed
     /// pass runs again (counted like a restart); a failed one keeps its error.
     Unobserved,
+}
+
+/// Timeout policy for [`IncusClient::exec_argv_effect_with_limit`].
+enum ExecTimeout<'a> {
+    /// Fixed bound (or `self.host_call_timeout()` when `None`).
+    Fixed(Option<Duration>),
+    /// Readiness-budgeted root helper: preparation (`pre::bound`) and the
+    /// post-spawn wait both draw from `wait.remaining()`, and the post-spawn
+    /// deadline is clamped to `own_deadline` after preparation so slow
+    /// preparation cannot leave a stale `HelperDeadline` attribution.
+    ReadinessBudget {
+        own_deadline: Duration,
+        wait: &'a AgentWait,
+        bound_out: &'a mut super::guest_sudo::ExecBound,
+    },
 }
 
 impl AgentWait {
@@ -1172,6 +1227,10 @@ impl IncusClient {
             guest_terminate_timeout_override: None,
             #[cfg(test)]
             policy_observation_budget_override: None,
+            #[cfg(test)]
+            guest_sudo_prep_hook: None,
+            #[cfg(test)]
+            guest_sudo_exec_hook: None,
             #[cfg(test)]
             dns_withdrawal_budgets: None,
             #[cfg(test)]
@@ -2507,7 +2566,7 @@ impl IncusClient {
         cwd: Option<&str>,
         timeout: Option<Duration>,
     ) -> EffectResult<IncusCommandOutput> {
-        self.exec_argv_effect_with_limit(bound, argv, cwd, timeout, None, false)
+        self.exec_argv_effect_with_limit(bound, argv, cwd, ExecTimeout::Fixed(timeout), None, false)
     }
 
     pub(super) fn exec_argv_effect_bounded(
@@ -2516,7 +2575,14 @@ impl IncusClient {
         argv: &[String],
         timeout: Duration,
     ) -> EffectResult<IncusCommandOutput> {
-        self.exec_argv_effect_with_limit(bound, argv, None, Some(timeout), Some(512), false)
+        self.exec_argv_effect_with_limit(
+            bound,
+            argv,
+            None,
+            ExecTimeout::Fixed(Some(timeout)),
+            Some(512),
+            false,
+        )
     }
 
     /// The retire helper's runner. Exactly like
@@ -2532,6 +2598,32 @@ impl IncusClient {
         self.exec_root_helper_bounded_cap(bound, argv, timeout, 512)
     }
 
+    /// [`Self::exec_root_helper_bounded`] bounded by both the helper's own
+    /// deadline and the shared readiness `wait` budget across preparation
+    /// (`pre::bound`) and post-spawn execution. Records in `bound_out` which
+    /// limit bound the exec wait.
+    pub(super) fn exec_root_helper_bounded_readiness(
+        &self,
+        bound: &BoundInstance,
+        argv: &[String],
+        own_deadline: Duration,
+        wait: &AgentWait,
+        bound_out: &mut super::guest_sudo::ExecBound,
+    ) -> EffectResult<IncusCommandOutput> {
+        self.exec_argv_effect_with_limit(
+            bound,
+            argv,
+            None,
+            ExecTimeout::ReadinessBudget {
+                own_deadline,
+                wait,
+                bound_out,
+            },
+            Some(512),
+            true,
+        )
+    }
+
     /// [`Self::exec_root_helper_bounded`] with an explicit output cap (the
     /// channel kill helper reports one line per scope of its batch).
     pub(super) fn exec_root_helper_bounded_cap(
@@ -2541,7 +2633,14 @@ impl IncusClient {
         timeout: Duration,
         cap: usize,
     ) -> EffectResult<IncusCommandOutput> {
-        self.exec_argv_effect_with_limit(bound, argv, None, Some(timeout), Some(cap), true)
+        self.exec_argv_effect_with_limit(
+            bound,
+            argv,
+            None,
+            ExecTimeout::Fixed(Some(timeout)),
+            Some(cap),
+            true,
+        )
     }
 
     fn exec_argv_effect_with_limit(
@@ -2549,14 +2648,33 @@ impl IncusClient {
         bound: &BoundInstance,
         argv: &[String],
         cwd: Option<&str>,
-        timeout: Option<Duration>,
+        mut timeout: ExecTimeout<'_>,
         output_limit: Option<usize>,
         root_helper: bool,
     ) -> EffectResult<IncusCommandOutput> {
         let name = bound.name();
         pre::phase(
             |before| {
-                pre::bound(&before, self, bound)?;
+                let pre_client = match &timeout {
+                    ExecTimeout::Fixed(_) => None,
+                    ExecTimeout::ReadinessBudget { wait, .. } => {
+                        let remaining = wait.remaining();
+                        if remaining.is_zero() {
+                            return Err(crate::before_issue::not_issued(wait.deadline_error(name)));
+                        }
+                        Some(self.bounded(remaining))
+                    }
+                };
+                pre::bound(&before, pre_client.as_ref().unwrap_or(self), bound)?;
+                #[cfg(test)]
+                if root_helper
+                    && argv
+                        .get(5)
+                        .is_some_and(|src| src == super::guest_sudo::GUEST_SUDO_HELPER)
+                    && let Some(hook) = &self.guest_sudo_prep_hook
+                {
+                    (hook.0)().map_err(crate::before_issue::not_issued)?;
+                }
                 pre::name(&before, name)?;
                 pre::guest(&before, &self.guest)?;
                 if argv.is_empty() {
@@ -2568,6 +2686,23 @@ impl IncusClient {
                 if let Some(cwd) = cwd {
                     pre::path(&before, cwd, false)?;
                 }
+                let exec_deadline = match &mut timeout {
+                    ExecTimeout::Fixed(limit) => limit.unwrap_or_else(|| self.host_call_timeout()),
+                    ExecTimeout::ReadinessBudget {
+                        own_deadline,
+                        wait,
+                        bound_out,
+                    } => {
+                        let remaining = wait.remaining();
+                        if remaining.is_zero() {
+                            return Err(crate::before_issue::not_issued(wait.deadline_error(name)));
+                        }
+                        let (deadline, bound_kind) =
+                            super::guest_sudo::bound_exec_deadline(*own_deadline, remaining);
+                        **bound_out = bound_kind;
+                        deadline
+                    }
+                };
                 let mut args = vec!["exec".to_string(), name.to_string(), "-T".to_string()];
                 if root_helper {
                     // The declared identity still validates (as for every exec).
@@ -2594,18 +2729,61 @@ impl IncusClient {
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped());
                     pre::phase(
-                        |before| before.issue(|| self.spawn_guest(bound, &mut command)),
+                        |before| {
+                            before.issue(|| {
+                                #[cfg(test)]
+                                if root_helper
+                                    && argv.get(5).is_some_and(|src| {
+                                        src == super::guest_sudo::GUEST_SUDO_HELPER
+                                    })
+                                    && self.guest_sudo_exec_hook.is_some()
+                                {
+                                    return self.admit_guest_spawn(
+                                        bound,
+                                        &mut command,
+                                        |before, _| before.issue(|| Ok(None)),
+                                    );
+                                }
+                                self.spawn_guest(bound, &mut command).map(Some)
+                            })
+                        },
                         |child| {
+                            let wait_deadline = match &mut timeout {
+                                ExecTimeout::Fixed(_) => exec_deadline,
+                                ExecTimeout::ReadinessBudget {
+                                    own_deadline,
+                                    wait,
+                                    bound_out,
+                                } => {
+                                    let remaining = wait.remaining();
+                                    let (deadline, bound_kind) =
+                                        super::guest_sudo::bound_exec_deadline(
+                                            *own_deadline,
+                                            remaining,
+                                        );
+                                    **bound_out = bound_kind;
+                                    deadline
+                                }
+                            };
+                            #[cfg(test)]
+                            if child.is_none()
+                                && let Some(hook) = &self.guest_sudo_exec_hook
+                            {
+                                let mode = argv.get(6).map(String::as_str).unwrap_or("");
+                                return (hook.0)(mode, wait_deadline)
+                                    .map_err(crate::effect::PostIssueError::Unknown);
+                            }
+                            let child = child.expect("real spawn always yields a child");
                             wait_process_with_limit(
                                 child,
-                                timeout.unwrap_or_else(|| self.host_call_timeout()),
+                                wait_deadline,
                                 self.host_permit(),
                                 output_limit,
                             )
+                            .map(map_output)
                             .map_err(crate::effect::PostIssueError::Unknown)
                         },
                     )
-                    .map(map_output)
                 })
             },
             Ok,
@@ -2738,7 +2916,7 @@ impl IncusClient {
                 bound,
                 &GUEST_SETTLE_ARGV.map(String::from),
                 Some("/"),
-                Some(remaining),
+                ExecTimeout::Fixed(Some(remaining)),
                 Some(256),
                 false,
             );
@@ -2983,7 +3161,7 @@ impl IncusClient {
                 nonce.clone(),
             ],
             Some("/"),
-            Some(remaining.min(Duration::from_secs(10))),
+            ExecTimeout::Fixed(Some(remaining.min(Duration::from_secs(10)))),
             Some(512),
             false,
         );

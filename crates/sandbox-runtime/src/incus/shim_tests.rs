@@ -4861,9 +4861,19 @@ fn a_check_that_outlives_the_budget_fails_within_the_budget_never_ready() {
         "{err}"
     );
     // An earlier step cut by the real budget reports its own reason (C37 R4),
-    // so only require that the failure carries one.
+    // but budget exhaustion in the guest sudo step must surface as
+    // `agent_timeout`, never as a guest sudo/image failure.
     if err.code == SandboxErrorCode::GuestUnavailable {
-        assert!(err.readiness_reason().is_some(), "{err}");
+        use sandbox_protocol::ReadinessFailureReason as R;
+        let reason = err.readiness_reason();
+        assert!(
+            reason.is_some()
+                && !matches!(
+                    reason,
+                    Some(R::GuestSudoUnavailable | R::GuestRootGranted | R::GuestCheck)
+                ),
+            "{err}"
+        );
     }
     assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
     assert!(!log.parent().unwrap().join("network-slept").exists());
@@ -8894,5 +8904,585 @@ fn guest_sudo_step_runs_once_per_create_and_fails_with_its_reason() {
         };
         assert_eq!(err.code, SandboxErrorCode::GuestUnavailable, "{step}");
         assert_eq!(err.readiness_reason(), Some(reason), "{step}");
+    }
+}
+
+/// Budget exhaustion during a strict guest sudo step (grant, strict revoke,
+/// revoke-audit) surfaces as `agent_timeout`, never as a guest sudo/image
+/// failure. Uses a stepped readiness clock and deterministic fake helper hook
+/// (no real sleeps or scheduling races).
+#[test]
+fn guest_sudo_budget_timeout_reports_agent_timeout() {
+    use super::client::TestGuestSudoExecHook;
+    use crate::{GuestPrivilege, RuntimeError};
+    use sandbox_protocol::ReadinessFailureReason as R;
+    use std::sync::{Arc, Mutex};
+
+    for (privilege, expected_mode) in [
+        (
+            GuestPrivilege {
+                sudo: true,
+                audit: false,
+            },
+            "grant",
+        ),
+        (GuestPrivilege::default(), "revoke"),
+        (
+            GuestPrivilege {
+                sudo: false,
+                audit: true,
+            },
+            "revoke-audit",
+        ),
+    ] {
+        let (mut runtime, _) = runtime_for("fix6_new_ready");
+        let budget = Duration::from_secs(10);
+        runtime.client_mut().agent_timeout = budget;
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        runtime.client_mut().readiness_clock = Some(clock.clone());
+        let seen = Arc::new(Mutex::new(None));
+        runtime.client_mut().guest_sudo_exec_hook = Some(TestGuestSudoExecHook(Arc::new({
+            let clock = clock.clone();
+            let seen = seen.clone();
+            move |mode, deadline| {
+                *seen.lock().unwrap() = Some((mode.to_string(), deadline));
+                *clock.lock().unwrap() += deadline;
+                Err(RuntimeError::new(SandboxErrorCode::Timeout, "budget exhausted").into())
+            }
+        })));
+        let mut req = create_req();
+        req.guest_privilege = privilege;
+        let err = runtime
+            .create_bound(&req)
+            .expect_err("budget exhaustion during guest sudo must fail")
+            .into_error();
+        assert_eq!(
+            seen.lock().unwrap().as_ref(),
+            Some(&(expected_mode.to_string(), budget)),
+            "{expected_mode}"
+        );
+        assert_eq!(
+            err.code,
+            SandboxErrorCode::GuestUnavailable,
+            "{expected_mode}: {err}"
+        );
+        assert_eq!(
+            err.readiness_reason(),
+            Some(R::AgentTimeout),
+            "{expected_mode}: {err}"
+        );
+    }
+}
+
+/// If preparation (`pre::bound`) or spawn/admission (`admit_guest_spawn`)
+/// consumes the margin above `GUEST_SUDO_DEADLINE` (e.g. 46 s budget minus
+/// 5 s = 41 s left), the helper wait is bounded by the remaining 41 s and
+/// attributed to the budget (`agent_timeout`), not to the helper's own 45 s
+/// deadline. If preparation exhausts the entire budget, the helper never even
+/// runs and readiness fails `agent_timeout`.
+#[test]
+fn guest_sudo_prep_consuming_margin_above_helper_deadline_reports_agent_timeout() {
+    use super::client::{TestGuestSpawnHook, TestGuestSudoExecHook, TestGuestSudoPrepHook};
+    use crate::{GuestPrivilege, RuntimeError};
+    use sandbox_protocol::ReadinessFailureReason as R;
+    use std::sync::{Arc, Mutex};
+
+    // 1. Margin consumed during preparation: 46 s budget, 5 s prep -> 41 s <= 45 s.
+    for (privilege, expected_mode) in [
+        (
+            GuestPrivilege {
+                sudo: true,
+                audit: false,
+            },
+            "grant",
+        ),
+        (GuestPrivilege::default(), "revoke"),
+    ] {
+        let (mut runtime, _) = runtime_for("fix6_new_ready");
+        runtime.client_mut().agent_timeout = Duration::from_secs(46);
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        runtime.client_mut().readiness_clock = Some(clock.clone());
+        runtime.client_mut().guest_sudo_prep_hook = Some(TestGuestSudoPrepHook(Arc::new({
+            let clock = clock.clone();
+            move || {
+                *clock.lock().unwrap() += Duration::from_secs(5);
+                Ok(())
+            }
+        })));
+        let seen_deadline = Arc::new(Mutex::new(None));
+        runtime.client_mut().guest_sudo_exec_hook = Some(TestGuestSudoExecHook(Arc::new({
+            let clock = clock.clone();
+            let seen_deadline = seen_deadline.clone();
+            move |mode, deadline| {
+                assert_eq!(mode, expected_mode);
+                *seen_deadline.lock().unwrap() = Some(deadline);
+                *clock.lock().unwrap() += deadline;
+                Err(RuntimeError::new(SandboxErrorCode::Timeout, "budget exhausted").into())
+            }
+        })));
+        let mut req = create_req();
+        req.guest_privilege = privilege;
+        let err = runtime
+            .create_bound(&req)
+            .expect_err("budget cut after slow prep must fail")
+            .into_error();
+        assert_eq!(
+            *seen_deadline.lock().unwrap(),
+            Some(Duration::from_secs(41)),
+            "{expected_mode}: helper must use post-prep remaining budget, not 45 s"
+        );
+        assert_eq!(
+            err.code,
+            SandboxErrorCode::GuestUnavailable,
+            "{expected_mode}: {err}"
+        );
+        assert_eq!(
+            err.readiness_reason(),
+            Some(R::AgentTimeout),
+            "{expected_mode}: {err}"
+        );
+    }
+
+    // 2. Margin consumed during spawn/admission (`admit_guest_spawn`): 46 s
+    // budget before spawn, 5 s spent in admission -> post-spawn recalculation
+    // bounds the wait at 41 s and classifies timeout as `agent_timeout`.
+    for (privilege, expected_mode) in [
+        (
+            GuestPrivilege {
+                sudo: true,
+                audit: false,
+            },
+            "grant",
+        ),
+        (GuestPrivilege::default(), "revoke"),
+    ] {
+        let (mut runtime, _) = runtime_for("fix6_new_ready");
+        runtime.client_mut().agent_timeout = Duration::from_secs(46);
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        runtime.client_mut().readiness_clock = Some(clock.clone());
+        runtime.client_mut().guest_spawn_hook = Some(TestGuestSpawnHook(Arc::new({
+            let clock = clock.clone();
+            move |command, admitted| {
+                if admitted
+                    && command
+                        .get_args()
+                        .any(|arg| arg == super::guest_sudo::GUEST_SUDO_HELPER)
+                {
+                    *clock.lock().unwrap() += Duration::from_secs(5);
+                }
+            }
+        })));
+        let seen_deadline = Arc::new(Mutex::new(None));
+        runtime.client_mut().guest_sudo_exec_hook = Some(TestGuestSudoExecHook(Arc::new({
+            let clock = clock.clone();
+            let seen_deadline = seen_deadline.clone();
+            move |mode, deadline| {
+                assert_eq!(mode, expected_mode);
+                *seen_deadline.lock().unwrap() = Some(deadline);
+                *clock.lock().unwrap() += deadline;
+                Err(RuntimeError::new(SandboxErrorCode::Timeout, "budget exhausted").into())
+            }
+        })));
+        let mut req = create_req();
+        req.guest_privilege = privilege;
+        let err = runtime
+            .create_bound(&req)
+            .expect_err("budget cut after slow spawn/admission must fail")
+            .into_error();
+        assert_eq!(
+            *seen_deadline.lock().unwrap(),
+            Some(Duration::from_secs(41)),
+            "{expected_mode}: post-spawn wait must use reduced remaining budget, not 45 s"
+        );
+        assert_eq!(
+            err.code,
+            SandboxErrorCode::GuestUnavailable,
+            "{expected_mode}: {err}"
+        );
+        assert_eq!(
+            err.readiness_reason(),
+            Some(R::AgentTimeout),
+            "{expected_mode}: {err}"
+        );
+    }
+
+    // 3. Preparation exhausts the entire budget -> helper never invoked, AgentTimeout.
+    {
+        let (mut runtime, _) = runtime_for("fix6_new_ready");
+        runtime.client_mut().agent_timeout = Duration::from_secs(46);
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        runtime.client_mut().readiness_clock = Some(clock.clone());
+        runtime.client_mut().guest_sudo_prep_hook = Some(TestGuestSudoPrepHook(Arc::new({
+            let clock = clock.clone();
+            move || {
+                *clock.lock().unwrap() += Duration::from_secs(46);
+                Ok(())
+            }
+        })));
+        runtime.client_mut().guest_sudo_exec_hook =
+            Some(TestGuestSudoExecHook(Arc::new(|mode, deadline| {
+                panic!("helper must not spawn once budget expired in prep: {mode} {deadline:?}")
+            })));
+        let mut req = create_req();
+        req.guest_privilege = GuestPrivilege {
+            sudo: true,
+            audit: false,
+        };
+        let err = runtime
+            .create_bound(&req)
+            .expect_err("exhausted prep budget must fail")
+            .into_error();
+        assert_eq!(err.code, SandboxErrorCode::GuestUnavailable, "{err}");
+        assert_eq!(err.readiness_reason(), Some(R::AgentTimeout), "{err}");
+    }
+}
+
+/// A guest sudo helper that hangs past its own 45 s `GUEST_SUDO_DEADLINE` while
+/// readiness budget still remains is an image problem and keeps its `no_record`
+/// failure reason.
+#[test]
+fn guest_sudo_own_deadline_hang_with_budget_left_keeps_image_reason() {
+    use super::client::TestGuestSudoExecHook;
+    use super::guest_sudo::GUEST_SUDO_DEADLINE;
+    use crate::{GuestPrivilege, RuntimeError};
+    use sandbox_protocol::ReadinessFailureReason as R;
+    use std::sync::{Arc, Mutex};
+
+    for (privilege, expected_mode, expected_reason) in [
+        (
+            GuestPrivilege {
+                sudo: true,
+                audit: false,
+            },
+            "grant",
+            R::GuestSudoUnavailable,
+        ),
+        (GuestPrivilege::default(), "revoke", R::GuestCheck),
+        (
+            GuestPrivilege {
+                sudo: false,
+                audit: true,
+            },
+            "revoke-audit",
+            R::GuestCheck,
+        ),
+    ] {
+        let (mut runtime, _) = runtime_for("fix6_new_ready");
+        runtime.client_mut().agent_timeout = Duration::from_secs(120);
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        runtime.client_mut().readiness_clock = Some(clock.clone());
+        let seen_deadline = Arc::new(Mutex::new(None));
+        runtime.client_mut().guest_sudo_exec_hook = Some(TestGuestSudoExecHook(Arc::new({
+            let clock = clock.clone();
+            let seen_deadline = seen_deadline.clone();
+            move |mode, deadline| {
+                assert_eq!(mode, expected_mode);
+                *seen_deadline.lock().unwrap() = Some(deadline);
+                // Helper hung for its full 45 s allowance; 75 s of budget remain.
+                *clock.lock().unwrap() += deadline;
+                Err(RuntimeError::new(SandboxErrorCode::Timeout, "helper hung").into())
+            }
+        })));
+        let mut req = create_req();
+        req.guest_privilege = privilege;
+        let err = runtime
+            .create_bound(&req)
+            .expect_err("own-deadline hang must fail")
+            .into_error();
+        assert_eq!(
+            *seen_deadline.lock().unwrap(),
+            Some(GUEST_SUDO_DEADLINE),
+            "{expected_mode}"
+        );
+        assert_eq!(
+            err.code,
+            SandboxErrorCode::GuestUnavailable,
+            "{expected_mode}: {err}"
+        );
+        assert_eq!(
+            err.readiness_reason(),
+            Some(expected_reason),
+            "{expected_mode}: {err}"
+        );
+        assert!(err.message.contains("no_record"), "{expected_mode}: {err}");
+    }
+}
+
+/// A non-strict revoke (reconnect and allocation recovery) never fails the boot
+/// when the helper times out, while an exhausted readiness budget on reconnect
+/// still fails `agent_timeout` rather than returning Ready.
+#[test]
+fn guest_sudo_non_strict_revoke_timeout_lets_boot_continue() {
+    use super::client::TestGuestSudoExecHook;
+    use super::guest_sudo::GUEST_SUDO_DEADLINE;
+    use crate::RuntimeError;
+    use sandbox_protocol::{ReadinessFailureReason as R, SandboxLifecycleState};
+    use std::sync::{Arc, Mutex};
+
+    let (mut runtime, _) = runtime_for("fix6_new_ready");
+    let create = create_req();
+    runtime.create_bound(&create).expect("initial create");
+
+    let reconnect = ReconnectSandboxRequest {
+        vm_size: create.vm_size,
+        lease: create.lease.clone(),
+        template_fingerprint: create.template_digest.clone(),
+        architecture: create.architecture.clone(),
+        guest: create.guest.clone(),
+        sandbox_id: create.sandbox_id.clone(),
+        instance_name: create.instance_name.clone(),
+        operation_id: "op-re-sudo-timeout".into(),
+        idempotency_key: "re-sudo-timeout-1".into(),
+        egress_policy: None,
+        egress_policy_hash: None,
+        egress_admission: crate::egress::EgressAdmission::PERMITTED,
+        guest_sudo: false,
+        nested_virt: false,
+    };
+
+    // 1. Reconnect: helper hangs past its 45 s own deadline with budget left -> boot continues.
+    runtime.client_mut().agent_timeout = Duration::from_secs(120);
+    let clock = Arc::new(Mutex::new(Instant::now()));
+    runtime.client_mut().readiness_clock = Some(clock.clone());
+    let seen = Arc::new(Mutex::new(None));
+    runtime.client_mut().guest_sudo_exec_hook = Some(TestGuestSudoExecHook(Arc::new({
+        let clock = clock.clone();
+        let seen = seen.clone();
+        move |mode, deadline| {
+            *seen.lock().unwrap() = Some((mode.to_string(), deadline));
+            *clock.lock().unwrap() += deadline;
+            Err(RuntimeError::new(SandboxErrorCode::Timeout, "helper hung").into())
+        }
+    })));
+    let resp = runtime
+        .reconnect_bound(&reconnect)
+        .expect("non-strict revoke timeout must not fail reconnect")
+        .into_value();
+    assert_eq!(resp.sandbox.state, SandboxLifecycleState::Ready);
+    assert_eq!(
+        seen.lock().unwrap().as_ref(),
+        Some(&("revoke".to_string(), GUEST_SUDO_DEADLINE))
+    );
+
+    // 2. Allocation recovery (`query_sandbox`): non-strict revoke timeout never
+    // fails recovery even when `agent_timeout <= GUEST_SUDO_DEADLINE`.
+    runtime.client_mut().readiness_clock = None;
+    runtime.client_mut().agent_timeout = Duration::from_secs(10);
+    *seen.lock().unwrap() = None;
+    runtime.client_mut().guest_sudo_exec_hook = Some(TestGuestSudoExecHook(Arc::new({
+        let seen = seen.clone();
+        move |mode, deadline| {
+            *seen.lock().unwrap() = Some((mode.to_string(), deadline));
+            Err(RuntimeError::new(SandboxErrorCode::Timeout, "recovery timeout").into())
+        }
+    })));
+    let state = runtime
+        .query_sandbox(&create.sandbox_id, None, Some(&create.template_digest))
+        .expect("non-strict revoke timeout must not fail recovery");
+    assert_eq!(state, Some(SandboxLifecycleState::Ready));
+    assert_eq!(
+        seen.lock().unwrap().as_ref(),
+        Some(&("revoke".to_string(), Duration::from_secs(10)))
+    );
+
+    // 3. Reconnect when the readiness budget itself expires during non-strict
+    // revoke: never returns Ready; the subsequent budget check reports AgentTimeout.
+    let budget = Duration::from_secs(10);
+    runtime.client_mut().agent_timeout = budget;
+    let clock = Arc::new(Mutex::new(Instant::now()));
+    runtime.client_mut().readiness_clock = Some(clock.clone());
+    runtime.client_mut().guest_sudo_exec_hook = Some(TestGuestSudoExecHook(Arc::new({
+        let clock = clock.clone();
+        move |mode, deadline| {
+            assert_eq!(mode, "revoke");
+            assert_eq!(deadline, budget);
+            *clock.lock().unwrap() += deadline;
+            Err(RuntimeError::new(SandboxErrorCode::Timeout, "budget exhausted").into())
+        }
+    })));
+    let err = runtime
+        .reconnect_bound(&reconnect)
+        .expect_err("exhausted readiness budget must fail reconnect")
+        .into_error();
+    assert_eq!(err.code, SandboxErrorCode::GuestUnavailable, "{err}");
+    assert_eq!(err.readiness_reason(), Some(R::AgentTimeout), "{err}");
+}
+
+/// Allocation recovery (`query_sandbox`) has no readiness loop: a grant timeout
+/// (even when `agent_timeout <= GUEST_SUDO_DEADLINE` or pre-spawn) must keep
+/// its `GuestUnavailable` / `GuestSudoUnavailable` classification so recovery of
+/// interrupted creates and reconnects preserves immediate readiness cleanup.
+#[test]
+fn guest_sudo_recovery_grant_timeout_keeps_guest_sudo_unavailable() {
+    use super::client::{TestGuestSudoExecHook, TestGuestSudoPrepHook};
+    use crate::{GuestPrivilege, RuntimeError};
+    use sandbox_protocol::ReadinessFailureReason as R;
+    use std::sync::Arc;
+
+    let (mut runtime, _) = runtime_for("fix6_new_ready");
+    let mut create = create_req();
+    create.guest_privilege = GuestPrivilege {
+        sudo: true,
+        audit: false,
+    };
+    runtime.create_bound(&create).expect("initial create");
+    runtime.client_mut().agent_timeout = Duration::from_secs(10);
+
+    // 1. Issued timeout in recovery grant.
+    runtime.client_mut().guest_sudo_exec_hook =
+        Some(TestGuestSudoExecHook(Arc::new(|mode, deadline| {
+            assert_eq!(mode, "grant");
+            assert_eq!(deadline, Duration::from_secs(10));
+            Err(RuntimeError::new(SandboxErrorCode::Timeout, "recovery grant timeout").into())
+        })));
+    let err = runtime
+        .query_sandbox(&create.sandbox_id, None, Some(&create.template_digest))
+        .expect_err("issued recovery grant timeout must fail");
+    assert_eq!(err.code, SandboxErrorCode::GuestUnavailable, "{err}");
+    assert_eq!(
+        err.readiness_reason(),
+        Some(R::GuestSudoUnavailable),
+        "{err}"
+    );
+    assert!(err.message.contains("no_record"), "{err}");
+
+    // 2. Pre-spawn (`NotIssued`) timeout in recovery grant.
+    runtime.client_mut().guest_sudo_prep_hook = Some(TestGuestSudoPrepHook(Arc::new(|| {
+        Err(RuntimeError::new(
+            SandboxErrorCode::Timeout,
+            "recovery preflight timeout",
+        ))
+    })));
+    runtime.client_mut().guest_sudo_exec_hook =
+        Some(TestGuestSudoExecHook(Arc::new(|mode, deadline| {
+            panic!("helper must not run after preflight timeout: {mode} {deadline:?}")
+        })));
+    let err = runtime
+        .query_sandbox(&create.sandbox_id, None, Some(&create.template_digest))
+        .expect_err("pre-spawn recovery grant timeout must fail");
+    assert_eq!(err.code, SandboxErrorCode::GuestUnavailable, "{err}");
+    assert_eq!(
+        err.readiness_reason(),
+        Some(R::GuestSudoUnavailable),
+        "{err}"
+    );
+    assert!(err.message.contains("no_record"), "{err}");
+}
+
+/// Permit cancellation during guest sudo (both pre-spawn admission refusal and
+/// explicit cancellation) keeps its retryable cancel/unknown outcome on both
+/// strict grants and non-strict revokes.
+#[test]
+fn guest_sudo_cancellation_keeps_retryable_code() {
+    use super::client::{TestGuestSudoExecHook, TestGuestSudoPrepHook};
+    use crate::{GuestPrivilege, RuntimeError};
+    use std::sync::Arc;
+
+    // 1. Pre-spawn permit revocation (real `admit_guest_spawn` refuses with UnknownOutcome).
+    {
+        let (mut runtime, _) = runtime_for("fix6_new_ready");
+        let permit = Arc::new(crate::RuntimePermit::default());
+        runtime.client_mut().cancelled = Some(permit.clone());
+        runtime.client_mut().guest_sudo_prep_hook = Some(TestGuestSudoPrepHook(Arc::new({
+            let permit = permit.clone();
+            move || {
+                permit.revoke();
+                Ok(())
+            }
+        })));
+        let mut req = create_req();
+        req.guest_privilege = GuestPrivilege {
+            sudo: true,
+            audit: false,
+        };
+        let err = runtime
+            .create_bound(&req)
+            .expect_err("pre-spawn cancelled grant must fail")
+            .into_error();
+        assert_eq!(err.code, SandboxErrorCode::UnknownOutcome, "{err}");
+    }
+    {
+        let (mut runtime, _) = runtime_for("fix6_new_ready");
+        let create = create_req();
+        runtime.create_bound(&create).expect("initial create");
+        let permit = Arc::new(crate::RuntimePermit::default());
+        runtime.client_mut().cancelled = Some(permit.clone());
+        runtime.client_mut().guest_sudo_prep_hook = Some(TestGuestSudoPrepHook(Arc::new({
+            let permit = permit.clone();
+            move || {
+                permit.revoke();
+                Ok(())
+            }
+        })));
+        let err = runtime
+            .reconnect_bound(&ReconnectSandboxRequest {
+                vm_size: create.vm_size,
+                lease: create.lease.clone(),
+                template_fingerprint: create.template_digest.clone(),
+                architecture: create.architecture.clone(),
+                guest: create.guest.clone(),
+                sandbox_id: create.sandbox_id.clone(),
+                instance_name: create.instance_name.clone(),
+                operation_id: "op-re-sudo-cancel-pre".into(),
+                idempotency_key: "re-sudo-cancel-pre-1".into(),
+                egress_policy: None,
+                egress_policy_hash: None,
+                egress_admission: crate::egress::EgressAdmission::PERMITTED,
+                guest_sudo: false,
+                nested_virt: false,
+            })
+            .expect_err("pre-spawn cancelled non-strict revoke must not be swallowed")
+            .into_error();
+        assert_eq!(err.code, SandboxErrorCode::UnknownOutcome, "{err}");
+    }
+
+    // 2. Explicit `Cancelled` from the helper path propagates on both strict grant and non-strict revoke.
+    {
+        let (mut runtime, _) = runtime_for("fix6_new_ready");
+        runtime.client_mut().guest_sudo_exec_hook =
+            Some(TestGuestSudoExecHook(Arc::new(|mode, _| {
+                assert_eq!(mode, "grant");
+                Err(RuntimeError::new(SandboxErrorCode::Cancelled, "cancelled").into())
+            })));
+        let mut req = create_req();
+        req.guest_privilege = GuestPrivilege {
+            sudo: true,
+            audit: false,
+        };
+        let err = runtime
+            .create_bound(&req)
+            .expect_err("cancelled grant must fail")
+            .into_error();
+        assert_eq!(err.code, SandboxErrorCode::Cancelled, "{err}");
+    }
+    {
+        let (mut runtime, _) = runtime_for("fix6_new_ready");
+        let create = create_req();
+        runtime.create_bound(&create).expect("initial create");
+        runtime.client_mut().guest_sudo_exec_hook =
+            Some(TestGuestSudoExecHook(Arc::new(|mode, _| {
+                assert_eq!(mode, "revoke");
+                Err(RuntimeError::new(SandboxErrorCode::Cancelled, "cancelled").into())
+            })));
+        let err = runtime
+            .reconnect_bound(&ReconnectSandboxRequest {
+                vm_size: create.vm_size,
+                lease: create.lease.clone(),
+                template_fingerprint: create.template_digest.clone(),
+                architecture: create.architecture.clone(),
+                guest: create.guest.clone(),
+                sandbox_id: create.sandbox_id.clone(),
+                instance_name: create.instance_name.clone(),
+                operation_id: "op-re-sudo-cancel-live".into(),
+                idempotency_key: "re-sudo-cancel-live-1".into(),
+                egress_policy: None,
+                egress_policy_hash: None,
+                egress_admission: crate::egress::EgressAdmission::PERMITTED,
+                guest_sudo: false,
+                nested_virt: false,
+            })
+            .expect_err("cancelled non-strict revoke must not be swallowed")
+            .into_error();
+        assert_eq!(err.code, SandboxErrorCode::Cancelled, "{err}");
     }
 }

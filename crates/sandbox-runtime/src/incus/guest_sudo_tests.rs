@@ -141,6 +141,109 @@ fn each_verdict_maps_to_its_readiness_reason() {
 }
 
 #[test]
+fn exec_bound_distinguishes_budget_cut_from_helper_deadline() {
+    let own = Duration::from_secs(45);
+    assert_eq!(
+        bound_exec_deadline(own, Duration::from_secs(1)),
+        (Duration::from_secs(1), ExecBound::Budget)
+    );
+    assert_eq!(bound_exec_deadline(own, own), (own, ExecBound::Budget));
+    assert_eq!(
+        bound_exec_deadline(own, Duration::from_secs(120)),
+        (own, ExecBound::HelperDeadline)
+    );
+}
+
+#[test]
+fn keeps_readiness_exec_error_propagates_budget_timeouts_for_strict_steps_only() {
+    let strict_steps = [
+        GuestSudoStep::Grant,
+        GuestSudoStep::Revoke { strict: true },
+        GuestSudoStep::RevokeAudit,
+    ];
+    let lax = GuestSudoStep::Revoke { strict: false };
+    let timeout = RuntimeError::new(SandboxErrorCode::Timeout, "timed out");
+    let agent_timeout = RuntimeError::new(SandboxErrorCode::GuestUnavailable, "budget exhausted")
+        .with_readiness_reason(ReadinessFailureReason::AgentTimeout);
+    let unavailable_err = RuntimeError::new(SandboxErrorCode::GuestUnavailable, "broken");
+
+    for step in strict_steps {
+        // Budget-bound or pre-spawn (not_issued) timeout propagates so readiness
+        // classifies it as `agent_timeout`.
+        assert!(keeps_readiness_exec_error(
+            step,
+            ExecBound::Budget,
+            false,
+            &timeout
+        ));
+        assert!(keeps_readiness_exec_error(
+            step,
+            ExecBound::Budget,
+            true,
+            &timeout
+        ));
+        assert!(keeps_readiness_exec_error(
+            step,
+            ExecBound::HelperDeadline,
+            true,
+            &timeout
+        ));
+        // Helper hanging past its own deadline with budget left collapses to
+        // `None` → image-failure reason.
+        assert!(!keeps_readiness_exec_error(
+            step,
+            ExecBound::HelperDeadline,
+            false,
+            &timeout
+        ));
+        // Non-timeout guest errors still collapse to `None`.
+        assert!(!keeps_readiness_exec_error(
+            step,
+            ExecBound::Budget,
+            false,
+            &unavailable_err
+        ));
+    }
+
+    // Non-strict revoke (reconnect) never propagates plain Timeout.
+    for bound in [ExecBound::Budget, ExecBound::HelperDeadline] {
+        for not_issued in [false, true] {
+            assert!(!keeps_readiness_exec_error(
+                lax, bound, not_issued, &timeout
+            ));
+        }
+    }
+
+    // Fence, cancel, not-running, unknown-outcome, inconclusive enforcement and
+    // already-classified AgentTimeout errors propagate for every step.
+    let kept = [
+        RuntimeError::new(SandboxErrorCode::IdempotencyConflict, "fence"),
+        RuntimeError::new(SandboxErrorCode::UnknownOutcome, "unknown"),
+        RuntimeError::new(SandboxErrorCode::Cancelled, "cancelled"),
+        RuntimeError::new(SandboxErrorCode::SandboxNotRunning, "stopped"),
+        RuntimeError::new(SandboxErrorCode::Internal, "inconclusive").enforcement_inconclusive(),
+        agent_timeout,
+    ];
+    for step in [
+        GuestSudoStep::Grant,
+        GuestSudoStep::Revoke { strict: true },
+        GuestSudoStep::RevokeAudit,
+        lax,
+    ] {
+        for err in &kept {
+            assert!(
+                keeps_readiness_exec_error(step, ExecBound::HelperDeadline, false, err),
+                "{step:?} {err:?}"
+            );
+            assert!(
+                keeps_readiness_exec_error(step, ExecBound::Budget, false, err),
+                "{step:?} {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn steps_follow_create_and_boot_rules() {
     use crate::GuestPrivilege;
     assert_eq!(

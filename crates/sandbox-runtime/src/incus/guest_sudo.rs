@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use sandbox_protocol::{ReadinessFailureReason, SandboxErrorCode};
 
-use super::client::{BoundInstance, IncusClient, IncusCommandOutput};
+use super::client::{AgentWait, BoundInstance, IncusClient, IncusCommandOutput};
 use crate::error::RuntimeError;
 
 /// The helper source, pushed per exec (never an in-image copy).
@@ -60,6 +60,11 @@ impl GuestSudoStep {
     }
     pub(crate) fn sudo(self) -> bool {
         matches!(self, Self::Grant)
+    }
+    /// Strict steps fail the boot when the helper yields no valid record; a
+    /// non-strict revoke (reconnect, recovery) never does.
+    pub(super) fn is_strict(self) -> bool {
+        !matches!(self, Self::Revoke { strict: false })
     }
     fn mode(self) -> &'static str {
         match self {
@@ -202,6 +207,36 @@ fn unavailable(reason: ReadinessFailureReason, label: &'static str) -> RuntimeEr
     .with_diagnostic(label)
 }
 
+/// Which limit bounded one readiness-path guest sudo helper exec.
+///
+/// Inside `check_readiness`, `AgentWait` tracks the remaining readiness budget
+/// across preparation (`pre::bound`) and helper execution. Distinguishing
+/// which limit bound the exec lets [`keeps_readiness_exec_error`] keep a
+/// budget-cut `Timeout` for `check_readiness` to classify as `agent_timeout`,
+/// while a helper that hangs past its own `GUEST_SUDO_DEADLINE` with readiness
+/// budget still remaining stays an image problem (`guest_sudo_unavailable` or
+/// `guest_check` with diagnostic `"no_record"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExecBound {
+    /// `remaining <= own_deadline`: the readiness budget cut the exec.
+    Budget,
+    /// `remaining > own_deadline`: the helper's own deadline cut the exec
+    /// while the readiness budget still had room.
+    HelperDeadline,
+}
+
+/// Choose the effective exec deadline and record which limit bound it.
+pub(super) fn bound_exec_deadline(
+    own_deadline: Duration,
+    budget: Duration,
+) -> (Duration, ExecBound) {
+    if budget <= own_deadline {
+        (budget, ExecBound::Budget)
+    } else {
+        (own_deadline, ExecBound::HelperDeadline)
+    }
+}
+
 /// Fence and cancellation codes keep their own retryable meaning.
 fn keeps_code(error: &RuntimeError) -> bool {
     matches!(
@@ -211,6 +246,35 @@ fn keeps_code(error: &RuntimeError) -> bool {
             | SandboxErrorCode::Cancelled
             | SandboxErrorCode::SandboxNotRunning
     ) || error.is_enforcement_inconclusive()
+}
+
+/// Errors that propagate out of [`IncusClient::guest_sudo_step_readiness`]
+/// instead of collapsing into `None` for [`decide`]:
+/// - Fence, cancellation, not-running, unknown-outcome and inconclusive
+///   enforcement errors always keep their retryable meaning.
+/// - An already-classified `AgentTimeout` (readiness budget exhausted before
+///   helper spawn) always propagates so readiness stops immediately.
+/// - For strict steps (`Grant`, strict `Revoke`, `RevokeAudit`), a `Timeout`
+///   propagates when the readiness budget (`ExecBound::Budget`) or a pre-spawn
+///   host check (`not_issued`, which ran under `wait.remaining()`) cut the
+///   call, so `check_readiness` classifies budget exhaustion as
+///   `agent_timeout`.
+/// - A non-strict revoke (reconnect) still never fails the boot on timeout;
+///   inside `check_readiness`, the immediately following `wait.remaining()`
+///   check still catches an exhausted readiness budget as `agent_timeout`.
+/// - A helper that hangs past its own deadline (`ExecBound::HelperDeadline`)
+///   after spawning collapses to `None`, preserving its image-failure reason.
+pub(super) fn keeps_readiness_exec_error(
+    step: GuestSudoStep,
+    bound: ExecBound,
+    not_issued: bool,
+    error: &RuntimeError,
+) -> bool {
+    keeps_code(error)
+        || error.readiness_reason() == Some(ReadinessFailureReason::AgentTimeout)
+        || (step.is_strict()
+            && error.code == SandboxErrorCode::Timeout
+            && (not_issued || bound == ExecBound::Budget))
 }
 
 /// How one record (or its absence) decides the boot. The runtime crate does
@@ -247,8 +311,46 @@ pub(super) fn decide(step: GuestSudoStep, record: Option<SudoRecord>) -> Result<
 }
 
 impl IncusClient {
-    /// One guest sudo helper exec as guest root in the bound instance,
-    /// decided per [`decide`]. Fence and cancellation errors propagate.
+    /// Readiness-path guest sudo helper exec (`kvm.rs:check_readiness`): carries
+    /// the shared readiness `wait` budget across preparation (`pre::bound`) and
+    /// helper execution, decided per [`decide`]. Fence, cancellation, and (for
+    /// strict steps) budget-bound timeout errors propagate so `check_readiness`
+    /// classifies budget exhaustion as `agent_timeout`.
+    pub(super) fn guest_sudo_step_readiness(
+        &self,
+        bound: &BoundInstance,
+        step: GuestSudoStep,
+        wait: &AgentWait,
+    ) -> Result<(), RuntimeError> {
+        let nonce = super::client::random_nonce()?;
+        let argv = guest_sudo_argv(step, &nonce, &self.guest)?;
+        let mut exec_bound = ExecBound::Budget;
+        let record = match self.exec_root_helper_bounded_readiness(
+            bound,
+            &argv,
+            GUEST_SUDO_DEADLINE,
+            wait,
+            &mut exec_bound,
+        ) {
+            Ok(out) => parse_sudo_record(step, &nonce, &out),
+            Err(effect_err) => {
+                let not_issued = matches!(effect_err, crate::EffectError::NotIssued(_));
+                let error = effect_err.into_error();
+                if keeps_readiness_exec_error(step, exec_bound, not_issued, &error) {
+                    return Err(error);
+                }
+                None
+            }
+        };
+        decide(step, record)
+    }
+
+    /// Recovery-path guest sudo helper exec (`kvm.rs:query_sandbox`): no shared
+    /// readiness budget. Runs under `GUEST_SUDO_DEADLINE.min(self.agent_timeout)`
+    /// and preserves recovery semantics (`GuestUnavailable` with
+    /// `GuestSudoUnavailable` on Grant failure/timeout so interrupted creates
+    /// and reconnects trigger immediate cleanup, `Ok(())` on non-strict revoke,
+    /// and fence/cancellation errors propagated).
     pub(super) fn guest_sudo_step(
         &self,
         bound: &BoundInstance,
@@ -256,8 +358,6 @@ impl IncusClient {
     ) -> Result<(), RuntimeError> {
         let nonce = super::client::random_nonce()?;
         let argv = guest_sudo_argv(step, &nonce, &self.guest)?;
-        // Inside readiness the client's agent timeout is the remaining
-        // readiness budget; the helper never outlives it.
         let deadline = GUEST_SUDO_DEADLINE.min(self.agent_timeout);
         let record = match self.exec_root_helper_bounded(bound, &argv, deadline) {
             Ok(out) => parse_sudo_record(step, &nonce, &out),

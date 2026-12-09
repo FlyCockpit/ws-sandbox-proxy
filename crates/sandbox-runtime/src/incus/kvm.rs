@@ -1947,7 +1947,7 @@ fn check_readiness(
             step.with_verified_enforcement(sandbox_id, true, || {
                 guest_sudo_spec_check(&step, name, sudo)?;
                 clamped(&wait)?.guest_nested_virt_step(name)?;
-                clamped(&wait)?.guest_sudo_step(name, sudo)
+                client.guest_sudo_step_readiness(name, sudo, &wait)
             })?;
             // E1-A-01: a guest without a DHCP lease is never Ready. Waited for
             // after the fenced verification (it can take seconds, and the fence

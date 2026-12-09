@@ -4,6 +4,10 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+### Fixed
+
+- Readiness budget exhaustion during the guest sudo helper step is now reported as `agent_timeout` instead of a guest sudo or image check failure (`guest_sudo_unavailable` / `guest_check`), while a helper hanging past its own deadline with readiness budget left keeps its image-failure classification and non-strict revokes on reconnect or recovery still never fail the boot.
+
 ## 1.4.0 - 2026-12-09
 
 ### Upgrade notes
