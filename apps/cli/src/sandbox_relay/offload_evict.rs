@@ -482,9 +482,11 @@ impl JournalDisks {
         name: &str,
     ) -> Result<(), String> {
         let sandbox_id = discard.sandbox_id.as_str();
-        match runtime.query_sandbox(sandbox_id, Some(&discard.create_key), Some(template)) {
+        // A binding observation only: the stale copy is destroyed whatever
+        // its guest's state (allocation recovery's guest steps never run).
+        match runtime.query_bound_presence(sandbox_id, &discard.create_key, Some(template)) {
             // Bound by sandbox id, create key and base image: the stale copy.
-            Ok(Some(_)) => {
+            Ok(true) => {
                 let key = format!("disk-discard:{}", discard.copy_id);
                 runtime
                     .kill_sandbox_on_storage(
@@ -500,7 +502,7 @@ impl JournalDisks {
                     .map_err(|_| "io".to_owned())?;
             }
             // Absent: the orphan root named by the copy row, if any.
-            Ok(None) => runtime
+            Ok(false) => runtime
                 .delete_orphan_root(root, name)
                 .map_err(|_| "orphan_root".to_owned())?,
             // Another binding (e.g. the sandbox lives here again under a new

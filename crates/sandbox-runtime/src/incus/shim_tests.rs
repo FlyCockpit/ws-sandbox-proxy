@@ -2665,6 +2665,13 @@ PYIMAGE
           printf 'WSSP_ROOT %s %s\n' "$8" "$verdict" >&2
           exit 0
           ;;
+        *"wssp ssh-ready-helper"*)
+          printf '%s %s\n' "$7" "$9" >> "$statedir/ssh-log"
+          verdict=ok
+          if [ -f "$statedir/ssh-verdict" ]; then verdict=$(cat "$statedir/ssh-verdict"); fi
+          printf 'WSSP_SSH %s %s\n' "$8" "$verdict" >&2
+          exit 0
+          ;;
         *"Plan §10 retire helper"*)
           verdict=absent
           if [ -f "$statedir/retire-verdict" ]; then verdict=$(cat "$statedir/retire-verdict"); fi

@@ -21,6 +21,7 @@ pub(crate) mod network;
 pub(crate) mod pty;
 mod root_grow;
 mod server_lease;
+mod ssh_ready;
 mod storage;
 #[cfg(test)]
 mod storage_shim_tests;

@@ -373,6 +373,8 @@ export const READINESS_FAILURE_REASONS = [
   "guest_root_granted",
   /** The create's disk exceeds the image's root and the guest root did not grow to it. */
   "root_disk_not_grown",
+  /** A cloud-init-off image's SSH host keys or boot-enabled sshd were not ready in time. */
+  "ssh_identity_incomplete",
 ] as const;
 export const readinessFailureReasonSchema = z.enum(READINESS_FAILURE_REASONS);
 export type ReadinessFailureReason = z.infer<typeof readinessFailureReasonSchema>;

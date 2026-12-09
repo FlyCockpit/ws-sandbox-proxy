@@ -696,6 +696,12 @@ pub struct IncusClient {
     /// and simulate timeouts or cancellations without wall-clock sleeps.
     #[cfg(test)]
     pub(crate) root_grow_exec_hook: Option<TestRootHelperExecHook>,
+    /// Like `root_grow_prep_hook` / `root_grow_exec_hook`, for
+    /// `ssh-ready-helper.py`.
+    #[cfg(test)]
+    pub(crate) ssh_ready_prep_hook: Option<TestRootHelperPrepHook>,
+    #[cfg(test)]
+    pub(crate) ssh_ready_exec_hook: Option<TestRootHelperExecHook>,
     /// Test hook run between `refresh_binding` and `query_instance_metadata`
     /// inside `verify_virtualization_policy` so tests can deterministically
     /// advance `readiness_clock` during policy verification without sleeping.
@@ -1389,6 +1395,10 @@ impl IncusClient {
             root_grow_prep_hook: None,
             #[cfg(test)]
             root_grow_exec_hook: None,
+            #[cfg(test)]
+            ssh_ready_prep_hook: None,
+            #[cfg(test)]
+            ssh_ready_exec_hook: None,
             #[cfg(test)]
             nested_virt_policy_hook: None,
             #[cfg(test)]
@@ -2851,6 +2861,9 @@ impl IncusClient {
             Some(src) if src == super::root_grow::ROOT_GROW_HELPER => {
                 self.root_grow_prep_hook.as_ref()
             }
+            Some(src) if src == super::ssh_ready::SSH_READY_HELPER => {
+                self.ssh_ready_prep_hook.as_ref()
+            }
             Some(src) if src == virtualization::GUEST_KVM_HELPER => {
                 self.nested_virt_prep_hook.as_ref()
             }
@@ -2866,6 +2879,9 @@ impl IncusClient {
             }
             Some(src) if src == super::root_grow::ROOT_GROW_HELPER => {
                 self.root_grow_exec_hook.is_some()
+            }
+            Some(src) if src == super::ssh_ready::SSH_READY_HELPER => {
+                self.ssh_ready_exec_hook.is_some()
             }
             Some(src) if src == virtualization::GUEST_KVM_HELPER => {
                 self.nested_virt_exec_hook.is_some()
@@ -2889,6 +2905,10 @@ impl IncusClient {
             }
             Some(src) if src == super::root_grow::ROOT_GROW_HELPER => self
                 .root_grow_exec_hook
+                .as_ref()
+                .map(|hook| (hook.0)(argv, wait_deadline)),
+            Some(src) if src == super::ssh_ready::SSH_READY_HELPER => self
+                .ssh_ready_exec_hook
                 .as_ref()
                 .map(|hook| (hook.0)(argv, wait_deadline)),
             Some(src) if src == virtualization::GUEST_KVM_HELPER => self
@@ -2948,6 +2968,7 @@ impl IncusClient {
                 if root_helper
                     && (self.guest_sudo_prep_hook.is_some()
                         || self.root_grow_prep_hook.is_some()
+                        || self.ssh_ready_prep_hook.is_some()
                         || self.nested_virt_prep_hook.is_some())
                 {
                     let probe_argv = build_argv(Duration::ZERO);

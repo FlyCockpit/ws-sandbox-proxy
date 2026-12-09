@@ -905,33 +905,27 @@ impl SandboxRuntime for IncusKvmRuntime {
         scoped.supervisor = scoped.exec_supervisor();
         Box::new(scoped)
     }
+    fn query_bound_presence(
+        &self,
+        sandbox_id: &str,
+        create_key: &str,
+        template_fingerprint: Option<&str>,
+    ) -> Result<bool, RuntimeError> {
+        Ok(self
+            .bind_for_query(sandbox_id, Some(create_key), template_fingerprint)?
+            .is_some())
+    }
+
     fn query_sandbox(
         &self,
         sandbox_id: &str,
         create_key: Option<&str>,
         template_fingerprint: Option<&str>,
     ) -> Result<Option<SandboxLifecycleState>, RuntimeError> {
-        let name = crate::default_incus_instance_name(sandbox_id);
-        let instance = match self.client.bind_instance(
-            &name,
-            sandbox_id,
-            template_fingerprint.unwrap_or_default(),
-            create_key,
-        ) {
-            Ok(instance) => instance,
-            Err(err) if err.code == SandboxErrorCode::SandboxNotFound => {
-                // Kill completion evidence requires network absence too: while
-                // bridge/ACL cleanup is still owed, the sandbox is not absent.
-                // Retain fenced cleanup ownership and try to finish it here.
-                if self.client.network_cleanup_outstanding(sandbox_id)? {
-                    let _ = self.client.drain_pending_network_cleanups();
-                    if self.client.network_cleanup_outstanding(sandbox_id)? {
-                        return Ok(Some(SandboxLifecycleState::Provisioning));
-                    }
-                }
-                return Ok(None);
-            }
-            Err(err) => return Err(err),
+        let instance = match self.bind_for_query(sandbox_id, create_key, template_fingerprint)? {
+            Some(Some(instance)) => instance,
+            Some(None) => return Ok(Some(SandboxLifecycleState::Provisioning)),
+            None => return Ok(None),
         };
         Ok(Some(if instance.is_running() {
             // A running VM is only recovered allocation success when its
@@ -967,6 +961,15 @@ impl SandboxRuntime for IncusKvmRuntime {
                             .with_guest(&spec.guest)
                             .guest_root_grow_step(&instance, disk_bytes)
                     })?;
+                // ... and the SSH identity check after it, as at create.
+                if spec.mode == crate::ReadinessMode::Standard {
+                    self.client
+                        .with_verified_enforcement(sandbox_id, true, || {
+                            self.client
+                                .with_guest(&spec.guest)
+                                .guest_ssh_ready_step(&instance)
+                        })?;
+                }
             }
             // R2: allocation recovery re-applies guest sudo from the spec in
             // its own fenced section (never the create-time audit). A grant
@@ -1956,7 +1959,19 @@ fn check_readiness(
             if remaining.is_zero() {
                 return Err(wait.deadline_error(name.name()));
             }
-            client.verify_guest_network(name, remaining)
+            client.verify_guest_network(name, remaining)?;
+            // SSH identity (create only, after the root helper's best-effort
+            // identity step and the network, which an sshd may wait for): on
+            // an image without cloud-init the host keys are complete and every
+            // boot-enabled sshd is active before READY. Its own fenced
+            // section; never in a build VM's bootstrap readiness.
+            if matches!(root, RootGrowth::Create { .. }) && mode == crate::ReadinessMode::Standard {
+                let step = clamped(&wait)?;
+                step.with_verified_enforcement(sandbox_id, true, || {
+                    client.guest_ssh_ready_step_readiness(name, &wait)
+                })?;
+            }
+            Ok(())
         })();
         // Bootstrap: an unsettled boot re-passes, counted like a restart
         // (once: a restart the validation sees is that count).
@@ -2139,6 +2154,38 @@ fn start_if_stopped(
 }
 
 impl IncusKvmRuntime {
+    /// The binding step shared by [`SandboxRuntime::query_sandbox`] and
+    /// [`SandboxRuntime::query_bound_presence`]: `Some(Some(instance))` when
+    /// bound, `Some(None)` when absent but its network cleanup is still owed
+    /// (kill completion evidence requires network absence too; the cleanup is
+    /// retried here), `None` when absent.
+    fn bind_for_query(
+        &self,
+        sandbox_id: &str,
+        create_key: Option<&str>,
+        template_fingerprint: Option<&str>,
+    ) -> Result<Option<Option<BoundInstance>>, RuntimeError> {
+        let name = crate::default_incus_instance_name(sandbox_id);
+        match self.client.bind_instance(
+            &name,
+            sandbox_id,
+            template_fingerprint.unwrap_or_default(),
+            create_key,
+        ) {
+            Ok(instance) => Ok(Some(Some(instance))),
+            Err(err) if err.code == SandboxErrorCode::SandboxNotFound => {
+                if self.client.network_cleanup_outstanding(sandbox_id)? {
+                    let _ = self.client.drain_pending_network_cleanups();
+                    if self.client.network_cleanup_outstanding(sandbox_id)? {
+                        return Ok(Some(None));
+                    }
+                }
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     pub(super) fn create_bound(
         &self,
         request: &CreateSandboxRequest,

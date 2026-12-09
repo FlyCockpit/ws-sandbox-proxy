@@ -14,6 +14,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 ### Changed
 
 - Sandboxes created from revisions built or captured from now on boot once instead of twice (about 11 s faster per create): published images carry no Incus templates and have cloud-init turned off, and the create's readiness root helper sets the hostname, the `/etc/hosts` line and missing SSH host keys itself. The capture scrub also trims the root's free blocks before publishing. Existing revisions keep working unchanged.
+- On those images (cloud-init turned off), SSH is now part of READY: a create waits until the three SSH host key pairs are complete and parseable and every sshd unit enabled at boot is active, finishing what the root helper's capped identity step left (missing or broken pairs are regenerated in the guest, a failed sshd is restarted). If that does not happen within the readiness budget, the create fails with `ssh_identity_incomplete` (`guest_unavailable` with that reason) and the VM is destroyed. Images with cloud-init enabled are not checked.
 - Archiving a template or retiring a revision now releases every recorded unreferenced managed host copy (`captured`, `fetched`, and `replica`) across all connected hosts (and offline hosts upon reconnect census) with `image.release` (`reason: "released"`), while keeping images that are in use, protected, or shared with another live revision.
 
 ## 1.4.1 - 2026-12-09

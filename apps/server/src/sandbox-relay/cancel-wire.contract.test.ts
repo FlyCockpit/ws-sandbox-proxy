@@ -348,7 +348,8 @@ async function setup(
     mode === "readiness-create" ||
     mode === "readiness-adopt-create" ||
     mode === "readiness-create-root" ||
-    mode === "readiness-create-disk";
+    mode === "readiness-create-disk" ||
+    mode === "readiness-create-ssh";
   store = wireStore(
     mode === "stat-missing"
       ? "STAT_PATH"
@@ -582,6 +583,10 @@ async function setup(
     } else if (mode === "readiness-create-disk") {
       // Identity readiness passes; the guest root never grew to the disk.
       await writeFile(join(dir, "root-verdict"), "ungrown");
+    } else if (mode === "readiness-create-ssh") {
+      // The root grew; a cloud-init-off image's boot-enabled sshd never
+      // came up within the SSH check's budget.
+      await writeFile(join(dir, "ssh-verdict"), "sshd");
     } else if (mode === "readiness-create-root") {
       // Identity readiness passes; the create-time hygiene audit finds a
       // static root grant (guestSudo off, guestRoot false).
@@ -2512,6 +2517,28 @@ it("root growth wire: a create whose root did not grow fails root_disk_not_grown
   const disks = (await readFile(join(dir, "root-execs"), "utf8")).trim().split("\n");
   expect(disks.length).toBeGreaterThan(0);
   expect(store.operations.get("op-1")).toMatchObject({ errorCode: "root_disk_not_grown" });
+  expect(store.sandboxes.get("sbx-1")).toMatchObject({ state: "STOPPING", generation: 2 });
+  expect([...store.operations.values()].filter((op) => op.kind === "KILL_SANDBOX")).toHaveLength(1);
+});
+
+it("ssh identity wire: a create whose sshd never came up fails ssh_identity_incomplete and is destroyed", async () => {
+  await setup("readiness-create-ssh");
+  await until(
+    () => store.operations.get("op-1")!.state === "FAILED",
+    "readiness cleanup committed",
+    // The create's own result: bounded like the bootstrap create.
+    BOOTSTRAP_TIMEOUT_MS,
+  );
+  expect(
+    frames.find((frame) => frame.type === "operation.result" && frame.operationId === "op-1"),
+  ).toMatchObject({
+    state: "unknown_outcome",
+    error: { code: "guest_unavailable", reason: "ssh_identity_incomplete" },
+  });
+  // The check ran after the root growth, as guest root.
+  expect((await readFile(join(dir, "root-execs"), "utf8")).trim()).not.toBe("");
+  expect((await readFile(join(dir, "ssh-execs"), "utf8")).trim().split("\n")).toContain("check");
+  expect(store.operations.get("op-1")).toMatchObject({ errorCode: "ssh_identity_incomplete" });
   expect(store.sandboxes.get("sbx-1")).toMatchObject({ state: "STOPPING", generation: 2 });
   expect([...store.operations.values()].filter((op) => op.kind === "KILL_SANDBOX")).toHaveLength(1);
 });

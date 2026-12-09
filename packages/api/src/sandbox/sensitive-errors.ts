@@ -381,6 +381,8 @@ const OPERATION_ERRORS = {
     "The image grants the guest user root although guestSudo is off; the sandbox did not start.",
   root_disk_not_grown:
     "The guest's root filesystem did not grow to the sandbox's disk; the sandbox did not start.",
+  ssh_identity_incomplete:
+    "The guest's SSH host keys or its sshd were not ready in time; the sandbox did not start.",
   lease_expired: "Sandbox lease expired.",
   lease_exceeds_policy: "Requested lease exceeds the allowed maximum.",
   not_found: "Resource not found.",

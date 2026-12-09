@@ -937,6 +937,35 @@ disk, and nothing in capacity accounting uses it. Images need `python3` (as
 for every create), `growpart` (`cloud-guest-utils`) and the filesystem's grow
 tool; an image registered at exactly its own root size needs none of them.
 
+**SSH identity.** An image built or captured by wssp runs without cloud-init
+(it carries `/etc/cloud/cloud-init.disabled`), so readiness gives each
+sandbox its SSH identity (see
+[templates](../operations/templates.md#capture)). After the root growth, a
+second fixed helper runs as guest root and holds the create until the three
+SSH host key pairs (`ssh_host_{rsa,ecdsa,ed25519}_key` in `/etc/ssh`, what
+`ssh-keygen -A` creates) are complete, private as sshd requires, parse and
+match, and the sshd enabled at boot is active: `ssh.socket`/`sshd.socket`
+when one is linked from `sockets.target.wants` (socket activation starts the
+service on demand, so no service is then required), otherwise
+`ssh.service`/`sshd.service` linked from `multi-user.target.wants`. A masked
+unit, or any unit while `/etc/ssh/sshd_not_to_be_run` exists, is not
+required. The helper finishes what is missing: a pair seen broken (and not
+changed for a few seconds, so another writer can finish) is replaced by a
+pair freshly generated in the guest and validated first, so keys are never
+shared between sandboxes and an original is never removed without its
+replacement; every sshd service running at that moment then reloads once
+(awaited, remembered per service in `/run` across retries); a required unit
+that is down is reset and started. A pair it cannot check (a tool that does
+not answer) is never touched. If the guest is still short when the
+readiness budget (at most 90 s for this step) ends, the create fails with
+`ssh_identity_incomplete` (`guest_unavailable` with that `details.reason`)
+and the VM is destroyed; if the budget ended before anything could be
+checked it is `agent_timeout`. An image without sshd needs nothing.
+Images without that marker (cloud-init enabled, upstream images, revisions
+published before it) are not checked. Like root growth this runs at create
+only (and when the daemon recovers an interrupted create), and it is
+guest-attested hygiene, not a security control.
+
 Roots never shrink: a capture's minimum is the captured sandbox's own disk. To
 keep a captured template small, capture a sandbox created at (or near) its
 revision's minimum; `POST /v1/sandboxes/{id}/capture` (and the dashboard's

@@ -1477,7 +1477,11 @@ root disk: a captured or built image is its source VM's whole root) and a
 disk grows the guest's root filesystem at create; if it cannot (an image
 without `growpart`/`resize2fs`, or an unsupported root layout), the create
 fails with `root_disk_not_grown` (`kind: "unsupported"`) and the VM is
-destroyed. Explicit defaults and omission remain distinct idempotency intents.
+destroyed. On an image built or captured by wssp (cloud-init off), a create
+also waits for the guest's SSH host keys and any sshd enabled at boot; if
+they are not ready within the readiness budget it fails with
+`ssh_identity_incomplete` (`kind: "unavailable"`) and the VM is destroyed.
+Explicit defaults and omission remain distinct idempotency intents.
 
 Discovery includes disk limits/defaults, fixed overhead, and the managed-root
 ceiling. Per-sandbox features require a connected host with the complete capacity

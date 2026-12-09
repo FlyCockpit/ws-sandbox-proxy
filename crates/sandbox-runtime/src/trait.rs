@@ -1680,12 +1680,30 @@ pub trait SandboxRuntime: Send + Sync {
         cancelled: std::sync::Arc<RuntimePermit>,
     ) -> Box<dyn SandboxRuntime>;
     /// Read-only, host-authoritative lifecycle reconciliation. Never starts a VM.
+    /// With a create key this is that create's allocation recovery: a running
+    /// VM is only reported once the create's guest steps passed again.
     fn query_sandbox(
         &self,
         sandbox_id: &str,
         create_key: Option<&str>,
         template_fingerprint: Option<&str>,
     ) -> Result<Option<SandboxLifecycleState>, RuntimeError>;
+
+    /// Whether the instance bound to this create (sandbox id, create key and
+    /// base image) is present (or its network cleanup is still owed), and
+    /// nothing more: no readiness or guest step runs, so destroying a stale
+    /// copy never depends on its guest. A binding conflict keeps
+    /// `IdempotencyConflict`. The default (fake and unsupported runtimes)
+    /// answers through [`Self::query_sandbox`].
+    fn query_bound_presence(
+        &self,
+        sandbox_id: &str,
+        create_key: &str,
+        template_fingerprint: Option<&str>,
+    ) -> Result<bool, RuntimeError> {
+        self.query_sandbox(sandbox_id, Some(create_key), template_fingerprint)
+            .map(|state| state.is_some())
+    }
 
     /// Resolve an operator image ref against bounded host inventory (`incus query --raw`).
     fn resolve_image_ref(&self, image_ref: &str) -> Result<crate::ResolvedHostImage, RuntimeError> {

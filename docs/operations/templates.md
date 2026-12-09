@@ -754,7 +754,11 @@ sandbox into a new revision of its template (or another template you own).
   `ssh.service`/`sshd.service` enabled at boot (a `multi-user.target.wants`
   link) that is not active, because it failed for want of keys, is then
   reset and started; a socket-activated, static or disabled sshd is left as
-  it is.
+  it is. That step is best effort, so readiness then checks it: the create
+  is READY only once the three host key pairs are complete and parse and
+  every sshd unit enabled at boot is active, finishing what the capped step
+  left, else it fails with `ssh_identity_incomplete`
+  (see [SSH identity](../guide/sandboxes.md#root-disk-minimum-and-default)).
   `/etc/machine-id` stays truncated, so systemd generates a new one on each
   sandbox's first boot. Revisions published before this change keep their
   templates and still reboot once on first boot; for them cloud-init stays

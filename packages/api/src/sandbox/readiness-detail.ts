@@ -22,6 +22,8 @@ const READINESS_FAILURE_DETAIL: Record<ReadinessFailureReason, string> = {
     "guestSudo is off but the image grants the guest user root (a sudoers rule, a privileged group or doas)",
   root_disk_not_grown:
     "the guest root partition or filesystem did not grow to the sandbox's disk (no growpart or resize tool, or an unsupported root layout)",
+  ssh_identity_incomplete:
+    "the image runs without cloud-init, and its SSH host keys were not complete or an sshd enabled at boot was not running in time",
 };
 
 const DETAIL_PREFIX = "Sandbox guest readiness failed (";

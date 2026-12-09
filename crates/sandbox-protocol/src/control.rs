@@ -64,6 +64,10 @@ pub enum ReadinessFailureReason {
     /// root partition or filesystem did not grow to it (create-time check;
     /// guest-attested hygiene, not a security control).
     RootDiskNotGrown,
+    /// The image runs without cloud-init, and its SSH host key pairs were not
+    /// complete or an sshd unit enabled at boot was not active before the
+    /// readiness budget ended (create-time check; guest-attested hygiene).
+    SshIdentityIncomplete,
 }
 
 impl ReadinessFailureReason {
@@ -82,6 +86,7 @@ impl ReadinessFailureReason {
             Self::GuestSudoUnavailable => "guest_sudo_unavailable",
             Self::GuestRootGranted => "guest_root_granted",
             Self::RootDiskNotGrown => "root_disk_not_grown",
+            Self::SshIdentityIncomplete => "ssh_identity_incomplete",
         }
     }
 }
@@ -2471,6 +2476,7 @@ mod tests {
         for reason in [
             ReadinessFailureReason::GuestSudoUnavailable,
             ReadinessFailureReason::GuestRootGranted,
+            ReadinessFailureReason::SshIdentityIncomplete,
         ] {
             assert_eq!(
                 serde_json::to_value(reason).unwrap(),

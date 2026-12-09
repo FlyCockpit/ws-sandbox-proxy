@@ -1133,7 +1133,9 @@ fn create_and_cold_reconnect_spawn_counts() {
     runtime
         .create_sandbox_on_storage(&request, &root)
         .expect("create");
-    counts(&log, "create", 137);
+    // 137 + 5 for the SSH readiness step (its own enforcement-verified
+    // section: 4 reads, plus the helper exec).
+    counts(&log, "create", 142);
     runtime
         .stop_sandbox(&crate::StopSandboxRequest {
             template_fingerprint: request.template_digest.clone(),
@@ -1305,4 +1307,321 @@ fn dedup_create_rechecks_pool_marker_after_init_before_start() {
             "{fault}: start must remain unissued"
         );
     }
+}
+
+/// SSH identity (cloud-init-off images): checked once per create, after the
+/// root growth, as guest root; a guest still short of complete host keys or
+/// an active boot-enabled sshd fails the create typed
+/// `ssh_identity_incomplete`; allocation recovery of the create re-runs it;
+/// reconnects and other queries never do.
+#[test]
+fn storage_create_requires_ssh_identity_and_fails_typed_without_it() {
+    use super::ssh_ready::SSH_READY_DEADLINE;
+    use sandbox_protocol::{ReadinessFailureReason as R, SandboxErrorCode};
+    let (runtime, log) = fixture();
+    let statedir = log.parent().unwrap().to_path_buf();
+    let disk_root = root(&runtime, "pool-a");
+    let req = CreateSandboxRequest::for_test("sbx-1", "create");
+    runtime.create_sandbox_on_storage(&req, &disk_root).unwrap();
+    let budget = SSH_READY_DEADLINE.as_secs() - 5;
+    let checks = || fs::read_to_string(statedir.join("ssh-log")).unwrap_or_default();
+    // `check` with the helper budget (bounded by the readiness budget too).
+    let first = checks();
+    assert_eq!(first.lines().count(), 1, "{first}");
+    assert!(first.starts_with("check "), "{first}");
+    let helper_budget: u64 = first.trim().rsplit(' ').next().unwrap().parse().unwrap();
+    assert!((1..=budget).contains(&helper_budget), "{first}");
+    // After the root growth: the shim logs execs in order.
+    let invoked = fs::read_to_string(&log).unwrap();
+    let grow_at = invoked.find("wssp root-grow-helper").unwrap();
+    let ssh_at = invoked.find("wssp ssh-ready-helper").unwrap();
+    assert!(grow_at < ssh_at, "the root helper runs first");
+    runtime
+        .reconnect_sandbox_on_storage(&reconnect(&req), &disk_root)
+        .unwrap();
+    assert_eq!(checks(), first, "reconnect never checks");
+    fs::write(statedir.join("ssh-verdict"), "keys").unwrap();
+    assert!(
+        runtime
+            .query_sandbox("sbx-1", None, Some(&req.template_digest))
+            .is_ok(),
+        "a plain query never checks"
+    );
+    assert_eq!(checks(), first);
+    let recovered = runtime
+        .query_sandbox(
+            "sbx-1",
+            Some(&req.idempotency_key),
+            Some(&req.template_digest),
+        )
+        .unwrap_err();
+    assert_eq!(recovered.code, SandboxErrorCode::GuestUnavailable);
+    assert_eq!(recovered.readiness_reason(), Some(R::SshIdentityIncomplete));
+    assert!(recovered.message.contains("host_keys"), "{recovered}");
+    assert_eq!(checks().lines().count(), 2);
+
+    for (verdict, label) in [
+        ("keys", "host_keys"),
+        ("sshd", "sshd_inactive"),
+        ("error", "check_failed"),
+        ("garbage", "no_record"),
+    ] {
+        let (runtime, log) = fixture();
+        let statedir = log.parent().unwrap().to_path_buf();
+        let root2 = root(&runtime, "pool-a");
+        fs::write(statedir.join("ssh-verdict"), verdict).unwrap();
+        let error = runtime.create_sandbox_on_storage(&req, &root2).unwrap_err();
+        assert_eq!(error.code, SandboxErrorCode::GuestUnavailable, "{verdict}");
+        assert_eq!(
+            error.readiness_reason(),
+            Some(R::SshIdentityIncomplete),
+            "{verdict}"
+        );
+        assert!(error.message.contains(label), "{verdict}: {error}");
+    }
+    // An image without the marker (`skip`) or without sshd (`none`) is ready.
+    for verdict in ["skip", "none"] {
+        let (runtime, log) = fixture();
+        let root3 = root(&runtime, "pool-a");
+        fs::write(log.parent().unwrap().join("ssh-verdict"), verdict).unwrap();
+        runtime.create_sandbox_on_storage(&req, &root3).unwrap();
+    }
+}
+
+/// Budget: the step draws on the shared readiness budget like the root
+/// growth. A helper that reports sshd (or keys) still short when its budget
+/// ends is `ssh_identity_incomplete`; a hang past its own deadline with
+/// budget left too (`no_record`); a readiness budget that runs out before
+/// any record is `agent_timeout`; fences and cancellation keep their codes.
+#[test]
+fn ssh_ready_budget_exhaustion_is_typed() {
+    use super::client::IncusCommandOutput;
+    use super::client::TestRootHelperExecHook;
+    use super::ssh_ready::SSH_READY_DEADLINE;
+    use crate::RuntimeError;
+    use sandbox_protocol::{ReadinessFailureReason as R, SandboxErrorCode};
+    use std::sync::{Arc, Mutex};
+
+    type Outcome = fn(&str) -> Result<IncusCommandOutput, RuntimeError>;
+    let record: Outcome = |nonce| {
+        Ok(IncusCommandOutput {
+            stdout: String::new(),
+            stderr: format!("WSSP_SSH {nonce} sshd\n"),
+            exit_code: 0,
+        })
+    };
+    let late: Outcome = |nonce| {
+        Ok(IncusCommandOutput {
+            stdout: String::new(),
+            stderr: format!("WSSP_SSH {nonce} late\n"),
+            exit_code: 0,
+        })
+    };
+    let timeout: Outcome = |_| Err(RuntimeError::new(SandboxErrorCode::Timeout, "cut"));
+    let cancelled: Outcome = |_| Err(RuntimeError::new(SandboxErrorCode::Cancelled, "cancelled"));
+    for (name, budget, outcome, argv_budget, wait, code, reason, label) in [
+        // The readiness budget (120 s default) outlasts the helper's 90 s:
+        // its own deadline bounds it, the record says sshd never came up.
+        (
+            "own-deadline-record",
+            Duration::from_secs(300),
+            record,
+            "85",
+            SSH_READY_DEADLINE,
+            SandboxErrorCode::GuestUnavailable,
+            Some(R::SshIdentityIncomplete),
+            "sshd_inactive",
+        ),
+        // A short readiness budget bounds it; the helper still reports in time.
+        (
+            "budget-record",
+            Duration::from_secs(10),
+            record,
+            "5",
+            Duration::from_secs(10),
+            SandboxErrorCode::GuestUnavailable,
+            Some(R::SshIdentityIncomplete),
+            "sshd_inactive",
+        ),
+        // Nothing observed before the readiness budget ended (a healthy
+        // guest's tools that never got time): the budget, not the image.
+        (
+            "budget-late",
+            Duration::from_secs(10),
+            late,
+            "5",
+            Duration::from_secs(10),
+            SandboxErrorCode::GuestUnavailable,
+            Some(R::AgentTimeout),
+            "",
+        ),
+        // Nothing observed within its own deadline with budget left.
+        (
+            "own-deadline-late",
+            Duration::from_secs(300),
+            late,
+            "85",
+            SSH_READY_DEADLINE,
+            SandboxErrorCode::GuestUnavailable,
+            Some(R::SshIdentityIncomplete),
+            "no_observation",
+        ),
+        // Hung past its own deadline with budget left: no record.
+        (
+            "own-deadline-hang",
+            Duration::from_secs(300),
+            timeout,
+            "85",
+            SSH_READY_DEADLINE,
+            SandboxErrorCode::GuestUnavailable,
+            Some(R::SshIdentityIncomplete),
+            "no_record",
+        ),
+        // The readiness budget cut the exec before any record.
+        (
+            "budget-hang",
+            Duration::from_secs(10),
+            timeout,
+            "5",
+            Duration::from_secs(10),
+            SandboxErrorCode::GuestUnavailable,
+            Some(R::AgentTimeout),
+            "",
+        ),
+        (
+            "cancelled",
+            Duration::from_secs(300),
+            cancelled,
+            "85",
+            SSH_READY_DEADLINE,
+            SandboxErrorCode::Cancelled,
+            None,
+            "",
+        ),
+    ] {
+        let (mut runtime, _) = fixture();
+        let disk_root = root(&runtime, "pool-a");
+        runtime.client_mut().agent_timeout = budget;
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        runtime.client_mut().readiness_clock = Some(clock.clone());
+        let seen = Arc::new(Mutex::new(None));
+        runtime.client_mut().ssh_ready_exec_hook = Some(TestRootHelperExecHook(Arc::new({
+            let clock = clock.clone();
+            let seen = seen.clone();
+            move |argv, deadline| {
+                *seen.lock().unwrap() = Some((argv[6].clone(), argv[8].clone(), deadline));
+                *clock.lock().unwrap() += deadline;
+                outcome(&argv[7]).map_err(Into::into)
+            }
+        })));
+        let req = CreateSandboxRequest::for_test("sbx-1", "create");
+        let err = runtime
+            .create_sandbox_on_storage(&req, &disk_root)
+            .expect_err(name);
+        assert_eq!(
+            seen.lock().unwrap().as_ref(),
+            Some(&("check".to_owned(), argv_budget.to_owned(), wait)),
+            "{name}"
+        );
+        assert_eq!(err.code, code, "{name}: {err}");
+        assert_eq!(err.readiness_reason(), reason, "{name}: {err}");
+        assert!(err.message.contains(label), "{name}: {err}");
+    }
+}
+
+/// Preparation that uses up the readiness budget never spawns the helper:
+/// `agent_timeout`.
+#[test]
+fn ssh_ready_prep_exhausting_the_budget_is_agent_timeout() {
+    use super::client::{TestRootHelperExecHook, TestRootHelperPrepHook};
+    use sandbox_protocol::{ReadinessFailureReason as R, SandboxErrorCode};
+    use std::sync::{Arc, Mutex};
+    let (mut runtime, _) = fixture();
+    let disk_root = root(&runtime, "pool-a");
+    runtime.client_mut().agent_timeout = Duration::from_secs(155);
+    let clock = Arc::new(Mutex::new(Instant::now()));
+    runtime.client_mut().readiness_clock = Some(clock.clone());
+    runtime.client_mut().ssh_ready_prep_hook = Some(TestRootHelperPrepHook(Arc::new({
+        let clock = clock.clone();
+        move || {
+            *clock.lock().unwrap() += Duration::from_secs(155);
+            Ok(())
+        }
+    })));
+    runtime.client_mut().ssh_ready_exec_hook =
+        Some(TestRootHelperExecHook(Arc::new(|argv, deadline| {
+            panic!("helper must not spawn once budget expired in prep: {argv:?} {deadline:?}")
+        })));
+    let req = CreateSandboxRequest::for_test("sbx-1", "create");
+    let err = runtime
+        .create_sandbox_on_storage(&req, &disk_root)
+        .expect_err("exhausted prep budget must fail");
+    assert_eq!(err.code, SandboxErrorCode::GuestUnavailable, "{err}");
+    assert_eq!(err.readiness_reason(), Some(R::AgentTimeout), "{err}");
+}
+
+/// A build VM's bootstrap readiness (raw upstream image, cloud-init on)
+/// never runs the SSH check, at create or in its allocation recovery.
+#[test]
+fn bootstrap_readiness_never_runs_the_ssh_check() {
+    use crate::ReadinessMode;
+    let (runtime, log) = fixture();
+    let statedir = log.parent().unwrap().to_path_buf();
+    let disk_root = root(&runtime, "pool-a");
+    let mut req = CreateSandboxRequest::for_test("sbx-1", "create");
+    req.readiness = ReadinessMode::BuildBootstrap;
+    fs::write(statedir.join("ssh-verdict"), "keys").unwrap();
+    runtime.create_sandbox_on_storage(&req, &disk_root).unwrap();
+    runtime
+        .query_sandbox(
+            "sbx-1",
+            Some(&req.idempotency_key),
+            Some(&req.template_digest),
+        )
+        .unwrap();
+    assert!(!statedir.join("ssh-log").exists());
+    assert!(statedir.join("root-log").exists(), "the root still grows");
+}
+
+/// A binding observation (`query_bound_presence`, what a stale-copy discard
+/// uses) never runs a guest step: a bound running VM whose guest would fail
+/// every create check is still present (so it can be destroyed), while the
+/// create's allocation recovery (`query_sandbox` with the create key) does
+/// run them and fails. A foreign binding keeps `IdempotencyConflict`.
+#[test]
+fn binding_presence_never_runs_guest_steps() {
+    use sandbox_protocol::SandboxErrorCode;
+    let (runtime, log) = fixture();
+    let statedir = log.parent().unwrap().to_path_buf();
+    let disk_root = root(&runtime, "pool-a");
+    let req = CreateSandboxRequest::for_test("sbx-1", "create");
+    runtime.create_sandbox_on_storage(&req, &disk_root).unwrap();
+    fs::write(statedir.join("ssh-verdict"), "sshd").unwrap();
+    fs::write(statedir.join("root-verdict"), "1 1 1 ext4 0 partition 1").unwrap();
+    let helpers = || fs::read_to_string(&log).unwrap().matches("-helper").count();
+    let before = helpers();
+    assert!(
+        runtime
+            .query_bound_presence("sbx-1", &req.idempotency_key, Some(&req.template_digest))
+            .unwrap()
+    );
+    assert_eq!(helpers(), before, "no guest helper ran");
+    assert!(
+        runtime
+            .query_sandbox(
+                "sbx-1",
+                Some(&req.idempotency_key),
+                Some(&req.template_digest)
+            )
+            .is_err(),
+        "allocation recovery still checks the guest"
+    );
+    let foreign = runtime
+        .query_bound_presence("sbx-1", "another-create", Some(&req.template_digest))
+        .unwrap_err();
+    assert_eq!(
+        foreign.code,
+        SandboxErrorCode::IdempotencyConflict,
+        "{foreign}"
+    );
 }

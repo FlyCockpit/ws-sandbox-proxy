@@ -37819,6 +37819,7 @@
                       "guest_sudo_unavailable",
                       "guest_root_granted",
                       "root_disk_not_grown",
+                      "ssh_identity_incomplete",
                       "guest_operation_failed",
                       "guest_permission_denied",
                       "guest_unavailable",
@@ -37916,7 +37917,8 @@
                   "guest_check",
                   "guest_sudo_unavailable",
                   "guest_root_granted",
-                  "root_disk_not_grown"
+                  "root_disk_not_grown",
+                  "ssh_identity_incomplete"
                 ]
               },
               "captureDetail": {
@@ -44268,6 +44270,7 @@
                           "guest_sudo_unavailable",
                           "guest_root_granted",
                           "root_disk_not_grown",
+                          "ssh_identity_incomplete",
                           "guest_operation_failed",
                           "guest_permission_denied",
                           "guest_unavailable",
@@ -44817,6 +44820,7 @@
                           "guest_sudo_unavailable",
                           "guest_root_granted",
                           "root_disk_not_grown",
+                          "ssh_identity_incomplete",
                           "guest_operation_failed",
                           "guest_permission_denied",
                           "guest_unavailable",

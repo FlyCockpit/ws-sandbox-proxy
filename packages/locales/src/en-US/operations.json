@@ -164,6 +164,7 @@
     "guest_sudo_unavailable": "Root (sudo) was requested, but the grant failed: the image has no usable sudo, or it refused the rule; the sandbox did not start",
     "guest_root_granted": "The image already gives the guest user root (a sudoers rule, membership of the group named sudo, docker or doas) although root was not requested; the sandbox did not start",
     "root_disk_not_grown": "The image's root filesystem could not grow to this sandbox's disk (it lacks growpart or a resize tool, or its root layout is unsupported); the sandbox did not start. Create it at the template's minimum disk, or fix the image",
+    "ssh_identity_incomplete": "The image runs without cloud-init, and its SSH host keys were not complete or an sshd enabled at boot was not running before the start time ran out; the sandbox did not start. Try again, or check the image's sshd",
     "restore_no_allowed_host": "No allowed host had room for the restore",
     "credential.not_attached": "A login this restore names is no longer attached to the sandbox",
     "credential.not_found": "A login attached to this sandbox no longer exists",

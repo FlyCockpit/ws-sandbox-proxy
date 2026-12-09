@@ -1436,6 +1436,18 @@ if mode.startswith("readiness-"):
                 body = " ".join([root_disk, "8589934592", "8588886016", "ext4", "8588886016", "partition", "8300000000"])
             print("WSSP_ROOT " + root_nonce + " " + body, file=sys.stderr, flush=True)
             sys.exit(0)
+        # The ssh-ready-helper (guest root, create only, after the root
+        # growth): ready unless the test plants "ssh-verdict" (the state token).
+        if argv_exec[:5] == ["python3", "-I", "-S", "-B", "-c"] and "wssp ssh-ready-helper" in argv_exec[5]:
+            assert "--user" in args and args[args.index("--user") + 1] == "0", args
+            ssh_mode, ssh_nonce, ssh_budget = argv_exec[6:]
+            assert ssh_mode == "check" and ssh_budget.isdigit(), argv_exec[6:]
+            with open(root / "ssh-execs", "a") as log:
+                log.write(ssh_mode + "\n")
+            planted = root / "ssh-verdict"
+            state = planted.read_text().strip() if planted.exists() else "ok"
+            print("WSSP_SSH " + ssh_nonce + " " + state, file=sys.stderr, flush=True)
+            sys.exit(0)
         if metadata_mkdir(argv_exec):
             sys.exit(0)
         if len(argv_exec) > 3 and argv_exec[3] == "wssp-readiness":
@@ -1540,6 +1552,15 @@ if argv[:5] == ["python3", "-I", "-S", "-B", "-c"] and "wssp root-grow-helper" i
     if body == "ungrown":
         body = " ".join([root_disk, "8589934592", "8588886016", "ext4", "8588886016", "partition", "8300000000"])
     print("WSSP_ROOT " + root_nonce + " " + body, file=sys.stderr, flush=True)
+    sys.exit(0)
+# The ssh-ready-helper (guest root, create only), as in the readiness branch.
+if argv[:5] == ["python3", "-I", "-S", "-B", "-c"] and "wssp ssh-ready-helper" in argv[5]:
+    assert options[3:9] == ["--user", "0", "--group", "0", "--cwd", "/"], options
+    ssh_mode, ssh_nonce, ssh_budget = argv[6:]
+    assert ssh_mode == "check" and ssh_budget.isdigit(), argv[6:]
+    planted = root / "ssh-verdict"
+    state = planted.read_text().strip() if planted.exists() else "ok"
+    print("WSSP_SSH " + ssh_nonce + " " + state, file=sys.stderr, flush=True)
     sys.exit(0)
 # Plan §10: the root retire helper (guest root, cwd /, no guest env). The
 # attempt's scope is modelled by its guest process group (the pid file the

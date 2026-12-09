@@ -271,6 +271,8 @@ export const OPERATION_ERROR_CODES = [
   "guest_root_granted",
   // The create's disk is larger than the image's root and the root did not grow.
   "root_disk_not_grown",
+  // A cloud-init-off image's SSH host keys or boot-enabled sshd were not ready.
+  "ssh_identity_incomplete",
   "guest_operation_failed",
   "guest_permission_denied",
   "guest_unavailable",
