@@ -36,7 +36,11 @@ import {
   requireRelayFence,
   requireRelayWorkload,
 } from "@wssp/api/sandbox/relay-fence";
-import { safeErrorLog } from "@wssp/api/sandbox/sensitive-errors";
+import {
+  SandboxIntegrityError,
+  safeErrorLog,
+  safeErrorLogWithCause,
+} from "@wssp/api/sandbox/sensitive-errors";
 import { markHostQuiescing, settleHostQuiesce } from "@wssp/api/template-builds/quiesce-hold";
 import prisma, { type Prisma } from "@wssp/db";
 import {
@@ -621,6 +625,14 @@ function closeWithProtocolError(
   } catch {
     /* Transport already failed. */
   }
+}
+
+/** Values-free diagnostic for a contained frame persistence error. */
+function logContainedFrameFailure(frameType: string, error: unknown): void {
+  console.error("[sandbox-relay] frame persistence failed", {
+    frameType,
+    ...safeErrorLogWithCause(error),
+  });
 }
 
 /** `SANDBOX_MAX_SOCKETS_PER_HOST` default (packages/env/src/vars/server.ts). */
@@ -2556,8 +2568,10 @@ export class SandboxRelaySessionManager {
           return;
         }
         if (!this.requireCurrentHello(session, socket, now)) return;
-        const written = await recordHostHeartbeat(this.senderOf(session), undefined, now);
-        if (!written || !this.isCurrentRegistered(session, socket)) return;
+        const persisted = await this.containFramePersistence("heartbeat", () =>
+          recordHostHeartbeat(this.senderOf(session), undefined, now),
+        );
+        if (!persisted.ok || !persisted.value || !this.isCurrentRegistered(session, socket)) return;
         session.lastHeartbeatAt = now;
         socket.send(
           JSON.stringify({
@@ -2603,7 +2617,9 @@ export class SandboxRelaySessionManager {
           // identity, never promotes state, and ingress requires the exact
           // dispatched epoch/attempt. Previous-epoch births cannot be adopted;
           // only terminal receipt reconciliation can adopt an older dispatch.
-          await applyProcessStarted({ sender, birth: message });
+          await this.containFramePersistence(message.type, () =>
+            applyProcessStarted({ sender, birth: message }),
+          );
           return;
         }
         case "operation.receipt.pruned": {
@@ -2897,8 +2913,11 @@ export class SandboxRelaySessionManager {
           // Routed by the terminal lane before queueing; never reached.
           return;
         case "heartbeat": {
-          const written = await recordHostHeartbeat(sender, message.policyReconciler, now);
-          if (!written || !this.isCurrentRegistered(session, socket)) return;
+          const persisted = await this.containFramePersistence(message.type, () =>
+            recordHostHeartbeat(sender, message.policyReconciler, now),
+          );
+          if (!persisted.ok || !persisted.value || !this.isCurrentRegistered(session, socket))
+            return;
           session.lastHeartbeatAt = now;
           socket.send(
             encodeServerControlMessage(
@@ -2982,8 +3001,12 @@ export class SandboxRelaySessionManager {
           return;
         case "host.egress-state":
           if (!this.isCurrentRegistered(session, socket)) return;
-          await recordHostEgressState(session, message, () =>
-            this.isCurrentRegistered(session, socket),
+          // Periodic 5 s guard-lease renewal (host_reports.rs); the next tick
+          // carries a strictly higher sequence and heals a single dropped write.
+          await this.containFramePersistence(message.type, () =>
+            recordHostEgressState(session, message, () =>
+              this.isCurrentRegistered(session, socket),
+            ),
           );
           return;
         case "host.admission":
@@ -2995,9 +3018,11 @@ export class SandboxRelaySessionManager {
         case "inventory.update":
           if (message.inventory.hostId !== sender.hostId)
             throw new Error("inventory host mismatch");
-
-          await recordHostInventory(sender, message.inventory.schedulable, message);
-
+          // Periodic 5 s storage health observation (host_reports.rs); the
+          // next tick carries a strictly higher observationSequence.
+          await this.containFramePersistence(message.type, () =>
+            recordHostInventory(sender, message.inventory.schedulable, message),
+          );
           return;
         case "file.chunk.ack": {
           const key = `${message.operationId}:${message.generation}:${message.attempt}`;
@@ -3159,13 +3184,15 @@ export class SandboxRelaySessionManager {
           if (!session.egressRefusedHints) throw new Error("unnegotiated egress hint");
           if (!session.reconciled || !this.isCurrentRegistered(session, socket)) return;
           session.egressHintThrottle ??= new EgressHintThrottle();
-          await handleEgressRefused({
-            hostId: sender.hostId,
-            sandboxId: message.sandboxId,
-            names: message.names,
-            throttle: session.egressHintThrottle,
-            nowMs: Date.now(),
-          });
+          await this.containFramePersistence(message.type, () =>
+            handleEgressRefused({
+              hostId: sender.hostId,
+              sandboxId: message.sandboxId,
+              names: message.names,
+              throttle: session.egressHintThrottle!,
+              nowMs: Date.now(),
+            }),
+          );
           return;
         case "credential.spec.request":
         case "credential.bundle.request":
@@ -3205,15 +3232,20 @@ export class SandboxRelaySessionManager {
         }
         case "operation.progress":
           if (!session.reconciled) throw new Error("progress before reconciliation");
-          await applyOperationProgress({
-            sender,
-            operationId: message.operationId,
-            sandboxId: message.sandboxId,
-            generation: message.generation,
-            attempt: message.attempt,
-            state: message.state,
-            ...(message.progress ? { progress: message.progress } : {}),
-          });
+          // Best-effort telemetry: a persistence failure (e.g. DB CHECK
+          // violation or transient error) logs and drops this update without
+          // tearing down the host relay session for unrelated work.
+          await this.containFramePersistence(message.type, () =>
+            applyOperationProgress({
+              sender,
+              operationId: message.operationId,
+              sandboxId: message.sandboxId,
+              generation: message.generation,
+              attempt: message.attempt,
+              state: message.state,
+              ...(message.progress ? { progress: message.progress } : {}),
+            }),
+          );
           return;
         case "operation.result": {
           if (!session.reconciled) throw new Error("result before reconciliation");
@@ -3228,6 +3260,9 @@ export class SandboxRelaySessionManager {
             error: message.error,
             result: message.result,
           };
+          // Durable terminal settlement stays fail-closed: result-only paths
+          // (transfer settlement, pre-journal refusals) and post-commit
+          // confirmations require reconnect reconciliation rather than silent drop.
           const resultOutcome = await applyOperationResult(resultInput);
           const confirmed = await confirmOperationReceipt({ ...resultInput, ...resultOutcome });
           if (confirmed && this.isCurrentRegistered(session, socket))
@@ -3997,6 +4032,24 @@ export class SandboxRelaySessionManager {
    * kind counts (conservative: a command result fences one observation). */
   private noteLifecycleResult(session: SessionState, sandboxId: string) {
     if (session.reconciled) session.observationFence?.noteResult(sandboxId);
+  }
+
+  /**
+   * Contain a non-integrity persistence failure (e.g. DB CHECK/constraint error
+   * or transient DB failure) to one frame so unrelated work on this host keeps
+   * running. Corrupt-ledger `SandboxIntegrityError` still propagates (C8).
+   */
+  private async containFramePersistence<T>(
+    frameType: string,
+    work: () => Promise<T>,
+  ): Promise<{ ok: true; value: T } | { ok: false }> {
+    try {
+      return { ok: true, value: await work() };
+    } catch (error) {
+      if (error instanceof SandboxIntegrityError) throw error;
+      logContainedFrameFailure(frameType, error);
+      return { ok: false };
+    }
   }
 
   private enqueueSocketWork(

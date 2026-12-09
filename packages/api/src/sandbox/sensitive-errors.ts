@@ -275,6 +275,40 @@ export function safeErrorLog(
 }
 
 /**
+ * Closed values-free diagnostic pair including an optional sanitized inner
+ * `cause` attached by {@link rethrowSensitiveSandboxError}. Rejects arbitrary
+ * tokens and throwing getters so user/SQL values can never enter logs.
+ */
+export function safeErrorLogWithCause(
+  error: unknown,
+  fallbackCode = "unhandled_error",
+): { code: string; errorClass: string; cause?: { code: string; errorClass: string } } {
+  const top = safeErrorLog(error, fallbackCode);
+  let cause: { code: string; errorClass: string } | undefined;
+  try {
+    if (error instanceof ORPCError) {
+      const rawCause: unknown = error.cause;
+      if (rawCause && typeof rawCause === "object") {
+        const rawCode: unknown = "code" in rawCause ? rawCause.code : undefined;
+        const rawClass: unknown = "errorClass" in rawCause ? rawCause.errorClass : undefined;
+        const validClass =
+          typeof rawClass === "string" &&
+          (rawClass === "UnknownError" || ERROR_CLASSES.has(rawClass));
+        const validCode =
+          typeof rawCode === "string" &&
+          (rawCode === "unhandled_error" ||
+            isSdkErrorCode(rawCode) ||
+            /^(?:P\d{4}|\d{5})$/.test(rawCode));
+        if (validClass && validCode) cause = { code: rawCode, errorClass: rawClass };
+      }
+    }
+  } catch {
+    // Throwing getters on cause never turn diagnostics into a raw log.
+  }
+  return cause ? { ...top, cause } : top;
+}
+
+/**
  * A Node system error code (`EACCES`, `ENOENT`, `EROFS`, ...) or null. The
  * code is a fixed errno token, never text, a path or a value; anything else
  * (including a code that merely starts with `E`) is dropped.

@@ -15,6 +15,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ORPCError } from "@orpc/server";
 import { revalidateSandboxHostIdentity } from "@wssp/api/lib/host-token-access";
 import * as sdkAccess from "@wssp/api/lib/sdk-key-access";
+import { SandboxIntegrityError } from "@wssp/api/sandbox/sensitive-errors";
 import { markHostQuiescing, settleHostQuiesce } from "@wssp/api/template-builds/quiesce-hold";
 import { holdAuthorityChange, withAuthorityChange } from "@wssp/db/authority";
 import { parseConnectDataFrame } from "@wssp/sandbox-contracts";
@@ -5137,5 +5138,523 @@ describe("frozen host update channel", () => {
         offer,
       ),
     ).toBe(true);
+  });
+});
+
+describe("frame persistence containment", () => {
+  function seedSecondWorkload(epoch: number) {
+    store.placements.set("placement:sbx-2", {
+      ...structuredClone(store.placements.get("placement:sbx-1")!),
+      id: "placement:sbx-2",
+      sandboxId: "sbx-2",
+      Sandbox: { currentPlacementId: "placement:sbx-2" },
+    });
+    store.sandboxes.set("sbx-2", {
+      ...structuredClone(store.sandboxes.get("sbx-1")!),
+      id: "sbx-2",
+      currentPlacementId: "placement:sbx-2",
+    });
+    store.operations.set("op-2", {
+      ...structuredClone(store.operations.get("op-1")!),
+      id: "op-2",
+      sandboxId: "sbx-2",
+      kind: "RUN_COMMAND",
+      state: "DISPATCHED",
+      idempotencyKey: "key-2",
+      requestBodyHash: "b".repeat(64),
+      dispatchedConnectionEpoch: epoch,
+    });
+  }
+
+  function makeConstraintError(sentinel = "SECRET_CONSTRAINT_VALUE") {
+    return Object.assign(new Error(`violates check constraint (${sentinel})`), { code: "23514" });
+  }
+
+  function interceptTx(hook: (tx: Record<string, unknown>) => void): () => void {
+    const base = db.$transaction.getMockImplementation()!;
+    db.$transaction.mockImplementation(((...args: Parameters<typeof base>) => {
+      const [fn, opts] = args;
+      if (typeof fn !== "function") return base(...args);
+      return base((tx) => {
+        hook(tx as unknown as Record<string, unknown>);
+        return fn(tx);
+      }, opts);
+    }) as typeof db.$transaction);
+    return () => db.$transaction.mockImplementation(base);
+  }
+
+  it("drops a constraint-failing operation.progress, logs values-free, keeps the host session open, and lets unrelated work finish", async () => {
+    const host = await registered();
+    const epoch = store.hosts.get("host-1")!.connectionEpoch;
+    Object.assign(store.operations.get("op-1")!, {
+      kind: "CAPTURE_TEMPLATE",
+      state: "RUNNING",
+      dispatchedConnectionEpoch: epoch,
+    });
+    seedSecondWorkload(epoch);
+
+    const restore = interceptTx((tx) => {
+      const op = tx.sandboxOperation as {
+        updateMany: (args: {
+          where?: { id?: string };
+          data?: { progressPhase?: string };
+        }) => Promise<unknown>;
+      };
+      const orig = op.updateMany.bind(op);
+      op.updateMany = async (args) => {
+        if (args.where?.id === "op-1" && args.data?.progressPhase === "shrinking")
+          throw makeConstraintError("SECRET_PHASE_VALUE");
+        return orig(args);
+      };
+    });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      manager.handleTextFrame(
+        host,
+        JSON.stringify({
+          type: "operation.progress",
+          id: "prog-1",
+          operationId: "op-1",
+          sandboxId: "sbx-1",
+          generation: 1,
+          attempt: 1,
+          state: "running",
+          progress: { phase: "shrinking" },
+        }),
+      );
+      await manager.drain(host);
+
+      // Host relay stays connected; only the failing progress update was dropped.
+      expect(host.closes).toEqual([]);
+      expect(manager.isHostConnected("host-1")).toBe(true);
+      expect(log).toHaveBeenCalledWith("[sandbox-relay] frame persistence failed", {
+        frameType: "operation.progress",
+        code: "INTERNAL_SERVER_ERROR",
+        errorClass: "ORPCError",
+        cause: { code: "23514", errorClass: "Error" },
+      });
+      expect(JSON.stringify(log.mock.calls)).not.toContain("SECRET_PHASE_VALUE");
+
+      // Unrelated work on the same host continues normally.
+      manager.handleTextFrame(
+        host,
+        JSON.stringify({
+          type: "operation.progress",
+          id: "prog-2",
+          operationId: "op-2",
+          sandboxId: "sbx-2",
+          generation: 1,
+          attempt: 1,
+          state: "running",
+        }),
+      );
+      manager.handleTextFrame(
+        host,
+        JSON.stringify({
+          type: "operation.result",
+          id: "res-2",
+          operationId: "op-2",
+          sandboxId: "sbx-2",
+          generation: 1,
+          attempt: 1,
+          state: "cancelled",
+          error: { code: "cancelled", message: "cancelled" },
+        }),
+      );
+      await manager.drain(host);
+
+      expect(host.closes).toEqual([]);
+      expect(store.operations.get("op-2")!.state).toBe("CANCELLED");
+      expect(
+        host.sends
+          .map((s) => JSON.parse(s))
+          .filter((m) => m.type === "receipt.confirmed" && m.operationId === "op-2"),
+      ).toHaveLength(1);
+    } finally {
+      log.mockRestore();
+      restore();
+    }
+  });
+
+  it("still closes the socket on operation.progress before reconciliation or on SandboxIntegrityError", async () => {
+    // 1. Pre-reconciliation protocol violation still closes.
+    const pre = socket();
+    manager.handleTextFrame(pre, helloFrame("host-1"));
+    await manager.drain(pre);
+    manager.handleTextFrame(
+      pre,
+      JSON.stringify({
+        type: "operation.progress",
+        id: "early-prog",
+        operationId: "op-1",
+        sandboxId: "sbx-1",
+        generation: 1,
+        attempt: 1,
+        state: "running",
+      }),
+    );
+    await manager.drain(pre);
+    expect(pre.closes).toEqual([{ code: 1002, reason: "protocol_error" }]);
+
+    // 2. Corrupt-ledger SandboxIntegrityError still closes (C8).
+    const host = await registered();
+    const epoch = store.hosts.get("host-1")!.connectionEpoch;
+    Object.assign(store.operations.get("op-1")!, {
+      kind: "CAPTURE_TEMPLATE",
+      state: "RUNNING",
+      dispatchedConnectionEpoch: epoch,
+    });
+    const restore = interceptTx((tx) => {
+      const op = tx.sandboxOperation as { updateMany: () => Promise<unknown> };
+      op.updateMany = async () => {
+        throw new SandboxIntegrityError("sandbox_allocation_mismatch");
+      };
+    });
+    try {
+      manager.handleTextFrame(
+        host,
+        JSON.stringify({
+          type: "operation.progress",
+          id: "integrity-prog",
+          operationId: "op-1",
+          sandboxId: "sbx-1",
+          generation: 1,
+          attempt: 1,
+          state: "running",
+          progress: { phase: "shrinking" },
+        }),
+      );
+      await manager.drain(host);
+      expect(host.closes).toEqual([{ code: 1002, reason: "protocol_error" }]);
+      expect(manager.isHostConnected("host-1")).toBe(false);
+    } finally {
+      restore();
+    }
+  });
+
+  it("drops non-integrity persistence failures on best-effort and periodic frames while keeping the host open", async () => {
+    const host = await registered();
+    const epoch = store.hosts.get("host-1")!.connectionEpoch;
+    Object.assign(store.operations.get("op-1")!, {
+      kind: "RUN_COMMAND",
+      state: "RUNNING",
+      resultVersion: 1,
+      processId: "proc-1",
+      dispatchedConnectionEpoch: epoch,
+    });
+    const sentBefore = host.sends.length;
+    let hostUpdateHits = 0;
+    let opUpdateHits = 0;
+    const restore = interceptTx((tx) => {
+      const h = tx.sandboxHost as { updateMany: () => Promise<unknown> };
+      h.updateMany = async () => {
+        hostUpdateHits += 1;
+        throw makeConstraintError("SECRET_HOST_FRAME_VALUE");
+      };
+      const op = tx.sandboxOperation as { updateMany: () => Promise<unknown> };
+      op.updateMany = async () => {
+        opUpdateHits += 1;
+        throw makeConstraintError("SECRET_BIRTH_VALUE");
+      };
+    });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      manager.handleTextFrame(host, JSON.stringify({ type: "heartbeat", id: "hb-contained" }));
+      manager.handleTextFrame(
+        host,
+        JSON.stringify({
+          type: "host.egress-state",
+          connectionEpoch: epoch,
+          sequence: 1,
+          allowOpenForOthers: false,
+          allowGuestSudoForOthers: false,
+          guardOk: true,
+          guardInstanceId: "guard-inst-1",
+          guardGeneration: 1,
+        }),
+      );
+      manager.handleTextFrame(
+        host,
+        JSON.stringify({
+          type: "inventory.update",
+          id: "inv-contained",
+          connectionEpoch: epoch,
+          observationSequence: 1,
+          inventory: { hostId: "host-1", schedulable: true, sandboxCount: 1 },
+          storagePools: [
+            {
+              name: "default",
+              marker: "a".repeat(32),
+              health: "healthy",
+              reason: null,
+              totalBytes: null,
+              usedBytes: null,
+              freeBytes: null,
+            },
+          ],
+        }),
+      );
+      manager.handleTextFrame(
+        host,
+        JSON.stringify({
+          type: "process.started",
+          operationId: "op-1",
+          sandboxId: "sbx-1",
+          generation: 1,
+          attempt: 1,
+          processId: "proc-1",
+          pid: 42,
+          startedAt: "2026-12-09T15:00:00.000Z",
+          observedAt: "2026-12-09T15:00:00.000Z",
+          bootId: "00000000-0000-0000-0000-000000000001",
+          startTicks: "123",
+        }),
+      );
+      await manager.drain(host);
+
+      expect(host.closes).toEqual([]);
+      expect(manager.isHostConnected("host-1")).toBe(true);
+      expect(hostUpdateHits).toBe(3);
+      expect(opUpdateHits).toBe(1);
+      const loggedTypes = log.mock.calls.map(
+        (call) => (call[1] as { frameType?: string }).frameType,
+      );
+      expect(loggedTypes).toEqual([
+        "heartbeat",
+        "host.egress-state",
+        "inventory.update",
+        "process.started",
+      ]);
+      const sentAfter = host.sends.slice(sentBefore).map((s) => JSON.parse(s));
+      expect(sentAfter.some((m) => m.type === "heartbeat.pong")).toBe(false);
+      expect(JSON.stringify(log.mock.calls)).not.toContain("SECRET_");
+    } finally {
+      log.mockRestore();
+      restore();
+    }
+  });
+
+  it("rejects arbitrary cause tokens and throwing getters in contained frame diagnostics", async () => {
+    const host = await registered();
+    const epoch = store.hosts.get("host-1")!.connectionEpoch;
+    Object.assign(store.operations.get("op-1")!, {
+      kind: "CAPTURE_TEMPLATE",
+      state: "RUNNING",
+      dispatchedConnectionEpoch: epoch,
+    });
+    const opHandlers = await import("./operation-handlers.js");
+    const sneakyCause = new ORPCError("INTERNAL_SERVER_ERROR", {
+      message: "internal",
+      cause: { code: "SECRET_TOKEN_VALUE", errorClass: "SecretCustomClass" },
+    });
+    const throwingCause = new ORPCError("INTERNAL_SERVER_ERROR", {
+      message: "internal",
+      cause: Object.defineProperty({}, "code", {
+        get() {
+          throw new Error("SECRET_GETTER_VALUE");
+        },
+      }),
+    });
+    const spy = vi
+      .spyOn(opHandlers, "applyOperationProgress")
+      .mockRejectedValueOnce(sneakyCause)
+      .mockRejectedValueOnce(throwingCause);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      for (const id of ["prog-sneaky", "prog-getter"]) {
+        manager.handleTextFrame(
+          host,
+          JSON.stringify({
+            type: "operation.progress",
+            id,
+            operationId: "op-1",
+            sandboxId: "sbx-1",
+            generation: 1,
+            attempt: 1,
+            state: "running",
+            progress: { phase: "shrinking" },
+          }),
+        );
+      }
+      await manager.drain(host);
+
+      expect(host.closes).toEqual([]);
+      expect(log).toHaveBeenCalledTimes(2);
+      for (const call of log.mock.calls) {
+        expect(call).toEqual([
+          "[sandbox-relay] frame persistence failed",
+          {
+            frameType: "operation.progress",
+            code: "INTERNAL_SERVER_ERROR",
+            errorClass: "ORPCError",
+          },
+        ]);
+      }
+      expect(JSON.stringify(log.mock.calls)).not.toContain("SECRET_");
+    } finally {
+      log.mockRestore();
+      spy.mockRestore();
+    }
+  });
+
+  it("keeps durable result, receipt, expiry_status, and host.lease-policy frames fail-closed on persistence failure", async () => {
+    // 1. operation.result persistence failure closes socket without confirming
+    // so result-only paths and post-commit confirmations reconcile on reconnect.
+    {
+      const host = await registered();
+      const epoch = store.hosts.get("host-1")!.connectionEpoch;
+      Object.assign(store.operations.get("op-1")!, {
+        kind: "RUN_COMMAND",
+        state: "RUNNING",
+        idempotencyKey: "key-1",
+        requestBodyHash: "a".repeat(64),
+        dispatchedConnectionEpoch: epoch,
+      });
+      const restore = interceptTx((tx) => {
+        const op = tx.sandboxOperation as { updateMany: () => Promise<unknown> };
+        op.updateMany = async () => {
+          throw makeConstraintError("SECRET_RESULT_VALUE");
+        };
+      });
+      try {
+        manager.handleTextFrame(
+          host,
+          JSON.stringify({
+            type: "operation.result",
+            id: "res-1",
+            operationId: "op-1",
+            sandboxId: "sbx-1",
+            generation: 1,
+            attempt: 1,
+            state: "cancelled",
+            error: { code: "cancelled", message: "cancelled" },
+          }),
+        );
+        await manager.drain(host);
+        expect(host.closes).toEqual([{ code: 1002, reason: "protocol_error" }]);
+        expect(manager.isHostConnected("host-1")).toBe(false);
+        expect(store.operations.get("op-1")!.state).toBe("RUNNING");
+        expect(
+          host.sends
+            .map((s) => JSON.parse(s))
+            .some((m) => m.type === "receipt.confirmed" && m.operationId === "op-1"),
+        ).toBe(false);
+      } finally {
+        restore();
+      }
+    }
+
+    // 2. Reconciliation operation.receipt persistence failure fails closed without
+    // sending receipt.ack so finishHostReconciliation cannot prematurely settle UNKNOWN.
+    {
+      const epoch = store.hosts.get("host-1")!.connectionEpoch;
+      Object.assign(store.operations.get("op-1")!, {
+        kind: "RUN_COMMAND",
+        state: "RUNNING",
+        requestBodyHash: "a".repeat(64),
+        idempotencyKey: "key-1",
+        dispatchedConnectionEpoch: epoch,
+      });
+      const reconnecting = socket();
+      manager.handleTextFrame(reconnecting, helloFrame("host-1"));
+      await manager.drain(reconnecting);
+      const restore = interceptTx((tx) => {
+        const op = tx.sandboxOperation as { updateMany: () => Promise<unknown> };
+        op.updateMany = async () => {
+          throw makeConstraintError();
+        };
+      });
+      try {
+        manager.handleTextFrame(
+          reconnecting,
+          JSON.stringify({
+            type: "operation.receipt",
+            sandboxOwnerId: "user-1",
+            operationId: "op-1",
+            sandboxId: "sbx-1",
+            generation: 1,
+            attempt: 1,
+            bodyHash: "a".repeat(64),
+            idempotencyKey: "key-1",
+            kind: "command.run",
+            state: "cancelled",
+            error: { code: "cancelled", message: "cancelled" },
+            result: null,
+          }),
+        );
+        await manager.drain(reconnecting);
+        expect(reconnecting.closes).toEqual([{ code: 1002, reason: "protocol_error" }]);
+        expect(
+          reconnecting.sends
+            .map((s) => JSON.parse(s))
+            .some((m) => m.type === "receipt.ack" || m.type === "receipt.confirmed"),
+        ).toBe(false);
+      } finally {
+        restore();
+      }
+    }
+
+    // 3. sandbox.expiry_status persistence failure fails closed (avoids 30 s ACK timeout).
+    {
+      const host = await registered();
+      const restore = interceptTx((tx) => {
+        const s = tx.sandbox as { findFirst: () => Promise<unknown> };
+        s.findFirst = async () => {
+          throw makeConstraintError();
+        };
+      });
+      try {
+        manager.handleTextFrame(
+          host,
+          JSON.stringify({
+            type: "sandbox.expiry_status",
+            batch: 1,
+            observation: 1,
+            entries: [
+              {
+                sandboxOwnerId: "user-1",
+                root: null,
+                sandboxId: "sbx-1",
+                state: "absent",
+              },
+            ],
+          }),
+        );
+        await manager.drain(host);
+        expect(host.closes).toEqual([{ code: 1002, reason: "protocol_error" }]);
+        expect(
+          host.sends.map((s) => JSON.parse(s)).some((m) => m.type === "sandbox.expiry_status.ack"),
+        ).toBe(false);
+      } finally {
+        restore();
+      }
+    }
+
+    // 4. host.lease-policy persistence failure fails closed so a lowered ceiling is never lost.
+    {
+      const host = await registered();
+      const epoch = store.hosts.get("host-1")!.connectionEpoch;
+      const restore = interceptTx((tx) => {
+        const h = tx.sandboxHost as { updateMany: () => Promise<unknown> };
+        h.updateMany = async () => {
+          throw makeConstraintError();
+        };
+      });
+      try {
+        manager.handleTextFrame(
+          host,
+          JSON.stringify({
+            type: "host.lease-policy",
+            connectionEpoch: epoch,
+            sequence: 1,
+            maxLeaseMs: 600_000,
+          }),
+        );
+        await manager.drain(host);
+        expect(host.closes).toEqual([{ code: 1002, reason: "protocol_error" }]);
+      } finally {
+        restore();
+      }
+    }
   });
 });

@@ -263,7 +263,8 @@ export const operationProgressV11Schema = z.strictObject({
     .optional(),
 });
 
-const originSchema = z.enum(["fetched", "captured", "replica"]);
+export const IMAGE_ORIGINS = ["fetched", "captured", "replica"] as const;
+const originSchema = z.enum(IMAGE_ORIGINS);
 const failureCodeSchema = z.enum([
   "corrupt",
   "rejected",
@@ -290,7 +291,9 @@ export const IMAGE_FAILURE_CAUSES = [
   "protocol",
 ] as const;
 export type ImageFailureCause = (typeof IMAGE_FAILURE_CAUSES)[number];
-const roleSchema = z.enum(["SOURCE", "DEST"]);
+export const IMAGE_LINK_ROLES = ["SOURCE", "DEST"] as const;
+const roleSchema = z.enum(IMAGE_LINK_ROLES);
+export const IMAGE_TRANSFER_MODES = ["S3", "RELAY"] as const;
 const totalsSchema = z
   .strictObject({ usedBytes: totalBytesSchema, foreignBytes: totalBytesSchema })
   .refine((totals) => totals.foreignBytes <= totals.usedBytes);
@@ -490,7 +493,7 @@ export const serverImageMessageSchema = z.union([
       type: z.literal("image.fetch.grant"),
       requestId: idSchema,
       transferId: idSchema,
-      mode: z.enum(["S3", "RELAY"]),
+      mode: z.enum(IMAGE_TRANSFER_MODES),
       sizeBytes: sizeSchema,
       partSize: z.number().int().min(1),
       expiresAtUnixMs: z.number().int().min(0),
