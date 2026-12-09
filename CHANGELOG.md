@@ -4,28 +4,34 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+## 1.4.0 - 2026-12-09
+
+### Upgrade notes
+
+- **Upgrade the server first.** If your server follows main, wait for the automatic deployment to become healthy. Once the 1.4.0 artifacts are available, upgrade the CLI on each enrolled Linux host using your server’s `/install.sh`, then run `systemctl --user restart wssp-host` as the daemon user. Update `@wssp/sdk` with the server for the new response fields.
+- **The installed egress guard is unchanged from 1.3.1.** If you skipped the 1.3.1 guard reinstall, run `sudo wssp host guard install --daemon-user <user>`. NetBird hosts must keep the [`NB_SKIP_NFTABLES_CHECK=true` systemd drop-in](docs/guide/hosts.md#foreign-rules-in-the-guard-table).
+- **Nested KVM remains off by default.** To allow opted-in sandboxes on a supported host, run `wssp host config set-allow-nested-virt on` at the daemon owner's local terminal. To allow other owners' sandboxes in shared pools, also run `wssp host config set-allow-nested-virt-for-others on`. Exposing KVM lets guest code reach more of the host's hypervisor attack surface. Keep updated daemons on hosts that have recorded nesting decisions because older daemons cannot read those journal entries. [Nested virtualization](docs/guide/hosts.md#nested-virtualization)
+- **Incus upgrade check.** `wssp host status` reports the local Incus server version and warns outside the tested series while sandbox work continues. `wssp host update check-incus <version>` refuses an untested target unless you pass `--allow-untested-incus`. [Tested Incus versions](docs/guide/hosts.md#tested-incus-versions)
+
 ### Added
 
-- `wssp template list --archived` lists only archived templates and supports paging and JSON output.
-- Opted-in sandboxes can use nested KVM on supported hosts. The host owner enables it locally, with a separate opt-in for shared pools, and the sandbox or its template revision requests it. See [nested virtualization](docs/guide/hosts.md#nested-virtualization).
-- Upgrade the server before the daemons. Update `@wssp/sdk` with the server to read the new sandbox and template revision fields.
-- Keep an updated daemon on any host that has recorded a nested-virtualization lease or refusal. Older daemons cannot read those journal entries, and older servers cannot admit a hello carrying the new capability fields.
-- `wssp host status` shows the local Incus server version and warns outside the tested series. `wssp host update check-incus` requires `--allow-untested-incus` to approve an untested upgrade target. The dashboard warning leaves sandbox work running. See [tested Incus versions](docs/guide/hosts.md#tested-incus-versions).
-- Sandbox captures shrink supported ext4 root images with space for growth and verify the new filesystem before publishing. If the host cannot shrink safely, it publishes the scrubbed image at the original size and reports a warning.
-- Set vCPU and RAM defaults for captured template revisions from the dashboard, `wssp sandbox capture --cpu … --memory …`, `/v1`, or the `sandbox_capture` MCP tool. Sandbox launches inherit those defaults unless explicitly sized.
+- Sandboxes can request nested KVM directly or inherit the request from a template revision on a host that allows it.
+- Captures shrink supported ext4 images after checking the filesystem, with space for growth. If shrinking is unsafe, capture publishes the scrubbed image at its original size and reports a warning.
+- Capture can set default vCPU and RAM for the resulting template revision. New sandboxes inherit those settings and can override them.
+- Sandbox commands that take a sandbox ID also accept exact names and report ambiguous matches.
+- `wssp template list --archived` shows retired templates and preserves the filter when paging.
 
 ### Fixed
 
-- Failed launch verification after a confirmed nesting write reports an unknown outcome. Exec requests refused before spawn report that the effect was never issued.
-- macOS CLI CI runs the Rust workspace tests. Linux guard socket tests run on Linux.
-- Device login approvals require an access choice when the CLI omitted one, identify expired and used requests, and bind each approval or denial to the device request shown.
-- Settings use “Sandbox tool sign-ins” for credentials used in sandboxes and “wssp CLI sessions” for keys issued through `wssp login`.
-- The template guide and browser recipe document default-open sandbox egress. The recipe explicitly requests allowlist mode.
-- Archived template slugs become available for reuse after the migration's scheduled cleanup. Existing template and revision IDs stay stable.
-- `wssp login` shows when rate limiting delays a retry and keeps polling through HTTP 429 and 503 responses from proxies, honoring `Retry-After` within the device-code deadline.
-- `wssp sandbox exec` and other CLI commands show the affected fields and reasons when the API rejects invalid input.
-- `wssp sandbox exec` names an oversized argument and its length limit before sending the command. Sandbox commands that take a sandbox ID also accept an exact sandbox name.
-- `wssp template builds start --wait` reports the accepted build ID and resumes polling after transient connection errors.
+- Device login approvals require an explicit access choice when the CLI omitted one, explain expired or used requests, and apply decisions to the request shown. Settings distinguish sandbox tool sign-ins from wssp CLI sessions.
+- Archived template slugs become available for reuse once the scheduled migration cleanup runs. Existing template and revision IDs stay stable.
+- Sandbox lists show pending launches, `sandbox create --json` always supplies the sandbox ID, and host capacity reflects reservations as they change. Guest file uploads are faster, and a capture already in progress reports when to retry.
+- Pre-spawn exec refusals report that no command ran. Launch verification failures after a confirmed nesting change report an unknown outcome.
+- The template guide documents default-open sandbox egress. The browser recipe explicitly requests an allowlist.
+- macOS CI runs the Rust workspace tests, with Linux guard socket tests on Linux.
+- CLI login honors retry delays and resumes polling after rate limits or brief service interruptions.
+- The CLI shows the field and reason when the API rejects invalid input. Sandbox exec catches oversized arguments before sending them and shows the index and limit.
+- `wssp template builds start --wait` prints the accepted build ID and resumes polling after brief connection interruptions.
 
 ## 1.3.1 - 2026-12-08
 
