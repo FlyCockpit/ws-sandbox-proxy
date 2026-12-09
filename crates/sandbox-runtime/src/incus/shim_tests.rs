@@ -4860,12 +4860,10 @@ fn a_check_that_outlives_the_budget_fails_within_the_budget_never_ready() {
         ),
         "{err}"
     );
+    // An earlier step cut by the real budget reports its own reason (C37 R4),
+    // so only require that the failure carries one.
     if err.code == SandboxErrorCode::GuestUnavailable {
-        assert_eq!(
-            err.readiness_reason(),
-            Some(sandbox_protocol::ReadinessFailureReason::AgentTimeout),
-            "{err}"
-        );
+        assert!(err.readiness_reason().is_some(), "{err}");
     }
     assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
     assert!(!log.parent().unwrap().join("network-slept").exists());

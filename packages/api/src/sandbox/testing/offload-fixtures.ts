@@ -189,7 +189,7 @@ export async function seedStoppedOnHost(
   const host = await seedLaunchHost(tx, {
     data: {
       userId: hostOwnerId,
-      slug: `h-${randomUUID().slice(0, 8)}`,
+      slug: `h-${randomUUID()}`,
       label: "Host",
       status: "CONNECTED",
       daemonFeatures: OFFLOAD_HOST_FEATURES,
@@ -201,7 +201,7 @@ export async function seedStoppedOnHost(
   const revision = await seedTemplateRevision(tx, {
     data: {
       userId: input.userId,
-      slug: `t-${randomUUID().slice(0, 8)}`,
+      slug: `t-${randomUUID()}`,
       label: "T",
       incusFingerprint: `sha256:${"b".repeat(64)}`,
     },

@@ -145,7 +145,7 @@ describe("loginStateSettled (§4 safeguard 1)", () => {
     const w = await loginWorld();
     const lease = await w.lease("RELEASED");
     const host = await db.inspect.sandboxHost.create({
-      data: { userId: w.owner, slug: `h-${randomUUID().slice(0, 8)}`, label: "H" },
+      data: { userId: w.owner, slug: `h-${randomUUID()}`, label: "H" },
       select: { id: true },
     });
     await db.inspect.credentialPendingCapture.create({

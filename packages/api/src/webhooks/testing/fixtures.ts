@@ -25,7 +25,7 @@ export async function seedOwner(
 
 async function seedRevision(client: Client, userId: string) {
   const template = await client.sandboxTemplate.create({
-    data: { userId, slug: `base-${randomUUID().slice(0, 8)}`, label: "Base" },
+    data: { userId, slug: `base-${randomUUID()}`, label: "Base" },
   });
   return client.sandboxTemplateRevision.create({
     data: {

@@ -552,7 +552,7 @@ describe("image store maintenance against real PostgreSQL", () => {
     const fingerprints = Array.from({ length: 200 }, () => fp());
     await db.inspect.sandboxImageArtifact.createMany({
       data: fingerprints.map((fingerprint, i) => ({
-        id: `0gc${String(i).padStart(4, "0")}${randomUUID().slice(0, 8)}`,
+        id: `0gc${String(i).padStart(4, "0")}${randomUUID()}`,
         userId: f.ownerId,
         fingerprint,
         architecture: "x86_64",
@@ -562,7 +562,7 @@ describe("image store maintenance against real PostgreSQL", () => {
       })),
     });
     for (const fingerprint of fingerprints) await transfer(f, fingerprint, null);
-    const late = await artifact(f, fp(), `zgc${randomUUID().slice(0, 8)}`);
+    const late = await artifact(f, fp(), `zgc${randomUUID()}`);
     // Pages of 200 from the cursor: the late artifact needs more than one run.
     let runs = 0;
     while ((await stateOf(late.id)) !== "DELETED" && runs < 20) {
@@ -661,7 +661,7 @@ describe("origin-pin GC (peer mode: captured copies of retired revisions)", () =
     const revision = await seedTemplateRevision(db.inspect, {
       data: {
         userId: f.ownerId,
-        slug: `c-${randomUUID().slice(0, 8)}`,
+        slug: `c-${randomUUID()}`,
         label: "C",
         incusFingerprint: fingerprint,
         retiredAt: input.retired ? new Date(Date.now() - 60_000) : null,

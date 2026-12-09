@@ -29,7 +29,7 @@ async function seedLogin(owner: string, mode: "EXCLUSIVE" | "SHAREABLE" = "EXCLU
   const definition = await db.inspect.credentialDefinition.create({
     data: {
       userId: owner,
-      slug: `def-${randomUUID().slice(0, 8)}`,
+      slug: `def-${randomUUID()}`,
       version: 1,
       document: {},
       digest: "a".repeat(64),
@@ -39,7 +39,7 @@ async function seedLogin(owner: string, mode: "EXCLUSIVE" | "SHAREABLE" = "EXCLU
   return db.inspect.credential.create({
     data: {
       userId: owner,
-      name: `login-${randomUUID().slice(0, 8)}`,
+      name: `login-${randomUUID()}`,
       definitionId: definition.id,
       definitionDigest: definition.digest,
       mode,
