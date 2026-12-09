@@ -1,28 +1,16 @@
 //! Real fixed helpers against disposable scratch trees, without Incus.
 
 use crate::credentials::CREDENTIAL_HELPER;
+use crate::scratch::ScratchDir;
 use std::io::Write;
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "wssp-credential-residue-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(path.join("auth")).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn scratch() -> ScratchDir {
+    let dir = ScratchDir::new("wssp-credential-residue");
+    std::fs::create_dir_all(dir.path().join("auth")).unwrap();
+    dir
 }
 
 fn helper(home: &Path, mode: &str, setup: &str) -> serde_json::Value {
@@ -69,9 +57,9 @@ fn helper_control(mode: &str, setup: &str, control: serde_json::Value) -> serde_
 
 #[test]
 fn rename_failure_removes_credential_staging_file() {
-    let dir = Scratch::new();
+    let dir = scratch();
     let report = helper(
-        &dir.0,
+        dir.path(),
         "restore",
         "\
         def race(where, path):\n    \
@@ -82,7 +70,10 @@ fn rename_failure_removes_credential_staging_file() {
         ns['_race_window'] = race",
     );
     assert_eq!(report["ok"], false);
-    assert_eq!(std::fs::read_dir(dir.0.join("auth")).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("auth")).unwrap().count(),
+        0
+    );
 }
 
 fn crash_residue(home: &Path) {
@@ -129,27 +120,31 @@ fn assert_residue_gone(home: &Path) {
 
 #[test]
 fn credential_scrub_removes_crash_staging_without_following_links() {
-    let dir = Scratch::new();
-    crash_residue(&dir.0);
-    assert_eq!(helper(&dir.0, "scrub", "")["verifiedAbsent"], true);
-    assert_residue_gone(&dir.0);
+    let dir = scratch();
+    crash_residue(dir.path());
+    assert_eq!(helper(dir.path(), "scrub", "")["verifiedAbsent"], true);
+    assert_residue_gone(dir.path());
 }
 
 #[test]
 fn credential_restore_preclear_removes_crash_staging() {
-    let dir = Scratch::new();
-    crash_residue(&dir.0);
-    assert_eq!(helper(&dir.0, "restore", "")["ok"], true);
-    assert_residue_gone(&dir.0);
-    assert_eq!(std::fs::read(dir.0.join("auth/token")).unwrap(), b"test");
+    let dir = scratch();
+    crash_residue(dir.path());
+    assert_eq!(helper(dir.path(), "restore", "")["ok"], true);
+    assert_residue_gone(dir.path());
+    assert_eq!(
+        std::fs::read(dir.path().join("auth/token")).unwrap(),
+        b"test"
+    );
 }
 
 #[test]
 fn credential_capture_scrubs_exact_staging_pattern_without_following_links() {
-    let dir = Scratch::new();
-    crash_residue(&dir.0);
+    let dir = scratch();
+    crash_residue(dir.path());
     let targets =
-        crate::credential_scrub_targets(dir.0.to_str().unwrap(), &["auth/token".into()]).unwrap();
+        crate::credential_scrub_targets(dir.path().to_str().unwrap(), &["auth/token".into()])
+            .unwrap();
     let output = Command::new("/usr/bin/python3")
         .args([
             "-I",
@@ -170,40 +165,43 @@ fn credential_capture_scrubs_exact_staging_pattern_without_following_links() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_residue_gone(&dir.0);
+    assert_residue_gone(dir.path());
 }
 
 #[test]
 fn credential_capture_rejects_a_declared_filename_equal_to_the_staging_pattern() {
-    let dir = Scratch::new();
+    let dir = scratch();
     let literal = format!("auth/{}", staging_pattern());
-    std::fs::write(dir.0.join(&literal), "literal").unwrap();
+    std::fs::write(dir.path().join(&literal), "literal").unwrap();
     assert!(
-        crate::credential_scrub_targets(dir.0.to_str().unwrap(), std::slice::from_ref(&literal))
-            .is_err()
+        crate::credential_scrub_targets(
+            dir.path().to_str().unwrap(),
+            std::slice::from_ref(&literal),
+        )
+        .is_err()
     );
-    assert_eq!(std::fs::read(dir.0.join(literal)).unwrap(), b"literal");
+    assert_eq!(std::fs::read(dir.path().join(literal)).unwrap(), b"literal");
 }
 
 #[test]
 fn credential_helper_rejects_staging_names_at_every_depth_before_modifying_files() {
-    let dir = Scratch::new();
+    let dir = scratch();
     for path in [
         "auth/.wssp-cred-0123456789abcdef",
         "auth/nested/.wssp-cred-0123456789abcdef/token",
         "auth/.wssp-cred-other",
     ] {
-        let target = dir.0.join(path);
+        let target = dir.path().join(path);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         std::fs::write(&target, "kept").unwrap();
         for mode in ["scrub", "pack", "restore"] {
             let control = match mode {
-                "scrub" => serde_json::json!({"home": dir.0, "paths": [path]}),
+                "scrub" => serde_json::json!({"home": dir.path(), "paths": [path]}),
                 "pack" => serde_json::json!({
-                    "home": dir.0, "required": [path], "digest": "a".repeat(64), "maxBytes": 1024
+                    "home": dir.path(), "required": [path], "digest": "a".repeat(64), "maxBytes": 1024
                 }),
                 _ => serde_json::json!({
-                    "home": dir.0, "declared": {"required": [path]},
+                    "home": dir.path(), "declared": {"required": [path]},
                     "entries": [{"kind": 1, "path": path, "mode": 384, "len": 4}]
                 }),
             };
@@ -219,13 +217,13 @@ fn credential_helper_rejects_staging_names_at_every_depth_before_modifying_files
     // through pack traversal or restore bundle entries either.
     let path = "auth/.wssp-cred-0123456789abcdef";
     let pack = serde_json::json!({
-        "home": dir.0, "required": ["auth"], "digest": "a".repeat(64), "maxBytes": 1024
+        "home": dir.path(), "required": ["auth"], "digest": "a".repeat(64), "maxBytes": 1024
     });
     assert_eq!(helper_control("pack", "", pack)["ok"], false);
     let restore = serde_json::json!({
-        "home": dir.0, "declared": {"required": ["auth"]},
+        "home": dir.path(), "declared": {"required": ["auth"]},
         "entries": [{"kind": 1, "path": path, "mode": 384, "len": 4}]
     });
     assert_eq!(helper_control("restore", "", restore)["ok"], false);
-    assert_eq!(std::fs::read(dir.0.join(path)).unwrap(), b"kept");
+    assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), b"kept");
 }

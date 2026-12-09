@@ -2,31 +2,14 @@
 //! guest), request validation and FakeRuntime semantics.
 
 use super::*;
+use crate::scratch::ScratchDir;
 use crate::{FakeRuntime, SandboxRuntime};
 use std::io::Write as _;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Self {
-        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "wssp-cred-test-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn scratch() -> ScratchDir {
+    ScratchDir::new("wssp-cred-test")
 }
 
 struct Run {
@@ -126,7 +109,7 @@ fn tool_tree(home: &Path, outside: &Path) {
 
 #[test]
 fn pack_round_trips_through_decode_bundle_and_never_reads_links_or_fifos() {
-    let dir = Scratch::new();
+    let dir = scratch();
     let home = dir.path().join("home");
     let outside = dir.path().join("outside");
     tool_tree(&home, &outside);
@@ -175,7 +158,7 @@ fn pack_round_trips_through_decode_bundle_and_never_reads_links_or_fifos() {
 
 #[test]
 fn pack_fails_closed_on_every_limit_and_missing_paths_are_absent() {
-    let dir = Scratch::new();
+    let dir = scratch();
     let home = dir.path().join("home");
     tool_tree(&home, &dir.path().join("outside"));
     let (_, digest) = definition(4096);
@@ -220,7 +203,7 @@ fn pack_fails_closed_on_every_limit_and_missing_paths_are_absent() {
 
 #[test]
 fn pack_never_follows_a_file_swapped_for_a_link_between_check_and_read() {
-    let dir = Scratch::new();
+    let dir = scratch();
     let home = dir.path().join("home");
     let outside = dir.path().join("outside");
     tool_tree(&home, &outside);
@@ -264,7 +247,7 @@ fn restore_control_for(
 
 #[test]
 fn restore_clears_declared_paths_then_writes_with_masked_modes() {
-    let dir = Scratch::new();
+    let dir = scratch();
     let home = dir.path().join("home");
     std::fs::create_dir_all(home.join(".config/tool")).unwrap();
     std::fs::write(home.join(".config/tool/stale"), "old").unwrap();
@@ -313,7 +296,7 @@ fn restore_clears_declared_paths_then_writes_with_masked_modes() {
 
 #[test]
 fn restore_refuses_a_symlinked_parent_and_a_link_planted_at_the_target() {
-    let dir = Scratch::new();
+    let dir = scratch();
     let home = dir.path().join("home");
     let outside = dir.path().join("outside");
     std::fs::create_dir_all(&home).unwrap();
@@ -357,7 +340,7 @@ fn restore_refuses_a_symlinked_parent_and_a_link_planted_at_the_target() {
 
 #[test]
 fn restore_refuses_entries_outside_the_declared_paths() {
-    let dir = Scratch::new();
+    let dir = scratch();
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
     let (control, payload) = restore_control_for(&home, &[(1, ".bashrc", 0o600, b"x")]);
@@ -368,7 +351,7 @@ fn restore_refuses_entries_outside_the_declared_paths() {
 
 #[test]
 fn scrub_unlinks_links_without_touching_targets_and_verifies_absence() {
-    let dir = Scratch::new();
+    let dir = scratch();
     let home = dir.path().join("home");
     let outside = dir.path().join("outside");
     std::fs::create_dir_all(home.join(".aws/nested")).unwrap();
@@ -426,7 +409,7 @@ fn events(report: &serde_json::Value) -> Vec<String> {
 /// report.
 #[test]
 fn scrub_is_durable_before_it_verifies_and_reports() {
-    let dir = Scratch::new();
+    let dir = scratch();
     let home = dir.path().join("home");
     std::fs::create_dir_all(home.join(".fakecli")).unwrap();
     std::fs::write(home.join(".fakecli/token"), "vault-token").unwrap();
@@ -472,7 +455,7 @@ fn scrub_is_durable_before_it_verifies_and_reports() {
 /// fails closed (never `verifiedAbsent`), so nothing clears the residue.
 #[test]
 fn scrub_fails_closed_when_the_removal_cannot_be_made_durable() {
-    let dir = Scratch::new();
+    let dir = scratch();
     let home = dir.path().join("home");
     std::fs::create_dir_all(home.join(".fakecli")).unwrap();
     std::fs::write(home.join(".fakecli/token"), "vault-token").unwrap();
@@ -489,7 +472,7 @@ fn scrub_fails_closed_when_the_removal_cannot_be_made_durable() {
 /// it writes: a stale file it removes stays removed across a power-off.
 #[test]
 fn restore_makes_its_clearing_scrub_durable_before_writing() {
-    let dir = Scratch::new();
+    let dir = scratch();
     let home = dir.path().join("home");
     std::fs::create_dir_all(home.join(".fakecli")).unwrap();
     std::fs::write(home.join(".fakecli/stale"), "old").unwrap();
@@ -508,7 +491,7 @@ fn restore_makes_its_clearing_scrub_durable_before_writing() {
 
 #[test]
 fn scrub_reports_a_directory_swapped_for_a_link_and_never_follows_it() {
-    let dir = Scratch::new();
+    let dir = scratch();
     let home = dir.path().join("home");
     let outside = dir.path().join("outside");
     std::fs::create_dir_all(home.join(".kube/cache")).unwrap();
@@ -628,7 +611,7 @@ fn signals(cg: &Path) -> Vec<(u64, u64)> {
 
 #[test]
 fn quiesce_terminates_guest_processes_first_and_skips_the_freezer_when_they_exit() {
-    let dir = Scratch::new();
+    let dir = scratch();
     let cg = dir.path().join("cg");
     let out = run(
         &fake_quiesce(&cg, "{900001, 900005}"),
@@ -655,7 +638,7 @@ fn quiesce_terminates_guest_processes_first_and_skips_the_freezer_when_they_exit
 
 #[test]
 fn quiesce_kills_survivors_under_the_freezer_then_thaws_and_returns_held_processes() {
-    let dir = Scratch::new();
+    let dir = scratch();
     let cg = dir.path().join("cg");
     let out = run(
         &fake_quiesce(&cg, "set()"),
@@ -717,7 +700,7 @@ fn quiesce_kills_survivors_under_the_freezer_then_thaws_and_returns_held_process
 
 #[test]
 fn quiesce_without_cgroup_v2_scan_kills_and_reports_no_freezer() {
-    let dir = Scratch::new();
+    let dir = scratch();
     let cg = dir.path().join("cg");
     let setup = format!(
         "{}\nos.unlink(ROOT + '/cgroup.controllers')",

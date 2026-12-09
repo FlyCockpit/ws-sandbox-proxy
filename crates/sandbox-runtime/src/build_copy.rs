@@ -78,23 +78,15 @@ fn helper_argv(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::scratch::ScratchDir;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::Command;
 
     const PYTHON: &str = "/usr/bin/python3";
 
-    fn scratch(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "wssp-build-copy-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(label: &str) -> ScratchDir {
+        ScratchDir::new(&format!("wssp-build-copy-{label}"))
     }
 
     /// Build a tar at `out` from a Python literal list of member specs:
@@ -234,7 +226,7 @@ print(hashlib.sha256(open(out, "rb").read()).hexdigest())
     #[test]
     fn copies_files_and_directory_contents_with_owner_and_mode() {
         let dir = scratch("ok");
-        let context = dir.join("context.tar");
+        let context = dir.path().join("context.tar");
         let sha = make_tar(
             &context,
             r#"[("app", "dir", ""), ("app/main.py", "reg", "print(1)"), ("app/lib", "dir", ""),
@@ -242,7 +234,7 @@ print(hashlib.sha256(open(out, "rb").read()).hexdigest())
                ("app/hard", "lnk", "app/main.py"), ("package.json", "reg", "{}"),
                ("other.json", "reg", "[]")]"#,
         );
-        let dest = dir.join("out");
+        let dest = dir.path().join("out");
         let out = run(
             &context,
             &sha,
@@ -275,7 +267,7 @@ print(hashlib.sha256(open(out, "rb").read()).hexdigest())
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("\"copied\": 5"), "{stdout}");
         // Glob + explicit mode into a directory destination.
-        let json = dir.join("json");
+        let json = dir.path().join("json");
         let out = run(
             &context,
             &sha,
@@ -287,10 +279,10 @@ print(hashlib.sha256(open(out, "rb").read()).hexdigest())
         for name in ["package.json", "other.json"] {
             let meta = std::fs::metadata(json.join(name)).unwrap();
             assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-            assert_eq!((meta.uid(), meta.gid()), ids(&dir));
+            assert_eq!((meta.uid(), meta.gid()), ids(dir.path()));
         }
         // A single file to a file destination.
-        let single = dir.join("single.json");
+        let single = dir.path().join("single.json");
         let out = run(
             &context,
             &sha,
@@ -305,7 +297,6 @@ print(hashlib.sha256(open(out, "rb").read()).hexdigest())
         refused(&out, "several sources");
         let out = run(&context, &sha, single.to_str().unwrap(), None, &["missing"]);
         refused(&out, "source not found");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -368,9 +359,9 @@ print(hashlib.sha256(open(out, "rb").read()).hexdigest())
             ),
         ] {
             let dir = scratch(label);
-            let context = dir.join("context.tar");
+            let context = dir.path().join("context.tar");
             let sha = make_tar(&context, spec);
-            let dest = dir.join("out");
+            let dest = dir.path().join("out");
             let out = run(
                 &context,
                 &sha,
@@ -380,51 +371,49 @@ print(hashlib.sha256(open(out, "rb").read()).hexdigest())
             );
             refused(&out, why);
             assert!(!dest.exists(), "{label}: wrote before validation");
-            std::fs::remove_dir_all(&dir).unwrap();
         }
     }
 
     #[test]
     fn sha_mismatch_and_linked_context_are_refused() {
         let dir = scratch("sha");
-        let context = dir.join("context.tar");
+        let context = dir.path().join("context.tar");
         let sha = make_tar(&context, r#"[("ok", "reg", "1")]"#);
-        let dest = dir.join("out");
+        let dest = dir.path().join("out");
         let dest_arg = format!("{}/", dest.display());
         refused(
             &run(&context, &"0".repeat(64), &dest_arg, None, &["."]),
             "sha256 mismatch",
         );
         // O_NOFOLLOW: a symlink in place of the context is never opened.
-        let link = dir.join("linked.tar");
+        let link = dir.path().join("linked.tar");
         std::os::unix::fs::symlink(&context, &link).unwrap();
         refused(
             &run(&link, &sha, &dest_arg, None, &["."]),
             "context unavailable",
         );
         // A context directory reached through a link is refused too.
-        let real = dir.join("real");
+        let real = dir.path().join("real");
         std::fs::create_dir(&real).unwrap();
         std::fs::copy(&context, real.join("context.tar")).unwrap();
-        let alias = dir.join("alias");
+        let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(&real, &alias).unwrap();
         refused(
             &run(&alias.join("context.tar"), &sha, &dest_arg, None, &["."]),
             "context unavailable",
         );
         assert!(!dest.exists());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn destinations_never_follow_links() {
         let dir = scratch("dest");
-        let context = dir.join("context.tar");
+        let context = dir.path().join("context.tar");
         let sha = make_tar(&context, r#"[("f", "reg", "new")]"#);
-        let outside = dir.join("outside");
+        let outside = dir.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
         // A link in the destination path is refused, not followed.
-        let link_dir = dir.join("linkdir");
+        let link_dir = dir.path().join("linkdir");
         std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
         refused(
             &run(
@@ -439,7 +428,7 @@ print(hashlib.sha256(open(out, "rb").read()).hexdigest())
         // A link at the destination name is replaced, never written through.
         let target = outside.join("victim");
         std::fs::write(&target, "keep").unwrap();
-        let dest = dir.join("d");
+        let dest = dir.path().join("d");
         std::fs::create_dir(&dest).unwrap();
         std::os::unix::fs::symlink(&target, dest.join("f")).unwrap();
         let out = run(
@@ -458,6 +447,5 @@ print(hashlib.sha256(open(out, "rb").read()).hexdigest())
                 .file_type()
                 .is_symlink()
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

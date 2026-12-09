@@ -21,6 +21,10 @@ mod capture;
 #[cfg(test)]
 #[path = "../tests/support/managed_child.rs"]
 mod managed_child;
+/// Shared test-only canonicalized scratch directory (one module for the whole crate).
+#[cfg(test)]
+#[path = "../tests/support/scratch.rs"]
+mod scratch;
 pub use capture::{
     CAPTURE_SCRUB_MANIFEST_JSON, CREDENTIAL_SCRUB_SEPARATOR, CaptureOutcome, CapturePhase,
     CaptureRequest, CaptureShrink, FREEZE_HELPER, SCRUB_HELPER, ScrubManifest, capture_names,

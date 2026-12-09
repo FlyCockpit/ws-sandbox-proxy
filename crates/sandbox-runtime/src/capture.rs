@@ -555,6 +555,7 @@ if __name__ == "__main__":
 mod tests {
     use super::*;
     use crate::managed_child::ManagedChild;
+    use crate::scratch::ScratchDir;
 
     #[test]
     fn reported_symlinks_fit_the_control_budget_after_json_escaping() {
@@ -661,7 +662,7 @@ mod tests {
     /// followed and the credential target survives untouched.
     #[test]
     fn scrub_detects_replacement_between_check_and_act_and_fails() {
-        let dir = Scratch::new();
+        let dir = scratch();
         let home = dir.path().join("home");
         let data = dir.path().join("data");
         std::fs::create_dir_all(home.join(".aws")).unwrap();
@@ -805,7 +806,7 @@ ns.update(CGROUP=ROOT, FREEZE_DEADLINE_S=0.3, network_detached=lambda: True,
     /// holding cgroup, leaves the agent running, and only then scrubs.
     #[test]
     fn freeze_isolates_the_helper_and_freezes_every_other_subtree() {
-        let dir = Scratch::new();
+        let dir = scratch();
         let cg = dir.path().join("cg");
         let secret = dir.path().join("credentials");
         std::fs::write(&secret, "secret").unwrap();
@@ -855,7 +856,7 @@ ns.update(CGROUP=ROOT, FREEZE_DEADLINE_S=0.3, network_detached=lambda: True,
     /// `init.scope`) fails the capture before anything is scrubbed.
     #[test]
     fn freeze_fails_closed_when_a_subtree_never_freezes() {
-        let dir = Scratch::new();
+        let dir = scratch();
         let cg = dir.path().join("cg");
         let secret = dir.path().join("credentials");
         std::fs::write(&secret, "secret").unwrap();
@@ -880,7 +881,7 @@ ns.update(CGROUP=ROOT, FREEZE_DEADLINE_S=0.3, network_detached=lambda: True,
     /// a task left running beside the helper fails the capture.
     #[test]
     fn freeze_final_verification_fails_on_a_task_beside_the_helper() {
-        let dir = Scratch::new();
+        let dir = scratch();
         let cg = dir.path().join("cg");
         let secret = dir.path().join("credentials");
         std::fs::write(&secret, "secret").unwrap();
@@ -912,7 +913,7 @@ ns.update(CGROUP=ROOT, FREEZE_DEADLINE_S=0.3, network_detached=lambda: True,
     #[test]
     fn freeze_never_executes_guest_cloud_init_clean_hooks() {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = Scratch::new();
+        let dir = scratch();
         let cg = dir.path().join("cg");
         let aws = dir.path().join("home/.aws");
         std::fs::create_dir_all(&aws).unwrap();
@@ -968,7 +969,7 @@ ns.update(CGROUP=ROOT, FREEZE_DEADLINE_S=0.3, network_detached=lambda: True,
     /// left non-empty fails the capture.
     #[test]
     fn final_check_fails_on_a_truncated_file_that_is_not_empty() {
-        let dir = Scratch::new();
+        let dir = scratch();
         let machine_id = dir.path().join("machine-id");
         std::fs::write(&machine_id, "0123456789abcdef").unwrap();
         let (code, report) = run_helper(
@@ -992,7 +993,7 @@ ns.update(CGROUP=ROOT, FREEZE_DEADLINE_S=0.3, network_detached=lambda: True,
     #[test]
     fn a_link_to_machine_id_is_unlinked_and_machine_id_stays_present_and_empty() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let dir = Scratch::new();
+        let dir = scratch();
         let etc = dir.path().join("etc");
         let dbus = dir.path().join("var/lib/dbus");
         std::fs::create_dir_all(&etc).unwrap();
@@ -1042,7 +1043,7 @@ ns.update(CGROUP=ROOT, FREEZE_DEADLINE_S=0.3, network_detached=lambda: True,
     /// into its own cgroup, fails the capture before anything is scrubbed.
     #[test]
     fn freeze_fails_closed_without_cgroup_v2_or_isolation() {
-        let dir = Scratch::new();
+        let dir = scratch();
         let secret = dir.path().join("credentials");
         std::fs::write(&secret, "secret").unwrap();
         let empty = dir.path().join("empty");
@@ -1139,7 +1140,7 @@ ns.update(CGROUP=ROOT, FREEZE_DEADLINE_S=0.3, network_detached=lambda: True,
             return;
         }
         use std::io::BufRead as _;
-        let dir = Scratch::new();
+        let dir = scratch();
         let aws = dir.path().join("home/.aws");
         std::fs::create_dir_all(&aws).unwrap();
         let writer = format!(
@@ -1199,33 +1200,14 @@ ns.update(CGROUP=ROOT, FREEZE_DEADLINE_S=0.3, network_detached=lambda: True,
         assert!(!reappeared, "a resumed writer recreated the scrubbed path");
     }
 
-    /// A scratch directory removed on drop (the crate has no tempfile dep).
-    struct Scratch(std::path::PathBuf);
-    impl Scratch {
-        fn new() -> Self {
-            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "wssp-scrub-test-{}-{}",
-                std::process::id(),
-                N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-        fn path(&self) -> &std::path::Path {
-            &self.0
-        }
-    }
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn scratch() -> ScratchDir {
+        ScratchDir::new("wssp-scrub-test")
     }
 
     #[test]
     fn scrub_removes_nested_and_top_level_links_but_preserves_external_targets() {
         use std::os::unix::fs::symlink;
-        let dir = Scratch::new();
+        let dir = scratch();
         let home = dir.path().join("home");
         let arg0 = home.join(".codex/tmp/arg0-linux");
         let installed = home.join(".local/bin/codex");
@@ -1270,7 +1252,7 @@ ns.update(CGROUP=ROOT, FREEZE_DEADLINE_S=0.3, network_detached=lambda: True,
     #[test]
     fn scrub_fails_if_an_explicit_or_glob_parent_is_a_symlink() {
         use std::os::unix::fs::symlink;
-        let dir = Scratch::new();
+        let dir = scratch();
         let data = dir.path().join("data");
         let alias = dir.path().join("alias");
         std::fs::create_dir_all(&data).unwrap();
@@ -1289,7 +1271,7 @@ ns.update(CGROUP=ROOT, FREEZE_DEADLINE_S=0.3, network_detached=lambda: True,
     #[test]
     fn credential_paths_are_scrubbed_without_ever_following_a_link() {
         use std::os::unix::fs::symlink;
-        let dir = Scratch::new();
+        let dir = scratch();
         let home = dir.path().join("home");
         let data = dir.path().join("data");
         std::fs::create_dir_all(home.join(".config/tool/nested")).unwrap();
@@ -1347,7 +1329,7 @@ ns.update(CGROUP=ROOT, FREEZE_DEADLINE_S=0.3, network_detached=lambda: True,
     /// remove → parent fsync → sync → verify absent → report.
     #[test]
     fn credential_paths_are_durable_before_the_final_check() {
-        let dir = Scratch::new();
+        let dir = scratch();
         let home = dir.path().join("home");
         std::fs::create_dir_all(home.join(".fakecli")).unwrap();
         std::fs::write(home.join(".fakecli/token"), "vault-token").unwrap();
@@ -1391,7 +1373,7 @@ ns.update(CGROUP=ROOT, FREEZE_DEADLINE_S=0.3, network_detached=lambda: True,
     /// be removed fails the capture (exit 1, reported), never publishes.
     #[test]
     fn credential_paths_join_the_image_scrub_and_fail_closed() {
-        let dir = Scratch::new();
+        let dir = scratch();
         let home = dir.path().join("home");
         let cache = dir.path().join("cache");
         std::fs::create_dir_all(home.join(".config/tool")).unwrap();
