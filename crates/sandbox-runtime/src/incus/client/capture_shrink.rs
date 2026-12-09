@@ -157,13 +157,10 @@ impl IncusClient {
             .ok_or_else(|| refused("invalid staging path"))?;
         crate::guard::probe::refuse_shared_incus_server(self.guard_probe.as_ref())?;
         let result = self.image_run(
-            &[
-                "export",
-                vm,
-                backup_path,
-                "--instance-only",
-                "--compression=gzip",
-            ],
+            ImageCli::ExportInstance {
+                instance: vm,
+                file: backup_path,
+            },
             IMAGE_IO_TIMEOUT,
         )?;
         if result.exit_code != 0 {

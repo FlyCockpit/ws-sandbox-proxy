@@ -5,6 +5,7 @@
 //! the live sandbox keeps running and keeps its credentials.
 
 use super::*;
+use crate::incus::cli_contract::{CaptureSource, ImageCli};
 use std::io::{BufRead as _, BufReader, Write as _};
 
 #[path = "capture_shrink.rs"]
@@ -22,14 +23,7 @@ const CLEANUP_BACKOFF_START: Duration = Duration::from_millis(5);
 #[cfg(test)]
 const CLEANUP_BACKOFF_MAX: Duration = Duration::from_millis(20);
 
-fn fingerprint_after(output: &str, marker: &str) -> Option<String> {
-    output.lines().find_map(|line| {
-        let (_, tail) = line.split_once(marker)?;
-        let hex = tail.trim().trim_start_matches("sha256:");
-        (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then(|| format!("sha256:{}", hex.to_ascii_lowercase()))
-    })
-}
+use crate::incus::cli_contract::printed_fingerprint;
 
 /// At most this many images in one inventory read; more is an error (the
 /// caller must not act on a partial view).
@@ -184,7 +178,11 @@ impl IncusClient {
     fn capture_boot_id(&self, vm: &str, remaining: Duration) -> Option<String> {
         let out = self
             .image_run(
-                &["exec", vm, "--", "cat", "/proc/sys/kernel/random/boot_id"],
+                ImageCli::GuestExec {
+                    instance: vm,
+                    root: false,
+                    command: &["cat", "/proc/sys/kernel/random/boot_id"],
+                },
                 remaining.min(CAPTURE_PROBE_TIMEOUT),
             )
             .ok()?;
@@ -226,7 +224,11 @@ impl IncusClient {
             if let Some(before) = self.capture_boot_id(vm, remaining) {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let settled = self.image_run(
-                    &["exec", vm, "--", "systemctl", "is-system-running", "--wait"],
+                    ImageCli::GuestExec {
+                        instance: vm,
+                        root: false,
+                        command: &["systemctl", "is-system-running", "--wait"],
+                    },
                     remaining.min(CAPTURE_SETTLE_CALL_TIMEOUT),
                 );
                 match settled {
@@ -250,12 +252,14 @@ impl IncusClient {
         }
     }
 
+    /// The only runner of this module's CLI calls: an [`ImageCli`], never a
+    /// raw argv, so every call is one the live contract covers.
     fn image_run(
         &self,
-        args: &[&str],
+        call: ImageCli<'_>,
         timeout: Duration,
     ) -> Result<IncusCommandOutput, RuntimeError> {
-        self.run_timed(args, false, timeout)
+        self.run_timed(&call.argv(), false, timeout)
     }
 
     /// `incus image import <file>`: no alias, current project. The tarball
@@ -271,9 +275,9 @@ impl IncusClient {
         let file = path.to_str().ok_or_else(|| {
             RuntimeError::new(SandboxErrorCode::ProtocolError, "image path is not UTF-8")
         })?;
-        let out = self.image_run(&["image", "import", file], IMAGE_IO_TIMEOUT)?;
+        let out = self.image_run(ImageCli::ImageImport { file }, IMAGE_IO_TIMEOUT)?;
         require_success(&out, "image import")?;
-        fingerprint_after(&out.stdout, "fingerprint:").ok_or_else(|| {
+        printed_fingerprint(&out.stdout).ok_or_else(|| {
             RuntimeError::new(
                 SandboxErrorCode::ProtocolError,
                 "image import printed no fingerprint",
@@ -302,11 +306,14 @@ impl IncusClient {
         let (meta_file, disk_file) = (utf8(meta)?, utf8(disk)?);
         crate::validate_split_image(meta, disk, crate::SPLIT_VIRTUAL_SIZE_MAX)?;
         let out = self.image_run(
-            &["image", "import", &meta_file, &disk_file],
+            ImageCli::ImageImportSplit {
+                meta: &meta_file,
+                disk: &disk_file,
+            },
             IMAGE_IO_TIMEOUT,
         )?;
         require_success(&out, "image import")?;
-        let imported = fingerprint_after(&out.stdout, "fingerprint:").ok_or_else(|| {
+        let imported = printed_fingerprint(&out.stdout).ok_or_else(|| {
             RuntimeError::new(
                 SandboxErrorCode::ProtocolError,
                 "image import printed no fingerprint",
@@ -329,14 +336,14 @@ impl IncusClient {
         dir: &Path,
     ) -> Result<Vec<std::path::PathBuf>, RuntimeError> {
         let fingerprint = crate::normalize_incus_fingerprint(fingerprint)?;
-        let target = format!(
-            "{}/",
-            dir.to_str().ok_or_else(|| {
-                RuntimeError::new(SandboxErrorCode::ProtocolError, "export path is not UTF-8")
-            })?
-        );
+        let target = dir.to_str().ok_or_else(|| {
+            RuntimeError::new(SandboxErrorCode::ProtocolError, "export path is not UTF-8")
+        })?;
         let out = self.image_run(
-            &["image", "export", &fingerprint[7..], &target],
+            ImageCli::ImageExport {
+                fingerprint_hex: &fingerprint[7..],
+                dir: target,
+            },
             IMAGE_IO_TIMEOUT,
         )?;
         require_success(&out, "image export")?;
@@ -354,7 +361,9 @@ impl IncusClient {
     pub fn image_delete(&self, fingerprint: &str) -> Result<(), RuntimeError> {
         let fingerprint = crate::normalize_incus_fingerprint(fingerprint)?;
         let out = self.image_run(
-            &["image", "delete", &fingerprint[7..]],
+            ImageCli::ImageDelete {
+                fingerprint_hex: &fingerprint[7..],
+            },
             CAPTURE_STEP_TIMEOUT,
         )?;
         require_success(&out, "image delete")
@@ -411,19 +420,9 @@ impl IncusClient {
                 "instance is not stopped",
             ));
         }
-        let out = self.image_run(
-            &[
-                "publish",
-                instance,
-                "--alias",
-                alias,
-                "--compression",
-                "zstd",
-            ],
-            IMAGE_IO_TIMEOUT,
-        )?;
+        let out = self.image_run(ImageCli::PublishAlias { instance, alias }, IMAGE_IO_TIMEOUT)?;
         require_success(&out, "publish")?;
-        let fingerprint = fingerprint_after(&out.stdout, "fingerprint:").ok_or_else(|| {
+        let fingerprint = printed_fingerprint(&out.stdout).ok_or_else(|| {
             RuntimeError::new(
                 SandboxErrorCode::ProtocolError,
                 "publish printed no fingerprint",
@@ -436,10 +435,13 @@ impl IncusClient {
         })
     }
 
-    /// See `SandboxRuntime::delete_orphan_root`: `incus storage volume
-    /// delete <pool> virtual-machine/<instance>` ([unverified]: the volume
-    /// type path of a VM root), only with no instance of that name and only
-    /// for a volume the pool's root census lists.
+    /// See `SandboxRuntime::delete_orphan_root`. Incus deletes a VM root
+    /// volume only together with its instance: the storage API refuses
+    /// `virtual-machine` volumes (Incus 7.7 `cmd/incusd/storage_volumes.go`,
+    /// "cannot be deleted with the storage API"), so there is no CLI call
+    /// that removes an orphan one. Nothing to do when the pool's root census
+    /// lists no volume of that name; a listed one stays (fail closed) and
+    /// needs the operator (docs/guide/hosts.md).
     pub fn delete_orphan_root(
         &self,
         root: &crate::RootDisk,
@@ -455,12 +457,7 @@ impl IncusClient {
         if !census.roots.iter().any(|r| r.instance_name == instance) {
             return Ok(());
         }
-        let volume = format!("virtual-machine/{instance}");
-        let out = self.image_run(
-            &["storage", "volume", "delete", &root.pool.name, &volume],
-            CAPTURE_STEP_TIMEOUT,
-        )?;
-        require_success(&out, "storage volume delete")
+        Err(crate::storage::orphan_root_needs_operator())
     }
 
     fn instance_document(&self, instance: &str) -> Result<serde_json::Value, RuntimeError> {
@@ -597,7 +594,10 @@ impl IncusClient {
         for file in template_files(&self.query_raw(&files_path)?)? {
             // `--`: a template file name may begin with `-`.
             let out = self.image_run(
-                &["config", "template", "delete", "--", vm, &file],
+                ImageCli::TemplateDelete {
+                    instance: vm,
+                    file: &file,
+                },
                 CAPTURE_STEP_TIMEOUT,
             )?;
             require_success(&out, "template delete")?;
@@ -633,10 +633,13 @@ impl IncusClient {
         snapshot: Option<&str>,
     ) -> Result<(), RuntimeError> {
         // VM first, then the snapshot (ZFS clone dependence).
-        let _ = self.image_run(&["delete", vm, "--force"], CAPTURE_STEP_TIMEOUT);
+        let _ = self.image_run(ImageCli::DeleteForce { instance: vm }, CAPTURE_STEP_TIMEOUT);
         if let Some(snapshot) = snapshot {
             let _ = self.image_run(
-                &["snapshot", "delete", sandbox, snapshot],
+                ImageCli::SnapshotDelete {
+                    instance: sandbox,
+                    snapshot,
+                },
                 CAPTURE_STEP_TIMEOUT,
             );
         }
@@ -723,22 +726,28 @@ impl IncusClient {
         snapshot: &str,
     ) -> Result<crate::CaptureOutcome, RuntimeError> {
         let source = if request.stopped {
-            sandbox.to_owned()
+            CaptureSource::StoppedInstance { instance: sandbox }
         } else {
             progress(crate::CapturePhase::Freezing);
             self.with_guest_frozen(sandbox, || {
                 progress(crate::CapturePhase::Snapshotting);
                 let out = self.image_run(
-                    &["snapshot", "create", sandbox, snapshot],
+                    ImageCli::SnapshotCreate {
+                        instance: sandbox,
+                        snapshot,
+                    },
                     CAPTURE_STEP_TIMEOUT,
                 )?;
                 require_success(&out, "snapshot create")
             })?;
-            format!("{sandbox}/{snapshot}")
+            CaptureSource::Snapshot {
+                instance: sandbox,
+                snapshot,
+            }
         };
         progress(crate::CapturePhase::Copying);
         let out = self.image_run(
-            &["copy", &source, vm, "--instance-only", "--no-profiles"],
+            ImageCli::CaptureCopy { source, target: vm },
             IMAGE_IO_TIMEOUT,
         )?;
         require_success(&out, "copy")?;
@@ -753,7 +762,10 @@ impl IncusClient {
                 if device.get("type").and_then(|t| t.as_str()) == Some("nic") {
                     validate_incus_identifier(name, "device")?;
                     let out = self.image_run(
-                        &["config", "device", "remove", vm, name],
+                        ImageCli::DeviceRemove {
+                            instance: vm,
+                            device: name,
+                        },
                         CAPTURE_STEP_TIMEOUT,
                     )?;
                     require_success(&out, "device remove")?;
@@ -762,7 +774,10 @@ impl IncusClient {
         }
         if let Some(config) = instance.get("config").and_then(|c| c.as_object()) {
             for key in config.keys().filter(|k| k.starts_with("user.")) {
-                let _ = self.image_run(&["config", "unset", vm, key], CAPTURE_STEP_TIMEOUT);
+                let _ = self.image_run(
+                    ImageCli::ConfigUnset { instance: vm, key },
+                    CAPTURE_STEP_TIMEOUT,
+                );
             }
         }
         if instance["expanded_config"]
@@ -782,14 +797,21 @@ impl IncusClient {
             .into_iter()
             .chain(nesting)
         {
-            let out = self.image_run(&["config", "set", vm, key, value], CAPTURE_STEP_TIMEOUT)?;
+            let out = self.image_run(
+                ImageCli::ConfigSet {
+                    instance: vm,
+                    key,
+                    value,
+                },
+                CAPTURE_STEP_TIMEOUT,
+            )?;
             require_success(&out, "config set")?;
         }
         self.verify_capture_nesting(vm, false)?;
         // One wssp daemon per Incus server: rechecked at the start itself;
         // the capture may have run for minutes since its entry check.
         crate::guard::probe::refuse_shared_incus_server(self.guard_probe.as_ref())?;
-        let out = self.image_run(&["start", vm], CAPTURE_STEP_TIMEOUT)?;
+        let out = self.image_run(ImageCli::Start { instance: vm }, CAPTURE_STEP_TIMEOUT)?;
         require_success(&out, "start")?;
         self.capture_vm_settle(vm)?;
         progress(crate::CapturePhase::Scrubbing);
@@ -800,11 +822,6 @@ impl IncusClient {
             crate::credential_scrub_targets(&request.guest_home, &request.credential_scrub_paths)?;
         let count = truncate.len().to_string();
         let mut args: Vec<&str> = vec![
-            "exec",
-            vm,
-            "--user",
-            "0",
-            "--",
             "python3",
             "-I",
             "-S",
@@ -820,7 +837,14 @@ impl IncusClient {
             args.push(crate::CREDENTIAL_SCRUB_SEPARATOR);
             args.extend(credentials.iter().map(String::as_str));
         }
-        let out = self.image_run(&args, CAPTURE_STEP_TIMEOUT)?;
+        let out = self.image_run(
+            ImageCli::GuestExec {
+                instance: vm,
+                root: true,
+                command: &args,
+            },
+            CAPTURE_STEP_TIMEOUT,
+        )?;
         if out.exit_code != 0 {
             let error = host_cli_error("scrub", &out);
             // Only the fixed manifest's own paths may be named (never the
@@ -842,7 +866,7 @@ impl IncusClient {
         // so the VM is powered off instead. Nothing else runs in the guest
         // after the verification (round-4 P1): a guest binary run by the
         // unfrozen agent (even `sync`) could undo what it proved.
-        let out = self.image_run(&["stop", vm, "--force"], CAPTURE_STEP_TIMEOUT)?;
+        let out = self.image_run(ImageCli::StopForce { instance: vm }, CAPTURE_STEP_TIMEOUT)?;
         require_success(&out, "stop")?;
         // The capture copy needs the mask only for its scrub boot. The
         // published image's metadata must remain free of launch overrides.
@@ -850,7 +874,10 @@ impl IncusClient {
             if nesting.is_some_and(|(setting, _)| setting == key)
                 || instance["config"].get(key).is_some()
             {
-                let out = self.image_run(&["config", "unset", vm, key], CAPTURE_STEP_TIMEOUT)?;
+                let out = self.image_run(
+                    ImageCli::ConfigUnset { instance: vm, key },
+                    CAPTURE_STEP_TIMEOUT,
+                )?;
                 require_success(&out, "config unset")?;
             }
         }
@@ -889,9 +916,9 @@ impl IncusClient {
         progress(crate::CapturePhase::Publishing);
         // And again before the publish writes the shared image store.
         crate::guard::probe::refuse_shared_incus_server(self.guard_probe.as_ref())?;
-        let out = self.image_run(&["publish", vm, "--compression", "zstd"], IMAGE_IO_TIMEOUT)?;
+        let out = self.image_run(ImageCli::Publish { instance: vm }, IMAGE_IO_TIMEOUT)?;
         require_success(&out, "publish")?;
-        let fingerprint = fingerprint_after(&out.stdout, "fingerprint:").ok_or_else(|| {
+        let fingerprint = printed_fingerprint(&out.stdout).ok_or_else(|| {
             RuntimeError::new(
                 SandboxErrorCode::ProtocolError,
                 "publish printed no fingerprint",
@@ -912,7 +939,7 @@ impl IncusClient {
 #[cfg(test)]
 mod tests {
     use super::{
-        IMAGE_INVENTORY_MAX, fingerprint_after, has_templates, parse_image_inventory,
+        IMAGE_INVENTORY_MAX, has_templates, parse_image_inventory, printed_fingerprint,
         template_files,
     };
 
@@ -1001,20 +1028,14 @@ mod tests {
     fn parses_import_and_publish_fingerprints() {
         let hex = "ab".repeat(32);
         assert_eq!(
-            fingerprint_after(
-                &format!("Image imported with fingerprint: {hex}\n"),
-                "fingerprint:"
-            ),
+            printed_fingerprint(&format!("Image imported with fingerprint: {hex}\n")),
             Some(format!("sha256:{hex}"))
         );
         assert_eq!(
-            fingerprint_after(
-                &format!("Instance published with fingerprint: {hex}"),
-                "fingerprint:"
-            ),
+            printed_fingerprint(&format!("Instance published with fingerprint: {hex}")),
             Some(format!("sha256:{hex}"))
         );
-        assert_eq!(fingerprint_after("Image imported", "fingerprint:"), None);
-        assert_eq!(fingerprint_after("fingerprint: xyz", "fingerprint:"), None);
+        assert_eq!(printed_fingerprint("Image imported"), None);
+        assert_eq!(printed_fingerprint("fingerprint: xyz"), None);
     }
 }

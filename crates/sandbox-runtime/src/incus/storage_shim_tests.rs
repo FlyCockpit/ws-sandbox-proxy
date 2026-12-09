@@ -454,6 +454,40 @@ fn storage_drift_refuses_create_adoption_warm_cold_and_direct_start_before_mutat
     }
 }
 
+/// Incus refuses `storage volume delete` for a `virtual-machine` volume
+/// (Incus 7.7 storage API): a listed orphan root fails closed with a named
+/// error and no CLI call; an absent one is nothing to do.
+#[test]
+fn an_orphan_vm_root_is_refused_for_the_operator_without_a_cli_delete() {
+    let (runtime, log) = fixture();
+    let root = root(&runtime, "pool-a");
+    write_json(
+        &log,
+        "volumes.json",
+        json!([
+            {"type":"virtual-machine","name":"wssp-sbx-orphan","config":{"size":"34359738368"}}
+        ]),
+    );
+    // Only the calls of the discard itself (pool setup stamps its marker).
+    fs::write(&log, "").unwrap();
+    let error = runtime
+        .delete_orphan_root(&root, "wssp-sbx-orphan")
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        sandbox_protocol::SandboxErrorCode::UnsupportedCapability
+    );
+    assert!(error.message.starts_with("orphan_root_needs_operator"));
+    runtime.delete_orphan_root(&root, "wssp-sbx-gone").unwrap();
+    assert!(
+        !fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .any(|line| line.contains("volume delete"))
+    );
+    no_mutation(&log);
+}
+
 #[test]
 fn storage_native_copy_failure_retains_orphan_and_cancelled_reads_never_prove_absence() {
     let (runtime, log) = fixture();

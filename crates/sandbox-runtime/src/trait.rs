@@ -1818,6 +1818,8 @@ pub trait SandboxRuntime: Send + Sync {
     /// volume of `instance_name` on `root.pool` (the copy row's
     /// `storagePoolName + storageMarker`, the census root identity). Refused
     /// while the instance exists; nothing to do when no such volume exists.
+    /// Incus cannot delete a VM root volume without its instance, so the
+    /// Incus runtime refuses a listed one (`orphan_root_needs_operator`).
     /// The caller proves the absence afterwards (`prove_root_absent`).
     fn delete_orphan_root(
         &self,

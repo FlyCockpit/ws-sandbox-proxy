@@ -16,6 +16,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 - Sandboxes created from revisions built or captured from now on boot once instead of twice (about 11 s faster per create): published images carry no Incus templates and have cloud-init turned off, and the create's readiness root helper sets the hostname, the `/etc/hosts` line and missing SSH host keys itself. The capture scrub also trims the root's free blocks before publishing. Existing revisions keep working unchanged.
 - On those images (cloud-init turned off), SSH is now part of READY: a create waits until the three SSH host key pairs are complete and parseable and every sshd unit enabled at boot is active, finishing what the root helper's capped identity step left (missing or broken pairs are regenerated in the guest, a failed sshd is restarted). If that does not happen within the readiness budget, the create fails with `ssh_identity_incomplete` (`guest_unavailable` with that reason) and the VM is destroyed. Images with cloud-init enabled are not checked.
+- Discarding a local sandbox copy whose VM is gone but whose root volume Incus still lists is now refused (`orphan_root`) without running a `storage volume delete`, which Incus always refuses for VM volumes; the copy stays unreleased until an operator repairs the Incus state (`docs/guide/hosts.md`).
 - Archiving a template or retiring a revision now releases every recorded unreferenced managed host copy (`captured`, `fetched`, and `replica`) across all connected hosts (and offline hosts upon reconnect census) with `image.release` (`reason: "released"`), while keeping images that are in use, protected, or shared with another live revision.
 - `wssp logout` names the login, its key, its server and the directory it is saved in before it acts, asks for confirmation at a terminal, and changes nothing without `--yes` when stdin is not a terminal or with `--json`. With nothing logged in it now exits 0 with a message (was exit 7). The docs list where the login lives (`WSSP_USER_DIR`, `WSSP_DATA_DIR`, `XDG_DATA_HOME`); `XDG_CONFIG_HOME` does not move it.
 
@@ -24,6 +25,10 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 - `wssp sandbox create --wait` no longer loses an accepted sandbox when the wait fails: stdout still carries the sandbox (or, if even the operation could not be read, its operation id) and the error says how to inspect, wait again or destroy it. Reads that follow an accepted operation retry a DNS lookup blip.
 - `--json` usage errors carry the whole clap message on their one line (every missing argument, valid values, tips and the usage), with echoed values escaped and shortened; validator messages no longer repeat the value.
 - Hardened three timing-dependent `ssh_stdio` tests (stderr read before EOF, kex refusal wording, a test fake that closed without the WebSocket closing handshake).
+
+### Fixed
+
+- Capturing a running (`READY`) sandbox works again: the capture copied its frozen snapshot with `incus copy <sandbox>/<snapshot> --instance-only`, which Incus refuses for snapshot sources, so every live capture failed with `capture_failed` within a second. Hosts on Incus before 7.3 also passed the x86 nesting mask (`-cpu host,-svm,-vmx`) without `--`, which the CLI parses as a flag. A new live contract (`incus-cli-contract`, see `docs/testing.md`) runs every image and capture CLI form against a real Incus.
 
 ## 1.4.1 - 2026-12-09
 

@@ -136,7 +136,7 @@ impl FakeRuntime {
         root.validate()?;
         crate::validate_managed_instance_name(name)?;
         let _permit = self.cancelled.as_ref().map(|c| c.admit()).transpose()?;
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.observe_pool(&root.pool)?;
         if state
             .sandboxes
@@ -144,12 +144,13 @@ impl FakeRuntime {
         {
             return Err(root_mismatch());
         }
+        // Incus parity: a listed orphan root is never deleted here.
         if state
             .root_disks
             .get(name)
             .is_some_and(|disk| disk.pool == root.pool)
         {
-            state.root_disks.remove(name);
+            return Err(crate::storage::orphan_root_needs_operator());
         }
         Ok(())
     }
@@ -160,6 +161,14 @@ impl FakeRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .root_disks
             .insert(name.to_owned(), root);
+    }
+    /// Tests: the operator's out-of-band repair of an orphan root volume.
+    pub fn remove_orphan_root(&self, name: &str) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .root_disks
+            .remove(name);
     }
     pub(super) fn fake_create_on_storage(
         &self,

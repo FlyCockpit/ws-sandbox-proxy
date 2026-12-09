@@ -1,5 +1,6 @@
 pub(crate) mod acl;
 mod channel;
+pub mod cli_contract;
 pub(crate) mod client;
 mod command_scope;
 #[cfg(test)]

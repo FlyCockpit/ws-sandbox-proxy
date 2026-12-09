@@ -137,6 +137,17 @@ pub(crate) fn storage_error(message: &str) -> RuntimeError {
     RuntimeError::new(SandboxErrorCode::Internal, message)
 }
 
+/// A root volume the pool still lists with no instance. Incus deletes a VM
+/// root only together with its instance (its storage API refuses
+/// `virtual-machine` volumes), so every runtime refuses it the same way and
+/// leaves the repair to the operator; the caller keeps the copy unreleased.
+pub(crate) fn orphan_root_needs_operator() -> RuntimeError {
+    RuntimeError::new(
+        SandboxErrorCode::UnsupportedCapability,
+        "orphan_root_needs_operator: Incus deletes a VM root volume only with its instance",
+    )
+}
+
 pub(crate) fn root_mismatch() -> RuntimeError {
     RuntimeError::new(
         SandboxErrorCode::VmSizeMismatch,

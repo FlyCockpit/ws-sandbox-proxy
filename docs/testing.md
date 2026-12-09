@@ -715,6 +715,51 @@ runtime permit test clock cover optional execution deadlines and finite setup,
 without live VMs or wall-clock waits of 120 seconds. The unfiltered nextest gate
 includes the shim-only `incus_surface_cleanup` integration suite.
 
+## Incus CLI contract (live)
+
+Shim tests pin the argv the runtime sends; they cannot tell whether the real
+`incus` accepts it. Every image-store, template-capture and offload-publish
+CLI call goes through one builder, `sandbox_runtime::cli_contract::ImageCli`
+(`IncusClient::image_run` takes nothing else), and the live contract
+`incus-cli-contract` runs each form against a real Incus:
+
+```sh
+cargo run -p sandbox-runtime --bin incus-cli-contract -- <storage-pool>
+```
+
+It creates its own project `wssp-contract-<run id>` (tagged
+`user.wssp.contract=<run id>`, with its own image store and profiles) and
+works on never-started empty VMs with a 1 GiB root. It never starts a VM.
+Cleanup deletes only inside the project this run created and whose tag reads
+back as its run id, and only Incus's exact `Project not found` counts as
+proof (exit 1 otherwise). It covers both capture copy sources
+(`<instance>/<snapshot>` for READY, the stopped instance for STOPPED, from a
+source that has a profile, a NIC and a snapshot) and checks each copy has no
+snapshot, no profile and its root on the pool. It also covers snapshot
+create/delete, the capture VM's config edits (including the `-cpu …` QEMU
+mask), template delete, the shrink `export`, `publish` with and without an
+alias, and image export/import/delete (unified and split; the split fixture
+needs `tar` and `qemu-img`).
+
+Every `ImageCliForm` is classified by the exhaustive `contract_for` match:
+`Run` forms must each pass against the real Incus or the run fails
+(`coverage: … never passed`); only the guest-dependent forms (`exec`,
+`start`, `stop --force`) are left to the live captures and creates. The form
+list is generated with `ALL` from one macro list, and `ImageCli::form` is
+exhaustive, so a new variant must be mapped to a form. Give a new argv shape
+its own form: mapped to an existing one, the contract would keep running the
+old shape.
+
+Run it after any change to `incus/cli_contract.rs` and after an Incus
+upgrade, on a copy-on-write pool (READY capture) and on a `dir` pool. It needs
+an Incus host, never runs in CI, and is not run by the default suites.
+
+An interrupted run leaves its project. Remove it by hand after checking the
+tag: `incus project get wssp-contract-<id> user.wssp.contract` must print
+`<id>`; then `incus --project wssp-contract-<id> list` / `image list`, delete
+those instances (`delete --force`) and images, and `incus project delete
+wssp-contract-<id>`.
+
 ## FS/process real-guest acceptance (not yet run)
 
 **Not yet run. Requires separate authorization to launch live Incus VMs.**

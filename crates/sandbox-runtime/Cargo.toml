@@ -39,5 +39,9 @@ nix = { workspace = true, features = ["fs"] }
 name = "incus-surface"
 path = "src/bin/incus-surface.rs"
 
+[[bin]]
+name = "incus-cli-contract"
+path = "src/bin/incus-cli-contract.rs"
+
 [lints]
 workspace = true

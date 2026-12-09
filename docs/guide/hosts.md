@@ -2076,6 +2076,15 @@ offload_fetch_mbps = 0    # cap restore downloads (0 = unlimited)
   booting, and the next start has the server discard the local copy and
   restore the stored copy instead. The same happens when the daemon refuses
   a server eviction grant and lets it expire.
+- **Orphan root volumes.** Discarding a local copy whose VM is already gone
+  but whose root volume (`virtual-machine/wssp-sbx-<id>`) is still listed in
+  the pool is refused (the server logs `disk discard refused (orphan_root)`):
+  Incus deletes a VM root only together with its instance, and its storage
+  API refuses to delete a `virtual-machine` volume, so the daemon keeps the
+  copy unreleased rather than guess. A VM volume without its instance is an
+  inconsistent Incus database; check it with `incus storage volume list
+  <pool>` and repair the Incus state by hand. The server retries the discard
+  and releases the copy once the volume is gone.
 - **Relay reconnects during an upload.** An upload survives a relay
   reconnect. Parts already on their way finish, but the daemon reports parts
   only on the connection the upload is bound to. On the new connection it

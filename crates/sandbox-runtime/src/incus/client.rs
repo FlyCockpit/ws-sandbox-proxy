@@ -27,7 +27,7 @@ mod images;
 mod virtualization;
 
 /// Audited x86 fallback for Incus releases before 7.3.
-pub(super) const NESTING_OFF_QEMU: &str = "-cpu host,-svm,-vmx";
+pub const NESTING_OFF_QEMU: &str = "-cpu host,-svm,-vmx";
 
 pub const METADATA_SANDBOX_ID: &str = "user.flycockpit.sandbox_id";
 const METADATA_CREATE_IDEMPOTENCY: &str = "user.flycockpit.create_idempotency_key";

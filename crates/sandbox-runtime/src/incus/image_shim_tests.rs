@@ -185,9 +185,11 @@ CAPCONFIG
     ;;
   config)
     if [ "$2" = set ]; then
+      # Incus parses a value such as `-cpu …` as a flag unless `--` ends them.
+      [ "$3" = -- ] || {{ echo "Error: unknown shorthand flag" >&2; exit 1; }}
       mkdir -p "$d/cap-config"
-      [ -f "$d/ignore-nesting-set" ] && [ "$4" = security.nesting ] && exit 0
-      printf '%s' "$5" > "$d/cap-config/$4"
+      [ -f "$d/ignore-nesting-set" ] && [ "$5" = security.nesting ] && exit 0
+      printf '%s' "$6" > "$d/cap-config/$5"
     elif [ "$2" = template ] && [ "$3" = delete ]; then
       [ "$4" = -- ] || {{ echo "Error: unknown flag" >&2; exit 1; }}
       [ -f "$d/ignore-template-delete" ] && exit 0
@@ -200,7 +202,20 @@ CAPCONFIG
     fi
     ;;
   publish) echo "Instance published with fingerprint: {HEX}" ;;
-  copy) : > "$d/cap-vm" ;;
+  copy)
+    # Incus 7.7 cmd/incus/copy.go refuses this client-side.
+    case "$2" in
+      */*)
+        case " $* " in
+          *" --instance-only "*)
+            echo "Error: --instance-only can't be passed when the source is a snapshot" >&2
+            exit 1
+            ;;
+        esac
+        ;;
+    esac
+    : > "$d/cap-vm"
+    ;;
   delete) rm -f "$d/cap-vm" ;;
   snapshot)
     case "$2" in
@@ -316,7 +331,7 @@ fn nested_capture_is_masked_before_scrub_and_stripped_before_publish() {
         match failure {
             None => {
                 result.unwrap();
-                let mask = shim.position(&format!("config set {CAP} security.nesting false"));
+                let mask = shim.position(&format!("config set -- {CAP} security.nesting false"));
                 let start = shim.position(&format!("start {CAP}"));
                 let strip = shim.position(&format!("config unset {CAP} security.nesting"));
                 let publish = shim.position(&format!("publish {CAP} --compression zstd"));
@@ -350,6 +365,25 @@ fn legacy_nested_capture_accepts_and_strips_the_old_x86_mask() {
     let strip = shim.position(&format!("config unset {CAP} raw.qemu"));
     let publish = shim.position(&format!("publish {CAP} --compression zstd"));
     assert!(strip < publish);
+}
+
+/// An Incus without native VM nesting (< 7.3) gets the x86 QEMU mask; its
+/// value starts with `-`, so it must follow `--` to stay a value.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn pre_native_nesting_capture_sets_the_qemu_mask_as_a_value() {
+    let shim = Shim::new();
+    let client = shim.client();
+    client.record_server_version(&serde_json::json!({"environment": {"server_version": "7.2"}}));
+    client.capture_template(&request(true), &|_| {}).unwrap();
+    let mask = shim.position(&format!(
+        "config set -- {CAP} raw.qemu {}",
+        super::client::NESTING_OFF_QEMU
+    ));
+    let start = shim.position(&format!("start {CAP}"));
+    let strip = shim.position(&format!("config unset {CAP} raw.qemu"));
+    let publish = shim.position(&format!("publish {CAP} --compression zstd"));
+    assert!(mask < start && start < strip && strip < publish);
 }
 
 #[test]
@@ -519,9 +553,7 @@ fn running_capture_freezes_only_around_the_snapshot_then_copies_scrubs_and_publi
     ));
     let snapshot = shim.position(&format!("snapshot create {SANDBOX} {CAP}"));
     let thaw = shim.position("thawed:thaw");
-    let copy = shim.position(&format!(
-        "copy {SANDBOX}/{CAP} {CAP} --instance-only --no-profiles"
-    ));
+    let copy = shim.position(&format!("copy {SANDBOX}/{CAP} {CAP} --no-profiles"));
     assert!(
         freeze < snapshot && snapshot < thaw && thaw < copy,
         "{:#?}",
@@ -530,8 +562,8 @@ fn running_capture_freezes_only_around_the_snapshot_then_copies_scrubs_and_publi
     // The capture VM loses every NIC and wssp metadata, gets a fixed size.
     let nic = shim.position(&format!("config device remove {CAP} eth0"));
     let unset = shim.position(&format!("config unset {CAP} user.flycockpit.sandbox_id"));
-    let cpu = shim.position(&format!("config set {CAP} limits.cpu 1"));
-    let memory = shim.position(&format!("config set {CAP} limits.memory 1024MiB"));
+    let cpu = shim.position(&format!("config set -- {CAP} limits.cpu 1"));
+    let memory = shim.position(&format!("config set -- {CAP} limits.memory 1024MiB"));
     let start = shim.position(&format!("start {CAP}"));
     assert!(copy < nic && nic < start && unset < start && cpu < start && memory < start);
     assert!(

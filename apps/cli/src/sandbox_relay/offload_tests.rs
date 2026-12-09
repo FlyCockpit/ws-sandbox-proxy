@@ -1670,7 +1670,7 @@ fn discard_frame(
 }
 
 #[test]
-fn discard_binds_a_present_copy_and_deletes_an_orphan_root_by_its_pool_identity() {
+fn discard_binds_a_present_copy_and_leaves_an_orphan_root_to_the_operator() {
     use sandbox_runtime::SandboxRuntime as _;
     let dir = tempfile::tempdir().unwrap();
     let binding = crate::sandbox_relay::journal::TransportBindingV11 {
@@ -1716,9 +1716,21 @@ fn discard_binds_a_present_copy_and_deletes_an_orphan_root_by_its_pool_identity(
     );
     assert!(runtime.query_sandbox(SBX, None, None).unwrap().is_none());
 
-    // Absent with an orphan root on that pool: the root volume is deleted.
+    // Absent with an orphan root on that pool: Incus deletes a VM root only
+    // with its instance, so the discard is refused and nothing is released
+    // until the operator removed the volume; then the retry proves absence.
     runtime.seed_orphan_root(INSTANCE, root.clone());
     assert!(runtime.prove_root_absent(&root, INSTANCE).is_err());
+    for _ in 0..2 {
+        assert_eq!(
+            disks
+                .discard(&discard_frame("create-1", &base, &base, &pool))
+                .unwrap_err(),
+            "orphan_root"
+        );
+        assert!(runtime.prove_root_absent(&root, INSTANCE).is_err());
+    }
+    runtime.remove_orphan_root(INSTANCE);
     let proof = disks
         .discard(&discard_frame("create-1", &base, &base, &pool))
         .unwrap();

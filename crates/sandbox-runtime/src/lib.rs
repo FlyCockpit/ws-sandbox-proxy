@@ -152,6 +152,8 @@ pub use r#trait::{
 pub use unsupported::UnsupportedRuntime;
 
 #[cfg(target_os = "linux")]
+pub use incus::cli_contract;
+#[cfg(target_os = "linux")]
 pub use incus::{
     BindingIdentity, BoundInstance, DnsRefreshOutcome, DnsTransport, ExecSupervisor,
     FakeDnsOutcome, FakeDnsRecord, FakeDnsTransport, GUEST_TERMINATE_TIMEOUT, HostInstance,

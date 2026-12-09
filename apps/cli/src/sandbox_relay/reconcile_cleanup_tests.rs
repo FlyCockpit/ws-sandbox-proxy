@@ -205,7 +205,8 @@ fn failed_cleanup_kill_census_requires_independent_network_absence() {
         "a different root size proves nothing"
     );
     runtime.seed_orphan_root(&name, root.clone());
-    runtime.delete_orphan_root(&root, &name).unwrap();
+    assert!(runtime.delete_orphan_root(&root, &name).is_err());
+    runtime.remove_orphan_root(&name);
     assert!(
         !sandbox_runtime::UnsupportedRuntime::new()
             .prove_network_cleanup_complete("sbx")
