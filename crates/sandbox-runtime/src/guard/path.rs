@@ -15,8 +15,10 @@
 //!   `bridge incus` chain/rule that is not positively scoped to a non-sandbox
 //!   interface with filter-only statements;
 //! - foreign rules in `inet incus` sandbox ACL chains, with narrow exceptions
-//!   for detached bridges outside both guard admission gates and for
-//!   off-path verdict rules in unrelated bridges' base chains;
+//!   for incomplete ACL groups on portless canonical sandbox bridges (during
+//!   create/update/teardown races; the bridge itself stays excluded
+//!   fail-closed) and for off-path verdict rules in unrelated bridges' base
+//!   chains;
 //! - XDP or an `ingress`/`clsact` qdisc on a sandbox bridge, a port or an
 //!   uplink (a tc `mirred` or XDP redirect transmits straight to its target
 //!   device, past every netfilter hook, so the guard's table cannot stop it;
@@ -87,7 +89,9 @@ pub struct PathReport {
     pub foreign_incus_chains: Vec<String>,
     /// Verdict-only rules scoped away from sandbox paths.
     pub off_path_incus_chains: Vec<String>,
-    /// ACL teardown remnants for bridges already outside both admission gates.
+    /// Incomplete Incus ACL chains for portless canonical sandbox bridges
+    /// during create/update/teardown races (those bridges stay excluded
+    /// fail-closed).
     pub detached_incus_chains: Vec<String>,
 }
 
@@ -279,31 +283,6 @@ fn positive_ifname<'a>(matched: &'a Value, key: &str) -> Option<&'a str> {
     } else {
         None
     }
-}
-
-/// Admission from the kernel snapshot, including leases from a prior daemon.
-/// An unreadable set cannot prove a bridge excluded.
-fn installed_live_bridges(items: &[Value]) -> Option<BTreeSet<String>> {
-    let mut names = BTreeSet::new();
-    for (kind, body) in items
-        .iter()
-        .filter_map(|item| item.as_object()?.iter().next())
-    {
-        let table = if kind == "set" || kind == "element" {
-            body
-        } else {
-            continue;
-        };
-        if table["family"] != "inet" || table["table"] != TABLE || table["name"] != "live_bridges" {
-            continue;
-        }
-        if let Some(elem) = table.get("elem") {
-            for value in elem.as_array()? {
-                names.insert(super::ruleset::name_of(value)?);
-            }
-        }
-    }
-    Some(names)
 }
 
 /// Bridge name and kind encoded in an `inet incus` filter or ACL chain name
@@ -716,14 +695,15 @@ pub fn check(inputs: &PathInputs<'_>) -> Result<PathReport, String> {
     sensitive.extend(ports.values().flatten().cloned());
     sensitive.extend(inputs.uplinks.iter().cloned());
 
-    let installed = installed_live_bridges(items);
-    let detached = |bridge: &str| {
-        is_canonical_sandbox_bridge(bridge)
-            && !ports.contains_key(bridge)
-            && installed
-                .as_ref()
-                .is_some_and(|names| !names.contains(bridge))
-    };
+    // A canonical `wsn-*` bridge with no enslaved port cannot forward guest
+    // traffic (and any newly enslaved tap is dropped at L2 by `bridge
+    // wssp_guard` until its ifindex is admitted). Incomplete Incus ACL
+    // plumbing on such a bridge during `incus network create`, `PATCH
+    // raw.dnsmasq` (which runs `NetworkClear` + `NetworkSetup` +
+    // `FirewallApplyACLRules`), or `network delete` excludes only that bridge
+    // fail-closed instead of quarantining unrelated live sandboxes.
+    let portless_sandbox_bridge =
+        |bridge: &str| is_canonical_sandbox_bridge(bridge) && !ports.contains_key(bridge);
 
     let mut findings = BTreeSet::new();
     for name in &xdp {
@@ -888,15 +868,6 @@ pub fn check(inputs: &PathInputs<'_>) -> Result<PathReport, String> {
                             {
                                 off_path_incus_chains.insert(format!("inet/incus/{chain}"));
                                 true
-                            } else if detached(bridge)
-                                && body["expr"].as_array().is_some_and(|stmts| {
-                                    statements_in_allowlist(stmts, VERDICT_FILTER_STMTS)
-                                        && incus_rule_scoped_to_bridge(stmts, bridge)
-                                })
-                            {
-                                incomplete_incus_chains.insert(format!("inet/incus/{chain}"));
-                                detached_incus_chains.insert(format!("inet/incus/{chain}"));
-                                true
                             } else {
                                 false
                             }
@@ -913,11 +884,15 @@ pub fn check(inputs: &PathInputs<'_>) -> Result<PathReport, String> {
     }
 
     // Verify required ACL dispatch coverage: flushed or missing dispatch chains/jumps
-    // on any Incus ACL bridge must fail closed.
+    // (or missing terminal drops in `acl.<wsn-*>`) must fail closed. On a portless
+    // canonical sandbox bridge this excludes only that bridge (`missing_incus_acl`)
+    // so create/update/teardown races never quarantine unrelated live sandboxes;
+    // on a bridge with an attached port (or any non-canonical/unrelated bridge) it
+    // quarantines the host.
     let mut incomplete = |chain: &str, bridge: &str| {
         let chain = format!("inet/incus/{chain}");
         incomplete_incus_chains.insert(chain.clone());
-        if detached(bridge) {
+        if portless_sandbox_bridge(bridge) {
             detached_incus_chains.insert(chain);
         } else {
             foreign_incus_chains.insert(chain);

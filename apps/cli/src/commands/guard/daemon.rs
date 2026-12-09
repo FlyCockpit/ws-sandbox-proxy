@@ -1012,7 +1012,7 @@ impl Daemon {
             }
         }
         for chain in &path.detached_incus_chains {
-            tracing::debug!(%chain, "tolerating incomplete Incus ACL for detached bridge");
+            tracing::debug!(%chain, "tolerating incomplete Incus ACL for portless sandbox bridge");
         }
         if !path.foreign_incus_chains.is_empty() {
             return Err(Box::new(Refusal {

@@ -72,6 +72,9 @@ struct Host {
     /// Extra `nft -j list ruleset` items (a host firewall).
     ruleset: Vec<Value>,
     incomplete_acl: Option<&'static str>,
+    /// Omit all default `inet incus` ACL chains/rules for this bridge so
+    /// `ruleset` has full control over its ACL state.
+    omit_base_acl: Option<&'static str>,
     retiring: std::collections::BTreeSet<String>,
 }
 
@@ -187,6 +190,15 @@ impl Ops for FakeOps {
             bail!("`ip -j route` printed malformed JSON");
         }
         let mut ruleset_items = base_incus_acl_items();
+        if let Some(bridge) = host.omit_base_acl {
+            ruleset_items.retain(|entry| {
+                let chain = entry
+                    .pointer("/chain/name")
+                    .or_else(|| entry.pointer("/rule/chain"))
+                    .and_then(Value::as_str);
+                !chain.is_some_and(|name| name.ends_with(&format!(".{bridge}")))
+            });
+        }
         if let Some(bridge) = host.incomplete_acl {
             ruleset_items.retain(|entry| {
                 !entry
@@ -1299,12 +1311,11 @@ fn bridge_retirement_keeps_other_guests_live_even_with_partial_incus_acl_removal
 }
 
 #[test]
-fn partial_incus_acl_removal_quarantines_a_still_admitted_bridge_without_a_tap() {
+fn partial_incus_acl_removal_quarantines_an_admitted_bridge_with_a_tap() {
     let ops = host();
     let mut rig = rig(&ops);
     rig.daemon.resync(true);
     let bridge = LIVE[0];
-    ops.host().links.retain(|link| link.master != Some(bridge));
     ops.host().incomplete_acl = Some(bridge);
     assert_eq!(ops.live(), LIVE);
     rig.daemon.resync(false);
@@ -1317,6 +1328,296 @@ fn partial_incus_acl_removal_quarantines_a_still_admitted_bridge_without_a_tap()
             .contains("foreign_rules_in_incus_table")
     );
     assert!(ops.live().is_empty());
+}
+
+fn incus_acl_group_for(bridge: &str) -> Vec<Value> {
+    let acl = format!("acl.{bridge}");
+    vec![
+        json!({"chain":{"family":"inet","table":"incus","name":acl}}),
+        json!({"chain":{"family":"inet","table":"incus","name":format!("aclin.{bridge}"),"type":"filter","hook":"input","prio":0,"policy":"accept"}}),
+        json!({"chain":{"family":"inet","table":"incus","name":format!("aclout.{bridge}"),"type":"filter","hook":"output","prio":0,"policy":"accept"}}),
+        json!({"chain":{"family":"inet","table":"incus","name":format!("aclfwd.{bridge}"),"type":"filter","hook":"forward","prio":0,"policy":"accept"}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":format!("aclin.{bridge}"),"expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":bridge}},
+            {"jump":{"target":acl}}
+        ]}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":format!("aclout.{bridge}"),"expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":bridge}},
+            {"jump":{"target":acl}}
+        ]}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":format!("aclfwd.{bridge}"),"expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":bridge}},
+            {"jump":{"target":acl}}
+        ]}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":format!("aclfwd.{bridge}"),"expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":bridge}},
+            {"jump":{"target":acl}}
+        ]}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":acl,"expr":[
+            {"match":{"op":"in","left":{"ct":{"key":"state"}},"right":["established","related"]}},
+            {"accept":null}
+        ]}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":acl,"expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":bridge}},
+            {"drop":null}
+        ]}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":acl,"expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":bridge}},
+            {"drop":null}
+        ]}}),
+    ]
+}
+
+#[test]
+fn create_side_incus_acl_rebuild_excludes_portless_bridge_without_quarantining_survivors() {
+    let new_bridge = "wsn-000000000c";
+    let survivors = ["wsn-000000000a", "wsn-000000000b"];
+
+    // Start with only the two surviving sandboxes; `wsn-000000000c` does not exist yet.
+    let ops = host();
+    {
+        let mut h = ops.host();
+        h.links.retain(|l| l.name != new_bridge);
+        h.omit_base_acl = Some(new_bridge);
+    }
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    assert!(status(&rig).ok);
+    assert_eq!(ops.live(), survivors);
+    let full_applies_initial = ops.host().full_applies;
+
+    // Phase 0: `incus network create` creates the portless bridge before `NetworkSetup`.
+    ops.host().links.push(Link {
+        name: new_bridge,
+        ifindex: 30,
+        master: None,
+        kind: "bridge",
+        up: true,
+    });
+    rig.daemon.resync(false);
+    assert!(status(&rig).ok, "{:?}", status(&rig).reasons);
+    assert_eq!(status(&rig).quarantined, None);
+    assert_eq!(ops.live(), survivors);
+    assert!(
+        status(&rig)
+            .reasons
+            .contains(&format!("excluded_bridge:{new_bridge}:missing_incus_acl"))
+    );
+
+    // Phase 1: `NetworkSetup` created empty `acl.<new>` + jump chains, before `FirewallApplyACLRules`.
+    ops.host().ruleset = incus_acl_group_for(new_bridge)
+        .into_iter()
+        .filter(|item| {
+            item.pointer("/rule/chain").and_then(Value::as_str) != Some("acl.wsn-000000000c")
+        })
+        .collect();
+    rig.daemon.resync(false);
+    assert!(status(&rig).ok, "{:?}", status(&rig).reasons);
+    assert_eq!(status(&rig).quarantined, None);
+    assert_eq!(ops.live(), survivors);
+    assert!(
+        status(&rig)
+            .reasons
+            .contains(&format!("excluded_bridge:{new_bridge}:missing_incus_acl"))
+    );
+    assert_eq!(ops.host().full_applies, full_applies_initial);
+
+    // Phase 2: `network create` finishes -> guard admits `new_bridge` into `live_bridges` in-place.
+    let refreshes_before_admit = ops.host().set_refreshes;
+    ops.host().ruleset = incus_acl_group_for(new_bridge);
+    rig.daemon.resync(false);
+    assert!(status(&rig).ok, "{:?}", status(&rig).reasons);
+    assert_eq!(ops.live(), LIVE);
+    assert_eq!(ops.host().set_refreshes, refreshes_before_admit + 1);
+    assert_eq!(ops.host().full_applies, full_applies_initial);
+
+    // Phase 3 (Halo 1 race): `PATCH raw.dnsmasq` triggers `NetworkClear` which deletes
+    // `aclin`, `aclout`, `aclfwd` while `acl.<new>` (with drops) still exists and
+    // `new_bridge` is ALREADY in `live_bridges`. Must exclude ONLY `new_bridge` fail-closed
+    // in-place without quarantining survivors or flushing conntrack.
+    let refreshes_before_exclude = ops.host().set_refreshes;
+    ops.host().ruleset = incus_acl_group_for(new_bridge)
+        .into_iter()
+        .filter(|item| {
+            let chain = item
+                .pointer("/chain/name")
+                .or_else(|| item.pointer("/rule/chain"))
+                .and_then(Value::as_str);
+            chain == Some("acl.wsn-000000000c")
+        })
+        .collect();
+    rig.daemon.resync(false);
+    assert!(status(&rig).ok, "{:?}", status(&rig).reasons);
+    assert_eq!(status(&rig).quarantined, None);
+    assert_eq!(ops.live(), survivors);
+    assert!(ops.link_up(survivors[0]) && ops.link_up(survivors[1]));
+    assert_eq!(
+        ops.host().deletes,
+        0,
+        "unrelated conntrack must not be flushed"
+    );
+    assert_eq!(ops.host().set_refreshes, refreshes_before_exclude + 1);
+    assert_eq!(ops.host().full_applies, full_applies_initial);
+    assert!(
+        status(&rig)
+            .reasons
+            .contains(&format!("excluded_bridge:{new_bridge}:missing_incus_acl"))
+    );
+
+    // Phase 4: Incus finishes rebuilding the ACL -> `new_bridge` is cleanly re-admitted in-place.
+    let refreshes_before_recover = ops.host().set_refreshes;
+    ops.host().ruleset = incus_acl_group_for(new_bridge);
+    rig.daemon.resync(false);
+    assert!(status(&rig).ok, "{:?}", status(&rig).reasons);
+    assert_eq!(status(&rig).quarantined, None);
+    assert_eq!(ops.live(), LIVE);
+    assert_eq!(ops.host().set_refreshes, refreshes_before_recover + 1);
+    assert_eq!(ops.host().full_applies, full_applies_initial);
+    assert_eq!(ops.host().deletes, 0);
+
+    // Phase 5: A truly foreign rule injected into the portless bridge's `aclfwd` still quarantines.
+    ops.host().ruleset.push(json!({
+        "rule": {
+            "family": "inet",
+            "table": "incus",
+            "chain": format!("aclfwd.{new_bridge}"),
+            "expr": [
+                {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":new_bridge}},
+                {"accept":null}
+            ]
+        }
+    }));
+    rig.daemon.resync(false);
+    assert!(!status(&rig).ok);
+    assert_eq!(
+        status(&rig).quarantined.as_deref(),
+        Some("foreign_rules_in_incus_table:inet/incus/aclfwd.wsn-000000000c")
+    );
+    assert!(all_sandbox_links_down(&ops));
+}
+
+#[test]
+fn formerly_active_portless_bridge_excludes_and_blocks_replacement_tap_until_acl_complete() {
+    let ops = host();
+    ops.host().entries = 2;
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    assert!(status(&rig).ok);
+    assert_eq!(ops.live(), LIVE);
+    assert_eq!(
+        ops.host().bridge_gate.as_deref(),
+        Some(&["tapa".to_string(), "tapb".to_string()][..])
+    );
+    let full_applies_initial = ops.host().full_applies;
+    let refreshes_before_exclude = ops.host().set_refreshes;
+
+    // 1. Previously admitted `tapa` vanishes without retirement while `wsn-000000000a`
+    // has partial ACL chains (only `acl.wsn-000000000a`, missing `aclfwd`/`aclin`/`aclout`).
+    let bridge = LIVE[0];
+    {
+        let mut h = ops.host();
+        h.links.retain(|l| l.master != Some(bridge));
+        h.omit_base_acl = Some(bridge);
+        h.ruleset = incus_acl_group_for(bridge)
+            .into_iter()
+            .filter(|item| {
+                let chain = item
+                    .pointer("/chain/name")
+                    .or_else(|| item.pointer("/rule/chain"))
+                    .and_then(Value::as_str);
+                chain == Some("acl.wsn-000000000a")
+            })
+            .collect();
+    }
+    rig.daemon.resync(false);
+    assert!(status(&rig).ok, "{:?}", status(&rig).reasons);
+    assert_eq!(ops.live(), LIVE[1..]);
+    assert_eq!(
+        ops.host().bridge_gate.as_deref(),
+        Some(&["tapb".to_string()][..]),
+        "old admitted tap must be removed from bridge gate"
+    );
+    assert_eq!(ops.host().deletes, 0, "survivor conntrack preserved");
+    assert_eq!(ops.host().set_refreshes, refreshes_before_exclude + 1);
+    assert_eq!(ops.host().full_applies, full_applies_initial);
+
+    // 2. A replacement tap arrives while the bridge's ACL group is completely absent:
+    // bridge stays excluded, replacement tap gets drop-all netdev and is NOT admitted to bridge gate.
+    {
+        let mut h = ops.host();
+        h.ruleset.clear();
+        h.links.push(Link {
+            name: "tapa2",
+            ifindex: 19,
+            master: Some(bridge),
+            kind: "tun",
+            up: true,
+        });
+    }
+    rig.daemon.resync(false);
+    assert!(status(&rig).ok, "{:?}", status(&rig).reasons);
+    assert_eq!(ops.live(), LIVE[1..]);
+    assert_eq!(
+        ops.host().bridge_gate.as_deref(),
+        Some(&["tapb".to_string()][..]),
+        "replacement tap must not be admitted while ACL is absent"
+    );
+    let tapa2_port = ops
+        .host()
+        .netdev
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|p| p.port == "tapa2")
+        .cloned()
+        .expect("replacement tap has drop-all netdev entry");
+    assert_eq!(tapa2_port.allow, None);
+
+    // 3. A partial ACL while the replacement tap IS attached quarantines fail-closed.
+    ops.host().ruleset = incus_acl_group_for(bridge)
+        .into_iter()
+        .filter(|item| {
+            let chain = item
+                .pointer("/chain/name")
+                .or_else(|| item.pointer("/rule/chain"))
+                .and_then(Value::as_str);
+            chain == Some("acl.wsn-000000000a")
+        })
+        .collect();
+    rig.daemon.resync(false);
+    assert!(!status(&rig).ok);
+    assert_eq!(
+        status(&rig).quarantined.as_deref(),
+        Some(
+            "foreign_rules_in_incus_table:inet/incus/aclfwd.wsn-000000000a,inet/incus/aclin.wsn-000000000a,inet/incus/aclout.wsn-000000000a"
+        )
+    );
+    assert!(ops.live().is_empty());
+    assert_eq!(ops.host().bridge_gate.as_deref(), Some(&[][..]));
+
+    // 4. Once complete ACL recovers, bridge and replacement tap are cleanly admitted.
+    {
+        let mut h = ops.host();
+        h.omit_base_acl = None;
+        h.ruleset.clear();
+    }
+    rig.daemon.resync(false);
+    assert!(status(&rig).ok, "{:?}", status(&rig).reasons);
+    assert_eq!(ops.live(), LIVE);
+    assert_eq!(
+        ops.host().bridge_gate.as_deref(),
+        Some(&["tapa2".to_string(), "tapb".to_string()][..])
+    );
+    let admitted_tapa2 = ops
+        .host()
+        .netdev
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|p| p.port == "tapa2")
+        .cloned()
+        .unwrap();
+    assert!(admitted_tapa2.allow.is_some());
 }
 
 #[test]

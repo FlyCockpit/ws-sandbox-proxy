@@ -1004,3 +1004,288 @@ fn incus_and_guard_tables_and_non_filter_hooks_are_never_host_firewalls() {
         report.host_firewall
     );
 }
+
+#[test]
+fn create_and_dnsmasq_update_acl_race_excludes_portless_bridge_without_quarantine() {
+    // Reproduces the exact Incus `network create` + `PATCH raw.dnsmasq`
+    // (`bridge.Update` -> `NetworkClear` + `NetworkSetup` + `FirewallApplyACLRules`)
+    // sequence observed on Halo 1. `wsn-0000000000` is an unrelated live
+    // sandbox (with `tap00000001`); `wsn-0000000001` is a brand-new portless
+    // sandbox bridge.
+    let new_bridge = "wsn-0000000001";
+    let survivor = "wsn-0000000000";
+    let base_without_new_acl = || {
+        let mut ruleset = sample_host_ruleset();
+        ruleset["nftables"].as_array_mut().unwrap().retain(|item| {
+            let chain_name = item
+                .pointer("/chain/name")
+                .or_else(|| item.pointer("/rule/chain"))
+                .and_then(Value::as_str);
+            !matches!(
+                chain_name,
+                Some(
+                    "acl.wsn-0000000001"
+                        | "aclin.wsn-0000000001"
+                        | "aclout.wsn-0000000001"
+                        | "aclfwd.wsn-0000000001"
+                )
+            )
+        });
+        ruleset
+    };
+    let with_live_bridges = |mut ruleset: Value, live: &[&str]| {
+        let elems: Vec<Value> = live
+            .iter()
+            .map(|name| json!({"elem":{"val":name,"timeout":30,"expires":29}}))
+            .collect();
+        ruleset["nftables"].as_array_mut().unwrap().push(json!({
+            "set": {
+                "family": "inet",
+                "name": "live_bridges",
+                "table": "wssp_guard",
+                "type": "ifname",
+                "flags": ["timeout"],
+                "elem": elems
+            }
+        }));
+        ruleset
+    };
+    let assert_excluded_without_quarantine =
+        |label: &str, ruleset: &Value, expected_detached: &[&str]| {
+            let report = run(ruleset, &links(), &addrs(), &qdiscs());
+            assert!(report.findings.is_empty(), "{label}: {:?}", report.findings);
+            assert!(
+                report.foreign_incus_chains.is_empty(),
+                "{label}: unexpected foreign_incus_chains {:?}",
+                report.foreign_incus_chains
+            );
+            assert_eq!(
+                report.detached_incus_chains,
+                expected_detached
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect::<Vec<_>>(),
+                "{label}"
+            );
+            assert_eq!(
+                report.excluded,
+                [ExcludedBridge {
+                    bridge: new_bridge.into(),
+                    reason: "missing_incus_acl".into(),
+                }],
+                "{label}"
+            );
+            assert_eq!(report.bridges.len(), 1, "{label}");
+            assert_eq!(report.bridges[0].bridge, survivor, "{label}");
+            assert!(
+                report
+                    .anti_spoof
+                    .iter()
+                    .all(|p| p.bridge == survivor && p.allow.is_some()),
+                "{label}"
+            );
+        };
+
+    // 1. Before `NetworkSetup`: none of the new bridge's ACL chains exist.
+    assert_excluded_without_quarantine(
+        "before_network_setup",
+        &with_live_bridges(base_without_new_acl(), &[survivor]),
+        &[],
+    );
+
+    // 2. Right after `NetworkSetup` (`nftablesNetACLSetup`), before `FirewallApplyACLRules`:
+    // `acl.<new>` exists empty (no terminal drops), `aclin`/`aclout`/`aclfwd` have jumps.
+    let mut after_network_setup = base_without_new_acl();
+    let new_items: Vec<Value> = incus_acl_items(new_bridge)
+        .into_iter()
+        .filter(|item| {
+            item.pointer("/rule/chain").and_then(Value::as_str) != Some("acl.wsn-0000000001")
+        })
+        .collect();
+    after_network_setup["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .extend(new_items.clone());
+    assert_excluded_without_quarantine(
+        "after_network_setup_pre_admit",
+        &with_live_bridges(after_network_setup.clone(), &[survivor]),
+        &["inet/incus/acl.wsn-0000000001"],
+    );
+
+    // 3. Complete after `network create` -> guard admits `new_bridge` into `live_bridges`.
+    let complete = with_live_bridges(sample_host_ruleset(), &[survivor, new_bridge]);
+    let report = run(&complete, &links(), &addrs(), &qdiscs());
+    assert!(report.foreign_incus_chains.is_empty());
+    assert!(report.excluded.is_empty());
+    assert_eq!(report.bridges.len(), 2);
+
+    // 4-6. `PATCH raw.dnsmasq` (`publish_recorded_dnsmasq_base` / `publish_initial_answers`)
+    // triggers Incus `bridge.Update` -> `NetworkClear`, which deletes chains one by one in
+    // order: `aclin`, `aclout`, `aclfwd`, then `acl` — while `new_bridge` is ALREADY in
+    // `live_bridges`.
+    let drop_chains = |names: &[&str]| {
+        let mut r = complete.clone();
+        r["nftables"].as_array_mut().unwrap().retain(|item| {
+            let chain_name = item
+                .pointer("/chain/name")
+                .or_else(|| item.pointer("/rule/chain"))
+                .and_then(Value::as_str);
+            !chain_name.is_some_and(|c| names.contains(&c))
+        });
+        r
+    };
+    assert_excluded_without_quarantine(
+        "network_clear_after_aclin_deleted",
+        &drop_chains(&["aclin.wsn-0000000001"]),
+        &["inet/incus/aclin.wsn-0000000001"],
+    );
+    assert_excluded_without_quarantine(
+        "network_clear_after_aclout_deleted",
+        &drop_chains(&["aclin.wsn-0000000001", "aclout.wsn-0000000001"]),
+        &[
+            "inet/incus/aclin.wsn-0000000001",
+            "inet/incus/aclout.wsn-0000000001",
+        ],
+    );
+    // Exact Halo 1 quarantine snapshot: `acl.<new>` remains with valid drops while
+    // `aclfwd`/`aclin`/`aclout` are all absent and `new_bridge` is still in `live_bridges`.
+    assert_excluded_without_quarantine(
+        "network_clear_after_aclfwd_deleted_halo1_snapshot",
+        &drop_chains(&[
+            "aclin.wsn-0000000001",
+            "aclout.wsn-0000000001",
+            "aclfwd.wsn-0000000001",
+        ]),
+        &[
+            "inet/incus/aclfwd.wsn-0000000001",
+            "inet/incus/aclin.wsn-0000000001",
+            "inet/incus/aclout.wsn-0000000001",
+        ],
+    );
+
+    // 7. Flushed dispatch chains (empty `aclfwd`/`aclin`/`aclout`, missing jumps) while
+    // `new_bridge` is portless and still in `live_bridges`.
+    let mut flushed_dispatch = complete.clone();
+    flushed_dispatch["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|item| {
+            !matches!(
+                item.pointer("/rule/chain").and_then(Value::as_str),
+                Some("aclfwd.wsn-0000000001" | "aclin.wsn-0000000001" | "aclout.wsn-0000000001")
+            )
+        });
+    assert_excluded_without_quarantine(
+        "flushed_dispatch_chains_portless",
+        &flushed_dispatch,
+        &[
+            "inet/incus/aclfwd.wsn-0000000001",
+            "inet/incus/aclin.wsn-0000000001",
+            "inet/incus/aclout.wsn-0000000001",
+        ],
+    );
+
+    // 8. `NetworkSetup` during rebuild while `new_bridge` is still in `live_bridges`:
+    // empty `acl.<new>` before `FirewallApplyACLRules`.
+    assert_excluded_without_quarantine(
+        "after_network_setup_during_rebuild",
+        &with_live_bridges(after_network_setup, &[survivor, new_bridge]),
+        &["inet/incus/acl.wsn-0000000001"],
+    );
+}
+
+#[test]
+fn attached_incomplete_acl_and_portless_foreign_rules_still_quarantine() {
+    // 1. An active bridge WITH an enslaved tap (`wsn-0000000000` -> `tap00000001`)
+    // losing its `aclfwd`/`aclin`/`aclout` chains MUST still quarantine.
+    let mut active_missing_dispatch = sample_host_ruleset();
+    active_missing_dispatch["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|item| {
+            !matches!(
+                item.pointer("/chain/name")
+                    .or_else(|| item.pointer("/rule/chain"))
+                    .and_then(Value::as_str),
+                Some("aclfwd.wsn-0000000000" | "aclin.wsn-0000000000" | "aclout.wsn-0000000000")
+            )
+        });
+    assert_eq!(
+        run(&active_missing_dispatch, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        [
+            "inet/incus/aclfwd.wsn-0000000000",
+            "inet/incus/aclin.wsn-0000000000",
+            "inet/incus/aclout.wsn-0000000000",
+        ]
+    );
+
+    // 2. Active bridge with empty `acl.<bridge>` (missing terminal drops) MUST still quarantine.
+    let mut active_empty_acl = sample_host_ruleset();
+    active_empty_acl["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|item| {
+            item.pointer("/rule/chain").and_then(Value::as_str) != Some("acl.wsn-0000000000")
+        });
+    assert_eq!(
+        run(&active_empty_acl, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        ["inet/incus/acl.wsn-0000000000"]
+    );
+
+    // 3. Truly foreign rules in a portless bridge's `aclfwd.wsn-0000000001` MUST quarantine:
+    // both off-bridge (`wt0 accept`) and bridge-scoped bare `accept` / `return`.
+    for foreign_expr in [
+        json!([
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wt0"}},
+            {"counter":{"packets":0,"bytes":0}},
+            {"accept":null}
+        ]),
+        json!([
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wsn-0000000001"}},
+            {"accept":null}
+        ]),
+        json!([
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wsn-0000000001"}},
+            {"return":null}
+        ]),
+    ] {
+        let rules = with_items(vec![json!({
+            "rule": {
+                "family": "inet",
+                "table": "incus",
+                "chain": "aclfwd.wsn-0000000001",
+                "expr": foreign_expr
+            }
+        })]);
+        assert_eq!(
+            run(&rules, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+            ["inet/incus/aclfwd.wsn-0000000001"],
+            "foreign rule in portless aclfwd must quarantine: {foreign_expr}"
+        );
+    }
+
+    // 4. Unknown chain kind on `forward` hook with a rule MUST quarantine.
+    let unknown_chain = with_items(vec![
+        json!({"chain":{"family":"inet","table":"incus","name":"bogus.wsn-0000000001","type":"filter","hook":"forward","prio":0,"policy":"accept"}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":"bogus.wsn-0000000001","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wsn-0000000001"}},
+            {"accept":null}
+        ]}}),
+    ]);
+    assert_eq!(
+        run(&unknown_chain, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        ["inet/incus/bogus.wsn-0000000001"]
+    );
+
+    // 5. Invalid chain header on portless `aclfwd.wsn-0000000001` MUST quarantine.
+    let mut bad_header = sample_host_ruleset();
+    for item in bad_header["nftables"].as_array_mut().unwrap() {
+        if item.pointer("/chain/name").and_then(Value::as_str) == Some("aclfwd.wsn-0000000001") {
+            item["chain"]["policy"] = json!("drop");
+        }
+    }
+    assert_eq!(
+        run(&bad_header, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        ["inet/incus/aclfwd.wsn-0000000001"]
+    );
+}

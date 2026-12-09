@@ -262,15 +262,23 @@ fn readback_detects_every_kind_of_drift() {
     // A foreign object inside the table.
     assert!(
         mutate(&|items| {
-            items.push(serde_json::json!({"flowtable": {"family":"inet","table":"wssp_guard","name":"ft"}}));
+            items.push(
+            serde_json::json!({"flowtable": {"family":"inet","table":"wssp_guard","name":"ft"}}),
+        );
         })
         .is_err()
     );
     // A ct expression sneaked in front of a drop.
     assert!(
         mutate(&|items| {
-            let rule = items.iter_mut().find(|v| is_rule(v, "pre") && v["rule"]["comment"] == "pre: deny4").unwrap();
-            rule["rule"]["expr"].as_array_mut().unwrap().insert(0, serde_json::json!({"match":{"op":"==","left":{"ct":{"key":"state"}},"right":"new"}}));
+            let rule = items
+                .iter_mut()
+                .find(|v| is_rule(v, "pre") && v["rule"]["comment"] == "pre: deny4")
+                .unwrap();
+            rule["rule"]["expr"].as_array_mut().unwrap().insert(
+            0,
+            serde_json::json!({"match":{"op":"==","left":{"ct":{"key":"state"}},"right":"new"}}),
+        );
         })
         .is_err()
     );

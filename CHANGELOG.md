@@ -6,6 +6,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ### Fixed
 
+- Creating a sandbox no longer quarantines the host when Incus non-atomically rebuilds `inet incus` ACL chains for a new portless bridge (during `network create` and `raw.dnsmasq` publication): incomplete ACL chains on a portless canonical sandbox bridge now exclude only that bridge fail-closed until complete, while partially present or flushed ACL groups on bridges with attached ports and any genuinely foreign rules still quarantine the host.
 - Readiness budget exhaustion during the guest sudo helper step is now reported as `agent_timeout` instead of a guest sudo or image check failure (`guest_sudo_unavailable` / `guest_check`), while a helper hanging past its own deadline with readiness budget left keeps its image-failure classification and non-strict revokes on reconnect or recovery still never fail the boot.
 - Readiness budget exhaustion during the guest root-growth or nested-virtualization helper steps is now bounded by the live readiness budget across preparation and execution and reported as `agent_timeout` instead of `root_disk_not_grown`, while an own-deadline hang with readiness budget left keeps `root_disk_not_grown` / `guest_check` and allocation recovery keeps its existing semantics.
 
