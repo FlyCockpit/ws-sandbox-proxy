@@ -49,6 +49,7 @@ import {
   sandboxPageSchema,
   sandboxSchema,
   templateAvailabilityPageSchema,
+  templateDeletedSchema,
   templateListQuerySchema,
   templatePageSchema,
   templateRevisionPageSchema,
@@ -1682,6 +1683,21 @@ export const JSON_ROUTES = {
     templateBodySchema,
     null,
   ),
+  deleteTemplate: {
+    method: "delete",
+    path: "/v1/templates/{id}",
+    summary:
+      "Permanently delete an archived template once nothing references any of its revisions.",
+    feature: "templates.write",
+    scopes: ["templates:write"],
+    successStatus: 200,
+    params: resourceIdParamsSchema,
+    query: emptyQuerySchema,
+    response: { name: "TemplateDeleted", schema: templateDeletedSchema },
+    notFound: "sandbox.template_not_found",
+    paginated: false,
+    errors: ["sandbox.template_not_archived", "sandbox.template_in_use"],
+  },
 } as const satisfies Record<string, SdkRoute>;
 
 export const SDK_ROUTES = {
@@ -1744,6 +1760,7 @@ export const SDK_FEATURE_ROUTES = {
     "registerTemplate",
     "appendTemplateRevision",
     "associateTemplateAvailability",
+    "deleteTemplate",
     "getOperation",
   ],
   "hosts.read": ["listHosts", "getHost"],

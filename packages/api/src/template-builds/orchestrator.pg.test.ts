@@ -49,10 +49,13 @@ import {
   assertHostDeletable,
   releaseLiveResourcesOnInventoryProof,
 } from "../sandbox/host-admission";
+import { RELEASE_RETRY_MS } from "../sandbox/image-store/access";
 import { recordCaptureResult } from "../sandbox/image-store/capture-result";
 import { finalizeCapture } from "../sandbox/image-store/captures";
-import { originImagesToRelease } from "../sandbox/image-store/jobs";
-import { droppedCaptureImageToRelease } from "../sandbox/image-store/references";
+import {
+  droppedCaptureImageToRelease,
+  unreferencedHostImagesToRelease,
+} from "../sandbox/image-store/host-release";
 import { endTemplateUpload } from "../sandbox/image-store/store-failure";
 import { lockHostByEpoch } from "../sandbox/relay-fence";
 import { sdkListHosts } from "../sandbox/sdk-reads";
@@ -894,8 +897,8 @@ describe("cancel vs finalizer (pg 4, r3 N22)", () => {
         reportedAt: new Date(),
       },
     });
-    const gcSelects = async () =>
-      (await originImagesToRelease()).some(
+    const gcSelects = async (now?: Date) =>
+      (await unreferencedHostImagesToRelease(now)).some(
         (c) => c.hostId === f.host.id && c.fingerprint === fingerprint,
       );
     // The unrecorded PENDING capture on this host may name exactly this copy.
@@ -905,7 +908,11 @@ describe("cancel vs finalizer (pg 4, r3 N22)", () => {
     await runTemplateBuildCleanup(); // kill → the in-flight capture is superseded
     // The host's successful result now arrives and the relay cannot record
     // it: the superseded capture's image is released at once.
-    expect(await dropped()).toEqual({ imageOwnerId: f.id, fingerprint });
+    expect(await dropped()).toEqual({
+      imageOwnerId: f.id,
+      fingerprint,
+      claimId: expect.any(String),
+    });
     await daemon.killed(sandbox.id);
     expect(await finalizeCapture(operationId)).toMatchObject({ kind: "failed" });
     await advance(f, buildId);
@@ -915,9 +922,15 @@ describe("cancel vs finalizer (pg 4, r3 N22)", () => {
     expect(
       await db.inspect.sandboxTemplateTag.count({ where: { templateId: done.templateId } }),
     ).toBe(0);
-    // And a frame lost on the way is recovered by the origin-pin GC.
-    expect(await dropped()).toEqual({ imageOwnerId: f.id, fingerprint });
-    expect(await gcSelects()).toBe(true);
+    // And a frame lost on the way is recovered by the host-copy GC once the
+    // last send is past the retry window.
+    expect(await dropped()).toEqual({
+      imageOwnerId: f.id,
+      fingerprint,
+      claimId: expect.any(String),
+    });
+    expect(await gcSelects()).toBe(false);
+    expect(await gcSelects(new Date(Date.now() + RELEASE_RETRY_MS + 1_000))).toBe(true);
   });
 });
 

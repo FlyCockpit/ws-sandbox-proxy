@@ -1808,7 +1808,7 @@ describe("whole-template actions (templates.retire) hold the revision allowlist"
               none: { retiredAt: null, id: { notIn: ["rev-1"] } },
             },
           },
-          { id: "tpl" },
+          { id: "tpl", deletedAt: null },
         ],
       },
       select: { id: true },
@@ -1836,7 +1836,30 @@ describe("whole-template actions (templates.retire) hold the revision allowlist"
       logicalTemplateId: "tpl",
     });
     expect(prisma.sandboxTemplate.findFirst).toHaveBeenCalledWith({
-      where: { AND: [{ userId: "user-a" }, { id: "tpl" }] },
+      where: { AND: [{ userId: "user-a" }, { id: "tpl", deletedAt: null }] },
+      select: { id: true },
+    });
+  });
+
+  it("templates.delete and templates.deleteFromAgent require every revision (including retired ones)", async () => {
+    const deleteApi = allowlistPrincipal([], ["rev-1"], ["templates:write"]);
+    prisma.sandboxTemplate.findFirst.mockResolvedValue({ id: "tpl" } as never);
+    await expect(
+      access.authorizeServiceAction(deleteApi, "templates.delete", { logicalTemplateId: "tpl" }),
+    ).resolves.toMatchObject({ logicalTemplateId: "tpl" });
+    expect(prisma.sandboxTemplate.findFirst).toHaveBeenCalledWith({
+      where: {
+        AND: [
+          {
+            userId: "user-a",
+            Revisions: {
+              some: { userId: "user-a", id: { in: ["rev-1"] } },
+              none: { id: { notIn: ["rev-1"] } },
+            },
+          },
+          { id: "tpl", deletedAt: null },
+        ],
+      },
       select: { id: true },
     });
   });

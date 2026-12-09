@@ -4,6 +4,7 @@ import {
   restoreHostEligibility,
 } from "@wssp/api/sandbox/disk-offload/eligibility";
 import { effectiveImagePlacement, hostImageFeatures } from "@wssp/api/sandbox/image-store/config";
+import { liveRevisionSql } from "@wssp/api/sandbox/image-store/references";
 import { OFFLOADABLE_SANDBOX_PURPOSES } from "@wssp/api/sandbox/managed-sandbox";
 import { requireRelayWorkload } from "@wssp/api/sandbox/relay-fence";
 import { storedAttributionOf } from "@wssp/api/sandbox/stored-principal";
@@ -327,8 +328,16 @@ export async function transferAuthorized(
           attempt: transfer.dispatchAttempt,
         })) !== null
       );
-    case "PUBLISH":
-      return transfer.sourceHostOwnerId === transfer.userId;
+    case "PUBLISH": {
+      if (transfer.sourceHostOwnerId !== transfer.userId) return false;
+      const rows = await tx.$queryRaw<{ live: boolean }[]>`
+        SELECT EXISTS (SELECT 1 FROM sandbox_template_revision r
+          JOIN sandbox_logical_template t ON t.id = r."templateId" AND t."userId" = r."userId"
+          WHERE r."userId" = ${transfer.userId} AND r."incusFingerprint" = ${transfer.fingerprint}
+            AND r."sourceKind"::text <> 'UPSTREAM' AND r."pendingVerifyBuildId" IS NULL
+            AND ${liveRevisionSql()}) AS live`;
+      return rows[0]?.live === true;
+    }
     case "OFFLOAD_UPLOAD":
       return offloadUploadAuthorized(tx, transfer);
     case "RESTORE_FETCH":

@@ -61,11 +61,21 @@
   "archive": {
     "action": "Archive",
     "title": "Archive {{label}}?",
-    "description": "New sandboxes can't start from {{label}} after this. Sandboxes already using it keep running, and its versions stay listed under Archived. Archiving can't be undone: to use the image again, create a new template from it.",
+    "description": "New sandboxes can't start from {{label}} after this. Sandboxes already using it keep running, unreferenced host copies are released, and its versions stay listed under Archived. Archiving can't be undone: to use the image again, create a new template from it.",
     "confirm": "Archive template",
     "pending": "Archiving…",
     "done": "{{label}} archived",
     "blockedInUse": "Delete the sandboxes that use this template first (stopped ones count)."
+  },
+  "delete": {
+    "action": "Delete",
+    "title": "Delete {{label}}?",
+    "description": "Permanently deletes {{label}}, drops its tags, host availability and default environment settings, removes unreferenced stored images without grace, and releases host copies. This can't be undone; deletion is refused while any sandbox, operation, transfer, capture or build still references it.",
+    "typePrompt": "Type {{slug}} to delete this template",
+    "copySlug": "Copy template slug",
+    "confirm": "Delete template",
+    "pending": "Deleting…",
+    "done": "{{label}} deleted"
   },
   "register": {
     "title": "Register a template",
@@ -145,7 +155,8 @@
     "hostDraining": "The host is draining and accepts no new templates. Nothing was registered.",
     "hostDeleting": "The host is being removed. Nothing was registered.",
     "revisionExists": "You already registered this slug with this exact image fingerprint.",
-    "inUse": "Sandboxes that are not deleted still use this template, so it was not archived. The list has been refreshed.",
+    "notArchived": "Archive this template before deleting it. The list has been refreshed.",
+    "inUse": "This template is still referenced by sandboxes, operations, transfers, captures, or builds. The list has been refreshed.",
     "notFound": "It no longer exists. The list has been refreshed.",
     "changed": "Something changed while this was in progress. The list has been refreshed; try again.",
     "invalid": "The server rejected these settings. Check them and try again.",

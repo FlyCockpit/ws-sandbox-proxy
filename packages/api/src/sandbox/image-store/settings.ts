@@ -68,17 +68,19 @@ const templateImageSettingsSelect = {
 } satisfies Prisma.SandboxTemplateSelect;
 
 async function lockTemplate(tx: Prisma.TransactionClient, ownerId: string, templateId: string) {
-  const [row] = await tx.$queryRaw<{ id: string; archivedAt: Date | null }[]>`
-    SELECT id, "archivedAt" FROM sandbox_logical_template
+  const [row] = await tx.$queryRaw<
+    { id: string; archivedAt: Date | null; deletedAt: Date | null }[]
+  >`
+    SELECT id, "archivedAt", "deletedAt" FROM sandbox_logical_template
     WHERE id = ${templateId} AND "userId" = ${ownerId} FOR UPDATE`;
-  if (!row || row.archivedAt) throw templateNotFound();
+  if (!row || row.archivedAt || row.deletedAt) throw templateNotFound();
 }
 
 export const getTemplateImageSettings = serviceProcedure(
   { sessionOnly: true },
   async (owner: Principal, input: z.infer<typeof pruneNowInput>) => {
     const row = await prisma.sandboxTemplate.findFirst({
-      where: { id: input.templateId, userId: owner.ownerId },
+      where: { id: input.templateId, userId: owner.ownerId, deletedAt: null },
       select: templateImageSettingsSelect,
     });
     if (!row) throw templateNotFound();
@@ -132,7 +134,7 @@ export const publishTemplateRevision = serviceProcedure(
         id: input.revisionId,
         userId: owner.ownerId,
         retiredAt: null,
-        Template: { archivedAt: null },
+        Template: { archivedAt: null, deletedAt: null },
         ...launchableRevisionWhere(),
       },
       select: { incusFingerprint: true },
@@ -185,7 +187,7 @@ export const pruneTemplateNow = serviceProcedure(
   { sessionOnly: true },
   async (owner: Principal, input: z.infer<typeof pruneNowInput>) => {
     await consumeSandboxWriteBudget(owner.ownerId, "image");
-    return prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx) => {
       await lockOwnerForAdmission(tx, owner.ownerId);
       await lockOwnerPlacement(tx, owner.ownerId);
       await lockTemplate(tx, owner.ownerId, input.templateId);
@@ -214,6 +216,8 @@ export const pruneTemplateNow = serviceProcedure(
           ORDER BY c.revision ASC LIMIT 100)`;
       return { retired };
     });
+    if (result.retired > 0) wakeImageScheduler();
+    return result;
   },
 );
 
@@ -318,7 +322,11 @@ export const listHostImageCache = serviceProcedure(
       await Promise.all(
         fingerprints.map((fingerprint) =>
           prisma.sandboxTemplateRevision.findFirst({
-            where: { userId: owner.ownerId, incusFingerprint: fingerprint },
+            where: {
+              userId: owner.ownerId,
+              incusFingerprint: fingerprint,
+              Template: { deletedAt: null },
+            },
             orderBy: [{ createdAt: "desc" }, { id: "desc" }],
             select: {
               incusFingerprint: true,

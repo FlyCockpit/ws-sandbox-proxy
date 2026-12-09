@@ -458,6 +458,145 @@ fn lru_never_evicts_pinned_in_use_or_protected_images() {
 }
 
 #[test]
+fn released_reason_evicts_fetched_and_pinned_captured_copies_and_respects_in_use_and_protected() {
+    let runtime = FakeRuntime::default();
+    let dir = tempfile::tempdir().unwrap();
+    let images = service(
+        &runtime,
+        dir.path(),
+        crate::config::ImageCacheSize::Gib(4),
+        "http://127.0.0.1:9",
+    );
+    let fetched = runtime.seed_image_bytes(b"fetched-copy", "x86_64", false);
+    let captured = runtime.seed_image_bytes(b"captured-pinned", "x86_64", false);
+    let busy = runtime.seed_image_bytes(b"busy-pinned", "x86_64", false);
+    let aliased = runtime.seed_image_bytes(b"aliased-protected", "x86_64", true);
+    images.record(&fetched, "owner-1", GIB / 4, Origin::Fetched, false);
+    images.record(&captured, "owner-1", GIB / 4, Origin::Captured, true);
+    images.record(&busy, "owner-1", GIB / 4, Origin::Captured, true);
+    images.record(&aliased, "owner-1", GIB / 4, Origin::Fetched, false);
+    images.mark_in_use(&busy, 1);
+
+    // Released evicts a fetched copy immediately and emits ImageEvicted(Released).
+    images.release(&fetched, "owner-1", ImageReleaseReason::Released);
+    assert!(!runtime.has_image(&fetched));
+    let evicted = wait_frame(
+        &images,
+        |f| matches!(f, DaemonControlMessage::ImageEvicted(e) if e.fingerprint == fetched),
+    );
+    assert!(matches!(
+        evicted,
+        DaemonControlMessage::ImageEvicted(e)
+            if e.image_owner_id == "owner-1" && e.reason == ImageEvictReason::Released
+    ));
+
+    // Released evicts an unreferenced pinned capture copy immediately too.
+    images.release(&captured, "owner-1", ImageReleaseReason::Released);
+    assert!(!runtime.has_image(&captured));
+    let evicted_cap = wait_frame(
+        &images,
+        |f| matches!(f, DaemonControlMessage::ImageEvicted(e) if e.fingerprint == captured),
+    );
+    assert!(matches!(
+        evicted_cap,
+        DaemonControlMessage::ImageEvicted(e)
+            if e.image_owner_id == "owner-1" && e.reason == ImageEvictReason::Released
+    ));
+
+    // Released never evicts an in-use image, keeps owner so a retried release
+    // still emits ImageEvicted(Released), and unpins it so prune can also clean it.
+    images.release(&busy, "owner-1", ImageReleaseReason::Released);
+    assert!(runtime.has_image(&busy));
+    images.mark_in_use(&busy, -1);
+    images.release(&busy, "owner-1", ImageReleaseReason::Released);
+    assert!(!runtime.has_image(&busy));
+    let evicted_retry = wait_frame(
+        &images,
+        |f| matches!(f, DaemonControlMessage::ImageEvicted(e) if e.fingerprint == busy),
+    );
+    assert!(matches!(
+        evicted_retry,
+        DaemonControlMessage::ImageEvicted(e)
+            if e.image_owner_id == "owner-1" && e.reason == ImageEvictReason::Released
+    ));
+
+    // Released never deletes a protected (aliased / base) image.
+    images.release(&aliased, "owner-1", ImageReleaseReason::Released);
+    assert!(runtime.has_image(&aliased));
+
+    // Gc with another managed owner remaining removes only the named owner and
+    // preserves the physical image until the last owner is released.
+    let shared_cap = runtime.seed_image_bytes(b"shared-captured", "x86_64", false);
+    images.record(&shared_cap, "owner-1", GIB / 4, Origin::Captured, true);
+    images.record(&shared_cap, "owner-2", GIB / 4, Origin::Captured, false);
+    images.release(&shared_cap, "owner-1", ImageReleaseReason::Gc);
+    assert!(runtime.has_image(&shared_cap));
+    images.release(&shared_cap, "owner-2", ImageReleaseReason::Gc);
+    assert!(!runtime.has_image(&shared_cap));
+}
+
+#[test]
+fn released_absent_image_acknowledges_only_the_named_owner() {
+    let runtime = FakeRuntime::default();
+    let dir = tempfile::tempdir().unwrap();
+    let images = service(
+        &runtime,
+        dir.path(),
+        crate::config::ImageCacheSize::Gib(4),
+        "http://127.0.0.1:9",
+    );
+    let fingerprint = format!("sha256:{}", "a".repeat(64));
+    images.release(&fingerprint, "owner-a", ImageReleaseReason::Released);
+    let frames = images.drain();
+    assert_eq!(frames.len(), 1);
+    assert!(matches!(
+        &frames[0],
+        DaemonControlMessage::ImageEvicted(e)
+            if e.fingerprint == fingerprint && e.image_owner_id == "owner-a"
+                && e.reason == ImageEvictReason::Released
+    ));
+}
+
+fn assert_shared_release_acknowledges_only_removed_owner(reason: ImageReleaseReason) {
+    let runtime = FakeRuntime::default();
+    let dir = tempfile::tempdir().unwrap();
+    let images = service(
+        &runtime,
+        dir.path(),
+        crate::config::ImageCacheSize::Gib(4),
+        "http://127.0.0.1:9",
+    );
+    let fingerprint = runtime.seed_image_bytes(b"shared-release-ack", "x86_64", false);
+    images.record(&fingerprint, "owner-a", GIB / 4, Origin::Captured, true);
+    images.record(&fingerprint, "owner-b", GIB / 4, Origin::Captured, false);
+    images.release(&fingerprint, "owner-a", reason);
+    assert!(runtime.has_image(&fingerprint));
+    let owners = images.lock_journal().file.entries[&fingerprint]
+        .owners
+        .clone();
+    assert_eq!(owners.len(), 1);
+    assert!(owners.contains("owner-b"));
+    let frames = images.drain();
+    assert_eq!(frames.len(), 1);
+    assert!(matches!(
+        &frames[0],
+        DaemonControlMessage::ImageEvicted(e)
+            if e.fingerprint == fingerprint && e.image_owner_id == "owner-a"
+                && e.reason == ImageEvictReason::Released
+    ));
+}
+
+#[test]
+fn released_shared_image_acknowledges_only_removed_owner() {
+    assert_shared_release_acknowledges_only_removed_owner(ImageReleaseReason::Released);
+}
+
+#[test]
+fn gc_shared_image_acknowledges_only_removed_owner() {
+    assert_shared_release_acknowledges_only_removed_owner(ImageReleaseReason::Gc);
+}
+
+#[test]
 fn census_pages_are_bounded_and_ack_driven() {
     let runtime = FakeRuntime::default();
     let dir = tempfile::tempdir().unwrap();

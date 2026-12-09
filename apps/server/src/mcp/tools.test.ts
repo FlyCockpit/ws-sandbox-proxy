@@ -168,6 +168,7 @@ it("charges the setup budget for every setup:write tool and for no other tool", 
     ["pool_host_remove", { poolId: "pool", hostId: "host" }, true],
     ["template_create", { slug: "tpl", label: "T", imageRef: "debian-12", hostId: "host" }, true],
     ["template_retire", { templateId: "tpl", confirm: "RETIRE" }, true],
+    ["template_delete", { templateId: "tpl", confirm: "DELETE" }, true],
   ];
   for (const [name, args, charged] of calls) {
     setupQuota.mockClear();
@@ -297,7 +298,13 @@ it("hides every setup tool from a credential without setup:write", async () => {
     ...setup,
     scopes: new Set([...setup.scopes].filter((s) => s !== "setup:write")),
   };
-  for (const name of ["pool_create", "pool_delete", "pool_host_add", "template_retire"]) {
+  for (const name of [
+    "pool_create",
+    "pool_delete",
+    "pool_host_add",
+    "template_retire",
+    "template_delete",
+  ]) {
     expect(await callMcpTool(noSetup, name, {})).toEqual({
       content: [{ type: "text", text: `Tool ${name} not found` }],
       isError: true,

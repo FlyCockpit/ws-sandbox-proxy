@@ -32,9 +32,9 @@ function checksAfterLaterMigrations(initial) {
   return [...statements.values()];
 }
 
-test("all 160 documentary CHECKs match 0_init plus later migrations: names, mapped tables and exact expressions", () => {
+test("all 161 documentary CHECKs match 0_init plus later migrations: names, mapped tables and exact expressions", () => {
   const checks = schemaCheckConstraints(SCHEMA_DIR);
-  assert.equal(checks.length, 160);
+  assert.equal(checks.length, 161);
   const sql = readFileSync(INITIAL_PATH, "utf8");
   const frozen = frozenSection(sql, "checks");
   assert.deepEqual(

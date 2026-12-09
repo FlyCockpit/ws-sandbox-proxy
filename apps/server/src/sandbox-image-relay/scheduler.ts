@@ -6,13 +6,16 @@ import {
 } from "@wssp/api/sandbox/disk-offload/enqueue";
 import { storedAckFrame } from "@wssp/api/sandbox/disk-offload/store";
 import { endStalledOffloadUploads } from "@wssp/api/sandbox/disk-offload/upload-stall";
-import { foreignImageAccessLost } from "@wssp/api/sandbox/image-store/access";
 import { sweepCaptures } from "@wssp/api/sandbox/image-store/captures";
-import { imageDistributionMode } from "@wssp/api/sandbox/image-store/config";
+import { imageDistributionMode, lockImageQuota } from "@wssp/api/sandbox/image-store/config";
 import {
-  endTransfersOfEndedOperations,
-  originImagesToRelease,
-} from "@wssp/api/sandbox/image-store/jobs";
+  claimHostImageRelease,
+  foreignImageAccessLost,
+  sendClaimedHostImageRelease,
+  unrecordedHostImageFencesToRelease,
+  unreferencedHostImagesToRelease,
+} from "@wssp/api/sandbox/image-store/host-release";
+import { endTransfersOfEndedOperations } from "@wssp/api/sandbox/image-store/jobs";
 import { artifactReferencedSql, liveRevisionSql } from "@wssp/api/sandbox/image-store/references";
 import prisma from "@wssp/db";
 import { Prisma } from "@wssp/db/client";
@@ -94,22 +97,50 @@ export async function publishBackfill(send: Send, now = new Date()): Promise<num
     if (hosts.has(c.hostId)) continue;
     const open = perAccount.get(c.userId) ?? Number(c.openPublishes);
     if (open >= PUBLISH_BACKFILL_PER_ACCOUNT) continue;
-    const transfer = await prisma.sandboxImageTransfer.create({
-      data: {
-        userId: c.userId,
-        fingerprint: c.fingerprint,
-        purpose: "PUBLISH",
-        mode: "S3",
-        sourceHostId: c.hostId,
-        sourceHostOwnerId: c.userId,
-        sourceEpoch: c.epoch,
-        sizeBytes: c.size,
-        partSize: IMAGE_S3_PART_BYTES,
-        partCount: 1,
-        expiresAt: new Date(now.getTime() + 24 * 3_600_000),
-      },
-      select: { id: true },
+    // Re-check eligibility and open the transfer under owner placement lock 31
+    // so a concurrent archive/delete never loses a race to a stale backfill.
+    const transfer = await prisma.$transaction(async (tx) => {
+      await lockImageQuota(tx, c.userId);
+      const eligible = await tx.$queryRaw<{ ok: boolean }[]>`
+        SELECT (EXISTS (SELECT 1 FROM sandbox_template_availability a
+            JOIN sandbox_template_revision r ON r.id = a."revisionId"
+              AND r."sourceKind"::text <> 'UPSTREAM' AND r."pendingVerifyBuildId" IS NULL
+            JOIN sandbox_logical_template t ON t.id = r."templateId" AND t."userId" = r."userId"
+            JOIN sandbox_host h ON h.id = a."hostId" AND h."userId" = a."userId"
+            WHERE a."userId" = ${c.userId} AND a."localFingerprint" = ${c.fingerprint}
+              AND a."hostId" = ${c.hostId} AND a.status = 'AVAILABLE'
+              AND a."verifiedConnectionEpoch" = ${c.epoch} AND h."connectionEpoch" = ${c.epoch}
+              AND h.status = 'CONNECTED' AND (h."daemonFeatures"->'image'->'publish') = 'true'::jsonb
+              AND (a."imageFormat" IS NULL OR a."imageFormat" = 'unified')
+              AND ${liveRevisionSql()}
+              AND ${artifactReferencedSql(Prisma.raw('a."userId"'), Prisma.raw('a."localFingerprint"'))})
+          AND NOT EXISTS (SELECT 1 FROM sandbox_image_artifact x
+            WHERE x."userId" = ${c.userId} AND x.fingerprint = ${c.fingerprint}
+              AND x.state IN ('UPLOADING', 'VERIFYING', 'STORED'))
+          AND NOT EXISTS (SELECT 1 FROM sandbox_image_transfer t
+            WHERE t.state = 'OPEN' AND t.purpose = 'PUBLISH' AND t."sourceHostId" = ${c.hostId})
+          AND (SELECT count(*)::int FROM sandbox_image_transfer t
+            WHERE t.state = 'OPEN' AND t.purpose = 'PUBLISH'
+              AND t."userId" = ${c.userId}) < ${PUBLISH_BACKFILL_PER_ACCOUNT}) AS ok`;
+      if (eligible[0]?.ok !== true) return null;
+      return tx.sandboxImageTransfer.create({
+        data: {
+          userId: c.userId,
+          fingerprint: c.fingerprint,
+          purpose: "PUBLISH",
+          mode: "S3",
+          sourceHostId: c.hostId,
+          sourceHostOwnerId: c.userId,
+          sourceEpoch: c.epoch,
+          sizeBytes: c.size,
+          partSize: IMAGE_S3_PART_BYTES,
+          partCount: 1,
+          expiresAt: new Date(now.getTime() + 24 * 3_600_000),
+        },
+        select: { id: true },
+      });
     });
+    if (!transfer) continue;
     if (
       send(c.hostId, c.epoch, {
         type: "image.publish.request",
@@ -134,42 +165,69 @@ export async function publishBackfill(send: Send, now = new Date()): Promise<num
 /**
  * P2-5: foreign copies whose access was lost (sharing, policy, accept-foreign,
  * ban, account deletion) are invalidated and released. The retry schedule is
- * durable (`releaseSentAt`, see image-store/access.ts): a copy still reported
+ * durable (`releaseSentAt`, see image-store/host-release.ts): a copy still reported
  * is released again after RELEASE_RETRY_MS and on the host's next census.
  */
 export async function releaseLostForeignImages(send: Send, hostId?: string) {
   let sent = 0;
   for (const lost of await foreignImageAccessLost(hostId))
-    if (
-      send(lost.hostId, lost.connectionEpoch, {
-        type: "image.release",
-        fingerprint: lost.fingerprint,
-        imageOwnerId: lost.imageOwnerId,
-        reason: "access_lost",
-      })
-    )
-      sent++;
+    await sendClaimedHostImageRelease({
+      ...lost,
+      send: () => {
+        if (
+          send(lost.hostId, lost.connectionEpoch, {
+            type: "image.release",
+            fingerprint: lost.fingerprint,
+            imageOwnerId: lost.imageOwnerId,
+            reason: "access_lost",
+          })
+        )
+          sent++;
+      },
+    });
   return sent;
 }
 
 /**
- * Origin-pin GC: pinned capture copies nothing references any more (their
- * revisions retired; see `originImagesToRelease`) are released with reason
- * `gc`, which unpins the copy so the host's GC and `wssp host images prune` can
- * evict it. The only copy of a live revision is never selected.
+ * Host cache release: every recorded managed copy nothing references any more
+ * (archived templates, retired revisions, deleted templates; see
+ * `unreferencedHostImagesToRelease`) is released with reason `released`, which
+ * drops that owner's claim and evicts the host copy unless in use or protected.
+ * Also retries any durable unrecorded release fences whose earlier eviction
+ * failed or was in use (`unrecordedHostImageFencesToRelease`).
  */
-async function releaseUnreferencedOriginImages(send: Send) {
+export async function releaseUnreferencedHostImages(send: Send, hostId?: string) {
   let sent = 0;
-  for (const copy of await originImagesToRelease())
-    if (
-      send(copy.hostId, copy.connectionEpoch, {
-        type: "image.release",
-        fingerprint: copy.fingerprint,
-        imageOwnerId: copy.imageOwnerId,
-        reason: "gc",
-      })
-    )
-      sent++;
+  for (const copy of await unreferencedHostImagesToRelease(undefined, hostId))
+    await sendClaimedHostImageRelease({
+      ...copy,
+      send: () => {
+        if (
+          send(copy.hostId, copy.connectionEpoch, {
+            type: "image.release",
+            fingerprint: copy.fingerprint,
+            imageOwnerId: copy.imageOwnerId,
+            reason: "released",
+          })
+        )
+          sent++;
+      },
+    });
+  for (const fence of await unrecordedHostImageFencesToRelease(undefined, hostId))
+    await sendClaimedHostImageRelease({
+      ...fence,
+      send: () => {
+        if (
+          send(fence.hostId, fence.connectionEpoch, {
+            type: "image.release",
+            fingerprint: fence.fingerprint,
+            imageOwnerId: fence.imageOwnerId,
+            reason: fence.reason,
+          })
+        )
+          sent++;
+      },
+    });
   return sent;
 }
 
@@ -335,6 +393,16 @@ export function startImageScheduler(
 ): () => void {
   let running = false;
   let wake = false;
+  const runStage = async (stage: string, fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+    } catch (error) {
+      console.error(
+        `[image-scheduler] ${stage} failed:`,
+        error instanceof Error ? error.name : "error",
+      );
+    }
+  };
   const tick = async () => {
     if (running) {
       wake = true;
@@ -343,55 +411,71 @@ export function startImageScheduler(
     running = true;
     try {
       if (imageDistributionMode() !== "off") {
-        for (const { outcome } of await sweepCaptures()) {
-          // Uploads the finalizer ended: their hosts stop them (I3).
-          if (outcome.kind === "failed")
-            for (const cancel of outcome.cancels ?? [])
-              send(cancel.hostId, cancel.epoch, {
-                type: "image.job.cancel",
-                transferId: cancel.transferId,
-                reason: cancel.reason,
-              });
-          if (outcome.kind === "failed" && outcome.fingerprint) {
-            const epoch = await hostEpoch(outcome.hostId);
-            // A capture that will never become a revision must not keep its
-            // origin pin (the image belongs to the capturing account).
-            if (epoch !== null)
-              send(outcome.hostId, epoch, {
-                type: "image.release",
-                fingerprint: outcome.fingerprint,
+        await runStage("captures", async () => {
+          for (const { outcome } of await sweepCaptures()) {
+            // Uploads the finalizer ended: their hosts stop them (I3).
+            if (outcome.kind === "failed")
+              for (const cancel of outcome.cancels ?? [])
+                send(cancel.hostId, cancel.epoch, {
+                  type: "image.job.cancel",
+                  transferId: cancel.transferId,
+                  reason: cancel.reason,
+                });
+            if (outcome.kind === "failed" && outcome.fingerprint) {
+              const fingerprint = outcome.fingerprint;
+              // A capture that will never become a revision must not keep its
+              // origin pin: claim the durable fence under the canonical host lock
+              // and check cross-account physical references before sending.
+              const claimed = await claimHostImageRelease({
+                hostId: outcome.hostId,
                 imageOwnerId: outcome.ownerId,
+                fingerprint,
                 reason: "gc",
+                checkOriginReferenced: true,
+                stampCacheRow: true,
               });
+              if (claimed)
+                await sendClaimedHostImageRelease({
+                  hostId: outcome.hostId,
+                  fingerprint,
+                  imageOwnerId: outcome.ownerId,
+                  claimId: claimed.claimId,
+                  send: () => {
+                    send(outcome.hostId, claimed.connectionEpoch, {
+                      type: "image.release",
+                      fingerprint,
+                      imageOwnerId: outcome.ownerId,
+                      reason: "gc",
+                    });
+                  },
+                });
+            }
           }
-        }
-        const stored = await prisma.sandboxImageArtifact.findMany({
-          where: { state: "STORED", verifiedAt: { gt: new Date(Date.now() - 10 * 60_000) } },
-          select: { id: true },
-          take: 50,
         });
-        for (const artifact of stored) await onArtifactStored({ sendTo: send }, artifact.id);
-        await publishBackfill(send);
+        await runStage("stored-artifacts", async () => {
+          const stored = await prisma.sandboxImageArtifact.findMany({
+            where: { state: "STORED", verifiedAt: { gt: new Date(Date.now() - 10 * 60_000) } },
+            select: { id: true },
+            take: 50,
+          });
+          for (const artifact of stored) await onArtifactStored({ sendTo: send }, artifact.id);
+        });
+        await runStage("publish-backfill", () => publishBackfill(send));
         // Transfers whose operation ended stop now; their relayed parts and
         // any expired transfer's parts leave the spool (P2-13).
-        await endTransfersOfEndedOperations();
-        await reconcileImageRelaySpool();
-        await releaseLostForeignImages(send);
-        await releaseUnreferencedOriginImages(send);
+        await runStage("ended-transfers", () => endTransfersOfEndedOperations());
+        await runStage("relay-spool", () => reconcileImageRelaySpool());
+        await runStage("foreign-access-release", () => releaseLostForeignImages(send));
+        await runStage("host-image-release", () => releaseUnreferencedHostImages(send));
       }
       // Disk offload needs only the store and the data key (its own gates),
       // never the template distribution mode.
-      await sendStoredAcks(sendDisk);
+      await runStage("disk-stored-acks", () => sendStoredAcks(sendDisk));
       // Stalled uploads free their host's export slot first, so the same
       // tick can send that host its next export.
-      await stallOffloadUploads(sendDisk);
-      await offloadScheduling(sendDisk);
-      await diskEvictionMaintenance(sendDisk);
-    } catch (error) {
-      console.error(
-        "[image-scheduler] sweep failed:",
-        error instanceof Error ? error.name : "error",
-      );
+      await runStage("disk-stall-uploads", () => stallOffloadUploads(sendDisk));
+      await runStage("disk-offload-schedule", () => offloadScheduling(sendDisk));
+      await runStage("disk-eviction", () => diskEvictionMaintenance(sendDisk));
     } finally {
       running = false;
       if (wake) {

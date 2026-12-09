@@ -13,7 +13,7 @@ vi.mock("@wssp/env/server", () => ({
 }));
 
 const droppedCapture = vi.hoisted(() => ({ release: vi.fn() }));
-vi.mock("@wssp/api/sandbox/image-store/references", () => ({
+vi.mock("@wssp/api/sandbox/image-store/host-release", () => ({
   droppedCaptureImageToRelease: droppedCapture.release,
 }));
 
@@ -444,7 +444,11 @@ describe("receipt reconciliation", () => {
   });
   it("E2-A-01: a successful capture result the fence drops hands its image back for release", async () => {
     const fingerprint = `sha256:${"e".repeat(64)}`;
-    droppedCapture.release.mockResolvedValueOnce({ imageOwnerId: "user-1", fingerprint });
+    droppedCapture.release.mockResolvedValueOnce({
+      imageOwnerId: "user-1",
+      fingerprint,
+      claimId: "claim",
+    });
     expect(
       await applyOperationResult({
         ...fence,
@@ -452,7 +456,10 @@ describe("receipt reconciliation", () => {
         state: "succeeded",
         result: { fingerprint, sizeBytes: 1, architecture: "x86_64" },
       }),
-    ).toEqual({ written: false, releaseImage: { imageOwnerId: "user-1", fingerprint } });
+    ).toEqual({
+      written: false,
+      releaseImage: { imageOwnerId: "user-1", fingerprint, claimId: "claim" },
+    });
     expect(droppedCapture.release).toHaveBeenCalledWith({
       operationId: "op-1",
       hostId: "host-1",

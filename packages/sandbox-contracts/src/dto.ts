@@ -678,6 +678,13 @@ export const templateSchema = z
   })
   .strict();
 export type TemplateDto = z.infer<typeof templateSchema>;
+export const templateDeletedSchema = z
+  .object({
+    id: resourceIdSchema,
+    deleted: z.literal(true),
+  })
+  .strict();
+export type TemplateDeletedDto = z.infer<typeof templateDeletedSchema>;
 export const templateRevisionSchema = z
   .object({
     id: resourceIdSchema,

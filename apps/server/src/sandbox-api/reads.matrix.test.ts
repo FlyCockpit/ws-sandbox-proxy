@@ -155,6 +155,7 @@ const actions = {
   openBuildContext: "templates.build",
   putBuildContextChunk: "templates.build",
   sealBuildContext: "templates.build",
+  deleteTemplate: "templates.delete",
 } satisfies Record<keyof typeof SDK_ROUTES, ServiceAction | ServiceAction[]>;
 
 const spool = await mkdtemp(join(tmpdir(), "rp5-fuwssp-matrix-"));

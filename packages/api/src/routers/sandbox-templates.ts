@@ -20,6 +20,7 @@ import {
   appendTemplateRevision,
   associateTemplateAvailability,
   createTemplate,
+  deleteTemplate,
   getTemplate,
   getTemplateRevision,
   listRevisionChoices,
@@ -118,6 +119,9 @@ export const sandboxTemplatesRouter = {
 
   retireTemplate: protectedProcedure.input(sandboxIdInput).handler(async ({ input, context }) => {
     return retireTemplate(sessionPrincipal(context.session.user.id), input);
+  }),
+  deleteTemplate: protectedProcedure.input(sandboxIdInput).handler(async ({ input, context }) => {
+    return deleteTemplate(sessionPrincipal(context.session.user.id), input);
   }),
   listTemplates: protectedProcedure
     .input(listTemplatesInput)

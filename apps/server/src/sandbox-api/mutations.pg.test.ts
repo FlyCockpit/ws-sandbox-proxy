@@ -160,6 +160,9 @@ const routeIds = SDK_ROUTE_IDS.filter(
     id !== "captureSandbox" &&
     // Rename answers with the Sandbox itself, not a receipt (its own test below).
     id !== "updateSandbox" &&
+    // Template delete answers with the deletion itself, not a receipt
+    // (templates.pg.test.ts covers it).
+    id !== "deleteTemplate" &&
     SDK_ROUTES[id].feature !== "webhooks.write" &&
     // Host routes answer directly (no receipt); host-access tests cover them.
     !SDK_ROUTES[id].path.startsWith("/v1/hosts/") &&

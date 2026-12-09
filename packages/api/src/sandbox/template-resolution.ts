@@ -87,7 +87,7 @@ export async function visibleLogicalTemplate(
   id: string,
 ) {
   const row = await tx.sandboxTemplate.findFirst({
-    where: { AND: [serviceResourceFilter(owner, "template"), { id }] },
+    where: { AND: [serviceResourceFilter(owner, "template"), { id, deletedAt: null }] },
     select: {
       id: true,
       userId: true,
@@ -123,7 +123,7 @@ export async function resolveTemplateRevision(
         AND: [
           visibility,
           launchable,
-          { id: parsed.id, retiredAt: null, Template: { archivedAt: null } },
+          { id: parsed.id, retiredAt: null, Template: { archivedAt: null, deletedAt: null } },
         ],
       },
       select: revisionPublicSelect,
@@ -140,7 +140,13 @@ export async function resolveTemplateRevision(
           ? { OR: [{ id: parsed.name }, { slug: parsed.name }] }
           : { id: parsed.id };
   const logical = await tx.sandboxTemplate.findMany({
-    where: { AND: [serviceResourceFilter(owner, "template"), logicalWhere, { archivedAt: null }] },
+    where: {
+      AND: [
+        serviceResourceFilter(owner, "template"),
+        logicalWhere,
+        { archivedAt: null, deletedAt: null },
+      ],
+    },
     select: { id: true },
     take: 2,
   });

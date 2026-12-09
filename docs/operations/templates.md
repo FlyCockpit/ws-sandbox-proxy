@@ -459,23 +459,47 @@ lookup failure is not evidence that the exact image is absent.
 **Manage revision** opens an edit sheet: point a tag to the exact revision or
 verify the fingerprint on a selected owned host. **Retire revision** requires
 the exact revision ID as confirmation and prevents fresh creates; existing
-sandboxes keep their original revision, disk and private configuration.
+sandboxes keep their original revision, disk and private configuration, while
+every recorded host copy that nothing references any more is released with
+`image.release` (`reason: "released"`).
 Archiving the logical template (`retireTemplate`) prevents new selector
-resolution, even while retained sandboxes use it. It does not remove host
-associations, release live VM slots or destroy existing sandboxes. Exact
+resolution, even while retained sandboxes use it. It does not release live VM
+slots or destroy existing sandboxes, and it releases every recorded managed
+host copy (`captured`, `fetched`, and `replica`) that nothing references any
+more (`originImageReferenced`) with `reason: "released"` — connected hosts
+evict right away (unless the image is in use or protected by a live instance
+or alias) and offline hosts release on their reconnect census. Exact
 revisions remain readable by `sandboxTemplates.getTemplateRevision`. In the
 dashboard, **Archive** sits in the template's **More actions** menu and is
 confirmed first. An MCP agent holding `templates:write` and `setup:write` can
 archive with `template_retire` ([MCP setup tools](../mcp.md#setting-up-pools-and-templates)).
 Use `wssp template list --archived` or `GET /v1/templates?status=retired` with
 `templates:read` to list archived templates. Use the same filter on each page.
-There is no unarchive and no template delete. Resources are removed with their
-owner's account. Once the active-slug migration finishes
+There is no unarchive. Once the active-slug migration finishes
 its scheduled cleanup, the owner can reuse the slug in a new template.
 Archived templates retain their original slug and stable template and revision
 IDs. Use IDs for references that must survive archiving; a slug or `slug:tag`
 selects the active template and may point to its replacement after reuse.
 To use an archived template's image again, register or build a new template from it.
+
+An archived template can be permanently deleted (**Delete** on the archived
+template card with slug confirmation in the dashboard, `DELETE /v1/templates/{id}`
+/ `client.templates.delete(id)` with `templates:write`, or MCP `template_delete`
+with `templates:write`, `setup:write`, and `confirm: "DELETE"`). Deletion is
+refused (`409 sandbox.template_not_archived`) if the template is still active,
+and refused (`409 sandbox.template_in_use`) while anything references the
+template or any of its revisions (a non-`DELETED` sandbox, an active mutation
+operation, an `OPEN` image transfer or upload session, or an unfinished capture
+or build). When allowed, deletion tombstones the template (`deletedAt`), hides
+it from all lists and lookups while keeping the slug reusable and retaining
+minimal revision metadata for `Restrict` foreign keys, audit history, and
+idempotency receipts, drops tags, host availability, private revision defaults,
+revision grants, and command/cwd payloads, releases unreferenced host copies,
+and deletes unreferenced S3 artifacts immediately without waiting for
+`IMAGE_GC_GRACE_DAYS`. Artifacts shared with another live template are kept.
+Release completion is acknowledged by `image.evicted`, including already-absent
+images and owner releases from shared copies. Older daemons that do not acknowledge
+those two cases keep the fingerprint fenced on that host until the daemon reconnects.
 
 A latest/tag selector resolves only once at acceptance. Moving a tag never
 changes replay or an existing sandbox. An ALLOWLIST key must grant the resolved
@@ -1035,7 +1059,9 @@ session, so two uploads never write the same key.
   host, two per account at a time). It uploads only images GC would keep, so
   an archived template's image a host still holds is never uploaded again.
 - **GC.** An image no live revision, open transfer or in-flight create uses
-  is deleted after `IMAGE_GC_GRACE_DAYS` (default 7). The grace starts again
+  is deleted after `IMAGE_GC_GRACE_DAYS` (default 7); permanently deleting an
+  archived template deletes its unreferenced S3 artifacts immediately without
+  waiting for that grace. The grace starts again
   with each new upload of the image. A sweeper removes
   objects with no row and multipart uploads older than a day, fails uploads
   with no progress for a day (and the image of every live session it ends),

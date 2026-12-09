@@ -1,4 +1,4 @@
-import prisma, { type Prisma } from "@wssp/db";
+import type { Prisma } from "@wssp/db";
 import { Prisma as PrismaValue } from "@wssp/db/client";
 import { liveRevisionSql } from "./references";
 
@@ -24,19 +24,9 @@ import { liveRevisionSql } from "./references";
  * hosts' lost copies, least recently attempted first, again every
  * RELEASE_RETRY_MS until the host reports the eviction (or a complete census
  * omits it); a reconnecting host's census releases all of its lost copies.
+ * The relay-side scan and release live in the host release module.
  */
-export type LostForeignImage = {
-  hostId: string;
-  hostOwnerId: string;
-  connectionEpoch: number;
-  imageOwnerId: string;
-  fingerprint: string;
-};
-
-const BATCH = 200;
-const HOST_PAGES = 10;
 export const RELEASE_RETRY_MS = 60_000;
-const CURSOR_KEY = "image-store.access.cursor";
 
 /**
  * True when a copy of `owner`'s image `fingerprint` on host alias `host`
@@ -59,13 +49,17 @@ export function foreignAccessLostSql(
         WHERE m."sandboxHostId" = ${host}.id AND m."removedAt" IS NULL
           AND (p."userId" = ${owner} OR EXISTS (SELECT 1 FROM share s
             WHERE s."poolId" = p.id AND s."granteeUserId" = ${owner} AND s."canUse")))
-      OR NOT EXISTS (SELECT 1 FROM sandbox_template_revision r
+      OR (EXISTS (SELECT 1 FROM sandbox_template_revision r
         JOIN sandbox_logical_template t ON t.id = r."templateId" AND t."userId" = r."userId"
-        LEFT JOIN account_image_policy ap ON ap."userId" = r."userId"
         WHERE r."userId" = ${owner} AND r."incusFingerprint" = ${fingerprint}
-          AND ${liveRevisionSql()}
-          AND (t."imagePlacement"::text = 'ANY_NODE' OR (t."imagePlacement"::text = 'INHERIT'
-            AND COALESCE(ap."imagePlacement"::text, 'ANY_NODE') = 'ANY_NODE'))))`;
+          AND ${liveRevisionSql()})
+        AND NOT EXISTS (SELECT 1 FROM sandbox_template_revision r
+          JOIN sandbox_logical_template t ON t.id = r."templateId" AND t."userId" = r."userId"
+          LEFT JOIN account_image_policy ap ON ap."userId" = r."userId"
+          WHERE r."userId" = ${owner} AND r."incusFingerprint" = ${fingerprint}
+            AND ${liveRevisionSql()}
+            AND (t."imagePlacement"::text = 'ANY_NODE' OR (t."imagePlacement"::text = 'INHERIT'
+              AND COALESCE(ap."imagePlacement"::text, 'ANY_NODE') = 'ANY_NODE')))))`;
 }
 
 /**
@@ -100,94 +94,4 @@ export async function foreignImageAccessHolds(
     )} AS lost
     FROM sandbox_host h WHERE h.id = ${input.hostId} AND h."userId" = ${input.hostOwnerId}`;
   return rows[0]?.lost === false;
-}
-
-const lostCopies = (hostId: string | null, after: string | null) => PrismaValue.sql`
-    SELECT c.id FROM sandbox_host_image_cache c
-    JOIN sandbox_host h ON h.id = c."hostId" AND h."userId" = c."hostOwnerId"
-    WHERE c."imageOwnerId" <> c."hostOwnerId" AND c."accessLostAt" IS NULL
-      AND (${hostId}::text IS NULL OR c."hostId" = ${hostId})
-      AND (${after}::text IS NULL OR c.id > ${after})
-      AND ${foreignAccessLostSql(PrismaValue.raw(`c."imageOwnerId"`), PrismaValue.raw("c.fingerprint"))}
-    ORDER BY c.id LIMIT ${BATCH}`;
-
-/** Mark one page of newly lost copies and invalidate their evidence. */
-async function markLost(hostId: string | null, after: string | null): Promise<string[]> {
-  const marked = await prisma.$queryRaw<
-    { id: string; hostId: string; hostOwnerId: string; imageOwnerId: string; fingerprint: string }[]
-  >`
-    UPDATE sandbox_host_image_cache SET "accessLostAt" = (clock_timestamp() AT TIME ZONE 'UTC')
-    WHERE id IN (${lostCopies(hostId, after)}) AND "accessLostAt" IS NULL
-    RETURNING id, "hostId", "hostOwnerId", "imageOwnerId", fingerprint`;
-  // Invalidate at once: the copy no longer satisfies placement anywhere.
-  for (const row of marked)
-    await prisma.sandboxTemplateAvailability.updateMany({
-      where: {
-        hostId: row.hostId,
-        hostOwnerId: row.hostOwnerId,
-        userId: row.imageOwnerId,
-        localFingerprint: row.fingerprint,
-        status: "AVAILABLE",
-      },
-      data: { status: "MISSING", observedAt: new Date() },
-    });
-  return marked.map((row) => row.id).sort();
-}
-
-async function readCursor(): Promise<string | null> {
-  const row = await prisma.appSetting.findUnique({
-    where: { key: CURSOR_KEY },
-    select: { value: true },
-  });
-  return row?.value ? row.value : null;
-}
-
-async function writeCursor(value: string | null): Promise<void> {
-  await prisma.appSetting.upsert({
-    where: { key: CURSOR_KEY },
-    create: { key: CURSOR_KEY, value: value ?? "" },
-    update: { value: value ?? "" },
-  });
-}
-
-/**
- * One scan step, then the releases that are due. Without `hostId`: one
- * page from the durable cursor (a short page wraps it), and connected
- * hosts' lost copies whose last release attempt is older than
- * RELEASE_RETRY_MS, least recently attempted first. With `hostId` (after
- * that host's census): every page of that host, and all of its lost copies.
- * Returned copies are stamped as attempted (`releaseSentAt`).
- */
-export async function foreignImageAccessLost(hostId?: string): Promise<LostForeignImage[]> {
-  if (hostId) {
-    let after: string | null = null;
-    for (let page = 0; page < HOST_PAGES; page++) {
-      const ids = await markLost(hostId, after);
-      if (ids.length < BATCH) break;
-      after = ids.at(-1) ?? null;
-    }
-  } else {
-    const ids = await markLost(null, await readCursor());
-    await writeCursor(ids.length < BATCH ? null : (ids.at(-1) ?? null));
-  }
-  const retryBefore = PrismaValue.sql`((clock_timestamp() AT TIME ZONE 'UTC') - make_interval(secs => ${RELEASE_RETRY_MS / 1000}))`;
-  return prisma.$queryRaw<LostForeignImage[]>`
-    WITH due AS (
-      SELECT c.id FROM sandbox_host_image_cache c
-      JOIN sandbox_host h ON h.id = c."hostId" AND h."userId" = c."hostOwnerId"
-      WHERE c."accessLostAt" IS NOT NULL
-        AND ${
-          hostId
-            ? PrismaValue.sql`c."hostId" = ${hostId}`
-            : PrismaValue.sql`h.status = 'CONNECTED'
-                AND (c."releaseSentAt" IS NULL OR c."releaseSentAt" < ${retryBefore})`
-        }
-      ORDER BY c."releaseSentAt" ASC NULLS FIRST, c.id
-      LIMIT ${BATCH}
-      FOR UPDATE OF c SKIP LOCKED)
-    UPDATE sandbox_host_image_cache c
-    SET "releaseSentAt" = (clock_timestamp() AT TIME ZONE 'UTC')
-    FROM due, sandbox_host h
-    WHERE c.id = due.id AND h.id = c."hostId" AND h."userId" = c."hostOwnerId"
-    RETURNING c."hostId", c."hostOwnerId", h."connectionEpoch", c."imageOwnerId", c.fingerprint`;
 }

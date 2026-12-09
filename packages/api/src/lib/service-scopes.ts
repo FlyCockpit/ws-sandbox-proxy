@@ -97,6 +97,8 @@ export const SERVICE_ACTIONS = [
   "templates.create",
   "templates.registerFromAgent",
   "templates.retire",
+  "templates.delete",
+  "templates.deleteFromAgent",
   "templates.revisions",
   "templates.availability",
   "templates.append",
@@ -306,6 +308,11 @@ export const SERVICE_ACTION_REQUIREMENTS: Record<ServiceAction, ActionRequiremen
     requiresTemplate: true,
   },
   "templates.retire": { scopes: ["templates:write", "setup:write"], requiresTemplate: true },
+  "templates.delete": { scopes: ["templates:write"], requiresTemplate: true },
+  "templates.deleteFromAgent": {
+    scopes: ["templates:write", "setup:write"],
+    requiresTemplate: true,
+  },
   // Every template-build entry (accept, read, list, logs, cancel, context
   // upload). The build's own steps are authorized by the build action classes,
   // which re-check this scope on the accepting key.

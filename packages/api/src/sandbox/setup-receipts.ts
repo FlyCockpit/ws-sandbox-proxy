@@ -22,6 +22,7 @@ const SETUP_RECEIPT_TOOLS = [
   "pool_host_update",
   "pool_host_remove",
   "template_retire",
+  "template_delete",
 ] as const;
 export type SetupReceiptTool = (typeof SETUP_RECEIPT_TOOLS)[number];
 /** A receipt answers replays for this long; an expired key may be reused. */

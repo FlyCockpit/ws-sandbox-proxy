@@ -166,6 +166,9 @@
     "./sandbox/image-store/captures": {
       "default": "./src/sandbox/image-store/captures.ts"
     },
+    "./sandbox/image-store/host-release": {
+      "default": "./src/sandbox/image-store/host-release.ts"
+    },
     "./sandbox/image-store/jobs": {
       "default": "./src/sandbox/image-store/jobs.ts"
     },

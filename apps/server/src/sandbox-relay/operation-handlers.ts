@@ -29,7 +29,7 @@ import {
 } from "@wssp/api/sandbox/host-admission";
 import { requestDigestKeyCurrent } from "@wssp/api/sandbox/idempotency";
 import { recordCaptureResult } from "@wssp/api/sandbox/image-store/capture-result";
-import { droppedCaptureImageToRelease } from "@wssp/api/sandbox/image-store/references";
+import { droppedCaptureImageToRelease } from "@wssp/api/sandbox/image-store/host-release";
 import { isRestoreAttempt, restoreOffloadOf } from "@wssp/api/sandbox/launch-mode";
 import {
   finalizeExpiredSandboxLifecycleOperation,
@@ -888,7 +888,7 @@ type ResultOutcome = {
   written: boolean;
   allocationUnknown?: boolean;
   /** Send `image.release` (reason `gc`) for this dropped capture's image. */
-  releaseImage?: { imageOwnerId: string; fingerprint: string };
+  releaseImage?: { imageOwnerId: string; fingerprint: string; claimId: string };
   /** WP6: the attempt was requeued; its receipt confirmation, sent first. */
   requeued?: RequeueConfirmation;
 };

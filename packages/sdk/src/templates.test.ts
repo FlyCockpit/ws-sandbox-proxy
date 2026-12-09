@@ -104,3 +104,27 @@ describe("templates.createFromCommunity (community-base S11)", () => {
     expect(error).toMatchObject({ kind: "authorization", code: "template.community_key_scope" });
   });
 });
+
+describe("templates.delete", () => {
+  it("sends DELETE /v1/templates/{id} and parses the confirmation", async () => {
+    const { client, requests } = harness(() => json(200, { id: "tpl_1", deleted: true }));
+    await expect(client.templates.delete("tpl_1")).resolves.toEqual({
+      id: "tpl_1",
+      deleted: true,
+    });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ method: "DELETE", path: "/v1/templates/tpl_1" });
+  });
+
+  it("maps sandbox.template_not_archived and sandbox.template_in_use to conflict", async () => {
+    for (const code of ["sandbox.template_not_archived", "sandbox.template_in_use"] as const) {
+      const { client } = harness(() =>
+        json(409, { error: { code, message: "refused", requestId: REQUEST_ID } }),
+      );
+      await expect(client.templates.delete("tpl_1")).rejects.toMatchObject({
+        kind: "conflict",
+        code,
+      });
+    }
+  });
+});

@@ -74,7 +74,11 @@ const input = {
   port: 3000,
   linkId: "al_matrix",
 };
-const confirm: Record<string, string> = { pool_delete: "DELETE", template_retire: "RETIRE" };
+const confirm: Record<string, string> = {
+  pool_delete: "DELETE",
+  template_retire: "RETIRE",
+  template_delete: "DELETE",
+};
 /** Host-or-pool targets are exclusive: these tools take the host fixture only. */
 const hostTargeted = new Set(["sandbox_create", "template_create"]);
 describe.each(MCP_TOOLS)("$name authorization matrix", (tool) => {

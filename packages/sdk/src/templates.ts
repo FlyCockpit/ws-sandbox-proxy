@@ -57,6 +57,11 @@ export type TemplatesApi = TemplateBuildsApi & {
     query?: TemplatePageOptions,
     options?: WaitOptions,
   ): Promise<RouteResponse<"listTemplateAvailability">>;
+  /**
+   * Permanently delete an archived template once nothing references any of its
+   * revisions (`DELETE /v1/templates/{id}`; scope `templates:write`).
+   */
+  delete(templateId: string, options?: WaitOptions): Promise<RouteResponse<"deleteTemplate">>;
 };
 export function createTemplatesApi(
   transport: WsspTransport,
@@ -106,6 +111,12 @@ export function createTemplatesApi(
       transport.request("listTemplateAvailability", {
         params: { id },
         query: { ...wire(query), revisionId },
+        signal: options?.signal,
+        timeoutMs: waitTimeout(options),
+      }),
+    delete: (id, options) =>
+      transport.request("deleteTemplate", {
+        params: { id },
         signal: options?.signal,
         timeoutMs: waitTimeout(options),
       }),

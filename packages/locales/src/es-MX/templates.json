@@ -3,7 +3,7 @@
   "archive": {
     "action": "Archivar",
     "title": "¿Archivar {{label}}?",
-    "description": "Después de esto, ningún sandbox nuevo podrá arrancar desde {{label}}. Los sandboxes que ya la usan siguen funcionando, y sus versiones quedan listadas en Archivadas. Archivar no se puede deshacer: para volver a usar la imagen, crea una plantilla nueva a partir de ella.",
+    "description": "Después de esto, ningún sandbox nuevo podrá arrancar desde {{label}}. Los sandboxes que ya la usan siguen funcionando, las copias en hosts sin referencias se liberan y sus versiones quedan listadas en Archivadas. Archivar no se puede deshacer: para volver a usar la imagen, crea una plantilla nueva a partir de ella.",
     "confirm": "Archivar plantilla",
     "pending": "Archivando…",
     "done": "{{label}} archivada",
@@ -423,6 +423,16 @@
     }
   },
   "copyRevision": "Copiar ID de revisión",
+  "delete": {
+    "action": "Eliminar",
+    "title": "¿Eliminar {{label}}?",
+    "description": "Elimina permanentemente {{label}}, borra sus etiquetas, disponibilidad en hosts y variables de entorno predeterminadas, elimina sin periodo de gracia las imágenes almacenadas sin referencias y libera las copias en hosts. Esto no se puede deshacer; la eliminación se rechaza mientras algún sandbox, operación, transferencia, captura o compilación aún la referencie.",
+    "typePrompt": "Escribe {{slug}} para eliminar esta plantilla",
+    "copySlug": "Copiar slug de la plantilla",
+    "confirm": "Eliminar plantilla",
+    "pending": "Eliminando…",
+    "done": "{{label}} eliminada"
+  },
   "description": "Imágenes de VM de Incus registradas en hosts propios o miembros de grupos compartidos utilizables. Cada plantilla fija una huella digital exacta de imagen.",
   "draft": {
     "noHost": "Elige un host.",
@@ -591,7 +601,8 @@
     "hostDraining": "El host está en drenado y no acepta plantillas nuevas. No se registró nada.",
     "hostDeleting": "El host se está eliminando. No se registró nada.",
     "revisionExists": "Ya registraste este slug con esta misma huella de imagen.",
-    "inUse": "Aún hay sandboxes no eliminados que usan esta plantilla, así que no se archivó. La lista se actualizó.",
+    "notArchived": "Archiva esta plantilla antes de eliminarla. La lista se actualizó.",
+    "inUse": "Esta plantilla sigue siendo referenciada por sandboxes, operaciones, transferencias, capturas o compilaciones. La lista se actualizó.",
     "notFound": "Ya no existe. La lista se actualizó.",
     "changed": "Algo cambió mientras esto estaba en curso. La lista se actualizó; vuelve a intentarlo.",
     "invalid": "El servidor rechazó esta configuración. Revísala y vuelve a intentarlo.",

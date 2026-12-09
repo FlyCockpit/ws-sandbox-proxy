@@ -48,6 +48,9 @@ const fakeS3 = vi.hoisted(() => ({
   calls: [] as string[],
   /** Runs inside the next DeleteObject (then cleared): GC is mid-pass. */
   onDelete: null as (() => Promise<void>) | null,
+  /** Runs inside the next CompleteMultipartUpload (then cleared). */
+  onComplete: null as (() => Promise<void>) | null,
+  listPartsResult: [] as Array<{ n: number; etag: string; size: number }>,
 }));
 vi.mock("@wssp/api/sandbox/image-store/s3", async (importOriginal) => {
   const real = await importOriginal<typeof import("@wssp/api/sandbox/image-store/s3")>();
@@ -56,9 +59,16 @@ vi.mock("@wssp/api/sandbox/image-store/s3", async (importOriginal) => {
     createMultipart: async () => "upload-1",
     presignUploadPart: async (_key: string, upload: string, n: number) =>
       `https://s3.example.test/part?upload=${upload}&n=${n}`,
-    listParts: async () => [],
-    completeMultipart: async () => {},
-    abortMultipart: async () => {},
+    listParts: async () => fakeS3.listPartsResult,
+    completeMultipart: async (key: string) => {
+      fakeS3.calls.push(`complete:${key}`);
+      const during = fakeS3.onComplete;
+      fakeS3.onComplete = null;
+      await during?.();
+    },
+    abortMultipart: async (key: string, uploadId: string) => {
+      fakeS3.calls.push(`abort:${key}:${uploadId}`);
+    },
     deleteObject: async (key: string) => {
       fakeS3.calls.push(`delete:${key}`);
       const during = fakeS3.onDelete;
@@ -78,7 +88,9 @@ afterAll(() => db.close());
 const { publishBackfill } = await import("./scheduler.js");
 const { gcImageArtifacts } = await import("@wssp/api/sandbox/image-store/jobs");
 const { imageStore } = await import("@wssp/api/sandbox/image-store/s3");
-const { handleImageUploadBegin } = await import("../sandbox-relay/image-handlers.js");
+const { handleImageUploadBegin, handleImageUploadComplete, handleImageUploadParts } = await import(
+  "../sandbox-relay/image-handlers.js"
+);
 
 const FEATURES = {
   egressPolicy: true,
@@ -214,6 +226,9 @@ beforeEach(async () => {
   process.env.IMAGE_GC_GRACE_DAYS = "0";
   sent.length = 0;
   fakeS3.calls.length = 0;
+  fakeS3.onDelete = null;
+  fakeS3.onComplete = null;
+  fakeS3.listPartsResult = [];
   // Each test's owner stands alone: earlier owners' open publishes and
   // candidates never crowd the backfill's page.
   await db.inspect.sandboxImageTransfer.updateMany({
@@ -223,6 +238,57 @@ beforeEach(async () => {
   await db.inspect.sandboxTemplateAvailability.updateMany({
     where: { status: "AVAILABLE" },
     data: { status: "MISSING" },
+  });
+});
+
+describe("host image release claim locking", () => {
+  it("re-claim waits for the current claim's locked send, then supersedes that sender", async () => {
+    const { claimHostImageRelease, sendClaimedHostImageRelease } = await import(
+      "@wssp/api/sandbox/image-store/host-release"
+    );
+    const f = await fixture({ archived: true, state: "DELETED" });
+    const input = {
+      hostId: f.host.id,
+      imageOwnerId: f.ownerId,
+      fingerprint: f.fingerprint,
+      reason: "gc" as const,
+      checkOriginReferenced: true,
+    };
+    const first = await claimHostImageRelease(input);
+    expect(first).not.toBeNull();
+    const send = vi.fn();
+    const locked = db.pauseAt("release-send", {
+      after: /SELECT 1 AS present FROM sandbox_host_image_release_fence.*FOR UPDATE/,
+    });
+    const sending = db.run("release-send", () =>
+      sendClaimedHostImageRelease({
+        ...input,
+        claimId: first!.claimId,
+        send,
+      }),
+    );
+    await locked.waitReached();
+    const reclaiming = db.run("release-reclaim", () => claimHostImageRelease(input));
+    try {
+      await db.waitUntilBlocked("release-reclaim", { by: "release-send" });
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      locked.release();
+    }
+    expect(await sending).toBe(true);
+    expect(send).toHaveBeenCalledOnce();
+    const second = await reclaiming;
+    expect(second).not.toBeNull();
+    expect(second!.claimId).not.toBe(first!.claimId);
+    send.mockClear();
+    expect(
+      await sendClaimedHostImageRelease({
+        ...input,
+        claimId: first!.claimId,
+        send,
+      }),
+    ).toBe(false);
+    expect(send).not.toHaveBeenCalled();
   });
 });
 
@@ -340,5 +406,131 @@ describe("upload begin on a reused artifact row starts a fresh lifecycle", () =>
     const now = new Date();
     await gcPass(now);
     expect((await artifactOf(second)).deleteAfter?.getTime()).toBe(now.getTime() + 7 * 86_400_000);
+  });
+
+  it("a stale PUBLISH transfer opened before archive/delete is refused and cancelled at image.upload.begin", async () => {
+    const f = await fixture({ archived: false, state: "DELETED" });
+    await db.inspect.sandboxTemplate.update({
+      where: { id: f.revision.templateId },
+      data: { archivedAt: new Date() },
+    });
+    const { transferId, replies } = await beginPublish(f);
+    expect(replies.at(-1)).toMatchObject({
+      type: "image.job.cancel",
+      reason: "stale_transfer",
+    });
+    const transfer = await db.inspect.sandboxImageTransfer.findUniqueOrThrow({
+      where: { id: transferId },
+    });
+    expect(transfer.state).toBe("CANCELLED");
+    expect(transfer.endReason).toBe("stale_transfer");
+  });
+
+  it("a PUBLISH archived mid-upload settles its transfer and aborts its multipart session on the next frame", async () => {
+    const f = await fixture({ archived: false, state: "DELETED" });
+    const { transferId, replies } = await beginPublish(f);
+    expect(replies.at(-1)).toMatchObject({ type: "image.upload.grant" });
+    await db.inspect.sandboxTemplate.update({
+      where: { id: f.revision.templateId },
+      data: { archivedAt: new Date() },
+    });
+    const partReplies: Array<Record<string, unknown>> = [];
+    await handleImageUploadParts(
+      {
+        sender: { userId: f.ownerId, hostId: f.host.id, connectionEpoch: 1, isCurrent: () => true },
+        reply: (frame: unknown) => partReplies.push(frame as Record<string, unknown>),
+        sendTo: () => true,
+        isHostCurrent: () => true,
+        spool: { dropTransfer: async () => {} } as never,
+      } as never,
+      {
+        type: "image.upload.parts",
+        transferId,
+        parts: [{ n: 1, etag: '"etag-1"' }],
+      },
+    );
+    expect(partReplies.at(-1)).toMatchObject({
+      type: "image.job.cancel",
+      transferId,
+      reason: "stale_transfer",
+    });
+    const transfer = await db.inspect.sandboxImageTransfer.findUniqueOrThrow({
+      where: { id: transferId },
+    });
+    expect(transfer.state).toBe("CANCELLED");
+    const session = await db.inspect.sandboxImageUploadSession.findFirstOrThrow({
+      where: { transferId },
+    });
+    expect(session.state).toBe("ABORTED");
+    expect(session.uploadId).toBeNull();
+    expect(fakeS3.calls.some((c) => c.startsWith("abort:") && c.endsWith(":upload-1"))).toBe(true);
+  });
+
+  it("handleImageUploadComplete preserves an already-STORED object and deletes a condemned DELETING object", async () => {
+    // Case 1: artifact transitions to STORED at the same objectKey while CompleteMultipartUpload is in flight.
+    const fStored = await fixture({ archived: false, state: "DELETED" });
+    const begin1 = await beginPublish(fStored);
+    expect(begin1.replies.at(-1)).toMatchObject({ type: "image.upload.grant" });
+    fakeS3.listPartsResult = [{ n: 1, etag: '"e1"', size: 4096 }];
+    fakeS3.onComplete = async () => {
+      await db.inspect.sandboxImageArtifact.update({
+        where: { id: fStored.artifact.id },
+        data: { state: "STORED", verifiedAt: new Date() },
+      });
+    };
+    const enqueued1: string[] = [];
+    await handleImageUploadComplete(
+      {
+        sender: {
+          userId: fStored.ownerId,
+          hostId: fStored.host.id,
+          connectionEpoch: 1,
+          isCurrent: () => true,
+        },
+        reply: () => {},
+        sendTo: () => true,
+        isHostCurrent: () => true,
+        spool: { dropTransfer: async () => {} } as never,
+      } as never,
+      { type: "image.upload.complete", transferId: begin1.transferId },
+      async (id) => {
+        enqueued1.push(id);
+      },
+    );
+    expect(fakeS3.calls.filter((c) => c.startsWith("delete:"))).toEqual([]);
+    expect(enqueued1).toEqual([]);
+
+    // Case 2: artifact is condemned (DELETING) while CompleteMultipartUpload is in flight -> object deleted.
+    fakeS3.calls.length = 0;
+    const fDeleting = await fixture({ archived: false, state: "DELETED" });
+    const begin2 = await beginPublish(fDeleting);
+    expect(begin2.replies.at(-1)).toMatchObject({ type: "image.upload.grant" });
+    fakeS3.onComplete = async () => {
+      await db.inspect.sandboxImageArtifact.update({
+        where: { id: fDeleting.artifact.id },
+        data: { state: "DELETING" },
+      });
+    };
+    const enqueued2: string[] = [];
+    await handleImageUploadComplete(
+      {
+        sender: {
+          userId: fDeleting.ownerId,
+          hostId: fDeleting.host.id,
+          connectionEpoch: 1,
+          isCurrent: () => true,
+        },
+        reply: () => {},
+        sendTo: () => true,
+        isHostCurrent: () => true,
+        spool: { dropTransfer: async () => {} } as never,
+      } as never,
+      { type: "image.upload.complete", transferId: begin2.transferId },
+      async (id) => {
+        enqueued2.push(id);
+      },
+    );
+    expect(fakeS3.calls.filter((c) => c.startsWith("delete:"))).toHaveLength(1);
+    expect(enqueued2).toEqual([]);
   });
 });

@@ -195,6 +195,17 @@ it("archives logical identity while retaining boot references", async () => {
   expect(db.sandboxTemplateRevision.update).not.toHaveBeenCalled();
   expect(db.sandbox.findFirst).not.toHaveBeenCalled();
 });
+it("refuses deleting an active template with template_not_archived", async () => {
+  db.sandboxTemplate.findFirst.mockResolvedValue({
+    id: "template-1",
+    archivedAt: null,
+  } as never);
+  await expect(client().deleteTemplate({ id: "template-1" })).rejects.toMatchObject({
+    code: "CONFLICT",
+    data: { code: "sandbox.template_not_archived" },
+  });
+  expect(db.sandboxTemplate.update).not.toHaveBeenCalled();
+});
 it("hides foreign logical identity", async () => {
   db.sandboxTemplate.findFirst.mockResolvedValue(null);
   await expect(client().getTemplate({ id: "foreign" })).rejects.toMatchObject({

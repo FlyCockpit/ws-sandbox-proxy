@@ -481,7 +481,7 @@ export function decide(build: BuildView, obs: Observed, limits: DecideLimits): D
     // still lands is recorded only to be failed and its image released by
     // the finalizer; otherwise the cleanup kill supersedes it, the finalizer
     // fails it once the kill settles, and the relay releases the image its
-    // dropped result names (E2-A-01, droppedCaptureImageToRelease).
+    // dropped result names (E2-A-01, droppedCaptureImageToRelease in the host release module).
     if (
       obs.capture &&
       (obs.capture.state === "PENDING" || CAPTURE_STORING.includes(obs.capture.state))

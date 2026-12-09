@@ -33,6 +33,9 @@ const CLASSIFIED: Record<string, Partial<Record<ReaderClass, number>>> = {
   "packages/api/src/sandbox/process-controls.ts": { authorization: 8 },
   // Per-placement image-fetch byte accounting.
   "packages/api/src/sandbox/image-placement.ts": { history: 2 },
+  // Host-copy release protection: an active operation's placement on this
+  // host may still need the image there.
+  "packages/api/src/sandbox/image-store/references.ts": { history: 1 },
   // Current placement vs bound host (guest access, host custody).
   "packages/api/src/sandbox/sharing-access.ts": { authorization: 4 },
   // Placement provenance writes (create).

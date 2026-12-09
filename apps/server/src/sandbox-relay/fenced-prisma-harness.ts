@@ -1164,6 +1164,13 @@ export function installFenceTransaction(
         sandboxPlacement: model("placements"),
         sandboxTemplateAvailability: model("availability"),
         sandboxHostImageCache: model("imageCache"),
+        // No image releases in this double: no release fence is ever held.
+        // Fence claims, settlement and races are covered by the pg tests.
+        sandboxHostImageReleaseFence: {
+          findMany: async () => [],
+          findFirst: async () => null,
+          deleteMany: async () => ({ count: 0 }),
+        },
         credentialHostCensus: model("credentialCensuses"),
         sandboxRevisionConfig: model("revisionConfigs"),
         sandboxExecutionConfig: model("configs"),

@@ -319,23 +319,24 @@ with `poolId` and `memberId` it is the image's exact fingerprint.
 With `setup:write` an agent can set up pools and templates for its person, like
 the dashboard **Pools** page:
 
-| Tool               | Required scopes                           | Does                                                                             |
-| ------------------ | ----------------------------------------- | -------------------------------------------------------------------------------- |
-| `pool_list`        | `pools:read`                              | Pools the credential may use (the `/v1` pool shape)                              |
-| `pool_get`         | `pools:read`                              | One pool; with `hosts:read` also its first 100 members                           |
-| `pool_create`      | `pools:read`, `setup:write`               | Create a pool (slug, label, optional `maxLeaseMs`)                               |
-| `pool_update`      | `pools:read`, `setup:write`               | Change an owned pool's settings                                                  |
-| `pool_delete`      | `pools:read`, `setup:write`               | Delete an owned pool; `confirm` must be `"DELETE"`                               |
-| `pool_host_add`    | `pools:read`, `hosts:read`, `setup:write` | Add one of your own hosts to an owned pool                                       |
-| `pool_host_update` | `pools:read`, `hosts:read`, `setup:write` | Enable or disable your own host in an owned pool                                 |
-| `pool_host_remove` | `pools:read`, `hosts:read`, `setup:write` | Remove your own host from an owned pool                                          |
-| `template_list`    | `templates:read`                          | Templates the credential may use                                                 |
-| `template_get`     | `templates:read`                          | One template and its 50 newest revisions                                         |
-| `template_create`  | `templates:write`, `setup:write`          | Register a template, like `POST /v1/templates`                                   |
-| `template_retire`  | `templates:write`, `setup:write`          | Archive an owned template (no new creates from it); `confirm` must be `"RETIRE"` |
+| Tool               | Required scopes                           | Does                                                                                    |
+| ------------------ | ----------------------------------------- | --------------------------------------------------------------------------------------- |
+| `pool_list`        | `pools:read`                              | Pools the credential may use (the `/v1` pool shape)                                     |
+| `pool_get`         | `pools:read`                              | One pool; with `hosts:read` also its first 100 members                                  |
+| `pool_create`      | `pools:read`, `setup:write`               | Create a pool (slug, label, optional `maxLeaseMs`)                                      |
+| `pool_update`      | `pools:read`, `setup:write`               | Change an owned pool's settings                                                         |
+| `pool_delete`      | `pools:read`, `setup:write`               | Delete an owned pool; `confirm` must be `"DELETE"`                                      |
+| `pool_host_add`    | `pools:read`, `hosts:read`, `setup:write` | Add one of your own hosts to an owned pool                                              |
+| `pool_host_update` | `pools:read`, `hosts:read`, `setup:write` | Enable or disable your own host in an owned pool                                        |
+| `pool_host_remove` | `pools:read`, `hosts:read`, `setup:write` | Remove your own host from an owned pool                                                 |
+| `template_list`    | `templates:read`                          | Templates the credential may use                                                        |
+| `template_get`     | `templates:read`                          | One template and its 50 newest revisions                                                |
+| `template_create`  | `templates:write`, `setup:write`          | Register a template, like `POST /v1/templates`                                          |
+| `template_retire`  | `templates:write`, `setup:write`          | Archive an owned template (no new creates from it); `confirm` must be `"RETIRE"`        |
+| `template_delete`  | `templates:write`, `setup:write`          | Permanently delete an archived template when unreferenced; `confirm` must be `"DELETE"` |
 
-`templates:write` alone gives an agent no template write tool: both writes also
-need `setup:write`.
+`templates:write` alone gives an agent no template write tool: every template
+write also needs `setup:write`.
 
 What an agent can and cannot change:
 
@@ -356,7 +357,7 @@ What an agent can and cannot change:
   live sandboxes in it are not stopped (destroy them first if they should go),
   its shares and invitations are cleared, and its slug stays reserved.
 
-Pool writes and `template_retire` replay from their `idempotencyKey` per
+Pool writes, `template_retire`, and `template_delete` replay from their `idempotencyKey` per
 credential and tool for 24 hours. The receipt is a database row written in the
 same transaction as the change, so it exists exactly when the change committed:
 a lost reply, a dropped connection or a server crash never lets the same key run

@@ -28,11 +28,23 @@ vi.mock("@wssp/env/server", () => ({
     SANDBOX_REQUEST_HMAC_SECRET: "0123456789abcdef".repeat(4),
     BETTER_AUTH_URL: "http://localhost:3000",
     BETTER_AUTH_SECRET: "c46-pg-fixture",
+    RATE_LIMIT_RPC_POINTS: 10_000,
+    RATE_LIMIT_RPC_WINDOW_SECONDS: 60,
+    RATE_LIMIT_SDK_IP_POINTS: 30_000,
+    RATE_LIMIT_SDK_KEY_POINTS: 10_000,
+    RATE_LIMIT_SDK_OWNER_POINTS: 30_000,
   },
   ADMIN_EMAILS: new Set<string>(),
 }));
 vi.mock("@wssp/env/shared", () => ({ env: {} }));
 vi.mock("@wssp/queue", () => ({ redisConnection: {} }));
+vi.mock("@hono/node-server/conninfo", () => ({
+  getConnInfo: () => ({ remote: { address: "198.51.100.12" } }),
+}));
+vi.mock("rate-limiter-flexible", async (original) => {
+  const actual = await original<typeof import("rate-limiter-flexible")>();
+  return { ...actual, RateLimiterRedis: actual.RateLimiterMemory };
+});
 
 const db = await pgTestDatabase();
 const { sandboxTemplatesRouter } = await import(
@@ -470,4 +482,58 @@ it("B5 revision size is self-contained launch policy, independent of image verif
   expect(
     await db.inspect.sandboxHost.findUniqueOrThrow({ where: { id: f.host.id } }),
   ).toMatchObject({ liveCount: 0, memoryReservedMiB: 0 });
+});
+
+it("DELETE /v1/templates/{id} enforces scope, archived state, references, and hides deleted templates", async () => {
+  const { Hono } = await import("hono");
+  const { createSandboxApi } = await import("./middleware.js");
+  const { createSdkKey } = await import("../../../../packages/api/src/sandbox/services/sdk-keys");
+  const { seedMintSession } = await import(
+    "../../../../packages/api/src/sandbox/testing/resource-fixtures"
+  );
+  const f = await owner();
+  await seedMintSession(db.inspect, { ownerId: f.id });
+  const app = new Hono().route("/v1", createSandboxApi());
+  const mintPrincipal = { kind: "session" as const, ownerId: f.id, sessionId: `mint:${f.id}` };
+  const readKey = await createSdkKey(mintPrincipal, {
+    name: "read-only",
+    scopes: ["templates:read"],
+    resourceMode: "ALL_OWNED",
+    hostIds: [],
+    templateRevisionIds: [],
+    poolIds: [],
+  });
+  const writeKey = await createSdkKey(mintPrincipal, {
+    name: "write-all",
+    scopes: ["templates:read", "templates:write"],
+    resourceMode: "ALL_OWNED",
+    hostIds: [],
+    templateRevisionIds: [],
+    poolIds: [],
+  });
+  const rev = await template(f.id, f.host.id, "v1-del");
+  const call = (secret: string, method: "GET" | "DELETE", path: string) =>
+    app.request(`/v1${path}`, { method, headers: { authorization: `Bearer ${secret}` } });
+
+  // Without templates:write -> 403.
+  expect((await call(readKey.secret, "DELETE", `/templates/${rev.templateId}`)).status).toBe(403);
+  // Active template -> 409 sandbox.template_not_archived.
+  const activeRes = await call(writeKey.secret, "DELETE", `/templates/${rev.templateId}`);
+  expect(activeRes.status).toBe(409);
+  expect(await activeRes.json()).toMatchObject({
+    error: { code: "sandbox.template_not_archived" },
+  });
+
+  // Archive, then delete -> 200 { id, deleted: true }.
+  await f.templates.retireTemplate({ id: rev.templateId });
+  const delRes = await call(writeKey.secret, "DELETE", `/templates/${rev.templateId}`);
+  expect(delRes.status).toBe(200);
+  expect(await delRes.json()).toEqual({ id: rev.templateId, deleted: true });
+
+  // Hidden from GET /v1/templates?status=all and second DELETE -> 404.
+  const listRes = await call(writeKey.secret, "GET", "/templates?status=all");
+  expect(listRes.status).toBe(200);
+  const body = (await listRes.json()) as { items: { id: string }[] };
+  expect(body.items.map((item) => item.id)).not.toContain(rev.templateId);
+  expect((await call(writeKey.secret, "DELETE", `/templates/${rev.templateId}`)).status).toBe(404);
 });

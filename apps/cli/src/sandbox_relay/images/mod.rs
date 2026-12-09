@@ -2381,46 +2381,87 @@ impl ImageService {
             journal.save_or_warn();
             owners
         };
-        let totals = self.totals();
         for owner in owners {
-            self.push(DaemonControlMessage::ImageEvicted(ImageEvictedV11 {
-                fingerprint: fingerprint.to_owned(),
-                image_owner_id: owner,
-                reason,
-                totals: totals.clone(),
-            }));
+            self.report_image_evicted(fingerprint, &owner, reason);
         }
         true
     }
 
+    fn report_image_evicted(&self, fingerprint: &str, owner: &str, reason: ImageEvictReason) {
+        self.push(DaemonControlMessage::ImageEvicted(ImageEvictedV11 {
+            fingerprint: fingerprint.to_owned(),
+            image_owner_id: owner.to_owned(),
+            reason,
+            totals: self.totals(),
+        }));
+    }
+
     fn release(&self, fingerprint: &str, owner: &str, reason: ImageReleaseReason) {
+        let destructive = matches!(
+            reason,
+            ImageReleaseReason::AccessLost | ImageReleaseReason::Released | ImageReleaseReason::Gc
+        );
+        let why = if reason == ImageReleaseReason::AccessLost {
+            ImageEvictReason::AccessLost
+        } else {
+            ImageEvictReason::Released
+        };
+        let mut acknowledge_owner = false;
         let evict = {
             let mut journal = self.lock_journal();
             let Some(entry) = journal.file.entries.get_mut(fingerprint) else {
+                drop(journal);
+                if destructive {
+                    self.report_image_evicted(fingerprint, owner, why);
+                }
                 return;
             };
             match reason {
-                ImageReleaseReason::Stored
-                | ImageReleaseReason::Replicated
-                | ImageReleaseReason::Gc => {
+                ImageReleaseReason::Stored | ImageReleaseReason::Replicated => {
                     entry.pinned = false;
+                    let evict = entry.owners.is_empty();
+                    journal.save_or_warn();
+                    evict
+                }
+                ImageReleaseReason::Gc => {
+                    entry.pinned = false;
+                    let last_owner = entry.owners.is_empty()
+                        || (entry.owners.len() == 1 && entry.owners.contains(owner));
+                    if last_owner {
+                        let evict = entry.owners.is_empty() || entry.origin == Origin::Captured;
+                        journal.save_or_warn();
+                        evict
+                    } else {
+                        entry.owners.remove(owner);
+                        acknowledge_owner = true;
+                        journal.save_or_warn();
+                        false
+                    }
                 }
                 ImageReleaseReason::AccessLost | ImageReleaseReason::Released => {
-                    entry.owners.remove(owner);
+                    let last_owner = entry.owners.is_empty()
+                        || (entry.owners.len() == 1 && entry.owners.contains(owner));
+                    if last_owner {
+                        // Keep `owner` until `evict()` actually deletes the image so
+                        // `ImageEvicted` is emitted on both first try and retries after
+                        // a transient in-use/delete refusal; unpin so prune/LRU can also
+                        // collect it once idle.
+                        entry.pinned = false;
+                        journal.save_or_warn();
+                        true
+                    } else {
+                        entry.owners.remove(owner);
+                        acknowledge_owner = true;
+                        journal.save_or_warn();
+                        false
+                    }
                 }
             }
-            let evict = entry.owners.is_empty()
-                || (reason == ImageReleaseReason::Gc && entry.origin == Origin::Captured);
-            journal.save_or_warn();
-            evict
         };
         if evict {
-            let why = if reason == ImageReleaseReason::AccessLost {
-                ImageEvictReason::AccessLost
-            } else {
-                ImageEvictReason::Released
-            };
             self.evict(fingerprint, why);
+        } else if acknowledge_owner {
+            self.report_image_evicted(fingerprint, owner, why);
         }
     }
 

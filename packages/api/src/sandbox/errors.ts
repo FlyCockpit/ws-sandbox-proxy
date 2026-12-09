@@ -20,6 +20,7 @@ const SandboxErrorCode = {
   idempotencyConflict: "sandbox.idempotency_conflict",
   stateConflict: "sandbox.state_conflict",
   templateNotFound: "sandbox.template_not_found",
+  templateNotArchived: "sandbox.template_not_archived",
   templateInUse: "sandbox.template_in_use",
   templateImageRejected: "sandbox.template_image_rejected",
   templateImageMissing: "sandbox.template_image_missing",
@@ -101,11 +102,20 @@ export function templateNotFound() {
   return sandboxOrpcError(SandboxErrorCode.templateNotFound, "Template not found.", "NOT_FOUND");
 }
 
-/** Archive refused: sandboxes that are not DELETED still reference the template. */
+/** Delete refused: only archived templates may be deleted. */
+export function templateNotArchived() {
+  return sandboxOrpcError(
+    SandboxErrorCode.templateNotArchived,
+    "Archive the template before deleting it.",
+    "CONFLICT",
+  );
+}
+
+/** Delete refused: active sandboxes, operations, transfers, captures or builds still reference the template. */
 export function templateInUse() {
   return sandboxOrpcError(
     SandboxErrorCode.templateInUse,
-    "Template still has sandboxes that are not deleted.",
+    "Template is still referenced by a sandbox, operation, transfer, capture, or build.",
     "CONFLICT",
   );
 }

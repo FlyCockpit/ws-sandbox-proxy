@@ -3,9 +3,9 @@ import { readImageStoreEnv } from "@wssp/env/image-store-config";
 import { ensureRunnableJob, imageStoreMaintenanceQueue } from "@wssp/queue";
 import type { DiskJob } from "../disk-offload/jobs";
 import { keptDiskObjectKeys } from "../disk-offload/store";
-import { RELEASE_RETRY_MS } from "./access";
+import { readCursor, writeCursor } from "./maintenance-cursor";
 import { digestImageObject } from "./object-digest";
-import { ACTIVE_OPERATION_STATES, artifactReferenced, originImageReferenced } from "./references";
+import { ACTIVE_OPERATION_STATES, artifactReferenced } from "./references";
 import { type ImageStore, imageMasterKey, imageStore, unwrapDataKey } from "./s3";
 import { endTemplateUpload, transferEndDetail } from "./store-failure";
 import {
@@ -40,6 +40,13 @@ export async function enqueueImageVerify(artifactId: string): Promise<void> {
     `verify-${artifactId}`,
     { resetAttemptsMade: true },
   );
+}
+
+/** Trigger an immediate GC pass (e.g. retry a DELETING artifact after template deletion). */
+export async function enqueueImageGc(): Promise<void> {
+  await ensureRunnableJob(imageStoreMaintenanceQueue, "gc", { kind: "gc" }, "gc-now", {
+    resetAttemptsMade: true,
+  });
 }
 
 const PAGE = 200;
@@ -127,72 +134,7 @@ const CURSOR = {
   objects: "image-store.sweep.objects",
   uploads: "image-store.sweep.uploads",
   prune: "image-store.prune.cursor",
-  origin: "image-store.origin-release.cursor",
 } as const;
-async function readCursor(key: string): Promise<string | undefined> {
-  const row = await prisma.appSetting.findUnique({ where: { key }, select: { value: true } });
-  return row?.value ? row.value : undefined;
-}
-async function writeCursor(key: string, value: string | undefined): Promise<void> {
-  await prisma.appSetting.upsert({
-    where: { key },
-    create: { key, value: value ?? "" },
-    update: { value: value ?? "" },
-  });
-}
-
-export type ReleasableOriginImage = {
-  hostId: string;
-  connectionEpoch: number;
-  imageOwnerId: string;
-  fingerprint: string;
-};
-
-/**
- * Origin-pin GC (peer mode keeps a capture pinned on its origin node until
- * it is STORED, which never happens there): a pinned `captured` copy that
- * nothing references any more (its revisions retired or never created, see
- * `originImageReferenced`) is released, so the host unpins it and its own
- * GC or `wssp host images prune` can evict it. A copy any live revision uses is
- * never released, so the only copy of a live revision always stays pinned.
- * One page per run from a durable rotating cursor (connected hosts only);
- * a release is re-sent at most every RELEASE_RETRY_MS (`releaseSentAt`)
- * until the host's census reports the copy unpinned or gone. Returned copies
- * are stamped as attempted; the caller sends `image.release` (reason `gc`).
- */
-export async function originImagesToRelease(now = new Date()): Promise<ReleasableOriginImage[]> {
-  const cursor = await readCursor(CURSOR.origin);
-  const rows = await prisma.$queryRaw<
-    (ReleasableOriginImage & { id: string; releaseSentAt: Date | null })[]
-  >`SELECT c.id, c."hostId", h."connectionEpoch", c."imageOwnerId", c.fingerprint, c."releaseSentAt"
-    FROM sandbox_host_image_cache c
-    JOIN sandbox_host h ON h.id = c."hostId" AND h."userId" = c."hostOwnerId"
-    WHERE c.origin = 'captured' AND c.pinned AND c."accessLostAt" IS NULL
-      AND h.status = 'CONNECTED' AND c.id > ${cursor ?? ""}
-    ORDER BY c.id
-    LIMIT ${PAGE}`;
-  // A short page ends the pass: the next run starts again from the beginning.
-  await writeCursor(CURSOR.origin, rows.length < PAGE ? undefined : rows.at(-1)?.id);
-  const due: ReleasableOriginImage[] = [];
-  for (const row of rows) {
-    if (row.releaseSentAt && now.getTime() - row.releaseSentAt.getTime() < RELEASE_RETRY_MS)
-      continue;
-    if (await originImageReferenced(prisma, row.imageOwnerId, row.fingerprint, row)) continue;
-    const stamped = await prisma.sandboxHostImageCache.updateMany({
-      where: { id: row.id, pinned: true, accessLostAt: null, releaseSentAt: row.releaseSentAt },
-      data: { releaseSentAt: now },
-    });
-    if (stamped.count === 1)
-      due.push({
-        hostId: row.hostId,
-        connectionEpoch: row.connectionEpoch,
-        imageOwnerId: row.imageOwnerId,
-        fingerprint: row.fingerprint,
-      });
-  }
-  return due;
-}
-
 /**
  * GC: mark unreferenced artifacts with a grace deadline (a new reference
  * clears it); when due, re-check under owner placement → artifact FOR
@@ -290,7 +232,7 @@ export async function gcImageArtifacts(
  * A failure keeps DELETING (retried by the next GC run) instead of aborting
  * the run; without a store the object cannot be deleted, so the row waits.
  */
-async function finishArtifactDelete(
+export async function finishArtifactDelete(
   store: ImageStore | null,
   artifactId: string,
   key: string | null,
@@ -593,6 +535,7 @@ export async function pruneTemplateRevisions(now = new Date()): Promise<number> 
     where: {
       pruneAfterDays: { not: null },
       archivedAt: null,
+      deletedAt: null,
       ...(cursor ? { id: { gt: cursor } } : {}),
     },
     select: { id: true, userId: true, pruneAfterDays: true, captureKeep: true },

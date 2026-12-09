@@ -9,7 +9,12 @@ import {
   imageDistributionMode,
   lockImageQuota,
 } from "@wssp/api/sandbox/image-store/config";
-import { unrecordedForeignCaptureReleasable } from "@wssp/api/sandbox/image-store/references";
+import {
+  claimHostImageRelease,
+  sendClaimedHostImageRelease,
+  unrecordedForeignCaptureReleasable,
+} from "@wssp/api/sandbox/image-store/host-release";
+import { claimHostImageReleaseInTx } from "@wssp/api/sandbox/image-store/references";
 import {
   IMAGE_ENCRYPTION_SCHEME,
   ImageObjectExistsError,
@@ -657,7 +662,7 @@ async function upsertCachedEvidence(
   },
 ) {
   const { sender } = input;
-  await tx.sandboxHostImageCache.upsert({
+  const row = await tx.sandboxHostImageCache.upsert({
     where: {
       hostId_fingerprint_imageOwnerId: {
         hostId: sender.hostId,
@@ -684,11 +689,13 @@ async function upsertCachedEvidence(
       pinned: input.pinned,
       connectionEpoch: sender.connectionEpoch,
       reportedAt: input.now,
-      // Evidence is only accepted while access holds (round-2 P1-1).
-      accessLostAt: null,
-      releaseSentAt: null,
+      // Pending release fences (`accessLostAt`, `releaseSentAt`) are preserved
+      // until eviction removes the row; a delayed/repeated historical report
+      // must never clear an issued release.
     },
+    select: { accessLostAt: true, releaseSentAt: true },
   });
+  if (row.accessLostAt !== null || row.releaseSentAt !== null) return;
   // Explicit, current-epoch evidence for every live revision of this owner
   // that pins this exact image.
   const revisions = await tx.sandboxTemplateRevision.findMany({
@@ -764,131 +771,152 @@ export async function handleImageCached(
   m: Extract<DaemonImageMessage, { type: "image.cached" }>,
 ): Promise<void> {
   const { sender } = ctx;
-  const outcome = await relayTransaction<"recorded" | "ignored" | "access_lost">(async (tx) => {
-    await lockHostByEpoch(tx, sender.hostId, sender.connectionEpoch, sender.userId);
-    requireRelayFence(sender.isCurrent?.() !== false);
-    const now = await hostDatabaseNow(tx);
-    let authorized = false;
-    if (m.operationId) {
-      const op = await tx.sandboxOperation.findFirst({
-        where: {
-          id: m.operationId,
-          userId: m.imageOwnerId,
-          dispatchedHostId: sender.hostId,
-          dispatchedConnectionEpoch: sender.connectionEpoch,
-          kind: { in: ["CREATE_SANDBOX", "CAPTURE_TEMPLATE"] },
-          state: { in: ["DISPATCHED", "ACCEPTED", "RUNNING", "SUCCEEDED"] },
-        },
-        select: {
-          id: true,
-          kind: true,
-          dispatchAttempt: true,
-          Placement: { select: { artifact: true } },
-          Sandbox: {
-            select: {
-              purpose: true,
-              SandboxTemplateRevision: { select: { sourceKind: true, incusFingerprint: true } },
+  const outcome = await relayTransaction<"recorded" | "ignored" | { claimId: string }>(
+    async (tx) => {
+      await lockHostByEpoch(tx, sender.hostId, sender.connectionEpoch, sender.userId);
+      requireRelayFence(sender.isCurrent?.() !== false);
+      const now = await hostDatabaseNow(tx);
+      let authorized = false;
+      if (m.operationId) {
+        const op = await tx.sandboxOperation.findFirst({
+          where: {
+            id: m.operationId,
+            userId: m.imageOwnerId,
+            dispatchedHostId: sender.hostId,
+            dispatchedConnectionEpoch: sender.connectionEpoch,
+            kind: { in: ["CREATE_SANDBOX", "CAPTURE_TEMPLATE"] },
+            state: { in: ["DISPATCHED", "ACCEPTED", "RUNNING", "SUCCEEDED"] },
+          },
+          select: {
+            id: true,
+            kind: true,
+            dispatchAttempt: true,
+            Placement: { select: { artifact: true } },
+            Sandbox: {
+              select: {
+                purpose: true,
+                SandboxTemplateRevision: { select: { sourceKind: true, incusFingerprint: true } },
+              },
             },
           },
-        },
-      });
-      // A community build VM's create imports its UPSTREAM pin from the
-      // index host itself (no grant exists): the evidence is the dispatched
-      // create of that exact pin on this host and epoch.
-      const upstreamCreate =
-        op?.kind === "CREATE_SANDBOX" &&
-        op.Sandbox.purpose === "TEMPLATE_BUILD" &&
-        op.Sandbox.SandboxTemplateRevision.sourceKind === "UPSTREAM" &&
-        op.Sandbox.SandboxTemplateRevision.incusFingerprint === m.fingerprint &&
-        op.Placement?.artifact === m.fingerprint;
-      if (upstreamCreate && op) {
-        authorized = true;
-        await tx.sandboxPlacement.updateMany({
-          where: { operationId: op.id, userId: m.imageOwnerId, artifact: m.fingerprint },
-          data: { imageFetchBytes: null },
         });
-      } else if (op?.kind === "CREATE_SANDBOX") {
-        const granted = await tx.sandboxImageTransfer.findFirst({
-          where: {
-            operationId: op.id,
-            userId: m.imageOwnerId,
-            fingerprint: m.fingerprint,
-            purpose: "FETCH",
-            destHostId: sender.hostId,
-            destHostOwnerId: sender.userId,
-            dispatchAttempt: op.dispatchAttempt,
-            state: { in: ["OPEN", "COMPLETE", "EXPIRED"] },
-          },
-          select: { id: true },
-        });
-        authorized = op.Placement?.artifact === m.fingerprint && granted !== null;
-        if (authorized)
+        // A community build VM's create imports its UPSTREAM pin from the
+        // index host itself (no grant exists): the evidence is the dispatched
+        // create of that exact pin on this host and epoch.
+        const upstreamCreate =
+          op?.kind === "CREATE_SANDBOX" &&
+          op.Sandbox.purpose === "TEMPLATE_BUILD" &&
+          op.Sandbox.SandboxTemplateRevision.sourceKind === "UPSTREAM" &&
+          op.Sandbox.SandboxTemplateRevision.incusFingerprint === m.fingerprint &&
+          op.Placement?.artifact === m.fingerprint;
+        if (upstreamCreate && op) {
+          authorized = true;
           await tx.sandboxPlacement.updateMany({
             where: { operationId: op.id, userId: m.imageOwnerId, artifact: m.fingerprint },
             data: { imageFetchBytes: null },
           });
-      } else if (op?.kind === "CAPTURE_TEMPLATE") {
-        authorized =
-          (await tx.sandboxTemplateCapture.findFirst({
+        } else if (op?.kind === "CREATE_SANDBOX") {
+          const granted = await tx.sandboxImageTransfer.findFirst({
             where: {
               operationId: op.id,
               userId: m.imageOwnerId,
-              hostId: sender.hostId,
               fingerprint: m.fingerprint,
-              resultEpoch: sender.connectionEpoch,
+              purpose: "FETCH",
+              destHostId: sender.hostId,
+              destHostOwnerId: sender.userId,
+              dispatchAttempt: op.dispatchAttempt,
+              state: { in: ["OPEN", "COMPLETE", "EXPIRED"] },
             },
-            select: { operationId: true },
+            select: { id: true },
+          });
+          authorized = op.Placement?.artifact === m.fingerprint && granted !== null;
+          if (authorized)
+            await tx.sandboxPlacement.updateMany({
+              where: { operationId: op.id, userId: m.imageOwnerId, artifact: m.fingerprint },
+              data: { imageFetchBytes: null },
+            });
+        } else if (op?.kind === "CAPTURE_TEMPLATE") {
+          authorized =
+            (await tx.sandboxTemplateCapture.findFirst({
+              where: {
+                operationId: op.id,
+                userId: m.imageOwnerId,
+                hostId: sender.hostId,
+                fingerprint: m.fingerprint,
+                resultEpoch: sender.connectionEpoch,
+              },
+              select: { operationId: true },
+            })) !== null;
+        }
+      } else if (m.transferId) {
+        authorized =
+          (await tx.sandboxImageTransfer.findFirst({
+            where: {
+              id: m.transferId,
+              userId: m.imageOwnerId,
+              fingerprint: m.fingerprint,
+              purpose: "FETCH",
+              state: "COMPLETE",
+              destHostId: sender.hostId,
+              destHostOwnerId: sender.userId,
+              destEpoch: sender.connectionEpoch,
+            },
+            select: { id: true },
           })) !== null;
       }
-    } else if (m.transferId) {
-      authorized =
-        (await tx.sandboxImageTransfer.findFirst({
-          where: {
-            id: m.transferId,
-            userId: m.imageOwnerId,
-            fingerprint: m.fingerprint,
-            purpose: "FETCH",
-            state: "COMPLETE",
-            destHostId: sender.hostId,
-            destHostOwnerId: sender.userId,
-            destEpoch: sender.connectionEpoch,
-          },
-          select: { id: true },
-        })) !== null;
-    }
-    if (!authorized) return "ignored";
-    // Round-2 P1-1: a job proves the copy arrived, not that it may stay. A
-    // foreign copy is recorded only while every access gate holds now (the
-    // owner's placement policy, the host's accept-foreign, pool use, bans);
-    // historical evidence never revives a copy the access scan revoked.
-    if (
-      !(await foreignImageAccessHolds(tx, {
-        hostId: sender.hostId,
-        hostOwnerId: sender.userId,
+      if (!authorized) return "ignored";
+      // Round-2 P1-1: a job proves the copy arrived, not that it may stay. A
+      // foreign copy is recorded only while every access gate holds now (the
+      // owner's placement policy, the host's accept-foreign, pool use, bans);
+      // historical evidence never revives a copy the access scan revoked.
+      if (
+        !(await foreignImageAccessHolds(tx, {
+          hostId: sender.hostId,
+          hostOwnerId: sender.userId,
+          imageOwnerId: m.imageOwnerId,
+          fingerprint: m.fingerprint,
+        }))
+      ) {
+        const claimed = await claimHostImageReleaseInTx(tx, {
+          hostId: sender.hostId,
+          hostOwnerId: sender.userId,
+          imageOwnerId: m.imageOwnerId,
+          fingerprint: m.fingerprint,
+          reason: "access_lost",
+          claimedEpoch: sender.connectionEpoch,
+          now,
+          stampCacheRow: true,
+        });
+        return claimed ? { claimId: claimed } : "ignored";
+      }
+      await upsertCachedEvidence(tx, {
+        sender,
         imageOwnerId: m.imageOwnerId,
         fingerprint: m.fingerprint,
-      }))
-    )
-      return "access_lost";
-    await upsertCachedEvidence(tx, {
-      sender,
-      imageOwnerId: m.imageOwnerId,
-      fingerprint: m.fingerprint,
-      compressedBytes: BigInt(m.compressedBytes),
-      unpackedBytes: m.unpackedBytes !== undefined ? BigInt(m.unpackedBytes) : null,
-      origin: m.origin,
-      pinned: m.origin === "captured",
-      now,
-    });
-    await writeCacheTotals(tx, sender, m.totals);
-    return "recorded";
-  }, "ignored");
-  if (outcome === "access_lost")
-    ctx.reply({
-      type: "image.release",
+        compressedBytes: BigInt(m.compressedBytes),
+        unpackedBytes: m.unpackedBytes !== undefined ? BigInt(m.unpackedBytes) : null,
+        origin: m.origin,
+        pinned: m.origin === "captured",
+        now,
+      });
+      await writeCacheTotals(tx, sender, m.totals);
+      return "recorded";
+    },
+    "ignored",
+  );
+  if (typeof outcome === "object")
+    await sendClaimedHostImageRelease({
+      hostId: sender.hostId,
       fingerprint: m.fingerprint,
       imageOwnerId: m.imageOwnerId,
-      reason: "access_lost",
+      claimId: outcome.claimId,
+      send: () =>
+        ctx.reply({
+          type: "image.release",
+          fingerprint: m.fingerprint,
+          imageOwnerId: m.imageOwnerId,
+          reason: "access_lost",
+        }),
     });
 }
 
@@ -905,6 +933,13 @@ export async function handleImageEvicted(
     await tx.sandboxHostImageCache.deleteMany({
       where: { hostId: sender.hostId, fingerprint: m.fingerprint, imageOwnerId: m.imageOwnerId },
     });
+    await tx.sandboxHostImageReleaseFence.deleteMany({
+      where: { hostId: sender.hostId, fingerprint: m.fingerprint, imageOwnerId: m.imageOwnerId },
+    });
+    await tx.sandboxHost.update({
+      where: { id: sender.hostId },
+      data: { imageReleaseSeq: { increment: 1 } },
+    });
     await tx.sandboxTemplateAvailability.updateMany({
       where: {
         hostId: sender.hostId,
@@ -920,7 +955,10 @@ export async function handleImageEvicted(
 }
 
 /** One census run on a session: the copies it reported, and when it began. */
-export type ImageCensusRun = { seen: Set<string>; startedAt: Date | null };
+export type ImageCensusRun = {
+  seen: Set<string>;
+  startedAt: Date | null;
+};
 
 /**
  * `image.cache.census`: refreshes rows the server already has for this host.
@@ -984,8 +1022,9 @@ export async function handleImageCensus(
           });
       }
     if (m.complete) {
+      const startedAt = run.startedAt ?? now;
       const rows = await tx.sandboxHostImageCache.findMany({
-        where: { hostId: sender.hostId, reportedAt: { lt: run.startedAt ?? now } },
+        where: { hostId: sender.hostId, reportedAt: { lt: startedAt } },
         select: { id: true, fingerprint: true, imageOwnerId: true },
         take: 4096,
       });
@@ -994,14 +1033,45 @@ export async function handleImageCensus(
         await tx.sandboxHostImageCache.deleteMany({
           where: { id: { in: stale.map((r) => r.id) } },
         });
+      // Only a closed prior connection settles a fence through census.
+      // Same-epoch releases require an explicit image.evicted acknowledgement.
+      const staleFences = await tx.sandboxHostImageReleaseFence.findMany({
+        where: { hostId: sender.hostId, claimedEpoch: { lt: sender.connectionEpoch } },
+        select: { fingerprint: true, imageOwnerId: true },
+        take: 4096,
+      });
+      for (const f of staleFences)
+        await tx.sandboxHostImageReleaseFence.deleteMany({
+          where: {
+            hostId: sender.hostId,
+            fingerprint: f.fingerprint,
+            imageOwnerId: f.imageOwnerId,
+          },
+        });
+      if (stale.length || staleFences.length)
+        await tx.sandboxHost.update({
+          where: { id: sender.hostId },
+          data: { imageReleaseSeq: { increment: 1 } },
+        });
       await writeCacheTotals(tx, sender, m.totals);
     }
     return true;
   }, false);
   ctx.reply({ type: "image.cache.census.ack", page: m.page });
-  for (const copy of unrecorded)
-    if (await unrecordedForeignCaptureReleasable({ hostId: sender.hostId, ...copy }))
-      ctx.reply({ type: "image.release", ...copy, reason: "gc" });
+  for (const copy of unrecorded) {
+    const claimed = await unrecordedForeignCaptureReleasable({
+      hostId: sender.hostId,
+      hostOwnerId: sender.userId,
+      ...copy,
+    });
+    if (claimed)
+      await sendClaimedHostImageRelease({
+        hostId: sender.hostId,
+        ...copy,
+        claimId: claimed.claimId,
+        send: () => ctx.reply({ type: "image.release", ...copy, reason: "gc" }),
+      });
+  }
 }
 
 /**
@@ -1116,7 +1186,13 @@ async function endReportedUpload(
         });
         return open === 0 ? "moot" : null;
       }
-      if (!(await transferAuthorized(tx, transfer, await hostDatabaseNow(tx)))) return null;
+      // Cleanup of an owned PUBLISH failure never requires a still-live revision:
+      // an archived template's publish must still settle its transfer and session.
+      const allowed =
+        transfer.purpose === "PUBLISH"
+          ? transfer.sourceHostOwnerId === transfer.userId
+          : await transferAuthorized(tx, transfer, await hostDatabaseNow(tx));
+      if (!allowed) return null;
       if (split) await markExportSplit(tx, sender.hostId, transfer);
       operationId = transfer.purpose === "CAPTURE_UPLOAD" ? transfer.operationId : null;
     } else {
@@ -1182,13 +1258,33 @@ async function finalizeReportedCapture(ctx: ImageFrameContext, operationId: stri
       transferId: cancel.transferId,
       reason: cancel.reason,
     });
-  if (outcome.fingerprint && outcome.hostId === ctx.sender.hostId)
-    ctx.reply({
-      type: "image.release",
-      fingerprint: outcome.fingerprint,
+  if (outcome.fingerprint && outcome.hostId === ctx.sender.hostId) {
+    const fingerprint = outcome.fingerprint;
+    const claimed = await claimHostImageRelease({
+      hostId: outcome.hostId,
+      hostOwnerId: ctx.sender.userId,
       imageOwnerId: outcome.ownerId,
+      fingerprint,
       reason: "gc",
+      checkOriginReferenced: true,
+      exceptOperationId: operationId,
+      stampCacheRow: true,
     });
+    if (claimed)
+      await sendClaimedHostImageRelease({
+        hostId: outcome.hostId,
+        fingerprint,
+        imageOwnerId: outcome.ownerId,
+        claimId: claimed.claimId,
+        send: () =>
+          ctx.reply({
+            type: "image.release",
+            fingerprint,
+            imageOwnerId: outcome.ownerId,
+            reason: "gc",
+          }),
+      });
+  }
 }
 
 /**
@@ -1621,9 +1717,19 @@ export async function handleImageUploadBegin(
           },
           select: { id: true, UploadSession: { select: { id: true } }, ...transferAuthoritySelect },
         });
-        // One session per job: a repeated begin never reopens it.
-        if (!transfer || transfer.UploadSession || !(await transferAuthorized(tx, transfer, now)))
+        // One session per job: a repeated begin never reopens it. If an owned
+        // PUBLISH lost its live revision before begin, cancel it now so it does
+        // not block deletion or stay OPEN until expiry.
+        if (!transfer || transfer.UploadSession)
           return { kind: "cancel", reason: "stale_transfer" };
+        if (!(await transferAuthorized(tx, transfer, now))) {
+          if (transfer.sourceHostOwnerId === transfer.userId)
+            await tx.sandboxImageTransfer.updateMany({
+              where: { id: transfer.id, state: "OPEN" },
+              data: { state: "CANCELLED", endReason: "stale_transfer" },
+            });
+          return { kind: "cancel", reason: "stale_transfer" };
+        }
         ownerId = transfer.userId;
       } else {
         if (!m.operationId || m.attempt === undefined)
@@ -2007,7 +2113,9 @@ async function withUploadSession<T>(
     session: UploadSessionRow & { uploadId: string; artifactId: string },
   ) => Promise<T>,
 ): Promise<T | null> {
-  return relayTransaction(async (tx) => {
+  let aborted: UploadEnd | null = null;
+  const result = await relayTransaction(async (tx) => {
+    aborted = null;
     await lockHostByEpoch(tx, sender.hostId, sender.connectionEpoch, sender.userId);
     requireRelayFence(sender.isCurrent?.() !== false);
     const row = await tx.sandboxImageTransfer.findFirst({
@@ -2021,7 +2129,19 @@ async function withUploadSession<T>(
       },
       select: { id: true, ...transferAuthoritySelect },
     });
-    if (!row || !(await transferAuthorized(tx, row, await hostDatabaseNow(tx)))) return null;
+    if (!row) return null;
+    if (!(await transferAuthorized(tx, row, await hostDatabaseNow(tx)))) {
+      // A PUBLISH whose template was archived/retired mid-upload must settle
+      // its transfer and open multipart session immediately instead of holding
+      // them OPEN until expiry.
+      if (row.purpose === "PUBLISH" && row.sourceHostOwnerId === row.userId)
+        aborted = await endTemplateUpload(
+          tx,
+          { transferId: row.id },
+          { detail: "stale_transfer", state: "CANCELLED" },
+        );
+      return null;
+    }
     await tx.$queryRaw`SELECT id FROM sandbox_image_upload_session
       WHERE "transferId" = ${row.id} FOR UPDATE`;
     const session = await tx.sandboxImageUploadSession.findFirst({
@@ -2033,6 +2153,8 @@ async function withUploadSession<T>(
     if (!session?.uploadId || !session.artifactId) return null;
     return then(tx, { ...session, uploadId: session.uploadId, artifactId: session.artifactId });
   }, null);
+  if (aborted) await abortEndedUploads(imageStore(), aborted);
+  return result;
 }
 
 const uploadSessionSelect = {
@@ -2227,6 +2349,23 @@ export async function handleImageUploadComplete(
     return true;
   });
   if (!claimed) return stale();
+  const settleCompletedObject = async (): Promise<ReportOutcome> => {
+    const current = await prisma.sandboxImageArtifact.findUnique({
+      where: { id: session.artifactId },
+      select: { state: true, objectKey: true },
+    });
+    // Preserve objects already verified as STORED at this key (e.g. via the
+    // verify backstop during a slow completion); enqueue verification if still
+    // VERIFYING at this key; delete only if this session's object is no longer
+    // the artifact's active object (condemned DELETING/DELETED or superseded).
+    if (current?.state === "STORED" && current.objectKey === session.objectKey) return "done";
+    if (current?.state === "VERIFYING" && current.objectKey === session.objectKey) {
+      await enqueueVerify(session.artifactId);
+      return "done";
+    }
+    await store.deleteObject(session.objectKey).catch(() => {});
+    return "done";
+  };
   try {
     await store.completeMultipart(
       session.objectKey,
@@ -2242,10 +2381,7 @@ export async function handleImageUploadComplete(
     // SHA-256 and size, and for an encrypted object authenticated decryption
     // under this session's data key) before it is STORED; anything else is
     // CORRUPT and deleted.
-    if (error instanceof ImageObjectExistsError) {
-      await enqueueVerify(session.artifactId);
-      return "done";
-    }
+    if (error instanceof ImageObjectExistsError) return settleCompletedObject();
     // The claimed object never appeared: the session, artifact and transfer
     // fail with `store_complete_failed` (its waiting capture records it) and
     // the upload is aborted.
@@ -2257,8 +2393,7 @@ export async function handleImageUploadComplete(
     });
     return "done";
   }
-  await enqueueVerify(session.artifactId);
-  return "done";
+  return settleCompletedObject();
 }
 
 /** Whether a template upload transfer of this host and owner by this id is

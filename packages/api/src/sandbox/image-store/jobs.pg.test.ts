@@ -26,9 +26,14 @@ import {
   seedTemplateRevision,
 } from "../testing/resource-fixtures";
 import {
+  claimHostImageRelease,
+  sendClaimedHostImageRelease,
+  unrecordedHostImageFencesToRelease,
+  unreferencedHostImagesToRelease,
+} from "./host-release";
+import {
   endTransfersOfEndedOperations,
   gcImageArtifacts,
-  originImagesToRelease,
   pruneTemplateRevisions,
   sweepImageStore,
   verifyImageArtifact,
@@ -694,9 +699,12 @@ describe("origin-pin GC (peer mode: captured copies of retired revisions)", () =
     return { fingerprint, revision, row };
   }
   /** One full pass from the start of the durable cursor. */
-  const pass = async (now = new Date()) => {
-    await db.inspect.appSetting.deleteMany({ where: { key: "image-store.origin-release.cursor" } });
-    return (await originImagesToRelease(now)).map((copy) => copy.fingerprint);
+  const pass = async (now = new Date(), hostId?: string) => {
+    if (!hostId)
+      await db.inspect.appSetting.deleteMany({
+        where: { key: "image-store.origin-release.cursor" },
+      });
+    return (await unreferencedHostImagesToRelease(now, hostId)).map((copy) => copy.fingerprint);
   };
 
   it("a retired revision's origin image nothing references is released once per retry interval", async () => {
@@ -759,5 +767,517 @@ describe("origin-pin GC (peer mode: captured copies of retired revisions)", () =
       data: { retiredAt: new Date() },
     });
     expect(await pass()).toContain(live.fingerprint);
+  });
+
+  it("archiving a template releases EVERY recorded host copy (captured unpinned, fetched, replica) across all connected hosts", async () => {
+    const f = await fixture();
+    const hostB = await db.inspect.sandboxHost.create({
+      data: {
+        userId: f.ownerId,
+        slug: `h-b-${randomUUID().slice(0, 8)}`,
+        label: "Host B",
+        status: "CONNECTED",
+        connectionEpoch: 3,
+      },
+      select: { id: true, connectionEpoch: true },
+    });
+    const hostC = await db.inspect.sandboxHost.create({
+      data: {
+        userId: f.ownerId,
+        slug: `h-c-${randomUUID().slice(0, 8)}`,
+        label: "Host C",
+        status: "CONNECTED",
+        connectionEpoch: 4,
+      },
+      select: { id: true, connectionEpoch: true },
+    });
+    const live = await originCopy(f, { retired: false });
+    // Origin copy was already unpinned after S3 publish; host B fetched it; host C replicated it.
+    await db.inspect.sandboxHostImageCache.update({
+      where: { id: live.row.id },
+      data: { pinned: false },
+    });
+    await db.inspect.sandboxHostImageCache.createMany({
+      data: [
+        {
+          hostId: hostB.id,
+          hostOwnerId: f.ownerId,
+          imageOwnerId: f.ownerId,
+          fingerprint: live.fingerprint,
+          compressedBytes: 4096n,
+          origin: "fetched",
+          pinned: false,
+          connectionEpoch: hostB.connectionEpoch,
+          reportedAt: new Date(),
+        },
+        {
+          hostId: hostC.id,
+          hostOwnerId: f.ownerId,
+          imageOwnerId: f.ownerId,
+          fingerprint: live.fingerprint,
+          compressedBytes: 4096n,
+          origin: "replica",
+          pinned: false,
+          connectionEpoch: hostC.connectionEpoch,
+          reportedAt: new Date(),
+        },
+      ],
+    });
+    // While active, none of the three host copies is released.
+    expect(await pass()).not.toContain(live.fingerprint);
+    // Archive the logical template (revision retiredAt stays null).
+    await db.inspect.sandboxTemplate.update({
+      where: { id: live.revision.templateId },
+      data: { archivedAt: new Date() },
+    });
+    const now = new Date();
+    await db.inspect.appSetting.deleteMany({
+      where: { key: "image-store.origin-release.cursor" },
+    });
+    const due = await unreferencedHostImagesToRelease(now);
+    const hosts = due
+      .filter((copy) => copy.fingerprint === live.fingerprint)
+      .map((copy) => copy.hostId)
+      .sort();
+    expect(hosts).toEqual([f.host.id, hostB.id, hostC.id].sort());
+    // Scoped hostId scan (reconnect census) releases immediately without waiting for retry interval.
+    const onReconnect = await unreferencedHostImagesToRelease(
+      new Date(now.getTime() + 1_000),
+      hostB.id,
+    );
+    expect(onReconnect.map((copy) => copy.fingerprint)).toContain(live.fingerprint);
+  });
+
+  it("archiving a template releases foreign copies via lifecycle released rather than access_lost when pool access still holds", async () => {
+    const { foreignImageAccessLost } = await import("./host-release");
+    const f = await fixture();
+    const foreignOwner = `foreign-${randomUUID()}`;
+    await db.inspect.user.create({
+      data: {
+        id: foreignOwner,
+        name: "Foreign",
+        email: `${foreignOwner}@example.test`,
+        emailVerified: true,
+      },
+    });
+    const foreignHost = await db.inspect.sandboxHost.create({
+      data: {
+        userId: foreignOwner,
+        slug: `fh-${randomUUID().slice(0, 8)}`,
+        label: "Foreign Host",
+        status: "CONNECTED",
+        connectionEpoch: 2,
+        daemonFeatures: { egressPolicy: true, image: { fetch: true, acceptForeign: true } },
+      },
+    });
+    const pool = await db.inspect.sandboxPool.create({
+      data: { userId: foreignOwner, slug: `p-${randomUUID().slice(0, 8)}`, label: "Pool" },
+    });
+    await db.inspect.sandboxPoolMember.create({
+      data: {
+        userId: foreignOwner,
+        poolId: pool.id,
+        sandboxHostId: foreignHost.id,
+        hostOwnerId: foreignOwner,
+      },
+    });
+    await db.inspect.share.create({
+      data: {
+        poolId: pool.id,
+        ownerUserId: foreignOwner,
+        granteeUserId: f.ownerId,
+      },
+    });
+    const live = await originCopy(f, { retired: false });
+    await db.inspect.sandboxHostImageCache.create({
+      data: {
+        hostId: foreignHost.id,
+        hostOwnerId: foreignOwner,
+        imageOwnerId: f.ownerId,
+        fingerprint: live.fingerprint,
+        compressedBytes: 4096n,
+        origin: "fetched",
+        pinned: false,
+        connectionEpoch: foreignHost.connectionEpoch,
+        reportedAt: new Date(),
+      },
+    });
+    await db.inspect.sandboxTemplate.update({
+      where: { id: live.revision.templateId },
+      data: { archivedAt: new Date() },
+    });
+    // Genuine foreign access still holds: foreignImageAccessLost must NOT claim it as access_lost.
+    const lost = (await foreignImageAccessLost(foreignHost.id)).filter(
+      (r) => r.fingerprint === live.fingerprint,
+    );
+    expect(lost).toEqual([]);
+    // Instead, unreferencedHostImagesToRelease releases it with reason `released`.
+    const released = await unreferencedHostImagesToRelease(new Date(), foreignHost.id);
+    expect(released.map((c) => c.fingerprint)).toContain(live.fingerprint);
+  });
+
+  it("never releases the last managed cache row when another account has a live template registered on the same physical host and fingerprint", async () => {
+    const f = await fixture();
+    const hostOwner = `host-owner-${randomUUID()}`;
+    await db.inspect.user.create({
+      data: {
+        id: hostOwner,
+        name: "HostOwner",
+        email: `${hostOwner}@example.test`,
+        emailVerified: true,
+      },
+    });
+    const sharedHost = await seedLaunchHost(db.inspect, {
+      data: {
+        userId: hostOwner,
+        slug: `sh-${randomUUID().slice(0, 8)}`,
+        label: "Shared Host",
+        status: "CONNECTED",
+        connectionEpoch: 2,
+      },
+    });
+    const sharedFp = fp();
+    // Account A (f.ownerId) archived its template, leaving only a foreign cache row on sharedHost.
+    const archivedA = await seedTemplateRevision(db.inspect, {
+      data: {
+        userId: f.ownerId,
+        sandboxHostId: f.host.id,
+        slug: `a-${randomUUID().slice(0, 8)}`,
+        label: "A",
+        incusFingerprint: sharedFp,
+      },
+    });
+    await db.inspect.sandboxTemplate.update({
+      where: { id: archivedA.templateId },
+      data: { archivedAt: new Date() },
+    });
+    await db.inspect.sandboxHostImageCache.create({
+      data: {
+        hostId: sharedHost.id,
+        hostOwnerId: hostOwner,
+        imageOwnerId: f.ownerId,
+        fingerprint: sharedFp,
+        compressedBytes: 4096n,
+        origin: "fetched",
+        pinned: false,
+        connectionEpoch: sharedHost.connectionEpoch,
+        reportedAt: new Date(),
+      },
+    });
+    // Account B (hostOwner) registered a live template directly against the same physical Incus
+    // image on sharedHost (so hostOwner has NO cache row of its own, only availability).
+    const liveB = await seedTemplateRevision(db.inspect, {
+      data: {
+        userId: hostOwner,
+        sandboxHostId: sharedHost.id,
+        slug: `b-${randomUUID().slice(0, 8)}`,
+        label: "B",
+        incusFingerprint: sharedFp,
+      },
+    });
+    // Releasing Account A's row would delete the physical Incus image under Account B -> must hold!
+    const held = await unreferencedHostImagesToRelease(new Date(), sharedHost.id);
+    expect(held.map((c) => c.fingerprint)).not.toContain(sharedFp);
+
+    // Once Account B also archives its template, nothing on the host needs the physical image -> release!
+    await db.inspect.sandboxTemplate.update({
+      where: { id: liveB.templateId },
+      data: { archivedAt: new Date() },
+    });
+    const released = await unreferencedHostImagesToRelease(new Date(), sharedHost.id);
+    expect(released.map((c) => c.fingerprint)).toContain(sharedFp);
+  });
+
+  it("protects a third account's unmanaged registration even when multiple managed owners archive together", async () => {
+    const f = await fixture();
+    const ownerB = `owner-b-${randomUUID()}`;
+    const hostOwnerC = `owner-c-${randomUUID()}`;
+    for (const id of [ownerB, hostOwnerC]) {
+      await db.inspect.user.create({
+        data: { id, name: id, email: `${id}@example.test`, emailVerified: true },
+      });
+    }
+    const hostH = await seedLaunchHost(db.inspect, {
+      data: {
+        userId: hostOwnerC,
+        slug: `mh-${randomUUID().slice(0, 8)}`,
+        label: "Multi Owner Host",
+        status: "CONNECTED",
+        connectionEpoch: 2,
+      },
+    });
+    const sharedFp = fp();
+    // Managed owners A (f.ownerId) and B both hold cache rows on hostH and have no live templates.
+    await db.inspect.sandboxHostImageCache.createMany({
+      data: [
+        {
+          hostId: hostH.id,
+          hostOwnerId: hostOwnerC,
+          imageOwnerId: f.ownerId,
+          fingerprint: sharedFp,
+          compressedBytes: 4096n,
+          origin: "fetched",
+          pinned: false,
+          connectionEpoch: hostH.connectionEpoch,
+          reportedAt: new Date(),
+        },
+        {
+          hostId: hostH.id,
+          hostOwnerId: hostOwnerC,
+          imageOwnerId: ownerB,
+          fingerprint: sharedFp,
+          compressedBytes: 4096n,
+          origin: "fetched",
+          pinned: false,
+          connectionEpoch: hostH.connectionEpoch,
+          reportedAt: new Date(),
+        },
+      ],
+    });
+    // Account C (hostOwnerC) directly registered the exact fingerprint on hostH with no cache row.
+    const liveC = await seedTemplateRevision(db.inspect, {
+      data: {
+        userId: hostOwnerC,
+        sandboxHostId: hostH.id,
+        slug: `c-${randomUUID().slice(0, 8)}`,
+        label: "C",
+        incusFingerprint: sharedFp,
+      },
+    });
+    // Neither A nor B may release while C holds a direct physical reference.
+    expect(await unreferencedHostImagesToRelease(new Date(), hostH.id)).toEqual([]);
+
+    // Once C archives too, both A and B release cleanly in one pass.
+    await db.inspect.sandboxTemplate.update({
+      where: { id: liveC.templateId },
+      data: { archivedAt: new Date() },
+    });
+    const released = await unreferencedHostImagesToRelease(new Date(), hostH.id);
+    expect(released.map((c) => c.imageOwnerId).sort()).toEqual([f.ownerId, ownerB].sort());
+  });
+
+  it("handles a connected host pending deletion without throwing or aborting maintenance", async () => {
+    const f = await fixture();
+    await db.inspect.sandboxHost.update({
+      where: { id: f.host.id },
+      data: { deletionRequestedAt: new Date() },
+    });
+    const unrefFp = fp();
+    await db.inspect.sandboxHostImageCache.create({
+      data: {
+        hostId: f.host.id,
+        hostOwnerId: f.ownerId,
+        imageOwnerId: f.ownerId,
+        fingerprint: unrefFp,
+        compressedBytes: 4096n,
+        origin: "fetched",
+        pinned: false,
+        connectionEpoch: f.host.connectionEpoch,
+        reportedAt: new Date(),
+      },
+    });
+    const released = await unreferencedHostImagesToRelease(new Date(), f.host.id);
+    expect(released.map((c) => c.fingerprint)).toContain(unrefFp);
+    const updatedHost = await db.inspect.sandboxHost.findUniqueOrThrow({
+      where: { id: f.host.id },
+      select: { imageReleaseSeq: true },
+    });
+    expect(updatedHost.imageReleaseSeq).toBeGreaterThan(0n);
+  });
+
+  it("gc refuses while a managed sibling cache owner exists, and unrecorded fences retry until cleared", async () => {
+    const f = await fixture();
+    const otherOwner = `sib-${randomUUID()}`;
+    await db.inspect.user.create({
+      data: {
+        id: otherOwner,
+        name: "Sib",
+        email: `${otherOwner}@example.test`,
+        emailVerified: true,
+      },
+    });
+    const sharedFp = fp();
+    // Account B (otherOwner) holds an active managed cache row on f.host.
+    const sibRow = await db.inspect.sandboxHostImageCache.create({
+      data: {
+        hostId: f.host.id,
+        hostOwnerId: f.ownerId,
+        imageOwnerId: otherOwner,
+        fingerprint: sharedFp,
+        compressedBytes: 4096n,
+        origin: "fetched",
+        pinned: false,
+        connectionEpoch: f.host.connectionEpoch,
+        reportedAt: new Date(),
+      },
+    });
+    // Account A's `gc` claim must refuse while Account B holds an active sibling row.
+    expect(
+      await claimHostImageRelease({
+        hostId: f.host.id,
+        hostOwnerId: f.ownerId,
+        imageOwnerId: f.ownerId,
+        fingerprint: sharedFp,
+        reason: "gc",
+        checkOriginReferenced: true,
+        stampCacheRow: false,
+      }),
+    ).toBeNull();
+
+    // Once B's row is gone, A's unrecorded `gc` claim succeeds and persists a fence.
+    await db.inspect.sandboxHostImageCache.delete({ where: { id: sibRow.id } });
+    const claimed = await claimHostImageRelease({
+      hostId: f.host.id,
+      hostOwnerId: f.ownerId,
+      imageOwnerId: f.ownerId,
+      fingerprint: sharedFp,
+      reason: "gc",
+      checkOriginReferenced: true,
+      stampCacheRow: false,
+    });
+    expect(claimed).not.toBeNull();
+    // Host-scoped retries respect the same due window as periodic retries.
+    const now = new Date();
+    expect(await unrecordedHostImageFencesToRelease(now, f.host.id)).toEqual([]);
+    const retried = await unrecordedHostImageFencesToRelease(
+      new Date(now.getTime() + 120_000),
+      f.host.id,
+    );
+    expect(retried).toContainEqual({
+      hostId: f.host.id,
+      connectionEpoch: f.host.connectionEpoch,
+      imageOwnerId: f.ownerId,
+      fingerprint: sharedFp,
+      reason: "gc",
+      claimId: expect.any(String),
+    });
+    expect(retried[0]?.claimId).not.toBe(claimed!.claimId);
+  });
+
+  it("a superseded or evicted claim never sends, while the current claim can send", async () => {
+    const f = await fixture();
+    const input = {
+      hostId: f.host.id,
+      imageOwnerId: f.ownerId,
+      fingerprint: fp(),
+      reason: "gc" as const,
+    };
+    const first = await claimHostImageRelease(input);
+    const second = await claimHostImageRelease(input);
+    expect(first).not.toBeNull();
+    expect(second).not.toBeNull();
+    expect(second!.claimId).not.toBe(first!.claimId);
+    const send = vi.fn();
+    expect(await sendClaimedHostImageRelease({ ...input, claimId: first!.claimId, send })).toBe(
+      false,
+    );
+    expect(send).not.toHaveBeenCalled();
+    expect(await sendClaimedHostImageRelease({ ...input, claimId: second!.claimId, send })).toBe(
+      true,
+    );
+    expect(send).toHaveBeenCalledOnce();
+    await db.inspect.sandboxHostImageReleaseFence.deleteMany({ where: input });
+    send.mockClear();
+    expect(await sendClaimedHostImageRelease({ ...input, claimId: second!.claimId, send })).toBe(
+      false,
+    );
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("refused rowless fences rotate behind later due work without changing claim evidence", async () => {
+    const f = await fixture();
+    const siblingOwner = randomUUID();
+    await db.inspect.user.create({
+      data: { id: siblingOwner, name: "Sibling", email: `${siblingOwner}@example.test` },
+    });
+    const now = new Date();
+    const claimedAt = new Date(now.getTime() - 180_000);
+    const protectedFps = Array.from({ length: 200 }, () => fp());
+    const laterFp = fp();
+    await db.inspect.sandboxHostImageReleaseFence.createMany({
+      data: [...protectedFps, laterFp].map((fingerprint, i) => ({
+        hostId: f.host.id,
+        hostOwnerId: f.ownerId,
+        imageOwnerId: f.ownerId,
+        fingerprint,
+        reason: "gc",
+        claimId: `claim-${i}`,
+        claimedEpoch: f.host.connectionEpoch,
+        claimedAt: new Date(claimedAt.getTime() + i),
+      })),
+    });
+    // A sibling managed owner protects each of the first 200 gc candidates.
+    await db.inspect.sandboxHostImageCache.createMany({
+      data: protectedFps.map((fingerprint) => ({
+        hostId: f.host.id,
+        hostOwnerId: f.ownerId,
+        imageOwnerId: siblingOwner,
+        fingerprint,
+        origin: "fetched",
+        compressedBytes: 4096n,
+        connectionEpoch: f.host.connectionEpoch,
+        reportedAt: now,
+      })),
+    });
+    expect(await unrecordedHostImageFencesToRelease(now, f.host.id)).toEqual([]);
+    const refused = await db.inspect.sandboxHostImageReleaseFence.findMany({
+      where: { hostId: f.host.id, fingerprint: { in: protectedFps } },
+    });
+    expect(refused).toHaveLength(200);
+    for (const row of refused) {
+      const index = protectedFps.indexOf(row.fingerprint);
+      expect(row.checkedAt).toEqual(now);
+      expect(row.claimId).toBe(`claim-${index}`);
+      expect(row.claimedAt).toEqual(new Date(claimedAt.getTime() + index));
+    }
+    const later = await unrecordedHostImageFencesToRelease(now, f.host.id);
+    expect(later.map((r) => r.fingerprint)).toEqual([laterFp]);
+    const reclaimed = await db.inspect.sandboxHostImageReleaseFence.findFirstOrThrow({
+      where: { hostId: f.host.id, fingerprint: laterFp },
+    });
+    expect(reclaimed.claimId).toBe(later[0]!.claimId);
+    expect(reclaimed.claimId).not.toBe("claim-200");
+    expect(reclaimed.claimedAt).toEqual(now);
+    expect(reclaimed.checkedAt).toBeNull();
+    expect(await unrecordedHostImageFencesToRelease(now, f.host.id)).toEqual([]);
+  });
+
+  it("a retry never rebinds a prior-epoch fence before that connection's census settles it", async () => {
+    const f = await fixture();
+    const oldFp = fp();
+    const claimedAt = new Date(Date.now() - 180_000);
+    await db.inspect.sandboxHostImageReleaseFence.create({
+      data: {
+        hostId: f.host.id,
+        hostOwnerId: f.ownerId,
+        imageOwnerId: f.ownerId,
+        fingerprint: oldFp,
+        reason: "gc",
+        claimId: "claim-old",
+        claimedEpoch: f.host.connectionEpoch,
+        claimedAt,
+      },
+    });
+    // Reconnect: hello bumps the epoch and marks CONNECTED before the census.
+    await db.inspect.sandboxHost.update({
+      where: { id: f.host.id },
+      data: { connectionEpoch: { increment: 1 } },
+    });
+    expect(await unrecordedHostImageFencesToRelease(new Date(), f.host.id)).toEqual([]);
+    // Even a racing retry that read the fence before the bump cannot rebind it.
+    expect(
+      await claimHostImageRelease({
+        hostId: f.host.id,
+        imageOwnerId: f.ownerId,
+        fingerprint: oldFp,
+        reason: "gc",
+        retryOfClaimId: "claim-old",
+      }),
+    ).toBeNull();
+    const fence = await db.inspect.sandboxHostImageReleaseFence.findFirstOrThrow({
+      where: { hostId: f.host.id, fingerprint: oldFp },
+    });
+    expect(fence.claimId).toBe("claim-old");
+    expect(fence.claimedEpoch).toBe(f.host.connectionEpoch);
   });
 });

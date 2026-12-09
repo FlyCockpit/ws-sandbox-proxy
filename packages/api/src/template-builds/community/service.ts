@@ -502,7 +502,9 @@ async function lockCommunityTemplate(
   templateId: string,
 ) {
   const visible = await tx.sandboxTemplate.findFirst({
-    where: { AND: [serviceResourceFilter(principal, "template"), { id: templateId }] },
+    where: {
+      AND: [serviceResourceFilter(principal, "template"), { id: templateId, deletedAt: null }],
+    },
     select: { id: true },
   });
   if (!visible) throw templateNotFound();
@@ -544,7 +546,12 @@ export async function retryCommunityTemplate(
   index: CommunityIndexClient = communityIndexClient(),
 ): Promise<CommunityTemplateResult> {
   const probe = await prisma.sandboxTemplate.findFirst({
-    where: { AND: [serviceResourceFilter(principal, "template"), { id: input.templateId }] },
+    where: {
+      AND: [
+        serviceResourceFilter(principal, "template"),
+        { id: input.templateId, deletedAt: null },
+      ],
+    },
     select: { communitySource: true },
   });
   const entry = probe?.communitySource ? communityImage(probe.communitySource) : null;
@@ -770,7 +777,12 @@ export async function refreshCommunityTemplate(
   index: CommunityIndexClient = communityIndexClient(),
 ): Promise<CommunityTemplateResult | RefreshOutcome> {
   const probe = await prisma.sandboxTemplate.findFirst({
-    where: { AND: [serviceResourceFilter(principal, "template"), { id: input.templateId }] },
+    where: {
+      AND: [
+        serviceResourceFilter(principal, "template"),
+        { id: input.templateId, deletedAt: null },
+      ],
+    },
     select: {
       communitySource: true,
       Tags: { where: { tag: "latest" }, select: { revisionId: true }, take: 1 },

@@ -388,6 +388,7 @@ describe("list grant filters before pagination", () => {
         ...row,
         Revisions: [{ id: row.id, userId: row.userId }],
         archivedAt: null,
+        deletedAt: null,
       })),
     ],
     [

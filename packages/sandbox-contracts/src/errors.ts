@@ -82,7 +82,11 @@ export const SDK_ERRORS = {
   "sandbox.state_conflict": [409, "Sandbox state conflicts with this action."],
   "sandbox.managed": [409, "This sandbox is managed by wssp and cannot be used for this action."],
   "sandbox.template_not_found": [404, "Template not found."],
-  "sandbox.template_in_use": [409, "Template is still used by sandboxes that are not deleted."],
+  "sandbox.template_not_archived": [409, "Archive the template before deleting it."],
+  "sandbox.template_in_use": [
+    409,
+    "Template is still referenced by a sandbox, operation, transfer, capture, or build.",
+  ],
   "sandbox.template_image_missing": [409, "The exact template image is missing on this host."],
   "sandbox.template_unavailable": [
     409,

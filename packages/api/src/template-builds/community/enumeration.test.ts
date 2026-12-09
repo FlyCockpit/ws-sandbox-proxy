@@ -96,17 +96,17 @@ const REVIEWED_LOADERS: Record<string, { count: number; reason: string }> = {
     reason: "retention keep-window subquery; the finalizer's parent and revision number",
   },
   "packages/api/src/sandbox/image-store/references.ts": {
-    count: 1,
-    reason: "image reference census (metadata)",
+    count: 2,
+    reason: "image reference census and cross-account physical-host reference check (metadata)",
   },
   "packages/api/src/sandbox/image-store/access.ts": {
-    count: 1,
-    reason: "foreign-copy access rule (metadata)",
+    count: 2,
+    reason: "foreign-copy access rule scoped to live revisions (metadata)",
   },
   "packages/api/src/sandbox/services/templates.ts": {
-    count: 10,
+    count: 13,
     reason:
-      "owner metadata views (DTO shows source and pendingVerify), registration numbering, associate in-tx re-read, retire (D-L)",
+      "owner metadata views (DTO shows source and pendingVerify), registration numbering, associate in-tx re-read, retire and delete (D-L)",
   },
   "packages/api/src/lib/sdk-key-access.ts": {
     count: 2,

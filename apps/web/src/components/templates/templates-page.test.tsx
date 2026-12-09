@@ -57,6 +57,7 @@ const server = vi.hoisted(() => ({
   hostsError: null as unknown,
   createError: null as unknown,
   retireError: null as unknown,
+  deleteError: null as unknown,
   /** When set, createTemplate waits for this promise before answering. */
   createGate: null as Promise<void> | null,
   /** When set, listHosts waits for this promise before answering. */
@@ -175,6 +176,14 @@ vi.mock("@/utils/orpc", () => {
     const row = server.templates.find((template) => template.id === input.id);
     if (row) Object.assign(row, { archivedAt: new Date() });
     return { ok: true };
+  };
+  const deleteTemplateCall = async (input: { id: string }) => {
+    record("deleteTemplate", input);
+    const error = server.deleteError;
+    server.deleteError = null;
+    if (error) throw error;
+    server.templates = server.templates.filter((template) => template.id !== input.id);
+    return { id: input.id, deleted: true as const };
   };
   return {
     orpc: {
@@ -379,6 +388,9 @@ vi.mock("@/utils/orpc", () => {
         },
         retireTemplate: {
           mutationOptions: () => ({ mutationFn: retireTemplateCall }),
+        },
+        deleteTemplate: {
+          mutationOptions: () => ({ mutationFn: deleteTemplateCall }),
         },
       },
     },
@@ -753,6 +765,69 @@ describe("archive a template", () => {
     );
     await waitFor(() => expect(calls("listTemplates").length).toBeGreaterThan(before));
     expect(card("tpl-a")?.getAttribute("data-usability")).toBe("active");
+  });
+
+  it("deletes an archived template only after typing its slug and surfaces in-use refusals", async () => {
+    const user = userEvent.setup();
+    server.templates = [
+      templateRow({ id: "tpl-active", slug: "ubuntu-live", label: "Ubuntu Live" }),
+      templateRow({
+        id: "tpl-old",
+        slug: "ubuntu-old",
+        label: "Ubuntu Old",
+        archivedAt: new Date("2026-10-02T00:00:00Z"),
+      }),
+    ];
+    await mount();
+    const activeCard = await findCard("tpl-active");
+    expect(
+      within(activeCard).queryByRole("button", { name: enTemplates.delete.action }),
+    ).toBeNull();
+    await user.click(screen.getByRole("button", { name: enTemplates.filter.retired }));
+    const archivedCard = await findCard("tpl-old");
+    await user.click(within(archivedCard).getByRole("button", { name: enTemplates.delete.action }));
+    const confirm = await screen.findByRole("alertdialog");
+    const confirmButton = within(confirm).getByRole("button", {
+      name: enTemplates.delete.confirm,
+    }) as HTMLButtonElement;
+    expect(confirmButton.disabled).toBe(true);
+    const input = within(confirm).getByLabelText(
+      enTemplates.delete.typePrompt.replace("{{slug}}", "ubuntu-old"),
+    );
+    await user.type(input, "wrong-slug");
+    expect(confirmButton.disabled).toBe(true);
+    await user.clear(input);
+    await user.type(input, "ubuntu-old");
+    expect(confirmButton.disabled).toBe(false);
+    // First attempt: server refuses with sandbox.template_in_use.
+    server.deleteError = Object.assign(new Error("in use"), {
+      code: "CONFLICT",
+      data: { code: "sandbox.template_in_use" },
+    });
+    await user.click(confirmButton);
+    expect((await within(card("tpl-old")!).findByRole("alert")).textContent).toBe(
+      enTemplates.problem.inUse,
+    );
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    // Second attempt: succeeds and removes the card.
+    await user.click(
+      within(card("tpl-old")!).getByRole("button", { name: enTemplates.delete.action }),
+    );
+    const retry = await screen.findByRole("alertdialog");
+    const retryInput = within(retry).getByLabelText(
+      enTemplates.delete.typePrompt.replace("{{slug}}", "ubuntu-old"),
+    );
+    await user.clear(retryInput);
+    await user.type(retryInput, "ubuntu-old");
+    await user.click(within(retry).getByRole("button", { name: enTemplates.delete.confirm }));
+    await waitFor(() =>
+      expect(calls("deleteTemplate")).toEqual([
+        { procedure: "deleteTemplate", input: { id: "tpl-old" } },
+        { procedure: "deleteTemplate", input: { id: "tpl-old" } },
+      ]),
+    );
+    await waitFor(() => expect(card("tpl-old")).toBeNull());
+    expect(toast.success).toHaveBeenCalledWith("Ubuntu Old deleted");
   });
 });
 

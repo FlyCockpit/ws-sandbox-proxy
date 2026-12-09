@@ -25,6 +25,7 @@ const REPLAY_ACTIONS = {
   pool_host_update: "pools.updateMember",
   pool_host_remove: "pools.removeMember",
   template_retire: "templates.retire",
+  template_delete: "templates.deleteFromAgent",
 } as const satisfies Record<SetupReceiptTool, ServiceAction>;
 /** Tools whose reply is a fresh pool read; the rest acknowledge the touched ids. */
 const POOL_READ_TOOLS: readonly SetupReceiptTool[] = [

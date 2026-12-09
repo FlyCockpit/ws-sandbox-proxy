@@ -98,6 +98,11 @@ const expected = {
   "templates.create": { scopes: ["templates:write"], requiresHost: true },
   "templates.registerFromAgent": { scopes: ["templates:write", "setup:write"], requiresHost: true },
   "templates.retire": { scopes: ["templates:write", "setup:write"], requiresTemplate: true },
+  "templates.delete": { scopes: ["templates:write"], requiresTemplate: true },
+  "templates.deleteFromAgent": {
+    scopes: ["templates:write", "setup:write"],
+    requiresTemplate: true,
+  },
   "templates.build": { scopes: ["templates:build"] },
   "templates.buildsRead": { scopes: ["templates:read"] },
   "templates.revisions": { scopes: ["templates:read"] },
@@ -363,6 +368,7 @@ const surface = [
       retireRevision: null,
       createTemplate: "templates.create",
       retireTemplate: "templates.retire",
+      deleteTemplate: "templates.delete",
       getImageSettings: null,
       updateImageSettings: null,
       publishRevision: null,
@@ -576,7 +582,7 @@ const context = {
 };
 
 describe("independent SDK scope and service inventory", () => {
-  it("accounts for all 153 real router procedures and every service export", () => {
+  it("accounts for all 154 real router procedures and every service export", () => {
     const actions: string[] = [];
     let count = 0;
     for (const group of surface) {
@@ -603,7 +609,7 @@ describe("independent SDK scope and service inventory", () => {
         );
       expect(Object.keys(group.services).sort()).toEqual(serviceNames.sort());
     }
-    expect(count).toBe(153);
+    expect(count).toBe(154);
     // Owner dashboard reads and qualified usable reads share the same budgets
     // and SDK actions. Only these three explicit aliases may repeat.
     expect(actions.filter((action, index) => actions.indexOf(action) !== index).sort()).toEqual([
@@ -655,8 +661,9 @@ describe("independent SDK scope and service inventory", () => {
         // The calling key itself: /v1 only (GET/DELETE /v1/key), never MCP.
         "key.get",
         "key.revokeSelf",
-        // MCP template_create only: registerTemplateReceipt's agent variant.
+        // MCP template_create / template_delete: agent variants with setup:write.
         "templates.registerFromAgent",
+        "templates.deleteFromAgent",
       ].sort(),
     ).toEqual(Object.keys(expected).sort());
     expect(production.SERVICE_ACTIONS.slice().sort()).toEqual(Object.keys(expected).sort());

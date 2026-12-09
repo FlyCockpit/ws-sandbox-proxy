@@ -2786,7 +2786,7 @@ export class SandboxRelaySessionManager {
           });
           if (confirmed && this.isCurrentRegistered(session, socket))
             socket.send(encodeServerControlMessage(confirmed, session.protocolVersion));
-          this.releaseDroppedCapture(sender, receiptOutcome.releaseImage);
+          await this.releaseDroppedCapture(sender, receiptOutcome.releaseImage);
           if (this.isCurrentRegistered(session, socket))
             socket.send(
               encodeServerControlMessage(
@@ -3267,7 +3267,7 @@ export class SandboxRelaySessionManager {
           const confirmed = await confirmOperationReceipt({ ...resultInput, ...resultOutcome });
           if (confirmed && this.isCurrentRegistered(session, socket))
             socket.send(encodeServerControlMessage(confirmed, session.protocolVersion));
-          this.releaseDroppedCapture(sender, resultOutcome.releaseImage);
+          await this.releaseDroppedCapture(sender, resultOutcome.releaseImage);
           if (resultOutcome.written && resultOutcome.allocationUnknown)
             await session.allocationAttestation?.request(message.operationId);
           await this.releaseCaptureBegins(session, socket, sender, message.operationId);
@@ -3661,17 +3661,27 @@ export class SandboxRelaySessionManager {
   /** Send an image frame to a host's current, image-capable session. */
   /** E2-A-01: unpin and evict a capture image no revision will ever use. A
    * frame lost here is recovered by the census and the origin-pin GC. */
-  private releaseDroppedCapture(
+  private async releaseDroppedCapture(
     sender: { hostId: string; connectionEpoch: number },
-    release: { imageOwnerId: string; fingerprint: string } | undefined,
+    release: { imageOwnerId: string; fingerprint: string; claimId: string } | undefined,
   ) {
     if (!release) return;
-    this.sendImageFrame(sender.hostId, sender.connectionEpoch, {
-      type: "image.release",
-      fingerprint: release.fingerprint,
-      imageOwnerId: release.imageOwnerId,
-      reason: "gc",
-    });
+    await import("@wssp/api/sandbox/image-store/host-release")
+      .then(({ sendClaimedHostImageRelease }) =>
+        sendClaimedHostImageRelease({
+          hostId: sender.hostId,
+          ...release,
+          send: () => {
+            this.sendImageFrame(sender.hostId, sender.connectionEpoch, {
+              type: "image.release",
+              fingerprint: release.fingerprint,
+              imageOwnerId: release.imageOwnerId,
+              reason: "gc",
+            });
+          },
+        }),
+      )
+      .catch(() => {});
   }
 
   sendImageFrame(
@@ -3879,19 +3889,27 @@ export class SandboxRelaySessionManager {
           message,
           await images.handleImageFailure(ctx, message),
         );
-      case "image.cache.census":
+      case "image.cache.census": {
         // A page 0 starts a new run (the daemon also sends a periodic census).
         if (message.page === 0 || !session.imageCensus)
-          session.imageCensus = { seen: new Set(), startedAt: null };
+          session.imageCensus = {
+            seen: new Set(),
+            startedAt: null,
+          };
         await images.handleImageCensus(ctx, message, session.imageCensus);
         if (message.complete) {
           session.imageCensus = undefined;
           // Census reconciliation retries releases of copies whose access was
-          // lost while this host was away (P2-5).
-          const { releaseLostForeignImages } = await import("../sandbox-image-relay/scheduler.js");
+          // lost or whose templates/revisions were retired while this host was
+          // away (P2-5, tplgc).
+          const { releaseLostForeignImages, releaseUnreferencedHostImages } = await import(
+            "../sandbox-image-relay/scheduler.js"
+          );
           await releaseLostForeignImages(ctx.sendTo, sender.hostId).catch(() => 0);
+          await releaseUnreferencedHostImages(ctx.sendTo, sender.hostId).catch(() => 0);
         }
         return;
+      }
       case "image.links.request":
         return images.handleImageLinksRequest(ctx, message);
       case "image.part.ack":

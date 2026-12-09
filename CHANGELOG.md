@@ -4,9 +4,14 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+### Added
+
+- Archived templates can now be permanently deleted from the dashboard (type-to-confirm dialog), `/v1` (`DELETE /v1/templates/{id}` / `client.templates.delete`), and MCP (`template_delete`). Deletion is refused while any sandbox, active operation, open transfer, unfinished capture, or unfinished build references the template; when allowed, it tombstones the template (keeping minimal revision metadata for foreign keys and audit history and keeping the slug reusable), drops tags, availability, and config payloads, deletes unreferenced S3 artifacts without waiting for `IMAGE_GC_GRACE_DAYS`, and releases host copies.
+
 ### Changed
 
 - Sandboxes created from revisions built or captured from now on boot once instead of twice (about 11 s faster per create): published images carry no Incus templates and have cloud-init turned off, and the create's readiness root helper sets the hostname, the `/etc/hosts` line and missing SSH host keys itself. The capture scrub also trims the root's free blocks before publishing. Existing revisions keep working unchanged.
+- Archiving a template or retiring a revision now releases every recorded unreferenced managed host copy (`captured`, `fetched`, and `replica`) across all connected hosts (and offline hosts upon reconnect census) with `image.release` (`reason: "released"`), while keeping images that are in use, protected, or shared with another live revision.
 
 ## 1.4.1 - 2026-12-09
 

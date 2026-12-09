@@ -4,6 +4,7 @@ import {
   associateAvailabilityReceipt,
   registerTemplateReceipt,
 } from "@wssp/api/sandbox/sdk-mutations";
+import { deleteTemplate } from "@wssp/api/sandbox/services/templates";
 import { appendRevisionInput, associateAvailabilityInput } from "@wssp/api/sandbox/template-input";
 import type { RouteHandlers } from "./reads.js";
 
@@ -20,7 +21,8 @@ export const templateMutationHandlers = {
     }),
   registerTemplate: (owner, { body, idempotencyKey }) =>
     registerTemplateReceipt(owner, { ...createTemplateInput.parse(body), idempotencyKey }),
+  deleteTemplate: (owner, { params }) => deleteTemplate(owner, { id: params.id }),
 } satisfies Pick<
   RouteHandlers,
-  "registerTemplate" | "appendTemplateRevision" | "associateTemplateAvailability"
+  "registerTemplate" | "appendTemplateRevision" | "associateTemplateAvailability" | "deleteTemplate"
 >;

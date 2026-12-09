@@ -282,7 +282,12 @@ model SandboxHost {
   imageCacheUsedBytes         BigInt?
   imageCacheForeignBytes      BigInt?
   imageCacheEpoch             Int?
+  /// Monotonically incremented on every image release claim or eviction so
+  /// template admission rejects verifications invalidated by an intervening
+  /// release/eviction even after cache rows are deleted.
+  imageReleaseSeq             BigInt                        @default(0)
   ImageCache                  SandboxHostImageCache[]
+  ImageReleaseFences          SandboxHostImageReleaseFence[]
   User                        User                          @relation("SandboxHostOwner", fields: [userId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   HostTokens                  HostToken[]
   HostDeviceCredentials       HostDeviceCredential[]
@@ -462,6 +467,7 @@ model SandboxTemplate {
   slug              String
   label             String
   archivedAt        DateTime?
+  deletedAt         DateTime?
   createdAt         DateTime                  @default(now())
   updatedAt         DateTime                  @default(now()) @updatedAt
   /// Where fetched copies of this template's images may be placed.
@@ -485,12 +491,14 @@ model SandboxTemplate {
   UpstreamImages    SandboxUpstreamImage[]
   // @check sandbox_template_community: "communitySource" IS NULL OR "communitySource" IN ('ubuntu-26.04')
   // @check sandbox_template_capture_keep: "captureKeep" BETWEEN 1 AND 50 AND ("pruneAfterDays" IS NULL OR "pruneAfterDays" BETWEEN 1 AND 3650) AND cardinality("captureScrubPaths") <= 64
+  // @check sandbox_template_deleted_archived: "deletedAt" IS NULL OR "archivedAt" IS NOT NULL
 
   /// Archived templates keep their original slug and immutable revision IDs.
   @@unique([userId, slug], map: "sandbox_logical_template_active_slug", where: raw("\"archivedAt\" IS NULL"))
   @@unique([id, userId])
   /// One community template per owner and catalog entry (NULLs never collide).
   @@unique([userId, communitySource])
+  @@index([userId, deletedAt, createdAt])
   @@map("sandbox_logical_template")
 }
 
@@ -1847,15 +1855,42 @@ model SandboxHostImageCache {
   /// Foreign copy whose access was lost (security review P2-5): set once by
   /// the access scan; the copy is released until the host reports it gone.
   accessLostAt    DateTime?
-  /// Last `image.release(access_lost)` attempt; the retry schedule rotates on it.
-  releaseSentAt   DateTime?
-  Host            SandboxHost @relation(fields: [hostId, hostOwnerId], references: [id, userId], onDelete: Cascade, onUpdate: Restrict)
+  /// Last `image.release` attempt; the retry schedule rotates on it.
+  releaseSentAt    DateTime?
+  /// Last refused access-loss check (e.g. protected by another account's
+  /// physical reference); rotates candidate selection without claiming release.
+  releaseCheckedAt DateTime?
+  Host             SandboxHost @relation(fields: [hostId, hostOwnerId], references: [id, userId], onDelete: Cascade, onUpdate: Restrict)
 
   // @check sandbox_host_image_cache_entry: "fingerprint" ~ '^sha256:[0-9a-f]{64}$' AND "compressedBytes" >= 0 AND ("unpackedBytes" IS NULL OR "unpackedBytes" >= 0) AND "origin" IN ('fetched', 'captured', 'replica') AND "connectionEpoch" > 0
   @@unique([hostId, fingerprint, imageOwnerId])
   @@index([imageOwnerId, fingerprint])
   @@index([accessLostAt, releaseSentAt])
   @@map("sandbox_host_image_cache")
+}
+
+/// Durable pending-release fence for `(hostId, fingerprint, imageOwnerId)` so
+/// every destructive `image.release` (including failed/dropped/unrecorded
+/// captures that have no `SandboxHostImageCache` row) blocks concurrent
+/// template admission until eviction or a census on a later connection epoch.
+model SandboxHostImageReleaseFence {
+  hostId       String
+  hostOwnerId  String
+  fingerprint  String
+  imageOwnerId String
+  reason       String      @default("gc")
+  claimedAt    DateTime    @default(now())
+  /// Host connection epoch on which this release claim was bound.
+  claimedEpoch Int         @default(0)
+  /// Immutable generation of this release claim.
+  claimId      String
+  /// Last refused retry check; separate from release claim evidence.
+  checkedAt    DateTime?
+  Host         SandboxHost @relation(fields: [hostId, hostOwnerId], references: [id, userId], onDelete: Cascade, onUpdate: Restrict)
+
+  @@id([hostId, fingerprint, imageOwnerId])
+  @@index([hostId, fingerprint])
+  @@map("sandbox_host_image_release_fence")
 }
 
 /// Host-level image job ledger (fetch, publish, capture upload). Never holds a link.

@@ -104,6 +104,7 @@ export const TEMPLATE_PROCEDURE_INVENTORY = {
   getTemplate: templateServices.getTemplate,
   createTemplate: templateServices.createTemplate,
   retireTemplate: templateServices.retireTemplate,
+  deleteTemplate: templateServices.deleteTemplate,
   getImageSettings: imageSettingServices.getTemplateImageSettings,
   updateImageSettings: imageSettingServices.updateTemplateImageSettings,
   publishRevision: imageSettingServices.publishTemplateRevision,

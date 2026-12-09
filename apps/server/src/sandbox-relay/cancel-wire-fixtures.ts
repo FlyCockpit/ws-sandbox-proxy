@@ -198,6 +198,7 @@ export function installWireDelegates(
         HostFileReceipts: vi.fn(),
         HostTerminalTickets: vi.fn(),
         ImageCache: vi.fn(),
+        ImageReleaseFences: vi.fn(),
         User: vi.fn(),
         HostTokens: vi.fn(),
         HostDeviceCredentials: vi.fn(),

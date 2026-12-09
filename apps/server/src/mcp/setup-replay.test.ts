@@ -67,7 +67,7 @@ beforeEach(() => {
   authorize.mockReset().mockResolvedValue({});
 });
 
-it("covers exactly the pool writes and template_retire, never template_create", () => {
+it("covers exactly the pool writes, template_retire and template_delete, never template_create", () => {
   for (const name of [
     "pool_create",
     "pool_update",
@@ -76,6 +76,7 @@ it("covers exactly the pool writes and template_retire, never template_create", 
     "pool_host_update",
     "pool_host_remove",
     "template_retire",
+    "template_delete",
   ])
     expect(isSetupReplayTool(name)).toBe(true);
   for (const name of ["template_create", "pool_get", "sandbox_create", "toString"])

@@ -22,10 +22,9 @@ vi.mock("@wssp/queue", () => ({
   imageStoreMaintenanceQueue: { add: vi.fn() },
 }));
 
-const { handleImageCached, handleImageCensus, handleImageFetchRequest } = await import(
-  "./image-handlers"
-);
-const { foreignImageAccessLost } = await import("@wssp/api/sandbox/image-store/access");
+const { handleImageCached, handleImageCensus, handleImageEvicted, handleImageFetchRequest } =
+  await import("./image-handlers");
+const { foreignImageAccessLost } = await import("@wssp/api/sandbox/image-store/host-release");
 const { initializeHostMemoryReservation } = await import("@wssp/api/sandbox/host-admission");
 const { lockHostByEpoch } = await import("@wssp/api/sandbox/relay-fence");
 const { seedLaunchHost, seedTemplateRevision } = await import(
@@ -446,5 +445,253 @@ describe("host image frames against real PostgreSQL", () => {
       select: { fingerprint: true },
     });
     expect(left).toEqual([{ fingerprint: fresh }]);
+    const hostAfter = await db.inspect.sandboxHost.findUniqueOrThrow({
+      where: { id: host.id },
+      select: { imageReleaseSeq: true },
+    });
+    expect(hostAfter.imageReleaseSeq).toBeGreaterThan(0n);
+  });
+
+  it("a historical image.cached report preserves a pending releaseSentAt fence and does not revive AVAILABLE", async () => {
+    const owner = await user();
+    const host = await seedLaunchHost(db.inspect, {
+      data: {
+        userId: owner,
+        slug: "fence-keep",
+        label: "fence-keep",
+        status: "CONNECTED",
+        connectionEpoch: 1,
+        daemonFeatures: FEATURES,
+        imageCacheEpoch: 1,
+        imageCacheCapBytes: 1n << 34n,
+        imageCacheUsedBytes: 0n,
+        imageCacheForeignBytes: 0n,
+      },
+    });
+    const fp = `sha256:${"e".repeat(64)}`;
+    const rev = await seedTemplateRevision(db.inspect, {
+      data: {
+        userId: owner,
+        sandboxHostId: host.id,
+        slug: "fence-tpl",
+        label: "Fence",
+        incusFingerprint: fp,
+      },
+    });
+    await db.inspect.sandboxTemplateAvailability.updateMany({
+      where: { revisionId: rev.id, hostId: host.id },
+      data: { status: "MISSING" },
+    });
+    const transfer = await db.inspect.sandboxImageTransfer.create({
+      data: {
+        userId: owner,
+        fingerprint: fp,
+        purpose: "FETCH",
+        mode: "S3",
+        state: "COMPLETE",
+        destHostId: host.id,
+        destHostOwnerId: owner,
+        destEpoch: 1,
+        sizeBytes: 4096n,
+        partSize: 4096,
+        partCount: 1,
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+    });
+    const stampedAt = new Date(Date.now() - 5_000);
+    const cacheRow = await db.inspect.sandboxHostImageCache.create({
+      data: {
+        hostId: host.id,
+        hostOwnerId: owner,
+        imageOwnerId: owner,
+        fingerprint: fp,
+        compressedBytes: 4096n,
+        origin: "fetched",
+        pinned: false,
+        connectionEpoch: 1,
+        reportedAt: new Date(Date.now() - 10_000),
+        releaseSentAt: stampedAt,
+      },
+    });
+    const { ctx: frameCtx } = ctx({ userId: owner, hostId: host.id, connectionEpoch: 1 });
+    await handleImageCached(frameCtx, {
+      type: "image.cached",
+      fingerprint: fp,
+      imageOwnerId: owner,
+      origin: "fetched",
+      compressedBytes: 4096,
+      transferId: transfer.id,
+      totals: { usedBytes: 4096, foreignBytes: 0 },
+    });
+    const afterCache = await db.inspect.sandboxHostImageCache.findUniqueOrThrow({
+      where: { id: cacheRow.id },
+    });
+    expect(afterCache.releaseSentAt).toEqual(stampedAt);
+    const avail = await db.inspect.sandboxTemplateAvailability.findFirstOrThrow({
+      where: { revisionId: rev.id, hostId: host.id },
+    });
+    expect(avail.status).toBe("MISSING");
+  });
+
+  it("same-epoch census preserves omitted fences; new-epoch census clears prior-epoch fences even when reported", async () => {
+    const { claimHostImageRelease, sendClaimedHostImageRelease } = await import(
+      "@wssp/api/sandbox/image-store/host-release"
+    );
+    const owner = await user();
+    const host = await seedLaunchHost(db.inspect, {
+      data: {
+        userId: owner,
+        slug: "causal-fence",
+        label: "causal-fence",
+        status: "CONNECTED",
+        connectionEpoch: 2,
+        daemonFeatures: FEATURES,
+        imageCacheEpoch: 2,
+        imageCacheCapBytes: 1n << 34n,
+        imageCacheUsedBytes: 0n,
+        imageCacheForeignBytes: 0n,
+      },
+    });
+    const fp = `sha256:${"f".repeat(64)}`;
+    const claimed = await claimHostImageRelease({
+      hostId: host.id,
+      hostOwnerId: owner,
+      imageOwnerId: owner,
+      fingerprint: fp,
+      reason: "gc",
+      checkOriginReferenced: true,
+      stampCacheRow: false,
+    });
+    expect(claimed?.connectionEpoch).toBe(2);
+    const emptyCensus = {
+      type: "image.cache.census" as const,
+      page: 0,
+      complete: true,
+      entries: [],
+      totals: { usedBytes: 0, foreignBytes: 0 },
+    };
+    const fenceCount = () =>
+      db.inspect.sandboxHostImageReleaseFence.count({
+        where: { hostId: host.id, fingerprint: fp, imageOwnerId: owner },
+      });
+
+    const { ctx: c1 } = ctx({ userId: owner, hostId: host.id, connectionEpoch: 2 });
+    await handleImageCensus(c1, emptyCensus, { seen: new Set(), startedAt: null });
+    expect(await fenceCount()).toBe(1);
+    const send = vi.fn();
+    expect(
+      await sendClaimedHostImageRelease({
+        hostId: host.id,
+        fingerprint: fp,
+        imageOwnerId: owner,
+        claimId: claimed!.claimId,
+        send,
+      }),
+    ).toBe(true);
+    expect(send).toHaveBeenCalledOnce();
+    await handleImageCensus(c1, emptyCensus, { seen: new Set(), startedAt: null });
+    expect(await fenceCount()).toBe(1);
+
+    // A later connection clears old fences whether reported or omitted.
+    const omittedFp = `sha256:${"b".repeat(64)}`;
+    expect(
+      await claimHostImageRelease({
+        hostId: host.id,
+        imageOwnerId: owner,
+        fingerprint: omittedFp,
+        reason: "gc",
+      }),
+    ).not.toBeNull();
+    await db.inspect.sandboxHost.update({
+      where: { id: host.id },
+      data: { connectionEpoch: 3, imageCacheEpoch: 3 },
+    });
+    const { ctx: c3 } = ctx({ userId: owner, hostId: host.id, connectionEpoch: 3 });
+    await handleImageCensus(
+      c3,
+      {
+        ...emptyCensus,
+        entries: [
+          {
+            fingerprint: fp,
+            owners: [owner],
+            origin: "fetched",
+            pinned: false,
+            compressedBytes: 4096,
+          },
+        ],
+      },
+      { seen: new Set(), startedAt: null },
+    );
+    expect(await fenceCount()).toBe(0);
+    expect(
+      await db.inspect.sandboxHostImageReleaseFence.count({
+        where: { hostId: host.id, fingerprint: omittedFp, imageOwnerId: owner },
+      }),
+    ).toBe(0);
+  });
+
+  it("image.evicted without a cache row clears only the named owner's fence and availability", async () => {
+    const { claimHostImageRelease } = await import("@wssp/api/sandbox/image-store/host-release");
+    const owner = await user();
+    const other = await user();
+    const host = await seedLaunchHost(db.inspect, {
+      data: {
+        userId: owner,
+        slug: "rowless-eviction",
+        label: "Rowless eviction",
+        status: "CONNECTED",
+        daemonFeatures: FEATURES,
+        imageCacheEpoch: 1,
+        imageCacheCapBytes: 1n << 34n,
+      },
+    });
+    const fp = `sha256:${"a".repeat(64)}`;
+    for (const imageOwnerId of [owner, other])
+      expect(
+        await claimHostImageRelease({
+          hostId: host.id,
+          imageOwnerId,
+          fingerprint: fp,
+          reason: "released",
+        }),
+      ).not.toBeNull();
+    for (const imageOwnerId of [owner, other]) {
+      const rev = await seedTemplateRevision(db.inspect, {
+        data: { userId: imageOwnerId, slug: "evicted", label: "Evicted", incusFingerprint: fp },
+      });
+      await db.inspect.sandboxTemplateAvailability.create({
+        data: {
+          userId: imageOwnerId,
+          revisionId: rev.id,
+          hostId: host.id,
+          hostOwnerId: owner,
+          localFingerprint: fp,
+          architecture: "x86_64",
+          manifestDigest: "d".repeat(64),
+          status: "AVAILABLE",
+          verifiedConnectionEpoch: 1,
+        },
+      });
+    }
+    expect(await db.inspect.sandboxHostImageCache.count({ where: { hostId: host.id } })).toBe(0);
+    const { ctx: frameCtx } = ctx({ userId: owner, hostId: host.id, connectionEpoch: 1 });
+    await handleImageEvicted(frameCtx, {
+      type: "image.evicted",
+      fingerprint: fp,
+      imageOwnerId: owner,
+      reason: "released",
+      totals: { usedBytes: 4096, foreignBytes: 4096 },
+    });
+    const remaining = await db.inspect.sandboxHostImageReleaseFence.findMany({
+      where: { hostId: host.id, fingerprint: fp },
+    });
+    expect(remaining.map((f) => f.imageOwnerId)).toEqual([other]);
+    for (const imageOwnerId of [owner, other]) {
+      const availability = await db.inspect.sandboxTemplateAvailability.findFirstOrThrow({
+        where: { hostId: host.id, userId: imageOwnerId, localFingerprint: fp },
+      });
+      expect(availability.status).toBe(imageOwnerId === owner ? "MISSING" : "AVAILABLE");
+    }
   });
 });

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   mode: "peer" as "peer" | "s3" | "off",
+  sendAllowed: true,
   sweep: vi.fn(),
   queryRaw: vi.fn(),
   createTransfer: vi.fn(),
@@ -17,6 +18,14 @@ const mocks = vi.hoisted(() => ({
     hostId: string;
     hostOwnerId: string;
     connectionEpoch: number;
+    claimId: string;
+    imageOwnerId: string;
+    fingerprint: string;
+  }>,
+  unreferenced: [] as Array<{
+    hostId: string;
+    connectionEpoch: number;
+    claimId: string;
     imageOwnerId: string;
     fingerprint: string;
   }>,
@@ -24,11 +33,34 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@wssp/api/sandbox/image-store/captures", () => ({ sweepCaptures: mocks.sweep }));
 vi.mock("@wssp/api/sandbox/image-store/config", () => ({
   imageDistributionMode: () => mocks.mode,
+  lockImageQuota: vi.fn(async () => undefined),
+}));
+vi.mock("@wssp/api/sandbox/image-store/references", async () => {
+  const { Prisma } = await import("@wssp/db/client");
+  return {
+    liveRevisionSql: () => Prisma.sql`true`,
+    artifactReferencedSql: () => Prisma.sql`true`,
+  };
+});
+vi.mock("@wssp/api/sandbox/image-store/host-release", () => ({
+  claimHostImageRelease: vi.fn(async ({ hostId }: { hostId: string }) => {
+    const host = mocks.hosts.get(hostId);
+    return host
+      ? { hostOwnerId: host.userId, connectionEpoch: host.connectionEpoch, claimId: "claim" }
+      : null;
+  }),
+  sendClaimedHostImageRelease: vi.fn(async ({ send }: { send: () => void }) => {
+    if (!mocks.sendAllowed) return false;
+    send();
+    return true;
+  }),
+  unreferencedHostImagesToRelease: vi.fn(async () => mocks.unreferenced),
+  unrecordedHostImageFencesToRelease: vi.fn(async () => []),
+  foreignImageAccessLost: vi.fn(async () => mocks.lost),
 }));
 vi.mock("../sandbox-relay/image-handlers.js", () => ({ onArtifactStored: vi.fn() }));
 vi.mock("@wssp/api/sandbox/image-store/jobs", () => ({
   endTransfersOfEndedOperations: vi.fn(async () => []),
-  originImagesToRelease: vi.fn(async () => []),
 }));
 vi.mock("./index.js", () => ({ reconcileImageRelaySpool: vi.fn(async () => 0) }));
 vi.mock("@wssp/api/sandbox/disk-offload/enqueue", () => ({
@@ -41,9 +73,6 @@ vi.mock("@wssp/api/sandbox/disk-offload/store", () => ({ storedAckFrame: mocks.s
 vi.mock("@wssp/api/sandbox/disk-offload/upload-stall", () => ({
   endStalledOffloadUploads: mocks.stalled,
 }));
-vi.mock("@wssp/api/sandbox/image-store/access", () => ({
-  foreignImageAccessLost: vi.fn(async () => mocks.lost),
-}));
 vi.mock("@wssp/db", () => ({
   default: {
     sandboxHost: {
@@ -55,12 +84,18 @@ vi.mock("@wssp/db", () => ({
     sandboxDiskOffload: { findMany: mocks.storedOffloads },
     sandboxImageTransfer: { create: mocks.createTransfer, update: mocks.updateTransfer },
     $queryRaw: mocks.queryRaw,
+    $transaction: async <T>(fn: (tx: unknown) => Promise<T>) =>
+      fn({
+        sandboxImageTransfer: { create: mocks.createTransfer, update: mocks.updateTransfer },
+        $queryRaw: async () => [{ ok: true }],
+      }),
   },
 }));
 
 const {
   startImageScheduler,
   releaseLostForeignImages,
+  releaseUnreferencedHostImages,
   publishBackfill,
   offloadScheduling,
   sendStoredAcks,
@@ -103,7 +138,14 @@ describe("image scheduler — unit (mocked sweep and DB; real-DB finalizer: capt
   it("P2-5: lost foreign copies the access scan returns are released with access_lost (schedule: access.pg.test.ts)", async () => {
     const fp = `sha256:${"a".repeat(64)}`;
     mocks.lost = [
-      { hostId: "h", hostOwnerId: "ho", connectionEpoch: 3, imageOwnerId: "io", fingerprint: fp },
+      {
+        hostId: "h",
+        hostOwnerId: "ho",
+        connectionEpoch: 3,
+        claimId: "lost-claim",
+        imageOwnerId: "io",
+        fingerprint: fp,
+      },
     ];
     const sent: unknown[] = [];
     const send = (hostId: string, epoch: number, frame: unknown) => {
@@ -118,6 +160,87 @@ describe("image scheduler — unit (mocked sweep and DB; real-DB finalizer: capt
     });
     expect(await releaseLostForeignImages(() => false, "h")).toBe(0);
     mocks.lost = [];
+  });
+
+  it("suppresses destructive sends when the returned claim has been superseded", async () => {
+    const { sendClaimedHostImageRelease } = await import(
+      "@wssp/api/sandbox/image-store/host-release"
+    );
+    const fingerprint = `sha256:${"c".repeat(64)}`;
+    mocks.lost = [
+      {
+        hostId: "h",
+        hostOwnerId: "ho",
+        connectionEpoch: 3,
+        imageOwnerId: "io",
+        fingerprint,
+        claimId: "superseded-lost",
+      },
+    ];
+    mocks.unreferenced = [
+      {
+        hostId: "h",
+        connectionEpoch: 3,
+        imageOwnerId: "io",
+        fingerprint,
+        claimId: "superseded-unreferenced",
+      },
+    ];
+    mocks.sendAllowed = false;
+    const send = vi.fn(() => true);
+    try {
+      expect(await releaseLostForeignImages(send)).toBe(0);
+      expect(await releaseUnreferencedHostImages(send)).toBe(0);
+      expect(send).not.toHaveBeenCalled();
+      for (const claimId of ["superseded-lost", "superseded-unreferenced"])
+        expect(sendClaimedHostImageRelease).toHaveBeenCalledWith(
+          expect.objectContaining({ claimId }),
+        );
+    } finally {
+      mocks.sendAllowed = true;
+      mocks.lost = [];
+      mocks.unreferenced = [];
+    }
+  });
+
+  it("unreferenced host copies (captured, fetched, replica) are released with reason released", async () => {
+    const fp = `sha256:${"b".repeat(64)}`;
+    mocks.unreferenced = [
+      {
+        hostId: "h0",
+        connectionEpoch: 2,
+        claimId: "h0-claim",
+        imageOwnerId: "io",
+        fingerprint: fp,
+      },
+      {
+        hostId: "h1",
+        connectionEpoch: 5,
+        claimId: "h1-claim",
+        imageOwnerId: "io",
+        fingerprint: fp,
+      },
+    ];
+    const sent: unknown[] = [];
+    const send = (hostId: string, epoch: number, frame: unknown) => {
+      sent.push({ hostId, epoch, frame });
+      return true;
+    };
+    expect(await releaseUnreferencedHostImages(send)).toBe(2);
+    expect(sent).toEqual([
+      {
+        hostId: "h0",
+        epoch: 2,
+        frame: { type: "image.release", fingerprint: fp, imageOwnerId: "io", reason: "released" },
+      },
+      {
+        hostId: "h1",
+        epoch: 5,
+        frame: { type: "image.release", fingerprint: fp, imageOwnerId: "io", reason: "released" },
+      },
+    ]);
+    expect(await releaseUnreferencedHostImages(() => false, "h0")).toBe(0);
+    mocks.unreferenced = [];
   });
 
   describe("publishBackfill", () => {

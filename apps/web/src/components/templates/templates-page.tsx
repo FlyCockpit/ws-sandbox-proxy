@@ -28,7 +28,7 @@ import {
 import { toast } from "@wssp/ui/components/sileo";
 import { TextField } from "@wssp/ui/components/text-field";
 import { cn } from "@wssp/ui/lib/utils";
-import { Archive, ChevronDown, Hammer, HardDrive, Plus } from "lucide-react";
+import { Archive, ChevronDown, Hammer, HardDrive, Plus, Trash2 } from "lucide-react";
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
@@ -313,6 +313,7 @@ function TemplateCard({
   const redirect = useTwoFactorRedirect(lang);
   const detailsId = useId();
   const [confirming, setConfirming] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [problem, setProblem] = useState<TemplateProblem | null>(null);
   const archived = template.archivedAt !== null;
@@ -332,6 +333,20 @@ function TemplateCard({
     },
     onError: (error) => {
       setConfirming(false);
+      if (!redirect(error)) setProblem(templateProblem(error));
+    },
+    onSettled: () => invalidateTemplates(queryClient),
+  });
+  const remove = useMutation({
+    ...orpc.sandboxTemplates.deleteTemplate.mutationOptions(),
+    meta: { skipGlobalErrorToast: true },
+    onMutate: () => setProblem(null),
+    onSuccess: () => {
+      setConfirmingDelete(false);
+      toast.success(t("templates:delete.done", { label: template.label }));
+    },
+    onError: (error) => {
+      setConfirmingDelete(false);
       if (!redirect(error)) setProblem(templateProblem(error));
     },
     onSettled: () => invalidateTemplates(queryClient),
@@ -409,7 +424,18 @@ function TemplateCard({
             )}
           </p>
         </div>
-        {archived ? null : (
+        {archived ? (
+          <Button
+            type="button"
+            variant="destructive"
+            size="touch"
+            disabled={remove.isPending}
+            onClick={() => setConfirmingDelete(true)}
+          >
+            <Trash2 aria-hidden="true" />
+            {t("templates:delete.action")}
+          </Button>
+        ) : (
           <PageActions
             secondary={
               community ? null : (
@@ -487,6 +513,22 @@ function TemplateCard({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+      {archived ? (
+        <ConfirmDeleteDialog
+          open={confirmingDelete}
+          onOpenChange={setConfirmingDelete}
+          title={t("templates:delete.title", { label: template.label })}
+          description={t("templates:delete.description", { label: template.label })}
+          confirmToken={template.slug}
+          typePrompt={t("templates:delete.typePrompt", { slug: template.slug })}
+          copyAriaLabel={t("templates:delete.copySlug")}
+          inputMode="url"
+          confirmLabel={t("templates:delete.confirm")}
+          pendingLabel={t("templates:delete.pending")}
+          isPending={remove.isPending}
+          onConfirm={() => remove.mutate({ id: template.id })}
+        />
+      ) : null}
     </li>
   );
 }

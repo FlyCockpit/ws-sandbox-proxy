@@ -432,9 +432,14 @@ wssp template builds get <build-id> --wait   # follow it until it finishes
 
 Use `wssp template list --archived` to see only archived templates. Keep
 `--archived` when passing a returned cursor to the next page. The regular
-list includes active and archived templates. To archive a template, use
-**More actions → Archive** on its dashboard page or use MCP's
-`template_retire` with `templates:write` and `setup:write`.
+list includes active and archived templates (deleted templates are hidden). To
+archive a template, use **More actions → Archive** on its dashboard page or use
+MCP's `template_retire` with `templates:write` and `setup:write`; archiving
+releases every unreferenced managed copy on connected hosts. To permanently
+delete an archived template once nothing references any of its revisions, use
+**Delete** on its archived card in the dashboard, `DELETE /v1/templates/{id}`
+(`client.templates.delete(id)`), or MCP's `template_delete` with
+`templates:write`, `setup:write`, and `confirm: "DELETE"`.
 
 `template builds` (also `template build`) needs `templates:read`, which
 every login has, or `templates:build`. It shows each build's state and phase,

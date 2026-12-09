@@ -181,6 +181,11 @@ const SENSITIVE_ROUTER_SAMPLES = [
       client.sandboxTemplates.retireTemplate({ id: "template-1" }),
   ],
   [
+    "sandboxTemplates.deleteTemplate",
+    (client: ReturnType<typeof createRouterClient<typeof appRouter>>) =>
+      client.sandboxTemplates.deleteTemplate({ id: "template-1" }),
+  ],
+  [
     "sdkKeys.list",
     (client: ReturnType<typeof createRouterClient<typeof appRouter>>) =>
       client.sdkKeys.list({ limit: 1 }),

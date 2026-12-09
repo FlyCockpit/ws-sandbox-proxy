@@ -153,6 +153,7 @@ const KIND_BY_CODE = {
   "sandbox.state_conflict": "conflict",
   "sandbox.managed": "conflict",
   "sandbox.template_not_found": "not_found",
+  "sandbox.template_not_archived": "conflict",
   "sandbox.template_in_use": "conflict",
   "sandbox.template_image_missing": "conflict",
   "sandbox.template_unavailable": "conflict",

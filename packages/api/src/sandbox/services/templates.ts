@@ -6,8 +6,11 @@ import { z } from "zod";
 import { cursorPage, pageTake, withCursor } from "../../lib/pagination";
 import { isPrismaUniqueViolation } from "../../lib/prisma-errors";
 import {
+  acknowledgeTargetDeletion,
   authorizeServiceAction,
+  authorizeServiceIntent,
   credentialValidityCheck,
+  lockServiceCredential,
   lockServiceWritePolicy,
   serviceAdmissionError,
   serviceProcedure,
@@ -24,6 +27,8 @@ import {
   poolNotFound,
   templateImageMissing,
   templateImageRejected,
+  templateInUse,
+  templateNotArchived,
   templateNotFound,
   templateRevisionExists,
 } from "../errors";
@@ -35,6 +40,8 @@ import {
   HostImageRejected,
   verifyHostImageRegistration,
 } from "../host-image-verifier";
+import { wakeImageScheduler } from "../image-store/config";
+import { artifactReferenced, templateReferenced } from "../image-store/references";
 import { isIncusImageRef, normalizeIncusFingerprint } from "../incus-image";
 import { lockPoolGraph } from "../pool-locks";
 import { setupActorOf } from "../principal-kinds";
@@ -82,6 +89,7 @@ export const listTemplates = serviceProcedure(
       where: withCursor(
         {
           ...serviceResourceFilter(owner, "template"),
+          deletedAt: null,
           ...(input.status === "active"
             ? { archivedAt: null }
             : input.status === "retired"
@@ -135,13 +143,22 @@ async function lockImageTarget(
     | "templates.registerFromAgent"
     | "templates.append"
     | "templates.associate",
-  context: { logicalTemplateId?: string; templateRevisionId?: string } = {},
+  context: {
+    logicalTemplateId?: string;
+    templateRevisionId?: string;
+    imageReleaseSeq?: bigint;
+  } = {},
 ) {
   await lockSharingPrincipals(tx, [owner.ownerId, target.poolOwnerId, target.hostOwnerId]);
   await authorizeServiceAction(
     owner,
     action,
-    { ...context, sandboxHostId: target.hostId, originPoolId: target.poolId },
+    {
+      logicalTemplateId: context.logicalTemplateId,
+      templateRevisionId: context.templateRevisionId,
+      sandboxHostId: target.hostId,
+      originPoolId: target.poolId,
+    },
     tx,
   );
   await lockOwnerPlacement(tx, owner.ownerId);
@@ -149,7 +166,7 @@ async function lockImageTarget(
   const current = await resolveTemplateImageTarget(tx, owner, input);
   if (JSON.stringify(current) !== JSON.stringify(target))
     throw hostUnavailable("Image verification target changed.");
-  await lockVerifiedHost(tx, target, epoch);
+  await lockVerifiedHost(tx, target, epoch, context.imageReleaseSeq);
 }
 
 async function verify(
@@ -160,11 +177,12 @@ async function verify(
 ) {
   const host = await prisma.sandboxHost.findFirst({
     where: { id: input.hostId, userId: hostOwnerId },
-    select: { connectionEpoch: true, status: true, draining: true },
+    select: { connectionEpoch: true, imageReleaseSeq: true, status: true, draining: true },
   });
   if (!host) throw hostNotFound();
   if (host.draining) throw hostDrainingConflict();
   if (host.status !== "CONNECTED") throw hostUnavailable("Host is unavailable.");
+  const imageReleaseSeq = host.imageReleaseSeq ?? 0n;
   try {
     const image = await withImageCheck(owner.ownerId, input.hostId, () =>
       verifyHostImageRegistration({
@@ -180,6 +198,7 @@ async function verify(
     return {
       fingerprint,
       epoch: host.connectionEpoch,
+      imageReleaseSeq,
       missing: false,
       hostId: input.hostId,
       hostOwnerId,
@@ -194,6 +213,7 @@ async function verify(
         return {
           fingerprint: input.imageRef,
           epoch: host.connectionEpoch,
+          imageReleaseSeq,
           missing: true,
           hostId: input.hostId,
           hostOwnerId,
@@ -265,7 +285,38 @@ async function append(
   return revision;
 }
 
-async function lockVerifiedHost(tx: Prisma.TransactionClient, target: ImageTarget, epoch: number) {
+/**
+ * Durable fence against registering/appending/associating a template against a
+ * physical host image copy that already has a pending release claim
+ * (`releaseSentAt` or `accessLostAt`). Called under `lockOwnerPlacement` +
+ * `lockVerifiedHost` (host admission lock H), locking the `(hostId, fingerprint)`
+ * cache rows in lock order so no time heuristic is ever needed: once a release
+ * is claimed, admission refuses until the daemon evicts or drops the entry.
+ */
+async function assertNoOverlappingImageRelease(
+  tx: Prisma.TransactionClient,
+  input: { hostId: string; fingerprint: string },
+) {
+  const rows = await tx.$queryRaw<{ accessLostAt?: Date | null; releaseSentAt?: Date | null }[]>`
+    SELECT "accessLostAt", "releaseSentAt" FROM sandbox_host_image_cache
+    WHERE "hostId" = ${input.hostId} AND fingerprint = ${input.fingerprint}
+    ORDER BY id FOR UPDATE`;
+  if (rows.some((row) => row.accessLostAt != null || row.releaseSentAt != null))
+    throw hostUnavailable("Image copy on this host is being released; retry once cleanup settles.");
+  const fences = await tx.$queryRaw<{ hostId?: string }[]>`
+    SELECT "hostId" FROM sandbox_host_image_release_fence
+    WHERE "hostId" = ${input.hostId} AND fingerprint = ${input.fingerprint}
+    ORDER BY "imageOwnerId" FOR UPDATE`;
+  if (fences.some((row) => row.hostId != null))
+    throw hostUnavailable("Image copy on this host is being released; retry once cleanup settles.");
+}
+
+async function lockVerifiedHost(
+  tx: Prisma.TransactionClient,
+  target: ImageTarget,
+  epoch: number,
+  imageReleaseSeq?: bigint,
+) {
   // User/K/creator-placement/G are already held by lockImageTarget.
   // Never acquire a transport owner's placement advisory from this suffix.
   const { hostId, hostOwnerId } = target;
@@ -273,9 +324,10 @@ async function lockVerifiedHost(tx: Prisma.TransactionClient, target: ImageTarge
   await lockWorkAdmissionHost(tx, hostId, hostOwnerId);
   const host = await tx.sandboxHost.findFirst({
     where: { id: hostId, userId: hostOwnerId, connectionEpoch: epoch, status: "CONNECTED" },
-    select: { id: true },
+    select: { id: true, imageReleaseSeq: true },
   });
-  if (!host) throw hostUnavailable("Host changed during image verification.");
+  if (!host || (imageReleaseSeq !== undefined && (host.imageReleaseSeq ?? 0n) !== imageReleaseSeq))
+    throw hostUnavailable("Host changed during image verification.");
 }
 
 export const createTemplate = serviceProcedure(
@@ -323,13 +375,19 @@ export const createTemplate = serviceProcedure(
         // A credential's policy snapshot (required 2FA) is read under the
         // shared governance lock, taken before any user lock.
         await lockServiceWritePolicy(owner, tx);
-        await lockImageTarget(tx, owner, input, target, verified.epoch, action);
+        await lockImageTarget(tx, owner, input, target, verified.epoch, action, {
+          imageReleaseSeq: verified.imageReleaseSeq,
+        });
         await authorizeServiceAction(
           owner,
           action,
           { sandboxHostId: target.hostId, originPoolId: target.poolId },
           tx,
         );
+        await assertNoOverlappingImageRelease(tx, {
+          hostId: target.hostId,
+          fingerprint: verified.fingerprint,
+        });
         const existing = await tx.sandboxTemplate.findFirst({
           where: { userId: owner.ownerId, slug: input.slug, archivedAt: null },
           select: { id: true },
@@ -386,6 +444,7 @@ export const appendTemplateRevision = serviceProcedure(
       return await prisma.$transaction(async (tx) => {
         await lockImageTarget(tx, owner, input, target, verified.epoch, "templates.append", {
           logicalTemplateId: input.templateId,
+          imageReleaseSeq: verified.imageReleaseSeq,
         });
         await authorizeServiceAction(
           owner,
@@ -397,6 +456,10 @@ export const appendTemplateRevision = serviceProcedure(
           },
           tx,
         );
+        await assertNoOverlappingImageRelease(tx, {
+          hostId: target.hostId,
+          fingerprint: verified.fingerprint,
+        });
         await tx.$queryRaw`SELECT id FROM sandbox_logical_template WHERE id = ${input.templateId} AND "userId" = ${owner.ownerId} FOR UPDATE`;
         const logical = await visibleLogicalTemplate(tx, owner, input.templateId);
         if (logical.archivedAt) throw templateNotFound();
@@ -476,6 +539,7 @@ export const listTemplateAvailability = serviceProcedure(
         ...serviceResourceFilter(owner, "revision"),
         id: input.revisionId,
         templateId: input.templateId,
+        Template: { deletedAt: null },
       },
       select: { id: true },
     });
@@ -531,6 +595,7 @@ export const associateTemplateAvailability = serviceProcedure(
         id: input.revisionId,
         templateId: input.templateId,
         retiredAt: null,
+        Template: { archivedAt: null, deletedAt: null },
       },
       select: revisionPublicSelect,
     });
@@ -560,6 +625,7 @@ export const associateTemplateAvailability = serviceProcedure(
       await lockImageTarget(tx, owner, input, target, verified.epoch, "templates.associate", {
         logicalTemplateId: input.templateId,
         templateRevisionId: revision.id,
+        ...(verified.missing ? {} : { imageReleaseSeq: verified.imageReleaseSeq }),
       });
       await authorizeServiceAction(
         owner,
@@ -574,10 +640,20 @@ export const associateTemplateAvailability = serviceProcedure(
       );
       await tx.$queryRaw`SELECT id FROM sandbox_template_revision WHERE id = ${revision.id} AND "userId" = ${owner.ownerId} FOR SHARE`;
       const active = await tx.sandboxTemplateRevision.findFirst({
-        where: { id: revision.id, userId: owner.ownerId, retiredAt: null },
+        where: {
+          id: revision.id,
+          userId: owner.ownerId,
+          retiredAt: null,
+          Template: { archivedAt: null, deletedAt: null },
+        },
         select: { id: true },
       });
       if (!active) throw templateNotFound();
+      if (!verified.missing)
+        await assertNoOverlappingImageRelease(tx, {
+          hostId: target.hostId,
+          fingerprint: verified.fingerprint,
+        });
       const current = await tx.sandboxTemplateAvailability.findUnique({
         where: { revisionId_hostId: { revisionId: revision.id, hostId: target.hostId } },
         select: { id: true, verifiedConnectionEpoch: true, observedAt: true },
@@ -636,6 +712,7 @@ export const setTemplateTag = serviceProcedure(
           templateId: input.templateId,
           userId: owner.ownerId,
           retiredAt: null,
+          Template: { archivedAt: null, deletedAt: null },
           // No tag ever points at an UPSTREAM pin or a pending revision (I1t).
           ...launchableRevisionWhere(),
         },
@@ -668,7 +745,7 @@ export const retireTemplate = serviceProcedure(
         message: "A browser session or an MCP credential with setup:write is required.",
       });
     await consumeSandboxWriteBudget(owner.ownerId, "tag");
-    return prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx) => {
       // Lock order: policy(shared) → owner → credential key (FOR SHARE,
       // revalidated) → placement(31) → logical template.
       await lockServiceWritePolicy(owner, tx);
@@ -701,6 +778,158 @@ export const retireTemplate = serviceProcedure(
         stillValid,
       );
     });
+    // Release every unreferenced host copy for this archived template promptly.
+    wakeImageScheduler();
+    return result;
+  },
+);
+
+export const deleteTemplate = serviceProcedure(
+  {
+    action: "templates.delete",
+    intentOnly: true,
+    target: (input: SandboxIdInput) => ({ logicalTemplateId: input.id }),
+  },
+  async (
+    owner: Principal,
+    input: SandboxIdInput,
+    action: "templates.delete" | "templates.deleteFromAgent" = "templates.delete",
+    options?: SetupWriteOptions,
+  ) => {
+    // MCP template_delete requires an MCP credential with setup:write (never a kind API key).
+    if (action === "templates.deleteFromAgent" && setupActorOf(owner) === null)
+      throw new ORPCError("FORBIDDEN", {
+        message: "A browser session or an MCP credential with setup:write is required.",
+      });
+    await authorizeServiceIntent(owner, action);
+    await consumeSandboxWriteBudget(owner.ownerId, "tag");
+    const artifactsToDelete: { id: string; objectKey: string | null }[] = [];
+    const result = await prisma.$transaction(async (tx) => {
+      artifactsToDelete.length = 0;
+      // Lock order: policy(shared) → owner → credential key (FOR SHARE,
+      // revalidated) → placement(31) → logical template → revisions → artifacts.
+      await lockServiceWritePolicy(owner, tx);
+      await lockOwnerForAdmission(tx, owner.ownerId);
+      const stillValid = await lockServiceCredential(owner, action, tx, []);
+      await lockOwnerPlacement(tx, owner.ownerId);
+      await tx.$queryRaw`SELECT id FROM sandbox_logical_template WHERE id = ${input.id} AND "userId" = ${owner.ownerId} FOR UPDATE`;
+      return withSetupReceipt(
+        tx,
+        owner,
+        options?.receipt,
+        () => ({ templateId: input.id }),
+        async () => {
+          await authorizeServiceAction(owner, action, { logicalTemplateId: input.id }, tx);
+          const logical = await visibleLogicalTemplate(tx, owner, input.id);
+          if (!logical.archivedAt) throw templateNotArchived();
+          const revisions = await tx.$queryRaw<{ id: string; incusFingerprint: string }[]>`
+            SELECT id, "incusFingerprint" FROM sandbox_template_revision
+            WHERE "templateId" = ${input.id} AND "userId" = ${owner.ownerId}
+            ORDER BY id FOR UPDATE`;
+          const revisionIds = revisions.map((r) => r.id);
+          const fingerprints = [...new Set(revisions.map((r) => r.incusFingerprint))];
+          if (await templateReferenced(tx, owner.ownerId, input.id, revisionIds, fingerprints))
+            throw templateInUse();
+          const now = new Date();
+          await tx.sandboxTemplate.update({
+            where: { id: input.id, userId: owner.ownerId },
+            data: {
+              deletedAt: now,
+              communitySource: null,
+              captureScrubPaths: [],
+              pruneAfterDays: null,
+            },
+          });
+          await tx.sandboxTemplateTag.deleteMany({
+            where: { templateId: input.id, userId: owner.ownerId },
+          });
+          await tx.sandboxUpstreamImage.deleteMany({
+            where: { templateId: input.id, userId: owner.ownerId },
+          });
+          if (revisionIds.length > 0) {
+            await tx.sandboxTemplateRevision.updateMany({
+              where: { templateId: input.id, userId: owner.ownerId, retiredAt: null },
+              data: { retiredAt: now, retiredReason: "manual" },
+            });
+            await tx.sandboxTemplateRevision.updateMany({
+              where: { templateId: input.id, userId: owner.ownerId },
+              data: {
+                defaultCwd: null,
+                startCmd: null,
+                readyCmd: null,
+                readyTimeoutMs: null,
+                captureTag: null,
+              },
+            });
+            await tx.sandboxTemplateAvailability.deleteMany({
+              where: { userId: owner.ownerId, revisionId: { in: revisionIds } },
+            });
+            await tx.sandboxRevisionConfig.deleteMany({
+              where: { userId: owner.ownerId, revisionId: { in: revisionIds } },
+            });
+            await tx.sdkKeyRevisionAllowlist.deleteMany({
+              where: { userId: owner.ownerId, templateRevisionId: { in: revisionIds } },
+            });
+          }
+          if (fingerprints.length > 0) {
+            const artifacts = await tx.$queryRaw<
+              {
+                id: string;
+                fingerprint: string;
+                state: string;
+                objectKey: string | null;
+                unreferencedSince: Date | null;
+              }[]
+            >`SELECT id, fingerprint, state::text, "objectKey", "unreferencedSince"
+              FROM sandbox_image_artifact
+              WHERE "userId" = ${owner.ownerId} AND fingerprint = ANY(${fingerprints}::text[])
+              ORDER BY id FOR UPDATE`;
+            for (const artifact of artifacts) {
+              if (
+                artifact.state !== "STORED" &&
+                artifact.state !== "CORRUPT" &&
+                artifact.state !== "FAILED" &&
+                artifact.state !== "LOCAL"
+              )
+                continue;
+              if (await artifactReferenced(tx, owner.ownerId, artifact.fingerprint)) continue;
+              await tx.sandboxImageArtifact.update({
+                where: { id: artifact.id },
+                data: {
+                  state: "DELETING",
+                  unreferencedSince: artifact.unreferencedSince ?? now,
+                  deleteAfter: now,
+                },
+              });
+              artifactsToDelete.push({ id: artifact.id, objectKey: artifact.objectKey });
+            }
+          }
+          return { id: input.id, deleted: true as const };
+        },
+        stillValid,
+      );
+    });
+    // Revalidate credential+scopes and renew ticket now that the target and
+    // its allowlist rows were deleted, avoiding a post-commit 404/503 guard error.
+    await acknowledgeTargetDeletion(owner, action);
+    // Release every unreferenced host copy and remove condemned S3 objects without grace.
+    wakeImageScheduler();
+    if (artifactsToDelete.length > 0) {
+      const [{ finishArtifactDelete, enqueueImageGc }, { imageStore }] = await Promise.all([
+        import("../image-store/jobs"),
+        import("../image-store/s3"),
+      ]);
+      const store = imageStore();
+      let retryNeeded = false;
+      for (const artifact of artifactsToDelete) {
+        const done = await finishArtifactDelete(store, artifact.id, artifact.objectKey).catch(
+          () => false,
+        );
+        if (!done) retryNeeded = true;
+      }
+      if (retryNeeded) await enqueueImageGc().catch(() => {});
+    }
+    return result;
   },
 );
 
@@ -748,7 +977,7 @@ export const listRevisionChoices = serviceProcedure(
           userId: owner.ownerId,
           retiredAt: null,
           ...launchableRevisionWhere(),
-          Template: { archivedAt: null },
+          Template: { archivedAt: null, deletedAt: null },
           Availability: { some: association },
         },
         "createdAt",
@@ -771,7 +1000,7 @@ export const listRevisionChoices = serviceProcedure(
           id: { in: page.items.map((row) => row.id) },
           userId: owner.ownerId,
           retiredAt: null,
-          Template: { archivedAt: null },
+          Template: { archivedAt: null, deletedAt: null },
           Availability: { some: association },
         },
       });
@@ -792,7 +1021,7 @@ export const getTemplateRevision = serviceProcedure(
   { sessionOnly: true },
   async (owner: Principal, input: TemplateIdInput) => {
     const row = await prisma.sandboxTemplateRevision.findFirst({
-      where: { id: input.id, userId: owner.ownerId },
+      where: { id: input.id, userId: owner.ownerId, Template: { deletedAt: null } },
       select: revisionPublicSelect,
     });
     if (!row) throw templateNotFound();
@@ -803,12 +1032,12 @@ export const retireTemplateRevision = serviceProcedure(
   { sessionOnly: true },
   async (owner: Principal, input: TemplateIdInput) => {
     await consumeSandboxWriteBudget(owner.ownerId, "tag");
-    return prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx) => {
       await lockOwnerForAdmission(tx, owner.ownerId);
       await authorizeServiceAction(owner, "templates.list", {}, tx);
       await lockOwnerPlacement(tx, owner.ownerId);
       const revision = await tx.sandboxTemplateRevision.findFirst({
-        where: { id: input.id, userId: owner.ownerId },
+        where: { id: input.id, userId: owner.ownerId, Template: { deletedAt: null } },
         select: { templateId: true },
       });
       if (!revision) throw templateNotFound();
@@ -820,5 +1049,8 @@ export const retireTemplateRevision = serviceProcedure(
       });
       return { ok: true as const };
     });
+    // Release every unreferenced host copy for this retired revision promptly.
+    wakeImageScheduler();
+    return result;
   },
 );

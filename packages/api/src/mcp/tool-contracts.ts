@@ -802,6 +802,15 @@ export const MCP_TOOLS = [
     'Retire a template you own; confirm must be "RETIRE". New sandboxes can no longer use it.',
     { confirm: 'Must be exactly "RETIRE".' },
   ),
+  tool(
+    "template_delete",
+    setupTemplate,
+    ["templates.deleteFromAgent"],
+    z.object({ templateId: entityId, confirm: z.literal("DELETE"), ...key }).strict(),
+    true,
+    'Permanently delete an archived template you own once nothing references any of its revisions; confirm must be "DELETE".',
+    { confirm: 'Must be exactly "DELETE".' },
+  ),
 ] as const;
 const stream =
   "needs a long-lived bidirectional stream (shell, ssh, port forward, process attach); MCP never holds `sandboxes:connect` (decision 11-18)";
@@ -824,6 +833,8 @@ export const MCP_EXCLUDED_ACTIONS = {
   "pools.capacity": notCli,
   "templates.create":
     "the SDK-key registration route; agents register templates with template_create (`templates.registerFromAgent`)",
+  "templates.delete":
+    "the SDK-key deletion route; agents delete archived templates with template_delete (`templates.deleteFromAgent`)",
   "templates.availability": notCli,
   "templates.append": notCli,
   "templates.associate": notCli,

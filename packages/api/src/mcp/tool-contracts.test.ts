@@ -73,7 +73,7 @@ describe("MCP service boundary", () => {
     );
   });
   it("maps every tool only to registered credential service actions", () => {
-    expect(new Set(MCP_TOOLS.map((tool) => tool.name)).size).toBe(50);
+    expect(new Set(MCP_TOOLS.map((tool) => tool.name)).size).toBe(51);
     for (const tool of MCP_TOOLS)
       for (const action of tool.actions) expect(SERVICE_ACTIONS).toContain(action);
   });
@@ -114,6 +114,7 @@ describe("MCP service boundary", () => {
       "pool_host_update",
       "pool_update",
       "template_create",
+      "template_delete",
       "template_retire",
     ]);
     // Setup tools stay hidden even when every other scope is granted.
@@ -167,6 +168,10 @@ describe("MCP service boundary", () => {
     expect(retire.input.safeParse({ templateId: "tpl", confirm: "RETIRE" }).success).toBe(true);
     for (const confirm of [undefined, "retire", "DELETE"])
       expect(retire.input.safeParse({ templateId: "tpl", confirm }).success).toBe(false);
+    const del = MCP_TOOLS.find((tool) => tool.name === "template_delete")!;
+    expect(del.input.safeParse({ templateId: "tpl", confirm: "DELETE" }).success).toBe(true);
+    for (const confirm of [undefined, "delete", "RETIRE"])
+      expect(del.input.safeParse({ templateId: "tpl", confirm }).success).toBe(false);
   });
   it("keeps template_create on the native /v1 registration refinements", () => {
     const create = MCP_TOOLS.find((tool) => tool.name === "template_create")!;

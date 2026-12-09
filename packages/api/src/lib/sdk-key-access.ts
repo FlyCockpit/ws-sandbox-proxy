@@ -262,15 +262,19 @@ function templateAllowed(
  */
 function grantedLogicalTemplateFilter(
   principal: ServicePrincipal,
+  action?: ServiceAction,
 ): Prisma.SandboxTemplateWhereInput {
   const owner = { userId: principal.ownerId };
   if (principal.allowedRevisionIds === "allOwned") return owner;
   const granted = [...principal.allowedRevisionIds];
+  // Deleting permanently destroys every revision's artifacts/config, so a
+  // restricted key must hold every revision (retired or not), not only live ones.
+  const allRevisions = action === "templates.delete" || action === "templates.deleteFromAgent";
   return {
     ...owner,
     Revisions: {
       some: { ...owner, id: { in: granted } },
-      none: { retiredAt: null, id: { notIn: granted } },
+      none: allRevisions ? { id: { notIn: granted } } : { retiredAt: null, id: { notIn: granted } },
     },
   };
 }
@@ -1210,9 +1214,9 @@ async function authorizeCredential(
       where: {
         AND: [
           wholeTemplate
-            ? grantedLogicalTemplateFilter(principal)
+            ? grantedLogicalTemplateFilter(principal, action)
             : serviceResourceFilter(principal, "template"),
-          { id: context.logicalTemplateId },
+          { id: context.logicalTemplateId, deletedAt: null },
         ],
       },
       select: { id: true },
@@ -1429,6 +1433,24 @@ export function authorizeServiceIntent(
   client: Prisma.TransactionClient = prisma,
 ): Promise<ServiceActionContext> {
   return authorizeAction(principal, action, {}, client, true);
+}
+
+/**
+ * Acknowledge a committed target deletion (e.g. `deleteTemplate`): clears
+ * target-existence guards for the now-deleted resource, revalidates the
+ * credential and scopes via `authorizeServiceIntent`, and renews the read
+ * ticket so allowlist rows removed by this deletion never cause a false 404 or
+ * `key.authority_changed`.
+ */
+export async function acknowledgeTargetDeletion(
+  principal: Principal,
+  action: "templates.delete" | "templates.deleteFromAgent",
+): Promise<void> {
+  const guard = resultGuards.getStore();
+  if (!guard || guard.checking) return;
+  guard.checks.clear();
+  await authorizeServiceIntent(principal, action);
+  await guard.renewTicket?.();
 }
 
 function bindResolvedResultGuard(
@@ -2363,6 +2385,8 @@ export const SERVICE_ACTION_CUSTODY: Readonly<Record<ServiceAction, "retained" |
   "templates.create": "custody",
   "templates.registerFromAgent": "custody",
   "templates.retire": "custody",
+  "templates.delete": "custody",
+  "templates.deleteFromAgent": "custody",
   "templates.revisions": "custody",
   "templates.availability": "custody",
   "templates.append": "custody",

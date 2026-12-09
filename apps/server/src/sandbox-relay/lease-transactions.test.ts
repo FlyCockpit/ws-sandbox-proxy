@@ -132,6 +132,7 @@ function setup(init: Parameters<typeof createFenceStore>[0] = {}) {
       PoolMemberships: vi.fn(),
       StoragePools: vi.fn(),
       ImageCache: vi.fn(),
+      ImageReleaseFences: vi.fn(),
       CredentialPendingCaptures: vi.fn(),
       CredentialCensus: vi.fn(),
       CredentialTombstones: vi.fn(),
