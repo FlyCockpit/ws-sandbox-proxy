@@ -1379,7 +1379,10 @@ const sandbox = await wssp.sandboxes.create({
   template: `revision/${revisionId}`,
   // Allowlist mode: only these names (host-resolved IPv4 addresses) are reachable.
   allowInternetAccess: false,
-  egress: { domains: ["example.com", "en.wikipedia.org", "upload.wikimedia.org"] },
+  egress: {
+    mode: "allowlist",
+    domains: ["example.com", "en.wikipedia.org", "upload.wikimedia.org"],
+  },
   timeoutMs: 30 * 60_000,
   lifecycle: { onTimeout: "kill" },
 });

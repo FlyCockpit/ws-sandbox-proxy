@@ -10,6 +10,13 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 - Upgrade the server before the daemons. Update `@wssp/sdk` with the server to read the new sandbox and template revision fields.
 - Keep an updated daemon on any host that has recorded a nested-virtualization lease or refusal. Older daemons cannot read those journal entries, and older servers cannot admit a hello carrying the new capability fields.
 
+### Fixed
+
+- Device login approvals require an access choice when the CLI omitted one, identify expired and used requests, and bind each approval or denial to the device request shown.
+- Settings use “Sandbox tool sign-ins” for credentials used in sandboxes and “wssp CLI sessions” for keys issued through `wssp login`.
+- The template guide and browser recipe document default-open sandbox egress. The recipe explicitly requests allowlist mode.
+- Archived template slugs become available for reuse after the migration's scheduled cleanup. Existing template and revision IDs stay stable.
+
 ## 1.3.1 - 2026-12-08
 
 ### Upgrade notes

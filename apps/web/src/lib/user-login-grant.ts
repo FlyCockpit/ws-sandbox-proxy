@@ -19,7 +19,7 @@ import { z } from "zod";
  */
 export type UserLoginDraft = {
   name: string;
-  access: UserLoginGrant["access"];
+  access: UserLoginGrant["access"] | "";
   templates: boolean;
   poolMode: UserLoginGrant["poolMode"];
   poolIds: string[];
@@ -31,7 +31,7 @@ export type UserLoginDraft = {
 
 export const DEFAULT_USER_LOGIN_DRAFT: UserLoginDraft = {
   name: USER_LOGIN_DEFAULT_NAME,
-  access: "read",
+  access: "",
   templates: false,
   poolMode: "ALL_USABLE",
   poolIds: [],
@@ -115,7 +115,7 @@ export function requestAsUserLoginRequest(requested?: UserLoginRequested): UserL
 export function draftFromRequest(requested?: UserLoginRequested): UserLoginDraft {
   return {
     ...DEFAULT_USER_LOGIN_DRAFT,
-    access: requested?.access ?? "read",
+    access: requested?.access ?? DEFAULT_USER_LOGIN_DRAFT.access,
     templates: requested?.access === "write" && requested.templates === true,
     poolMode: requested?.pools ? "SELECTED" : "ALL_USABLE",
     poolIds: resolvedRequestedPoolIds(requested) ?? [],
@@ -129,23 +129,23 @@ export function draftFromRequest(requested?: UserLoginRequested): UserLoginDraft
 /** Shared by the live review and success card so every approved restriction is visible. */
 export function userLoginGrantSummary(
   t: TFunction<"auth">,
-  draft: UserLoginDraft,
+  grant: UserLoginGrant,
   poolNames: ReadonlyMap<string, string> = new Map(),
 ): string {
-  const pools = draft.poolIds.map((id) => poolNames.get(id) ?? id);
+  const pools = grant.poolIds.map((id) => poolNames.get(id) ?? id);
   return [
-    t(`device.user.access.${draft.access}`),
-    t(draft.templates ? "device.user.templates" : "device.user.noTemplates"),
-    draft.poolMode === "ALL_USABLE"
+    t(`device.user.access.${grant.access}`),
+    t(grant.templates ? "device.user.templates" : "device.user.noTemplates"),
+    grant.poolMode === "ALL_USABLE"
       ? t("device.user.poolMode.ALL_USABLE")
       : t("device.user.summaryPools", { pools: pools.join(", ") }),
-    draft.ownSandboxesOnly
+    grant.ownSandboxesOnly
       ? t("device.user.ownSandboxesOnly")
       : t("device.user.summaryAllSandboxes"),
-    draft.maxLiveSandboxes.trim()
-      ? t("device.user.requestLimit", { count: Number(draft.maxLiveSandboxes) })
+    grant.maxLiveSandboxes !== null
+      ? t("device.user.requestLimit", { count: grant.maxLiveSandboxes })
       : t("device.user.summaryNoLimit"),
-    t("device.user.summaryExpiry", { count: Number(draft.expiresInDays) }),
-    t("device.user.summaryName", { name: draft.name.trim() }),
+    t("device.user.summaryExpiry", { count: grant.expiresInDays }),
+    t("device.user.summaryName", { name: grant.name }),
   ].join(" · ");
 }

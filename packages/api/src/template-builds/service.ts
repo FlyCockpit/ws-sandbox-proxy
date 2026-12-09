@@ -23,10 +23,16 @@ import {
   TEMPLATE_SLUG_PATTERN,
   TEMPLATE_TAG_PATTERN,
 } from "@wssp/template-recipe";
+import { isPrismaUniqueViolation } from "../lib/prisma-errors";
 import { authorizeServiceIntent, serviceResourceFilter } from "../lib/sdk-key-access";
 import type { Principal } from "../sandbox/contracts";
 import { lockOwnerPlacement } from "../sandbox/direct-placement";
-import { diskBelowImage, hostNotFound, templateNotFound } from "../sandbox/errors";
+import {
+  diskBelowImage,
+  hostNotFound,
+  templateNotFound,
+  templateRevisionExists,
+} from "../sandbox/errors";
 import { requireBuildTarget } from "../sandbox/pool-placement";
 import { buildIdOf, grantOf, isBrowserSession, recordedKeyIdOf } from "../sandbox/principal-kinds";
 import { loadRevisionDefaults } from "../sandbox/revision-config";
@@ -190,7 +196,7 @@ async function resolveTargetTemplate(
   if (!TEMPLATE_SLUG_PATTERN.test(template.slug) || template.slug.length > 63)
     throw recipeInvalid("template_slug_invalid");
   const existing = await tx.sandboxTemplate.findFirst({
-    where: { userId: principal.ownerId, slug: template.slug },
+    where: { userId: principal.ownerId, slug: template.slug, archivedAt: null },
     select: { id: true },
   });
   if (existing) {
@@ -205,11 +211,16 @@ async function resolveTargetTemplate(
   // `templates:write` for it (I6). Without it the slug simply is not found.
   if (!grantOf(principal).has("templates:write")) throw templateNotFound();
   // Owner placement is held: two acceptances of one new slug serialize here.
-  const created = await tx.sandboxTemplate.create({
-    data: { userId: principal.ownerId, slug: template.slug, label: template.slug },
-    select: { id: true },
-  });
-  return created.id;
+  try {
+    const created = await tx.sandboxTemplate.create({
+      data: { userId: principal.ownerId, slug: template.slug, label: template.slug },
+      select: { id: true },
+    });
+    return created.id;
+  } catch (error) {
+    if (isPrismaUniqueViolation(error)) throw templateRevisionExists();
+    throw error;
+  }
 }
 
 /** The whole-recipe cache hit (§6.1): newest SUCCEEDED build of this owner,

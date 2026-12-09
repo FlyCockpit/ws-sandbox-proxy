@@ -35,7 +35,7 @@ import { checkAcceptedDispatchAuthority } from "../../lib/sdk-key-access";
 import { recordCaptureResult } from "../../sandbox/image-store/capture-result";
 import { finalizeCapture } from "../../sandbox/image-store/captures";
 import { createSandbox } from "../../sandbox/services/sandboxes";
-import { retireTemplateRevision } from "../../sandbox/services/templates";
+import { retireTemplate, retireTemplateRevision } from "../../sandbox/services/templates";
 import { resolveTemplateRevision } from "../../sandbox/template-resolution";
 import { poolFixture } from "../../sandbox/testing/pool-fixtures";
 import { buildActionKey } from "../decide";
@@ -128,6 +128,46 @@ async function verifyVmReady(buildId: string) {
 }
 
 describe("community create (S8, criterion 1)", () => {
+  it.each([
+    { phase: "during overlap", legacyIndex: true, suffix: "-2" },
+    { phase: "after cleanup", legacyIndex: false, suffix: "" },
+  ])("recreates an archived community template $phase", async ({ legacyIndex, suffix }) => {
+    // Fresh fixtures apply the contract at bootstrap. Apply the former
+    // uniqueness rule to just the overlap fixture's rows.
+    if (legacyIndex)
+      await db.inspect.$executeRaw`CREATE UNIQUE INDEX "community_test_legacy_slug"
+        ON "sandbox_logical_template" ("userId", "slug")
+        WHERE "label" = 'Legacy slug fixture'`;
+    const f = await owner();
+    const input = {
+      source: "ubuntu-26.04",
+      idempotencyKey: "first",
+      label: legacyIndex ? "Legacy slug fixture" : undefined,
+      target: { sandboxHostId: f.host.id },
+    };
+    const first = await createCommunityTemplate(f.session, input, new Date(), index());
+    await requestTemplateBuildCancel(f.session, first.build!.id);
+    await advanceTemplateBuild({ id: first.build!.id, userId: f.id });
+    await retireTemplate(f.session, { id: first.template.id });
+
+    const second = await createCommunityTemplate(
+      f.session,
+      { ...input, idempotencyKey: "second" },
+      new Date(),
+      index(),
+    );
+    expect(second.existing).toBe(false);
+    expect(second.template.id).not.toBe(first.template.id);
+    expect(second.template.slug).toBe(`${first.template.slug}${suffix}`);
+    expect(
+      await db.inspect.sandboxTemplate.findUnique({
+        where: { id: first.template.id },
+      }),
+    ).toMatchObject({ slug: first.template.slug, archivedAt: expect.any(Date) });
+    const replayed = await createCommunityTemplate(f.session, input, new Date(), index());
+    expect(replayed.template.id).toBe(first.template.id);
+  });
+
   it("writes one template, one untagged UPSTREAM pin and one COMMUNITY_PREP build; idempotent", async () => {
     const f = await owner();
     const input = {

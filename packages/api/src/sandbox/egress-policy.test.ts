@@ -45,6 +45,18 @@ describe("egress policy hashing", () => {
     expect(resolveCreateEgressPolicy({ cidrs: [] }).mode).toBe("allowlist");
   });
 
+  it("keeps the browser recipe's explicit allowlist on a host that supports open egress", () => {
+    const domains = ["en.wikipedia.org", "example.com", "upload.wikimedia.org"];
+    const request = resolveCreateEgressPolicy({ mode: "allowlist", domains });
+    const { effective, reason } = resolveEffectiveEgress(
+      request,
+      { ownerId: "owner", egressOpen: true, openEgressForOthers: false },
+      "owner",
+    );
+    expect(effective.policy).toEqual({ mode: "allowlist", domains, cidrs: [] });
+    expect(reason).toBeNull();
+  });
+
   it("stored rows read back from the wire form; a second spelling fails closed", () => {
     const hash = "a".repeat(64);
     expect(

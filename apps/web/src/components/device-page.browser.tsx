@@ -109,10 +109,9 @@ async function run() {
         ),
       );
       if (mode === "claim-failure") {
-        await tick();
-        await tick();
-        assert(approve()?.disabled, "failed claim must keep approve disabled");
-        assert(deny()?.disabled, "failed claim must keep deny disabled");
+        await until(() => container.textContent?.includes(en.device.request.unavailable) ?? false);
+        assert(!approve(), "failed claim must hide approve");
+        assert(!deny(), "failed claim must hide deny");
         assert(
           Reflect.get(globalThis, "deviceTestQueries") === 0,
           "failed claim must not fetch summary",
@@ -363,6 +362,7 @@ async function run() {
       kind: "user",
       requestId: "request-row-u",
       status: "pending",
+      requested: { access: "read" },
     });
     Reflect.set(globalThis, "deviceTestPoolQueries", 0);
     Reflect.set(globalThis, "deviceTestPools", [
@@ -473,7 +473,8 @@ async function run() {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
       input.dispatchEvent(new Event("input", { bubbles: true }));
     };
-    await until(() => button(en.device.approve)?.disabled === false);
+    await until(() => button(en.device.deny)?.disabled === false);
+    assert(button(en.device.approve)?.disabled === true, "approval waits for an access choice");
     assert(
       container.textContent?.includes(en.device.user.approveTitle),
       "user login has its own title",
@@ -502,6 +503,9 @@ async function run() {
         "deny posts only the deny",
       );
     } else {
+      if (mode !== "user-selected") labelled(en.device.user.access.read)?.click();
+      if (mode !== "user-selected")
+        await until(() => button(en.device.approve)?.disabled === false);
       if (mode === "user-selected" || mode === "user-invalid") {
         labelled(en.device.user.poolMode.SELECTED)?.click();
         await until(() => Reflect.get(globalThis, "deviceTestPoolQueries") === 1);
@@ -583,7 +587,12 @@ async function run() {
                 name: "wssp login",
               };
         assert(
-          JSON.stringify(body) === JSON.stringify({ userCode: "USERCODE", grant: expected }),
+          JSON.stringify(body) ===
+            JSON.stringify({
+              userCode: "USERCODE",
+              deviceRequestId: "request-row-u",
+              grant: expected,
+            }),
           `submit the chosen grant: ${JSON.stringify(body)}`,
         );
         await until(() => container.textContent?.includes(en.device.user.approved.title) ?? false);
@@ -665,7 +674,8 @@ async function run() {
     const approve = () => container.querySelector<HTMLButtonElement>('button[type="submit"]');
     const access = (value: string) =>
       container.querySelector<HTMLElement>(`[data-access-option="${value}"] [role="radio"]`);
-    await until(() => approve()?.disabled === false);
+    await until(() => !!approve());
+    if (requested) await until(() => approve()?.disabled === false);
     if (mode === "user-requested") {
       await until(() => !!container.querySelector('[data-pool-id="pool-1"]'));
       assert(
@@ -773,6 +783,7 @@ async function run() {
       JSON.stringify(requests[1]) ===
         JSON.stringify({
           userCode: "USERCODE",
+          deviceRequestId: "request-row-u",
           grant: expected,
           ...(mode === "user-widen" ? { confirmWiden: true } : {}),
         }),

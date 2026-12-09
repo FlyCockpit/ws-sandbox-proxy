@@ -22,7 +22,7 @@
     "allowlistPools": "Pools: {{names}}",
     "allowlistLogins": "Logins: {{names}}",
     "otherSandboxes": "May access your other sandboxes within its resource grants",
-    "cliLogin": "CLI login",
+    "cliLogin": "wssp CLI session",
     "maxLiveSandboxes_one": "Up to {{count}} live sandbox",
     "maxLiveSandboxes_other": "Up to {{count}} live sandboxes",
     "revoked": "Revoked",
@@ -264,6 +264,6 @@
       "write": "Set up pools and templates"
     }
   },
-  "cliHint": "Includes wssp CLI logins (badge \"CLI login\"). Manage them on",
+  "cliHint": "Includes keys created by wssp login. To install the CLI or manage its sessions, go to",
   "cliHintLink": "wssp CLI"
 }

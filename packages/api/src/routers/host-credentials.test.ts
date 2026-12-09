@@ -342,7 +342,7 @@ describe("hostCredentialsRouter", () => {
 
   it("hides every pool if a share is revoked during the fenced read", async () => {
     db.deviceCode.findFirst.mockResolvedValue(
-      deviceCodeRow({ scope: "user-login pools:build,gpu" }),
+      deviceCodeRow({ status: "pending", scope: "user-login pools:build,gpu" }),
     );
     const pools = [
       {
@@ -380,7 +380,9 @@ describe("hostCredentialsRouter", () => {
   });
 
   it("refuses a truncated candidate set rather than resolving an ambiguous slug", async () => {
-    db.deviceCode.findFirst.mockResolvedValue(deviceCodeRow({ scope: "user-login pools:build" }));
+    db.deviceCode.findFirst.mockResolvedValue(
+      deviceCodeRow({ status: "pending", scope: "user-login pools:build" }),
+    );
     db.sandboxPool.findMany.mockResolvedValue(
       Array.from({ length: 1001 }, (_, i) => ({
         id: `pool-${i}`,

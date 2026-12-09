@@ -163,7 +163,7 @@ it("logical owner lists are disjoint and archive filters do not reinterpret reta
   });
   expect((await a.templates.getTemplateRevision({ id: second.id })).id).toBe(second.id);
 });
-it("archiving a logical template preserves every pinned launch and private config", async () => {
+it("reuses an archived slug without changing a pinned sandbox or revision link", async () => {
   const f = await owner();
   await db.inspect.sandboxHost.update({
     where: { id: f.host.id },
@@ -176,6 +176,37 @@ it("archiving a logical template preserves every pinned launch and private confi
     idempotencyKey: randomUUID(),
   });
   await f.templates.retireTemplate({ id: revision.templateId });
+  bindHostImageVerifier(async () => ({ incusFingerprint: FP2, architecture: "x86_64" }));
+  const replacementInput = {
+    hostId: f.host.id,
+    slug: "base",
+    label: "Replacement",
+    imageRef: "images:base",
+  };
+  const replacement = await f.templates.createTemplate(replacementInput);
+  expect(replacement.id).not.toBe(revision.templateId);
+  expect(replacement.firstRevisionId).not.toBe(revision.id);
+  await expect(f.templates.createTemplate(replacementInput)).rejects.toMatchObject({
+    data: { code: "sandbox.template_revision_exists" },
+  });
+  await expect(f.templates.getTemplate({ id: revision.templateId })).resolves.toMatchObject({
+    id: revision.templateId,
+    slug: "base",
+    archivedAt: expect.any(Date),
+  });
+  await expect(f.templates.getTemplateRevision({ id: revision.id })).resolves.toMatchObject({
+    id: revision.id,
+    templateId: revision.templateId,
+    incusFingerprint: FP,
+  });
+  const bySlug = await f.sandboxes.createSandbox({
+    template: "base:latest",
+    sandboxHostId: f.host.id,
+    idempotencyKey: randomUUID(),
+  });
+  expect(await db.inspect.sandbox.findUnique({ where: { id: bySlug.id } })).toMatchObject({
+    templateRevisionId: replacement.firstRevisionId,
+  });
   const sandbox = await db.inspect.sandbox.findUniqueOrThrow({ where: { id: created.id } });
   expect(sandbox.templateRevisionId).toBe(revision.id);
   expect(await db.inspect.sandboxExecutionConfig.count({ where: { sandboxId: sandbox.id } })).toBe(

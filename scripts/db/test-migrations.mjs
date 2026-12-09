@@ -1469,6 +1469,7 @@ INSERT INTO "string_mode_fixture" VALUES ('backslash\', current_setting('standar
     await step(
       "expand/contract 1: removing a NOT NULL field relaxes it now and deletes it later; CI passes",
       async () => {
+        const priorContracts = readMigrationsFolder(migrations).filter((m) => m.contract).length;
         editSchema((s) => s.replace(/^\s+name\s+String\n/m, "\n"));
         const r = node("migrate.mjs", ["drop_project_name"]);
         assert.equal(r.code, 0, r.out);
@@ -1486,9 +1487,11 @@ INSERT INTO "string_mode_fixture" VALUES ('backslash\', current_setting('standar
         );
         const a = node("apply.mjs");
         assert.equal(a.code, 0, a.out);
-        assert.match(
+        assert.ok(
+          a.out.includes(
+            `${priorContracts + 1} scheduled deletion(s) are not applied locally; \`pnpm db:reset:local\` applies them.`,
+          ),
           a.out,
-          /1 scheduled deletion\(s\) are not applied locally; `pnpm db:reset:local` applies them/,
         );
         merge("drop project name");
       },

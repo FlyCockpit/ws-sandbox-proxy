@@ -12,6 +12,7 @@ let store: ReturnType<typeof deviceStore>;
 const decide = (action: "claim" | "approve" | "deny", userId = "user-1") =>
   transitionDeviceCode({
     userCode: "ABCD-EFGH",
+    ...(action === "claim" ? {} : { deviceRequestId: "code-1" }),
     userId,
     action,
     intent: { kind: "create" },
@@ -210,7 +211,10 @@ it.each(["approve", "deny"] as const)(
     await reached.promise;
     await decide(action === "approve" ? "deny" : "approve");
     release.open();
-    await expect(delayed).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(delayed).rejects.toMatchObject({
+      code: "CONFLICT",
+      data: { deviceRequestState: "used" },
+    });
     expect(store.state.deviceCode.get("code-1")?.status).toBe(
       action === "approve" ? "denied" : "approved",
     );
@@ -240,7 +244,10 @@ it.each(["claim", "approve", "deny"] as const)("expiry after waiting blocks %s",
   store.hooks.beforeLock = async () => {
     store.now = new Date("2026-07-01T00:11:00Z");
   };
-  await expect(decide(action)).rejects.toMatchObject({ code: "CONFLICT" });
+  await expect(decide(action)).rejects.toMatchObject({
+    code: "CONFLICT",
+    data: { deviceRequestState: "expired" },
+  });
   expect(store.state.deviceCode.get("code-1")?.status).toBe("pending");
 });
 it("unclaimed approval and missing requests cannot succeed", async () => {
@@ -264,10 +271,29 @@ it("unknown and expired claim failures share the same CONFLICT message", async (
   expect(unknown).toMatchObject({
     code: "CONFLICT",
     message: "Device request is no longer available.",
+    data: { deviceRequestState: "unavailable" },
   });
   expect(expired).toMatchObject({
     code: "CONFLICT",
     message: "Device request is no longer available.",
+    data: { deviceRequestState: "unavailable" },
+  });
+});
+
+it("a stale decision cannot approve a recycled user code, even for the same owner", async () => {
+  store.state.deviceCode.clear();
+  store.state.deviceCode.set("code-2", deviceRow({ id: "code-2", status: "pending" }));
+  await expect(decide("approve")).rejects.toMatchObject({
+    data: { deviceRequestState: "unavailable" },
+  });
+  expect(store.state.deviceCode.get("code-2")?.status).toBe("pending");
+});
+
+it("a different owner cannot learn whether a request was already used", async () => {
+  store.state.deviceCode.set("code-1", deviceRow({ status: "approved" }));
+  await expect(decide("claim")).rejects.toMatchObject({ data: { deviceRequestState: "used" } });
+  await expect(decide("claim", "user-2")).rejects.toMatchObject({
+    data: { deviceRequestState: "unavailable" },
   });
 });
 

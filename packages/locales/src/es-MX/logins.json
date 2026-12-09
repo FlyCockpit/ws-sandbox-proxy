@@ -388,7 +388,7 @@
     "foreignConfirm": "Permitir",
     "saved": "Configuración guardada."
   },
-  "title": "Inicios de sesión de herramientas",
+  "title": "Inicios de sesión de herramientas para sandboxes",
   "unavailable": {
     "title": "Los inicios de sesión de herramientas no están disponibles",
     "description": "Este servidor no ha habilitado los inicios de sesión de herramientas. Pide al operador que los habilite."
@@ -413,7 +413,7 @@
     "shareRotation": "Este inicio de sesión es compartible y su definición indica que los tokens pueden rotar. Los sandboxes que comparten una instancia pueden cerrarse la sesión entre sí; es mejor usar instancias separadas.",
     "foreign": "Los hosts que no son tuyos recibirán los valores de este inicio de sesión, y sus operadores podrían leerlos. Permítelo solo para hosts cuyos operadores sean de tu confianza."
   },
-  "subtitle": "Inicios de sesión para herramientas como Claude Code, Codex o gh que usan tus sandboxes. Para iniciar sesión en wssp CLI, consulta",
+  "subtitle": "Guarda inicios de sesión de Claude Code, Codex, gh y otras herramientas que ejecutas en sandboxes. Para usar wssp login y gestionar sus sesiones, ve a",
   "cliLink": "wssp CLI",
   "pageTitle": "Inicios de sesión de herramientas para sandboxes"
 }

@@ -358,6 +358,7 @@ async function buildDeviceBundle(): Promise<string> {
       'import { createElement } from "react"; export const Link = ({ children, to, params, className }) => createElement("a", { "data-to": to, "data-params": JSON.stringify(params), className }, children);',
   };
   const bundle = await build({
+    root: fileURLToPath(new URL("../../", import.meta.url)),
     configFile: false,
     logLevel: "silent",
     resolve: {

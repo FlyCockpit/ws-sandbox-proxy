@@ -1,7 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import type { UserLoginGrant } from "@wssp/config/user-device-login";
-import { env } from "@wssp/env/web";
 import { Button } from "@wssp/ui/components/button";
 import {
   Card,
@@ -12,7 +11,7 @@ import {
 } from "@wssp/ui/components/card";
 import { toast } from "@wssp/ui/components/sileo";
 import { ShieldCheck, ShieldX } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import {
   DeviceLoginRequestDetails,
@@ -22,138 +21,28 @@ import {
 import { InlineRetry } from "@/components/inline-retry";
 import { UserLoginApproval } from "@/components/user-login-approval";
 import {
-  guardIdentityResponse,
-  isDocumentReplaced,
-  withExpectedIdentity,
-} from "@/lib/document-identity";
+  DeviceHostLimitError,
+  DevicePoolNotFoundError,
+  type DeviceRequestState,
+  DeviceWideningError,
+  deviceDecision,
+  deviceRequestState,
+  requestGoneError,
+} from "@/lib/device-login";
 import { parseUserLoginRequested } from "@/lib/user-login-grant";
 import { friendly } from "@/utils/friendly-error";
 import { orpc } from "@/utils/orpc";
 
 type RequestKind = "host" | "user";
-/** The request is gone or not this approver's: never keep showing its form. */
-function requestGoneError(error: unknown): boolean {
-  if (typeof error !== "object" || error === null) return false;
-  const code = "code" in error ? error.code : undefined;
-  const status = "status" in error ? error.status : undefined;
-  return (
-    code === "NOT_FOUND" ||
-    code === "FORBIDDEN" ||
-    code === "CONFLICT" ||
-    status === 404 ||
-    status === 403 ||
-    status === 409
-  );
-}
 
 type Decision = {
   outcome: "approved" | "denied";
   kind: RequestKind;
-  grant?: UserLoginGrant;
   summary?: string;
 };
 
-/** Host approvals send the reviewed intent; user logins send the approver's grant. */
-type ApproveBody =
-  | { intent: { kind: "create" } | { kind: "replace"; hostId: string } }
-  | { grant: UserLoginGrant; confirmWiden?: true };
-
-type DeviceClaimResult = { deviceRequestId: string };
-
-/** C52-R2-3: approval refused because the account is at its host limit. */
-class DeviceHostLimitError extends Error {
-  constructor(readonly limit: number) {
-    super("host limit reached");
-  }
-}
-
-/** A user-login approval named a pool the approver can no longer use. */
-/** A refused claim/approve/deny with its HTTP status (409/404/403: the request is gone). */
-class DeviceDecisionError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-  ) {
-    super(message);
-  }
-}
-
-class DeviceWideningError extends Error {}
-
-class DevicePoolNotFoundError extends Error {
-  constructor() {
-    super("pool not found");
-  }
-}
-
-function errorData(body: unknown): { code?: unknown; limit?: unknown } | null {
-  if (!body || typeof body !== "object" || !("data" in body)) return null;
-  const data = (body as { data?: unknown }).data;
-  return data && typeof data === "object" ? (data as { code?: unknown; limit?: unknown }) : null;
-}
-
-function hostLimitFromBody(body: unknown): number | null {
-  const data = errorData(body);
-  return data?.code === "sandbox.owner_host_limit" && typeof data.limit === "number"
-    ? data.limit
-    : null;
-}
-
-async function deviceDecision(
-  action: "claim" | "approve" | "deny",
-  userCode: string,
-  fallbackMessage: string,
-  approval?: ApproveBody,
-): Promise<DeviceClaimResult | undefined> {
-  if (isDocumentReplaced()) return new Promise<never>(() => {});
-  const suffix = action === "claim" ? "" : `/${action}`;
-  const response = await guardIdentityResponse(
-    await fetch(`${env.VITE_SERVER_URL}/api/auth/device${suffix}`, {
-      method: "POST",
-      credentials: "include",
-      headers: withExpectedIdentity({
-        Accept: "application/json",
-        "Content-Type": "application/json",
-      }),
-      body: JSON.stringify({ userCode, ...approval }),
-    }),
-  );
-  if (!response.ok) {
-    let message: string | undefined;
-    let hostLimit: number | null = null;
-    let poolNotFound = false;
-    let widensRequest = false;
-    try {
-      const body = (await response.json()) as { error_description?: unknown; message?: unknown };
-      hostLimit = hostLimitFromBody(body);
-      widensRequest = errorData(body)?.code === "user_login.widens_request";
-      poolNotFound = errorData(body)?.code === "sandbox.pool_not_found";
-      message =
-        typeof body.error_description === "string"
-          ? body.error_description
-          : typeof body.message === "string"
-            ? body.message
-            : undefined;
-    } catch {
-      message = undefined;
-    }
-    if (hostLimit !== null) throw new DeviceHostLimitError(hostLimit);
-    if (widensRequest) throw new DeviceWideningError();
-    if (poolNotFound) throw new DevicePoolNotFoundError();
-    throw new DeviceDecisionError(message ?? fallbackMessage, response.status);
-  }
-  if (action !== "claim") return;
-  const body = (await response.json().catch(() => null)) as {
-    deviceRequestId?: unknown;
-  } | null;
-  const deviceRequestId =
-    typeof body?.deviceRequestId === "string" ? body.deviceRequestId : undefined;
-  if (!deviceRequestId) throw new Error(fallbackMessage);
-  return { deviceRequestId };
-}
-
 export function DevicePage(props: { lang: string; userCode: string; ownerId: string }) {
-  return <DevicePageRequest key={props.userCode} {...props} />;
+  return <DevicePageRequest key={JSON.stringify([props.ownerId, props.userCode])} {...props} />;
 }
 
 function DevicePageRequest({
@@ -166,17 +55,21 @@ function DevicePageRequest({
   ownerId: string;
 }) {
   const [decisionsByRequestId, setDecisionsByRequestId] = useState<Record<string, Decision>>({});
-  const [refusal, setRefusal] = useState<{ requestId: string | null; message: string } | null>(
-    null,
-  );
+  const [refusal, setRefusal] = useState<{
+    requestId: string | null;
+    message: string;
+    state: DeviceRequestState | null;
+  } | null>(null);
+  const submittingRequestId = useRef<string | null>(null);
   const queryClient = useQueryClient();
   const { t } = useTranslation("auth");
 
   const claimQuery = useQuery({
     queryKey: ["device-login-claim", ownerId, userCode],
     queryFn: async () => {
-      const claim = await deviceDecision("claim", userCode, t("device.request.loadError"));
-      return claim as DeviceClaimResult;
+      const claim = await deviceDecision("claim", ownerId, userCode, t("device.request.loadError"));
+      if (!claim) throw new Error(t("device.request.loadError"));
+      return claim;
     },
     enabled: userCode.length > 0,
     retry: false,
@@ -188,7 +81,8 @@ function DevicePageRequest({
   });
 
   const boundRequestId = claimQuery.data?.deviceRequestId ?? null;
-  const refusalMessage = refusal?.requestId === boundRequestId ? refusal.message : null;
+  const currentRefusal = refusal?.requestId === boundRequestId ? refusal : null;
+  const refusalMessage = currentRefusal?.message ?? null;
   const decision = boundRequestId ? (decisionsByRequestId[boundRequestId] ?? null) : null;
   const setDecision = (value: Decision) => {
     if (!boundRequestId) return;
@@ -213,6 +107,16 @@ function DevicePageRequest({
 
   const claimSettled = claimQuery.isSuccess && !claimQuery.isFetching && boundRequestId !== null;
   const requestSummary = requestQuery.data;
+  const terminalState =
+    currentRefusal?.state ??
+    deviceRequestState(requestError) ??
+    (requestQuery.isSuccess && requestSummary?.requestId !== boundRequestId
+      ? "unavailable"
+      : requestSummary?.status && requestSummary.status !== "pending"
+        ? "used"
+        : requestGoneError(requestError)
+          ? "unavailable"
+          : null);
   const summarySettled =
     claimSettled &&
     requestQuery.isSuccess &&
@@ -227,17 +131,21 @@ function DevicePageRequest({
       if (!summarySettled || !request || !boundRequestId) {
         throw new Error(t("device.request.loadError"));
       }
-      if (request.requestId !== boundRequestId) {
-        throw new Error(t("device.request.loadError"));
-      }
       // Each kind sends only its own field: the server refuses the other one.
       if (request.kind === "user") {
         if (!approval) throw new Error(t("device.approveError"));
-        await deviceDecision("approve", userCode, t("device.approveError"), approval);
+        await deviceDecision(
+          "approve",
+          ownerId,
+          userCode,
+          t("device.approveError"),
+          boundRequestId,
+          approval,
+        );
         return "user";
       }
       const host: DeviceLoginRequestSummary = request;
-      await deviceDecision("approve", userCode, t("device.approveError"), {
+      await deviceDecision("approve", ownerId, userCode, t("device.approveError"), boundRequestId, {
         intent: host.existingHost
           ? { kind: "replace", hostId: host.existingHost.id }
           : { kind: "create" },
@@ -261,7 +169,7 @@ function DevicePageRequest({
   const denyMutation = useMutation({
     mutationFn: async () => {
       if (!summarySettled || !boundRequestId) throw new Error(t("device.request.loadError"));
-      await deviceDecision("deny", userCode, t("device.denyError"));
+      await deviceDecision("deny", ownerId, userCode, t("device.denyError"), boundRequestId);
     },
     onSuccess: () =>
       queryClient.invalidateQueries({
@@ -271,7 +179,8 @@ function DevicePageRequest({
     meta: { skipGlobalErrorToast: true },
   });
 
-  const actionsEnabled = summarySettled && !approveMutation.isPending && !denyMutation.isPending;
+  const actionsEnabled =
+    summarySettled && !terminalState && !approveMutation.isPending && !denyMutation.isPending;
   const settledKind: RequestKind | null =
     summarySettled && requestSummary ? requestSummary.kind : null;
 
@@ -280,6 +189,8 @@ function DevicePageRequest({
   );
 
   const approve = (grant?: UserLoginGrant, confirmWiden?: true, summary?: string) => {
+    if (!actionsEnabled || submittingRequestId.current === boundRequestId) return;
+    submittingRequestId.current = boundRequestId;
     setRefusal(null);
     approveMutation.mutate(
       grant ? { grant, ...(confirmWiden ? { confirmWiden } : {}) } : undefined,
@@ -288,7 +199,6 @@ function DevicePageRequest({
           setDecision({
             outcome: "approved",
             kind,
-            grant,
             summary,
           });
           toast.success(
@@ -296,11 +206,14 @@ function DevicePageRequest({
           );
         },
         onError: (err: unknown) => {
+          const state = deviceRequestState(err);
+          if (!state) submittingRequestId.current = null;
           console.error("[device.approve]", err);
           if (err instanceof DevicePoolNotFoundError)
             void queryClient.invalidateQueries({ queryKey: orpc.sandboxPools.listUsable.key() });
           setRefusal({
             requestId: boundRequestId,
+            state,
             message:
               err instanceof DeviceHostLimitError
                 ? t("device.hostLimit", { count: err.limit })
@@ -316,6 +229,8 @@ function DevicePageRequest({
   };
 
   const deny = () => {
+    if (!actionsEnabled || submittingRequestId.current === boundRequestId) return;
+    submittingRequestId.current = boundRequestId;
     setRefusal(null);
     const kind = settledKind ?? "host";
     denyMutation.mutate(undefined, {
@@ -324,8 +239,14 @@ function DevicePageRequest({
         toast.success(t("device.denySuccess"));
       },
       onError: (err: unknown) => {
+        const state = deviceRequestState(err);
+        if (!state) submittingRequestId.current = null;
         console.error("[device.deny]", err);
-        setRefusal({ requestId: boundRequestId, message: friendly(err, t("device.denyError")) });
+        setRefusal({
+          requestId: boundRequestId,
+          message: friendly(err, t("device.denyError")),
+          state,
+        });
       },
     });
   };
@@ -361,8 +282,8 @@ function DevicePageRequest({
           </CardDescription>
         </CardHeader>
         <CardContent>
-          {user && decision.grant ? (
-            <p data-approved-grant="" className="mb-4 break-words text-sm">
+          {user && decision.summary ? (
+            <p role="status" data-approved-grant="" className="mb-4 break-words text-sm">
               {t("device.user.approved.summary", { summary: decision.summary })}
             </p>
           ) : null}
@@ -397,24 +318,48 @@ function DevicePageRequest({
     );
   }
 
+  if (terminalState) {
+    return (
+      <DeviceShell>
+        <CardHeader role="status">
+          <CardTitle>{t(`device.request.${terminalState}`)}</CardTitle>
+          <CardDescription>
+            <Trans t={t} i18nKey="device.request.restart" components={{ code: <code /> }} />
+          </CardDescription>
+        </CardHeader>
+      </DeviceShell>
+    );
+  }
+
   // An access or not-found error hides the retained form; a transient one
   // keeps it with an inline retry (approval stays disabled until it settles).
-  const userLogin =
-    !requestGoneError(requestQuery.error) &&
-    !requestGoneError(claimQuery.error) &&
-    requestSummary?.kind === "user" &&
-    requestSummary.requestId === boundRequestId;
+  const userLogin = requestSummary?.kind === "user" && requestSummary.requestId === boundRequestId;
+  const reviewKind = userLogin ? "user" : settledKind;
   return (
     <DeviceShell>
       <CardHeader>
-        <CardTitle>{t(userLogin ? "device.user.approveTitle" : "device.approveTitle")}</CardTitle>
-        <CardDescription>
-          <Trans
-            t={t}
-            i18nKey={userLogin ? "device.user.approveDescription" : "device.approveDescription"}
-            components={{ code: <code className="whitespace-nowrap" /> }}
-          />
-        </CardDescription>
+        <CardTitle>
+          {t(
+            reviewKind === "user"
+              ? "device.user.approveTitle"
+              : reviewKind === "host"
+                ? "device.approveTitle"
+                : "device.request.reviewTitle",
+          )}
+        </CardTitle>
+        {reviewKind ? (
+          <CardDescription>
+            <Trans
+              t={t}
+              i18nKey={
+                reviewKind === "user"
+                  ? "device.user.approveDescription"
+                  : "device.approveDescription"
+              }
+              components={{ code: <code className="whitespace-nowrap" /> }}
+            />
+          </CardDescription>
+        ) : null}
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="rounded-md border bg-muted/40 px-3 py-2 font-mono text-sm">
@@ -455,9 +400,13 @@ function DevicePageRequest({
             {summarySettled && requestSummary?.kind === "host" ? (
               <DeviceLoginRequestDetails request={requestSummary} />
             ) : requestError ? (
-              <p role="alert" className="text-sm text-destructive">
-                {friendly(requestError, t("device.request.loadError"))}
-              </p>
+              <InlineRetry
+                variant="destructive"
+                message={friendly(requestError, t("device.request.loadError"))}
+                onRetry={() =>
+                  void (claimQuery.isError ? claimQuery.refetch() : requestQuery.refetch())
+                }
+              />
             ) : (
               <DeviceLoginRequestSkeleton />
             )}

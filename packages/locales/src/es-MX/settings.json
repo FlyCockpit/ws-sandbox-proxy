@@ -23,7 +23,7 @@
     "groups": {
       "infrastructure": "Infraestructura",
       "developer": "Desarrollo",
-      "logins": "Inicios de sesión de herramientas",
+      "logins": "Inicios de sesión de herramientas para sandboxes",
       "account": "Cuenta"
     },
     "items": {
@@ -37,15 +37,15 @@
       },
       "sdkKeys": {
         "label": "Claves de SDK",
-        "description": "Claves con alcance para el SDK y la API /v1."
+        "description": "Claves con alcance para el SDK y la API /v1, incluidas las sesiones de la CLI de wssp."
       },
       "webhooks": {
         "label": "Webhooks",
         "description": "Llamadas firmadas cuando cambia el estado de sandboxes y operaciones."
       },
       "logins": {
-        "label": "Inicios de sesión de herramientas",
-        "description": "Inicios de sesión de herramientas que tus sandboxes pueden usar, guardados solo para escritura."
+        "label": "Inicios de sesión de herramientas para sandboxes",
+        "description": "Guarda credenciales para herramientas como Codex o Claude Code que se ejecutan en tus sandboxes."
       },
       "profile": {
         "label": "Perfil",
@@ -65,7 +65,7 @@
       },
       "cli": {
         "label": "wssp CLI",
-        "description": "Instala wssp CLI, inicia sesión y revoca sus sesiones."
+        "description": "Instala la CLI de wssp, inicia sesión con wssp login y gestiona sus sesiones."
       }
     }
   },
@@ -146,8 +146,8 @@
     "install": "1. Instala",
     "login": "2. Inicia sesión",
     "guidance": "¿Solo necesitas lectura? Usa --access read. También puedes limitar grupos (--pools), sandboxes (--own-only, --limit) y vigencia (--expires). La página de aprobación muestra exactamente lo que pide la CLI.",
-    "sessions": "3. Tus sesiones de CLI",
-    "empty": "Aún no hay sesiones de CLI. Ejecuta el comando anterior para iniciar sesión.",
+    "sessions": "3. Tus sesiones de la CLI de wssp",
+    "empty": "Aún no hay sesiones de la CLI de wssp. Ejecuta el comando anterior para iniciar sesión.",
     "access": "Acceso",
     "read": "Lectura",
     "write": "Escritura",

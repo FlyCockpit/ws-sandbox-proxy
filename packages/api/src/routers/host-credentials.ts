@@ -4,7 +4,11 @@ import { parseUserDeviceLoginScope } from "@wssp/config/user-device-login";
 import prisma from "@wssp/db";
 import { z } from "zod";
 import { ownerDeviceProcedure, publicProcedure } from "../index";
-import { deviceRequestKind, userCodeCandidates } from "../lib/device-code-transitions";
+import {
+  deviceRequestKind,
+  deviceRequestUnavailable,
+  userCodeCandidates,
+} from "../lib/device-code-transitions";
 import { consumeDeviceExchangeBudget } from "../lib/device-exchange-budget";
 import { mintHostDeviceCredentialFromApprovedDeviceCode } from "../lib/host-device-credential-access";
 import { sessionPrincipal } from "../sandbox/contracts";
@@ -48,9 +52,11 @@ export const hostCredentialsRouter = {
         where: { userCode: { in: userCodeCandidates(input.userCode) }, userId },
         select: { id: true, status: true, expiresAt: true, scope: true },
       });
-      if (!row || row.expiresAt <= new Date()) {
+      if (!row) {
         throw new ORPCError("NOT_FOUND", { message: "Device login request not found." });
       }
+      if (row.status !== "pending") throw deviceRequestUnavailable("used");
+      if (row.expiresAt <= new Date()) throw deviceRequestUnavailable("expired");
       // The stored scope carries the CLI's request; the approver chooses the
       // final grant, explicitly confirming anything wider than that request.
       const kind = deviceRequestKind(row.scope);

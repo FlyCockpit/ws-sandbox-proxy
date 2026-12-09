@@ -55,8 +55,9 @@ describe("user login request defaults", () => {
 });
 
 describe("userLoginGrantFromDraft", () => {
-  it("maps the defaults to a read-only, all-pools, 30-day grant with no limit", () => {
-    const grant = userLoginGrantFromDraft(DEFAULT_USER_LOGIN_DRAFT);
+  it("requires an access choice and defaults to all pools and 30 days", () => {
+    expect(userLoginGrantFromDraft(DEFAULT_USER_LOGIN_DRAFT)).toBeNull();
+    const grant = userLoginGrantFromDraft(draftFromRequest({ access: "read" }));
     expect(grant).toEqual({
       access: "read",
       templates: false,
@@ -71,7 +72,10 @@ describe("userLoginGrantFromDraft", () => {
   });
 
   it("drops a hidden pool selection from an all-pools grant", () => {
-    const grant = userLoginGrantFromDraft({ ...DEFAULT_USER_LOGIN_DRAFT, poolIds: ["pool-1"] });
+    const grant = userLoginGrantFromDraft({
+      ...draftFromRequest({ access: "read" }),
+      poolIds: ["pool-1"],
+    });
     expect(grant?.poolIds).toEqual([]);
   });
 
@@ -110,7 +114,9 @@ describe("userLoginGrantFromDraft", () => {
     ["an unoffered expiry", { expiresInDays: "14" }],
     ["no expiry", { expiresInDays: "" }],
   ])("refuses %s", (_label, change) => {
-    expect(userLoginGrantFromDraft({ ...DEFAULT_USER_LOGIN_DRAFT, ...change })).toBeNull();
+    expect(
+      userLoginGrantFromDraft({ ...draftFromRequest({ access: "read" }), ...change }),
+    ).toBeNull();
   });
 });
 

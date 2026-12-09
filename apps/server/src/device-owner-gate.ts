@@ -57,6 +57,7 @@ export async function deviceOwnerGate(c: Context, next: Next) {
 
 const deviceDecisionInput = z.object({
   userCode: z.string().trim().min(1).max(191),
+  deviceRequestId: z.string().min(1).max(191).optional(),
   intent: z
     .discriminatedUnion("kind", [
       z.object({ kind: z.literal("create") }),
@@ -68,10 +69,18 @@ const deviceDecisionInput = z.object({
   confirmWiden: z.literal(true).optional(),
 });
 
+const deviceTransitionInput = deviceDecisionInput
+  .extend({ action: z.enum(["claim", "approve", "deny"]) })
+  .refine(
+    ({ action, deviceRequestId }) =>
+      action === "claim" ? deviceRequestId === undefined : deviceRequestId !== undefined,
+    { path: ["deviceRequestId"] },
+  );
+
 // Parse the body before entering the registered gate: a slow body cannot carry
 // cached browser authority into a credential enrollment/rotation decision.
 const deviceDecision = ownerDeviceProcedure
-  .input(deviceDecisionInput.extend({ action: z.enum(["claim", "approve", "deny"]) }))
+  .input(deviceTransitionInput)
   .handler(({ input, context }) =>
     transitionDeviceCode({
       ...input,
@@ -81,22 +90,21 @@ const deviceDecision = ownerDeviceProcedure
   );
 
 export async function deviceDecisionHandler(c: Context) {
-  const body = deviceDecisionInput.safeParse(await c.req.json().catch(() => null));
-  if (!body.success) return c.json({ error: "invalid_request" }, 400);
+  const json: unknown = await c.req.json().catch(() => null);
   const action = c.req.path.endsWith("/approve")
     ? "approve"
     : c.req.path.endsWith("/deny")
       ? "deny"
       : "claim";
+  const body = deviceTransitionInput.safeParse(
+    json && typeof json === "object" ? { ...json, action } : null,
+  );
+  if (!body.success) return c.json({ error: "invalid_request" }, 400);
   try {
     return c.json(
-      await call(
-        deviceDecision,
-        { ...body.data, action },
-        {
-          context: { session: c.get("deviceOwnerSession") as Session, clientIp: undefined },
-        },
-      ),
+      await call(deviceDecision, body.data, {
+        context: { session: c.get("deviceOwnerSession") as Session, clientIp: undefined },
+      }),
     );
   } catch (error) {
     if (!(error instanceof ORPCError)) throw error;

@@ -377,15 +377,21 @@ async function activeCommunityBuild(
   });
 }
 
-/** A free slug for the new template: the catalog slug, else `-2`…`-9`. */
-async function freeSlug(tx: Prisma.TransactionClient, ownerId: string, base: string) {
+/** Try the catalog slug first. The DB also enforces any pre-contract uniqueness. */
+async function insertCommunityTemplate(
+  tx: Prisma.TransactionClient,
+  userId: string,
+  entry: CommunityImageEntry,
+  label: string,
+) {
   for (let n = 1; n < 10; n++) {
-    const slug = n === 1 ? base : `${base}-${n}`;
-    const taken = await tx.sandboxTemplate.findFirst({
-      where: { userId: ownerId, slug },
-      select: { id: true },
+    const slug = n === 1 ? entry.slug : `${entry.slug}-${n}`;
+    const [template] = await tx.sandboxTemplate.createManyAndReturn({
+      data: { userId, slug, label, communitySource: entry.id },
+      select: templateFields,
+      skipDuplicates: true,
     });
-    if (!taken) return slug;
+    if (template) return template;
   }
   throw new ORPCError("CONFLICT", { data: { code: "sandbox.template_exists" } });
 }
@@ -455,15 +461,12 @@ export async function createCommunityTemplate(
     // owner's community template for this source (one per owner, I10).
     if (same)
       await tx.sandboxTemplate.update({ where: { id: same.id }, data: { communitySource: null } });
-    const template = await tx.sandboxTemplate.create({
-      data: {
-        userId: principal.ownerId,
-        slug: await freeSlug(tx, principal.ownerId, entry.slug),
-        label: input.label?.trim() || entry.label,
-        communitySource: entry.id,
-      },
-      select: templateFields,
-    });
+    const template = await insertCommunityTemplate(
+      tx,
+      principal.ownerId,
+      entry,
+      input.label?.trim() || entry.label,
+    );
     await tx.$queryRaw`SELECT id FROM sandbox_logical_template WHERE id = ${template.id} FOR UPDATE`;
     const base = await upsertUpstreamRevision(tx, principal.ownerId, template.id, entry, pin);
     // Refused before anything is kept: the template and its pin roll back.

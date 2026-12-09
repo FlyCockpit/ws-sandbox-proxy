@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import en from "@wssp/locales/src/en-US/auth.json";
 import common from "@wssp/locales/src/en-US/common.json";
@@ -21,11 +21,6 @@ const fake = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/document-identity", () => ({
   isDocumentReplaced: () => fake.replaced,
-  withExpectedIdentity: (headers?: HeadersInit) => {
-    const result = new Headers(headers);
-    result.set("X-Expected-User", "owner-1");
-    return result;
-  },
   guardIdentityResponse: fake.guard,
 }));
 vi.mock("@wssp/env/web", () => ({ env: { VITE_SERVER_URL: "https://api.example.test" } }));
@@ -98,11 +93,13 @@ afterEach(() => {
 
 function actionName(kind: "host" | "user", action: "approve" | "deny") {
   return kind === "user" && action === "approve"
-    ? en.device.user.approveAccess[fake.requested?.access ?? "read"]
+    ? fake.requested?.access
+      ? en.device.user.approveAccess[fake.requested.access]
+      : en.device.approve
     : en.device[action];
 }
 
-async function mount(kind: "host" | "user") {
+async function renderDevice(kind: "host" | "user") {
   fake.kind = kind;
   const i18n = createInstance();
   await i18n.init({ lng: "en-US", resources: { "en-US": { auth: en, common } } });
@@ -113,10 +110,16 @@ async function mount(kind: "host" | "user") {
       </I18nextProvider>
     </QueryClientProvider>,
   );
+}
+
+async function mount(kind: "host" | "user") {
+  await renderDevice(kind);
+  const needsAccess = kind === "user" && !fake.requested?.access;
+  if (needsAccess) await screen.findByText(en.device.user.chooseAccess);
   await waitFor(() =>
     expect(screen.getByRole("button", { name: actionName(kind, "approve") })).toHaveProperty(
       "disabled",
-      false,
+      needsAccess,
     ),
   );
 }
@@ -135,6 +138,7 @@ it.each([
   ["user", "approve", en.device.user.poolNotFound, { data: { code: "sandbox.pool_not_found" } }],
   ["user", "approve", en.device.user.widenRefused, { data: { code: "user_login.widens_request" } }],
 ] as const)("%s %s refusal appears by the actions: %s", async (kind, action, message, body) => {
+  fake.requested = { access: "read" };
   let releaseRetry!: (response: Response) => void;
   fake.fetch
     .mockResolvedValueOnce(Response.json({ deviceRequestId: "request-1" }))
@@ -233,6 +237,7 @@ it("preselects the request and requires a fresh confirmation after widening chan
   await waitFor(() => expect(fake.fetch).toHaveBeenCalledTimes(2));
   expect(JSON.parse(String(fake.fetch.mock.calls[1]?.[1]?.body))).toEqual({
     userCode: "ABCDEFGH",
+    deviceRequestId: "request-1",
     confirmWiden: true,
     grant: {
       access: "write",
@@ -291,6 +296,7 @@ it("retains the draft without refetching when focus and connectivity return", as
 });
 
 it("shows manually selected pool names in the review and approved card", async () => {
+  fake.requested = { access: "read" };
   fake.fetch.mockResolvedValue(Response.json({ deviceRequestId: "request-1" }));
   await mount("user");
   const user = userEvent.setup();
@@ -302,4 +308,72 @@ it("shows manually selected pool names in the review and approved card", async (
   await user.click(screen.getByRole("button", { name: en.device.user.approveAccess.read }));
   const approved = await screen.findByText(/GPU farm \(gpu\)/);
   expect(approved.textContent).not.toContain("pool-manual-id");
+});
+
+it("requires choosing access and sends only one decision in a burst of clicks", async () => {
+  let finish!: (response: Response) => void;
+  fake.fetch
+    .mockResolvedValueOnce(Response.json({ deviceRequestId: "request-1" }))
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+  await mount("user");
+  expect(screen.getByText(en.device.user.chooseAccess)).toBeTruthy();
+  expect(screen.getByRole("radio", { name: /Read only/ }).getAttribute("aria-checked")).toBe(
+    "false",
+  );
+  const form = screen.getByRole("button", { name: en.device.approve }).closest("form");
+  if (!form) throw new Error("Expected a device approval form");
+  fireEvent.submit(form);
+  expect(fake.fetch).toHaveBeenCalledTimes(1);
+  await userEvent.click(screen.getByRole("radio", { name: /Read and write/ }));
+  const approve = screen.getByRole("button", {
+    name: en.device.user.approveAccess.write,
+  });
+  const deny = screen.getByRole("button", { name: en.device.deny });
+  act(() => {
+    approve.click();
+    approve.click();
+  });
+  await waitFor(() => expect(fake.fetch).toHaveBeenCalledTimes(2));
+  expect(deny).toHaveProperty("disabled", true);
+  fireEvent.click(deny);
+  expect(fake.fetch.mock.calls[1]?.[0]).toBe("https://api.example.test/api/auth/device/approve");
+  expect(JSON.parse(String(fake.fetch.mock.calls[1]?.[1]?.body))).toMatchObject({
+    deviceRequestId: "request-1",
+    grant: { access: "write" },
+  });
+  finish(Response.json({ success: true }));
+  expect(await screen.findByText(/Approved: Read and write/)).toBeTruthy();
+  expect(fake.fetch).toHaveBeenCalledTimes(2);
+});
+
+it.each(["expired", "used", "unavailable"] as const)(
+  "shows a terminal %s claim with instructions and no decision controls",
+  async (state) => {
+    fake.fetch.mockResolvedValue(
+      Response.json({ data: { deviceRequestState: state } }, { status: 409 }),
+    );
+    await renderDevice("user");
+    expect(await screen.findByText(en.device.request[state])).toBeTruthy();
+    expect(screen.getByText(/Return to your terminal for a new code/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: en.device.deny })).toBeNull();
+    expect(fake.summary).not.toHaveBeenCalled();
+  },
+);
+
+it("shows the expired state when approval races expiry", async () => {
+  fake.fetch
+    .mockResolvedValueOnce(Response.json({ deviceRequestId: "request-1" }))
+    .mockResolvedValueOnce(
+      Response.json({ data: { deviceRequestState: "expired" } }, { status: 409 }),
+    );
+  await mount("host");
+  fireEvent.click(screen.getByRole("button", { name: en.device.approve }));
+  expect(await screen.findByText(en.device.request.expired)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: en.device.deny })).toBeNull();
+  expect(fake.toast.success).not.toHaveBeenCalled();
 });

@@ -228,8 +228,8 @@ sandbox, operation and transfer belongs to exactly one user account.
 ### CLI user logins (`wssp login`)
 
 `wssp login` gets an SDK key for the machine it runs on through a browser
-approval, so you never paste a key into a terminal. (This is unrelated to the
-CLI logins of the credential vault, which are tool sign-ins inside sandboxes.)
+approval. Manage the session in **Settings → wssp CLI**. Credentials for tools
+running inside sandboxes are in **Settings → Sandbox tool sign-ins**.
 
 - The CLI starts a device authorization with `user-login` and any requested
   access, pools, sandbox restrictions, limit and expiry. The approval page

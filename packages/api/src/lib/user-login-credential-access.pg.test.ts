@@ -95,14 +95,14 @@ function deviceRow(
   });
 }
 
-async function approve(userCode: string, body: Record<string, unknown>) {
+async function approve(request: { id: string; userCode: string }, body: Record<string, unknown>) {
   const app = new Hono();
   app.use("*", deviceOwnerGate);
   app.post("/api/auth/device/approve", deviceDecisionHandler);
   return app.request("/api/auth/device/approve", {
     method: "POST",
     headers: { origin: "https://wssp.example", "content-type": "application/json" },
-    body: JSON.stringify({ userCode, ...body }),
+    body: JSON.stringify({ userCode: request.userCode, deviceRequestId: request.id, ...body }),
   });
 }
 
@@ -110,8 +110,10 @@ describe("user-login device flow", () => {
   it("approve then exchange mints exactly the chosen key once; a second exchange is NOT_FOUND", async () => {
     const o = await owner();
     const row = await deviceRow(o.id);
-    const approved = await approve(row.userCode, { grant });
-    expect(approved.status).toBe(200);
+    const responses = await Promise.all([approve(row, { grant }), approve(row, { grant })]);
+    expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
+    const refused = responses.find((response) => response.status === 409);
+    expect(await refused?.json()).toMatchObject({ data: { deviceRequestState: "used" } });
     expect(await db.inspect.deviceCode.findUniqueOrThrow({ where: { id: row.id } })).toMatchObject({
       status: "approved",
       enrollmentIntent: null,
@@ -209,7 +211,7 @@ describe("user-login device flow", () => {
     });
     const row = await deviceRow(o.id);
     const selected = { ...grant, poolMode: "SELECTED", poolIds: [pool.id] };
-    expect((await approve(row.userCode, { grant: selected })).status).toBe(200);
+    expect((await approve(row, { grant: selected })).status).toBe(200);
     await db.inspect.sandboxPool.update({
       where: { id: pool.id },
       data: { deletedAt: new Date() },
@@ -231,13 +233,13 @@ describe("user-login device flow", () => {
       data: { userId: stranger.id, slug: "theirs", label: "Theirs" },
     });
     const row = await deviceRow(o.id);
-    const refused = await approve(row.userCode, {
+    const refused = await approve(row, {
       grant: { ...grant, poolMode: "SELECTED", poolIds: [foreign.id] },
     });
     expect(refused.status).toBe(404);
-    expect((await approve(row.userCode, { intent: { kind: "create" } })).status).toBe(400);
+    expect((await approve(row, { intent: { kind: "create" } })).status).toBe(400);
     const host = await deviceRow(o.id, { scope: "host-slug:desk" });
-    expect((await approve(host.userCode, { grant })).status).toBe(400);
+    expect((await approve(host, { grant })).status).toBe(400);
     for (const id of [row.id, host.id])
       expect(await db.inspect.deviceCode.findUniqueOrThrow({ where: { id } })).toMatchObject({
         status: "pending",

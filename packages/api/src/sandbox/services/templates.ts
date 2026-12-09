@@ -294,7 +294,7 @@ export const createTemplate = serviceProcedure(
     revisionVmSize(input);
     executionEnvPairs(input.envs ?? {});
     const collision = await prisma.sandboxTemplate.findFirst({
-      where: { userId: owner.ownerId, slug: input.slug },
+      where: { userId: owner.ownerId, slug: input.slug, archivedAt: null },
       select: { id: true },
     });
     if (collision) {
@@ -331,7 +331,7 @@ export const createTemplate = serviceProcedure(
           tx,
         );
         const existing = await tx.sandboxTemplate.findFirst({
-          where: { userId: owner.ownerId, slug: input.slug },
+          where: { userId: owner.ownerId, slug: input.slug, archivedAt: null },
           select: { id: true },
         });
         if (existing) {

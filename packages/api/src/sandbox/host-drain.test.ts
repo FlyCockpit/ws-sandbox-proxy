@@ -88,7 +88,9 @@ it("admission inventory routes every new guest and template through the drain ch
       if (file.isDirectory() && file.name !== "testing") walk(url);
       else if (file.name.endsWith(".ts") && !file.name.endsWith(".test.ts")) {
         const source = readFileSync(url, "utf8");
-        for (const match of source.matchAll(/\.(sandbox|sandboxTemplate)\.create(?:Many)?\(/g))
+        for (const match of source.matchAll(
+          /\.(sandbox|sandboxTemplate)\.create(?:Many(?:AndReturn)?)?\(/g,
+        ))
           writers.push(`${file.name}:${match[1]}`);
       }
     }

@@ -52,7 +52,9 @@ function draftSchema(t: TFunction<"auth">) {
         .trim()
         .min(1, t("device.user.nameRequired"))
         .max(120, t("device.user.nameTooLong")),
-      access: z.enum(ACCESS),
+      access: z
+        .enum(["", ...ACCESS])
+        .refine((access) => access !== "", t("device.user.chooseAccess")),
       templates: z.boolean(),
       poolMode: z.enum(POOL_MODES),
       poolIds: z.array(z.string()),
@@ -134,7 +136,7 @@ export function UserLoginApproval({
         return;
       }
       setConfirmError(false);
-      onApprove(grant, wider.length ? true : undefined, userLoginGrantSummary(t, value, poolNames));
+      onApprove(grant, wider.length ? true : undefined, userLoginGrantSummary(t, grant, poolNames));
     },
   });
   const draft = useStore(form.store, (state) => state.values);
@@ -166,7 +168,7 @@ export function UserLoginApproval({
       onSubmit={(event) => {
         event.preventDefault();
         event.stopPropagation();
-        if (actionsEnabled) void form.handleSubmit();
+        if (actionsEnabled && draft.access) void form.handleSubmit();
       }}
     >
       <RequestedLoginNote requested={requested} />
@@ -224,7 +226,7 @@ export function UserLoginApproval({
                   data-access-option={option}
                   className="flex min-h-11 cursor-pointer items-start gap-3 rounded-md border p-3 text-sm has-[[data-checked]]:border-primary has-[[data-checked]]:bg-primary/10"
                 >
-                  <RadioGroupItem value={option} className="mt-1" />
+                  <RadioGroupItem value={option} className="mt-1 after:hidden" />
                   <span className="min-w-0">
                     <span className="block">
                       {t(`device.user.access.${option}`)}{" "}
@@ -366,7 +368,11 @@ export function UserLoginApproval({
       </form.Field>
 
       <p aria-live="polite" className="break-words text-sm" data-grant-summary="">
-        {t("device.user.willApprove", { summary: userLoginGrantSummary(t, draft, poolNames) })}
+        {grant
+          ? t("device.user.willApprove", { summary: userLoginGrantSummary(t, grant, poolNames) })
+          : draft.access === ""
+            ? t("device.user.chooseAccess")
+            : null}
       </p>
       {widened.length > 0 ? (
         <div className="space-y-2 rounded-md border border-destructive p-3 text-sm">
@@ -403,8 +409,12 @@ export function UserLoginApproval({
         </p>
       ) : null}
       <div className="flex flex-wrap gap-2">
-        <Button type="submit" className="min-h-[44px]" disabled={!actionsEnabled}>
-          {approving ? t("device.approving") : t(`device.user.approveAccess.${draft.access}`)}
+        <Button type="submit" className="min-h-[44px]" disabled={!actionsEnabled || !draft.access}>
+          {approving
+            ? t("device.approving")
+            : draft.access
+              ? t(`device.user.approveAccess.${draft.access}`)
+              : t("device.approve")}
         </Button>
         <Button
           type="button"
@@ -562,9 +572,7 @@ function RequestedLoginNote({ requested }: { requested?: UserLoginRequested }) {
           </ul>
         </>
       ) : (
-        <p>
-          <Trans t={t} i18nKey="device.user.noRequest" components={{ code: <code /> }} />
-        </p>
+        <p>{t("device.user.noRequest")}</p>
       )}
       {requested?.pools
         ?.filter(({ pool }) => pool === null)

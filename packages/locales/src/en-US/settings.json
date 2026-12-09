@@ -20,7 +20,7 @@
     "currentPasswordLabel": "Current password",
     "newPasswordLabel": "New password",
     "confirmPasswordLabel": "Confirm new password",
-    "passwordSessionRevocation": "After your password changes, every other device will be signed out. wssp CLI logins, API keys, personal access tokens and MCP client access will be revoked. Sign in to the CLI again and give integrations replacement credentials. This device will stay signed in.",
+    "passwordSessionRevocation": "After your password changes, every other device will be signed out. wssp CLI sessions, API keys, personal access tokens and MCP client access will be revoked. Sign in to the CLI again and give integrations replacement credentials. This device will stay signed in.",
     "changePassword": "Change password",
     "changingPassword": "Changing password…",
     "passwordChangedSuccess": "Password changed. Other devices have been signed out.",
@@ -94,7 +94,7 @@
     "groups": {
       "infrastructure": "Infrastructure",
       "developer": "Developer",
-      "logins": "Tool sign-ins",
+      "logins": "Sandbox tool sign-ins",
       "account": "Account"
     },
     "items": {
@@ -108,15 +108,15 @@
       },
       "sdkKeys": {
         "label": "SDK keys",
-        "description": "Scoped keys for the SDK and the /v1 API."
+        "description": "Scoped keys for the SDK and the /v1 API, including wssp CLI sessions."
       },
       "webhooks": {
         "label": "Webhooks",
         "description": "Signed callbacks when sandboxes and operations change state."
       },
       "logins": {
-        "label": "Tool sign-ins",
-        "description": "Tool logins your sandboxes can use, stored write-only."
+        "label": "Sandbox tool sign-ins",
+        "description": "Store credentials for tools such as Codex or Claude Code that run inside your sandboxes."
       },
       "profile": {
         "label": "Profile",
@@ -136,7 +136,7 @@
       },
       "cli": {
         "label": "wssp CLI",
-        "description": "Install the wssp CLI, log it in and revoke its logins."
+        "description": "Install the wssp CLI, sign in with wssp login and manage its sessions."
       }
     }
   },
@@ -146,8 +146,8 @@
     "install": "1. Install",
     "login": "2. Log in",
     "guidance": "Need read only? Use --access read. You can also limit pools (--pools), sandboxes (--own-only, --limit) and expiry (--expires). The approval page shows exactly what the CLI asks for.",
-    "sessions": "3. Your CLI logins",
-    "empty": "No CLI logins yet. Run the command above to log in.",
+    "sessions": "3. Your wssp CLI sessions",
+    "empty": "No wssp CLI sessions yet. Run the command above to log in.",
     "access": "Access",
     "read": "Read",
     "write": "Write",

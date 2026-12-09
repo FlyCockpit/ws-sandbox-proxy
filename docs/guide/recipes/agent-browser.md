@@ -161,7 +161,8 @@ image took 62.5 seconds cold and 48.3 seconds warm on a `dir` pool.
 
 ## Drive the browser through the SDK
 
-Sandboxes deny egress by default. The basic test needed only `example.com`.
+Omitting `egress` requests open public IPv4 access, subject to host policy.
+This recipe explicitly uses allowlist mode. The basic test needed only `example.com`.
 The full-page Wikipedia screenshot also needed `en.wikipedia.org` and
 `upload.wikimedia.org`. Chrome's denied background Google-service calls did
 not affect navigation or screenshots. An ungranted `www.google.com` failed
@@ -178,7 +179,10 @@ const sandbox = await wssp.sandboxes.create({
   memoryMiB: 2048,
   sandboxHostId: hostId,
   template: `revision/${revisionId}`,
-  egress: { domains: ["example.com", "en.wikipedia.org", "upload.wikimedia.org"] },
+  egress: {
+    mode: "allowlist",
+    domains: ["example.com", "en.wikipedia.org", "upload.wikimedia.org"],
+  },
   timeoutMs: 30 * 60_000,
   lifecycle: { onTimeout: "kill" },
 });

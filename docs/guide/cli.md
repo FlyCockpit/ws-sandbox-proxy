@@ -117,13 +117,18 @@ The approval page chooses the key's final grant:
 - an optional **live sandbox limit** (1 to 1000);
 - an **expiry** of 1, 7, 30 (default) or 90 days.
 
-CLI logins authorize this CLI to access wssp. For third-party tool credentials
-used inside sandboxes, see [Tool sign-ins for sandboxes](./cli-logins.md).
+If the CLI requests an access level, the page selects it for review. Choose
+read-only or read-and-write access when the request omits it. The approval
+button shows the access level, and the confirmation shows the grant.
+
+`wssp login` creates a wssp CLI session and its key appears under **Settings →
+SDK keys**. For third-party credentials used inside sandboxes, use **Settings
+→ Sandbox tool sign-ins**. [Sandbox tool sign-ins guide](./cli-logins.md)
 
 Approve only a request you started yourself. The exact scopes and limits are
 in [authentication planes](./auth-planes.md). A login never holds host access,
 webhooks or credential-vault scopes. Your account
-holds at most 20 active CLI logins.
+holds at most 20 active wssp CLI sessions.
 
 `--server` defaults to the origin of the current login, so `wssp login` alone
 renews it. For a server behind a private CA, `--ca-file <path>` saves the CA

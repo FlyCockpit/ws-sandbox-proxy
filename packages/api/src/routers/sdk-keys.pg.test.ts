@@ -151,6 +151,7 @@ for (const action of ["claim", "create", "replace"] as const) {
             ...(action === "claim"
               ? {}
               : {
+                  deviceRequestId: row.id,
                   intent:
                     action === "create" ? { kind: "create" } : { kind: "replace", hostId: host.id },
                 }),
@@ -196,7 +197,11 @@ it.each(reasons)("device approval checks a session %s while reading the body", a
         await revoke(o.session.id, reason);
         c.enqueue(
           new TextEncoder().encode(
-            JSON.stringify({ userCode: row.userCode, intent: { kind: "create" } }),
+            JSON.stringify({
+              userCode: row.userCode,
+              deviceRequestId: row.id,
+              intent: { kind: "create" },
+            }),
           ),
         );
         c.close();

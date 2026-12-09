@@ -61,7 +61,17 @@ If two exchanges race, exactly one mints; the loser gets **409** `CONFLICT` or *
 
 ## Issuance (reference)
 
-Device codes are created at `POST /api/auth/device/code` (Better Auth, snake_case: `device_code`, `user_code`, `verification_uri`, `expires_in`, `interval`). The `interval` field is **seconds** between polls (Better Auth also stores `pollingInterval` in milliseconds on the row). Owner approval uses `POST /api/auth/device` (claim), `/approve`, `/deny` with session cookies — not covered by this exchange contract.
+Device codes are created at `POST /api/auth/device/code` (Better Auth, snake_case: `device_code`, `user_code`, `verification_uri`, `expires_in`, `interval`). The `interval` field is **seconds** between polls (Better Auth also stores `pollingInterval` in milliseconds on the row).
+
+The browser first claims the request with `POST /api/auth/device` and
+`{ userCode }`. The response includes `deviceRequestId`. Browser decisions
+to `/api/auth/device/approve` or `/api/auth/device/deny` include that ID and
+the user code. Approval also carries the reviewed host intent or CLI grant.
+The server checks the cookie session, request origin and claimed owner.
+The browser sends `X-Expected-User` for the account that reviewed the form.
+A terminal browser decision returns 409 with `data.deviceRequestState`.
+The claimed owner can see `expired` or `used` while the row still exists.
+Removed or otherwise unavailable requests return `unavailable`.
 
 ## User login exchange (`userLogins.exchangeDeviceCode`)
 

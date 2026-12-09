@@ -486,7 +486,8 @@ model SandboxTemplate {
   // @check sandbox_template_community: "communitySource" IS NULL OR "communitySource" IN ('ubuntu-26.04')
   // @check sandbox_template_capture_keep: "captureKeep" BETWEEN 1 AND 50 AND ("pruneAfterDays" IS NULL OR "pruneAfterDays" BETWEEN 1 AND 3650) AND cardinality("captureScrubPaths") <= 64
 
-  @@unique([userId, slug])
+  /// Archived templates keep their original slug and immutable revision IDs.
+  @@unique([userId, slug], map: "sandbox_logical_template_active_slug", where: raw("\"archivedAt\" IS NULL"))
   @@unique([id, userId])
   /// One community template per owner and catalog entry (NULLs never collide).
   @@unique([userId, communitySource])

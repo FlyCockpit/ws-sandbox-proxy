@@ -1,6 +1,8 @@
-# Tool sign-ins for sandboxes
+# Sandbox tool sign-ins
 
-This is not how you log the wssp CLI in — for that see [the CLI guide](./cli.md#log-the-cli-in).
+Open **Settings → Sandbox tool sign-ins** for credentials your tools use in
+sandboxes. To sign in to the wssp CLI and manage its sessions, open **Settings
+→ wssp CLI**. [wssp CLI guide](./cli.md#log-the-cli-in)
 
 Tool sign-ins let your sandboxes use command-line tools that you are signed in
 to (an AI coding CLI, a cloud CLI, a package registry) without signing in

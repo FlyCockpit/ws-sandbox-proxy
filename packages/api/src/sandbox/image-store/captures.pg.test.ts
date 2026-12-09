@@ -900,8 +900,8 @@ describe("capture into a new private template", () => {
 
     const accepted = await captureSandbox(f.owner, input);
     expect(await captureSandbox(f.owner, input)).toEqual(accepted);
-    const template = await db.inspect.sandboxTemplate.findUniqueOrThrow({
-      where: { userId_slug: { userId: f.ownerId, slug: input.newTemplate.slug } },
+    const template = await db.inspect.sandboxTemplate.findFirstOrThrow({
+      where: { userId: f.ownerId, slug: input.newTemplate.slug, archivedAt: null },
     });
     expect(template).toMatchObject({
       userId: f.ownerId,
@@ -950,8 +950,8 @@ describe("capture into a new private template", () => {
     const enqueue = vi
       .spyOn(outbox, "createSandboxOutboxEvent")
       .mockImplementationOnce(async (tx) => {
-        const template = await tx.sandboxTemplate.findUniqueOrThrow({
-          where: { userId_slug: { userId: f.ownerId, slug: "rollback-capture" } },
+        const template = await tx.sandboxTemplate.findFirstOrThrow({
+          where: { userId: f.ownerId, slug: "rollback-capture", archivedAt: null },
         });
         const capture = await tx.sandboxTemplateCapture.findFirstOrThrow({
           where: { userId: f.ownerId, templateId: template.id },
@@ -1017,18 +1017,22 @@ describe("capture into a new private template", () => {
     ).toBe(1);
   });
 
-  it("an archived template retains its slug", async () => {
+  it("captures into a new template using an archived template's slug", async () => {
     const f = await fixture();
     await db.inspect.sandboxTemplate.update({
       where: { id: f.revision.templateId },
       data: { archivedAt: new Date() },
     });
-    await expect(
-      captureSandbox(f.owner, {
-        id: f.sandbox.id,
-        idempotencyKey: randomUUID(),
-        newTemplate: { slug: "base", label: "Base again" },
-      }),
-    ).rejects.toMatchObject({ data: { code: "sandbox.template_revision_exists" } });
+    const accepted = await captureSandbox(f.owner, {
+      id: f.sandbox.id,
+      idempotencyKey: randomUUID(),
+      newTemplate: { slug: "base", label: "Base again" },
+    });
+    const capture = await db.inspect.sandboxTemplateCapture.findUniqueOrThrow({
+      where: { operationId: accepted.operationId },
+      include: { Template: true },
+    });
+    expect(capture.templateId).not.toBe(f.revision.templateId);
+    expect(capture.Template).toMatchObject({ slug: "base", archivedAt: null });
   });
 });

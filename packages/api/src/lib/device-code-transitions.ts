@@ -30,7 +30,14 @@ export async function deviceDatabaseNow(tx: Prisma.TransactionClient): Promise<D
 
 export type EnrollmentIntent = { kind: "create" } | { kind: "replace"; hostId: string };
 
-const DEVICE_REQUEST_UNAVAILABLE = "Device request is no longer available.";
+export function deviceRequestUnavailable(
+  state: "expired" | "used" | "unavailable" = "unavailable",
+) {
+  return new ORPCError("CONFLICT", {
+    message: "Device request is no longer available.",
+    data: { deviceRequestState: state },
+  });
+}
 
 /** What a stored device request is for; decided by its scope, never by the approver. */
 export type DeviceRequestKind = "host" | "user";
@@ -56,6 +63,7 @@ async function requireApprovableLoginGrant(userId: string, raw: unknown): Promis
 /** The conditional write owns the transition; a terminal status is not a lock. */
 export async function transitionDeviceCode(input: {
   userCode: string;
+  deviceRequestId?: string;
   userId: string;
   sessionId?: string;
   action: "claim" | "approve" | "deny";
@@ -64,11 +72,17 @@ export async function transitionDeviceCode(input: {
   confirmWiden?: boolean;
 }) {
   const row = await prisma.deviceCode.findFirst({
-    where: { userCode: { in: userCodeCandidates(input.userCode) } },
+    where: {
+      ...(input.deviceRequestId ? { id: input.deviceRequestId } : {}),
+      userCode: { in: userCodeCandidates(input.userCode) },
+    },
     select: { id: true, status: true, userId: true, scope: true },
   });
-  if (row?.status !== "pending" || (row.userId !== null && row.userId !== input.userId)) {
-    throw new ORPCError("CONFLICT", { message: DEVICE_REQUEST_UNAVAILABLE });
+  if (!row || (row.userId !== null && row.userId !== input.userId)) {
+    throw deviceRequestUnavailable();
+  }
+  if (row.status !== "pending") {
+    throw deviceRequestUnavailable(row.userId === input.userId ? "used" : "unavailable");
   }
   const kind = deviceRequestKind(row.scope);
   if (input.action !== "claim" && !row.userId) {
@@ -127,6 +141,11 @@ export async function transitionDeviceCode(input: {
         select: { status: true, userId: true, expiresAt: true },
       });
       const now = await deviceDatabaseNow(tx);
+      // Only the account that claimed the request can learn its specific state.
+      if (current?.userId === input.userId) {
+        if (current.status !== "pending") throw deviceRequestUnavailable("used");
+        if (current.expiresAt <= now) throw deviceRequestUnavailable("expired");
+      }
       if (
         input.action === "claim" &&
         current?.status === "pending" &&
@@ -151,7 +170,7 @@ export async function transitionDeviceCode(input: {
               },
       });
       if (changed.count !== 1) {
-        throw new ORPCError("CONFLICT", { message: DEVICE_REQUEST_UNAVAILABLE });
+        throw deviceRequestUnavailable();
       }
       return { success: true, deviceRequestId: row.id };
     })

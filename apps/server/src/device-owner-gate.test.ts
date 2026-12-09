@@ -126,7 +126,7 @@ function approveBody(body: Record<string, unknown>) {
       "sec-fetch-site": "same-site",
       "content-type": "application/json",
     },
-    body: JSON.stringify({ userCode: "ABCDEFGH", ...body }),
+    body: JSON.stringify({ userCode: "ABCDEFGH", deviceRequestId: "reviewed-request", ...body }),
   });
 }
 function request(
@@ -144,7 +144,15 @@ function request(
       "sec-fetch-site": secFetchSite,
     },
     ...(method === "POST"
-      ? { body: JSON.stringify({ userCode: "ABCDEFGH", intent: { kind: "create" } }) }
+      ? {
+          body: JSON.stringify({
+            userCode: "ABCDEFGH",
+            ...(path.endsWith("/approve") || path.endsWith("/deny")
+              ? { deviceRequestId: "reviewed-request" }
+              : {}),
+            intent: { kind: "create" },
+          }),
+        }
       : {}),
   });
 }
@@ -160,11 +168,17 @@ beforeEach(() => {
   mocks.handler.mockResolvedValue(new Response("plugin", { status: 200 }));
 });
 describe("production server device mounts", () => {
+  it("refuses an approval without the reviewed request ID", async () => {
+    expect((await approveBody({ grant: loginGrant, deviceRequestId: undefined })).status).toBe(400);
+    expect(mocks.transition).not.toHaveBeenCalled();
+  });
+
   it("passes a user grant and explicit widening confirmation through the owner gate", async () => {
     const response = await approveBody({ grant: loginGrant, confirmWiden: true });
     expect(response.status).toBe(200);
     expect(mocks.transition).toHaveBeenCalledWith({
       userCode: "ABCDEFGH",
+      deviceRequestId: "reviewed-request",
       userId: "owner",
       sessionId: "approver-session",
       action: "approve",

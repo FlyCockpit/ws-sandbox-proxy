@@ -1,5 +1,5 @@
 {
-  "title": "Tool sign-ins",
+  "title": "Sandbox tool sign-ins",
   "description": "Log in to a CLI once per token set; WS Sandbox Proxy keeps each value encrypted and write-only, and installs it in the sandboxes you attach it to.",
   "unavailable": {
     "title": "Tool sign-ins are not available",
@@ -413,7 +413,7 @@
       "bundle_redelivery_refused": "Repeated login request refused"
     }
   },
-  "subtitle": "Sign-ins for tools like Claude Code, Codex or gh that your sandboxes use. To log the wssp CLI in, see",
+  "subtitle": "Save sign-ins for Claude Code, Codex, gh and other tools you run inside sandboxes. For wssp login and its sessions, go to",
   "cliLink": "wssp CLI",
-  "pageTitle": "Tool sign-ins for sandboxes"
+  "pageTitle": "Sandbox tool sign-ins"
 }

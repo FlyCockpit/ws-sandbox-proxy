@@ -207,9 +207,9 @@ workloads):
   and writable for the guest user.
 - **Preset toolchains** (language runtimes, compilers, package managers)
   installed in the image, system-wide or under the guest user's home, on the
-  `PATH` the guest user gets. Sandboxes start with deny-all egress, so a
-  toolchain that is not in the image can only be installed at runtime if the
-  sandbox was created with an egress grant for its download hosts. Domain
+  `PATH` the guest user gets. Omitting `egress` requests open public IPv4
+  access, subject to host policy. For a sandbox in allowlist mode, include
+  the download hosts in its egress grants to install additional tools. Domain
   grants are IP grants that are re-resolved while the sandbox runs and
   withdrawn when resolution fails, so prefer baking toolchains into the image
   rather than depending on a download at boot
@@ -467,8 +467,12 @@ revisions remain readable by `sandboxTemplates.getTemplateRevision`. In the
 dashboard, **Archive** sits in the template's **More actions** menu and is
 confirmed first. An MCP agent holding `templates:write` and `setup:write` archives
 with `template_retire` ([MCP setup tools](../mcp.md#setting-up-pools-and-templates)). There is no unarchive and no template delete; resources are
-removed with their owner's account. To use an archived template's image
-again, register or build a new template from it.
+removed with their owner's account. Once the active-slug migration finishes
+its scheduled cleanup, the owner can reuse the slug in a new template.
+Archived templates retain their original slug and stable template and revision
+IDs. Use IDs for references that must survive archiving; a slug or `slug:tag`
+selects the active template and may point to its replacement after reuse.
+To use an archived template's image again, register or build a new template from it.
 
 A latest/tag selector resolves only once at acceptance. Moving a tag never
 changes replay or an existing sandbox. An ALLOWLIST key must grant the resolved
@@ -616,8 +620,8 @@ sandbox into a new revision of its template (or another template you own).
 - **Into a new template.** Pass `newTemplate: { "slug": "…", "label": "…" }`
   instead of `templateId` to create a private template you own and capture
   into it as revision 1, tagged `latest`. The template is created when the
-  capture is accepted, in the same transaction. A slug you already use (an
-  archived template's included) is refused with the same error as any other
+  capture is accepted, in the same transaction. A slug used by an active
+  template is refused with the same error as any other
   template create, and an idempotent retry of the request creates nothing
   more. If the capture fails later, the template stays, with no revisions:
   capture into it again (`templateId`) or retire it. `templateId` and

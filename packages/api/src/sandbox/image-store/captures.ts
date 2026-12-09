@@ -249,7 +249,7 @@ export const captureSandbox = serviceProcedure(
         let templateId = build?.templateId ?? input.templateId ?? located.templateId;
         if (newTemplate) {
           const existing = await tx.sandboxTemplate.findFirst({
-            where: { userId: owner.ownerId, slug: newTemplate.slug },
+            where: { userId: owner.ownerId, slug: newTemplate.slug, archivedAt: null },
             select: { id: true } satisfies Prisma.SandboxTemplateSelect,
           });
           if (existing) throw templateRevisionExists();

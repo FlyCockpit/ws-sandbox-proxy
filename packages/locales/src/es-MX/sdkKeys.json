@@ -91,7 +91,7 @@
     "allowlistPools": "Grupos: {{names}}",
     "allowlistLogins": "Inicios de sesión: {{names}}",
     "otherSandboxes": "Puede acceder a tus otros sandboxes dentro de los recursos autorizados",
-    "cliLogin": "Inicio de sesión de la CLI",
+    "cliLogin": "Sesión de la CLI de wssp",
     "maxLiveSandboxes_one": "Hasta {{count}} sandbox activo",
     "maxLiveSandboxes_other": "Hasta {{count}} sandboxes activos",
     "revoked": "Revocada",
@@ -264,6 +264,6 @@
       "write": "Configurar grupos y plantillas"
     }
   },
-  "cliHint": "Incluye sesiones de wssp CLI (con la etiqueta «Inicio de sesión de la CLI»). Adminístralas en",
+  "cliHint": "Incluye las claves que crea wssp login. Para instalar la CLI o gestionar sus sesiones, ve a",
   "cliHintLink": "wssp CLI"
 }

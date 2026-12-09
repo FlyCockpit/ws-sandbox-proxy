@@ -152,7 +152,7 @@ it.each(["existing", "unique-index"])(
   "maps a slug conflict (%s) to the existing template conflict",
   async (kind) => {
     if (kind === "existing")
-      db.sandboxTemplate.findFirst.mockResolvedValue({ id: "archived-too" } as never);
+      db.sandboxTemplate.findFirst.mockResolvedValue({ id: "active-template" } as never);
     else db.sandboxTemplate.create.mockRejectedValueOnce({ code: "P2002" });
     await expect(captureSandbox(owner, input)).rejects.toMatchObject({
       data: { code: "sandbox.template_revision_exists" },
