@@ -7,6 +7,9 @@
 use super::*;
 use std::io::{BufRead as _, BufReader, Write as _};
 
+#[path = "capture_shrink.rs"]
+mod capture_shrink;
+
 use crate::IMAGE_IO_TIMEOUT;
 const CAPTURE_STEP_TIMEOUT: Duration = Duration::from_secs(600);
 const FREEZE_READY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -206,10 +209,14 @@ impl IncusClient {
     /// crafted backing files, links and device nodes, so nothing that is not
     /// exactly a wssp/Incus unified VM image ever reaches it.
     pub fn image_import(&self, path: &Path) -> Result<String, RuntimeError> {
+        crate::validate_unified_image(path)?;
+        self.import_validated_image(path)
+    }
+
+    fn import_validated_image(&self, path: &Path) -> Result<String, RuntimeError> {
         let file = path.to_str().ok_or_else(|| {
             RuntimeError::new(SandboxErrorCode::ProtocolError, "image path is not UTF-8")
         })?;
-        crate::validate_unified_image(path)?;
         let out = self.image_run(&["image", "import", file], IMAGE_IO_TIMEOUT)?;
         require_success(&out, "image import")?;
         fingerprint_after(&out.stdout, "fingerprint:").ok_or_else(|| {
@@ -745,6 +752,35 @@ impl IncusClient {
             }
         }
         self.verify_capture_nesting(vm, true)?;
+        // The verified scrub copy stays stopped and untouched. Only the
+        // isolated appliance's separate disk can be resized or discarded.
+        let mut shrink_failure = None;
+        if let Some(shrink) = &request.shrink {
+            progress(crate::CapturePhase::Shrinking);
+            let candidate = self
+                .prepare_shrunk_capture(vm, &instance, shrink)
+                .and_then(|plan| {
+                    plan.map(|prepared| {
+                        progress(crate::CapturePhase::Publishing);
+                        self.import_shrunk_capture(prepared)
+                    })
+                    .transpose()
+                });
+            match candidate {
+                Ok(Some((image, disk_gib))) => {
+                    return Ok(crate::CaptureOutcome {
+                        fingerprint: image.fingerprint,
+                        size_bytes: image.size_bytes.unwrap_or(0),
+                        architecture: image.architecture,
+                        symlinked_paths,
+                        shrunk_disk_gib: Some(disk_gib),
+                        shrink_failure: None,
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => shrink_failure = Some(error.message),
+            }
+        }
         progress(crate::CapturePhase::Publishing);
         // And again before the publish writes the shared image store.
         crate::guard::probe::refuse_shared_incus_server(self.guard_probe.as_ref())?;
@@ -762,6 +798,8 @@ impl IncusClient {
             size_bytes: resolved.size_bytes.unwrap_or(0),
             architecture: resolved.architecture,
             symlinked_paths,
+            shrunk_disk_gib: None,
+            shrink_failure,
         })
     }
 }

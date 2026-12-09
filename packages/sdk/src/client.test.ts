@@ -2013,18 +2013,20 @@ describe("sandboxes.update (rename)", () => {
   });
 });
 
-it("a capture forwards its defaultDiskGiB for the new revision", async () => {
-  const { client, calls } = harness(envelope("sandbox.disk_below_image"));
+it("a capture forwards the new revision's resource defaults", async () => {
+  const { client, calls } = harness(envelope("sandbox.capture_busy"));
   await expect(
     client.sandboxes.captureTemplate(
       "sbx_1",
-      { templateId: "tpl_1", defaultDiskGiB: 64 },
+      { templateId: "tpl_1", defaultDiskGiB: 64, defaultCpu: 4, defaultMemoryGiB: 8.25 },
       { idempotencyKey: "capture-disk" },
     ),
-  ).rejects.toMatchObject({ code: "sandbox.disk_below_image" });
+  ).rejects.toMatchObject({ code: "sandbox.capture_busy" });
   expect(JSON.parse(String(calls[0]!.init.body))).toEqual({
     templateId: "tpl_1",
     defaultDiskGiB: 64,
+    defaultCpu: 4,
+    defaultMemoryGiB: 8.25,
   });
 });
 

@@ -246,6 +246,7 @@ fn request(stopped: bool) -> CaptureRequest {
         guest_home: "/home/user".into(),
         extra_scrub_paths: vec!["/srv/cache/*".into()],
         credential_scrub_paths: vec![".config/tool".into()],
+        shrink: None,
     }
 }
 
@@ -554,6 +555,45 @@ fn running_capture_freezes_only_around_the_snapshot_then_copies_scrubs_and_publi
             .iter()
             .any(|c| c.starts_with(&format!("delete {SANDBOX}"))
                 || c.starts_with(&format!("stop {SANDBOX}")))
+    );
+}
+
+#[test]
+fn unsupported_shrink_falls_back_after_scrub_without_changing_the_source() {
+    let shim = Shim::new();
+    let mut capture = request(true);
+    capture.shrink = Some(crate::CaptureShrink {
+        staging: shim.dir.clone(),
+        source_disk_gib: 32,
+    });
+    let phases = Mutex::new(Vec::new());
+    let result = shim
+        .client()
+        .capture_template(&capture, &|phase| phases.lock().unwrap().push(phase))
+        .expect("publish the untouched scrub copy");
+    assert_eq!(result.fingerprint, format!("sha256:{HEX}"));
+    assert_eq!(result.shrunk_disk_gib, None);
+    assert_eq!(
+        result.shrink_failure.as_deref(),
+        Some("unsupported capture architecture")
+    );
+    assert_eq!(result.symlinked_paths, ["/home/user/.cache"]);
+    assert_eq!(
+        phases.into_inner().unwrap(),
+        [
+            CapturePhase::Copying,
+            CapturePhase::Scrubbing,
+            CapturePhase::Shrinking,
+            CapturePhase::Publishing,
+        ]
+    );
+    let stop = shim.position(&format!("stop {CAP} --force"));
+    let publish = shim.position(&format!("publish {CAP} --compression zstd"));
+    assert!(stop < publish);
+    assert!(
+        shim.calls()
+            .iter()
+            .all(|call| !call.starts_with("image import"))
     );
 }
 

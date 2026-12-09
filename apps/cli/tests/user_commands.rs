@@ -3800,7 +3800,7 @@ fn capture_resolves_template_or_creates_private_template_and_waits_for_revision(
                     }
                     if request.is("POST", "/v1/sandboxes/sbx-1/capture") {
                         assert!(request.header("idempotency-key").is_some());
-                        let mut expected = json!({"scrubPaths":["/home/guest/.cache","/tmp/*.secret"],"defaultDiskGiB":16});
+                        let mut expected = json!({"scrubPaths":["/home/guest/.cache","/tmp/*.secret"],"defaultDiskGiB":16,"defaultCpu":4,"defaultMemoryGiB":8.25});
                         if new {
                             expected["newTemplate"] = json!({"slug":"my-image","label":"my-image"});
                         } else {
@@ -3821,7 +3821,7 @@ fn capture_resolves_template_or_creates_private_template_and_waits_for_revision(
                         if *count == 1 {
                             json!({"outcome":"pending","state":"RUNNING"})
                         } else {
-                            json!({"outcome":"succeeded","state":"SUCCEEDED","capturedRevisionId":"rev-new"})
+                            json!({"outcome":"succeeded","state":"SUCCEEDED","capturedRevisionId":"rev-new","shrinkWarning":"published_unshrunk"})
                         },
                     )
                 });
@@ -3838,6 +3838,10 @@ fn capture_resolves_template_or_creates_private_template_and_waits_for_revision(
                     "/tmp/*.secret",
                     "--default-disk",
                     "16",
+                    "--cpu",
+                    "4",
+                    "--memory",
+                    "8.25",
                 ];
                 if wait {
                     args.push("--wait");
@@ -3852,11 +3856,16 @@ fn capture_resolves_template_or_creates_private_template_and_waits_for_revision(
                     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
                     if wait {
                         assert_eq!(result["capturedRevisionId"], "rev-new");
+                        assert_eq!(result["shrinkWarning"], "published_unshrunk");
                     } else {
                         assert_eq!(result["operationId"], "op-1");
                     }
                 } else if wait {
                     assert!(text(&out.stdout).contains("revision: rev-new"));
+                    assert!(
+                        text(&out.stderr)
+                            .contains("published the scrubbed disk at its original size")
+                    );
                     assert!(text(&out.stdout).contains(if new {
                         "wssp template get my-image"
                     } else {

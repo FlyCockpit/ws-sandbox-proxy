@@ -502,7 +502,7 @@ model SandboxTemplateRevision {
   defaultDiskGiB        Int                           @default(32)
   /// The image's root disk: no create or build may use a smaller disk.
   minDiskGiB            Int                           @default(32)
-  /// Immutable configured allocation.
+  /// Immutable default allocations for creates that omit CPU or memory.
   cpuCount              Int                           @default(1)
   memoryMiB             Int                           @default(1024)
   id                    String                        @id @default(cuid(2))
@@ -1959,6 +1959,12 @@ model SandboxTemplateCapture {
   /// The published revision's default disk (null: the source revision's
   /// default, at least the captured root).
   defaultDiskGiB   Int?
+  /// Requested CPU and RAM defaults (null inherits from the parent revision).
+  defaultCpu       Int?
+  defaultMemoryMiB Int?
+  /// Verified size of the published root disk, when it was shrunk.
+  shrunkDiskGiB    Int?
+  shrinkWarning    String?
   storagePoolId    String?
   errorCode        String?
   /// Why storing failed, code-shaped (`^[a-z0-9_.]{1,64}$`): a host's
@@ -1990,6 +1996,7 @@ model SandboxTemplateCapture {
   // @check sandbox_template_capture_shape: cardinality("scrubPaths") <= 80 AND "chargedMemoryMiB" >= 0 AND "chargedVcpu" >= 0 AND "diskChargeGiB" >= 0 AND ("fingerprint" IS NULL OR "fingerprint" ~ '^sha256:[0-9a-f]{64}$') AND (NOT "resourcesHeld" OR "storagePoolId" IS NOT NULL OR "diskChargeGiB" = 0)
   // @check sandbox_template_capture_build_attempt: "buildAttempt" >= 0 AND ("buildId" IS NOT NULL OR "buildAttempt" = 0)
   // @check sandbox_template_capture_default_disk: "defaultDiskGiB" IS NULL OR ("defaultDiskGiB" >= 1 AND "defaultDiskGiB" <= 2048)
+  // @check sandbox_template_capture_resource_defaults: ("defaultCpu" IS NULL OR "defaultCpu" BETWEEN 1 AND 32) AND ("defaultMemoryMiB" IS NULL OR ("defaultMemoryMiB" BETWEEN 512 AND 65536 AND "defaultMemoryMiB" % 256 = 0)) AND ("shrunkDiskGiB" IS NULL OR "shrunkDiskGiB" BETWEEN 1 AND 2048) AND ("shrinkWarning" IS NULL OR "shrinkWarning" = 'published_unshrunk') AND ("shrinkWarning" IS NULL OR "shrunkDiskGiB" IS NULL)
   // @check sandbox_template_capture_error_detail: "errorDetail" IS NULL OR "errorDetail" ~ '^[a-z0-9_.]{1,64}$'
   @@unique([operationId, sandboxId, userId])
   @@unique([buildId, buildAttempt])

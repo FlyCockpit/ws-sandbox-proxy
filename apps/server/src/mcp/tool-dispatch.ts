@@ -21,6 +21,7 @@ import {
   stopSandboxInput,
   writeStdinInput,
 } from "@wssp/api/sandbox/contracts";
+import { captureSandbox } from "@wssp/api/sandbox/image-store/captures";
 import { getOperationResult } from "@wssp/api/sandbox/operation-results";
 import { withOperationWait } from "@wssp/api/sandbox/operation-waiters";
 import {
@@ -209,6 +210,11 @@ export async function dispatchMcpTool(
     }
     case "sandbox_stop":
       return stopSandbox(p, stopSandboxInput.parse(parse(name, raw)));
+    case "sandbox_capture": {
+      const { idempotencyKey, ...input } = parse(name, raw);
+      if (idempotencyKey === undefined) throw new ORPCError("BAD_REQUEST");
+      return captureSandbox(p, { ...input, idempotencyKey });
+    }
     case "sandbox_destroy": {
       const i = parse(name, raw);
       await killSandbox(p, killSandboxInput.parse(i));

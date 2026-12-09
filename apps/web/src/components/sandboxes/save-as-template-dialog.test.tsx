@@ -4,8 +4,10 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import commonEn from "@wssp/locales/src/en-US/common.json";
 import en from "@wssp/locales/src/en-US/sandboxes.json";
+import templatesEn from "@wssp/locales/src/en-US/templates.json";
 import commonEs from "@wssp/locales/src/es-MX/common.json";
 import es from "@wssp/locales/src/es-MX/sandboxes.json";
+import templatesEs from "@wssp/locales/src/es-MX/templates.json";
 import { createInstance } from "i18next";
 import type { ReactNode } from "react";
 import { I18nextProvider } from "react-i18next";
@@ -15,6 +17,7 @@ const server = vi.hoisted(() => ({
   captures: [] as Record<string, unknown>[],
   captureError: null as unknown,
   views: 0,
+  shrinkWarning: false,
 }));
 vi.mock("@tanstack/react-router", () => ({
   Link: ({ children, className, to }: { children: ReactNode; className?: string; to?: string }) => (
@@ -50,7 +53,12 @@ vi.mock("@/utils/orpc", () => ({
                   progress: { phase: "scrubbing", bytesDone: null, bytesTotal: null },
                   errorMessage: null,
                 }
-              : { state: "SUCCEEDED", progress: null, errorMessage: null };
+              : {
+                  state: "SUCCEEDED",
+                  progress: null,
+                  errorMessage: null,
+                  ...(server.shrinkWarning ? { shrinkWarning: "published_unshrunk" } : {}),
+                };
           },
         }),
       },
@@ -75,6 +83,7 @@ beforeEach(() => {
   server.captures = [];
   server.captureError = null;
   server.views = 0;
+  server.shrinkWarning = false;
 });
 afterEach(() => {
   cleanup();
@@ -86,8 +95,8 @@ async function mount(lang: string) {
   await i18n.init({
     lng: lang,
     resources: {
-      "en-US": { sandboxes: en, common: commonEn },
-      "es-MX": { sandboxes: es, common: commonEs },
+      "en-US": { sandboxes: en, common: commonEn, templates: templatesEn },
+      "es-MX": { sandboxes: es, common: commonEs, templates: templatesEs },
     },
   });
   const client = new QueryClient({
@@ -148,10 +157,33 @@ it("keeps tag, default disk and scrub paths in one collapsed Options section wit
   const options = document.querySelector<HTMLDetailsElement>("[data-capture-options]")!;
   expect(options.open).toBe(false);
   expect(options.querySelector('[data-slot="advanced-section-summary"]')?.textContent).toBe(
-    "Tag latest · 12 GiB default disk · 0 extra paths",
+    "Tag latest · 0 extra paths",
   );
   // Template, the options section, and the two actions: a short dialog.
   expect(screen.getByRole("combobox", { name: en.capture.template })).toBeTruthy();
+});
+
+it("saves optional sizing defaults and reports an unshrunk capture", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  server.shrinkWarning = true;
+  await mount("en-US");
+  await userEvent.click(screen.getByText(en.capture.options));
+  await userEvent.type(screen.getByLabelText(templatesEn.form.cpuCount), "4");
+  await userEvent.type(screen.getByLabelText(en.capture.defaultMemory), "8.25");
+  await userEvent.type(screen.getByLabelText(en.capture.defaultDisk), "10");
+  await userEvent.click(screen.getByRole("button", { name: en.capture.submit }));
+  await waitFor(() =>
+    expect(server.captures[0]).toMatchObject({
+      defaultCpu: 4,
+      defaultMemoryGiB: 8.25,
+      defaultDiskGiB: 10,
+    }),
+  );
+  expect(await screen.findByText(en.capture.phase.scrubbing)).toBeTruthy();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(PROGRESS_REFETCH_MS);
+  });
+  expect(await screen.findByText(en.capture.shrinkWarning)).toBeTruthy();
 });
 
 it("rejects an invalid tag or a relative path without sending anything", async () => {

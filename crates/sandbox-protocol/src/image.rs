@@ -300,6 +300,7 @@ pub enum ProgressPhase {
     Snapshotting,
     Copying,
     Scrubbing,
+    Shrinking,
     Publishing,
     Uploading,
     /// Disk offload (§7): `incus publish` of the stopped VM.
@@ -319,6 +320,7 @@ impl ProgressPhase {
             Self::Snapshotting => "snapshotting",
             Self::Copying => "copying",
             Self::Scrubbing => "scrubbing",
+            Self::Shrinking => "shrinking",
             Self::Publishing => "publishing",
             Self::Uploading => "uploading",
             Self::ExportingDisk => "exporting_disk",

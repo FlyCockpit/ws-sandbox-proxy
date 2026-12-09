@@ -19,9 +19,8 @@ export function validateVmSizeOverrides(input: VmSizeOverrides): VmSizeOverrides
 }
 
 /**
- * A revision's `minDiskGiB` is its image's root disk (a captured or built
- * image carries the source VM's whole root; a registered one its declared
- * floor), so a sandbox or build VM from it needs at least that disk. Refuse a
+ * A revision's `minDiskGiB` is its image's root disk (or a registered image's
+ * declared floor), so a sandbox or build VM from it needs at least that disk. Refuse a
  * smaller request up front instead of letting the host fail the create.
  */
 export function assertDiskFitsImage(revision: { minDiskGiB: number }, diskGiB: number): void {

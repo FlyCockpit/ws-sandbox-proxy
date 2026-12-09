@@ -226,6 +226,7 @@ export type OperationRow = {
     revisionId: string | null;
     errorDetail?: string | null;
     symlinkedPaths?: string[];
+    shrinkWarning?: string | null;
   } | null;
 };
 
@@ -286,7 +287,9 @@ export const operationPublicSelect = {
   progressBytesDone: true,
   progressBytesTotal: true,
   progressAt: true,
-  Capture: { select: { revisionId: true, errorDetail: true, symlinkedPaths: true } },
+  Capture: {
+    select: { revisionId: true, errorDetail: true, symlinkedPaths: true, shrinkWarning: true },
+  },
   dispatchedAt: true,
   completedAt: true,
   createdAt: true,
@@ -366,6 +369,9 @@ export function toOperationDto(row: OperationRow, includeScrubReport = false): O
     ...(row.Capture?.revisionId
       ? {
           capturedRevisionId: row.Capture.revisionId,
+          ...(row.Capture.shrinkWarning === "published_unshrunk"
+            ? { shrinkWarning: "published_unshrunk" as const }
+            : {}),
           ...(includeScrubReport && symlinkedPaths?.length ? { symlinkedPaths } : {}),
         }
       : {}),

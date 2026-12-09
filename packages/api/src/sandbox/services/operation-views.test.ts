@@ -83,8 +83,10 @@ describe("listOperationViews", () => {
       ].sort(),
     );
     expect(select.Sandbox).toEqual({ select: { state: true, name: true } });
-    // The capture's storage cause is a CHECK-constrained code (post-landing #6).
-    expect(select.Capture).toEqual({ select: { revisionId: true, errorDetail: true } });
+    // The capture's storage cause and shrink warning are CHECK-constrained codes.
+    expect(select.Capture).toEqual({
+      select: { revisionId: true, errorDetail: true, shrinkWarning: true },
+    });
     // The row carries the exit code, nothing else from the stored result.
     expect(page.items).toEqual([
       {
@@ -215,7 +217,11 @@ describe("getOperationView", () => {
 
   it("names a captured revision slug vN through an owner-scoped lookup", async () => {
     db.sandboxOperation.findFirst.mockResolvedValueOnce(
-      detail({ kind: "CAPTURE_TEMPLATE", state: "SUCCEEDED", Capture: { revisionId: "rev-9" } }),
+      detail({
+        kind: "CAPTURE_TEMPLATE",
+        state: "SUCCEEDED",
+        Capture: { revisionId: "rev-9", shrinkWarning: "published_unshrunk" },
+      }),
     );
     db.sandboxTemplateRevision.findFirst.mockResolvedValueOnce({
       revision: 4,
@@ -225,6 +231,7 @@ describe("getOperationView", () => {
     expect(view).toMatchObject({
       capturedRevisionId: "rev-9",
       capturedRevision: { slug: "web", revision: 4 },
+      shrinkWarning: "published_unshrunk",
     });
     expect(db.sandboxTemplateRevision.findFirst).toHaveBeenCalledWith({
       where: { id: "rev-9", Template: { userId: "user-a" } },

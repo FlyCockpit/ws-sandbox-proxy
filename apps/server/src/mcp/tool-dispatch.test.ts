@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   listMembers: vi.fn(),
   listTemplates: vi.fn(),
   listRevisions: vi.fn(),
+  captureSandbox: vi.fn(),
   createPool: vi.fn(),
   updatePool: vi.fn(),
   deletePool: vi.fn(),
@@ -67,6 +68,9 @@ vi.mock("@wssp/api/sandbox/services/pools", () => ({
 vi.mock("@wssp/api/sandbox/services/templates", () => ({
   getTemplate: mocks.getTemplate,
   retireTemplate: mocks.retireTemplate,
+}));
+vi.mock("@wssp/api/sandbox/image-store/captures", () => ({
+  captureSandbox: mocks.captureSandbox,
 }));
 vi.mock("@wssp/api/sandbox/sdk-mutations", () => ({
   writeStdinReceipt: vi.fn(),
@@ -578,6 +582,13 @@ it("sandbox_create returns the create receipt with the sandbox to follow", async
     }),
   ).toEqual({ operationId: "op", state: "QUEUED", sandboxId: "sbx", name: "brave-otter" });
   expect(mocks.createReceipt).toHaveBeenCalledWith(p, "create-1", "sandboxes.create");
+});
+it("sandbox_capture passes defaults and the retry key to the native capture service", async () => {
+  const input = { id: "sbx", defaultCpu: 4, defaultMemoryGiB: 8.25, idempotencyKey: "capture-1" };
+  const receipt = { operationId: "op", state: "QUEUED" };
+  mocks.captureSandbox.mockResolvedValue(receipt);
+  expect(await dispatchMcpTool(p, "sandbox_capture", input)).toEqual(receipt);
+  expect(mocks.captureSandbox).toHaveBeenCalledWith(p, input);
 });
 it("operation_get is the /v1 operation read with its long-poll", async () => {
   mocks.readOperation.mockResolvedValue({ id: "op", state: "SUCCEEDED" });

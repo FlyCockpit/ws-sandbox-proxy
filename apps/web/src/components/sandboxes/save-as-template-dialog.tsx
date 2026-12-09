@@ -1,7 +1,11 @@
 import { useForm } from "@tanstack/react-form";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { VM_SIZE_LIMITS } from "@wssp/api/sandbox/contracts";
+import {
+  captureResourceDefaults,
+  VM_SIZE_LIMITS,
+  vmDiskGiBSchema,
+} from "@wssp/api/sandbox/contracts";
 import { Button } from "@wssp/ui/components/button";
 import {
   Dialog,
@@ -32,6 +36,10 @@ const TAG_PATTERN = /^[a-z0-9][a-z0-9._-]{0,62}$/;
 export const PROGRESS_REFETCH_MS = 2_000;
 const ACTIVE = new Set(["QUEUED", "DISPATCHED", "ACCEPTED", "RUNNING"]);
 
+function optionalNumber(value: string): number | undefined {
+  return value.trim() ? Number(value) : undefined;
+}
+
 function splitPaths(value: string): string[] {
   return value
     .split("\n")
@@ -60,8 +68,6 @@ function captureProblem(error: unknown): string {
     case "sandbox.capture_invalid":
     case "sandbox.vm_size_invalid":
       return "invalid";
-    case "sandbox.disk_below_image":
-      return "defaultDisk";
     default:
       return "failed";
   }
@@ -81,7 +87,7 @@ export function SaveAsTemplateDialog({
   lang: string;
   onClose: () => void;
 }) {
-  const { t } = useTranslation(["sandboxes", "common"]);
+  const { t } = useTranslation(["sandboxes", "common", "templates"]);
   const templateId = useId();
   const queryClient = useQueryClient();
   const redirect = useTwoFactorRedirect(lang);
@@ -104,6 +110,8 @@ export function SaveAsTemplateDialog({
       tag: "latest",
       scrubPaths: "",
       defaultDiskGiB: "",
+      defaultCpu: "",
+      defaultMemoryGiB: "",
     },
     validators: {
       onSubmit: z.object({
@@ -113,16 +121,25 @@ export function SaveAsTemplateDialog({
           const paths = splitPaths(v);
           return paths.length <= SCRUB_PATHS_MAX && paths.every((p) => p.startsWith("/"));
         }, t("sandboxes:capture.invalidPaths")),
-        // Blank, or a whole size from this sandbox's disk (the new floor) up.
-        defaultDiskGiB: z.string().refine(
-          (v) => {
-            const trimmed = v.trim();
-            if (!trimmed) return true;
-            const n = /^\d{1,4}$/.test(trimmed) ? Number(trimmed) : Number.NaN;
-            return n >= sandbox.diskGiB && n <= VM_SIZE_LIMITS.diskGiBMax;
-          },
-          t("sandboxes:capture.invalidDefaultDisk", { diskGiB: sandbox.diskGiB }),
-        ),
+        defaultDiskGiB: z
+          .string()
+          .refine(
+            (value) => vmDiskGiBSchema.optional().safeParse(optionalNumber(value)).success,
+            t("sandboxes:capture.invalidDefaultDisk"),
+          ),
+        defaultCpu: z
+          .string()
+          .refine(
+            (value) => captureResourceDefaults.defaultCpu.safeParse(optionalNumber(value)).success,
+            t("templates:draft.cpuCount"),
+          ),
+        defaultMemoryGiB: z
+          .string()
+          .refine(
+            (value) =>
+              captureResourceDefaults.defaultMemoryGiB.safeParse(optionalNumber(value)).success,
+            t("sandboxes:capture.invalidDefaultMemory"),
+          ),
       }),
     },
     onSubmit: async ({ value }) => {
@@ -131,9 +148,9 @@ export function SaveAsTemplateDialog({
         templateId: value.templateId,
         tag: value.tag,
         scrubPaths: splitPaths(value.scrubPaths),
-        ...(value.defaultDiskGiB.trim()
-          ? { defaultDiskGiB: Number(value.defaultDiskGiB.trim()) }
-          : {}),
+        defaultDiskGiB: optionalNumber(value.defaultDiskGiB),
+        defaultCpu: optionalNumber(value.defaultCpu),
+        defaultMemoryGiB: optionalNumber(value.defaultMemoryGiB),
       };
       try {
         const input = intents.current.for(
@@ -158,7 +175,7 @@ export function SaveAsTemplateDialog({
   const hasCurrent = templateItems.some((item) => item.id === sandbox.template.id);
   return (
     <Dialog open onOpenChange={(open) => (open ? undefined : onClose())}>
-      <DialogContent closeLabel={t("common:actions.close")} className="sm:max-w-md">
+      <DialogContent closeLabel={t("common:actions.close")} className="sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>{t("sandboxes:capture.title")}</DialogTitle>
           <DialogDescription>{t("sandboxes:capture.description")}</DialogDescription>
@@ -213,7 +230,6 @@ export function SaveAsTemplateDialog({
                   gridClassName="lg:grid-cols-1"
                   summary={t("sandboxes:capture.optionsSummary", {
                     tag: current.tag || "—",
-                    disk: current.defaultDiskGiB.trim() || sandbox.diskGiB,
                     count: splitPaths(current.scrubPaths).length,
                   })}
                 >
@@ -240,7 +256,7 @@ export function SaveAsTemplateDialog({
                         })}
                         type="number"
                         inputMode="numeric"
-                        min={sandbox.diskGiB}
+                        min={VM_SIZE_LIMITS.diskGiBMin}
                         max={VM_SIZE_LIMITS.diskGiBMax}
                         step={1}
                         autoComplete="off"
@@ -248,6 +264,41 @@ export function SaveAsTemplateDialog({
                       />
                     )}
                   </form.Field>
+                  <p className="text-sm text-muted-foreground">
+                    {t("sandboxes:capture.inheritDefaults")}
+                  </p>
+                  <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+                    <form.Field name="defaultCpu">
+                      {(field) => (
+                        <TextField
+                          field={field}
+                          label={t("templates:form.cpuCount")}
+                          type="number"
+                          inputMode="numeric"
+                          min={VM_SIZE_LIMITS.cpuCountMin}
+                          max={VM_SIZE_LIMITS.cpuCountMax}
+                          step={1}
+                          autoComplete="off"
+                          inputClassName="min-h-11"
+                        />
+                      )}
+                    </form.Field>
+                    <form.Field name="defaultMemoryGiB">
+                      {(field) => (
+                        <TextField
+                          field={field}
+                          label={t("sandboxes:capture.defaultMemory")}
+                          type="number"
+                          inputMode="decimal"
+                          min={VM_SIZE_LIMITS.memoryMiBMin / 1024}
+                          max={VM_SIZE_LIMITS.memoryMiBMax / 1024}
+                          step={VM_SIZE_LIMITS.memoryMiBStep / 1024}
+                          autoComplete="off"
+                          inputClassName="min-h-11"
+                        />
+                      )}
+                    </form.Field>
+                  </div>
                   <form.Field name="scrubPaths">
                     {(field) => (
                       <TextareaField
@@ -315,6 +366,7 @@ function CaptureProgress({
       {data?.state === "SUCCEEDED" ? (
         <div role="status" data-capture-state="succeeded" className="flex flex-col gap-1 text-sm">
           <p>{t("sandboxes:capture.succeeded")}</p>
+          {data.shrinkWarning ? <p>{t("sandboxes:capture.shrinkWarning")}</p> : null}
           <Link
             to="/$lang/dashboard/templates"
             params={{ lang }}

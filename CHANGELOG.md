@@ -10,6 +10,8 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 - Upgrade the server before the daemons. Update `@wssp/sdk` with the server to read the new sandbox and template revision fields.
 - Keep an updated daemon on any host that has recorded a nested-virtualization lease or refusal. Older daemons cannot read those journal entries, and older servers cannot admit a hello carrying the new capability fields.
 - `wssp host status` shows the local Incus server version and warns outside the tested series. `wssp host update check-incus` requires `--allow-untested-incus` to approve an untested upgrade target. The dashboard warning leaves sandbox work running. See [tested Incus versions](docs/guide/hosts.md#tested-incus-versions).
+- Sandbox captures shrink supported ext4 root images with space for growth and verify the new filesystem before publishing. If the host cannot shrink safely, it publishes the scrubbed image at the original size and reports a warning.
+- Set vCPU and RAM defaults for captured template revisions from the dashboard, `wssp sandbox capture --cpu … --memory …`, `/v1`, or the `sandbox_capture` MCP tool. Sandbox launches inherit those defaults unless explicitly sized.
 
 ### Fixed
 

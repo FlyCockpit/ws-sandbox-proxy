@@ -4636,6 +4636,41 @@ impl ImageService {
         &self.inner.staging
     }
 
+    pub(crate) fn stage_capture_shrink(
+        &self,
+        source_disk_gib: u32,
+    ) -> Result<(sandbox_runtime::CaptureShrink, StagingReservation), ImageError> {
+        let name = self.next_id("capture-shrink");
+        let staging = self.staging_dir().join(&name);
+        // At most two disk-sized files coexist (backup + sparse raw copy,
+        // raw + qcow2, or qcow2 + archive). Allow for their headers too.
+        let bytes = (2 * u64::from(source_disk_gib) + 1) << 30;
+        if bytes > self.cap() {
+            return Err(ImageError::new(
+                SandboxErrorCode::ImageCacheFull,
+                "capture shrink reservation is larger than the image cache",
+            ));
+        }
+        let mut reservation = self.reserve(&name, bytes)?;
+        let mut dir = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            dir.mode(0o700);
+        }
+        dir.create(&staging).map_err(|_| {
+            ImageError::new(SandboxErrorCode::Internal, "capture staging unavailable")
+        })?;
+        reservation.own(staging.clone());
+        Ok((
+            sandbox_runtime::CaptureShrink {
+                staging,
+                source_disk_gib,
+            },
+            reservation,
+        ))
+    }
+
     /// The image cache's journal directory (`<state>/images`).
     pub(crate) fn state_dir(&self) -> PathBuf {
         self.journal_dir()
@@ -4698,6 +4733,7 @@ impl ImageService {
             sandbox_runtime::CapturePhase::Snapshotting => ProgressPhase::Snapshotting,
             sandbox_runtime::CapturePhase::Copying => ProgressPhase::Copying,
             sandbox_runtime::CapturePhase::Scrubbing => ProgressPhase::Scrubbing,
+            sandbox_runtime::CapturePhase::Shrinking => ProgressPhase::Shrinking,
             sandbox_runtime::CapturePhase::Publishing => ProgressPhase::Publishing,
         };
         self.progress(d, phase, None, None);
@@ -5278,22 +5314,23 @@ impl std::io::Read for CountingBody<'_> {
     }
 }
 
-/// On-disk bytes of a staging file or directory (one level of files).
+/// Unreserved staging also includes nested scratch left by an interrupted capture.
 fn dir_bytes(path: &Path) -> u64 {
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.is_dir() => std::fs::read_dir(path)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter_map(|e| e.metadata().ok())
-                    .filter(|m| m.is_file())
-                    .map(|m| m.len())
-                    .sum()
-            })
-            .unwrap_or(0),
-        Ok(meta) => meta.len(),
-        Err(_) => 0,
+    let mut bytes = 0u64;
+    let mut pending = vec![path.to_owned()];
+    while let Some(path) = pending.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_file() {
+            bytes = bytes.saturating_add(meta.len());
+        } else if meta.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&path)
+        {
+            pending.extend(entries.flatten().map(|entry| entry.path()));
+        }
     }
+    bytes
 }
 
 /// The `image.fetch.failed` code for an abandoned fetch grant.

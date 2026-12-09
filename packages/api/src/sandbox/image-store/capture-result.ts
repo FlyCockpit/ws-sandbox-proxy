@@ -1,4 +1,5 @@
 import type { Prisma } from "@wssp/db";
+import { vmDiskGiBSchema } from "@wssp/sandbox-contracts";
 
 /** Host result for a capture (stored, never finalized here: H→S→O only). */
 export async function recordCaptureResult(
@@ -14,12 +15,17 @@ export async function recordCaptureResult(
   const fingerprint = typeof result.fingerprint === "string" ? result.fingerprint : null;
   const size = typeof result.sizeBytes === "number" ? result.sizeBytes : null;
   const architecture = typeof result.architecture === "string" ? result.architecture : null;
+  const shrunk = vmDiskGiBSchema.optional().safeParse(result.shrunkDiskGiB);
+  const warning = result.shrinkWarning;
   if (
     !fingerprint ||
     !/^sha256:[0-9a-f]{64}$/.test(fingerprint) ||
     !size ||
     size <= 0 ||
-    !architecture
+    !architecture ||
+    !shrunk.success ||
+    (warning !== undefined && warning !== "published_unshrunk") ||
+    (warning !== undefined && shrunk.data !== undefined)
   )
     return false;
   const symlinked = Array.isArray(result.symlinkedPaths)
@@ -28,7 +34,14 @@ export async function recordCaptureResult(
         .slice(0, 80)
     : [];
   const written = await tx.sandboxTemplateCapture.updateMany({
-    where: { operationId: input.operationId, hostId: input.hostId, state: "PENDING" },
+    where: {
+      operationId: input.operationId,
+      hostId: input.hostId,
+      state: "PENDING",
+      ...(shrunk.data !== undefined
+        ? { buildId: null, Operation: { Sandbox: { diskGiB: { gt: shrunk.data } } } }
+        : {}),
+    },
     data: {
       state: "CAPTURED",
       fingerprint,
@@ -37,12 +50,15 @@ export async function recordCaptureResult(
       architecture,
       resultEpoch: input.epoch,
       symlinkedPaths: symlinked,
+      shrunkDiskGiB: shrunk.data ?? null,
+      shrinkWarning: warning ?? null,
       capturedAt: new Date(),
     },
   });
+  if (written.count !== 1) return false;
   await tx.sandboxOperation.updateMany({
     where: { id: input.operationId, state: { in: ["DISPATCHED", "ACCEPTED", "RUNNING"] } },
     data: { state: "RUNNING", progressPhase: "finalizing", progressAt: new Date() },
   });
-  return written.count === 1;
+  return true;
 }

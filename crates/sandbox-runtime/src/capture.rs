@@ -114,6 +114,15 @@ pub struct CaptureRequest {
     /// credential journal). Scrubbed frozen, links unlinked and never
     /// followed, absence verified; see [`credential_scrub_targets`].
     pub credential_scrub_paths: Vec<String>,
+    /// A staging reservation and pinned source size for a workload capture.
+    /// Build captures keep their recipe's disk allocation as their floor.
+    pub shrink: Option<CaptureShrink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureShrink {
+    pub staging: std::path::PathBuf,
+    pub source_disk_gib: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +131,7 @@ pub enum CapturePhase {
     Snapshotting,
     Copying,
     Scrubbing,
+    Shrinking,
     Publishing,
 }
 
@@ -132,6 +142,9 @@ pub struct CaptureOutcome {
     pub architecture: String,
     /// Paths where the scrub removed a symlink entry.
     pub symlinked_paths: Vec<String>,
+    pub shrunk_disk_gib: Option<u32>,
+    /// Host-only diagnostic when the unmodified scrubbed disk was published.
+    pub shrink_failure: Option<String>,
 }
 
 /// Keep the scrub report within one quarter of the relay control-frame

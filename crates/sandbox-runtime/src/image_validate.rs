@@ -146,16 +146,25 @@ impl Read for Source {
 }
 
 /// A byte-counted stream with a hard unpacked-size bound.
-struct Stream {
+struct Stream<'a> {
     source: Source,
     read: u64,
     limit: u64,
+    continue_reading: Option<&'a dyn Fn() -> bool>,
 }
 
-impl Stream {
+impl Stream<'_> {
+    fn check_reading(&self) -> Result<(), ImageRefusal> {
+        if self.continue_reading.is_some_and(|allowed| !allowed()) {
+            return Err(ImageRefusal("validation_interrupted"));
+        }
+        Ok(())
+    }
+
     fn exact(&mut self, buf: &mut [u8]) -> Result<(), ImageRefusal> {
         let mut filled = 0;
         while filled < buf.len() {
+            self.check_reading()?;
             let n = match self.source.read(&mut buf[filled..]) {
                 Ok(0) => return Err(ImageRefusal("archive_truncated")),
                 Ok(n) => n,
@@ -183,6 +192,7 @@ impl Stream {
     fn drain(&mut self) -> Result<(), ImageRefusal> {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
+            self.check_reading()?;
             match self.source.read(&mut buf) {
                 Ok(0) => return Ok(()),
                 Ok(n) => {
@@ -444,7 +454,17 @@ pub fn validate_qcow2_header(head: &[u8], total: u64) -> Result<(), ImageRefusal
 
 /// Validate the unified image tarball at `path` before `incus image import`.
 pub fn validate_unified_image(path: &Path) -> Result<(), ImageRefusal> {
-    validate_tarball(path, Layout::Unified, None)
+    validate_tarball(path, Layout::Unified, None, None)
+}
+
+/// A daemon-built capture wraps an already compressed qcow2 in a plain tar.
+/// Verify the same image layout without starting a decompressor process.
+#[cfg(target_os = "linux")]
+pub(crate) fn validate_capture_image(
+    path: &Path,
+    continue_reading: &dyn Fn() -> bool,
+) -> Result<(), ImageRefusal> {
+    validate_tarball(path, Layout::Unified, None, Some(continue_reading))
 }
 
 /// Validate an upstream split image (community bases, I3) before `incus
@@ -465,6 +485,7 @@ pub fn validate_split_image(
         meta,
         Layout::SplitMetadata,
         Some(SPLIT_METADATA_UNPACKED_MAX),
+        None,
     )
 }
 
@@ -492,6 +513,7 @@ fn validate_tarball(
     path: &Path,
     layout: Layout,
     unpacked_max: Option<u64>,
+    continue_reading: Option<&dyn Fn() -> bool>,
 ) -> Result<(), ImageRefusal> {
     let mut file = File::open(path).map_err(|_| ImageRefusal("image_unreadable"))?;
     let compressed = file
@@ -510,6 +532,9 @@ fn validate_tarball(
     }
     let compression =
         Compression::detect(&head[..got]).ok_or(ImageRefusal("unknown_image_format"))?;
+    if continue_reading.is_some() && compression != Compression::None {
+        return Err(ImageRefusal("capture_archive_is_compressed"));
+    }
     drop(file);
     let limit = unpacked_max
         .unwrap_or_else(|| UNPACKED_FLOOR.max(compressed.saturating_mul(UNPACKED_RATIO)));
@@ -541,6 +566,7 @@ fn validate_tarball(
         source,
         read: 0,
         limit,
+        continue_reading,
     };
     validate_tar(&mut stream, layout)?;
     stream.drain()?;
@@ -556,7 +582,7 @@ fn validate_tarball(
     Ok(())
 }
 
-fn validate_tar(stream: &mut Stream, layout: Layout) -> Result<(), ImageRefusal> {
+fn validate_tar(stream: &mut Stream<'_>, layout: Layout) -> Result<(), ImageRefusal> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut pax_path: Option<Vec<u8>> = None;
     let mut pax_size: Option<u64> = None;

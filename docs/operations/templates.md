@@ -708,17 +708,38 @@ sandbox into a new revision of its template (or another template you own).
   published image. Root code in the guest could already read those secrets
   while the sandbox ran; treat a template captured from a sandbox that ran
   untrusted code with root as possibly carrying its secrets.
-- **Root disk of the new revision.** The published image is the source
-  sandbox's whole root disk, so its size is the new revision's floor:
-  `minDiskGiB` is the source sandbox's disk, and a create below it would fail
-  on the host (Incus never creates a root smaller than its image). The default
-  (`defaultDiskGiB`) is the one the capture asks for, else the source
-  revision's default, raised to the floor only when it is smaller. So capture
-  from a sandbox created at the smallest root you want every sandbox from the
-  template to be able to use (for example 32 GiB): capturing a 100 GiB
-  sandbox makes 100 GiB the minimum for every sandbox from that revision,
-  however little of it is used. Larger creates grow the root at create time.
-  A capture does not shrink the image to its used bytes.
+- **Root disk of the new revision.** After scrubbing and powering off the
+  capture VM, the daemon exports its root to scratch and attaches the copy as
+  a data disk to a networkless libguestfs appliance. For a GPT disk whose last
+  partition is the ext4 root, it targets used bytes plus the greater of 25%
+  or 4 GiB of headroom. It keeps the ext4 minimum, space for the other
+  partitions and GPT, and rounds the disk up to a whole GiB. The daemon
+  publishes the smaller image only after checking both GPTs and running a
+  forced, read-only `e2fsck` on the result. If shrinking fails, it publishes
+  the untouched scrubbed disk and reports `shrinkWarning: "published_unshrunk"`
+  on the operation. A disk that would not get smaller simply keeps its size.
+  Template builds keep the recipe's disk floor.
+- **Host requirements for shrinking.** The daemon user needs a working KVM
+  libguestfs appliance, the system Python bindings (`python3-guestfs` on
+  Debian/Ubuntu), and `qemu-img`. An operator can verify the appliance with
+  `LIBGUESTFS_BACKEND=direct LIBGUESTFS_BACKEND_SETTINGS=force_kvm libguestfs-test-tool`
+  as the daemon user. Staging reserves twice the source disk size plus 1 GiB
+  in the host's [image cache](../guide/hosts.md#image-cache) during the attempt.
+  Missing tools, unsupported layouts, insufficient scratch space or a failed
+  check take the warning path.
+- **Defaults for new sandboxes.** `minDiskGiB` is the published image's
+  virtual disk size. The new revision inherits the source revision's
+  `defaultDiskGiB`, raised to its minimum when needed. Pass `defaultDiskGiB`
+  to choose another default. CPU and RAM also inherit per field. Set
+  `defaultCpu` (1–32 vCPUs) and `defaultMemoryGiB` (0.5–64 GiB in steps of
+  0.25) in `POST /v1/sandboxes/{id}/capture` or the MCP `sandbox_capture` tool.
+  The CLI uses `--cpu` and `--memory` (GiB in the capture command). In the
+  dashboard use **Save as template → Options** and expand the template's
+  revisions to see the saved defaults. **New version with these defaults**
+  prefills the registration form. Choose a verification host and image alias,
+  then edit the defaults and save a new revision. A sandbox create inherits
+  omitted fields independently. An explicit disk below the minimum is refused,
+  and a larger disk grows when it boots.
 - **Tags and retention.** Over the SDK a capture may only move `latest`; a
   browser session may name another tag. Each template keeps the newest
   `captureKeep` (default 3) captures per tag and retires older ones

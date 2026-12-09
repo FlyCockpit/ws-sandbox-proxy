@@ -237,6 +237,7 @@ export const PROGRESS_PHASES = [
   "snapshotting",
   "copying",
   "scrubbing",
+  "shrinking",
   "publishing",
   "uploading",
   // Disk offload and restore (§8).

@@ -5,6 +5,7 @@ import { lockOwnerForAdmission } from "@wssp/db/account-deletion";
 import { Prisma as PrismaValue } from "@wssp/db/client";
 import {
   CAPTURE_SCRUB_PATHS_MAX,
+  captureResourceDefaults,
   templateIdentitySchema,
   validScrubPath,
   vmDiskGiBSchema,
@@ -41,7 +42,6 @@ import {
   captureBusy,
   capturePolicyForbidden,
   captureUnsupported,
-  diskBelowImage,
   diskOffloaded,
   hostCapacityConflict,
   imageQuotaExceeded,
@@ -49,6 +49,7 @@ import {
   templateNotFound,
   templateRevisionExists,
   templateStoreUnavailable,
+  vmSizeInvalid,
 } from "../errors";
 import { lockHostForSandboxOperation } from "../host-admission";
 import { requestDigestMetadata } from "../idempotency";
@@ -100,8 +101,10 @@ export type CaptureSandboxInput = {
   newTemplate?: z.infer<typeof templateIdentitySchema>;
   tag?: string;
   scrubPaths?: string[];
-  /** The new revision's default disk (at least the sandbox's disk). */
+  /** The new revision's defaults. Omitted fields inherit from the parent. */
   defaultDiskGiB?: number;
+  defaultCpu?: number;
+  defaultMemoryGiB?: number;
 };
 
 const ACTIVE_CAPTURE_STATES = ["PENDING", "CAPTURED", "STORING"] as const;
@@ -161,6 +164,7 @@ export const captureSessionInput = z
     tag: z.string().regex(TAG_PATTERN).optional(),
     scrubPaths: z.array(z.string().min(1).max(4096).refine(validScrubPath)).max(16).optional(),
     defaultDiskGiB: vmDiskGiBSchema.optional(),
+    ...captureResourceDefaults,
   })
   .strict();
 // Selector conflicts are checked by the service so session calls retain capture_invalid.
@@ -181,6 +185,10 @@ export const captureSandbox = serviceProcedure(
     target: (input: CaptureSandboxInput) => ({ sandboxId: input.id }),
   },
   async (owner: Principal, input: CaptureSandboxInput) => {
+    const resources = z.object(captureResourceDefaults).safeParse(input);
+    if (!resources.success || !vmDiskGiBSchema.optional().safeParse(input.defaultDiskGiB).success)
+      throw vmSizeInvalid();
+    const { defaultCpu, defaultMemoryGiB } = resources.data;
     // A build's capture (template builds §3.3): the target template and tag
     // were fixed at acceptance (the SDK `latest`-only rule applied there), so
     // they come from the build row, never from the input.
@@ -228,6 +236,8 @@ export const captureSandbox = serviceProcedure(
           tag,
           scrubPaths: input.scrubPaths ?? [],
           defaultDiskGiB: input.defaultDiskGiB ?? null,
+          ...(defaultCpu !== undefined ? { defaultCpu } : {}),
+          ...(defaultMemoryGiB !== undefined ? { defaultMemoryGiB } : {}),
         },
         kind: "CAPTURE_TEMPLATE",
         action: "sandboxes.capture",
@@ -380,10 +390,6 @@ export const captureSandbox = serviceProcedure(
               throw imageQuotaExceeded("stored");
           }
         }
-        // The image is the sandbox's whole root: the revision's floor. A
-        // default below it could never be created.
-        if (input.defaultDiskGiB !== undefined && input.defaultDiskGiB < sandbox.diskGiB)
-          throw diskBelowImage();
         const hold = captureHold(sandbox.diskGiB);
         if (
           host.daemonMemoryBudgetMiB === null ||
@@ -459,6 +465,9 @@ export const captureSandbox = serviceProcedure(
             storagePoolId: sandbox.storagePoolId,
             // A build's capture takes the build's default at finalize.
             defaultDiskGiB: buildId === null ? (input.defaultDiskGiB ?? null) : null,
+            defaultCpu: buildId === null ? (defaultCpu ?? null) : null,
+            defaultMemoryMiB:
+              buildId !== null || defaultMemoryGiB === undefined ? null : defaultMemoryGiB * 1024,
             ...(buildId !== null ? { buildId, buildAttempt } : {}),
           },
         });
@@ -883,6 +892,7 @@ export async function finalizeCapture(
       where: { id: sandbox.templateRevisionId, userId: capture.userId },
     });
     const built = build ? await buildRevisionFields(tx, build) : null;
+    const minDiskGiB = capture.shrunkDiskGiB ?? sandbox.diskGiB;
     const wsspRecipe =
       build && built
         ? await builtWithWsspRecipe({
@@ -927,15 +937,12 @@ export async function finalizeCapture(
         revision: (last?.revision ?? 0) + 1,
         ...manifest,
         nestedVirt: built?.nestedVirt ?? parent.nestedVirt,
-        cpuCount: built?.cpuCount ?? parent.cpuCount,
-        memoryMiB: built?.memoryMiB ?? parent.memoryMiB,
-        // The image is the source VM's whole root: its disk is the smallest a
-        // sandbox from it can use (assertDiskFitsImage). The default is the
-        // build's, the capture's request, or the parent's, never below it.
-        minDiskGiB: sandbox.diskGiB,
+        cpuCount: built?.cpuCount ?? capture.defaultCpu ?? parent.cpuCount,
+        memoryMiB: built?.memoryMiB ?? capture.defaultMemoryMiB ?? parent.memoryMiB,
+        minDiskGiB,
         defaultDiskGiB: Math.max(
           built?.defaultDiskGiB ?? capture.defaultDiskGiB ?? parent.defaultDiskGiB,
-          sandbox.diskGiB,
+          minDiskGiB,
         ),
         manifestDigest: createHash("sha256").update(JSON.stringify(manifest)).digest("hex"),
         sourceKind: built ? "BUILD" : "CAPTURE",

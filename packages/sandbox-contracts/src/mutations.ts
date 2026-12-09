@@ -20,7 +20,12 @@ import { withOpenApiExtensions } from "./openapi-extensions";
 import { sandboxNameSchema } from "./sandbox-name";
 import { templateSelectorSchema } from "./template-selector";
 import { tunnelDeclaredPortsSchema } from "./tunnels";
-import { revisionSizeOverridesSchema, vmDiskGiBSchema, vmSizeOverridesSchema } from "./vm-size";
+import {
+  captureResourceDefaults,
+  revisionSizeOverridesSchema,
+  vmDiskGiBSchema,
+  vmSizeOverridesSchema,
+} from "./vm-size";
 
 export const idempotencyKeySchema = z
   .string()
@@ -291,13 +296,12 @@ export const captureBodySchema = z
       )
       .max(CAPTURE_EXTRA_SCRUB_PATHS_MAX)
       .optional(),
-    /**
-     * The new revision's `defaultDiskGiB`. Its `minDiskGiB` is always the
-     * sandbox's own disk (a root never shrinks), so capture a sandbox created
-     * small to keep the template small. Omitted: the source revision's
-     * default, at least the sandbox's disk.
-     */
-    defaultDiskGiB: vmDiskGiBSchema.optional(),
+    defaultDiskGiB: vmDiskGiBSchema
+      .optional()
+      .describe(
+        "Default disk for the new revision. Omitted: the source revision's default. Raised to the final image minimum when needed.",
+      ),
+    ...captureResourceDefaults,
   })
   .strict()
   .refine((input) => !(input.templateId && input.newTemplate), "sandbox.capture_invalid");

@@ -23,7 +23,7 @@ mod capture;
 mod managed_child;
 pub use capture::{
     CAPTURE_SCRUB_MANIFEST_JSON, CREDENTIAL_SCRUB_SEPARATOR, CaptureOutcome, CapturePhase,
-    CaptureRequest, FREEZE_HELPER, SCRUB_HELPER, ScrubManifest, capture_names,
+    CaptureRequest, CaptureShrink, FREEZE_HELPER, SCRUB_HELPER, ScrubManifest, capture_names,
     credential_scrub_targets, scrub_manifest, scrub_paths,
 };
 mod credentials;

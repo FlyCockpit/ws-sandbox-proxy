@@ -23,6 +23,17 @@ export const vmMemoryMiBSchema = z
   .multipleOf(limits.memoryMiBStep);
 
 export const vmDiskGiBSchema = z.number().int().min(limits.diskGiBMin).max(limits.diskGiBMax);
+export const vmMemoryGiBSchema = z
+  .number()
+  .min(limits.memoryMiBMin / 1024)
+  .max(limits.memoryMiBMax / 1024)
+  .refine((gib) => vmMemoryMiBSchema.safeParse(gib * 1024).success, "Use 0.25 GiB increments.");
+export const captureResourceDefaults = {
+  defaultCpu: vmCpuCountSchema.optional().describe("Default vCPU count for the new revision."),
+  defaultMemoryGiB: vmMemoryGiBSchema
+    .optional()
+    .describe("Default memory for the new revision in GiB, in 0.25 GiB increments."),
+};
 export const hostVcpuBudgetSchema = z
   .number()
   .int()

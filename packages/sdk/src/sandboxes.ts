@@ -731,6 +731,10 @@ export function createSandboxesApi(
             ...(input.newTemplate ? { newTemplate: input.newTemplate } : {}),
             ...(input.scrubPaths ? { scrubPaths: input.scrubPaths } : {}),
             ...(input.defaultDiskGiB !== undefined ? { defaultDiskGiB: input.defaultDiskGiB } : {}),
+            ...(input.defaultCpu !== undefined ? { defaultCpu: input.defaultCpu } : {}),
+            ...(input.defaultMemoryGiB !== undefined
+              ? { defaultMemoryGiB: input.defaultMemoryGiB }
+              : {}),
           },
           idempotencyKey: k,
           signal: s,
@@ -751,7 +755,13 @@ export function createSandboxesApi(
         operationId: operation.id,
         idempotencyKey: context.idempotencyKey,
       });
-    return { operationId: operation.id, revisionId };
+    return {
+      operationId: operation.id,
+      revisionId,
+      ...("shrinkWarning" in operation && operation.shrinkWarning
+        ? { shrinkWarning: operation.shrinkWarning }
+        : {}),
+    };
   }
 
   async function stop(id: string, options: StopOptions = {}) {
@@ -1175,10 +1185,17 @@ export type CaptureTemplateInput = {
   /** Create a private template; mutually exclusive with templateId. */
   newTemplate?: { slug: string; label: string };
   scrubPaths?: string[];
-  /** The new revision's `defaultDiskGiB` (>= this sandbox's disk, its minimum). */
+  /** Default disk for the new revision, raised to its image minimum when needed. */
   defaultDiskGiB?: number;
+  defaultCpu?: number;
+  /** Memory in GiB, in steps of 0.25 GiB. */
+  defaultMemoryGiB?: number;
 };
-export type CaptureResult = { operationId: string; revisionId: string };
+export type CaptureResult = {
+  operationId: string;
+  revisionId: string;
+  shrinkWarning?: "published_unshrunk";
+};
 
 /** True for a create that failed because no host could provide the image. */
 export function isImageUnavailable(error: unknown): boolean {

@@ -168,6 +168,8 @@ export function toTemplateRevisionDto(
     nestedVirt: row.nestedVirt,
     cpuCount: row.cpuCount,
     memoryMiB: row.memoryMiB,
+    defaultCpu: row.cpuCount,
+    defaultMemoryGiB: row.memoryMiB / 1024,
     defaultDiskGiB: row.defaultDiskGiB,
     minDiskGiB: row.minDiskGiB,
     incusFingerprint: row.incusFingerprint,

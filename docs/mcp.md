@@ -280,8 +280,8 @@ bidirectional stream: `wssp sandbox shell`, `forward` and `ssh`
 (`sandboxes.connect`) and process attach (`processes.connect`). MCP never holds
 `sandboxes:connect` (decision 11-18); run commands with `command_run` /
 `command_start` instead. Key self-management (`GET`/`DELETE /v1/key`) and
-credential self-inspection stay with the person, and service actions the CLI
-does not expose (template capture, builds and availability, sandbox rename and
+credential self-inspection stay with the person, and some service actions
+(template builds and availability, sandbox rename and
 probe, webhooks, the CLI-login vault, host storage pools, pool capacity) have no
 tool, and neither do preview-tunnel access links (person-only, above). The coverage table lists each such action with its reason; a contract test
 keeps that list exactly the actions no tool reaches.

@@ -2434,6 +2434,8 @@ impl SandboxRuntime for FakeRuntime {
             size_bytes,
             architecture,
             symlinked_paths: Vec::new(),
+            shrunk_disk_gib: None,
+            shrink_failure: None,
         })
     }
 
@@ -3348,6 +3350,7 @@ mod tests {
             guest_home: "/home/user".into(),
             extra_scrub_paths: vec![],
             credential_scrub_paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+            shrink: None,
         };
         let refused = runtime
             .capture_template(&request(&[".netrc", "../escape"]), &|_| {})

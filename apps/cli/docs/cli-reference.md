@@ -153,6 +153,8 @@ wssp sandbox capture [OPTIONS] <--template <T>|--new-template <SLUG>> <ID>
 | `--label <LABEL>` | New template label (default: the slug) |  |
 | `--scrub <GUEST_PATH>` | Extra absolute guest path to scrub (repeatable) |  |
 | `--default-disk <GiB>` | Revision default disk in GiB |  |
+| `--cpu <VCPU>` | Revision default vCPU count (otherwise inherit from the source revision) |  |
+| `--memory <GiB>` | Revision default RAM in GiB (0.5 to 64, in 0.25 GiB steps) |  |
 | `--wait` | Wait for capture to finish and print the resulting revision |  |
 | `--json` | Emit JSON instead of human-readable text |  |
 

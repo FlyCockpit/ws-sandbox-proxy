@@ -51,7 +51,7 @@ const operationRowSelect = {
   progressBytesTotal: true,
   // The owner's own sandbox name (session only; the /v1 operation DTO has none).
   Sandbox: { select: { state: true, name: true } },
-  Capture: { select: { revisionId: true, errorDetail: true } },
+  Capture: { select: { revisionId: true, errorDetail: true, shrinkWarning: true } },
 } satisfies Prisma.SandboxOperationSelect;
 
 type OperationRow = Prisma.SandboxOperationGetPayload<{ select: typeof operationRowSelect }>;
@@ -67,7 +67,7 @@ function progressFields(row: {
   progressPhase?: string | null;
   progressBytesDone?: bigint | null;
   progressBytesTotal?: bigint | null;
-  Capture?: { revisionId: string | null } | null;
+  Capture?: { revisionId: string | null; shrinkWarning?: string | null } | null;
 }) {
   return {
     progress:
@@ -79,6 +79,9 @@ function progressFields(row: {
             bytesTotal: row.progressBytesTotal == null ? null : Number(row.progressBytesTotal),
           },
     capturedRevisionId: row.Capture?.revisionId ?? null,
+    ...(row.Capture?.revisionId && row.Capture.shrinkWarning === "published_unshrunk"
+      ? { shrinkWarning: "published_unshrunk" as const }
+      : {}),
   };
 }
 

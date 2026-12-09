@@ -26100,9 +26100,22 @@
                     }
                   },
                   "defaultDiskGiB": {
+                    "description": "Default disk for the new revision. Omitted: the source revision's default. Raised to the final image minimum when needed.",
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 2048
+                  },
+                  "defaultCpu": {
+                    "description": "Default vCPU count for the new revision.",
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32
+                  },
+                  "defaultMemoryGiB": {
+                    "description": "Default memory for the new revision in GiB, in 0.25 GiB increments.",
+                    "type": "number",
+                    "minimum": 0.5,
+                    "maximum": 64
                   }
                 },
                 "additionalProperties": false
@@ -35645,6 +35658,16 @@
             "maximum": 65536,
             "multipleOf": 256
           },
+          "defaultCpu": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          },
+          "defaultMemoryGiB": {
+            "type": "number",
+            "minimum": 0.5,
+            "maximum": 64
+          },
           "defaultDiskGiB": {
             "type": "integer",
             "minimum": 1,
@@ -35828,6 +35851,8 @@
           "nestedVirt",
           "cpuCount",
           "memoryMiB",
+          "defaultCpu",
+          "defaultMemoryGiB",
           "defaultDiskGiB",
           "minDiskGiB",
           "incusFingerprint",
@@ -37082,6 +37107,7 @@
                       "snapshotting",
                       "copying",
                       "scrubbing",
+                      "shrinking",
                       "publishing",
                       "uploading",
                       "finalizing",
@@ -37132,6 +37158,10 @@
               "capturedRevisionId": {
                 "type": "string",
                 "pattern": "^[A-Za-z0-9_-]{1,64}$"
+              },
+              "shrinkWarning": {
+                "type": "string",
+                "const": "published_unshrunk"
               },
               "symlinkedPaths": {
                 "maxItems": 80,

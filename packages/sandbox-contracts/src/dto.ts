@@ -16,6 +16,7 @@ import {
   vmCapacitySchema,
   vmCpuCountSchema,
   vmDiskGiBSchema,
+  vmMemoryGiBSchema,
   vmMemoryMiBSchema,
   vmSizeSchema,
 } from "./vm-size";
@@ -679,6 +680,9 @@ export const templateRevisionSchema = z
     nestedVirt: z.boolean(),
     cpuCount: vmCpuCountSchema,
     memoryMiB: vmMemoryMiBSchema,
+    /** Default vCPU and RAM allocations used when a create omits them. */
+    defaultCpu: vmCpuCountSchema,
+    defaultMemoryGiB: vmMemoryGiBSchema,
     /** The disk a create gets when it omits `diskGiB`. */
     defaultDiskGiB: vmDiskGiBSchema,
     /**
@@ -891,6 +895,7 @@ export const OPERATION_PROGRESS_PHASES = [
   "snapshotting",
   "copying",
   "scrubbing",
+  "shrinking",
   "publishing",
   "uploading",
   "finalizing",
@@ -944,6 +949,8 @@ export const operationSchema = z
     progress: operationProgressSchema.optional(),
     /** CAPTURE_TEMPLATE only: the revision the capture produced. */
     capturedRevisionId: resourceIdSchema.optional(),
+    /** The safe fallback published the scrubbed root at its original size. */
+    shrinkWarning: z.literal("published_unshrunk").optional(),
     /** CAPTURE_TEMPLATE only: guest paths where the scrub removed a symlink. */
     symlinkedPaths: z.array(z.string().max(1024)).max(80).optional(),
   })

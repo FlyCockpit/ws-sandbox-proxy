@@ -442,6 +442,7 @@ try {
     sandbox_get: ["sandboxes:read"],
     sandbox_wait_ready: ["sandboxes:read"],
     sandbox_create: ["sandboxes:create"],
+    sandbox_capture: ["sandboxes:manage", "templates:write"],
     sandbox_stop: ["sandboxes:manage"],
     sandbox_destroy: ["sandboxes:destroy"],
     command_run: ["commands:execute", "commands:read", "operations:read"],

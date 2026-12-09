@@ -37,6 +37,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { lockOwnerPlacement } from "../direct-placement";
 import * as outbox from "../outbox";
 import { toOperationDto } from "../sdk-reads";
+import { createSandbox } from "../services/sandboxes";
 import {
   seedAcceptedOperation,
   seedLaunchHost,
@@ -162,47 +163,107 @@ async function capture(f: Awaited<ReturnType<typeof fixture>>, tag = "nightly") 
   return operationId;
 }
 
-async function hostResult(f: Awaited<ReturnType<typeof fixture>>, operationId: string, n: number) {
+async function hostResult(
+  f: Awaited<ReturnType<typeof fixture>>,
+  operationId: string,
+  n: number,
+  facts: Record<string, unknown> = {},
+) {
   return db.inspect.$transaction((tx) =>
     recordCaptureResult(tx, {
       operationId,
       hostId: f.host.id,
       epoch: 1,
-      result: { fingerprint: fp(n), sizeBytes: 4096, architecture: "x86_64" },
+      result: { fingerprint: fp(n), sizeBytes: 4096, architecture: "x86_64", ...facts },
     }),
   );
 }
 
-describe("capture disk minimum and default", () => {
-  it("a capture's floor is the sandbox's disk; an explicit default is kept and one below the floor is refused", async () => {
+describe("capture resource defaults", () => {
+  it("uses the verified disk floor and parent default, then creates from the captured CPU and RAM defaults", async () => {
     const f = await fixture();
-    await expect(
-      captureSandbox(f.owner, {
-        id: f.sandbox.id,
-        idempotencyKey: randomUUID(),
-        tag: "nightly",
-        defaultDiskGiB: 8,
-      }),
-    ).rejects.toMatchObject({ data: { code: "sandbox.disk_below_image" } });
-    const { operationId } = await captureSandbox(f.owner, {
+    const request = {
       id: f.sandbox.id,
       idempotencyKey: randomUUID(),
       tag: "nightly",
-      defaultDiskGiB: 24,
+      defaultCpu: 4,
+      defaultMemoryGiB: 8.25,
+    };
+    const { operationId } = await captureSandbox(f.owner, request);
+    expect(await captureSandbox(f.owner, request)).toMatchObject({ operationId });
+    await expect(captureSandbox(f.owner, { ...request, defaultCpu: 5 })).rejects.toMatchObject({
+      data: { code: "sandbox.idempotency_conflict" },
     });
     await db.inspect.sandboxOperation.update({
       where: { id: operationId },
       data: { state: "ACCEPTED" },
     });
-    expect(await hostResult(f, operationId, 7)).toBe(true);
+    expect(await hostResult(f, operationId, 7, { shrunkDiskGiB: 18 })).toBe(false);
+    expect(
+      await hostResult(f, operationId, 7, {
+        shrunkDiskGiB: 10,
+        shrinkWarning: "published_unshrunk",
+      }),
+    ).toBe(false);
+    expect(await hostResult(f, operationId, 7, { shrunkDiskGiB: 10 })).toBe(true);
     const outcome = await finalizeCapture(operationId);
-    expect(outcome.kind).toBe("finalized");
+    if (outcome.kind !== "finalized") throw new Error("capture did not finalize");
     expect(
       await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({
-        where: { id: outcome.kind === "finalized" ? outcome.revisionId : "" },
-        select: { minDiskGiB: true, defaultDiskGiB: true },
+        where: { id: outcome.revisionId },
+        select: { minDiskGiB: true, defaultDiskGiB: true, cpuCount: true, memoryMiB: true },
       }),
-    ).toEqual({ minDiskGiB: 16, defaultDiskGiB: 24 });
+    ).toEqual({ minDiskGiB: 10, defaultDiskGiB: 32, cpuCount: 4, memoryMiB: 8448 });
+    const create = {
+      template: `revision/${outcome.revisionId}`,
+      sandboxHostId: f.host.id,
+    };
+    await expect(
+      createSandbox(f.owner, { ...create, idempotencyKey: randomUUID() }),
+    ).resolves.toMatchObject({ diskGiB: 32, cpuCount: 4, memoryMiB: 8448 });
+    await expect(
+      createSandbox(f.owner, {
+        ...create,
+        idempotencyKey: randomUUID(),
+        diskGiB: 10,
+        cpuCount: 2,
+        memoryMiB: 1024,
+      }),
+    ).resolves.toMatchObject({ diskGiB: 10, cpuCount: 2, memoryMiB: 1024 });
+    await expect(
+      createSandbox(f.owner, { ...create, idempotencyKey: randomUUID(), diskGiB: 9 }),
+    ).rejects.toMatchObject({ data: { code: "sandbox.disk_below_image" } });
+  });
+
+  it("keeps the original floor and surfaces a warning when shrink fails", async () => {
+    const f = await fixture();
+    const { operationId } = await captureSandbox(f.owner, {
+      id: f.sandbox.id,
+      idempotencyKey: randomUUID(),
+      defaultDiskGiB: 8,
+    });
+    await db.inspect.sandboxOperation.update({
+      where: { id: operationId },
+      data: { state: "ACCEPTED" },
+    });
+    expect(await hostResult(f, operationId, 7, { shrinkWarning: "published_unshrunk" })).toBe(true);
+    const outcome = await finalizeCapture(operationId);
+    if (outcome.kind !== "finalized") throw new Error("capture did not finalize");
+    expect(
+      await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({
+        where: { id: outcome.revisionId },
+      }),
+    ).toMatchObject({
+      minDiskGiB: 16,
+      defaultDiskGiB: 16,
+      cpuCount: f.revision.cpuCount,
+      memoryMiB: f.revision.memoryMiB,
+    });
+    const operation = await db.inspect.sandboxOperation.findUniqueOrThrow({
+      where: { id: operationId },
+      include: { Capture: true },
+    });
+    expect(toOperationDto(operation)).toMatchObject({ shrinkWarning: "published_unshrunk" });
   });
 });
 
@@ -886,8 +947,12 @@ describe("capture into a new private template", () => {
       newTemplate: { slug: "private-capture", label: "Private capture" },
     };
     // This refusal happens after template insertion and before acceptance.
-    await expect(captureSandbox(f.owner, { ...input, defaultDiskGiB: 8 })).rejects.toMatchObject({
-      data: { code: "sandbox.disk_below_image" },
+    await db.inspect.sandboxHost.update({
+      where: { id: f.host.id },
+      data: { daemonVcpuBudget: 1, vcpuReserved: 1 },
+    });
+    await expect(captureSandbox(f.owner, input)).rejects.toMatchObject({
+      data: { code: "sandbox.host_capacity" },
     });
     expect(
       await db.inspect.sandboxTemplate.count({
@@ -901,6 +966,10 @@ describe("capture into a new private template", () => {
       }),
     ).toBe(0);
 
+    await db.inspect.sandboxHost.update({
+      where: { id: f.host.id },
+      data: { daemonVcpuBudget: f.host.daemonVcpuBudget, vcpuReserved: f.host.vcpuReserved },
+    });
     const accepted = await captureSandbox(f.owner, input);
     expect(await captureSandbox(f.owner, input)).toEqual(accepted);
     const template = await db.inspect.sandboxTemplate.findFirstOrThrow({

@@ -1538,7 +1538,7 @@ impl RelaySupervisor {
                         #[cfg(target_os = "linux")]
                         {
                             if d.kind == "sandbox.capture" {
-                                run_capture(&runtime, &job, &authority, images.get(), &capture_credentials)
+                                run_capture(&runtime, &job, &authority, images.get(), &journal, &capture_credentials)
                             } else if d.kind == "command.run"
                                 && let Some(exec) = &exec
                             {
@@ -1570,7 +1570,7 @@ impl RelaySupervisor {
                         #[cfg(not(target_os = "linux"))]
                         {
                             if d.kind == "sandbox.capture" {
-                                run_capture(&runtime, &job, &authority, images.get(), &capture_credentials)
+                                run_capture(&runtime, &job, &authority, images.get(), &journal, &capture_credentials)
                             } else {
                                 run_job(
                                     &runtime,
@@ -2693,6 +2693,7 @@ fn run_capture(
     job: &DispatchJob,
     authority: &HostAuthority,
     images: Option<&super::images::ImageService>,
+    journal: &HostJournal,
     credential_scrub_paths: &[String],
 ) -> Result<DispatchSuccess, DispatchFailure> {
     let d = &job.dispatch;
@@ -2729,6 +2730,21 @@ fn run_capture(
         }
         .into());
     }
+    let source = journal.lease(&d.sandbox_id);
+    let build_capture = source
+        .as_ref()
+        .is_some_and(|lease| lease.build_id.is_some());
+    let staged = source.as_ref().filter(|_| !build_capture).and_then(|lease| {
+        let allocation = lease.allocation.as_ref()?;
+        match images.stage_capture_shrink(allocation.disk_gi_b) {
+            Ok(staged) => Some(staged),
+            Err(error) => {
+                tracing::warn!(operation_id = %d.operation_id, reason = %error.message, "capture shrink staging unavailable; publishing the scrubbed root at its original size");
+                None
+            }
+        }
+    });
+    let staging_unavailable = !build_capture && staged.is_none();
     let request = sandbox_runtime::CaptureRequest {
         sandbox_id: d.sandbox_id.clone(),
         operation_id: d.operation_id.clone(),
@@ -2736,10 +2752,15 @@ fn run_capture(
         guest_home: d.guest_home.clone().unwrap_or_else(|| "/home/user".into()),
         extra_scrub_paths: capture.scrub_paths.clone(),
         credential_scrub_paths: credential_scrub_paths.to_vec(),
+        shrink: staged.as_ref().map(|(request, _)| request.clone()),
     };
     let outcome = runtime
         .capture_template(&request, &|phase| images.capture_progress(d, phase))
         .map_err(|error| capture_failure(d, &error))?;
+    if let Some(reason) = &outcome.shrink_failure {
+        tracing::warn!(operation_id = %d.operation_id, %reason, "disk shrink failed; published the scrubbed root at its original size");
+    }
+    drop(staged);
     images
         .captured(d, &outcome.fingerprint, outcome.size_bytes, capture.upload)
         .map_err(|error| {
@@ -2760,16 +2781,18 @@ fn run_capture(
                 message: "captured image does not fit the image cache".into(),
             }
         })?;
-    Ok(DispatchSuccess::ReadOnly((
-        Some(json!({
+    let mut result = json!({
             "fingerprint": outcome.fingerprint,
             "sizeBytes": outcome.size_bytes,
             "architecture": outcome.architecture,
             "symlinkedPaths": outcome.symlinked_paths,
-        })),
-        None,
-        None,
-    )))
+    });
+    if let Some(size) = outcome.shrunk_disk_gib {
+        result["shrunkDiskGiB"] = size.into();
+    } else if outcome.shrink_failure.is_some() || staging_unavailable {
+        result["shrinkWarning"] = "published_unshrunk".into();
+    }
+    Ok(DispatchSuccess::ReadOnly((Some(result), None, None)))
 }
 
 /// A failed runtime capture as its dispatch error. The wire keeps the fixed

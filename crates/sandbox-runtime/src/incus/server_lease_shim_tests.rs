@@ -731,6 +731,7 @@ fn image_imports_and_captures_are_refused_while_the_server_is_shared() {
         guest_home: "/home/user".into(),
         extra_scrub_paths: Vec::new(),
         credential_scrub_paths: Vec::new(),
+        shrink: None,
     };
     shared(runtime.capture_template(&request, &|_| {}).unwrap_err());
     // Refused before any Incus call.

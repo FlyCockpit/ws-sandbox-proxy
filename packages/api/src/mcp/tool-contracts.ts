@@ -1,4 +1,5 @@
 import {
+  captureBodySchema,
   exposeTunnelBodySchema,
   guestFilePathSchema,
   hostCommandBodySchema,
@@ -210,6 +211,20 @@ export const MCP_TOOLS = [
         "Give the guest user passwordless `sudo` (root) inside the VM. Omitted: on. Cannot be changed later.",
       nestedVirt:
         "Expose nested virtualization to this workload. Omitted: the template revision's default (off unless opted in). False overrides that default. Requires a consenting capable host; cannot be changed later.",
+    },
+  ),
+  tool(
+    "sandbox_capture",
+    ["sandboxes:manage", "templates:write"],
+    ["sandboxes.capture"],
+    retryableInput(captureBodySchema.safeExtend({ id, idempotencyKey })),
+    true,
+    "Capture a sandbox's disk as a new template revision. Follow the returned operationId with operation_get. Omitted sizing defaults inherit from the source revision.",
+    {
+      templateId:
+        "Owned target template id. Omit both target options to use the sandbox's template.",
+      tag: "The tag to move to the new revision. Only latest is supported.",
+      scrubPaths: "Extra absolute guest paths to remove before publishing the template.",
     },
   ),
   tool(
@@ -816,7 +831,6 @@ export const MCP_EXCLUDED_ACTIONS = {
   "templates.buildsRead": "template-build metadata; no MCP build tool is exposed",
   "sandboxes.probe": notCli,
   "sandboxes.update": `rename and offload policy; ${notCli}`,
-  "sandboxes.capture": `template capture; ${notCli}`,
   "sandboxes.capabilities": notCli,
   "sandboxes.connect": stream,
   "sandboxes.tunnelLink": links,

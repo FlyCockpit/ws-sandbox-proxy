@@ -433,7 +433,7 @@ wssp template builds start --template my-base --recipe recipe.json --host halo-1
 wssp template builds logs <build-id>                    # the build's steps
 wssp template builds logs <build-id> --step 1 --follow  # one step's output, live
 wssp template builds cancel <build-id>
-wssp sandbox capture <sandbox-id> --new-template my-tools --label "My tools" --wait
+wssp sandbox capture <sandbox-id> --new-template my-tools --label "My tools" --cpu 4 --memory 8 --wait
 wssp sandbox capture <sandbox-id> --template my-tools --wait   # a new revision of your template
 ```
 
@@ -460,8 +460,10 @@ command fails with exit 8 and says so.
 - `sandbox capture` turns the sandbox into a revision of a template you own
   (`--template`) or into a new private template (`--new-template`, revision 1
   tagged `latest`). A sandbox started from a community template must use one
-  of the two: community templates only take wssp-managed builds. See
-  [Capture](../operations/templates.md#capture) for what is scrubbed.
+  of the two: community templates only take wssp-managed builds. `--cpu`
+  sets the default vCPU count and `--memory` sets the default RAM in GiB.
+  Omitted fields inherit from the source revision. See
+  [Capture](../operations/templates.md#capture) for disk shrinking and scrubbing.
 
 ## JSON output
 

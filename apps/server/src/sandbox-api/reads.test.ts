@@ -453,6 +453,11 @@ describe("route and schema coverage", () => {
       expect(response.headers.get("cache-control")).toBe("no-store");
       const body = await json(response);
       expect(route.response.schema.safeParse(body).success, id).toBe(true);
+      if (id === "listTemplateRevisions") {
+        expect(body).toMatchObject({
+          items: [{ defaultCpu: 2, defaultMemoryGiB: 2, defaultDiskGiB: 32, minDiskGiB: 32 }],
+        });
+      }
     }
   });
 

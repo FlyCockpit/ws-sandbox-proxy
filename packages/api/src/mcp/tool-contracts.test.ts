@@ -73,7 +73,7 @@ describe("MCP service boundary", () => {
     );
   });
   it("maps every tool only to registered credential service actions", () => {
-    expect(new Set(MCP_TOOLS.map((tool) => tool.name)).size).toBe(49);
+    expect(new Set(MCP_TOOLS.map((tool) => tool.name)).size).toBe(50);
     for (const tool of MCP_TOOLS)
       for (const action of tool.actions) expect(SERVICE_ACTIONS).toContain(action);
   });
@@ -116,7 +116,7 @@ describe("MCP service boundary", () => {
       "template_create",
       "template_retire",
     ]);
-    // Every existing grant (any combination without setup:write) gains no write tool.
+    // Setup tools stay hidden even when every other scope is granted.
     const withoutSetup = visibleMcpTools(
       new Set(SERVICE_SCOPES.filter((scope) => scope !== SETUP_SCOPE)),
     ).map((tool) => tool.name);
@@ -190,6 +190,7 @@ describe("MCP service boundary", () => {
     const valid: Record<string, Record<string, unknown>> = {
       template_create: { slug: "tpl", label: "Template", imageRef: "debian-12", hostId: "host" },
       sandbox_create: { template: "base", sandboxHostId: "host" },
+      sandbox_capture: { id: "sandbox", defaultCpu: 4, defaultMemoryGiB: 8.25 },
       command_run: { id: "sandbox", script: "true" },
       command_start: { id: "sandbox", script: "true" },
       file_stat: { id: "sandbox", path: "/x" },

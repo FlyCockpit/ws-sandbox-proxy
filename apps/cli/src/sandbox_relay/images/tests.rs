@@ -612,6 +612,21 @@ fn staging_and_reservations_count_against_the_cap_and_abandoned_staging_is_swept
     assert_eq!(images.sweep_staging(), 0);
     assert_eq!(images.sweep_staging_older_than(Duration::ZERO), 1);
     assert!(!abandoned.exists());
+    // On restart the in-memory reservation is gone, but nested shrink files
+    // must still occupy cache capacity until their directory is swept.
+    let interrupted = staging.join("capture-shrink-interrupted").join("disk");
+    std::fs::create_dir_all(&interrupted).unwrap();
+    std::fs::File::create(interrupted.join("disk.raw"))
+        .unwrap()
+        .set_len(3 * GIB / 4)
+        .unwrap();
+    assert_eq!(images.charged_bytes(), 3 * GIB / 4);
+    assert_eq!(
+        images.reserve("next.part", GIB / 2).err().map(|e| e.code),
+        Some(SandboxErrorCode::ImageCacheFull)
+    );
+    assert_eq!(images.sweep_staging_older_than(Duration::ZERO), 1);
+    assert!(!interrupted.exists());
     // Reservations: two jobs cannot both take the last half.
     let first = images.reserve("one.part", GIB / 2 + 1).expect("first fits");
     assert_eq!(

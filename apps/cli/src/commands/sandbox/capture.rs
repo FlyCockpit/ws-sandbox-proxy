@@ -29,12 +29,26 @@ pub struct Args {
     /// Revision default disk in GiB.
     #[arg(long, value_name = "GiB")]
     pub default_disk: Option<u32>,
+    /// Revision default vCPU count (otherwise inherit from the source revision).
+    #[arg(long, value_name = "VCPU", value_parser = clap::value_parser!(u32).range(1..=32))]
+    pub cpu: Option<u32>,
+    /// Revision default RAM in GiB (0.5 to 64, in 0.25 GiB steps).
+    #[arg(long, value_name = "GiB", value_parser = parse_memory)]
+    pub memory: Option<f64>,
     /// Wait for capture to finish and print the resulting revision.
     #[arg(long)]
     pub wait: bool,
     /// Emit JSON instead of human-readable text.
     #[arg(long)]
     pub json: bool,
+}
+
+fn parse_memory(value: &str) -> Result<f64, String> {
+    let gib: f64 = value.parse().map_err(|_| "enter RAM in GiB".to_owned())?;
+    if !(0.5..=64.0).contains(&gib) || (gib * 4.0).fract() != 0.0 {
+        return Err("enter 0.5 to 64 GiB in steps of 0.25 GiB".to_owned());
+    }
+    Ok(gib)
 }
 
 pub(super) fn run(args: &Args) -> Result<()> {
@@ -57,6 +71,12 @@ pub(super) fn run(args: &Args) -> Result<()> {
     }
     if let Some(disk) = args.default_disk {
         body["defaultDiskGiB"] = disk.into();
+    }
+    if let Some(cpu) = args.cpu {
+        body["defaultCpu"] = cpu.into();
+    }
+    if let Some(memory) = args.memory {
+        body["defaultMemoryGiB"] = memory.into();
     }
     let receipt: MutationReceipt = client
         .mutate(Method::Post, &format!("/v1/sandboxes/{id}/capture"), &body)
@@ -89,6 +109,11 @@ pub(super) fn run(args: &Args) -> Result<()> {
         "revision: {}",
         field(&operation, "capturedRevisionId")
     ))?;
+    if operation["shrinkWarning"] == "published_unshrunk" {
+        output::diagnostic(
+            "warning: disk shrink failed; published the scrubbed disk at its original size",
+        )?;
+    }
     for path in operation["symlinkedPaths"]
         .as_array()
         .into_iter()

@@ -209,6 +209,25 @@ describe("advertised MCP tool schemas", () => {
     });
     expect(schema.required ?? []).not.toContain("nestedVirt");
   });
+
+  it("advertises capture sizing as portable scalars and validates memory increments", () => {
+    const tool = MCP_TOOLS.find((entry) => entry.name === "sandbox_capture")!;
+    expect(portableInput(tool).schema).toMatchObject({
+      type: "object",
+      properties: { defaultCpu: { type: "integer" }, defaultMemoryGiB: { type: "number" } },
+    });
+    expect(
+      tool.input.safeParse({ id: "sandbox", defaultCpu: 4, defaultMemoryGiB: 8.25 }).success,
+    ).toBe(true);
+    expect(tool.input.safeParse({ id: "sandbox", defaultMemoryGiB: 8.1 }).success).toBe(false);
+    expect(
+      tool.input.safeParse({
+        id: "sandbox",
+        templateId: "template",
+        newTemplate: { slug: "new", label: "New" },
+      }).success,
+    ).toBe(false);
+  });
 });
 
 describe("portableMcpSchema", () => {

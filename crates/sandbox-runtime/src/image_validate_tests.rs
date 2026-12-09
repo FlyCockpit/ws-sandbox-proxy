@@ -176,6 +176,28 @@ fn incus_vm_layout_is_accepted_with_or_without_dot_prefixes() {
     assert_eq!(check(&unified(&v2)), Ok(()));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn capture_validation_refuses_compression_and_stops_when_cancelled() {
+    let dir = scratch();
+    let image = dir.0.join("capture.tar");
+    std::fs::write(&image, valid_unified()).unwrap();
+    assert_eq!(validate_capture_image(&image, &|| true), Ok(()));
+    let reads = std::cell::Cell::new(0);
+    assert_eq!(
+        validate_capture_image(&image, &|| {
+            reads.set(reads.get() + 1);
+            reads.get() < 3
+        }),
+        Err(ImageRefusal("validation_interrupted"))
+    );
+    std::fs::write(&image, [0x1f, 0x8b]).unwrap();
+    assert_eq!(
+        validate_capture_image(&image, &|| true),
+        Err(ImageRefusal("capture_archive_is_compressed"))
+    );
+}
+
 #[test]
 fn compressed_images_are_streamed_through_a_system_decompressor() {
     for (program, args) in [("gzip", &["-c"][..]), ("zstd", &["-q", "-c"][..])] {

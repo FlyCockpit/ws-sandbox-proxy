@@ -33,11 +33,13 @@ import {
 
 /** Sandbox name rules, for the dashboard's create and rename forms (R11). */
 export {
+  captureResourceDefaults,
   INCUS_TESTED_SERIES,
   INCUS_TESTED_VERSIONS_DOC,
   SANDBOX_NAME_MAX,
   sandboxNameSchema,
   VM_SIZE_LIMITS,
+  vmDiskGiBSchema,
 } from "@wssp/sandbox-contracts";
 /** Recipe checks and egress presets (template builds), for the dashboard's build editor. */
 export {
