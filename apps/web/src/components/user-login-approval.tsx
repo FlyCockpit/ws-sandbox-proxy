@@ -1,6 +1,7 @@
 import { useForm, useStore } from "@tanstack/react-form";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import {
+  USER_LOGIN_CREDENTIAL_IDS_MAX,
   USER_LOGIN_EXPIRY_DAYS,
   USER_LOGIN_MAX_LIVE_SANDBOXES,
   USER_LOGIN_POOL_IDS_MAX,
@@ -27,6 +28,7 @@ import {
   draftFromRequest,
   draftMaxLiveSandboxes,
   requestAsUserLoginRequest,
+  resolvedRequestedCredentialIds,
   resolvedRequestedPoolIds,
   type UserLoginDraft,
   type UserLoginRequested,
@@ -56,6 +58,11 @@ function draftSchema(t: TFunction<"auth">) {
         .enum(["", ...ACCESS])
         .refine((access) => access !== "", t("device.user.chooseAccess")),
       templates: z.boolean(),
+      templatesRetire: z.boolean(),
+      credentialsRead: z.boolean(),
+      credentialsWrite: z.boolean(),
+      credentialsUse: z.enum(["none", "selected", "all"]),
+      credentialIds: z.array(z.string()),
       poolMode: z.enum(POOL_MODES),
       poolIds: z.array(z.string()),
       ownSandboxesOnly: z.boolean(),
@@ -72,6 +79,20 @@ function draftSchema(t: TFunction<"auth">) {
       expiresInDays: z.string(),
     })
     .superRefine((draft, context) => {
+      if (draft.credentialsUse === "selected") {
+        if (draft.credentialIds.length === 0)
+          context.addIssue({
+            code: "custom",
+            path: ["credentialIds"],
+            message: t("device.user.credentialsRequired"),
+          });
+        else if (draft.credentialIds.length > USER_LOGIN_CREDENTIAL_IDS_MAX)
+          context.addIssue({
+            code: "custom",
+            path: ["credentialIds"],
+            message: t("device.user.credentialsTooMany", { count: USER_LOGIN_CREDENTIAL_IDS_MAX }),
+          });
+      }
       if (draft.poolMode !== "SELECTED") return;
       if (draft.poolIds.length === 0)
         context.addIssue({
@@ -114,14 +135,17 @@ export function UserLoginApproval({
   onDeny,
 }: UserLoginApprovalProps) {
   const { t } = useTranslation("auth");
+  const { t: tSdk } = useTranslation("sdkKeys");
   const expiryId = useId();
   const accessLabelId = useId();
+  const credentialsUseLabelId = useId();
   const poolModeLabelId = useId();
   const [confirmedGrant, setConfirmedGrant] = useState<string | null>(null);
   const [confirmError, setConfirmError] = useState(false);
   const confirmRef = useRef<HTMLButtonElement>(null);
   const confirmErrorId = useId();
   const requestedPoolIds = resolvedRequestedPoolIds(requested);
+  const requestedCredentialIds = resolvedRequestedCredentialIds(requested);
   const request = requestAsUserLoginRequest(requested);
   const form = useForm({
     defaultValues: draftFromRequest(requested),
@@ -129,19 +153,31 @@ export function UserLoginApproval({
     onSubmit: ({ value }) => {
       const grant = userLoginGrantFromDraft(value);
       if (!grant) return;
-      const wider = userLoginGrantWidening(request, grant, requestedPoolIds);
+      const wider = userLoginGrantWidening(
+        request,
+        grant,
+        requestedPoolIds,
+        requestedCredentialIds,
+      );
       if (wider.length && confirmedGrant !== JSON.stringify(grant)) {
         setConfirmError(true);
         confirmRef.current?.focus();
         return;
       }
       setConfirmError(false);
-      onApprove(grant, wider.length ? true : undefined, userLoginGrantSummary(t, grant, poolNames));
+      onApprove(
+        grant,
+        wider.length ? true : undefined,
+        userLoginGrantSummary(t, grant, poolNames, credentialNames),
+      );
     },
   });
   const draft = useStore(form.store, (state) => state.values);
-  const { poolMode } = draft;
+  const { poolMode, credentialsUse } = draft;
   const pools = useUsablePools(poolMode === "SELECTED");
+  const credentials = useOwnedCredentials(
+    draft.access === "write" && credentialsUse === "selected",
+  );
   const poolNames = new Map<string, string>();
   for (const { pool } of requested?.pools ?? []) {
     if (pool) poolNames.set(pool.id, `${pool.label} (${pool.slug})`);
@@ -149,8 +185,19 @@ export function UserLoginApproval({
   for (const pool of pools.data?.pages.flatMap((page) => page.items) ?? []) {
     poolNames.set(pool.id, `${pool.label} (${pool.slug})`);
   }
+  const credentialNames = new Map<string, string>();
+  if (Array.isArray(requested?.credentialsUse)) {
+    for (const { credential } of requested.credentialsUse) {
+      if (credential) credentialNames.set(credential.id, credential.name);
+    }
+  }
+  for (const login of credentials.data?.pages.flatMap((page) => page.items) ?? []) {
+    credentialNames.set(login.id, login.name);
+  }
   const grant = userLoginGrantFromDraft(draft);
-  const widened = grant ? userLoginGrantWidening(request, grant, requestedPoolIds) : [];
+  const widened = grant
+    ? userLoginGrantWidening(request, grant, requestedPoolIds, requestedCredentialIds)
+    : [];
   const confirmed = grant !== null && confirmedGrant === JSON.stringify(grant);
 
   return (
@@ -216,7 +263,14 @@ export function UserLoginApproval({
               name="access"
               value={field.state.value}
               onValueChange={(value: UserLoginDraft["access"]) => {
-                if (value === "read") form.setFieldValue("templates", false);
+                if (value === "read") {
+                  form.setFieldValue("templates", false);
+                  form.setFieldValue("templatesRetire", false);
+                  form.setFieldValue("credentialsRead", false);
+                  form.setFieldValue("credentialsWrite", false);
+                  form.setFieldValue("credentialsUse", "none");
+                  form.setFieldValue("credentialIds", []);
+                }
                 field.handleChange(value);
               }}
             >
@@ -253,20 +307,171 @@ export function UserLoginApproval({
       </form.Field>
 
       {draft.access === "write" ? (
-        <form.Field name="templates">
-          {(field) => (
-            <div className="flex min-w-0 flex-col gap-1">
-              <label className="flex min-h-11 cursor-pointer items-center gap-3 text-sm">
-                <Checkbox
-                  checked={field.state.value}
-                  onCheckedChange={(value) => field.handleChange(value === true)}
-                />
-                <span>{t("device.user.templates")}</span>
-              </label>
-              <p className="text-xs text-muted-foreground">{t("device.user.templatesHint")}</p>
-            </div>
-          )}
-        </form.Field>
+        <div className="flex min-w-0 flex-col gap-3">
+          <form.Field name="templates">
+            {(field) => (
+              <div className="flex min-w-0 flex-col gap-1">
+                <label className="flex min-h-11 cursor-pointer items-center gap-3 text-sm">
+                  <Checkbox
+                    checked={field.state.value}
+                    onCheckedChange={(value) => field.handleChange(value === true)}
+                  />
+                  <span>{t("device.user.templates")}</span>
+                </label>
+                <p className="text-xs text-muted-foreground">{t("device.user.templatesHint")}</p>
+              </div>
+            )}
+          </form.Field>
+          <form.Field name="templatesRetire">
+            {(field) => (
+              <div className="flex min-w-0 flex-col gap-1">
+                <label className="flex min-h-11 cursor-pointer items-center gap-3 text-sm">
+                  <Checkbox
+                    checked={field.state.value}
+                    onCheckedChange={(value) => field.handleChange(value === true)}
+                  />
+                  <span>{t("device.user.templatesRetire")}</span>
+                </label>
+                <p className="text-xs text-muted-foreground">
+                  {t("device.user.templatesRetireHint")}
+                </p>
+              </div>
+            )}
+          </form.Field>
+          <form.Field name="credentialsRead">
+            {(field) => (
+              <div className="flex min-w-0 flex-col gap-1">
+                <label className="flex min-h-11 cursor-pointer items-center gap-3 text-sm">
+                  <Checkbox
+                    checked={field.state.value}
+                    onCheckedChange={(value) => field.handleChange(value === true)}
+                  />
+                  <span>{t("device.user.credentialsRead")}</span>
+                </label>
+                <p className="text-xs text-muted-foreground">
+                  {t("device.user.credentialsReadHint")}
+                </p>
+              </div>
+            )}
+          </form.Field>
+          <form.Field name="credentialsWrite">
+            {(field) => (
+              <div className="flex min-w-0 flex-col gap-1">
+                <label className="flex min-h-11 cursor-pointer items-center gap-3 text-sm">
+                  <Checkbox
+                    checked={field.state.value}
+                    onCheckedChange={(value) => field.handleChange(value === true)}
+                  />
+                  <span>{t("device.user.credentialsWrite")}</span>
+                </label>
+                <p className="text-xs text-muted-foreground">
+                  {t("device.user.credentialsWriteHint")}
+                </p>
+              </div>
+            )}
+          </form.Field>
+          <form.Field name="credentialsUse">
+            {(field) => (
+              <div className="flex min-w-0 flex-col gap-2">
+                <p id={credentialsUseLabelId} className="text-sm font-medium">
+                  {t("device.user.credentialsUse")}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {t("device.user.credentialsUseHint")}
+                </p>
+                <RadioGroup
+                  className="gap-2"
+                  aria-labelledby={credentialsUseLabelId}
+                  name="credentialsUse"
+                  value={field.state.value}
+                  onValueChange={(value: UserLoginDraft["credentialsUse"]) =>
+                    field.handleChange(value)
+                  }
+                >
+                  {(["none", "selected"] as const).map((option) => (
+                    <label
+                      key={option}
+                      data-credentials-use-option={option}
+                      className="flex min-h-11 cursor-pointer items-center gap-3 rounded-md border p-3 text-sm has-[[data-checked]]:border-primary has-[[data-checked]]:bg-primary/10"
+                    >
+                      <RadioGroupItem value={option} />
+                      <span className="min-w-0">
+                        {t(`device.user.credentialsUseMode.${option}`)}{" "}
+                        {option === "selected" && Array.isArray(requested?.credentialsUse) ? (
+                          <span className="rounded border px-1 text-xs">
+                            {t("device.user.requestedBadge")}
+                          </span>
+                        ) : null}
+                      </span>
+                    </label>
+                  ))}
+                  {field.state.value === "selected" ? (
+                    <div className="flex min-w-0 flex-col gap-2 pl-2">
+                      <form.Field name="credentialIds">
+                        {(idsField) => (
+                          <UserLoginCredentialPicker
+                            credentials={credentials}
+                            selected={idsField.state.value}
+                            onChange={idsField.handleChange}
+                            errors={idsField.state.meta.errors}
+                          />
+                        )}
+                      </form.Field>
+                      <p
+                        role="note"
+                        data-credentials-use-disclosure=""
+                        className="rounded-lg border border-amber-500/50 p-3 text-sm text-amber-800 dark:text-amber-300"
+                      >
+                        {tSdk("form.credentialsUseDisclosure")}
+                      </p>
+                    </div>
+                  ) : null}
+                  <div
+                    data-credentials-use-all-section=""
+                    className="flex min-w-0 flex-col gap-2 rounded-lg border border-amber-500/50 p-3"
+                  >
+                    <p className="text-xs font-medium text-amber-800 dark:text-amber-300">
+                      {t("device.user.credentialsUseAllTitle")}
+                    </p>
+                    <label
+                      data-credentials-use-option="all"
+                      className="flex min-h-11 cursor-pointer items-start gap-3 rounded-md border p-3 text-sm has-[[data-checked]]:border-amber-600 has-[[data-checked]]:bg-amber-500/10"
+                    >
+                      <RadioGroupItem value="all" className="mt-1 after:hidden" />
+                      <span className="min-w-0">
+                        <span className="block">
+                          {t("device.user.credentialsUseMode.all")}{" "}
+                          {requested?.credentialsUse === "all" ? (
+                            <span className="rounded border px-1 text-xs">
+                              {t("device.user.requestedBadge")}
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className="block text-xs text-muted-foreground">
+                          {t("device.user.credentialsUseAllHint")}
+                        </span>
+                      </span>
+                    </label>
+                    {field.state.value === "all" ? (
+                      <div
+                        role="note"
+                        data-credentials-use-disclosure=""
+                        data-credentials-use-all-warning=""
+                        className="flex gap-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm text-amber-800 dark:text-amber-300"
+                      >
+                        <TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+                        <div className="min-w-0 space-y-1">
+                          <p>{t("device.user.credentialsUseAllWarning")}</p>
+                          <p>{tSdk("form.credentialsUseDisclosure")}</p>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                </RadioGroup>
+              </div>
+            )}
+          </form.Field>
+        </div>
       ) : null}
 
       <form.Field name="poolMode">
@@ -369,7 +574,9 @@ export function UserLoginApproval({
 
       <p aria-live="polite" className="break-words text-sm" data-grant-summary="">
         {grant
-          ? t("device.user.willApprove", { summary: userLoginGrantSummary(t, grant, poolNames) })
+          ? t("device.user.willApprove", {
+              summary: userLoginGrantSummary(t, grant, poolNames, credentialNames),
+            })
           : draft.access === ""
             ? t("device.user.chooseAccess")
             : null}
@@ -537,6 +744,107 @@ function UserLoginPoolPicker({
   );
 }
 
+function useOwnedCredentials(enabled: boolean) {
+  return useInfiniteQuery({
+    ...orpc.logins.listLogins.infiniteOptions({
+      input: (cursor: string | undefined) => ({ limit: POOL_PAGE_LIMIT, cursor }),
+      initialPageParam: undefined as string | undefined,
+      getNextPageParam: (page: { nextCursor: string | null }) => page.nextCursor ?? undefined,
+    }),
+    enabled,
+    meta: { skipGlobalErrorToast: true },
+  });
+}
+
+function UserLoginCredentialPicker({
+  credentials,
+  selected,
+  onChange,
+  errors,
+}: {
+  credentials: ReturnType<typeof useOwnedCredentials>;
+  selected: readonly string[];
+  onChange: (value: string[]) => void;
+  errors: readonly unknown[];
+}) {
+  const { t } = useTranslation("auth");
+  const errorId = useId();
+  const items = credentials.data?.pages.flatMap((page) => page.items) ?? [];
+  const toggle = (id: string, on: boolean) =>
+    onChange(
+      on
+        ? [...selected.filter((value) => value !== id), id]
+        : selected.filter((value) => value !== id),
+    );
+
+  return (
+    <fieldset
+      data-credentials-use-picker=""
+      className="flex min-w-0 flex-col gap-1"
+      aria-describedby={errors.length > 0 ? errorId : undefined}
+    >
+      <legend className="sr-only">{t("device.user.credentialsUseMode.selected")}</legend>
+      {selected.length > 0 ? (
+        <Button
+          type="button"
+          variant="ghost"
+          className="min-h-11 self-start"
+          onClick={() => onChange([])}
+        >
+          {t("device.user.credentialsClear", { count: selected.length })}
+        </Button>
+      ) : null}
+      {credentials.isPending ? (
+        <div className="flex flex-col gap-2" aria-hidden="true" data-credentials-loading="">
+          {[0, 1].map((row) => (
+            <div key={row} className="flex min-h-11 items-center gap-3">
+              <Skeleton className="size-4 rounded-sm" />
+              <Skeleton className="h-4 w-2/3" />
+            </div>
+          ))}
+        </div>
+      ) : credentials.isError && !credentials.data ? (
+        <InlineRetry
+          message={t("device.user.credentialsLoadError")}
+          onRetry={() => void credentials.refetch()}
+        />
+      ) : items.length === 0 ? (
+        <p className="text-sm text-muted-foreground">{t("device.user.credentialsEmpty")}</p>
+      ) : (
+        items.map((login) => (
+          <label
+            key={login.id}
+            data-credential-id={login.id}
+            className="flex min-h-11 items-center gap-3 text-sm"
+          >
+            <Checkbox
+              checked={selected.includes(login.id)}
+              onCheckedChange={(checked) => toggle(login.id, checked === true)}
+            />
+            <span className="min-w-0 break-words">{login.name}</span>
+          </label>
+        ))
+      )}
+      {credentials.isError && credentials.data ? (
+        <InlineRetry
+          message={t("device.user.credentialsLoadError")}
+          onRetry={() =>
+            void (credentials.isFetchNextPageError
+              ? credentials.fetchNextPage()
+              : credentials.refetch())
+          }
+        />
+      ) : null}
+      <LoadMore
+        hasNextPage={credentials.hasNextPage}
+        isFetchingNextPage={credentials.isFetchingNextPage}
+        onLoadMore={() => void credentials.fetchNextPage()}
+      />
+      <FieldError id={errorId} errors={errors} />
+    </fieldset>
+  );
+}
+
 function RequestedLoginNote({ requested }: { requested?: UserLoginRequested }) {
   const { t } = useTranslation("auth");
   const specific = requested && Object.values(requested).some((value) => value !== undefined);
@@ -544,6 +852,18 @@ function RequestedLoginNote({ requested }: { requested?: UserLoginRequested }) {
     ? [
         requested.access ? t(`device.user.requestAccess.${requested.access}`) : null,
         requested.templates ? t("device.user.templates") : null,
+        requested.templatesRetire ? t("device.user.templatesRetire") : null,
+        requested.credentials?.includes("read") ? t("device.user.credentialsRead") : null,
+        requested.credentials?.includes("write") ? t("device.user.credentialsWrite") : null,
+        requested.credentialsUse === "all"
+          ? t("device.user.credentialsUseAllRequested")
+          : Array.isArray(requested.credentialsUse)
+            ? t("device.user.summaryCredentialsUseSelected", {
+                logins: requested.credentialsUse
+                  .map(({ ref, credential }) => (credential ? credential.name : ref))
+                  .join(", "),
+              })
+            : null,
         requested.pools
           ? t("device.user.summaryPools", {
               pools: requested.pools
@@ -574,6 +894,20 @@ function RequestedLoginNote({ requested }: { requested?: UserLoginRequested }) {
       ) : (
         <p>{t("device.user.noRequest")}</p>
       )}
+      {Array.isArray(requested?.credentialsUse)
+        ? requested.credentialsUse
+            .filter(({ credential }) => credential === null)
+            .map(({ ref }) => (
+              <p key={ref} className="text-destructive">
+                <Trans
+                  t={t}
+                  i18nKey="device.user.unresolvedCredential"
+                  values={{ ref }}
+                  components={{ code: <code /> }}
+                />
+              </p>
+            ))
+        : null}
       {requested?.pools
         ?.filter(({ pool }) => pool === null)
         .map(({ ref }) => (

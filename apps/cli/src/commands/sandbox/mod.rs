@@ -6,6 +6,7 @@
 //! with held reads (`waitMs`) of `GET /v1/operations/{id}`.
 
 mod capture;
+mod credentials;
 pub(crate) mod exec;
 mod files;
 mod forward;
@@ -72,6 +73,9 @@ pub enum SandboxCommand {
     Pull(sync::PullArgs),
     /// Preview tunnel ports: show, expose, change, close and link.
     Ports(ports::Args),
+    /// Attach or free saved tool sign-ins on a sandbox.
+    #[command(visible_alias = "credential")]
+    Credentials(credentials::Args),
 }
 
 #[derive(Debug, clap::Args)]
@@ -129,6 +133,10 @@ pub struct CreateArgs {
     /// Metadata label `key=value` (repeatable).
     #[arg(long, value_name = "K=V", value_parser = parse_key_value)]
     pub metadata: Vec<(String, String)>,
+
+    /// Saved tool sign-in id or name to attach on create (repeatable, up to 8; requires `credentials:use`).
+    #[arg(long = "credential", value_name = "LOGIN")]
+    pub credentials: Vec<String>,
 
     /// Wait until the sandbox is READY (or fails).
     #[arg(long)]
@@ -212,6 +220,7 @@ pub fn run(args: &Args, quiet: bool) -> Result<()> {
         SandboxCommand::Push(args) => sync::push(args, quiet),
         SandboxCommand::Pull(args) => sync::pull(args, quiet),
         SandboxCommand::Ports(args) => ports::run(args),
+        SandboxCommand::Credentials(args) => credentials::run(args),
     }
 }
 
@@ -443,6 +452,14 @@ struct CreateBody<'a> {
     disk_gi_b: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     metadata: Option<std::collections::BTreeMap<&'a str, &'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credentials: Option<Vec<CreateCredential<'a>>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateCredential<'a> {
+    credential_id: &'a str,
 }
 
 #[derive(Serialize)]
@@ -480,6 +497,27 @@ fn create(args: &CreateArgs) -> Result<()> {
             None => args.template.clone(),
         }
     };
+    let mut credential_ids = Vec::with_capacity(args.credentials.len());
+    if args.credentials.len() > 8 {
+        return Err(anyhow::anyhow!(
+            "at most 8 `--credential` flags may be passed"
+        ))
+        .context(CodedError::new(ExitCode::Usage));
+    }
+    let mut seen_credentials = std::collections::HashSet::new();
+    let mut unresolved_credential = false;
+    for login in &args.credentials {
+        let (id, unresolved) = crate::commands::credentials::resolve_credential(&client, login)?;
+        unresolved_credential |= unresolved;
+        if !seen_credentials.insert(id.clone()) {
+            return Err(anyhow::anyhow!(
+                "duplicate tool sign-in `{}` in `--credential`",
+                output::remote_message(&id)
+            ))
+            .context(CodedError::new(ExitCode::Usage));
+        }
+        credential_ids.push(id);
+    }
     let body = CreateBody {
         template: &template,
         nested_virt: args.nested_virt.or(args.no_nested_virt.then_some(false)),
@@ -504,12 +542,28 @@ fn create(args: &CreateArgs) -> Result<()> {
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect()
         }),
+        credentials: (!credential_ids.is_empty()).then(|| {
+            credential_ids
+                .iter()
+                .map(|id| CreateCredential {
+                    credential_id: id.as_str(),
+                })
+                .collect()
+        }),
     };
     anyhow::ensure!(
         body.pool_id.is_some() || body.sandbox_host_id.is_some(),
         "pass `--pool` or `--host`"
     );
-    let receipt: MutationReceipt = client.mutate(Method::Post, "/v1/sandboxes", &body)?;
+    let receipt: MutationReceipt = client
+        .mutate(Method::Post, "/v1/sandboxes", &body)
+        .map_err(|error| {
+            if !credential_ids.is_empty() {
+                crate::commands::credentials::credential_use_error(error, unresolved_credential)
+            } else {
+                error
+            }
+        })?;
     if args.wait {
         let operation = await_operation(&client, &receipt.operation_id)?;
         let sandbox_id = operation

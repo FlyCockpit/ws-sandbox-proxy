@@ -453,6 +453,7 @@ describe("access presets (derived from the scope catalog)", () => {
       for (const scope of presetScopes(preset)) {
         expect(scope.startsWith("hosts:")).toBe(false);
         expect(scope).not.toBe("sandboxes:connect");
+        expect(scope).not.toBe("templates:retire");
         expect(scope).not.toBe("setup:write");
       }
   });

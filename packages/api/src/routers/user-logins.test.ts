@@ -23,6 +23,8 @@ const minted = {
   scopes: ["sandboxes:read"],
   poolMode: "ALL_USABLE" as const,
   poolIds: [],
+  credentialMode: "ALL_OWNED" as const,
+  credentialIds: [],
   ownSandboxesOnly: false,
   expiresAt: new Date("2026-12-18T00:00:00.000Z"),
   expiresInDays: 30,

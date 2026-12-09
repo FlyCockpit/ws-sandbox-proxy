@@ -23,7 +23,7 @@ import {
 } from "./owner-credential-policy";
 import { isPrismaForeignKeyViolation } from "./prisma-errors";
 import { generateSdkKeySecret } from "./sdk-key-access";
-import { parseServiceScopeSet } from "./service-scopes";
+import { parseServiceScopeSet, publicServiceScopes } from "./service-scopes";
 import { getForcedTwoFactorSettingsRecord } from "./two-factor-policy";
 
 const DAY_MS = 86_400_000;
@@ -37,6 +37,8 @@ export type MintedUserLogin = {
   scopes: string[];
   poolMode: "ALL_USABLE" | "SELECTED";
   poolIds: string[];
+  credentialMode: "ALL_OWNED" | "SELECTED";
+  credentialIds: string[];
   ownSandboxesOnly: boolean;
   expiresAt: Date;
   expiresInDays: UserLoginExpiryDays;
@@ -48,6 +50,14 @@ function poolNoLongerUsable(error: unknown): boolean {
   const data: unknown = error.data;
   return (
     !!data && typeof data === "object" && "code" in data && data.code === "sandbox.pool_not_found"
+  );
+}
+
+function credentialNoLongerOwned(error: unknown): boolean {
+  return (
+    error instanceof ORPCError &&
+    error.code === "FORBIDDEN" &&
+    error.message === "One or more logins are not owned by this user."
   );
 }
 
@@ -98,13 +108,24 @@ export async function mintUserLoginFromApprovedDeviceCode({
     throw new ORPCError("CONFLICT", { message: "Device request has no approved login grant." });
   const grant = parsedGrant.data;
   const userId = row.userId;
-  const scopes = parseServiceScopeSet(userLoginScopes(grant.access, grant.templates));
+  const scopes = parseServiceScopeSet(
+    userLoginScopes(grant.access, {
+      templates: grant.templates,
+      templatesRetire: grant.templatesRetire,
+      credentialsRead: grant.credentialsRead,
+      credentialsWrite: grant.credentialsWrite,
+      credentialsUse: grant.credentialsUse,
+    }),
+  );
+  const credentialMode = grant.credentialsUse === "selected" ? "SELECTED" : "ALL_OWNED";
+  const credentialIds = grant.credentialsUse === "selected" ? grant.credentialIds : [];
   assertMintableGrant(scopes, {
     resourceMode: "ALL_OWNED",
     poolMode: grant.poolMode,
+    credentialMode,
     hostIds: [],
     poolIds: grant.poolIds,
-    credentialIds: [],
+    credentialIds,
   });
   const credential = generateSdkKeySecret();
   const poolOwnerIds = await selectedPoolOwnerIds(grant.poolIds);
@@ -140,7 +161,6 @@ export async function mintUserLoginFromApprovedDeviceCode({
       });
       if (consumed.count !== 1)
         throw new ORPCError("NOT_FOUND", { message: "Device code consumed, changed or expired." });
-
       const created = await insertSdkKey(tx, userId, {
         kind: "API",
         origin: "CLI_LOGIN",
@@ -148,10 +168,11 @@ export async function mintUserLoginFromApprovedDeviceCode({
         scopes,
         resourceMode: "ALL_OWNED",
         poolMode: grant.poolMode,
+        credentialMode,
         hostIds: [],
         templateRevisionIds: [],
         poolIds: grant.poolIds,
-        credentialIds: [],
+        credentialIds,
         ownSandboxesOnly: grant.ownSandboxesOnly,
         expiresAt: new Date(now.getTime() + grant.expiresInDays * DAY_MS),
         maxLiveSandboxes: grant.maxLiveSandboxes,
@@ -180,9 +201,13 @@ export async function mintUserLoginFromApprovedDeviceCode({
         name: created.name,
         userId,
         email: owner.email,
-        scopes: created.scopes,
+        scopes: publicServiceScopes(created.scopes),
         poolMode: created.poolMode,
         poolIds: (created.PoolAllowlist ?? []).map((entry) => entry.poolId),
+        credentialMode:
+          created.credentialMode ??
+          (created.resourceMode === "ALL_OWNED" ? "ALL_OWNED" : "SELECTED"),
+        credentialIds: (created.CredentialAllowlist ?? []).map((entry) => entry.credentialId),
         ownSandboxesOnly: created.ownSandboxesOnly,
         expiresAt: created.expiresAt,
         expiresInDays: grant.expiresInDays,
@@ -194,6 +219,11 @@ export async function mintUserLoginFromApprovedDeviceCode({
       throw new ORPCError("FORBIDDEN", {
         message: "A pool this login was approved for is no longer usable; log in again.",
         data: { code: "user_login.pool_unavailable" },
+      });
+    if (credentialIds.length > 0 && credentialNoLongerOwned(error))
+      throw new ORPCError("FORBIDDEN", {
+        message: "A tool sign-in this login was approved for is no longer available; log in again.",
+        data: { code: "user_login.credential_unavailable" },
       });
     if (error instanceof ORPCError) throw error;
     if (error instanceof AccountDeletionConflictError || isPrismaForeignKeyViolation(error))

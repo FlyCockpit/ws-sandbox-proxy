@@ -42,6 +42,17 @@ it("reads the calling key and revokes it with GET and DELETE /v1/key", async () 
   ]);
 });
 
+it("accepts /v1/key responses carrying credentialMode and selected credentials", async () => {
+  const withLogins = {
+    ...key,
+    scopes: ["sandboxes:read", "credentials:use"] as const,
+    credentialMode: "selected" as const,
+    credentials: [{ id: "cred_1", name: "codex" }],
+  };
+  const sdk = client(() => Response.json(withLogins));
+  expect(await sdk.key.get()).toEqual(withLogins);
+});
+
 it("rejects a key description outside the strict contract", async () => {
   const sdk = client(() => Response.json({ ...key, email: "owner@example.test" }));
   await expect(sdk.key.get()).rejects.toBeInstanceOf(WsspError);

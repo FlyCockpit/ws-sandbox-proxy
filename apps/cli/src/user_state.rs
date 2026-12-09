@@ -47,6 +47,10 @@ pub struct UserLogin {
     pub scopes: Vec<String>,
     pub pool_mode: String,
     pub pool_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_ids: Vec<String>,
     pub own_sandboxes_only: bool,
     pub expires_at: Option<String>,
     pub max_live_sandboxes: Option<u32>,
@@ -546,6 +550,8 @@ mod tests {
             scopes: vec!["sandboxes:read".into()],
             pool_mode: "ALL_USABLE".into(),
             pool_ids: vec![],
+            credential_mode: None,
+            credential_ids: vec![],
             own_sandboxes_only: false,
             expires_at: None,
             max_live_sandboxes: None,

@@ -35,7 +35,10 @@ export { SERVICE_SCOPES, type ServiceScope, unusableScopes };
 export const SCOPE_GROUPS: readonly { id: string; scopes: readonly ServiceScope[] }[] = [
   { id: "hosts", scopes: ["hosts:read", "hosts:execute", "hosts:files"] },
   { id: "pools", scopes: ["pools:read"] },
-  { id: "templates", scopes: ["templates:read", "templates:write", "templates:build"] },
+  {
+    id: "templates",
+    scopes: ["templates:read", "templates:write", "templates:build", "templates:retire"],
+  },
   { id: "setup", scopes: ["setup:write"] },
   {
     id: "sandboxes",

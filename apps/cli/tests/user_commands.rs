@@ -2306,7 +2306,15 @@ fn help_lists_user_commands_first_whether_or_not_this_is_a_host() {
     let host = tempfile::tempdir().unwrap();
     fs::create_dir_all(host.path().join("data")).unwrap();
     fs::write(host.path().join("data/device-auth.json"), "{}").unwrap();
-    let mut order = vec!["login", "logout", "whoami", "sandbox", "template", "pool"];
+    let mut order = vec![
+        "login",
+        "logout",
+        "whoami",
+        "sandbox",
+        "template",
+        "pool",
+        "credentials",
+    ];
     if cfg!(feature = "ssh") {
         order.extend(["ssh", "ssh-config"]);
     }
@@ -2327,7 +2335,9 @@ fn help_lists_user_commands_first_whether_or_not_this_is_a_host() {
         let template = help(root, &["template", "--help"]);
         assert_eq!(
             top_level_commands(&template),
-            ["list", "get", "create", "builds", "help"]
+            [
+                "list", "get", "create", "builds", "archive", "retire", "delete", "help"
+            ]
         );
     }
     let not_enrolled = help(plain.path(), &["--help"]);
@@ -5146,6 +5156,8 @@ fn whoami_offline_with_environment_credentials_does_not_guess_template_authority
     assert!(out.status.success(), "{}", text(&out.stderr));
     let body: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(body.get("templates").is_none());
+    assert!(body.get("templatesRetire").is_none());
+    assert!(body.get("credentials").is_none());
 }
 
 #[test]
@@ -5218,6 +5230,819 @@ fn nested_virt_cli_flags_send_shared_api_field_and_preserve_omission() {
                     .iter()
                     .any(|request| request.method == "POST")
             );
+        }
+    }
+}
+
+#[test]
+fn login_retire_and_credentials_require_write_access_before_network() {
+    for flags in [
+        vec!["--templates-retire"],
+        vec!["--access", "read", "--templates-retire"],
+        vec!["--credentials", "read"],
+        vec!["--access", "read", "--credentials", "read"],
+        vec!["--access", "write", "--credentials", "read,read"],
+        vec!["--access", "write", "--credentials", "use"],
+        vec!["--access", "write", "--credentials", "use:"],
+        vec!["--access", "write", "--credentials", "use:all,codex"],
+        vec!["--access", "write", "--credentials", "admin"],
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut args = vec!["login", "--server", "http://127.0.0.1:1"];
+        args.extend(flags);
+        let out = wssp(tmp.path(), &args);
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+        assert!(!login_file(tmp.path()).exists());
+    }
+}
+
+#[test]
+fn login_retire_and_credentials_scope_warnings_and_whoami() {
+    // 1. Selected login allowlist: requests read + use:codex,claude; approval grants read + use (codex only).
+    let tmp = tempfile::tempdir().unwrap();
+    let secret = sdk_key('R');
+    let granted_scopes = vec![
+        "sandboxes:read",
+        "sandboxes:create",
+        "templates:retire",
+        "credentials:read",
+        "credentials:use",
+    ];
+    let server = Server::new(move |i, request| match i {
+        0 => {
+            assert_eq!(
+                request.json()["scope"],
+                "user-login access:write templates-retire credentials:read credentials-use:codex,claude"
+            );
+            reply(200, issued(600, 1))
+        }
+        1 => {
+            let mut response = minted(&secret);
+            response["json"]["scopes"] = json!(granted_scopes);
+            response["json"]["credentialMode"] = json!("SELECTED");
+            response["json"]["credentialIds"] = json!(["cred-1"]);
+            reply(200, response)
+        }
+        _ => {
+            assert!(request.is("GET", "/v1/key"));
+            let mut response = key_info();
+            response["scopes"] = json!(granted_scopes);
+            response["credentialMode"] = json!("selected");
+            response["credentials"] = json!([{ "id": "cred-1", "name": "codex" }]);
+            reply(200, response)
+        }
+    });
+    let out = wssp(
+        tmp.path(),
+        &[
+            "login",
+            "--server",
+            &server.url,
+            "--access",
+            "write",
+            "--templates-retire",
+            "--credentials",
+            "read",
+            "--credentials",
+            "use:codex,claude",
+            "--json",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let lines: Vec<Value> = text(&out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        lines[0]["requested"],
+        "user-login access:write templates-retire credentials:read credentials-use:codex,claude"
+    );
+    assert_eq!(lines[1]["templatesRetire"], true);
+    assert_eq!(lines[1]["credentials"], json!(["read", "use"]));
+    assert_eq!(lines[1]["credentialUse"], json!(["codex"]));
+    let warnings = lines[1]["warnings"].to_string();
+    assert!(warnings.contains("different tool sign-ins than you requested"));
+    assert!(!warnings.contains("credentials:read"));
+    assert!(!warnings.contains("template retirement"));
+
+    let offline = wssp(tmp.path(), &["whoami", "--offline", "--json"]);
+    assert!(offline.status.success(), "{}", text(&offline.stderr));
+    let offline_body: Value = serde_json::from_slice(&offline.stdout).unwrap();
+    assert_eq!(offline_body["templatesRetire"], true);
+    assert_eq!(offline_body["credentials"], json!(["read", "use"]));
+    assert_eq!(offline_body["credentialUse"], json!(["cred-1"]));
+
+    let online = wssp(tmp.path(), &["whoami", "--json"]);
+    assert!(online.status.success(), "{}", text(&online.stderr));
+    let online_body: Value = serde_json::from_slice(&online.stdout).unwrap();
+    assert_eq!(online_body["credentialUse"], json!(["codex"]));
+
+    let out = wssp(tmp.path(), &["whoami"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("template retire: true"));
+    assert!(stdout.contains("credentials: read, use (codex)"));
+    assert!(stdout.contains("key template retire: true"));
+    assert!(stdout.contains("key credentials: read, use (codex)"));
+
+    // 2. Explicit `use:all` login prints `use (all)` in whoami and warns if not granted.
+    let tmp_all = tempfile::tempdir().unwrap();
+    let secret_all = sdk_key('A');
+    let all_scopes = vec!["sandboxes:read", "sandboxes:create", "credentials:use"];
+    let server_all = Server::new(move |i, request| match i {
+        0 => {
+            assert_eq!(
+                request.json()["scope"],
+                "user-login access:write credentials-use-all"
+            );
+            reply(200, issued(600, 1))
+        }
+        1 => {
+            let mut response = minted(&secret_all);
+            response["json"]["scopes"] = json!(all_scopes);
+            response["json"]["credentialMode"] = json!("ALL_OWNED");
+            response["json"]["credentialIds"] = json!([]);
+            reply(200, response)
+        }
+        _ => {
+            assert!(request.is("GET", "/v1/key"));
+            let mut response = key_info();
+            response["scopes"] = json!(all_scopes);
+            response["credentialMode"] = json!("allOwned");
+            response["credentials"] = json!([]);
+            reply(200, response)
+        }
+    });
+    let out = wssp(
+        tmp_all.path(),
+        &[
+            "login",
+            "--server",
+            &server_all.url,
+            "--access",
+            "write",
+            "--credentials",
+            "use:all",
+            "--json",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let lines: Vec<Value> = text(&out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines[1]["credentialUse"], json!("all"));
+    let out = wssp(tmp_all.path(), &["whoami"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("credentials: use (all)"));
+    assert!(text(&out.stdout).contains("key credentials: use (all)"));
+}
+
+#[test]
+fn template_archive_retire_and_delete_commands() {
+    // 1. Archive requires --yes non-interactively, resolves slug -> logical ID, sends Idempotency-Key.
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, request| {
+        if request.is("GET", "/v1/templates") {
+            return reply(
+                200,
+                json!({
+                    "items": [{
+                        "id": "tpl-logical-1",
+                        "slug": "dev-base",
+                        "label": "Dev Base",
+                        "archivedAt": null
+                    }],
+                    "nextCursor": null
+                }),
+            );
+        }
+        assert!(request.is("POST", "/v1/templates/tpl-logical-1/retire"));
+        assert!(request.header("idempotency-key").is_some());
+        reply(
+            200,
+            json!({
+                "id": "tpl-logical-1",
+                "slug": "dev-base",
+                "label": "Dev Base",
+                "archivedAt": "2026-12-09T12:00:00Z",
+                "createdAt": "2026-12-01T00:00:00Z",
+                "updatedAt": "2026-12-09T12:00:00Z",
+                "imagePlacement": "INHERIT",
+                "captureKeep": 3,
+                "pruneAfterDays": null
+            }),
+        )
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('A'));
+    // Missing --yes fails with Usage (2) before POST.
+    let no_yes = wssp(tmp.path(), &["template", "archive", "dev-base", "--json"]);
+    assert_eq!(no_yes.status.code(), Some(2), "{}", text(&no_yes.stderr));
+    assert!(
+        !server
+            .requests()
+            .iter()
+            .any(|request| request.method == "POST")
+    );
+
+    let archived = wssp(
+        tmp.path(),
+        &["template", "archive", "dev-base", "--yes", "--json"],
+    );
+    assert!(archived.status.success(), "{}", text(&archived.stderr));
+    let body: Value = serde_json::from_slice(&archived.stdout).unwrap();
+    assert_eq!(body["id"], "tpl-logical-1");
+    assert_eq!(body["archivedAt"], "2026-12-09T12:00:00Z");
+
+    // 2. Retire revision resolves template slug + revision #2 -> rev-2 and posts with Idempotency-Key.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let rev_server = Server::new(|_, request| {
+        if request.is("GET", "/v1/templates") {
+            return reply(
+                200,
+                json!({"items": [{"id": "tpl-1", "slug": "dev-base", "label": "Dev Base", "archivedAt": null}], "nextCursor": null}),
+            );
+        }
+        if request.is("GET", "/v1/templates/tpl-1/revisions") {
+            return reply(
+                200,
+                json!({"items": [{"id": "rev-2", "revision": 2}], "nextCursor": null}),
+            );
+        }
+        assert!(request.is("POST", "/v1/templates/tpl-1/revisions/rev-2/retire"));
+        assert!(request.header("idempotency-key").is_some());
+        reply(
+            200,
+            json!({
+                "id": "rev-2",
+                "templateId": "tpl-1",
+                "revision": 2,
+                "retiredAt": "2026-12-09T12:05:00Z"
+            }),
+        )
+    });
+    save_login(tmp2.path(), &rev_server.url, &sdk_key('A'));
+    let retired = wssp(
+        tmp2.path(),
+        &["template", "retire", "dev-base", "#2", "--yes", "--json"],
+    );
+    assert!(retired.status.success(), "{}", text(&retired.stderr));
+    let body: Value = serde_json::from_slice(&retired.stdout).unwrap();
+    assert_eq!(body["id"], "rev-2");
+    assert_eq!(body["retiredAt"], "2026-12-09T12:05:00Z");
+
+    // 3. Scope hint on 403 mentions --templates-retire.
+    let tmp_denied = tempfile::tempdir().unwrap();
+    let denied_server =
+        Server::new(|_, _| api_error(403, "FORBIDDEN", "Insufficient scope.", None));
+    save_login(tmp_denied.path(), &denied_server.url, &sdk_key('F'));
+    let denied = wssp(
+        tmp_denied.path(),
+        &["template", "archive", "tpl-1", "--yes"],
+    );
+    assert_eq!(denied.status.code(), Some(8), "{}", text(&denied.stderr));
+    assert!(text(&denied.stderr).contains("--templates-retire"));
+
+    // 4. Delete checks /v1/capabilities: refuses cleanly on a server without the
+    //    templates.retire release, and calls DELETE /v1/templates/{id} (no body, no
+    //    idempotency key) when present; a 403 names the templates:write opt-in.
+    let tmp3 = tempfile::tempdir().unwrap();
+    let no_delete_server = Server::new(|_, request| {
+        assert!(request.is("GET", "/v1/capabilities"));
+        reply(200, json!({"features": ["templates.write"]}))
+    });
+    save_login(tmp3.path(), &no_delete_server.url, &sdk_key('D'));
+    let unsupported = wssp(tmp3.path(), &["template", "delete", "tpl-1", "--yes"]);
+    assert!(!unsupported.status.success());
+    assert!(text(&unsupported.stderr).contains("templates.retire"));
+
+    let tmp4 = tempfile::tempdir().unwrap();
+    let delete_server = Server::new(|_, request| {
+        if request.is("GET", "/v1/capabilities") {
+            return reply(200, json!({"features": ["templates.retire"]}));
+        }
+        if request.is("GET", "/v1/templates") {
+            return reply(
+                200,
+                json!({"items": [{"id": "tpl-arch-1", "slug": "old-tpl", "label": "Old", "archivedAt": "2026-12-01T00:00:00Z"}], "nextCursor": null}),
+            );
+        }
+        assert!(request.is("DELETE", "/v1/templates/tpl-arch-1"));
+        assert!(request.header("idempotency-key").is_none());
+        reply(200, json!({"id": "tpl-arch-1", "deleted": true}))
+    });
+    save_login(tmp4.path(), &delete_server.url, &sdk_key('D'));
+    let deleted = wssp(
+        tmp4.path(),
+        &["template", "delete", "old-tpl", "--yes", "--json"],
+    );
+    assert!(deleted.status.success(), "{}", text(&deleted.stderr));
+    let body: Value = serde_json::from_slice(&deleted.stdout).unwrap();
+    assert_eq!(body["id"], "tpl-arch-1");
+
+    let tmp5 = tempfile::tempdir().unwrap();
+    let delete_denied = Server::new(|_, request| {
+        if request.is("GET", "/v1/capabilities") {
+            return reply(200, json!({"features": ["templates.retire"]}));
+        }
+        if request.is("GET", "/v1/templates") {
+            return reply(200, json!({"items": [], "nextCursor": null}));
+        }
+        api_error(403, "FORBIDDEN", "Insufficient scope.", None)
+    });
+    save_login(tmp5.path(), &delete_denied.url, &sdk_key('D'));
+    let denied = wssp(tmp5.path(), &["template", "delete", "tpl-1", "--yes"]);
+    assert_eq!(denied.status.code(), Some(8), "{}", text(&denied.stderr));
+    assert!(text(&denied.stderr).contains("--templates'"));
+}
+
+#[test]
+fn credentials_cli_definitions_list_get_add_archive_and_local_validation() {
+    // Invalid definition fails locally with exit 2 BEFORE any network call or login check.
+    let tmp = tempfile::tempdir().unwrap();
+    let bad_file = tmp.path().join("bad.json");
+    fs::write(&bad_file, r#"{"schemaVersion": 99, "id": "bad"}"#).unwrap();
+    let bad = wssp(
+        tmp.path(),
+        &[
+            "credentials",
+            "definitions",
+            "add",
+            bad_file.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(bad.status.code(), Some(2), "{}", text(&bad.stderr));
+    assert!(text(&bad.stderr).contains("definition.schema_version_unsupported"));
+
+    // Valid definition passes local login-definition validation and uploads to POST /v1/credential-definitions.
+    let valid_def = serde_json::json!({
+        "schemaVersion": 1,
+        "id": "demo-tool",
+        "displayName": "Demo Tool",
+        "login": { "command": "demo login", "method": "device-code" },
+        "credentials": {
+            "env": [{ "name": "DEMO_TOKEN", "required": true }]
+        }
+    });
+    let good_file = tmp.path().join("good.json");
+    fs::write(
+        &good_file,
+        serde_json::to_string_pretty(&valid_def).unwrap(),
+    )
+    .unwrap();
+
+    let server = Server::new(|_, request| {
+        let path = request.target.split('?').next().unwrap_or("");
+        match (request.method.as_str(), path) {
+            ("POST", "/v1/credential-definitions") => {
+                assert!(
+                    request.json()["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("demo-tool")
+                );
+                reply(
+                    201,
+                    json!({
+                        "id": "def-1",
+                        "slug": "demo-tool",
+                        "version": 1,
+                        "digest": "sha256:abc",
+                        "displayName": "Demo Tool",
+                        "archivedAt": null,
+                        "createdAt": "2026-12-09T00:00:00Z",
+                        "warnings": []
+                    }),
+                )
+            }
+            ("GET", "/v1/credential-definitions") => reply(
+                200,
+                json!({
+                    "items": [{
+                        "id": "def-1",
+                        "slug": "demo-tool",
+                        "version": 1,
+                        "digest": "sha256:abc",
+                        "displayName": "Demo Tool",
+                        "archivedAt": null,
+                        "createdAt": "2026-12-09T00:00:00Z"
+                    }],
+                    "nextCursor": null
+                }),
+            ),
+            ("GET", "/v1/credential-definitions/def-1") => reply(
+                200,
+                json!({
+                    "id": "def-1",
+                    "slug": "demo-tool",
+                    "version": 1,
+                    "digest": "sha256:abc",
+                    "displayName": "Demo Tool",
+                    "archivedAt": null,
+                    "createdAt": "2026-12-09T00:00:00Z",
+                    "document": {"schemaVersion": 1, "id": "demo-tool"},
+                    "warnings": []
+                }),
+            ),
+            ("DELETE", "/v1/credential-definitions/def-1") => reply(
+                200,
+                json!({
+                    "id": "def-1",
+                    "slug": "demo-tool",
+                    "version": 1,
+                    "digest": "sha256:abc",
+                    "displayName": "Demo Tool",
+                    "archivedAt": "2026-12-09T01:00:00Z",
+                    "createdAt": "2026-12-09T00:00:00Z"
+                }),
+            ),
+            ("GET", "/v1/credentials") => reply(
+                200,
+                json!({
+                    "items": [{
+                        "id": "cred-1",
+                        "name": "My Demo Login",
+                        "definition": {"id": "def-1", "slug": "demo-tool", "version": 1, "displayName": "Demo Tool"},
+                        "definitionDigest": "sha256:abc",
+                        "mode": "EXCLUSIVE",
+                        "delivery": "GUEST",
+                        "copyBack": true,
+                        "checkpointIntervalMin": 15,
+                        "foreignAllowed": false,
+                        "createdAt": "2026-12-09T00:00:00Z",
+                        "updatedAt": "2026-12-09T00:00:00Z"
+                    }],
+                    "nextCursor": null
+                }),
+            ),
+            ("GET", "/v1/credentials/cred-1") => reply(
+                200,
+                json!({
+                    "id": "cred-1",
+                    "name": "My Demo Login",
+                    "definition": {"id": "def-1", "slug": "demo-tool", "version": 1, "displayName": "Demo Tool"},
+                    "definitionDigest": "sha256:abc",
+                    "mode": "EXCLUSIVE",
+                    "delivery": "GUEST",
+                    "copyBack": true,
+                    "checkpointIntervalMin": 15,
+                    "foreignAllowed": false,
+                    "createdAt": "2026-12-09T00:00:00Z",
+                    "updatedAt": "2026-12-09T00:00:00Z"
+                }),
+            ),
+            other => panic!("unexpected request: {other:?}"),
+        }
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('C'));
+
+    let added = wssp(
+        tmp.path(),
+        &[
+            "credentials",
+            "definitions",
+            "add",
+            good_file.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(added.status.success(), "{}", text(&added.stderr));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&added.stdout).unwrap()["id"],
+        "def-1"
+    );
+
+    let def_list = wssp(tmp.path(), &["credentials", "definitions", "list"]);
+    assert!(def_list.status.success(), "{}", text(&def_list.stderr));
+    assert!(text(&def_list.stdout).contains("demo-tool"));
+
+    let def_get = wssp(tmp.path(), &["credentials", "definitions", "get", "def-1"]);
+    assert!(def_get.status.success(), "{}", text(&def_get.stderr));
+    assert!(text(&def_get.stdout).contains("displayName: Demo Tool"));
+
+    let def_arch = wssp(
+        tmp.path(),
+        &["credentials", "definitions", "archive", "def-1", "--json"],
+    );
+    assert!(def_arch.status.success(), "{}", text(&def_arch.stderr));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&def_arch.stdout).unwrap()["archivedAt"],
+        "2026-12-09T01:00:00Z"
+    );
+
+    let cred_list = wssp(tmp.path(), &["credentials", "list"]);
+    assert!(cred_list.status.success(), "{}", text(&cred_list.stderr));
+    assert!(text(&cred_list.stdout).contains("My Demo Login"));
+
+    let cred_get = wssp(tmp.path(), &["credentials", "get", "My Demo Login"]);
+    assert!(cred_get.status.success(), "{}", text(&cred_get.stderr));
+    assert!(text(&cred_get.stdout).contains("id: cred-1"));
+}
+
+#[test]
+fn sandbox_create_with_credential_and_attach_free() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, request| {
+        if let Some(res) = mutation_resolution(request) {
+            return res;
+        }
+        let path = request.target.split('?').next().unwrap_or("");
+        match (request.method.as_str(), path) {
+            ("GET", "/v1/credentials") => reply(
+                200,
+                json!({"items": [{"id": "cred-1", "name": "claude-main"}], "nextCursor": null}),
+            ),
+            ("POST", "/v1/sandboxes") => {
+                assert_eq!(
+                    request.json()["credentials"],
+                    json!([{"credentialId": "cred-1"}])
+                );
+                assert!(request.header("idempotency-key").is_some());
+                reply(
+                    202,
+                    json!({"operationId": "op-c", "state": "QUEUED", "location": "/v1/operations/op-c"}),
+                )
+            }
+            ("GET", "/v1/operations/op-c") => reply(
+                200,
+                json!({"id": "op-c", "sandboxId": "sbx-1", "state": "QUEUED"}),
+            ),
+            ("POST", "/v1/sandboxes/sbx-1/credentials") => {
+                assert_eq!(
+                    request.json(),
+                    json!({"credentialId": "cred-1", "accountId": "acct-1"})
+                );
+                assert!(request.header("idempotency-key").is_some());
+                reply(
+                    202,
+                    json!({"operationId": "op-att", "state": "QUEUED", "location": "/v1/operations/op-att"}),
+                )
+            }
+            ("DELETE", "/v1/sandboxes/sbx-1/credentials/cred-1") => {
+                assert_eq!(request.json(), json!({"credentialCapture": "skip"}));
+                assert!(request.header("idempotency-key").is_some());
+                reply(
+                    202,
+                    json!({"operationId": "op-free", "state": "QUEUED", "location": "/v1/operations/op-free"}),
+                )
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('U'));
+
+    let created = wssp(
+        tmp.path(),
+        &[
+            "sandbox",
+            "create",
+            "--template",
+            "revision/rev-1",
+            "--host",
+            "Local",
+            "--credential",
+            "claude-main",
+            "--json",
+        ],
+    );
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&created.stdout).unwrap()["id"],
+        "sbx-1"
+    );
+
+    let attached = wssp(
+        tmp.path(),
+        &[
+            "sandbox",
+            "credentials",
+            "attach",
+            "sbx-1",
+            "claude-main",
+            "--account",
+            "acct-1",
+            "--json",
+        ],
+    );
+    assert!(attached.status.success(), "{}", text(&attached.stderr));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&attached.stdout).unwrap()["operationId"],
+        "op-att"
+    );
+
+    let freed = wssp(
+        tmp.path(),
+        &[
+            "sandbox",
+            "credentials",
+            "free",
+            "sbx-1",
+            "claude-main",
+            "--skip-capture",
+            "--json",
+        ],
+    );
+    assert!(freed.status.success(), "{}", text(&freed.stderr));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&freed.stdout).unwrap()["operationId"],
+        "op-free"
+    );
+
+    for verb in ["attach", "free"] {
+        let mut args = vec![
+            "sandbox",
+            "credentials",
+            verb,
+            "sbx-1",
+            "--credential",
+            "claude-main",
+        ];
+        if verb == "attach" {
+            args.extend(["--account", "acct-1"]);
+        } else {
+            args.push("--skip-capture");
+        }
+        let flagged = wssp(tmp.path(), &args);
+        assert!(flagged.status.success(), "{}", text(&flagged.stderr));
+
+        let both = wssp(
+            tmp.path(),
+            &[
+                "sandbox",
+                "credentials",
+                verb,
+                "sbx-1",
+                "claude-main",
+                "--credential",
+                "claude-main",
+            ],
+        );
+        assert_eq!(both.status.code(), Some(2));
+        let missing = wssp(tmp.path(), &["sandbox", "credentials", verb, "sbx-1"]);
+        assert_eq!(missing.status.code(), Some(2));
+    }
+
+    // A key with credentials:use ONLY (403 on GET /v1/credentials) resolves names
+    // through GET /v1/key's live allowlist before falling back to a literal id.
+    let tmp_use_only = tempfile::tempdir().unwrap();
+    let use_only_server = Server::new(|_, request| {
+        let path = request.target.split('?').next().unwrap_or("");
+        match (request.method.as_str(), path) {
+            ("GET", "/v1/credentials") => {
+                api_error(403, "FORBIDDEN", "missing credentials:read", None)
+            }
+            ("GET", "/v1/key") => {
+                let mut info = key_info();
+                info["scopes"] = json!(["sandboxes:manage", "credentials:use"]);
+                info["credentialMode"] = json!("selected");
+                info["credentials"] = json!([{ "id": "cred-codex", "name": "codex" }]);
+                reply(200, info)
+            }
+            ("POST", "/v1/sandboxes/sbx-1/credentials") => {
+                let id = request.json()["credentialId"].as_str().unwrap().to_owned();
+                assert!(id == "cred-codex" || id == "cred-literal", "got {id}");
+                reply(
+                    202,
+                    json!({"operationId": "op-lit", "state": "QUEUED", "location": "/v1/operations/op-lit"}),
+                )
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    });
+    save_login(tmp_use_only.path(), &use_only_server.url, &sdk_key('U'));
+    let by_name = wssp(
+        tmp_use_only.path(),
+        &[
+            "sandbox",
+            "credentials",
+            "attach",
+            "sbx-1",
+            "codex",
+            "--json",
+        ],
+    );
+    assert!(by_name.status.success(), "{}", text(&by_name.stderr));
+    let lit = wssp(
+        tmp_use_only.path(),
+        &[
+            "sandbox",
+            "credentials",
+            "attach",
+            "sbx-1",
+            "cred-literal",
+            "--json",
+        ],
+    );
+    assert!(lit.status.success(), "{}", text(&lit.stderr));
+
+    // Missing credentials:use emits valid `--credentials use:<login>` recovery hint.
+    let tmp_denied = tempfile::tempdir().unwrap();
+    let denied_server = Server::new(|_, request| {
+        let path = request.target.split('?').next().unwrap_or("");
+        match (request.method.as_str(), path) {
+            ("GET", "/v1/credentials") => {
+                api_error(403, "FORBIDDEN", "missing credentials:read", None)
+            }
+            ("GET", "/v1/key") => reply(200, key_info()),
+            ("POST", "/v1/sandboxes/sbx-1/credentials") => {
+                api_error(403, "FORBIDDEN", "missing credentials:use", None)
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    });
+    save_login(tmp_denied.path(), &denied_server.url, &sdk_key('N'));
+    let denied = wssp(
+        tmp_denied.path(),
+        &["sandbox", "credentials", "attach", "sbx-1", "cred-1"],
+    );
+    assert_eq!(denied.status.code(), Some(8), "{}", text(&denied.stderr));
+    assert!(text(&denied.stderr).contains("--credentials use:<login>"));
+    assert!(text(&denied.stderr).contains("--credentials use:all"));
+
+    // Legacy /v1/key response for an ALLOWLIST SDK key without credentialMode must NOT print "use (all)".
+    let tmp_legacy = tempfile::tempdir().unwrap();
+    let legacy_server = Server::new(|_, request| {
+        assert!(request.is("GET", "/v1/key"));
+        let mut info = key_info();
+        info["origin"] = json!("dashboard");
+        info["resourceMode"] = json!("allowlist");
+        info["scopes"] = json!(["sandboxes:manage", "credentials:use"]);
+        reply(200, info)
+    });
+    let mut cmd = command(tmp_legacy.path(), &["whoami"]);
+    cmd.env("WSSP_SERVER", &legacy_server.url)
+        .env("WSSP_API_KEY", sdk_key('L'));
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("key credentials: use (allowlist unavailable)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("use (all)"), "{stdout}");
+}
+
+#[test]
+fn unresolved_credential_name_reports_discovery_hint() {
+    for key_fails in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(move |_, request| {
+            if let Some(res) = mutation_resolution(request) {
+                return res;
+            }
+            let path = request.target.split('?').next().unwrap_or("");
+            match (request.method.as_str(), path) {
+                ("GET", "/v1/credentials") => {
+                    api_error(403, "FORBIDDEN", "missing credentials:read", None)
+                }
+                ("GET", "/v1/key") if key_fails => {
+                    api_error(500, "INTERNAL", "key lookup failed", None)
+                }
+                ("GET", "/v1/key") => {
+                    let mut info = key_info();
+                    info["scopes"] = json!(["sandboxes:manage", "credentials:use"]);
+                    info["credentialMode"] = json!("allOwned");
+                    info["credentials"] = json!([]);
+                    reply(200, info)
+                }
+                ("POST", "/v1/sandboxes")
+                | ("POST", "/v1/sandboxes/sbx-1/credentials")
+                | ("DELETE", "/v1/sandboxes/sbx-1/credentials/example-login") => {
+                    let code = if key_fails {
+                        "NOT_FOUND"
+                    } else {
+                        "credential.not_found"
+                    };
+                    api_error(404, code, "not found", None)
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('U'));
+        for args in [
+            vec![
+                "sandbox",
+                "create",
+                "--template",
+                "revision/rev-1",
+                "--host",
+                "Local",
+                "--credential",
+                "example-login",
+            ],
+            vec!["sandbox", "credentials", "attach", "sbx-1", "example-login"],
+            vec!["sandbox", "credentials", "free", "sbx-1", "example-login"],
+        ] {
+            let out = wssp(tmp.path(), &args);
+            assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+            let stderr = text(&out.stderr);
+            assert!(stderr.contains("credentials:read"), "{stderr}");
+            assert!(
+                stderr.contains("--credentials read,use:<login>"),
+                "{stderr}"
+            );
+            assert!(stderr.contains("wssp credentials list"), "{stderr}");
         }
     }
 }

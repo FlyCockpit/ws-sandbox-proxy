@@ -340,7 +340,11 @@ it.each(["ALL_OWNED", "ALLOWLIST"] as const)(
       // Adversarial persisted grant: even a direct foreign-host allowlist row
       // cannot bypass DB ownership. Normal minting refuses this selection.
       for (const id of [k.p.keyId, k.m.keyId]) {
-        await db.inspect.sdkKey.update({ where: { id }, data: { resourceMode: "ALLOWLIST" } });
+        await db.inspect.sdkKey.update({
+          where: { id },
+          // An ALLOWLIST key's logins are an allowlist too (sdk_key_credential_mode).
+          data: { resourceMode: "ALLOWLIST", credentialMode: "SELECTED" },
+        });
         await db.inspect.sdkKeyHostAllowlist.createMany({
           data: [
             { sdkKeyId: id, sandboxHostId: a.host.id },

@@ -15,12 +15,13 @@ export const MCP_CIMD_REGISTRATION_POLICY = {
 } as const;
 
 /**
- * `sandboxes:connect` (CLI shells) is never an MCP scope: agent tokens and
- * OAuth grants cannot hold it, and no tool exposes a shell.
+ * `sandboxes:connect` (CLI shells) and `templates:retire` (native `/v1`
+ * template retirement; MCP uses `templates:write` + `setup:write`) are never
+ * MCP scopes: agent tokens and OAuth grants cannot hold them.
  */
-type McpSdkScope = Exclude<(typeof SDK_SCOPES)[number], "sandboxes:connect">;
+type McpSdkScope = Exclude<(typeof SDK_SCOPES)[number], "sandboxes:connect" | "templates:retire">;
 const MCP_SDK_SCOPES: readonly McpSdkScope[] = SDK_SCOPES.filter(
-  (scope): scope is McpSdkScope => scope !== "sandboxes:connect",
+  (scope): scope is McpSdkScope => scope !== "sandboxes:connect" && scope !== "templates:retire",
 );
 
 export const MCP_SCOPES = [...MCP_SDK_SCOPES, "offline_access"] as const;

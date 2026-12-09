@@ -23,6 +23,8 @@ export const userLoginsRouter = {
         scopes: minted.scopes,
         poolMode: minted.poolMode,
         poolIds: minted.poolIds,
+        credentialMode: minted.credentialMode,
+        credentialIds: minted.credentialIds,
         ownSandboxesOnly: minted.ownSandboxesOnly,
         expiresAt: minted.expiresAt,
         expiresInDays: minted.expiresInDays,

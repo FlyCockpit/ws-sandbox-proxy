@@ -39,6 +39,14 @@ pub struct Args {
     #[arg(long, requires = "access")]
     pub templates: bool,
 
+    /// Request archiving templates and retiring revisions (requires --access write).
+    #[arg(long, requires = "access")]
+    pub templates_retire: bool,
+
+    /// Request tool sign-in scopes: `read`, `write`, `use:<login>[,<login>…]`, or `use:all` (repeatable; requires --access write).
+    #[arg(long, value_name = "SPEC", requires = "access")]
+    pub credentials: Vec<String>,
+
     /// Request up to 50 distinct pool IDs or slugs, separated by commas.
     #[arg(long, value_delimiter = ',', value_name = "REF", value_parser = parse_pool)]
     pub pools: Vec<String>,
@@ -75,6 +83,160 @@ impl Access {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CredentialRequest {
+    read: bool,
+    write: bool,
+    use_mode: Option<CredentialUseRequest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CredentialUseRequest {
+    All,
+    Selected(Vec<String>),
+}
+
+fn is_valid_credential_ref(value: &str) -> bool {
+    let utf16_len = value.encode_utf16().count();
+    utf16_len > 0
+        && utf16_len <= 191
+        && value.trim() == value
+        && !value.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn encode_credential_ref(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn parse_credential_specs(specs: &[String]) -> Result<CredentialRequest> {
+    let mut req = CredentialRequest::default();
+    for spec in specs {
+        if spec.is_empty() {
+            return Err(anyhow::anyhow!(
+                "--credentials cannot be empty; use `read`, `write`, `use:<login>[,<login>…]`, or `use:all`"
+            ))
+            .context(CodedError::new(ExitCode::Usage));
+        }
+        let parts: Vec<&str> = spec.split(',').collect();
+        let mut idx = 0;
+        while idx < parts.len() {
+            let part = parts[idx];
+            match part {
+                "read" => {
+                    if req.read {
+                        return Err(anyhow::anyhow!(
+                            "--credentials permissions must be distinct"
+                        ))
+                        .context(CodedError::new(ExitCode::Usage));
+                    }
+                    req.read = true;
+                    idx += 1;
+                }
+                "write" => {
+                    if req.write {
+                        return Err(anyhow::anyhow!(
+                            "--credentials permissions must be distinct"
+                        ))
+                        .context(CodedError::new(ExitCode::Usage));
+                    }
+                    req.write = true;
+                    idx += 1;
+                }
+                "use" => {
+                    return Err(anyhow::anyhow!(
+                        "--credentials use requires login names or `all` (e.g. `--credentials use:<login>` or `--credentials use:all`)"
+                    ))
+                    .context(CodedError::new(ExitCode::Usage));
+                }
+                other if other.starts_with("use:") => {
+                    let first = &other["use:".len()..];
+                    let mut refs: Vec<&str> = Vec::with_capacity(parts.len() - idx);
+                    refs.push(first);
+                    refs.extend_from_slice(&parts[idx + 1..]);
+                    if refs.len() == 1 && refs[0] == "all" {
+                        match &req.use_mode {
+                            Some(CredentialUseRequest::All) => {
+                                return Err(anyhow::anyhow!(
+                                    "--credentials use:all may be given only once"
+                                ))
+                                .context(CodedError::new(ExitCode::Usage));
+                            }
+                            Some(CredentialUseRequest::Selected(_)) => {
+                                return Err(anyhow::anyhow!(
+                                    "cannot combine `--credentials use:all` with specific logins"
+                                ))
+                                .context(CodedError::new(ExitCode::Usage));
+                            }
+                            None => req.use_mode = Some(CredentialUseRequest::All),
+                        }
+                    } else {
+                        if matches!(req.use_mode, Some(CredentialUseRequest::All)) {
+                            return Err(anyhow::anyhow!(
+                                "cannot combine `--credentials use:all` with specific logins"
+                            ))
+                            .context(CodedError::new(ExitCode::Usage));
+                        }
+                        let selected = match &mut req.use_mode {
+                            Some(CredentialUseRequest::Selected(existing)) => existing,
+                            None => {
+                                req.use_mode = Some(CredentialUseRequest::Selected(Vec::new()));
+                                match &mut req.use_mode {
+                                    Some(CredentialUseRequest::Selected(v)) => v,
+                                    _ => unreachable!(),
+                                }
+                            }
+                            Some(CredentialUseRequest::All) => unreachable!(),
+                        };
+                        for login_ref in refs {
+                            if login_ref == "all" {
+                                return Err(anyhow::anyhow!(
+                                    "cannot combine `use:all` with specific logins"
+                                ))
+                                .context(CodedError::new(ExitCode::Usage));
+                            }
+                            if !is_valid_credential_ref(login_ref) {
+                                return Err(anyhow::anyhow!(
+                                    "invalid login ref `{login_ref}` in `--credentials use:`"
+                                ))
+                                .context(CodedError::new(ExitCode::Usage));
+                            }
+                            if selected.iter().any(|existing| existing == login_ref) {
+                                return Err(anyhow::anyhow!(
+                                    "duplicate login `{login_ref}` in `--credentials use:`"
+                                ))
+                                .context(CodedError::new(ExitCode::Usage));
+                            }
+                            selected.push(login_ref.to_owned());
+                        }
+                        if selected.len() > 50 {
+                            return Err(anyhow::anyhow!(
+                                "--credentials use: accepts at most 50 distinct logins"
+                            ))
+                            .context(CodedError::new(ExitCode::Usage));
+                        }
+                    }
+                    break;
+                }
+                other => {
+                    return Err(anyhow::anyhow!(
+                        "invalid --credentials value `{other}`; expected `read`, `write`, `use:<login>[,<login>…]`, or `use:all`"
+                    ))
+                    .context(CodedError::new(ExitCode::Usage));
+                }
+            }
+        }
+    }
+    Ok(req)
+}
+
 fn parse_expiry(value: &str) -> Result<u32, String> {
     match value {
         "1" => Ok(1),
@@ -105,6 +267,17 @@ impl Args {
             return Err(anyhow::anyhow!("--templates requires --access write"))
                 .context(CodedError::new(ExitCode::Usage));
         }
+        if self.templates_retire && self.access != Some(Access::Write) {
+            return Err(anyhow::anyhow!(
+                "--templates-retire requires --access write"
+            ))
+            .context(CodedError::new(ExitCode::Usage));
+        }
+        if !self.credentials.is_empty() && self.access != Some(Access::Write) {
+            return Err(anyhow::anyhow!("--credentials requires --access write"))
+                .context(CodedError::new(ExitCode::Usage));
+        }
+        parse_credential_specs(&self.credentials)?;
         let distinct: std::collections::HashSet<_> = self.pools.iter().collect();
         if self.pools.len() > 50 || distinct.len() != self.pools.len() {
             return Err(anyhow::anyhow!(
@@ -119,6 +292,10 @@ impl Args {
         Ok(())
     }
 
+    fn credential_request(&self) -> CredentialRequest {
+        parse_credential_specs(&self.credentials).unwrap_or_default()
+    }
+
     fn scope(&self) -> String {
         let mut tokens = vec![USER_LOGIN_SCOPE.to_owned()];
         if let Some(access) = self.access {
@@ -126,6 +303,32 @@ impl Args {
         }
         if self.templates {
             tokens.push("templates".into());
+        }
+        if self.templates_retire {
+            tokens.push("templates-retire".into());
+        }
+        let creds = self.credential_request();
+        let mut rw = Vec::new();
+        if creds.read {
+            rw.push("read");
+        }
+        if creds.write {
+            rw.push("write");
+        }
+        if !rw.is_empty() {
+            tokens.push(format!("credentials:{}", rw.join(",")));
+        }
+        match &creds.use_mode {
+            Some(CredentialUseRequest::All) => tokens.push("credentials-use-all".into()),
+            Some(CredentialUseRequest::Selected(refs)) if !refs.is_empty() => {
+                let encoded = refs
+                    .iter()
+                    .map(|r| encode_credential_ref(r))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                tokens.push(format!("credentials-use:{encoded}"));
+            }
+            _ => {}
         }
         if !self.pools.is_empty() {
             tokens.push(format!("pools:{}", self.pools.join(",")));
@@ -149,6 +352,27 @@ impl Args {
         }
         if self.templates {
             parts.push("template authoring".into());
+        }
+        if self.templates_retire {
+            parts.push("template retirement".into());
+        }
+        let creds = self.credential_request();
+        let mut cred_parts = Vec::new();
+        if creds.read {
+            cred_parts.push("read".to_owned());
+        }
+        if creds.write {
+            cred_parts.push("write".to_owned());
+        }
+        match &creds.use_mode {
+            Some(CredentialUseRequest::All) => cred_parts.push("use (all)".to_owned()),
+            Some(CredentialUseRequest::Selected(refs)) if !refs.is_empty() => {
+                cred_parts.push(format!("use ({})", refs.join(", ")));
+            }
+            _ => {}
+        }
+        if !cred_parts.is_empty() {
+            parts.push(format!("credentials {}", cred_parts.join(", ")));
         }
         if !self.pools.is_empty() {
             parts.push(format!("pools {}", self.pools.join(", ")));
@@ -180,6 +404,10 @@ struct Exchanged {
     scopes: Vec<String>,
     pool_mode: String,
     pool_ids: Vec<String>,
+    #[serde(default)]
+    credential_mode: Option<String>,
+    #[serde(default)]
+    credential_ids: Vec<String>,
     own_sandboxes_only: bool,
     expires_at: Option<String>,
     max_live_sandboxes: Option<u32>,
@@ -219,16 +447,68 @@ pub struct Granted<'a> {
     pub access: &'static str,
     pub scopes: &'a [String],
     pub templates: bool,
+    pub templates_retire: bool,
+    pub credentials: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_use: Option<CredentialUseSummary>,
     pub pool_mode: &'a str,
     pub pool_ids: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_mode: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    pub credential_ids: &'a [String],
     pub own_sandboxes_only: bool,
     pub max_live_sandboxes: Option<u32>,
     pub expires_at: Option<&'a str>,
     pub created_at: &'a str,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum CredentialUseSummary {
+    All(&'static str),
+    AllowlistUnavailable(&'static str),
+    Selected(Vec<String>),
+}
+
+impl CredentialUseSummary {
+    pub fn of(
+        scopes: &[String],
+        resource_mode: Option<&str>,
+        credential_mode: Option<&str>,
+        credential_ids: &[String],
+        live_names: Option<&[String]>,
+    ) -> Option<Self> {
+        if !scopes.iter().any(|s| s == "credentials:use") {
+            return None;
+        }
+        if credential_mode.is_some_and(|m| m.eq_ignore_ascii_case("selected")) {
+            let list = match live_names {
+                Some(names) => names.to_vec(),
+                None => credential_ids.to_vec(),
+            };
+            Some(Self::Selected(list))
+        } else if credential_mode.is_some_and(|m| {
+            m.eq_ignore_ascii_case("allOwned") || m.eq_ignore_ascii_case("ALL_OWNED")
+        }) {
+            Some(Self::All("all"))
+        } else if resource_mode.is_some_and(|m| m.eq_ignore_ascii_case("allowlist")) {
+            Some(Self::AllowlistUnavailable("allowlist"))
+        } else {
+            Some(Self::All("all"))
+        }
+    }
+}
+
 impl<'a> Granted<'a> {
     pub fn of(login: &'a UserLogin) -> Self {
+        let credential_use = CredentialUseSummary::of(
+            &login.scopes,
+            Some("allOwned"),
+            login.credential_mode.as_deref(),
+            &login.credential_ids,
+            None,
+        );
         Self {
             server: &login.origin,
             key_id: &login.key_id,
@@ -237,8 +517,13 @@ impl<'a> Granted<'a> {
             access: login.access(),
             scopes: &login.scopes,
             templates: can_author_templates(&login.scopes),
+            templates_retire: can_retire_templates(&login.scopes),
+            credentials: credential_permissions(&login.scopes),
+            credential_use,
             pool_mode: &login.pool_mode,
             pool_ids: &login.pool_ids,
+            credential_mode: login.credential_mode.as_deref(),
+            credential_ids: &login.credential_ids,
             own_sandboxes_only: login.own_sandboxes_only,
             max_live_sandboxes: login.max_live_sandboxes,
             expires_at: login.expires_at.as_deref(),
@@ -247,13 +532,30 @@ impl<'a> Granted<'a> {
     }
 
     /// Human lines. `pool_slugs`: the selected pools' slugs from `GET /v1/key`
-    /// when that answered; otherwise the saved pool ids are shown.
-    pub fn print(&self, pool_slugs: Option<&[String]>) -> Result<()> {
+    /// when that answered; `credential_names`: the selected logins' names from
+    /// `GET /v1/key` when that answered.
+    pub fn print(
+        &self,
+        pool_slugs: Option<&[String]>,
+        credential_names: Option<&[String]>,
+    ) -> Result<()> {
         output::line(format!("server: {}", self.server))?;
         output::line(format!("user: {}", self.user_email))?;
         output::line(format!("login: {} ({})", self.name, self.key_id))?;
         output::line(format!("access: {}", self.access))?;
         output::line(format!("template authoring: {}", self.templates))?;
+        output::line(format!("template retire: {}", self.templates_retire))?;
+        let cred_use = CredentialUseSummary::of(
+            self.scopes,
+            Some("allOwned"),
+            self.credential_mode,
+            self.credential_ids,
+            credential_names,
+        );
+        output::line(format!(
+            "credentials: {}",
+            format_credential_permissions(&self.credentials, cred_use.as_ref())
+        ))?;
         let pools = pools_line(self.pool_mode, self.pool_ids, pool_slugs);
         output::line(format!("pools: {pools}"))?;
         output::line(format!(
@@ -280,6 +582,59 @@ pub fn can_author_templates(scopes: &[String]) -> bool {
         .all(|required| scopes.iter().any(|scope| scope == required))
 }
 
+/// Template retirement (archive templates, retire revisions, delete archived).
+pub fn can_retire_templates(scopes: &[String]) -> bool {
+    scopes.iter().any(|scope| scope == "templates:retire")
+}
+
+/// Opted-in tool sign-in permissions granted to this key, in canonical order.
+pub fn credential_permissions(scopes: &[String]) -> Vec<&'static str> {
+    [
+        ("credentials:read", "read"),
+        ("credentials:write", "write"),
+        ("credentials:use", "use"),
+    ]
+    .into_iter()
+    .filter_map(|(scope, label)| scopes.iter().any(|s| s == scope).then_some(label))
+    .collect()
+}
+
+pub fn format_credential_permissions(
+    perms: &[&str],
+    credential_use: Option<&CredentialUseSummary>,
+) -> String {
+    if perms.is_empty() {
+        return "none".to_owned();
+    }
+    perms
+        .iter()
+        .map(|perm| {
+            if *perm != "use" {
+                return (*perm).to_owned();
+            }
+            match credential_use {
+                Some(CredentialUseSummary::All(_)) => "use (all)".to_owned(),
+                Some(CredentialUseSummary::AllowlistUnavailable(_)) => {
+                    "use (allowlist unavailable)".to_owned()
+                }
+                Some(CredentialUseSummary::Selected(items)) if items.is_empty() => {
+                    "use (none)".to_owned()
+                }
+                Some(CredentialUseSummary::Selected(items)) => {
+                    let list = items
+                        .iter()
+                        .map(|item| output::remote_message(item))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("use ({list})")
+                }
+                None => "use".to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// `GET /v1/key` (packages/sandbox-contracts/src/keys.ts `keyInfoSchema`).
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -291,6 +646,10 @@ pub struct KeyInfo {
     pub resource_mode: String,
     pub pool_mode: String,
     pub pools: Vec<KeyPool>,
+    #[serde(default)]
+    pub credential_mode: Option<String>,
+    #[serde(default)]
+    pub credentials: Vec<KeyCredential>,
     pub own_sandboxes_only: bool,
     pub expires_at: Option<String>,
     pub max_live_sandboxes: Option<u32>,
@@ -302,6 +661,12 @@ pub struct KeyPool {
     pub id: String,
     pub slug: String,
     pub label: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KeyCredential {
+    pub id: String,
+    pub name: String,
 }
 
 /// The `pools:` value: slugs when known, the saved ids otherwise.
@@ -320,10 +685,14 @@ fn pools_line(pool_mode: &str, pool_ids: &[String], pool_slugs: Option<&[String]
 }
 
 /// One best-effort `GET /v1/key` with the login just saved (never the
-/// environment's credentials), for the pool slugs. Single attempt, short
-/// timeout; any failure falls back to the saved pool ids.
-fn lookup_pools(login: &UserLogin, ca_file: Option<PathBuf>) -> Option<Vec<KeyPool>> {
-    if !login.pool_mode.eq_ignore_ascii_case("selected") {
+/// environment's credentials), for selected pool slugs and login names.
+fn lookup_key(login: &UserLogin, ca_file: Option<PathBuf>) -> Option<KeyInfo> {
+    let selected_pools = login.pool_mode.eq_ignore_ascii_case("selected");
+    let selected_creds = login
+        .credential_mode
+        .as_deref()
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("selected"));
+    if !selected_pools && !selected_creds {
         return None;
     }
     let credential = crate::user_state::UserCredential {
@@ -333,7 +702,7 @@ fn lookup_pools(login: &UserLogin, ca_file: Option<PathBuf>) -> Option<Vec<KeyPo
         login: None,
         ca_file,
     };
-    let key: KeyInfo = crate::api::Client::new(&credential)
+    crate::api::Client::new(&credential)
         .and_then(|client| {
             client.request(
                 crate::api::Method::Get,
@@ -344,8 +713,7 @@ fn lookup_pools(login: &UserLogin, ca_file: Option<PathBuf>) -> Option<Vec<KeyPo
                 std::time::Duration::from_secs(10),
             )
         })
-        .ok()?;
-    Some(key.pools)
+        .ok()
 }
 
 pub fn run(args: &Args, role: HostRole) -> Result<()> {
@@ -452,6 +820,8 @@ pub fn run(args: &Args, role: HostRole) -> Result<()> {
         scopes: exchanged.scopes,
         pool_mode: exchanged.pool_mode,
         pool_ids: exchanged.pool_ids,
+        credential_mode: exchanged.credential_mode,
+        credential_ids: exchanged.credential_ids,
         own_sandboxes_only: exchanged.own_sandboxes_only,
         expires_at: exchanged.expires_at,
         max_live_sandboxes: exchanged.max_live_sandboxes,
@@ -483,18 +853,36 @@ pub fn run(args: &Args, role: HostRole) -> Result<()> {
             crate::user_state::SERVER_ENV
         ));
     }
-    let pools = if !args.json || !args.pools.is_empty() {
-        lookup_pools(&login, selected)
+    let cred_req = args.credential_request();
+    let key_info = if !args.json
+        || !args.pools.is_empty()
+        || matches!(cred_req.use_mode, Some(CredentialUseRequest::Selected(_)))
+    {
+        lookup_key(&login, selected)
     } else {
         None
     };
-    late.extend(grant_warnings(
-        args,
-        &login,
-        pools.as_deref(),
-        expires_in_days,
-    ));
-    let granted = Granted::of(&login);
+    let pools = key_info.as_ref().map(|k| k.pools.as_slice());
+    let creds = key_info.as_ref().map(|k| k.credentials.as_slice());
+    late.extend(grant_warnings(args, &login, pools, creds, expires_in_days));
+    let mut granted = Granted::of(&login);
+    let credential_names: Option<Vec<String>> = key_info
+        .as_ref()
+        .filter(|k| {
+            k.credential_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("selected"))
+        })
+        .map(|k| k.credentials.iter().map(|c| c.name.clone()).collect());
+    if credential_names.is_some() {
+        granted.credential_use = CredentialUseSummary::of(
+            &login.scopes,
+            Some("allOwned"),
+            login.credential_mode.as_deref(),
+            &login.credential_ids,
+            credential_names.as_deref(),
+        );
+    }
     if args.json {
         warnings.extend(late);
         output::json(&LoggedIn { granted, warnings })
@@ -503,8 +891,16 @@ pub fn run(args: &Args, role: HostRole) -> Result<()> {
             output::warning(warning)?;
         }
         output::line("logged in")?;
-        let slugs = pools.map(|pools| pools.into_iter().map(|pool| pool.slug).collect::<Vec<_>>());
-        granted.print(slugs.as_deref())
+        let slugs = key_info
+            .as_ref()
+            .filter(|k| k.pool_mode.eq_ignore_ascii_case("selected"))
+            .map(|k| {
+                k.pools
+                    .iter()
+                    .map(|pool| pool.slug.clone())
+                    .collect::<Vec<_>>()
+            });
+        granted.print(slugs.as_deref(), credential_names.as_deref())
     }
 }
 
@@ -512,6 +908,7 @@ fn grant_warnings(
     args: &Args,
     login: &UserLogin,
     pools: Option<&[KeyPool]>,
+    credentials: Option<&[KeyCredential]>,
     expires_in_days: Option<u32>,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
@@ -526,6 +923,69 @@ fn grant_warnings(
     }
     if args.templates && !can_author_templates(&login.scopes) {
         warnings.push("you asked for templates; the approval did not grant them".into());
+    }
+    if args.templates_retire && !can_retire_templates(&login.scopes) {
+        warnings.push("you asked for template retirement; the approval did not grant it".into());
+    }
+    let granted_creds = credential_permissions(&login.scopes);
+    let cred_req = args.credential_request();
+    if cred_req.read && !granted_creds.contains(&"read") {
+        warnings.push("you asked for credentials:read; the approval did not grant it".into());
+    }
+    if cred_req.write && !granted_creds.contains(&"write") {
+        warnings.push("you asked for credentials:write; the approval did not grant it".into());
+    }
+    match &cred_req.use_mode {
+        Some(CredentialUseRequest::All) => {
+            let selected_only = login
+                .credential_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("selected"));
+            if !granted_creds.contains(&"use") || selected_only {
+                warnings.push(
+                    "you asked for credentials:use (all logins); the approval did not grant all logins".into(),
+                );
+            }
+        }
+        Some(CredentialUseRequest::Selected(requested_refs)) => {
+            if !granted_creds.contains(&"use") {
+                warnings
+                    .push("you asked for credentials:use; the approval did not grant it".into());
+            } else if !login
+                .credential_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("selected"))
+            {
+                warnings.push(
+                    "the approver granted attaching all tool sign-ins; you asked for selected logins".into(),
+                );
+            } else if let Some(granted_list) = credentials {
+                let matches = requested_refs.iter().all(|requested| {
+                    granted_list
+                        .iter()
+                        .any(|c| &c.id == requested || &c.name == requested)
+                }) && granted_list.iter().all(|c| {
+                    requested_refs
+                        .iter()
+                        .any(|requested| &c.id == requested || &c.name == requested)
+                });
+                if !matches {
+                    warnings.push(
+                        "the approver granted different tool sign-ins than you requested".into(),
+                    );
+                }
+            } else if !requested_refs
+                .iter()
+                .all(|requested| login.credential_ids.contains(requested))
+                || requested_refs.len() != login.credential_ids.len()
+            {
+                warnings.push(
+                    "could not verify whether the granted tool sign-ins match the requested refs"
+                        .into(),
+                );
+            }
+        }
+        None => {}
     }
     if !args.pools.is_empty() {
         if !login.pool_mode.eq_ignore_ascii_case("selected") {
@@ -669,6 +1129,12 @@ mod tests {
             "test",
             "--access",
             "write",
+            "--templates",
+            "--templates-retire",
+            "--credentials",
+            "read",
+            "--credentials",
+            "use:codex,My Login",
             "--pools",
             "build,gpu",
             "--own-only",
@@ -680,12 +1146,56 @@ mod tests {
         assert!(all.validate().is_ok());
         assert_eq!(
             all.scope(),
-            "user-login access:write pools:build,gpu own-only limit:3 expires:90"
+            "user-login access:write templates templates-retire credentials:read credentials-use:codex,My%20Login pools:build,gpu own-only limit:3 expires:90"
         );
         assert_eq!(
             all.description(),
-            "write access, pools build, gpu, only sandboxes this login creates, at most 3 live sandboxes, expires after 90 days"
+            "write access, template authoring, template retirement, credentials read, use (codex, My Login), pools build, gpu, only sandboxes this login creates, at most 3 live sandboxes, expires after 90 days"
         );
+        let use_all = args(&["test", "--access", "write", "--credentials", "use:all"]);
+        assert!(use_all.validate().is_ok());
+        assert_eq!(
+            use_all.scope(),
+            "user-login access:write credentials-use-all"
+        );
+        // Unicode boundary matches TypeScript UTF-16 code units: 70 CJK chars (210 UTF-8 bytes) is valid, 192 is invalid.
+        let cjk70 = format!("use:{}", "漢".repeat(70));
+        assert!(
+            args(&["test", "--access", "write", "--credentials", &cjk70])
+                .validate()
+                .is_ok()
+        );
+        let cjk192 = format!("use:{}", "漢".repeat(192));
+        assert!(
+            args(&["test", "--access", "write", "--credentials", &cjk192])
+                .validate()
+                .is_err()
+        );
+        for bad in [
+            vec!["test", "--access", "write", "--credentials", "read,read"],
+            vec!["test", "--access", "write", "--credentials", "use"],
+            vec!["test", "--access", "write", "--credentials", "use:"],
+            vec![
+                "test",
+                "--access",
+                "write",
+                "--credentials",
+                "use:all,codex",
+            ],
+            vec![
+                "test",
+                "--access",
+                "write",
+                "--credentials",
+                "use:all",
+                "--credentials",
+                "use:codex",
+            ],
+            vec!["test", "--access", "read", "--templates-retire"],
+            vec!["test", "--access", "read", "--credentials", "read"],
+        ] {
+            assert!(args(&bad).validate().is_err(), "expected error for {bad:?}");
+        }
     }
 
     #[test]
@@ -723,17 +1233,20 @@ mod tests {
             "7",
         ]);
         let login: UserLogin = serde_json::from_value(serde_json::json!({"origin":"http://localhost/", "keyId":"id", "name":"name", "secret":"secret", "scopes":["sandboxes:read"], "poolMode":"ALL_USABLE", "poolIds":[], "ownSandboxesOnly":false, "maxLiveSandboxes":1, "expiresAt":null, "userEmail":"a", "createdAt":""})).unwrap();
-        let warnings = grant_warnings(&request, &login, None, None);
+        let warnings = grant_warnings(&request, &login, None, None, None);
         assert_eq!(warnings.len(), 5, "{warnings:?}");
         assert!(warnings.contains(&"could not verify the granted expiry against your request (--expires 7); check `expires:` below".to_owned()));
         assert!(warnings[0].contains("granted read access; you asked for write"));
         for actual in [1, 30] {
-            let warnings = grant_warnings(&request, &login, None, Some(actual));
+            let warnings = grant_warnings(&request, &login, None, None, Some(actual));
             assert!(warnings.contains(&format!(
                 "the approver granted an expiry of {actual} days; you asked for 7"
             )));
         }
-        assert_eq!(grant_warnings(&request, &login, None, Some(7)).len(), 4);
+        assert_eq!(
+            grant_warnings(&request, &login, None, None, Some(7)).len(),
+            4
+        );
     }
     #[test]
     fn requested_pool_refs_compare_as_sets() {
@@ -750,7 +1263,7 @@ mod tests {
         };
         let request = args(&["test", "--pools", "a,build"]);
         assert!(
-            grant_warnings(&request, &login, Some(&[a, b]), None)
+            grant_warnings(&request, &login, Some(&[a, b]), None, None)
                 .iter()
                 .any(|w| w.contains("different pools"))
         );
@@ -759,13 +1272,16 @@ mod tests {
             slug: "build".into(),
             label: "A".into(),
         };
-        assert!(grant_warnings(&request, &login, Some(std::slice::from_ref(&a)), None).is_empty());
+        assert!(
+            grant_warnings(&request, &login, Some(std::slice::from_ref(&a)), None, None).is_empty()
+        );
         login.pool_ids = vec!["a".into()];
         assert!(
             grant_warnings(
                 &args(&["test", "--pools", "build"]),
                 &login,
                 Some(&[a]),
+                None,
                 None
             )
             .is_empty()

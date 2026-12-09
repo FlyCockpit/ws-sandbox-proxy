@@ -8,6 +8,8 @@ import {
   userLoginGrantWidening,
 } from "@wssp/config/user-device-login";
 import prisma, { type Prisma } from "@wssp/db";
+import { resolveOwnedCredentialRefs } from "../credentials/access";
+import { credentialError } from "../credentials/errors";
 import { sessionPrincipal } from "../sandbox/contracts";
 import { precheckOwnerHostCapacity } from "../sandbox/owner-host-cap";
 import { requireCredentialMintSession } from "../sandbox/sdk-key-mint";
@@ -57,6 +59,12 @@ async function requireApprovableLoginGrant(userId: string, raw: unknown): Promis
   if (!parsed.success) throw new ORPCError("BAD_REQUEST", { message: "Invalid login grant." });
   for (const poolId of parsed.data.poolIds)
     await requirePoolUse(prisma, sessionPrincipal(userId), poolId);
+  if (parsed.data.credentialsUse === "selected") {
+    const owned = await prisma.credential.count({
+      where: { userId, id: { in: parsed.data.credentialIds }, deletedAt: null },
+    });
+    if (owned !== parsed.data.credentialIds.length) throw credentialError("credential.not_found");
+  }
   return parsed.data;
 }
 
@@ -116,10 +124,15 @@ export async function transitionDeviceCode(input: {
     const pools = request.pools
       ? await resolveUsablePoolRefs(sessionPrincipal(input.userId), request.pools)
       : null;
+    const requestedCredentials = Array.isArray(request.credentialsUse)
+      ? await resolveOwnedCredentialRefs(sessionPrincipal(input.userId), request.credentialsUse)
+      : null;
     const widened = userLoginGrantWidening(
       request,
       loginGrant,
       pools?.flatMap(({ pool }) => (pool ? [pool.id] : [])) ?? null,
+      requestedCredentials?.flatMap(({ credential }) => (credential ? [credential.id] : [])) ??
+        null,
     );
     if (widened.length > 0 && input.confirmWiden !== true)
       throw new ORPCError("BAD_REQUEST", {

@@ -293,6 +293,11 @@ export const getActionReceipt = serviceProcedure(
       select: receiptSelect,
     });
     if (!row) return null;
+    // Synchronous /v1 template-retirement receipts are audit/idempotency records
+    // only; callers receive the updated resource directly, never an operation id.
+    if (row.action === "templates.retireFromApi" || row.action === "templates.retireRevision") {
+      return null;
+    }
     if (
       ["templates.create", "templates.append"].includes(row.action) &&
       row.state === "SUCCEEDED" &&

@@ -4,7 +4,7 @@ import {
   AGENT_TOKEN_NO_EXPIRY_BLOCKED_CODE,
   agentTokenBlockedByPolicy,
 } from "@wssp/config/agent-token-limits";
-import prisma, { type Prisma, type SdkKeyResourceMode } from "@wssp/db";
+import prisma, { type Prisma, type SdkKeyCredentialMode, type SdkKeyResourceMode } from "@wssp/db";
 import { AccountDeletionConflictError, lockOwnerForAdmission } from "@wssp/db/account-deletion";
 import { type AuthorityChangeHold, type AuthorityScope, authorityTicket } from "@wssp/db/authority";
 import {
@@ -55,7 +55,7 @@ import {
 import { isPrismaForeignKeyViolation } from "./prisma-errors";
 import {
   mutationScopeForOperationKind,
-  parseServiceScopeSet,
+  parseStoredSdkKeyScopeSet,
   SERVICE_ACTION_REQUIREMENTS,
   type ServiceAction,
   type ServiceActionContext,
@@ -81,6 +81,7 @@ export type ServicePrincipal = {
   keyId: string;
   ownerId: string;
   resourceMode: SdkKeyResourceMode;
+  credentialMode?: SdkKeyCredentialMode;
   scopes: ReadonlySet<ServiceScope>;
   allowedHostIds: ReadonlySet<string> | "allOwned";
   allowedRevisionIds: ReadonlySet<string> | "allOwned";
@@ -109,6 +110,7 @@ export const sdkKeyListSelect = {
   maxLiveSandboxes: true,
   ownSandboxesOnly: true,
   poolMode: true,
+  credentialMode: true,
   scopes: true,
   lookupPrefix: true,
   lastUsedAt: true,
@@ -139,6 +141,7 @@ const sdkKeyCredentialSelect = {
   kind: true,
   ownSandboxesOnly: true,
   poolMode: true,
+  credentialMode: true,
   scopes: true,
   lookupPrefix: true,
   secretDigest: true,
@@ -199,6 +202,7 @@ function principalFromRow(
     | "ownSandboxesOnly"
     | "resourceMode"
     | "poolMode"
+    | "credentialMode"
     | "HostAllowlist"
     | "RevisionAllowlist"
     | "PoolAllowlist"
@@ -227,6 +231,8 @@ function principalFromRow(
     keyId: row.id,
     ownerId: row.userId,
     resourceMode: row.resourceMode,
+    credentialMode:
+      row.credentialMode ?? (row.resourceMode === "ALL_OWNED" ? "ALL_OWNED" : "SELECTED"),
     scopes,
     allowedHostIds,
     allowedRevisionIds,
@@ -1532,6 +1538,7 @@ function grantSignature(principal: ServicePrincipal): string {
   return JSON.stringify([
     principal.ownSandboxesOnly,
     principal.credentialKind,
+    principal.credentialMode ?? (principal.resourceMode === "ALL_OWNED" ? "ALL_OWNED" : "SELECTED"),
     [...principal.scopes].sort(),
     principal.allowedPoolIds === "allUsable"
       ? "allUsable"
@@ -1587,6 +1594,8 @@ function serviceReadTicket(principal: Principal, scope: { hostId?: string }): ()
     JSON.stringify([
       principal.keyId,
       principal.resourceMode,
+      principal.credentialMode ??
+        (principal.resourceMode === "ALL_OWNED" ? "ALL_OWNED" : "SELECTED"),
       principal.ownSandboxesOnly,
       principal.credentialKind,
       [...principal.scopes].sort(),
@@ -1935,8 +1944,10 @@ async function authenticateCredentialSecretOnce(
   onScope({ ownerId: row.userId, credentialId: row.id });
   const current = authorityTicket({ ownerId: row.userId, credentialId: row.id });
   if (!(await isOwnerCredentialPolicySatisfied(row.User, now))) return null;
+  // The lookup projection carries no modes: the fence-vs-mode match is checked
+  // by revalidateSdkKey, which every authentication below goes through.
   try {
-    parseServiceScopeSet(row.scopes);
+    parseStoredSdkKeyScopeSet(row.scopes);
   } catch {
     return null;
   }
@@ -2034,7 +2045,7 @@ async function revalidateSdkKeyOutcome(
     const twoFactorGraceEndsAt = await ownerTwoFactorGraceDeadline(row.User, settings);
     const principal = principalFromRow(
       row,
-      new Set(parseServiceScopeSet(row.scopes)),
+      new Set(parseStoredSdkKeyScopeSet(row.scopes, row)),
       twoFactorGraceEndsAt,
     );
     onValidity?.(
@@ -2234,6 +2245,7 @@ export async function checkAcceptedDispatchAuthority(
         kind: true,
         ownSandboxesOnly: true,
         poolMode: true,
+        credentialMode: true,
         HostAllowlist: {
           where: { sandboxHostId: { in: hostIds }, SandboxHost: { userId: ownerId } },
           take: 2,
@@ -2387,6 +2399,8 @@ export const SERVICE_ACTION_CUSTODY: Readonly<Record<ServiceAction, "retained" |
   "templates.retire": "custody",
   "templates.delete": "custody",
   "templates.deleteFromAgent": "custody",
+  "templates.retireFromApi": "custody",
+  "templates.retireRevision": "custody",
   "templates.revisions": "custody",
   "templates.availability": "custody",
   "templates.append": "custody",

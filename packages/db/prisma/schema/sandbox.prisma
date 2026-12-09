@@ -384,6 +384,13 @@ enum SdkKeyPoolMode {
   SELECTED
 }
 
+/// Which CLI logins a key may see and attach (`null` on older rows follows
+/// `resourceMode`: `ALL_OWNED` → all owned logins, `ALLOWLIST` → selected).
+enum SdkKeyCredentialMode {
+  ALL_OWNED
+  SELECTED
+}
+
 /// Where an API key came from: minted on the dashboard, or by a `wssp login`
 /// device approval (the only origin that may revoke itself over `/v1`).
 enum SdkKeyOrigin {
@@ -408,6 +415,7 @@ model SdkKey {
   userId              String
   name                String
   poolMode            SdkKeyPoolMode              @default(SELECTED)
+  credentialMode      SdkKeyCredentialMode?
   resourceMode        SdkKeyResourceMode          @default(ALLOWLIST)
   /// Explicit capability grants; empty is rejected at mint and never authenticates.
   scopes              String[]
@@ -424,6 +432,7 @@ model SdkKey {
 
   // @check sdk_key_kind_secret: ("kind" = 'OAUTH_GRANT' AND "lookupPrefix" IS NULL AND "secretDigest" IS NULL) OR ("kind" <> 'OAUTH_GRANT' AND "lookupPrefix" IS NOT NULL AND "secretDigest" IS NOT NULL)
   // @check sdk_key_max_live_sandboxes: "maxLiveSandboxes" IS NULL OR "maxLiveSandboxes" BETWEEN 1 AND 1000
+  // @check sdk_key_credential_mode: ("resourceMode"::text <> 'ALLOWLIST' OR "credentialMode" IS NULL OR "credentialMode"::text = 'SELECTED') AND COALESCE("resourceMode"::text = 'ALL_OWNED' AND "credentialMode"::text = 'SELECTED', false) = COALESCE('credentials:selected-fence' = ANY("scopes"), false)
   @@unique([lookupPrefix])
   @@unique([secretDigest])
   @@unique([id, userId])

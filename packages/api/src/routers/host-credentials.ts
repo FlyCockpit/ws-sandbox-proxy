@@ -3,6 +3,7 @@ import { hostSlugFromDeviceLoginScope, isValidHostSlug } from "@wssp/config/host
 import { parseUserDeviceLoginScope } from "@wssp/config/user-device-login";
 import prisma from "@wssp/db";
 import { z } from "zod";
+import { resolveOwnedCredentialRefs } from "../credentials/access";
 import { ownerDeviceProcedure, publicProcedure } from "../index";
 import {
   deviceRequestKind,
@@ -62,13 +63,23 @@ export const hostCredentialsRouter = {
       const kind = deviceRequestKind(row.scope);
       const request = parseUserDeviceLoginScope(row.scope);
       if (kind === "user" && request !== null) {
-        const { pools, ...requested } = request;
+        const { pools, credentialsUse, ...requested } = request;
         return {
           kind,
           requestId: row.id,
           status: row.status,
           requested: {
             ...requested,
+            ...(credentialsUse === "all"
+              ? { credentialsUse: "all" as const }
+              : credentialsUse
+                ? {
+                    credentialsUse: await resolveOwnedCredentialRefs(
+                      sessionPrincipal(userId),
+                      credentialsUse,
+                    ),
+                  }
+                : {}),
             ...(pools
               ? { pools: await resolveUsablePoolRefs(sessionPrincipal(userId), pools) }
               : {}),

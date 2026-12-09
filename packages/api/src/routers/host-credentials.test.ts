@@ -106,6 +106,7 @@ function buildContext(sessionOverride?: Partial<Session["user"]> | null) {
 beforeEach(() => {
   vi.clearAllMocks();
   db.sandboxPool.findMany.mockReset().mockResolvedValue([]);
+  db.credential.findMany.mockReset().mockResolvedValue([]);
   db.$transaction.mockImplementation(async (callback: (tx: typeof db) => unknown) => callback(db));
   budget.mockResolvedValue(undefined);
   db.$queryRaw.mockResolvedValue([{ now: new Date() }]);
@@ -211,9 +212,10 @@ describe("hostCredentialsRouter", () => {
       deviceCodeRow({
         status: "pending",
         scope:
-          "user-login access:write templates pools:missing,shared-id,build,ambiguous,foreign,id-wins own-only limit:3 expires:90",
+          "user-login access:write templates templates-retire credentials:read,write credentials-use:codex,missing-login pools:missing,shared-id,build,ambiguous,foreign,id-wins own-only limit:3 expires:90",
       }),
     );
+    db.credential.findMany.mockResolvedValueOnce([{ id: "cred-codex", name: "codex" }]);
     const pool = (id: string, slug: string, userId: string, name: string) => ({
       id,
       slug,
@@ -247,6 +249,12 @@ describe("hostCredentialsRouter", () => {
       requested: {
         access: "write",
         templates: true,
+        templatesRetire: true,
+        credentials: ["read", "write"],
+        credentialsUse: [
+          { ref: "codex", credential: { id: "cred-codex", name: "codex" } },
+          { ref: "missing-login", credential: null },
+        ],
         ownSandboxesOnly: true,
         maxLiveSandboxes: 3,
         expiresInDays: 90,

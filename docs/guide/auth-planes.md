@@ -248,12 +248,27 @@ running inside sandboxes are in **Settings → Sandbox tool sign-ins**.
   needs `templates:build`. **write** adds `sandboxes:create`, `sandboxes:manage`,
   `sandboxes:destroy`, `commands:execute`, `files:write`, `operations:cancel`,
   `sandboxes:tunnel` and `sandboxes:connect` (CLI shells). With write access,
-  opt in to **Also create, build and capture templates** to add `templates:write`
-  and `templates:build`, scoped to your account. This is never preselected unless
-  the CLI requested `wssp login --access write --templates`; granting it without
-  a request requires explicit widening confirmation. Read access cannot hold it.
-  Neither access level ever holds host access (`hosts:execute`, `hosts:files`),
-  `webhooks:write` or any `credentials:*` scope.
+  the approval page also offers separate opt-in checkboxes (never preselected
+  unless the CLI requested them with `--access write`; enabling any unrequested
+  opt-in requires explicit widening confirmation, and read access can never hold
+  them):
+  - **Also create, build and capture templates** (`--templates`): adds
+    `templates:write` and `templates:build`, scoped to your account.
+  - **Also archive templates and retire revisions** (`--templates-retire`):
+    adds `templates:retire` (kind `API` keys only; MCP agents keep using
+    `templates:write` + `setup:write`).
+  - **Read / Manage / Use saved tool sign-ins** (`--credentials read,write`,
+    `--credentials use:<login>[,<login>…]`, or `--credentials use:all`): adds
+    `credentials:read`, `credentials:write`, and/or `credentials:use`
+    independently. `credentials:use` on a CLI login uses the same live
+    per-login allowlist (`SdkKeyCredentialAllowlist`) as SDK keys: pick
+    specific logins on the approval page (removing a grant takes effect at
+    once), or choose the separate explicit **All tool sign-ins** option (never
+    preselected, even when the CLI passes `--credentials use:all`, with a
+    strong warning that a write login can run commands or read files and read
+    every attached login's value).
+    Neither access level ever holds host access (`hosts:execute`, `hosts:files`)
+    or `webhooks:write`.
 - The exchange (`userLogins.exchangeDeviceCode`) mints an ordinary `wssp_sdk_`
   key over all owned resources, marked as a CLI login. It re-checks the
   selected pools and your account's credential policy at that moment, so a pool

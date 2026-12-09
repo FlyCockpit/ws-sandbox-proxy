@@ -25,17 +25,23 @@ export const SDK_KEY_CREDENTIALS_USE_NEEDS_LOGINS_CODE = "sdk_key.credentials_us
 /**
  * `credentials:use` lets a key put a login's value into a guest (attach, or
  * a create naming it), and with `commands:execute` / `files:read` read it
- * back out — the mint form discloses that. On an `ALLOWLIST` key it reaches
- * only the logins named in the key's login allowlist, so at least one must
- * be named. True when the selection breaks that rule.
+ * back out — the mint form discloses that. When login access is restricted to
+ * an allowlist (`ALLOWLIST` key, or a CLI login with `credentialMode:
+ * "SELECTED"`), at least one login must be named. True when the selection
+ * breaks that rule.
  */
 export function credentialsUseNeedsLogins(
   scopes: readonly ServiceScope[],
   resourceMode: "ALL_OWNED" | "ALLOWLIST",
   credentialIds: readonly string[],
+  credentialMode?: "ALL_OWNED" | "SELECTED",
 ): boolean {
+  const effectiveCredentialMode =
+    credentialMode ?? (resourceMode === "ALL_OWNED" ? "ALL_OWNED" : "SELECTED");
   return (
-    scopes.includes("credentials:use") && resourceMode === "ALLOWLIST" && credentialIds.length === 0
+    scopes.includes("credentials:use") &&
+    effectiveCredentialMode === "SELECTED" &&
+    credentialIds.length === 0
   );
 }
 
@@ -79,11 +85,15 @@ export function unusableScopes(selected: readonly ServiceScope[]): ServiceScope[
 
 /**
  * Scopes only a kind `API` key (dashboard SDK key or CLI login) may hold:
- * `sandboxes:connect` opens CLI shells, which agent tokens, OAuth grants and
- * MCP never get. A mint or consent naming one for another kind is refused
- * as unusable (it could never authorize anything for that kind).
+ * `sandboxes:connect` opens CLI shells and `templates:retire` archives
+ * templates or retires revisions on `/v1` (MCP uses `templates:write` +
+ * `setup:write` instead). A mint or consent naming one for another kind is
+ * refused as unusable (it could never authorize anything for that kind).
  */
-export const API_KEY_ONLY_SCOPES: readonly ServiceScope[] = ["sandboxes:connect"];
+export const API_KEY_ONLY_SCOPES: readonly ServiceScope[] = [
+  "sandboxes:connect",
+  "templates:retire",
+];
 
 /**
  * Scopes only an MCP credential (agent token or OAuth grant) may hold:

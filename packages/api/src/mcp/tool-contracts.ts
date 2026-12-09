@@ -840,6 +840,10 @@ export const MCP_EXCLUDED_ACTIONS = {
   "templates.associate": notCli,
   "templates.build": notCli,
   "templates.buildsRead": "template-build metadata; no MCP build tool is exposed",
+  "templates.retireFromApi":
+    "the API-key `/v1` archive route (`templates:retire`); agents archive owned templates with template_retire (`templates.retire`)",
+  "templates.retireRevision":
+    "revision retirement is a person-approved CLI/SDK opt-in (`templates:retire`); no MCP tool retires a single revision",
   "sandboxes.probe": notCli,
   "sandboxes.update": `rename and offload policy; ${notCli}`,
   "sandboxes.capabilities": notCli,

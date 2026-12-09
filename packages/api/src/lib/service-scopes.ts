@@ -9,6 +9,7 @@ export const SERVICE_SCOPES = [
   "templates:read",
   "templates:write",
   "templates:build",
+  "templates:retire",
   "setup:write",
   "sandboxes:read",
   "sandboxes:create",
@@ -65,6 +66,60 @@ export function parseServiceScopeSet(scopes: readonly string[]): ServiceScope[] 
   return parsed;
 }
 
+/**
+ * Stored-only marker on `sdk_key.scopes` for a key whose resources are all
+ * owned (`resourceMode = ALL_OWNED`) but whose logins are an allowlist
+ * (`credentialMode = SELECTED`, a CLI login with `--credentials use:<login>`).
+ *
+ * It is an enforceable reader fence, not a capability: releases before
+ * `credentialMode` existed derive credential visibility from `resourceMode`
+ * alone and would treat such a key as seeing every owned login, but they also
+ * parse the stored scopes on every authentication and revalidation and refuse
+ * the key outright on an unknown entry. A CHECK constraint keeps the marker
+ * present exactly on those rows. Never part of `SERVICE_SCOPES`, never shown.
+ */
+export const SELECTED_CREDENTIALS_SCOPE_FENCE = "credentials:selected-fence";
+
+type StoredKeyModes = {
+  resourceMode: "ALL_OWNED" | "ALLOWLIST";
+  credentialMode: "ALL_OWNED" | "SELECTED" | null | undefined;
+};
+
+function needsSelectedCredentialsFence(mode: StoredKeyModes): boolean {
+  return mode.resourceMode === "ALL_OWNED" && mode.credentialMode === "SELECTED";
+}
+
+/** The scopes to store for a key: the fence is added iff the modes need it. */
+export function encodeStoredSdkKeyScopes(
+  scopes: readonly ServiceScope[],
+  mode: StoredKeyModes,
+): string[] {
+  return needsSelectedCredentialsFence(mode)
+    ? [...scopes, SELECTED_CREDENTIALS_SCOPE_FENCE]
+    : [...scopes];
+}
+
+/**
+ * Parse stored key scopes: at most one fence is stripped and, when the row's
+ * modes are given, its presence must match them exactly (fail closed).
+ */
+export function parseStoredSdkKeyScopeSet(
+  stored: readonly string[],
+  mode?: StoredKeyModes,
+): ServiceScope[] {
+  const scopes = stored.filter((scope) => scope !== SELECTED_CREDENTIALS_SCOPE_FENCE);
+  const fences = stored.length - scopes.length;
+  if (fences > 1) throw new Error("Duplicate stored scope fence.");
+  if (mode && (fences === 1) !== needsSelectedCredentialsFence(mode))
+    throw new Error("Stored scope fence does not match the key's modes.");
+  return parseServiceScopeSet(scopes);
+}
+
+/** Stored scopes as shown to people and clients: never the fence. */
+export function publicServiceScopes(stored: readonly string[]): string[] {
+  return stored.filter((scope) => scope !== SELECTED_CREDENTIALS_SCOPE_FENCE);
+}
+
 /** Every SDK/HTTP service entry point. HTTP adapters must use this same set. */
 export const SERVICE_ACTIONS = [
   "capabilities.get",
@@ -99,6 +154,8 @@ export const SERVICE_ACTIONS = [
   "templates.retire",
   "templates.delete",
   "templates.deleteFromAgent",
+  "templates.retireFromApi",
+  "templates.retireRevision",
   "templates.revisions",
   "templates.availability",
   "templates.append",
@@ -313,6 +370,10 @@ export const SERVICE_ACTION_REQUIREMENTS: Record<ServiceAction, ActionRequiremen
     scopes: ["templates:write", "setup:write"],
     requiresTemplate: true,
   },
+  // Native /v1 template retirement (archive logical template or retire one
+  // revision): dedicated `templates:retire` scope, kind API keys only.
+  "templates.retireFromApi": { scopes: ["templates:retire"], requiresTemplate: true },
+  "templates.retireRevision": { scopes: ["templates:retire"], requiresTemplate: true },
   // Every template-build entry (accept, read, list, logs, cancel, context
   // upload). The build's own steps are authorized by the build action classes,
   // which re-check this scope on the accepting key.

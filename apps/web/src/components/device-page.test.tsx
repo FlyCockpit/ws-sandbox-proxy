@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import userEvent from "@testing-library/user-event";
 import en from "@wssp/locales/src/en-US/auth.json";
 import common from "@wssp/locales/src/en-US/common.json";
+import enSdk from "@wssp/locales/src/en-US/sdkKeys.json";
 import { createInstance } from "i18next";
 import type { ReactNode } from "react";
 import { I18nextProvider } from "react-i18next";
@@ -66,6 +67,17 @@ vi.mock("@/utils/orpc", () => ({
         }),
       },
     },
+    logins: {
+      listLogins: {
+        key: () => ["logins"],
+        infiniteOptions: () => ({
+          queryKey: ["logins"],
+          initialPageParam: undefined,
+          queryFn: async () => ({ items: [], nextCursor: null }),
+          getNextPageParam: () => undefined,
+        }),
+      },
+    },
   },
 }));
 
@@ -102,7 +114,10 @@ function actionName(kind: "host" | "user", action: "approve" | "deny") {
 async function renderDevice(kind: "host" | "user") {
   fake.kind = kind;
   const i18n = createInstance();
-  await i18n.init({ lng: "en-US", resources: { "en-US": { auth: en, common } } });
+  await i18n.init({
+    lng: "en-US",
+    resources: { "en-US": { auth: en, common, sdkKeys: enSdk } },
+  });
   render(
     <QueryClientProvider client={client}>
       <I18nextProvider i18n={i18n}>
@@ -178,7 +193,10 @@ it("carries the owner and stalls an identity-change response before showing an e
   fake.guard.mockImplementation(() => new Promise(() => {}));
   fake.kind = "host";
   const i18n = createInstance();
-  await i18n.init({ lng: "en-US", resources: { "en-US": { auth: en, common } } });
+  await i18n.init({
+    lng: "en-US",
+    resources: { "en-US": { auth: en, common, sdkKeys: enSdk } },
+  });
   render(
     <QueryClientProvider client={client}>
       <I18nextProvider i18n={i18n}>
@@ -196,7 +214,10 @@ it("carries the owner and stalls an identity-change response before showing an e
 it("does not dispatch a device request from a replaced document", async () => {
   fake.replaced = true;
   const i18n = createInstance();
-  await i18n.init({ lng: "en-US", resources: { "en-US": { auth: en, common } } });
+  await i18n.init({
+    lng: "en-US",
+    resources: { "en-US": { auth: en, common, sdkKeys: enSdk } },
+  });
   render(
     <QueryClientProvider client={client}>
       <I18nextProvider i18n={i18n}>
@@ -242,6 +263,11 @@ it("preselects the request and requires a fresh confirmation after widening chan
     grant: {
       access: "write",
       templates: false,
+      templatesRetire: false,
+      credentialsRead: false,
+      credentialsWrite: false,
+      credentialsUse: "none",
+      credentialIds: [],
       poolMode: "ALL_USABLE",
       poolIds: [],
       ownSandboxesOnly: true,

@@ -11,6 +11,7 @@
 pub mod completions;
 #[cfg(target_os = "linux")]
 pub mod config;
+pub mod credentials;
 #[cfg(target_os = "linux")]
 pub mod daemon;
 #[cfg(target_os = "linux")]

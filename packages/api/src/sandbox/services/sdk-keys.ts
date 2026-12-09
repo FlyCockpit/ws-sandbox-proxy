@@ -15,7 +15,11 @@ import {
   serviceProcedure,
 } from "../../lib/sdk-key-access";
 import { SDK_KEY_UNUSABLE_SCOPES_CODE, scopesUnusableForKind } from "../../lib/sdk-key-rules";
-import { parseServiceScopeSet, SERVICE_SCOPES } from "../../lib/service-scopes";
+import {
+  parseServiceScopeSet,
+  publicServiceScopes,
+  SERVICE_SCOPES,
+} from "../../lib/service-scopes";
 import { consumeSandboxWriteBudget } from "../budgets";
 import { lastConnectByKey } from "../connect-sessions";
 import type { Principal } from "../contracts";
@@ -119,7 +123,9 @@ function serializeSdkKey(row: Prisma.SdkKeyGetPayload<{ select: typeof sdkKeyLis
     name: row.name,
     resourceMode: row.resourceMode,
     poolMode: row.poolMode,
-    scopes: row.scopes,
+    credentialMode:
+      row.credentialMode ?? (row.resourceMode === "ALL_OWNED" ? "ALL_OWNED" : "SELECTED"),
+    scopes: publicServiceScopes(row.scopes),
     lookupPrefix: row.lookupPrefix,
     lastUsedAt: row.lastUsedAt,
     revokedAt: row.revokedAt,

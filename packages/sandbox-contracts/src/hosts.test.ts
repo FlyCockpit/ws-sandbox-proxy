@@ -29,6 +29,7 @@ it("keeps the service scope order and splits lifecycle mutation authority", () =
     "templates:read",
     "templates:write",
     "templates:build",
+    "templates:retire",
     "setup:write",
     "sandboxes:read",
     "sandboxes:create",
@@ -57,6 +58,8 @@ it("keeps the service scope order and splits lifecycle mutation authority", () =
   ] as const)
     expect(SDK_ROUTES[id].scopes).toEqual(["sandboxes:manage"]);
   expect(SDK_ROUTES.captureSandbox.scopes).toEqual(["sandboxes:manage", "templates:write"]);
+  expect(SDK_ROUTES.retireTemplate.scopes).toEqual(["templates:retire"]);
+  expect(SDK_ROUTES.retireTemplateRevision.scopes).toEqual(["templates:retire"]);
   expect(SDK_ROUTES.attachSandboxCredential.scopes).toEqual([
     "sandboxes:manage",
     "credentials:use",

@@ -1,8 +1,11 @@
 import {
+  isUserLoginCredentialRef,
   isUserLoginPoolRef,
+  USER_LOGIN_CREDENTIAL_ACCESS,
   USER_LOGIN_DEFAULT_EXPIRY_DAYS,
   USER_LOGIN_DEFAULT_NAME,
   USER_LOGIN_MAX_LIVE_SANDBOXES,
+  USER_LOGIN_REQUEST_CREDENTIALS_MAX,
   USER_LOGIN_REQUEST_POOLS_MAX,
   type UserLoginGrant,
   type UserLoginRequest,
@@ -21,6 +24,11 @@ export type UserLoginDraft = {
   name: string;
   access: UserLoginGrant["access"] | "";
   templates: boolean;
+  templatesRetire: boolean;
+  credentialsRead: boolean;
+  credentialsWrite: boolean;
+  credentialsUse: UserLoginGrant["credentialsUse"];
+  credentialIds: string[];
   poolMode: UserLoginGrant["poolMode"];
   poolIds: string[];
   ownSandboxesOnly: boolean;
@@ -33,6 +41,11 @@ export const DEFAULT_USER_LOGIN_DRAFT: UserLoginDraft = {
   name: USER_LOGIN_DEFAULT_NAME,
   access: "",
   templates: false,
+  templatesRetire: false,
+  credentialsRead: false,
+  credentialsWrite: false,
+  credentialsUse: "none",
+  credentialIds: [],
   poolMode: "ALL_USABLE",
   poolIds: [],
   ownSandboxesOnly: false,
@@ -53,7 +66,8 @@ export function draftMaxLiveSandboxes(text: string): number | null | undefined {
 
 /**
  * The grant a draft asks for, or `null` when it would not parse. Pools are sent
- * only for SELECTED (a hidden selection never leaks into an all-pools grant).
+ * only for SELECTED and logins only for `credentialsUse: "selected"` (a hidden
+ * selection never leaks into an all-pools or all-logins grant).
  */
 export function userLoginGrantFromDraft(draft: UserLoginDraft): UserLoginGrant | null {
   const maxLiveSandboxes = draftMaxLiveSandboxes(draft.maxLiveSandboxes);
@@ -61,6 +75,11 @@ export function userLoginGrantFromDraft(draft: UserLoginDraft): UserLoginGrant |
   const parsed = userLoginGrantSchema.safeParse({
     access: draft.access,
     templates: draft.templates,
+    templatesRetire: draft.templatesRetire,
+    credentialsRead: draft.credentialsRead,
+    credentialsWrite: draft.credentialsWrite,
+    credentialsUse: draft.credentialsUse,
+    credentialIds: draft.credentialsUse === "selected" ? draft.credentialIds : [],
     poolMode: draft.poolMode,
     poolIds: draft.poolMode === "SELECTED" ? draft.poolIds : [],
     ownSandboxesOnly: draft.ownSandboxesOnly,
@@ -75,6 +94,25 @@ export function userLoginGrantFromDraft(draft: UserLoginDraft): UserLoginGrant |
 const requestedSchema = z.object({
   access: z.enum(["read", "write"]).optional(),
   templates: z.literal(true).optional(),
+  templatesRetire: z.literal(true).optional(),
+  credentials: z
+    .array(z.enum(USER_LOGIN_CREDENTIAL_ACCESS))
+    .max(USER_LOGIN_CREDENTIAL_ACCESS.length)
+    .refine((items) => new Set(items).size === items.length)
+    .optional(),
+  credentialsUse: z
+    .union([
+      z.literal("all"),
+      z
+        .array(
+          z.object({
+            ref: z.string().refine(isUserLoginCredentialRef),
+            credential: z.object({ id: z.string(), name: z.string() }).nullable(),
+          }),
+        )
+        .max(USER_LOGIN_REQUEST_CREDENTIALS_MAX),
+    ])
+    .optional(),
   pools: z
     .array(
       z.object({
@@ -108,15 +146,44 @@ export function resolvedRequestedPoolIds(requested?: UserLoginRequested): string
     : null;
 }
 
-export function requestAsUserLoginRequest(requested?: UserLoginRequested): UserLoginRequest {
-  return { ...requested, pools: requested?.pools?.map(({ ref }) => ref) };
+export function resolvedRequestedCredentialIds(requested?: UserLoginRequested): string[] | null {
+  return Array.isArray(requested?.credentialsUse)
+    ? [
+        ...new Set(
+          requested.credentialsUse.flatMap(({ credential }) => (credential ? [credential.id] : [])),
+        ),
+      ]
+    : null;
 }
 
+export function requestAsUserLoginRequest(requested?: UserLoginRequested): UserLoginRequest {
+  const { pools, credentialsUse, ...rest } = requested ?? {};
+  return {
+    ...rest,
+    ...(pools ? { pools: pools.map(({ ref }) => ref) } : {}),
+    ...(credentialsUse === "all"
+      ? { credentialsUse: "all" as const }
+      : credentialsUse
+        ? { credentialsUse: credentialsUse.map(({ ref }) => ref) }
+        : {}),
+  };
+}
+
+/**
+ * Initial form draft from the CLI request. Template retirement and every
+ * credential opt-in are NEVER preselected (owner 12-09): the approver checks
+ * each one on the approval page, where the "requested" badge shows what the CLI
+ * asked for. Requested logins only prefill the picker, which stays hidden and
+ * unsent until the approver chooses "Selected tool sign-ins".
+ */
 export function draftFromRequest(requested?: UserLoginRequested): UserLoginDraft {
+  const write = requested?.access === "write";
+  const requestedAllowlist = write && Array.isArray(requested?.credentialsUse);
   return {
     ...DEFAULT_USER_LOGIN_DRAFT,
     access: requested?.access ?? DEFAULT_USER_LOGIN_DRAFT.access,
-    templates: requested?.access === "write" && requested.templates === true,
+    templates: write && requested.templates === true,
+    credentialIds: requestedAllowlist ? (resolvedRequestedCredentialIds(requested) ?? []) : [],
     poolMode: requested?.pools ? "SELECTED" : "ALL_USABLE",
     poolIds: resolvedRequestedPoolIds(requested) ?? [],
     ownSandboxesOnly: requested?.ownSandboxesOnly ?? false,
@@ -131,11 +198,21 @@ export function userLoginGrantSummary(
   t: TFunction<"auth">,
   grant: UserLoginGrant,
   poolNames: ReadonlyMap<string, string> = new Map(),
+  credentialNames: ReadonlyMap<string, string> = new Map(),
 ): string {
   const pools = grant.poolIds.map((id) => poolNames.get(id) ?? id);
-  return [
+  const logins = grant.credentialIds.map((id) => credentialNames.get(id) ?? id);
+  const parts = [
     t(`device.user.access.${grant.access}`),
     t(grant.templates ? "device.user.templates" : "device.user.noTemplates"),
+  ];
+  if (grant.templatesRetire) parts.push(t("device.user.templatesRetire"));
+  if (grant.credentialsRead) parts.push(t("device.user.credentialsRead"));
+  if (grant.credentialsWrite) parts.push(t("device.user.credentialsWrite"));
+  if (grant.credentialsUse === "selected")
+    parts.push(t("device.user.summaryCredentialsUseSelected", { logins: logins.join(", ") }));
+  else if (grant.credentialsUse === "all") parts.push(t("device.user.summaryCredentialsUseAll"));
+  parts.push(
     grant.poolMode === "ALL_USABLE"
       ? t("device.user.poolMode.ALL_USABLE")
       : t("device.user.summaryPools", { pools: pools.join(", ") }),
@@ -147,5 +224,6 @@ export function userLoginGrantSummary(
       : t("device.user.summaryNoLimit"),
     t("device.user.summaryExpiry", { count: grant.expiresInDays }),
     t("device.user.summaryName", { name: grant.name }),
-  ].join(" · ");
+  );
+  return parts.join(" · ");
 }

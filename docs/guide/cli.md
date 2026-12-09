@@ -98,8 +98,20 @@ Request options are:
 
 - `--access read|write`: request read or write access.
 - `--templates`: with `--access write`, request template creation, builds and
-  capture. The approval checkbox is unchecked unless you request this; enabling
-  it adds `templates:write` and `templates:build` within your account.
+  capture, and permanently deleting archived templates. The approval checkbox is
+  unchecked unless you request this; enabling it adds `templates:write` and
+  `templates:build` within your account.
+- `--templates-retire`: with `--access write`, request archiving templates and
+  retiring template revisions. The approval checkbox is never preselected;
+  enabling it adds `templates:retire`.
+- `--credentials read,write` / `--credentials use:<login>[,<login>…]` /
+  `--credentials use:all` (repeatable): with `--access write`, request
+  `credentials:read`, `credentials:write`, and/or `credentials:use`
+  independently. `credentials:use` chooses a live per-login allowlist on the
+  approval page, or an explicit **All tool sign-ins** choice that is never
+  preselected (even when `--credentials use:all` is passed) and carries a
+  strong warning that a write login can read every attached login's value back
+  from a sandbox. `wssp whoami` lists the granted allowlist or `all`.
 - `--pools a,b`: request up to 50 distinct pool IDs or slugs.
 - `--own-only`: request access only to sandboxes this login creates.
 - `--limit N`: request a live sandbox limit from 1 to 1000.
@@ -126,8 +138,9 @@ SDK keys**. For third-party credentials used inside sandboxes, use **Settings
 → Sandbox tool sign-ins**. [Sandbox tool sign-ins guide](./cli-logins.md)
 
 Approve only a request you started yourself. The exact scopes and limits are
-in [authentication planes](./auth-planes.md). A login never holds host access,
-webhooks or credential-vault scopes. Your account
+in [authentication planes](./auth-planes.md). A login never holds host access
+or webhooks; template authoring, template retirement and tool sign-in scopes
+require write access and explicit opt-in on the approval page. Your account
 holds at most 20 active wssp CLI sessions.
 
 `--server` defaults to the origin of the current login, so `wssp login` alone
@@ -489,13 +502,17 @@ wssp template builds get <build-id> --wait   # follow it until it finishes
 Use `wssp template list --archived` to see only archived templates. Keep
 `--archived` when passing a returned cursor to the next page. The regular
 list includes active and archived templates (deleted templates are hidden). To
-archive a template, use **More actions → Archive** on its dashboard page or use
-MCP's `template_retire` with `templates:write` and `setup:write`; archiving
-releases every unreferenced managed copy on connected hosts. To permanently
-delete an archived template once nothing references any of its revisions, use
-**Delete** on its archived card in the dashboard, `DELETE /v1/templates/{id}`
-(`client.templates.delete(id)`), or MCP's `template_delete` with
-`templates:write`, `setup:write`, and `confirm: "DELETE"`.
+archive a template or retire a revision from the CLI, log in with
+`wssp login --access write --templates-retire` (or use an SDK key holding
+`templates:retire`) and run `wssp template archive|retire`; or use **More
+actions → Archive** on its dashboard page or MCP's `template_retire` with
+`templates:write` and `setup:write`. Archiving releases every unreferenced
+managed copy on connected hosts. To permanently delete an archived template once
+nothing references any of its revisions, use `wssp template delete` (needs
+`templates:write`, the `--templates` opt-in), **Delete** on its archived card in
+the dashboard, `DELETE /v1/templates/{id}` (`client.templates.delete(id)`), or
+MCP's `template_delete` with `templates:write`, `setup:write`, and
+`confirm: "DELETE"`.
 
 `template builds` (also `template build`) needs `templates:read`, which
 every login has, or `templates:build`. It shows each build's state and phase,
@@ -551,6 +568,52 @@ command fails with exit 8 and says so.
   sets the default vCPU count and `--memory` sets the default RAM in GiB.
   Omitted fields inherit from the source revision. See
   [Capture](../operations/templates.md#capture) for disk shrinking and scrubbing.
+
+### Archiving templates and retiring revisions
+
+```sh
+wssp template archive my-tools --yes
+wssp template retire my-tools 2 --yes
+wssp template delete <template-id> --yes
+```
+
+`archive` and `retire` need `templates:retire` (opt in via `wssp login --access
+write --templates-retire` and tick **Also archive templates and retire
+revisions** on the approval page, or mint a Custom SDK key with
+`templates:retire`); they resolve the template to its logical ID, require
+confirmation (or `--yes` in scripts and `--json` mode), and send an idempotent
+request. `wssp template delete` permanently deletes an archived template once
+nothing references any of its revisions (`DELETE /v1/templates/{id}`). It needs
+`templates:write` (the `--templates` opt-in: **Also create, build and capture
+templates**), asks for confirmation the same way, and refuses cleanly on a
+server too old to delete templates.
+
+### Tool sign-ins (credentials)
+
+```sh
+wssp credentials definitions list
+wssp credentials definitions get <definition-id>
+wssp credentials definitions add definition.json
+wssp credentials definitions archive <definition-id>
+wssp credentials list
+wssp credentials get <login>
+wssp sandbox create --template ubuntu-26-04 --pool my-pool --credential <login> --wait
+wssp sandbox credentials attach <sandbox-id> --credential <login> --wait
+wssp sandbox credentials free <sandbox-id> --credential <login> --wait
+```
+
+Attach and free also accept the login as a positional argument after the sandbox ID.
+
+Opt in separately with `wssp login --access write --credentials read,write --credentials use:<login>[,<login>…]` (or `--credentials use:all`, never preselected on the approval page):
+
+- `credentials:read` lists and inspects login definitions and saved tool
+  sign-ins (metadata only; values are never returned, printed or logged).
+- `credentials:write` validates a login definition file locally before uploading
+  (`wssp credentials definitions add`) and archives definition versions.
+- `credentials:use` attaches logins at `wssp sandbox create --credential <login>`
+  and attaches or frees them on existing sandboxes (`wssp sandbox credentials
+  attach|free`). Values stay write-only; see
+  [Sandbox tool sign-ins](./cli-logins.md).
 
 ## JSON output
 

@@ -95,6 +95,8 @@ describe("/v1/key", () => {
       resourceMode: "allOwned",
       poolMode: "selected",
       pools: [{ id: seeded.pool.id, slug: "lab", label: "Lab" }],
+      credentialMode: "allOwned",
+      credentials: [],
       ownSandboxesOnly: false,
       expiresAt: seeded.key.expiresAt?.toISOString(),
       maxLiveSandboxes: 4,

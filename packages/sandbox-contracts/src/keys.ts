@@ -23,6 +23,11 @@ export const keyInfoSchema = z
     pools: z
       .array(z.object({ id: resourceIdSchema, slug: z.string(), label: z.string() }).strict())
       .max(200),
+    credentialMode: z.enum(["allOwned", "selected"]).optional(),
+    credentials: z
+      .array(z.object({ id: resourceIdSchema, name: z.string() }).strict())
+      .max(200)
+      .optional(),
     ownSandboxesOnly: z.boolean(),
     expiresAt: isoDateTimeSchema.nullable(),
     maxLiveSandboxes: z.number().int().min(1).max(1000).nullable(),

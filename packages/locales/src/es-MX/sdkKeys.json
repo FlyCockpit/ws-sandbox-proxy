@@ -130,8 +130,9 @@
     },
     "templates": {
       "read": "Listar plantillas.",
-      "write": "Registrar plantillas, agregar revisiones y verificar asociaciones de hosts.",
-      "build": "Construir revisiones de plantillas a partir de una receta o un Dockerfile, leer sus registros y cancelarlas. Crear una plantilla por nombre también requiere templates:write."
+      "write": "Registrar plantillas, agregar revisiones, verificar asociaciones de hosts y eliminar permanentemente plantillas archivadas.",
+      "build": "Construir revisiones de plantillas a partir de una receta o un Dockerfile, leer sus registros y cancelarlas. Crear una plantilla por nombre también requiere templates:write.",
+      "retire": "Archivar plantillas y retirar revisiones de plantillas."
     },
     "sandboxes": {
       "read": "Leer sandboxes y sus procesos.",
@@ -230,7 +231,8 @@
     "templates": {
       "read": "Ver plantillas",
       "write": "Registrar plantillas",
-      "build": "Compilar plantillas"
+      "build": "Compilar plantillas",
+      "retire": "Archivar y retirar plantillas"
     },
     "sandboxes": {
       "read": "Ver sandboxes",

@@ -61,6 +61,10 @@ pub enum Command {
     /// List and inspect pools visible through your user login.
     Pool(crate::commands::pool::Args),
 
+    /// Manage login definitions and inspect saved tool sign-ins (values stay write-only).
+    #[command(visible_alias = "credential")]
+    Credentials(crate::commands::credentials::Args),
+
     /// Open an ssh session to a sandbox with the system `ssh` (no keys); `--stdio` is the ProxyCommand endpoint.
     #[cfg(feature = "ssh")]
     Ssh(crate::commands::sandbox::ssh::SshArgs),

@@ -209,6 +209,8 @@ fn user_json_in(args: &[std::ffi::OsString]) -> bool {
         "sandbox",
         "template",
         "pool",
+        "credentials",
+        "credential",
         "ssh-config",
     ]
     .iter()
@@ -234,6 +236,7 @@ fn run(cli: &Cli, role: HostRole) -> anyhow::Result<()> {
         Command::Sandbox(args) => commands::sandbox::run(args, cli.quiet),
         Command::Template(args) => commands::template::run(args),
         Command::Pool(args) => commands::pool::run(args),
+        Command::Credentials(args) => commands::credentials::run(args),
         #[cfg(feature = "ssh")]
         Command::Ssh(args) => commands::sandbox::ssh::ssh(args),
         #[cfg(feature = "ssh")]

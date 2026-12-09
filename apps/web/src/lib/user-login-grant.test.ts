@@ -31,6 +31,11 @@ describe("user login request defaults", () => {
     expect(userLoginGrantFromDraft(draftFromRequest(requested))).toEqual({
       access: "write",
       templates: false,
+      templatesRetire: false,
+      credentialsRead: false,
+      credentialsWrite: false,
+      credentialsUse: "none",
+      credentialIds: [],
       poolMode: "SELECTED",
       poolIds: ["pool-1"],
       ownSandboxesOnly: true,
@@ -61,6 +66,11 @@ describe("userLoginGrantFromDraft", () => {
     expect(grant).toEqual({
       access: "read",
       templates: false,
+      templatesRetire: false,
+      credentialsRead: false,
+      credentialsWrite: false,
+      credentialsUse: "none",
+      credentialIds: [],
       poolMode: "ALL_USABLE",
       poolIds: [],
       ownSandboxesOnly: false,
@@ -85,6 +95,11 @@ describe("userLoginGrantFromDraft", () => {
         name: "  laptop  ",
         access: "write",
         templates: false,
+        templatesRetire: false,
+        credentialsRead: false,
+        credentialsWrite: false,
+        credentialsUse: "none",
+        credentialIds: [],
         poolMode: "SELECTED",
         poolIds: ["pool-1", "pool-2"],
         ownSandboxesOnly: true,
@@ -94,6 +109,11 @@ describe("userLoginGrantFromDraft", () => {
     ).toEqual({
       access: "write",
       templates: false,
+      templatesRetire: false,
+      credentialsRead: false,
+      credentialsWrite: false,
+      credentialsUse: "none",
+      credentialIds: [],
       poolMode: "SELECTED",
       poolIds: ["pool-1", "pool-2"],
       ownSandboxesOnly: true,
@@ -129,11 +149,71 @@ describe("draftMaxLiveSandboxes", () => {
   });
 });
 
-it("preselects template authoring only when explicitly requested with write access", () => {
+it("preselects only requested template authoring; never preselects retirement or any credential opt-in", () => {
   expect(draftFromRequest().templates).toBe(false);
-  expect(draftFromRequest({ access: "write" }).templates).toBe(false);
-  const draft = draftFromRequest({ access: "write", templates: true });
-  expect(draft.templates).toBe(true);
-  expect(userLoginGrantFromDraft(draft)?.templates).toBe(true);
+  expect(draftFromRequest().templatesRetire).toBe(false);
+  expect(draftFromRequest().credentialsRead).toBe(false);
+  expect(draftFromRequest().credentialsWrite).toBe(false);
+  expect(draftFromRequest().credentialsUse).toBe("none");
+  expect(draftFromRequest().credentialIds).toEqual([]);
+  expect(draftFromRequest({ access: "write" })).toMatchObject({
+    templates: false,
+    templatesRetire: false,
+    credentialsRead: false,
+    credentialsWrite: false,
+    credentialsUse: "none",
+    credentialIds: [],
+  });
+  // use:all is NEVER preselected even when requested with write access.
+  expect(draftFromRequest({ access: "write", credentialsUse: "all" })).toMatchObject({
+    credentialsUse: "none",
+    credentialIds: [],
+  });
+  // Requested retire/credential opt-ins stay unchecked; requested logins only
+  // prefill the (unsent) picker, excluding unresolved refs.
+  const requestedDraft = draftFromRequest({
+    access: "write",
+    templates: true,
+    templatesRetire: true,
+    credentials: ["read"],
+    credentialsUse: [
+      { ref: "codex", credential: { id: "cred-1", name: "codex" } },
+      { ref: "missing", credential: null },
+    ],
+  });
+  expect(requestedDraft).toMatchObject({
+    templates: true,
+    templatesRetire: false,
+    credentialsRead: false,
+    credentialsWrite: false,
+    credentialsUse: "none",
+    credentialIds: ["cred-1"],
+  });
+  expect(userLoginGrantFromDraft(requestedDraft)).toMatchObject({
+    templatesRetire: false,
+    credentialsRead: false,
+    credentialsUse: "none",
+    credentialIds: [],
+  });
+  // Only the approver's explicit choices put them in the grant.
+  const draft = {
+    ...requestedDraft,
+    templatesRetire: true,
+    credentialsRead: true,
+    credentialsUse: "selected" as const,
+  };
+  expect(userLoginGrantFromDraft(draft)).toMatchObject({
+    templates: true,
+    templatesRetire: true,
+    credentialsRead: true,
+    credentialsWrite: false,
+    credentialsUse: "selected",
+    credentialIds: ["cred-1"],
+  });
   expect(userLoginGrantFromDraft({ ...draft, access: "read" })).toBeNull();
+  // Drops hidden credentialIds when switching to `all` or `none`.
+  expect(userLoginGrantFromDraft({ ...draft, credentialsUse: "all" })).toMatchObject({
+    credentialsUse: "all",
+    credentialIds: [],
+  });
 });

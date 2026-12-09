@@ -21,6 +21,7 @@ import {
 import { InlineRetry } from "@/components/inline-retry";
 import { UserLoginApproval } from "@/components/user-login-approval";
 import {
+  DeviceCredentialNotFoundError,
   DeviceHostLimitError,
   DevicePoolNotFoundError,
   type DeviceRequestState,
@@ -211,6 +212,8 @@ function DevicePageRequest({
           console.error("[device.approve]", err);
           if (err instanceof DevicePoolNotFoundError)
             void queryClient.invalidateQueries({ queryKey: orpc.sandboxPools.listUsable.key() });
+          if (err instanceof DeviceCredentialNotFoundError)
+            void queryClient.invalidateQueries({ queryKey: orpc.logins.listLogins.key() });
           setRefusal({
             requestId: boundRequestId,
             state,
@@ -219,9 +222,11 @@ function DevicePageRequest({
                 ? t("device.hostLimit", { count: err.limit })
                 : err instanceof DevicePoolNotFoundError
                   ? t("device.user.poolNotFound")
-                  : err instanceof DeviceWideningError
-                    ? t("device.user.widenRefused")
-                    : friendly(err, t("device.approveError")),
+                  : err instanceof DeviceCredentialNotFoundError
+                    ? t("device.user.credentialNotFound")
+                    : err instanceof DeviceWideningError
+                      ? t("device.user.widenRefused")
+                      : friendly(err, t("device.approveError")),
           });
         },
       },

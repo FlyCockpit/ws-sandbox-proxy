@@ -334,6 +334,11 @@ it.each(["P2034", "40P01", "40001"])(
 const grant = {
   access: "read",
   templates: false,
+  templatesRetire: false,
+  credentialsRead: false,
+  credentialsWrite: false,
+  credentialsUse: "none",
+  credentialIds: [],
   poolMode: "ALL_USABLE",
   poolIds: [],
   ownSandboxesOnly: false,
@@ -503,4 +508,90 @@ it("refuses read with template authoring even with widening confirmation", async
     approveLogin("user-login", { ...grant, templates: true }, true),
   ).rejects.toMatchObject({ code: "BAD_REQUEST" });
   expect(store.db.$transaction).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["templatesRetire", "templates-retire"],
+  ["credentialsRead", "credentials:read"],
+  ["credentialsWrite", "credentials:write"],
+] as const)(
+  "unrequested %s needs widening confirmation and stores when requested or confirmed",
+  async (field, token) => {
+    await expect(
+      approveLogin("user-login access:write", { ...grant, access: "write", [field]: true }, false),
+    ).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+      data: { code: "user_login.widens_request", widened: [field] },
+    });
+    expect(store.db.$transaction).not.toHaveBeenCalled();
+
+    const chosen = {
+      ...grant,
+      access: "write" as const,
+      templates: false,
+      templatesRetire: false,
+      credentialsRead: false,
+      credentialsWrite: false,
+      credentialsUse: "none" as const,
+      credentialIds: [] as string[],
+      [field]: true,
+    };
+    await approveLogin(`user-login access:write ${token}`, chosen, undefined);
+    expect(store.state.deviceCode.get("code-1")?.loginGrant).toEqual(chosen);
+
+    await expect(
+      approveLogin("user-login", { ...grant, access: "read", [field]: true }, true),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+  },
+);
+
+it("validates credentialsUse allowlist ownership and widening on approve", async () => {
+  vi.mocked(prisma.credential.count).mockResolvedValue(1);
+  vi.mocked(prisma.credential.findMany).mockResolvedValue([
+    { id: "cred-1", name: "codex" },
+  ] as never);
+
+  // Unrequested credentialsUse needs widening confirmation.
+  await expect(
+    approveLogin(
+      "user-login access:write",
+      { ...grant, access: "write", credentialsUse: "selected", credentialIds: ["cred-1"] },
+      false,
+    ),
+  ).rejects.toMatchObject({
+    code: "BAD_REQUEST",
+    data: { code: "user_login.widens_request", widened: ["credentialsUse"] },
+  });
+
+  // Matching requested login ref approves without confirmWiden.
+  const chosen = {
+    ...grant,
+    access: "write" as const,
+    templates: false,
+    templatesRetire: false,
+    credentialsRead: false,
+    credentialsWrite: false,
+    credentialsUse: "selected" as const,
+    credentialIds: ["cred-1"],
+  };
+  await approveLogin("user-login access:write credentials-use:codex", chosen, undefined);
+  expect(store.state.deviceCode.get("code-1")?.loginGrant).toEqual(chosen);
+
+  // Widening from a specific login to `all` requires confirmWiden.
+  await expect(
+    approveLogin(
+      "user-login access:write credentials-use:codex",
+      { ...chosen, credentialsUse: "all", credentialIds: [] },
+      false,
+    ),
+  ).rejects.toMatchObject({
+    code: "BAD_REQUEST",
+    data: { code: "user_login.widens_request", widened: ["credentialsUse"] },
+  });
+
+  // Unowned/missing login is rejected with NOT_FOUND.
+  vi.mocked(prisma.credential.count).mockResolvedValueOnce(0);
+  await expect(
+    approveLogin("user-login access:write credentials-use:codex", chosen, true),
+  ).rejects.toMatchObject({ code: "NOT_FOUND" });
 });

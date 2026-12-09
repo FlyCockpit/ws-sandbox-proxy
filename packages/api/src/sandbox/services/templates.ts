@@ -68,19 +68,7 @@ import {
 } from "../template-resolution";
 import { revisionVmSize } from "../vm-size-input";
 
-const templateSelect = {
-  id: true,
-  slug: true,
-  label: true,
-  archivedAt: true,
-  createdAt: true,
-  updatedAt: true,
-  imagePlacement: true,
-  captureKeep: true,
-  pruneAfterDays: true,
-  communitySource: true,
-  communityRefresh: true,
-} satisfies Prisma.SandboxTemplateSelect;
+import { templateSelect } from "./template-retire";
 
 export const listTemplates = serviceProcedure(
   { action: "templates.list" },

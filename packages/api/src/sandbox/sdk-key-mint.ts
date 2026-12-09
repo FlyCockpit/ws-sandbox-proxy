@@ -24,7 +24,7 @@ import {
   unusableScopes,
   webhooksScopeNeedsAllOwned,
 } from "../lib/sdk-key-rules";
-import type { ServiceScope } from "../lib/service-scopes";
+import { encodeStoredSdkKeyScopes, type ServiceScope } from "../lib/service-scopes";
 import { notifyCapacityChanged } from "./capacity-queue-wake";
 import { sessionPrincipal } from "./contracts";
 import { lockOwnerPlacement } from "./direct-placement";
@@ -187,6 +187,7 @@ export function assertMintableGrant(
   input: {
     resourceMode: "ALL_OWNED" | "ALLOWLIST";
     poolMode: "ALL_USABLE" | "SELECTED";
+    credentialMode?: "ALL_OWNED" | "SELECTED";
     hostIds: readonly string[];
     poolIds: readonly string[];
     credentialIds: readonly string[];
@@ -209,12 +210,25 @@ export function assertMintableGrant(
       data: { code: SDK_KEY_WEBHOOKS_REQUIRES_ALL_OWNED_CODE },
     });
   }
-  if (credentialsUseNeedsLogins(scopes, input.resourceMode, [...input.credentialIds])) {
+  if (
+    credentialsUseNeedsLogins(
+      scopes,
+      input.resourceMode,
+      [...input.credentialIds],
+      input.credentialMode,
+    )
+  ) {
     throw new ORPCError("BAD_REQUEST", {
       message: "credentials:use on an allowlist key needs at least one allowlisted login.",
       data: { code: SDK_KEY_CREDENTIALS_USE_NEEDS_LOGINS_CODE },
     });
   }
+  const effectiveCredentialMode =
+    input.credentialMode ?? (input.resourceMode === "ALL_OWNED" ? "ALL_OWNED" : "SELECTED");
+  if (effectiveCredentialMode === "ALL_OWNED" && input.credentialIds.length > 0)
+    throw new ORPCError("BAD_REQUEST", {
+      message: "ALL_OWNED credential keys cannot select logins.",
+    });
   if (input.poolMode === "ALL_USABLE" && input.poolIds.length > 0)
     throw new ORPCError("BAD_REQUEST", { message: "ALL_USABLE keys cannot select pools." });
 }
@@ -254,6 +268,7 @@ export type SdkKeyMintPlan = {
   scopes: ServiceScope[];
   resourceMode: "ALL_OWNED" | "ALLOWLIST";
   poolMode: "ALL_USABLE" | "SELECTED";
+  credentialMode?: "ALL_OWNED" | "SELECTED";
   hostIds: string[];
   templateRevisionIds: string[];
   poolIds: string[];
@@ -284,6 +299,8 @@ export async function insertSdkKey(
     plan.poolIds,
     plan.poolMode,
   );
+  const credentialMode =
+    plan.credentialMode ?? (plan.resourceMode === "ALL_OWNED" ? "ALL_OWNED" : "SELECTED");
   const credentialIds = await resolveOwnedCredentials(tx, ownerId, plan.credentialIds);
   return tx.sdkKey.create({
     data: {
@@ -295,7 +312,11 @@ export async function insertSdkKey(
       name: plan.name,
       resourceMode: plan.resourceMode,
       poolMode: plan.poolMode,
-      scopes: plan.scopes,
+      credentialMode,
+      scopes: encodeStoredSdkKeyScopes(plan.scopes, {
+        resourceMode: plan.resourceMode,
+        credentialMode,
+      }),
       lookupPrefix: credentialLookupPrefix(plan.credential),
       secretDigest:
         plan.kind === "API"

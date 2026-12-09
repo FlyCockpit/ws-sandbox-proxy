@@ -103,6 +103,8 @@ const expected = {
     scopes: ["templates:write", "setup:write"],
     requiresTemplate: true,
   },
+  "templates.retireFromApi": { scopes: ["templates:retire"], requiresTemplate: true },
+  "templates.retireRevision": { scopes: ["templates:retire"], requiresTemplate: true },
   "templates.build": { scopes: ["templates:build"] },
   "templates.buildsRead": { scopes: ["templates:read"] },
   "templates.revisions": { scopes: ["templates:read"] },
@@ -214,6 +216,7 @@ const allScopes: ServiceScope[] = [
   "templates:read",
   "templates:write",
   "templates:build",
+  "templates:retire",
   "setup:write",
   "sandboxes:read",
   "sandboxes:create",
@@ -664,6 +667,9 @@ describe("independent SDK scope and service inventory", () => {
         // MCP template_create / template_delete: agent variants with setup:write.
         "templates.registerFromAgent",
         "templates.deleteFromAgent",
+        // Native /v1 template retirement (kind API only, templates:retire).
+        "templates.retireFromApi",
+        "templates.retireRevision",
       ].sort(),
     ).toEqual(Object.keys(expected).sort());
     expect(production.SERVICE_ACTIONS.slice().sort()).toEqual(Object.keys(expected).sort());
@@ -817,4 +823,65 @@ it("closed guest-work budget membership leaves lifecycle/read/transfer chunks on
     "PUT_FILE",
   ] as const)
     expect(production.fsProcessBudgetFamily("operations.cancel", kind)).toBe("ordinary");
+});
+
+describe("selected-credential stored scope fence", () => {
+  it("is stored exactly for ALL_OWNED keys with a login allowlist", async () => {
+    const { encodeStoredSdkKeyScopes, SELECTED_CREDENTIALS_SCOPE_FENCE, SERVICE_SCOPES } =
+      await import("./service-scopes");
+    expect(SERVICE_SCOPES).not.toContain(SELECTED_CREDENTIALS_SCOPE_FENCE);
+    const scopes: ServiceScope[] = ["sandboxes:read", "credentials:use"];
+    expect(
+      encodeStoredSdkKeyScopes(scopes, { resourceMode: "ALL_OWNED", credentialMode: "SELECTED" }),
+    ).toEqual(["sandboxes:read", "credentials:use", SELECTED_CREDENTIALS_SCOPE_FENCE]);
+    for (const mode of [
+      { resourceMode: "ALL_OWNED", credentialMode: "ALL_OWNED" },
+      { resourceMode: "ALL_OWNED", credentialMode: null },
+      { resourceMode: "ALLOWLIST", credentialMode: "SELECTED" },
+      { resourceMode: "ALLOWLIST", credentialMode: null },
+    ] as const)
+      expect(encodeStoredSdkKeyScopes(scopes, mode)).toEqual(scopes);
+  });
+
+  it("makes a pre-credentialMode reader refuse the key while new readers accept it", async () => {
+    const {
+      encodeStoredSdkKeyScopes,
+      parseServiceScopeSet,
+      parseStoredSdkKeyScopeSet,
+      publicServiceScopes,
+    } = await import("./service-scopes");
+    const mode = { resourceMode: "ALL_OWNED", credentialMode: "SELECTED" } as const;
+    const stored = encodeStoredSdkKeyScopes(["credentials:use"], mode);
+    // Older releases parse stored scopes with exactly this function and refuse on throw.
+    expect(() => parseServiceScopeSet(stored)).toThrow(/Unknown service scope/);
+    expect(parseStoredSdkKeyScopeSet(stored)).toEqual(["credentials:use"]);
+    expect(parseStoredSdkKeyScopeSet(stored, mode)).toEqual(["credentials:use"]);
+    expect(publicServiceScopes(stored)).toEqual(["credentials:use"]);
+  });
+
+  it("fails closed when the fence and the row's modes disagree", async () => {
+    const { parseStoredSdkKeyScopeSet, SELECTED_CREDENTIALS_SCOPE_FENCE } = await import(
+      "./service-scopes"
+    );
+    const fenced = ["credentials:use", SELECTED_CREDENTIALS_SCOPE_FENCE];
+    expect(() =>
+      parseStoredSdkKeyScopeSet(["credentials:use"], {
+        resourceMode: "ALL_OWNED",
+        credentialMode: "SELECTED",
+      }),
+    ).toThrow();
+    for (const mode of [
+      { resourceMode: "ALL_OWNED", credentialMode: "ALL_OWNED" },
+      { resourceMode: "ALL_OWNED", credentialMode: null },
+      { resourceMode: "ALLOWLIST", credentialMode: "SELECTED" },
+    ] as const)
+      expect(() => parseStoredSdkKeyScopeSet(fenced, mode)).toThrow();
+    expect(() =>
+      parseStoredSdkKeyScopeSet([...fenced, SELECTED_CREDENTIALS_SCOPE_FENCE], {
+        resourceMode: "ALL_OWNED",
+        credentialMode: "SELECTED",
+      }),
+    ).toThrow();
+    expect(() => parseStoredSdkKeyScopeSet([SELECTED_CREDENTIALS_SCOPE_FENCE])).toThrow();
+  });
 });

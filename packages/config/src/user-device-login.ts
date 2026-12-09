@@ -5,7 +5,10 @@ import { z } from "zod";
  * optionally followed by what the CLI requests (`wssp login --access write
  * --pools build,gpu --own-only --limit 3 --expires 90`), one space-separated
  * token each: `access:read|write`, `pools:<ref>[,<ref>…]` (pool ids or slugs),
- * `templates` (write access only), `own-only`, `limit:<n>`, `expires:<days>`.
+ * `templates` (write access only), `templates-retire` (write access only),
+ * `credentials:<perm>[,<perm>…]` (`read`, `write`; write access only),
+ * `credentials-use:<ref>[,<ref>…]` or `credentials-use-all` (write access only),
+ * `own-only`, `limit:<n>`, `expires:<days>`.
  *
  * A request only pre-selects the approval page. The approver may narrow it;
  * a grant wider than the request needs the approver's explicit confirmation
@@ -25,15 +28,29 @@ export const userDeviceLoginScopeWhere = {
 /** At most this many pools in one `wssp login --pools` request. */
 export const USER_LOGIN_REQUEST_POOLS_MAX = 50;
 
+/** At most this many logins in one `wssp login --credentials use:<login>…` request. */
+export const USER_LOGIN_REQUEST_CREDENTIALS_MAX = 50;
+
 /** A pool id or slug as `wssp login --pools` sends it. */
 const POOL_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,190}$/;
 
 export type UserLoginExpiryDays = (typeof USER_LOGIN_EXPIRY_DAYS)[number];
 
+export const USER_LOGIN_CREDENTIAL_ACCESS = ["read", "write"] as const;
+export type UserLoginCredentialAccess = (typeof USER_LOGIN_CREDENTIAL_ACCESS)[number];
+
+export const USER_LOGIN_CREDENTIAL_USE_MODES = ["none", "selected", "all"] as const;
+export type UserLoginCredentialUseMode = (typeof USER_LOGIN_CREDENTIAL_USE_MODES)[number];
+
 /** What `wssp login` asked for; every field is optional (absent: no request). */
 export type UserLoginRequest = {
   access?: UserLoginAccess;
   templates?: true;
+  templatesRetire?: true;
+  /** Distinct metadata/management credential permissions requested (`read`, `write`). */
+  credentials?: UserLoginCredentialAccess[];
+  /** Requested `credentials:use` scope: explicit `"all"` or distinct login ids/names. */
+  credentialsUse?: "all" | string[];
   /** Pool ids or slugs, distinct, in the CLI's order. */
   pools?: string[];
   ownSandboxesOnly?: true;
@@ -41,8 +58,43 @@ export type UserLoginRequest = {
   expiresInDays?: UserLoginExpiryDays;
 };
 
+function isCredentialAccess(value: string): value is UserLoginCredentialAccess {
+  return (USER_LOGIN_CREDENTIAL_ACCESS as readonly string[]).includes(value);
+}
+
 export function isUserLoginPoolRef(ref: string): boolean {
   return POOL_REF_PATTERN.test(ref);
+}
+
+/** A login id or name as `wssp login --credentials use:<login>` names it. */
+export function isUserLoginCredentialRef(ref: string): boolean {
+  if (ref.length === 0 || ref.length > 191 || ref.trim() !== ref) return false;
+  for (let i = 0; i < ref.length; i += 1) {
+    const code = ref.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  return true;
+}
+
+function encodeCredentialRef(ref: string): string {
+  return encodeURIComponent(ref).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+function decodeCredentialRef(raw: string): string | null {
+  if (raw.length === 0) return null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code <= 0x20 || code >= 0x7f) return null;
+  }
+  try {
+    const decoded = decodeURIComponent(raw);
+    return isUserLoginCredentialRef(decoded) ? decoded : null;
+  } catch {
+    return null;
+  }
 }
 
 function isExpiryDays(days: number): days is UserLoginExpiryDays {
@@ -74,7 +126,33 @@ export function parseUserDeviceLoginScope(
     seen.add(key);
     if (key === "own-only" && value === null) request.ownSandboxesOnly = true;
     else if (key === "templates" && value === null) request.templates = true;
-    else if (key === "access" && (value === "read" || value === "write")) request.access = value;
+    else if (key === "templates-retire" && value === null) request.templatesRetire = true;
+    else if (key === "credentials" && value !== null) {
+      const perms = value.split(",");
+      if (
+        perms.length === 0 ||
+        perms.length > USER_LOGIN_CREDENTIAL_ACCESS.length ||
+        !perms.every(isCredentialAccess) ||
+        new Set(perms).size !== perms.length
+      )
+        return null;
+      request.credentials = perms;
+    } else if (key === "credentials-use-all" && value === null) {
+      if (request.credentialsUse !== undefined) return null;
+      request.credentialsUse = "all";
+    } else if (key === "credentials-use" && value !== null) {
+      if (request.credentialsUse !== undefined) return null;
+      const rawRefs = value.split(",");
+      if (rawRefs.length === 0 || rawRefs.length > USER_LOGIN_REQUEST_CREDENTIALS_MAX) return null;
+      const refs: string[] = [];
+      for (const raw of rawRefs) {
+        const decoded = decodeCredentialRef(raw);
+        if (decoded === null) return null;
+        refs.push(decoded);
+      }
+      if (new Set(refs).size !== refs.length) return null;
+      request.credentialsUse = refs;
+    } else if (key === "access" && (value === "read" || value === "write")) request.access = value;
     else if (key === "pools" && value !== null) {
       const pools = value.split(",");
       if (
@@ -94,7 +172,14 @@ export function parseUserDeviceLoginScope(
       request.expiresInDays = days;
     } else return null;
   }
-  if (request.templates && request.access !== "write") return null;
+  if (
+    (request.templates ||
+      request.templatesRetire ||
+      request.credentials?.length ||
+      request.credentialsUse !== undefined) &&
+    request.access !== "write"
+  )
+    return null;
   return request;
 }
 
@@ -103,6 +188,16 @@ export function userDeviceLoginScope(request: UserLoginRequest): string {
   const tokens = [USER_DEVICE_LOGIN_SCOPE];
   if (request.access) tokens.push(`access:${request.access}`);
   if (request.templates) tokens.push("templates");
+  if (request.templatesRetire) tokens.push("templates-retire");
+  if (request.credentials?.length) {
+    const ordered = USER_LOGIN_CREDENTIAL_ACCESS.filter((perm) =>
+      request.credentials?.includes(perm),
+    );
+    if (ordered.length > 0) tokens.push(`credentials:${ordered.join(",")}`);
+  }
+  if (request.credentialsUse === "all") tokens.push("credentials-use-all");
+  else if (request.credentialsUse?.length)
+    tokens.push(`credentials-use:${request.credentialsUse.map(encodeCredentialRef).join(",")}`);
   if (request.pools?.length) tokens.push(`pools:${request.pools.join(",")}`);
   if (request.ownSandboxesOnly) tokens.push("own-only");
   if (request.maxLiveSandboxes !== undefined) tokens.push(`limit:${request.maxLiveSandboxes}`);
@@ -121,6 +216,7 @@ export const USER_LOGIN_DEFAULT_EXPIRY_DAYS = 30;
 export const USER_LOGIN_DEFAULT_NAME = "wssp login";
 export const USER_LOGIN_MAX_LIVE_SANDBOXES = 1000;
 export const USER_LOGIN_POOL_IDS_MAX = 200;
+export const USER_LOGIN_CREDENTIAL_IDS_MAX = 200;
 
 /** `read`: list and read sandboxes, command output and files; no writes. */
 export const USER_LOGIN_READ_SCOPES = [
@@ -135,9 +231,9 @@ export const USER_LOGIN_READ_SCOPES = [
 
 /**
  * `write`: read plus sandbox lifecycle, commands, file writes, cancellation,
- * preview tunnels and CLI shells (`sandboxes:connect`). Template writes/builds
- * only when the approver opts in. Never host access, webhooks or CLI-login
- * (`credentials:*`) scopes.
+ * preview tunnels and CLI shells (`sandboxes:connect`). Template authoring,
+ * template retirement, and CLI-login (`credentials:*`) scopes are granted only
+ * when the approver opts in. Never host access or webhooks.
  */
 export const USER_LOGIN_WRITE_SCOPES = [
   ...USER_LOGIN_READ_SCOPES,
@@ -156,11 +252,39 @@ export type UserLoginAccess = "read" | "write";
 /** Optional template authoring, granted only with write access and approver opt-in. */
 export const USER_LOGIN_TEMPLATE_SCOPES = ["templates:write", "templates:build"] as const;
 
-export function userLoginScopes(access: UserLoginAccess, templates: boolean): readonly string[] {
+/** Optional template archive/retire/delete, granted only with write access and approver opt-in. */
+export const USER_LOGIN_TEMPLATE_RETIRE_SCOPES = ["templates:retire"] as const;
+
+/** Optional CLI-login scopes, each granted separately only with write access and approver opt-in. */
+export const USER_LOGIN_CREDENTIAL_SCOPES = {
+  read: "credentials:read",
+  write: "credentials:write",
+  use: "credentials:use",
+} as const;
+
+export type UserLoginScopeOptions = {
+  templates?: boolean;
+  templatesRetire?: boolean;
+  credentialsRead?: boolean;
+  credentialsWrite?: boolean;
+  credentialsUse?: boolean | UserLoginCredentialUseMode;
+};
+
+export function userLoginScopes(
+  access: UserLoginAccess,
+  options: UserLoginScopeOptions | boolean = {},
+): readonly string[] {
   if (access === "read") return USER_LOGIN_READ_SCOPES;
-  return templates
-    ? [...USER_LOGIN_WRITE_SCOPES, ...USER_LOGIN_TEMPLATE_SCOPES]
-    : USER_LOGIN_WRITE_SCOPES;
+  const opts: UserLoginScopeOptions =
+    typeof options === "boolean" ? { templates: options } : options;
+  const scopes: string[] = [...USER_LOGIN_WRITE_SCOPES];
+  if (opts.templates) scopes.push(...USER_LOGIN_TEMPLATE_SCOPES);
+  if (opts.templatesRetire) scopes.push(...USER_LOGIN_TEMPLATE_RETIRE_SCOPES);
+  if (opts.credentialsRead) scopes.push(USER_LOGIN_CREDENTIAL_SCOPES.read);
+  if (opts.credentialsWrite) scopes.push(USER_LOGIN_CREDENTIAL_SCOPES.write);
+  if (opts.credentialsUse && opts.credentialsUse !== "none")
+    scopes.push(USER_LOGIN_CREDENTIAL_SCOPES.use);
+  return scopes;
 }
 
 /** The grant an approver chose, stored on `DeviceCode.loginGrant` and re-validated at mint. */
@@ -168,6 +292,14 @@ export const userLoginGrantSchema = z
   .object({
     access: z.enum(["read", "write"]),
     templates: z.boolean().default(false),
+    templatesRetire: z.boolean().default(false),
+    credentialsRead: z.boolean().default(false),
+    credentialsWrite: z.boolean().default(false),
+    credentialsUse: z.enum(USER_LOGIN_CREDENTIAL_USE_MODES).default("none"),
+    credentialIds: z
+      .array(z.string().min(1).max(191))
+      .max(USER_LOGIN_CREDENTIAL_IDS_MAX)
+      .default([]),
     poolMode: z.enum(["ALL_USABLE", "SELECTED"]),
     poolIds: z.array(z.string().min(1).max(191)).max(USER_LOGIN_POOL_IDS_MAX),
     ownSandboxesOnly: z.boolean(),
@@ -182,6 +314,48 @@ export const userLoginGrantSchema = z
         code: "custom",
         path: ["templates"],
         message: "Template authoring requires write access.",
+      });
+    if (grant.templatesRetire && grant.access !== "write")
+      ctx.addIssue({
+        code: "custom",
+        path: ["templatesRetire"],
+        message: "Template retirement requires write access.",
+      });
+    if (grant.credentialsRead && grant.access !== "write")
+      ctx.addIssue({
+        code: "custom",
+        path: ["credentialsRead"],
+        message: "Credential access requires write access.",
+      });
+    if (grant.credentialsWrite && grant.access !== "write")
+      ctx.addIssue({
+        code: "custom",
+        path: ["credentialsWrite"],
+        message: "Credential access requires write access.",
+      });
+    if (grant.credentialsUse !== "none" && grant.access !== "write")
+      ctx.addIssue({
+        code: "custom",
+        path: ["credentialsUse"],
+        message: "Credential access requires write access.",
+      });
+    if (grant.credentialsUse !== "selected" && grant.credentialIds.length > 0)
+      ctx.addIssue({
+        code: "custom",
+        path: ["credentialIds"],
+        message: "Selected logins apply only to a login allowlist.",
+      });
+    if (grant.credentialsUse === "selected" && grant.credentialIds.length === 0)
+      ctx.addIssue({
+        code: "custom",
+        path: ["credentialIds"],
+        message: "Select at least one login.",
+      });
+    if (new Set(grant.credentialIds).size !== grant.credentialIds.length)
+      ctx.addIssue({
+        code: "custom",
+        path: ["credentialIds"],
+        message: "Logins must be distinct.",
       });
     if (grant.poolMode === "ALL_USABLE" && grant.poolIds.length > 0)
       ctx.addIssue({
@@ -205,6 +379,10 @@ export type UserLoginGrant = z.infer<typeof userLoginGrantSchema>;
 export type UserLoginWidening =
   | "access"
   | "templates"
+  | "templatesRetire"
+  | "credentialsRead"
+  | "credentialsWrite"
+  | "credentialsUse"
   | "pools"
   | "ownSandboxesOnly"
   | "maxLiveSandboxes"
@@ -213,16 +391,35 @@ export type UserLoginWidening =
 /**
  * Where `grant` gives more than `request`. `requestedPoolIds`: the ids the
  * request's pool refs resolved to for this approver (`null` when the request
- * named no pools). Template authoring always needs confirmation when not
- * requested; other fields left out never count as widened.
+ * named no pools). `requestedCredentialIds`: the ids the request's login refs
+ * resolved to (`null` when the request did not name specific logins).
+ * Write-only opt-ins (template authoring, template retirement and credential
+ * scopes) always need confirmation when not requested; other fields left out
+ * never count as widened.
  */
 export function userLoginGrantWidening(
   request: UserLoginRequest,
   grant: UserLoginGrant,
   requestedPoolIds: readonly string[] | null,
+  requestedCredentialIds: readonly string[] | null = null,
 ): UserLoginWidening[] {
   const widened: UserLoginWidening[] = [];
   if (grant.templates && !request.templates) widened.push("templates");
+  if (grant.templatesRetire && !request.templatesRetire) widened.push("templatesRetire");
+  if (grant.credentialsRead && !request.credentials?.includes("read"))
+    widened.push("credentialsRead");
+  if (grant.credentialsWrite && !request.credentials?.includes("write"))
+    widened.push("credentialsWrite");
+  if (grant.credentialsUse === "all") {
+    if (request.credentialsUse !== "all") widened.push("credentialsUse");
+  } else if (grant.credentialsUse === "selected") {
+    if (
+      request.credentialsUse === undefined ||
+      (Array.isArray(request.credentialsUse) &&
+        grant.credentialIds.some((id) => !(requestedCredentialIds ?? []).includes(id)))
+    )
+      widened.push("credentialsUse");
+  }
   if (request.access === "read" && grant.access === "write") widened.push("access");
   if (
     request.pools !== undefined &&

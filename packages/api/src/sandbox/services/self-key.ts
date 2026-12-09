@@ -15,12 +15,16 @@ const selfKeySelect = {
   origin: true,
   resourceMode: true,
   poolMode: true,
+  credentialMode: true,
   ownSandboxesOnly: true,
   expiresAt: true,
   maxLiveSandboxes: true,
-  // Bounded by the mint input (at most 200 pools).
+  // Bounded by the mint input (at most 200 pools / logins).
   PoolAllowlist: {
     select: { poolId: true, Pool: { select: { slug: true, label: true, deletedAt: true } } },
+  },
+  CredentialAllowlist: {
+    select: { credentialId: true, Credential: { select: { name: true, deletedAt: true } } },
   },
 } satisfies Prisma.SdkKeySelect;
 
@@ -40,6 +44,8 @@ export const getSelfKey = serviceProcedure(
     });
     if (!row) throw noCallingKey();
     const grant = grantOf(principal);
+    const effectiveCredentialMode =
+      row.credentialMode ?? (row.resourceMode === "ALL_OWNED" ? "ALL_OWNED" : "SELECTED");
     return {
       id: row.id,
       name: row.name,
@@ -52,6 +58,15 @@ export const getSelfKey = serviceProcedure(
           ? [{ id: entry.poolId, slug: entry.Pool.slug, label: entry.Pool.label }]
           : [],
       ),
+      credentialMode: effectiveCredentialMode === "ALL_OWNED" ? "allOwned" : "selected",
+      credentials:
+        effectiveCredentialMode === "SELECTED"
+          ? (row.CredentialAllowlist ?? []).flatMap((entry) =>
+              entry.Credential && entry.Credential.deletedAt === null
+                ? [{ id: entry.credentialId, name: entry.Credential.name }]
+                : [],
+            )
+          : [],
       ownSandboxesOnly: row.ownSandboxesOnly,
       expiresAt: row.expiresAt?.toISOString() ?? null,
       maxLiveSandboxes: row.maxLiveSandboxes,

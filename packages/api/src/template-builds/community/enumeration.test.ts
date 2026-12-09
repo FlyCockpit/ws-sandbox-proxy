@@ -79,6 +79,11 @@ const REVIEWED_LOADERS: Record<string, { count: number; reason: string }> = {
     count: 2,
     reason: "prune keep-window subquery (the outer row is guarded); image label read (slug)",
   },
+  "packages/api/src/sandbox/services/template-retire.ts": {
+    count: 4,
+    reason:
+      "retire (archive/retire revision): owner-scoped receipt replay and locked re-reads of the revision being retired; never a launch",
+  },
   "packages/api/src/sandbox/services/operation-views.ts": {
     count: 1,
     reason: "display label of a capture's revision (slug, number)",

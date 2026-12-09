@@ -110,6 +110,11 @@ const { app } = await import("./index");
 const loginGrant = {
   access: "write",
   templates: false,
+  templatesRetire: false,
+  credentialsRead: false,
+  credentialsWrite: false,
+  credentialsUse: "none",
+  credentialIds: [],
   poolMode: "ALL_USABLE",
   poolIds: [],
   ownSandboxesOnly: false,
@@ -188,7 +193,15 @@ describe("production server device mounts", () => {
   });
 
   it("passes template authoring through and rejects it with read access", async () => {
-    const grant = { ...loginGrant, templates: true };
+    const grant = {
+      ...loginGrant,
+      templates: true,
+      templatesRetire: false,
+      credentialsRead: false,
+      credentialsWrite: false,
+      credentialsUse: "none",
+      credentialIds: [],
+    };
     expect((await approveBody({ grant, confirmWiden: true })).status).toBe(200);
     expect(mocks.transition).toHaveBeenCalledWith(
       expect.objectContaining({ grant, confirmWiden: true }),
@@ -196,6 +209,55 @@ describe("production server device mounts", () => {
     mocks.transition.mockClear();
     expect(
       (await approveBody({ grant: { ...grant, access: "read" }, confirmWiden: true })).status,
+    ).toBe(400);
+    expect(mocks.transition).not.toHaveBeenCalled();
+  });
+
+  it.each(["templatesRetire", "credentialsRead", "credentialsWrite"] as const)(
+    "passes %s through with write access and rejects it with read access",
+    async (field) => {
+      const grant = {
+        ...loginGrant,
+        templates: false,
+        templatesRetire: false,
+        credentialsRead: false,
+        credentialsWrite: false,
+        credentialsUse: "none",
+        credentialIds: [],
+        [field]: true,
+      };
+      expect((await approveBody({ grant, confirmWiden: true })).status).toBe(200);
+      expect(mocks.transition).toHaveBeenCalledWith(
+        expect.objectContaining({ grant, confirmWiden: true }),
+      );
+      mocks.transition.mockClear();
+      expect(
+        (await approveBody({ grant: { ...grant, access: "read" }, confirmWiden: true })).status,
+      ).toBe(400);
+      expect(mocks.transition).not.toHaveBeenCalled();
+    },
+  );
+
+  it("passes credentialsUse selected/all with write access and rejects read or empty allowlist", async () => {
+    const selected = {
+      ...loginGrant,
+      templates: false,
+      templatesRetire: false,
+      credentialsRead: false,
+      credentialsWrite: false,
+      credentialsUse: "selected",
+      credentialIds: ["cred-1"],
+    };
+    expect((await approveBody({ grant: selected, confirmWiden: true })).status).toBe(200);
+    expect(mocks.transition).toHaveBeenCalledWith(
+      expect.objectContaining({ grant: selected, confirmWiden: true }),
+    );
+    mocks.transition.mockClear();
+    expect(
+      (await approveBody({ grant: { ...selected, access: "read" }, confirmWiden: true })).status,
+    ).toBe(400);
+    expect(
+      (await approveBody({ grant: { ...selected, credentialIds: [] }, confirmWiden: true })).status,
     ).toBe(400);
     expect(mocks.transition).not.toHaveBeenCalled();
   });

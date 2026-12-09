@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import en from "@wssp/locales/src/en-US/auth.json";
 import enCommon from "@wssp/locales/src/en-US/common.json";
+import enSdk from "@wssp/locales/src/en-US/sdkKeys.json";
 import { createInstance } from "i18next";
 import { createRoot } from "react-dom/client";
 import { I18nextProvider } from "react-i18next";
@@ -22,7 +23,7 @@ async function run() {
   const i18n = createInstance();
   await i18n.init({
     lng: "en-US",
-    resources: { "en-US": { auth: en, common: enCommon } },
+    resources: { "en-US": { auth: en, common: enCommon, sdkKeys: enSdk } },
     interpolation: { escapeValue: false },
   });
   const output: string[] = [];
@@ -569,6 +570,11 @@ async function run() {
             ? {
                 access: "write",
                 templates: false,
+                templatesRetire: false,
+                credentialsRead: false,
+                credentialsWrite: false,
+                credentialsUse: "none",
+                credentialIds: [],
                 poolMode: "SELECTED",
                 poolIds: ["pool-2"],
                 ownSandboxesOnly: true,
@@ -579,6 +585,11 @@ async function run() {
             : {
                 access: "read",
                 templates: false,
+                templatesRetire: false,
+                credentialsRead: false,
+                credentialsWrite: false,
+                credentialsUse: "none",
+                credentialIds: [],
                 poolMode: "ALL_USABLE",
                 poolIds: [],
                 ownSandboxesOnly: false,
@@ -772,6 +783,11 @@ async function run() {
     const expected = {
       access: mode === "user-narrow" ? "read" : "write",
       templates: false,
+      templatesRetire: false,
+      credentialsRead: false,
+      credentialsWrite: false,
+      credentialsUse: "none",
+      credentialIds: [],
       poolMode: mode === "user-requested" ? "SELECTED" : "ALL_USABLE",
       poolIds: mode === "user-requested" ? ["pool-1"] : [],
       ownSandboxesOnly: mode === "user-requested",

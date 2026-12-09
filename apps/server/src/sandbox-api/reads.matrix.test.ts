@@ -123,6 +123,8 @@ const actions = {
   cancelTemplateBuild: "templates.build",
   getTemplateBuildLogs: "templates.build",
   createCommunityTemplate: ["templates.create", "templates.build"],
+  retireTemplate: "templates.retireFromApi",
+  retireTemplateRevision: "templates.retireRevision",
   listCredentialDefinitions: "credentialDefinitions.list",
   createCredentialDefinition: "credentialDefinitions.create",
   getCredentialDefinition: "credentialDefinitions.get",

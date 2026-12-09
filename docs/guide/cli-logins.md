@@ -471,11 +471,42 @@ await sandbox.destroy({ credentialCapture: "skip" }); // discard this run's chan
 
 **What `credentials:use` discloses.** It puts a login's value into a guest.
 A key that also has `commands:execute` or `files:read` on that sandbox can
-read the value back (`cat` the token file). The SDK-key form says so at mint.
+read the value back (`cat` the token file). Both the SDK-key form and the
+`wssp login` device-approval page show this disclosure before granting
+`credentials:use`.
 Limit such a key with the per-login allowlist: an allowlist key sees and uses
 only the logins named at mint (read live, so removing a grant takes effect at
 once), and an allowlist key with `credentials:use` must name at least one
 login. Proxied logins never place their value in the guest.
+
+## CLI usage
+
+A `wssp login` session does not hold credential scopes by default. Opt in
+explicitly with write access (`wssp login --access write --credentials
+read,write --credentials use:<login>[,<login>…]`, or `--credentials use:all`)
+and confirm the opt-ins on the approval page. `credentials:use` on a CLI login
+reuses the live per-login allowlist (`SdkKeyCredentialAllowlist`), so revoking
+a grant takes effect at once; the separate **All tool sign-ins** option is
+never preselected and carries a strong value-disclosure warning. `wssp whoami`
+lists the granted allowlist or `all`:
+
+```sh
+wssp credentials definitions add definition.json
+wssp credentials definitions list
+wssp credentials definitions get <definition-id>
+wssp credentials definitions archive <definition-id>
+wssp credentials list
+wssp credentials get <login>
+wssp sandbox create --template ubuntu-26-04 --pool my-pool --credential <login> --wait
+wssp sandbox credentials attach <sandbox-id> --credential <login> --wait
+wssp sandbox credentials free <sandbox-id> --credential <login> --wait
+```
+
+Attach and free also accept the login as a positional argument after the sandbox ID.
+
+`wssp credentials definitions add` validates the definition locally with the
+shared login-definition validator before uploading. Values remain write-only
+and are never printed or logged by the CLI.
 
 ## Limits
 

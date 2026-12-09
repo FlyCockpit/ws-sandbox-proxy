@@ -167,6 +167,8 @@ const routeIds = SDK_ROUTE_IDS.filter(
     // Host routes answer directly (no receipt); host-access tests cover them.
     !SDK_ROUTES[id].path.startsWith("/v1/hosts/") &&
     SDK_ROUTES[id].feature !== "templates.build" &&
+    // Template retire answers with the Template / TemplateRevision itself (templates.pg.test.ts).
+    SDK_ROUTES[id].feature !== "templates.retire" &&
     // Preview tunnels answer with the tunnel or link itself (no receipt).
     SDK_ROUTES[id].feature !== "sandboxes.tunnel" &&
     // The key self-revoke answers directly (no receipt); key.pg.test.ts covers it.

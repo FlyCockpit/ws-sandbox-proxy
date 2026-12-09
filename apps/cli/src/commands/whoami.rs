@@ -5,7 +5,10 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::api::Client;
-use crate::commands::login::{Granted, KeyInfo, can_author_templates};
+use crate::commands::login::{
+    CredentialUseSummary, Granted, KeyInfo, can_author_templates, can_retire_templates,
+    credential_permissions, format_credential_permissions,
+};
 use crate::output;
 use crate::user_state::{CredentialSource, require_credential};
 
@@ -28,6 +31,12 @@ struct WhoAmI<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     templates: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    templates_retire: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credentials: Option<Vec<&'static str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credential_use: Option<CredentialUseSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     login: Option<Granted<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     key: Option<KeyInfo>,
@@ -41,19 +50,45 @@ pub fn run(args: &Args) -> Result<()> {
     } else {
         Some(Client::new(&credential)?.get::<KeyInfo>("/v1/key", &[])?)
     };
+    let effective_scopes = key.as_ref().map(|key| key.scopes.as_slice()).or_else(|| {
+        credential
+            .login
+            .as_ref()
+            .map(|login| login.scopes.as_slice())
+    });
+    let key_credential_names: Option<Vec<String>> = key
+        .as_ref()
+        .filter(|key| {
+            key.credential_mode
+                .as_deref()
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("selected"))
+        })
+        .map(|key| key.credentials.iter().map(|c| c.name.clone()).collect());
+    let effective_credential_use = match (&key, &credential.login) {
+        (Some(key), _) => CredentialUseSummary::of(
+            &key.scopes,
+            Some(key.resource_mode.as_str()),
+            key.credential_mode.as_deref(),
+            &[],
+            key_credential_names.as_deref(),
+        ),
+        (None, Some(login)) => CredentialUseSummary::of(
+            &login.scopes,
+            Some("allOwned"),
+            login.credential_mode.as_deref(),
+            &login.credential_ids,
+            None,
+        ),
+        (None, None) => None,
+    };
     let view = WhoAmI {
         source: credential.source,
         server: &credential.origin,
         login: credential.login.as_ref().map(Granted::of),
-        templates: key
-            .as_ref()
-            .map(|key| can_author_templates(&key.scopes))
-            .or_else(|| {
-                credential
-                    .login
-                    .as_ref()
-                    .map(|login| can_author_templates(&login.scopes))
-            }),
+        templates: effective_scopes.map(can_author_templates),
+        templates_retire: effective_scopes.map(can_retire_templates),
+        credentials: effective_scopes.map(credential_permissions),
+        credential_use: effective_credential_use,
         key,
     };
     if args.json {
@@ -65,16 +100,25 @@ pub fn run(args: &Args) -> Result<()> {
         .filter(|key| key.pool_mode.eq_ignore_ascii_case("selected"))
         .map(|key| key.pools.iter().map(|p| p.slug.clone()).collect());
     match &view.login {
-        Some(login) => login.print(key_slugs.as_deref())?,
+        Some(login) => login.print(key_slugs.as_deref(), key_credential_names.as_deref())?,
         None => {
             output::line(format!("server: {}", view.server))?;
             output::line("login: `WSSP_API_KEY` from the environment")?;
         }
     }
-    if let Some(templates) = view.templates
-        && (view.key.is_some() || view.login.is_none())
-    {
-        output::line(format!("key template authoring: {templates}"))?;
+    if view.key.is_some() || view.login.is_none() {
+        if let Some(templates) = view.templates {
+            output::line(format!("key template authoring: {templates}"))?;
+        }
+        if let Some(templates_retire) = view.templates_retire {
+            output::line(format!("key template retire: {templates_retire}"))?;
+        }
+        if let Some(credentials) = &view.credentials {
+            output::line(format!(
+                "key credentials: {}",
+                format_credential_permissions(credentials, view.credential_use.as_ref())
+            ))?;
+        }
     }
     if let Some(key) = &view.key {
         output::line(format!(

@@ -77,6 +77,7 @@ beforeEach(() => {
         id: "key-1",
         ...input,
         PoolAllowlist: [],
+        CredentialAllowlist: input.credentialIds.map((credentialId: string) => ({ credentialId })),
       }) as never,
   );
 });
@@ -133,3 +134,88 @@ it.each([undefined, false])(
     expect(minted.scopes).not.toContain("templates:build");
   },
 );
+
+it("mints opted-in template retirement and credential scopes with per-login allowlist or all", async () => {
+  approved({
+    ...grant,
+    templatesRetire: true,
+    credentialsRead: true,
+    credentialsWrite: true,
+    credentialsUse: "selected",
+    credentialIds: ["cred-1", "cred-2"],
+  });
+  const selected = await exchange({ deviceCode: "secret-code" });
+  expect(selected.scopes).toEqual([
+    ...userLoginScopes("write", {
+      templatesRetire: true,
+      credentialsRead: true,
+      credentialsWrite: true,
+      credentialsUse: "selected",
+    }),
+  ]);
+  expect(selected.credentialMode).toBe("SELECTED");
+  expect(selected.credentialIds).toEqual(["cred-1", "cred-2"]);
+  expect(insertSdkKey).toHaveBeenCalledWith(
+    prisma,
+    "owner-1",
+    expect.objectContaining({
+      credentialMode: "SELECTED",
+      credentialIds: ["cred-1", "cred-2"],
+    }),
+  );
+
+  approved({
+    ...grant,
+    credentialsUse: "all",
+    credentialIds: [],
+  });
+  const all = await exchange({ deviceCode: "secret-code" });
+  expect(all.scopes).toContain("credentials:use");
+  expect(all.credentialMode).toBe("ALL_OWNED");
+  expect(all.credentialIds).toEqual([]);
+});
+
+it.each(["templatesRetire", "credentialsRead", "credentialsWrite"] as const)(
+  "refuses a stored read-plus-%s grant before minting or consuming",
+  async (field) => {
+    approved({ ...grant, access: "read", [field]: true });
+    await expect(exchange({ deviceCode: "secret-code" })).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(insertSdkKey).not.toHaveBeenCalled();
+    expect(prisma.deviceCode.deleteMany).not.toHaveBeenCalled();
+  },
+);
+
+it("refuses read-plus-credentialsUse or empty selected allowlist before minting", async () => {
+  for (const bad of [
+    { ...grant, access: "read", credentialsUse: "all", credentialIds: [] },
+    { ...grant, access: "read", credentialsUse: "selected", credentialIds: ["cred-1"] },
+    { ...grant, access: "write", credentialsUse: "selected", credentialIds: [] },
+  ]) {
+    approved(bad);
+    await expect(exchange({ deviceCode: "secret-code" })).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+  }
+  expect(prisma.$transaction).not.toHaveBeenCalled();
+  expect(insertSdkKey).not.toHaveBeenCalled();
+});
+
+it("a CLI request for templates-retire and credentials never mints them when the approver declined", async () => {
+  approved(
+    grant,
+    "user-login access:write templates-retire credentials:read,write credentials-use-all",
+  );
+  const minted = await exchange({ deviceCode: "secret-code" });
+  expect(minted.scopes).toEqual([...userLoginScopes("write", false)]);
+  for (const scope of [
+    "templates:retire",
+    "credentials:read",
+    "credentials:write",
+    "credentials:use",
+  ]) {
+    expect(minted.scopes).not.toContain(scope);
+  }
+});

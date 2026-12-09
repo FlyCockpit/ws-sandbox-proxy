@@ -71,6 +71,8 @@ wssp login [OPTIONS]
 | `--ca-file <PATH>` | Add PEM CA certificates to webpki roots for this server (saved with the login; `WSSP_CA_FILE` overrides) |  |
 | `--access <ACCESS>` | Request read or write access | one of `read`, `write` |
 | `--templates` | Request template creation, builds and capture (requires --access write) |  |
+| `--templates-retire` | Request archiving templates and retiring revisions (requires --access write) |  |
+| `--credentials <SPEC>` | Request tool sign-in scopes: `read`, `write`, `use:<login>[,<login>…]`, or `use:all` (repeatable; requires --access write) |  |
 | `--pools <REF>` | Request up to 50 distinct pool IDs or slugs, separated by commas |  |
 | `--own-only` | Request access only to sandboxes created by this login |  |
 | `--limit <N>` | Request a live sandbox limit (1 to 1000) |  |
@@ -134,6 +136,7 @@ wssp sandbox create [OPTIONS] --template <SEL>
 | `--nested-virt <NESTED_VIRT>` | Expose nested KVM (requires an opted-in host); omitted uses the API default | one of `true`, `false` |
 | `--no-nested-virt` | Explicitly disable nested virtualization |  |
 | `--metadata <K=V>` | Metadata label `key=value` (repeatable) |  |
+| `--credential <LOGIN>` | Saved tool sign-in id or name to attach on create (repeatable, up to 8; requires `credentials:use`) |  |
 | `--wait` | Wait until the sandbox is READY (or fails) |  |
 | `--json` | Emit JSON with the sandbox id in both modes; --wait includes the full sandbox |  |
 
@@ -541,6 +544,51 @@ wssp sandbox ports link [OPTIONS] <ID> <PORT>
 | `--session-ttl <S>` | Seconds the browser session it grants lasts, 60–86400 (default 3600) |  |
 | `--json` | Emit JSON instead of human-readable text |  |
 
+### `wssp sandbox credentials`
+
+Attach or free saved tool sign-ins on a sandbox.
+
+```text
+wssp sandbox credentials [OPTIONS] <COMMAND>
+```
+
+No command-specific options.
+
+### `wssp sandbox credentials attach`
+
+Attach a saved tool sign-in to a sandbox (requires `credentials:use` and `sandboxes:manage`).
+
+```text
+wssp sandbox credentials attach [OPTIONS] <ID> [LOGIN]
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<ID>` | Sandbox id or exact name | required |
+| `<LOGIN>` | Tool sign-in id or name |  |
+| `--credential <LOGIN>` | Tool sign-in id or name (alternative to the positional login) |  |
+| `--account <ACCOUNT_ID>` | Pin a specific provider account id for this attach only |  |
+| `--instance <INSTANCE_ID>` | Pin a specific credential instance id for this attach only |  |
+| `--wait` | Wait until the attach operation finishes |  |
+| `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp sandbox credentials free`
+
+Free an attached tool sign-in from a sandbox (requires `credentials:use` and `sandboxes:manage`).
+
+```text
+wssp sandbox credentials free [OPTIONS] <ID> [LOGIN]
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<ID>` | Sandbox id or exact name | required |
+| `<LOGIN>` | Tool sign-in id or name |  |
+| `--credential <LOGIN>` | Tool sign-in id or name (alternative to the positional login) |  |
+| `--skip-capture` | Tear down without copying updated login files back to the vault |  |
+| `--wait` | Wait until the free operation finishes |  |
+| `--json` | Emit JSON instead of human-readable text |  |
+
 ### `wssp template`
 
 List templates, revisions and builds.
@@ -682,6 +730,49 @@ wssp template builds logs [OPTIONS] <ID>
 | `--follow` | Long-poll until the step finishes, draining its output |  |
 | `--json` | Emit each API log page as a JSON line (or the steps when --step is omitted) |  |
 
+### `wssp template archive`
+
+Archive a template so it can no longer launch new sandboxes.
+
+```text
+wssp template archive [OPTIONS] <TEMPLATE>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<TEMPLATE>` | Template id, slug or name | required |
+| `-y`, `--yes` | Confirm archiving without prompting |  |
+| `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp template retire`
+
+Retire a single revision of a template.
+
+```text
+wssp template retire [OPTIONS] <TEMPLATE> <REVISION>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<TEMPLATE>` | Template id, slug or name | required |
+| `<REVISION>` | Revision id or revision number (e.g. `2` or `#2`) | required |
+| `-y`, `--yes` | Confirm retiring without prompting |  |
+| `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp template delete`
+
+Permanently delete an archived template nothing references (needs templates:write).
+
+```text
+wssp template delete [OPTIONS] <TEMPLATE>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<TEMPLATE>` | Archived template id (or archived slug/name) | required |
+| `-y`, `--yes` | Confirm deleting without prompting |  |
+| `--json` | Emit JSON instead of human-readable text |  |
+
 ### `wssp pool`
 
 List and inspect pools visible through your user login.
@@ -718,6 +809,106 @@ wssp pool get [OPTIONS] <POOL>
 | --- | --- | --- |
 | `<POOL>` | Pool id, slug or name | required |
 | `--json` | Emit the API JSON instead of human-readable text |  |
+
+### `wssp credentials`
+
+Manage login definitions and inspect saved tool sign-ins (values stay write-only).
+
+```text
+wssp credentials [OPTIONS] <COMMAND>
+```
+
+No command-specific options.
+
+### `wssp credentials definitions`
+
+List, inspect, add or archive login definitions.
+
+```text
+wssp credentials definitions [OPTIONS] <COMMAND>
+```
+
+No command-specific options.
+
+### `wssp credentials definitions list`
+
+List login definition versions (newest first, one bounded page).
+
+```text
+wssp credentials definitions list [OPTIONS]
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `--limit <N>` | Page size, 1–100 (default 20) |  |
+| `--cursor <C>` | Continue after a previous page (`nextCursor`) |  |
+| `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp credentials definitions get`
+
+Show one login definition version and its document.
+
+```text
+wssp credentials definitions get [OPTIONS] <DEFINITION>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<DEFINITION>` | Login definition id or unique active slug | required |
+| `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp credentials definitions add`
+
+Validate a login definition file locally and upload it as the next version.
+
+```text
+wssp credentials definitions add [OPTIONS] <FILE>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<FILE>` | Path to a JSON login definition v1 file (validated locally before upload) | required |
+| `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp credentials definitions archive`
+
+Archive a login definition version so new logins cannot pin it.
+
+```text
+wssp credentials definitions archive [OPTIONS] <ID>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<ID>` | Login definition id | required |
+| `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp credentials list`
+
+List saved tool sign-ins visible to this login (metadata only).
+
+```text
+wssp credentials list [OPTIONS]
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `--limit <N>` | Page size, 1–100 (default 20) |  |
+| `--cursor <C>` | Continue after a previous page (`nextCursor`) |  |
+| `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp credentials get`
+
+Show metadata for one saved tool sign-in (never prints a value).
+
+```text
+wssp credentials get [OPTIONS] <LOGIN>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<LOGIN>` | Tool sign-in id or name | required |
+| `--json` | Emit JSON instead of human-readable text |  |
 
 ### `wssp ssh`
 

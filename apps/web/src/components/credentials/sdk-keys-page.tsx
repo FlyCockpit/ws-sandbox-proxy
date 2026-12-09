@@ -355,7 +355,19 @@ function SdkKeyRow({
         <div className="min-w-0" data-resource-mode={sdkKey.resourceMode}>
           <dt className="text-xs text-muted-foreground">{t("sdkKeys:form.resources")}</dt>
           {sdkKey.resourceMode === "ALL_OWNED" ? (
-            <dd>{t("sdkKeys:list.allOwned")}</dd>
+            <dd className="min-w-0">
+              <span>{t("sdkKeys:list.allOwned")}</span>
+              {(sdkKey.credentialAllowlist ?? []).length > 0 ? (
+                <p data-allowlist="logins" className="break-words text-muted-foreground">
+                  {translateText(t, "sdkKeys:list.allowlistLogins", {
+                    names: listNames(
+                      (sdkKey.credentialAllowlist ?? []).map((login) => login.name),
+                      locale,
+                    ),
+                  })}
+                </p>
+              ) : null}
+            </dd>
           ) : (
             <dd className="min-w-0">
               <p>{t("sdkKeys:list.allowlistTitle")}</p>

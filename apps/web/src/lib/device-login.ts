@@ -56,6 +56,12 @@ export class DevicePoolNotFoundError extends Error {
   }
 }
 
+export class DeviceCredentialNotFoundError extends Error {
+  constructor() {
+    super("credential not found");
+  }
+}
+
 type DeviceErrorData = { code?: unknown; limit?: unknown; deviceRequestState?: unknown };
 
 function errorData(body: unknown): DeviceErrorData | null {
@@ -90,6 +96,7 @@ export async function deviceDecision(
     let message: string | undefined;
     let hostLimit: number | null = null;
     let poolNotFound = false;
+    let credentialNotFound = false;
     let widensRequest = false;
     let data: DeviceErrorData | null = null;
     try {
@@ -99,6 +106,7 @@ export async function deviceDecision(
         hostLimit = data.limit;
       widensRequest = data?.code === "user_login.widens_request";
       poolNotFound = data?.code === "sandbox.pool_not_found";
+      credentialNotFound = data?.code === "credential.not_found";
       message =
         typeof body.error_description === "string"
           ? body.error_description
@@ -111,6 +119,7 @@ export async function deviceDecision(
     if (hostLimit !== null) throw new DeviceHostLimitError(hostLimit);
     if (widensRequest) throw new DeviceWideningError();
     if (poolNotFound) throw new DevicePoolNotFoundError();
+    if (credentialNotFound) throw new DeviceCredentialNotFoundError();
     throw new DeviceDecisionError(message ?? fallbackMessage, response.status, data);
   }
   if (action !== "claim") return;

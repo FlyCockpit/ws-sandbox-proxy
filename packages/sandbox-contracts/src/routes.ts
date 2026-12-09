@@ -42,6 +42,7 @@ import {
   poolMemberPageSchema,
   poolPageSchema,
   resourceIdParamsSchema,
+  resourceIdSchema,
   type SdkFeature,
   type SdkScope,
   sandboxCapabilitiesSchema,
@@ -53,6 +54,8 @@ import {
   templateListQuerySchema,
   templatePageSchema,
   templateRevisionPageSchema,
+  templateRevisionSchema,
+  templateSchema,
 } from "./dto";
 import { SDK_ERRORS, type SdkErrorCode } from "./errors";
 import {
@@ -1698,6 +1701,40 @@ export const JSON_ROUTES = {
     paginated: false,
     errors: ["sandbox.template_not_archived", "sandbox.template_in_use"],
   },
+  retireTemplate: {
+    method: "post",
+    path: "/v1/templates/{id}/retire",
+    summary:
+      "Archive a template so it can no longer launch new sandboxes. Existing sandboxes and revision IDs are preserved. Restricted keys must cover every live revision.",
+    feature: "templates.retire",
+    scopes: ["templates:retire"],
+    idempotency: true,
+    successStatus: 200,
+    body: emptyBodySchema,
+    params: resourceIdParamsSchema,
+    query: emptyQuerySchema,
+    response: { name: "Template", schema: templateSchema },
+    notFound: "sandbox.template_not_found",
+    paginated: false,
+    errors: ["sandbox.idempotency_conflict"],
+  },
+  retireTemplateRevision: {
+    method: "post",
+    path: "/v1/templates/{id}/revisions/{revisionId}/retire",
+    summary:
+      "Retire one template revision so it can no longer launch new sandboxes. Existing sandboxes are preserved.",
+    feature: "templates.retire",
+    scopes: ["templates:retire"],
+    idempotency: true,
+    successStatus: 200,
+    body: emptyBodySchema,
+    params: z.object({ id: resourceIdSchema, revisionId: resourceIdSchema }).strict(),
+    query: emptyQuerySchema,
+    response: { name: "TemplateRevision", schema: templateRevisionSchema },
+    notFound: "sandbox.template_not_found",
+    paginated: false,
+    errors: ["sandbox.idempotency_conflict"],
+  },
 } as const satisfies Record<string, SdkRoute>;
 
 export const SDK_ROUTES = {
@@ -1809,6 +1846,7 @@ export const SDK_FEATURE_ROUTES = {
     "putBuildContextChunk",
     "sealBuildContext",
   ],
+  "templates.retire": ["retireTemplate", "retireTemplateRevision"],
   "webhooks.write": [
     "listWebhookEndpoints",
     "createWebhookEndpoint",

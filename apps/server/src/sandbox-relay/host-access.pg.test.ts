@@ -145,7 +145,8 @@ it("refuses B's full all-owned and allowlisted credentials on A's shared node fo
     if (mode === "ALLOWLIST") {
       await db.inspect.sdkKey.update({
         where: { id: principal.keyId },
-        data: { resourceMode: "ALLOWLIST" },
+        // An ALLOWLIST key's logins are an allowlist too (sdk_key_credential_mode).
+        data: { resourceMode: "ALLOWLIST", credentialMode: "SELECTED" },
       });
       await db.inspect.sdkKeyHostAllowlist.create({
         data: { sdkKeyId: principal.keyId, sandboxHostId: f.host.id },

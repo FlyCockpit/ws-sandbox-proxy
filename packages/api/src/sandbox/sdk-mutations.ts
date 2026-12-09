@@ -13,7 +13,9 @@ import { digestKeyChanged } from "./errors";
 import { requestDigestKeyCurrent } from "./idempotency";
 import { requireReplayPrincipal } from "./operation-transaction";
 import { cancelAction, writeStdinAction } from "./process-controls";
+import { toTemplateDto, toTemplateRevisionDto } from "./sdk-reads";
 import { probeSandbox } from "./services/sandboxes";
+import { retireTemplateFromApi, retireTemplateRevisionFromApi } from "./services/template-retire";
 import {
   appendTemplateRevision,
   associateTemplateAvailability,
@@ -136,6 +138,20 @@ export const appendRevisionReceipt = actionReceipt(
     };
   },
 );
+export async function sdkRetireTemplate(
+  owner: Principal,
+  input: { id: string; idempotencyKey: string },
+) {
+  return toTemplateDto(await retireTemplateFromApi(owner, input));
+}
+
+export async function sdkRetireTemplateRevision(
+  owner: Principal,
+  input: { templateId: string; revisionId: string; idempotencyKey: string },
+) {
+  return toTemplateRevisionDto(await retireTemplateRevisionFromApi(owner, input));
+}
+
 export const associateAvailabilityReceipt = actionReceipt(
   "templates.associate",
   (

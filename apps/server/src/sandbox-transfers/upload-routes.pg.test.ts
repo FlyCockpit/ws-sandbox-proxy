@@ -471,7 +471,11 @@ it("applies the live scope grant and originating key to every upload endpoint", 
   ];
   for (const data of [
     { scopes: ["files:read"] },
-    { scopes: ["files:write"], resourceMode: "ALLOWLIST" as const },
+    {
+      scopes: ["files:write"],
+      resourceMode: "ALLOWLIST" as const,
+      credentialMode: "SELECTED" as const,
+    },
   ]) {
     await db.inspect.sdkKey.update({ where: { id: principal.keyId }, data });
     for (const send of requests()) expect((await send()).status).toBe(403);

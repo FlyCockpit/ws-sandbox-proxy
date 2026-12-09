@@ -1,5 +1,6 @@
 import {
   seedAcceptedOperation,
+  seedLaunchHost,
   seedMintSession,
 } from "../../../../packages/api/src/sandbox/testing/resource-fixtures";
 
@@ -55,11 +56,18 @@ import {
   credentialLeaseReleasedSchema,
   credentialPageSchema,
   credentialValueWriteResultSchema,
+  keyInfoSchema,
   sdkErrorEnvelopeSchema,
 } from "@wssp/sandbox-contracts";
 import { Hono } from "hono";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import type { ServiceScope } from "../../../../packages/api/src/lib/service-scopes";
+import { transitionDeviceCode } from "../../../../packages/api/src/lib/device-code-transitions";
+import {
+  parseServiceScopeSet,
+  SELECTED_CREDENTIALS_SCOPE_FENCE,
+  type ServiceScope,
+} from "../../../../packages/api/src/lib/service-scopes";
+import { mintUserLoginFromApprovedDeviceCode } from "../../../../packages/api/src/lib/user-login-credential-access";
 import { sessionPrincipal } from "../../../../packages/api/src/sandbox/contracts";
 import { createSdkKey } from "../../../../packages/api/src/sandbox/services/sdk-keys";
 import { seedSandbox } from "../../../../packages/api/src/webhooks/testing/fixtures";
@@ -85,6 +93,11 @@ function call(secret: string, method: string, path: string, body?: unknown) {
   });
 }
 
+/** Status check that shows the error body when it fails (bodies stay readable after). */
+async function expectStatus(response: Response, status: number) {
+  if (response.status !== status)
+    expect({ status: response.status, body: await response.clone().text() }).toEqual({ status });
+}
 async function owner() {
   const id = `user-${randomUUID()}`;
   await db.inspect.user.create({
@@ -452,5 +465,388 @@ describe("/v1 CLI logins (real PostgreSQL)", () => {
         scopes: ["sandboxes:create", "sandboxes:manage", "sandboxes:destroy", "credentials:use"],
       } as never),
     ).rejects.toMatchObject({ data: { code: "sdk_key.credentials_use_needs_logins" } });
+  });
+
+  it("CLI login credentials:use allowlist refuses logins outside it on create and attach, reads live, and never widens when emptied", async () => {
+    const ownerId = await owner();
+    const session = await db.inspect.session.findFirstOrThrow({ where: { userId: ownerId } });
+    const writer = await allOwnedKey(ownerId, ["credentials:read", "credentials:write"]);
+    const def = (await (
+      await call(writer.secret, "POST", "/v1/credential-definitions", { document })
+    ).json()) as { id: string };
+    const allowedLogin = credentialDtoSchema.parse(
+      await (
+        await call(writer.secret, "POST", "/v1/credentials", {
+          name: "codex",
+          definitionId: def.id,
+        })
+      ).json(),
+    );
+    const blockedLogin = credentialDtoSchema.parse(
+      await (
+        await call(writer.secret, "POST", "/v1/credentials", {
+          name: "claude",
+          definitionId: def.id,
+        })
+      ).json(),
+    );
+    const account = credentialAccountDtoSchema.parse(
+      await (
+        await call(writer.secret, "POST", `/v1/credentials/${allowedLogin.id}/accounts`, {})
+      ).json(),
+    );
+    const instance = credentialInstanceDtoSchema.parse(
+      await (
+        await call(
+          writer.secret,
+          "POST",
+          `/v1/credentials/${allowedLogin.id}/accounts/${account.id}/instances`,
+          {},
+        )
+      ).json(),
+    );
+    const value = await call(
+      writer.secret,
+      "PUT",
+      `/v1/credentials/${allowedLogin.id}/instances/${instance.id}/value`,
+      {
+        env: { TOOL_TOKEN: "fixture-token" },
+      },
+    );
+    expect(value.status).toBe(200);
+    // The blocked login is fully usable too: only the allowlist may refuse it.
+    const blockedAccount = credentialAccountDtoSchema.parse(
+      await (
+        await call(writer.secret, "POST", `/v1/credentials/${blockedLogin.id}/accounts`, {})
+      ).json(),
+    );
+    const blockedInstance = credentialInstanceDtoSchema.parse(
+      await (
+        await call(
+          writer.secret,
+          "POST",
+          `/v1/credentials/${blockedLogin.id}/accounts/${blockedAccount.id}/instances`,
+          {},
+        )
+      ).json(),
+    );
+    const blockedValue = await call(
+      writer.secret,
+      "PUT",
+      `/v1/credentials/${blockedLogin.id}/instances/${blockedInstance.id}/value`,
+      {
+        env: { TOOL_TOKEN: "fixture-token" },
+      },
+    );
+    expect(blockedValue.status).toBe(200);
+    const host = await seedLaunchHost(db.inspect, {
+      data: {
+        userId: ownerId,
+        slug: `host-${randomUUID().slice(0, 8)}`,
+        label: "Host",
+        status: "CONNECTED",
+        daemonFeatures: {
+          egressPolicy: true,
+          terminal: true,
+          credentials: {
+            files: true,
+            env: true,
+            proxy: false,
+            sealedReturn: true,
+            checkpoint: true,
+            specTransfer: true,
+            maxBundleBytes: 4_823_129,
+            returnKeyEpoch: 0,
+          },
+        },
+      },
+    });
+    const sandbox = await seedSandbox(db.inspect, ownerId, "STOPPED", {
+      originHostId: host.id,
+      hostOwnerId: ownerId,
+    });
+    const revision = await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({
+      where: { id: sandbox.templateRevisionId },
+    });
+    await db.inspect.sandboxTemplateAvailability.create({
+      data: {
+        userId: ownerId,
+        revisionId: revision.id,
+        hostId: host.id,
+        hostOwnerId: ownerId,
+        localFingerprint: revision.incusFingerprint,
+        architecture: revision.architecture,
+        manifestDigest: revision.manifestDigest,
+        status: "AVAILABLE",
+        verifiedConnectionEpoch: host.connectionEpoch,
+        observedAt: new Date(),
+      },
+    });
+
+    const mintCliLogin = async (
+      scope: string,
+      grantOverride: { credentialsUse: "selected" | "all"; credentialIds: string[] },
+    ) => {
+      const userCode = randomUUID().replace(/-/g, "").slice(0, 8).toUpperCase();
+      const deviceCode = `dev-${randomUUID()}`;
+      const row = await db.inspect.deviceCode.create({
+        data: {
+          deviceCode,
+          userCode,
+          userId: ownerId,
+          status: "pending",
+          expiresAt: new Date(Date.now() + 600_000),
+          pollingInterval: 1,
+          scope,
+        },
+      });
+      await transitionDeviceCode({
+        userCode,
+        deviceRequestId: row.id,
+        userId: ownerId,
+        sessionId: session.id,
+        action: "approve",
+        confirmWiden: true,
+        grant: {
+          access: "write",
+          templates: false,
+          templatesRetire: false,
+          credentialsRead: true,
+          credentialsWrite: false,
+          credentialsUse: grantOverride.credentialsUse,
+          credentialIds: grantOverride.credentialIds,
+          poolMode: "ALL_USABLE",
+          poolIds: [],
+          ownSandboxesOnly: false,
+          maxLiveSandboxes: null,
+          expiresInDays: 7,
+          name: "cli-test",
+        },
+      });
+      return mintUserLoginFromApprovedDeviceCode({ deviceCode });
+    };
+
+    const sendMut = (secret: string, method: string, path: string, body: unknown) =>
+      app.request(path, {
+        method,
+        headers: {
+          authorization: `Bearer ${secret}`,
+          "content-type": "application/json",
+          "idempotency-key": `k-${randomUUID()}`,
+        },
+        body: JSON.stringify(body),
+      });
+
+    const allowlistCli = await mintCliLogin("user-login access:write credentials-use:codex", {
+      credentialsUse: "selected",
+      credentialIds: [allowedLogin.id],
+    });
+    expect(allowlistCli.credentialMode).toBe("SELECTED");
+    expect(allowlistCli.credentialIds).toEqual([allowedLogin.id]);
+
+    // GET /v1/key reports the live login allowlist.
+    const selfInfo = keyInfoSchema.parse(
+      await (await call(allowlistCli.secret, "GET", "/v1/key")).json(),
+    );
+    expect(selfInfo.credentialMode).toBe("selected");
+    expect(selfInfo.credentials).toEqual([{ id: allowedLogin.id, name: "codex" }]);
+
+    // Login outside the allowlist is refused with 404 credential.not_found on BOTH create and attach.
+    const createBlocked = await sendMut(allowlistCli.secret, "POST", "/v1/sandboxes", {
+      template: `revision/${sandbox.templateRevisionId}`,
+      sandboxHostId: host.id,
+      credentials: [{ credentialId: blockedLogin.id }],
+    });
+    await expectStatus(createBlocked, 404);
+    expect(sdkErrorEnvelopeSchema.parse(await createBlocked.json()).error.code).toBe(
+      "credential.not_found",
+    );
+
+    const attachBlocked = await sendMut(
+      allowlistCli.secret,
+      "POST",
+      `/v1/sandboxes/${sandbox.id}/credentials`,
+      { credentialId: blockedLogin.id },
+    );
+    await expectStatus(attachBlocked, 404);
+    expect(sdkErrorEnvelopeSchema.parse(await attachBlocked.json()).error.code).toBe(
+      "credential.not_found",
+    );
+
+    // Login inside the allowlist passes the login gate on create (which runs
+    // before placement: the refusals above were decided there) and reaches
+    // placement, which this seeded, launch-incapable host refuses with exactly
+    // UNSUPPORTED_CAPABILITY. Attach below is the full positive control.
+    const createAllowed = await sendMut(allowlistCli.secret, "POST", "/v1/sandboxes", {
+      template: `revision/${sandbox.templateRevisionId}`,
+      sandboxHostId: host.id,
+      credentials: [{ credentialId: allowedLogin.id }],
+    });
+    await expectStatus(createAllowed, 400);
+    expect(sdkErrorEnvelopeSchema.parse(await createAllowed.json()).error.code).toBe(
+      "UNSUPPORTED_CAPABILITY",
+    );
+
+    const attachAllowed = await sendMut(
+      allowlistCli.secret,
+      "POST",
+      `/v1/sandboxes/${sandbox.id}/credentials`,
+      { credentialId: allowedLogin.id },
+    );
+    await expectStatus(attachAllowed, 202);
+
+    // Removing the allowlist grant takes effect immediately and NEVER widens to all logins.
+    await db.inspect.sdkKeyCredentialAllowlist.deleteMany({
+      where: { sdkKeyId: allowlistCli.keyId },
+    });
+    const afterRevokeKey = keyInfoSchema.parse(
+      await (await call(allowlistCli.secret, "GET", "/v1/key")).json(),
+    );
+    expect(afterRevokeKey.credentialMode).toBe("selected");
+    expect(afterRevokeKey.credentials).toEqual([]);
+
+    const createAfterRevoke = await sendMut(allowlistCli.secret, "POST", "/v1/sandboxes", {
+      template: `revision/${sandbox.templateRevisionId}`,
+      sandboxHostId: host.id,
+      credentials: [{ credentialId: allowedLogin.id }],
+    });
+    await expectStatus(createAfterRevoke, 404);
+    expect(sdkErrorEnvelopeSchema.parse(await createAfterRevoke.json()).error.code).toBe(
+      "credential.not_found",
+    );
+
+    // Explicit `all` CLI login reports allOwned and reaches both logins.
+    const allCli = await mintCliLogin("user-login access:write credentials-use-all", {
+      credentialsUse: "all",
+      credentialIds: [],
+    });
+    expect(allCli.credentialMode).toBe("ALL_OWNED");
+    const allKeyInfo = keyInfoSchema.parse(
+      await (await call(allCli.secret, "GET", "/v1/key")).json(),
+    );
+    expect(allKeyInfo.credentialMode).toBe("allOwned");
+    expect(allKeyInfo.credentials).toEqual([]);
+    const sandbox2 = await seedSandbox(db.inspect, ownerId, "STOPPED", {
+      originHostId: host.id,
+      hostOwnerId: ownerId,
+    });
+    const attachOtherWithAll = await sendMut(
+      allCli.secret,
+      "POST",
+      `/v1/sandboxes/${sandbox2.id}/credentials`,
+      { credentialId: blockedLogin.id },
+    );
+    await expectStatus(attachOtherWithAll, 202);
+  });
+});
+
+describe("selected-credential scope fence", () => {
+  it("stores the fence on selected-login CLI keys, hides it, and refuses rows whose fence and modes disagree", async () => {
+    const ownerId = await owner();
+    const session = await db.inspect.session.findFirstOrThrow({ where: { userId: ownerId } });
+    const writer = await allOwnedKey(ownerId, ["credentials:read", "credentials:write"]);
+    const def = (await (
+      await call(writer.secret, "POST", "/v1/credential-definitions", { document })
+    ).json()) as { id: string };
+    const login = credentialDtoSchema.parse(
+      await (
+        await call(writer.secret, "POST", "/v1/credentials", {
+          name: "codex",
+          definitionId: def.id,
+        })
+      ).json(),
+    );
+    const mint = async (scope: string, credentialsUse: "none" | "selected" | "all") => {
+      const userCode = randomUUID().replace(/-/g, "").slice(0, 8).toUpperCase();
+      const deviceCode = `dev-${randomUUID()}`;
+      const row = await db.inspect.deviceCode.create({
+        data: {
+          deviceCode,
+          userCode,
+          userId: ownerId,
+          status: "pending",
+          expiresAt: new Date(Date.now() + 600_000),
+          pollingInterval: 1,
+          scope,
+        },
+      });
+      await transitionDeviceCode({
+        userCode,
+        deviceRequestId: row.id,
+        userId: ownerId,
+        sessionId: session.id,
+        action: "approve",
+        confirmWiden: true,
+        grant: {
+          access: "write",
+          templates: false,
+          templatesRetire: false,
+          credentialsRead: false,
+          credentialsWrite: false,
+          credentialsUse,
+          credentialIds: credentialsUse === "selected" ? [login.id] : [],
+          poolMode: "ALL_USABLE",
+          poolIds: [],
+          ownSandboxesOnly: false,
+          maxLiveSandboxes: null,
+          expiresInDays: 7,
+          name: "fence-test",
+        },
+      });
+      return mintUserLoginFromApprovedDeviceCode({ deviceCode });
+    };
+
+    const selected = await mint("user-login access:write credentials-use:codex", "selected");
+    const all = await mint("user-login access:write credentials-use-all", "all");
+    const stored = await db.inspect.sdkKey.findUniqueOrThrow({ where: { id: selected.keyId } });
+    expect(stored).toMatchObject({ resourceMode: "ALL_OWNED", credentialMode: "SELECTED" });
+    expect(stored.scopes).toContain(SELECTED_CREDENTIALS_SCOPE_FENCE);
+    // Releases before credentialMode parse stored scopes with this and refuse the key.
+    expect(() => parseServiceScopeSet(stored.scopes)).toThrow(/Unknown service scope/);
+    const allStored = await db.inspect.sdkKey.findUniqueOrThrow({ where: { id: all.keyId } });
+    expect(allStored.credentialMode).toBe("ALL_OWNED");
+    expect(allStored.scopes).not.toContain(SELECTED_CREDENTIALS_SCOPE_FENCE);
+    expect(() => parseServiceScopeSet(allStored.scopes)).not.toThrow();
+
+    // The fence never reaches a person or client, and the key still works.
+    expect(selected.scopes).not.toContain(SELECTED_CREDENTIALS_SCOPE_FENCE);
+    const selfInfo = await call(selected.secret, "GET", "/v1/key");
+    expect(selfInfo.status).toBe(200);
+    const selfText = await selfInfo.text();
+    expect(selfText).not.toContain(SELECTED_CREDENTIALS_SCOPE_FENCE);
+    expect(keyInfoSchema.parse(JSON.parse(selfText)).credentialMode).toBe("selected");
+
+    // PostgreSQL refuses every row whose fence and modes disagree.
+    const probe = (data: {
+      resourceMode: "ALL_OWNED" | "ALLOWLIST";
+      credentialMode: "ALL_OWNED" | "SELECTED" | null;
+      scopes: string[];
+    }) =>
+      db.inspect.sdkKey.create({
+        data: {
+          userId: ownerId,
+          name: "probe",
+          lookupPrefix: `probe-${randomUUID()}`,
+          secretDigest: `probe-${randomUUID()}`,
+          ...data,
+        },
+      });
+    const fenced = ["credentials:use", SELECTED_CREDENTIALS_SCOPE_FENCE];
+    for (const bad of [
+      { resourceMode: "ALL_OWNED", credentialMode: "SELECTED", scopes: ["credentials:use"] },
+      { resourceMode: "ALL_OWNED", credentialMode: "ALL_OWNED", scopes: fenced },
+      { resourceMode: "ALL_OWNED", credentialMode: null, scopes: fenced },
+      { resourceMode: "ALLOWLIST", credentialMode: "SELECTED", scopes: fenced },
+      { resourceMode: "ALLOWLIST", credentialMode: "ALL_OWNED", scopes: ["credentials:use"] },
+    ] as const)
+      await expect(probe({ ...bad, scopes: [...bad.scopes] })).rejects.toThrow(
+        /sdk_key_credential_mode/,
+      );
+    for (const good of [
+      { resourceMode: "ALL_OWNED", credentialMode: "SELECTED", scopes: fenced },
+      { resourceMode: "ALL_OWNED", credentialMode: null, scopes: ["credentials:use"] },
+      { resourceMode: "ALLOWLIST", credentialMode: null, scopes: ["credentials:use"] },
+    ] as const)
+      await expect(probe({ ...good, scopes: [...good.scopes] })).resolves.toBeTruthy();
   });
 });

@@ -173,6 +173,24 @@ export function setupActorOf(p: Principal): "browser" | "agent" | null {
   }
 }
 
+/**
+ * Who may call native `/v1` template retirement (`templates:retire`): a browser
+ * session or a kind `API` key (dashboard SDK key or CLI login). Agent tokens,
+ * OAuth grants and builds are refused (defense in depth behind API_KEY_ONLY_SCOPES).
+ */
+export function isApiRetireActor(p: Principal): boolean {
+  switch (p.kind) {
+    case "session":
+      return true;
+    case "sdkKey":
+      return p.credentialKind === "API";
+    case "build":
+      return false;
+    default:
+      return assertNever(p);
+  }
+}
+
 /** The agent credential (agent token or OAuth grant) a setup receipt belongs
  * to; null for sessions, API keys and builds. */
 export function agentKeyIdOf(p: Principal): string | null {
@@ -228,8 +246,10 @@ export function credentialVisibilityOf(
   switch (p.kind) {
     case "session":
       return "allOwned";
-    case "sdkKey":
-      return p.resourceMode === "ALL_OWNED" ? "allOwned" : { allowlistKeyId: p.keyId };
+    case "sdkKey": {
+      const mode = p.credentialMode ?? (p.resourceMode === "ALL_OWNED" ? "ALL_OWNED" : "SELECTED");
+      return mode === "ALL_OWNED" ? "allOwned" : { allowlistKeyId: p.keyId };
+    }
     case "build":
       return "none";
     default:

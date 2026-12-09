@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   isUserDeviceLoginScope,
   parseUserDeviceLoginScope,
+  USER_LOGIN_CREDENTIAL_SCOPES,
   USER_LOGIN_READ_SCOPES,
+  USER_LOGIN_TEMPLATE_RETIRE_SCOPES,
   USER_LOGIN_TEMPLATE_SCOPES,
   USER_LOGIN_WRITE_SCOPES,
   type UserLoginGrant,
@@ -16,6 +18,11 @@ import {
 const grant: UserLoginGrant = {
   access: "write",
   templates: false,
+  templatesRetire: false,
+  credentialsRead: false,
+  credentialsWrite: false,
+  credentialsUse: "none",
+  credentialIds: [],
   poolMode: "SELECTED",
   poolIds: ["pool-1"],
   ownSandboxesOnly: false,
@@ -30,6 +37,20 @@ describe("user device login scope", () => {
     { access: "read" },
     { access: "write" },
     { access: "write", templates: true },
+    { access: "write", templatesRetire: true },
+    { access: "write", credentials: ["read"] },
+    { access: "write", credentials: ["read", "write"] },
+    { access: "write", credentialsUse: ["codex"] },
+    { access: "write", credentialsUse: ["codex", "My Claude Login", "cred_1"] },
+    { access: "write", credentialsUse: ["漢".repeat(70)] },
+    { access: "write", credentialsUse: "all" },
+    {
+      access: "write",
+      templates: true,
+      templatesRetire: true,
+      credentials: ["read"],
+      credentialsUse: ["codex", "claude"],
+    },
     { pools: ["build", "gpu", "pool_ID-1"] },
     { pools: ["a".repeat(191)] },
     { ownSandboxesOnly: true },
@@ -79,6 +100,32 @@ describe("user device login scope", () => {
     "user-login templates access:read",
     "user-login access:write templates:true",
     "user-login access:write templates templates",
+    "user-login templates-retire",
+    "user-login access:read templates-retire",
+    "user-login access:write templates-retire:true",
+    "user-login access:write templates-retire templates-retire",
+    "user-login credentials:read",
+    "user-login access:read credentials:read",
+    "user-login access:write credentials:",
+    "user-login access:write credentials:use",
+    "user-login access:write credentials:admin",
+    "user-login access:write credentials:read,read",
+    "user-login access:write credentials:read credentials:write",
+    "user-login credentials-use-all",
+    "user-login access:read credentials-use-all",
+    "user-login access:write credentials-use-all:true",
+    "user-login access:write credentials-use-all credentials-use-all",
+    "user-login credentials-use:codex",
+    "user-login access:read credentials-use:codex",
+    "user-login access:write credentials-use:",
+    "user-login access:write credentials-use:a,",
+    "user-login access:write credentials-use:,a",
+    "user-login access:write credentials-use:a,a",
+    "user-login access:write credentials-use:%ZZ",
+    "user-login access:write credentials-use:%20codex",
+    "user-login access:write credentials-use:codex credentials-use-all",
+    "user-login access:write credentials-use-all credentials-use:codex",
+    `user-login access:write credentials-use:${Array.from({ length: 51 }, (_, i) => `c${i}`).join(",")}`,
     "user-login unknown",
     "user-login unknown:value",
     "user-login access:read access:write",
@@ -200,38 +247,212 @@ describe("userLoginGrantWidening", () => {
   });
 });
 
-describe("template authoring grants", () => {
-  it("defaults stored grants from before template opt-in to false", () => {
-    const { templates: _templates, ...stored } = grant;
+describe("template authoring, retirement and credential grants", () => {
+  it("defaults stored grants from before opt-ins to off", () => {
+    const {
+      templates: _templates,
+      templatesRetire: _templatesRetire,
+      credentialsRead: _credentialsRead,
+      credentialsWrite: _credentialsWrite,
+      credentialsUse: _credentialsUse,
+      credentialIds: _credentialIds,
+      ...stored
+    } = grant;
     expect(userLoginGrantSchema.parse(stored)).toEqual(grant);
   });
 
-  it("requires write access and a boolean opt-in", () => {
-    expect(userLoginGrantSchema.safeParse({ ...grant, templates: true }).success).toBe(true);
+  it("requires write access and valid shapes for every write-only option", () => {
+    for (const key of [
+      "templates",
+      "templatesRetire",
+      "credentialsRead",
+      "credentialsWrite",
+    ] as const) {
+      expect(userLoginGrantSchema.safeParse({ ...grant, [key]: true }).success).toBe(true);
+      expect(
+        userLoginGrantSchema.safeParse({ ...grant, access: "read", [key]: true }).success,
+      ).toBe(false);
+      expect(userLoginGrantSchema.safeParse({ ...grant, [key]: "true" }).success).toBe(false);
+    }
     expect(
-      userLoginGrantSchema.safeParse({ ...grant, access: "read", templates: true }).success,
+      userLoginGrantSchema.safeParse({
+        ...grant,
+        credentialsUse: "selected",
+        credentialIds: ["cred-1"],
+      }).success,
+    ).toBe(true);
+    expect(
+      userLoginGrantSchema.safeParse({ ...grant, credentialsUse: "all", credentialIds: [] })
+        .success,
+    ).toBe(true);
+    expect(
+      userLoginGrantSchema.safeParse({
+        ...grant,
+        access: "read",
+        credentialsUse: "all",
+        credentialIds: [],
+      }).success,
     ).toBe(false);
-    expect(userLoginGrantSchema.safeParse({ ...grant, templates: "true" }).success).toBe(false);
+    expect(
+      userLoginGrantSchema.safeParse({
+        ...grant,
+        access: "read",
+        credentialsUse: "selected",
+        credentialIds: ["cred-1"],
+      }).success,
+    ).toBe(false);
+    expect(
+      userLoginGrantSchema.safeParse({ ...grant, credentialsUse: "selected", credentialIds: [] })
+        .success,
+    ).toBe(false);
+    expect(
+      userLoginGrantSchema.safeParse({ ...grant, credentialsUse: "all", credentialIds: ["cred-1"] })
+        .success,
+    ).toBe(false);
+    expect(
+      userLoginGrantSchema.safeParse({
+        ...grant,
+        credentialsUse: "none",
+        credentialIds: ["cred-1"],
+      }).success,
+    ).toBe(false);
+    expect(
+      userLoginGrantSchema.safeParse({
+        ...grant,
+        credentialsUse: "selected",
+        credentialIds: ["cred-1", "cred-1"],
+      }).success,
+    ).toBe(false);
   });
 
-  it("adds exactly the two template scopes only to opted-in write access", () => {
+  it("adds exactly the opted-in scopes only to write access", () => {
     expect(USER_LOGIN_TEMPLATE_SCOPES).toEqual(["templates:write", "templates:build"]);
+    expect(USER_LOGIN_TEMPLATE_RETIRE_SCOPES).toEqual(["templates:retire"]);
+    expect(USER_LOGIN_CREDENTIAL_SCOPES).toEqual({
+      read: "credentials:read",
+      write: "credentials:write",
+      use: "credentials:use",
+    });
     expect(userLoginScopes("write", true)).toEqual([
       ...USER_LOGIN_WRITE_SCOPES,
       ...USER_LOGIN_TEMPLATE_SCOPES,
     ]);
+    expect(
+      userLoginScopes("write", {
+        templates: true,
+        templatesRetire: true,
+        credentialsRead: true,
+        credentialsWrite: true,
+        credentialsUse: "selected",
+      }),
+    ).toEqual([
+      ...USER_LOGIN_WRITE_SCOPES,
+      ...USER_LOGIN_TEMPLATE_SCOPES,
+      ...USER_LOGIN_TEMPLATE_RETIRE_SCOPES,
+      "credentials:read",
+      "credentials:write",
+      "credentials:use",
+    ]);
+    expect(userLoginScopes("write", { templatesRetire: true })).toEqual([
+      ...USER_LOGIN_WRITE_SCOPES,
+      "templates:retire",
+    ]);
+    expect(userLoginScopes("write", { credentialsUse: "all" })).toEqual([
+      ...USER_LOGIN_WRITE_SCOPES,
+      "credentials:use",
+    ]);
+    expect(userLoginScopes("write", { credentialsUse: "none" })).toEqual(USER_LOGIN_WRITE_SCOPES);
     expect(userLoginScopes("write", false)).toEqual(USER_LOGIN_WRITE_SCOPES);
     expect(userLoginScopes("read", false)).toEqual(USER_LOGIN_READ_SCOPES);
-    expect(userLoginScopes("read", true)).toEqual(USER_LOGIN_READ_SCOPES);
+    expect(
+      userLoginScopes("read", {
+        templates: true,
+        templatesRetire: true,
+        credentialsRead: true,
+        credentialsWrite: true,
+        credentialsUse: "all",
+      }),
+    ).toEqual(USER_LOGIN_READ_SCOPES);
   });
 
-  it("requires confirmation for unrequested authoring even on a bare request", () => {
-    const authoring = { ...grant, templates: true };
-    expect(userLoginGrantWidening({}, authoring, null)).toEqual(["templates"]);
-    expect(userLoginGrantWidening({ access: "write" }, authoring, null)).toEqual(["templates"]);
-    expect(userLoginGrantWidening({ access: "write", templates: true }, authoring, null)).toEqual(
-      [],
-    );
+  it("requires confirmation for every unrequested opt-in and widened login allowlist", () => {
+    const allOptIns: UserLoginGrant = {
+      ...grant,
+      templates: true,
+      templatesRetire: true,
+      credentialsRead: true,
+      credentialsWrite: true,
+      credentialsUse: "all",
+      credentialIds: [],
+    };
+    expect(userLoginGrantWidening({}, allOptIns, null)).toEqual([
+      "templates",
+      "templatesRetire",
+      "credentialsRead",
+      "credentialsWrite",
+      "credentialsUse",
+    ]);
+    expect(userLoginGrantWidening({ access: "write" }, allOptIns, null)).toEqual([
+      "templates",
+      "templatesRetire",
+      "credentialsRead",
+      "credentialsWrite",
+      "credentialsUse",
+    ]);
+    expect(
+      userLoginGrantWidening(
+        {
+          access: "write",
+          templates: true,
+          templatesRetire: true,
+          credentials: ["read", "write"],
+          credentialsUse: "all",
+        },
+        allOptIns,
+        null,
+      ),
+    ).toEqual([]);
+    // Narrowing from use:all to a selected allowlist is not widening.
+    expect(
+      userLoginGrantWidening(
+        { access: "write", credentialsUse: "all" },
+        { ...grant, credentialsUse: "selected", credentialIds: ["cred-1"] },
+        null,
+      ),
+    ).toEqual([]);
+    // Widening from a requested login allowlist to another login or to all requires confirmation.
+    expect(
+      userLoginGrantWidening(
+        { access: "write", credentialsUse: ["codex"] },
+        { ...grant, credentialsUse: "selected", credentialIds: ["cred-1"] },
+        null,
+        ["cred-1"],
+      ),
+    ).toEqual([]);
+    expect(
+      userLoginGrantWidening(
+        { access: "write", credentialsUse: ["codex"] },
+        { ...grant, credentialsUse: "selected", credentialIds: ["cred-1", "cred-2"] },
+        null,
+        ["cred-1"],
+      ),
+    ).toEqual(["credentialsUse"]);
+    expect(
+      userLoginGrantWidening(
+        { access: "write", credentialsUse: ["codex"] },
+        { ...grant, credentialsUse: "all", credentialIds: [] },
+        null,
+        ["cred-1"],
+      ),
+    ).toEqual(["credentialsUse"]);
+    expect(
+      userLoginGrantWidening(
+        { access: "write", credentialsUse: ["missing"] },
+        { ...grant, credentialsUse: "selected", credentialIds: ["cred-1"] },
+        null,
+        [],
+      ),
+    ).toEqual(["credentialsUse"]);
     expect(userLoginGrantWidening({ access: "write", templates: true }, grant, null)).toEqual([]);
   });
 });

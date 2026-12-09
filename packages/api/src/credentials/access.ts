@@ -1,4 +1,6 @@
-import type { Prisma } from "@wssp/db";
+import { ORPCError } from "@orpc/server";
+import { USER_LOGIN_REQUEST_CREDENTIALS_MAX } from "@wssp/config/user-device-login";
+import prisma, { type Prisma } from "@wssp/db";
 import type { Principal } from "../sandbox/contracts";
 import { credentialVisibilityOf } from "../sandbox/principal-kinds";
 import { readCredentialsAvailability } from "./availability";
@@ -17,6 +19,32 @@ export function credentialAccessFilter(principal: Principal): Prisma.CredentialW
   if (visibility === "allOwned") return owned;
   if (visibility === "none") return { ...owned, id: { in: [] } };
   return { ...owned, SdkKeyAllowlist: { some: { sdkKeyId: visibility.allowlistKeyId } } };
+}
+
+/**
+ * Resolves login refs (`id` or exact `name`) from `wssp login --credentials
+ * use:<login>[,<login>…]` against the approver's live owned logins.
+ */
+export async function resolveOwnedCredentialRefs(owner: Principal, refs: readonly string[]) {
+  if (refs.length > USER_LOGIN_REQUEST_CREDENTIALS_MAX)
+    throw new ORPCError("BAD_REQUEST", { message: "Too many requested logins." });
+  if (refs.length === 0) return [];
+  const rows = await prisma.credential.findMany({
+    where: {
+      AND: [
+        credentialAccessFilter(owner),
+        { OR: [{ id: { in: [...refs] } }, { name: { in: [...refs] } }] },
+      ],
+    },
+    take: USER_LOGIN_REQUEST_CREDENTIALS_MAX * 2 + 1,
+    select: { id: true, name: true } satisfies Prisma.CredentialSelect,
+  });
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const byName = new Map(rows.map((row) => [row.name, row]));
+  return refs.map((ref) => {
+    const match = byId.get(ref) ?? byName.get(ref);
+    return { ref, credential: match ? { id: match.id, name: match.name } : null };
+  });
 }
 
 export type CredentialsGate = "read" | "write" | "settle";

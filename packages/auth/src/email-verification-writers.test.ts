@@ -108,8 +108,9 @@ const reviewed: Record<string, string> = {
   // `wssp login` mint: reads the owner's emailVerified for the credential policy (read only).
   // Reviewed 12-08 (login-wssp-1208): returns the approved expiresInDays; the emailVerified read is unchanged, read only.
   // Reviewed 12-08 (cli-wssp-1208): mints the approved template opt-in scopes; the emailVerified read is unchanged, read only.
+  // Reviewed 12-09 (cliopt-wssp-1209): mints approved template-retire and credential opt-ins + live per-login allowlist (stored scope fence hidden from the mint result); the emailVerified read is unchanged, read only.
   "packages/api/src/lib/user-login-credential-access.ts":
-    "101467665018fde103351524bddeabbfdafc4816650a8534ea40dc04811c66d4",
+    "e3e37fe8f6d2d25d6062e4f11b8ba0eaede93046a70d6526af0e059f42f8f96b",
   // First-admin bootstrap (`SETUP_KEY` claimFirstAdmin + boot-log `[bootstrap]`
   // claimBootstrapAdmin): the one non-Better-Auth writer. Creates the first
   // administrator with emailVerified=true on the word of the operator secret

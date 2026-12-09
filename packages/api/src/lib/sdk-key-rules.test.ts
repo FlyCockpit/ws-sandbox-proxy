@@ -59,6 +59,9 @@ describe("SDK-key mint rules shared by the server and the web form", () => {
     expect(credentialsUseNeedsLogins(scopes, "ALLOWLIST", [])).toBe(true);
     expect(credentialsUseNeedsLogins(scopes, "ALLOWLIST", ["cred-1"])).toBe(false);
     expect(credentialsUseNeedsLogins(scopes, "ALL_OWNED", [])).toBe(false);
+    expect(credentialsUseNeedsLogins(scopes, "ALL_OWNED", [], "SELECTED")).toBe(true);
+    expect(credentialsUseNeedsLogins(scopes, "ALL_OWNED", ["cred-1"], "SELECTED")).toBe(false);
+    expect(credentialsUseNeedsLogins(scopes, "ALL_OWNED", [], "ALL_OWNED")).toBe(false);
     expect(
       credentialsUseNeedsLogins(
         ["sandboxes:create", "sandboxes:manage", "sandboxes:destroy"],
@@ -108,13 +111,15 @@ it("host execution/file scopes need a directly owned host grant, not only a pool
   expect(hostScopesNeedHostGrant(["hosts:read"], "ALLOWLIST", [])).toBe(false);
 });
 
-it("sandboxes:connect is usable only by kind API keys (never agent tokens or OAuth grants)", async () => {
+it("sandboxes:connect and templates:retire are usable only by kind API keys (never agent tokens or OAuth grants)", async () => {
   const { scopesUnusableForKind, unusableScopes } = await import("./sdk-key-rules");
-  // Sufficient on its own for a dashboard key or a CLI login.
-  expect(unusableScopes(["sandboxes:connect"])).toEqual([]);
-  expect(scopesUnusableForKind(["sandboxes:connect"], "API")).toBe(false);
-  expect(scopesUnusableForKind(["sandboxes:read", "sandboxes:connect"], "AGENT_TOKEN")).toBe(true);
-  expect(scopesUnusableForKind(["sandboxes:connect"], "OAUTH_GRANT")).toBe(true);
+  // Sufficient on their own for a dashboard key or a CLI login.
+  for (const scope of ["sandboxes:connect", "templates:retire"] as const) {
+    expect(unusableScopes([scope])).toEqual([]);
+    expect(scopesUnusableForKind([scope], "API")).toBe(false);
+    expect(scopesUnusableForKind(["sandboxes:read", scope], "AGENT_TOKEN")).toBe(true);
+    expect(scopesUnusableForKind([scope], "OAUTH_GRANT")).toBe(true);
+  }
   expect(scopesUnusableForKind(["sandboxes:read", "commands:execute"], "AGENT_TOKEN")).toBe(false);
 });
 
@@ -132,11 +137,18 @@ it("setup:write is MCP-only: never on a kind API key (SDK key or CLI login)", as
   // Every other scope stays mintable on an API key.
   expect(scopesUnusableForKind(API_KEY_SCOPES, "API")).toBe(false);
   expect([...API_KEY_SCOPES, ...MCP_ONLY_SCOPES].sort()).toEqual([...SERVICE_SCOPES].sort());
-  // All CLI-login variants, including opted-in authoring, exclude MCP-only scopes.
+  // All CLI-login variants, including opted-in options, exclude MCP-only scopes.
   for (const scopes of [
     userLoginScopes("read", false),
     userLoginScopes("write", false),
     userLoginScopes("write", true),
+    userLoginScopes("write", {
+      templates: true,
+      templatesRetire: true,
+      credentialsRead: true,
+      credentialsWrite: true,
+      credentialsUse: true,
+    }),
   ])
     expect(scopes.some((scope) => (MCP_ONLY_SCOPES as readonly string[]).includes(scope))).toBe(
       false,
