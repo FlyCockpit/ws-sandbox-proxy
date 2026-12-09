@@ -234,7 +234,18 @@ finally:
 /// guest freezer (`incus/guest_freeze.py`) and the scrub itself; neither
 /// shared file imports anything.
 ///
-/// `freeze` mode (the only mode the runtime uses) first proves the capture
+/// `publish` mode (the only mode the runtime uses) is `freeze` mode plus two
+/// image steps, both still frozen: after the scrub it creates the empty
+/// marker `/etc/cloud/cloud-init.disabled` (always; `/etc/cloud` is created
+/// when missing, a link at the marker is unlinked, never followed, and the
+/// marker and its directory are exempt from a request scrub path's absence
+/// check), so sandboxes of the image boot once
+/// with cloud init off (the image also carries no Incus templates, and the
+/// readiness root helper sets each sandbox's identity); after the `sync` it
+/// discards the root filesystem's free blocks with the `FITRIM` ioctl
+/// (`EOPNOTSUPP`/`ENOTTY` ignored: no discard), so the published root
+/// carries no blocks of deleted files. The final verification also checks
+/// the marker. `freeze` mode first proves the capture
 /// VM has no network device besides `lo`, then freezes every guest task with
 /// the cgroup v2 freezer, PID 1 and `init.scope` included: the helper moves
 /// itself (and only itself) into a dedicated cgroup, writes `1` to
@@ -287,7 +298,7 @@ finally:
 /// concurrent guest workloads (PID 1 included), not against a guest image
 /// whose kernel, agent or interpreter were themselves modified to lie.
 pub const SCRUB_HELPER: &str = concat!(
-    "import errno, fnmatch, json, os, stat, sys, time\n",
+    "import errno, fcntl, fnmatch, json, os, stat, sys, time\n",
     include_str!("incus/dirfd_walk.py"),
     include_str!("incus/guest_freeze.py"),
     r#"linked = []
@@ -504,6 +515,88 @@ def scrub_credentials(paths):
         finally:
             os.close(pfd)
     return list(paths)
+FITRIM = 0xC0185879
+TRIM_ROOT = "/"
+CLOUD_DIR = "/etc/cloud"
+CLOUD_OFF = "cloud-init.disabled"
+def disable_cloud_init():
+    """Publish only: the image's cloud init stays off in every sandbox (the
+    readiness root helper sets the hostname, hosts line and missing SSH host
+    keys). The marker is always written, its directory created when missing
+    (a request scrub path may have removed it), so the image and the helper
+    agree: no marker means an older image. A link at the directory fails, a
+    link at the marker is unlinked; neither is followed."""
+    head, tail = os.path.split(CLOUD_DIR)
+    shown = CLOUD_DIR + "/" + CLOUD_OFF
+    try:
+        pfd = open_dir(head)
+    except OSError as e:
+        fail(shown, e.strerror or "open")
+        return
+    try:
+        try:
+            os.mkdir(tail, 0o755, dir_fd=pfd)
+        except FileExistsError:
+            pass
+        dfd = os.open(tail, O_DIR, dir_fd=pfd)
+    except OSError as e:
+        fail(shown, e.strerror or "open")
+        return
+    finally:
+        os.close(pfd)
+    try:
+        try:
+            st = os.stat(CLOUD_OFF, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st is not None and stat.S_ISLNK(st.st_mode):
+            checked_remove(dfd, CLOUD_OFF, st, shown, False)
+        elif st is not None and not stat.S_ISREG(st.st_mode):
+            fail(shown, "not a regular file")
+            return
+        flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+        os.close(os.open(CLOUD_OFF, flags, 0o644, dir_fd=dfd))
+        os.fsync(dfd)
+    except OSError as e:
+        fail(shown, e.strerror or "create")
+    finally:
+        os.close(dfd)
+def cloud_init_off():
+    """The marker is a regular file (never through a link)."""
+    try:
+        dfd = open_dir(CLOUD_DIR)
+    except OSError:
+        return False
+    try:
+        st = os.stat(CLOUD_OFF, dir_fd=dfd, follow_symlinks=False)
+        return stat.S_ISREG(st.st_mode)
+    except OSError:
+        return False
+    finally:
+        os.close(dfd)
+def holds_marker(path):
+    """The marker or a directory above it: publish's own marker outranks a
+    request scrub path, so these are not checked for absence."""
+    marker = CLOUD_DIR + "/" + CLOUD_OFF
+    path = path.rstrip("/")
+    return marker == path or marker.startswith(path + "/")
+def trim_free_blocks():
+    """Publish only, after the sync: FITRIM the root so blocks of deleted
+    files are discarded and the image does not carry them. A filesystem or
+    disk without discard (EOPNOTSUPP, or no FITRIM at all) is fine."""
+    try:
+        fd = os.open(TRIM_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as e:
+        fail("<trim>", e.strerror or "open")
+        return
+    try:
+        span = bytearray(b"".join(v.to_bytes(8, sys.byteorder) for v in (0, 2 ** 64 - 1, 0)))
+        fcntl.ioctl(fd, FITRIM, span)
+    except OSError as e:
+        if e.errno not in (errno.EOPNOTSUPP, errno.ENOTTY):
+            fail("<trim>", e.strerror or "FITRIM")
+    finally:
+        os.close(fd)
 def main(argv):
     mode = argv[1]
     n = int(argv[2])
@@ -513,9 +606,9 @@ def main(argv):
     if "--credential" in paths:
         cut = paths.index("--credential")
         paths, credentials = paths[:cut], paths[cut + 1:]
-    if mode not in ("freeze", "in-place"):
+    if mode not in ("publish", "freeze", "in-place"):
         fail("<mode>", "unknown mode")
-    elif mode == "freeze":
+    elif mode != "in-place":
         if not network_detached():
             fail("<network>", "a network device is attached")
         else:
@@ -523,6 +616,8 @@ def main(argv):
     if not errors:
         absent = scrub(paths, truncate)
         cred_absent = scrub_credentials(credentials)
+        if mode == "publish" and not errors:
+            disable_cloud_init()
         if not errors:
             # Still frozen: flush, then verify last, so nothing that ran
             # before the verification can undo what it proves. Nothing from
@@ -530,10 +625,16 @@ def main(argv):
             # /etc/cloud/clean.d/, are guest code): the manifest resets the
             # cloud init state through the scrub itself.
             os.sync()
-            if mode == "freeze":
+            if mode == "publish":
+                trim_free_blocks()
+                if not cloud_init_off():
+                    fail(CLOUD_DIR + "/" + CLOUD_OFF, "missing after scrub")
+            if mode != "in-place":
                 for problem in frozen_problems():
                     fail("<freeze>", problem)
             for p in absent:
+                if mode == "publish" and holds_marker(p):
+                    continue
                 if present(p):
                     fail(p, "present after scrub")
             for p in truncate:
@@ -962,6 +1063,234 @@ ns.update(CGROUP=ROOT, FREEZE_DEADLINE_S=0.3, network_detached=lambda: True,
             std::fs::read_dir(&cloud).unwrap().count(),
             0,
             "cloud-init instance state and seed are reset"
+        );
+    }
+
+    /// Publish-mode seams inside `dir`: `/etc/cloud` is `<dir>/etc/cloud`,
+    /// `/` for the trim is `dir`, and `fcntl.ioctl` only logs to `<dir>/trim`
+    /// (request, buffer size, marker present, `secret` present) and then
+    /// raises the named `errno` (by name: numbers differ across platforms)
+    /// unless it is empty.
+    fn publish_seams(dir: &std::path::Path, secret: &std::path::Path, errno: &str) -> String {
+        let root = dir.to_str().unwrap();
+        format!(
+            r#"
+TRIM_LOG = {log:?}
+MARKER = {marker:?}
+SECRET = {secret:?}
+def ioctl(fd, request, buf):
+    with open(TRIM_LOG, "a") as f:
+        f.write("%d %d %s %s\n" % (request, len(buf), os.path.exists(MARKER), os.path.exists(SECRET)))
+    if {errno:?}:
+        code = getattr(ns["errno"], {errno:?})
+        raise OSError(code, os.strerror(code))
+class FakeFcntl:
+    pass
+fake = FakeFcntl()
+fake.ioctl = ioctl
+ns.update(fcntl=fake, CLOUD_DIR={cloud:?}, TRIM_ROOT={root:?})
+"#,
+            log = format!("{root}/trim"),
+            marker = format!("{root}/etc/cloud/cloud-init.disabled"),
+            secret = secret.to_str().unwrap(),
+            cloud = format!("{root}/etc/cloud"),
+        )
+    }
+
+    /// Publish mode: after the scrub, the cloud-init marker is created; after
+    /// the sync, the root is trimmed (FITRIM over the whole range), still
+    /// frozen; the final check sees the marker. Freeze mode does neither.
+    #[test]
+    fn publish_disables_cloud_init_then_trims_after_the_scrub() {
+        let dir = scratch();
+        let cg = dir.path().join("cg");
+        let secret = dir.path().join("credentials");
+        std::fs::write(&secret, "secret").unwrap();
+        std::fs::create_dir_all(dir.path().join("etc/cloud")).unwrap();
+        let setup = format!(
+            "{}\n{}",
+            fake_cgroupfs(&cg, ""),
+            publish_seams(dir.path(), &secret, "")
+        );
+        let (code, report) = run_helper(&setup, &["publish", "0", secret.to_str().unwrap()]);
+        assert_eq!(code, 0, "{report}");
+        assert!(!secret.exists());
+        let marker = dir.path().join("etc/cloud/cloud-init.disabled");
+        assert!(std::fs::symlink_metadata(&marker).unwrap().is_file());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("trim")).unwrap(),
+            format!("{} 24 True False\n", 0xC018_5879u32),
+            "one FITRIM, after the marker and the scrub"
+        );
+        assert!(report["frozen"].as_u64().unwrap() >= 1, "{report}");
+
+        let dir = scratch();
+        let cg = dir.path().join("cg");
+        std::fs::create_dir_all(dir.path().join("etc/cloud")).unwrap();
+        let setup = format!(
+            "{}\n{}",
+            fake_cgroupfs(&cg, ""),
+            publish_seams(dir.path(), &secret_path(&dir), "")
+        );
+        let (code, report) = run_helper(&setup, &["freeze", "0"]);
+        assert_eq!(code, 0, "{report}");
+        assert!(!dir.path().join("etc/cloud/cloud-init.disabled").exists());
+        assert!(!dir.path().join("trim").exists(), "freeze mode never trims");
+    }
+
+    fn secret_path(dir: &ScratchDir) -> std::path::PathBuf {
+        dir.path().join("credentials")
+    }
+
+    /// A disk or filesystem without discard is fine; any other FITRIM error
+    /// fails the capture. A missing `/etc/cloud` is created for the marker.
+    #[test]
+    fn publish_ignores_unsupported_trim_and_fails_other_trim_errors() {
+        for (errno, ok) in [
+            ("EOPNOTSUPP", true),
+            ("ENOTTY", true),
+            ("EPERM", false),
+            ("EIO", false),
+        ] {
+            let dir = scratch();
+            let cg = dir.path().join("cg");
+            // A guest always has /etc; /etc/cloud itself is missing here.
+            std::fs::create_dir_all(dir.path().join("etc")).unwrap();
+            let setup = format!(
+                "{}\n{}",
+                fake_cgroupfs(&cg, ""),
+                publish_seams(dir.path(), &secret_path(&dir), errno)
+            );
+            let (code, report) = run_helper(&setup, &["publish", "0"]);
+            assert!(dir.path().join("trim").exists(), "{errno}");
+            assert!(
+                dir.path().join("etc/cloud/cloud-init.disabled").is_file(),
+                "the marker (and /etc/cloud) is always created"
+            );
+            if ok {
+                assert_eq!(code, 0, "{errno}: {report}");
+            } else {
+                assert_eq!(code, 1, "{errno}: {report}");
+                let errors = errors_of(&report);
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                assert!(errors[0].starts_with("<trim>: "), "{errors:?}");
+            }
+        }
+    }
+
+    /// A request scrub path may remove `/etc/cloud`, glob into it, or name the
+    /// marker itself: the marker is still written and verified, its
+    /// directory and itself are exempt from the absence check, and every
+    /// other scrubbed entry is still removed and verified absent.
+    #[test]
+    fn publish_writes_the_marker_despite_conflicting_scrub_paths() {
+        for (case, old_marker) in [
+            ("/etc/cloud", false),
+            ("/etc/cloud/*", true),
+            ("/etc/cloud/cloud-init.disabled", true),
+        ] {
+            let dir = scratch();
+            let cg = dir.path().join("cg");
+            let cloud = dir.path().join("etc/cloud");
+            std::fs::create_dir_all(cloud.join("cloud.cfg.d")).unwrap();
+            std::fs::write(cloud.join("cloud.cfg"), "datasource_list: []").unwrap();
+            if old_marker {
+                std::fs::write(cloud.join("cloud-init.disabled"), "").unwrap();
+            }
+            let path = format!("{}{}", dir.path().display(), case);
+            let setup = format!(
+                "{}\n{}",
+                fake_cgroupfs(&cg, ""),
+                publish_seams(dir.path(), &secret_path(&dir), "")
+            );
+            let (code, report) = run_helper(&setup, &["publish", "0", &path]);
+            assert_eq!(code, 0, "{case}: {report}");
+            assert!(
+                std::fs::symlink_metadata(cloud.join("cloud-init.disabled"))
+                    .unwrap()
+                    .is_file(),
+                "{case}"
+            );
+            if case != "/etc/cloud/cloud-init.disabled" {
+                assert!(
+                    !cloud.join("cloud.cfg").exists(),
+                    "{case}: other entries go"
+                );
+            }
+        }
+        // A freeze-mode scrub of the marker still verifies it absent.
+        let dir = scratch();
+        let cg = dir.path().join("cg");
+        let cloud = dir.path().join("etc/cloud");
+        std::fs::create_dir_all(&cloud).unwrap();
+        std::fs::write(cloud.join("cloud-init.disabled"), "").unwrap();
+        let setup = format!(
+            "{}\n{}",
+            fake_cgroupfs(&cg, ""),
+            publish_seams(dir.path(), &secret_path(&dir), "")
+        );
+        let marker = cloud.join("cloud-init.disabled");
+        let (code, report) = run_helper(&setup, &["freeze", "0", marker.to_str().unwrap()]);
+        assert_eq!(code, 0, "{report}");
+        assert!(!marker.exists());
+    }
+
+    /// A link at the marker is unlinked (its target untouched) and replaced
+    /// by the regular marker; a directory there fails the capture.
+    #[test]
+    fn publish_never_follows_a_planted_cloud_init_marker() {
+        let dir = scratch();
+        let cg = dir.path().join("cg");
+        let cloud = dir.path().join("etc/cloud");
+        std::fs::create_dir_all(&cloud).unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, cloud.join("cloud-init.disabled")).unwrap();
+        let setup = format!(
+            "{}\n{}",
+            fake_cgroupfs(&cg, ""),
+            publish_seams(dir.path(), &secret_path(&dir), "")
+        );
+        let (code, report) = run_helper(&setup, &["publish", "0"]);
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        assert!(
+            std::fs::symlink_metadata(cloud.join("cloud-init.disabled"))
+                .unwrap()
+                .is_file()
+        );
+
+        // A link at /etc/cloud is never followed: the capture fails.
+        let dir = scratch();
+        let cg = dir.path().join("cg");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(dir.path().join("etc")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join("etc/cloud")).unwrap();
+        let setup = format!(
+            "{}\n{}",
+            fake_cgroupfs(&cg, ""),
+            publish_seams(dir.path(), &secret_path(&dir), "")
+        );
+        let (code, report) = run_helper(&setup, &["publish", "0"]);
+        assert_eq!(code, 1, "{report}");
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+
+        let dir = scratch();
+        let cg = dir.path().join("cg");
+        std::fs::create_dir_all(dir.path().join("etc/cloud/cloud-init.disabled")).unwrap();
+        let setup = format!(
+            "{}\n{}",
+            fake_cgroupfs(&cg, ""),
+            publish_seams(dir.path(), &secret_path(&dir), "")
+        );
+        let (code, report) = run_helper(&setup, &["publish", "0"]);
+        assert_eq!(code, 1, "{report}");
+        assert!(
+            errors_of(&report)
+                .iter()
+                .any(|e| e.ends_with("not a regular file")),
+            "{report}"
         );
     }
 
@@ -1490,10 +1819,15 @@ ns.update(CGROUP=ROOT, FREEZE_DEADLINE_S=0.3, network_detached=lambda: True,
             "os.popen",
             "os.fork",
             "posix_spawn",
-            "cloud-init",
         ] {
             assert!(!SCRUB_HELPER.contains(spawn), "{spawn}");
         }
+        // The only cloud-init text is the marker publish mode creates.
+        assert!(
+            !SCRUB_HELPER
+                .replace("CLOUD_OFF = \"cloud-init.disabled\"", "")
+                .contains("cloud-init")
+        );
         assert_eq!(
             capture_names("op-ABC_123").expect("names").0,
             "wssp-cap-opabc123"

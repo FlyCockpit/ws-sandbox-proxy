@@ -711,6 +711,34 @@ sandbox into a new revision of its template (or another template you own).
   published image. Root code in the guest could already read those secrets
   while the sandbox ran; treat a template captured from a sandbox that ran
   untrusted code with root as possibly carrying its secrets.
+- **One boot per create.** Builds and captures publish images that boot once:
+  the scrub (still frozen) always creates the empty
+  `/etc/cloud/cloud-init.disabled` marker (and `/etc/cloud` when missing; a
+  link at the marker is replaced, never followed; a scrub path that removes
+  `/etc/cloud` or the marker does not undo it), and after powering off the daemon removes every Incus template
+  (`templates` in the image metadata and the template files) from the capture
+  copy before it is exported or published. Without templates the Incus agent
+  has nothing to apply, so a new sandbox's first boot no longer reboots to
+  rerun cloud-init. Instead, at every create the readiness root helper (the
+  same exec that grows the root, after the growth, best effort, capped at
+  30 s and leaving the last 20 s of that exec's budget to the readiness steps
+  after it) sets the hostname to the instance name (`wssp-sbx-<id>`, checked
+  against the managed-name format in the guest too) in `/etc/hostname` and
+  the kernel, sets the `127.0.1.1` line of `/etc/hosts` (other lines are
+  kept), and runs `ssh-keygen -A` when an SSH host key pair is missing or
+  incomplete (the scrub removes them, so every sandbox gets its own). An
+  `ssh.service`/`sshd.service` enabled at boot (a `multi-user.target.wants`
+  link) that is not active, because it failed for want of keys, is then
+  reset and started; a socket-activated, static or disabled sshd is left as
+  it is.
+  `/etc/machine-id` stays truncated, so systemd generates a new one on each
+  sandbox's first boot. Revisions published before this change keep their
+  templates and still reboot once on first boot; for them cloud-init stays
+  in charge of host keys.
+- **Trimmed before publish.** After its `sync`, still frozen, the scrub
+  discards the root filesystem's free blocks (`FITRIM`; a disk or filesystem
+  without discard support is skipped), so blocks of deleted files do not
+  travel in the image. Images stay zstd-compressed.
 - **Root disk of the new revision.** After scrubbing and powering off the
   capture VM, the daemon exports its root to scratch and attaches the copy as
   a data disk to a networkless libguestfs appliance. For a GPT disk whose last

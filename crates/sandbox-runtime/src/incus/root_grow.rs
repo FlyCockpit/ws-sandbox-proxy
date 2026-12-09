@@ -13,6 +13,12 @@
 //! - Hygiene, not a security control: the record is guest-attested (a guest
 //!   root can lie about its own disk). It never feeds capacity accounting.
 //! - The record is integers and constant tokens only, never guest text.
+//! - After the growth and its record, the same exec sets the guest's identity
+//!   (hostname `wssp-sbx-<id>`, its `/etc/hosts` line, missing SSH host keys,
+//!   an enabled sshd that failed without them), best effort, outside the
+//!   record and within its own cap: wssp-produced images carry no Incus
+//!   create templates and no active cloud-init, so nothing else does it
+//!   (docs/operations/templates.md#capture).
 use std::time::Duration;
 
 use sandbox_protocol::{ReadinessFailureReason, SandboxErrorCode};
@@ -46,9 +52,17 @@ const BTRFS_TAIL_MAX: u64 = 16 * MIB;
 const BUDGET_MARGIN_SECS: u64 = 5;
 
 /// `python3 -I -S -B -c <helper> grow <nonce> <expected-disk-bytes>
-/// <budget-seconds>`, every field host-derived. The helper bounds its tools
-/// and settle loop by the budget and still prints its measurement.
-pub(super) fn root_grow_argv(nonce: &str, disk_bytes: u64, deadline: Duration) -> Vec<String> {
+/// <budget-seconds> <hostname>`, every field host-derived: the hostname is
+/// the bound instance's managed name (validated at binding; the helper
+/// checks the format again and exits without a record otherwise). The
+/// helper bounds its tools and settle loop by the budget and still prints
+/// its measurement.
+pub(super) fn root_grow_argv(
+    nonce: &str,
+    disk_bytes: u64,
+    deadline: Duration,
+    hostname: &str,
+) -> Vec<String> {
     vec![
         "python3".into(),
         "-I".into(),
@@ -64,6 +78,7 @@ pub(super) fn root_grow_argv(nonce: &str, disk_bytes: u64, deadline: Duration) -
             .saturating_sub(BUDGET_MARGIN_SECS)
             .max(1)
             .to_string(),
+        hostname.into(),
     ]
 }
 
@@ -227,7 +242,7 @@ impl IncusClient {
             ROOT_GROW_DEADLINE,
             wait,
             &mut exec_bound,
-            |deadline| root_grow_argv(&nonce, disk_bytes, deadline),
+            |deadline| root_grow_argv(&nonce, disk_bytes, deadline, bound.name()),
         ) {
             Ok(out) => parse_root_record(&nonce, &out),
             Err(effect_err) => {
@@ -254,7 +269,7 @@ impl IncusClient {
     ) -> Result<(), RuntimeError> {
         let nonce = super::client::random_nonce()?;
         let deadline = ROOT_GROW_DEADLINE.min(self.agent_timeout);
-        let argv = root_grow_argv(&nonce, disk_bytes, deadline);
+        let argv = root_grow_argv(&nonce, disk_bytes, deadline, bound.name());
         let record = match self.exec_root_helper_bounded(bound, &argv, deadline) {
             Ok(out) => parse_root_record(&nonce, &out),
             Err(error) => {

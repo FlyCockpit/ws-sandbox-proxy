@@ -95,6 +95,9 @@ const CAPTURE_BOOT_POLL: Duration = Duration::from_millis(5);
 /// Never the helper's free text, a symlink target or a guest-chosen
 /// descendant: a guest controls those (a link to `/run/<login value>` must
 /// not reach a host log, CLI-logins rule).
+/// The marker the scrub's publish mode creates (`capture.rs`).
+const CLOUD_INIT_OFF: &str = "/etc/cloud/cloud-init.disabled";
+
 fn scrub_failure_summary(stdout: &str, manifest_paths: &[String]) -> Option<String> {
     let report = serde_json::from_str::<serde_json::Value>(stdout.trim()).ok()?;
     let errors = report.get("errors")?.as_array()?;
@@ -111,10 +114,11 @@ fn scrub_failure_summary(stdout: &str, manifest_paths: &[String]) -> Option<Stri
         "a network device is attached" => "network_attached",
         "Too many levels of symbolic links" | "Not a directory" => "unsafe_parent",
         _ if path == "<freeze>" => "freeze",
+        _ if path == "<trim>" => "trim",
         _ => "other",
     };
     let shown = match path {
-        "<freeze>" | "<network>" | "<mode>" => path,
+        "<freeze>" | "<network>" | "<mode>" | "<trim>" | CLOUD_INIT_OFF => path,
         _ if !path.contains('*') && manifest_paths.iter().any(|p| p == path) => path,
         _ => "<path withheld>",
     };
@@ -122,6 +126,56 @@ fn scrub_failure_summary(stdout: &str, manifest_paths: &[String]) -> Option<Stri
         "{} scrub error(s), first: {class} at {shown}",
         errors.len().min(10_000)
     ))
+}
+
+/// Whether image metadata (`GET /1.0/instances/<vm>/metadata`) declares any
+/// template. Absent or null `templates` is none; metadata that is not an
+/// object, or `templates` that is not a mapping, fails closed.
+fn has_templates(metadata: &serde_json::Value) -> Result<bool, RuntimeError> {
+    let invalid = || {
+        RuntimeError::new(
+            SandboxErrorCode::ProtocolError,
+            "invalid capture image metadata",
+        )
+    };
+    match metadata.as_object().ok_or_else(invalid)?.get("templates") {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Object(templates)) => Ok(!templates.is_empty()),
+        Some(_) => Err(invalid()),
+    }
+}
+
+/// The template file names of `GET /1.0/instances/<vm>/metadata/templates`
+/// (a list of plain names, or of `.../templates?path=<name>` URLs). Any
+/// other shape, or a name that is not one flat file name, fails closed.
+fn template_files(listing: &serde_json::Value) -> Result<Vec<String>, RuntimeError> {
+    let invalid = || {
+        RuntimeError::new(
+            SandboxErrorCode::ProtocolError,
+            "invalid capture template listing",
+        )
+    };
+    let Some(entries) = listing.as_array() else {
+        return if listing.is_null() {
+            Ok(Vec::new())
+        } else {
+            Err(invalid())
+        };
+    };
+    entries
+        .iter()
+        .map(|entry| {
+            let entry = entry.as_str().ok_or_else(invalid)?;
+            let name = entry.rsplit_once("?path=").map_or(entry, |(_, name)| name);
+            let flat = (1..=255).contains(&name.len())
+                && name != "."
+                && name != ".."
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+            flat.then(|| name.to_owned()).ok_or_else(invalid)
+        })
+        .collect()
 }
 
 impl IncusClient {
@@ -510,6 +564,55 @@ impl IncusClient {
         result
     }
 
+    /// Drop every Incus template from the stopped capture copy: its image
+    /// metadata's `templates` and the template files. A wssp image then
+    /// boots once per create: the agent has nothing to apply, so it never
+    /// reboots the first boot to rerun cloud-init (which the scrub turned
+    /// off); the readiness root helper sets the hostname, `/etc/hosts` and
+    /// missing SSH host keys instead (`root-grow-helper.py`). Read back:
+    /// anything left fails the capture.
+    fn strip_capture_templates(&self, vm: &str) -> Result<(), RuntimeError> {
+        let project = percent_encode(&self.project);
+        let metadata_path = format!(
+            "/1.0/instances/{}/metadata?project={project}",
+            percent_encode(vm)
+        );
+        let files_path = format!(
+            "/1.0/instances/{}/metadata/templates?project={project}",
+            percent_encode(vm)
+        );
+        let mut metadata = self.query_raw(&metadata_path)?;
+        if has_templates(&metadata)? {
+            if let Some(fields) = metadata.as_object_mut() {
+                fields.insert("templates".into(), serde_json::json!({}));
+            }
+            self.query_body_timed(
+                "PUT",
+                &metadata_path,
+                &metadata.to_string(),
+                &[],
+                CAPTURE_STEP_TIMEOUT,
+            )?;
+        }
+        for file in template_files(&self.query_raw(&files_path)?)? {
+            // `--`: a template file name may begin with `-`.
+            let out = self.image_run(
+                &["config", "template", "delete", "--", vm, &file],
+                CAPTURE_STEP_TIMEOUT,
+            )?;
+            require_success(&out, "template delete")?;
+        }
+        let left = has_templates(&self.query_raw(&metadata_path)?)?
+            || !template_files(&self.query_raw(&files_path)?)?.is_empty();
+        if left {
+            return Err(RuntimeError::new(
+                SandboxErrorCode::CaptureFailed,
+                "capture_templates_left: the capture copy still carries Incus templates",
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether an Incus object exists (`404` → absent); other errors are
     /// not evidence either way.
     fn capture_object_present(&self, path: &str) -> Result<bool, RuntimeError> {
@@ -708,7 +811,7 @@ impl IncusClient {
             "-B",
             "-c",
             crate::SCRUB_HELPER,
-            "freeze",
+            "publish",
             &count,
         ];
         args.extend(truncate.iter().map(String::as_str));
@@ -752,6 +855,8 @@ impl IncusClient {
             }
         }
         self.verify_capture_nesting(vm, true)?;
+        // Neither the export below nor the publish carries Incus templates.
+        self.strip_capture_templates(vm)?;
         // The verified scrub copy stays stopped and untouched. Only the
         // isolated appliance's separate disk can be resized or discarded.
         let mut shrink_failure = None;
@@ -806,7 +911,58 @@ impl IncusClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{IMAGE_INVENTORY_MAX, fingerprint_after, parse_image_inventory};
+    use super::{
+        IMAGE_INVENTORY_MAX, fingerprint_after, has_templates, parse_image_inventory,
+        template_files,
+    };
+
+    #[test]
+    fn image_metadata_templates_are_read_fail_closed() {
+        use serde_json::json;
+        assert!(has_templates(&json!({"templates": {"/etc/hostname": {}}})).unwrap());
+        for none in [
+            json!({}),
+            json!({"templates": null}),
+            json!({"templates": {}}),
+        ] {
+            assert!(!has_templates(&none).unwrap(), "{none}");
+        }
+        for bad in [
+            json!(null),
+            json!([]),
+            json!("x"),
+            json!({"templates": []}),
+            json!({"templates": "x"}),
+        ] {
+            assert!(has_templates(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn template_listing_yields_flat_names_and_fails_closed() {
+        let listing = serde_json::json!([
+            "hostname.tpl",
+            "-leading.tpl",
+            "/1.0/instances/wssp-cap-op1/metadata/templates?path=cloud-init-user-data.tpl"
+        ]);
+        assert_eq!(
+            template_files(&listing).unwrap(),
+            ["hostname.tpl", "-leading.tpl", "cloud-init-user-data.tpl"]
+        );
+        assert!(template_files(&serde_json::Value::Null).unwrap().is_empty());
+        for bad in [
+            serde_json::json!(["../x"]),
+            serde_json::json!(["a/b"]),
+            serde_json::json!([".."]),
+            serde_json::json!([""]),
+            serde_json::json!(["a b"]),
+            serde_json::json!([1]),
+            serde_json::json!({"a": 1}),
+            serde_json::json!("hostname.tpl"),
+        ] {
+            assert!(template_files(&bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn image_inventory_yields_journal_fingerprints_and_fails_closed() {

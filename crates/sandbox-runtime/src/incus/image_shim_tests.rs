@@ -1,7 +1,8 @@
 //! Image store and capture argv: a small fake `incus` that logs each call,
 //! never a live daemon or VM. Covers `image import/export/delete`, the
 //! capture pipeline (`exec` freeze/thaw, `snapshot`, `copy`, `config`,
-//! `start`, scrub `exec`, `stop`, `publish`) and restart recovery.
+//! `start`, scrub `exec`, `stop`, template strip, `publish`) and restart
+//! recovery.
 
 use super::client::IncusClient;
 use super::shim_tests::install_executable;
@@ -42,6 +43,8 @@ impl Shim {
         fs::create_dir_all(&dir).expect("shim dir");
         install_executable(&dir.join("incus"), &script(&dir, project), 0o755);
         fs::write(dir.join("project"), project).expect("project");
+        // The capture copy's Incus templates (an Ubuntu cloud image's).
+        fs::write(dir.join("cap-templates"), "hostname.tpl\n-hosts.tpl\n").expect("templates");
         Self { dir }
     }
     fn client(&self) -> IncusClient {
@@ -115,6 +118,30 @@ case "$1" in
       /1.0/operations\?*)
         if [ -f "$d/operations.json" ]; then cat "$d/operations.json"; else echo '{{"type":"sync","metadata":{{}}}}'; fi
         ;;
+      -X)
+        # The template strip's metadata PUT (body on stdin).
+        cat > "$d/meta-put.json"
+        [ -f "$d/ignore-meta-put" ] || : > "$d/meta-stripped"
+        echo '{{"type":"sync","metadata":{{}}}}'
+        ;;
+      /1.0/instances/*/metadata/templates\?*)
+        if [ -f "$d/templates-listing.json" ]; then cat "$d/templates-listing.json"; exit 0; fi
+        printf '{{"type":"sync","metadata":['
+        sep=''
+        while IFS= read -r name; do
+          [ -n "$name" ] || continue
+          printf '%s"%s"' "$sep" "$name"
+          sep=','
+        done < "$d/cap-templates"
+        printf ']}}\n'
+        ;;
+      /1.0/instances/*/metadata\?*)
+        if [ -f "$d/meta-stripped" ]; then
+          echo '{{"type":"sync","metadata":{{"architecture":"x86_64","creation_date":1,"expiry_date":0,"properties":{{"os":"ubuntu"}},"templates":{{}}}}}}'
+        else
+          echo '{{"type":"sync","metadata":{{"architecture":"x86_64","creation_date":1,"expiry_date":0,"properties":{{"os":"ubuntu"}},"templates":{{"/etc/hostname":{{"when":["create","copy"],"template":"hostname.tpl"}},"/etc/hosts":{{"when":["create","copy"],"template":"hosts.tpl"}}}}}}}}'
+        fi
+        ;;
       /1.0/instances/*/snapshots/*)
         if [ -f "$d/cap-snap" ]; then
           printf '%s\n' '{{"type":"sync","metadata":{{"name":"{CAP}"}}}}'
@@ -161,6 +188,11 @@ CAPCONFIG
       mkdir -p "$d/cap-config"
       [ -f "$d/ignore-nesting-set" ] && [ "$4" = security.nesting ] && exit 0
       printf '%s' "$5" > "$d/cap-config/$4"
+    elif [ "$2" = template ] && [ "$3" = delete ]; then
+      [ "$4" = -- ] || {{ echo "Error: unknown flag" >&2; exit 1; }}
+      [ -f "$d/ignore-template-delete" ] && exit 0
+      grep -vx -e "$6" "$d/cap-templates" > "$d/cap-templates.new"
+      mv "$d/cap-templates.new" "$d/cap-templates"
     elif [ "$2" = unset ]; then
       [ -f "$d/ignore-nesting-unset" ] && [ "$4" = security.nesting ] && exit 0
       rm -f "$d/cap-config/$4"
@@ -514,10 +546,10 @@ fn running_capture_freezes_only_around_the_snapshot_then_copies_scrubs_and_publi
         .iter()
         .position(|c| {
             c.starts_with(&format!(
-                "exec {CAP} --user 0 -- python3 -I -S -B -c <code> freeze "
+                "exec {CAP} --user 0 -- python3 -I -S -B -c <code> publish "
             )) && c.contains("/srv/cache/*")
         })
-        .expect("scrub exec (freeze mode)");
+        .expect("scrub exec (publish mode)");
     // Round-3 P1-1: the frozen guest is never thawed: it is powered off.
     // Round-4 P1: nothing else executes in the guest after the scrub's
     // final verification.
@@ -610,7 +642,7 @@ fn credential_scrub_paths_follow_the_separator_and_fail_closed() {
         .into_iter()
         .find(|c| {
             c.starts_with(&format!(
-                "exec {CAP} --user 0 -- python3 -I -S -B -c <code> freeze "
+                "exec {CAP} --user 0 -- python3 -I -S -B -c <code> publish "
             ))
         })
         .expect("scrub exec");
@@ -721,7 +753,7 @@ fn positions(shim: &Shim, prefix: &str) -> Vec<usize> {
 fn scrub_position(shim: &Shim) -> Option<usize> {
     shim.calls().iter().position(|c| {
         c.starts_with(&format!(
-            "exec {CAP} --user 0 -- python3 -I -S -B -c <code> freeze "
+            "exec {CAP} --user 0 -- python3 -I -S -B -c <code> publish "
         ))
     })
 }
@@ -1147,4 +1179,71 @@ fn a_capture_rechecks_the_shared_server_fence_at_its_vm_start() {
         "cleaned up"
     );
     assert_eq!(phases.into_inner().unwrap(), [CapturePhase::Copying]);
+}
+
+/// Builds and captures publish no Incus templates: after the power-off,
+/// the copy's image metadata loses its `templates` (everything else kept)
+/// and every template file is deleted, before the publish.
+#[test]
+fn capture_strips_incus_templates_before_publish() {
+    let shim = Shim::new();
+    let (result, _) = capture(&shim, true);
+    result.expect("capture");
+    let stop = shim.position(&format!("stop {CAP} --force"));
+    let put = shim.position(&format!(
+        "query --raw -X PUT --data-file - /1.0/instances/{CAP}/metadata?project=default"
+    ));
+    let hostname = shim.position(&format!("config template delete -- {CAP} hostname.tpl"));
+    // A name that begins with `-` is never read as a flag.
+    let hosts = shim.position(&format!("config template delete -- {CAP} -hosts.tpl"));
+    let publish = shim.position(&format!("publish {CAP} --compression zstd"));
+    assert!(stop < put && put < hostname && hostname < hosts && hosts < publish);
+    let body: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(shim.dir.join("meta-put.json")).unwrap()).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"architecture": "x86_64", "creation_date": 1, "expiry_date": 0,
+            "properties": {"os": "ubuntu"}, "templates": {}})
+    );
+    // A copy without templates needs no change.
+    let shim = Shim::new();
+    shim.set("meta-stripped", "");
+    shim.set("cap-templates", "");
+    let (result, _) = capture(&shim, true);
+    result.expect("capture");
+    assert!(
+        shim.calls()
+            .iter()
+            .all(|c| !c.contains("-X PUT") && !c.starts_with("config template"))
+    );
+}
+
+/// Templates that survive the strip, or a listing that is not plain file
+/// names, fail the capture before anything is published.
+#[test]
+fn templates_left_after_the_strip_fail_the_capture_before_publish() {
+    for (control, contents, message) in [
+        ("ignore-meta-put", "", "capture_templates_left"),
+        ("ignore-template-delete", "", "capture_templates_left"),
+        (
+            "templates-listing.json",
+            r#"{"type":"sync","metadata":["../escape"]}"#,
+            "invalid capture template listing",
+        ),
+        (
+            "templates-listing.json",
+            r#"{"type":"sync","metadata":{"a":1}}"#,
+            "invalid capture template listing",
+        ),
+    ] {
+        let shim = Shim::new();
+        shim.set(control, contents);
+        let (result, _) = capture(&shim, true);
+        let error = result.expect_err(control);
+        assert!(error.message.contains(message), "{control}: {error:?}");
+        assert!(
+            shim.calls().iter().all(|c| !c.starts_with("publish ")),
+            "{control}"
+        );
+    }
 }

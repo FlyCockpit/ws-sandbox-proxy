@@ -27,6 +27,23 @@ def require(ok):
         raise ValueError("unsupported or inconsistent capture disk")
 
 
+def without_templates(data):
+    """metadata.yaml without its top-level `templates` mapping. Incus writes
+    block YAML, so the mapping's entries are the indented (or blank) lines
+    after its key. Anything still naming templates at the top level fails."""
+    out = []
+    skipping = False
+    for line in data.splitlines(keepends=True):
+        if skipping and (line[:1] in (b" ", b"\t") or not line.strip()):
+            continue
+        skipping = re.match(rb"templates\s*:", line) is not None
+        if not skipping:
+            out.append(line)
+    stripped = b"".join(out)
+    require(re.search(rb"^[\"']?templates[\"']?\s*:", stripped, re.M) is None)
+    return stripped
+
+
 def unpack(size, architecture):
     """Materialize one sparse raw disk and flat metadata in private staging."""
     seen = set()
@@ -51,20 +68,15 @@ def unpack(size, architecture):
             if not name.startswith(PREFIX):
                 continue
             filename = name[len(PREFIX):]
-            if filename != "metadata.yaml" and not filename.startswith("templates/"):
+            # A wssp image carries no Incus templates (the runtime already
+            # removed them from the capture copy): template files are skipped.
+            if filename != "metadata.yaml":
                 continue
-            require(
-                entry.isreg() and name not in seen and 0 <= entry.size <= remaining
-                and len(seen) < 128
-                and (filename == "metadata.yaml" or re.fullmatch(r"templates/[A-Za-z0-9_.-]{1,255}", filename))
-                and filename not in ("templates/.", "templates/..")
-            )
-            if filename.startswith("templates/"):
-                os.makedirs("templates", mode=0o700, exist_ok=True)
+            require(entry.isreg() and name not in seen and 0 <= entry.size <= remaining)
             with archive.extractfile(entry) as source, open(filename, "xb") as out:
                 data = source.read(entry.size)
                 require(len(data) == entry.size)
-                out.write(data)
+                out.write(without_templates(data))
             remaining -= entry.size
             seen.add(name)
     require(RAW_MEMBER in seen)
@@ -231,8 +243,6 @@ def verify(disk_bytes):
     with tarfile.open("image.tar", "x") as image:
         image.add("metadata.yaml")
         image.add(QCOW)
-        if os.path.isdir("templates"):
-            image.add("templates")
 
 
 if __name__ == "__main__":

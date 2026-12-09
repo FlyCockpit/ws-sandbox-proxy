@@ -4,6 +4,10 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+### Changed
+
+- Sandboxes created from revisions built or captured from now on boot once instead of twice (about 11 s faster per create): published images carry no Incus templates and have cloud-init turned off, and the create's readiness root helper sets the hostname, the `/etc/hosts` line and missing SSH host keys itself. The capture scrub also trims the root's free blocks before publishing. Existing revisions keep working unchanged.
+
 ## 1.4.1 - 2026-12-09
 
 ### Upgrade notes

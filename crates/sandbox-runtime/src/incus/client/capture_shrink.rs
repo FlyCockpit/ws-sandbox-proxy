@@ -279,6 +279,67 @@ mod tests {
         assert!(source.plan(64).is_err());
     }
 
+    /// The shrink path's unpack drops Incus templates (files and the
+    /// metadata's top-level `templates`), keeps every other metadata key, and
+    /// refuses metadata still naming templates. Runs the real helper with a
+    /// stand-in `guestfs` module, in a scratch directory.
+    #[test]
+    fn unpack_drops_incus_templates_from_the_shrunk_image() {
+        let dir = std::env::temp_dir().join(format!(
+            "wssp-shrink-unpack-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cleanup = Scratch(dir.clone());
+        let harness = r#"
+import io, json, os, sys, tarfile, types
+sys.modules["guestfs"] = types.ModuleType("guestfs")
+g = {"__name__": "shrink"}
+exec(compile(sys.argv[1], "capture-shrink", "exec"), g)
+def backup(metadata):
+    with tarfile.open("capture.tar.gz", "w:gz") as tar:
+        for name, data in (
+            ("backup/virtual-machine.img", bytes(4096)),
+            ("backup/virtual-machine/metadata.yaml", metadata),
+            ("backup/virtual-machine/templates/hostname.tpl", b"{{ instance.name }}\n"),
+        ):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+result = {}
+os.chdir(sys.argv[2])
+backup(b"architecture: x86_64\nproperties:\n  os: ubuntu\ntemplates:\n  /etc/hostname:\n    when:\n    - create\n    template: hostname.tpl\nexpiry_date: 0\n")
+g["unpack"](4096, "x86_64")
+result["metadata"] = open("metadata.yaml").read()
+result["templates"] = os.path.exists("templates")
+for name in ("disk.raw", "metadata.yaml"):
+    os.unlink(name)
+backup(b'"templates": {"/etc/hosts": {}}\n')
+try:
+    g["unpack"](4096, "x86_64")
+    result["refused"] = False
+except ValueError:
+    result["refused"] = True
+print(json.dumps(result))
+"#;
+        let out = std::process::Command::new("/usr/bin/python3")
+            .args(["-I", "-B", "-c", harness, HELPER])
+            .arg(&dir)
+            .env_clear()
+            .output()
+            .expect("python3");
+        let result: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+        assert_eq!(
+            result["metadata"],
+            "architecture: x86_64\nproperties:\n  os: ubuntu\nexpiry_date: 0\n"
+        );
+        assert_eq!(result["templates"], false);
+        assert_eq!(result["refused"], true);
+        drop(cleanup);
+    }
+
     #[test]
     fn shutdown_reaps_a_shrink_tool_and_removes_its_scratch() {
         let (client, log) = crate::incus::shim_tests::client_for_with_log("running");

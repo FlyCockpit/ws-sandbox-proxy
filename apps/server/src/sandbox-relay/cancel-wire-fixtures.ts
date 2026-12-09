@@ -1422,8 +1422,9 @@ if mode.startswith("readiness-"):
         # the test plants "root-verdict" (the record body after the nonce).
         if argv_exec[:5] == ["python3", "-I", "-S", "-B", "-c"] and "wssp root-grow-helper" in argv_exec[5]:
             assert "--user" in args and args[args.index("--user") + 1] == "0", args
-            root_mode, root_nonce, root_disk, root_budget = argv_exec[6:]
+            root_mode, root_nonce, root_disk, root_budget, root_host = argv_exec[6:]
             assert root_mode == "grow" and root_disk.isdigit() and root_budget.isdigit(), argv_exec[6:]
+            assert root_host == "wssp-sbx-sbx-1", argv_exec[6:]
             with open(root / "root-execs", "a") as log:
                 log.write(root_disk + "\n")
             part = str(int(root_disk) - 1048576)
@@ -1529,8 +1530,9 @@ if argv[:5] == ["python3", "-I", "-S", "-B", "-c"] and "wssp guest-sudo-helper" 
 # The root-grow-helper (guest root, create only), as in the readiness branch.
 if argv[:5] == ["python3", "-I", "-S", "-B", "-c"] and "wssp root-grow-helper" in argv[5]:
     assert options[3:9] == ["--user", "0", "--group", "0", "--cwd", "/"], options
-    root_mode, root_nonce, root_disk, root_budget = argv[6:]
+    root_mode, root_nonce, root_disk, root_budget, root_host = argv[6:]
     assert root_mode == "grow" and root_disk.isdigit() and root_budget.isdigit(), argv[6:]
+    assert root_host == "wssp-sbx-sbx-1", argv[6:]
     part = str(int(root_disk) - 1048576)
     planted = root / "root-verdict"
     body = planted.read_text().strip() if planted.exists() else " ".join([root_disk, root_disk, part, "ext4", part, "partition", part])
