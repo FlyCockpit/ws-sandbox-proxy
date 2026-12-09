@@ -76,6 +76,7 @@ import { getHost } from "../../../../packages/api/src/sandbox/services/hosts.js"
 import type { SandboxApiEnv } from "./auth.js";
 import { commandMutationHandlers } from "./commands.js";
 import { credentialHandlers } from "./credentials.js";
+import { SdkRequestValidationError } from "./errors.js";
 import { fileMutationHandlers } from "./files.js";
 import { readOperation } from "./operation-read.js";
 import { sandboxMutationHandlers } from "./sandboxes.js";
@@ -304,13 +305,15 @@ function parseQuery(route: SdkRoute, url: string): unknown {
     raw[name] = value;
   }
   const parsed = route.query.safeParse(raw);
-  return parsed.success ? parsed.data : badRequest();
+  if (!parsed.success) throw new SdkRequestValidationError(route.query, parsed.error);
+  return parsed.data;
 }
 
 function parseParams(route: SdkRoute, params: Record<string, string>): unknown {
   if (!route.params) return {};
   const parsed = route.params.safeParse(params);
-  return parsed.success ? parsed.data : badRequest();
+  if (!parsed.success) throw new SdkRequestValidationError(route.params, parsed.error);
+  return parsed.data;
 }
 
 /**
@@ -398,7 +401,7 @@ export function registerSdkReadRoutes(
             )
           )
             throw new ORPCError("BAD_REQUEST", { data: { code: "sandbox.vm_size_invalid" } });
-          badRequest();
+          throw new SdkRequestValidationError(route.body, parsed.error);
         }
         body = parsed.data;
       }

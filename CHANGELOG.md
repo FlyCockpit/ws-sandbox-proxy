@@ -21,6 +21,10 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 - Settings use “Sandbox tool sign-ins” for credentials used in sandboxes and “wssp CLI sessions” for keys issued through `wssp login`.
 - The template guide and browser recipe document default-open sandbox egress. The recipe explicitly requests allowlist mode.
 - Archived template slugs become available for reuse after the migration's scheduled cleanup. Existing template and revision IDs stay stable.
+- `wssp login` shows when rate limiting delays a retry and keeps polling through HTTP 429 and 503 responses from proxies, honoring `Retry-After` within the device-code deadline.
+- `wssp sandbox exec` and other CLI commands show the affected fields and reasons when the API rejects invalid input.
+- `wssp sandbox exec` names an oversized argument and its length limit before sending the command. Sandbox commands that take a sandbox ID also accept an exact sandbox name.
+- `wssp template builds start --wait` reports the accepted build ID and resumes polling after transient connection errors.
 
 ## 1.3.1 - 2026-12-08
 

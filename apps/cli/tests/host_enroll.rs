@@ -448,7 +448,7 @@ fn every_contract_row_runs_over_http_and_unlisted_rows_stop_after_one_exchange()
         ),
         (400, "FORBIDDEN", Some("authorization_pending"), false),
         (429, "TOO_MANY_REQUESTS", Some("access_denied"), true),
-        (503, "SERVICE_UNAVAILABLE", None, false),
+        (503, "SERVICE_UNAVAILABLE", None, true),
     ];
     for (status, code, tag, retries) in cases {
         let server = Server::new(move |i, _| match i {

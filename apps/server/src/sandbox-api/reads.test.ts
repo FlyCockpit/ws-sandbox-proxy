@@ -19,6 +19,7 @@ import {
   guestApiCapabilities,
   JSON_ROUTE_IDS as SDK_ROUTE_IDS,
   JSON_ROUTES as SDK_ROUTES,
+  SDK_VALIDATION_ISSUE_LIMIT,
   sdkErrorEnvelopeSchema,
   VM_SIZE_PUBLIC_LIMITS,
 } from "@wssp/sandbox-contracts";
@@ -892,6 +893,61 @@ describe("status mappings", () => {
       await expectError(await get(path), 400, "BAD_REQUEST");
     }
     expect(db.sandboxHost.findMany).not.toHaveBeenCalled();
+  });
+
+  it("returns schema validation details for an invalid query without echoing its values", async () => {
+    const response = await get("/v1/hosts?limit=private-test-value");
+    expect(response.status).toBe(400);
+    const body = sdkErrorEnvelopeSchema.parse(await response.json());
+    expect(body.error).toMatchObject({
+      code: "BAD_REQUEST",
+      issues: [{ path: ["limit"], message: expect.any(String) }],
+    });
+    expect(JSON.stringify(body)).not.toContain("private-test-value");
+  });
+
+  it("explains invalid exec arguments before submission, without leaking argv or other input", async () => {
+    const response = await app.request("/v1/sandboxes/sbx1/commands", {
+      method: "POST",
+      headers: {
+        ...bearer,
+        "content-type": "application/json",
+        "idempotency-key": "exec-validation-1",
+      },
+      body: JSON.stringify({
+        argv: ["bash", "-c", "private-test-value".repeat(64)],
+        envs: { "private-test-map-key": false },
+        "private-test-field": true,
+      }),
+    });
+    expect(response.status).toBe(400);
+    const body = sdkErrorEnvelopeSchema.parse(await response.json());
+    expect(body.error).toMatchObject({
+      code: "BAD_REQUEST",
+      issues: expect.arrayContaining([
+        { path: ["argv", 2], message: "must contain at most 512 characters" },
+        { path: ["envs"], message: expect.any(String) },
+        { path: [], message: "unknown fields are not allowed" },
+      ]),
+    });
+    expect(JSON.stringify(body)).not.toContain("private-test");
+    expect(db.sandboxOperation.create).not.toHaveBeenCalled();
+  });
+
+  it("bounds the number of public validation issues", async () => {
+    const response = await app.request("/v1/sandboxes/sbx1/commands", {
+      method: "POST",
+      headers: {
+        ...bearer,
+        "content-type": "application/json",
+        "idempotency-key": "exec-validation-2",
+      },
+      body: JSON.stringify({ argv: ["echo", ...Array.from({ length: 12 }, () => false)] }),
+    });
+    expect(response.status).toBe(400);
+    const { error } = sdkErrorEnvelopeSchema.parse(await response.json());
+    expect(error.code === "BAD_REQUEST" && error.issues).toHaveLength(SDK_VALIDATION_ISSUE_LIMIT);
+    expect(db.sandboxOperation.create).not.toHaveBeenCalled();
   });
 
   it("405 for other methods on documented paths", async () => {

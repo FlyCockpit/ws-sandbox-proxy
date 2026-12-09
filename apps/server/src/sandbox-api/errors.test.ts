@@ -63,6 +63,7 @@ it("returns only catalog fields for every supported error and redacts unknown an
           ...(code === "sandbox.template_image_unavailable"
             ? { reason: "rebuilding", hint: "rebuild_required" }
             : {}),
+          issues: [{ path: ["privateField"], message: "sensitive detail" }],
           secret: "sensitive detail",
         },
         cause: new Error("sensitive detail"),

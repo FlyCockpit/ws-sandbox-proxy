@@ -5,8 +5,9 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{client, segment, str_field};
-use crate::api::Method;
+use super::{client, str_field};
+use crate::api::{Method, SANDBOX_NOT_FOUND};
+use crate::commands::resolve::sandbox_action;
 use crate::output;
 
 #[derive(Debug, clap::Args)]
@@ -31,7 +32,7 @@ pub enum PortsCommand {
 
 #[derive(Debug, clap::Args)]
 pub struct IdArgs {
-    /// Sandbox id.
+    /// Sandbox id or exact name.
     pub id: String,
     /// Emit JSON instead of human-readable text.
     #[arg(long)]
@@ -40,7 +41,7 @@ pub struct IdArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct ExposeArgs {
-    /// Sandbox id.
+    /// Sandbox id or exact name.
     pub id: String,
     /// Declared ports to expose (default: all of them).
     #[arg(value_name = "PORT")]
@@ -53,7 +54,7 @@ pub struct ExposeArgs {
 #[derive(Debug, clap::Args)]
 #[command(group(clap::ArgGroup::new("change").required(true).multiple(true).args(["add", "remove"])))]
 pub struct SetArgs {
-    /// Sandbox id.
+    /// Sandbox id or exact name.
     pub id: String,
     /// Port to declare (repeatable).
     #[arg(long, value_name = "PORT")]
@@ -68,7 +69,7 @@ pub struct SetArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct LinkArgs {
-    /// Sandbox id.
+    /// Sandbox id or exact name.
     pub id: String,
     /// The exposed port the link opens.
     pub port: u16,
@@ -119,27 +120,38 @@ pub fn run(args: &Args) -> Result<()> {
     match &args.command {
         PortsCommand::Get(args) => {
             let client = client(args.json)?;
-            let path = format!("/v1/sandboxes/{}/tunnel", segment(&args.id)?);
-            let tunnel: Value = client.get(&path, &[])?;
+            let tunnel: Value = sandbox_action(&client, &args.id, SANDBOX_NOT_FOUND, |id| {
+                client.get(&format!("/v1/sandboxes/{id}/tunnel"), &[])
+            })?;
             print_tunnel(&tunnel, args.json)
         }
         PortsCommand::Expose(args) => {
             let client = client(args.json)?;
-            let path = format!("/v1/sandboxes/{}/tunnel", segment(&args.id)?);
             let body = ExposeBody {
                 ports: (!args.ports.is_empty()).then_some(args.ports.as_slice()),
             };
-            let tunnel: Value = client.send(Method::Put, &path, Some(&body))?;
+            let tunnel: Value = sandbox_action(&client, &args.id, SANDBOX_NOT_FOUND, |id| {
+                client.send(
+                    Method::Put,
+                    &format!("/v1/sandboxes/{id}/tunnel"),
+                    Some(&body),
+                )
+            })?;
             print_tunnel(&tunnel, args.json)
         }
         PortsCommand::Set(args) => {
             let client = client(args.json)?;
-            let path = format!("/v1/sandboxes/{}/tunnel/ports", segment(&args.id)?);
             let body = PortsBody {
                 add: (!args.add.is_empty()).then_some(args.add.as_slice()),
                 remove: (!args.remove.is_empty()).then_some(args.remove.as_slice()),
             };
-            let ports: Value = client.send(Method::Post, &path, Some(&body))?;
+            let ports: Value = sandbox_action(&client, &args.id, SANDBOX_NOT_FOUND, |id| {
+                client.send(
+                    Method::Post,
+                    &format!("/v1/sandboxes/{id}/tunnel/ports"),
+                    Some(&body),
+                )
+            })?;
             if args.json {
                 return output::json(&ports);
             }
@@ -152,20 +164,30 @@ pub fn run(args: &Args) -> Result<()> {
         }
         PortsCommand::Close(args) => {
             let client = client(args.json)?;
-            let path = format!("/v1/sandboxes/{}/tunnel", segment(&args.id)?);
-            let tunnel: Value = client.send(Method::Delete, &path, None::<&Value>)?;
+            let tunnel: Value = sandbox_action(&client, &args.id, SANDBOX_NOT_FOUND, |id| {
+                client.send(
+                    Method::Delete,
+                    &format!("/v1/sandboxes/{id}/tunnel"),
+                    None::<&Value>,
+                )
+            })?;
             print_tunnel(&tunnel, args.json)
         }
         PortsCommand::Link(args) => {
             let client = client(args.json)?;
-            let path = format!("/v1/sandboxes/{}/tunnel/links", segment(&args.id)?);
             let body = LinkBody {
                 port: args.port,
                 ttl_seconds: args.ttl,
                 single_use: args.multi_use.then_some(false),
                 session_ttl_seconds: args.session_ttl,
             };
-            let link: Value = client.send(Method::Post, &path, Some(&body))?;
+            let link: Value = sandbox_action(&client, &args.id, SANDBOX_NOT_FOUND, |id| {
+                client.send(
+                    Method::Post,
+                    &format!("/v1/sandboxes/{id}/tunnel/links"),
+                    Some(&body),
+                )
+            })?;
             if args.json {
                 return output::json(&link);
             }

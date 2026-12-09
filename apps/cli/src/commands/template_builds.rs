@@ -1,6 +1,6 @@
 //! Read and follow template builds through the saved user login.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -10,6 +10,8 @@ use serde_json::Value;
 use crate::commands::resolve::{self, Resource, field};
 use crate::commands::sandbox::{client, print_next_cursor, segment, shell_quote};
 use crate::output;
+
+const WAIT_RETRY_WINDOW: Duration = Duration::from_secs(120);
 
 const STATES: [&str; 10] = [
     "AWAITING_CONTEXT",
@@ -252,14 +254,20 @@ pub(crate) fn get_with_client(client: &crate::api::Client, args: &GetArgs) -> Re
             // Builds request a 30 s hold. Older servers share the operation
             // schema's 25 s ceiling; retry that read once with the older limit.
             // Do not change the hold used by sandbox operations or log reads.
-            match client.request(
-                crate::api::Method::Get,
-                &path,
-                &[("waitMs", wait_ms.to_string())],
-                crate::api::Body::None,
-                None,
-                Duration::from_secs(30) + Duration::from_millis(wait_ms),
-            ) {
+            let query = [("waitMs", wait_ms.to_string())];
+            let timeout = Duration::from_secs(30) + Duration::from_millis(wait_ms);
+            let deadline = Instant::now() + WAIT_RETRY_WINDOW;
+            match crate::api::retry_transient(deadline, || {
+                let left = deadline.saturating_duration_since(Instant::now());
+                client.request(
+                    crate::api::Method::Get,
+                    &path,
+                    &query,
+                    crate::api::Body::None,
+                    None,
+                    left.min(timeout),
+                )
+            }) {
                 Ok(build) => build,
                 Err(error)
                     if wait_ms == 30_000
@@ -499,6 +507,9 @@ fn start(args: &StartArgs) -> Result<()> {
         output::line(format!("cacheHit: {}", field(&created, "cacheHit")))?;
     }
     if args.wait {
+        if !args.json {
+            output::diagnostic(format!("accepted build `{id}`"))?;
+        }
         get_with_client(
             &client,
             &GetArgs {
@@ -507,6 +518,9 @@ fn start(args: &StartArgs) -> Result<()> {
                 json: args.json,
             },
         )
+        .with_context(|| {
+            format!("inspect build `{id}` with `wssp template builds get {id} --wait`")
+        })
     } else if args.json {
         output::json(&created)
     } else {

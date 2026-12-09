@@ -480,9 +480,23 @@ export function isRetryableRefusalCode(code: string): code is RetryableRefusalCo
   return (RETRYABLE_REFUSAL_CODES as readonly string[]).includes(code);
 }
 const refusalFields = { ...errorFields, retryable: z.boolean() };
+export const SDK_VALIDATION_ISSUE_LIMIT = 8;
+export const SDK_VALIDATION_PATH_LIMIT = 8;
+export const sdkValidationIssuesSchema = z
+  .array(
+    z.strictObject({
+      path: z
+        .array(z.union([z.string().min(1).max(64), z.number().int().min(0)]))
+        .max(SDK_VALIDATION_PATH_LIMIT),
+      message: z.string().min(1).max(160),
+    }),
+  )
+  .min(1)
+  .max(SDK_VALIDATION_ISSUE_LIMIT);
 const nonCapacityCodes = SDK_ERROR_CODES.filter(
   (code) =>
     !isRetryableRefusalCode(code) &&
+    code !== "BAD_REQUEST" &&
     code !== "host.agent_access_off" &&
     code !== "host.node_offline" &&
     code !== "host.file_error" &&
@@ -529,6 +543,11 @@ export const CAPACITY_QUEUE_SCOPES = ["key", "owner", "pool"] as const;
 export const capacityWaitMaxSchema = z.number().int().min(0).max(CAPACITY_WAIT_MAX_MS);
 export const sdkErrorEnvelopeSchema = z.strictObject({
   error: z.discriminatedUnion("code", [
+    z.strictObject({
+      code: z.literal("BAD_REQUEST"),
+      ...errorFields,
+      issues: sdkValidationIssuesSchema.optional(),
+    }),
     z.strictObject({
       code: z.literal("host.agent_access_off"),
       ...errorFields,

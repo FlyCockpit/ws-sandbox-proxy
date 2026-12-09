@@ -159,10 +159,11 @@ pub(crate) fn sandbox_action<T>(
     let selector = crate::commands::sandbox::segment(selector)?;
     match submit(selector) {
         Err(error) if crate::api::sandbox_id_refused(&error, not_found_code) => {
-            let found = resolve(client, Resource::Sandbox, selector)?;
-            match found.as_ref() {
-                Some(found) if id(found)? != selector => submit(id(found)?),
-                _ => Err(error),
+            match resolve(client, Resource::Sandbox, selector) {
+                Ok(Some(found)) if id(&found)? != selector => submit(id(&found)?),
+                Ok(_) => Err(error),
+                Err(lookup) if crate::exit::code_for(&lookup) == ExitCode::NotFound => Err(error),
+                Err(lookup) => Err(lookup),
             }
         }
         result => result,

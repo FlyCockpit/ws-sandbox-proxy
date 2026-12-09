@@ -76,11 +76,11 @@ describe("exchange device code contract", () => {
     }
   });
 
-  it("documents a terminal catch-all for unlisted responses and only the tagged rows retry", () => {
+  it("documents status-based retries and keeps other unlisted responses terminal", () => {
     const markdown = readFileSync(contractPath, "utf8");
-    expect(markdown).toMatch(
-      /Any response not listed in the error table[\s\S]*treat as \*\*terminal\*\*/,
-    );
+    expect(markdown).toContain("**HTTP 429 or 503** — retry regardless of body shape");
+    expect(markdown).toContain("**Other responses**");
+    expect(markdown).toContain("stop polling and have the user start a new device login");
     const retryable = EXCHANGE_DEVICE_CODE_ERROR_ROWS.filter((row) => row.retry);
     for (const row of retryable) {
       expect(

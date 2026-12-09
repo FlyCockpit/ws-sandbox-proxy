@@ -21,6 +21,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::api::{Client, Method, MutationReceipt, OperationError, WAIT_MS};
+use crate::commands::resolve::sandbox_action;
 use crate::exit::{CodedError, ExitCode};
 use crate::output;
 
@@ -154,7 +155,7 @@ pub struct ListArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct IdArgs {
-    /// Sandbox id.
+    /// Sandbox id or exact name.
     pub id: String,
 
     /// Emit JSON instead of human-readable text.
@@ -164,7 +165,7 @@ pub struct IdArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct LifecycleArgs {
-    /// Sandbox id.
+    /// Sandbox id or exact name.
     pub id: String,
 
     /// Wait until the operation finishes (and, for `start`, the sandbox is READY).
@@ -330,10 +331,13 @@ pub(crate) fn operation_failure(operation_id: &str, operation: &Value) -> anyhow
 /// and read its result (`GET /v1/operations/{id}/result`).
 pub(crate) fn result_operation<B: Serialize>(
     client: &Client,
-    path: &str,
+    selector: &str,
+    suffix: &str,
     body: &B,
 ) -> Result<Value> {
-    let receipt: MutationReceipt = client.mutate(Method::Post, path, body)?;
+    let receipt = sandbox_action(client, selector, crate::api::SANDBOX_NOT_FOUND, |id| {
+        client.mutate(Method::Post, &format!("/v1/sandboxes/{id}{suffix}"), body)
+    })?;
     read_operation_result(client, &receipt)
 }
 
@@ -618,7 +622,9 @@ pub(crate) fn shell_quote(text: &str) -> String {
 
 fn get(args: &IdArgs) -> Result<()> {
     let client = client(args.json)?;
-    let sandbox: Value = client.get(&format!("/v1/sandboxes/{}", segment(&args.id)?), &[])?;
+    let sandbox: Value = sandbox_action(&client, &args.id, crate::api::SANDBOX_NOT_FOUND, |id| {
+        client.get(&format!("/v1/sandboxes/{id}"), &[])
+    })?;
     if args.json {
         output::json(&sandbox)
     } else {
@@ -636,31 +642,24 @@ enum Lifecycle {
 
 fn lifecycle(args: &LifecycleArgs, action: Lifecycle) -> Result<()> {
     let client = client(args.json)?;
-    let id = segment(&args.id)?;
-    let (method, path, body, verb) = match action {
-        Lifecycle::Stop => (
-            Method::Post,
-            format!("/v1/sandboxes/{id}/stop"),
-            json!({}),
-            "stop",
-        ),
+    let (method, suffix, body, verb) = match action {
+        Lifecycle::Stop => (Method::Post, "/stop", json!({}), "stop"),
         Lifecycle::Start(timeout_ms) => (
             Method::Post,
-            format!("/v1/sandboxes/{id}/reconnect"),
+            "/reconnect",
             match timeout_ms {
                 Some(ms) => json!({ "mode": "cold", "timeoutMs": ms }),
                 None => json!({ "mode": "cold" }),
             },
             "start",
         ),
-        Lifecycle::Destroy => (
-            Method::Delete,
-            format!("/v1/sandboxes/{id}"),
-            json!({}),
-            "destroy",
-        ),
+        Lifecycle::Destroy => (Method::Delete, "", json!({}), "destroy"),
     };
-    let receipt: MutationReceipt = client.mutate(method, &path, &body)?;
+    let (id, receipt) = sandbox_action(&client, &args.id, crate::api::SANDBOX_NOT_FOUND, |id| {
+        let receipt: MutationReceipt =
+            client.mutate(method, &format!("/v1/sandboxes/{id}{suffix}"), &body)?;
+        Ok((id.to_owned(), receipt))
+    })?;
     if !args.wait {
         return if args.json {
             output::json(&receipt)
@@ -673,7 +672,7 @@ fn lifecycle(args: &LifecycleArgs, action: Lifecycle) -> Result<()> {
     }
     let operation = await_operation(&client, &receipt.operation_id)?;
     if matches!(action, Lifecycle::Start(_)) {
-        let sandbox = wait_ready(&client, id)?;
+        let sandbox = wait_ready(&client, &id)?;
         return if args.json {
             output::json(&sandbox)
         } else {

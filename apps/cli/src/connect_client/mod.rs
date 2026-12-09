@@ -1003,12 +1003,7 @@ pub fn clamp_size(rows: u16, cols: u16) -> (u16, u16) {
 /// The `/v1` error of a refused upgrade, with its exit code.
 fn refusal(response: &tungstenite::http::Response<Option<Vec<u8>>>) -> anyhow::Error {
     let status = response.status().as_u16();
-    let retry_after = response
-        .headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(crate::auth::parse_retry_after_header)
-        .filter(|&secs| secs > 0);
+    let retry_after = crate::auth::retry_after(response.headers());
     let body = response
         .body()
         .as_deref()

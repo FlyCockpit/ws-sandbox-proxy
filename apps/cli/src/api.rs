@@ -10,6 +10,7 @@
 //! packages/sandbox-contracts/src/errors.ts) with a [`CodedError`] for its
 //! exit code; see [`exit_code_for`].
 
+use std::fmt::Write;
 use std::io::Read;
 use std::time::{Duration, Instant};
 
@@ -25,8 +26,6 @@ use crate::user_state::UserCredential;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Largest JSON answer accepted (a full sandbox page is well below this).
 const JSON_BODY_MAX_BYTES: u64 = 8 * 1024 * 1024;
-/// Error bodies are read only this far.
-const ERROR_BODY_MAX_BYTES: u64 = 64 * 1024;
 /// Upper bound of one download (`TRANSFER_MAX_BYTES`).
 pub const TRANSFER_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 /// Longest server hold of one long-poll read (`OPERATION_WAIT_MAX_MS`).
@@ -47,7 +46,11 @@ pub struct ApiError {
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "`{}`: {}", self.code, self.message)
+        write!(f, "`{}`: {}", self.code, self.message)?;
+        if let Some(seconds) = self.retry_after_seconds {
+            write!(f, "; server retry delay: {seconds} s")?;
+        }
+        Ok(())
     }
 }
 
@@ -110,7 +113,14 @@ fn bare_error(status: u16, retry_after: Option<u64>) -> ApiError {
     ApiError {
         status,
         code: status_code_name(status).to_owned(),
-        message: format!("the server answered HTTP {status}"),
+        message: if matches!(status, 429 | 503 | 504) {
+            format!(
+                "{} (HTTP {status})",
+                crate::auth::retryable_status_message(status)
+            )
+        } else {
+            format!("the server answered HTTP {status}")
+        },
         data: None,
         retry_after_seconds: retry_after,
     }
@@ -169,10 +179,7 @@ fn parse_envelope(status: u16, body: &str, retry_after: Option<u64>) -> Option<A
     let Some(Value::String(code)) = error.remove("code") else {
         return None;
     };
-    let message = match error.remove("message") {
-        Some(Value::String(message)) => message,
-        _ => String::new(),
-    };
+    let message = error.remove("message");
     error.remove("requestId");
     let body_retry = error
         .get("retryAfterSeconds")
@@ -188,12 +195,57 @@ fn parse_envelope(status: u16, body: &str, retry_after: Option<u64>) -> Option<A
         None if error.is_empty() => None,
         None => Some(Value::Object(error)),
     };
+    let mut message = message
+        .and_then(|value| match value {
+            Value::String(message) if !message.trim().is_empty() => Some(message),
+            _ => None,
+        })
+        .unwrap_or_else(|| bare_error(status, None).message);
+    if code == "BAD_REQUEST"
+        && let Some(issues) = data
+            .as_ref()
+            .and_then(|data| data.get("issues"))
+            .and_then(Value::as_array)
+    {
+        let issues = issues
+            .iter()
+            .filter_map(validation_issue)
+            .collect::<Vec<_>>();
+        if !issues.is_empty() {
+            let _ = write!(message, " {}", issues.join("; "));
+        }
+    }
     Some(ApiError {
         status,
         code: crate::output::remote_message(&code),
         message: crate::output::remote_message(&message),
         data,
         retry_after_seconds,
+    })
+}
+
+/// Format a validation path with dotted field names and bracketed indexes.
+fn validation_issue(issue: &Value) -> Option<String> {
+    let reason = issue.get("message")?.as_str()?.trim();
+    if reason.is_empty() {
+        return None;
+    }
+    let mut field = String::new();
+    for part in issue.get("path")?.as_array()? {
+        if let Some(index) = part.as_u64() {
+            let _ = write!(field, "[{index}]");
+        } else {
+            let name = part.as_str()?;
+            if !field.is_empty() {
+                field.push('.');
+            }
+            field.push_str(name);
+        }
+    }
+    Some(if field.is_empty() {
+        reason.to_owned()
+    } else {
+        format!("`{field}`: {reason}")
     })
 }
 
@@ -455,24 +507,14 @@ impl Client {
         if (200..300).contains(&status) {
             return Ok(response);
         }
-        let retry_after = response
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(crate::auth::parse_retry_after_header)
-            .filter(|&secs| secs > 0);
+        let retry_after = crate::auth::retry_after(response.headers());
         // Long-timeout streaming downloads bound headers via
         // `recv_response_timeout` while keeping a 1 h global timeout for a 200
         // body; do not block up to 1 h reading a potentially stalled 429 body.
         if status == 429 && recv_response_timeout.is_some() {
             return Err(into_error(bare_error(429, retry_after)));
         }
-        let text = response
-            .body_mut()
-            .with_config()
-            .limit(ERROR_BODY_MAX_BYTES)
-            .read_to_string()
-            .unwrap_or_default();
+        let text = crate::auth::read_error_body(response.body_mut());
         Err(into_error(parse_error(status, &text, retry_after)))
     }
 
@@ -938,6 +980,25 @@ mod tests {
         assert_eq!(error.code, "SERVICE_UNAVAILABLE");
         assert_eq!(error.retry_after_seconds, Some(3));
         assert_eq!(error.exit_code(), ExitCode::Retryable);
+    }
+
+    #[test]
+    fn validation_details_in_nested_data_use_the_shared_display() {
+        let body = serde_json::json!({"error": {
+            "code": "BAD_REQUEST",
+            "data": {"issues": [
+                {"path": ["envs", 1, "name"], "message": "invalid\u{1b} name"},
+                {"path": [], "message": "choose exactly one target"},
+                {"path": [false], "message": "malformed issue"}
+            ]}
+        }})
+        .to_string();
+        let error = parse_error(400, &body, None);
+        assert_eq!(
+            error.to_string(),
+            "`BAD_REQUEST`: the server answered HTTP 400 `envs[1].name`: invalid name; choose exactly one target"
+        );
+        assert_eq!(error.exit_code(), ExitCode::Usage);
     }
 
     #[test]

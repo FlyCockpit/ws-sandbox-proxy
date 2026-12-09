@@ -147,7 +147,7 @@ wssp sandbox capture [OPTIONS] <--template <T>|--new-template <SLUG>> <ID>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or exact name | required |
 | `--template <T>` | Existing template id, slug or name |  |
 | `--new-template <SLUG>` | Create a private template with this slug; choose --template or --new-template |  |
 | `--label <LABEL>` | New template label (default: the slug) |  |
@@ -183,7 +183,7 @@ wssp sandbox get [OPTIONS] <ID>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or exact name | required |
 | `--json` | Emit JSON instead of human-readable text |  |
 
 ### `wssp sandbox exec`
@@ -247,7 +247,7 @@ wssp sandbox ps [OPTIONS] <ID>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or exact name | required |
 | `--limit <N>` | Page size, 1–100 |  |
 | `--cursor <C>` | Continue after a previous page (`nextCursor`) |  |
 | `--json` | Emit JSON instead of human-readable text |  |
@@ -276,7 +276,7 @@ wssp sandbox stop [OPTIONS] <ID>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or exact name | required |
 | `--wait` | Wait until the operation finishes (and, for `start`, the sandbox is READY) |  |
 | `--json` | Emit JSON instead of human-readable text |  |
 
@@ -290,7 +290,7 @@ wssp sandbox start [OPTIONS] <ID>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or exact name | required |
 | `--wait` | Wait until the operation finishes (and, for `start`, the sandbox is READY) |  |
 | `--json` | Emit JSON instead of human-readable text |  |
 | `--timeout <DUR>` | New lease, counted from when the start is accepted: `30m`, `2h`, `1d` (`0`: no lease timer where policy allows it). Later starts reuse it. Default: the sandbox's remembered lease (the latest one its create, a start or a renewal set) |  |
@@ -305,7 +305,7 @@ wssp sandbox destroy [OPTIONS] <ID>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or exact name | required |
 | `--wait` | Wait until the operation finishes (and, for `start`, the sandbox is READY) |  |
 | `--json` | Emit JSON instead of human-readable text |  |
 
@@ -444,7 +444,7 @@ wssp sandbox ports get [OPTIONS] <ID>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or exact name | required |
 | `--json` | Emit JSON instead of human-readable text |  |
 
 ### `wssp sandbox ports expose`
@@ -457,7 +457,7 @@ wssp sandbox ports expose [OPTIONS] <ID> [PORT]...
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or exact name | required |
 | `<PORT>` | Declared ports to expose (default: all of them) |  |
 | `--json` | Emit JSON instead of human-readable text |  |
 
@@ -471,7 +471,7 @@ wssp sandbox ports set [OPTIONS] <--add <PORT>|--remove <PORT>> <ID>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or exact name | required |
 | `--add <PORT>` | Port to declare (repeatable) |  |
 | `--remove <PORT>` | Port to stop declaring (repeatable); removing an exposed port replaces the tunnel |  |
 | `--json` | Emit JSON instead of human-readable text |  |
@@ -486,7 +486,7 @@ wssp sandbox ports close [OPTIONS] <ID>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or exact name | required |
 | `--json` | Emit JSON instead of human-readable text |  |
 
 ### `wssp sandbox ports link`
@@ -499,7 +499,7 @@ wssp sandbox ports link [OPTIONS] <ID> <PORT>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<ID>` | Sandbox id | required |
+| `<ID>` | Sandbox id or exact name | required |
 | `<PORT>` | The exposed port the link opens | required |
 | `--ttl <S>` | Seconds the link can be redeemed, 30–3600 (default 60) |  |
 | `--multi-use` | Let the link be opened more than once |  |

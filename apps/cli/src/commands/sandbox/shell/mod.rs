@@ -78,10 +78,6 @@ const CLOSE_WAIT: Duration = Duration::from_secs(2);
 const WRITER_SETTLE: Duration = Duration::from_secs(2);
 /// `TERM` when the local one is unset or unusable.
 const DEFAULT_TERM: &str = "xterm-256color";
-/// Pages of 100 searched when `<sandbox>` is a name.
-const NAME_PAGES: usize = 20;
-/// Every live state (all but `DELETED`).
-const LIVE_STATES: &str = "REQUESTED,SCHEDULED,PROVISIONING,READY,STOPPING,STOPPED,RECLAIMING,UNREACHABLE,RECOVERED,HOST_LOST,ERROR,WAITING_FOR_CAPACITY,OFFLOADED";
 
 #[derive(Debug, clap::Args)]
 pub struct ShellArgs {
@@ -497,41 +493,25 @@ pub(super) fn connect(
             match resolve_name(credential, target) {
                 Ok(Some(id)) if id != target => Connection::connect(credential, &id)
                     .map_err(|e| refusal_hint(credential, target, &id, e, purpose)),
-                // Not a name either (or names cannot be listed): the 404 stands.
-                _ => Err(refusal_hint(credential, target, target, error, purpose)),
+                Ok(_) => Err(refusal_hint(credential, target, target, error, purpose)),
+                Err(lookup) if crate::exit::code_for(&lookup) == ExitCode::NotFound => {
+                    Err(refusal_hint(credential, target, target, error, purpose))
+                }
+                Err(lookup) => Err(scope_hint(credential, lookup, purpose)),
             }
         }
         Err(error) => Err(refusal_hint(credential, target, target, error, purpose)),
     }
 }
 
-/// The id of the live sandbox named `name`, searching bounded pages.
+/// Resolve a name using the same bounded, exact matching as the HTTP commands.
 fn resolve_name(credential: &UserCredential, name: &str) -> Result<Option<String>> {
+    use crate::commands::resolve::{self, Resource};
     let client = crate::api::Client::new(credential)?;
-    let mut cursor: Option<String> = None;
-    for _ in 0..NAME_PAGES {
-        let mut query = vec![
-            ("states", LIVE_STATES.to_owned()),
-            ("limit", "100".to_owned()),
-        ];
-        if let Some(cursor) = &cursor {
-            query.push(("cursor", cursor.clone()));
-        }
-        let page: Value = client.get("/v1/sandboxes", &query)?;
-        let items = page.get("items").and_then(Value::as_array);
-        if let Some(found) = items
-            .into_iter()
-            .flatten()
-            .find(|item| item.get("name").and_then(Value::as_str) == Some(name))
-        {
-            return Ok(found.get("id").and_then(Value::as_str).map(str::to_owned));
-        }
-        match page.get("nextCursor").and_then(Value::as_str) {
-            Some(next) => cursor = Some(next.to_owned()),
-            None => return Ok(None),
-        }
-    }
-    Ok(None)
+    resolve::resolve(&client, Resource::Sandbox, name)?
+        .as_ref()
+        .map(|sandbox| resolve::id(sandbox).map(str::to_owned))
+        .transpose()
 }
 
 /// What the helper threads tell the connection thread.

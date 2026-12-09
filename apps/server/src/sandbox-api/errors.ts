@@ -5,6 +5,7 @@ import {
   CAPACITY_QUEUE_SCOPES,
   CAPTURE_UNSUPPORTED_REASONS,
   type CapacityReason,
+  COMMAND_PAYLOAD_MAX_BYTES,
   type ConnectRefusalReason,
   capacityReasonSchema,
   capacityWaitMaxSchema,
@@ -24,9 +25,12 @@ import {
   type PoolFullReason,
   poolFullReasonSchema,
   SDK_ERRORS,
+  SDK_VALIDATION_ISSUE_LIMIT,
+  SDK_VALIDATION_PATH_LIMIT,
   type SdkErrorCode,
   type SkippedHostReason,
   sdkErrorEnvelopeSchema,
+  type sdkValidationIssuesSchema,
   skippedHostReasonsSchema,
   TEMPLATE_BUILD_ERROR_EXTRAS,
   TEMPLATE_IMAGE_UNAVAILABLE_REASONS,
@@ -59,6 +63,7 @@ type SandboxApiError = {
     maxWaitMs?: number;
     scope?: (typeof CAPACITY_QUEUE_SCOPES)[number] | (typeof IMAGE_QUOTA_SCOPES)[number];
     retryable?: boolean;
+    issues?: z.infer<typeof sdkValidationIssuesSchema>;
   } & Record<string, unknown>;
 };
 
@@ -69,6 +74,66 @@ const TRANSFER_QUOTA_RETRY_AFTER_SECONDS = 5;
 const HOST_RECONNECTING_RETRY_AFTER_SECONDS = 1;
 /** A stale post-body authority ticket may follow a committed write. */
 const AUTHORITY_CHANGED_RETRY_AFTER_SECONDS = 1;
+
+/**
+ * Public request validation only. The raw Zod issue message, input, and
+ * dynamic field names can contain private values. Use the declared outer
+ * field, any following array indexes, and a reason built from schema bounds.
+ */
+export class SdkRequestValidationError extends Error {
+  readonly issues: z.infer<typeof sdkValidationIssuesSchema>;
+
+  constructor(schema: z.ZodType, error: z.ZodError) {
+    super(SDK_ERRORS.BAD_REQUEST[1]);
+    this.issues = error.issues.slice(0, SDK_VALIDATION_ISSUE_LIMIT).map((issue) => {
+      const [field, ...rest] = issue.path;
+      const path: (string | number)[] = [];
+      if (
+        typeof field === "string" &&
+        schema instanceof z.ZodObject &&
+        Object.hasOwn(schema.shape, field)
+      ) {
+        path.push(field);
+        for (const part of rest.slice(0, SDK_VALIDATION_PATH_LIMIT - 1)) {
+          if (typeof part !== "number" || !Number.isSafeInteger(part) || part < 0) break;
+          path.push(part);
+        }
+      }
+      return { path, message: validationReason(issue) };
+    });
+  }
+}
+
+function validationReason(issue: z.core.$ZodIssue): string {
+  switch (issue.code) {
+    case "invalid_type":
+      return `expected ${issue.expected}`;
+    case "too_big":
+    case "too_small": {
+      const [comparison, limit] =
+        issue.code === "too_big"
+          ? [issue.inclusive ? "at most" : "less than", issue.maximum]
+          : [issue.inclusive ? "at least" : "more than", issue.minimum];
+      if (issue.origin === "string") return `must contain ${comparison} ${limit} characters`;
+      if (issue.origin === "array") return `must contain ${comparison} ${limit} items`;
+      return `must be ${comparison} ${limit}`;
+    }
+    case "unrecognized_keys":
+      return "unknown fields are not allowed";
+    case "invalid_value":
+      return "choose a supported value";
+    case "invalid_format":
+      return "invalid format";
+    case "custom":
+      if (issue.message === "sandbox.command_too_large")
+        return `command payload exceeds ${COMMAND_PAYLOAD_MAX_BYTES} bytes`;
+      if (issue.message === "Provide exactly one of argv or script.")
+        return "provide exactly one of argv or script";
+      return "does not meet the field constraints";
+    default:
+      return "invalid value";
+  }
+}
 
 export function sdkErrorResponse(c: Context, error: unknown): Response {
   let code: SdkErrorCode = "INTERNAL_SERVER_ERROR";
@@ -90,7 +155,9 @@ export function sdkErrorResponse(c: Context, error: unknown): Response {
   let hostFileData: { reason: (typeof HOST_FILE_ERROR_REASONS)[number] } | undefined;
   /** `sandbox.key_limit_reached`: the key's limit and its live creates. */
   let keyLimitData: KeyLimitReachedData | undefined;
-  if (error instanceof ORPCError) {
+  if (error instanceof SdkRequestValidationError) {
+    code = "BAD_REQUEST";
+  } else if (error instanceof ORPCError) {
     const data = error.data;
     const domain = data && typeof data === "object" && "code" in data ? data.code : undefined;
     code = isCode(domain) ? domain : isCode(error.code) ? error.code : code;
@@ -317,6 +384,7 @@ export function sdkErrorResponse(c: Context, error: unknown): Response {
         code,
         message,
         requestId,
+        ...(error instanceof SdkRequestValidationError ? { issues: error.issues } : {}),
         ...(code === "host.file_error" && hostFileData ? { data: hostFileData } : {}),
         ...(code === "sandbox.key_limit_reached" && keyLimitData ? { data: keyLimitData } : {}),
         ...(buildExtras && isTemplateBuildErrorExtrasCode(code) ? buildExtras : {}),

@@ -75,7 +75,7 @@ pub struct LogsArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct PsArgs {
-    /// Sandbox id.
+    /// Sandbox id or exact name.
     pub id: String,
 
     /// Page size, 1–100.
@@ -695,6 +695,16 @@ pub fn exec(args: &ExecArgs) -> Result<()> {
         }
     })?;
     let id = segment(&args.id)?.to_owned();
+    let max_units = sandbox_protocol::COMMAND_LIMITS.command_argv_max_utf16_units;
+    for (index, arg) in args.argv.iter().enumerate() {
+        let units = arg.encode_utf16().count();
+        if units > max_units {
+            return Err(anyhow::anyhow!(
+                "`argv[{index}]` is {units} UTF-16 code units, exceeding the {max_units}-unit limit; upload longer scripts with `wssp sandbox files write` and run the file"
+            ))
+            .context(CodedError::new(ExitCode::ExecFailure));
+        }
+    }
     // … after that every failure is wssp-side: exit 125, never a code a guest
     // command could also return (a missing or invalid CA file included); 130
     // and 141 stay.
@@ -869,16 +879,11 @@ pub fn logs(args: &LogsArgs) -> Result<()> {
 
 pub fn ps(args: &PsArgs) -> Result<()> {
     let client = client(args.json)?;
-    let id = segment(&args.id)?;
     let body = ListOptions {
         limit: args.limit,
         cursor: args.cursor.as_deref(),
     };
-    let result = result_operation(
-        &client,
-        &format!("/v1/sandboxes/{id}/processes/list"),
-        &body,
-    )?;
+    let result = result_operation(&client, &args.id, "/processes/list", &body)?;
     if args.json {
         return output::json(&result);
     }

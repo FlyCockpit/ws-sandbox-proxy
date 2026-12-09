@@ -115,6 +115,10 @@ impl Server {
                     guard.len() - 1
                 };
                 let response = handler(index, &request);
+                if response.status == 0 {
+                    // Drop the connection before sending HTTP response headers.
+                    continue;
+                }
                 let extra: String = response
                     .headers
                     .iter()
@@ -802,12 +806,6 @@ fn api_errors_map_to_exit_codes_with_the_server_code_in_the_message() {
             "`SERVICE_UNAVAILABLE`",
         ),
         (
-            api_error(404, "sandbox.not_found", "Sandbox not found.", None),
-            vec!["sandbox", "get", "sbx-1"],
-            3,
-            "`sandbox.not_found`",
-        ),
-        (
             api_error(400, "BAD_REQUEST", "Invalid request.", None),
             vec!["sandbox", "list", "--state", "NOPE"],
             2,
@@ -824,6 +822,27 @@ fn api_errors_map_to_exit_codes_with_the_server_code_in_the_message() {
         assert!(text(&out.stderr).contains(needle), "{}", text(&out.stderr));
         assert!(out.stdout.is_empty());
     }
+}
+
+#[test]
+fn sandbox_get_keeps_the_typed_not_found_when_no_name_matches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|i, request| {
+        if i == 0 {
+            assert!(request.is("GET", "/v1/sandboxes/absent-name"));
+            api_error(404, "sandbox.not_found", "Sandbox not found.", None)
+        } else {
+            assert!(request.is("GET", "/v1/sandboxes"));
+            reply(200, json!({"items": [], "nextCursor": null}))
+        }
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('K'));
+    let out = wssp(tmp.path(), &["sandbox", "get", "absent-name", "--json"]);
+    assert_eq!(out.status.code(), Some(3));
+    let body: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(body["error"]["code"], "sandbox.not_found");
+    assert!(out.stdout.is_empty());
+    assert_eq!(server.requests().len(), 2);
 }
 
 #[test]
@@ -1007,6 +1026,205 @@ fn exec_without_an_exit_code_or_with_a_refusal_exits_125() {
     let line: Value = serde_json::from_slice(&out.stderr).unwrap();
     assert_eq!(line["error"]["code"], "FORBIDDEN");
     assert_eq!(line["error"]["status"], 403);
+}
+
+#[test]
+fn exec_reports_server_validation_paths_and_reasons_in_text_and_json() {
+    let issues = json!([
+        {"path": ["argv", 2], "message": "must contain at most 512 characters"},
+        {"path": ["envs", "DEMO"], "message": "control character is not allowed"}
+    ]);
+    for json in [false, true] {
+        let flags: &[&str] = if json { &["--json"] } else { &[] };
+        let args = [
+            &["sandbox", "exec", "sbx-1"][..],
+            flags,
+            &["--", "bash", "-c", "echo demo"],
+        ]
+        .concat();
+        let out = against(
+            reply(
+                400,
+                json!({"error": {
+                    "code": "BAD_REQUEST",
+                    "message": "Invalid request.",
+                    "requestId": "request-1",
+                    "issues": issues,
+                }}),
+            ),
+            &args,
+        );
+        assert_eq!(out.status.code(), Some(125));
+        assert!(out.stdout.is_empty());
+        let stderr = text(&out.stderr);
+        let message = if json {
+            let parsed: Value = serde_json::from_str(&stderr).unwrap();
+            assert_eq!(parsed["error"]["code"], "BAD_REQUEST");
+            assert_eq!(parsed["error"]["status"], 400);
+            assert_eq!(parsed["error"]["data"]["issues"], issues);
+            parsed["error"]["message"].as_str().unwrap().to_owned()
+        } else {
+            stderr
+        };
+        assert!(
+            message.contains("`argv[2]`: must contain at most 512 characters"),
+            "{message}"
+        );
+        assert!(
+            message.contains("`envs.DEMO`: control character is not allowed"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn exec_prechecks_the_shared_utf16_argument_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|index, request| {
+        assert!(request.is("POST", "/v1/sandboxes/sbx-1/commands"));
+        let body = request.json();
+        let arg = body["argv"][2].as_str().unwrap();
+        assert_eq!(arg.encode_utf16().count(), [502, 512, 512][index]);
+        reply(
+            202,
+            json!({"operationId": "op-1", "state": "QUEUED", "location": "/v1/operations/op-1"}),
+        )
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('S'));
+    let run_exec = |script: &str| {
+        wssp(
+            tmp.path(),
+            &[
+                "sandbox", "exec", "sbx-1", "--detach", "--", "sh", "-c", script,
+            ],
+        )
+    };
+
+    for script in [
+        format!(": {}", "a".repeat(500)),
+        "a".repeat(512),
+        "😀".repeat(256),
+    ] {
+        let out = run_exec(&script);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+    }
+    for script in ["a".repeat(513), "😀".repeat(257)] {
+        let out = run_exec(&script);
+        assert_eq!(out.status.code(), Some(125));
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains("`argv[2]`") && stderr.contains("512-unit limit"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(&script));
+    }
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[test]
+fn sandbox_commands_lookup_exact_names_and_keep_the_resolved_id_for_waits() {
+    for (command, method, suffix, options) in [
+        ("get", "GET", "", vec!["--json"]),
+        ("stop", "POST", "/stop", vec!["--json"]),
+        ("start", "POST", "/reconnect", vec!["--wait", "--json"]),
+        ("destroy", "DELETE", "", vec!["--json"]),
+        (
+            "capture",
+            "POST",
+            "/capture",
+            vec!["--new-template", "captured", "--json"],
+        ),
+        ("ps", "POST", "/processes/list", vec!["--json"]),
+        ("ports", "GET", "/tunnel", vec!["--json"]),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(move |index, request| match index {
+            0 => {
+                assert!(request.is(method, &format!("/v1/sandboxes/quiet-otter{suffix}")));
+                api_error(404, "sandbox.not_found", "Sandbox not found.", None)
+            }
+            1 => {
+                assert!(request.is("GET", "/v1/sandboxes"));
+                reply(
+                    200,
+                    json!({
+                        "items":[{"id":"sbx-1","name":"quiet-otter"}],
+                        "nextCursor": null
+                    }),
+                )
+            }
+            2 => {
+                assert!(request.is(method, &format!("/v1/sandboxes/sbx-1{suffix}")));
+                if method == "GET" {
+                    reply(200, json!({"id":"sbx-1","state":"READY"}))
+                } else {
+                    reply(
+                        202,
+                        json!({"operationId":"op-1","state":"QUEUED","location":"/v1/operations/op-1"}),
+                    )
+                }
+            }
+            3 => {
+                assert!(request.is("GET", "/v1/operations/op-1"));
+                reply(200, json!({"state":"SUCCEEDED","outcome":"succeeded"}))
+            }
+            4 if command == "ps" => {
+                assert!(request.is("GET", "/v1/operations/op-1/result"));
+                reply(200, json!({"result":{"items":[]}}))
+            }
+            4 if command == "start" => {
+                assert!(request.is("GET", "/v1/sandboxes/sbx-1"));
+                reply(200, json!({"id":"sbx-1","state":"READY"}))
+            }
+            _ => panic!("unexpected request for {command}"),
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('S'));
+        let mut args = vec!["sandbox", command];
+        if command == "ports" {
+            args.push("get");
+        }
+        args.push("quiet-otter");
+        args.extend(options);
+        let out = wssp(tmp.path(), &args);
+        assert!(out.status.success(), "{command}: {}", text(&out.stderr));
+        let count = if command == "start" || command == "ps" {
+            5
+        } else {
+            3
+        };
+        assert_eq!(server.requests().len(), count, "{command}");
+    }
+}
+
+#[test]
+fn mutating_a_sandbox_name_refuses_ambiguous_matches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|index, request| match index {
+        0 => {
+            assert!(request.is("DELETE", "/v1/sandboxes/quiet-otter"));
+            api_error(404, "sandbox.not_found", "Sandbox not found.", None)
+        }
+        1 => {
+            assert!(request.is("GET", "/v1/sandboxes"));
+            reply(
+                200,
+                json!({
+                    "items":[{"id":"sbx-1","name":"quiet-otter"},{"id":"sbx-2","name":"quiet-otter"}],
+                    "nextCursor": null
+                }),
+            )
+        }
+        _ => panic!("must not submit the destroy against an ambiguous name"),
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('S'));
+    let out = wssp(tmp.path(), &["sandbox", "destroy", "quiet-otter"]);
+    assert_eq!(out.status.code(), Some(10));
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("ambiguous") && stderr.contains("sbx-1") && stderr.contains("sbx-2"),
+        "{stderr}"
+    );
+    assert_eq!(server.requests().len(), 2);
 }
 
 #[test]
@@ -2309,7 +2527,7 @@ fn json_usage_errors_of_user_commands_are_one_json_line_and_exit_2() {
 }
 
 #[test]
-fn login_survives_non_envelope_429_responses_and_honors_retry_after() {
+fn login_survives_non_envelope_retries_and_keeps_json_output_clean() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let secret = sdk_key('R');
@@ -2331,13 +2549,92 @@ fn login_survives_non_envelope_429_responses_and_honors_retry_after() {
             body: "<html>rate limited</html>".into(),
             headers: Vec::new(),
         },
+        4 => Reply {
+            status: 503,
+            body: "<html>gateway unavailable</html>".into(),
+            headers: vec![("Retry-After".into(), "6".into())],
+        },
+        5 => Reply {
+            status: 503,
+            body: "x".repeat(65 * 1024),
+            headers: Vec::new(),
+        },
         _ => reply(200, minted(&minted_secret)),
     });
     let out = wssp(root, &["login", "--server", &server.url, "--json"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
-    assert_eq!(server.requests().len(), 5);
-    assert_eq!(sleeps(root), [2, 1, 5, 2]);
+    assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+    assert_eq!(server.requests().len(), 7);
+    assert_eq!(sleeps(root), [2, 1, 5, 2, 6, 4]);
     assert!(login_file(root).exists());
+}
+
+#[test]
+fn login_reports_a_retry_and_does_not_poll_past_expiry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|i, _| match i {
+        0 => reply(200, issued(120, 1)),
+        1 => Reply {
+            status: 429,
+            body: String::new(),
+            headers: vec![("Retry-After".into(), "3".into())],
+        },
+        2 => Reply {
+            status: 503,
+            body: "<html>gateway unavailable</html>".into(),
+            headers: vec![("Retry-After".into(), "180".into())],
+        },
+        _ => panic!("must stop polling at the device code deadline"),
+    });
+    let out = wssp(tmp.path(), &["login", "--server", &server.url]);
+    let stderr = text(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("rate limiting requests (HTTP 429); retrying in 3 s"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("temporarily unavailable (HTTP 503)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("start a new device authorization"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("<html>"), "{stderr}");
+    assert_eq!(sleeps(tmp.path()), [1, 3]);
+    assert_eq!(server.requests().len(), 3);
+    assert!(!login_file(tmp.path()).exists());
+}
+
+#[test]
+fn login_reports_non_json_terminal_errors_by_status() {
+    for during_exchange in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(move |i, _| {
+            if during_exchange && i == 0 {
+                return reply(200, issued(120, 1));
+            }
+            Reply {
+                status: 502,
+                body: "<html>unexpected reverse proxy page</html>".into(),
+                headers: Vec::new(),
+            }
+        });
+        let out = wssp(tmp.path(), &["login", "--server", &server.url, "--json"]);
+        let stderr = text(&out.stderr);
+        let parsed: Value = serde_json::from_str(&stderr).unwrap();
+        let message = parsed["error"]["message"].as_str().unwrap();
+        assert!(!out.status.success());
+        assert!(message.contains("HTTP 502"), "{message}");
+        assert!(
+            message.contains("again") || message.contains("new device authorization"),
+            "{message}"
+        );
+        assert!(!message.contains("<html>"), "{message}");
+        assert_eq!(server.requests().len(), if during_exchange { 2 } else { 1 });
+        assert!(!login_file(tmp.path()).exists());
+    }
 }
 
 #[test]
@@ -2372,6 +2669,13 @@ fn native_get_retries_non_envelope_429_and_bounds_oversized_retry_after() {
     let started = Instant::now();
     let out = wssp(tmp2.path(), &["sandbox", "list"]);
     assert_eq!(out.status.code(), Some(11), "{}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("rate limiting requests (HTTP 429)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("server retry delay: 300 s"), "{stderr}");
+    assert!(!stderr.contains("<html>"), "{stderr}");
     assert_eq!(server2.requests().len(), 1);
     assert!(started.elapsed() < Duration::from_secs(10));
 }
@@ -3300,6 +3604,32 @@ fn login_request_falls_back_on_old_server() {
     assert!(warnings.contains("could not verify the granted expiry against your request (--expires 90); check `expires:` below"));
 }
 
+#[test]
+fn login_does_not_fall_back_on_an_untyped_or_unrelated_scope_refusal() {
+    for (status, body) in [
+        (400, "<html>invalid_scope</html>"),
+        (
+            400,
+            r#"{"error":"invalid_client","error_description":"invalid_scope"}"#,
+        ),
+        (401, r#"{"error":"invalid_scope"}"#),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(move |_, _| Reply {
+            status,
+            body: body.into(),
+            headers: Vec::new(),
+        });
+        let out = wssp(
+            tmp.path(),
+            &["login", "--server", &server.url, "--access", "write"],
+        );
+        assert!(!out.status.success());
+        assert_eq!(server.requests().len(), 1);
+        assert!(!login_file(tmp.path()).exists());
+    }
+}
+
 // Increment 2 template mutations use the same resolver and API client as reads.
 fn mutation_resolution(request: &Request) -> Option<Reply> {
     for (path, rows) in [
@@ -3539,6 +3869,87 @@ fn community_create_wait_handles_an_existing_ready_template_without_a_build() {
     );
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
+fn build_start_wait_reports_accepted_id_and_retries_the_held_read() {
+    for json in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("Dockerfile");
+        fs::write(&source, "FROM base\nRUN true\n").unwrap();
+        let polls = Mutex::new(0);
+        let server = Server::new(move |_, request| {
+            if let Some(answer) = mutation_resolution(request) {
+                return answer;
+            }
+            if request.is("POST", "/v1/template-builds") {
+                return reply(201, json!({"build":build_row("QUEUED", json!("queued"))}));
+            }
+            assert!(request.is("GET", "/v1/template-builds/build-1"));
+            let attempt = {
+                let mut polls = polls.lock().unwrap();
+                *polls += 1;
+                *polls
+            };
+            match attempt {
+                1 => Reply {
+                    status: 0,
+                    body: String::new(),
+                    headers: Vec::new(),
+                },
+                2 => Reply {
+                    status: 503,
+                    body: "<html>service unavailable</html>".into(),
+                    headers: vec![("Retry-After".into(), "1".into())],
+                },
+                3 => reply(200, build_row("SUCCEEDED", Value::Null)),
+                _ => panic!("unexpected build status poll"),
+            }
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('B'));
+        let mut args = vec![
+            "template",
+            "builds",
+            "start",
+            "--template",
+            "base",
+            "--dockerfile",
+            source.to_str().unwrap(),
+            "--host",
+            "Local",
+            "--wait",
+        ];
+        if json {
+            args.push("--json");
+        }
+        let out = wssp(tmp.path(), &args);
+        let stderr = text(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        if json {
+            assert!(stderr.is_empty(), "{stderr}");
+            let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(value["id"], "build-1");
+            assert_eq!(value["state"], "SUCCEEDED");
+        } else {
+            assert!(stderr.starts_with("accepted build `build-1`"), "{stderr}");
+            assert!(stderr.contains("SUCCEEDED"), "{stderr}");
+        }
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.is("POST", "/v1/template-builds"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.is("GET", "/v1/template-builds/build-1"))
+                .count(),
+            3
+        );
+    }
 }
 
 #[test]

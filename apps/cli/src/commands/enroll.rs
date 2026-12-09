@@ -139,6 +139,7 @@ fn enroll_device(args: &Args, slug: &str) -> Result<()> {
         server_url,
         &device_login_scope(&host_slug),
         login_started + MAX_LOGIN_DURATION,
+        !args.json,
     )?;
     let approval = approval_url(&started)?;
     let timing = DeviceFlowTiming::new(&started, login_started);
@@ -158,7 +159,7 @@ fn enroll_device(args: &Args, slug: &str) -> Result<()> {
         output::line(format!("verification URI: {approval}"))?;
     }
 
-    poll_device_flow(&timing, || {
+    poll_device_flow(&timing, !args.json, || {
         let store = AuthStore::open(Some(deadline))?;
         store.check_generation(&generation)?;
         let credential = exchange_device_code(

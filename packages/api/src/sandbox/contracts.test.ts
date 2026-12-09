@@ -243,6 +243,19 @@ describe("runCommandInput script/argv contract (C15)", () => {
     }
   });
 
+  it("accepts the 502-character shell argument and uses the full 512-unit bound", async () => {
+    const { commandBodySchema } = await import("@wssp/sandbox-contracts");
+    for (const [argument, allowed] of [
+      [`: ${"a".repeat(500)}`, true],
+      ["a".repeat(512), true],
+      ["a".repeat(513), false],
+    ] as const) {
+      const argv = ["sh", "-c", argument];
+      expect(commandBodySchema.safeParse({ argv }).success).toBe(allowed);
+      expect(runCommandInput.safeParse({ ...base, argv, script: undefined }).success).toBe(allowed);
+    }
+  });
+
   it("hashes exact script bytes for idempotency replay", () => {
     const body = {
       id: "sandbox-1",

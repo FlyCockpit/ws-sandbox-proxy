@@ -12,7 +12,7 @@ use crate::output;
 #[derive(Debug, clap::Args)]
 #[command(group(clap::ArgGroup::new("capture_target").required(true).args(["template", "new_template"])))]
 pub struct Args {
-    /// Sandbox id.
+    /// Sandbox id or exact name.
     pub id: String,
     /// Existing template id, slug or name.
     #[arg(long, value_name = "T")]
@@ -78,8 +78,10 @@ pub(super) fn run(args: &Args) -> Result<()> {
     if let Some(memory) = args.memory {
         body["defaultMemoryGiB"] = memory.into();
     }
-    let receipt: MutationReceipt = client
-        .mutate(Method::Post, &format!("/v1/sandboxes/{id}/capture"), &body)
+    let receipt: MutationReceipt =
+        resolve::sandbox_action(&client, id, crate::api::SANDBOX_NOT_FOUND, |id| {
+            client.mutate(Method::Post, &format!("/v1/sandboxes/{id}/capture"), &body)
+        })
         .map_err(|error| {
             if crate::api::api_error_of(&error)
                 .is_some_and(|api| api.code == "template.community_managed")

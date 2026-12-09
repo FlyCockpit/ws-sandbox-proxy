@@ -265,6 +265,13 @@ documented schema. A response that fails validation is replaced by 500
 `INTERNAL_SERVER_ERROR` and is never sent. Adding a registry route fails
 type-checking until the server provides its handler.
 
+When request schema validation returns `BAD_REQUEST`, the error can include
+`issues`, with up to eight `{ path, message }` entries. A path names the public
+argument and any following array indexes, such as `["argv", 2]`. A whole-input
+issue has an empty path. Messages describe the failed constraint. Request
+values, dynamic map keys and internal validation details stay out of the
+response.
+
 `GET /v1/openapi.json` publishes a static OpenAPI 3.1 document generated from the
 same registry and schemas. It contains only SDK routes (no browser, admin or
 internal oRPC procedures, which stay behind the admin-gated `/api-reference`). It

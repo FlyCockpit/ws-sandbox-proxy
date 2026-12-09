@@ -143,6 +143,13 @@ the flow starts (`userCode`, `verificationUri`, …) and one with the grant at
 the end, whose `warnings` array carries what human mode prints as
 `warning: …` on stderr; the key itself is never printed.
 
+If the server rate limits the request or returns HTTP 503 while waiting for
+approval, leave the CLI running. It retries even when the HTTP response is
+empty or comes from a reverse proxy. It honors `Retry-After` when present and
+backs off when the server gives no delay. Text mode prints the reason and wait
+on stderr. If another retry cannot fit before the code expires, start a new
+login.
+
 Logging in again replaces the saved login; the previous key stays valid until
 it expires or you revoke it under **Settings → wssp CLI**. If the approved login cannot be saved,
 `wssp login` revokes the new key again and says so. When `WSSP_API_KEY` or
@@ -236,9 +243,17 @@ wssp sandbox logs <operation-id> --follow
 wssp sandbox ps <sandbox-id>
 ```
 
-`sandbox exec` and all `sandbox files` commands accept an ID or an exact sandbox
-name. Name lookup uses the login's sandbox list access. If more than one
-visible sandbox matches, the CLI lists the matches and asks for an ID.
+Commands that target a sandbox accept an ID or an exact sandbox name. Name
+lookup uses the login's sandbox list access. If more than one visible sandbox
+matches, the CLI lists the matches and asks for an ID. `sandbox logs` still
+takes the operation ID from `sandbox exec --detach`.
+
+If the server rejects command input and supplies validation details, the CLI
+prints the affected field or argument index and the reason. For example,
+`argv[2]` identifies the third argument sent to the server. With `--json`,
+the validation details are also available in `error.data.issues`. Each inline
+argument is limited to 512 UTF-16 code units. For a longer shell script,
+upload it with `wssp sandbox files write` and pass its guest path to the shell.
 
 `exec` streams the command's stdout and stderr as they arrive and exits with
 the command's own exit code once the operation SUCCEEDED. Ctrl-C requests the
@@ -454,6 +469,10 @@ command fails with exit 8 and says so.
   build) and points to the SDK or the dashboard.
   An identical earlier build is reused (`cacheHit`) unless you pass
   `--no-cache`. A running identical build is joined.
+  With `--wait`, text mode reports the accepted build ID before polling.
+  Temporary connection failures and retryable HTTP responses are retried
+  within a two-minute window for each read. To resume following an accepted
+  build, use `wssp template builds get <build-id> --wait`.
 - `builds logs` without `--step` lists the steps; with `--step` it prints that
   step's output and, with `--follow`, keeps reading until the step or the
   build ends.

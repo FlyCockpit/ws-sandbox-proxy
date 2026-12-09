@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{
-    DeviceFlowTiming, MAX_LOGIN_DURATION, approval_url, poll_device_flow,
+    DeviceFlowTiming, MAX_LOGIN_DURATION, approval_url, is_invalid_scope_refusal, poll_device_flow,
     start_device_authorization,
 };
 use crate::exit::{CodedError, ExitCode};
@@ -395,7 +395,8 @@ pub fn run(args: &Args, role: HostRole) -> Result<()> {
     let login_started = Instant::now();
     let scope = args.scope();
     let deadline = login_started + MAX_LOGIN_DURATION;
-    let started = match start_device_authorization(&trust, &origin, &scope, deadline) {
+    let start = |scope| start_device_authorization(&trust, &origin, scope, deadline, !args.json);
+    let started = match start(&scope) {
         Err(error) if scope != USER_LOGIN_SCOPE && is_invalid_scope_refusal(&error) => {
             let warning = "this server does not accept login requests; choose the access on the approval page";
             if args.json {
@@ -403,7 +404,7 @@ pub fn run(args: &Args, role: HostRole) -> Result<()> {
             } else {
                 output::warning(warning)?;
             }
-            start_device_authorization(&trust, &origin, USER_LOGIN_SCOPE, deadline)?
+            start(USER_LOGIN_SCOPE)?
         }
         result => result?,
     };
@@ -427,7 +428,7 @@ pub fn run(args: &Args, role: HostRole) -> Result<()> {
         )?;
     }
     let deadline = timing.deadline;
-    let exchanged: Exchanged = poll_device_flow(&timing, || {
+    let exchanged: Exchanged = poll_device_flow(&timing, !args.json, || {
         crate::auth::exchange(
             &trust,
             &origin,
@@ -505,20 +506,6 @@ pub fn run(args: &Args, role: HostRole) -> Result<()> {
         let slugs = pools.map(|pools| pools.into_iter().map(|pool| pool.slug).collect::<Vec<_>>());
         granted.print(slugs.as_deref())
     }
-}
-
-fn is_invalid_scope_refusal(error: &anyhow::Error) -> bool {
-    const PREFIX: &str = "device authorization failed with HTTP status 400: ";
-    error.chain().any(|cause| {
-        cause.to_string().strip_prefix(PREFIX).is_some_and(|body| {
-            match serde_json::from_str::<serde_json::Value>(body) {
-                Ok(value) => value.get("error").and_then(|e| e.as_str()) == Some("invalid_scope"),
-                // `remote_message` truncates long bodies to 512 characters:
-                // accept only the exact JSON member, never a mention in prose.
-                Err(_) => body.starts_with(r#"{"error":"invalid_scope""#),
-            }
-        })
-    })
 }
 
 fn grant_warnings(
@@ -719,36 +706,6 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         assert!(args(&["test", "--pools", &many]).validate().is_err());
-    }
-
-    #[test]
-    fn invalid_scope_refusal_requires_exact_status_and_json_error() {
-        let prefix = "device authorization failed with HTTP status";
-        let yes = anyhow::anyhow!(
-            r#"{prefix} 400: {{"error":"invalid_scope","error_description":"not supported"}}"#
-        )
-        .context("outer context");
-        assert!(is_invalid_scope_refusal(&yes));
-        // A body truncated by `remote_message` still carries the exact member.
-        let truncated = anyhow::anyhow!(
-            r#"{prefix} 400: {{"error":"invalid_scope","error_description":"Device authoriz"#
-        );
-        assert!(is_invalid_scope_refusal(&truncated));
-        for message in [
-            format!(
-                r#"{prefix} 400: {{"error":"invalid_client","error_description":"see \"error\":\"invalid_scope\" docs"#
-            ),
-            format!(
-                r#"{prefix} 400: {{"error":"invalid_client","details":{{"error":"invalid_scope"}},"more":"truncated"#
-            ),
-            format!(r#"{prefix} 401: {{"error":"invalid_scope"}}"#),
-            format!(
-                r#"{prefix} 400: {{"error":"invalid_client","error_description":"invalid_scope"}}"#
-            ),
-            format!("{prefix} 400: invalid_scope"),
-        ] {
-            assert!(!is_invalid_scope_refusal(&anyhow::anyhow!(message)));
-        }
     }
 
     #[test]
