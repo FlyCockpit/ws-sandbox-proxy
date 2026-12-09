@@ -135,7 +135,7 @@ wssp sandbox create [OPTIONS] --template <SEL>
 | `--no-nested-virt` | Explicitly disable nested virtualization |  |
 | `--metadata <K=V>` | Metadata label `key=value` (repeatable) |  |
 | `--wait` | Wait until the sandbox is READY (or fails) |  |
-| `--json` | Emit JSON instead of human-readable text |  |
+| `--json` | Emit JSON with the sandbox id in both modes; --wait includes the full sandbox |  |
 
 ### `wssp sandbox capture`
 
@@ -158,7 +158,7 @@ wssp sandbox capture [OPTIONS] <--template <T>|--new-template <SLUG>> <ID>
 
 ### `wssp sandbox list`
 
-List sandboxes (newest first, one bounded page).
+List sandboxes (all non-deleted states by default, newest first).
 
 ```text
 wssp sandbox list [OPTIONS]
@@ -166,7 +166,7 @@ wssp sandbox list [OPTIONS]
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `--state <S>` | Only sandboxes in this state (repeatable; default READY), e.g. `--state STOPPED` |  |
+| `--state <S>` | Only sandboxes in this state (repeatable), e.g. `--state STOPPED` or `--state DELETED` |  |
 | `--limit <N>` | Page size, 1–100 (default 20) |  |
 | `--cursor <C>` | Continue after a previous page (`nextCursor`) |  |
 | `--json` | Emit JSON instead of human-readable text |  |

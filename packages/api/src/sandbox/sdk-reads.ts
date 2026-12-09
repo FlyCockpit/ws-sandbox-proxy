@@ -218,7 +218,7 @@ export async function sdkListTemplates(
 
 export async function sdkListSandboxes(
   principal: Principal,
-  /** MCP also passes `status` (its list defaults to every live state). */
+  /** MCP can also pass `status` for an explicit history view. */
   query: z.output<typeof sandboxListQuerySchema> & { status?: SandboxListStatus },
 ): Promise<SandboxPage> {
   const page = await listSandboxes(principal, {

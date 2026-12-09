@@ -17,13 +17,10 @@ function sandboxListQuery(owner: Principal, raw: ListSandboxesInput) {
   const parsed = listDashboardSandboxesInput.safeParse(raw);
   if (!parsed.success) throw new ORPCError("BAD_REQUEST");
   const input = parsed.data;
-  const states = [...new Set(input.states ?? (input.status ? SANDBOX_STATES : ["READY" as const]))]
+  const status = input.status ?? (input.states ? "all" : "active");
+  const states = [...new Set(input.states ?? SANDBOX_STATES)]
     .filter((state) =>
-      input.status === "active"
-        ? state !== "DELETED"
-        : input.status === "deleted"
-          ? state === "DELETED"
-          : true,
+      status === "active" ? state !== "DELETED" : status === "deleted" ? state === "DELETED" : true,
     )
     .sort();
   const metadata = Object.entries(input.metadata ?? {}).sort(([a], [b]) =>

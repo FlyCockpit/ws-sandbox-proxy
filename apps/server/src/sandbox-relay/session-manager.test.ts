@@ -60,6 +60,7 @@ import {
   encodeChannelDataFrame,
   parseBinaryFrame,
   parseDaemonControlFrame,
+  SANDBOX_BINARY_CHUNK_MAX_BYTES,
   SandboxRelayDispatchValidationError,
 } from "./protocol.js";
 import { bindMemoryCaptures } from "./relay-captures-harness.js";
@@ -2540,7 +2541,8 @@ describe("C21-CANCELKEY cancel control key fence", () => {
   });
 });
 
-it("file sender waits for the exact fenced ACK before reading another chunk", async () => {
+it("file sender uses full relay frames and waits for the exact fenced ACK before reading again", async () => {
+  const chunk = SANDBOX_BINARY_CHUNK_MAX_BYTES;
   const host = await registered();
   const first = gate();
   const send = host.send.bind(host);
@@ -2573,12 +2575,12 @@ it("file sender waits for the exact fenced ACK before reading another chunk", as
     kind: "file.put",
     generation: 1,
     attempt: 1,
-    fileUpload: { size: 2 * 65536 + 3, sha256: "a".repeat(64), read },
+    fileUpload: { size: 2 * chunk + 3, sha256: "a".repeat(64), read },
   });
   await first.promise;
   for (const identity of [
-    { generation: 2, sequence: 0, offset: 65536 },
-    { generation: 1, sequence: 2, offset: 65536 },
+    { generation: 2, sequence: 0, offset: chunk },
+    { generation: 1, sequence: 2, offset: chunk },
     { generation: 1, sequence: 0, offset: 1 },
   ])
     manager.handleTextFrame(
@@ -2595,7 +2597,7 @@ it("file sender waits for the exact fenced ACK before reading another chunk", as
       attempt: 1,
       generation: 1,
       sequence: 0,
-      offset: 65536,
+      offset: chunk,
     }),
   );
   // The dispatch promise resolves with the control send (C29); the stream task
@@ -2603,9 +2605,9 @@ it("file sender waits for the exact fenced ACK before reading another chunk", as
   expect(await dispatch).toBe("sent");
   await manager.settledFileStreams();
   expect(read.mock.calls).toEqual([
-    [0, 65536],
-    [65536, 65536],
-    [131072, 3],
+    [0, chunk],
+    [chunk, chunk],
+    [2 * chunk, 3],
   ]);
 });
 
@@ -2763,7 +2765,7 @@ it("C29 a transient store read-admission refusal is retried, not fatal to the se
       kind: "file.put",
       generation: 1,
       attempt: 1,
-      fileUpload: { size: 65536 + 5, sha256: "a".repeat(64), read },
+      fileUpload: { size: SANDBOX_BINARY_CHUNK_MAX_BYTES + 5, sha256: "a".repeat(64), read },
     }),
   ).toBe("sent");
   await manager.settledFileStreams();

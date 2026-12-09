@@ -147,7 +147,7 @@ export function capturePolicyForbidden() {
 export function captureBusy() {
   return sandboxOrpcError(
     SandboxErrorCode.captureBusy,
-    "A capture is already running for this sandbox or host.",
+    "A previous capture for this sandbox or host is still running or cleaning up. Retry shortly.",
     "CONFLICT",
   );
 }

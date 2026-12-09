@@ -100,7 +100,10 @@ export const SDK_ERRORS = {
   ],
   "sandbox.capture_unsupported": [409, "This sandbox cannot be captured."],
   "sandbox.capture_policy_forbidden": [409, "The template's image placement forbids this capture."],
-  "sandbox.capture_busy": [409, "A capture is already running for this sandbox or host."],
+  "sandbox.capture_busy": [
+    409,
+    "A previous capture for this sandbox or host is still running or cleaning up. Retry shortly.",
+  ],
   "sandbox.disk_evicting": [
     409,
     "The sandbox's cached disk is being evicted; retry the start shortly.",

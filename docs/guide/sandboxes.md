@@ -722,7 +722,8 @@ coercion. NUL, malformed Unicode and prototype-related keys are refused. It
 is a label for you, never configuration: it cannot widen egress or change the
 guest.
 
-`GET /v1/sandboxes` discovers READY sandboxes by default. `metadata` is one bounded
+`GET /v1/sandboxes` discovers every visible non-deleted sandbox by default,
+including sandboxes still starting. `metadata` is one bounded
 JSON query value whose string pairs match exactly with AND; `states` is one
 comma-separated state list. Listing also supports `templateRevisionId`, strict
 `startedAfter` (VM start time), and `order=asc|desc` on `(createdAt, id)`.

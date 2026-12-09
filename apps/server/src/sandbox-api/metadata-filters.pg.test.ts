@@ -13,7 +13,13 @@ import { createRouterClient } from "@orpc/server";
 import type { Context } from "@wssp/api/context";
 import type { Prisma } from "@wssp/db";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
-import { metadataSchema, SANDBOX_STATES, sandboxPageSchema } from "@wssp/sandbox-contracts";
+import {
+  metadataSchema,
+  mutationReceiptSchema,
+  SANDBOX_STATES,
+  sandboxPageSchema,
+  vmLiveMemoryChargeMiB,
+} from "@wssp/sandbox-contracts";
 import { Hono } from "hono";
 import { afterAll, expect, it, vi } from "vitest";
 import { offloadSandboxForTest } from "../../../../packages/api/src/sandbox/testing/offload-fixtures";
@@ -113,6 +119,7 @@ async function fixture() {
       "sandboxes:manage",
       "sandboxes:destroy",
       "operations:read",
+      "hosts:read",
     ],
     resourceMode: "ALL_OWNED",
     hostIds: [],
@@ -238,7 +245,7 @@ it("SQL exact-match AND filters before take across more than one page, including
   expect(sdk.items.map((row) => row.id)).toEqual(seen);
 });
 
-it("READY discovery default and explicit dashboard history preserve every state", async () => {
+it("discovery defaults to every non-deleted state and explicit filters can include deleted", async () => {
   const f = await fixture();
   const all = [];
   for (const state of SANDBOX_STATES) {
@@ -260,9 +267,13 @@ it("READY discovery default and explicit dashboard history preserve every state"
       ),
     );
   }
-  expect((await page(f)).items.map((row) => row.state)).toEqual(["READY"]);
-  expect((await f.browser.list({ limit: 100 })).items.map((row) => row.state)).toEqual(["READY"]);
-  expect((await f.sdk.sandboxes.list()).items.map((row) => row.state)).toEqual(["READY"]);
+  const active = SANDBOX_STATES.filter((state) => state !== "DELETED").sort();
+  expect((await page(f)).items.map((row) => row.state).sort()).toEqual(active);
+  expect((await f.browser.list({ limit: 100 })).items.map((row) => row.state).sort()).toEqual(
+    active,
+  );
+  expect((await f.sdk.sandboxes.list()).items.map((row) => row.state).sort()).toEqual(active);
+  expect((await page(f, { states: "DELETED" })).items.map((row) => row.state)).toEqual(["DELETED"]);
   expect(
     (await f.browser.list({ limit: 100, status: "deleted", states: ["READY"] })).items,
   ).toEqual([]);
@@ -352,7 +363,7 @@ it("context cursors reject different owner, metadata, states, template, time and
   expect(cursor.length).toBeGreaterThan(128);
   const changes: Record<string, string>[] = [
     { metadata: '{"team":"other","tier":"gold"}' },
-    { states: "STOPPED" },
+    { states: "READY" },
     { templateId: f.template.id },
     { startedAfter: T.toISOString() },
     { order: "asc" },
@@ -372,12 +383,13 @@ it("context cursors reject different owner, metadata, states, template, time and
     f.sdk.sandboxes.list({ cursor, metadata: { team: "other", tier: "gold" } }),
   ).rejects.toMatchObject({ kind: "invalid_request" });
   // Equivalent normalized maps/defaults and a different page size resume correctly.
+  const sameStates = [...SANDBOX_STATES.filter((state) => state !== "DELETED"), "READY"];
   expect(
     (
       await page(f, {
         cursor,
         metadata: '{"team":"infra","tier":"gold"}',
-        states: "READY,READY",
+        states: sameStates.join(","),
         order: "desc",
         limit: "2",
       })
@@ -568,6 +580,49 @@ it("all create entry points reject scalar metadata before any allocation, and ac
       (row) => row.id,
     ),
   ).toEqual([created.id]);
+});
+
+it("lists a newly submitted create and reflects its reservation without another daemon report", async () => {
+  const f = await fixture();
+  const reportedAt = new Date(Date.now() - 7 * 60_000);
+  await db.inspect.sandboxHost.update({
+    where: { id: f.host.id },
+    data: { admissionReportedAt: reportedAt },
+  });
+  const before = (await f.sdk.hosts.get(f.host.id)).capacity;
+  expect(before).toMatchObject({ current: true, reportedAt: reportedAt.toISOString() });
+  const response = await app.request("/v1/sandboxes", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${f.key.secret}`,
+      "Content-Type": "application/json",
+      "Idempotency-Key": randomUUID(),
+    },
+    body: JSON.stringify({
+      sandboxHostId: f.host.id,
+      template: "revision/" + f.template.id,
+      cpuCount: 2,
+      memoryMiB: 1024,
+    }),
+  });
+  expect(response.status).toBe(202);
+  const { operationId } = mutationReceiptSchema.parse(await response.json());
+  const operation = await f.sdk.operations.get(operationId);
+  expect(operation.state).toBe("QUEUED");
+  expect(operation.sandboxId).toEqual(expect.any(String));
+  const pending = { id: operation.sandboxId, state: "REQUESTED" };
+  expect((await page(f)).items).toMatchObject([pending]);
+  expect((await f.sdk.sandboxes.list()).items).toMatchObject([pending]);
+  expect((await page(f, { states: "READY" })).items).toEqual([]);
+  const memoryCharge = vmLiveMemoryChargeMiB(1024);
+  expect((await f.sdk.hosts.get(f.host.id)).capacity).toMatchObject({
+    current: true,
+    reportedAt: reportedAt.toISOString(),
+    vcpuReserved: before.vcpuReserved + 2,
+    vcpuAvailable: before.vcpuAvailable! - 2,
+    memoryReservedMiB: before.memoryReservedMiB + memoryCharge,
+    memoryAvailableMiB: before.memoryAvailableMiB! - memoryCharge,
+  });
 });
 
 it("raw native create refuses duplicate decoded metadata keys and containers before persistence", async () => {

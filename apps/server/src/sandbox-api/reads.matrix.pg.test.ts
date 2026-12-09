@@ -197,6 +197,10 @@ it("ALL_OWNED own-only gates every sandbox action and operation read by its CREA
 });
 it("the same creator filter holds through actual Hono handlers and MCP services", async () => {
   const f = await fixture();
+  // Discovery keeps each credential's starting sandbox visible.
+  for (const { sandbox } of f.sandboxes.slice(0, 2)) {
+    await db.inspect.sandbox.update({ where: { id: sandbox.id }, data: { state: "REQUESTED" } });
+  }
   const app = new Hono().route("/v1", createSandboxApi());
   const headers = {
     authorization: `Bearer ${f.api.secret}`,
@@ -211,7 +215,9 @@ it("the same creator filter holds through actual Hono handlers and MCP services"
   ).toEqual([f.sandboxes[0]!.sandbox.id]);
   const mcpList = await callMcpTool(f.m, "sandbox_list", {});
   expect(mcpList).toMatchObject({
-    structuredContent: { result: { items: [{ id: f.sandboxes[1]!.sandbox.id }] } },
+    structuredContent: {
+      result: { items: [{ id: f.sandboxes[1]!.sandbox.id, state: "REQUESTED" }] },
+    },
   });
   for (const [method, path, body] of [
     ["GET", `/sandboxes/${sibling}`, undefined],

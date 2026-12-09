@@ -2838,6 +2838,10 @@ fn sandbox_create_resolves_names_once_before_idempotent_retries_and_preserves_se
             ],
         );
         assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            json!({"id":"sbx-1","sandboxId":"sbx-1","operationId":"op-1","state":"QUEUED"})
+        );
         let mutations = mutations.lock().unwrap();
         assert_eq!(mutations.len(), 2);
         assert_eq!(mutations[0].body, mutations[1].body);
@@ -2862,6 +2866,69 @@ fn sandbox_create_resolves_names_once_before_idempotent_retries_and_preserves_se
             .count();
         assert_eq!(template_reads, usize::from(selector == "Ubuntu"));
     }
+}
+
+#[test]
+fn sandbox_create_wait_json_returns_the_ready_record_with_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sandbox = json!({"id":"sbx-1","name":"quiet-otter","state":"READY","generation":1});
+    let expected = sandbox.clone();
+    let server = Server::new(move |_, request| {
+        if request.is("GET", "/v1/hosts") {
+            return reply(200, json!({"items":[host_row()],"nextCursor":null}));
+        }
+        if request.is("POST", "/v1/sandboxes") {
+            return reply(
+                202,
+                json!({"operationId":"op-1","state":"QUEUED","location":"/v1/operations/op-1"}),
+            );
+        }
+        if request.is("GET", "/v1/operations/op-1") {
+            return reply(
+                200,
+                json!({"id":"op-1","sandboxId":"sbx-1","state":"SUCCEEDED","outcome":"succeeded"}),
+            );
+        }
+        assert!(request.is("GET", "/v1/sandboxes/sbx-1"), "{request:?}");
+        reply(200, sandbox.clone())
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('C'));
+    let out = wssp(
+        tmp.path(),
+        &[
+            "sandbox",
+            "create",
+            "--template",
+            "revision/rev-1",
+            "--host",
+            "builder",
+            "--wait",
+            "--json",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn sandbox_list_default_leaves_state_selection_to_the_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let page = json!({"items":[{"id":"sbx-1","state":"REQUESTED"}],"nextCursor":null});
+    let expected = page.clone();
+    let server = Server::new(move |_, request| {
+        assert_eq!(request.target, "/v1/sandboxes");
+        reply(200, page.clone())
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('C'));
+    let out = wssp(tmp.path(), &["sandbox", "list", "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        expected
+    );
 }
 
 #[test]

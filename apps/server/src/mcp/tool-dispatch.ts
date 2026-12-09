@@ -182,11 +182,8 @@ export async function dispatchMcpTool(
 ): Promise<unknown> {
   if (signal?.aborted) throw new ORPCError("BAD_REQUEST");
   switch (name) {
-    case "sandbox_list": {
-      const i = parse(name, raw);
-      // Unlike /v1 (READY only), an agent that just created a sandbox must see it.
-      return sdkListSandboxes(p, i.states || i.status ? i : { ...i, status: "active" });
-    }
+    case "sandbox_list":
+      return sdkListSandboxes(p, parse(name, raw));
     case "sandbox_get":
       return sdkGetSandbox(p, parse(name, raw).id);
     case "sandbox_wait_ready": {

@@ -39,7 +39,10 @@ pub enum SandboxCommand {
     Create(CreateArgs),
     /// Capture a sandbox into an existing or new private template.
     Capture(capture::Args),
-    /// List sandboxes (newest first, one bounded page).
+    /// List sandboxes (all non-deleted states by default, newest first).
+    #[command(
+        after_help = "Sandbox states: REQUESTED, SCHEDULED, PROVISIONING, READY, STOPPING, STOPPED, RECLAIMING, DELETED, UNREACHABLE, RECOVERED, HOST_LOST, ERROR, WAITING_FOR_CAPACITY, OFFLOADED.\nQUEUED is an operation state; a destroyed sandbox is DELETED."
+    )]
     List(ListArgs),
     /// Show one sandbox.
     Get(IdArgs),
@@ -125,14 +128,14 @@ pub struct CreateArgs {
     #[arg(long)]
     pub wait: bool,
 
-    /// Emit JSON instead of human-readable text.
+    /// Emit JSON with the sandbox id in both modes; --wait includes the full sandbox.
     #[arg(long)]
     pub json: bool,
 }
 
 #[derive(Debug, clap::Args)]
 pub struct ListArgs {
-    /// Only sandboxes in this state (repeatable; default READY), e.g. `--state STOPPED`.
+    /// Only sandboxes in this state (repeatable), e.g. `--state STOPPED` or `--state DELETED`.
     #[arg(long = "state", value_name = "S")]
     pub states: Vec<String>,
 
@@ -434,9 +437,9 @@ struct CreateBody<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Accepted<'a> {
+    id: &'a str,
     operation_id: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sandbox_id: Option<&'a str>,
+    sandbox_id: &'a str,
     state: &'a str,
 }
 
@@ -511,9 +514,14 @@ fn create(args: &CreateArgs) -> Result<()> {
     }
     let path = format!("/v1/operations/{}", segment(&receipt.operation_id)?);
     let operation: Value = client.get(&path, &[])?;
+    let sandbox_id = operation
+        .get("sandboxId")
+        .and_then(Value::as_str)
+        .context("the create operation carries no sandbox id")?;
     let accepted = Accepted {
+        id: sandbox_id,
         operation_id: &receipt.operation_id,
-        sandbox_id: operation.get("sandboxId").and_then(Value::as_str),
+        sandbox_id,
         state: str_field(&operation, "state"),
     };
     if args.json {
@@ -521,9 +529,7 @@ fn create(args: &CreateArgs) -> Result<()> {
     } else {
         output::line(format!(
             "sandbox {} accepted (operation {}, {})",
-            accepted.sandbox_id.unwrap_or("-"),
-            accepted.operation_id,
-            accepted.state
+            accepted.sandbox_id, accepted.operation_id, accepted.state
         ))
     }
 }

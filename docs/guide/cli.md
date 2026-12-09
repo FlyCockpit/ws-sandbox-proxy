@@ -175,7 +175,7 @@ time, after which every command exits 7.
 ```sh
 wssp sandbox create --template ubuntu --pool my-pool --name build-1 --timeout 2h --wait
 wssp sandbox create --template ubuntu:latest --host <host-id> --cpu 2 --memory 4096 --disk 20 --metadata team=ci
-wssp sandbox list                       # READY sandboxes, newest first, one page
+wssp sandbox list                       # non-deleted sandboxes, newest first, one page
 wssp sandbox list --state STOPPED --state READY --limit 50
 wssp sandbox list --cursor <next-cursor>
 wssp sandbox get <sandbox-id>
@@ -188,16 +188,26 @@ wssp sandbox destroy <sandbox-id> --wait
 `create` needs a template selector (id, slug or name, `slug:tag`, `template/<id>` or
 `revision/<id>`) and exactly one placement target: `--pool` or `--host`, each
 an id, slug or name (see [Names and ids](#names-and-ids)).
-Without `--wait` it prints the accepted operation and the new sandbox id;
-with `--wait` it follows the operation and then the sandbox until it is
-READY. `--timeout` is the lease (`30m`, `2h`, `1d`; `0` only where policy
+With `--json`, both modes put the sandbox identifier in `id`. Without
+`--wait`, the JSON also includes `sandboxId`, `operationId` and the operation's
+`state` (usually `QUEUED`). With `--wait`, the CLI follows the operation and
+returns the full sandbox record once its `state` is `READY`.
+`--timeout` is the lease (`30m`, `2h`, `1d`; `0` only where policy
 allows no lease). `start` re-arms the lease counted from when the start is
 accepted (a create counts from READY where the host supports it): without
 `--timeout` it reuses the sandbox's remembered lease (the latest one its
 create, a start or a renewal named) and keeps its expiry action; `start --timeout`
 sets a new lease, which later starts then reuse. A login with a live sandbox limit that is reached fails with
 `sandbox.key_limit_reached` (exit 9). Lists are bounded pages; a further page
-prints its `--cursor`.
+prints its `--cursor`. With no `--state`, discovery includes pending, stopped
+and failed sandboxes as well as running ones. Use `--state DELETED` to list
+retained records of destroyed sandboxes.
+
+Sandbox states are `REQUESTED`, `SCHEDULED`, `PROVISIONING`, `READY`,
+`STOPPING`, `STOPPED`, `RECLAIMING`, `DELETED`, `UNREACHABLE`, `RECOVERED`,
+`HOST_LOST`, `ERROR`, `WAITING_FOR_CAPACITY` and `OFFLOADED`. The value
+`QUEUED` belongs to the operation receipt. After a successful `destroy --wait`,
+`sandbox get` reads `DELETED`.
 
 Operation submissions (create, stop, start, destroy, exec, file changes) and
 upload reservations and commits are sent with one idempotency key and re-sent

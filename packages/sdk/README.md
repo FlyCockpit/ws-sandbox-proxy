@@ -512,7 +512,7 @@ try {
 // Liveness asks the host to probe the guest; it awaits that answer.
 console.log("alive:", await wssp.sandboxes.isAlive(sandboxId));
 
-// Discovery defaults to READY. Filters are exact-match AND in SQL before pagination.
+// Discovery defaults to non-deleted sandboxes. Filters run in SQL before pagination.
 const filters = {
   metadata: { purpose: "ci", team: "infra" },
   states: ["READY", "STOPPED"] as const,
@@ -1113,8 +1113,9 @@ Metadata is string → string only, with at most 32 entries, 64 UTF-16 units per
 1024 per value and 8192 UTF-8 bytes of JSON. Non-string values, NUL, malformed
 Unicode and prototype-related keys are refused.
 
-Sandbox discovery defaults to READY. Use `states` to request history; the dashboard
-explicitly requests its active/deleted/all history view. `metadata` matches every
+Sandbox discovery defaults to every visible non-deleted state, including
+sandboxes still starting. Use `states` to narrow the list or include `DELETED`.
+`metadata` matches every
 supplied pair exactly, together with `states`, logical `templateId` and/or exact `templateRevisionId` and strict
 `startedAfter`. `order` sorts `(createdAt, id)` ascending or descending (default).
 All filtering and SDK grant visibility happen in SQL before `limit + 1` is taken.

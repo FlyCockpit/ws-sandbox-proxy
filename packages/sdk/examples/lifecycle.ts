@@ -50,7 +50,7 @@ try {
 // Liveness asks the host to probe the guest; it awaits that answer.
 console.log("alive:", await wssp.sandboxes.isAlive(sandboxId));
 
-// Discovery defaults to READY. Filters are exact-match AND in SQL before pagination.
+// Discovery defaults to non-deleted sandboxes. Filters run in SQL before pagination.
 const filters = {
   metadata: { purpose: "ci", team: "infra" },
   states: ["READY", "STOPPED"] as const,

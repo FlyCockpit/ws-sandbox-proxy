@@ -2260,6 +2260,21 @@ whichever is enforceable first; a powered-off daemon cannot enforce deadlines.
 
 ## Capacity and storage qualification
 
+`wssp host get <host> --json` shows the placement budgets and the control
+plane's current reservations. `vcpuAvailable` and `memoryAvailableMiB` are
+the respective budgets minus reservations, floored at zero. A create with
+an assigned host reserves vCPU and memory when the request commits, even
+while the sandbox is `REQUESTED`. A sandbox waiting for placement in
+`WAITING_FOR_CAPACITY` has no host reservation yet.
+
+`capacity.reportedAt` is when the daemon supplied its static capacity budgets
+for the current connection. It can stay the same through many allocations
+and releases. `capacity.current` is true when the budget tuple belongs to the
+current connection, initial inventory was acknowledged, the host is connected
+with a fresh heartbeat, and the daemon is schedulable and outside update-only
+mode. Placement also checks drain status, egress guard, storage, and workload
+policy. Concurrent requests may claim the displayed headroom before yours.
+
 Before production, measure RAM headroom on the intended host under representative
 idle, boot and loaded guests. The current shared capacity policy charges 320 MiB overhead
 per live VM and reserves max(4096 MiB, 25% of host RAM) for the host. Full QEMU RSS

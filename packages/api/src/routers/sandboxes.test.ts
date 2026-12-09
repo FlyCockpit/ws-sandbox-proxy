@@ -546,7 +546,7 @@ describe("sandboxesRouter", () => {
     );
   });
 
-  it("requests history explicitly; discovery defaults to READY", async () => {
+  it("requests deleted history explicitly; discovery defaults to every non-deleted state", async () => {
     db.sandbox.findMany.mockResolvedValue([]);
     await client().list({ limit: 20, status: "active" });
     await client().list({ limit: 20, status: "deleted" });
@@ -558,7 +558,7 @@ describe("sandboxesRouter", () => {
     expect(whereClauses[0]).not.toContain('"DELETED"');
     expect(whereClauses[0]).toContain('"STOPPED"');
     expect(whereClauses[1]).toContain('"state":{"in":["DELETED"]}');
-    expect(whereClauses[2]).toContain('"state":{"in":["READY"]}');
+    expect(whereClauses[2]).toEqual(whereClauses[0]);
     expect(whereClauses[3]).toContain('"DELETED"');
   });
 

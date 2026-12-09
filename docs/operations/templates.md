@@ -735,7 +735,8 @@ sandbox into a new revision of its template (or another template you own).
   disk until it is really gone.
 - **Holds.** While a capture runs, the host is charged 1 vCPU, 1 GiB of guest
   memory plus overhead and the root size twice on the sandbox's pool; one
-  capture per host and per sandbox at a time (`sandbox.capture_busy`).
+  capture per host and per sandbox at a time. If `sandbox.capture_busy`
+  reports that a capture is still running or cleaning up, retry shortly.
 - **Dashboard.** Each revision shows its source (Manual, or Snapshot with
   its tag), its image-store state (Not stored, Uploading, Verifying, Stored,
   Corrupt) and size. **Image settings** (a Sheet on each template) sets

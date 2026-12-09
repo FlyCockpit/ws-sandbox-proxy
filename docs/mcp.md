@@ -292,9 +292,8 @@ keeps that list exactly the actions no tool reaches.
 create operation's `state` (usually `QUEUED`); the VM is not ready yet. Call
 `sandbox_wait_ready` with `id` = `sandboxId` (it waits up to 60 seconds; call it
 again while the sandbox is still starting) until the sandbox is `READY`, then
-`command_run`. Unlike `GET /v1/sandboxes`, which lists only `READY` sandboxes by
-default, `sandbox_list` without `states` or `status` lists every sandbox that is
-not deleted, including ones still starting.
+`command_run`. Both `GET /v1/sandboxes` and `sandbox_list` list every visible
+non-deleted sandbox by default, including ones still starting.
 
 `operation_get` (scope `operations:read`) follows any operation another tool
 returned, like `GET /v1/operations/{id}`: it waits up to `waitMs` (default and

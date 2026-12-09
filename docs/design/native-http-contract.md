@@ -279,7 +279,7 @@ generator (`pnpm -F @wssp/sandbox-contracts openapi:write` regenerates it).
 | `GET /v1/capabilities`           | any active key                      | `apiVersion`, enabled `features`, `limits`, the key's own `scopes`, `resourceMode`, `ownSandboxesOnly` |
 | `GET /v1/hosts`                  | `hosts:read`                        | `{items, nextCursor}` of hosts                                                                         |
 | `GET /v1/templates`              | `templates:read`                    | `{items, nextCursor}` of templates, retired ones included                                              |
-| `GET /v1/sandboxes`              | `sandboxes:read`                    | `{items, nextCursor}` of READY sandboxes by default; explicit `states` includes history                |
+| `GET /v1/sandboxes`              | `sandboxes:read`                    | `{items, nextCursor}` of non-deleted sandboxes by default; explicit `states` can include `DELETED`     |
 | `GET /v1/sandboxes/{id}`         | `sandboxes:read`                    | one sandbox; 404 `sandbox.not_found`                                                                   |
 | `GET /v1/operations/{id}`        | `operations:read`                   | operation status metadata; 404 `sandbox.operation_not_found`                                           |
 | `GET /v1/operations/{id}/output` | `operations:read` + `commands:read` | incremental command output page; see [Command output](#command-output)                                 |
@@ -547,7 +547,7 @@ serialized UTF-8 JSON in total. Values are strings only, without coercion. NUL, 
 native service checks it before persistence. There is currently no metadata
 update entry point. Any future update must use this shared schema.
 
-Sandbox discovery defaults to READY. `metadata` is one bounded JSON query object of
+Sandbox discovery defaults to every visible state except DELETED. `metadata` is one bounded JSON query object of
 string pairs (exact-match AND); reject duplicate parameters, duplicate decoded map
 keys, malformed JSON and non-string values. `states` is one comma-separated list;
 `templateRevisionId`, strict `startedAfter` and `order=asc|desc` apply on the current schema.
@@ -2525,6 +2525,10 @@ SHA-256 digests. Identical retransmission is idempotent; changed bytes at an
 accepted offset, gaps and unaligned offsets fail. Successful new chunks and
 reads refresh idle expiry but never extend absolute expiry. Sealing freezes
 server content; it does not claim that a guest file was replaced.
+
+The relay sends sealed uploads to the host in frames up to 1 MiB, with one
+frame in flight per upload. Each spool read and send is fenced, and the exact
+host ACK is required before the next read.
 
 PostgreSQL holds metadata and digests only. The private persistent spool holds
 payloads in UUID-derived files (0700 directory, 0600 regular files, no symlinks

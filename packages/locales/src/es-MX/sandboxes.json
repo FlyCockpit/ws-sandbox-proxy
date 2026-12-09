@@ -27,7 +27,7 @@
     "close": "Cerrar",
     "background": "Continuar en segundo plano",
     "problem": {
-      "busy": "Ya hay una captura de este sandbox o en este host en ejecución.",
+      "busy": "Una captura anterior de este sandbox o host sigue en curso o se está limpiando. Inténtalo de nuevo en un momento.",
       "logins": "Se está instalando, guardando o recuperando un inicio de sesión en este sandbox. Vuelve a intentarlo cuando termine.",
       "unsupported": "Este sandbox no puede capturarse (su host, almacenamiento o estado no lo soportan).",
       "policy": "La ubicación de imagen de la plantilla no permite una captura en este host.",

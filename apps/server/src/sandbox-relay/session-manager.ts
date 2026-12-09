@@ -2098,13 +2098,11 @@ export class SandboxRelaySessionManager {
   ): Promise<void> {
     for (let offset = 0, sequence = 0; offset < source.size || sequence === 0; sequence++) {
       if (!(await authorize()) || !current()) return;
-      const bytes = await this.readUploadChunk(
-        source,
-        offset,
-        Math.min(64 * 1024, source.size - offset),
-      );
-      if (bytes.length !== Math.min(64 * 1024, source.size - offset))
-        throw new Error("Short file source");
+      // One durable spool chunk fits in a relay frame. Using the negotiated
+      // ceiling amortizes the fenced read and round-trip ACK across more bytes.
+      const length = Math.min(SANDBOX_BINARY_CHUNK_MAX_BYTES, source.size - offset);
+      const bytes = await this.readUploadChunk(source, offset, length);
+      if (bytes.length !== length) throw new Error("Short file source");
       if (!(await authorize()) || !current()) return;
       const ended = offset + bytes.length === source.size;
       if (this.fileAcks.has(key) || this.fileAcks.size >= 16)

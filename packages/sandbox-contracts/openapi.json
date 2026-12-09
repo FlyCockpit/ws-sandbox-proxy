@@ -277,7 +277,7 @@
     },
     "sandbox.capture_busy": {
       "status": 409,
-      "message": "A capture is already running for this sandbox or host."
+      "message": "A previous capture for this sandbox or host is still running or cleaning up. Retry shortly."
     },
     "sandbox.disk_evicting": {
       "status": 409,
@@ -21120,7 +21120,7 @@
     "/v1/sandboxes": {
       "get": {
         "operationId": "listSandboxes",
-        "summary": "List visible READY sandboxes by default; exact string metadata AND, states, template and startedAfter filters run before pagination.",
+        "summary": "List all visible non-deleted sandboxes by default; exact string metadata AND, states, template and startedAfter filters run before pagination.",
         "x-wssp-scopes": [
           "sandboxes:read"
         ],
@@ -21215,7 +21215,7 @@
         ],
         "responses": {
           "200": {
-            "description": "List visible READY sandboxes by default; exact string metadata AND, states, template and startedAfter filters run before pagination.",
+            "description": "List all visible non-deleted sandboxes by default; exact string metadata AND, states, template and startedAfter filters run before pagination.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",

@@ -554,10 +554,10 @@ it("routes template tools through the native services and receipt", async () => 
   );
 });
 
-it("sandbox_list lists every live state by default (an agent sees its starting sandbox)", async () => {
+it("sandbox_list forwards list filters and uses the shared default", async () => {
   vi.mocked(sdkListSandboxes).mockResolvedValue({ items: [], nextCursor: null });
   await dispatchMcpTool(p, "sandbox_list", {});
-  expect(sdkListSandboxes).toHaveBeenLastCalledWith(p, { limit: 20, status: "active" });
+  expect(sdkListSandboxes).toHaveBeenLastCalledWith(p, { limit: 20 });
   await dispatchMcpTool(p, "sandbox_list", { states: ["READY"] });
   expect(sdkListSandboxes).toHaveBeenLastCalledWith(p, { limit: 20, states: ["READY"] });
   await dispatchMcpTool(p, "sandbox_list", { status: "all" });

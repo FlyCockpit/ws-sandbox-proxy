@@ -222,7 +222,10 @@ describe("capture lifecycle against real PostgreSQL", () => {
     });
     expect(row).toMatchObject({ state: "PENDING", resourcesHeld: true, stoppedCapture: true });
     // A second capture of the same sandbox (or host) is busy.
-    await expect(capture(f)).rejects.toMatchObject({ data: { code: "sandbox.capture_busy" } });
+    await expect(capture(f)).rejects.toMatchObject({
+      data: { code: "sandbox.capture_busy" },
+      message: expect.stringContaining("still running or cleaning up. Retry shortly."),
+    });
     // Reconnect is refused while the stopped root is being copied (M2).
     expect(await finalizeCapture(first)).toEqual({ kind: "waiting" });
 

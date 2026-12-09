@@ -101,7 +101,7 @@ Create/connect SDK calls return a bound Sandbox only after READY and the exact
 accepted lease/config ACK; native HTTP still returns a recoverable 202 operation.
 SDK observation uses `waitTimeoutMs`; command submission uses `timeoutMs`. Command `env` tuples are rejected
 in favor of bounded `envs` string maps; metadata is string-only and sandbox
-lists default to READY with filter-bound cursors.
+lists default to every visible non-deleted state with filter-bound cursors.
 
 See [SDK resource grants](../guide/auth-planes.md#minting-sdk-resource-grants) for
 ALLOWLIST keys. Template revisions, pool grants and host

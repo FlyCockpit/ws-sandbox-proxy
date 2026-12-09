@@ -1340,7 +1340,7 @@ export const JSON_ROUTES = {
     method: "get",
     path: "/v1/sandboxes",
     summary:
-      "List visible READY sandboxes by default; exact string metadata AND, states, template and startedAfter filters run before pagination.",
+      "List all visible non-deleted sandboxes by default; exact string metadata AND, states, template and startedAfter filters run before pagination.",
     feature: "sandboxes.read",
     scopes: ["sandboxes:read"],
     params: null,

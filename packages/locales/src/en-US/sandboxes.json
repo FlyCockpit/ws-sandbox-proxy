@@ -679,7 +679,7 @@
     "close": "Close",
     "background": "Continue in the background",
     "problem": {
-      "busy": "A capture of this sandbox or on this host is already running.",
+      "busy": "A previous capture for this sandbox or host is still running or cleaning up. Retry shortly.",
       "logins": "A login is being installed, saved or recovered on this sandbox. Try again once it settles.",
       "unsupported": "This sandbox can't be captured (its host, storage or state doesn't support it).",
       "policy": "The template's image placement doesn't allow a capture on this host.",

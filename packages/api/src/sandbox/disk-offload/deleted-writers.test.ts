@@ -84,7 +84,7 @@ const READS: Record<string, number> = {
   "packages/api/src/sandbox/launch-branches.inventory.ts": 2,
   "packages/api/src/sandbox/outbox-retention.ts": 1,
   "packages/api/src/sandbox/relay-fence.ts": 2,
-  "packages/api/src/sandbox/sandbox-list.ts": 2,
+  "packages/api/src/sandbox/sandbox-list.ts": 1,
   "packages/api/src/sandbox/sandbox-names.ts": 1,
   "packages/api/src/sandbox/services/hosts.ts": 1,
   "packages/api/src/sandbox/services/sandboxes.ts": 2,
