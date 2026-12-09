@@ -447,7 +447,13 @@ impl IncusClient {
     pub fn verify_root_disk(&self, name: &str, root: &RootDisk) -> Result<(), RuntimeError> {
         root.validate()?;
         crate::validate_managed_instance_name(name)?;
-        self.observe_storage_pool(&root.pool)?;
+        // One bracket around every root read: the marker (with its project
+        // check) and the pool's health at BOTH ends. Nested observations
+        // only added two more marker samples inside the same bracket.
+        if self.read_storage_marker(&root.pool.name)? != root.pool {
+            return Err(self.storage_failure(&root.pool.name));
+        }
+        self.storage_resources(&root.pool.name)?;
         let metadata = self.query_raw(&with_query_params(
             &format!("/1.0/instances/{name}"),
             &[("project", &self.project)],
@@ -494,7 +500,10 @@ impl IncusClient {
         if volume_bytes != root.size_bytes() {
             return Err(root_mismatch());
         }
-        self.observe_storage_pool(&root.pool)?;
+        self.storage_resources(&root.pool.name)?;
+        if self.read_storage_marker(&root.pool.name)? != root.pool {
+            return Err(self.storage_failure(&root.pool.name));
+        }
         Ok(())
     }
 }

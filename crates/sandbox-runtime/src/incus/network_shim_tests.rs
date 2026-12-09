@@ -4717,10 +4717,9 @@ fn a_transport_error_during_verification_never_convicts_a_healthy_sandbox() {
     runtime
         .probe_sandbox(&probe_req())
         .expect("the healthy sandbox probes Ready once the transport heals");
-    // Inner-readback leg: the snapshot's OUTER ACL read succeeds and the
-    // INNER readback inside the plan verification fails — an inconclusive
-    // observation at that depth is equally non-convicting.
-    fs::write(statedir.join("fail-acl-read-after"), "1").unwrap();
+    // The snapshot now reuses its sole ACL read for plan verification.
+    // Inject the same readback transport failure at that remaining read.
+    fs::write(statedir.join("fail-acl-read-after"), "0").unwrap();
     let err = runtime
         .probe_sandbox(&probe_req())
         .expect_err("an inner-readback transport failure is inconclusive");
@@ -6765,5 +6764,119 @@ fn a_restored_instance_breach_is_halted_when_teardown_bookkeeping_fails() {
             .iter()
             .any(|line| line.starts_with("stop ") && line.contains("wssp-sbx-sbx-1")),
         "the restored VM's breach is halted"
+    );
+}
+
+#[test]
+fn dedup_gateway_scan_uses_list_config_and_only_queries_incomplete_rows() {
+    use serde_json::json;
+    let (client, log) = client_for_with_log("running");
+    let dir = log.parent().unwrap();
+    fs::create_dir_all(dir.join("networks")).unwrap();
+    let preferred = super::network::allocate_gateway("sbx-1", &[]).unwrap();
+    let second =
+        super::network::allocate_gateway("sbx-1", &[(u32::from(preferred) & 0xffffff00, 24)])
+            .unwrap();
+    let expected = super::network::allocate_gateway(
+        "sbx-1",
+        &[
+            (u32::from(preferred) & 0xffffff00, 24),
+            (u32::from(second) & 0xffffff00, 24),
+        ],
+    )
+    .unwrap();
+    let complete = json!([
+        {"name":"other-a", "config":{"ipv4.address":format!("{preferred}/24")}},
+        {"name":"other-b", "config":{"ipv4.address":format!("{second}/24")}},
+        {"name":"other-unparseable", "config":{"ipv4.address":"not-an-ip"}},
+        {"name":"other-empty", "config":{}}
+    ]);
+    fs::write(dir.join("network-list.json"), complete.to_string()).unwrap();
+    fs::write(&log, "").unwrap();
+    assert_eq!(client.gateway_for("sbx-1").unwrap(), expected);
+    let lines = log_lines(&log);
+    assert_eq!(lines.len(), 2, "target lookup + one list: {lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("network list --format json"))
+    );
+    // A partial older list still gets exactly its missing config queried.
+    fs::write(
+        dir.join("networks/other-b.conf"),
+        format!("ipv4.address={second}/24\n"),
+    )
+    .unwrap();
+    let mut partial = complete;
+    partial[1].as_object_mut().unwrap().remove("config");
+    fs::write(dir.join("network-list.json"), partial.to_string()).unwrap();
+    fs::write(&log, "").unwrap();
+    assert_eq!(client.gateway_for("sbx-1").unwrap(), expected);
+    let lines = log_lines(&log);
+    assert_eq!(lines.len(), 3, "only partial row queried: {lines:?}");
+    assert!(lines.iter().any(|l| l.contains("/1.0/networks/other-b?")));
+    // The target lookup remains authoritative for owned retries, foreign
+    // objects, and invalid/missing owned addresses; list data cannot override it.
+    let (network, _) = sandbox_network_names("sbx-1");
+    for (tag, address, expected_code) in [
+        (
+            "foreign",
+            "10.1.1.1/24",
+            Some(SandboxErrorCode::IdempotencyConflict),
+        ),
+        ("sbx-1", "not-an-ip", Some(SandboxErrorCode::Internal)),
+        ("sbx-1", "", Some(SandboxErrorCode::Internal)),
+        ("sbx-1", "10.1.1.1/24", None),
+    ] {
+        fs::write(
+            dir.join("networks").join(format!("{network}.conf")),
+            format!(
+                "user.wssp.project=default\nuser.wssp.sandbox_id={tag}\nipv4.address={address}\n"
+            ),
+        )
+        .unwrap();
+        let result = client.gateway_for("sbx-1");
+        match expected_code {
+            Some(code) => assert_eq!(result.unwrap_err().code, code, "{tag} {address}"),
+            None => assert_eq!(
+                result.unwrap(),
+                "10.1.1.1".parse::<std::net::Ipv4Addr>().unwrap()
+            ),
+        }
+    }
+}
+
+#[test]
+fn dedup_enforcement_snapshot_reads_network_acl_and_devices_once() {
+    let (client, log) = client_for_with_log("running");
+    client.apply_sandbox_network(&test_plan("sbx-1")).unwrap();
+    fs::write(&log, "").unwrap();
+    client.verify_provisioned_enforcement("sbx-1").unwrap();
+    let lines = log_lines(&log);
+    assert_eq!(
+        lines.len(),
+        3,
+        "one coherent network/ACL/device snapshot: {lines:?}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("/1.0/networks/"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("/1.0/network-acls/"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("/1.0/instances/"))
+            .count(),
+        1
     );
 }

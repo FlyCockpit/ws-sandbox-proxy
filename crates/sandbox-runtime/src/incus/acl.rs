@@ -19,6 +19,12 @@ use super::network::{
 };
 use crate::error::RuntimeError;
 
+/// Raw evidence retained within a single seqlock-bracketed snapshot.
+struct EnforcementReadback {
+    network: serde_json::Map<String, serde_json::Value>,
+    acl: serde_json::Value,
+}
+
 /// C37 R4: the typed three-way verdict of a bound-enforcement observation.
 /// ONLY `ConfirmedDrift` — a coherent comparison failure against the
 /// persisted plan (missing or foreign enforcement objects, absent plan,
@@ -699,6 +705,14 @@ impl IncusClient {
         Ok(server_egress_support(&metadata))
     }
 
+    fn read_acl_metadata(&self, name: &str) -> Result<Option<serde_json::Value>, RuntimeError> {
+        match self.query_raw(&acl_url(name, &self.project)) {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(err) if err.code == SandboxErrorCode::SandboxNotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     /// ACL config map only (no rule bodies). Teardown must work even when
     /// the rules are unparseable — a corrupt owned ACL is exactly what
     /// rollback deletes.
@@ -706,14 +720,12 @@ impl IncusClient {
         &self,
         name: &str,
     ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, RuntimeError> {
-        match self.query_raw(&acl_url(name, &self.project)) {
-            Ok(metadata) => Ok(metadata
+        Ok(self.read_acl_metadata(name)?.and_then(|metadata| {
+            metadata
                 .get("config")
                 .and_then(serde_json::Value::as_object)
-                .cloned()),
-            Err(err) if err.code == SandboxErrorCode::SandboxNotFound => Ok(None),
-            Err(err) => Err(err),
-        }
+                .cloned()
+        }))
     }
 
     /// Ownership tag only.
@@ -746,6 +758,10 @@ impl IncusClient {
             Err(err) if err.code == SandboxErrorCode::SandboxNotFound => return Ok(None),
             Err(err) => return Err(err),
         };
+        Self::parse_sandbox_acl(&metadata).map(Some)
+    }
+
+    fn parse_sandbox_acl(metadata: &serde_json::Value) -> Result<ObservedAcl, RuntimeError> {
         let parse_rules = |key: &str| -> Result<Vec<ObservedRule>, RuntimeError> {
             metadata
                 .get(key)
@@ -753,7 +769,7 @@ impl IncusClient {
                 .map(|rules| rules.iter().map(ObservedRule::from_json).collect())
                 .unwrap_or_else(|| Ok(Vec::new()))
         };
-        Ok(Some(ObservedAcl {
+        Ok(ObservedAcl {
             sandbox_tag: metadata
                 .get("config")
                 .and_then(|c| c.get(NETWORK_SANDBOX_TAG))
@@ -766,7 +782,7 @@ impl IncusClient {
                 .map(str::to_owned),
             ingress: parse_rules("ingress")?,
             egress: parse_rules("egress")?,
-        }))
+        })
     }
 
     pub(crate) fn read_network_config(
@@ -1280,7 +1296,7 @@ impl IncusClient {
         // closed, C36 r21 F4): its own exit is rollback, then a retry whose
         // reborn ACL converts them to standing fence obligations. Adoption
         // of an existing VM passes `false` (see `apply_allocated_sandbox_network`).
-        match self.verify_sandbox_network_recovered(plan, None, pending_blocks)? {
+        match self.verify_sandbox_network_recovered(plan, None, pending_blocks, None)? {
             Some(owed) => Err(owed),
             None => Ok(()),
         }
@@ -1304,6 +1320,7 @@ impl IncusClient {
         plan: &SandboxNetworkPlan,
         recovery_failed: Option<&RuntimeError>,
         pending_blocks: bool,
+        readback: Option<&EnforcementReadback>,
     ) -> Result<Option<RuntimeError>, RuntimeError> {
         // C58 NEW-1 (supersedes the C37 R4 marker-is-drift rule): a durable
         // marker recording an UNCOMMITTED refresh, uncommitted revocations
@@ -1342,9 +1359,12 @@ impl IncusClient {
                 )
             })?,
         };
-        let acl = self
-            .read_sandbox_acl(&plan.acl_name)?
-            .ok_or_else(unsupported_egress)?;
+        let acl = match readback {
+            Some(readback) => Self::parse_sandbox_acl(&readback.acl)?,
+            None => self
+                .read_sandbox_acl(&plan.acl_name)?
+                .ok_or_else(unsupported_egress)?,
+        };
         let drift = || {
             RuntimeError::new(
                 // C37 R4: comparison failures are drift-coded (see
@@ -1403,9 +1423,12 @@ impl IncusClient {
                 return Err(drift());
             }
         }
-        let config = self
-            .read_network_config(&plan.network_name)?
-            .ok_or_else(unsupported_egress)?;
+        let config = match readback {
+            Some(readback) => readback.network.clone(),
+            None => self
+                .read_network_config(&plan.network_name)?
+                .ok_or_else(unsupported_egress)?,
+        };
         self.verify_network_config(&config, plan, owed.as_ref())?;
         match owed {
             // Everything that differs is explained, but the persisted plan
@@ -3047,8 +3070,17 @@ impl IncusClient {
             Some(routes) => routes.clone(),
             None => host_route_networks()?,
         };
-        for name in self.list_network_names()? {
-            if let Some(config) = self.read_network_config(&name)?
+        for row in self.list_networks()? {
+            let Some(name) = row.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            // CLI list is project-scoped like network_url; complete config
+            // has the same fields. Older/partial list rows still get a query.
+            let config = match row.get("config").and_then(serde_json::Value::as_object) {
+                Some(config) => Some(config.clone()),
+                None => self.read_network_config(name)?,
+            };
+            if let Some(config) = config
                 && let Some((base, prefix)) = config
                     .get("ipv4.address")
                     .and_then(serde_json::Value::as_str)
@@ -3060,19 +3092,24 @@ impl IncusClient {
         allocate_gateway(sandbox_id, &taken)
     }
 
-    /// `incus network list --format json` names (managed and unmanaged).
-    fn list_network_names(&self) -> Result<Vec<String>, RuntimeError> {
+    /// The CLI and network_url both select this client's project.
+    fn list_networks(&self) -> Result<Vec<serde_json::Value>, RuntimeError> {
         let out = self.run(&["network", "list", "--format", "json"], false)?;
         if out.exit_code != 0 {
             return Err(host_cli_error("network list", &out));
         }
-        let rows: Vec<serde_json::Value> = serde_json::from_str(&out.stdout).map_err(|err| {
+        serde_json::from_str(&out.stdout).map_err(|err| {
             RuntimeError::new(
                 SandboxErrorCode::Internal,
                 format!("failed to parse incus network list JSON: {err}"),
             )
-        })?;
-        Ok(rows
+        })
+    }
+
+    /// Names (managed and unmanaged), also used by the inventory scan.
+    fn list_network_names(&self) -> Result<Vec<String>, RuntimeError> {
+        Ok(self
+            .list_networks()?
             .iter()
             .filter_map(|row| {
                 row.get("name")
@@ -3311,13 +3348,17 @@ impl IncusClient {
     ) -> Result<(), RuntimeError> {
         let (network_name, acl_name) = sandbox_network_names(sandbox_id);
         let network = self.read_network_config(&network_name)?;
-        let acl = self.read_acl_config(&acl_name)?;
+        let acl = self.read_acl_metadata(&acl_name)?;
         let (Some(network), Some(acl)) = (network, acl) else {
             return Err(unenforced());
         };
-        if !self.manages(&network) || !self.manages(&acl) {
+        let Some(acl_config) = acl.get("config").and_then(serde_json::Value::as_object) else {
+            return Err(unenforced());
+        };
+        if !self.manages(&network) || !self.manages(acl_config) {
             return Err(unenforced());
         }
+        let readback = EnforcementReadback { network, acl };
         // The SAME readback apply performed: ownership tags, the bridge's
         // ACL attachment + deny defaults, and the ACL's rules and states
         // must equal the persisted plan — presence alone proves nothing (a
@@ -3338,7 +3379,7 @@ impl IncusClient {
         // BEFORE these reads); a failed recovery switches the readback to
         // owed mode (C58 SEED-1).
         let owed = self
-            .verify_sandbox_network_recovered(&plan, recovery_failed, false)
+            .verify_sandbox_network_recovered(&plan, recovery_failed, false, Some(&readback))
             .map_err(|err| {
                 if err.code == SandboxErrorCode::IdempotencyConflict {
                     unenforced()

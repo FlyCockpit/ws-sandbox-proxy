@@ -912,6 +912,43 @@ pub(crate) struct DnsCommitHold {
     pub(crate) duration: Duration,
 }
 
+/// Shared pure predicate for both initial binding and metadata readbacks.
+fn validate_instance_binding(
+    metadata: &serde_json::Value,
+    name: &str,
+    sandbox_id: &str,
+    identity: &BindingIdentity,
+    create_key: Option<&str>,
+) -> Result<(), RuntimeError> {
+    let fingerprint = identity.template_fingerprint.as_str();
+    let config = metadata.get("config");
+    let get = |key| config.and_then(|v| v.get(key)).and_then(|v| v.as_str());
+    let (id_tag, key_tag, template_tag) = IncusClient::metadata_keys();
+    let template = get(template_tag).unwrap_or_default();
+    let actual =
+        get("volatile.base_image").and_then(|raw| crate::image::fingerprint_from_incus(raw).ok());
+    if metadata.get("type").and_then(|v| v.as_str()) != Some("virtual-machine")
+        || crate::default_incus_instance_name(sandbox_id) != name
+        || get(id_tag) != Some(sandbox_id)
+        || !crate::is_incus_fingerprint(template)
+        || !base_bound(
+            actual.as_deref(),
+            template,
+            get(METADATA_RESTORE_BASE),
+            identity.restore_base.as_deref(),
+            false,
+        )
+        || fingerprint != template
+        || create_key.is_some_and(|expected| get(key_tag) != Some(expected))
+    {
+        return Err(RuntimeError::new(
+            SandboxErrorCode::IdempotencyConflict,
+            "instance sandbox, template or base image binding differs",
+        ));
+    }
+    Ok(())
+}
+
 /// Verified physical instance identity. Only `IncusClient::bind_instance` can
 /// construct this capability; a managed name alone cannot authorize an effect.
 /// It is a snapshot, not a lock. Effects recheck the binding before guest IO.
@@ -1870,43 +1907,30 @@ impl IncusClient {
         identity: &BindingIdentity,
         create_key: Option<&str>,
     ) -> Result<BoundInstance, RuntimeError> {
-        let fingerprint = identity.template_fingerprint.as_str();
+        self.query_binding_as(name, sandbox_id, identity, create_key)
+            .map(|(bound, _)| bound)
+    }
+
+    fn query_binding_as(
+        &self,
+        name: &str,
+        sandbox_id: &str,
+        identity: &BindingIdentity,
+        create_key: Option<&str>,
+    ) -> Result<(BoundInstance, serde_json::Value), RuntimeError> {
         validate_managed_instance_name(name)?;
         let metadata = self.query_raw(&instance_query_url(name, &self.project)?)?;
-        let config = metadata.get("config");
-        let get = |key| config.and_then(|v| v.get(key)).and_then(|v| v.as_str());
-        let (id_tag, key_tag, template_tag) = Self::metadata_keys();
-        let template = get(template_tag).unwrap_or_default();
-        let actual = get("volatile.base_image")
-            .and_then(|raw| crate::image::fingerprint_from_incus(raw).ok());
-        if metadata.get("type").and_then(|v| v.as_str()) != Some("virtual-machine")
-            || crate::default_incus_instance_name(sandbox_id) != name
-            || get(id_tag) != Some(sandbox_id)
-            || !crate::is_incus_fingerprint(template)
-            || !base_bound(
-                actual.as_deref(),
-                template,
-                get(METADATA_RESTORE_BASE),
-                identity.restore_base.as_deref(),
-                false,
-            )
-            || fingerprint != template
-            || create_key.is_some_and(|expected| get(key_tag) != Some(expected))
-        {
-            return Err(RuntimeError::new(
-                SandboxErrorCode::IdempotencyConflict,
-                "instance sandbox, template or base image binding differs",
-            ));
-        }
-        Ok(BoundInstance {
+        validate_instance_binding(&metadata, name, sandbox_id, identity, create_key)?;
+        let bound = BoundInstance {
             name: name.into(),
             sandbox_id: sandbox_id.into(),
-            fingerprint: fingerprint.into(),
+            fingerprint: identity.template_fingerprint.clone(),
             create_key: create_key.map(str::to_owned),
             binary: self.binary.clone(),
             project: self.project.clone(),
             observed: parse_instance_metadata(&metadata, name)?,
-        })
+        };
+        Ok((bound, metadata))
     }
 
     /// C37 R3: ownership-fenced binding for AUTONOMOUS cleanup (the
@@ -1981,16 +2005,24 @@ impl IncusClient {
         &self,
         bound: &BoundInstance,
     ) -> Result<BoundInstance, RuntimeError> {
+        self.refresh_binding_metadata(bound).map(|(bound, _)| bound)
+    }
+
+    fn refresh_binding_metadata(
+        &self,
+        bound: &BoundInstance,
+    ) -> Result<(BoundInstance, serde_json::Value), RuntimeError> {
         if bound.binary != self.binary || bound.project != self.project {
             return Err(RuntimeError::new(
                 SandboxErrorCode::IdempotencyConflict,
                 "instance client binding differs",
             ));
         }
-        self.bind_instance(
+        let identity = self.binding_identity(&bound.sandbox_id, &bound.fingerprint);
+        self.query_binding_as(
             bound.name(),
             &bound.sandbox_id,
-            &bound.fingerprint,
+            &identity,
             bound.create_key.as_deref(),
         )
     }
@@ -2365,8 +2397,20 @@ impl IncusClient {
                     Some(expected(METADATA_CREATE_IDEMPOTENCY)),
                 )?;
                 settling.verify_expected_root(name)?;
-                for (key, value) in config {
-                    effect_completion::config(&settling, &bound, key, value)?;
+                // One refresh applies the same binding predicate as every
+                // config_get, then each init key's LOCAL value is compared the
+                // way config_get reads it (trimmed, empty = unset).
+                let (_, metadata) = settling.refresh_binding_metadata(&bound)?;
+                if config.iter().any(|(key, value)| {
+                    metadata
+                        .get("config")
+                        .and_then(|c| c.get(key))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|observed| !observed.is_empty())
+                        != Some(*value)
+                }) {
+                    return Err(effect_completion::config_readback_differs());
                 }
                 // Install the COMPLETE audited NIC as a local device on the
                 // still-stopped VM: a local eth0 shadows the profile's device
@@ -3089,8 +3133,7 @@ impl IncusClient {
         bound: &BoundInstance,
         architecture: Option<&'a str>,
     ) -> Result<&'a str, RuntimeError> {
-        let name = bound.name();
-        self.refresh_binding(bound)?;
+        let (_, metadata) = self.refresh_binding_metadata(bound)?;
         self.guest.validate()?;
         let architecture = architecture
             .filter(|a| !a.is_empty() && a.len() <= 64)
@@ -3101,7 +3144,6 @@ impl IncusClient {
                 )
                 .with_readiness_reason(ReadinessFailureReason::Architecture)
             })?;
-        let metadata = self.query_raw(&instance_query_url(name, &self.project)?)?;
         if metadata.get("architecture").and_then(|v| v.as_str()) != Some(architecture) {
             return Err(RuntimeError::new(
                 SandboxErrorCode::GuestUnavailable,

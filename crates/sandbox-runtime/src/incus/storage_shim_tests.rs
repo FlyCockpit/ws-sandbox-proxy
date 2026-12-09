@@ -506,7 +506,7 @@ project = 'default'
 if args[:1] == ['--project']:
     project, args = args[1], args[2:]
 with (base/'incus.log').open('a') as log:
-    log.write(' '.join(args)+'\n')
+    log.write(' '.join(args).replace('\n', r'\n')+'\n')
 def text(name, default=''):
     p=base/name
     return p.read_text() if p.exists() else default
@@ -540,7 +540,9 @@ if args[:1] == ['query']:
         if f=='pool-missing': emit({},404)
         if f=='volumes-denied' and 'volumes' in tail: emit({},403)
         if tail=='': emit(obj('pool.json',{'driver':'dir','status':'Created','config':{}}))
-        if tail=='resources': emit(obj('resources.json',{'space':{'total':1000*(1<<30),'used':800*(1<<30)}}))
+        if tail=='resources':
+            if text('fail-resources')==pool: emit({},500)
+            emit(obj('resources.json',{'space':{'total':1000*(1<<30),'used':800*(1<<30)}}))
         if tail=='volumes/custom' and 'POST' in args:
             body=json.loads(args[args.index('-d')+1]); mode=text('create-mode')
             if mode=='denied': emit({},403)
@@ -564,6 +566,14 @@ if args[:1] == ['query']:
             usage=obj('usage.json',{'usage':{'used':3*(1<<30),'total':32*(1<<30)}})
             if text('root-fault')=='volume-size': usage['usage']['total']=64*(1<<30)
             if text('root-fault')=='state-size-missing': usage['usage'].pop('total',None)
+            if text('root-fault')=='swap-marker-after-state':
+                m=json.loads(marker(pool).read_text()); m['config']['user.wssp.storage-id']='b'*32
+                marker(pool).write_text(json.dumps(m))
+                (base/('file-'+pool)).write_text('wssp-storage-v1\n'+'b'*32+'\n')
+            if text('root-fault')=='pool-status-after-state':
+                (base/'pool.json').write_text(json.dumps({'driver':'dir','status':'Unavailable','config':{}}))
+            if text('root-fault')=='resources-fail-after-state':
+                (base/'fail-resources').write_text(pool)
             emit(usage)
         if tail.startswith('volumes/virtual-machine/'):
             size=text('disk-size','32GiB')
@@ -1095,5 +1105,204 @@ fn root_grow_cancellation_keeps_retryable_code() {
             )
             .expect_err("cancelled recovery must fail");
         assert_eq!(err.code, SandboxErrorCode::Cancelled, "{err}");
+    }
+}
+
+/// Spawn budget for a complete first create and a stopped -> start reconnect.
+/// Setup/stop work is excluded; pool enrollment is excluded.
+#[test]
+fn create_and_cold_reconnect_spawn_counts() {
+    fn counts(log: &Path, label: &str, bound: usize) {
+        let text = fs::read_to_string(log).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        let init = lines.iter().position(|l| l.starts_with("init "));
+        let start = lines.iter().position(|l| l.starts_with("start ")).unwrap();
+        let pre = init.unwrap_or(start);
+        let preparing = start - pre;
+        let readiness = lines.len() - start - 1;
+        eprintln!(
+            "SPAWN_COUNT {label}: total={} pre-init/start={pre} init-to-start={preparing} readiness={readiness} start=1",
+            lines.len()
+        );
+        assert!(lines.len() <= bound, "{label}: {} > {bound}", lines.len());
+    }
+    let (runtime, log) = fixture();
+    let root = root(&runtime, "pool-a");
+    let request = super::shim_tests::create_req();
+    fs::write(&log, "").unwrap();
+    runtime
+        .create_sandbox_on_storage(&request, &root)
+        .expect("create");
+    counts(&log, "create", 137);
+    runtime
+        .stop_sandbox(&crate::StopSandboxRequest {
+            template_fingerprint: request.template_digest.clone(),
+            sandbox_id: request.sandbox_id.clone(),
+            instance_name: request.instance_name.clone(),
+            operation_id: "stop".into(),
+            idempotency_key: "stop".into(),
+        })
+        .expect("stop");
+    fs::write(&log, "").unwrap();
+    runtime
+        .reconnect_sandbox_on_storage(&reconnect(&request), &root)
+        .expect("cold reconnect");
+    counts(&log, "cold-reconnect", 135);
+}
+
+#[test]
+fn dedup_storage_brackets_root_reads_with_health_and_project_checks_at_both_ends() {
+    fn assert_order(log: &Path, expected: &[&str]) {
+        let text = fs::read_to_string(log).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), expected.len(), "{text}");
+        for (line, fragment) in lines.iter().zip(expected) {
+            assert!(line.contains(fragment), "expected {fragment}: {text}");
+        }
+        assert_eq!(text.matches("/1.0/projects/").count(), 2, "{text}");
+    }
+    let (runtime, log) = fixture();
+    let root = root(&runtime, "pool-a");
+    let request = super::shim_tests::create_req();
+    runtime.create_sandbox_on_storage(&request, &root).unwrap();
+    let project = "/1.0/projects/default?project=default";
+    let marker = "/volumes/custom/wssp-pool-marker?";
+    let file = "storage volume file pull pool-a wssp-pool-marker/storage-id -";
+    let pool = "/1.0/storage-pools/pool-a?";
+    let resources = "/1.0/storage-pools/pool-a/resources?";
+    fs::write(&log, "").unwrap();
+    runtime.observe_storage_pool(&root.pool).unwrap();
+    // Main's observation is unchanged: both public marker reads check the
+    // project, with pool status/driver/resources between them.
+    assert_order(
+        &log,
+        &[
+            project, marker, file, marker, pool, resources, project, marker, file, marker,
+        ],
+    );
+    fs::write(&log, "").unwrap();
+    runtime
+        .client()
+        .verify_root_disk(&request.instance_name, &root)
+        .unwrap();
+    assert_order(
+        &log,
+        &[
+            project,
+            marker,
+            file,
+            marker,
+            pool,
+            resources,
+            "/1.0/instances/wssp-sbx-sbx-1?",
+            "/volumes/virtual-machine/wssp-sbx-sbx-1?",
+            "/volumes/virtual-machine/wssp-sbx-sbx-1/state?",
+            pool,
+            resources,
+            project,
+            marker,
+            file,
+            marker,
+        ],
+    );
+    fs::write(
+        log.parent().unwrap().join("root-fault"),
+        "swap-marker-after-state",
+    )
+    .unwrap();
+    let error = runtime
+        .client()
+        .verify_root_disk(&request.instance_name, &root)
+        .unwrap_err();
+    assert_eq!(error.code, sandbox_protocol::SandboxErrorCode::Internal);
+}
+
+#[test]
+fn dedup_storage_refuses_closing_health_failure_with_readable_unchanged_marker() {
+    for fault in ["pool-status-after-state", "resources-fail-after-state"] {
+        let (runtime, log) = fixture();
+        let root = root(&runtime, "pool-a");
+        let request = super::shim_tests::create_req();
+        runtime.create_sandbox_on_storage(&request, &root).unwrap();
+        fs::write(&log, "").unwrap();
+        fs::write(log.parent().unwrap().join("root-fault"), fault).unwrap();
+        let error = runtime
+            .client()
+            .verify_root_disk(&request.instance_name, &root)
+            .expect_err("closing pool health must remain mandatory");
+        let text = fs::read_to_string(&log).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert!(
+            lines[8].contains("/volumes/virtual-machine/wssp-sbx-sbx-1/state?"),
+            "{text}"
+        );
+        assert!(lines[9].contains("/1.0/storage-pools/pool-a?"), "{text}");
+        assert_eq!(
+            lines.len(),
+            if fault == "pool-status-after-state" {
+                10
+            } else {
+                11
+            },
+            "{text}"
+        );
+        assert_eq!(
+            runtime.client().read_storage_marker("pool-a").unwrap(),
+            root.pool,
+            "the health failure is independent of marker readability: {fault}"
+        );
+        // The unchanged public observer rejects this same unhealthy pool with
+        // main's existing code, failure evidence, message and storage reason.
+        let observation_error = runtime.observe_storage_pool(&root.pool).unwrap_err();
+        assert_eq!(error, observation_error, "{fault}");
+        assert_eq!(
+            error.code,
+            sandbox_protocol::SandboxErrorCode::Internal,
+            "{fault}"
+        );
+        assert_eq!(error.storage_reason(), None, "{fault}");
+        no_mutation(&log);
+    }
+}
+
+#[test]
+fn dedup_create_rechecks_pool_marker_after_init_before_start() {
+    use sandbox_protocol::{OperationState, SandboxErrorCode};
+    use std::sync::{Arc, Barrier};
+
+    for fault in ["missing-file", "different-file"] {
+        let (mut runtime, log) = fixture();
+        let root = root(&runtime, "pool-a");
+        let request = super::shim_tests::create_req();
+        let barrier = Arc::new(Barrier::new(2));
+        runtime.client_mut().create_barrier = Some(("before_start", barrier.clone()));
+        fs::write(&log, "").unwrap();
+        let worker = std::thread::spawn(move || runtime.create_sandbox_on_storage(&request, &root));
+        barrier.wait();
+        let before = fs::read_to_string(&log).unwrap();
+        assert!(before.contains("/volumes/virtual-machine/wssp-sbx-sbx-1/state"));
+        assert!(
+            before.contains("config device add"),
+            "post-init root check precedes NIC setup"
+        );
+        fs::write(log.parent().unwrap().join("fault-pool-a"), fault).unwrap();
+        barrier.wait();
+        let error = worker.join().unwrap().unwrap_err();
+        assert_eq!(error.code, SandboxErrorCode::Internal, "{fault}: {error:?}");
+        assert_eq!(
+            error.state(),
+            OperationState::UnknownOutcome,
+            "init was issued"
+        );
+        assert_eq!(
+            error.storage_reason(),
+            (fault == "missing-file")
+                .then_some(sandbox_protocol::capacity_v11::StorageReason::Missing),
+            "{fault}: {error:?}"
+        );
+        assert!(
+            !log_invoked(&log, "start"),
+            "{fault}: start must remain unissued"
+        );
     }
 }

@@ -927,15 +927,22 @@ case "$cmd" in
     shift || true
     case "$sub" in
       list)
-        printf '[{{"name":"incusbr0","managed":true,"type":"bridge"}}'
-        if [ -d "$statedir/networks" ]; then
-          for f in "$statedir"/networks/*.conf; do
-            [ -e "$f" ] || continue
-            project_visible "$(res_project "${{f%.conf}}")" || continue
-            printf ',{{"name":"%s","managed":true,"type":"bridge"}}' "$(basename "$f" .conf)"
-          done
-        fi
-        printf ']\n'
+        python3 - "$statedir" "$cur_project" <<'PYNETWORKLIST'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+# A pinned list can model older/partial daemon output in fallback tests.
+if (root / "network-list.json").exists():
+    print((root / "network-list.json").read_text()); sys.exit(0)
+rows = [{{"name":"incusbr0","managed":True,"type":"bridge","config":{{}}}}]
+for path in sorted((root / "networks").glob("*.conf")):
+    project_file = path.with_suffix(".project")
+    project = project_file.read_text() if project_file.exists() else "default"
+    if project != sys.argv[2] and (sys.argv[2] == "default" or project != "default"):
+        continue
+    config = dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+    rows.append({{"name":path.stem,"managed":True,"type":"bridge","config":config}})
+print(json.dumps(rows))
+PYNETWORKLIST
         exit 0
         ;;
       create)
@@ -1823,6 +1830,31 @@ import hashlib,json,sys,pathlib
 statedir = pathlib.Path(sys.argv[1])
 config_dir = statedir / "config"
 config = {{p.name: p.read_text() for p in config_dir.iterdir()}} if config_dir.exists() else {{}}
+# Fault only the second post-init metadata read: initial bind must pass,
+# then the batched readback must re-apply every binding predicate.
+if (statedir / "launched").exists() and (statedir / "init-readback-fault").exists():
+    counter = statedir / "init-readback-count"
+    count = int(counter.read_text()) + 1 if counter.exists() else 1
+    counter.write_text(str(count))
+    if count == 2:
+        fault = (statedir / "init-readback-fault").read_text()
+        if fault == "denied":
+            print(json.dumps({{"type":"error","error_code":403,"error":"Forbidden"}})); sys.exit(0)
+        key = "user.flycockpit.lease"
+        expected = config[key]
+        # Opaque, valid JSON can be padded without changing any launch policy.
+        json.loads(expected)
+        if fault == "missing": config.pop(key)
+        elif fault == "empty": config[key] = ""
+        elif fault == "blank": config[key] = " \t\n "
+        elif fault == "expanded-only":
+            config.pop(key)
+            (statedir / "profile-config").write_text(key + "=" + expected + "\n")
+        elif fault == "different": config[key] = "{{}}"
+        elif fault == "padded": config[key] = " \t" + expected + "\n "
+        elif fault == "binding": config["user.flycockpit.sandbox_id"] = "foreign"
+        elif fault == "base": config["volatile.base_image"] = "b" * 64
+        elif fault == "key": config["user.flycockpit.create_idempotency_key"] = "foreign"
 sandbox_id = config.get("user.flycockpit.sandbox_id", "sbx-1")
 # Incus semantics: `devices` holds LOCAL devices only; `expanded_devices` is
 # the effective set — profile devices merged with local overrides. The
@@ -2847,6 +2879,10 @@ PYIMAGE
             exit 0
             ;;
           wssp-readiness)
+            if [ -f "$statedir/readiness-failure" ]; then
+              printf 'WSSP_NOT_READY %s %s\n' "$nonce" "$(cat "$statedir/readiness-failure")"
+              exit 1
+            fi
             case "$mode" in
               missing_user|home_not_searchable|raw_identity|bootstrap_*) printf 'WSSP_NOT_READY %s user\n' "$nonce"; exit 1 ;;
               wrong_home) printf 'WSSP_NOT_READY %s home\n' "$nonce"; exit 1 ;;
@@ -2867,7 +2903,16 @@ PYIMAGE
               printf '00000000-0000-4000-8000-000000000002' > "$statedir/retire-boot"
               exit 137
             fi
-            printf 'WSSP_READY %s\n' "$nonce"
+            if [ -f "$statedir/readiness-malformed" ]; then
+              case "$(cat "$statedir/readiness-malformed")" in
+                wrong-nonce) printf 'WSSP_READY wrong\n' ;;
+                trailing) printf 'WSSP_READY %s extra\n' "$nonce" ;;
+                missing-nonce) printf 'WSSP_READY\n' ;;
+                *) printf 'unexpected\n' ;;
+              esac
+            else
+              printf 'WSSP_READY %s\n' "$nonce"
+            fi
             exit 0
             ;;
           wssp-linger)
@@ -6940,6 +6985,88 @@ printf 'declared:x:1234:2345::%s:%s\n' "$home" "$shell""#,
 }
 
 #[test]
+fn readiness_script_checks_optional_repo_and_tooling() {
+    let (shim, _) = write_shim("running");
+    let dir = shim.parent().unwrap();
+    let home = dir.join("home");
+    fs::create_dir_all(home.join("repo")).unwrap();
+    for (name, body) in [
+        (
+            "getent",
+            r#"printf 'declared:x:1234:2345::%s:%s\n' "$HOME" "$SHELL""#,
+        ),
+        (
+            "id",
+            "if [ \"$1\" = -u ]; then echo 1234; else echo 2345; fi",
+        ),
+        ("uname", "echo x86_64"),
+        ("stat", "echo 1234:2345"),
+        (
+            "setsid",
+            "[ \"$CASE\" != missing_tooling ] || exit 1\nexec /usr/bin/setsid \"$@\"",
+        ),
+    ] {
+        install_executable(&dir.join(name), &format!("#!/bin/sh\n{body}\n"), 0o755);
+    }
+    for case in [
+        "missing_tooling",
+        "optional_no_repo",
+        "required_no_repo",
+        "invalid_repo",
+    ] {
+        if case == "optional_no_repo" {
+            fs::remove_dir(home.join("repo")).unwrap();
+        }
+        if case == "invalid_repo" {
+            fs::write(home.join("repo"), "not a directory").unwrap();
+        }
+        let output = Command::new("/bin/sh")
+            .args([
+                "-c",
+                super::client::GUEST_READY_SCRIPT,
+                "wssp-readiness",
+                "nonce",
+                "1234",
+                "2345",
+                "x86_64",
+                if case == "optional_no_repo" {
+                    "optional"
+                } else {
+                    "required"
+                },
+            ])
+            .env("HOME", &home)
+            .env("SHELL", "/bin/sh")
+            .env("CASE", case)
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            case == "optional_no_repo",
+            "{case}: {output:?}"
+        );
+        let label = match case {
+            "optional_no_repo" => None,
+            "required_no_repo" | "invalid_repo" => Some("repo"),
+            "missing_tooling" => Some("tooling"),
+            _ => unreachable!("unknown real-shell case: {case}"),
+        };
+        match label {
+            None => assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "WSSP_READY nonce\n"
+            ),
+            Some(label) => assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                format!("WSSP_NOT_READY nonce {label}\n"),
+                "{case}"
+            ),
+        }
+    }
+}
+
+#[test]
 fn c14_crash_reconciliation_requires_persisted_readiness_and_live_guest_evidence() {
     for mode in ["fix6_new_ready", "missing_user", "missing_agent"] {
         let (runtime, log) = runtime_for(mode);
@@ -9484,5 +9611,201 @@ fn guest_sudo_cancellation_keeps_retryable_code() {
             .expect_err("cancelled non-strict revoke must not be swallowed")
             .into_error();
         assert_eq!(err.code, SandboxErrorCode::Cancelled, "{err}");
+    }
+}
+
+#[test]
+fn dedup_init_config_snapshot_preserves_trimmed_local_values_and_fresh_binding() {
+    for fault in [
+        "unchanged",
+        "padded",
+        "missing",
+        "empty",
+        "blank",
+        "expanded-only",
+        "different",
+        "binding",
+        "base",
+        "key",
+        "denied",
+    ] {
+        let (runtime, log) = runtime_for("c37_start_gated");
+        let dir = log.parent().unwrap();
+        fs::write(dir.join("allocation-list"), "").unwrap();
+        fs::write(dir.join("init-readback-fault"), fault).unwrap();
+        let result = runtime.create_bound(&create_req());
+        let reads: usize = fs::read_to_string(dir.join("init-readback-count"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(reads >= 2, "{fault}: the post-init readback fault ran");
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.starts_with("config get ")
+                    && line.ends_with("user.flycockpit.lease")),
+            "init readback uses its metadata snapshot: {text}"
+        );
+        if ["unchanged", "padded"].contains(&fault) {
+            result.unwrap_or_else(|error| panic!("{fault}: {error:?}"));
+            assert!(log_invoked(&log, "start"), "{fault}: {text}");
+            continue;
+        }
+        let error = result.unwrap_err();
+        assert_eq!(reads, 2, "{fault}: refused at the readback");
+        assert!(
+            matches!(error, crate::EffectError::Unknown(_)),
+            "{fault}: {error:?}"
+        );
+        let expected = match fault {
+            "denied" => SandboxErrorCode::AccessDenied,
+            "binding" | "base" | "key" => SandboxErrorCode::IdempotencyConflict,
+            _ => SandboxErrorCode::UnknownOutcome,
+        };
+        assert_eq!(error.code, expected, "{fault}: {error:?}");
+        if ["missing", "empty", "blank", "expanded-only", "different"].contains(&fault) {
+            assert!(
+                error.message.contains("config readback differs"),
+                "{fault}: {error:?}"
+            );
+        } else if fault != "denied" {
+            assert!(
+                error.message.contains("binding differs"),
+                "{fault}: {error:?}"
+            );
+        } else {
+            assert!(error.message.contains("Forbidden"), "{error:?}");
+        }
+        assert!(log_invoked(&log, "init"));
+        assert!(!log_invoked(&log, "start"), "{fault}");
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(
+            !text.lines().any(|line| line.starts_with("config get ")),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn readiness_always_runs_guest_python_helper_between_identity_checks() {
+    let (runtime, log) = runtime_for("c37_start_gated");
+    let dir = log.parent().unwrap();
+    fs::write(dir.join("allocation-list"), "").unwrap();
+    runtime.create_bound(&create_req()).unwrap();
+    let text = fs::read_to_string(&log).unwrap();
+    let checks: Vec<_> = text
+        .lines()
+        .filter(|line| {
+            line.starts_with("exec ")
+                && (line.contains(" wssp-readiness ") || line.contains(" ensure-dir "))
+        })
+        .collect();
+    assert_eq!(checks.len(), 3, "{text}");
+    assert!(
+        checks[0].contains(" wssp-readiness ") && checks[0].ends_with(" optional"),
+        "{text}"
+    );
+    assert!(
+        checks[1].contains("python3 -I ") && checks[1].contains(" ensure-dir "),
+        "{text}"
+    );
+    assert!(
+        checks[2].contains(" wssp-readiness ") && checks[2].ends_with(" required"),
+        "{text}"
+    );
+    // All three helpers must execute as the declared guest user.
+    for check in checks {
+        assert!(check.contains(" --user 1000 --group 1000 "), "{check}");
+    }
+    assert!(text.contains("wssp-boot"), "boot-id validation remains");
+
+    let (runtime, log) = runtime_for("c37_start_gated");
+    let dir = log.parent().unwrap();
+    fs::write(dir.join("allocation-list"), "").unwrap();
+    fs::write(dir.join("readiness-malformed"), "").unwrap();
+    let error = runtime.create_bound(&create_req()).unwrap_err();
+    assert_eq!(error.code, SandboxErrorCode::GuestUnavailable);
+    assert_eq!(
+        error.readiness_reason(),
+        Some(sandbox_protocol::ReadinessFailureReason::GuestCheck)
+    );
+}
+
+#[test]
+fn dedup_readiness_keeps_every_script_failure_reason() {
+    use sandbox_protocol::ReadinessFailureReason as Reason;
+    for (label, reason) in [
+        ("user", Reason::GuestUser),
+        ("home", Reason::GuestHome),
+        ("shell", Reason::GuestShell),
+        ("arch", Reason::Architecture),
+        ("repo", Reason::GuestRepo),
+        ("tooling", Reason::GuestTooling),
+        ("unrecognized", Reason::GuestCheck),
+    ] {
+        let (client, log) = client_for_with_log("running");
+        fs::write(log.parent().unwrap().join("readiness-failure"), label).unwrap();
+        let error = bound_call!(client, verify_guest_identity(Some("x86_64"), false)).unwrap_err();
+        assert_eq!(error.code, SandboxErrorCode::GuestUnavailable, "{label}");
+        assert_eq!(error.readiness_reason(), Some(reason), "{label}");
+    }
+}
+
+#[test]
+fn dedup_guest_architecture_uses_one_binding_metadata_query() {
+    let (client, log) = client_for_with_log("running");
+    let bound = client
+        .bind_instance(
+            "wssp-sbx-sbx-1",
+            "sbx-1",
+            &create_req().template_digest,
+            None,
+        )
+        .unwrap();
+    fs::write(&log, "").unwrap();
+    client
+        .verify_guest_architecture(&bound, Some("x86_64"))
+        .unwrap();
+    assert_eq!(query_invocations(&log).len(), 1);
+    let error = client
+        .verify_guest_architecture(&bound, Some("aarch64"))
+        .unwrap_err();
+    assert_eq!(
+        error.readiness_reason(),
+        Some(sandbox_protocol::ReadinessFailureReason::Architecture)
+    );
+    fs::write(
+        log.parent()
+            .unwrap()
+            .join("config/user.flycockpit.sandbox_id"),
+        "foreign",
+    )
+    .unwrap();
+    let error = client
+        .verify_guest_architecture(&bound, Some("x86_64"))
+        .unwrap_err();
+    assert_eq!(error.code, SandboxErrorCode::IdempotencyConflict);
+}
+
+#[test]
+fn readiness_identity_rejects_every_non_exact_record() {
+    for required in [false, true] {
+        for reply in ["unknown", "wrong-nonce", "trailing", "missing-nonce"] {
+            let (client, log) = client_for_with_log("running");
+            fs::write(log.parent().unwrap().join("readiness-malformed"), reply).unwrap();
+            let error =
+                bound_call!(client, verify_guest_identity(Some("x86_64"), required)).unwrap_err();
+            assert_eq!(
+                error.code,
+                SandboxErrorCode::GuestUnavailable,
+                "{required}: {reply}"
+            );
+            assert_eq!(
+                error.readiness_reason(),
+                Some(sandbox_protocol::ReadinessFailureReason::GuestCheck),
+                "{required}: {reply}"
+            );
+        }
     }
 }

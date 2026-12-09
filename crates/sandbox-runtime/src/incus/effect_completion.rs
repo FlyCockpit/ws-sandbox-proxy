@@ -419,6 +419,9 @@ pub(super) fn absent(client: &super::client::IncusClient, name: &str) -> PostIss
         Err(unknown("instance is still present"))
     }
 }
+pub(super) fn config_readback_differs() -> PostIssueError {
+    unknown("config readback differs")
+}
 pub(super) fn config(
     client: &super::client::IncusClient,
     name: &BoundInstance,
@@ -428,7 +431,7 @@ pub(super) fn config(
     if client.config_get(name, key)?.as_deref() == Some(value) {
         Ok(completed(()))
     } else {
-        Err(unknown("config readback differs"))
+        Err(config_readback_differs())
     }
 }
 /// Guest group disappearance is a distinct observation from successful signal
