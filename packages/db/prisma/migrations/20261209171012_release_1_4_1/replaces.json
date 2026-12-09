@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "release": "20261209171012_release_1_4_1",
+  "tag": "v1.4.0",
+  "replaces": [
+    {
+      "name": "20261209145813_add_shrinking_progress_phase",
+      "checksum": "7f0334c032d6fb12d986daf8194116f4ed5c9d4ffe2af2ceb17902436323e514",
+      "contractChecksum": null
+    }
+  ]
+}

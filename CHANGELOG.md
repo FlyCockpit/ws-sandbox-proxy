@@ -4,12 +4,20 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+## 1.4.1 - 2026-12-09
+
+### Upgrade notes
+
+- **Upgrade the server first.** If your server follows main, wait for the automatic deployment to become healthy and apply the 1.4.1 migration. Once the 1.4.1 artifacts are available, upgrade the CLI on each enrolled Linux host using your server’s `/install.sh`, then run `systemctl --user restart wssp-host` as the daemon user.
+- **Host operators: reinstall the root egress guard.** After upgrading `wssp` on each enrolled Linux host, run `sudo wssp host guard install --daemon-user <user>` once. The guard version stays 2, so the host does not report `guard_outdated`; until you reinstall, the older guard keeps its 1.4.0 behavior where creating a sandbox during an Incus ACL rebuild can quarantine the host. NetBird hosts must keep the [`NB_SKIP_NFTABLES_CHECK=true` systemd drop-in](docs/guide/hosts.md#foreign-rules-in-the-guard-table).
+
 ### Fixed
 
 - Allow the capture `shrinking` progress phase in the `sandbox_mutation_operation` database CHECK constraint, add a cross-layer wire-vs-PostgreSQL drift guard across host-frame CHECK constraints and enums, and contain non-integrity persistence failures on best-effort and periodic host frames (`operation.progress`, `process.started`, `egress.refused`, `host.egress-state`, `inventory.update`, `heartbeat`) so a single bad progress or telemetry update logs and drops without tearing down the host relay session for unrelated workloads (durable result, receipt, expiry, policy, census, and ledger-integrity failures remain fail-closed).
 - Creating a sandbox no longer quarantines the host when Incus non-atomically rebuilds `inet incus` ACL chains for a new portless bridge (during `network create` and `raw.dnsmasq` publication): incomplete ACL chains on a portless canonical sandbox bridge now exclude only that bridge fail-closed until complete, while partially present or flushed ACL groups on bridges with attached ports and any genuinely foreign rules still quarantine the host.
 - Readiness budget exhaustion during the guest sudo helper step is now reported as `agent_timeout` instead of a guest sudo or image check failure (`guest_sudo_unavailable` / `guest_check`), while a helper hanging past its own deadline with readiness budget left keeps its image-failure classification and non-strict revokes on reconnect or recovery still never fail the boot.
 - Readiness budget exhaustion during the guest root-growth or nested-virtualization helper steps is now bounded by the live readiness budget across preparation and execution and reported as `agent_timeout` instead of `root_disk_not_grown`, while an own-deadline hang with readiness budget left keeps `root_disk_not_grown` / `guest_check` and allocation recovery keeps its existing semantics.
+- Canonicalize scratch temporary directories in `sandbox-runtime` tests so macOS symlinked temp paths pass reliably.
 
 ## 1.4.0 - 2026-12-09
 
