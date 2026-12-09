@@ -1,9 +1,15 @@
+use std::time::Duration;
+
 use sandbox_protocol::{ReadinessFailureReason, SandboxErrorCode};
 
-use super::{BoundInstance, IncusClient, METADATA_READINESS, NESTING_OFF_QEMU, ReadinessSpec};
+use super::{
+    AgentWait, BoundInstance, ExecBound, IncusClient, IncusCommandOutput, METADATA_READINESS,
+    NESTING_OFF_QEMU, ReadinessSpec, keeps_readiness_root_helper_error,
+};
 use crate::RuntimeError;
 
 pub(super) const GUEST_KVM_HELPER: &str = include_str!("../nested-virt-helper.py");
+pub(super) const GUEST_KVM_DEADLINE: Duration = Duration::from_secs(10);
 
 fn binding_error() -> RuntimeError {
     RuntimeError::new(
@@ -161,8 +167,34 @@ impl IncusClient {
         &self,
         bound: &BoundInstance,
     ) -> Result<bool, RuntimeError> {
-        let nested = self.persisted_nested_virt(bound)?;
-        let metadata = self.query_instance_metadata(bound.name())?;
+        self.verify_virtualization_policy_inner(bound, None)
+    }
+
+    fn verify_virtualization_policy_inner(
+        &self,
+        bound: &BoundInstance,
+        wait: Option<&AgentWait>,
+    ) -> Result<bool, RuntimeError> {
+        let step_client = || -> Result<IncusClient, RuntimeError> {
+            match wait {
+                Some(wait) => {
+                    let remaining = wait.remaining();
+                    if remaining.is_zero() {
+                        return Err(wait.deadline_error(bound.name()));
+                    }
+                    Ok(self.bounded(remaining))
+                }
+                None => Ok(self.clone()),
+            }
+        };
+        step_client()?.refresh_binding(bound)?;
+        #[cfg(test)]
+        if let Some(hook) = &self.nested_virt_policy_hook {
+            (hook.0)()?;
+        }
+        let metadata = step_client()?.query_instance_metadata(bound.name())?;
+        let nested = Self::nested_virt_requirement(&metadata)?;
+        self.check_nested_binding(nested)?;
         let config = metadata
             .get("expanded_config")
             .or_else(|| metadata.get("config"))
@@ -198,8 +230,46 @@ impl IncusClient {
         Ok(true)
     }
 
-    /// Per-boot device ownership, never account/group or image changes. The
-    /// helper proves KVM_GET_API_VERSION as the guest uid without extra groups.
+    /// Readiness-path nested virtualization device check (`kvm.rs:check_readiness`):
+    /// carries the shared readiness `wait` budget across policy verification,
+    /// `pre::bound`, and helper execution. Budget-bound timeouts, fences, and
+    /// cancellations propagate so readiness reports `agent_timeout` or keeps
+    /// retryable codes, while an own-deadline hang (`GUEST_KVM_DEADLINE`) with
+    /// budget remaining surfaces as `guest_check`.
+    pub(in crate::incus) fn guest_nested_virt_step_readiness(
+        &self,
+        bound: &BoundInstance,
+        wait: &AgentWait,
+    ) -> Result<(), RuntimeError> {
+        if !self.verify_virtualization_policy_inner(bound, Some(wait))? {
+            return Ok(());
+        }
+        let nonce = super::random_nonce()?;
+        let argv = guest_nested_virt_argv(&nonce, &self.guest);
+        let mut exec_bound = ExecBound::Budget;
+        let out = match self.exec_root_helper_bounded_readiness(
+            bound,
+            &argv,
+            GUEST_KVM_DEADLINE,
+            wait,
+            &mut exec_bound,
+        ) {
+            Ok(out) => out,
+            Err(effect_err) => {
+                let not_issued = matches!(effect_err, crate::EffectError::NotIssued(_));
+                let error = effect_err.into_error();
+                if keeps_readiness_root_helper_error(true, exec_bound, not_issued, &error) {
+                    return Err(error);
+                }
+                return Err(kvm_unavailable());
+            }
+        };
+        check_nested_virt_output(&nonce, &out)
+    }
+
+    /// Recovery-path device ownership check (`kvm.rs:query_sandbox`), never
+    /// account/group or image changes. The helper proves KVM_GET_API_VERSION as
+    /// the guest uid without extra groups.
     pub(in crate::incus) fn guest_nested_virt_step(
         &self,
         bound: &BoundInstance,
@@ -208,36 +278,44 @@ impl IncusClient {
             return Ok(());
         }
         let nonce = super::random_nonce()?;
-        let argv = vec![
-            "python3".into(),
-            "-I".into(),
-            "-S".into(),
-            "-B".into(),
-            "-c".into(),
-            GUEST_KVM_HELPER.into(),
-            nonce.clone(),
-            self.guest.guest_uid.to_string(),
-            self.guest.guest_gid.to_string(),
-        ];
+        let argv = guest_nested_virt_argv(&nonce, &self.guest);
         let out = self
-            .exec_root_helper_bounded(
-                bound,
-                &argv,
-                self.agent_timeout.min(std::time::Duration::from_secs(10)),
-            )
+            .exec_root_helper_bounded(bound, &argv, self.agent_timeout.min(GUEST_KVM_DEADLINE))
             .map_err(crate::EffectError::into_error)?;
-        if out.exit_code != 0
-            || !out.stdout.is_empty()
-            || out.stderr != format!("WSSP_KVM {nonce} ready\n")
-        {
-            return Err(RuntimeError::new(
-                SandboxErrorCode::GuestUnavailable,
-                "guest KVM access unavailable",
-            )
-            .with_readiness_reason(ReadinessFailureReason::GuestCheck));
-        }
-        Ok(())
+        check_nested_virt_output(&nonce, &out)
     }
+}
+
+fn guest_nested_virt_argv(nonce: &str, guest: &crate::GuestIdentity) -> Vec<String> {
+    vec![
+        "python3".into(),
+        "-I".into(),
+        "-S".into(),
+        "-B".into(),
+        "-c".into(),
+        GUEST_KVM_HELPER.into(),
+        nonce.into(),
+        guest.guest_uid.to_string(),
+        guest.guest_gid.to_string(),
+    ]
+}
+
+fn kvm_unavailable() -> RuntimeError {
+    RuntimeError::new(
+        SandboxErrorCode::GuestUnavailable,
+        "guest KVM access unavailable",
+    )
+    .with_readiness_reason(ReadinessFailureReason::GuestCheck)
+}
+
+fn check_nested_virt_output(nonce: &str, out: &IncusCommandOutput) -> Result<(), RuntimeError> {
+    if out.exit_code != 0
+        || !out.stdout.is_empty()
+        || out.stderr != format!("WSSP_KVM {nonce} ready\n")
+    {
+        return Err(kvm_unavailable());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -502,6 +580,306 @@ if case in ('persistent', 'regular', 'wrong_device', 'missing'):
                 "{case}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+        }
+    }
+
+    #[test]
+    fn guest_nested_virt_step_readiness_tracks_budget_vs_own_deadline_and_recovery() {
+        use super::super::{TestGuestSpawnHook, TestRootHelperExecHook, TestRootHelperPrepHook};
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+
+        // Prepare a bound instance whose persisted readiness metadata requires
+        // nested_virt (works on both x86_64 Linux and arm64 macOS because it
+        // exercises readiness/recovery directly without `/dev/kvm`).
+        let setup = |agent_timeout: Duration| {
+            let (mut runtime, log) = runtime_for("fix6_new_ready");
+            let request = create_req();
+            runtime.create_bound(&request).unwrap();
+            let config = log.parent().unwrap().join("config");
+            let _ = std::fs::remove_file(config.join("raw.qemu"));
+            std::fs::write(config.join("security.nesting"), "true").unwrap();
+            let spec = serde_json::to_string(&ReadinessSpec {
+                guest: request.guest.clone(),
+                architecture: "x86_64".into(),
+                mode: crate::ReadinessMode::Standard,
+                privilege: Default::default(),
+                nested_virt: true,
+                root_disk_bytes: None,
+            })
+            .unwrap();
+            std::fs::write(config.join(METADATA_READINESS), spec).unwrap();
+            runtime.client_mut().agent_timeout = agent_timeout;
+            let bound = runtime
+                .client()
+                .bind_instance(
+                    &request.instance_name,
+                    &request.sandbox_id,
+                    &request.template_digest,
+                    None,
+                )
+                .unwrap();
+            (runtime, log, bound)
+        };
+
+        // 1. Readiness budget-cut timeout (5 s <= 10 s) propagates Timeout so
+        // check_readiness reports `agent_timeout`.
+        {
+            let (mut runtime, _, bound) = setup(Duration::from_secs(5));
+            let clock = Arc::new(Mutex::new(Instant::now()));
+            runtime.client_mut().readiness_clock = Some(clock.clone());
+            let seen = Arc::new(Mutex::new(None));
+            runtime.client_mut().nested_virt_exec_hook = Some(TestRootHelperExecHook(Arc::new({
+                let clock = clock.clone();
+                let seen = seen.clone();
+                move |_, deadline| {
+                    *seen.lock().unwrap() = Some(deadline);
+                    *clock.lock().unwrap() += deadline;
+                    Err(RuntimeError::new(SandboxErrorCode::Timeout, "budget exhausted").into())
+                }
+            })));
+            let wait = runtime.client().agent_wait();
+            let err = runtime
+                .client()
+                .guest_nested_virt_step_readiness(&bound, &wait)
+                .expect_err("budget-cut nested virt timeout must fail");
+            assert_eq!(*seen.lock().unwrap(), Some(Duration::from_secs(5)));
+            assert_eq!(err.code, SandboxErrorCode::Timeout, "{err}");
+            assert!(wait.remaining().is_zero());
+        }
+
+        // 2. Prep consuming margin above 10 s (12 s - 5 s = 7 s) and admission
+        // consuming margin above 10 s both tighten the wait to 7 s and
+        // propagate Timeout; prep exhausting the full budget never spawns and
+        // returns AgentTimeout directly.
+        {
+            let (mut runtime, _, bound) = setup(Duration::from_secs(12));
+            let clock = Arc::new(Mutex::new(Instant::now()));
+            runtime.client_mut().readiness_clock = Some(clock.clone());
+            runtime.client_mut().nested_virt_prep_hook = Some(TestRootHelperPrepHook(Arc::new({
+                let clock = clock.clone();
+                move || {
+                    *clock.lock().unwrap() += Duration::from_secs(5);
+                    Ok(())
+                }
+            })));
+            let seen = Arc::new(Mutex::new(None));
+            runtime.client_mut().nested_virt_exec_hook = Some(TestRootHelperExecHook(Arc::new({
+                let clock = clock.clone();
+                let seen = seen.clone();
+                move |_, deadline| {
+                    *seen.lock().unwrap() = Some(deadline);
+                    *clock.lock().unwrap() += deadline;
+                    Err(RuntimeError::new(SandboxErrorCode::Timeout, "budget exhausted").into())
+                }
+            })));
+            let wait = runtime.client().agent_wait();
+            let err = runtime
+                .client()
+                .guest_nested_virt_step_readiness(&bound, &wait)
+                .expect_err("post-prep budget-cut timeout must fail");
+            assert_eq!(*seen.lock().unwrap(), Some(Duration::from_secs(7)));
+            assert_eq!(err.code, SandboxErrorCode::Timeout, "{err}");
+        }
+        {
+            let (mut runtime, _, bound) = setup(Duration::from_secs(12));
+            let clock = Arc::new(Mutex::new(Instant::now()));
+            runtime.client_mut().readiness_clock = Some(clock.clone());
+            runtime.client_mut().guest_spawn_hook = Some(TestGuestSpawnHook(Arc::new({
+                let clock = clock.clone();
+                move |command, admitted| {
+                    if admitted && command.get_args().any(|arg| arg == GUEST_KVM_HELPER) {
+                        *clock.lock().unwrap() += Duration::from_secs(5);
+                    }
+                }
+            })));
+            let seen = Arc::new(Mutex::new(None));
+            runtime.client_mut().nested_virt_exec_hook = Some(TestRootHelperExecHook(Arc::new({
+                let clock = clock.clone();
+                let seen = seen.clone();
+                move |_, deadline| {
+                    *seen.lock().unwrap() = Some(deadline);
+                    *clock.lock().unwrap() += deadline;
+                    Err(RuntimeError::new(SandboxErrorCode::Timeout, "budget exhausted").into())
+                }
+            })));
+            let wait = runtime.client().agent_wait();
+            let err = runtime
+                .client()
+                .guest_nested_virt_step_readiness(&bound, &wait)
+                .expect_err("post-admission budget-cut timeout must fail");
+            assert_eq!(*seen.lock().unwrap(), Some(Duration::from_secs(7)));
+            assert_eq!(err.code, SandboxErrorCode::Timeout, "{err}");
+        }
+        {
+            let (mut runtime, _, bound) = setup(Duration::from_secs(12));
+            let clock = Arc::new(Mutex::new(Instant::now()));
+            runtime.client_mut().readiness_clock = Some(clock.clone());
+            runtime.client_mut().nested_virt_prep_hook = Some(TestRootHelperPrepHook(Arc::new({
+                let clock = clock.clone();
+                move || {
+                    *clock.lock().unwrap() += Duration::from_secs(12);
+                    Ok(())
+                }
+            })));
+            runtime.client_mut().nested_virt_exec_hook =
+                Some(TestRootHelperExecHook(Arc::new(|_, deadline| {
+                    panic!("helper must not spawn once budget expired in prep: {deadline:?}")
+                })));
+            let wait = runtime.client().agent_wait();
+            let err = runtime
+                .client()
+                .guest_nested_virt_step_readiness(&bound, &wait)
+                .expect_err("exhausted prep budget must fail");
+            assert_eq!(err.code, SandboxErrorCode::GuestUnavailable, "{err}");
+            assert_eq!(
+                err.readiness_reason(),
+                Some(ReadinessFailureReason::AgentTimeout),
+                "{err}"
+            );
+        }
+
+        // 2b. Policy verification (`refresh_binding` -> `query_instance_metadata`)
+        // re-samples `wait.remaining()` between sequential queries: exhausting
+        // the budget during `refresh_binding` fails `AgentTimeout` before the
+        // follow-up metadata query or helper runs; partially consuming the
+        // margin tightens the helper wait to the remaining budget.
+        {
+            let (mut runtime, log, bound) = setup(Duration::from_secs(12));
+            let clock = Arc::new(Mutex::new(Instant::now()));
+            runtime.client_mut().readiness_clock = Some(clock.clone());
+            let queries_before = std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .filter(|line| line.starts_with("query "))
+                .count();
+            runtime.client_mut().nested_virt_policy_hook =
+                Some(TestRootHelperPrepHook(Arc::new({
+                    let clock = clock.clone();
+                    move || {
+                        *clock.lock().unwrap() += Duration::from_secs(12);
+                        Ok(())
+                    }
+                })));
+            runtime.client_mut().nested_virt_exec_hook =
+                Some(TestRootHelperExecHook(Arc::new(|_, deadline| {
+                    panic!("helper must not spawn once policy check exhausted budget: {deadline:?}")
+                })));
+            let wait = runtime.client().agent_wait();
+            let err = runtime
+                .client()
+                .guest_nested_virt_step_readiness(&bound, &wait)
+                .expect_err("exhausted policy-check budget must fail");
+            assert_eq!(err.code, SandboxErrorCode::GuestUnavailable, "{err}");
+            assert_eq!(
+                err.readiness_reason(),
+                Some(ReadinessFailureReason::AgentTimeout),
+                "{err}"
+            );
+            let queries_after = std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .filter(|line| line.starts_with("query "))
+                .count();
+            assert_eq!(
+                queries_after - queries_before,
+                1,
+                "only refresh_binding may query once budget expires before query_instance_metadata"
+            );
+        }
+        {
+            let (mut runtime, _, bound) = setup(Duration::from_secs(12));
+            let clock = Arc::new(Mutex::new(Instant::now()));
+            runtime.client_mut().readiness_clock = Some(clock.clone());
+            runtime.client_mut().nested_virt_policy_hook =
+                Some(TestRootHelperPrepHook(Arc::new({
+                    let clock = clock.clone();
+                    move || {
+                        *clock.lock().unwrap() += Duration::from_secs(5);
+                        Ok(())
+                    }
+                })));
+            let seen = Arc::new(Mutex::new(None));
+            runtime.client_mut().nested_virt_exec_hook = Some(TestRootHelperExecHook(Arc::new({
+                let clock = clock.clone();
+                let seen = seen.clone();
+                move |_, deadline| {
+                    *seen.lock().unwrap() = Some(deadline);
+                    *clock.lock().unwrap() += deadline;
+                    Err(RuntimeError::new(SandboxErrorCode::Timeout, "budget exhausted").into())
+                }
+            })));
+            let wait = runtime.client().agent_wait();
+            let err = runtime
+                .client()
+                .guest_nested_virt_step_readiness(&bound, &wait)
+                .expect_err("post-policy budget-cut timeout must fail");
+            assert_eq!(*seen.lock().unwrap(), Some(Duration::from_secs(7)));
+            assert_eq!(err.code, SandboxErrorCode::Timeout, "{err}");
+        }
+
+        // 3. Own-deadline hang (10 s) with readiness budget remaining (120 s)
+        // surfaces as GuestUnavailable(GuestCheck).
+        {
+            let (mut runtime, _, bound) = setup(Duration::from_secs(120));
+            let clock = Arc::new(Mutex::new(Instant::now()));
+            runtime.client_mut().readiness_clock = Some(clock.clone());
+            let seen = Arc::new(Mutex::new(None));
+            runtime.client_mut().nested_virt_exec_hook = Some(TestRootHelperExecHook(Arc::new({
+                let clock = clock.clone();
+                let seen = seen.clone();
+                move |_, deadline| {
+                    *seen.lock().unwrap() = Some(deadline);
+                    *clock.lock().unwrap() += deadline;
+                    Err(RuntimeError::new(SandboxErrorCode::Timeout, "helper hung").into())
+                }
+            })));
+            let wait = runtime.client().agent_wait();
+            let err = runtime
+                .client()
+                .guest_nested_virt_step_readiness(&bound, &wait)
+                .expect_err("own-deadline hang must fail");
+            assert_eq!(*seen.lock().unwrap(), Some(GUEST_KVM_DEADLINE));
+            assert_eq!(err.code, SandboxErrorCode::GuestUnavailable, "{err}");
+            assert_eq!(
+                err.readiness_reason(),
+                Some(ReadinessFailureReason::GuestCheck),
+                "{err}"
+            );
+        }
+
+        // 4. Recovery (`guest_nested_virt_step`) keeps Timeout propagation and
+        // permit cancellation keeps its retryable code.
+        {
+            let (mut runtime, _, bound) = setup(Duration::from_secs(5));
+            runtime.client_mut().nested_virt_exec_hook =
+                Some(TestRootHelperExecHook(Arc::new(|_, deadline| {
+                    assert_eq!(deadline, Duration::from_secs(5));
+                    Err(RuntimeError::new(SandboxErrorCode::Timeout, "recovery timeout").into())
+                })));
+            let err = runtime
+                .client()
+                .guest_nested_virt_step(&bound)
+                .expect_err("recovery timeout must fail");
+            assert_eq!(err.code, SandboxErrorCode::Timeout, "{err}");
+        }
+        {
+            let (mut runtime, _, bound) = setup(Duration::from_secs(120));
+            let permit = Arc::new(crate::RuntimePermit::default());
+            runtime.client_mut().cancelled = Some(permit.clone());
+            runtime.client_mut().nested_virt_prep_hook = Some(TestRootHelperPrepHook(Arc::new({
+                let permit = permit.clone();
+                move || {
+                    permit.revoke();
+                    Ok(())
+                }
+            })));
+            let wait = runtime.client().agent_wait();
+            let err = runtime
+                .client()
+                .guest_nested_virt_step_readiness(&bound, &wait)
+                .expect_err("revoked permit must fail");
+            assert_eq!(err.code, SandboxErrorCode::UnknownOutcome, "{err}");
         }
     }
 }

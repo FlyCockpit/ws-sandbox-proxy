@@ -1933,7 +1933,7 @@ fn check_readiness(
             if let RootGrowth::Create { disk_bytes } = root {
                 let step = clamped(&wait)?;
                 step.with_verified_enforcement(sandbox_id, true, || {
-                    clamped(&wait)?.guest_root_grow_step(name, disk_bytes)
+                    client.guest_root_grow_step_readiness(name, disk_bytes, &wait)
                 })?;
             }
             // Guest sudo (plan step 11, M2): its own short fenced section once
@@ -1946,7 +1946,7 @@ fn check_readiness(
             let step = clamped(&wait)?;
             step.with_verified_enforcement(sandbox_id, true, || {
                 guest_sudo_spec_check(&step, name, sudo)?;
-                clamped(&wait)?.guest_nested_virt_step(name)?;
+                client.guest_nested_virt_step_readiness(name, &wait)?;
                 client.guest_sudo_step_readiness(name, sudo, &wait)
             })?;
             // E1-A-01: a guest without a DHCP lease is never Ready. Waited for

@@ -757,3 +757,343 @@ fn storage_create_grows_the_root_to_its_disk_and_fails_typed_when_it_did_not() {
         Some(ReadinessFailureReason::RootDiskNotGrown)
     );
 }
+
+/// Budget exhaustion during root growth (including the default 120 s readiness
+/// budget, which is shorter than the 150 s `ROOT_GROW_DEADLINE`) surfaces as
+/// `agent_timeout`, never `root_disk_not_grown`. Uses a stepped readiness clock
+/// and deterministic fake helper hook (no wall-clock sleeps).
+#[test]
+fn root_grow_budget_timeout_reports_agent_timeout() {
+    use super::client::TestRootHelperExecHook;
+    use crate::RuntimeError;
+    use sandbox_protocol::{ReadinessFailureReason as R, SandboxErrorCode};
+    use std::sync::{Arc, Mutex};
+
+    for (budget, expected_helper_arg) in [
+        (Duration::from_secs(120), "115"),
+        (Duration::from_secs(10), "5"),
+    ] {
+        let (mut runtime, _) = fixture();
+        let disk_root = root(&runtime, "pool-a");
+        runtime.client_mut().agent_timeout = budget;
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        runtime.client_mut().readiness_clock = Some(clock.clone());
+        let seen = Arc::new(Mutex::new(None));
+        runtime.client_mut().root_grow_exec_hook = Some(TestRootHelperExecHook(Arc::new({
+            let clock = clock.clone();
+            let seen = seen.clone();
+            move |argv, deadline| {
+                *seen.lock().unwrap() = Some((
+                    argv.get(6).cloned().unwrap_or_default(),
+                    argv.get(9).cloned().unwrap_or_default(),
+                    deadline,
+                ));
+                *clock.lock().unwrap() += deadline;
+                Err(RuntimeError::new(SandboxErrorCode::Timeout, "budget exhausted").into())
+            }
+        })));
+        let req = CreateSandboxRequest::for_test("sbx-1", "create");
+        let err = runtime
+            .create_sandbox_on_storage(&req, &disk_root)
+            .expect_err("budget exhaustion during root grow must fail");
+        assert_eq!(
+            seen.lock().unwrap().as_ref(),
+            Some(&("grow".to_string(), expected_helper_arg.to_string(), budget)),
+            "{budget:?}"
+        );
+        assert_eq!(
+            err.code,
+            SandboxErrorCode::GuestUnavailable,
+            "{budget:?}: {err}"
+        );
+        assert_eq!(
+            err.readiness_reason(),
+            Some(R::AgentTimeout),
+            "{budget:?}: {err}"
+        );
+    }
+}
+
+/// Slow preparation (`pre::bound`) or spawn/admission (`admit_guest_spawn`)
+/// consuming the margin above `ROOT_GROW_DEADLINE` (155 s budget minus 10 s =
+/// 145 s remaining) re-derives the helper argv budget (for prep) and the
+/// post-spawn wait deadline and attributes a timeout to `agent_timeout`, not
+/// `root_disk_not_grown`. Full budget exhaustion during preparation never
+/// spawns the helper and fails `agent_timeout`.
+#[test]
+fn root_grow_prep_and_admission_consuming_margin_reports_agent_timeout() {
+    use super::client::{TestGuestSpawnHook, TestRootHelperExecHook, TestRootHelperPrepHook};
+    use crate::RuntimeError;
+    use sandbox_protocol::{ReadinessFailureReason as R, SandboxErrorCode};
+    use std::sync::{Arc, Mutex};
+
+    // 1. Margin consumed during preparation: 155 s budget, 10 s prep -> 145 s <= 150 s.
+    {
+        let (mut runtime, _) = fixture();
+        let disk_root = root(&runtime, "pool-a");
+        runtime.client_mut().agent_timeout = Duration::from_secs(155);
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        runtime.client_mut().readiness_clock = Some(clock.clone());
+        runtime.client_mut().root_grow_prep_hook = Some(TestRootHelperPrepHook(Arc::new({
+            let clock = clock.clone();
+            move || {
+                *clock.lock().unwrap() += Duration::from_secs(10);
+                Ok(())
+            }
+        })));
+        let seen = Arc::new(Mutex::new(None));
+        runtime.client_mut().root_grow_exec_hook = Some(TestRootHelperExecHook(Arc::new({
+            let clock = clock.clone();
+            let seen = seen.clone();
+            move |argv, deadline| {
+                *seen.lock().unwrap() = Some((argv.get(9).cloned().unwrap_or_default(), deadline));
+                *clock.lock().unwrap() += deadline;
+                Err(RuntimeError::new(SandboxErrorCode::Timeout, "budget exhausted").into())
+            }
+        })));
+        let req = CreateSandboxRequest::for_test("sbx-1", "create");
+        let err = runtime
+            .create_sandbox_on_storage(&req, &disk_root)
+            .expect_err("budget cut after slow prep must fail");
+        assert_eq!(
+            seen.lock().unwrap().as_ref(),
+            Some(&("140".to_string(), Duration::from_secs(145))),
+            "helper argv and wait deadline must use post-prep remaining budget"
+        );
+        assert_eq!(err.code, SandboxErrorCode::GuestUnavailable, "{err}");
+        assert_eq!(err.readiness_reason(), Some(R::AgentTimeout), "{err}");
+    }
+
+    // 2. Margin consumed during spawn/admission: 155 s budget, 0 s prep (argv
+    // gets 150 - 5 = 145), 10 s admission -> post-spawn wait is 145 s <= 150 s.
+    {
+        let (mut runtime, _) = fixture();
+        let disk_root = root(&runtime, "pool-a");
+        runtime.client_mut().agent_timeout = Duration::from_secs(155);
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        runtime.client_mut().readiness_clock = Some(clock.clone());
+        runtime.client_mut().guest_spawn_hook = Some(TestGuestSpawnHook(Arc::new({
+            let clock = clock.clone();
+            move |command, admitted| {
+                if admitted
+                    && command
+                        .get_args()
+                        .any(|arg| arg == super::root_grow::ROOT_GROW_HELPER)
+                {
+                    *clock.lock().unwrap() += Duration::from_secs(10);
+                }
+            }
+        })));
+        let seen = Arc::new(Mutex::new(None));
+        runtime.client_mut().root_grow_exec_hook = Some(TestRootHelperExecHook(Arc::new({
+            let clock = clock.clone();
+            let seen = seen.clone();
+            move |argv, deadline| {
+                *seen.lock().unwrap() = Some((argv.get(9).cloned().unwrap_or_default(), deadline));
+                *clock.lock().unwrap() += deadline;
+                Err(RuntimeError::new(SandboxErrorCode::Timeout, "budget exhausted").into())
+            }
+        })));
+        let req = CreateSandboxRequest::for_test("sbx-1", "create");
+        let err = runtime
+            .create_sandbox_on_storage(&req, &disk_root)
+            .expect_err("budget cut after slow spawn/admission must fail");
+        assert_eq!(
+            seen.lock().unwrap().as_ref(),
+            Some(&("145".to_string(), Duration::from_secs(145))),
+            "post-spawn wait must use reduced remaining budget, not 150 s"
+        );
+        assert_eq!(err.code, SandboxErrorCode::GuestUnavailable, "{err}");
+        assert_eq!(err.readiness_reason(), Some(R::AgentTimeout), "{err}");
+    }
+
+    // 3. Preparation exhausts the entire budget -> helper never invoked, AgentTimeout.
+    {
+        let (mut runtime, _) = fixture();
+        let disk_root = root(&runtime, "pool-a");
+        runtime.client_mut().agent_timeout = Duration::from_secs(155);
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        runtime.client_mut().readiness_clock = Some(clock.clone());
+        runtime.client_mut().root_grow_prep_hook = Some(TestRootHelperPrepHook(Arc::new({
+            let clock = clock.clone();
+            move || {
+                *clock.lock().unwrap() += Duration::from_secs(155);
+                Ok(())
+            }
+        })));
+        runtime.client_mut().root_grow_exec_hook =
+            Some(TestRootHelperExecHook(Arc::new(|argv, deadline| {
+                panic!("helper must not spawn once budget expired in prep: {argv:?} {deadline:?}")
+            })));
+        let req = CreateSandboxRequest::for_test("sbx-1", "create");
+        let err = runtime
+            .create_sandbox_on_storage(&req, &disk_root)
+            .expect_err("exhausted prep budget must fail");
+        assert_eq!(err.code, SandboxErrorCode::GuestUnavailable, "{err}");
+        assert_eq!(err.readiness_reason(), Some(R::AgentTimeout), "{err}");
+    }
+}
+
+/// A root-grow helper that hangs past its own 150 s `ROOT_GROW_DEADLINE` while
+/// readiness budget still remains keeps `root_disk_not_grown` (`no_record`).
+#[test]
+fn root_grow_own_deadline_hang_with_budget_left_keeps_root_disk_not_grown() {
+    use super::client::TestRootHelperExecHook;
+    use super::root_grow::ROOT_GROW_DEADLINE;
+    use crate::RuntimeError;
+    use sandbox_protocol::{ReadinessFailureReason as R, SandboxErrorCode};
+    use std::sync::{Arc, Mutex};
+
+    let (mut runtime, _) = fixture();
+    let disk_root = root(&runtime, "pool-a");
+    runtime.client_mut().agent_timeout = Duration::from_secs(300);
+    let clock = Arc::new(Mutex::new(Instant::now()));
+    runtime.client_mut().readiness_clock = Some(clock.clone());
+    let seen = Arc::new(Mutex::new(None));
+    runtime.client_mut().root_grow_exec_hook = Some(TestRootHelperExecHook(Arc::new({
+        let clock = clock.clone();
+        let seen = seen.clone();
+        move |argv, deadline| {
+            *seen.lock().unwrap() = Some((argv.get(9).cloned().unwrap_or_default(), deadline));
+            // Helper hung for its full 150 s allowance; 150 s of budget remain.
+            *clock.lock().unwrap() += deadline;
+            Err(RuntimeError::new(SandboxErrorCode::Timeout, "helper hung").into())
+        }
+    })));
+    let req = CreateSandboxRequest::for_test("sbx-1", "create");
+    let err = runtime
+        .create_sandbox_on_storage(&req, &disk_root)
+        .expect_err("own-deadline hang must fail");
+    assert_eq!(
+        seen.lock().unwrap().as_ref(),
+        Some(&("145".to_string(), ROOT_GROW_DEADLINE))
+    );
+    assert_eq!(err.code, SandboxErrorCode::GuestUnavailable, "{err}");
+    assert_eq!(err.readiness_reason(), Some(R::RootDiskNotGrown), "{err}");
+    assert!(err.message.contains("no_record"), "{err}");
+}
+
+/// Allocation recovery (`query_sandbox` with a create key) has no readiness
+/// loop: a root-grow timeout (even when `agent_timeout <= ROOT_GROW_DEADLINE`
+/// or pre-spawn) must keep `GuestUnavailable` / `RootDiskNotGrown` (`no_record`)
+/// so interrupted creates preserve immediate readiness cleanup.
+#[test]
+fn root_grow_recovery_timeout_keeps_root_disk_not_grown() {
+    use super::client::{TestRootHelperExecHook, TestRootHelperPrepHook};
+    use crate::RuntimeError;
+    use sandbox_protocol::{ReadinessFailureReason as R, SandboxErrorCode};
+    use std::sync::Arc;
+
+    let (mut runtime, _) = fixture();
+    let disk_root = root(&runtime, "pool-a");
+    let req = CreateSandboxRequest::for_test("sbx-1", "create");
+    runtime.create_sandbox_on_storage(&req, &disk_root).unwrap();
+    runtime.client_mut().agent_timeout = Duration::from_secs(10);
+
+    // 1. Issued timeout in allocation recovery.
+    runtime.client_mut().root_grow_exec_hook =
+        Some(TestRootHelperExecHook(Arc::new(|argv, deadline| {
+            assert_eq!(argv.get(6).map(String::as_str), Some("grow"));
+            assert_eq!(argv.get(9).map(String::as_str), Some("5"));
+            assert_eq!(deadline, Duration::from_secs(10));
+            Err(RuntimeError::new(SandboxErrorCode::Timeout, "recovery timeout").into())
+        })));
+    let err = runtime
+        .query_sandbox(
+            &req.sandbox_id,
+            Some(&req.idempotency_key),
+            Some(&req.template_digest),
+        )
+        .expect_err("issued recovery root-grow timeout must fail");
+    assert_eq!(err.code, SandboxErrorCode::GuestUnavailable, "{err}");
+    assert_eq!(err.readiness_reason(), Some(R::RootDiskNotGrown), "{err}");
+    assert!(err.message.contains("no_record"), "{err}");
+
+    // 2. Pre-spawn (`NotIssued`) timeout in allocation recovery.
+    runtime.client_mut().root_grow_prep_hook = Some(TestRootHelperPrepHook(Arc::new(|| {
+        Err(RuntimeError::new(
+            SandboxErrorCode::Timeout,
+            "recovery preflight timeout",
+        ))
+    })));
+    runtime.client_mut().root_grow_exec_hook =
+        Some(TestRootHelperExecHook(Arc::new(|argv, deadline| {
+            panic!("helper must not run after preflight timeout: {argv:?} {deadline:?}")
+        })));
+    let err = runtime
+        .query_sandbox(
+            &req.sandbox_id,
+            Some(&req.idempotency_key),
+            Some(&req.template_digest),
+        )
+        .expect_err("pre-spawn recovery root-grow timeout must fail");
+    assert_eq!(err.code, SandboxErrorCode::GuestUnavailable, "{err}");
+    assert_eq!(err.readiness_reason(), Some(R::RootDiskNotGrown), "{err}");
+    assert!(err.message.contains("no_record"), "{err}");
+}
+
+/// Permit revocation (`admit_guest_spawn` -> `UnknownOutcome`) and explicit
+/// `Cancelled` during root growth keep their retryable codes on both readiness
+/// creates and allocation recovery.
+#[test]
+fn root_grow_cancellation_keeps_retryable_code() {
+    use super::client::{TestRootHelperExecHook, TestRootHelperPrepHook};
+    use crate::RuntimeError;
+    use sandbox_protocol::SandboxErrorCode;
+    use std::sync::Arc;
+
+    // 1. Pre-spawn permit revocation during create readiness -> UnknownOutcome.
+    {
+        let (mut runtime, _) = fixture();
+        let disk_root = root(&runtime, "pool-a");
+        let permit = Arc::new(crate::RuntimePermit::default());
+        runtime.client_mut().cancelled = Some(permit.clone());
+        runtime.client_mut().root_grow_prep_hook = Some(TestRootHelperPrepHook(Arc::new({
+            let permit = permit.clone();
+            move || {
+                permit.revoke();
+                Ok(())
+            }
+        })));
+        let req = CreateSandboxRequest::for_test("sbx-1", "create");
+        let err = runtime
+            .create_sandbox_on_storage(&req, &disk_root)
+            .expect_err("pre-spawn cancelled create must fail");
+        assert_eq!(err.code, SandboxErrorCode::UnknownOutcome, "{err}");
+    }
+
+    // 2. Explicit `Cancelled` during create readiness -> Cancelled.
+    {
+        let (mut runtime, _) = fixture();
+        let disk_root = root(&runtime, "pool-a");
+        runtime.client_mut().root_grow_exec_hook =
+            Some(TestRootHelperExecHook(Arc::new(|_, _| {
+                Err(RuntimeError::new(SandboxErrorCode::Cancelled, "cancelled").into())
+            })));
+        let req = CreateSandboxRequest::for_test("sbx-1", "create");
+        let err = runtime
+            .create_sandbox_on_storage(&req, &disk_root)
+            .expect_err("cancelled create must fail");
+        assert_eq!(err.code, SandboxErrorCode::Cancelled, "{err}");
+    }
+
+    // 3. Explicit `Cancelled` during allocation recovery -> Cancelled.
+    {
+        let (mut runtime, _) = fixture();
+        let disk_root = root(&runtime, "pool-a");
+        let req = CreateSandboxRequest::for_test("sbx-1", "create");
+        runtime.create_sandbox_on_storage(&req, &disk_root).unwrap();
+        runtime.client_mut().root_grow_exec_hook =
+            Some(TestRootHelperExecHook(Arc::new(|_, _| {
+                Err(RuntimeError::new(SandboxErrorCode::Cancelled, "cancelled").into())
+            })));
+        let err = runtime
+            .query_sandbox(
+                &req.sandbox_id,
+                Some(&req.idempotency_key),
+                Some(&req.template_digest),
+            )
+            .expect_err("cancelled recovery must fail");
+        assert_eq!(err.code, SandboxErrorCode::Cancelled, "{err}");
+    }
+}

@@ -18,7 +18,12 @@ use std::time::Duration;
 
 use sandbox_protocol::{ReadinessFailureReason, SandboxErrorCode};
 
-use super::client::{AgentWait, BoundInstance, IncusClient, IncusCommandOutput};
+#[cfg(test)]
+pub(super) use super::client::bound_exec_deadline;
+use super::client::{
+    AgentWait, BoundInstance, ExecBound, IncusClient, IncusCommandOutput,
+    keeps_readiness_root_helper_error, keeps_root_helper_code,
+};
 use crate::error::RuntimeError;
 
 /// The helper source, pushed per exec (never an in-image copy).
@@ -207,74 +212,16 @@ fn unavailable(reason: ReadinessFailureReason, label: &'static str) -> RuntimeEr
     .with_diagnostic(label)
 }
 
-/// Which limit bounded one readiness-path guest sudo helper exec.
-///
-/// Inside `check_readiness`, `AgentWait` tracks the remaining readiness budget
-/// across preparation (`pre::bound`) and helper execution. Distinguishing
-/// which limit bound the exec lets [`keeps_readiness_exec_error`] keep a
-/// budget-cut `Timeout` for `check_readiness` to classify as `agent_timeout`,
-/// while a helper that hangs past its own `GUEST_SUDO_DEADLINE` with readiness
-/// budget still remaining stays an image problem (`guest_sudo_unavailable` or
-/// `guest_check` with diagnostic `"no_record"`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ExecBound {
-    /// `remaining <= own_deadline`: the readiness budget cut the exec.
-    Budget,
-    /// `remaining > own_deadline`: the helper's own deadline cut the exec
-    /// while the readiness budget still had room.
-    HelperDeadline,
-}
-
-/// Choose the effective exec deadline and record which limit bound it.
-pub(super) fn bound_exec_deadline(
-    own_deadline: Duration,
-    budget: Duration,
-) -> (Duration, ExecBound) {
-    if budget <= own_deadline {
-        (budget, ExecBound::Budget)
-    } else {
-        (own_deadline, ExecBound::HelperDeadline)
-    }
-}
-
-/// Fence and cancellation codes keep their own retryable meaning.
-fn keeps_code(error: &RuntimeError) -> bool {
-    matches!(
-        error.code,
-        SandboxErrorCode::IdempotencyConflict
-            | SandboxErrorCode::UnknownOutcome
-            | SandboxErrorCode::Cancelled
-            | SandboxErrorCode::SandboxNotRunning
-    ) || error.is_enforcement_inconclusive()
-}
-
 /// Errors that propagate out of [`IncusClient::guest_sudo_step_readiness`]
-/// instead of collapsing into `None` for [`decide`]:
-/// - Fence, cancellation, not-running, unknown-outcome and inconclusive
-///   enforcement errors always keep their retryable meaning.
-/// - An already-classified `AgentTimeout` (readiness budget exhausted before
-///   helper spawn) always propagates so readiness stops immediately.
-/// - For strict steps (`Grant`, strict `Revoke`, `RevokeAudit`), a `Timeout`
-///   propagates when the readiness budget (`ExecBound::Budget`) or a pre-spawn
-///   host check (`not_issued`, which ran under `wait.remaining()`) cut the
-///   call, so `check_readiness` classifies budget exhaustion as
-///   `agent_timeout`.
-/// - A non-strict revoke (reconnect) still never fails the boot on timeout;
-///   inside `check_readiness`, the immediately following `wait.remaining()`
-///   check still catches an exhausted readiness budget as `agent_timeout`.
-/// - A helper that hangs past its own deadline (`ExecBound::HelperDeadline`)
-///   after spawning collapses to `None`, preserving its image-failure reason.
+/// instead of collapsing into `None` for [`decide`]: delegates to
+/// [`keeps_readiness_root_helper_error`] using [`GuestSudoStep::is_strict`].
 pub(super) fn keeps_readiness_exec_error(
     step: GuestSudoStep,
     bound: ExecBound,
     not_issued: bool,
     error: &RuntimeError,
 ) -> bool {
-    keeps_code(error)
-        || error.readiness_reason() == Some(ReadinessFailureReason::AgentTimeout)
-        || (step.is_strict()
-            && error.code == SandboxErrorCode::Timeout
-            && (not_issued || bound == ExecBound::Budget))
+    keeps_readiness_root_helper_error(step.is_strict(), bound, not_issued, error)
 }
 
 /// How one record (or its absence) decides the boot. The runtime crate does
@@ -363,7 +310,7 @@ impl IncusClient {
             Ok(out) => parse_sudo_record(step, &nonce, &out),
             Err(error) => {
                 let error = error.into_error();
-                if keeps_code(&error) {
+                if keeps_root_helper_code(&error) {
                     return Err(error);
                 }
                 None

@@ -17,7 +17,12 @@ use std::time::Duration;
 
 use sandbox_protocol::{ReadinessFailureReason, SandboxErrorCode};
 
-use super::client::{BoundInstance, IncusClient, IncusCommandOutput};
+#[cfg(test)]
+pub(super) use super::client::bound_exec_deadline;
+use super::client::{
+    AgentWait, BoundInstance, ExecBound, IncusClient, IncusCommandOutput,
+    keeps_readiness_root_helper_error, keeps_root_helper_code,
+};
 use crate::error::RuntimeError;
 
 /// The helper source, pushed per exec (never an in-image copy).
@@ -188,36 +193,73 @@ fn not_grown(label: &'static str) -> RuntimeError {
     .with_diagnostic(label)
 }
 
-/// Fence and cancellation codes keep their own retryable meaning.
-fn keeps_code(error: &RuntimeError) -> bool {
-    matches!(
-        error.code,
-        SandboxErrorCode::IdempotencyConflict
-            | SandboxErrorCode::UnknownOutcome
-            | SandboxErrorCode::Cancelled
-            | SandboxErrorCode::SandboxNotRunning
-    ) || error.is_enforcement_inconclusive()
+/// Errors that propagate out of [`IncusClient::guest_root_grow_step_readiness`]
+/// instead of collapsing into `None` for [`decide_root`]. Root growth is
+/// always strict (create only), so budget-bound or pre-spawn timeouts propagate
+/// for `check_readiness` to classify as `agent_timeout`, while an own-deadline
+/// hang (`ExecBound::HelperDeadline`) with budget left keeps
+/// `root_disk_not_grown` (`no_record`).
+pub(super) fn keeps_readiness_exec_error(
+    bound: ExecBound,
+    not_issued: bool,
+    error: &RuntimeError,
+) -> bool {
+    keeps_readiness_root_helper_error(true, bound, not_issued, error)
 }
 
 impl IncusClient {
-    /// One root-grow helper exec as guest root in the bound instance,
-    /// decided per [`decide_root`] against `disk_bytes`. Fence and
-    /// cancellation errors propagate.
+    /// Readiness-path root-grow helper exec (`kvm.rs:check_readiness`): carries
+    /// the shared readiness `wait` budget across preparation (`pre::bound`),
+    /// argv budget derivation, and post-spawn execution, decided per
+    /// [`decide_root`] against `disk_bytes`. Fence, cancellation, and
+    /// budget-bound timeout errors propagate so `check_readiness` classifies
+    /// budget exhaustion as `agent_timeout`.
+    pub(super) fn guest_root_grow_step_readiness(
+        &self,
+        bound: &BoundInstance,
+        disk_bytes: u64,
+        wait: &AgentWait,
+    ) -> Result<(), RuntimeError> {
+        let nonce = super::client::random_nonce()?;
+        let mut exec_bound = ExecBound::Budget;
+        let record = match self.exec_root_helper_bounded_readiness_with_argv(
+            bound,
+            ROOT_GROW_DEADLINE,
+            wait,
+            &mut exec_bound,
+            |deadline| root_grow_argv(&nonce, disk_bytes, deadline),
+        ) {
+            Ok(out) => parse_root_record(&nonce, &out),
+            Err(effect_err) => {
+                let not_issued = matches!(effect_err, crate::EffectError::NotIssued(_));
+                let error = effect_err.into_error();
+                if keeps_readiness_exec_error(exec_bound, not_issued, &error) {
+                    return Err(error);
+                }
+                None
+            }
+        };
+        decide_root(disk_bytes, record).map_err(not_grown)
+    }
+
+    /// Recovery-path root-grow helper exec (`kvm.rs:query_sandbox`): no shared
+    /// readiness budget. Runs under `ROOT_GROW_DEADLINE.min(self.agent_timeout)`
+    /// and preserves recovery semantics (`GuestUnavailable` with
+    /// `RootDiskNotGrown` on timeout/failure so interrupted creates trigger
+    /// immediate cleanup, and fence/cancellation errors propagated).
     pub(super) fn guest_root_grow_step(
         &self,
         bound: &BoundInstance,
         disk_bytes: u64,
     ) -> Result<(), RuntimeError> {
         let nonce = super::client::random_nonce()?;
-        // Inside readiness the client's agent timeout is the remaining
-        // readiness budget; the helper never outlives it.
         let deadline = ROOT_GROW_DEADLINE.min(self.agent_timeout);
         let argv = root_grow_argv(&nonce, disk_bytes, deadline);
         let record = match self.exec_root_helper_bounded(bound, &argv, deadline) {
             Ok(out) => parse_root_record(&nonce, &out),
             Err(error) => {
                 let error = error.into_error();
-                if keeps_code(&error) {
+                if keeps_root_helper_code(&error) {
                     return Err(error);
                 }
                 None

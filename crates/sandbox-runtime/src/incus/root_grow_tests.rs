@@ -229,6 +229,82 @@ fn failures_are_typed_root_disk_not_grown_with_a_constant_label() {
     );
 }
 
+#[test]
+fn root_grow_exec_bound_distinguishes_budget_cut_from_helper_deadline() {
+    assert_eq!(
+        bound_exec_deadline(ROOT_GROW_DEADLINE, Duration::from_secs(120)),
+        (Duration::from_secs(120), ExecBound::Budget)
+    );
+    assert_eq!(
+        bound_exec_deadline(ROOT_GROW_DEADLINE, ROOT_GROW_DEADLINE),
+        (ROOT_GROW_DEADLINE, ExecBound::Budget)
+    );
+    assert_eq!(
+        bound_exec_deadline(ROOT_GROW_DEADLINE, Duration::from_secs(300)),
+        (ROOT_GROW_DEADLINE, ExecBound::HelperDeadline)
+    );
+}
+
+#[test]
+fn root_grow_keeps_readiness_exec_error_distinguishes_budget_vs_own_deadline() {
+    let timeout = RuntimeError::new(SandboxErrorCode::Timeout, "timed out");
+    let agent_timeout = RuntimeError::new(SandboxErrorCode::GuestUnavailable, "budget exhausted")
+        .with_readiness_reason(ReadinessFailureReason::AgentTimeout);
+    let unavailable = RuntimeError::new(SandboxErrorCode::GuestUnavailable, "broken");
+
+    // Budget-bound or pre-spawn (not_issued) timeouts propagate so readiness
+    // reports `agent_timeout`.
+    assert!(keeps_readiness_exec_error(
+        ExecBound::Budget,
+        false,
+        &timeout
+    ));
+    assert!(keeps_readiness_exec_error(
+        ExecBound::Budget,
+        true,
+        &timeout
+    ));
+    assert!(keeps_readiness_exec_error(
+        ExecBound::HelperDeadline,
+        true,
+        &timeout
+    ));
+    // Own-deadline hang with readiness budget remaining collapses to `None` ->
+    // `root_disk_not_grown` (`no_record`).
+    assert!(!keeps_readiness_exec_error(
+        ExecBound::HelperDeadline,
+        false,
+        &timeout
+    ));
+    // Non-timeout guest errors still collapse to `None`.
+    assert!(!keeps_readiness_exec_error(
+        ExecBound::Budget,
+        false,
+        &unavailable
+    ));
+
+    // Fence, cancel, not-running, unknown-outcome, inconclusive enforcement and
+    // already-classified AgentTimeout propagate under every bound.
+    let kept = [
+        RuntimeError::new(SandboxErrorCode::IdempotencyConflict, "fence"),
+        RuntimeError::new(SandboxErrorCode::UnknownOutcome, "unknown"),
+        RuntimeError::new(SandboxErrorCode::Cancelled, "cancelled"),
+        RuntimeError::new(SandboxErrorCode::SandboxNotRunning, "stopped"),
+        RuntimeError::new(SandboxErrorCode::Internal, "inconclusive").enforcement_inconclusive(),
+        agent_timeout,
+    ];
+    for err in &kept {
+        assert!(
+            keeps_readiness_exec_error(ExecBound::HelperDeadline, false, err),
+            "{err:?}"
+        );
+        assert!(
+            keeps_readiness_exec_error(ExecBound::Budget, false, err),
+            "{err:?}"
+        );
+    }
+}
+
 // --- the real helper, against a temp tree -------------------------------
 
 struct Tree {

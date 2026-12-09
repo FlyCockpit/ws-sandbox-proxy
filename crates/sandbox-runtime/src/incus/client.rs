@@ -5,6 +5,7 @@ use crate::before_issue::incus as pre;
 use crate::effect::EffectResult;
 use crate::{EffectError, EffectOutcome};
 use sandbox_protocol::ReadinessFailureReason;
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 #[cfg(test)]
 use std::fs;
@@ -685,6 +686,31 @@ pub struct IncusClient {
     /// timeouts or cancellations without wall-clock sleeps.
     #[cfg(test)]
     pub(crate) guest_sudo_exec_hook: Option<TestGuestSudoExecHook>,
+    /// Test hook run immediately after `pre::bound` inside `root-grow-helper.py`
+    /// execs so tests can advance `readiness_clock` or revoke a permit during
+    /// preparation without sleeping.
+    #[cfg(test)]
+    pub(crate) root_grow_prep_hook: Option<TestRootHelperPrepHook>,
+    /// Test hook replacing the OS spawn/wait of `root-grow-helper.py` so tests
+    /// can deterministically verify post-prep argv and post-spawn wait deadline
+    /// and simulate timeouts or cancellations without wall-clock sleeps.
+    #[cfg(test)]
+    pub(crate) root_grow_exec_hook: Option<TestRootHelperExecHook>,
+    /// Test hook run between `refresh_binding` and `query_instance_metadata`
+    /// inside `verify_virtualization_policy` so tests can deterministically
+    /// advance `readiness_clock` during policy verification without sleeping.
+    #[cfg(test)]
+    pub(crate) nested_virt_policy_hook: Option<TestRootHelperPrepHook>,
+    /// Test hook run immediately after `pre::bound` inside `nested-virt-helper.py`
+    /// execs so tests can advance `readiness_clock` or revoke a permit during
+    /// preparation without sleeping.
+    #[cfg(test)]
+    pub(crate) nested_virt_prep_hook: Option<TestRootHelperPrepHook>,
+    /// Test hook replacing the OS spawn/wait of `nested-virt-helper.py` so tests
+    /// can deterministically verify the exact exec deadline and simulate
+    /// timeouts or cancellations without wall-clock sleeps.
+    #[cfg(test)]
+    pub(crate) nested_virt_exec_hook: Option<TestRootHelperExecHook>,
     /// Observe the actual withdrawal boundary's destination and caller budget.
     #[cfg(test)]
     pub(crate) dns_withdrawal_budgets: Option<DnsWithdrawalBudgets>,
@@ -798,16 +824,19 @@ impl std::fmt::Debug for TestGuestSpawnHook {
 pub struct TestMutationCommitHook(pub std::sync::Arc<dyn Fn() + Send + Sync>);
 
 #[cfg(test)]
-type GuestSudoPrepFn = std::sync::Arc<dyn Fn() -> Result<(), RuntimeError> + Send + Sync>;
+type RootHelperPrepFn = std::sync::Arc<dyn Fn() -> Result<(), RuntimeError> + Send + Sync>;
 
 #[cfg(test)]
 #[derive(Clone)]
-pub(crate) struct TestGuestSudoPrepHook(pub GuestSudoPrepFn);
+pub(crate) struct TestRootHelperPrepHook(pub RootHelperPrepFn);
 
 #[cfg(test)]
-impl std::fmt::Debug for TestGuestSudoPrepHook {
+pub(crate) use TestRootHelperPrepHook as TestGuestSudoPrepHook;
+
+#[cfg(test)]
+impl std::fmt::Debug for TestRootHelperPrepHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("TestGuestSudoPrepHook(..)")
+        f.write_str("TestRootHelperPrepHook(..)")
     }
 }
 
@@ -824,6 +853,24 @@ pub(crate) struct TestGuestSudoExecHook(pub GuestSudoExecFn);
 impl std::fmt::Debug for TestGuestSudoExecHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("TestGuestSudoExecHook(..)")
+    }
+}
+
+#[cfg(test)]
+type RootHelperExecFn = std::sync::Arc<
+    dyn Fn(&[String], Duration) -> Result<IncusCommandOutput, crate::effect::Observation>
+        + Send
+        + Sync,
+>;
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestRootHelperExecHook(pub RootHelperExecFn);
+
+#[cfg(test)]
+impl std::fmt::Debug for TestRootHelperExecHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestRootHelperExecHook(..)")
     }
 }
 
@@ -1012,6 +1059,76 @@ pub(super) enum PassValidation {
     Unobserved,
 }
 
+/// Which limit bounded one readiness-path root helper exec.
+///
+/// Inside `check_readiness`, `AgentWait` tracks the remaining readiness budget
+/// across preparation (`pre::bound`) and helper execution. Distinguishing
+/// which limit bound the exec lets [`keeps_readiness_root_helper_error`] keep a
+/// budget-cut `Timeout` for `check_readiness` to classify as `agent_timeout`,
+/// while a helper that hangs past its own deadline with readiness budget still
+/// remaining keeps its concrete guest/image failure reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExecBound {
+    /// `remaining <= own_deadline`: the readiness budget cut the exec.
+    Budget,
+    /// `remaining > own_deadline`: the helper's own deadline cut the exec
+    /// while the readiness budget still had room.
+    HelperDeadline,
+}
+
+/// Choose the effective exec deadline and record which limit bound it.
+pub(super) fn bound_exec_deadline(
+    own_deadline: Duration,
+    budget: Duration,
+) -> (Duration, ExecBound) {
+    if budget <= own_deadline {
+        (budget, ExecBound::Budget)
+    } else {
+        (own_deadline, ExecBound::HelperDeadline)
+    }
+}
+
+/// Fence and cancellation codes from a root helper keep their own retryable
+/// meaning rather than collapsing into a guest/image failure.
+pub(super) fn keeps_root_helper_code(error: &RuntimeError) -> bool {
+    matches!(
+        error.code,
+        SandboxErrorCode::IdempotencyConflict
+            | SandboxErrorCode::UnknownOutcome
+            | SandboxErrorCode::Cancelled
+            | SandboxErrorCode::SandboxNotRunning
+    ) || error.is_enforcement_inconclusive()
+}
+
+/// Errors that propagate out of a readiness-path root helper step instead of
+/// collapsing into its concrete guest/image failure:
+/// - Fence, cancellation, not-running, unknown-outcome and inconclusive
+///   enforcement errors always keep their retryable meaning.
+/// - An already-classified `AgentTimeout` (readiness budget exhausted before
+///   helper spawn) always propagates so readiness stops immediately.
+/// - For strict steps, a `Timeout` propagates when the readiness budget
+///   (`ExecBound::Budget`) or a pre-spawn host check (`not_issued`, which ran
+///   under `wait.remaining()`) cut the call, so `check_readiness` classifies
+///   budget exhaustion as `agent_timeout`.
+/// - Non-strict steps (reconnect guest-sudo revoke) still never fail the boot
+///   on plain `Timeout`; inside `check_readiness`, the immediately following
+///   `wait.remaining()` check still catches an exhausted readiness budget as
+///   `agent_timeout`.
+/// - A helper that hangs past its own deadline (`ExecBound::HelperDeadline`)
+///   after spawning does not propagate, preserving its guest/image reason.
+pub(super) fn keeps_readiness_root_helper_error(
+    strict: bool,
+    bound: ExecBound,
+    not_issued: bool,
+    error: &RuntimeError,
+) -> bool {
+    keeps_root_helper_code(error)
+        || error.readiness_reason() == Some(ReadinessFailureReason::AgentTimeout)
+        || (strict
+            && error.code == SandboxErrorCode::Timeout
+            && (not_issued || bound == ExecBound::Budget))
+}
+
 /// Timeout policy for [`IncusClient::exec_argv_effect_with_limit`].
 enum ExecTimeout<'a> {
     /// Fixed bound (or `self.host_call_timeout()` when `None`).
@@ -1023,7 +1140,7 @@ enum ExecTimeout<'a> {
     ReadinessBudget {
         own_deadline: Duration,
         wait: &'a AgentWait,
-        bound_out: &'a mut super::guest_sudo::ExecBound,
+        bound_out: &'a mut ExecBound,
     },
 }
 
@@ -1231,6 +1348,16 @@ impl IncusClient {
             guest_sudo_prep_hook: None,
             #[cfg(test)]
             guest_sudo_exec_hook: None,
+            #[cfg(test)]
+            root_grow_prep_hook: None,
+            #[cfg(test)]
+            root_grow_exec_hook: None,
+            #[cfg(test)]
+            nested_virt_policy_hook: None,
+            #[cfg(test)]
+            nested_virt_prep_hook: None,
+            #[cfg(test)]
+            nested_virt_exec_hook: None,
             #[cfg(test)]
             dns_withdrawal_budgets: None,
             #[cfg(test)]
@@ -2608,7 +2735,7 @@ impl IncusClient {
         argv: &[String],
         own_deadline: Duration,
         wait: &AgentWait,
-        bound_out: &mut super::guest_sudo::ExecBound,
+        bound_out: &mut ExecBound,
     ) -> EffectResult<IncusCommandOutput> {
         self.exec_argv_effect_with_limit(
             bound,
@@ -2621,6 +2748,34 @@ impl IncusClient {
             },
             Some(512),
             true,
+        )
+    }
+
+    /// [`Self::exec_root_helper_bounded_readiness`] for helpers whose argv
+    /// embeds the effective post-preparation deadline (e.g. `root-grow-helper.py`).
+    /// `build_argv` runs after `pre::bound` with the re-sampled deadline.
+    pub(super) fn exec_root_helper_bounded_readiness_with_argv<F>(
+        &self,
+        bound: &BoundInstance,
+        own_deadline: Duration,
+        wait: &AgentWait,
+        bound_out: &mut ExecBound,
+        build_argv: F,
+    ) -> EffectResult<IncusCommandOutput>
+    where
+        F: Fn(Duration) -> Vec<String>,
+    {
+        self.exec_argv_effect_with_limit_inner(
+            bound,
+            None,
+            ExecTimeout::ReadinessBudget {
+                own_deadline,
+                wait,
+                bound_out,
+            },
+            Some(512),
+            true,
+            move |deadline| Cow::Owned(build_argv(deadline)),
         )
     }
 
@@ -2643,15 +2798,94 @@ impl IncusClient {
         )
     }
 
+    #[cfg(test)]
+    fn root_helper_prep_hook_for(&self, argv: &[String]) -> Option<&TestRootHelperPrepHook> {
+        match argv.get(5).map(String::as_str) {
+            Some(src) if src == super::guest_sudo::GUEST_SUDO_HELPER => {
+                self.guest_sudo_prep_hook.as_ref()
+            }
+            Some(src) if src == super::root_grow::ROOT_GROW_HELPER => {
+                self.root_grow_prep_hook.as_ref()
+            }
+            Some(src) if src == virtualization::GUEST_KVM_HELPER => {
+                self.nested_virt_prep_hook.as_ref()
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn has_root_helper_exec_hook_for(&self, argv: &[String]) -> bool {
+        match argv.get(5).map(String::as_str) {
+            Some(src) if src == super::guest_sudo::GUEST_SUDO_HELPER => {
+                self.guest_sudo_exec_hook.is_some()
+            }
+            Some(src) if src == super::root_grow::ROOT_GROW_HELPER => {
+                self.root_grow_exec_hook.is_some()
+            }
+            Some(src) if src == virtualization::GUEST_KVM_HELPER => {
+                self.nested_virt_exec_hook.is_some()
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn run_root_helper_exec_hook(
+        &self,
+        argv: &[String],
+        wait_deadline: Duration,
+    ) -> Option<Result<IncusCommandOutput, crate::effect::Observation>> {
+        match argv.get(5).map(String::as_str) {
+            Some(src) if src == super::guest_sudo::GUEST_SUDO_HELPER => {
+                self.guest_sudo_exec_hook.as_ref().map(|hook| {
+                    let mode = argv.get(6).map(String::as_str).unwrap_or("");
+                    (hook.0)(mode, wait_deadline)
+                })
+            }
+            Some(src) if src == super::root_grow::ROOT_GROW_HELPER => self
+                .root_grow_exec_hook
+                .as_ref()
+                .map(|hook| (hook.0)(argv, wait_deadline)),
+            Some(src) if src == virtualization::GUEST_KVM_HELPER => self
+                .nested_virt_exec_hook
+                .as_ref()
+                .map(|hook| (hook.0)(argv, wait_deadline)),
+            _ => None,
+        }
+    }
+
     fn exec_argv_effect_with_limit(
         &self,
         bound: &BoundInstance,
         argv: &[String],
         cwd: Option<&str>,
-        mut timeout: ExecTimeout<'_>,
+        timeout: ExecTimeout<'_>,
         output_limit: Option<usize>,
         root_helper: bool,
     ) -> EffectResult<IncusCommandOutput> {
+        self.exec_argv_effect_with_limit_inner(
+            bound,
+            cwd,
+            timeout,
+            output_limit,
+            root_helper,
+            |_| Cow::Borrowed(argv),
+        )
+    }
+
+    fn exec_argv_effect_with_limit_inner<'a, F>(
+        &self,
+        bound: &BoundInstance,
+        cwd: Option<&str>,
+        mut timeout: ExecTimeout<'_>,
+        output_limit: Option<usize>,
+        root_helper: bool,
+        build_argv: F,
+    ) -> EffectResult<IncusCommandOutput>
+    where
+        F: Fn(Duration) -> Cow<'a, [String]>,
+    {
         let name = bound.name();
         pre::phase(
             |before| {
@@ -2668,21 +2902,17 @@ impl IncusClient {
                 pre::bound(&before, pre_client.as_ref().unwrap_or(self), bound)?;
                 #[cfg(test)]
                 if root_helper
-                    && argv
-                        .get(5)
-                        .is_some_and(|src| src == super::guest_sudo::GUEST_SUDO_HELPER)
-                    && let Some(hook) = &self.guest_sudo_prep_hook
+                    && (self.guest_sudo_prep_hook.is_some()
+                        || self.root_grow_prep_hook.is_some()
+                        || self.nested_virt_prep_hook.is_some())
                 {
-                    (hook.0)().map_err(crate::before_issue::not_issued)?;
+                    let probe_argv = build_argv(Duration::ZERO);
+                    if let Some(hook) = self.root_helper_prep_hook_for(&probe_argv) {
+                        (hook.0)().map_err(crate::before_issue::not_issued)?;
+                    }
                 }
                 pre::name(&before, name)?;
                 pre::guest(&before, &self.guest)?;
-                if argv.is_empty() {
-                    return Err(crate::before_issue::not_issued(RuntimeError::new(
-                        SandboxErrorCode::ProtocolError,
-                        "exec requires at least one argv entry",
-                    )));
-                }
                 if let Some(cwd) = cwd {
                     pre::path(&before, cwd, false)?;
                 }
@@ -2697,12 +2927,18 @@ impl IncusClient {
                         if remaining.is_zero() {
                             return Err(crate::before_issue::not_issued(wait.deadline_error(name)));
                         }
-                        let (deadline, bound_kind) =
-                            super::guest_sudo::bound_exec_deadline(*own_deadline, remaining);
+                        let (deadline, bound_kind) = bound_exec_deadline(*own_deadline, remaining);
                         **bound_out = bound_kind;
                         deadline
                     }
                 };
+                let argv = build_argv(exec_deadline);
+                if argv.is_empty() {
+                    return Err(crate::before_issue::not_issued(RuntimeError::new(
+                        SandboxErrorCode::ProtocolError,
+                        "exec requires at least one argv entry",
+                    )));
+                }
                 let mut args = vec!["exec".to_string(), name.to_string(), "-T".to_string()];
                 if root_helper {
                     // The declared identity still validates (as for every exec).
@@ -2732,12 +2968,7 @@ impl IncusClient {
                         |before| {
                             before.issue(|| {
                                 #[cfg(test)]
-                                if root_helper
-                                    && argv.get(5).is_some_and(|src| {
-                                        src == super::guest_sudo::GUEST_SUDO_HELPER
-                                    })
-                                    && self.guest_sudo_exec_hook.is_some()
-                                {
+                                if root_helper && self.has_root_helper_exec_hook_for(&argv) {
                                     return self.admit_guest_spawn(
                                         bound,
                                         &mut command,
@@ -2757,21 +2988,17 @@ impl IncusClient {
                                 } => {
                                     let remaining = wait.remaining();
                                     let (deadline, bound_kind) =
-                                        super::guest_sudo::bound_exec_deadline(
-                                            *own_deadline,
-                                            remaining,
-                                        );
+                                        bound_exec_deadline(*own_deadline, remaining);
                                     **bound_out = bound_kind;
                                     deadline
                                 }
                             };
                             #[cfg(test)]
                             if child.is_none()
-                                && let Some(hook) = &self.guest_sudo_exec_hook
+                                && let Some(result) =
+                                    self.run_root_helper_exec_hook(&argv, wait_deadline)
                             {
-                                let mode = argv.get(6).map(String::as_str).unwrap_or("");
-                                return (hook.0)(mode, wait_deadline)
-                                    .map_err(crate::effect::PostIssueError::Unknown);
+                                return result.map_err(crate::effect::PostIssueError::Unknown);
                             }
                             let child = child.expect("real spawn always yields a child");
                             wait_process_with_limit(
@@ -3111,10 +3338,16 @@ impl IncusClient {
     /// standard 120 s budget.
     pub(super) fn readiness_wait(&self, mode: crate::ReadinessMode) -> AgentWait {
         match mode {
-            crate::ReadinessMode::BuildBootstrap => AgentWait::new(
-                self.agent_timeout.max(BOOTSTRAP_AGENT_TIMEOUT),
-                self.reboot_settle,
-            ),
+            crate::ReadinessMode::BuildBootstrap => {
+                let wait = AgentWait::new(
+                    self.agent_timeout.max(BOOTSTRAP_AGENT_TIMEOUT),
+                    self.reboot_settle,
+                );
+                #[cfg(test)]
+                return wait.on_clock(self.readiness_clock.clone());
+                #[cfg(not(test))]
+                wait
+            }
             crate::ReadinessMode::Standard => self.agent_wait(),
         }
     }

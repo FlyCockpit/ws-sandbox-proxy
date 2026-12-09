@@ -7,6 +7,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 ### Fixed
 
 - Readiness budget exhaustion during the guest sudo helper step is now reported as `agent_timeout` instead of a guest sudo or image check failure (`guest_sudo_unavailable` / `guest_check`), while a helper hanging past its own deadline with readiness budget left keeps its image-failure classification and non-strict revokes on reconnect or recovery still never fail the boot.
+- Readiness budget exhaustion during the guest root-growth or nested-virtualization helper steps is now bounded by the live readiness budget across preparation and execution and reported as `agent_timeout` instead of `root_disk_not_grown`, while an own-deadline hang with readiness budget left keeps `root_disk_not_grown` / `guest_check` and allocation recovery keeps its existing semantics.
 
 ## 1.4.0 - 2026-12-09
 
