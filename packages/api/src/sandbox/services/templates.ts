@@ -8,7 +8,6 @@ import { isPrismaUniqueViolation } from "../../lib/prisma-errors";
 import {
   acknowledgeTargetDeletion,
   authorizeServiceAction,
-  authorizeServiceIntent,
   credentialValidityCheck,
   lockServiceCredential,
   lockServiceWritePolicy,
@@ -44,7 +43,7 @@ import { wakeImageScheduler } from "../image-store/config";
 import { artifactReferenced, templateReferenced } from "../image-store/references";
 import { isIncusImageRef, normalizeIncusFingerprint } from "../incus-image";
 import { lockPoolGraph } from "../pool-locks";
-import { setupActorOf } from "../principal-kinds";
+import { isApiRetireActor, setupActorOf } from "../principal-kinds";
 import { hostDatabaseNow } from "../relay-fence";
 import { writeRevisionDefaults } from "../revision-config";
 import { type SetupWriteOptions, withSetupReceipt } from "../setup-receipts";
@@ -772,154 +771,180 @@ export const retireTemplate = serviceProcedure(
   },
 );
 
+/**
+ * Permanent template delete is archive-class authority on every plane (see
+ * SERVICE_ACTION_REQUIREMENTS): `templates.delete` is the browser session and
+ * kind API keys (`templates:retire`, `DELETE /v1/templates/{id}`);
+ * `templates.deleteFromAgent` is MCP `template_delete` (`templates:write` +
+ * `setup:write`). Each plane enters through its own action, so the entry
+ * check, ticket renewal and refusal all use that plane's scopes.
+ */
 export const deleteTemplate = serviceProcedure(
   {
     action: "templates.delete",
     intentOnly: true,
     target: (input: SandboxIdInput) => ({ logicalTemplateId: input.id }),
   },
-  async (
-    owner: Principal,
-    input: SandboxIdInput,
-    action: "templates.delete" | "templates.deleteFromAgent" = "templates.delete",
-    options?: SetupWriteOptions,
-  ) => {
-    // MCP template_delete requires an MCP credential with setup:write (never a kind API key).
-    if (action === "templates.deleteFromAgent" && setupActorOf(owner) === null)
-      throw new ORPCError("FORBIDDEN", {
-        message: "A browser session or an MCP credential with setup:write is required.",
-      });
-    await authorizeServiceIntent(owner, action);
-    await consumeSandboxWriteBudget(owner.ownerId, "tag");
-    const artifactsToDelete: { id: string; objectKey: string | null }[] = [];
-    const result = await prisma.$transaction(async (tx) => {
-      artifactsToDelete.length = 0;
-      // Lock order: policy(shared) → owner → credential key (FOR SHARE,
-      // revalidated) → placement(31) → logical template → revisions → artifacts.
-      await lockServiceWritePolicy(owner, tx);
-      await lockOwnerForAdmission(tx, owner.ownerId);
-      const stillValid = await lockServiceCredential(owner, action, tx, []);
-      await lockOwnerPlacement(tx, owner.ownerId);
-      await tx.$queryRaw`SELECT id FROM sandbox_logical_template WHERE id = ${input.id} AND "userId" = ${owner.ownerId} FOR UPDATE`;
-      return withSetupReceipt(
-        tx,
-        owner,
-        options?.receipt,
-        () => ({ templateId: input.id }),
-        async () => {
-          await authorizeServiceAction(owner, action, { logicalTemplateId: input.id }, tx);
-          const logical = await visibleLogicalTemplate(tx, owner, input.id);
-          if (!logical.archivedAt) throw templateNotArchived();
-          const revisions = await tx.$queryRaw<{ id: string; incusFingerprint: string }[]>`
-            SELECT id, "incusFingerprint" FROM sandbox_template_revision
-            WHERE "templateId" = ${input.id} AND "userId" = ${owner.ownerId}
-            ORDER BY id FOR UPDATE`;
-          const revisionIds = revisions.map((r) => r.id);
-          const fingerprints = [...new Set(revisions.map((r) => r.incusFingerprint))];
-          if (await templateReferenced(tx, owner.ownerId, input.id, revisionIds, fingerprints))
-            throw templateInUse();
-          const now = new Date();
-          await tx.sandboxTemplate.update({
-            where: { id: input.id, userId: owner.ownerId },
+  (owner: Principal, input: SandboxIdInput) => deleteTemplateAs(owner, input, "templates.delete"),
+);
+
+/** MCP `template_delete`; see {@link deleteTemplate}. */
+export const deleteTemplateFromAgent = serviceProcedure(
+  {
+    action: "templates.deleteFromAgent",
+    intentOnly: true,
+    target: (input: SandboxIdInput) => ({ logicalTemplateId: input.id }),
+  },
+  (owner: Principal, input: SandboxIdInput, options?: SetupWriteOptions) =>
+    deleteTemplateAs(owner, input, "templates.deleteFromAgent", options),
+);
+
+async function deleteTemplateAs(
+  owner: Principal,
+  input: SandboxIdInput,
+  action: "templates.delete" | "templates.deleteFromAgent",
+  options?: SetupWriteOptions,
+) {
+  // Defense in depth on top of the scopes: the /v1 route is the browser
+  // session or a kind API key, MCP template_delete an MCP credential.
+  if (action === "templates.delete" && !isApiRetireActor(owner))
+    throw new ORPCError("FORBIDDEN", {
+      message: "A browser session or an API key with templates:retire is required.",
+    });
+  if (action === "templates.deleteFromAgent" && setupActorOf(owner) === null)
+    throw new ORPCError("FORBIDDEN", {
+      message: "A browser session or an MCP credential with setup:write is required.",
+    });
+  // The entry (serviceProcedure) already ran this action's intent check.
+  await consumeSandboxWriteBudget(owner.ownerId, "tag");
+  const artifactsToDelete: { id: string; objectKey: string | null }[] = [];
+  const result = await prisma.$transaction(async (tx) => {
+    artifactsToDelete.length = 0;
+    // Lock order: policy(shared) → owner → credential key (FOR SHARE,
+    // revalidated) → placement(31) → logical template → revisions → artifacts.
+    await lockServiceWritePolicy(owner, tx);
+    await lockOwnerForAdmission(tx, owner.ownerId);
+    const stillValid = await lockServiceCredential(owner, action, tx, []);
+    await lockOwnerPlacement(tx, owner.ownerId);
+    await tx.$queryRaw`SELECT id FROM sandbox_logical_template WHERE id = ${input.id} AND "userId" = ${owner.ownerId} FOR UPDATE`;
+    return withSetupReceipt(
+      tx,
+      owner,
+      options?.receipt,
+      () => ({ templateId: input.id }),
+      async () => {
+        await authorizeServiceAction(owner, action, { logicalTemplateId: input.id }, tx);
+        const logical = await visibleLogicalTemplate(tx, owner, input.id);
+        if (!logical.archivedAt) throw templateNotArchived();
+        const revisions = await tx.$queryRaw<{ id: string; incusFingerprint: string }[]>`
+          SELECT id, "incusFingerprint" FROM sandbox_template_revision
+          WHERE "templateId" = ${input.id} AND "userId" = ${owner.ownerId}
+          ORDER BY id FOR UPDATE`;
+        const revisionIds = revisions.map((r) => r.id);
+        const fingerprints = [...new Set(revisions.map((r) => r.incusFingerprint))];
+        if (await templateReferenced(tx, owner.ownerId, input.id, revisionIds, fingerprints))
+          throw templateInUse();
+        const now = new Date();
+        await tx.sandboxTemplate.update({
+          where: { id: input.id, userId: owner.ownerId },
+          data: {
+            deletedAt: now,
+            communitySource: null,
+            captureScrubPaths: [],
+            pruneAfterDays: null,
+          },
+        });
+        await tx.sandboxTemplateTag.deleteMany({
+          where: { templateId: input.id, userId: owner.ownerId },
+        });
+        await tx.sandboxUpstreamImage.deleteMany({
+          where: { templateId: input.id, userId: owner.ownerId },
+        });
+        if (revisionIds.length > 0) {
+          await tx.sandboxTemplateRevision.updateMany({
+            where: { templateId: input.id, userId: owner.ownerId, retiredAt: null },
+            data: { retiredAt: now, retiredReason: "manual" },
+          });
+          await tx.sandboxTemplateRevision.updateMany({
+            where: { templateId: input.id, userId: owner.ownerId },
             data: {
-              deletedAt: now,
-              communitySource: null,
-              captureScrubPaths: [],
-              pruneAfterDays: null,
+              defaultCwd: null,
+              startCmd: null,
+              readyCmd: null,
+              readyTimeoutMs: null,
+              captureTag: null,
             },
           });
-          await tx.sandboxTemplateTag.deleteMany({
-            where: { templateId: input.id, userId: owner.ownerId },
+          await tx.sandboxTemplateAvailability.deleteMany({
+            where: { userId: owner.ownerId, revisionId: { in: revisionIds } },
           });
-          await tx.sandboxUpstreamImage.deleteMany({
-            where: { templateId: input.id, userId: owner.ownerId },
+          await tx.sandboxRevisionConfig.deleteMany({
+            where: { userId: owner.ownerId, revisionId: { in: revisionIds } },
           });
-          if (revisionIds.length > 0) {
-            await tx.sandboxTemplateRevision.updateMany({
-              where: { templateId: input.id, userId: owner.ownerId, retiredAt: null },
-              data: { retiredAt: now, retiredReason: "manual" },
-            });
-            await tx.sandboxTemplateRevision.updateMany({
-              where: { templateId: input.id, userId: owner.ownerId },
+          await tx.sdkKeyRevisionAllowlist.deleteMany({
+            where: { userId: owner.ownerId, templateRevisionId: { in: revisionIds } },
+          });
+        }
+        if (fingerprints.length > 0) {
+          const artifacts = await tx.$queryRaw<
+            {
+              id: string;
+              fingerprint: string;
+              state: string;
+              objectKey: string | null;
+              unreferencedSince: Date | null;
+            }[]
+          >`SELECT id, fingerprint, state::text, "objectKey", "unreferencedSince"
+            FROM sandbox_image_artifact
+            WHERE "userId" = ${owner.ownerId} AND fingerprint = ANY(${fingerprints}::text[])
+            ORDER BY id FOR UPDATE`;
+          for (const artifact of artifacts) {
+            if (
+              artifact.state !== "STORED" &&
+              artifact.state !== "CORRUPT" &&
+              artifact.state !== "FAILED" &&
+              artifact.state !== "LOCAL"
+            )
+              continue;
+            if (await artifactReferenced(tx, owner.ownerId, artifact.fingerprint)) continue;
+            await tx.sandboxImageArtifact.update({
+              where: { id: artifact.id },
               data: {
-                defaultCwd: null,
-                startCmd: null,
-                readyCmd: null,
-                readyTimeoutMs: null,
-                captureTag: null,
+                state: "DELETING",
+                unreferencedSince: artifact.unreferencedSince ?? now,
+                deleteAfter: now,
               },
             });
-            await tx.sandboxTemplateAvailability.deleteMany({
-              where: { userId: owner.ownerId, revisionId: { in: revisionIds } },
-            });
-            await tx.sandboxRevisionConfig.deleteMany({
-              where: { userId: owner.ownerId, revisionId: { in: revisionIds } },
-            });
-            await tx.sdkKeyRevisionAllowlist.deleteMany({
-              where: { userId: owner.ownerId, templateRevisionId: { in: revisionIds } },
-            });
+            artifactsToDelete.push({ id: artifact.id, objectKey: artifact.objectKey });
           }
-          if (fingerprints.length > 0) {
-            const artifacts = await tx.$queryRaw<
-              {
-                id: string;
-                fingerprint: string;
-                state: string;
-                objectKey: string | null;
-                unreferencedSince: Date | null;
-              }[]
-            >`SELECT id, fingerprint, state::text, "objectKey", "unreferencedSince"
-              FROM sandbox_image_artifact
-              WHERE "userId" = ${owner.ownerId} AND fingerprint = ANY(${fingerprints}::text[])
-              ORDER BY id FOR UPDATE`;
-            for (const artifact of artifacts) {
-              if (
-                artifact.state !== "STORED" &&
-                artifact.state !== "CORRUPT" &&
-                artifact.state !== "FAILED" &&
-                artifact.state !== "LOCAL"
-              )
-                continue;
-              if (await artifactReferenced(tx, owner.ownerId, artifact.fingerprint)) continue;
-              await tx.sandboxImageArtifact.update({
-                where: { id: artifact.id },
-                data: {
-                  state: "DELETING",
-                  unreferencedSince: artifact.unreferencedSince ?? now,
-                  deleteAfter: now,
-                },
-              });
-              artifactsToDelete.push({ id: artifact.id, objectKey: artifact.objectKey });
-            }
-          }
-          return { id: input.id, deleted: true as const };
-        },
-        stillValid,
+        }
+        return { id: input.id, deleted: true as const };
+      },
+      stillValid,
+    );
+  });
+  // Revalidate credential+scopes and renew ticket now that the target and
+  // its allowlist rows were deleted, avoiding a post-commit 404/503 guard error.
+  await acknowledgeTargetDeletion(owner, action);
+  // Release every unreferenced host copy and remove condemned S3 objects without grace.
+  wakeImageScheduler();
+  if (artifactsToDelete.length > 0) {
+    const [{ finishArtifactDelete, enqueueImageGc }, { imageStore }] = await Promise.all([
+      import("../image-store/jobs"),
+      import("../image-store/s3"),
+    ]);
+    const store = imageStore();
+    let retryNeeded = false;
+    for (const artifact of artifactsToDelete) {
+      const done = await finishArtifactDelete(store, artifact.id, artifact.objectKey).catch(
+        () => false,
       );
-    });
-    // Revalidate credential+scopes and renew ticket now that the target and
-    // its allowlist rows were deleted, avoiding a post-commit 404/503 guard error.
-    await acknowledgeTargetDeletion(owner, action);
-    // Release every unreferenced host copy and remove condemned S3 objects without grace.
-    wakeImageScheduler();
-    if (artifactsToDelete.length > 0) {
-      const [{ finishArtifactDelete, enqueueImageGc }, { imageStore }] = await Promise.all([
-        import("../image-store/jobs"),
-        import("../image-store/s3"),
-      ]);
-      const store = imageStore();
-      let retryNeeded = false;
-      for (const artifact of artifactsToDelete) {
-        const done = await finishArtifactDelete(store, artifact.id, artifact.objectKey).catch(
-          () => false,
-        );
-        if (!done) retryNeeded = true;
-      }
-      if (retryNeeded) await enqueueImageGc().catch(() => {});
+      if (!done) retryNeeded = true;
     }
-    return result;
-  },
-);
+    if (retryNeeded) await enqueueImageGc().catch(() => {});
+  }
+  return result;
+}
 
 export const listRevisionChoices = serviceProcedure(
   { sessionOnly: true },

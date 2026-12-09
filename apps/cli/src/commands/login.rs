@@ -39,7 +39,7 @@ pub struct Args {
     #[arg(long, requires = "access")]
     pub templates: bool,
 
-    /// Request archiving templates and retiring revisions (requires --access write).
+    /// Request archiving, retiring and permanently deleting templates (requires --access write).
     #[arg(long, requires = "access")]
     pub templates_retire: bool,
 
@@ -354,7 +354,7 @@ impl Args {
             parts.push("template authoring".into());
         }
         if self.templates_retire {
-            parts.push("template retirement".into());
+            parts.push("template archiving, retirement and deletion".into());
         }
         let creds = self.credential_request();
         let mut cred_parts = Vec::new();
@@ -544,7 +544,10 @@ impl<'a> Granted<'a> {
         output::line(format!("login: {} ({})", self.name, self.key_id))?;
         output::line(format!("access: {}", self.access))?;
         output::line(format!("template authoring: {}", self.templates))?;
-        output::line(format!("template retire: {}", self.templates_retire))?;
+        output::line(format!(
+            "template archive, retire and delete: {}",
+            self.templates_retire
+        ))?;
         let cred_use = CredentialUseSummary::of(
             self.scopes,
             Some("allOwned"),
@@ -925,7 +928,8 @@ fn grant_warnings(
         warnings.push("you asked for templates; the approval did not grant them".into());
     }
     if args.templates_retire && !can_retire_templates(&login.scopes) {
-        warnings.push("you asked for template retirement; the approval did not grant it".into());
+        warnings
+            .push("you asked for template archiving, retirement and deletion; the approval did not grant it".into());
     }
     let granted_creds = credential_permissions(&login.scopes);
     let cred_req = args.credential_request();
@@ -1150,7 +1154,7 @@ mod tests {
         );
         assert_eq!(
             all.description(),
-            "write access, template authoring, template retirement, credentials read, use (codex, My Login), pools build, gpu, only sandboxes this login creates, at most 3 live sandboxes, expires after 90 days"
+            "write access, template authoring, template archiving, retirement and deletion, credentials read, use (codex, My Login), pools build, gpu, only sandboxes this login creates, at most 3 live sandboxes, expires after 90 days"
         );
         let use_all = args(&["test", "--access", "write", "--credentials", "use:all"]);
         assert!(use_all.validate().is_ok());

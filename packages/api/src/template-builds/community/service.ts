@@ -3,7 +3,11 @@ import { ORPCError } from "@orpc/server";
 import prisma, { type Prisma } from "@wssp/db";
 import { lockOwnerForAdmission } from "@wssp/db/account-deletion";
 import { canonicalJson, parseRecipe, sha256Hex } from "@wssp/template-recipe";
-import { authorizeServiceIntent, serviceResourceFilter } from "../../lib/sdk-key-access";
+import {
+  authorizeServiceIntent,
+  insufficientScope,
+  serviceResourceFilter,
+} from "../../lib/sdk-key-access";
 import type { Principal } from "../../sandbox/contracts";
 import { lockOwnerPlacement } from "../../sandbox/direct-placement";
 import { hostNotFound, templateNotFound } from "../../sandbox/errors";
@@ -111,7 +115,7 @@ function preflight(principal: Principal, entry: CommunityImageEntry) {
       data: { code: "template.community_key_scope" },
     });
   if (!isBrowserSession(principal) && !grantOf(principal).has("templates:write"))
-    throw new ORPCError("FORBIDDEN");
+    throw insufficientScope(["templates:write"]);
   const timeoutMinutes = communityTimeoutMinutes(entry);
   // A misfit is refused, never truncated (S8).
   if (

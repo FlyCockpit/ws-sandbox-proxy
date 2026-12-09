@@ -293,6 +293,23 @@ function forbidden(message = "Insufficient scope.") {
   return new ORPCError("FORBIDDEN", { message });
 }
 
+/**
+ * Refuse (403) unless the principal holds every scope in `required`. The
+ * refusal names exactly the missing scopes (`data.missingScopes`, public scope
+ * names only), so a client can say which permission to ask for.
+ */
+function requireScopes(principal: ServicePrincipal, required: readonly ServiceScope[]): void {
+  if (hasScopes(principal, required)) return;
+  throw scopeRefusal(required.filter((scope) => !principal.scopes.has(scope)));
+}
+
+function scopeRefusal(missingScopes: readonly ServiceScope[]) {
+  return new ORPCError("FORBIDDEN", {
+    message: `Insufficient scope: needs ${missingScopes.join(", ")}.`,
+    data: { missingScopes: [...missingScopes] },
+  });
+}
+
 export { authorityMoved, isAuthorityMoved };
 
 /** Bounded internal re-check of an entry check whose ticket moved. */
@@ -360,9 +377,15 @@ function authorityScopeOf(principal: Principal): AuthorityScope {
   }
 }
 
-/** The refusal of a principal that lacks a scope a service step needs (403 FORBIDDEN). */
-export function insufficientScope(): ORPCError<"FORBIDDEN", unknown> {
-  return forbidden();
+/**
+ * The refusal of a principal that lacks a scope a service step needs (403
+ * FORBIDDEN), naming `missingScopes` when given. Omit them only for a check
+ * that is not about a scope the credential could be granted.
+ */
+export function insufficientScope(
+  missingScopes?: readonly ServiceScope[],
+): ORPCError<"FORBIDDEN", unknown> {
+  return missingScopes && missingScopes.length > 0 ? scopeRefusal(missingScopes) : forbidden();
 }
 
 /**
@@ -668,7 +691,7 @@ export async function lockServiceCredential(
       : fresh.scopes;
   if (grantSignature({ ...fresh, scopes }) !== grantSignature(principal))
     throw forbidden("Authority changed during request.");
-  if (!hasScopes(principal, SERVICE_ACTION_REQUIREMENTS[action].scopes)) throw forbidden();
+  requireScopes(principal, SERVICE_ACTION_REQUIREMENTS[action].scopes);
   if (isMovedOutcome(outcome)) {
     refuseExpired(fresh.expiresAt);
     throw authorityMoved();
@@ -755,9 +778,7 @@ function checkServiceAction(
   context: ServiceActionContext = {},
 ): void {
   const requirement = SERVICE_ACTION_REQUIREMENTS[action];
-  if (!hasScopes(principal, requirement.scopes)) {
-    throw forbidden();
-  }
+  requireScopes(principal, requirement.scopes);
 
   const retained = storedContexts.has(context) && storedGrantsAllowed(principal, context, action);
   if (
@@ -1124,7 +1145,7 @@ async function authorizeCredential(
   if (oauthScopes)
     principal.scopes = new Set([...fresh.scopes].filter((scope) => oauthScopes.has(scope)));
   if (buildGrant) principal.scopes = buildGrant;
-  if (!hasScopes(principal, SERVICE_ACTION_REQUIREMENTS[action].scopes)) throw forbidden();
+  requireScopes(principal, SERVICE_ACTION_REQUIREMENTS[action].scopes);
   if (intentOnly) {
     if (isExpired(fresh.expiresAt, new Date())) throw forbidden("Credential is inactive.");
     // An intent answer must not outlive a revocation committed after the

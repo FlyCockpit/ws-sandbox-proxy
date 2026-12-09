@@ -29548,9 +29548,9 @@
         "operationId": "deleteTemplate",
         "summary": "Permanently delete an archived template once nothing references any of its revisions.",
         "x-wssp-scopes": [
-          "templates:write"
+          "templates:retire"
         ],
-        "x-wssp-feature": "templates.write",
+        "x-wssp-feature": "templates.retire",
         "parameters": [
           {
             "name": "id",
@@ -39987,6 +39987,78 @@
                 "properties": {
                   "code": {
                     "type": "string",
+                    "const": "FORBIDDEN"
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "requestId": {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  "retryAfterSeconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 86400
+                  },
+                  "data": {
+                    "type": "object",
+                    "properties": {
+                      "missingScopes": {
+                        "minItems": 1,
+                        "maxItems": 25,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "enum": [
+                            "hosts:read",
+                            "hosts:execute",
+                            "hosts:files",
+                            "pools:read",
+                            "templates:read",
+                            "templates:write",
+                            "templates:build",
+                            "templates:retire",
+                            "setup:write",
+                            "sandboxes:read",
+                            "sandboxes:create",
+                            "sandboxes:manage",
+                            "sandboxes:destroy",
+                            "commands:read",
+                            "commands:execute",
+                            "files:read",
+                            "files:write",
+                            "operations:read",
+                            "operations:cancel",
+                            "webhooks:write",
+                            "credentials:read",
+                            "credentials:write",
+                            "credentials:use",
+                            "sandboxes:tunnel",
+                            "sandboxes:connect"
+                          ]
+                        }
+                      }
+                    },
+                    "required": [
+                      "missingScopes"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "code",
+                  "message",
+                  "requestId"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
                     "const": "host.agent_access_off"
                   },
                   "message": {
@@ -40150,7 +40222,6 @@
                       "sandbox.host_reconnecting",
                       "receipt_digest_pruned",
                       "UNAUTHORIZED",
-                      "FORBIDDEN",
                       "NOT_FOUND",
                       "METHOD_NOT_SUPPORTED",
                       "CONFLICT",

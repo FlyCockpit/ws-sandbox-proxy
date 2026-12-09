@@ -1691,8 +1691,8 @@ export const JSON_ROUTES = {
     path: "/v1/templates/{id}",
     summary:
       "Permanently delete an archived template once nothing references any of its revisions.",
-    feature: "templates.write",
-    scopes: ["templates:write"],
+    feature: "templates.retire",
+    scopes: ["templates:retire"],
     successStatus: 200,
     params: resourceIdParamsSchema,
     query: emptyQuerySchema,
@@ -1797,7 +1797,6 @@ export const SDK_FEATURE_ROUTES = {
     "registerTemplate",
     "appendTemplateRevision",
     "associateTemplateAvailability",
-    "deleteTemplate",
     "getOperation",
   ],
   "hosts.read": ["listHosts", "getHost"],
@@ -1846,7 +1845,7 @@ export const SDK_FEATURE_ROUTES = {
     "putBuildContextChunk",
     "sealBuildContext",
   ],
-  "templates.retire": ["retireTemplate", "retireTemplateRevision"],
+  "templates.retire": ["retireTemplate", "retireTemplateRevision", "deleteTemplate"],
   "webhooks.write": [
     "listWebhookEndpoints",
     "createWebhookEndpoint",

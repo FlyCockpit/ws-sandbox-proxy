@@ -1842,7 +1842,7 @@ describe("whole-template actions (templates.retire) hold the revision allowlist"
   });
 
   it("templates.delete and templates.deleteFromAgent require every revision (including retired ones)", async () => {
-    const deleteApi = allowlistPrincipal([], ["rev-1"], ["templates:write"]);
+    const deleteApi = allowlistPrincipal([], ["rev-1"], ["templates:retire"]);
     prisma.sandboxTemplate.findFirst.mockResolvedValue({ id: "tpl" } as never);
     await expect(
       access.authorizeServiceAction(deleteApi, "templates.delete", { logicalTemplateId: "tpl" }),

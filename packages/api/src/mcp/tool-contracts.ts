@@ -834,7 +834,7 @@ export const MCP_EXCLUDED_ACTIONS = {
   "templates.create":
     "the SDK-key registration route; agents register templates with template_create (`templates.registerFromAgent`)",
   "templates.delete":
-    "the SDK-key deletion route; agents delete archived templates with template_delete (`templates.deleteFromAgent`)",
+    "the API-key `/v1` deletion route (`templates:retire`); agents delete archived templates with template_delete (`templates.deleteFromAgent`)",
   "templates.availability": notCli,
   "templates.append": notCli,
   "templates.associate": notCli,

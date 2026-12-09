@@ -67,7 +67,7 @@ Each is a documented exclusion (see docs/mcp.md).
 - hosts.storagePools: not part of the CLI's sandbox surface
 - pools.capacity: not part of the CLI's sandbox surface
 - templates.create: the SDK-key registration route; agents register templates with template_create (`templates.registerFromAgent`)
-- templates.delete: the SDK-key deletion route; agents delete archived templates with template_delete (`templates.deleteFromAgent`)
+- templates.delete: the API-key `/v1` deletion route (`templates:retire`); agents delete archived templates with template_delete (`templates.deleteFromAgent`)
 - templates.retireFromApi: the API-key `/v1` archive route (`templates:retire`); agents archive owned templates with template_retire (`templates.retire`)
 - templates.retireRevision: revision retirement is a person-approved CLI/SDK opt-in (`templates:retire`); no MCP tool retires a single revision
 - templates.availability: not part of the CLI's sandbox surface

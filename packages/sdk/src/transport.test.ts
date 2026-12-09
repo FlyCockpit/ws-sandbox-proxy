@@ -1337,6 +1337,42 @@ describe("E2-B-01 credential.value_invalid", () => {
     );
     expect(await failure(write(bad))).toMatchObject({ code: null, reason: "invalid_response" });
   });
+  it("a scope refusal exposes missingScopes; an unreadable optional detail is dropped, never the refusal", async () => {
+    const { transport } = transportWith(
+      envelope("FORBIDDEN", { data: { missingScopes: ["templates:retire"] } }),
+    );
+    const error = await failure(write(transport));
+    expect(error).toMatchObject({
+      kind: "authorization",
+      code: "FORBIDDEN",
+      status: 403,
+      missingScopes: ["templates:retire"],
+    });
+    expect(Object.isFrozen(error.missingScopes)).toBe(true);
+    expect(error.toJSON()).toMatchObject({ missingScopes: ["templates:retire"] });
+    // No data, a scope from a newer server, an extra data field or a malformed
+    // list: still FORBIDDEN (never invalid_response or an unknown outcome).
+    for (const extra of [
+      {},
+      { data: { missingScopes: ["future:scope"] } },
+      { data: { missingScopes: ["templates:retire"], futureField: 1 } },
+      { data: { missingScopes: 123 } },
+    ]) {
+      const { transport: other } = transportWith(envelope("FORBIDDEN", extra));
+      const refused = await failure(write(other));
+      expect(refused).toMatchObject({
+        kind: "authorization",
+        code: "FORBIDDEN",
+        missingScopes: null,
+      });
+      expect(refused.toJSON()).not.toHaveProperty("missingScopes");
+    }
+    // A required data detail stays strict.
+    const { transport: bad } = transportWith(
+      envelope("sandbox.key_limit_reached", { data: { maxLiveSandboxes: "x", liveSandboxes: 1 } }),
+    );
+    expect(await failure(write(bad))).toMatchObject({ code: null, reason: "invalid_response" });
+  });
   it("an unknown code or a status mismatch still fails as invalid_response", async () => {
     const requestId = "0b7c8f5e-2a4d-4c1e-9f3a-6d5e4c3b2a19";
     for (const response of [

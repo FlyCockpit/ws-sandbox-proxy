@@ -116,12 +116,13 @@ Request options are:
 
 - `--access read|write`: request read or write access.
 - `--templates`: with `--access write`, request template creation, builds and
-  capture, and permanently deleting archived templates. The approval checkbox is
+  capture. The approval checkbox is
   unchecked unless you request this; enabling it adds `templates:write` and
   `templates:build` within your account.
-- `--templates-retire`: with `--access write`, request archiving templates and
-  retiring template revisions. The approval checkbox is never preselected;
-  enabling it adds `templates:retire`.
+- `--templates-retire`: with `--access write`, request archiving templates,
+  retiring template revisions and permanently deleting archived templates
+  (**Also archive, retire and permanently delete templates**). The approval
+  checkbox is never preselected; enabling it adds `templates:retire`.
 - `--credentials read,write` / `--credentials use:<login>[,<login>…]` /
   `--credentials use:all` (repeatable): with `--access write`, request
   `credentials:read`, `credentials:write`, and/or `credentials:use`
@@ -157,7 +158,7 @@ SDK keys**. For third-party credentials used inside sandboxes, use **Settings
 
 Approve only a request you started yourself. The exact scopes and limits are
 in [authentication planes](./auth-planes.md). A login never holds host access
-or webhooks; template authoring, template retirement and tool sign-in scopes
+or webhooks; template authoring, template archiving/retirement/deletion and tool sign-in scopes
 require write access and explicit opt-in on the approval page. Your account
 holds at most 20 active wssp CLI sessions.
 
@@ -547,8 +548,9 @@ actions → Archive** on its dashboard page or MCP's `template_retire` with
 `templates:write` and `setup:write`. Archiving releases every unreferenced
 managed copy on connected hosts. To permanently delete an archived template once
 nothing references any of its revisions, use `wssp template delete` (needs
-`templates:write`, the `--templates` opt-in), **Delete** on its archived card in
-the dashboard, `DELETE /v1/templates/{id}` (`client.templates.delete(id)`), or
+`templates:retire`, the `--templates-retire` opt-in), **Delete** on its archived
+card in the dashboard, `DELETE /v1/templates/{id}` (`client.templates.delete(id)`,
+`templates:retire`), or
 MCP's `template_delete` with `templates:write`, `setup:write`, and
 `confirm: "DELETE"`.
 
@@ -616,14 +618,14 @@ wssp template delete <template-id> --yes
 ```
 
 `archive` and `retire` need `templates:retire` (opt in via `wssp login --access
-write --templates-retire` and tick **Also archive templates and retire
-revisions** on the approval page, or mint a Custom SDK key with
+write --templates-retire` and tick **Also archive, retire and permanently
+delete templates** on the approval page, or mint a Custom SDK key with
 `templates:retire`); they resolve the template to its logical ID, require
 confirmation (or `--yes` in scripts and `--json` mode), and send an idempotent
 request. `wssp template delete` permanently deletes an archived template once
 nothing references any of its revisions (`DELETE /v1/templates/{id}`). It needs
-`templates:write` (the `--templates` opt-in: **Also create, build and capture
-templates**), asks for confirmation the same way, and refuses cleanly on a
+`templates:retire` too (`templates:write` alone never deletes), asks for
+confirmation the same way, and refuses cleanly on a
 server too old to delete templates.
 
 ### Tool sign-ins (credentials)

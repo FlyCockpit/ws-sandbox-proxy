@@ -319,7 +319,7 @@ export const userLoginGrantSchema = z
       ctx.addIssue({
         code: "custom",
         path: ["templatesRetire"],
-        message: "Template retirement requires write access.",
+        message: "Archiving, retiring and deleting templates requires write access.",
       });
     if (grant.credentialsRead && grant.access !== "write")
       ctx.addIssue({

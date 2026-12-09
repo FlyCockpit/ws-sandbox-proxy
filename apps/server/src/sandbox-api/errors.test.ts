@@ -128,6 +128,41 @@ it("returns only catalog fields for every supported error and redacts unknown an
     expect(await response.json()).toMatchObject({ error: { code: "INTERNAL_SERVER_ERROR" } });
   }
 });
+it("names exactly the validated missing scopes on a scope refusal, and nothing else", async () => {
+  let error: unknown;
+  const app = new Hono<{ Variables: { requestId: string } }>();
+  app.use("*", async (c, next) => {
+    c.set("requestId", "req-scope");
+    await next();
+  });
+  app.get("/", (c) => sdkErrorResponse(c, error));
+  const body = async () => (await app.request("/")).json();
+  error = new ORPCError("FORBIDDEN", {
+    message: "Insufficient scope: needs templates:retire.",
+    data: { missingScopes: ["templates:retire"] },
+  });
+  expect(await body()).toEqual({
+    error: {
+      code: "FORBIDDEN",
+      message: SDK_ERRORS.FORBIDDEN[1],
+      requestId: "req-scope",
+      data: { missingScopes: ["templates:retire"] },
+    },
+  });
+  // Unknown, duplicate or empty scope lists and other refusals carry no data.
+  for (const data of [
+    { missingScopes: ["templates:retire", "secret:value"] },
+    { missingScopes: ["templates:retire", "templates:retire"] },
+    { missingScopes: [] },
+    { missingScopes: "templates:retire" },
+    {},
+  ]) {
+    error = new ORPCError("FORBIDDEN", { data });
+    expect(await body()).toEqual({
+      error: { code: "FORBIDDEN", message: SDK_ERRORS.FORBIDDEN[1], requestId: "req-scope" },
+    });
+  }
+});
 it("includes every existing sandbox domain code in the public catalog", () => {
   const source = readFileSync(
     new URL("../../../../packages/api/src/sandbox/errors.ts", import.meta.url),

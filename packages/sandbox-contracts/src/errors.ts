@@ -2,6 +2,7 @@ import { z } from "zod";
 import { CAPACITY_WAIT_MAX_MS } from "./capacity-wait";
 import { connectRefusalReasonSchema } from "./connect-wire";
 import { LEASE_FINITE_MAX_MS, LEASE_LIMIT_MIN_MS } from "./lease-limits";
+import { SDK_SCOPES } from "./sdk-scopes";
 import { tunnelRefusalReasonSchema } from "./tunnels";
 
 /**
@@ -503,6 +504,7 @@ const nonCapacityCodes = SDK_ERROR_CODES.filter(
   (code) =>
     !isRetryableRefusalCode(code) &&
     code !== "BAD_REQUEST" &&
+    code !== "FORBIDDEN" &&
     code !== "host.agent_access_off" &&
     code !== "host.node_offline" &&
     code !== "host.file_error" &&
@@ -543,6 +545,18 @@ export const keyLimitReachedDataSchema = z.strictObject({
   liveSandboxes: z.number().int().min(0),
 });
 export type KeyLimitReachedData = z.infer<typeof keyLimitReachedDataSchema>;
+/**
+ * `FORBIDDEN` for a missing scope: exactly the scopes the action needs that
+ * the key lacks. Absent when the refusal is not about scopes.
+ */
+export const forbiddenDataSchema = z.strictObject({
+  missingScopes: z
+    .array(z.enum(SDK_SCOPES))
+    .min(1)
+    .max(SDK_SCOPES.length)
+    .refine((scopes) => new Set(scopes).size === scopes.length),
+});
+export type ForbiddenData = z.infer<typeof forbiddenDataSchema>;
 /** Which limit a full capacity queue hit. */
 export const CAPACITY_QUEUE_SCOPES = ["key", "owner", "pool"] as const;
 /** `capacity_wait_exceeds_policy`: the largest finite wait allowed (0 = waits disabled). */
@@ -553,6 +567,11 @@ export const sdkErrorEnvelopeSchema = z.strictObject({
       code: z.literal("BAD_REQUEST"),
       ...errorFields,
       issues: sdkValidationIssuesSchema.optional(),
+    }),
+    z.strictObject({
+      code: z.literal("FORBIDDEN"),
+      ...errorFields,
+      data: forbiddenDataSchema.optional(),
     }),
     z.strictObject({
       code: z.literal("host.agent_access_off"),

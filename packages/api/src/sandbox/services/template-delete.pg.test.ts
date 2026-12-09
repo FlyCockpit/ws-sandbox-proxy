@@ -64,6 +64,7 @@ import { createSdkKey } from "./sdk-keys";
 import {
   createTemplate,
   deleteTemplate,
+  deleteTemplateFromAgent,
   getTemplate,
   getTemplateRevision,
   listTemplateAvailability,
@@ -533,9 +534,10 @@ describe("template delete lifecycle, references, S3 grace bypass and lock races"
     await retireTemplate(f.principal, { id: t.templateId });
     const restricted = (await authenticateAgentTokenSecret(restrictedToken.secret))!;
     // Missing the retired revision -> 404 (indistinguishable from nonexistent).
-    await expect(
-      deleteTemplate(restricted, { id: t.templateId }, "templates.deleteFromAgent"),
-    ).rejects.toMatchObject({ code: "NOT_FOUND", data: { code: "sandbox.template_not_found" } });
+    await expect(deleteTemplateFromAgent(restricted, { id: t.templateId })).rejects.toMatchObject({
+      code: "NOT_FOUND",
+      data: { code: "sandbox.template_not_found" },
+    });
 
     const allOwnedToken = await createAgentToken(f.principal, {
       name: "all-owned-del",
@@ -550,18 +552,18 @@ describe("template delete lifecycle, references, S3 grace bypass and lock races"
       idempotencyKey: "del-idem-1",
     });
     await expect(
-      deleteTemplate(allOwned, { id: t.templateId }, "templates.deleteFromAgent", { receipt }),
+      deleteTemplateFromAgent(allOwned, { id: t.templateId }, { receipt }),
     ).resolves.toEqual({ id: t.templateId, deleted: true });
     // Second call with the same receipt sees the winner's receipt (SetupReceiptTaken) instead of 404.
     await expect(
-      deleteTemplate(allOwned, { id: t.templateId }, "templates.deleteFromAgent", { receipt }),
+      deleteTemplateFromAgent(allOwned, { id: t.templateId }, { receipt }),
     ).rejects.toBeInstanceOf(SetupReceiptTaken);
 
     // ALLOWLIST API key holding every revision of a template succeeds (200, no post-commit 404/503).
     const tAllow = await seedArchived(f, { archived: false });
     const allowKey = await createSdkKey(f.principal, {
       name: "allowlist-api-del",
-      scopes: ["templates:write"],
+      scopes: ["templates:retire"],
       resourceMode: "ALLOWLIST",
       hostIds: [f.host.id],
       templateRevisionIds: [tAllow.revision.id],
@@ -571,6 +573,49 @@ describe("template delete lifecycle, references, S3 grace bypass and lock races"
     const allowPrincipal = (await authenticateSdkKeySecret(allowKey.secret))!;
     await expect(deleteTemplate(allowPrincipal, { id: tAllow.templateId })).resolves.toEqual({
       id: tAllow.templateId,
+      deleted: true,
+    });
+  });
+
+  it("permanent delete needs each plane's archive authority: templates:retire for API keys, never templates:write alone", async () => {
+    const f = await fixture();
+    const t = await seedArchived(f);
+    const writeOnly = await createSdkKey(f.principal, {
+      name: "write-only-del",
+      scopes: ["templates:read", "templates:write", "templates:build"],
+      resourceMode: "ALL_OWNED",
+    });
+    const writer = (await authenticateSdkKeySecret(writeOnly.secret))!;
+    await expect(deleteTemplate(writer, { id: t.templateId })).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      data: { missingScopes: ["templates:retire"] },
+    });
+    // An API key never deletes through the MCP variant, even with templates:retire.
+    const retireKey = await createSdkKey(f.principal, {
+      name: "retire-del",
+      scopes: ["templates:read", "templates:retire"],
+      resourceMode: "ALL_OWNED",
+    });
+    const retirer = (await authenticateSdkKeySecret(retireKey.secret))!;
+    await expect(deleteTemplateFromAgent(retirer, { id: t.templateId })).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    });
+    // An MCP credential (templates:write + setup:write) never deletes through /v1.
+    const agentToken = await createAgentToken(f.principal, {
+      name: "agent-v1-del",
+      scopes: ["templates:write", "setup:write"],
+      resourceMode: "ALL_OWNED",
+      expiresAt: new Date(Date.now() + 86_400_000),
+    });
+    const agent = (await authenticateAgentTokenSecret(agentToken.secret))!;
+    await expect(deleteTemplate(agent, { id: t.templateId })).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    });
+    expect(
+      await db.inspect.sandboxTemplate.findUniqueOrThrow({ where: { id: t.templateId } }),
+    ).toMatchObject({ deletedAt: null });
+    await expect(deleteTemplate(retirer, { id: t.templateId })).resolves.toEqual({
+      id: t.templateId,
       deleted: true,
     });
   });

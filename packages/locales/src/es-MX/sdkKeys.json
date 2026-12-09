@@ -56,7 +56,7 @@
       },
       "fullAccess": {
         "title": "Acceso completo",
-        "description": "Todo excepto el acceso al host, los shells de la CLI y la configuración de grupos: también plantillas, enlaces de vista previa, webhooks e inicios de sesión de herramientas."
+        "description": "Todo excepto el acceso al host, los shells de la CLI, la configuración de grupos y archivar o eliminar plantillas: también crear plantillas, enlaces de vista previa, webhooks e inicios de sesión de herramientas."
       },
       "custom": {
         "title": "Personalizado",
@@ -130,9 +130,9 @@
     },
     "templates": {
       "read": "Listar plantillas.",
-      "write": "Registrar plantillas, agregar revisiones, verificar asociaciones de hosts y eliminar permanentemente plantillas archivadas.",
+      "write": "Registrar plantillas, agregar revisiones y verificar asociaciones de hosts.",
       "build": "Construir revisiones de plantillas a partir de una receta o un Dockerfile, leer sus registros y cancelarlas. Crear una plantilla por nombre también requiere templates:write.",
-      "retire": "Archivar plantillas y retirar revisiones de plantillas."
+      "retire": "Archivar plantillas, retirar revisiones de plantillas y eliminar permanentemente plantillas archivadas."
     },
     "sandboxes": {
       "read": "Leer sandboxes y sus procesos.",
@@ -166,7 +166,7 @@
       "use": "Adjunta y libera inicios de sesión en sandboxes, nómbralos al crear y fíjalos al iniciar. El valor llega al invitado: con commands:execute o files:read esta credencial puede leerlo. Una credencial restringida solo alcanza los inicios de sesión que nombra."
     },
     "setup": {
-      "write": "Crear, cambiar y eliminar tus grupos y administrar tus propios hosts en ellos; con templates:write, registrar y retirar plantillas."
+      "write": "Crear, cambiar y eliminar tus grupos y administrar tus propios hosts en ellos; con templates:write, registrar, retirar y eliminar permanentemente plantillas."
     }
   },
   "scopeGroup": {
@@ -184,7 +184,7 @@
   },
   "scopeGroupHint": {
     "connect": "Acceso interactivo a shell, exec y reenvío en tus sandboxes como el usuario invitado, sin registro en el diario. No se guarda nada de lo que ejecuta o transfiere, solo cuándo se conectó. Para CI que necesita scp o rsync; si no, déjalo desactivado.",
-    "setup": "Permite que un agente configure grupos y plantillas por ti: crear, cambiar y eliminar tus grupos, y agregar, habilitar, deshabilitar o quitar tus propios hosts de ellos. Con templates:write también puede registrar y retirar plantillas. Compartir, invitar e inscribir hosts siguen en tus manos."
+    "setup": "Permite que un agente configure grupos y plantillas por ti: crear, cambiar y eliminar tus grupos, y agregar, habilitar, deshabilitar o quitar tus propios hosts de ellos. Con templates:write también puede registrar, retirar y eliminar permanentemente plantillas. Compartir, invitar e inscribir hosts siguen en tus manos."
   },
   "scopeNeeds": {
     "operations": {
@@ -232,7 +232,7 @@
       "read": "Ver plantillas",
       "write": "Registrar plantillas",
       "build": "Compilar plantillas",
-      "retire": "Archivar y retirar plantillas"
+      "retire": "Archivar, retirar y eliminar permanentemente plantillas"
     },
     "sandboxes": {
       "read": "Ver sandboxes",

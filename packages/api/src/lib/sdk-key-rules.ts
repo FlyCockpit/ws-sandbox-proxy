@@ -86,8 +86,8 @@ export function unusableScopes(selected: readonly ServiceScope[]): ServiceScope[
 /**
  * Scopes only a kind `API` key (dashboard SDK key or CLI login) may hold:
  * `sandboxes:connect` opens CLI shells and `templates:retire` archives
- * templates or retires revisions on `/v1` (MCP uses `templates:write` +
- * `setup:write` instead). A mint or consent naming one for another kind is
+ * templates, retires revisions and permanently deletes archived templates on
+ * `/v1` (MCP uses `templates:write` + `setup:write` instead). A mint or consent naming one for another kind is
  * refused as unusable (it could never authorize anything for that kind).
  */
 export const API_KEY_ONLY_SCOPES: readonly ServiceScope[] = [

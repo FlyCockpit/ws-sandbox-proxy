@@ -16,8 +16,9 @@ export const MCP_CIMD_REGISTRATION_POLICY = {
 
 /**
  * `sandboxes:connect` (CLI shells) and `templates:retire` (native `/v1`
- * template retirement; MCP uses `templates:write` + `setup:write`) are never
- * MCP scopes: agent tokens and OAuth grants cannot hold them.
+ * template archive, retirement and delete; MCP uses `templates:write` +
+ * `setup:write`) are never MCP scopes: agent tokens and OAuth grants cannot
+ * hold them.
  */
 type McpSdkScope = Exclude<(typeof SDK_SCOPES)[number], "sandboxes:connect" | "templates:retire">;
 const MCP_SDK_SCOPES: readonly McpSdkScope[] = SDK_SCOPES.filter(

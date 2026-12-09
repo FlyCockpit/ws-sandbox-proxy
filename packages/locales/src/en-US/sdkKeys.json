@@ -89,7 +89,7 @@
       },
       "fullAccess": {
         "title": "Full access",
-        "description": "Everything except host access, CLI shells and pool setup: also templates, preview links, webhooks and Tool sign-ins."
+        "description": "Everything except host access, CLI shells, pool setup and archiving or deleting templates: also creating templates, preview links, webhooks and Tool sign-ins."
       },
       "custom": {
         "title": "Custom",
@@ -130,7 +130,7 @@
   },
   "scopeGroupHint": {
     "connect": "Unjournaled interactive shell, exec and forward access to your sandboxes as the guest user. Nothing it runs or transfers is recorded, only when it connected. For CI that needs scp or rsync; leave it off otherwise.",
-    "setup": "Lets an agent set up pools and templates for you: create, change and delete your pools, and add, enable, disable or remove your own hosts in them. With templates:write it can also register and retire templates. Sharing, invitations and host enrollment stay with you."
+    "setup": "Lets an agent set up pools and templates for you: create, change and delete your pools, and add, enable, disable or remove your own hosts in them. With templates:write it can also register, retire and permanently delete templates. Sharing, invitations and host enrollment stay with you."
   },
   "scope": {
     "hosts": {
@@ -140,9 +140,9 @@
     },
     "templates": {
       "read": "List templates.",
-      "write": "Register templates, append revisions, verify host associations and permanently delete archived templates.",
+      "write": "Register templates, append revisions and verify host associations.",
       "build": "Build template revisions from a recipe or Dockerfile, read their logs and cancel them. Creating a template by name also needs templates:write.",
-      "retire": "Archive templates and retire template revisions."
+      "retire": "Archive templates, retire template revisions and permanently delete archived templates."
     },
     "sandboxes": {
       "read": "Read sandboxes and their processes.",
@@ -176,7 +176,7 @@
       "use": "Attach and free logins on sandboxes, name them at create and pin them on start. The login's value reaches the guest: with commands:execute or files:read this credential can read it back. A restricted credential reaches only the logins it names."
     },
     "setup": {
-      "write": "Create, change and delete your pools and manage your own hosts in them; with templates:write, register and retire templates."
+      "write": "Create, change and delete your pools and manage your own hosts in them; with templates:write, register, retire and permanently delete templates."
     }
   },
   "scopeNeeds": {
@@ -232,7 +232,7 @@
       "read": "View templates",
       "write": "Register templates",
       "build": "Build templates",
-      "retire": "Archive and retire templates"
+      "retire": "Archive, retire and permanently delete templates"
     },
     "sandboxes": {
       "read": "View sandboxes",

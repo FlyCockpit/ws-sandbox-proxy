@@ -8,6 +8,7 @@ import { capacityReasonSchema, readinessFailureReasonSchema } from "./errors";
 import { LEASE_FINITE_MAX_MS, LEASE_LIMIT_MIN_MS } from "./lease-limits";
 import { METADATA_MAX_BYTES, metadataSchema } from "./metadata";
 import { sandboxNameSchema } from "./sandbox-name";
+import { SDK_SCOPES } from "./sdk-scopes";
 import {
   hostVcpuBudgetSchema,
   storageIdentityV11Schema,
@@ -64,34 +65,7 @@ export const templateListQuerySchema = pageQuerySchema.extend({
   status: templateListStatusSchema.optional(),
 });
 
-export const SDK_SCOPES = [
-  "hosts:read",
-  "hosts:execute",
-  "hosts:files",
-  "pools:read",
-  "templates:read",
-  "templates:write",
-  "templates:build",
-  "templates:retire",
-  "setup:write",
-  "sandboxes:read",
-  "sandboxes:create",
-  "sandboxes:manage",
-  "sandboxes:destroy",
-  "commands:read",
-  "commands:execute",
-  "files:read",
-  "files:write",
-  "operations:read",
-  "operations:cancel",
-  "webhooks:write",
-  "credentials:read",
-  "credentials:write",
-  "credentials:use",
-  "sandboxes:tunnel",
-  "sandboxes:connect",
-] as const;
-export type SdkScope = (typeof SDK_SCOPES)[number];
+export { SDK_SCOPES, type SdkScope } from "./sdk-scopes";
 
 export const HOST_STATUSES = ["DISCONNECTED", "CONNECTED", "STALE", "REVOKED"] as const;
 

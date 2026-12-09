@@ -33,7 +33,7 @@ pub enum TemplateCommand {
     Archive(ArchiveArgs),
     /// Retire a single revision of a template.
     Retire(RetireArgs),
-    /// Permanently delete an archived template nothing references (needs templates:write).
+    /// Permanently delete an archived template nothing references (needs templates:retire).
     Delete(DeleteArgs),
 }
 
@@ -363,29 +363,35 @@ fn create(args: &CreateArgs) -> Result<()> {
     Ok(())
 }
 
-/// Keep the original API error (and JSON code), adding advice only for a
-/// missing `templates:retire` scope on template archive/retire routes.
-fn retire_error(error: anyhow::Error) -> anyhow::Error {
-    if crate::api::api_error_of(&error).is_some_and(|api| {
+/// The approval-page label of the `--templates-retire` opt-in.
+const TEMPLATES_RETIRE_LABEL: &str = "Also archive, retire and permanently delete templates";
+
+/// A 403 scope refusal whose `missingScopes` names `scope`. Any other 403
+/// (an inactive credential, an allowlist, a different scope) keeps the
+/// server's error without scope advice.
+fn refused_for_scope(error: &anyhow::Error, scope: &str) -> bool {
+    crate::api::api_error_of(error).is_some_and(|api| {
         api.status == 403
             && (api.code.eq_ignore_ascii_case("forbidden")
                 || api.code.to_ascii_lowercase().contains("insufficient_scope"))
-    }) {
-        error.context("this login cannot archive templates or retire revisions; log in again with 'wssp login --access write --templates-retire' and tick \"Also archive templates and retire revisions\" on the approval page (or use an SDK key that holds templates:retire)")
-    } else {
-        error
-    }
+            && api
+                .data
+                .as_ref()
+                .and_then(|data| data.get("missingScopes"))
+                .and_then(Value::as_array)
+                .is_some_and(|missing| missing.iter().any(|s| s.as_str() == Some(scope)))
+    })
 }
 
-fn delete_error(error: anyhow::Error) -> anyhow::Error {
-    if crate::api::api_error_of(&error).is_some_and(|api| {
-        api.status == 403
-            && (api.code.eq_ignore_ascii_case("forbidden")
-                || api.code.to_ascii_lowercase().contains("insufficient_scope"))
-    }) {
-        error.context("deleting a template needs templates:write; log in again with 'wssp login --access write --templates' and tick \"Also create, build and capture templates\" on the approval page (or use an SDK key that holds templates:write)")
-    } else {
-        error
+/// Keep the original API error (and JSON code), adding advice only for a
+/// missing `templates:retire` scope on template archive, retire and delete.
+fn retire_scope_error(what: &'static str) -> impl Fn(anyhow::Error) -> anyhow::Error {
+    move |error| {
+        if refused_for_scope(&error, "templates:retire") {
+            error.context(format!("this login cannot {what}; log in again with 'wssp login --access write --templates-retire' and tick \"{TEMPLATES_RETIRE_LABEL}\" on the approval page (or use an SDK key that holds templates:retire)"))
+        } else {
+            error
+        }
     }
 }
 
@@ -431,7 +437,7 @@ fn archive(args: &ArchiveArgs) -> Result<()> {
             &format!("/v1/templates/{id}/retire"),
             &json!({}),
         )
-        .map_err(retire_error)?;
+        .map_err(retire_scope_error("archive templates or retire revisions"))?;
     if args.json {
         return output::json(&archived);
     }
@@ -526,7 +532,7 @@ fn retire(args: &RetireArgs) -> Result<()> {
             &format!("/v1/templates/{template_id}/revisions/{revision_id}/retire"),
             &json!({}),
         )
-        .map_err(retire_error)?;
+        .map_err(retire_scope_error("archive templates or retire revisions"))?;
     if args.json {
         return output::json(&retired);
     }
@@ -638,7 +644,7 @@ fn delete(args: &DeleteArgs) -> Result<()> {
             &format!("/v1/templates/{id}"),
             None,
         )
-        .map_err(delete_error)?;
+        .map_err(retire_scope_error("permanently delete templates"))?;
     if args.json {
         return output::json(&deleted);
     }

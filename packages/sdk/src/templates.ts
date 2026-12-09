@@ -59,7 +59,7 @@ export type TemplatesApi = TemplateBuildsApi & {
   ): Promise<RouteResponse<"listTemplateAvailability">>;
   /**
    * Permanently delete an archived template once nothing references any of its
-   * revisions (`DELETE /v1/templates/{id}`; scope `templates:write`).
+   * revisions (`DELETE /v1/templates/{id}`; scope `templates:retire`).
    */
   delete(templateId: string, options?: WaitOptions): Promise<RouteResponse<"deleteTemplate">>;
 };

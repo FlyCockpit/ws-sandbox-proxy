@@ -34,6 +34,7 @@ principal cache.
 | `templates:read`    | Read templates, revisions and build metadata                                                                        |
 | `templates:write`   | Register templates and revisions; capture also needs `sandboxes:manage`                                             |
 | `templates:build`   | Build revisions, read build logs and cancel builds; creating a named template also needs `templates:write`          |
+| `templates:retire`  | Archive templates, retire revisions and permanently delete archived templates (API keys only; never in a preset)    |
 | `sandboxes:read`    | Read sandboxes and effective capabilities; liveness probe                                                           |
 | `sandboxes:create`  | Create sandboxes                                                                                                    |
 | `sandboxes:manage`  | Rename, stop, reconnect and renew leases; capture with `templates:write`; attach/free logins with `credentials:use` |
@@ -59,7 +60,10 @@ setting is returned as `key.ownSandboxesOnly` by `GET /v1/capabilities`.
 its name, origin (`dashboard` or `cliLogin`), scopes, pools, expiry and, when it
 has one, its live sandbox limit with the current count. A key with a limit
 refuses a create over it with `sandbox.key_limit_reached`; the error's
-`keyLimit` holds `{ maxLiveSandboxes, liveSandboxes }`. A key minted by
+`keyLimit` holds `{ maxLiveSandboxes, liveSandboxes }`. A request refused
+because the key lacks a scope (`FORBIDDEN`) lists the scopes to add in the
+error's `missingScopes` (for example `["templates:retire"]` for
+`client.templates.delete`). A key minted by
 `wssp login` can revoke itself with `wssp.key.revokeSelf()` (`DELETE /v1/key`);
 any other key gets `key.self_revoke_forbidden`. See
 [CLI user logins](../../docs/guide/auth-planes.md#cli-user-logins-wssp-login).

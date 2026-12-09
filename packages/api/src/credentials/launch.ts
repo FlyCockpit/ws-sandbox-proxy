@@ -46,7 +46,7 @@ export function requireCreateCredentialsAllowed(
   if (!requests || requests.length === 0) return;
   // A session holds every scope; a build holds no `credentials:use`.
   // A missing scope is an authorization refusal like any other (E2-B-03).
-  if (!grantOf(owner).has("credentials:use")) throw insufficientScope();
+  if (!grantOf(owner).has("credentials:use")) throw insufficientScope(["credentials:use"]);
   requireCredentials("write");
 }
 
@@ -110,7 +110,8 @@ export async function authorizeCredentialClaims(
   },
 ): Promise<void> {
   if (input.claimIds.length === 0) return;
-  if (!grantOf(input.principal).has("credentials:use")) throw insufficientScope();
+  if (!grantOf(input.principal).has("credentials:use"))
+    throw insufficientScope(["credentials:use"]);
   requireCredentials("write");
   await requireUsableLogins(tx, input.principal, input.claimIds);
   const all = [...new Set([...input.claimIds, ...(input.attachedIds ?? [])])].sort();

@@ -484,7 +484,7 @@ To use an archived template's image again, register or build a new template from
 
 An archived template can be permanently deleted (**Delete** on the archived
 template card with slug confirmation in the dashboard, `DELETE /v1/templates/{id}`
-/ `client.templates.delete(id)` with `templates:write`, or MCP `template_delete`
+/ `client.templates.delete(id)` with `templates:retire`, or MCP `template_delete`
 with `templates:write`, `setup:write`, and `confirm: "DELETE"`). Deletion is
 refused (`409 sandbox.template_not_archived`) if the template is still active,
 and refused (`409 sandbox.template_in_use`) while anything references the

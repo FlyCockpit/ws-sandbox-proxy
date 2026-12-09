@@ -254,9 +254,11 @@ running inside sandboxes are in **Settings → Sandbox tool sign-ins**.
   them):
   - **Also create, build and capture templates** (`--templates`): adds
     `templates:write` and `templates:build`, scoped to your account.
-  - **Also archive templates and retire revisions** (`--templates-retire`):
-    adds `templates:retire` (kind `API` keys only; MCP agents keep using
-    `templates:write` + `setup:write`).
+  - **Also archive, retire and permanently delete templates**
+    (`--templates-retire`): adds `templates:retire`, the only scope that lets a
+    kind `API` key archive a template, retire a revision or permanently delete
+    an archived template (`templates:write` alone never deletes). MCP agents
+    archive and delete with `templates:write` + `setup:write`.
   - **Read / Manage / Use saved tool sign-ins** (`--credentials read,write`,
     `--credentials use:<login>[,<login>…]`, or `--credentials use:all`): adds
     `credentials:read`, `credentials:write`, and/or `credentials:use`
@@ -310,7 +312,8 @@ running inside sandboxes are in **Settings → Sandbox tool sign-ins**.
   keys (dashboard SDK keys and CLI logins) never can. It is in no preset and
   never preselected. With `pools:read` (and `hosts:read` for pool members) it
   lets an agent manage pools the person owns and the person's own hosts in
-  them; with `templates:write` it registers and retires templates. Sharing,
+  them; with `templates:write` it registers, retires and permanently deletes
+  templates. Sharing,
   invitations, contributions and host enrollment stay with people. See
   [MCP setup tools](../mcp.md#setting-up-pools-and-templates).
 - MCP tools use the same credential authorization as the native API: stored

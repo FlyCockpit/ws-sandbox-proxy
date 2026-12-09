@@ -149,6 +149,20 @@ it("requires explicit confirmation before submitting unrequested authoring", asy
   );
 });
 
+it("names permanent template deletion in the retire opt-in, never in template authoring", async () => {
+  const { user } = await mount();
+  await user.click(screen.getByRole("radio", { name: /Read and write/ }));
+  expect(templatesRetire()).toBeTruthy();
+  expect(en.device.user.templatesRetire).toBe(
+    "Also archive, retire and permanently delete templates",
+  );
+  expect(screen.getByText(en.device.user.templatesRetireHint)).toBeTruthy();
+  expect(en.device.user.templatesRetireHint).toMatch(/permanently delete/);
+  expect(en.device.user.templatesHint).not.toMatch(/permanently delete/);
+  expect(enSdk.scope.templates.retire).toMatch(/permanently delete/);
+  expect(enSdk.scope.templates.write).not.toMatch(/delete/);
+});
+
 it("hides retire and credential opt-ins on read and never preselects them for bare write or use:all", async () => {
   const { user } = await mount();
   for (const label of [

@@ -56,6 +56,7 @@ The ordered scopes are:
 | `pools:read`        | Pool metadata and capacity                                           |
 | `templates:read`    | Templates and revisions                                              |
 | `templates:write`   | Register revisions and capture templates                             |
+| `templates:retire`  | Archive, retire and permanently delete templates                     |
 | `templates:build`   | Build revisions and read build logs                                  |
 | `sandboxes:read`    | Sandbox reads and probes                                             |
 | `sandboxes:create`  | Create/replay create                                                 |

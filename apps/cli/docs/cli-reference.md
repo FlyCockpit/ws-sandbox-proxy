@@ -71,7 +71,7 @@ wssp login [OPTIONS]
 | `--ca-file <PATH>` | Add PEM CA certificates to webpki roots for this server (saved with the login; `WSSP_CA_FILE` overrides) |  |
 | `--access <ACCESS>` | Request read or write access | one of `read`, `write` |
 | `--templates` | Request template creation, builds and capture (requires --access write) |  |
-| `--templates-retire` | Request archiving templates and retiring revisions (requires --access write) |  |
+| `--templates-retire` | Request archiving, retiring and permanently deleting templates (requires --access write) |  |
 | `--credentials <SPEC>` | Request tool sign-in scopes: `read`, `write`, `use:<login>[,<login>…]`, or `use:all` (repeatable; requires --access write) |  |
 | `--pools <REF>` | Request up to 50 distinct pool IDs or slugs, separated by commas |  |
 | `--own-only` | Request access only to sandboxes created by this login |  |
@@ -763,7 +763,7 @@ wssp template retire [OPTIONS] <TEMPLATE> <REVISION>
 
 ### `wssp template delete`
 
-Permanently delete an archived template nothing references (needs templates:write).
+Permanently delete an archived template nothing references (needs templates:retire).
 
 ```text
 wssp template delete [OPTIONS] <TEMPLATE>

@@ -242,6 +242,21 @@ export const SERVICE_ACTIONS = [
 
 export type ServiceAction = (typeof SERVICE_ACTIONS)[number];
 
+/**
+ * Every action that archives a template, retires a revision or permanently
+ * deletes a template. Invariant: each needs its plane's archive authority,
+ * never `templates:write` alone (kind API keys: `templates:retire`; MCP:
+ * `templates:write` + `setup:write`). service-scopes.test.ts classifies every
+ * `templates.*` action, so a new one must be placed here or declared safe.
+ */
+export const DESTRUCTIVE_TEMPLATE_ACTIONS = [
+  "templates.retire",
+  "templates.deleteFromAgent",
+  "templates.retireFromApi",
+  "templates.retireRevision",
+  "templates.delete",
+] as const satisfies readonly ServiceAction[];
+
 export type ServiceActionContext = {
   /** Internal: resolved from the initial creator-owned CREATE operation. */
   authorizingKeyId?: string | null;
@@ -364,16 +379,17 @@ export const SERVICE_ACTION_REQUIREMENTS: Record<ServiceAction, ActionRequiremen
     requiresHost: true,
     requiresTemplate: true,
   },
+  // DESTRUCTIVE_TEMPLATE_ACTIONS: archive authority, never templates:write alone.
   "templates.retire": { scopes: ["templates:write", "setup:write"], requiresTemplate: true },
-  "templates.delete": { scopes: ["templates:write"], requiresTemplate: true },
   "templates.deleteFromAgent": {
     scopes: ["templates:write", "setup:write"],
     requiresTemplate: true,
   },
-  // Native /v1 template retirement (archive logical template or retire one
-  // revision): dedicated `templates:retire` scope, kind API keys only.
+  // Native /v1 template archive, revision retirement and permanent delete:
+  // dedicated `templates:retire` scope, kind API keys only.
   "templates.retireFromApi": { scopes: ["templates:retire"], requiresTemplate: true },
   "templates.retireRevision": { scopes: ["templates:retire"], requiresTemplate: true },
+  "templates.delete": { scopes: ["templates:retire"], requiresTemplate: true },
   // Every template-build entry (accept, read, list, logs, cancel, context
   // upload). The build's own steps are authorized by the build action classes,
   // which re-check this scope on the accepting key.

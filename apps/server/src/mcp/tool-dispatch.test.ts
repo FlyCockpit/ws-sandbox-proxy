@@ -25,7 +25,7 @@ const mocks = vi.hoisted(() => ({
   removeMember: vi.fn(),
   getTemplate: vi.fn(),
   retireTemplate: vi.fn(),
-  deleteTemplate: vi.fn(),
+  deleteTemplateFromAgent: vi.fn(),
   registerTemplate: vi.fn(),
   readOperation: vi.fn(),
   createReceipt: vi.fn(),
@@ -69,7 +69,7 @@ vi.mock("@wssp/api/sandbox/services/pools", () => ({
 vi.mock("@wssp/api/sandbox/services/templates", () => ({
   getTemplate: mocks.getTemplate,
   retireTemplate: mocks.retireTemplate,
-  deleteTemplate: mocks.deleteTemplate,
+  deleteTemplateFromAgent: mocks.deleteTemplateFromAgent,
 }));
 vi.mock("@wssp/api/sandbox/image-store/captures", () => ({
   captureSandbox: mocks.captureSandbox,
@@ -558,14 +558,13 @@ it("routes template tools through the native services and receipt", async () => 
     { id: "tpl" },
     receipt("template_retire"),
   );
-  mocks.deleteTemplate.mockResolvedValue({ id: "tpl", deleted: true });
+  mocks.deleteTemplateFromAgent.mockResolvedValue({ id: "tpl", deleted: true });
   expect(await call("template_delete", { templateId: "tpl", confirm: "DELETE" })).toMatchObject({
     structuredContent: { result: { templateId: "tpl", ok: true } },
   });
-  expect(mocks.deleteTemplate).toHaveBeenCalledWith(
+  expect(mocks.deleteTemplateFromAgent).toHaveBeenCalledWith(
     setup,
     { id: "tpl" },
-    "templates.deleteFromAgent",
     receipt("template_delete"),
   );
 });

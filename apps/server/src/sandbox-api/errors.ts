@@ -13,6 +13,8 @@ import {
   credentialValueInvalidTextSchema,
   type EgressRefusalReason,
   egressRefusalReasonSchema,
+  type ForbiddenData,
+  forbiddenDataSchema,
   HOST_FILE_ERROR_REASONS,
   IMAGE_QUOTA_SCOPES,
   isRetryableRefusalCode,
@@ -155,6 +157,7 @@ export function sdkErrorResponse(c: Context, error: unknown): Response {
   let hostFileData: { reason: (typeof HOST_FILE_ERROR_REASONS)[number] } | undefined;
   /** `sandbox.key_limit_reached`: the key's limit and its live creates. */
   let keyLimitData: KeyLimitReachedData | undefined;
+  let forbiddenData: ForbiddenData | undefined;
   if (error instanceof SdkRequestValidationError) {
     code = "BAD_REQUEST";
   } else if (error instanceof ORPCError) {
@@ -282,6 +285,11 @@ export function sdkErrorResponse(c: Context, error: unknown): Response {
         ...(path?.success ? { path: path.data } : {}),
       };
     }
+    if (code === "FORBIDDEN" && data && typeof data === "object" && "missingScopes" in data) {
+      // Only validated public scope names: a malformed list is dropped.
+      const parsed = forbiddenDataSchema.safeParse({ missingScopes: data.missingScopes });
+      if (parsed.success) forbiddenData = parsed.data;
+    }
     if (code === "sandbox.key_limit_reached" && data && typeof data === "object") {
       const parsed = keyLimitReachedDataSchema.safeParse({
         maxLiveSandboxes: "maxLiveSandboxes" in data ? data.maxLiveSandboxes : undefined,
@@ -349,7 +357,7 @@ export function sdkErrorResponse(c: Context, error: unknown): Response {
     // was (e.g. `skipped` of a share_quota without its resource).
     reason = resource = scope = maxTimeoutMs = maxWaitMs = undefined;
     skipped = image = valueInvalid = buildExtras = retryAfterSeconds = retryable = undefined;
-    keyLimitData = undefined;
+    keyLimitData = forbiddenData = undefined;
   }
   // Backoff advice only for a refusal current usage or state can clear; a
   // permanent (`retryable: false`) refusal never carries Retry-After.
@@ -387,6 +395,7 @@ export function sdkErrorResponse(c: Context, error: unknown): Response {
         ...(error instanceof SdkRequestValidationError ? { issues: error.issues } : {}),
         ...(code === "host.file_error" && hostFileData ? { data: hostFileData } : {}),
         ...(code === "sandbox.key_limit_reached" && keyLimitData ? { data: keyLimitData } : {}),
+        ...(code === "FORBIDDEN" && forbiddenData ? { data: forbiddenData } : {}),
         ...(buildExtras && isTemplateBuildErrorExtrasCode(code) ? buildExtras : {}),
         ...(image && code === "sandbox.template_image_unavailable" ? image : {}),
         ...(valueInvalid && code === "credential.value_invalid" ? valueInvalid : {}),

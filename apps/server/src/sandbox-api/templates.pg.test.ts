@@ -505,7 +505,15 @@ it("DELETE /v1/templates/{id} enforces scope, archived state, references, and hi
   });
   const writeKey = await createSdkKey(mintPrincipal, {
     name: "write-all",
-    scopes: ["templates:read", "templates:write"],
+    scopes: ["templates:read", "templates:write", "templates:build"],
+    resourceMode: "ALL_OWNED",
+    hostIds: [],
+    templateRevisionIds: [],
+    poolIds: [],
+  });
+  const retireKey = await createSdkKey(mintPrincipal, {
+    name: "retire-all",
+    scopes: ["templates:read", "templates:retire"],
     resourceMode: "ALL_OWNED",
     hostIds: [],
     templateRevisionIds: [],
@@ -515,10 +523,22 @@ it("DELETE /v1/templates/{id} enforces scope, archived state, references, and hi
   const call = (secret: string, method: "GET" | "DELETE", path: string) =>
     app.request(`/v1${path}`, { method, headers: { authorization: `Bearer ${secret}` } });
 
-  // Without templates:write -> 403.
-  expect((await call(readKey.secret, "DELETE", `/templates/${rev.templateId}`)).status).toBe(403);
+  // Without templates:retire -> 403 naming exactly that scope, even for a key
+  // that may create, build and capture (templates:write alone never deletes).
+  for (const key of [readKey, writeKey]) {
+    const denied = await call(key.secret, "DELETE", `/templates/${rev.templateId}`);
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toEqual({
+      error: {
+        code: "FORBIDDEN",
+        message: "This key cannot perform this action.",
+        requestId: expect.any(String),
+        data: { missingScopes: ["templates:retire"] },
+      },
+    });
+  }
   // Active template -> 409 sandbox.template_not_archived.
-  const activeRes = await call(writeKey.secret, "DELETE", `/templates/${rev.templateId}`);
+  const activeRes = await call(retireKey.secret, "DELETE", `/templates/${rev.templateId}`);
   expect(activeRes.status).toBe(409);
   expect(await activeRes.json()).toMatchObject({
     error: { code: "sandbox.template_not_archived" },
@@ -526,14 +546,15 @@ it("DELETE /v1/templates/{id} enforces scope, archived state, references, and hi
 
   // Archive, then delete -> 200 { id, deleted: true }.
   await f.templates.retireTemplate({ id: rev.templateId });
-  const delRes = await call(writeKey.secret, "DELETE", `/templates/${rev.templateId}`);
+  expect((await call(writeKey.secret, "DELETE", `/templates/${rev.templateId}`)).status).toBe(403);
+  const delRes = await call(retireKey.secret, "DELETE", `/templates/${rev.templateId}`);
   expect(delRes.status).toBe(200);
   expect(await delRes.json()).toEqual({ id: rev.templateId, deleted: true });
 
   // Hidden from GET /v1/templates?status=all and second DELETE -> 404.
-  const listRes = await call(writeKey.secret, "GET", "/templates?status=all");
+  const listRes = await call(retireKey.secret, "GET", "/templates?status=all");
   expect(listRes.status).toBe(200);
   const body = (await listRes.json()) as { items: { id: string }[] };
   expect(body.items.map((item) => item.id)).not.toContain(rev.templateId);
-  expect((await call(writeKey.secret, "DELETE", `/templates/${rev.templateId}`)).status).toBe(404);
+  expect((await call(retireKey.secret, "DELETE", `/templates/${rev.templateId}`)).status).toBe(404);
 });

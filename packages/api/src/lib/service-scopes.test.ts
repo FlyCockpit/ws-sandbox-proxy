@@ -98,13 +98,13 @@ const expected = {
   "templates.create": { scopes: ["templates:write"], requiresHost: true },
   "templates.registerFromAgent": { scopes: ["templates:write", "setup:write"], requiresHost: true },
   "templates.retire": { scopes: ["templates:write", "setup:write"], requiresTemplate: true },
-  "templates.delete": { scopes: ["templates:write"], requiresTemplate: true },
   "templates.deleteFromAgent": {
     scopes: ["templates:write", "setup:write"],
     requiresTemplate: true,
   },
   "templates.retireFromApi": { scopes: ["templates:retire"], requiresTemplate: true },
   "templates.retireRevision": { scopes: ["templates:retire"], requiresTemplate: true },
+  "templates.delete": { scopes: ["templates:retire"], requiresTemplate: true },
   "templates.build": { scopes: ["templates:build"] },
   "templates.buildsRead": { scopes: ["templates:read"] },
   "templates.revisions": { scopes: ["templates:read"] },
@@ -584,6 +584,12 @@ const context = {
   operationKind: "RUN_COMMAND" as const,
 };
 
+/**
+ * Service exports only MCP tools reach (no router procedure): their action is
+ * the agent variant of a router service's action, checked below.
+ */
+const AGENT_ONLY_SERVICES = new Set(["deleteTemplateFromAgent"]);
+
 describe("independent SDK scope and service inventory", () => {
   it("accounts for all 154 real router procedures and every service export", () => {
     const actions: string[] = [];
@@ -610,7 +616,11 @@ describe("independent SDK scope and service inventory", () => {
               ? "listSandboxes"
               : (aliases[key] ?? key),
         );
-      expect(Object.keys(group.services).sort()).toEqual(serviceNames.sort());
+      expect(
+        Object.keys(group.services)
+          .filter((name) => !AGENT_ONLY_SERVICES.has(name))
+          .sort(),
+      ).toEqual(serviceNames.sort());
     }
     expect(count).toBe(154);
     // Owner dashboard reads and qualified usable reads share the same budgets
@@ -741,6 +751,58 @@ describe("independent SDK scope and service inventory", () => {
       });
     }
   }
+
+  it("deleteTemplateFromAgent (MCP template_delete) enforces templates.deleteFromAgent before database IO", async () => {
+    for (const missing of expected["templates.deleteFromAgent"].scopes) {
+      vi.clearAllMocks();
+      await expect(
+        templates.deleteTemplateFromAgent(
+          principal(allScopes.filter((scope) => scope !== missing)),
+          {
+            id: "tpl-1",
+          },
+        ),
+      ).rejects.toMatchObject({ code: "FORBIDDEN", data: { missingScopes: [missing] } });
+      expect(db.$transaction).not.toHaveBeenCalled();
+    }
+  });
+
+  it("every destructive template action needs its plane's archive authority, never templates:write alone", () => {
+    const requirements = production.SERVICE_ACTION_REQUIREMENTS;
+    const destructive: readonly string[] = production.DESTRUCTIVE_TEMPLATE_ACTIONS;
+    // Every templates.* action is classified: a new one fails here until it is
+    // either destructive (and gated below) or declared non-destructive.
+    const nonDestructive = [
+      "templates.list",
+      "templates.create",
+      "templates.registerFromAgent",
+      "templates.revisions",
+      "templates.availability",
+      "templates.append",
+      "templates.associate",
+      "templates.build",
+      "templates.buildsRead",
+    ];
+    expect(
+      production.SERVICE_ACTIONS.filter((action) => action.startsWith("templates.")).sort(),
+    ).toEqual([...destructive, ...nonDestructive].sort());
+    for (const action of production.DESTRUCTIVE_TEMPLATE_ACTIONS) {
+      // Kind API keys (SDK keys, CLI logins, /v1): templates:retire. MCP
+      // credentials: templates:write plus the MCP-only setup:write.
+      expect([["templates:retire"], ["templates:write", "setup:write"]]).toContainEqual(
+        requirements[action].scopes,
+      );
+    }
+    expect(requirements["templates.delete"].scopes).toEqual(["templates:retire"]);
+  });
+
+  it("templates:write alone cannot permanently delete: the refusal names templates:retire", async () => {
+    vi.clearAllMocks();
+    await expect(
+      templates.deleteTemplate(principal(["templates:read", "templates:write"]), { id: "tpl-1" }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN", data: { missingScopes: ["templates:retire"] } });
+    expect(db.$transaction).not.toHaveBeenCalled();
+  });
 
   for (const [name, action] of [
     ["listSandboxes", "sandboxes.list"],

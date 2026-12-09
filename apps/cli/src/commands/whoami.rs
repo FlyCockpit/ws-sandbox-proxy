@@ -111,7 +111,9 @@ pub fn run(args: &Args) -> Result<()> {
             output::line(format!("key template authoring: {templates}"))?;
         }
         if let Some(templates_retire) = view.templates_retire {
-            output::line(format!("key template retire: {templates_retire}"))?;
+            output::line(format!(
+                "key template archive, retire and delete: {templates_retire}"
+            ))?;
         }
         if let Some(credentials) = &view.credentials {
             output::line(format!(

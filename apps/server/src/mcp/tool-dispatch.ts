@@ -88,7 +88,11 @@ import {
   statPath,
   stopSandbox,
 } from "@wssp/api/sandbox/services/sandboxes";
-import { deleteTemplate, getTemplate, retireTemplate } from "@wssp/api/sandbox/services/templates";
+import {
+  deleteTemplateFromAgent,
+  getTemplate,
+  retireTemplate,
+} from "@wssp/api/sandbox/services/templates";
 import type { SetupReceiptRequest } from "@wssp/api/sandbox/setup-receipts";
 import {
   closeSandboxTunnel,
@@ -497,7 +501,7 @@ export async function dispatchMcpTool(
     }
     case "template_delete": {
       const { templateId } = parse(name, raw);
-      await deleteTemplate(p, { id: templateId }, "templates.deleteFromAgent", { receipt });
+      await deleteTemplateFromAgent(p, { id: templateId }, { receipt });
       return { templateId };
     }
   }

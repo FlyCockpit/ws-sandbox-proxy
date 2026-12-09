@@ -7,6 +7,7 @@ import {
   type ProcessRef,
   SDK_ERRORS,
   type SdkErrorCode,
+  type SdkScope,
   type SkippedHostReason,
   TEMPLATE_BUILD_ERROR_EXTRAS,
   type TemplateBuildErrorExtrasCode,
@@ -350,6 +351,8 @@ export type WsspErrorInit = {
   valueInvalid?: CredentialValueInvalidDetail | null;
   /** `sandbox.key_limit_reached`: the key's live-sandbox limit and its live creates. */
   keyLimit?: KeySandboxLimitDetail | null;
+  /** `FORBIDDEN` for a missing scope: the scopes the action needs that the key lacks. */
+  missingScopes?: readonly SdkScope[] | null;
   cause?: unknown;
 };
 
@@ -405,6 +408,8 @@ export class WsspError extends Error {
   readonly valueInvalid: CredentialValueInvalidDetail | null;
   /** `sandbox.key_limit_reached`: destroy one of this key's sandboxes to free a slot; null otherwise. */
   readonly keyLimit: KeySandboxLimitDetail | null;
+  /** `FORBIDDEN` for a missing scope: exactly the scopes to add to the key; null otherwise. */
+  readonly missingScopes: readonly SdkScope[] | null;
 
   constructor(init: WsspErrorInit) {
     super(init.message, init.cause === undefined ? undefined : { cause: init.cause });
@@ -433,6 +438,7 @@ export class WsspError extends Error {
     this.hint = init.hint ?? null;
     this.valueInvalid = init.valueInvalid ? Object.freeze({ ...init.valueInvalid }) : null;
     this.keyLimit = init.keyLimit ? Object.freeze({ ...init.keyLimit }) : null;
+    this.missingScopes = init.missingScopes ? Object.freeze([...init.missingScopes]) : null;
   }
 
   [inspect.custom]() {
@@ -468,6 +474,7 @@ export class WsspError extends Error {
       ...(this.hint ? { hint: this.hint } : {}),
       ...(this.valueInvalid ? { valueInvalid: this.valueInvalid } : {}),
       ...(this.keyLimit ? { keyLimit: this.keyLimit } : {}),
+      ...(this.missingScopes ? { missingScopes: this.missingScopes } : {}),
     };
   }
 }

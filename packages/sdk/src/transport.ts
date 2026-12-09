@@ -71,7 +71,10 @@ type ErrorBody = z.output<typeof sdkErrorEnvelopeSchema>["error"];
  * The strict envelope after dropping fields the code's variant does not
  * declare (a newer server added one this SDK does not know, E2-B-01). Every
  * declared field is still validated strictly and a required one must be
- * present; an unknown code still fails. Null when that does not parse.
+ * present; an unknown code still fails. An OPTIONAL `data` detail this SDK
+ * cannot read (e.g. `FORBIDDEN.data.missingScopes` naming a scope added
+ * after this release) is dropped rather than failing the whole refusal.
+ * Null when that does not parse.
  */
 function envelopeIgnoringUnknownFields(json: unknown): ErrorBody | null {
   if (!json || typeof json !== "object" || !("error" in json)) return null;
@@ -85,7 +88,12 @@ function envelopeIgnoringUnknownFields(json: unknown): ErrorBody | null {
     Object.entries(error).filter(([key]) => Object.hasOwn(variant.shape, key)),
   );
   const parsed = sdkErrorEnvelopeSchema.safeParse({ error: known });
-  return parsed.success ? parsed.data.error : null;
+  if (parsed.success) return parsed.data.error;
+  const data = (variant.shape as Record<string, z.ZodType | undefined>).data;
+  if (!("data" in known) || !data?.safeParse(undefined).success) return null;
+  const { data: _unreadable, ...withoutData } = known;
+  const retried = sdkErrorEnvelopeSchema.safeParse({ error: withoutData });
+  return retried.success ? retried.data.error : null;
 }
 /** A `template.build_*` refusal with typed fields (narrows the envelope union). */
 function isBuildRefusal(
@@ -668,6 +676,7 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
           retryable: "retryable" in error ? error.retryable : null,
           hint: "hint" in error ? (error.hint ?? null) : null,
           keyLimit: error.code === "sandbox.key_limit_reached" ? error.data : null,
+          missingScopes: error.code === "FORBIDDEN" ? (error.data?.missingScopes ?? null) : null,
           valueInvalid:
             error.code === "credential.value_invalid"
               ? { entry: error.entry ?? null, path: error.path ?? null }

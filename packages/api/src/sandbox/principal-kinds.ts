@@ -174,8 +174,9 @@ export function setupActorOf(p: Principal): "browser" | "agent" | null {
 }
 
 /**
- * Who may call native `/v1` template retirement (`templates:retire`): a browser
- * session or a kind `API` key (dashboard SDK key or CLI login). Agent tokens,
+ * Who may call native `/v1` template archive, retirement and delete
+ * (`templates:retire`): a browser session or a kind `API` key (dashboard SDK
+ * key or CLI login). Agent tokens,
  * OAuth grants and builds are refused (defense in depth behind API_KEY_ONLY_SCOPES).
  */
 export function isApiRetireActor(p: Principal): boolean {

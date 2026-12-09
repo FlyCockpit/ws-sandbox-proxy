@@ -5660,7 +5660,7 @@ fn login_retire_and_credentials_scope_warnings_and_whoami() {
     let warnings = lines[1]["warnings"].to_string();
     assert!(warnings.contains("different tool sign-ins than you requested"));
     assert!(!warnings.contains("credentials:read"));
-    assert!(!warnings.contains("template retirement"));
+    assert!(!warnings.contains("template archiving"));
 
     let offline = wssp(tmp.path(), &["whoami", "--offline", "--json"]);
     assert!(offline.status.success(), "{}", text(&offline.stderr));
@@ -5677,9 +5677,9 @@ fn login_retire_and_credentials_scope_warnings_and_whoami() {
     let out = wssp(tmp.path(), &["whoami"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     let stdout = text(&out.stdout);
-    assert!(stdout.contains("template retire: true"));
+    assert!(stdout.contains("template archive, retire and delete: true"));
     assert!(stdout.contains("credentials: read, use (codex)"));
-    assert!(stdout.contains("key template retire: true"));
+    assert!(stdout.contains("key template archive, retire and delete: true"));
     assert!(stdout.contains("key credentials: read, use (codex)"));
 
     // 2. Explicit `use:all` login prints `use (all)` in whoami and warns if not granted.
@@ -5828,10 +5828,18 @@ fn template_archive_retire_and_delete_commands() {
     assert_eq!(body["id"], "rev-2");
     assert_eq!(body["retiredAt"], "2026-12-09T12:05:00Z");
 
-    // 3. Scope hint on 403 mentions --templates-retire.
+    // 3. Scope hint on a 403 naming templates:retire mentions --templates-retire;
+    //    a 403 that names no missing scope (an inactive credential, an
+    //    allowlist) keeps the server error without that advice.
     let tmp_denied = tempfile::tempdir().unwrap();
-    let denied_server =
-        Server::new(|_, _| api_error(403, "FORBIDDEN", "Insufficient scope.", None));
+    let denied_server = Server::new(|_, _| {
+        api_error(
+            403,
+            "FORBIDDEN",
+            "This key cannot perform this action.",
+            Some(json!({"missingScopes": ["templates:retire"]})),
+        )
+    });
     save_login(tmp_denied.path(), &denied_server.url, &sdk_key('F'));
     let denied = wssp(
         tmp_denied.path(),
@@ -5839,10 +5847,23 @@ fn template_archive_retire_and_delete_commands() {
     );
     assert_eq!(denied.status.code(), Some(8), "{}", text(&denied.stderr));
     assert!(text(&denied.stderr).contains("--templates-retire"));
+    let tmp_plain = tempfile::tempdir().unwrap();
+    let plain_server = Server::new(|_, _| {
+        api_error(
+            403,
+            "FORBIDDEN",
+            "This key cannot perform this action.",
+            None,
+        )
+    });
+    save_login(tmp_plain.path(), &plain_server.url, &sdk_key('F'));
+    let plain = wssp(tmp_plain.path(), &["template", "archive", "tpl-1", "--yes"]);
+    assert_eq!(plain.status.code(), Some(8), "{}", text(&plain.stderr));
+    assert!(!text(&plain.stderr).contains("--templates-retire"));
 
     // 4. Delete checks /v1/capabilities: refuses cleanly on a server without the
     //    templates.retire release, and calls DELETE /v1/templates/{id} (no body, no
-    //    idempotency key) when present; a 403 names the templates:write opt-in.
+    //    idempotency key) when present; a 403 names the --templates-retire opt-in.
     let tmp3 = tempfile::tempdir().unwrap();
     let no_delete_server = Server::new(|_, request| {
         assert!(request.is("GET", "/v1/capabilities"));
@@ -5885,12 +5906,49 @@ fn template_archive_retire_and_delete_commands() {
         if request.is("GET", "/v1/templates") {
             return reply(200, json!({"items": [], "nextCursor": null}));
         }
-        api_error(403, "FORBIDDEN", "Insufficient scope.", None)
+        api_error(
+            403,
+            "FORBIDDEN",
+            "This key cannot perform this action.",
+            Some(json!({"missingScopes": ["templates:retire"]})),
+        )
     });
     save_login(tmp5.path(), &delete_denied.url, &sdk_key('D'));
     let denied = wssp(tmp5.path(), &["template", "delete", "tpl-1", "--yes"]);
     assert_eq!(denied.status.code(), Some(8), "{}", text(&denied.stderr));
-    assert!(text(&denied.stderr).contains("--templates'"));
+    let stderr = text(&denied.stderr);
+    assert!(
+        stderr.contains("cannot permanently delete templates"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("--templates-retire"), "{stderr}");
+    assert!(
+        stderr.contains("Also archive, retire and permanently delete templates"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("--templates'"), "{stderr}");
+
+    // A refusal for some other missing scope keeps the server error without the
+    // --templates-retire advice.
+    let tmp6 = tempfile::tempdir().unwrap();
+    let other_scope = Server::new(|_, request| {
+        if request.is("GET", "/v1/capabilities") {
+            return reply(200, json!({"features": ["templates.retire"]}));
+        }
+        if request.is("GET", "/v1/templates") {
+            return reply(200, json!({"items": [], "nextCursor": null}));
+        }
+        api_error(
+            403,
+            "FORBIDDEN",
+            "This key cannot perform this action.",
+            Some(json!({"missingScopes": ["templates:read"]})),
+        )
+    });
+    save_login(tmp6.path(), &other_scope.url, &sdk_key('D'));
+    let denied = wssp(tmp6.path(), &["template", "delete", "tpl-1", "--yes"]);
+    assert_eq!(denied.status.code(), Some(8), "{}", text(&denied.stderr));
+    assert!(!text(&denied.stderr).contains("--templates-retire"));
 }
 
 #[test]
