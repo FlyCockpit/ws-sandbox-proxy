@@ -21,6 +21,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 - Guest commands and terminals get `USER`, `LOGNAME` and `HOME` from the guest account.
 - `wssp sandbox exec` and `wssp sandbox files` accept an exact sandbox name as well as an ID, and list the matches when a name is ambiguous.
 - MCP tool input schemas stay inside the JSON Schema subset every model provider accepts, so Gemini and strict-mode clients no longer reject a whole request because of one wssp tool. `envs` and `metadata` are advertised as `[{name, value}]` lists (the map form still works) and `offload` as one object with `mode` and `afterMs`. A refused tool argument returns `BAD_REQUEST` with `issues` (field paths and messages). See docs/mcp.md.
+- Update `serde`, `serde_core` and `serde_derive` from `1.0.229`, which was yanked upstream, to `1.0.230` in the Rust workspace lockfile.
 
 ## 1.3.0 - 2026-12-08
 
