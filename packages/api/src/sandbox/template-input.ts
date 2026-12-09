@@ -2,6 +2,7 @@ import {
   defaultEnvSchema,
   revisionSizeOverridesSchema,
   templateIdentitySchema,
+  templateListStatusSchema,
 } from "@wssp/sandbox-contracts";
 import { z } from "zod";
 import { cursorPageInput } from "../lib/pagination";
@@ -70,14 +71,12 @@ export type CreateTemplateInput = z.infer<typeof createTemplateInput>;
  * Logical status: active means unarchived; exact per-host availability and
  * revision retirement are separate. `all` includes retained logical history.
  */
-export const TEMPLATE_LIST_STATUSES = ["active", "retired", "all"] as const;
-export type TemplateListStatus = (typeof TEMPLATE_LIST_STATUSES)[number];
-
 export const listTemplatesInput = cursorPageInput.extend({
-  status: z.enum(TEMPLATE_LIST_STATUSES).default("all"),
+  status: templateListStatusSchema.default("all"),
 });
-/** Services also take plain page input (the /v1 read passes no status: `all`). */
-export type ListTemplatesInput = z.infer<typeof cursorPageInput> & { status?: TemplateListStatus };
+/** Callers that omit the filter see active and archived templates. */
+export type ListTemplatesInput = z.output<typeof cursorPageInput> &
+  Pick<z.input<typeof listTemplatesInput>, "status">;
 
 export const templateIdInput = z.object({ id: entityId });
 export type TemplateIdInput = z.infer<typeof templateIdInput>;

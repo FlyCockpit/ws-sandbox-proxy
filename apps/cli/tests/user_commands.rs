@@ -3236,6 +3236,50 @@ fn sandbox_list_default_leaves_state_selection_to_the_server() {
 }
 
 #[test]
+fn template_list_archived_sends_the_filter_and_preserves_it_across_pages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut archived = template_row("tpl-old");
+    archived["archivedAt"] = json!("2026-12-01T00:00:00.000Z");
+    let server = Server::new(move |i, request| {
+        assert!(request.is("GET", "/v1/templates"));
+        assert!(request.target.contains("status=retired"));
+        assert!(request.target.contains("limit=1"));
+        if i == 0 {
+            assert!(!request.target.contains("cursor="));
+            reply(200, json!({"items":[archived],"nextCursor":"more"}))
+        } else {
+            assert!(request.target.contains("cursor=more"));
+            reply(200, json!({"items":[],"nextCursor":null}))
+        }
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('T'));
+    let args = ["template", "list", "--archived", "--limit", "1"];
+    let out = wssp(tmp.path(), &args);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let output = text(&out.stdout);
+    assert!(output.contains("tpl-old (archived)"));
+    assert!(output.contains("wssp template list --archived --limit 1 --cursor more"));
+
+    let out = wssp(
+        tmp.path(),
+        &[
+            "template",
+            "list",
+            "--archived",
+            "--limit",
+            "1",
+            "--cursor",
+            "more",
+            "--json",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let page: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(page, json!({"items":[],"nextCursor":null}));
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
 fn template_get_resolves_slug_before_reading_revisions() {
     let tmp = tempfile::tempdir().unwrap();
     let server = Server::new(|i, request| {

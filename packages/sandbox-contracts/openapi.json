@@ -19281,6 +19281,19 @@
               "type": "string",
               "pattern": "^[A-Za-z0-9_-]{1,128}$"
             }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "active",
+                "retired",
+                "all"
+              ]
+            }
           }
         ],
         "responses": {

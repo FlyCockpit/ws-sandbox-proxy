@@ -465,9 +465,12 @@ resolution, even while retained sandboxes use it. It does not remove host
 associations, release live VM slots or destroy existing sandboxes. Exact
 revisions remain readable by `sandboxTemplates.getTemplateRevision`. In the
 dashboard, **Archive** sits in the template's **More actions** menu and is
-confirmed first. An MCP agent holding `templates:write` and `setup:write` archives
-with `template_retire` ([MCP setup tools](../mcp.md#setting-up-pools-and-templates)). There is no unarchive and no template delete; resources are
-removed with their owner's account. Once the active-slug migration finishes
+confirmed first. An MCP agent holding `templates:write` and `setup:write` can
+archive with `template_retire` ([MCP setup tools](../mcp.md#setting-up-pools-and-templates)).
+Use `wssp template list --archived` or `GET /v1/templates?status=retired` with
+`templates:read` to list archived templates. Use the same filter on each page.
+There is no unarchive and no template delete. Resources are removed with their
+owner's account. Once the active-slug migration finishes
 its scheduled cleanup, the owner can reuse the slug in a new template.
 Archived templates retain their original slug and stable template and revision
 IDs. Use IDs for references that must survive archiving; a slug or `slug:tag`

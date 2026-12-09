@@ -49,6 +49,7 @@ import {
   sandboxPageSchema,
   sandboxSchema,
   templateAvailabilityPageSchema,
+  templateListQuerySchema,
   templatePageSchema,
   templateRevisionPageSchema,
 } from "./dto";
@@ -1307,7 +1308,7 @@ export const JSON_ROUTES = {
     feature: "templates.read",
     scopes: ["templates:read"],
     params: null,
-    query: pageQuerySchema,
+    query: templateListQuerySchema,
     response: { name: "TemplatePage", schema: templatePageSchema },
     notFound: null,
     paginated: true,

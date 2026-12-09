@@ -5,7 +5,11 @@ import type {
   SandboxOperationKind,
   SandboxState,
 } from "@wssp/db";
-import type { IMAGE_ARTIFACT_STATES, sandboxListQuerySchema } from "@wssp/sandbox-contracts";
+import type {
+  IMAGE_ARTIFACT_STATES,
+  sandboxListQuerySchema,
+  templateListQuerySchema,
+} from "@wssp/sandbox-contracts";
 import {
   type HostDto,
   type HostPage,
@@ -212,9 +216,9 @@ export async function sdkListHosts(principal: Principal, query: SdkPageQuery): P
 
 export async function sdkListTemplates(
   principal: Principal,
-  query: SdkPageQuery,
+  query: z.output<typeof templateListQuerySchema>,
 ): Promise<TemplatePage> {
-  const page = await listTemplates(principal, pageInput(query));
+  const page = await listTemplates(principal, { ...pageInput(query), status: query.status });
   return { items: page.items.map(toTemplateDto), nextCursor: page.nextCursor };
 }
 

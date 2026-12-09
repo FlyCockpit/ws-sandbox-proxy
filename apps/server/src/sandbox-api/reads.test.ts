@@ -381,6 +381,39 @@ const concretePath = (path: string) =>
         : "");
 
 describe("route and schema coverage", () => {
+  it("filters visible templates by archive status before paging", async () => {
+    const archived = { ...templateRow, archivedAt: T };
+    db.sandboxTemplate.findMany.mockResolvedValueOnce([archived] as never);
+    const response = await get("/v1/templates?limit=1&status=retired");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      items: [{ id: archived.id, archivedAt: T.toISOString() }],
+      nextCursor: null,
+    });
+    expect(db.sandboxTemplate.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { AND: [expect.objectContaining({ userId: "owner-a", archivedAt: { not: null } })] },
+        take: 2,
+      }),
+    );
+
+    db.sandboxTemplate.findMany.mockClear();
+    expect((await get("/v1/templates?status=active")).status).toBe(200);
+    expect(db.sandboxTemplate.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { AND: [expect.objectContaining({ archivedAt: null })] } }),
+    );
+
+    db.sandboxTemplate.findMany.mockClear();
+    expect((await get("/v1/templates")).status).toBe(200);
+    expect(db.sandboxTemplate.findMany.mock.calls[0]?.[0]?.where?.AND).toEqual([
+      expect.not.objectContaining({ archivedAt: expect.anything() }),
+    ]);
+
+    db.sandboxTemplate.findMany.mockClear();
+    await expectError(await get("/v1/templates?status=archived"), 400, "BAD_REQUEST");
+    expect(db.sandboxTemplate.findMany).not.toHaveBeenCalled();
+  });
+
   it("returns the catalogued metadata code for duplicate keys on native create before allocation", async () => {
     const response = await app.request("/v1/sandboxes", {
       method: "POST",

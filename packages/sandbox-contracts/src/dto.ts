@@ -58,6 +58,12 @@ export const pageQuerySchema = z
   })
   .strict();
 
+export const templateListStatusSchema = z.enum(["active", "retired", "all"]);
+
+export const templateListQuerySchema = pageQuerySchema.extend({
+  status: templateListStatusSchema.optional(),
+});
+
 export const SDK_SCOPES = [
   "hosts:read",
   "hosts:execute",

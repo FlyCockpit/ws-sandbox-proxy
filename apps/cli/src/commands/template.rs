@@ -18,7 +18,7 @@ pub struct Args {
 #[derive(Debug, clap::Subcommand)]
 pub enum TemplateCommand {
     /// List templates (newest first, one bounded page).
-    List(ListArgs),
+    List(TemplateListArgs),
     /// Show one template and its revisions.
     Get(GetArgs),
     /// Create a template from a tested community source.
@@ -39,6 +39,15 @@ pub struct ListArgs {
     /// Emit JSON instead of human-readable text.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct TemplateListArgs {
+    #[command(flatten)]
+    pub page: ListArgs,
+    /// List only archived templates.
+    #[arg(long)]
+    pub archived: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -63,17 +72,21 @@ pub fn run(args: &Args) -> Result<()> {
     }
 }
 
-fn list(args: &ListArgs) -> Result<()> {
-    let client = client(args.json)?;
+fn list(args: &TemplateListArgs) -> Result<()> {
+    let page_args = &args.page;
+    let client = client(page_args.json)?;
     let mut query = Vec::new();
-    if let Some(limit) = args.limit {
+    if let Some(limit) = page_args.limit {
         query.push(("limit", limit.to_string()));
     }
-    if let Some(cursor) = &args.cursor {
+    if let Some(cursor) = &page_args.cursor {
         query.push(("cursor", cursor.clone()));
     }
+    if args.archived {
+        query.push(("status", "retired".to_owned()));
+    }
     let page: Value = client.get("/v1/templates", &query)?;
-    if args.json {
+    if page_args.json {
         return output::json(&page);
     }
     let items = page
@@ -82,7 +95,11 @@ fn list(args: &ListArgs) -> Result<()> {
         .cloned()
         .unwrap_or_default();
     if items.is_empty() {
-        output::line("no templates")?;
+        output::line(if args.archived {
+            "no archived templates"
+        } else {
+            "no templates"
+        })?;
     } else {
         output::line(format!("{:<26} {:<32} LABEL", "ID", "SLUG"))?;
     }
@@ -100,7 +117,10 @@ fn list(args: &ListArgs) -> Result<()> {
         ))?;
     }
     let mut command = String::from("wssp template list");
-    if let Some(limit) = args.limit {
+    if args.archived {
+        command.push_str(" --archived");
+    }
+    if let Some(limit) = page_args.limit {
         command.push_str(&format!(" --limit {limit}"));
     }
     print_next_cursor(&page, &command)

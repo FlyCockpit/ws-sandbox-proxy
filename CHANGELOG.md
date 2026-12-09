@@ -6,6 +6,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ### Added
 
+- `wssp template list --archived` lists only archived templates and supports paging and JSON output.
 - Opted-in sandboxes can use nested KVM on supported hosts. The host owner enables it locally, with a separate opt-in for shared pools, and the sandbox or its template revision requests it. See [nested virtualization](docs/guide/hosts.md#nested-virtualization).
 - Upgrade the server before the daemons. Update `@wssp/sdk` with the server to read the new sandbox and template revision fields.
 - Keep an updated daemon on any host that has recorded a nested-virtualization lease or refusal. Older daemons cannot read those journal entries, and older servers cannot admit a hello carrying the new capability fields.

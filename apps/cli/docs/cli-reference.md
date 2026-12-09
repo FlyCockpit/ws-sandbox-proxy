@@ -529,6 +529,7 @@ wssp template list [OPTIONS]
 | `--limit <N>` | Page size, 1–100 (default 20) |  |
 | `--cursor <C>` | Continue after a previous page (`nextCursor`) |  |
 | `--json` | Emit JSON instead of human-readable text |  |
+| `--archived` | List only archived templates |  |
 
 ### `wssp template get`
 
