@@ -111,6 +111,38 @@ describe("mutation authority serializes with key revocation (§3.6, §3.8)", () 
 });
 
 describe("reuse keys on the resolved VM size (§3.2 cache, §3.6 join)", () => {
+  it("publishes the nested default while the build VM stays masked; cache and joins distinguish it", async () => {
+    const f = await buildOwnerFixture(db);
+    // An opted-in base never grants nesting to the managed build VM.
+    await db.inspect.sandboxTemplateRevision.update({
+      where: { id: f.base.id },
+      data: { nestedVirt: true },
+    });
+    const first = await acceptTemplateBuild(f.session, request(f, "nested", { nestedVirt: true }));
+    const revisionId = await completeBuild(db, daemon, f, first.build.id);
+    expect(
+      await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({
+        where: { id: revisionId },
+        select: { nestedVirt: true },
+      }),
+    ).toEqual({ nestedVirt: true });
+    const vm = await db.inspect.sandbox.findFirstOrThrow({ where: { buildId: first.build.id } });
+    expect(vm.nestedVirt).toBe(false);
+    expect(
+      await acceptTemplateBuild(f.session, request(f, "nested", { nestedVirt: true })),
+    ).toMatchObject({ cacheHit: true });
+    const off = await acceptTemplateBuild(f.session, request(f, "nested", { nestedVirt: false }));
+    expect(off).toMatchObject({ cacheHit: false, joined: false });
+    const on = await acceptTemplateBuild(
+      f.session,
+      request(f, "nested", { nestedVirt: true, noCache: true }),
+    );
+    expect(on.build.id).not.toBe(off.build.id);
+    expect(
+      await acceptTemplateBuild(f.session, request(f, "nested", { nestedVirt: false })),
+    ).toMatchObject({ joined: true, build: { id: off.build.id } });
+  });
+
   it("a cache hit needs the same resolved size; a different override builds", async () => {
     const f = await buildOwnerFixture(db);
     const first = await acceptTemplateBuild(f.session, request(f, "sized"));

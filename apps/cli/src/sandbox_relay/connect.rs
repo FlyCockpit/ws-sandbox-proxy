@@ -361,6 +361,9 @@ fn daemon_capabilities(
         // guestRoot receipts on host proof only.
         template_startup: !matches!(runtime_kind, sandbox_protocol::RuntimeKind::Unsupported),
         guest_sudo: !matches!(runtime_kind, sandbox_protocol::RuntimeKind::Unsupported),
+        nested_virt: false,
+        nested_virt_for_others: false,
+        nested_virt_reason: None,
         runtime_kind,
         // Set in the hello literal from the credential service (C8a).
         credentials: None,
@@ -2488,6 +2491,7 @@ fn relay_session_loop(
     journal.set_lease_ceiling(host_policy.lease_ceiling());
     // WP7: a reconnect while quiescing says so in its hello.
     let mut quiesce = super::quiesce::QuiesceLink::new(&options.shutdown);
+    let nested_virt = crate::config::Config::current_nested_virt_report(incus_version.as_deref());
     let hello = DaemonControlMessage::Hello {
         id: "hello-1".to_string(),
         protocol_version: SANDBOX_RELAY_PROTOCOL_VERSION.to_string(),
@@ -2519,6 +2523,11 @@ fn relay_session_loop(
                 terminal_resume: terminal_slots.resume_capability(runtime.pty_capability()),
                 command_retire: true,
                 guest_sudo: !matches!(protocol_runtime, sandbox_protocol::RuntimeKind::Unsupported),
+                nested_virt: nested_virt.nested_virt,
+                nested_virt_for_others: nested_virt.nested_virt_for_others,
+                nested_virt_reason: nested_virt
+                    .nested_virt_reason
+                    .filter(|reason| *reason != sandbox_protocol::NestedVirtReason::NodePolicy),
                 // Disk offload also requires `image.fetch`.
                 disk_offload: DISK_OFFLOAD_SUPPORTED
                     && relay.offload().is_some()
@@ -2771,6 +2780,7 @@ fn relay_session_loop(
     // fu-a: set when the loop first observes a shutdown request; the flush
     // bound itself counts from the request (fu-d3).
     let mut shutdown_flush: Option<Instant> = None;
+    let mut nested_virt_checked = Instant::now();
     // fu-d3: the shutdown request itself arms the IO bound (a short grace
     // past the flush lets the loop's own check close normally), so a frame
     // already trickling when it lands cannot hold the loop in `read`.
@@ -2787,6 +2797,21 @@ fn relay_session_loop(
         }
         if options.shutdown.quiesce().take_update_cancelled() {
             return Err(close_during_read(None, Some("update drain cancelled")));
+        }
+        // Re-advertise changed consent or preflight evidence via a new hello.
+        // Existing running guests keep their lease; each later launch also
+        // checks locally before the runtime can boot it.
+        if nested_virt_checked.elapsed() >= Duration::from_secs(5) {
+            nested_virt_checked = Instant::now();
+            let current = crate::config::Config::current_nested_virt_report(
+                runtime.incus_version().as_deref(),
+            );
+            if current != nested_virt {
+                return Err(close_during_read(
+                    None,
+                    Some("nested virtualization capability changed"),
+                ));
+            }
         }
         // Reload before checking local enable witnesses, so a released lower
         // block updates file policy and reports in this same iteration.
@@ -9186,6 +9211,7 @@ mod tests {
             egress_policy_hash: None,
             egress_admission: sandbox_runtime::egress::EgressAdmission::PERMITTED,
             guest_sudo: false,
+            nested_virt: false,
         };
         runtime.reconnect_fixture(&reconnect).expect("restarted");
         assert_eq!(

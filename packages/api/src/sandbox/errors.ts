@@ -52,6 +52,7 @@ const SandboxErrorCode = {
   operationNotFound: "sandbox.operation_not_found",
   invalidTransition: "sandbox.invalid_transition",
   unsupportedCapability: "UNSUPPORTED_CAPABILITY",
+  nestedVirtUnsupported: "sandbox.unsupported_capability",
   leaseExceedsPolicy: "lease_exceeds_policy",
   tunnelNotFound: "sandbox.tunnel_not_found",
   tunnelLinkNotFound: "sandbox.tunnel_link_not_found",
@@ -333,13 +334,16 @@ export function unsupportedCapability(
     | "pause"
     | "ingress"
     | "template_startup"
+    | "nested_virt"
     | "credentials",
 ) {
   return sandboxOrpcError(
-    SandboxErrorCode.unsupportedCapability,
+    capability === "nested_virt"
+      ? SandboxErrorCode.nestedVirtUnsupported
+      : SandboxErrorCode.unsupportedCapability,
     `Unsupported capability: ${capability}.`,
     "BAD_REQUEST",
-    { capability },
+    { capability, ...(capability === "nested_virt" ? { reason: "nested_virt" } : {}) },
   );
 }
 

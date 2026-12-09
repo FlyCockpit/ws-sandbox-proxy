@@ -353,6 +353,22 @@ impl HostJournal {
         if !lifecycle && (d.guest_sudo.is_some() || d.guest_root.is_some()) {
             bail!("guest privilege fields only on create or reconnect");
         }
+        if !lifecycle && d.nested_virt.is_some() {
+            bail!("nested virtualization only on create or reconnect");
+        }
+        let nested_virt = match state.leases.get(&d.sandbox_id) {
+            Some(previous) if !lifecycle => previous.nested_virt,
+            Some(previous) => {
+                if previous.nested_virt != (d.nested_virt == Some(true)) {
+                    bail!("lease nested virtualization binding differs");
+                }
+                previous.nested_virt
+            }
+            None => d.nested_virt == Some(true),
+        };
+        if nested_virt && build_id.is_some() {
+            bail!("build sandboxes never carry nested virtualization");
+        }
         let new_sudo = d.guest_sudo == Some(true);
         let new_root = d.guest_root == Some(true);
         let (guest_sudo, guest_root) = match state.leases.get(&d.sandbox_id) {
@@ -429,6 +445,7 @@ impl HostJournal {
             build_id,
             stopped_generation: None,
             guest_sudo,
+            nested_virt,
             guest_root,
             restore_base,
             evicted: false,
@@ -1369,6 +1386,77 @@ mod tests {
         let mut d = dispatch(id, revision);
         d.kind = "sandbox.reconnect".into();
         privileged(d, sudo, root)
+    }
+
+    #[test]
+    fn nested_virt_is_immutable_durable_and_carried_by_renewals_and_restore() {
+        for enabled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let j =
+                crate::sandbox_relay::test_support::open_journal(dir.path(), &binding()).unwrap();
+            let mut create = dispatch("nested-create", 1);
+            create.nested_virt = enabled.then_some(true);
+            intent(&j, &create);
+            j.accept_fixture_lease_at(&create, || Ok(1000)).unwrap();
+            let renew = dispatch("nested-renew", 2);
+            intent(&j, &renew);
+            j.accept_fixture_lease_at(&renew, || Ok(2000)).unwrap();
+            drop(j);
+            let j =
+                crate::sandbox_relay::test_support::open_journal(dir.path(), &binding()).unwrap();
+            assert_eq!(j.lease("lease-test").unwrap().nested_virt, enabled);
+            let mut changed = reconnect("nested-changed", 3, false, false);
+            changed.nested_virt = (!enabled).then_some(true);
+            intent(&j, &changed);
+            assert!(
+                j.accept_fixture_lease_at(&changed, || Ok(3000))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("nested virtualization binding differs")
+            );
+            let mut same = reconnect("nested-restore", 4, false, false);
+            same.generation = 2;
+            same.nested_virt = enabled.then_some(true);
+            same.restore = Some(sandbox_protocol::DispatchRestoreV11 {
+                offload_id: "off-1".into(),
+                seq: 1,
+                fingerprint: format!("sha256:{}", "d".repeat(64)),
+                cloud_init_instance_id: None,
+            });
+            same.launch_mode = Some(sandbox_protocol::LaunchMode::NewRoot);
+            intent(&j, &same);
+            j.accept_fixture_lease_at(&same, || Ok(4000)).unwrap();
+            assert_eq!(j.lease("lease-test").unwrap().nested_virt, enabled);
+        }
+    }
+
+    #[test]
+    fn nested_virt_is_bound_to_dispatch_hash_and_never_rides_a_build_or_renewal() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = crate::sandbox_relay::test_support::open_journal(dir.path(), &binding()).unwrap();
+        let mut create = dispatch("nested-hash", 1);
+        let ordinary = intent_from_dispatch(&j, &binding(), &create);
+        create.nested_virt = Some(true);
+        let nested = intent_from_dispatch(&j, &binding(), &create);
+        assert_ne!(ordinary.body_hash, nested.body_hash);
+        create.build = Some(sandbox_protocol::DispatchBuildV11 {
+            build_id: "build-1".into(),
+            bootstrap: false,
+        });
+        intent(&j, &create);
+        assert!(
+            j.accept_fixture_lease_at(&create, || Ok(1000))
+                .unwrap_err()
+                .to_string()
+                .contains("build sandboxes")
+        );
+        let mut renew = dispatch("nested-illegal-renew", 2);
+        renew.nested_virt = Some(true);
+        let renew = crate::sandbox_relay::test_support::current_fixture_dispatch(&renew);
+        assert_eq!(
+            j.prepare_dispatch(&binding(), &renew).unwrap_err(),
+            sandbox_protocol::SandboxErrorCode::ProtocolError,
+        );
     }
 
     #[test]

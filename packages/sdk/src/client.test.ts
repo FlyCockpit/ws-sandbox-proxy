@@ -75,6 +75,7 @@ function sandbox(
     egressRequest: null,
     egressModeReason: null,
     egressDeniedGrants: [],
+    nestedVirt: false,
     guestSudo: true,
     guestSudoRequested: true,
     guestSudoReason: null,
@@ -1940,6 +1941,27 @@ it("keeps the bounded capacity reason of a failed accepted operation without res
     kind: "capacity",
     reason: "disk",
     operationErrorCode: "host_capacity",
+    operationId: "op_1",
+  });
+  expect(calls).toHaveLength(2);
+});
+
+it("keeps the nested virtualization refusal of a failed accepted operation", async () => {
+  const { client, calls } = harness(
+    json(202, receipt()),
+    json(200, operation("FAILED", { errorCode: "unsupported_capability", reason: "nested_virt" })),
+  );
+  const error = await fails(
+    client.sandboxes.create({
+      template: "revision/tpl_1",
+      sandboxHostId: "host_1",
+      nestedVirt: true,
+    }),
+  );
+  expect(error).toMatchObject({
+    kind: "unsupported",
+    reason: "nested_virt",
+    operationErrorCode: "unsupported_capability",
     operationId: "op_1",
   });
   expect(calls).toHaveLength(2);

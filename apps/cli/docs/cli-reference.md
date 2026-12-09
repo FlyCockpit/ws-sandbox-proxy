@@ -131,6 +131,8 @@ wssp sandbox create [OPTIONS] --template <SEL>
 | `--cpu <N>` | vCPUs (default: the template revision's) |  |
 | `--memory <MiB>` | Guest memory in MiB (default: the template revision's) |  |
 | `--disk <GiB>` | Root disk in GiB (default: the template revision's) |  |
+| `--nested-virt <NESTED_VIRT>` | Expose nested KVM (requires an opted-in host); omitted uses the API default | one of `true`, `false` |
+| `--no-nested-virt` | Explicitly disable nested virtualization |  |
 | `--metadata <K=V>` | Metadata label `key=value` (repeatable) |  |
 | `--wait` | Wait until the sandbox is READY (or fails) |  |
 | `--json` | Emit JSON instead of human-readable text |  |
@@ -606,6 +608,8 @@ wssp template builds start [OPTIONS] --template <T>
 | `--cpu <N>` | Build VM vCPUs |  |
 | `--memory <MiB>` | Build VM memory in MiB |  |
 | `--disk <GiB>` | Build VM disk in GiB |  |
+| `--nested-virt <NESTED_VIRT>` | Require nested KVM for sandboxes from the resulting revision; the build VM stays masked | one of `true`, `false` |
+| `--no-nested-virt` | Explicitly disable nested virtualization |  |
 | `--default-disk <GiB>` | Revision default disk in GiB |  |
 | `--timeout-minutes <N>` | Step time budget, 1–1440 minutes |  |
 | `--no-cache` | Do not reuse or join an identical build |  |
@@ -1157,6 +1161,32 @@ wssp host config set-allow-guest-sudo-for-others [OPTIONS] <VALUE>
 | Argument | Description | Notes |
 | --- | --- | --- |
 | `<VALUE>` |  | required; one of `on`, `off`, `default` |
+| `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp host config set-allow-nested-virt`
+
+Expose host KVM to opted-in workloads (default off). Enabling requires node-local TTY consent; a running daemon reloads it.
+
+```text
+wssp host config set-allow-nested-virt [OPTIONS] <VALUE>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<VALUE>` |  | required; one of `on`, `off` |
+| `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp host config set-allow-nested-virt-for-others`
+
+Also allow other owners' opted-in workloads (default off). Enabling requires node-local TTY consent and allow_nested_virt already on.
+
+```text
+wssp host config set-allow-nested-virt-for-others [OPTIONS] <VALUE>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<VALUE>` |  | required; one of `on`, `off` |
 | `--json` | Emit JSON instead of human-readable text |  |
 
 ### `wssp host config set-egress-block-smtp`

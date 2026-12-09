@@ -50,6 +50,8 @@ pub use files::{FILE_CHUNK_BYTES, FILE_MAX_BYTES, FileContent, FileStaging};
 mod metadata;
 pub use metadata::{DirectoryContinuation, DirectoryKind, canonical_metadata_path};
 pub use metadata::{HOST_RESULT_MAX_BYTES, HOST_RESULT_WRAPPER_BYTES};
+mod nested_virt;
+pub use nested_virt::{NestedVirtConsent, nested_virt_preflight};
 pub use sandbox_protocol::results::EntryInfo;
 pub mod guard;
 mod host_child;

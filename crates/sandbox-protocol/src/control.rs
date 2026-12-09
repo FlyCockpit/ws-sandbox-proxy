@@ -86,8 +86,15 @@ impl ReadinessFailureReason {
     }
 }
 
+/// A workload requested nested virtualization that this node cannot admit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NestedVirtRefusalReason {
+    NestedVirt,
+}
+
 /// Typed `reason` of an error detail. A capacity reason belongs only to
-/// `host_capacity`, an egress refusal reason only to
+/// `host_capacity`, a node capability refusal reason only to
 /// `unsupported_capability`, a readiness reason only to `guest_unavailable`
 /// ([`ProtocolErrorReason::fits`]); the server's `protocolErrorDetailSchema`
 /// applies the same pairing.
@@ -96,6 +103,7 @@ impl ReadinessFailureReason {
 pub enum ProtocolErrorReason {
     Capacity(crate::capacity_v11::CapacityReason),
     Egress(crate::EgressRefusalReason),
+    NestedVirt(NestedVirtRefusalReason),
     Readiness(ReadinessFailureReason),
 }
 
@@ -103,7 +111,9 @@ impl ProtocolErrorReason {
     pub fn fits(self, code: SandboxErrorCode) -> bool {
         match self {
             Self::Capacity(_) => code == SandboxErrorCode::HostCapacity,
-            Self::Egress(_) => code == SandboxErrorCode::UnsupportedCapability,
+            Self::Egress(_) | Self::NestedVirt(_) => {
+                code == SandboxErrorCode::UnsupportedCapability
+            }
             Self::Readiness(_) => code == SandboxErrorCode::GuestUnavailable,
         }
     }
@@ -115,20 +125,32 @@ impl ProtocolErrorReason {
     pub fn capacity(self) -> Option<crate::capacity_v11::CapacityReason> {
         match self {
             Self::Capacity(reason) => Some(reason),
-            Self::Egress(_) | Self::Readiness(_) => None,
+            Self::Egress(_) | Self::NestedVirt(_) | Self::Readiness(_) => None,
         }
     }
     pub fn egress(self) -> Option<crate::EgressRefusalReason> {
         match self {
             Self::Egress(reason) => Some(reason),
-            Self::Capacity(_) | Self::Readiness(_) => None,
+            Self::Capacity(_) | Self::NestedVirt(_) | Self::Readiness(_) => None,
+        }
+    }
+    pub fn nested_virt(self) -> Option<NestedVirtRefusalReason> {
+        match self {
+            Self::NestedVirt(reason) => Some(reason),
+            Self::Capacity(_) | Self::Egress(_) | Self::Readiness(_) => None,
         }
     }
     pub fn readiness(self) -> Option<ReadinessFailureReason> {
         match self {
             Self::Readiness(reason) => Some(reason),
-            Self::Capacity(_) | Self::Egress(_) => None,
+            Self::Capacity(_) | Self::Egress(_) | Self::NestedVirt(_) => None,
         }
+    }
+}
+
+impl From<NestedVirtRefusalReason> for ProtocolErrorReason {
+    fn from(reason: NestedVirtRefusalReason) -> Self {
+        Self::NestedVirt(reason)
     }
 }
 
@@ -870,6 +892,14 @@ pub struct OperationDispatch {
         deserialize_with = "true_only"
     )]
     pub guest_sudo: Option<bool>,
+    /// Immutable workload-only opt-in. Only literal true is accepted; absence
+    /// preserves legacy hashes and means disabled.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "true_only"
+    )]
+    pub nested_virt: Option<bool>,
     /// The guest may reach root (`guestSudo` or a root-tainted revision):
     /// UNKNOWN commands retire on host proof only. Same encoding rule.
     #[serde(
@@ -935,7 +965,7 @@ fn true_only<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option
         Ok(Some(true))
     } else {
         Err(serde::de::Error::custom(
-            "guest privilege fields are omitted when false",
+            "opt-in fields are omitted when false",
         ))
     }
 }
@@ -2369,6 +2399,42 @@ mod tests {
         )
         .expect_err("unknown field");
         assert!(matches!(err, ControlError::Parse));
+    }
+
+    #[test]
+    fn nested_virt_dispatch_is_true_only_and_omitted_by_default() {
+        let base = serde_json::json!({"sandboxOwnerId":"owner", "operationId":"op",
+            "sandboxId":"sbx", "idempotencyKey":"key", "kind":"sandbox.create",
+            "generation":1, "attempt":1});
+        let ordinary: OperationDispatch = serde_json::from_value(base.clone()).unwrap();
+        assert!(
+            serde_json::to_value(ordinary)
+                .unwrap()
+                .get("nestedVirt")
+                .is_none()
+        );
+        for value in [
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::Value::Null,
+            serde_json::json!("true"),
+            serde_json::json!(1),
+        ] {
+            let mut raw = base.clone();
+            raw["nestedVirt"] = value.clone();
+            let parsed = serde_json::from_value::<OperationDispatch>(raw);
+            if value == true {
+                let d = parsed.unwrap();
+                assert_eq!(d.nested_virt, Some(true));
+                assert_eq!(serde_json::to_value(d).unwrap()["nestedVirt"], true);
+            } else {
+                assert!(parsed.is_err(), "{value}");
+            }
+        }
+        let reason = ProtocolErrorReason::from(NestedVirtRefusalReason::NestedVirt);
+        assert!(reason.fits(SandboxErrorCode::UnsupportedCapability));
+        assert!(!reason.fits(SandboxErrorCode::GuestUnavailable));
+        assert_eq!(serde_json::to_value(reason).unwrap(), "nested_virt");
     }
 
     #[test]

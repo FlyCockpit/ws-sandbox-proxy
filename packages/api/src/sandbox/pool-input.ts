@@ -13,6 +13,7 @@ export const poolCapacityInput = z
   .object({
     id: entityId,
     template: z.string().min(1).max(200).optional(),
+    nestedVirt: z.boolean().optional(),
     cpuCount: z.number().int().min(1).max(32).optional(),
     memoryMiB: z.number().int().min(512).max(65536).optional(),
     diskGiB: z.number().int().min(1).max(2048).optional(),

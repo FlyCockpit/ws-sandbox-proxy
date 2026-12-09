@@ -224,6 +224,8 @@ export const createSandboxInput = z
      * the input as sent, and the service resolves omitted to on for WORKLOAD.
      */
     guestSudo: z.boolean().optional(),
+    /** Immutable workload requirement; omission inherits the selected revision. */
+    nestedVirt: z.boolean().optional(),
     /** When the stopped disk is exported (WORKLOAD only); omitted: `on_stop`. */
     offload: sandboxOffloadPolicySchema.optional(),
   })

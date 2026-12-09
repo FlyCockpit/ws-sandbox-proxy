@@ -3096,7 +3096,10 @@ impl IncusClient {
             .map(str::to_owned))
     }
 
-    fn query_instance_metadata(&self, name: &str) -> Result<serde_json::Value, RuntimeError> {
+    pub(super) fn query_instance_metadata(
+        &self,
+        name: &str,
+    ) -> Result<serde_json::Value, RuntimeError> {
         crate::validate_managed_instance_name(name)?;
         self.query_raw(&with_query_params(
             &format!("/1.0/instances/{name}"),
@@ -3729,13 +3732,18 @@ impl IncusClient {
                 ),
             ));
         };
+        let nested = IncusClient::nested_virt_requirement(&metadata)?;
+        self.check_nested_binding(nested)?;
         for (key, value) in config {
             let allowed = key.starts_with("user.flycockpit.")
                 || key.starts_with("volatile.")
                 || key.starts_with("image.")
                 || key == "security.agent.metrics"
-                || (key == "security.nesting" && value.as_str() == Some("false"))
-                || (cfg!(target_arch = "x86_64")
+                || (key == "security.nesting"
+                    && value.as_str() == Some(if nested { "true" } else { "false" })
+                    && (!nested || cfg!(target_arch = "x86_64")))
+                || (!nested
+                    && cfg!(target_arch = "x86_64")
                     && key == "raw.qemu"
                     && value.as_str() == Some(super::client::NESTING_OFF_QEMU))
                 || key == "boot.autostart"
@@ -3752,6 +3760,19 @@ impl IncusClient {
         }
         crate::resources::verify_vm_size(config, vm_size, false)?;
         self.verify_expected_root(instance_name)?;
+        if nested {
+            if config
+                .get("security.nesting")
+                .and_then(serde_json::Value::as_str)
+                != Some("true")
+            {
+                return Err(RuntimeError::new(
+                    SandboxErrorCode::IdempotencyConflict,
+                    "opted-in instance is missing its native virtualization policy",
+                ));
+            }
+            return Ok(true);
+        }
         Ok(self.nesting_off_config().is_none_or(|(key, value)| {
             config.get(key).and_then(serde_json::Value::as_str) == Some(value)
         }))

@@ -53,6 +53,8 @@ export type TemplateBuildOptions = {
   diskGiB?: number;
   /** The new revision's `defaultDiskGiB` (default: the base's, at least the build disk). */
   defaultDiskGiB?: number;
+  /** Published workload default; the managed build VM always keeps nesting off. */
+  nestedVirt?: boolean;
   /** Values of the recipe's ARG steps. */
   buildArgs?: Record<string, string>;
   /** Directory packed (ustar) and uploaded as the COPY context. Required with COPY. */
@@ -409,6 +411,7 @@ export function createTemplateBuildsApi(transport: WsspTransport): TemplateBuild
             ...(options.defaultDiskGiB !== undefined
               ? { defaultDiskGiB: options.defaultDiskGiB }
               : {}),
+            ...(options.nestedVirt !== undefined ? { nestedVirt: options.nestedVirt } : {}),
             ...(options.timeoutMinutes !== undefined
               ? { timeoutMinutes: options.timeoutMinutes }
               : {}),

@@ -319,6 +319,24 @@ describe("restoreHostEligibility (§5 matrix)", () => {
     expect(reason(await w.verdict({ guestSudo: true }))).toBe("ok");
   });
 
+  it("nested restore requires current admitted capability", async () => {
+    const w = await eligibleWorld();
+    expect(reason(await w.verdict({ nestedVirt: true }))).toBe("nested_virt_unsupported");
+    await db.inspect.sandboxHost.update({
+      where: { id: w.host.id },
+      data: {
+        daemonFeatures: {
+          egressPolicy: true,
+          nestedVirt: true,
+          image: { fetch: true, acceptForeign: true },
+        },
+      },
+    });
+    expect(reason(await w.verdict({ nestedVirt: true }))).toBe("ok");
+    await db.inspect.sandboxHost.update({ where: { id: w.host.id }, data: { admissionEpoch: 0 } });
+    expect(reason(await w.verdict({ nestedVirt: true }))).toBe("host_unavailable");
+  });
+
   it("a recorded open policy needs egressOpen; never re-derived or narrowed", async () => {
     const w = await eligibleWorld();
     const open = { mode: "open", domains: [], cidrs: [] };
@@ -394,6 +412,28 @@ describe("restoreHostEligibility (§5 matrix)", () => {
         data: { daemonFeatures: { egressPolicy: true, image: { fetch: true } } },
       });
       expect(reason(await w.verdict())).toBe("foreign_images_refused");
+    });
+
+    it("nested restore requires both capability and foreign consent", async () => {
+      const w = await foreignWorld();
+      for (const [nestedVirt, nestedVirtForOthers, expected] of [
+        [false, true, "nested_virt_unsupported"],
+        [true, false, "nested_virt_unsupported"],
+        [true, true, "ok"],
+      ] as const) {
+        await db.inspect.sandboxHost.update({
+          where: { id: w.foreign.host.id },
+          data: {
+            daemonFeatures: {
+              egressPolicy: true,
+              nestedVirt,
+              nestedVirtForOthers,
+              image: { fetch: true, acceptForeign: true },
+            },
+          },
+        });
+        expect(reason(await w.verdict({ nestedVirt: true }))).toBe(expected);
+      }
     });
 
     it("pin, login history and OWNED_NODES_ONLY each exclude it", async () => {

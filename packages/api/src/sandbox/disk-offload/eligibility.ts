@@ -85,6 +85,7 @@ export type RestoreSandboxFacts = {
   purpose: string;
   diskGiB: number;
   guestSudo: boolean;
+  nestedVirt?: boolean;
   egressPolicy: unknown;
   offloadPin: "ANY" | "OWN_HOSTS";
   credentialFilesEver: boolean;
@@ -117,6 +118,7 @@ export type RestoreHostIneligibleReason =
   | "egress_unsupported"
   | "disk_offload_unsupported"
   | "guest_sudo_unsupported"
+  | "nested_virt_unsupported"
   | "tunnel_plan_unsupported"
   | "open_egress_not_permitted"
   | "image_fetch_unsupported"
@@ -240,6 +242,12 @@ export async function restoreHostEligibility(
     (!featureFlag(row.daemonFeatures, "guestSudo") || (foreign && !row.daemonGuestSudoForOthers))
   )
     return no("guest_sudo_unsupported");
+  if (
+    sandbox.nestedVirt &&
+    (!featureFlag(row.daemonFeatures, "nestedVirt") ||
+      (foreign && !featureFlag(row.daemonFeatures, "nestedVirtForOthers")))
+  )
+    return no("nested_virt_unsupported");
   // Declared tunnel ports go only to a daemon that compiles them into its
   // network plan (an older one would refuse the whole dispatch).
   if (sandbox.tunnelEnabled && !row.daemonTunnelPorts) return no("tunnel_plan_unsupported");
@@ -284,6 +292,7 @@ export const RESTORE_SANDBOX_FACTS_SELECT = {
   purpose: true,
   diskGiB: true,
   guestSudo: true,
+  nestedVirt: true,
   egressPolicy: true,
   offloadPin: true,
   credentialFilesEver: true,

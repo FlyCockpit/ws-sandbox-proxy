@@ -316,6 +316,23 @@ describe("retained sandbox authorization and output boundary", () => {
     });
     expect(db.sandboxOperation.findFirst).toHaveBeenCalledTimes(1);
   });
+  it("returns only the structured reason for a nested virtualization refusal", async () => {
+    operation.kind = "CREATE_SANDBOX";
+    operation.state = "FAILED";
+    operation.errorCode = "unsupported_capability";
+    operation.failure = { capabilityReason: "nested_virt" };
+    const session = { kind: "session" as const, ownerId: "user-a" };
+    const dto = await services.getOperation(session, { operationId: "op-1" });
+    expect(dto).toMatchObject({
+      errorCode: "unsupported_capability",
+      reason: "nested_virt",
+      failure: null,
+    });
+    expect(dto).not.toHaveProperty("errorDetail");
+    expect(db.sandboxOperation.findFirst.mock.lastCall?.[0].select).not.toHaveProperty(
+      "errorDetail",
+    );
+  });
   it("session getOperation fails if metadata and output came from different reads", async () => {
     let reads = 0;
     db.sandboxOperation.findFirst.mockImplementation(async ({ select }: Query) => {

@@ -85,6 +85,7 @@ it.each([true, false])(
           usageVcpu: 0n,
           enabled: true,
           compatible: true,
+          nestedVirt: true,
           startup: true,
           online: true,
           guard,

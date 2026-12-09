@@ -494,6 +494,8 @@ model SandboxTemplate {
 }
 
 model SandboxTemplateRevision {
+  /// Immutable workload default; image metadata cannot grant nested virtualization.
+  nestedVirt            Boolean                       @default(false)
   /// The disk a create gets when it omits `diskGiB`. Every writer sets both
   /// disk columns; the defaults only keep hand-written fixtures valid.
   defaultDiskGiB        Int                           @default(32)
@@ -737,6 +739,8 @@ model SandboxPlacement {
 }
 
 model Sandbox {
+  /// Immutable workload requirement, resolved from the request and source revision.
+  nestedVirt                Boolean                   @default(false)
   /// Storage identity pinned before launch; absent on a hostless sandbox.
   storagePoolId              String?
   storageMarker              String?
@@ -915,6 +919,7 @@ model Sandbox {
 
   // @check sandbox_instance_build: (purpose::text = 'TEMPLATE_BUILD') = ("buildId" IS NOT NULL)
   // @check sandbox_instance_verify: (purpose::text = 'TEMPLATE_VERIFY') = ("verifyBuildId" IS NOT NULL) AND ("verifyBuildId" IS NULL OR "buildId" IS NULL)
+  // @check sandbox_instance_nested_virt: NOT "nestedVirt" OR "purpose"::text = 'WORKLOAD'
   // @check sandbox_instance_guest_sudo: NOT "guestSudo" OR ("purpose"::text = 'WORKLOAD' AND "guestRoot" AND "guestSudoRequested")
   // @check sandbox_instance_guest_sudo_reason: "guestSudoReason" IS NULL OR ("guestSudoRequested" AND NOT "guestSudo")
   // @check sandbox_instance_egress_denied: cardinality("egressDeniedGrants") <= 128

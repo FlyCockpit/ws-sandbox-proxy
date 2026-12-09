@@ -198,6 +198,8 @@ pub struct CreateSandboxRequest {
     /// Guest sudo for this create (from the journaled lease record): grant
     /// the drop-in, or remove it (and audit at create when `audit`).
     pub guest_privilege: GuestPrivilege,
+    /// Immutable workload requirement; the daemon checks node-local consent.
+    pub nested_virt: bool,
     /// Which readiness this create's VM gets; persisted with its readiness
     /// spec. Only the daemon's build gate yields `BuildBootstrap`.
     pub readiness: ReadinessMode,
@@ -283,6 +285,7 @@ impl CreateSandboxRequest {
             egress_admission: crate::egress::EgressAdmission::PERMITTED,
             refused_dns_hints: false,
             guest_privilege: GuestPrivilege::default(),
+            nested_virt: false,
             readiness: ReadinessMode::default(),
             restore: None,
         }
@@ -986,6 +989,8 @@ pub struct ReconnectSandboxRequest {
     /// reconnect drives, else remove the drop-in. Must equal the persisted
     /// readiness spec's (refused as `guest_check` otherwise).
     pub guest_sudo: bool,
+    /// Must match the original generation-bound readiness spec.
+    pub nested_virt: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1652,6 +1657,14 @@ pub trait SandboxRuntime: Send + Sync {
         _root: &crate::RootDisk,
     ) -> crate::EffectOutcome<ReconnectSandboxResponse> {
         Err(storage_unsupported().into())
+    }
+    /// Scope an opted-in launch to a live node policy check. Other runtimes
+    /// refuse nesting by leaving this adapter unavailable.
+    fn with_nested_virt_consent(
+        &self,
+        _consent: crate::NestedVirtConsent,
+    ) -> Option<Box<dyn SandboxRuntime>> {
+        None
     }
     fn kill_sandbox_on_storage(
         &self,

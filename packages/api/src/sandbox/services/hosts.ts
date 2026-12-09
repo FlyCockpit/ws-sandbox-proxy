@@ -245,7 +245,25 @@ function hostView(
         cachedRelease,
       )
     : null;
+  const nestedCurrent =
+    admissionEpoch === connectionEpoch &&
+    inventoryAcknowledgedEpoch === connectionEpoch &&
+    row.status === "CONNECTED" &&
+    !relayUpdateOnly &&
+    age >= 0 &&
+    age <= HOST_HEARTBEAT_STALE_AFTER_MS;
+  const nestedVirt = nestedCurrent && features.nestedVirt === true;
+  const nestedVirtReason: import("@wssp/sandbox-contracts").HostDto["nestedVirtReason"] =
+    nestedCurrent &&
+    (features.nestedVirtReason === "node_policy" ||
+      features.nestedVirtReason === "runtime_unsupported" ||
+      features.nestedVirtReason === "kernel_disabled")
+      ? features.nestedVirtReason
+      : undefined;
   return {
+    nestedVirt,
+    nestedVirtForOthers: nestedVirt && features.nestedVirtForOthers === true,
+    ...(nestedVirtReason === undefined ? {} : { nestedVirtReason }),
     updateOnly: relayUpdateOnly,
     update: {
       availableVersion: badge === "available" ? newerVersion : null,

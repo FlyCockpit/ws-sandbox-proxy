@@ -35,6 +35,7 @@ export function buildCreateInput(
     timeoutMs: templateBuildLeaseMs(build.timeoutMinutes, captureWindowMinutes),
     lifecycle: { onTimeout: "kill" as const },
     guestSudo: false,
+    nestedVirt: false,
     ...(build.waitForCapacityMs !== null
       ? { waitForCapacityMs: Math.min(build.waitForCapacityMs, CAPACITY_WAIT_MAX_MS) }
       : {}),

@@ -33,6 +33,7 @@ import {
 import { requireHostJournalKeyAck } from "./idempotency";
 import { directFetchDecision, type ImageFetchPlan } from "./image-placement";
 import { foreignCopyUsableSql } from "./image-store/access";
+import { hostAdmitsNestedVirt, resolveNestedVirt } from "./nested-virt";
 import { requirePlacementPrincipals, requirePoolUse } from "./sharing-authority";
 import { resolveTemplateRevision } from "./template-resolution";
 import { assertDiskFitsImage } from "./vm-size-input";
@@ -54,6 +55,7 @@ export async function resolveDirectPlacement(
   overrides: VmSizeOverrides & { diskGiB?: number } = {},
   resolved?: { revision: Awaited<ReturnType<typeof resolveTemplateRevision>>; size: VmSize },
   credential: CredentialPlacementContext | null = null,
+  nestedVirt?: boolean,
 ) {
   await lockOwnerPlacement(tx, owner.ownerId);
   const revision = resolved?.revision ?? (await resolveTemplateRevision(tx, owner, selector));
@@ -104,6 +106,7 @@ export async function resolveDirectPlacement(
     size,
     observedAt,
     credential,
+    nestedVirt: resolveNestedVirt(nestedVirt, revision.nestedVirt),
     image: async (host, now) => {
       await tx.$queryRaw`SELECT id FROM sandbox_logical_template WHERE id = ${revision.templateId} AND "userId" = ${owner.ownerId} FOR SHARE`;
       await tx.$queryRaw`SELECT id FROM sandbox_template_revision WHERE id = ${revision.id} AND "userId" = ${owner.ownerId} FOR SHARE`;
@@ -170,6 +173,7 @@ export type DirectTargetInput = {
   hostOwnerId: string;
   size: VmSize;
   observedAt?: Date;
+  nestedVirt?: boolean;
   credential?: CredentialPlacementContext | null;
   /** Create only: the image half of the admission (availability or a fetch
    * plan), run under H after the journal-key ack and before the fit checks.
@@ -244,6 +248,8 @@ export async function selectDirectTarget(tx: Prisma.TransactionClient, input: Di
     host.daemonFeatures.egressPolicy !== true
   )
     throw hostUnavailable("Host has no current launch admission evidence.");
+  if (input.nestedVirt && !hostAdmitsNestedVirt(host.daemonFeatures, hostOwnerId !== input.ownerId))
+    throw unsupportedCapability("nested_virt");
   // CLI logins (§8): a foreign host (including a pool member, which drops
   // the owner filter above) needs every attached login opted in, and every
   // target needs the credential capability.

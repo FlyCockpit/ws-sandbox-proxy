@@ -202,6 +202,7 @@ fn reconnect(request: &crate::CreateSandboxRequest) -> ReconnectSandboxRequest {
         egress_policy_hash: request.egress_policy_hash.clone(),
         egress_admission: crate::egress::EgressAdmission::PERMITTED,
         guest_sudo: false,
+        nested_virt: false,
     }
 }
 fn clear(log: &Path) {

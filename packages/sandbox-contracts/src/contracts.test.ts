@@ -491,6 +491,15 @@ it("guestSudo is an optional boolean with no schema default (the service resolve
   expect(createSandboxBodySchema.safeParse({ ...base, guestSudo: "yes" }).success).toBe(false);
 });
 
+it("nestedVirt is an optional boolean; omission is retained for revision inheritance", async () => {
+  const { createSandboxBodySchema } = await import("./mutations");
+  const base = { template: "base", sandboxHostId: "host" };
+  expect(createSandboxBodySchema.parse(base)).not.toHaveProperty("nestedVirt");
+  for (const nestedVirt of [false, true])
+    expect(createSandboxBodySchema.parse({ ...base, nestedVirt }).nestedVirt).toBe(nestedVirt);
+  expect(createSandboxBodySchema.safeParse({ ...base, nestedVirt: "true" }).success).toBe(false);
+});
+
 it("3D create envs are bounded unique private defaults with reserved guest identity", async () => {
   const { createSandboxBodySchema } = await import("./mutations");
   const base = { template: "revision/" + "template", sandboxHostId: "host" };

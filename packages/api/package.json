@@ -217,6 +217,9 @@
     "./sandbox/host-admission": {
       "default": "./src/sandbox/host-admission.ts"
     },
+    "./sandbox/nested-virt": {
+      "default": "./src/sandbox/nested-virt.ts"
+    },
     "./sandbox/egress-guard": {
       "default": "./src/sandbox/egress-guard.ts"
     },

@@ -24,6 +24,9 @@ fn update_status_empty_state_is_structured_and_local() {
     assert!(v["active"].is_null());
     assert!(v["pendingAction"].is_null());
     assert_eq!(v["updateOnly"], false);
+    assert_eq!(v["nestedVirt"], false);
+    assert_eq!(v["nestedVirtForOthers"], false);
+    assert_eq!(v["nestedVirtReason"], "node_policy");
     cli(d.path())
         .args(["host", "status"])
         .assert()
@@ -137,4 +140,27 @@ fn update_status_retains_structured_manual_guard_fallback() {
         .stdout(predicate::str::contains(binary.to_str().unwrap()))
         .stdout(predicate::str::contains("Host.User"))
         .stdout(predicate::str::contains("a".repeat(64)));
+}
+
+#[test]
+fn nested_virt_raises_need_local_ttys_and_disabling_never_prompts() {
+    let d = tempfile::tempdir().unwrap();
+    for setting in ["set-allow-nested-virt", "set-allow-nested-virt-for-others"] {
+        cli(d.path())
+            .args(["host", "config", setting, "on", "--json"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("local stdin and stderr TTYs"));
+        for marker in ["WSSP_HOST_COMMAND", "WSSP_HOST_TERMINAL"] {
+            cli(d.path())
+                .env(marker, "1")
+                .args(["host", "config", setting, "on"])
+                .assert()
+                .failure();
+        }
+        cli(d.path())
+            .args(["host", "config", setting, "off", "--json"])
+            .assert()
+            .success();
+    }
 }

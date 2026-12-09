@@ -347,6 +347,7 @@ mod tests {
             egress_policy_hash: None,
             egress_admission: crate::egress::EgressAdmission::PERMITTED,
             guest_sudo: false,
+            nested_virt: false,
         };
         let mut changed = root.clone();
         changed.disk_gi_b += 1;

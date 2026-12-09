@@ -171,7 +171,8 @@ export function sandboxStateForLifecycleResult(
       currentState === "READY" &&
       (errorCode === "lease_exceeds_policy" ||
         errorCode === "state_conflict" ||
-        errorCode === "protocol_error")
+        errorCode === "protocol_error" ||
+        errorCode === "sandbox.unsupported_capability")
     )
       return undefined;
     return "ERROR";

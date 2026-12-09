@@ -75,6 +75,7 @@ fn reconnect(
         egress_policy_hash: Some(policy.1.clone()),
         egress_admission: admission,
         guest_sudo: false,
+        nested_virt: false,
     }
 }
 

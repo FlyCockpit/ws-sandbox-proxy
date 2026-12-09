@@ -54,6 +54,7 @@ const sandbox = {
   egressRequest: null,
   egressModeReason: null,
   egressDeniedGrants: [],
+  nestedVirt: false,
   guestSudo: true,
   guestSudoRequested: true,
   guestSudoReason: null,
@@ -403,6 +404,7 @@ const READ_KIND: Record<SdkErrorCode, WsspErrorKind> = {
 
   "sandbox.vm_size_invalid": "invalid_request",
   "sandbox.vm_size_unsupported": "unsupported",
+  "sandbox.unsupported_capability": "unsupported",
   "sandbox.vm_size_mismatch": "conflict",
   "sandbox.disk_below_image": "invalid_request",
   "sandbox.metadata_invalid": "invalid_request",

@@ -750,6 +750,7 @@ fn expiry_restart_uses_renewed_journal_and_detects_completed_checkpoint_drift() 
         egress_policy_hash: None,
         egress_admission: sandbox_runtime::egress::EgressAdmission::PERMITTED,
         guest_sudo: false,
+        nested_virt: false,
     };
     fake.reconnect_fixture(&req).unwrap();
     assert!(row.expiry_complete);
@@ -1375,6 +1376,7 @@ fn expiry_live_incus_stop_destroy_and_restart_reconciliation() {
             egress_settings: sandbox_runtime::egress::EgressSettings::default(),
             egress_admission: sandbox_runtime::egress::EgressAdmission::PERMITTED,
             guest_privilege: Default::default(),
+            nested_virt: false,
             readiness: Default::default(),
             restore: None,
         });

@@ -2,6 +2,7 @@ import { checkAcceptedDispatchAuthority } from "@wssp/api/lib/sdk-key-access";
 import { type AuthorizingPrincipal, KEY_FREE_CLEANUP_KINDS } from "@wssp/api/sandbox/contracts";
 import { egressGuardLeased } from "@wssp/api/sandbox/egress-guard";
 import { requireRetainedStorage } from "@wssp/api/sandbox/host-admission";
+import { hostAdmitsNestedVirt } from "@wssp/api/sandbox/nested-virt";
 import { decodeOutboxPrincipal, systemDispatchAllowed } from "@wssp/api/sandbox/outbox";
 import { dispatchClassOf, recordedKeyIdOf } from "@wssp/api/sandbox/principal-kinds";
 import type { Prisma } from "@wssp/db";
@@ -89,6 +90,45 @@ export async function launchEgressAdvertised(
     select: { egressEnforcement: true },
   });
   return capable?.egressEnforcement === true;
+}
+
+export function nestedVirtHostAdmits(
+  host: {
+    connectionEpoch: number;
+    admissionEpoch: number | null;
+    admissionRuntime: string | null;
+    daemonFeatures: Prisma.JsonValue | null;
+  } | null,
+  foreign: boolean,
+): boolean {
+  return (
+    host != null &&
+    host.admissionEpoch === host.connectionEpoch &&
+    host.admissionRuntime === "INCUS_KVM" &&
+    hostAdmitsNestedVirt(host.daemonFeatures, foreign)
+  );
+}
+
+/** Caller holds the host's current epoch lock. */
+export async function launchNestedVirtVerdict(
+  tx: Prisma.TransactionClient,
+  hostId: string,
+  hostOwnerId: string,
+  sandboxOwnerId: string,
+): Promise<"admitted" | "refused" | "pending"> {
+  const host = await tx.sandboxHost.findFirst({
+    where: { id: hostId, userId: hostOwnerId },
+    select: {
+      status: true,
+      connectionEpoch: true,
+      admissionEpoch: true,
+      admissionRuntime: true,
+      daemonFeatures: true,
+    },
+  });
+  if (host?.status !== "CONNECTED" || host.admissionEpoch !== host.connectionEpoch)
+    return "pending";
+  return nestedVirtHostAdmits(host, sandboxOwnerId !== hostOwnerId) ? "admitted" : "refused";
 }
 
 /**
@@ -195,7 +235,11 @@ export async function intentReclaimGates(
     kind: string;
     payload: Record<string, unknown>;
     operationAuthorizingKeyId: string | null;
-    sandbox: SandboxContext & { sandboxHostId: string | null; state: string };
+    sandbox: SandboxContext & {
+      sandboxHostId: string | null;
+      state: string;
+      nestedVirt: boolean;
+    };
     /** Server clock of this transaction (the egress guard lease). */
     now: Date;
     /** A restore attempt, from the operation row (`restoreOffloadOf`, U9.1). */
@@ -224,6 +268,19 @@ export async function intentReclaimGates(
     !(await launchEgressAdvertised(tx, input.hostId, input.hostOwnerId))
   )
     return "refused";
+  if (
+    input.sandbox.nestedVirt &&
+    (input.kind === "sandbox.create" || input.kind === "sandbox.reconnect")
+  ) {
+    const verdict = await launchNestedVirtVerdict(
+      tx,
+      input.hostId,
+      input.hostOwnerId,
+      input.ownerId,
+    );
+    if (verdict === "pending") return "indeterminate";
+    if (verdict === "refused") return "refused";
+  }
   // §1.4 (M7): consent and guard gate creates (and restores, which boot a
   // new VM here), never an ordinary reconnect.
   if (

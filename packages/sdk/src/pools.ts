@@ -41,10 +41,12 @@ export type PoolCapacityQuery = {
   cpuCount?: number;
   memoryMiB?: number;
   diskGiB?: number;
+  nestedVirt?: boolean;
 };
 function capacityWire(query: PoolCapacityQuery = {}) {
   const out: Record<string, string> = {};
   if (query.template !== undefined) out.template = query.template;
+  if (query.nestedVirt !== undefined) out.nestedVirt = String(query.nestedVirt);
   for (const field of ["cpuCount", "memoryMiB", "diskGiB"] as const) {
     const value = query[field];
     if (value === undefined) continue;

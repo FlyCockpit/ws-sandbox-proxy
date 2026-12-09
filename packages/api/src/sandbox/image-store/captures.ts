@@ -926,6 +926,7 @@ export async function finalizeCapture(
         templateId: template.id,
         revision: (last?.revision ?? 0) + 1,
         ...manifest,
+        nestedVirt: built?.nestedVirt ?? parent.nestedVirt,
         cpuCount: built?.cpuCount ?? parent.cpuCount,
         memoryMiB: built?.memoryMiB ?? parent.memoryMiB,
         // The image is the source VM's whole root: its disk is the smallest a
@@ -1133,6 +1134,7 @@ async function buildRevisionFields(tx: Prisma.TransactionClient, build: Finalizi
   return {
     buildId: build.id,
     recipeDigest: build.recipeDigest,
+    nestedVirt: (build.recipe as { nestedVirt?: boolean } | null)?.nestedVirt === true,
     cpuCount: build.cpuCount,
     memoryMiB: build.memoryMiB,
     defaultDiskGiB: build.defaultDiskGiB,

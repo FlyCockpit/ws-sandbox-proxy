@@ -28,6 +28,26 @@ pub enum RuntimeKind {
     Unsupported,
 }
 
+/// Why the node cannot admit nested virtualization. Discovery only; launch
+/// admission repeats consent and runtime preflight locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NestedVirtReason {
+    NodePolicy,
+    RuntimeUnsupported,
+    KernelDisabled,
+}
+
+impl NestedVirtReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NodePolicy => "node_policy",
+            Self::RuntimeUnsupported => "runtime_unsupported",
+            Self::KernelDisabled => "kernel_disabled",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DaemonCapabilities {
@@ -103,6 +123,17 @@ pub struct DaemonCapabilities {
     /// Optional guest sudo runtime support.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guest_sudo: bool,
+    /// Optional nested virtualization, after node consent and runtime preflight.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nested_virt: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nested_virt_for_others: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::egress::present"
+    )]
+    pub nested_virt_reason: Option<crate::NestedVirtReason>,
     /// Optional stopped-disk transfer support; requires image fetching.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disk_offload: bool,
@@ -174,6 +205,9 @@ impl Default for DaemonCapabilities {
             observation_fence: true,
             command_retire: true,
             guest_sudo: false,
+            nested_virt: false,
+            nested_virt_for_others: false,
+            nested_virt_reason: None,
             disk_offload: false,
             tunnel: None,
             tunnel_ports: false,
@@ -306,4 +340,54 @@ impl HostLeasePolicyV11 {
 
 fn is_zero(value: &u64) -> bool {
     *value == 0
+}
+
+#[cfg(test)]
+mod nested_virt_tests {
+    use super::*;
+    use crate::capacity_v11::DaemonCapabilitiesV11;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn optional_nested_virt_capabilities_preserve_legacy_hello_and_validate_reasons() {
+        let legacy = serde_json::to_value(DaemonCapabilities::default()).unwrap();
+        for field in ["nestedVirt", "nestedVirtForOthers", "nestedVirtReason"] {
+            assert!(legacy.get(field).is_none());
+        }
+        let parsed: DaemonCapabilitiesV11 = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(!parsed.nested_virt && !parsed.nested_virt_for_others);
+        for others in [false, true] {
+            let mut raw = legacy.clone();
+            raw["nestedVirt"] = json!(true);
+            raw["nestedVirtForOthers"] = json!(others);
+            let parsed: DaemonCapabilitiesV11 = serde_json::from_value(raw).unwrap();
+            assert!(parsed.nested_virt);
+            assert_eq!(parsed.nested_virt_for_others, others);
+        }
+        for reason in [
+            NestedVirtReason::NodePolicy,
+            NestedVirtReason::RuntimeUnsupported,
+            NestedVirtReason::KernelDisabled,
+        ] {
+            let mut raw = legacy.clone();
+            raw["nestedVirtReason"] = json!(reason.as_str());
+            let parsed: DaemonCapabilitiesV11 = serde_json::from_value(raw).unwrap();
+            assert_eq!(parsed.nested_virt_reason, Some(reason));
+        }
+        for (field, value) in [
+            ("nestedVirt", Value::Null),
+            ("nestedVirt", json!("true")),
+            ("nestedVirtForOthers", json!(true)),
+            ("nestedVirtReason", Value::Null),
+            ("nestedVirtReason", json!("other")),
+        ] {
+            let mut raw = legacy.clone();
+            raw[field] = value;
+            assert!(serde_json::from_value::<DaemonCapabilitiesV11>(raw).is_err());
+        }
+        let mut contradictory = legacy;
+        contradictory["nestedVirt"] = json!(true);
+        contradictory["nestedVirtReason"] = json!("kernel_disabled");
+        assert!(serde_json::from_value::<DaemonCapabilitiesV11>(contradictory).is_err());
+    }
 }

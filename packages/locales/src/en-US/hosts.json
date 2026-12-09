@@ -112,6 +112,17 @@
     "incusUntested": "Incus {{version}} has not been tested with this wssp release (tested: {{tested}}). Sandboxes may still work. Hold the Incus package on your hosts and upgrade one host first.",
     "incusUntestedLink": "Tested Incus versions"
   },
+  "nestedVirt": {
+    "label": "Nested virtualization",
+    "offline": "Host unavailable",
+    "owner": "Allowed for your sandboxes",
+    "shared": "Allowed for your sandboxes and other users’ sandboxes",
+    "reason": {
+      "node_policy": "Disabled on this host",
+      "runtime_unsupported": "Requires Incus 7.3 or newer on x86-64 Linux",
+      "kernel_disabled": "Nested KVM is disabled or unavailable in the host kernel"
+    }
+  },
   "egress": {
     "badge": "No egress enforcement",
     "incusHint": "This host can't create sandboxes: its daemon reported that it can't enforce outbound network rules. The daemon's log names the reason, for example an Incus release older than 6.14, a missing network ACL extension, or an Incus daemon it couldn't query. Fix that, then restart the daemon.",
@@ -578,6 +589,7 @@
     "ownHosts": "Your hosts",
     "excluded": {
       "template_startup": "Can't run this template's start command.",
+      "nested_virt": "Nested virtualization is unavailable for this sandbox.",
       "template_unavailable": "Doesn't have this template.",
       "lease_policy": "Its lifetime limit is too short.",
       "vm_size": "Too small for this size.",

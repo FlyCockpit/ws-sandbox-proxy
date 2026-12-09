@@ -889,6 +889,7 @@ mod linux {
                     egress_settings: sandbox_runtime::egress::EgressSettings::default(),
                     egress_admission: sandbox_runtime::egress::EgressAdmission::PERMITTED,
                     guest_privilege: Default::default(),
+                    nested_virt: false,
                     readiness: Default::default(),
                     restore: None,
                 })
@@ -949,6 +950,7 @@ mod linux {
             egress_settings: sandbox_runtime::egress::EgressSettings::default(),
             egress_admission: sandbox_runtime::egress::EgressAdmission::PERMITTED,
             guest_privilege: Default::default(),
+            nested_virt: false,
             readiness: Default::default(),
             restore: None,
         });
@@ -1627,6 +1629,7 @@ mod linux {
             egress_policy_hash: None,
             egress_admission: sandbox_runtime::egress::EgressAdmission::PERMITTED,
             guest_sudo: false,
+            nested_virt: false,
         }) {
             Ok(resp) => h.report.check(
                 "reconnect_sandbox starts a stopped VM and waits for the agent",
@@ -2420,6 +2423,7 @@ mod linux {
             egress_settings: sandbox_runtime::egress::EgressSettings::default(),
             egress_admission: sandbox_runtime::egress::EgressAdmission::PERMITTED,
             guest_privilege: Default::default(),
+            nested_virt: false,
             readiness: Default::default(),
             restore: None,
         }) {
@@ -2452,6 +2456,7 @@ mod linux {
             egress_settings: sandbox_runtime::egress::EgressSettings::default(),
             egress_admission: sandbox_runtime::egress::EgressAdmission::PERMITTED,
             guest_privilege: Default::default(),
+            nested_virt: false,
             readiness: Default::default(),
             restore: None,
         }) {
@@ -2489,6 +2494,7 @@ mod linux {
             egress_settings: sandbox_runtime::egress::EgressSettings::default(),
             egress_admission: sandbox_runtime::egress::EgressAdmission::PERMITTED,
             guest_privilege: Default::default(),
+            nested_virt: false,
             readiness: Default::default(),
             restore: None,
         }) {
@@ -2536,6 +2542,7 @@ mod linux {
             egress_settings: sandbox_runtime::egress::EgressSettings::default(),
             egress_admission: sandbox_runtime::egress::EgressAdmission::PERMITTED,
             guest_privilege: Default::default(),
+            nested_virt: false,
             readiness: Default::default(),
             restore: None,
         }) {
@@ -2713,6 +2720,7 @@ mod linux {
             egress_settings: sandbox_runtime::egress::EgressSettings::default(),
             egress_admission: sandbox_runtime::egress::EgressAdmission::PERMITTED,
             guest_privilege: Default::default(),
+            nested_virt: false,
             readiness: Default::default(),
             restore: None,
         }) {
@@ -2747,6 +2755,7 @@ mod linux {
             egress_settings: sandbox_runtime::egress::EgressSettings::default(),
             egress_admission: sandbox_runtime::egress::EgressAdmission::PERMITTED,
             guest_privilege: Default::default(),
+            nested_virt: false,
             readiness: Default::default(),
             restore: None,
         }) {

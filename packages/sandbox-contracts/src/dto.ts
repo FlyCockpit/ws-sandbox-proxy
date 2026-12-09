@@ -579,6 +579,9 @@ export const hostSchema = z
     openEgressForOthers: z.boolean(),
     /** The node owner allows guestSudo in other users' sandboxes (daemon default: allow). */
     guestSudoForOthers: z.boolean(),
+    nestedVirt: z.boolean().optional(),
+    nestedVirtForOthers: z.boolean().optional(),
+    nestedVirtReason: z.enum(["node_policy", "runtime_unsupported", "kernel_disabled"]).optional(),
     /**
      * The host's root-owned egress guard. A host without an active lease is
      * not schedulable in either mode. `reason` is a bounded machine code.
@@ -673,6 +676,7 @@ export const templateRevisionSchema = z
     id: resourceIdSchema,
     templateId: resourceIdSchema,
     revision: z.number().int().positive(),
+    nestedVirt: z.boolean(),
     cpuCount: vmCpuCountSchema,
     memoryMiB: vmMemoryMiBSchema,
     /** The disk a create gets when it omits `diskGiB`. */
@@ -815,6 +819,7 @@ export const sandboxSchema = z
     /** Grants the host's domain blocklist refused (allowlist mode). */
     egressDeniedGrants: z.array(z.string().max(253)).max(128),
     /** EFFECTIVE guest sudo, resolved once at placement and never changed. */
+    nestedVirt: z.boolean(),
     guestSudo: z.boolean(),
     /** Whether the create asked for guestSudo (after the default). */
     guestSudoRequested: z.boolean(),
@@ -920,6 +925,8 @@ export const operationSchema = z
     leaseIntent: acceptedLeaseIntentSchema.nullable(),
     failure: failureSchema.nullable(),
     errorCode: z.enum(OPERATION_ERROR_CODES).nullable(),
+    /** A launch refused because the host no longer allows nested virtualization. */
+    reason: z.literal("nested_virt").optional(),
     /** `guest_unavailable` only: which guest readiness check failed (a fixed label). */
     readinessReason: readinessFailureReasonSchema.optional(),
     /**
@@ -941,6 +948,11 @@ export const operationSchema = z
     symlinkedPaths: z.array(z.string().max(1024)).max(80).optional(),
   })
   .strict()
+  .refine(
+    (operation) =>
+      operation.reason === undefined || operation.errorCode === "unsupported_capability",
+    { message: "Nested virtualization refusals require unsupported_capability", path: ["reason"] },
+  )
   .refine(
     (operation) =>
       operation.failure?.reason === undefined ||
@@ -1416,6 +1428,7 @@ const resourceTriple = z
   })
   .strict();
 export const CAPACITY_HOST_EXCLUSIONS = [
+  "nested_virt",
   /** The revision has a start command; this host's daemon cannot run it. */
   "template_startup",
   "template_unavailable",
@@ -1517,6 +1530,10 @@ export const poolCapacitySchema = z
 export type PoolCapacityDto = z.infer<typeof poolCapacitySchema>;
 export const poolCapacityQuerySchema = z
   .object({
+    nestedVirt: z
+      .enum(["true", "false"])
+      .transform((value) => value === "true")
+      .optional(),
     template: z.string().min(1).max(200).optional(),
     cpuCount: z
       .string()

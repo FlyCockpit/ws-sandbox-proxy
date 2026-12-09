@@ -104,6 +104,19 @@ pub struct CreateArgs {
     #[arg(long, value_name = "GiB")]
     pub disk: Option<u32>,
 
+    /// Expose nested KVM (requires an opted-in host); omitted uses the API default.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
+    pub nested_virt: Option<bool>,
+
+    /// Explicitly disable nested virtualization.
+    #[arg(long, conflicts_with = "nested_virt")]
+    pub no_nested_virt: bool,
+
     /// Metadata label `key=value` (repeatable).
     #[arg(long, value_name = "K=V", value_parser = parse_key_value)]
     pub metadata: Vec<(String, String)>,
@@ -302,6 +315,9 @@ pub(crate) fn operation_failure(operation_id: &str, operation: &Value) -> anyhow
             .get("errorCode")
             .and_then(Value::as_str)
             .map(output::remote_message),
+        reason: (operation["errorCode"] == "unsupported_capability"
+            && operation["reason"] == "nested_virt")
+            .then_some("nested_virt"),
     };
     let code = error.exit_code();
     anyhow::Error::new(error).context(CodedError::new(code))
@@ -396,6 +412,8 @@ fn print_sandbox(sandbox: &Value) -> Result<()> {
 struct CreateBody<'a> {
     template: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    nested_virt: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pool_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sandbox_host_id: Option<&'a str>,
@@ -450,6 +468,7 @@ fn create(args: &CreateArgs) -> Result<()> {
     };
     let body = CreateBody {
         template: &template,
+        nested_virt: args.nested_virt.or(args.no_nested_virt.then_some(false)),
         pool_id: args
             .pool
             .as_deref()

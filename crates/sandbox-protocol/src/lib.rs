@@ -94,8 +94,8 @@ pub use vm_size::{
 pub use capabilities::{
     DEFAULT_MAX_LEASE_MS, DaemonCapabilities, HostInventorySnapshot, HostLeasePolicyV11,
     HostQuiesceAckV11, HostQuiesceV11, HostTerminalPolicyV11, LEASE_CEILING_MAX_MS,
-    LEASE_CEILING_MIN_MS, NegotiatedCapabilities, PolicyReconcilerHealth, RuntimeKind,
-    valid_lease_ceiling,
+    LEASE_CEILING_MIN_MS, NegotiatedCapabilities, NestedVirtReason, PolicyReconcilerHealth,
+    RuntimeKind, valid_lease_ceiling,
 };
 pub use command::{
     CommandRunSpec, serialized_command_payload_bytes, validate_command_run_spec,
@@ -105,11 +105,12 @@ pub use command_limits::{COMMAND_LIMITS, command_payload_max_bytes, json_control
 pub use control::DaemonHello;
 pub use control::{
     AdoptPhase, AllocationVerdict, DISPATCH_AUDIT_PAGE_MAX, DaemonControlMessage,
-    DispatchAuditEntry, DispatchAuditVerdict, HostTerminalPolicyControlV11, OperationDispatch,
-    PENDING_RECEIPTS_MAX, ProtocolErrorDetail, ProtocolErrorReason, ReadinessFailureReason,
-    ServerControlMessage, dispatch_vm_size, encode_server_control,
-    encode_server_control_for_version, parse_daemon_control, parse_daemon_control_for_version,
-    parse_server_control, parse_server_control_for_version, valid_pending_receipts,
+    DispatchAuditEntry, DispatchAuditVerdict, HostTerminalPolicyControlV11,
+    NestedVirtRefusalReason, OperationDispatch, PENDING_RECEIPTS_MAX, ProtocolErrorDetail,
+    ProtocolErrorReason, ReadinessFailureReason, ServerControlMessage, dispatch_vm_size,
+    encode_server_control, encode_server_control_for_version, parse_daemon_control,
+    parse_daemon_control_for_version, parse_server_control, parse_server_control_for_version,
+    valid_pending_receipts,
 };
 pub use dispatch::{
     ALLOWED_HOST_DISPATCH_KINDS, DispatchKindClass, KEY_FREE_CLEANUP_KINDS,

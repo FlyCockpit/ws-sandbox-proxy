@@ -420,6 +420,7 @@ describe("refusal mapping", () => {
       "invalid",
     ],
     [coded("UNSUPPORTED_CAPABILITY", "BAD_REQUEST"), "invalid"],
+    [coded("sandbox.unsupported_capability", "BAD_REQUEST"), "nestedVirtUnavailable"],
     [{ code: "NOT_FOUND" }, "notFound"],
     [{ status: 409 }, "stateChanged"],
     [{ code: "BAD_REQUEST" }, "invalid"],

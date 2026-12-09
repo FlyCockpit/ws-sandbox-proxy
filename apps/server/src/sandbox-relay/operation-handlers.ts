@@ -876,7 +876,8 @@ type ResultInput = FencedRelayInput & {
     reason?:
       | import("@wssp/sandbox-contracts").CapacityReason
       | import("@wssp/sandbox-contracts").EgressRefusalReason
-      | import("@wssp/sandbox-contracts").ReadinessFailureReason;
+      | import("@wssp/sandbox-contracts").ReadinessFailureReason
+      | "nested_virt";
   };
   result?: Record<string, unknown>;
   /** Server-internal, never from the wire: this is the server's verdict for
@@ -997,7 +998,11 @@ async function applyResultOnce(
       safe.code === "guest_unavailable"
         ? readinessFailureReasonSchema.safeParse(input.error.reason).data
         : undefined;
-    const reason = safe.reason ?? readiness;
+    const nestedVirtReason =
+      safe.code === "unsupported_capability" && input.error.reason === "nested_virt"
+        ? input.error.reason
+        : undefined;
+    const reason = safe.reason ?? readiness ?? nestedVirtReason;
     input = {
       ...input,
       error: {
@@ -1468,6 +1473,10 @@ async function applyResultOnce(
 
       // A terminal (or UNKNOWN) result may clear this host's last active-work blocker.
       noteHostBlockerReleased(tx, input.sender.hostId, input.sender.userId);
+      const nestedVirtRefused =
+        launch &&
+        resultError?.code === "unsupported_capability" &&
+        input.error?.reason === "nested_virt";
       await casInboundOperation(tx, input, {
         state: opState,
         // First completion owns the output-retention deadline (C26): replayed
@@ -1502,7 +1511,9 @@ async function applyResultOnce(
                   reason: resultError.reason,
                 },
               }
-            : {}),
+            : nestedVirtRefused
+              ? { failure: { capabilityReason: "nested_virt" } }
+              : {}),
         result: {
           ...(typed
             ? typed.payload?.type === "command"
@@ -1560,7 +1571,7 @@ async function applyResultOnce(
           opState,
           input.result?.state,
           sandboxStateBeforeResult,
-          resultError?.code,
+          nestedVirtRefused ? "sandbox.unsupported_capability" : resultError?.code,
           { ownsReleasingLease: rearm, priorState: operation.teardownPriorState },
           operation.teardownIntent,
         );
@@ -2424,6 +2435,7 @@ export async function adoptOperation(
         originHostId: true,
         templateRevisionId: true,
         originPoolId: true,
+        nestedVirt: true,
         leaseExpiresAt: true,
       },
     });
@@ -2915,6 +2927,7 @@ export async function settleUndeliveredDispatch(
           originHostId: true,
           templateRevisionId: true,
           originPoolId: true,
+          nestedVirt: true,
         },
       });
       requireRelayFence(payload != null && sandbox != null);

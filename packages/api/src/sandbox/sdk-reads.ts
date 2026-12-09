@@ -77,6 +77,9 @@ type HostRow = {
   egressOpen: boolean;
   openEgressForOthers: boolean;
   guestSudoForOthers: boolean;
+  nestedVirt?: boolean;
+  nestedVirtForOthers?: boolean;
+  nestedVirtReason?: HostDto["nestedVirtReason"];
   egressGuard: HostDto["egressGuard"];
   policyReconciler?: HostDto["policyReconciler"];
   deletionRequestedAt: Date | null;
@@ -101,6 +104,9 @@ export function toHostDto(row: HostRow): HostDto {
     egressOpen: row.egressOpen,
     openEgressForOthers: row.openEgressForOthers,
     guestSudoForOthers: row.guestSudoForOthers,
+    nestedVirt: row.nestedVirt ?? false,
+    nestedVirtForOthers: row.nestedVirtForOthers ?? false,
+    ...(row.nestedVirtReason ? { nestedVirtReason: row.nestedVirtReason } : {}),
     egressGuard: { ...row.egressGuard },
     ...(row.policyReconciler ? { policyReconciler: row.policyReconciler } : {}),
     liveSandboxCount: row.liveCount,
@@ -159,6 +165,7 @@ export function toTemplateRevisionDto(
     id: row.id,
     templateId: row.templateId,
     revision: row.revision,
+    nestedVirt: row.nestedVirt,
     cpuCount: row.cpuCount,
     memoryMiB: row.memoryMiB,
     defaultDiskGiB: row.defaultDiskGiB,

@@ -12,6 +12,7 @@ export const revisionPublicSelect = {
   userId: true,
   templateId: true,
   revision: true,
+  nestedVirt: true,
   cpuCount: true,
   memoryMiB: true,
   defaultDiskGiB: true,

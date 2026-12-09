@@ -65,11 +65,14 @@ pub fn failure_line(err: &anyhow::Error) -> Option<String> {
         }
         None => match crate::api::operation_error_of(err) {
             Some(operation) => {
-                let data = serde_json::json!({
+                let mut data = serde_json::json!({
                     "operationId": operation.operation_id,
                     "outcome": operation.outcome,
                     "state": operation.state,
                 });
+                if let Some(reason) = operation.reason {
+                    data["reason"] = reason.into();
+                }
                 crate::output::json_error_line(&operation.code(), None, &message, Some(&data))
             }
             None => match crate::connect_client::session_ended_of(err) {

@@ -489,3 +489,15 @@ fn a_raw_upstream_guest_is_ready_only_in_its_bootstrap_build_vm() {
         json!({"build": {"buildId": "build-2", "bootstrap": true}}),
     ));
 }
+
+#[test]
+fn builds_refuse_nested_virt_even_when_the_host_is_a_builder() {
+    let f = Fixture::new(true);
+    let d = unchecked(json!({"build":{"buildId":"build-1"}, "nestedVirt":true}));
+    let refused = gate(&f.journal, true, &d).unwrap_err();
+    assert_eq!(refused.code, SandboxErrorCode::UnsupportedCapability);
+    assert_eq!(
+        refused.reason,
+        Some(sandbox_protocol::NestedVirtRefusalReason::NestedVirt.into())
+    );
+}

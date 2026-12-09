@@ -196,6 +196,19 @@ describe("advertised MCP tool schemas", () => {
     const list = MCP_TOOLS.find((tool) => tool.name === "sandbox_list")!;
     expect(portableInput(list).mapProperties).toEqual(["metadata"]);
   });
+
+  it.each(["sandbox_create", "template_create"])("advertises optional nesting on %s", (name) => {
+    const tool = MCP_TOOLS.find((tool) => tool.name === name)!;
+    const schema = portableInput(tool).schema as {
+      properties: Record<string, Json>;
+      required?: string[];
+    };
+    expect(schema.properties.nestedVirt).toEqual({
+      type: "boolean",
+      description: expect.any(String),
+    });
+    expect(schema.required ?? []).not.toContain("nestedVirt");
+  });
 });
 
 describe("portableMcpSchema", () => {

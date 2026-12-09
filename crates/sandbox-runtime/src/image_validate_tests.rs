@@ -405,6 +405,9 @@ fn split_metadata_too_big_or_naming_a_refused_prefix_is_refused() {
     );
     for key in [
         "security.secureboot: \"false\"",
+        "security.nesting: \"true\"",
+        "security.nesting: \"false\"",
+        "user.flycockpit.readiness: '{nested_virt: true}'",
         "user.flycockpit.sandbox_id: x",
         "limits.cpu: \"2\"",
         "limits.memory: 1GiB",

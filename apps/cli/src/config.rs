@@ -98,6 +98,13 @@ pub struct Config {
     /// to the next create or cold reconnect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_guest_sudo_for_others: Option<bool>,
+    /// Expose nested KVM to explicitly opted-in workloads. Default off;
+    /// enabling through the CLI requires node-local TTY consent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_nested_virt: bool,
+    /// Also allow other owners' workloads. Requires allow_nested_virt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_nested_virt_for_others: bool,
     /// Reject outbound SMTP (tcp/25) from sandboxes. Default on. Applies to
     /// sandboxes created afterwards.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
@@ -236,6 +243,45 @@ pub fn parse_dns_upstreams(text: &str) -> Result<Vec<std::net::Ipv4Addr>> {
 }
 
 impl Config {
+    pub fn nested_virt_allowed(&self, foreign: bool) -> bool {
+        self.allow_nested_virt && (!foreign || self.allow_nested_virt_for_others)
+    }
+
+    pub fn nested_virt_report(
+        &self,
+        preflight: impl FnOnce() -> Result<(), &'static str>,
+    ) -> crate::incus_version::NestedVirtReport {
+        crate::incus_version::NestedVirtReport::for_consent(
+            self.nested_virt_allowed(false),
+            self.nested_virt_allowed(true),
+            preflight,
+        )
+    }
+
+    pub fn current_nested_virt_report(
+        incus_version: Option<&str>,
+    ) -> crate::incus_version::NestedVirtReport {
+        Self::read_local()
+            .unwrap_or_default()
+            .nested_virt_report(|| sandbox_runtime::nested_virt_preflight(incus_version))
+    }
+
+    pub fn set_nested_virt(&mut self, foreign: bool, enabled: bool) -> Result<()> {
+        if foreign {
+            anyhow::ensure!(
+                !enabled || self.allow_nested_virt,
+                "enable allow_nested_virt before allowing other owners"
+            );
+            self.allow_nested_virt_for_others = enabled;
+        } else {
+            self.allow_nested_virt = enabled;
+            if !enabled {
+                self.allow_nested_virt_for_others = false;
+            }
+        }
+        Ok(())
+    }
+
     /// Open egress for other users' sandboxes (`None`, not asked, is off).
     pub fn open_egress_for_others(&self) -> bool {
         self.allow_open_egress_for_others.unwrap_or(false)
@@ -613,6 +659,8 @@ impl Default for Config {
             credential_proxy_port: None,
             allow_open_egress_for_others: None,
             allow_guest_sudo_for_others: None,
+            allow_nested_virt: false,
+            allow_nested_virt_for_others: false,
             egress_block_smtp: true,
             egress_block_external_dns: false,
             egress_dns_upstreams: Vec::new(),
@@ -816,6 +864,12 @@ pub fn validate_env_name(name: &str) -> Result<()> {
     Ok(())
 }
 impl Config {
+    /// Read the bounded node policy directly, without opening the credential
+    /// store or waiting for its lock in a running relay's launch path.
+    pub(crate) fn read_local() -> Result<Self> {
+        Self::read(&crate::paths::config_file()?)
+    }
+
     pub(crate) fn read(path: &Path) -> Result<Self> {
         let (config, diagnostics) = Self::read_for_inspection(path)?;
         anyhow::ensure!(diagnostics.is_empty(), "{}", diagnostics.join("; "));
@@ -1305,6 +1359,13 @@ accept_foreign_builds = true
         assert!(!config.open_egress_for_others());
         // Guest sudo for others defaults to allow (the opposite of egress).
         assert_eq!(config.allow_guest_sudo_for_others, None);
+        assert!(!config.allow_nested_virt);
+        assert!(!config.allow_nested_virt_for_others);
+        let nested: Config =
+            toml::from_str("allow_nested_virt = true\nallow_nested_virt_for_others = true\n")
+                .unwrap();
+        assert!(nested.allow_nested_virt && nested.allow_nested_virt_for_others);
+        assert!(toml::from_str::<Config>("allow_nested_virt = \"yes\"").is_err());
         assert!(config.guest_sudo_for_others());
         let off: Config = toml::from_str("allow_guest_sudo_for_others = false\n").unwrap();
         assert!(!off.guest_sudo_for_others());

@@ -69,6 +69,7 @@ export const LAUNCH_BRANCH_INVENTORY: Readonly<
     'if (!(newRoot || (input.kind === "sandbox.reconnect" && input.sandboxState === "STOPPED")))':
       "launch-mode-routed",
     '(input.kind === "sandbox.create" || input.kind === "sandbox.reconnect") &&': "kind-agnostic",
+    '(input.kind === "sandbox.create" || input.kind === "sandbox.reconnect")': "kind-agnostic",
     '(input.kind === "sandbox.create" || input.restore) &&': "launch-mode-routed",
     'if (kind === "sandbox.reconnect" && (upstream || bootstrap)) return false;': "create-only",
     'if (kind === "sandbox.create" && upstream !== (buildVm && bootstrap)) return false;':
@@ -147,6 +148,8 @@ export const LAUNCH_BRANCH_INVENTORY: Readonly<
     // Preview tunnels: a tunnel sandbox's ports and revision ride on any launch.
     '(kind === "sandbox.create" || kind === "sandbox.reconnect") && sandbox.tunnelEnabled':
       "kind-agnostic",
+    '(kind === "sandbox.create" || kind === "sandbox.reconnect") && sandbox.nestedVirt':
+      "kind-agnostic",
     'if (kind !== "sandbox.create" && kind !== "sandbox.reconnect") return {};': "kind-agnostic",
     '"sandbox.create",': "kind-agnostic",
     '"sandbox.reconnect",': "kind-agnostic",
@@ -183,6 +186,7 @@ export const LAUNCH_BRANCH_INVENTORY: Readonly<
     // Preview tunnels: declared ports ride on any launch (validation only).
     '((message.kind !== "sandbox.create" && message.kind !== "sandbox.reconnect") ||':
       "kind-agnostic",
+    '(message.kind !== "sandbox.create" && message.kind !== "sandbox.reconnect"))': "kind-agnostic",
   },
   "apps/server/src/sandbox-relay/session-manager.ts": {
     'if (input.kind === "sandbox.create" || input.kind === "sandbox.reconnect") {': "kind-agnostic",

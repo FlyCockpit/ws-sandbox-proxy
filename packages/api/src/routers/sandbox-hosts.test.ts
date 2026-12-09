@@ -152,6 +152,44 @@ describe("sandboxHostsRouter — unit (mocked Prisma; no real-DB test yet for th
     );
   });
 
+  it("projects only current admitted nested capabilities and closed refusal reasons", async () => {
+    const current = {
+      status: "CONNECTED",
+      lastHeartbeatAt: new Date(),
+      connectionEpoch: 3,
+      admissionEpoch: 3,
+      inventoryAcknowledgedEpoch: 3,
+      daemonFeatures: { nestedVirt: true, nestedVirtForOthers: true },
+    };
+    db.sandboxHost.findMany.mockResolvedValue([hostRow(current)]);
+    expect((await client().listHosts({ limit: 20 })).items[0]).toMatchObject({
+      nestedVirt: true,
+      nestedVirtForOthers: true,
+    });
+    for (const override of [
+      { admissionEpoch: 2 },
+      { lastHeartbeatAt: new Date(0) },
+      { daemonFeatures: { helloNestedVirt: true, helloNestedVirtForOthers: true } },
+      { daemonFeatures: { nestedVirt: false, nestedVirtForOthers: true } },
+    ]) {
+      db.sandboxHost.findMany.mockResolvedValue([hostRow({ ...current, ...override })]);
+      expect((await client().listHosts({ limit: 20 })).items[0]).toMatchObject({
+        nestedVirt: false,
+        nestedVirtForOthers: false,
+      });
+    }
+    db.sandboxHost.findMany.mockResolvedValue([
+      hostRow({
+        ...current,
+        daemonFeatures: { nestedVirtReason: "kernel_disabled" },
+      }),
+    ]);
+    expect((await client().listHosts({ limit: 20 })).items[0]).toMatchObject({
+      nestedVirt: false,
+      nestedVirtReason: "kernel_disabled",
+    });
+  });
+
   it("creates a host for the caller", async () => {
     db.sandboxHost.create.mockResolvedValue(hostRow());
     const result = await client().createHost({ slug: "lab", label: "Lab host" });

@@ -273,6 +273,7 @@ mod tests {
                 egress_settings: crate::egress::EgressSettings::default(),
                 egress_admission: crate::egress::EgressAdmission::PERMITTED,
                 guest_privilege: Default::default(),
+                nested_virt: false,
                 readiness: Default::default(),
                 restore: None,
             })
@@ -314,6 +315,7 @@ mod tests {
                 egress_policy_hash: None,
                 egress_admission: crate::egress::EgressAdmission::PERMITTED,
                 guest_sudo: false,
+                nested_virt: false,
             })
             .unwrap_err();
         assert_eq!(error.code, SandboxErrorCode::HostRuntimeUnsupported);

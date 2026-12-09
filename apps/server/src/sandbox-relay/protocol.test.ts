@@ -1678,6 +1678,21 @@ describe("egress relay wire (shared fixtures with crates/sandbox-protocol)", () 
       expect(() => encode(bad)).toThrow(SandboxRelayDispatchValidationError);
   });
 
+  it("encodes nested virtualization only for an opted-in workload launch", () => {
+    const base = { ...launch, egressPolicy: policies.normalize[0]!.wire };
+    const encode = (frame: Record<string, unknown>) =>
+      JSON.parse(encodeServerControlMessage(frame as unknown as ServerControlMessage, "1.0"));
+    expect(encode(base)).not.toHaveProperty("nestedVirt");
+    expect(encode({ ...base, nestedVirt: true })).toMatchObject({ nestedVirt: true });
+    for (const bad of [
+      { ...base, nestedVirt: false },
+      { ...base, nestedVirt: true, kind: "command.run" },
+      { ...base, nestedVirt: true, build: { buildId: "b".repeat(24) } },
+    ]) {
+      expect(() => encode(bad)).toThrow(SandboxRelayDispatchValidationError);
+    }
+  });
+
   it("parses host.egress-state reports to themselves and refuses invalid ones", () => {
     for (const report of wire.reports)
       expect(parseDaemonControlFrame(JSON.stringify(report))).toEqual(report);

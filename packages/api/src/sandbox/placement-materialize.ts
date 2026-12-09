@@ -57,6 +57,8 @@ export type CreateIntent = {
    * creates). A stored pre-feature intent reads false (`parseIntent`).
    */
   guestSudo: boolean;
+  /** Omitted inherits the selected revision; managed creates pass false. */
+  nestedVirt?: boolean;
   /** Preview tunnels: declared ports, ascending (absent on a pre-feature intent). */
   tunnelPorts?: number[];
 };
@@ -178,6 +180,8 @@ export async function materializePlacement(
   // A waiting create is always a build VM or a workload (verify never waits).
   const role: BuildRole | null =
     buildIdOf(owner) === null ? null : ids.queued ? "build" : (ids.fresh?.buildRole ?? "build");
+  const nestedVirt =
+    role !== null || ids.fresh?.managed ? false : (intent.nestedVirt ?? template.nestedVirt);
   // I12 / review4 U7: bootstrap and the upstream plan come from the WRITTEN
   // row's facts (a TEMPLATE_BUILD sandbox of an UPSTREAM revision), on the
   // fresh and the waiting path alike, never from a caller flag. An UPSTREAM
@@ -218,6 +222,7 @@ export async function materializePlacement(
     tunnelPorts: intent.tunnelPorts ?? [],
   };
   const guestSudoFields = {
+    nestedVirt,
     guestSudoRequested: intent.guestSudo,
     guestSudo: guestSudo.effective,
     guestSudoReason: guestSudo.reason,
@@ -479,6 +484,7 @@ export async function materializePlacement(
       operationId,
       idempotencyKey: ids.idempotencyKey,
       kind: OPERATION_DISPATCH_KIND.CREATE_SANDBOX,
+      nestedVirt,
       egressPolicy: egress.effective.wire,
       egressPolicyHash: egress.effective.hash,
       ...(credentialSpec ? { credentialSpec } : {}),

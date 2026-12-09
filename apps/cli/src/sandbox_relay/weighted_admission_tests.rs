@@ -351,6 +351,7 @@ fn pruned_receipt_restart_stop_and_cold_boot_keep_lease_and_runtime_weight() {
             egress_policy_hash: None,
             egress_admission: sandbox_runtime::egress::EgressAdmission::PERMITTED,
             guest_sudo: false,
+            nested_virt: false,
         })
         .unwrap();
     slots.finish_allocation("a", "cold", OperationState::Succeeded);

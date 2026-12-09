@@ -197,6 +197,7 @@ const templateRow = {
   captureTag: null,
   capturedWithGuestRoot: false,
   builtWithWsspRecipe: false,
+  nestedVirt: false,
   retiredReason: null,
   createdAt: T,
   updatedAt: T,
@@ -241,6 +242,7 @@ const sandboxRow = (state: string) => ({
   guestSudoRequested: false,
   guestSudoReason: null,
   guestRoot: false,
+  nestedVirt: false,
   // Disk offload facts (packages/api disk-view.ts): never offloaded.
   purpose: "WORKLOAD",
   diskOffloadId: null,

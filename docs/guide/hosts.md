@@ -480,10 +480,10 @@ start with any other value or server, and logs a `TEST-ONLY OVERRIDE`
 warning at startup. Image fingerprints and bridge names can still collide
 under it.
 
-### Nested virtualization
+### Default guest CPU mask
 
 On x86 hosts, wssp masks SVM and VMX when it starts workload VMs, build VMs,
-and capture helpers. Incus 7.3 and later use `security.nesting=false`. Older
+and capture helpers unless the workload [opts in](#nested-virtualization). Incus 7.3 and later use `security.nesting=false` for the default. Older
 supported x86 hosts use an explicit QEMU CPU mask. Already-running VMs pick
 up the mask on their next cold start.
 
@@ -905,6 +905,49 @@ reconnect here is refused with `guest_sudo_not_permitted` (the VM stays
 stopped with its disk). Daemon recovery of a running VM does not re-check it.
 A running daemon reloads the setting. The daemon advertises the `guestSudo`
 capability; the server never sends guest privilege to a daemon without it.
+
+### Nested virtualization
+
+Nested virtualization lets a sandbox run another VM, such as an accelerated
+Android Emulator, through the Linux KVM device. It gives guest programs access
+to more host kernel code and can increase memory and CPU load. Enable it only
+on hosts dedicated to workloads you trust.
+
+Update the server before the host daemon. On the host, sign in as the user who
+runs the daemon and use a local terminal:
+
+```sh
+wssp host config set-allow-nested-virt on
+wssp host status
+```
+
+The daemon requires Incus 7.3 or newer on x86-64 Linux and a host kernel with
+nesting enabled. For AMD, check `/sys/module/kvm_amd/parameters/nested`. For
+Intel, check `/sys/module/kvm_intel/parameters/nested`. The active module must
+report `1` or `Y`. The status command reports when the preflight fails, and the
+Hosts dashboard shows the capability once the relay admits it.
+
+Only your own opted-in sandboxes can use it by default. To allow opted-in
+sandboxes owned by other users and placed through a shared pool, run
+`wssp host config set-allow-nested-virt-for-others on` on the host. Both settings
+start off. Turning off the main setting removes both permissions. Running
+guests retain their CPU settings until stopped. Stop a sandbox you own with
+`wssp sandbox stop <id>`. To stop other owners' sandboxes on your host, withdraw
+the host from every pool path that grants them access. Losing their last usable
+path queues a stop. Draining blocks new placements while guests continue running.
+
+Create with `wssp sandbox create --template <template> --host <host> --nested-virt`.
+Omit the flag to use the revision's setting, or use `--nested-virt=false` to
+mask nesting for this sandbox. With a pool, placement filters for hosts that
+allow it for the sandbox owner. If none do, the request is refused with
+`sandbox.unsupported_capability` and reason `nested_virt`. The choice remains
+fixed for that sandbox. Reconnects and restores require current host consent.
+
+`wssp template builds start --nested-virt` records the default on the
+resulting revision. Manual captures inherit the source template revision's
+setting. Build VMs and capture helpers keep nesting disabled. Only opted-in
+workloads receive usable `/dev/kvm`. The daemon grants the non-root guest
+user access when it boots such a workload.
 
 ### Host firewall (ufw/firewalld)
 

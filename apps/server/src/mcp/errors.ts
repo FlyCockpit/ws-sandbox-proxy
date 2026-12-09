@@ -9,6 +9,7 @@ import {
   isRetryableRefusalCode,
   isSdkErrorCode,
   leaseMaxTimeoutMsSchema,
+  nestedVirtRefusalReasonSchema,
   poolFullReasonSchema,
   SDK_ERRORS,
 } from "@wssp/sandbox-contracts";
@@ -61,6 +62,10 @@ export function mcpError(error: unknown, idempotencyKey?: string) {
       code === "host.file_error" ? (nestedReason ?? data.reason) : data.reason,
     );
     if (parsedReason?.success) extras.reason = parsedReason.data;
+    if (code === "sandbox.unsupported_capability") {
+      const parsed = nestedVirtRefusalReasonSchema.safeParse(data.reason);
+      if (parsed.success) extras.reason = parsed.data;
+    }
     if (
       code === "sandbox.capture_unsupported" &&
       CAPTURE_UNSUPPORTED_REASONS.some((reason) => reason === data.reason)

@@ -760,6 +760,14 @@ impl SandboxRuntime for IncusKvmRuntime {
     ) -> EffectOutcome<ReconnectSandboxResponse> {
         self.with_root_disk(root)?.reconnect_bound(request)
     }
+    fn with_nested_virt_consent(
+        &self,
+        consent: crate::NestedVirtConsent,
+    ) -> Option<Box<dyn SandboxRuntime>> {
+        let mut scoped = self.clone();
+        scoped.client = scoped.client.with_nested_boot_consent(consent);
+        Some(Box::new(scoped))
+    }
     fn kill_sandbox_on_storage(
         &self,
         request: &KillSandboxRequest,
@@ -966,9 +974,9 @@ impl SandboxRuntime for IncusKvmRuntime {
             // fenced cleanup above.
             self.client
                 .with_verified_enforcement(sandbox_id, true, || {
-                    self.client
-                        .with_guest(&spec.guest)
-                        .guest_sudo_step(&instance, GuestSudoStep::for_boot(spec.privilege.sudo))
+                    let guest = self.client.with_guest(&spec.guest);
+                    guest.guest_nested_virt_step(&instance)?;
+                    guest.guest_sudo_step(&instance, GuestSudoStep::for_boot(spec.privilege.sudo))
                 })?;
             SandboxLifecycleState::Ready
         } else if instance.is_stopped() {
@@ -1686,6 +1694,7 @@ impl SandboxRuntime for IncusKvmRuntime {
                 // op carries the failure as its result.
                 self.client
                     .verify_bound_enforcement_locked(&request.sandbox_id, true)?;
+                self.client.verify_virtualization_policy(&instance)?;
                 // I11: a bootstrap build VM is probed with its persisted
                 // bootstrap readiness; anything else (or no readable spec)
                 // gets the standard identity check.
@@ -1937,6 +1946,7 @@ fn check_readiness(
             let step = clamped(&wait)?;
             step.with_verified_enforcement(sandbox_id, true, || {
                 guest_sudo_spec_check(&step, name, sudo)?;
+                clamped(&wait)?.guest_nested_virt_step(name)?;
                 clamped(&wait)?.guest_sudo_step(name, sudo)
             })?;
             // E1-A-01: a guest without a DHCP lease is never Ready. Waited for
@@ -2133,10 +2143,24 @@ impl IncusKvmRuntime {
         &self,
         request: &CreateSandboxRequest,
     ) -> crate::EffectOutcome<CreateSandboxResponse> {
+        let mut scoped = self.clone();
+        scoped.client = scoped
+            .client
+            .with_nested_virt_requirement(request.nested_virt);
+        scoped.create_nested_bound(request)
+    }
+
+    fn create_nested_bound(
+        &self,
+        request: &CreateSandboxRequest,
+    ) -> crate::EffectOutcome<CreateSandboxResponse> {
         let name = &request.instance_name;
         let mut existence = None;
         let outcome = pre::phase(
             |before| {
+                self.client
+                    .check_nested_create(request)
+                    .map_err(not_issued)?;
                 // Validate before provisioning IO. A refusal still requires a
                 // read-only existence observation before it can release a slot.
                 pre::recorded_policy(
@@ -2394,7 +2418,10 @@ impl IncusKvmRuntime {
             .lease
             .validate_now()
             .map_err(|message| RuntimeError::new(SandboxErrorCode::StateConflict, message))?;
-        let client = self.client.with_guest(&request.guest);
+        let client = self
+            .client
+            .with_guest(&request.guest)
+            .with_nested_virt_requirement(request.nested_virt);
         pre::phase(
             |before| {
                 // Recorded-policy validation is pure and runs first: an

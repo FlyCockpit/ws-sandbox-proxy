@@ -300,6 +300,8 @@ type SessionState = {
   templateStartup?: boolean;
   /** Hello `guestSudo`: the daemon accepts `guestSudo`/`guestRoot`. */
   guestSudo?: boolean;
+  nestedVirt?: boolean;
+  nestedVirtForOthers?: boolean;
   /** Hello `diskOffload`: the daemon speaks the `disk.*`
    * frames and accepts the reconnect disk fields. */
   diskOffload?: boolean;
@@ -465,6 +467,7 @@ export type DispatchOperationInput = {
   /** Guest privilege from the sandbox row (launches on `guestSudo` daemons). */
   guestSudo?: true;
   guestRoot?: true;
+  nestedVirt?: true;
   /** Preview tunnels: a tunnel sandbox's declared ports and their revision
    * (launches only). */
   tunnelPorts?: number[];
@@ -1642,6 +1645,12 @@ export class SandboxRelaySessionManager {
       });
     }, null);
     if (!workload) return "refused_before_frame";
+    if (
+      input.nestedVirt &&
+      (!session.nestedVirt ||
+        (workload.sandboxOwnerId !== session.identity.userId && !session.nestedVirtForOthers))
+    )
+      return "refused_before_frame";
     let current = () => false;
     const authorize = async () => {
       current =
@@ -1703,10 +1712,17 @@ export class SandboxRelaySessionManager {
               storagePoolName: true,
               storageMarker: true,
               currentPlacementId: true,
+              nestedVirt: true,
+              purpose: true,
             },
           });
           // Missing or superseded S is stale dispatch, not allocation evidence.
           if (!sandbox) return null;
+          if (
+            (sandbox.nestedVirt === true) !== (input.nestedVirt === true) ||
+            (input.nestedVirt === true && sandbox.purpose !== "WORKLOAD")
+          )
+            return null;
           const placement = sandbox.currentPlacementId
             ? await tx.sandboxPlacement.findFirst({
                 where: {
@@ -1881,6 +1897,7 @@ export class SandboxRelaySessionManager {
               ...(input.startup ? { startup: input.startup } : {}),
               ...(input.guestSudo ? { guestSudo: true as const } : {}),
               ...(input.guestRoot ? { guestRoot: true as const } : {}),
+              ...(input.nestedVirt ? { nestedVirt: true as const } : {}),
               ...(input.tunnelPorts
                 ? {
                     tunnelPorts: input.tunnelPorts,
@@ -4212,6 +4229,11 @@ export class SandboxRelaySessionManager {
     session.egressRefusedHints = full.daemon.capabilities.egressRefusedHints === true;
     session.templateStartup = full.daemon.capabilities.templateStartup === true;
     session.guestSudo = full.daemon.capabilities.guestSudo === true;
+    session.nestedVirt =
+      full.daemon.capabilities.runtimeKind === "incus_kvm" &&
+      full.daemon.capabilities.nestedVirt === true;
+    session.nestedVirtForOthers =
+      session.nestedVirt && full.daemon.capabilities.nestedVirtForOthers === true;
     session.diskOffload = full.daemon.capabilities.diskOffload === true;
     session.tunnelCapable = full.daemon.capabilities.tunnel !== undefined;
     session.tunnelPorts = full.daemon.capabilities.tunnelPorts === true;

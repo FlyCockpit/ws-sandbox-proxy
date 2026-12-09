@@ -66,6 +66,8 @@ export type WsspErrorReason =
   | "open_egress_not_permitted"
   /** The node owner does not allow root (`guestSudo`) in other users' sandboxes. */
   | "guest_sudo_not_permitted"
+  /** The workload requires nested virtualization but no allowed host admits it. */
+  | "nested_virt"
   /** `UNSUPPORTED_CAPABILITY` (tunnel): no tunnel server is configured on this deployment. */
   | "tunnel_off"
   /** `UNSUPPORTED_CAPABILITY` (tunnel): no eligible host runs the tunnel client for you. */
@@ -190,6 +192,7 @@ const KIND_BY_CODE = {
   "sandbox.operation_not_found": "not_found",
   "sandbox.invalid_transition": "conflict",
   UNSUPPORTED_CAPABILITY: "unsupported",
+  "sandbox.unsupported_capability": "unsupported",
   "sandbox.tunnel_not_found": "not_found",
   "sandbox.tunnel_link_not_found": "not_found",
   "sandbox.tunnel_port_undeclared": "invalid_request",

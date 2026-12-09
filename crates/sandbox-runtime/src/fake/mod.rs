@@ -231,6 +231,7 @@ struct FakeState {
     /// helper step `(sandbox, mode)` in order, and injected failures (the
     /// readiness reason a step of that mode fails with).
     spec_sudo: HashMap<String, bool>,
+    spec_nested_virt: HashMap<String, bool>,
     guest_sudo_steps: Vec<(String, &'static str)>,
     guest_sudo_failures: HashMap<&'static str, sandbox_protocol::ReadinessFailureReason>,
     /// Split (upstream) imports so far.
@@ -289,6 +290,22 @@ impl FakeState {
         self.note_boot_for_offload(sandbox_id, pid);
     }
 
+    fn verify_nested_virt(&self, sandbox_id: &str, nested: bool) -> Result<(), RuntimeError> {
+        if self
+            .spec_nested_virt
+            .get(sandbox_id)
+            .copied()
+            .unwrap_or(false)
+            != nested
+        {
+            return Err(RuntimeError::new(
+                SandboxErrorCode::IdempotencyConflict,
+                "nested virtualization binding differs",
+            ));
+        }
+        Ok(())
+    }
+
     fn create_sandbox(
         &mut self,
         request: &CreateSandboxRequest,
@@ -298,6 +315,14 @@ impl FakeState {
             .validate_now()
             .map_err(|message| RuntimeError::new(SandboxErrorCode::StateConflict, message))?;
         crate::resources::validate_vm_size(request.vm_size)?;
+        if request.nested_virt
+            && (request.readiness != crate::ReadinessMode::Standard || request.refused_dns_hints)
+        {
+            return Err(RuntimeError::new(
+                SandboxErrorCode::IdempotencyConflict,
+                "build VMs cannot enable nested virtualization",
+            ));
+        }
         request.guest.validate()?;
         // A restore launches the stored disk image; the
         // template binding stays the template digest.
@@ -336,6 +361,7 @@ impl FakeState {
                     "sandbox binding differs",
                 ));
             }
+            self.verify_nested_virt(&request.sandbox_id, request.nested_virt)?;
             self.policy_binding(&request.sandbox_id)?;
             self.verify_binding(&request.sandbox_id, Some(&fp))?;
             if self.restore_bases.get(&request.sandbox_id)
@@ -405,6 +431,8 @@ impl FakeState {
         );
         self.spec_sudo
             .insert(request.sandbox_id.clone(), request.guest_privilege.sudo);
+        self.spec_nested_virt
+            .insert(request.sandbox_id.clone(), request.nested_virt);
         self.boot_qemu(&request.sandbox_id);
         self.create_guest_sudo(request)?;
 
@@ -675,6 +703,7 @@ impl FakeState {
         crate::resources::validate_vm_size(request.vm_size)?;
         self.policy_binding(&request.sandbox_id)?;
         let fp = self.verify_binding(&request.sandbox_id, Some(&request.template_fingerprint))?;
+        self.verify_nested_virt(&request.sandbox_id, request.nested_virt)?;
         // Never bootstrap on reconnect (like Incus).
         self.verify_readiness(
             fp,
@@ -3583,6 +3612,7 @@ mod tests {
                 egress_policy_hash: None,
                 egress_admission: crate::egress::EgressAdmission::PERMITTED,
                 guest_sudo: false,
+                nested_virt: false,
             }
         }
         fn probe() -> ProbeSandboxRequest {
@@ -3970,6 +4000,7 @@ mod tests {
                 egress_policy_hash: None,
                 egress_admission: crate::egress::EgressAdmission::PERMITTED,
                 guest_sudo: false,
+                nested_virt: false,
             })
             .expect("reconnect");
         assert_eq!(reconnected.sandbox.state, SandboxLifecycleState::Ready);

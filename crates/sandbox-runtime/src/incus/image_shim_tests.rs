@@ -124,7 +124,16 @@ case "$1" in
         ;;
       /1.0/instances/*)
         if [ -f "$d/cap-vm" ]; then
-          printf '%s\n' '{{"type":"sync","metadata":{{"type":"virtual-machine","devices":{{"eth0":{{"type":"nic","network":"wssp-n"}},"root":{{"type":"disk","path":"/"}}}},"config":{{"user.flycockpit.sandbox_id":"sbx-1","limits.cpu":"2"}}}}}}'
+          python3 - "$d" <<'CAPCONFIG'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+config = {{"user.flycockpit.sandbox_id": "sbx-1", "limits.cpu": "2"}}
+for path in (root / "cap-config").glob("*"):
+    config[path.name] = path.read_text().strip()
+if (root / "capture-nested-source").exists() and not (root / "cap-config/security.nesting").exists() and not (root / "nesting-unset").exists():
+    config["security.nesting"] = "true"
+print(json.dumps({{"type": "sync", "metadata": {{"type": "virtual-machine", "devices": {{"eth0": {{"type": "nic", "network": "wssp-n"}}, "root": {{"type": "disk", "path": "/"}}}}, "config": config}}}}))
+CAPCONFIG
         else
           echo '{{"type":"error","error_code":404,"error":"not found"}}'; exit 1
         fi
@@ -146,6 +155,17 @@ case "$1" in
       delete) rm -f "$d/images-{project}/$3" ;;
       export) : > "$4{HEX}.tar.zst" ;;
     esac
+    ;;
+  config)
+    if [ "$2" = set ]; then
+      mkdir -p "$d/cap-config"
+      [ -f "$d/ignore-nesting-set" ] && [ "$4" = security.nesting ] && exit 0
+      printf '%s' "$5" > "$d/cap-config/$4"
+    elif [ "$2" = unset ]; then
+      [ -f "$d/ignore-nesting-unset" ] && [ "$4" = security.nesting ] && exit 0
+      rm -f "$d/cap-config/$4"
+      [ "$4" = security.nesting ] && : > "$d/nesting-unset"
+    fi
     ;;
   publish) echo "Instance published with fingerprint: {HEX}" ;;
   copy) : > "$d/cap-vm" ;;
@@ -241,6 +261,62 @@ fn capture(
         phases.lock().unwrap().push(phase);
     });
     (result, phases.into_inner().unwrap())
+}
+
+#[test]
+fn nested_capture_is_masked_before_scrub_and_stripped_before_publish() {
+    for failure in [
+        None,
+        Some("ignore-nesting-set"),
+        Some("ignore-nesting-unset"),
+    ] {
+        let shim = Shim::new();
+        shim.set("capture-nested-source", "");
+        if let Some(failure) = failure {
+            shim.set(failure, "");
+        }
+        let client = shim.client();
+        client
+            .record_server_version(&serde_json::json!({"environment": {"server_version": "7.7"}}));
+        let result = client.capture_template(&request(true), &|_| {});
+        let calls = shim.calls();
+        match failure {
+            None => {
+                result.unwrap();
+                let mask = shim.position(&format!("config set {CAP} security.nesting false"));
+                let start = shim.position(&format!("start {CAP}"));
+                let strip = shim.position(&format!("config unset {CAP} security.nesting"));
+                let publish = shim.position(&format!("publish {CAP} --compression zstd"));
+                assert!(mask < start && start < strip && strip < publish);
+            }
+            Some(failure) => {
+                assert!(result.is_err(), "{failure}");
+                assert!(!calls.iter().any(|line| line.starts_with("publish ")));
+                if failure == "ignore-nesting-set" {
+                    assert!(!calls.iter().any(|line| line.starts_with("start ")));
+                }
+            }
+        }
+        assert!(
+            !calls
+                .iter()
+                .any(|line| line.contains("security.nesting true"))
+        );
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn legacy_nested_capture_accepts_and_strips_the_old_x86_mask() {
+    let shim = Shim::new();
+    fs::create_dir(shim.dir.join("cap-config")).unwrap();
+    shim.set("cap-config/raw.qemu", super::client::NESTING_OFF_QEMU);
+    let client = shim.client();
+    client.record_server_version(&serde_json::json!({"environment": {"server_version": "7.7"}}));
+    client.capture_template(&request(true), &|_| {}).unwrap();
+    let strip = shim.position(&format!("config unset {CAP} raw.qemu"));
+    let publish = shim.position(&format!("publish {CAP} --compression zstd"));
+    assert!(strip < publish);
 }
 
 #[test]

@@ -4616,3 +4616,77 @@ fn whoami_offline_with_environment_credentials_does_not_guess_template_authority
     let body: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(body.get("templates").is_none());
 }
+
+#[test]
+fn nested_virt_cli_flags_send_shared_api_field_and_preserve_omission() {
+    for kind in ["sandbox", "build"] {
+        for (flag, expected) in [
+            (None, None),
+            (Some("--nested-virt"), Some(true)),
+            (Some("--nested-virt=false"), Some(false)),
+            (Some("--no-nested-virt"), Some(false)),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let source = tmp.path().join("Dockerfile");
+            fs::write(&source, "FROM base\nRUN true\n").unwrap();
+            let server = Server::new(move |_, request| {
+                if let Some(reply) = mutation_resolution(request) {
+                    return reply;
+                }
+                if request.is("GET", "/v1/operations/op-1") {
+                    return reply(
+                        200,
+                        json!({"id":"op-1", "sandboxId":"sbx-1", "state":"QUEUED"}),
+                    );
+                }
+                assert_eq!(
+                    request.json().get("nestedVirt").and_then(Value::as_bool),
+                    expected
+                );
+                assert!(request.header("idempotency-key").is_some());
+                match kind {
+                    "sandbox" => {
+                        assert!(request.is("POST", "/v1/sandboxes"));
+                        reply(
+                            202,
+                            json!({"operationId":"op-1", "state":"QUEUED",
+                            "location":"/v1/operations/op-1"}),
+                        )
+                    }
+                    _ => {
+                        assert!(request.is("POST", "/v1/template-builds"));
+                        reply(
+                            201,
+                            json!({"build":{"id":"build-1"}, "joined":false, "cacheHit":false}),
+                        )
+                    }
+                }
+            });
+            save_login(tmp.path(), &server.url, &sdk_key('N'));
+            let mut args = match kind {
+                "sandbox" => vec!["sandbox", "create", "--template", "revision/rev-1"],
+                _ => vec![
+                    "template",
+                    "build",
+                    "start",
+                    "--template",
+                    "Base",
+                    "--dockerfile",
+                    source.to_str().unwrap(),
+                ],
+            };
+            args.extend(["--host", "Local", "--json"]);
+            if let Some(flag) = flag {
+                args.push(flag);
+            }
+            let out = wssp(tmp.path(), &args);
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            assert!(
+                server
+                    .requests()
+                    .iter()
+                    .any(|request| request.method == "POST")
+            );
+        }
+    }
+}

@@ -20,6 +20,7 @@ import {
   type KeyLimitReachedData,
   keyLimitReachedDataSchema,
   leaseMaxTimeoutMsSchema,
+  nestedVirtRefusalReasonSchema,
   type PoolFullReason,
   poolFullReasonSchema,
   SDK_ERRORS,
@@ -51,7 +52,8 @@ type SandboxApiError = {
       | (typeof CAPTURE_UNSUPPORTED_REASONS)[number]
       | EgressRefusalReason
       | TunnelRefusalReason
-      | ConnectRefusalReason;
+      | ConnectRefusalReason
+      | "nested_virt";
     maxTimeoutMs?: number;
     skipped?: SkippedHostReason[];
     maxWaitMs?: number;
@@ -128,6 +130,13 @@ export function sdkErrorResponse(c: Context, error: unknown): Response {
         .safeParse(data.reason);
       if (parsed.success) reason = parsed.data;
     }
+    if (
+      code === "sandbox.unsupported_capability" &&
+      data &&
+      typeof data === "object" &&
+      "reason" in data
+    )
+      reason = nestedVirtRefusalReasonSchema.safeParse(data.reason).data;
     if (
       code === "sandbox.image_quota_exceeded" &&
       data &&

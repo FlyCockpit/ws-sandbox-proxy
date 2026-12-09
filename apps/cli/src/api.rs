@@ -700,6 +700,7 @@ pub struct OperationError {
     pub outcome: String,
     pub state: String,
     pub error_code: Option<String>,
+    pub reason: Option<&'static str>,
 }
 
 impl std::fmt::Display for OperationError {
@@ -711,7 +712,11 @@ impl std::fmt::Display for OperationError {
                 self.operation_id
             ),
             (Some(code), outcome) => {
-                write!(f, "operation `{}` {outcome}: `{code}`", self.operation_id)
+                write!(f, "operation `{}` {outcome}: `{code}`", self.operation_id)?;
+                if let Some(reason) = self.reason {
+                    write!(f, " (`{reason}`)")?;
+                }
+                Ok(())
             }
             (None, outcome) => write!(f, "operation `{}` {outcome}", self.operation_id),
         }

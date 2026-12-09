@@ -1255,6 +1255,7 @@ fn reconnect_reuses_the_persisted_expansion_across_dns_rotation() {
             egress_policy_hash: Some(hash),
             egress_admission: crate::egress::EgressAdmission::PERMITTED,
             guest_sudo: false,
+            nested_virt: false,
         })
     };
     reconnect(policy.clone(), hash.clone()).expect("reconnect after rotation");
@@ -1700,6 +1701,7 @@ fn reconnect_with_64_cidrs_and_one_domain_reuses_persisted_expansion() {
             egress_policy_hash: Some(hash),
             egress_admission: crate::egress::EgressAdmission::PERMITTED,
             guest_sudo: false,
+            nested_virt: false,
         })
         .expect("reconnect reuses the persisted expansion (129 merged inputs, 65 destinations)");
 }
@@ -1829,6 +1831,7 @@ fn reconnect_input_bounds_fail_before_any_daemon_invocation() {
             egress_policy_hash: Some(hash),
             egress_admission: crate::egress::EgressAdmission::PERMITTED,
             guest_sudo: false,
+            nested_virt: false,
         })
         .expect_err("129 recorded CIDRs exceed the input bound");
     assert_eq!(err.code, SandboxErrorCode::ProtocolError);
@@ -2819,6 +2822,7 @@ fn interrupted_reconnect_preserves_intent_with_original_binding() {
             egress_policy_hash: None,
             egress_admission: crate::egress::EgressAdmission::PERMITTED,
             guest_sudo: false,
+            nested_virt: false,
         })
         .expect_err("the pinned NIC repair failure fails the reconnect");
     let _ = err;
@@ -3346,6 +3350,7 @@ fn reconnect_req(
         egress_policy_hash: hash,
         egress_admission: crate::egress::EgressAdmission::PERMITTED,
         guest_sudo: false,
+        nested_virt: false,
     }
 }
 
@@ -4293,6 +4298,7 @@ fn query_sandbox_running_unenforced_surfaces_cleanup_code() {
             architecture: "x86_64".into(),
             mode: Default::default(),
             privilege: Default::default(),
+            nested_virt: false,
             root_disk_bytes: None,
         })
         .unwrap(),
@@ -6447,6 +6453,7 @@ fi
                 egress_policy_hash: req.egress_policy_hash,
                 egress_admission: crate::egress::EgressAdmission::PERMITTED,
                 guest_sudo: false,
+                nested_virt: false,
             })
             .unwrap();
     }

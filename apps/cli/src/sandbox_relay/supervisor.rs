@@ -3683,6 +3683,56 @@ fn guest_sudo_admission(
     })
 }
 
+/// Every launch, including cold disk restore, repeats local policy and kernel
+/// evidence. Never rely on the hello's earlier discovery snapshot.
+fn nested_virt_launch_runtime(
+    runtime: &dyn SandboxRuntime,
+    d: &OperationDispatch,
+    node: Option<&super::egress_state::NodeEgress>,
+) -> Result<Option<Box<dyn SandboxRuntime>>, DispatchError> {
+    if d.nested_virt != Some(true) {
+        return Ok(None);
+    }
+    let config = crate::config::Config::read_local().ok();
+    let foreign = nested_virt_admission_with(d, node, config.as_ref(), || {
+        sandbox_runtime::nested_virt_preflight(runtime.incus_version().as_deref())
+    })?;
+    let consent = sandbox_runtime::NestedVirtConsent::new(move || {
+        crate::config::Config::read_local().is_ok_and(|config| config.nested_virt_allowed(foreign))
+    });
+    runtime
+        .with_nested_virt_consent(consent)
+        .map(Some)
+        .ok_or_else(nested_virt_refusal)
+}
+
+fn nested_virt_admission_with(
+    d: &OperationDispatch,
+    node: Option<&super::egress_state::NodeEgress>,
+    config: Option<&crate::config::Config>,
+    preflight: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<bool, DispatchError> {
+    let foreign = node
+        .and_then(|node| node.foreign_sandbox_owner(&d.sandbox_owner_id))
+        .ok_or_else(nested_virt_refusal)?;
+    if d.build.is_some()
+        || !matches!(d.kind.as_str(), "sandbox.create" | "sandbox.reconnect")
+        || !config.is_some_and(|config| config.nested_virt_allowed(foreign))
+        || preflight().is_err()
+    {
+        return Err(nested_virt_refusal());
+    }
+    Ok(foreign)
+}
+
+fn nested_virt_refusal() -> DispatchError {
+    DispatchError {
+        reason: Some(sandbox_protocol::NestedVirtRefusalReason::NestedVirt.into()),
+        code: SandboxErrorCode::UnsupportedCapability.into(),
+        message: "nested virtualization is not permitted or available on this node".into(),
+    }
+}
+
 /// The runtime's guest sudo step for a create. The journal already bound
 /// these flags into the lease record (`guest_sudo` fixed; it equals the
 /// dispatch's on every accepted create). The hygiene audit runs only on a
@@ -3788,6 +3838,8 @@ fn execute_dispatch(
     if let Some(err) = reject_unsupported_dispatch(request.kind) {
         return Err(err.into());
     }
+    let nested_runtime = nested_virt_launch_runtime(runtime, &job.dispatch, launch.egress)?;
+    let runtime = nested_runtime.as_deref().unwrap_or(runtime);
     match request.kind {
         "sandbox.lease.renew" => Ok(DispatchSuccess::ReadOnly((Some(json!({})), None, None))),
         "sandbox.create" => {
@@ -3853,6 +3905,7 @@ fn execute_dispatch(
                 },
                 egress_admission: early_egress_admission(runtime, job, launch.egress),
                 guest_privilege: create_guest_privilege(&job.dispatch),
+                nested_virt: job.dispatch.nested_virt == Some(true),
                 readiness: launch.readiness,
                 restore: None,
             };
@@ -3932,6 +3985,7 @@ fn execute_dispatch(
                 },
                 egress_admission: early_egress_admission(runtime, job, launch.egress),
                 guest_privilege: create_guest_privilege(&job.dispatch),
+                nested_virt: job.dispatch.nested_virt == Some(true),
                 readiness: sandbox_runtime::ReadinessMode::Standard,
                 restore: restore_launch(&job.dispatch),
             };
@@ -3987,6 +4041,7 @@ fn execute_dispatch(
                 egress_policy_hash: job.dispatch.egress_policy_hash.clone(),
                 egress_admission: early_egress_admission(runtime, job, launch.egress),
                 guest_sudo: job.dispatch.guest_sudo == Some(true),
+                nested_virt: job.dispatch.nested_virt == Some(true),
             };
             let proof = if let Some(a) = &job.dispatch.allocation {
                 runtime.reconnect_sandbox_on_storage(
@@ -5112,6 +5167,50 @@ mod tests {
             assert_eq!(
                 ready_result_json(Ready, Some(supported)),
                 json!({ "state": "ready", "guestGroupSignals": supported })
+            );
+        }
+    }
+
+    #[test]
+    fn nested_virt_launches_recheck_consent_and_preflight_fail_closed() {
+        let mut config = crate::config::Config::default();
+        let node = super::super::egress_state::NodeEgress::new(None, &config);
+        node.set_host_owner("owner");
+        for kind in ["sandbox.create", "sandbox.reconnect"] {
+            let mut d = dispatch("nested", kind, 1);
+            d.sandbox_owner_id = "owner".into();
+            d.nested_virt = Some(true);
+            let check =
+                |d: &OperationDispatch, config: Option<&crate::config::Config>, preflight| {
+                    nested_virt_admission_with(d, Some(&node), config, || preflight)
+                };
+            let refused = check(&d, Some(&config), Ok(())).unwrap_err();
+            assert_eq!(
+                refused.reason,
+                Some(sandbox_protocol::NestedVirtRefusalReason::NestedVirt.into())
+            );
+            assert_eq!(
+                refused.code,
+                sandbox_protocol::WireErrorCode::from(SandboxErrorCode::UnsupportedCapability)
+            );
+            config.set_nested_virt(false, true).unwrap();
+            assert!(check(&d, Some(&config), Ok(())).is_ok());
+            assert!(check(&d, Some(&config), Err("kernel_disabled")).is_err());
+            assert!(check(&d, Some(&config), Err("runtime_unsupported")).is_err());
+            assert!(check(&d, None, Ok(())).is_err());
+            assert!(nested_virt_admission_with(&d, None, Some(&config), || Ok(())).is_err());
+            d.sandbox_owner_id = "foreign".into();
+            assert!(check(&d, Some(&config), Ok(())).is_err());
+            config.set_nested_virt(true, true).unwrap();
+            assert!(check(&d, Some(&config), Ok(())).is_ok());
+            // Consent removal applies on the next launch, including restore.
+            config.set_nested_virt(false, false).unwrap();
+            assert!(check(&d, Some(&config), Ok(())).is_err());
+            d.nested_virt = None;
+            assert!(
+                nested_virt_launch_runtime(&sandbox_runtime::FakeRuntime::new(), &d, None)
+                    .unwrap()
+                    .is_none()
             );
         }
     }

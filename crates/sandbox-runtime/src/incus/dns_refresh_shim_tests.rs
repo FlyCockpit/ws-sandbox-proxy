@@ -917,6 +917,7 @@ fn refresh_reconnect_after_scheduled_rotation_does_not_resurrect_old_answer() {
         egress_policy_hash: Some(hash),
         egress_admission: crate::egress::EgressAdmission::PERMITTED,
         guest_sudo: false,
+        nested_virt: false,
     });
     assert!(
         !fx.allows("128.66.0.7"),

@@ -228,6 +228,30 @@ describe("sensitive producer errors", () => {
         expect(inspect(safe, { depth: 10 })).not.toContain(sentinel);
       }
   });
+
+  it("preserves the nested-virtualization refusal through the sensitive boundary", () => {
+    try {
+      rethrowSensitiveSandboxError(
+        new ORPCError("BAD_REQUEST", {
+          data: {
+            code: "sandbox.unsupported_capability",
+            capability: "nested_virt",
+            reason: "nested_virt",
+            detail: sentinel,
+          },
+        }),
+      );
+    } catch (safe) {
+      expect(safe).toMatchObject({
+        data: {
+          code: "sandbox.unsupported_capability",
+          capability: "nested_virt",
+          reason: "nested_virt",
+        },
+      });
+      expect(inspect(safe, { depth: 10 })).not.toContain(sentinel);
+    }
+  });
 });
 
 it("passes only errno tokens through safeErrnoCode", () => {

@@ -62,9 +62,28 @@ pub fn status(args: &StatusArgs) -> Result<()> {
         )?;
     }
     let state = store.read()?;
+    let config = crate::config::Config::read_local().unwrap_or_default();
+    let nested = config.nested_virt_report(|| {
+        let incus = crate::incus_version::IncusReport::local(
+            sandbox_runtime::HostRuntimeKind::default_for_target(),
+        );
+        sandbox_runtime::nested_virt_preflight(incus.version.as_deref())
+    });
     if args.json {
-        return output::json(&state);
+        return output::json(&HostStatus {
+            update: &state,
+            nested,
+        });
     }
+    output::line(format!(
+        "nested virtualization: {} (other owners: {}){}",
+        nested.nested_virt,
+        nested.nested_virt_for_others,
+        nested
+            .nested_virt_reason
+            .map(|reason| format!("; reason: {}", reason.as_str()))
+            .unwrap_or_default(),
+    ))?;
     if state.update_only {
         output::line("update-only: the server runs a newer relay protocol; update this host")?;
     }
@@ -95,4 +114,12 @@ pub fn status(args: &StatusArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct HostStatus<'a, T> {
+    #[serde(flatten)]
+    update: &'a T,
+    #[serde(flatten)]
+    nested: crate::incus_version::NestedVirtReport,
 }

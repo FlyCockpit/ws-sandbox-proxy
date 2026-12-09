@@ -877,6 +877,7 @@ fn reconnect_after_a_committed_refresh_verifies() {
             egress_policy_hash: Some(hash),
             egress_admission: crate::egress::EgressAdmission::PERMITTED,
             guest_sudo: false,
+            nested_virt: false,
         })
         .expect("reconnect after a committed refresh verifies");
 }
@@ -1225,6 +1226,7 @@ fn reconnect_racing_a_refresh_revalidates_under_the_sandbox_lock() {
         egress_policy_hash: Some(hash),
         egress_admission: crate::egress::EgressAdmission::PERMITTED,
         guest_sudo: false,
+        nested_virt: false,
     });
     refresh_thread
         .join()
@@ -5879,6 +5881,7 @@ fn a_restarted_daemon_settles_expired_obligations_and_rearms_live_grants() {
             egress_policy_hash: Some(hash.clone()),
             egress_admission: crate::egress::EgressAdmission::PERMITTED,
             guest_sudo: false,
+            nested_virt: false,
         })
         .expect("reconnect settles the expired obligation and verifies");
     let egress = acl_egress(&log, &acl);
@@ -6494,6 +6497,7 @@ fn recovery_refuses_to_ratify_acl_drift() {
                 egress_policy_hash: Some(hash.to_string()),
                 egress_admission: crate::egress::EgressAdmission::PERMITTED,
                 guest_sudo: false,
+                nested_virt: false,
             })
         };
     // Process death; the grant expires while down.
@@ -6633,6 +6637,7 @@ fn a_settled_expiry_commits_the_lifecycle_transition() {
             egress_policy_hash: Some(hash.clone()),
             egress_admission: crate::egress::EgressAdmission::PERMITTED,
             guest_sudo: false,
+            nested_virt: false,
         })
         .expect("reconnect verifies against the settled plan without a refresh");
     let rules = client
@@ -6673,6 +6678,7 @@ fn a_settled_expiry_commits_the_lifecycle_transition() {
         egress_policy_hash: Some(hash),
         egress_admission: crate::egress::EgressAdmission::PERMITTED,
         guest_sudo: false,
+        nested_virt: false,
     });
     assert!(
         outcome.is_err(),

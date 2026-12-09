@@ -345,6 +345,7 @@ export const startLogin = serviceProcedure(
           ...(domains.length > 0 ? { egress: { domains } } : {}),
           // DG-6: a CLI-login session never has guestSudo.
           guestSudo: false,
+          nestedVirt: false,
         },
         leaseNow,
         undefined,

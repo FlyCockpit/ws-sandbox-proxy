@@ -1181,6 +1181,7 @@ fn a_conflict_published_during_start_configuration_refuses_the_start() {
             egress_policy_hash: None,
             egress_admission: crate::egress::EgressAdmission::PERMITTED,
             guest_sudo: false,
+            nested_virt: false,
         })
         .expect_err("start refused");
     let text = std::fs::read_to_string(&log).unwrap();

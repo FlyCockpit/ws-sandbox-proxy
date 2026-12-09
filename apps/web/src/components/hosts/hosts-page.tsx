@@ -862,6 +862,18 @@ function HostNetwork({ host, connected }: { host: HostItem; connected: boolean }
             )}
           </dd>
         </div>
+        <div className="min-w-0">
+          <dt className="text-xs text-muted-foreground">{t("hosts:nestedVirt.label")}</dt>
+          <dd data-host-nested-virt="">
+            {!connected
+              ? t("hosts:nestedVirt.offline")
+              : host.nestedVirtForOthers
+                ? t("hosts:nestedVirt.shared")
+                : host.nestedVirt
+                  ? t("hosts:nestedVirt.owner")
+                  : t(`hosts:nestedVirt.reason.${host.nestedVirtReason ?? "node_policy"}`)}
+          </dd>
+        </div>
       </dl>
       {unhealthy ? (
         <div data-host-guard-hint={guard} className="flex min-w-0 flex-col gap-2">

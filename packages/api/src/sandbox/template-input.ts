@@ -30,6 +30,7 @@ const templateDefinitionInput = z
     poolId: entityId.optional(),
     memberId: entityId.optional(),
     ...revisionSizeOverridesSchema.shape,
+    nestedVirt: z.boolean().optional(),
     envs: defaultEnvSchema.optional(),
     ...templateIdentitySchema.shape,
     imageRef: z

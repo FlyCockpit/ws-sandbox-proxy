@@ -10,6 +10,7 @@ import type {
 import {
   type CapacityWaitView,
   failureSchema,
+  nestedVirtRefusalReasonSchema,
   OPERATION_PROGRESS_PHASES,
   type OperationDto,
   operationErrorDetailSchema,
@@ -18,6 +19,7 @@ import {
   readinessFailureReasonSchema,
   type SandboxDto,
 } from "@wssp/sandbox-contracts";
+import { z } from "zod";
 import { type SandboxDiskFacts, sandboxDiskDto } from "./disk-offload/disk-view";
 import { recordedEgressPolicy, recordedEgressRequest } from "./egress-policy";
 import { guestSudoReasonDto } from "./guest-sudo-policy";
@@ -104,6 +106,7 @@ export type SandboxRow = SandboxDiskFacts & {
   egressRequest: unknown;
   egressModeReason: SandboxEgressModeReason | null;
   egressDeniedGrants: string[];
+  nestedVirt: boolean;
   guestSudo: boolean;
   guestSudoRequested: boolean;
   guestSudoReason: SandboxGuestSudoReason | null;
@@ -174,6 +177,7 @@ export function toSandboxDto(row: SandboxRow): SandboxDto {
     egressRequest: recordedEgressRequest(row.egressRequest),
     egressModeReason: egressModeReasonDto(row.egressModeReason),
     egressDeniedGrants: [...row.egressDeniedGrants],
+    nestedVirt: row.nestedVirt,
     guestSudo: row.guestSudo,
     guestSudoRequested: row.guestSudoRequested,
     guestSudoReason: guestSudoReasonDto(row.guestSudoReason),
@@ -197,6 +201,7 @@ export type OperationRow = {
   state: OperationState;
   generation: number;
   errorCode: string | null;
+  reason?: "nested_virt";
   /** Already derived from the stored failure record (`getOperation`). */
   readinessReason?: string;
   createdAt: Date;
@@ -249,6 +254,16 @@ function readinessReasonOf(row: OperationRow): Pick<OperationDto, "readinessReas
   return reason ? { readinessReason: reason } : {};
 }
 
+const launchCapabilityFailureSchema = z.strictObject({
+  capabilityReason: nestedVirtRefusalReasonSchema,
+});
+
+/** Read a fixed launch refusal label from the structured failure projection. */
+export function launchCapabilityReasonOfFailure(errorCode: string | null, failure: unknown) {
+  if (errorCode !== "unsupported_capability") return undefined;
+  return launchCapabilityFailureSchema.safeParse(failure).data?.capabilityReason;
+}
+
 /** The operation columns `toOperationDto` reads: GET /v1/operations/{id}'s projection. */
 export const operationPublicSelect = {
   id: true,
@@ -281,6 +296,10 @@ export const operationPublicSelect = {
 export function toOperationDto(row: OperationRow, includeScrubReport = false): OperationDto {
   const failure = failureSchema.safeParse(row.failure).data;
   const captureDetail = captureErrorDetail(row);
+  const reason =
+    row.errorCode === "unsupported_capability"
+      ? (row.reason ?? launchCapabilityReasonOfFailure(row.errorCode, row.failure))
+      : undefined;
   const symlinkedPaths = row.Capture?.symlinkedPaths?.filter((path) => path.length <= 1024);
   return {
     id: row.id,
@@ -327,6 +346,7 @@ export function toOperationDto(row: OperationRow, includeScrubReport = false): O
           : "unknown_outcome"
         : row.errorCode,
     ),
+    ...(reason ? { reason } : {}),
     ...readinessReasonOf(row),
     ...(captureDetail ? { captureDetail } : {}),
     createdAt: iso(row.createdAt),

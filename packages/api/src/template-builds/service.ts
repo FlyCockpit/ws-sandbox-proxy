@@ -75,6 +75,7 @@ export type CreateTemplateBuildInput = {
   resources?: VmSizeOverrides;
   /** The published revision's default disk (default: the base's, at least the build disk). */
   defaultDiskGiB?: number;
+  nestedVirt?: boolean;
   timeoutMinutes?: number;
   waitForCapacityMs?: CapacityWaitRequest;
   /** Required exactly when the recipe has a COPY step. */
@@ -126,14 +127,19 @@ function parseInput(input: CreateTemplateBuildInput): {
   if ((input.recipe === undefined) === (input.dockerfile === undefined))
     throw recipeInvalid("recipe_invalid");
   try {
-    if (input.dockerfile !== undefined)
-      return {
-        parsed: compileDockerfile(input.dockerfile, { buildArgs: input.buildArgs }),
-        sourceFormat: "DOCKERFILE",
-      };
+    const parsed =
+      input.dockerfile !== undefined
+        ? compileDockerfile(input.dockerfile, { buildArgs: input.buildArgs })
+        : parseRecipe(input.recipe, { buildArgs: input.buildArgs });
     return {
-      parsed: parseRecipe(input.recipe, { buildArgs: input.buildArgs }),
-      sourceFormat: "RECIPE",
+      parsed:
+        input.nestedVirt === undefined
+          ? parsed
+          : parseRecipe(
+              { ...parsed.recipe, nestedVirt: input.nestedVirt },
+              { buildArgs: input.buildArgs },
+            ),
+      sourceFormat: input.dockerfile !== undefined ? "DOCKERFILE" : "RECIPE",
     };
   } catch (error) {
     if (error instanceof RecipeError) throw recipeInvalid(error.code, error);

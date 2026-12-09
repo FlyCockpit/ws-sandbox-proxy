@@ -333,6 +333,19 @@ pub struct StartArgs {
     /// Build VM disk in GiB.
     #[arg(long, value_name = "GiB")]
     pub disk: Option<u32>,
+    /// Require nested KVM for sandboxes from the resulting revision; the build VM stays masked.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
+    pub nested_virt: Option<bool>,
+
+    /// Explicitly disable nested virtualization.
+    #[arg(long, conflicts_with = "nested_virt")]
+    pub no_nested_virt: bool,
+
     /// Revision default disk in GiB.
     #[arg(long, value_name = "GiB")]
     pub default_disk: Option<u32>,
@@ -424,6 +437,9 @@ fn start(args: &StartArgs) -> Result<()> {
         Err(error) => return Err(error),
     };
     args.target.apply(&client, &mut body)?;
+    if let Some(nested) = args.nested_virt.or(args.no_nested_virt.then_some(false)) {
+        body["nestedVirt"] = nested.into();
+    }
     for (key, value) in [
         ("cpuCount", args.cpu),
         ("memoryMiB", args.memory),

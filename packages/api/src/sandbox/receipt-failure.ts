@@ -36,6 +36,7 @@ export async function receiptFailure(owner: Principal, id: string) {
       errorCode: dto.errorCode,
       ...(errorMessage ? { errorMessage } : {}),
       ...(dto.readinessReason ? { readinessReason: dto.readinessReason } : {}),
+      ...(dto.reason ? { reason: dto.reason } : {}),
       ...(dto.captureDetail ? { captureDetail: dto.captureDetail } : {}),
       ...(dto.failure?.reason ? { failureReason: dto.failure.reason } : {}),
     };

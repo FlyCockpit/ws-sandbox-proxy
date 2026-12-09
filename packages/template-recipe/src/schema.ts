@@ -109,6 +109,8 @@ export type RecipeEgress = z.infer<typeof recipeEgressSchema>;
 
 export const recipeSchema = z.strictObject({
   version: z.literal(1),
+  /** Published workload default; the managed build VM always keeps nesting off. */
+  nestedVirt: z.boolean().optional(),
   from: fromSchema,
   /** Values for declared ARGs (each key must be declared by an `arg` step). */
   args: z.record(nameSchema, valueText).optional(),

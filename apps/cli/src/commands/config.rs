@@ -114,6 +114,18 @@ enum Sub {
         #[arg(value_enum)]
         value: BuilderMode,
     },
+    /// Expose host KVM to opted-in workloads (default off). Enabling requires
+    /// node-local TTY consent; a running daemon reloads it.
+    SetAllowNestedVirt {
+        #[arg(value_enum)]
+        value: OnOff,
+    },
+    /// Also allow other owners' opted-in workloads (default off). Enabling
+    /// requires node-local TTY consent and allow_nested_virt already on.
+    SetAllowNestedVirtForOthers {
+        #[arg(value_enum)]
+        value: OnOff,
+    },
     /// Reject outbound SMTP (tcp/25) from sandboxes created afterwards.
     SetEgressBlockSmtp {
         #[arg(value_enum)]
@@ -403,6 +415,47 @@ pub fn run(args: &Args) -> Result<()> {
                 ))?;
             }
         }
+        Sub::SetAllowNestedVirt { value } | Sub::SetAllowNestedVirtForOthers { value } => {
+            let on = matches!(value, OnOff::On);
+            let others = matches!(&args.command, Sub::SetAllowNestedVirtForOthers { .. });
+            if on {
+                check_local_update_raise()?;
+                use std::io::Write;
+                let mut stderr = std::io::stderr().lock();
+                writeln!(
+                    stderr,
+                    "nested virtualization exposes additional host KVM kernel attack surface; shared-pool workloads may belong to other users"
+                )?;
+                write!(stderr, "type on to allow nested virtualization: ")?;
+                stderr.flush()?;
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                anyhow::ensure!(
+                    answer.trim() == "on",
+                    "nested virtualization was not confirmed"
+                );
+            }
+            update_config(|cfg| cfg.set_nested_virt(others, on))?;
+            if !on {
+                output::warning(
+                    "running nested guests keep access until stopped. Stop sandboxes you own with `wssp sandbox stop <id>`. For other owners' sandboxes, withdraw your host from every pool path that still grants access",
+                )?;
+            }
+            set_bool(
+                args.json,
+                if others {
+                    "allowNestedVirtForOthers"
+                } else {
+                    "allowNestedVirt"
+                },
+                on,
+                if others {
+                    "nested virtualization for other users"
+                } else {
+                    "nested virtualization"
+                },
+            )?;
+        }
         Sub::SetOpenEgressForOthers { value } => {
             let on = matches!(value, OnOff::On);
             update_config(|cfg| {
@@ -518,6 +571,9 @@ pub fn run(args: &Args) -> Result<()> {
             let pools = crate::storage_capacity::inspect(&config);
             let guard = crate::guard_report::GuardReport::local();
             let incus = crate::incus_version::IncusReport::local(kind);
+            let nested = config.nested_virt_report(|| {
+                sandbox_runtime::nested_virt_preflight(incus.version.as_deref())
+            });
             if let Some(warning) = incus.warning() {
                 output::warning(warning)?;
             }
@@ -556,6 +612,9 @@ pub fn run(args: &Args) -> Result<()> {
                     host_token_env: config.host_token_env.as_deref(),
                     open_egress_for_others: config.allow_open_egress_for_others,
                     guest_sudo_for_others: config.guest_sudo_for_others(),
+                    allow_nested_virt: config.nested_virt_allowed(false),
+                    allow_nested_virt_for_others: config.nested_virt_allowed(true),
+                    nested_virt: nested,
                     egress_block_smtp: config.egress_block_smtp,
                     egress_block_external_dns: config.egress_block_external_dns,
                     egress_dns_upstreams: &config.egress_dns_upstreams,
@@ -583,6 +642,14 @@ pub fn run(args: &Args) -> Result<()> {
                 // file) and the guard's per-source state, never contents.
                 output::line("# incus (read-only)")?;
                 output::line(incus.comment())?;
+                output::line(format!("# nested_virt = {}", nested.nested_virt))?;
+                output::line(format!(
+                    "# nested_virt_for_others = {}",
+                    nested.nested_virt_for_others
+                ))?;
+                if let Some(reason) = nested.nested_virt_reason {
+                    output::line(format!("# nested_virt_reason = {}", reason.as_str()))?;
+                }
                 output::line("# egress (read-only, effective)")?;
                 output::line(format!(
                     "# allow_open_egress_for_others = {}",
@@ -789,6 +856,9 @@ struct ConfigJson<'a> {
     open_egress_for_others: Option<bool>,
     /// Effective `allow_guest_sudo_for_others` (default on).
     guest_sudo_for_others: bool,
+    allow_nested_virt: bool,
+    allow_nested_virt_for_others: bool,
+    nested_virt: crate::incus_version::NestedVirtReport,
     egress_block_smtp: bool,
     egress_block_external_dns: bool,
     egress_dns_upstreams: &'a [std::net::Ipv4Addr],

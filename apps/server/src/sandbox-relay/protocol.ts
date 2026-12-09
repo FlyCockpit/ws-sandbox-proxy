@@ -45,6 +45,7 @@ import {
   knownRelayProtocolVersion,
   type LaunchMode,
   launchModeSchema,
+  nestedVirtRefusalReasonSchema,
   operationProgressV11Schema,
   outputChunkBytesSchema,
   pinnedAllocationV11Schema,
@@ -314,7 +315,12 @@ const protocolErrorDetailSchema = z
      * (default-open egress §1.5) with `unsupported_capability`; the failed
      * readiness check with `guest_unavailable`. */
     reason: z
-      .union([capacityReasonSchema, egressRefusalReasonSchema, readinessFailureReasonSchema])
+      .union([
+        capacityReasonSchema,
+        egressRefusalReasonSchema,
+        readinessFailureReasonSchema,
+        nestedVirtRefusalReasonSchema,
+      ])
       .optional(),
     message: z.string().refine((value) => Buffer.byteLength(value) <= RECEIPT_LIMITS.errorBytes),
     operationId: z.string().trim().min(1).max(128).optional(),
@@ -326,7 +332,8 @@ const protocolErrorDetailSchema = z
       error.reason === undefined ||
       (error.code === "host_capacity" && capacityReasonSchema.safeParse(error.reason).success) ||
       (error.code === "unsupported_capability" &&
-        egressRefusalReasonSchema.safeParse(error.reason).success) ||
+        (nestedVirtRefusalReasonSchema.safeParse(error.reason).success ||
+          egressRefusalReasonSchema.safeParse(error.reason).success)) ||
       (error.code === "guest_unavailable" &&
         readinessFailureReasonSchema.safeParse(error.reason).success),
   );
@@ -1373,6 +1380,7 @@ export type ServerControlMessage =
       /** guestSudo grant; `sandbox.create`/`sandbox.reconnect` only, only
        * `true` (absent means false), only with `guestRoot`. */
       guestSudo?: true;
+      nestedVirt?: true;
       /** The guest may reach root: host-proof-only retirement. Launches only. */
       guestRoot?: true;
       /** Preview tunnels: a tunnel sandbox's declared ports (ascending,
@@ -1684,6 +1692,13 @@ export function encodeServerControlMessage(
       (message.guestSudo === true && message.build !== undefined)
     )
       throw new SandboxRelayDispatchValidationError("Invalid guest privilege fields.");
+    if (
+      message.nestedVirt !== undefined &&
+      (message.nestedVirt !== true ||
+        message.build !== undefined ||
+        (message.kind !== "sandbox.create" && message.kind !== "sandbox.reconnect"))
+    )
+      throw new SandboxRelayDispatchValidationError("Invalid nested virtualization field.");
     if (
       (message.tunnelPorts === undefined) !== (message.tunnelPortsRevision === undefined) ||
       (message.tunnelPorts !== undefined &&

@@ -174,6 +174,7 @@ import {
   sameLeasePath,
 } from "../lease-policy";
 import { pullInLeaseLocked } from "../lease-pull-in";
+import { requireNestedVirtHost } from "../nested-virt";
 import {
   initialProcessFields,
   initialResultFields,
@@ -198,7 +199,11 @@ import {
   recordedKeyIdOf,
 } from "../principal-kinds";
 import { cancelAction, writeStdinAction } from "../process-controls";
-import { operationPublicSelect, redactSandbox } from "../public-dto";
+import {
+  launchCapabilityReasonOfFailure,
+  operationPublicSelect,
+  redactSandbox,
+} from "../public-dto";
 import { readinessReasonOfFailure } from "../readiness-detail";
 import { RelayFenceRejected, requireRelayFence, retireSupersededOperations } from "../relay-fence";
 import { sandboxListPage, sandboxListReadQuery } from "../sandbox-list";
@@ -259,6 +264,7 @@ const sandboxSelect = {
   egressRequest: true,
   egressModeReason: true,
   egressDeniedGrants: true,
+  nestedVirt: true,
   guestSudo: true,
   guestSudoRequested: true,
   guestSudoReason: true,
@@ -622,6 +628,12 @@ async function enqueueOwnedOperation(
         }
         if (
           spec.kind === "RECONNECT_SANDBOX" &&
+          sandbox.nestedVirt &&
+          sandbox.sandboxHostId != null
+        )
+          await requireNestedVirtHost(tx, owner.ownerId, sandbox.sandboxHostId);
+        if (
+          spec.kind === "RECONNECT_SANDBOX" &&
           sandbox.state === "STOPPED" &&
           sandbox.sandboxHostId != null
         ) {
@@ -944,7 +956,11 @@ async function enqueueOwnedOperation(
             ...(spec.kind === "RECONNECT_SANDBOX"
               ? (() => {
                   const recorded = recordedEgressPolicy(sandbox);
-                  return { egressPolicy: recorded.wire, egressPolicyHash: recorded.hash };
+                  return {
+                    nestedVirt: sandbox.nestedVirt,
+                    egressPolicy: recorded.wire,
+                    egressPolicyHash: recorded.hash,
+                  };
                 })()
               : {}),
             ...dispatchPayload,
@@ -1119,8 +1135,10 @@ export const getOperation = serviceProcedure(
       result.errorCode === "guest_unavailable"
         ? readinessReasonOfFailure(result.failure)
         : undefined;
+    const reason = launchCapabilityReasonOfFailure(result.errorCode, result.failure);
     return {
       ...result,
+      ...(reason ? { reason } : {}),
       ...(readinessReason ? { readinessReason } : {}),
       failure: failureSchema.safeParse(result.failure).data ?? null,
       errorCode: publicOperationErrorCode(result.errorCode),
@@ -1204,6 +1222,9 @@ export const createSandbox = serviceProcedure(
     // idempotency intent's input, which hashes the body as sent.
     if ((buildId !== null || managed !== undefined) && input.guestSudo === true)
       throw new ORPCError("BAD_REQUEST", { message: "Invalid managed create." });
+    if ((buildId !== null || managed !== undefined) && input.nestedVirt === true)
+      throw new ORPCError("BAD_REQUEST", { message: "Invalid managed create." });
+    const nestedVirt = buildId !== null || managed !== undefined ? false : input.nestedVirt;
     const guestSudoRequested =
       buildId === null && managed === undefined && (input.guestSudo ?? true);
     // Offload policy: WORKLOAD only (managed sandboxes are never offloaded).
@@ -1218,6 +1239,7 @@ export const createSandbox = serviceProcedure(
       timeoutMs: input.timeoutMs ?? LEASE_DEFAULT_MS,
       onExpire: input.lifecycle?.onTimeout === "stop" ? "stop" : "destroy",
       guestSudo: guestSudoRequested,
+      ...(nestedVirt === undefined ? {} : { nestedVirt }),
       ...(tunnel ? { tunnelPorts } : {}),
     };
     const created = retryPlacement(() =>
@@ -1249,6 +1271,7 @@ export const createSandbox = serviceProcedure(
             // named logins, from rows read inside this transaction.
             const placementInput = {
               ...input,
+              nestedVirt,
               egressMode: egress.mode,
               tunnel,
               credential:

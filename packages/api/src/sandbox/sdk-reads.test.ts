@@ -45,6 +45,7 @@ const sandbox = {
   egressRequest: null,
   egressModeReason: null,
   egressDeniedGrants: [],
+  nestedVirt: false,
   guestSudo: true,
   guestSudoRequested: true,
   guestSudoReason: null,

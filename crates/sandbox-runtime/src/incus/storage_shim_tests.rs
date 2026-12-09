@@ -63,6 +63,7 @@ fn reconnect(req: &CreateSandboxRequest) -> crate::ReconnectSandboxRequest {
         egress_policy_hash: req.egress_policy_hash.clone(),
         egress_admission: crate::egress::EgressAdmission::PERMITTED,
         guest_sudo: false,
+        nested_virt: false,
     }
 }
 fn no_mutation(log: &Path) {

@@ -73,6 +73,7 @@ import {
   pathLimitSql,
   requireLeaseWithinPolicy,
 } from "./lease-policy";
+import { resolveNestedVirt } from "./nested-virt";
 import { lockPoolGraph, MAX_ACTIVE_POOL_MEMBERSHIPS } from "./pool-locks";
 import { type PlacementViewer, viewerOf } from "./principal-kinds";
 import { hostDatabaseNow } from "./relay-fence";
@@ -105,6 +106,7 @@ export async function poolHostRecheck<T>(
         "sandbox.template_image_rejected",
         "sandbox.template_image_missing",
         "sandbox.template_image_unavailable",
+        "sandbox.unsupported_capability",
       ].includes(error.data?.code) ||
         (error.data?.code === "UNSUPPORTED_CAPABILITY" && error.data?.capability === "egress"))
     )
@@ -143,6 +145,8 @@ export const PLACEMENT_STAGES = [
   "compatible",
   // Template builds only (TRUE otherwise): a builder node for this owner (§4).
   "builder",
+  // Nesting capability and owner consent. Actual placement also needs `online`.
+  "nestedVirt",
   // Revisions with a start command only (TRUE otherwise): `templateStartup`.
   "startup",
   // Creates with declared tunnel ports only (TRUE otherwise): a verified
@@ -177,6 +181,7 @@ export const STATIC_STAGES: readonly PlacementStage[] = [
   "enabled",
   "compatible",
   "builder",
+  "nestedVirt",
   "startup",
   "tunnel",
   "credentialOwner",
@@ -205,6 +210,7 @@ export type PlacementQuery = {
   /** The launch carries start/ready commands (`revisionNeedsStartup`):
    * activates the `startup` stage. */
   startup?: boolean;
+  nestedVirt?: boolean;
   /** CLI logins (§8): what the attached logins need from a host (null: none). */
   credential?: CredentialPlacementContext | null;
   /** The requested egress mode: `open` ranks hosts that would grant it first. */
@@ -294,11 +300,28 @@ export function placementSql(q: PlacementQuery) {
       AND (${allHosts} OR h.id = ANY(${hostIds}::text[]) OR h."userId" <> ${owner.ownerId})
       AND (${q.selectedId ?? null}::text IS NULL OR h.id = ${q.selectedId ?? null})
       AND NOT (h.id = ANY(${excluded}::text[]))`;
+  // A new hello can keep an opted-in request waitable while this connection
+  // is admitting. The online stage still requires current admission and census.
+  const pendingNestedVirt = q.nestedVirt
+    ? PrismaValue.sql`(h.status = 'CONNECTED'
+        AND h."admissionEpoch" IS DISTINCT FROM h."connectionEpoch"
+        AND h."daemonRuntime" = 'INCUS_KVM' AND h."egressEnforcement" = true
+        AND (h."daemonFeatures"->'helloNestedVirt') = 'true'::jsonb
+        AND (h."userId" = ${owner.ownerId}
+          OR (h."daemonFeatures"->'helloNestedVirtForOthers') = 'true'::jsonb))`
+    : PrismaValue.sql`FALSE`;
   const stages: Record<PlacementStage, Prisma.Sql> = {
     enabled: PrismaValue.sql`m.enabled = true`,
-    compatible: PrismaValue.sql`(h."admissionRuntime" IN ('FAKE', 'INCUS_KVM')
-        AND h."egressEnforcement" = true AND (h."daemonFeatures"->'egressPolicy') = 'true'::jsonb)`,
+    compatible: PrismaValue.sql`((h."admissionRuntime" IN ('FAKE', 'INCUS_KVM')
+        AND h."egressEnforcement" = true AND (h."daemonFeatures"->'egressPolicy') = 'true'::jsonb)
+        OR ${pendingNestedVirt})`,
     builder: builder ? builder.admits : PrismaValue.sql`TRUE`,
+    nestedVirt: q.nestedVirt
+      ? PrismaValue.sql`COALESCE(((h."daemonFeatures"->'nestedVirt') = 'true'::jsonb
+          AND (h."userId" = ${owner.ownerId}
+            OR (h."daemonFeatures"->'nestedVirtForOthers') = 'true'::jsonb))
+          OR ${pendingNestedVirt}, false)`
+      : PrismaValue.sql`TRUE`,
     startup: q.startup
       ? PrismaValue.sql`COALESCE((h."daemonFeatures"->'templateStartup') = 'true'::jsonb, false)`
       : PrismaValue.sql`TRUE`,
@@ -402,6 +425,7 @@ export async function explainBuildPlacement(
     enabled: "disabled",
     compatible: "incompatible",
     builder: "not_builder",
+    nestedVirt: "incompatible",
     startup: "startup_unsupported",
     tunnel: "incompatible",
     credentialOwner: "credential",
@@ -669,6 +693,7 @@ type PlacementInput = {
   sandboxHostId?: string;
   poolId?: string;
   template: string;
+  nestedVirt?: boolean;
   /** CLI logins (§8): computed by the caller from rows read in this transaction. */
   credential?: CredentialPlacementContext | null;
 } & VmSizeOverrides & {
@@ -786,6 +811,7 @@ export async function resolvePlacement(
       inputSizeOverrides(input),
       undefined,
       input.credential ?? null,
+      input.nestedVirt,
     );
     // A direct target is always an own host: only `image.build` matters.
     // Owner placement and H are held, so the build inputs and the host's
@@ -982,6 +1008,7 @@ export async function resolvePlacement(
       inputSizeOverrides(input),
       { revision, size },
       input.credential ?? null,
+      query.nestedVirt,
     ),
   );
   return {
@@ -1021,6 +1048,7 @@ export async function poolPlacementQuery(
     lease: leaseRequestOf(input.timeoutMs ?? LEASE_DEFAULT_MS),
     plan: await imageFetchPlan(tx, owner.ownerId, revision),
     build: buildId ? await requireBuildPlacement(tx, owner.ownerId, buildId) : null,
+    nestedVirt: resolveNestedVirt(input.nestedVirt, revision.nestedVirt),
     startup: await revisionNeedsStartup(tx, owner.ownerId, revision.id, buildId),
     credential: input.credential ?? null,
     egressMode: input.egressMode,
@@ -1123,6 +1151,7 @@ async function placementCascade(
   if (!(await passes("enabled"))) throw poolUnavailable(false);
   if (!(await passes("compatible"))) throw poolNoCompatibleHost();
   if (!(await passes("builder"))) throw buildNoBuilder(await buildSkipped(tx, query));
+  if (!(await passes("nestedVirt"))) throw unsupportedCapability("nested_virt");
   // No visible host runs start/ready commands: static, like `compatible`.
   if (!(await passes("startup"))) throw poolNoCompatibleHost();
   // No visible host runs tunnels for this owner: typed, never a wait.

@@ -494,6 +494,7 @@ export function freezeInput(
         input: {
           template: `revision/${verify.revisionId}`,
           ...(build.poolId ? { poolId: build.poolId } : { sandboxHostId: build.requestedHostId }),
+          nestedVirt: false,
           cpuCount: build.cpuCount,
           memoryMiB: build.memoryMiB,
           diskGiB: build.defaultDiskGiB,

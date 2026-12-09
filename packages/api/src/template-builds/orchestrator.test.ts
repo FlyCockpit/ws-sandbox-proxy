@@ -128,6 +128,7 @@ describe("frozen service inputs (§3.3)", () => {
       timeoutMs: templateBuildLeaseMs(30, 60),
       lifecycle: { onTimeout: "kill" },
       guestSudo: false,
+      nestedVirt: false,
       waitForCapacityMs: 60_000,
       egress: { mode: "allowlist", domains: ["pypi.org"], cidrs: [] },
     });

@@ -417,6 +417,7 @@ async function selectRestoreTargetOrNull(
               hostOwnerId: ownerId,
               size,
               credential,
+              nestedVirt: sandbox.nestedVirt,
             }),
           seen,
         );
@@ -458,6 +459,7 @@ async function selectRestoreTargetOrNull(
       now,
       lease: leaseRequestOf(request.timeoutMs),
       plan: null,
+      nestedVirt: sandbox.nestedVirt,
       startup: await revisionNeedsStartup(tx, ownerId, revision.id, null),
       credential,
     },
@@ -499,6 +501,7 @@ async function selectRestoreTargetOrNull(
       hostOwnerId: selected.hostOwnerId,
       size,
       credential,
+      nestedVirt: sandbox.nestedVirt,
     });
     await requirePoolMemberAcquisition(
       tx,
@@ -752,6 +755,7 @@ async function bindRestore(
       idempotencyKey: operation.idempotencyKey,
       kind: OPERATION_DISPATCH_KIND.RECONNECT_SANDBOX,
       incusName: defaultIncusInstanceName(sandbox.id),
+      nestedVirt: sandbox.nestedVirt,
       egressPolicy: recorded.wire,
       egressPolicyHash: recorded.hash,
       ...(credentialSpec ? { credentialSpec } : {}),

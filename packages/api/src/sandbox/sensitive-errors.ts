@@ -8,6 +8,7 @@ import {
   isSdkErrorCode,
   keyLimitReachedDataSchema,
   leaseMaxTimeoutMsSchema,
+  nestedVirtRefusalReasonSchema,
   type OperationErrorCode,
   poolFullReasonSchema,
   SDK_ERRORS,
@@ -53,6 +54,7 @@ function safeCapability(value: unknown) {
     case "ingress":
     case "credentials":
     case "tunnel":
+    case "nested_virt":
       return value;
     default:
       return undefined;
@@ -74,15 +76,21 @@ export function rethrowSensitiveSandboxError(error: unknown): never {
         : "INTERNAL_SERVER_ERROR";
     const statusCode = isSdkErrorCode(error.code) ? error.code : "INTERNAL_SERVER_ERROR";
     const capability =
-      domain === "UNSUPPORTED_CAPABILITY" &&
+      (domain === "UNSUPPORTED_CAPABILITY" || domain === "sandbox.unsupported_capability") &&
       data &&
       typeof data === "object" &&
       "capability" in data
         ? safeCapability(data.capability)
         : undefined;
-    const egressReason =
-      domain === "UNSUPPORTED_CAPABILITY" && data && typeof data === "object" && "reason" in data
-        ? egressRefusalReasonSchema.or(tunnelRefusalReasonSchema).safeParse(data.reason)
+    const capabilityReasonSchema =
+      domain === "sandbox.unsupported_capability"
+        ? nestedVirtRefusalReasonSchema
+        : domain === "UNSUPPORTED_CAPABILITY"
+          ? egressRefusalReasonSchema.or(tunnelRefusalReasonSchema)
+          : null;
+    const capabilityReason =
+      capabilityReasonSchema && data && typeof data === "object" && "reason" in data
+        ? capabilityReasonSchema.safeParse(data.reason)
         : null;
     const reason =
       (code === "sandbox.host_capacity" || code === "sandbox.pool_full") &&
@@ -172,7 +180,7 @@ export function rethrowSensitiveSandboxError(error: unknown): never {
               code: domain,
               ...(capability ? { capability } : {}),
               ...(reason?.success ? { reason: reason.data } : {}),
-              ...(egressReason?.success ? { reason: egressReason.data } : {}),
+              ...(capabilityReason?.success ? { reason: capabilityReason.data } : {}),
               ...(resource ? { resource } : {}),
               ...(maxTimeoutMs?.success ? { maxTimeoutMs: maxTimeoutMs.data } : {}),
               ...(skipped?.success ? { skipped: skipped.data } : {}),

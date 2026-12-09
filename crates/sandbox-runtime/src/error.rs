@@ -12,9 +12,8 @@ pub struct RuntimeError {
     /// Typed egress refusal reason (docs/guide/network.md#refusal-reasons): the
     /// daemon maps it onto the wire `details.reason`, never message text.
     egress_refusal: Option<EgressRefusal>,
-    /// Which readiness check failed: a constant label the daemon maps onto
-    /// the wire `details.reason` of a `guest_unavailable`, never guest text.
-    readiness_reason: Option<sandbox_protocol::ReadinessFailureReason>,
+    /// A typed launch diagnostic, paired with its wire error code.
+    launch_reason: Option<sandbox_protocol::ProtocolErrorReason>,
     /// A constant diagnostic label (never guest or host text), safe to log.
     diagnostic: Option<&'static str>,
     /// Host facts of a `vm_not_running` readiness failure, safe to log.
@@ -91,7 +90,7 @@ impl RuntimeError {
             failure: None,
             storage_reason: None,
             egress_refusal: None,
-            readiness_reason: None,
+            launch_reason: None,
             diagnostic: None,
             not_running: None,
         }
@@ -118,25 +117,28 @@ impl RuntimeError {
     pub fn egress_refusal(&self) -> Option<EgressRefusal> {
         self.egress_refusal
     }
-    /// The typed wire `reason` for this error, if it is an egress refusal
-    /// that travels as one and its code is the one the reason pairs with.
+    /// The typed wire reason, if it pairs with this error code.
     pub fn wire_reason(&self) -> Option<sandbox_protocol::ProtocolErrorReason> {
         self.egress_refusal
             .and_then(EgressRefusal::wire_reason)
             .map(sandbox_protocol::ProtocolErrorReason::from)
-            .or(self
-                .readiness_reason
-                .map(sandbox_protocol::ProtocolErrorReason::from))
+            .or(self.launch_reason)
             .filter(|reason| reason.fits(self.code))
     }
     pub fn readiness_reason(&self) -> Option<sandbox_protocol::ReadinessFailureReason> {
-        self.readiness_reason
+        self.launch_reason
+            .and_then(sandbox_protocol::ProtocolErrorReason::readiness)
     }
     pub(crate) fn with_readiness_reason(
         mut self,
         reason: sandbox_protocol::ReadinessFailureReason,
     ) -> Self {
-        self.readiness_reason = Some(reason);
+        self.launch_reason = Some(reason.into());
+        self
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_nested_virt_refusal(mut self) -> Self {
+        self.launch_reason = Some(sandbox_protocol::NestedVirtRefusalReason::NestedVirt.into());
         self
     }
     pub(crate) fn with_egress_refusal(mut self, reason: EgressRefusal) -> Self {

@@ -31,6 +31,18 @@ describe("sandbox state transitions", () => {
     expect(canTransitionSandboxState("READY", "REQUESTED")).toBe(false);
   });
 
+  it("leaves a running sandbox READY when reconnect refuses nested virtualization", () => {
+    expect(
+      sandboxStateForLifecycleResult(
+        "RECONNECT_SANDBOX",
+        "FAILED",
+        undefined,
+        "READY",
+        "sandbox.unsupported_capability",
+      ),
+    ).toBeUndefined();
+  });
+
   it("allows create success and rejects resurrection of stopped/deleted guests", () => {
     expect(canTransitionSandboxState("REQUESTED", "READY")).toBe(true);
     expect(canTransitionSandboxState("STOPPED", "READY")).toBe(true);

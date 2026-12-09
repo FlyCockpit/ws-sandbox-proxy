@@ -129,6 +129,7 @@ const DEFINITE: ReadonlySet<SandboxProblem> = new Set([
   "templateNotOnHost",
   "tunnelUnavailable",
   "hostNoEgress",
+  "nestedVirtUnavailable",
   "egressGuardUnavailable",
   "openEgressNotPermitted",
   "labels",

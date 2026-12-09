@@ -319,63 +319,74 @@ export const channelsCapabilitySchema = z.strictObject({
     .min(1)
     .refine((kinds) => new Set(kinds).size === kinds.length, "duplicate channel kind"),
 });
-export const daemonCapabilitiesV11Schema = z.strictObject({
-  protocolVersion: z.literal("1.0"),
-  binaryFrames: z.literal(true),
-  cancellation: z.literal(true),
-  operationWal: z.literal(true),
-  hostInventory: z.literal(true),
-  maxBinaryChunkBytes: z.literal(1048576),
-  streamWindowChunks: z.literal(4),
-  runtimeKind: z.enum(["fake", "incus_kvm", "unsupported"]),
-  egressPolicy: z.boolean(),
-  terminal: z.boolean(),
-  hostTerminal: z.boolean(),
-  requireHostTerminalTotp: z.boolean(),
-  policyRevision: safeScalar,
-  hostManagedSandboxCeiling: z.literal(limits.hostManagedSandboxCeiling),
-  /** Required host lease ceiling; null means unlimited. */
-  maxLeaseMs: hostLeaseCeilingSchema,
-  /** Image cache features; omitted by daemons with the cache disabled. */
-  image: imageCapabilitiesV11Schema.optional(),
-  /** B12 blocked-name hints (`egress.refused`); absent means false. */
-  egressRefusedHints: z.boolean().optional(),
-  /** Optional runtime support for template start and ready commands. */
-  templateStartup: z.boolean().optional(),
-  /** CLI-login credential features; omitted by daemons without them. */
-  credentials: credentialCapabilitiesV11Schema.optional(),
-  /** Required open-egress and guard capability evidence. */
-  egress: egressCapabilitiesV11Schema,
-  /** Required command-output chunk ceiling offered to the server. */
-  maxOutputChunkBytes: outputChunkBytesSchema,
-  /** WP7 graceful quiesce (`host.quiesce`, `hello.quiescing`); absent = false. */
-  quiesce: z.boolean().optional(),
-  /** Required support for per-entry inventory census results. */
-  censusEntryResults: z.literal(true),
-  /** Required support for receipts still being resolved after reconnect. */
-  pendingReceipts: z.literal(true),
-  /** Required support for per-entry connected expiry results. */
-  expiryStatusResults: z.literal(true),
-  /** Optional in-flight connected expiry observation status frames. */
-  expiryObservationStatus: z.literal(true).optional(),
-  /** Required observation ordering for connected expiry results. */
-  observationFence: z.literal(true),
-  /** Required support for retiring unknown commands on host proof. */
-  commandRetire: z.literal(true),
-  /** Whether guests may elevate privileges; unavailable on unsupported runtimes. */
-  guestSudo: z.literal(true).optional(),
-  /** Optional stopped-disk offload support; requires image fetching. */
-  diskOffload: z.literal(true).optional(),
-  /** WP8 terminal reattach grace; omitted by daemons that never detach a PTY. */
-  terminalResume: terminalResumeCapabilitySchema.optional(),
-  /** Preview tunnels: a hash-verified client is installed on this node. */
-  tunnel: tunnelCapabilityV11Schema.optional(),
-  /** The daemon accepts a launch dispatch's `tunnelPorts` (its runtime
-   * compiles them into the recorded plan), with or without a client. */
-  tunnelPorts: z.literal(true).optional(),
-  /** Interactive channels (`channel.*`); omitted by daemons that open none. */
-  channels: channelsCapabilitySchema.optional(),
-});
+export const daemonCapabilitiesV11Schema = z
+  .strictObject({
+    protocolVersion: z.literal("1.0"),
+    binaryFrames: z.literal(true),
+    cancellation: z.literal(true),
+    operationWal: z.literal(true),
+    hostInventory: z.literal(true),
+    maxBinaryChunkBytes: z.literal(1048576),
+    streamWindowChunks: z.literal(4),
+    runtimeKind: z.enum(["fake", "incus_kvm", "unsupported"]),
+    egressPolicy: z.boolean(),
+    terminal: z.boolean(),
+    hostTerminal: z.boolean(),
+    requireHostTerminalTotp: z.boolean(),
+    policyRevision: safeScalar,
+    hostManagedSandboxCeiling: z.literal(limits.hostManagedSandboxCeiling),
+    /** Required host lease ceiling; null means unlimited. */
+    maxLeaseMs: hostLeaseCeilingSchema,
+    /** Image cache features; omitted by daemons with the cache disabled. */
+    image: imageCapabilitiesV11Schema.optional(),
+    /** B12 blocked-name hints (`egress.refused`); absent means false. */
+    egressRefusedHints: z.boolean().optional(),
+    /** Optional runtime support for template start and ready commands. */
+    templateStartup: z.boolean().optional(),
+    /** CLI-login credential features; omitted by daemons without them. */
+    credentials: credentialCapabilitiesV11Schema.optional(),
+    /** Required open-egress and guard capability evidence. */
+    egress: egressCapabilitiesV11Schema,
+    /** Required command-output chunk ceiling offered to the server. */
+    maxOutputChunkBytes: outputChunkBytesSchema,
+    /** WP7 graceful quiesce (`host.quiesce`, `hello.quiescing`); absent = false. */
+    quiesce: z.boolean().optional(),
+    /** Required support for per-entry inventory census results. */
+    censusEntryResults: z.literal(true),
+    /** Required support for receipts still being resolved after reconnect. */
+    pendingReceipts: z.literal(true),
+    /** Required support for per-entry connected expiry results. */
+    expiryStatusResults: z.literal(true),
+    /** Optional in-flight connected expiry observation status frames. */
+    expiryObservationStatus: z.literal(true).optional(),
+    /** Required observation ordering for connected expiry results. */
+    observationFence: z.literal(true),
+    /** Required support for retiring unknown commands on host proof. */
+    commandRetire: z.literal(true),
+    /** Whether guests may elevate privileges; unavailable on unsupported runtimes. */
+    guestSudo: z.literal(true).optional(),
+    /** Node-local opt-in with a successful kernel and Incus preflight. */
+    nestedVirt: z.boolean().optional(),
+    nestedVirtForOthers: z.boolean().optional(),
+    nestedVirtReason: z.enum(["node_policy", "runtime_unsupported", "kernel_disabled"]).optional(),
+    /** Optional stopped-disk offload support; requires image fetching. */
+    diskOffload: z.literal(true).optional(),
+    /** WP8 terminal reattach grace; omitted by daemons that never detach a PTY. */
+    terminalResume: terminalResumeCapabilitySchema.optional(),
+    /** Preview tunnels: a hash-verified client is installed on this node. */
+    tunnel: tunnelCapabilityV11Schema.optional(),
+    /** The daemon accepts a launch dispatch's `tunnelPorts` (its runtime
+     * compiles them into the recorded plan), with or without a client. */
+    tunnelPorts: z.literal(true).optional(),
+    /** Interactive channels (`channel.*`); omitted by daemons that open none. */
+    channels: channelsCapabilitySchema.optional(),
+  })
+  .refine(
+    (caps) =>
+      (!caps.nestedVirtForOthers || caps.nestedVirt === true) &&
+      (!caps.nestedVirt || caps.nestedVirtReason === undefined),
+    "Invalid nested virtualization capabilities",
+  );
 export const hostHelloV11Schema = z
   .strictObject({
     type: z.literal("hello"),

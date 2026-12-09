@@ -1396,7 +1396,7 @@ export const JSON_ROUTES = {
       createSandboxBodySchema,
       null,
     ),
-    errors: ["sandbox.name_taken", "sandbox.name_invalid"],
+    errors: ["sandbox.name_taken", "sandbox.name_invalid", "sandbox.unsupported_capability"],
   },
   updateSandbox: {
     method: "put",
@@ -1540,12 +1540,15 @@ export const JSON_ROUTES = {
     ["sandboxes:manage"],
     stopBodySchema,
   ),
-  reconnectSandbox: mutation(
-    "/v1/sandboxes/{id}/reconnect",
-    "sandboxes.manage",
-    ["sandboxes:manage"],
-    reconnectBodySchema,
-  ),
+  reconnectSandbox: {
+    ...mutation(
+      "/v1/sandboxes/{id}/reconnect",
+      "sandboxes.manage",
+      ["sandboxes:manage"],
+      reconnectBodySchema,
+    ),
+    errors: ["sandbox.unsupported_capability"],
+  },
   renewSandboxLease: mutation(
     "/v1/sandboxes/{id}/lease",
     "sandboxes.manage",

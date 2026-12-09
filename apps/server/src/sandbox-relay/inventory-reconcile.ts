@@ -2278,11 +2278,12 @@ export async function recordHostAdmission(
       typeof helloFeatures === "object" &&
       !Array.isArray(helloFeatures) &&
       helloFeatures.helloTemplateStartup === true;
-    const guestSudo =
-      helloFeatures != null &&
-      typeof helloFeatures === "object" &&
-      !Array.isArray(helloFeatures) &&
-      helloFeatures.helloGuestSudo === true;
+    const hello =
+      helloFeatures != null && typeof helloFeatures === "object" && !Array.isArray(helloFeatures)
+        ? helloFeatures
+        : {};
+    const guestSudo = hello.helloGuestSudo === true;
+    const nestedVirt = message.runtimeKind === "incus_kvm" && hello.helloNestedVirt === true;
     const written = await tx.sandboxHost.updateMany({
       where: {
         id: sender.hostId,
@@ -2309,6 +2310,12 @@ export async function recordHostAdmission(
           ...(templateStartup ? { templateStartup: true } : {}),
           // guestSudo (grant and host-proof retirement), admitted for this epoch.
           ...(guestSudo ? { guestSudo: true } : {}),
+          ...(nestedVirt
+            ? { nestedVirt: true, nestedVirtForOthers: hello.helloNestedVirtForOthers === true }
+            : {}),
+          ...(!nestedVirt && typeof hello.helloNestedVirtReason === "string"
+            ? { nestedVirtReason: hello.helloNestedVirtReason }
+            : {}),
           ...(helloCredentials ? { credentials: helloCredentials } : {}),
         },
         ...(helloImage && message.image

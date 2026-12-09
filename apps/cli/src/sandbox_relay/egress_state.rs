@@ -233,6 +233,12 @@ impl NodeEgress {
         own || self.allow_guest_sudo_for_others.load(Ordering::Acquire)
     }
 
+    /// A launch needs a known host owner from the relay handshake.
+    pub fn foreign_sandbox_owner(&self, sandbox_owner_id: &str) -> Option<bool> {
+        let host = lock(&self.host_owner_id);
+        (!host.is_empty() && !sandbox_owner_id.is_empty()).then(|| *host != sandbox_owner_id)
+    }
+
     pub fn allow_open_for_others(&self) -> bool {
         self.allow_open_for_others.load(Ordering::Acquire)
     }

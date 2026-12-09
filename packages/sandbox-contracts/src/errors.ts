@@ -138,6 +138,7 @@ export const SDK_ERRORS = {
   "sandbox.operation_not_found": [404, "Operation not found."],
   "sandbox.invalid_transition": [409, "Sandbox transition is invalid."],
   UNSUPPORTED_CAPABILITY: [400, "Capability is unsupported."],
+  "sandbox.unsupported_capability": [400, "No eligible host allows nested virtualization."],
   "sandbox.tunnel_not_found": [404, "This sandbox has no tunnel."],
   "sandbox.tunnel_link_not_found": [404, "This sandbox has no such tunnel link."],
   "sandbox.tunnel_port_undeclared": [400, "The port is not declared for tunnels on this sandbox."],
@@ -340,6 +341,8 @@ export const EGRESS_REFUSAL_REASONS = [
 export const egressRefusalReasonSchema = z.enum(EGRESS_REFUSAL_REASONS);
 export type EgressRefusalReason = z.infer<typeof egressRefusalReasonSchema>;
 
+export const nestedVirtRefusalReasonSchema = z.literal("nested_virt");
+
 /**
  * Which guest readiness check failed: the relay `details.reason` of a
  * `guest_unavailable` create or cold reconnect. Constant labels chosen by the
@@ -487,6 +490,7 @@ const nonCapacityCodes = SDK_ERROR_CODES.filter(
     code !== "capacity_wait_exceeds_policy" &&
     code !== "sandbox.template_image_unavailable" &&
     code !== "UNSUPPORTED_CAPABILITY" &&
+    code !== "sandbox.unsupported_capability" &&
     code !== "credential.value_invalid" &&
     !isTemplateBuildErrorExtrasCode(code),
 );
@@ -617,10 +621,15 @@ export const sdkErrorEnvelopeSchema = z.strictObject({
     z.strictObject({
       code: z.literal("UNSUPPORTED_CAPABILITY"),
       ...errorFields,
-      /** Present only for an egress, tunnel or connect refusal. */
+      /** Present for an egress, tunnel, or connect refusal. */
       reason: z
         .union([egressRefusalReasonSchema, tunnelRefusalReasonSchema, connectRefusalReasonSchema])
         .optional(),
+    }),
+    z.strictObject({
+      code: z.literal("sandbox.unsupported_capability"),
+      ...errorFields,
+      reason: nestedVirtRefusalReasonSchema.optional(),
     }),
     z.strictObject({
       code: z.literal("credential.value_invalid"),

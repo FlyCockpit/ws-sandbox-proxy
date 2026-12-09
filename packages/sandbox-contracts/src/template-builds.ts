@@ -282,6 +282,8 @@ export const templateBuildCreateFieldsSchema = z
     ...vmSizeOverridesSchema.shape,
     /** The revision's `defaultDiskGiB` (default: the base's default, at least the build disk). */
     defaultDiskGiB: vmDiskGiBSchema.optional(),
+    /** Published revision default, never enabled on the build VM. */
+    nestedVirt: z.boolean().optional(),
     /** Step time budget; capture time is not counted. Default min(30, maxMinutes). */
     timeoutMinutes: z.number().int().min(1).max(1440).optional(),
     waitForCapacityMs: capacityWaitRequestSchema.optional(),

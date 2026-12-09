@@ -88,6 +88,11 @@ or size has the same `recipeDigest` and a different `buildDigest`.
 
 ## Recipe format
 
+Set `nestedVirt: true` on a JSON recipe, pass it at the top level of a build
+request, or use `wssp template builds start --nested-virt` to make nested KVM
+the default for workloads from the new revision. The build and capture VMs
+keep nesting off. Workload hosts must [opt in](hosts.md#nested-virtualization).
+
 The canonical recipe is JSON:
 
 ```json

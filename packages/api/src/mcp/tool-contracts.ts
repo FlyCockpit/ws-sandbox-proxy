@@ -208,6 +208,8 @@ export const MCP_TOOLS = [
         'CLI logins to install in the guest (at most 8), e.g. [{"credentialId": "..."}].',
       guestSudo:
         "Give the guest user passwordless `sudo` (root) inside the VM. Omitted: on. Cannot be changed later.",
+      nestedVirt:
+        "Expose nested virtualization to this workload. Omitted: the template revision's default (off unless opted in). False overrides that default. Requires a consenting capable host; cannot be changed later.",
     },
   ),
   tool(
@@ -761,6 +763,8 @@ export const MCP_TOOLS = [
         "With hostId: an Incus image alias on that host, e.g. `ubuntu-dev` or `local:ubuntu-dev` (see `incus image alias list`). Not a fingerprint or digest. With poolId and memberId: the image's exact fingerprint as `sha256:` followed by 64 lowercase hex digits.",
       cpuCount: "Default virtual CPUs for sandboxes from this template.",
       memoryMiB: "Default memory in MiB for sandboxes from this template.",
+      nestedVirt:
+        "Default nested virtualization for workloads from this revision. Omitted: false. Images cannot enable it; placement also requires host consent and capability.",
       slug: "Template slug: lowercase letters, digits and inner hyphens; unique among your templates.",
       label: "Display name.",
       defaultDiskGiB: "Root disk size a sandbox gets when it does not ask for one.",

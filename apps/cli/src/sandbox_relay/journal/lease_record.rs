@@ -97,6 +97,10 @@ pub struct LeaseRecord {
     /// before this field keep their checksum.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guest_sudo: bool,
+    /// Immutable workload opt-in, retained through stop, renew and restore.
+    /// Omitted while false to preserve existing journal checksums.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nested_virt: bool,
     /// The guest may reach root (`guestSudo` or a root-tainted revision).
     /// May rise on a create or reconnect, never falls. UNKNOWN `command.run`
     /// receipts of such a sandbox retire on host proof only. Omitted while

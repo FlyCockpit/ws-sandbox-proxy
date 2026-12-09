@@ -23,6 +23,7 @@ use crate::error::RuntimeError;
 use crate::r#trait::validate_managed_instance_name;
 
 mod images;
+mod virtualization;
 
 /// Audited x86 fallback for Incus releases before 7.3.
 pub(super) const NESTING_OFF_QEMU: &str = "-cpu host,-svm,-vmx";
@@ -504,6 +505,9 @@ pub(super) struct ReadinessSpec {
     /// pre-feature spec reads `{sudo: false}`.
     #[serde(default)]
     pub privilege: SpecPrivilege,
+    /// Immutable workload requirement, false for pre-feature generations.
+    #[serde(default)]
+    pub nested_virt: bool,
     /// The disk a fresh create grew its root to (none for a restore or
     /// without a bound root disk), so allocation recovery of that create
     /// re-runs the root growth check. A pre-feature spec reads none.
@@ -543,6 +547,9 @@ pub struct IncusClient {
     pub(crate) force_legacy_dns_recovery: bool,
     /// Operation-scoped expected binding, supplied by storage-aware callers.
     pub(crate) expected_root: Option<crate::RootDisk>,
+    /// Requirement supplied by the daemon for this operation, never an image.
+    pub(super) expected_nested_virt: Option<bool>,
+    pub(super) nested_virt_consent: Option<crate::NestedVirtConsent>,
     /// Time source for persisted DNS answer/lease lifetimes. Host command
     /// cancellation and IO budgets continue to use the real monotonic clock.
     pub(crate) dns_clock: std::sync::Arc<dyn super::dns::DnsClock>,
@@ -1100,6 +1107,8 @@ impl IncusClient {
             #[cfg(test)]
             force_legacy_dns_recovery: false,
             expected_root: None,
+            expected_nested_virt: None,
+            nested_virt_consent: None,
             dns_clock: std::sync::Arc::new(super::dns::RealDnsClock),
             #[cfg(not(test))]
             guard_probe: std::sync::Arc::new(crate::guard::probe::UnavailableGuardProbe),
@@ -2001,17 +2010,7 @@ impl IncusClient {
     /// final -cpu option selects the model. This exact compatibility value
     /// applies only to older x86 releases.
     pub(super) fn nesting_off_config(&self) -> Option<(&'static str, &'static str)> {
-        let native = self.cached_server_version().is_some_and(|version| {
-            let mut parts = version.split(['.', '-', '+']);
-            match (
-                parts.next().and_then(|v| v.parse::<u64>().ok()),
-                parts.next().and_then(|v| v.parse::<u64>().ok()),
-            ) {
-                (Some(7), Some(minor)) => minor >= 3,
-                (Some(major), _) => major > 7,
-                _ => false,
-            }
-        });
+        let native = crate::nested_virt::native_vm_nesting(self.cached_server_version().as_deref());
         if native {
             Some(("security.nesting", "false"))
         } else {
@@ -2028,6 +2027,7 @@ impl IncusClient {
             .lease
             .validate_now()
             .map_err(|message| RuntimeError::new(SandboxErrorCode::StateConflict, message))?;
+        self.check_nested_create(request)?;
         crate::resources::validate_vm_size(request.vm_size)?;
         let cpu = request.vm_size.cpu_count.to_string();
         let memory = format!("{}MiB", request.vm_size.memory_mi_b);
@@ -2047,6 +2047,7 @@ impl IncusClient {
                     architecture: request.architecture.clone().unwrap_or_default(),
                     mode: request.readiness,
                     privilege,
+                    nested_virt: request.nested_virt,
                     root_disk_bytes,
                 })
                 .map_err(|_| {
@@ -2066,7 +2067,7 @@ impl IncusClient {
                     (METADATA_READINESS, &spec),
                     ("user.flycockpit.lease", &lease),
                 ];
-                config.extend(self.nesting_off_config());
+                config.extend(self.nesting_config(request.nested_virt)?);
                 // A restore tags its base image and pins the
                 // stored copy's cloud-init instance id (no first boot rerun).
                 if let Some(restore) = &request.restore {
@@ -2261,14 +2262,18 @@ impl IncusClient {
         )
     }
 
-    /// Direct start always supplies an immutable original-root binding.
+    /// Direct start supplies an immutable original-root binding and keeps
+    /// nesting off. An opted-in boot requires the scoped workload request.
     pub fn start(
         &self,
         bound: &BoundInstance,
         vm_size: sandbox_protocol::VmSize,
         root: &crate::RootDisk,
     ) -> EffectOutcome<()> {
-        self.with_root_disk(root)?.start_bound(bound, vm_size)
+        let client = self
+            .with_root_disk(root)?
+            .with_nested_virt_requirement(false);
+        client.start_bound(bound, vm_size)
     }
     pub(super) fn start_bound(
         &self,
@@ -2285,13 +2290,17 @@ impl IncusClient {
                 crate::guard::probe::refuse_shared_incus_server(self.guard_probe.as_ref())?;
                 pre::bound(&before, self, bound)?;
                 pre::name(&before, name)?;
+                let nested = self.persisted_nested_virt(bound)?;
+                if nested {
+                    self.nesting_config(true)?;
+                }
                 // C37 R1: the launch-config audit runs at THIS boundary on
                 // every start — an instance whose effective config carries
                 // template/profile-injected keys is refused whether the
                 // start comes from a fresh create, an existing-instance
                 // retry, a reconnect resume, or a direct call.
                 if !pre::launch_config(&before, self, name, vm_size)?
-                    && let Some((key, value)) = self.nesting_off_config()
+                    && let Some((key, value)) = self.nesting_config(nested)?
                 {
                     if !bound.is_stopped() {
                         // Nothing has been issued yet: the start is refused
@@ -2322,6 +2331,9 @@ impl IncusClient {
                 // And again after all configuration I/O, right before the
                 // start: a conflict published while it ran refuses it.
                 crate::guard::probe::refuse_shared_incus_server(self.guard_probe.as_ref())?;
+                if nested {
+                    self.check_nested_boot()?;
+                }
                 before.issue(|| self.run_effect(&["start", name], false))
             },
             |issued| effect_completion::running(self, bound, Some(&issued)),

@@ -3629,6 +3629,7 @@ fn kvm_reconnect_may_start_stopped_vm() {
             egress_policy_hash: None,
             egress_admission: crate::egress::EgressAdmission::PERMITTED,
             guest_sudo: false,
+            nested_virt: false,
         })
         .expect("reconnect starts");
     assert!(log_invoked_start(&log));
@@ -3844,6 +3845,7 @@ fn query_uses_project_param_not_flag_for_default_and_custom() {
                 egress_policy_hash: None,
                 egress_admission: crate::egress::EgressAdmission::PERMITTED,
                 guest_sudo: false,
+                nested_virt: false,
             })
             .expect("reconnect");
         assert_query_contract(&log, project);
@@ -6109,6 +6111,7 @@ fn lifecycle_readiness_and_existing_create_failures_are_unknown_after_issue() {
                         egress_policy_hash: None,
                         egress_admission: crate::egress::EgressAdmission::PERMITTED,
                         guest_sudo: false,
+                        nested_virt: false,
                     })
                     .unwrap_err()
             } else {
@@ -6426,6 +6429,7 @@ fn c14_readiness_failure_never_completes_create_or_reconnect() {
                 egress_policy_hash: None,
                 egress_admission: crate::egress::EgressAdmission::PERMITTED,
                 guest_sudo: false,
+                nested_virt: false,
             })
             .unwrap_err();
         assert_eq!(error.code, SandboxErrorCode::GuestUnavailable, "{mode}");
@@ -6566,6 +6570,7 @@ fn readiness_fence_refusal_between_ready_and_commit_never_becomes_guest_unavaila
                         egress_policy_hash: None,
                         egress_admission: crate::egress::EgressAdmission::PERMITTED,
                         guest_sudo: false,
+                        nested_virt: false,
                     })
                     .map(|_| ())
             }
@@ -6864,7 +6869,7 @@ fn c14_crash_reconciliation_requires_persisted_readiness_and_live_guest_evidence
             "hwaddr": mac, "ipv4.address": guest_ip,
             "security.port_isolation": "true",
         });
-        let metadata = serde_json::json!({
+        let mut metadata = serde_json::json!({
             "name": "wssp-sbx-sbx-1", "status": "Running", "status_code": 103,
             "type": "virtual-machine", "architecture": "x86_64", "config": {
                 "user.flycockpit.sandbox_id": "sbx-1",
@@ -6872,7 +6877,7 @@ fn c14_crash_reconciliation_requires_persisted_readiness_and_live_guest_evidence
                 "user.flycockpit.template_digest": request.template_digest,
                 "volatile.base_image": &request.template_digest[7..],
                 "user.flycockpit.readiness": serde_json::to_string(&super::client::ReadinessSpec {
-                    guest: request.guest.clone(), architecture: "x86_64".into(), mode: Default::default(), privilege: Default::default(), root_disk_bytes: None,
+                    guest: request.guest.clone(), architecture: "x86_64".into(), mode: Default::default(), privilege: Default::default(), nested_virt: false, root_disk_bytes: None,
                 }).unwrap()
             },
             "devices": { "eth0": pinned_nic },
@@ -6881,6 +6886,9 @@ fn c14_crash_reconciliation_requires_persisted_readiness_and_live_guest_evidence
                 "eth0": pinned_nic,
             }
         });
+        if let Some((key, value)) = runtime.client().nesting_off_config() {
+            metadata["config"][key] = value.into();
+        }
         // Binding tags normally come from launch; seed them for failure fixtures.
         let config = log.parent().unwrap().join("config");
         fs::create_dir_all(&config).unwrap();
@@ -7041,6 +7049,7 @@ fn c14_foreign_tags_and_base_image_never_authorize_existing_vm() {
                 egress_policy_hash: None,
                 egress_admission: crate::egress::EgressAdmission::PERMITTED,
                 guest_sudo: false,
+                nested_virt: false,
             };
             assert_eq!(
                 runtime.reconnect_bound(&reconnect).unwrap_err().code,
@@ -7274,6 +7283,7 @@ fn c32_boot_paths_disable_autostart_and_revoke_between_init_and_start() {
         egress_policy_hash: None,
         egress_admission: crate::egress::EgressAdmission::PERMITTED,
         guest_sudo: false,
+        nested_virt: false,
     });
     assert!(result.is_err());
     assert!(!log_invoked_start(&log));

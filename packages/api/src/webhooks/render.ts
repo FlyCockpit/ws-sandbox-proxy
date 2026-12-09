@@ -77,6 +77,7 @@ export const webhookSandboxRenderSelect = {
   egressRequest: true,
   egressModeReason: true,
   egressDeniedGrants: true,
+  nestedVirt: true,
   guestSudo: true,
   guestSudoRequested: true,
   guestSudoReason: true,

@@ -224,6 +224,7 @@ export async function enqueueCapacityWait(
       memoryMiB: plan.size.memoryMiB,
       diskGiB: plan.size.diskGiB,
       originalSelector: intent.originalSelector,
+      nestedVirt: intent.nestedVirt ?? plan.revision.nestedVirt,
       originPoolId: plan.poolId,
       state: "WAITING_FOR_CAPACITY",
       // The accepted expiry action (lifecycle.onTimeout) is known at entry;
@@ -273,6 +274,7 @@ export async function enqueueCapacityWait(
   });
   const stored: StoredIntent = {
     ...intent,
+    nestedVirt: intent.nestedVirt ?? plan.revision.nestedVirt,
     ...(ids.expectedDisconnectGraceSeconds !== undefined
       ? { expectedDisconnectGraceSeconds: ids.expectedDisconnectGraceSeconds }
       : {}),
@@ -317,7 +319,9 @@ const headSelect = {
   deadlineAt: true,
   bypassCount: true,
   // Immutable: a build create's placement query is rebuilt from it (§4).
-  Sandbox: { select: { buildId: true, verifyBuildId: true, tunnelEnabled: true } },
+  Sandbox: {
+    select: { buildId: true, verifyBuildId: true, tunnelEnabled: true, nestedVirt: true },
+  },
   sandboxId: true,
 } satisfies Prisma.SandboxCapacityWaitSelect;
 type Head = Prisma.SandboxCapacityWaitGetPayload<{ select: typeof headSelect }>;
@@ -440,6 +444,7 @@ async function headEligibleHosts(
     // Fetchable hosts count, exactly as for a fresh create (image distribution).
     plan: await imageFetchPlan(tx, head.userId, revision),
     build,
+    nestedVirt: head.Sandbox.nestedVirt,
     startup: await revisionNeedsStartup(tx, head.userId, revision.id, buildId),
     credential: await sandboxCredentialPlacementContext(tx, head.sandboxId),
     // Preview tunnels: a head with declared ports can use tunnel hosts only.
@@ -731,7 +736,9 @@ function parseIntent(value: Prisma.JsonValue | null): StoredIntent {
     throw new QueueEnd("placement_infeasible");
   const intent = value as unknown as StoredIntent;
   if (typeof intent.guestSudo !== "boolean") throw new QueueEnd("placement_infeasible");
-  return intent;
+  if (intent.nestedVirt !== undefined && typeof intent.nestedVirt !== "boolean")
+    throw new QueueEnd("placement_infeasible");
+  return { ...intent, nestedVirt: intent.nestedVirt ?? false };
 }
 
 type PlaceOutcome = "placed" | "waiting" | "ended" | "gone";
@@ -839,6 +846,7 @@ async function placeLocked(
       expectedDisconnectGraceSeconds: intent.expectedDisconnectGraceSeconds,
       // CLI logins (§8): rebuilt from the attachment rows and current opt-ins.
       credential: await sandboxCredentialPlacementContext(tx, wait.sandboxId),
+      nestedVirt: intent.nestedVirt ?? false,
       egressMode: intent.egress.request.mode,
       tunnel: intent.tunnelPorts !== undefined,
     },

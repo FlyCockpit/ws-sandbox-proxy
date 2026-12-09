@@ -66,13 +66,14 @@ it("orders the build and startup stages right after compatible, in the static se
     "enabled",
     "compatible",
     "builder",
+    "nestedVirt",
     "startup",
     "tunnel",
     "credentialOwner",
     "templateKnown",
   ];
-  expect(PLACEMENT_STAGES.slice(0, 7)).toEqual(head);
-  expect(STATIC_STAGES.slice(0, 7)).toEqual(head);
+  expect(PLACEMENT_STAGES.slice(0, 8)).toEqual(head);
+  expect(STATIC_STAGES.slice(0, 8)).toEqual(head);
 });
 
 it("the tunnel stage is inert unless the create declares tunnel ports", async () => {

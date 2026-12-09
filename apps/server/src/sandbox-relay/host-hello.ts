@@ -72,6 +72,15 @@ export async function commitHostHello(input: {
             : {}),
           // guestSudo rides along the same way; admitted as `guestSudo`.
           ...(message.daemon.capabilities.guestSudo === true ? { helloGuestSudo: true } : {}),
+          ...(message.daemon.capabilities.nestedVirt === true
+            ? {
+                helloNestedVirt: true,
+                helloNestedVirtForOthers: message.daemon.capabilities.nestedVirtForOthers === true,
+              }
+            : {}),
+          ...(message.daemon.capabilities.nestedVirtReason
+            ? { helloNestedVirtReason: message.daemon.capabilities.nestedVirtReason }
+            : {}),
           // CLI logins: folded into `credentials` at admission (placement §8).
           ...(message.daemon.capabilities.credentials
             ? { helloCredentials: message.daemon.capabilities.credentials }

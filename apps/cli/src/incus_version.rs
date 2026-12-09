@@ -1,6 +1,7 @@
 //! Operator copy for the local Incus server's version against the tested
 //! series (`sandbox_protocol::incus_tested_series`). A warning only: an
-//! untested Incus never stops the daemon or refuses a sandbox.
+//! untested Incus alone never stops the daemon or refuses a sandbox. Nested
+//! virtualization separately requires local consent and runtime preflight.
 
 const DOCS_BASE: &str = "https://github.com/FlyCockpit/ws-sandbox-proxy/blob/main/docs";
 
@@ -86,9 +87,74 @@ impl IncusReport {
     }
 }
 
+/// Current node-local nested virtualization evidence. Never a substitute for
+/// launch admission, which loads config and runs preflight again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NestedVirtReport {
+    pub nested_virt: bool,
+    pub nested_virt_for_others: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nested_virt_reason: Option<sandbox_protocol::NestedVirtReason>,
+}
+
+impl NestedVirtReport {
+    pub fn for_consent(
+        own: bool,
+        foreign: bool,
+        preflight: impl FnOnce() -> Result<(), &'static str>,
+    ) -> Self {
+        use sandbox_protocol::NestedVirtReason;
+        if !own {
+            return Self::refused(NestedVirtReason::NodePolicy);
+        }
+        if let Err(reason) = preflight() {
+            return Self::refused(match reason {
+                "kernel_disabled" => NestedVirtReason::KernelDisabled,
+                _ => NestedVirtReason::RuntimeUnsupported,
+            });
+        }
+        Self {
+            nested_virt: true,
+            nested_virt_for_others: foreign,
+            nested_virt_reason: None,
+        }
+    }
+
+    fn refused(reason: sandbox_protocol::NestedVirtReason) -> Self {
+        Self {
+            nested_virt: false,
+            nested_virt_for_others: false,
+            nested_virt_reason: Some(reason),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_virt_evidence_requires_consent_and_a_fresh_successful_preflight() {
+        use sandbox_protocol::NestedVirtReason;
+        let off = NestedVirtReport::for_consent(false, true, || {
+            panic!("default-off must not query runtime")
+        });
+        assert!(!off.nested_virt && !off.nested_virt_for_others);
+        assert_eq!(off.nested_virt_reason, Some(NestedVirtReason::NodePolicy));
+        let own = NestedVirtReport::for_consent(true, false, || Ok(()));
+        assert!(own.nested_virt && !own.nested_virt_for_others);
+        assert!(NestedVirtReport::for_consent(true, true, || Ok(())).nested_virt_for_others);
+        for (reason, expected) in [
+            ("kernel_disabled", NestedVirtReason::KernelDisabled),
+            ("runtime_unsupported", NestedVirtReason::RuntimeUnsupported),
+            ("unknown", NestedVirtReason::RuntimeUnsupported),
+        ] {
+            let failed = NestedVirtReport::for_consent(true, true, || Err(reason));
+            assert!(!failed.nested_virt && !failed.nested_virt_for_others);
+            assert_eq!(failed.nested_virt_reason, Some(expected));
+        }
+    }
 
     #[test]
     fn warns_only_outside_the_tested_series() {

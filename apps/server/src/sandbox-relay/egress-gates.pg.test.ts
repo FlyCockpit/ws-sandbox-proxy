@@ -291,8 +291,16 @@ describe("host.egress-state (lease, fences)", () => {
 });
 
 /** A direct own-host create (allowlist), pending in the outbox. */
-async function ownCreate() {
+async function ownCreate(nestedVirt = false) {
   const { ownerId, hostId } = await ownHost(1);
+  if (nestedVirt)
+    await db.inspect.sandboxHost.update({
+      where: { id: hostId },
+      data: {
+        admissionRuntime: "INCUS_KVM",
+        daemonFeatures: { egressPolicy: true, terminal: true, nestedVirt: true },
+      },
+    });
   const template = await seedTemplateRevision(db.inspect, {
     data: {
       userId: ownerId,
@@ -310,6 +318,7 @@ async function ownCreate() {
       sandboxHostId: hostId,
       idempotencyKey: `create-${randomUUID()}`,
       egress: { domains: ["example.com"] },
+      nestedVirt,
     }),
   );
   return { ownerId, hostId, sandboxId: sandbox.id };
@@ -402,6 +411,32 @@ const expireLease = (hostId: string) =>
   });
 
 describe("createEgressAdmissible: creates only, both paths (M7)", () => {
+  it("refuses opted-in creates if the admitted host loses nesting before dispatch", async () => {
+    const f = await ownCreate(true);
+    const create = await op(f.sandboxId, "CREATE_SANDBOX");
+    expect(await reclaimVerdict(f, create.id, "sandbox.create")).toBe("active");
+    await db.inspect.sandboxHost.update({
+      where: { id: f.hostId },
+      data: { admissionEpoch: null, daemonFeatures: { helloNestedVirt: true } },
+    });
+    expect(await reclaimVerdict(f, create.id, "sandbox.create")).toBe("indeterminate");
+    await processSandboxOutboxBatch();
+    expect(manager.dispatchOperation).not.toHaveBeenCalled();
+    expect(await op(f.sandboxId, "CREATE_SANDBOX")).toMatchObject({ state: "QUEUED" });
+    await db.inspect.sandboxHost.update({
+      where: { id: f.hostId },
+      data: { admissionEpoch: 1, daemonFeatures: { egressPolicy: true, terminal: true } },
+    });
+    expect(await reclaimVerdict(f, create.id, "sandbox.create")).toBe("refused");
+    await processSandboxOutboxBatch();
+    expect(manager.dispatchOperation).not.toHaveBeenCalled();
+    expect(await op(f.sandboxId, "CREATE_SANDBOX")).toMatchObject({
+      state: "FAILED",
+      errorCode: "unsupported_capability",
+      failure: { capabilityReason: "nested_virt" },
+    });
+  });
+
   it("guard lapses between placement and dispatch: the create fails with egress_guard_unavailable, zero sends; re-claim refuses", async () => {
     const f = await ownCreate();
     const create = await op(f.sandboxId, "CREATE_SANDBOX");

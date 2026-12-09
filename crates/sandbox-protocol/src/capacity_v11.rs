@@ -397,6 +397,17 @@ pub struct DaemonCapabilitiesV11 {
     /// Optional guest sudo runtime support.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guest_sudo: bool,
+    /// Optional nested virtualization, after node consent and runtime preflight.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nested_virt: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nested_virt_for_others: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::egress::present"
+    )]
+    pub nested_virt_reason: Option<crate::NestedVirtReason>,
     /// Optional stopped-disk transfer support; requires image fetching.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disk_offload: bool,
@@ -513,6 +524,26 @@ impl TryFrom<serde_json::Value> for DaemonCapabilitiesV11 {
         let guest_sudo = offer("guestSudo")?;
         let disk_offload = offer("diskOffload")?;
         let tunnel_ports = offer("tunnelPorts")?;
+        // Optional booleans may explicitly be false; older hellos omit them.
+        let nested_virt = match object.remove("nestedVirt") {
+            None => false,
+            Some(serde_json::Value::Bool(value)) => value,
+            _ => return Err(VmSizeError),
+        };
+        let nested_virt_for_others = match object.remove("nestedVirtForOthers") {
+            None => false,
+            Some(serde_json::Value::Bool(value)) => value,
+            _ => return Err(VmSizeError),
+        };
+        let nested_virt_reason: Option<crate::NestedVirtReason> =
+            match object.remove("nestedVirtReason") {
+                None => None,
+                Some(value) => Some(serde_json::from_value(value).map_err(|_| VmSizeError)?),
+            };
+        if (nested_virt_for_others && !nested_virt) || (nested_virt && nested_virt_reason.is_some())
+        {
+            return Err(VmSizeError);
+        }
         // Offload staging and restore fetch ride on the image cache.
         if disk_offload && !image.as_ref().is_some_and(|image| image.fetch) {
             return Err(VmSizeError);
@@ -599,6 +630,9 @@ impl TryFrom<serde_json::Value> for DaemonCapabilitiesV11 {
             observation_fence,
             command_retire,
             guest_sudo,
+            nested_virt,
+            nested_virt_for_others,
+            nested_virt_reason,
             disk_offload,
             tunnel,
             tunnel_ports,

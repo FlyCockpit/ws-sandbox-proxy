@@ -33,6 +33,7 @@ export type PoolCapacityInput = {
   cpuCount?: number;
   memoryMiB?: number;
   diskGiB?: number;
+  nestedVirt?: boolean;
 };
 
 /**
@@ -89,6 +90,7 @@ type HostRow = {
   enabled: boolean;
   compatible: boolean;
   startup: boolean;
+  nestedVirt: boolean;
   online: boolean;
   guard: boolean;
   known: boolean;
@@ -229,6 +231,7 @@ export async function poolCapacityView(
     size: size ?? { cpuCount: 1, memoryMiB: 512, diskGiB: 1 },
     now,
     plan: revision ? await imageFetchPlan(prisma, owner.ownerId, revision) : null,
+    nestedVirt: input.nestedVirt ?? revision?.nestedVirt ?? false,
     startup: revision
       ? await revisionNeedsStartup(prisma, owner.ownerId, revision.id, null)
       : false,
@@ -242,6 +245,7 @@ export async function poolCapacityView(
       m."memoryCapPercent" AS "memoryCap", m."vcpuCapPercent" AS "vcpuCap",
       m."maxLeaseMs" AS "memberMaxLeaseMs", usage.memory AS "usageMemory", usage.vcpu AS "usageVcpu",
       ${flag(sql.stages.enabled)} AS enabled, ${flag(sql.stages.compatible)} AS compatible,
+      ${flag(sql.stages.nestedVirt)} AS "nestedVirt",
       ${flag(sql.stages.startup)} AS startup, ${flag(sql.stages.guard)} AS guard,
       ${flag(sql.stages.online)} AS online, ${flag(sql.stages.templateKnown)} AS known,
       ${flag(sql.stages.templateCurrent)} AS current, ${flag(sql.stages.lease)} AS "leaseFits",
@@ -301,6 +305,7 @@ export async function poolCapacityView(
     const schedulable =
       host.enabled &&
       host.compatible &&
+      host.nestedVirt &&
       host.startup &&
       host.online &&
       host.guard &&
@@ -385,8 +390,9 @@ export async function poolCapacityView(
               size,
             )
           : null,
-        excludedBy:
-          revision && !host.startup
+        excludedBy: !host.nestedVirt
+          ? "nested_virt"
+          : revision && !host.startup
             ? "template_startup"
             : revision && !host.known
               ? "template_unavailable"

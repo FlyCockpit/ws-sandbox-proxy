@@ -169,6 +169,9 @@ pub struct HostReceipt {
     /// the receipt so a reconnect reports the same reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_refusal: Option<sandbox_protocol::EgressRefusalReason>,
+    /// Nested virtualization refusal, retained verbatim across reconnects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_virt_refusal: Option<sandbox_protocol::NestedVirtRefusalReason>,
     /// The failed readiness check (`guest_unavailable` only), replayed with
     /// the receipt so the server records the same reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -564,6 +567,14 @@ impl HostJournal {
             .body_hash
             .as_deref()
             .is_none_or(|hash| !canonical_body_hash(hash))
+        {
+            return Err(SandboxErrorCode::ProtocolError);
+        }
+        if dispatch.nested_virt.is_some()
+            && !matches!(
+                dispatch.kind.as_str(),
+                "sandbox.create" | "sandbox.reconnect"
+            )
         {
             return Err(SandboxErrorCode::ProtocolError);
         }
@@ -1483,6 +1494,8 @@ impl HostJournal {
                 reason.and_then(sandbox_protocol::ProtocolErrorReason::capacity);
             existing.egress_refusal =
                 reason.and_then(sandbox_protocol::ProtocolErrorReason::egress);
+            existing.nested_virt_refusal =
+                reason.and_then(sandbox_protocol::ProtocolErrorReason::nested_virt);
             existing.readiness_reason =
                 reason.and_then(sandbox_protocol::ProtocolErrorReason::readiness);
             existing.error_message = error_message.map(|value| bounded_error(&value));
@@ -1864,6 +1877,9 @@ impl HostReceipt {
                 .egress_refusal
                 .map(sandbox_protocol::ProtocolErrorReason::from))
             .or(self
+                .nested_virt_refusal
+                .map(sandbox_protocol::ProtocolErrorReason::from))
+            .or(self
                 .readiness_reason
                 .map(sandbox_protocol::ProtocolErrorReason::from))
     }
@@ -1980,6 +1996,7 @@ fn build_intent(
     HostReceipt {
         capacity_reason: None,
         egress_refusal: None,
+        nested_virt_refusal: None,
         readiness_reason: None,
         allocation: dispatch.allocation.clone(),
         // Launch ingress has already validated the pair. Nonlaunch receipts
@@ -2537,6 +2554,14 @@ pub fn validate_receipt(receipt: &HostReceipt) -> Result<()> {
         "invalid egress refusal binding"
     );
     anyhow::ensure!(
+        receipt.nested_virt_refusal.is_none()
+            || receipt
+                .error_code
+                .as_ref()
+                .is_some_and(|code| code.is(SandboxErrorCode::UnsupportedCapability)),
+        "invalid nested virtualization refusal binding"
+    );
+    anyhow::ensure!(
         receipt.readiness_reason.is_none()
             || receipt
                 .error_code
@@ -2808,6 +2833,7 @@ mod tests {
             sandbox_owner_id: "owner".into(),
             capacity_reason: None,
             egress_refusal: None,
+            nested_virt_refusal: None,
             readiness_reason: None,
             allocation: None,
             vm_size: default_vm_size(),
@@ -6201,6 +6227,45 @@ mod capacity_reason_tests {
         validate_receipt(&receipt).unwrap();
         let mismatch = journal.lookup("mismatch").unwrap();
         assert_eq!(mismatch.error_reason(), None);
+    }
+
+    #[test]
+    fn nested_virt_refusal_survives_receipt_reopen_and_binds_to_its_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let binding = TransportBindingV11 {
+            server: "wss://reason.test/ws/sandbox-host".into(),
+            host_owner_id: "owner".into(),
+            host_id: "host".into(),
+        };
+        let j = crate::sandbox_relay::test_support::open_journal(dir.path(), &binding).unwrap();
+        let d: OperationDispatch = serde_json::from_value(serde_json::json!({
+            "sandboxOwnerId":"owner", "operationId":"nested-refused", "sandboxId":"sbx",
+            "kind":"sandbox.create", "generation":1, "attempt":1,
+            "idempotencyKey":"nested-refused", "bodyHash":"a".repeat(64), "nestedVirt":true
+        }))
+        .unwrap();
+        j.record_intent(&intent_from_dispatch(&j, &binding, &d))
+            .unwrap();
+        let reason = sandbox_protocol::NestedVirtRefusalReason::NestedVirt;
+        j.record_result_with_reason(
+            "nested-refused",
+            OperationState::Failed,
+            None,
+            (
+                Some(SandboxErrorCode::UnsupportedCapability.into()),
+                Some("unavailable".into()),
+                Some(reason.into()),
+            ),
+        )
+        .unwrap();
+        drop(j);
+        let j = crate::sandbox_relay::test_support::open_journal(dir.path(), &binding).unwrap();
+        let mut receipt = j.lookup("nested-refused").unwrap();
+        assert_eq!(receipt.nested_virt_refusal, Some(reason));
+        assert_eq!(receipt.error_reason(), Some(reason.into()));
+        validate_receipt(&receipt).unwrap();
+        receipt.error_code = Some(SandboxErrorCode::GuestUnavailable.into());
+        assert!(validate_receipt(&receipt).is_err());
     }
 
     #[test]

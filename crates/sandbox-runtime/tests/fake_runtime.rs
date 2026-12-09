@@ -344,6 +344,7 @@ fn fake_reentry_rechecks_guest_and_template_instead_of_stored_ready() {
                         egress_policy_hash: None,
                         egress_admission: sandbox_runtime::egress::EgressAdmission::PERMITTED,
                         guest_sudo: false,
+                        nested_virt: false,
                     },
                     &runtime.fixture_root().expect("fixture root")
                 )
@@ -505,6 +506,7 @@ fn fake_runtime_accepts_leases_beyond_24h_and_the_unlimited_deadline() {
         egress_policy_hash: None,
         egress_admission: sandbox_runtime::egress::EgressAdmission::PERMITTED,
         guest_sudo: false,
+        nested_virt: false,
     };
     runtime
         .reconnect_sandbox_on_storage(&reconnect(LEASE_UNLIMITED_DEADLINE_MS, "forever"), &root)

@@ -99,7 +99,9 @@ import {
   diskOffloadHostUnsupported,
   guestSudoHostUnsupported,
   launchEgressAdvertised,
+  launchNestedVirtVerdict,
   launchStartup,
+  nestedVirtHostAdmits,
   reclaimAuthorityVerdict,
   retainedStorageAdmits,
   sdkHostBindingHolds,
@@ -1054,6 +1056,13 @@ async function dispatchClaimedEvent(
       // The same epoch lock. So does a restore (a new VM on
       // this host). An ordinary reconnect is never refused for those reasons.
       const advertised = await launchEgressAdvertised(tx, hostId, host!.userId);
+      const nestedVirtVerdict = sandbox.nestedVirt
+        ? sandbox.purpose === "WORKLOAD"
+          ? await launchNestedVirtVerdict(tx, hostId, host!.userId, event.userId)
+          : "refused"
+        : "admitted";
+      if (nestedVirtVerdict === "pending") return null;
+      const nestedVirtRefused = nestedVirtVerdict === "refused";
       const egressRefusal =
         advertised && (kind === "sandbox.create" || restore)
           ? await createEgressAdmissible(tx, {
@@ -1064,11 +1073,15 @@ async function dispatchClaimedEvent(
               now,
             })
           : null;
-      if (!advertised || egressRefusal) {
-        const refusalCode = egressRefusal ?? "unsupported_capability";
-        const refusalDetail = egressRefusal
-          ? safeOperationError(egressRefusal).message
-          : "Host no longer advertises egress-policy enforcement.";
+      if (!advertised || egressRefusal || nestedVirtRefused) {
+        const refusalCode = nestedVirtRefused
+          ? "unsupported_capability"
+          : (egressRefusal ?? "unsupported_capability");
+        const refusalDetail = nestedVirtRefused
+          ? safeOperationError("unsupported_capability").message
+          : egressRefusal
+            ? safeOperationError(egressRefusal).message
+            : "Host no longer advertises egress-policy enforcement.";
         // The durable event payload keeps dispatchAttempt 0 forever; the
         // operation row alone carries the incremented attempt, so the
         // FAILED/UNKNOWN_OUTCOME split reads the operation, not the payload.
@@ -1079,6 +1092,7 @@ async function dispatchClaimedEvent(
           completedAt: now,
           errorCode: refusalCode,
           errorDetail: refusalDetail,
+          ...(nestedVirtRefused ? { failure: { capabilityReason: "nested_virt" } } : {}),
         });
         await settleOperationCredentials(tx, {
           sandboxId,
@@ -1283,6 +1297,10 @@ async function dispatchClaimedEvent(
       guestRoot:
         (kind === "sandbox.create" || kind === "sandbox.reconnect") &&
         (sandbox.guestRoot || sandbox.guestSudo)
+          ? (true as const)
+          : undefined,
+      nestedVirt:
+        (kind === "sandbox.create" || kind === "sandbox.reconnect") && sandbox.nestedVirt
           ? (true as const)
           : undefined,
       // Preview tunnels: a tunnel sandbox's declared ports (possibly none)
@@ -1499,6 +1517,7 @@ async function dispatchClaimedEvent(
         ...("startup" in prepared && prepared.startup ? { startup: prepared.startup } : {}),
         ...("guestSudo" in prepared && prepared.guestSudo ? { guestSudo: true as const } : {}),
         ...("guestRoot" in prepared && prepared.guestRoot ? { guestRoot: true as const } : {}),
+        ...("nestedVirt" in prepared && prepared.nestedVirt ? { nestedVirt: true as const } : {}),
         ...("tunnelPorts" in prepared && prepared.tunnelPorts
           ? {
               tunnelPorts: prepared.tunnelPorts,
@@ -2031,6 +2050,7 @@ async function settleRefusedDispatch(input: {
     startup?: unknown;
     /** The launch carried guest privilege fields (DG-8). */
     guestRoot?: true;
+    nestedVirt?: true;
     /** Preview tunnels: the launch's declared ports. */
     tunnelPorts?: number[];
     /** §8.6: the dispatch's disk fields. */
@@ -2103,7 +2123,14 @@ async function settleRefusedDispatch(input: {
             },
           })
         : null;
+    const nestedVirtUnsupported =
+      launch &&
+      input.prepared.nestedVirt === true &&
+      support?.status === "CONNECTED" &&
+      support.admissionEpoch === support.connectionEpoch &&
+      !nestedVirtHostAdmits(support, host.userId !== input.event.userId);
     const unsupported =
+      nestedVirtUnsupported ||
       // U9.2: the capability re-check at the current epoch. A restore (or a
       // cached cold reconnect's `expectDisk`) on an admitted daemon without
       // `diskOffload` is refused unsupported, never sent.
@@ -2245,6 +2272,9 @@ async function settleRefusedDispatch(input: {
                   completedAt: operation.completedAt ?? now,
                   errorCode: failureCode,
                   errorDetail: failureDetail,
+                  ...(nestedVirtUnsupported && !cancelled
+                    ? { failure: { capabilityReason: "nested_virt" } }
+                    : {}),
                 }
               : {}),
           };

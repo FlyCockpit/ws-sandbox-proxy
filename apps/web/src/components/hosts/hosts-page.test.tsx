@@ -62,6 +62,9 @@ type FakeHost = {
   egressOpen: boolean;
   openEgressForOthers: boolean;
   guestSudoForOthers: boolean;
+  nestedVirt?: boolean;
+  nestedVirtForOthers?: boolean;
+  nestedVirtReason?: "node_policy" | "runtime_unsupported" | "kernel_disabled";
   egressGuard: { ok: boolean; reason: string | null; leaseActive: boolean };
   daemonRuntime: "FAKE" | "INCUS_KVM" | "UNSUPPORTED" | null;
   daemonVersion: string | null;
@@ -578,6 +581,25 @@ describe("tested Incus versions", () => {
 });
 
 describe("network guard and open-egress consent (default-open egress)", () => {
+  it("shows the admitted nesting policy and the failed kernel preflight", async () => {
+    server.hosts = [
+      fakeHost({ id: "owner", nestedVirt: true }),
+      fakeHost({ id: "shared", nestedVirt: true, nestedVirtForOthers: true }),
+      fakeHost({ id: "blocked", nestedVirtReason: "kernel_disabled" }),
+    ];
+    mount();
+    await screen.findByRole("list", { name: enHosts.listRegion });
+    expect(card("owner").querySelector("[data-host-nested-virt]")?.textContent).toBe(
+      enHosts.nestedVirt.owner,
+    );
+    expect(card("shared").querySelector("[data-host-nested-virt]")?.textContent).toBe(
+      enHosts.nestedVirt.shared,
+    );
+    expect(card("blocked").querySelector("[data-host-nested-virt]")?.textContent).toBe(
+      enHosts.nestedVirt.reason.kernel_disabled,
+    );
+  });
+
   it("guest root consent for other users' sandboxes defaults to allowed and names the command", async () => {
     server.hosts = [fakeHost({ id: "on" }), fakeHost({ id: "off", guestSudoForOthers: false })];
     mount();

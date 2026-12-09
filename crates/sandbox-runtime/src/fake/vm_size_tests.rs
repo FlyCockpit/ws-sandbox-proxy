@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn nested_virt_is_immutable_across_create_retry_and_reconnect() {
+    for nested in [false, true] {
+        let runtime = FakeRuntime::new();
+        let mut create = CreateSandboxRequest::for_test("nested", "create");
+        create.nested_virt = nested;
+        runtime.create_fixture(&create).unwrap();
+        let mut reconnect = ReconnectSandboxRequest {
+            vm_size: create.vm_size,
+            lease: create.lease.clone(),
+            template_fingerprint: create.template_digest.clone(),
+            architecture: create.architecture.clone(),
+            guest: create.guest.clone(),
+            sandbox_id: create.sandbox_id.clone(),
+            instance_name: create.instance_name.clone(),
+            operation_id: "reconnect".into(),
+            idempotency_key: "reconnect".into(),
+            egress_policy: None,
+            egress_policy_hash: None,
+            egress_admission: crate::egress::EgressAdmission::PERMITTED,
+            guest_sudo: false,
+            nested_virt: nested,
+        };
+        runtime.reconnect_fixture(&reconnect).unwrap();
+        create.nested_virt = !nested;
+        assert_eq!(
+            runtime.create_fixture(&create).unwrap_err().code,
+            SandboxErrorCode::IdempotencyConflict
+        );
+        reconnect.nested_virt = !nested;
+        assert_eq!(
+            runtime.reconnect_fixture(&reconnect).unwrap_err().code,
+            SandboxErrorCode::IdempotencyConflict
+        );
+    }
+}
+
+#[test]
 fn create_refusal_requires_first_attempt_and_actual_absence() {
     for first_attempt in [true, false] {
         for leftover_key in [false, true] {
@@ -112,6 +149,7 @@ fn allocation_survives_stop_and_refuses_create_retry_and_reconnect_drift() {
         egress_policy_hash: None,
         egress_admission: crate::egress::EgressAdmission::PERMITTED,
         guest_sudo: false,
+        nested_virt: false,
     };
     runtime.reconnect_fixture(&reconnect).unwrap();
     runtime
@@ -188,6 +226,7 @@ fn identity_conflicts_precede_size_mismatch_on_reconnect_and_create_retry() {
         egress_policy_hash: None,
         egress_admission: crate::egress::EgressAdmission::PERMITTED,
         guest_sudo: false,
+        nested_virt: false,
     };
     assert_eq!(
         runtime.reconnect_fixture(&reconnect).unwrap_err().code,
@@ -294,6 +333,7 @@ fn existing_vm_refusals_are_unknown_in_both_power_states() {
                         egress_policy_hash: None,
                         egress_admission: crate::egress::EgressAdmission::PERMITTED,
                         guest_sudo: false,
+                        nested_virt: false,
                     })
                     .unwrap_err();
                 assert!(

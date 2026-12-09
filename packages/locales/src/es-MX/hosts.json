@@ -61,6 +61,17 @@
     "labelRequired": "Escribe un nombre.",
     "saved": "Host actualizado."
   },
+  "nestedVirt": {
+    "label": "Virtualización anidada",
+    "offline": "Host no disponible",
+    "owner": "Permitida para tus sandboxes",
+    "shared": "Permitida para tus sandboxes y los de otros usuarios",
+    "reason": {
+      "node_policy": "Desactivada en este host",
+      "runtime_unsupported": "Requiere Incus 7.3 o posterior en Linux x86-64",
+      "kernel_disabled": "KVM anidado está desactivado o no está disponible en el kernel del host"
+    }
+  },
   "egress": {
     "badge": "Sin control de salida",
     "incusHint": "Este host no puede crear sandboxes: su daemon informó que no puede aplicar las reglas de red saliente. El registro del daemon indica el motivo, por ejemplo una versión de Incus anterior a 6.14, una extensión de ACL de red que falta, o un daemon de Incus que no pudo consultar. Corrígelo y reinicia el daemon.",
@@ -260,6 +271,7 @@
     "ownHosts": "Tus hosts",
     "excluded": {
       "template_startup": "No puede ejecutar el comando de inicio de esta plantilla.",
+      "nested_virt": "La virtualización anidada no está disponible para este sandbox.",
       "template_unavailable": "No tiene esta plantilla.",
       "lease_policy": "Su límite de duración es demasiado corto.",
       "vm_size": "Es demasiado pequeño para este tamaño.",

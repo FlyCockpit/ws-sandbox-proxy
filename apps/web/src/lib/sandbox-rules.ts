@@ -783,6 +783,7 @@ export type SandboxProblem =
   | "nameInvalid"
   | "egress"
   | "hostNoEgress"
+  | "nestedVirtUnavailable"
   | "egressGuardUnavailable"
   | "openEgressNotPermitted"
   | "invalid"
@@ -893,6 +894,8 @@ export function sandboxProblem(error: unknown): SandboxProblem {
       return "nameInvalid";
     case "sandbox.egress_policy_invalid":
       return "egress";
+    case "sandbox.unsupported_capability":
+      return "nestedVirtUnavailable";
     case "UNSUPPORTED_CAPABILITY":
       // Egress refusals carry a typed reason (default-open egress §1.3-1.5):
       // the node's guard is not running (retryable), or the node owner does

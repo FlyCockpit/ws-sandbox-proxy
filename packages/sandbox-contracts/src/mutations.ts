@@ -130,6 +130,8 @@ export const createSandboxBodySchema = z
      * guestSudo off (`guestSudoReason`). Immutable after create.
      */
     guestSudo: z.boolean().optional(),
+    /** Immutable workload requirement; omission inherits the selected revision. */
+    nestedVirt: z.boolean().optional(),
     /**
      * When this sandbox's disk is exported to the image store after a stop.
      * Omitted: `{mode: "on_stop"}`. Changeable later (`PUT /v1/sandboxes/{id}`
@@ -391,6 +393,7 @@ const templateDefinitionBodySchema = z
     memberId: resourceIdSchema.optional(),
     /** `minDiskGiB` defaults to `defaultDiskGiB`; set it to the image's real root to allow smaller creates. */
     ...revisionSizeOverridesSchema.shape,
+    nestedVirt: z.boolean().optional(),
     ...templateIdentitySchema.shape,
     imageRef: z.string().min(2).max(128),
     envs: defaultEnvSchema.optional(),

@@ -78,6 +78,7 @@ const sandboxViewSelect = {
   egressRequest: true,
   egressModeReason: true,
   egressDeniedGrants: true,
+  nestedVirt: true,
   guestSudo: true,
   guestSudoRequested: true,
   guestSudoReason: true,

@@ -65,6 +65,11 @@ const INVENTORY: &[(&str, &str, Class)] = &[
     ),
     (
         "build.rs",
+        r#""sandbox.create" if d.build.is_some() && d.nested_virt.is_some() => Err(DispatchError {"#,
+        CreateOnly,
+    ),
+    (
+        "build.rs",
         r#""sandbox.create" if d.build.is_some() && !builds_enabled => Err(refused("#,
         CreateOnly,
     ),
@@ -221,6 +226,11 @@ const INVENTORY: &[(&str, &str, Class)] = &[
     (
         "supervisor.rs",
         r#"&& matches!(d.kind.as_str(), "sandbox.create" | "sandbox.reconnect") => journal"#,
+        Agnostic,
+    ),
+    (
+        "supervisor.rs",
+        r#"|| !matches!(d.kind.as_str(), "sandbox.create" | "sandbox.reconnect")"#,
         Agnostic,
     ),
     (

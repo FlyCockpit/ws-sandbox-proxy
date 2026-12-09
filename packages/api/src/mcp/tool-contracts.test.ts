@@ -45,6 +45,22 @@ function coverage() {
   ].join("\n");
 }
 describe("MCP service boundary", () => {
+  it("nested virtualization stays an optional plain boolean on create and template registration", () => {
+    for (const [name, base] of [
+      ["sandbox_create", { template: "base", sandboxHostId: "host" }],
+      [
+        "template_create",
+        { slug: "tpl", label: "Template", imageRef: "debian-12", hostId: "host" },
+      ],
+    ] as const) {
+      const tool = MCP_TOOLS.find((candidate) => candidate.name === name)!;
+      expect(tool.input.parse(base)).not.toHaveProperty("nestedVirt");
+      for (const nestedVirt of [false, true])
+        expect(tool.input.parse({ ...base, nestedVirt })).toHaveProperty("nestedVirt", nestedVirt);
+      expect(tool.input.safeParse({ ...base, nestedVirt: "true" }).success).toBe(false);
+    }
+  });
+
   it("keeps the generated coverage document current", () => {
     const expected = coverage();
     if (process.env.UPDATE_MCP_TOOL_COVERAGE === "1") writeFileSync(coveragePath, expected);

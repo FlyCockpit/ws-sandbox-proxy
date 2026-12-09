@@ -277,6 +277,7 @@
     "nameInvalid": "That name is not allowed. Use 1–63 lowercase letters, digits and inner hyphens, not starting with wssp-.",
     "egress": "The outbound network entries were refused. Check the domains and CIDR ranges and try again.",
     "hostNoEgress": "This host can't create sandboxes because it doesn't enforce outbound network rules. Its card on the Hosts page says what to check.",
+    "nestedVirtUnavailable": "No eligible host allows nested virtualization. Check the host settings or choose a host that allows it.",
     "egressGuardUnavailable": "The host's network guard isn't running, so new sandboxes can't start there. Try another host or pool, or ask the host's owner to fix it.",
     "openEgressNotPermitted": "The host's owner doesn't allow open internet for other users' sandboxes. Create a new sandbox, or turn off internet access and list the destinations it needs.",
     "invalid": "The request was not valid. Check the values and try again.",

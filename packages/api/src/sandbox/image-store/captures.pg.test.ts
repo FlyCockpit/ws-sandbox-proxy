@@ -127,6 +127,32 @@ async function fixture() {
 
 const fp = (n: number) => `sha256:${String(n).padStart(64, "0")}`;
 
+it.each([false, true])(
+  "capture inherits revision nesting=%s even when the source sandbox overrides it",
+  async (nestedVirt) => {
+    const f = await fixture();
+    await db.inspect.sandboxTemplateRevision.update({
+      where: { id: f.revision.id },
+      data: { nestedVirt },
+    });
+    await db.inspect.sandbox.update({
+      where: { id: f.sandbox.id },
+      data: { nestedVirt: !nestedVirt },
+    });
+    const operationId = await capture(f);
+    await hostResult(f, operationId, 91);
+    const result = await finalizeCapture(operationId);
+    expect(result.kind).toBe("finalized");
+    if (result.kind !== "finalized") throw new Error("Capture did not finalize");
+    expect(
+      await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({
+        where: { id: result.revisionId },
+        select: { nestedVirt: true },
+      }),
+    ).toEqual({ nestedVirt });
+  },
+);
+
 async function capture(f: Awaited<ReturnType<typeof fixture>>, tag = "nightly") {
   const { operationId } = await captureSandbox(f.owner, {
     id: f.sandbox.id,

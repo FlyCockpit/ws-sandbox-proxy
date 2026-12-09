@@ -167,6 +167,11 @@ export function ensureSucceeded(operation: OperationRead, context: PollContext):
     operationId: operation.id,
     operationErrorCode: operation.errorCode,
     code: operation.errorCode,
+    ...(operation.errorCode === "unsupported_capability" &&
+    "reason" in operation &&
+    operation.reason
+      ? { reason: operation.reason }
+      : {}),
     ...((operation.errorCode === "host_capacity" ||
       operation.errorCode === "capacity_wait_timeout") &&
     "failure" in operation &&
