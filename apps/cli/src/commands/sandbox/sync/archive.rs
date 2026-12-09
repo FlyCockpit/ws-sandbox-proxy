@@ -1,0 +1,3368 @@
+//! Pure-Rust, `unsafe`-free POSIX USTAR + PAX tar writer and hardened `.tar.gz`
+//! extractor for `wssp sandbox push` and `wssp sandbox pull`.
+//!
+//! Security invariants on extraction:
+//! - Extracts into a private staging directory inside (or adjacent to) the
+//!   destination, then publishes only after the entire archive, gzip CRC/ISIZE,
+//!   case-collision checks, and full destination-namespace symlink-chain checks
+//!   pass. A hostile, truncated, or conflicting stream leaves zero partial
+//!   changes in the destination.
+//! - Rejects absolute paths, `..` components, backslashes, Windows drive/colon
+//!   prefixes anywhere in any component, NUL bytes, hard links, char/block
+//!   devices, FIFOs, unknown entry types, direct and chained symlink escapes
+//!   (including chains across pre-existing destination symlinks and
+//!   case-insensitive collisions), and archives exceeding byte or entry limits.
+//! - Strips setuid/setgid/sticky bits (`mode & 0o777`).
+//! - On Unix, anchors destination merge operations to `O_DIRECTORY | O_NOFOLLOW`
+//!   directory descriptors (`rustix::fs`) with preflight conflict detection and
+//!   backup/rollback so symlink-replacement races and partial overwrites are
+//!   prevented.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use flate2::bufread::GzDecoder;
+
+use crate::exit::{CodedError, ExitCode};
+
+const BLOCK_SIZE: usize = 512;
+const IO_BUF_SIZE: usize = 32 * 1024;
+/// Maximum size of a single PAX (`x`/`g`) or GNU (`L`/`K`) metadata payload.
+const MAX_EXTENDED_HEADER_BYTES: u64 = 64 * 1024;
+/// Maximum relative path byte length accepted from an archive.
+const MAX_PATH_LEN: usize = 4096;
+/// Maximum directory depth (path components) accepted from an archive.
+const MAX_PATH_DEPTH: usize = 64;
+/// Default extraction size cap (1 GiB, matching `TRANSFER_MAX_BYTES`).
+pub const DEFAULT_PULL_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default entry count cap to bound metadata/inode exhaustion.
+pub const DEFAULT_PULL_MAX_ENTRIES: u64 = 200_000;
+/// Maximum symlink resolution hops when checking chained symlink escapes.
+const MAX_SYMLINK_HOPS: usize = 40;
+/// Aggregate BFS state budget across symlink-chain verification so ambiguous
+/// case-folded or non-ASCII symlink aliases cannot cause exponential work.
+const MAX_SYMLINK_CHAIN_STATES: usize = 10_000;
+/// Maximum distinct symlink targets allowed to collide in a single folded or
+/// normalization bucket before refusing as an ambiguous alias explosion.
+const MAX_ALIAS_BUCKET: usize = 64;
+/// Maximum trailing zero bytes allowed inside the tar stream after the two-zero-block
+/// EOF marker (standard tar blocking-factor padding).
+const MAX_TRAILING_AFTER_EOF: u64 = 64 * 1024;
+/// Maximum trailing NUL bytes allowed after the gzip member trailer (BSD `tar`
+/// pads compressed output to its 10 KiB blocking factor with NUL bytes).
+const MAX_GZIP_TRAILING_NUL_BYTES: u64 = 64 * 1024;
+
+fn safe_text(raw: &str) -> String {
+    crate::output::remote_message(raw)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ArchiveStats {
+    pub files: u64,
+    pub directories: u64,
+    pub symlinks: u64,
+    pub raw_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ExtractLimits {
+    pub max_bytes: u64,
+    pub max_entries: u64,
+}
+
+impl Default for ExtractLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_PULL_MAX_BYTES,
+            max_entries: DEFAULT_PULL_MAX_ENTRIES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExtractStats {
+    pub files: u64,
+    pub directories: u64,
+    pub symlinks: u64,
+    pub extracted_bytes: u64,
+    pub compressed_bytes: u64,
+}
+
+/// Streaming POSIX USTAR + PAX tar writer.
+pub struct TarWriter<W: Write> {
+    inner: W,
+    stats: ArchiveStats,
+    buf: Vec<u8>,
+}
+
+impl<W: Write> TarWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self {
+            inner,
+            stats: ArchiveStats::default(),
+            buf: vec![0_u8; IO_BUF_SIZE],
+        }
+    }
+
+    pub fn stats(&self) -> ArchiveStats {
+        self.stats
+    }
+
+    /// Write an in-memory regular file entry.
+    pub fn add_bytes(&mut self, archive_path: &str, data: &[u8], mode: u32) -> Result<()> {
+        let name = sanitize_outgoing_path(archive_path)?;
+        let size = data.len() as u64;
+        self.write_entry_header(&name, b'0', size, mode & 0o777, 0, None)?;
+        self.inner.write_all(data)?;
+        self.write_padding(size)?;
+        self.stats.files += 1;
+        self.stats.raw_bytes = self.stats.raw_bytes.saturating_add(size);
+        Ok(())
+    }
+
+    /// Stream a regular file from disk into the archive (used for local temp
+    /// files like `history.bundle` / `tree.pack`). Verifies the opened handle
+    /// is a regular file.
+    pub fn add_file(&mut self, archive_path: &str, local_path: &Path, mode: u32) -> Result<()> {
+        let name = sanitize_outgoing_path(archive_path)?;
+        let file = open_regular_file_nofollow(local_path)?;
+        self.write_opened_file(&name, file, mode, &local_path.display().to_string())
+    }
+
+    /// Stream a regular file located at `archive_path` under a pinned
+    /// [`SourceRoot`], anchoring every directory hop to the root descriptor
+    /// without following symlinks and refusing non-regular files (including
+    /// FIFOs without blocking).
+    pub fn add_file_under(
+        &mut self,
+        root: &SourceRoot,
+        archive_path: &str,
+        mode: u32,
+    ) -> Result<()> {
+        let name = sanitize_outgoing_path(archive_path)?;
+        let file = root.open_regular_file(&name)?;
+        self.write_opened_file(&name, file, mode, &name)
+    }
+
+    fn write_opened_file(
+        &mut self,
+        name: &str,
+        mut file: File,
+        mode: u32,
+        label: &str,
+    ) -> Result<()> {
+        let meta = file
+            .metadata()
+            .with_context(|| format!("reading metadata of `{label}`"))?;
+        if !meta.is_file() {
+            bail!("refusing to archive non-regular file `{label}`");
+        }
+        let size = meta.len();
+        let mtime = file_mtime(&meta);
+        self.write_entry_header(name, b'0', size, mode & 0o777, mtime, None)?;
+        let mut remaining = size;
+        while remaining > 0 {
+            let want = usize::try_from(remaining.min(self.buf.len() as u64)).unwrap_or(IO_BUF_SIZE);
+            let n = file
+                .read(&mut self.buf[..want])
+                .with_context(|| format!("reading `{label}`"))?;
+            if n == 0 {
+                bail!(
+                    "`{label}` shrank while archiving (expected {size} bytes, got {})",
+                    size - remaining
+                );
+            }
+            self.inner.write_all(&self.buf[..n])?;
+            remaining -= n as u64;
+        }
+        self.write_padding(size)?;
+        self.stats.files += 1;
+        self.stats.raw_bytes = self.stats.raw_bytes.saturating_add(size);
+        Ok(())
+    }
+
+    /// Write a directory entry.
+    pub fn add_dir(&mut self, archive_path: &str, mode: u32) -> Result<()> {
+        let mut name = sanitize_outgoing_path(archive_path)?;
+        if !name.ends_with('/') {
+            name.push('/');
+        }
+        self.write_entry_header(&name, b'5', 0, (mode & 0o777) | 0o700, 0, None)?;
+        self.stats.directories += 1;
+        Ok(())
+    }
+
+    /// Write a symlink entry.
+    pub fn add_symlink(&mut self, archive_path: &str, target: &str) -> Result<()> {
+        let name = sanitize_outgoing_path(archive_path)?;
+        anyhow::ensure!(
+            !target.is_empty() && !target.contains('\0'),
+            "invalid symlink target for `{name}`"
+        );
+        self.write_entry_header(&name, b'2', 0, 0o777, 0, Some(target))?;
+        self.stats.symlinks += 1;
+        Ok(())
+    }
+
+    /// Finish the tar stream by emitting the standard two zero blocks and
+    /// returning the inner writer and archive statistics.
+    pub fn finish(mut self) -> Result<(W, ArchiveStats)> {
+        self.inner.write_all(&[0_u8; BLOCK_SIZE * 2])?;
+        self.inner.flush()?;
+        Ok((self.inner, self.stats))
+    }
+
+    fn write_padding(&mut self, size: u64) -> Result<()> {
+        let rem = (size % BLOCK_SIZE as u64) as usize;
+        if rem != 0 {
+            let pad = BLOCK_SIZE - rem;
+            self.inner.write_all(&[0_u8; BLOCK_SIZE][..pad])?;
+        }
+        Ok(())
+    }
+
+    fn write_entry_header(
+        &mut self,
+        name: &str,
+        typeflag: u8,
+        size: u64,
+        mode: u32,
+        mtime: u64,
+        linkname: Option<&str>,
+    ) -> Result<()> {
+        let mut pax = Vec::new();
+        if name.len() > 100 || !name.is_ascii() {
+            append_pax_record(&mut pax, "path", name);
+        }
+        if let Some(link) = linkname
+            && (link.len() > 100 || !link.is_ascii())
+        {
+            append_pax_record(&mut pax, "linkpath", link);
+        }
+        let ustar_size = if size > 0o777_7777_7777 {
+            append_pax_record(&mut pax, "size", &size.to_string());
+            0
+        } else {
+            size
+        };
+        if !pax.is_empty() {
+            let pax_header =
+                build_ustar_header("PaxHeaders/entry", b'x', pax.len() as u64, 0o644, 0, None);
+            self.inner.write_all(&pax_header)?;
+            self.inner.write_all(&pax)?;
+            self.write_padding(pax.len() as u64)?;
+        }
+        let header = build_ustar_header(name, typeflag, ustar_size, mode, mtime, linkname);
+        self.inner.write_all(&header)?;
+        Ok(())
+    }
+}
+
+fn file_mtime(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs().min(0o777_7777_7777))
+}
+
+/// True if `meta` is a symlink or (on Windows) any NTFS reparse point
+/// (including directory junctions and mount points).
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn open_regular_file_nofollow(path: &Path) -> Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+        let fd = openat(
+            CWD,
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)
+        .with_context(|| format!("opening `{}`", path.display()))?;
+        Ok(File::from(fd))
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path)
+            .with_context(|| format!("inspecting `{}`", path.display()))?;
+        if is_reparse_or_symlink(&meta) || !meta.is_file() {
+            bail!("refusing to archive non-regular file `{}`", path.display());
+        }
+        File::open(path).with_context(|| format!("opening `{}`", path.display()))
+    }
+}
+
+/// Pinned source root directory handle for push archiving.
+///
+/// On Unix, holds an `OwnedFd` opened once with `O_DIRECTORY | O_CLOEXEC` so
+/// replacing the root path with a symlink mid-transfer cannot redirect any
+/// subsequent file or symlink read outside the selected directory.
+pub struct SourceRoot {
+    #[cfg(unix)]
+    root_fd: rustix::fd::OwnedFd,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+impl SourceRoot {
+    pub fn open(root: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{CWD, Mode, OFlags, openat};
+            let root_fd = openat(
+                CWD,
+                root,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)
+            .with_context(|| format!("opening push root `{}`", root.display()))?;
+            Ok(Self { root_fd })
+        }
+        #[cfg(not(unix))]
+        {
+            let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            let meta = fs::symlink_metadata(&canon)
+                .with_context(|| format!("inspecting push root `{}`", canon.display()))?;
+            if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                bail!("push root `{}` is not a directory", canon.display());
+            }
+            Ok(Self { path: canon })
+        }
+    }
+
+    fn open_regular_file(&self, rel: &str) -> Result<File> {
+        let parts: Vec<&str> = rel.split('/').collect();
+        anyhow::ensure!(!parts.is_empty(), "empty archive path");
+
+        #[cfg(unix)]
+        {
+            use rustix::fd::{AsFd, OwnedFd};
+            use rustix::fs::{Mode, OFlags, openat};
+
+            let mut owned_dir: Option<OwnedFd> = None;
+            for seg in &parts[..parts.len() - 1] {
+                let parent = owned_dir
+                    .as_ref()
+                    .map_or_else(|| self.root_fd.as_fd(), AsFd::as_fd);
+                let next = openat(
+                    parent,
+                    *seg,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(io::Error::from)
+                .with_context(|| format!("traversing `{rel}` without following symlinks"))?;
+                owned_dir = Some(next);
+            }
+            let parent = owned_dir
+                .as_ref()
+                .map_or_else(|| self.root_fd.as_fd(), AsFd::as_fd);
+            let leaf = parts[parts.len() - 1];
+            let fd = openat(
+                parent,
+                leaf,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)
+            .with_context(|| format!("opening `{rel}` without following symlinks"))?;
+            Ok(File::from(fd))
+        }
+        #[cfg(not(unix))]
+        {
+            let root_meta = fs::symlink_metadata(&self.path)?;
+            if is_reparse_or_symlink(&root_meta) || !root_meta.is_dir() {
+                bail!(
+                    "push root `{}` changed during transfer",
+                    self.path.display()
+                );
+            }
+            let mut cur = self.path.clone();
+            for seg in &parts[..parts.len() - 1] {
+                cur.push(seg);
+                let meta = fs::symlink_metadata(&cur)
+                    .with_context(|| format!("inspecting `{}`", cur.display()))?;
+                if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                    bail!("refusing to traverse symlink or non-directory in `{rel}`");
+                }
+            }
+            cur.push(parts[parts.len() - 1]);
+            open_regular_file_nofollow(&cur)
+        }
+    }
+
+    /// Read a symlink target at validated relative path `rel` under this
+    /// pinned root without following symlinks in any ancestor directory.
+    pub fn read_symlink(&self, rel: &str) -> Result<String> {
+        let clean = sanitize_outgoing_path(rel)?;
+        let parts: Vec<&str> = clean.split('/').collect();
+
+        #[cfg(unix)]
+        {
+            use rustix::fd::{AsFd, OwnedFd};
+            use rustix::fs::{Mode, OFlags, openat, readlinkat};
+            use std::os::unix::ffi::OsStrExt;
+
+            let mut owned_dir: Option<OwnedFd> = None;
+            for seg in &parts[..parts.len() - 1] {
+                let parent = owned_dir
+                    .as_ref()
+                    .map_or_else(|| self.root_fd.as_fd(), AsFd::as_fd);
+                let next = openat(
+                    parent,
+                    *seg,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(io::Error::from)
+                .with_context(|| format!("traversing `{clean}` without following symlinks"))?;
+                owned_dir = Some(next);
+            }
+            let parent = owned_dir
+                .as_ref()
+                .map_or_else(|| self.root_fd.as_fd(), AsFd::as_fd);
+            let leaf = parts[parts.len() - 1];
+            let raw = readlinkat(parent, leaf, Vec::new())
+                .map_err(io::Error::from)
+                .with_context(|| format!("reading symlink `{clean}`"))?;
+            let os = std::ffi::OsStr::from_bytes(raw.as_bytes());
+            os.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 symlink target on `{clean}`"))
+        }
+        #[cfg(not(unix))]
+        {
+            let root_meta = fs::symlink_metadata(&self.path)?;
+            if is_reparse_or_symlink(&root_meta) || !root_meta.is_dir() {
+                bail!(
+                    "push root `{}` changed during transfer",
+                    self.path.display()
+                );
+            }
+            let mut cur = self.path.clone();
+            for seg in &parts[..parts.len() - 1] {
+                cur.push(seg);
+                let meta = fs::symlink_metadata(&cur)
+                    .with_context(|| format!("inspecting `{}`", cur.display()))?;
+                if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                    bail!("refusing to traverse symlink or non-directory in `{clean}`");
+                }
+            }
+            cur.push(parts[parts.len() - 1]);
+            let target =
+                fs::read_link(&cur).with_context(|| format!("reading symlink `{clean}`"))?;
+            target
+                .to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 symlink target on `{clean}`"))
+        }
+    }
+}
+
+/// Validate an outgoing relative forward-slash archive path. Rejects unsupported
+/// names (backslashes, colons/drive prefixes, NULs, `..`, leading `/`) rather
+/// than silently rewriting filenames.
+fn sanitize_outgoing_path(path: &str) -> Result<String> {
+    anyhow::ensure!(
+        !path.is_empty() && !path.contains('\0'),
+        "invalid archive path `{path}`"
+    );
+    anyhow::ensure!(
+        !path.contains('\\'),
+        "unsupported filename `{path}` containing `\\`; rename or exclude it before pushing"
+    );
+    anyhow::ensure!(
+        !path.starts_with('/'),
+        "archive path `{path}` must be relative"
+    );
+    let mut parts = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => bail!("archive path `{path}` must not contain `..`"),
+            other => {
+                anyhow::ensure!(
+                    !other.contains(':'),
+                    "unsupported filename `{path}` containing `:`"
+                );
+                parts.push(other);
+            }
+        }
+    }
+    anyhow::ensure!(!parts.is_empty(), "archive path `{path}` is empty");
+    Ok(parts.join("/"))
+}
+
+fn append_pax_record(out: &mut Vec<u8>, key: &str, value: &str) {
+    // Record: "<len> <key>=<value>\n", where <len> includes its own decimal width.
+    let body_len = 1 + key.len() + 1 + value.len() + 1;
+    let mut digits = 1;
+    let total = loop {
+        let candidate = digits + body_len;
+        let needed = candidate.to_string().len();
+        if needed == digits {
+            break candidate;
+        }
+        digits = needed;
+    };
+    let _ = writeln!(out, "{total} {key}={value}");
+}
+
+fn build_ustar_header(
+    name: &str,
+    typeflag: u8,
+    size: u64,
+    mode: u32,
+    mtime: u64,
+    linkname: Option<&str>,
+) -> [u8; BLOCK_SIZE] {
+    let mut h = [0_u8; BLOCK_SIZE];
+    copy_truncated(&mut h[0..100], name.as_bytes());
+    write_octal(&mut h[100..108], u64::from(mode & 0o7777), 7);
+    write_octal(&mut h[108..116], 0, 7);
+    write_octal(&mut h[116..124], 0, 7);
+    write_octal(&mut h[124..136], size, 11);
+    write_octal(&mut h[136..148], mtime, 11);
+    h[148..156].fill(b' ');
+    h[156] = typeflag;
+    if let Some(link) = linkname {
+        copy_truncated(&mut h[157..257], link.as_bytes());
+    }
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    let checksum: u64 = h.iter().map(|&b| u64::from(b)).sum();
+    let cs = format!("{checksum:06o}\0 ");
+    h[148..156].copy_from_slice(cs.as_bytes());
+    h
+}
+
+fn copy_truncated(dst: &mut [u8], src: &[u8]) {
+    let n = src.len().min(dst.len());
+    dst[..n].copy_from_slice(&src[..n]);
+}
+
+fn write_octal(dst: &mut [u8], value: u64, width: usize) {
+    let s = format!("{value:0width$o}\0");
+    let bytes = s.as_bytes();
+    let n = bytes.len().min(dst.len());
+    dst[..n].copy_from_slice(&bytes[..n]);
+}
+
+// --------------------------------------------------------- extraction ----
+
+/// Reader wrapper that tracks compressed bytes and invokes a progress callback.
+struct CountingReader<R, F> {
+    inner: R,
+    bytes: u64,
+    on_bytes: F,
+}
+
+impl<R: Read, F: FnMut(u64)> Read for CountingReader<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.bytes = self.bytes.saturating_add(n as u64);
+            (self.on_bytes)(self.bytes);
+        }
+        Ok(n)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagePlacement {
+    /// Destination did not exist; `stage` is a sibling directory in `dest_parent`.
+    New,
+    /// Destination existed and was empty (not cwd/root); `stage` is a sibling
+    /// directory in `dest_parent` so `commit()` can perform an atomic exchange.
+    SiblingForEmpty,
+    /// Destination existed and was non-empty (or cwd/root); `stage` sits inside `dest_dir`.
+    InsideExisting,
+}
+
+/// A verified extracted archive sitting in a private staging directory, ready
+/// to be atomically published once the remote command confirms exit 0.
+pub struct StagedExtract {
+    stage: tempfile::TempDir,
+    dest_dir: PathBuf,
+    placement: StagePlacement,
+    stats: ExtractStats,
+    staged_symlinks: BTreeMap<String, String>,
+    staged_entries: BTreeSet<String>,
+    staged_dirs: BTreeSet<String>,
+    #[cfg(windows)]
+    deferred_symlinks: Vec<(String, PathBuf, String)>,
+}
+
+impl StagedExtract {
+    pub fn stats(&self) -> ExtractStats {
+        self.stats
+    }
+
+    /// Publish the verified staged tree into the destination directory.
+    ///
+    /// - New destination: single atomic rename of the sibling staging directory.
+    /// - Existing empty destination: atomic directory exchange (`renameat2` /
+    ///   `renameatx_np` on Linux/macOS, or empty-dir swap on other OSes) that
+    ///   never deletes concurrently created files (reverses exchange and falls
+    ///   back to merge if the exchanged-out directory is non-empty).
+    /// - Existing non-empty destination: full retained+staged symlink-chain
+    ///   verification, preflighted conflict check, and O(depth)-fd
+    ///   link-backed transactional merge that preserves the backup directory if
+    ///   rollback ever fails.
+    pub fn commit(self) -> Result<ExtractStats> {
+        let mut this = self;
+        match this.placement {
+            StagePlacement::New => {
+                #[cfg(windows)]
+                create_windows_symlinks(
+                    &this.deferred_symlinks,
+                    &this.staged_symlinks,
+                    &this.staged_dirs,
+                )?;
+                let stage_path = this.stage.keep();
+                if let Err(err) = fs::rename(&stage_path, &this.dest_dir) {
+                    let _ = fs::remove_dir_all(&stage_path);
+                    return Err(err)
+                        .with_context(|| format!("publishing `{}`", this.dest_dir.display()));
+                }
+                return Ok(this.stats);
+            }
+            StagePlacement::SiblingForEmpty => {
+                // Only materialize Windows symlinks before empty-dir swap if
+                // destination is still empty; if swap falls back to merge,
+                // Windows symlinks are typed against the combined namespace below.
+                #[cfg(not(windows))]
+                {
+                    match try_atomic_swap_empty_dest(this.stage, &this.dest_dir)? {
+                        None => return Ok(this.stats),
+                        Some(stage) => this.stage = stage,
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    if fs::read_dir(&this.dest_dir)
+                        .ok()
+                        .is_some_and(|mut it| it.next().is_none())
+                    {
+                        create_windows_symlinks(
+                            &this.deferred_symlinks,
+                            &this.staged_symlinks,
+                            &this.staged_dirs,
+                        )?;
+                        this.deferred_symlinks.clear();
+                        match try_atomic_swap_empty_dest(this.stage, &this.dest_dir)? {
+                            None => return Ok(this.stats),
+                            Some(stage) => this.stage = stage,
+                        }
+                    }
+                }
+                // Destination became non-empty concurrently: fall through to
+                // the full retained-symlink + transactional merge path below.
+            }
+            StagePlacement::InsideExisting => {}
+        }
+
+        // Before modifying `dest_dir`, verify symlinks against the COMPLETE
+        // final namespace (retained destination symlinks + staged symlinks),
+        // including Unicode case-folded and normalization-safe equivalence.
+        let skip_exact = if this.placement == StagePlacement::InsideExisting {
+            this.stage.path().file_name().and_then(|s| s.to_str())
+        } else {
+            None
+        };
+        let retained =
+            collect_retained_namespace(&this.dest_dir, skip_exact, &this.staged_entries)?;
+        let mut combined_symlinks = retained.symlinks;
+        for (k, v) in &this.staged_symlinks {
+            combined_symlinks.insert(k.clone(), v.clone());
+        }
+        verify_symlink_chains(&combined_symlinks)?;
+
+        #[cfg(windows)]
+        if !this.deferred_symlinks.is_empty() {
+            let mut combined_dirs = retained.dirs;
+            combined_dirs.extend(this.staged_dirs.iter().cloned());
+            create_windows_symlinks(&this.deferred_symlinks, &combined_symlinks, &combined_dirs)?;
+        }
+        #[cfg(not(windows))]
+        let _ = (&retained.dirs, &this.staged_dirs);
+
+        // Perform dirfd-anchored (on Unix), preflighted, descriptor-bounded
+        // transactional merge with preserved backup on rollback failure.
+        let backup = tempfile::Builder::new()
+            .prefix(".wssp-pull-bak-")
+            .tempdir_in(&this.dest_dir)
+            .with_context(|| {
+                format!(
+                    "creating rollback backup directory in `{}`",
+                    this.dest_dir.display()
+                )
+            })?;
+        publish_staged_tree_transactional(this.stage.path(), &this.dest_dir, backup)?;
+        Ok(this.stats)
+    }
+}
+
+#[cfg(windows)]
+fn create_windows_symlinks(
+    deferred: &[(String, PathBuf, String)],
+    combined_symlinks: &BTreeMap<String, String>,
+    combined_dirs: &BTreeSet<String>,
+) -> Result<()> {
+    for (rel, link_path, link_target) in deferred {
+        let is_dir_target =
+            resolve_symlink_is_dir(rel, link_target, combined_symlinks, combined_dirs);
+        let res = if is_dir_target {
+            std::os::windows::fs::symlink_dir(link_target, link_path)
+        } else {
+            std::os::windows::fs::symlink_file(link_target, link_path)
+        };
+        res.with_context(|| format!("creating symlink `{}`", safe_text(rel)))?;
+    }
+    Ok(())
+}
+
+fn normalized_parent(dest_dir: &Path) -> &Path {
+    dest_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn can_swap_empty_dest(dest_dir: &Path) -> bool {
+    let Some(name) = dest_dir.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    let parent = normalized_parent(dest_dir);
+    if let (Ok(cwd), Ok(canon)) = (std::env::current_dir(), fs::canonicalize(dest_dir))
+        && cwd == canon
+    {
+        return false;
+    }
+    let is_empty = fs::read_dir(dest_dir)
+        .ok()
+        .is_some_and(|mut it| it.next().is_none());
+    is_empty && parent.is_dir()
+}
+
+/// Atomically swap `stage` into an empty `dest_dir`.
+///
+/// Returns `Ok(None)` if the swap succeeded and the exchanged empty directory
+/// was removed, or `Ok(Some(stage))` if `dest_dir` became non-empty so the
+/// caller falls back to transactional merge. If an exchange cannot be reversed
+/// or verified empty, disables `TempDir` auto-deletion via `.keep()` so
+/// original files are never deleted on unwind.
+fn try_atomic_swap_empty_dest(
+    stage: tempfile::TempDir,
+    dest_dir: &Path,
+) -> Result<Option<tempfile::TempDir>> {
+    let Some(dest_name) = dest_dir.file_name() else {
+        return Ok(Some(stage));
+    };
+    let Some(stage_name) = stage.path().file_name().map(std::ffi::OsStr::to_os_string) else {
+        return Ok(Some(stage));
+    };
+    let parent = normalized_parent(dest_dir);
+
+    #[cfg(unix)]
+    {
+        use rustix::fd::AsFd;
+        use rustix::fs::{AtFlags, CWD, Mode, OFlags, mkdirat, openat, renameat, unlinkat};
+
+        let parent_fd = openat(
+            CWD,
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)
+        .with_context(|| format!("opening parent directory `{}`", parent.display()))?;
+
+        // Verify `dest_name` is still a real directory (not swapped for a symlink) and empty.
+        let _dest_fd = openat(
+            parent_fd.as_fd(),
+            dest_name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)
+        .with_context(|| format!("verifying destination `{}`", dest_dir.display()))?;
+        if fs::read_dir(dest_dir)?.next().is_some() {
+            return Ok(Some(stage));
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        {
+            use rustix::fs::{RenameFlags, renameat_with};
+            match renameat_with(
+                parent_fd.as_fd(),
+                &stage_name,
+                parent_fd.as_fd(),
+                dest_name,
+                RenameFlags::EXCHANGE,
+            ) {
+                Ok(()) => {
+                    // `stage_name` now refers to the old destination directory.
+                    // Remove it ONLY if it is still empty (`rmdir`); if files
+                    // were created concurrently before the exchange, reverse the
+                    // exchange so zero concurrent files are ever deleted.
+                    match unlinkat(parent_fd.as_fd(), &stage_name, AtFlags::REMOVEDIR) {
+                        Ok(()) => {
+                            let _ = stage.keep();
+                            return Ok(None);
+                        }
+                        Err(rustix::io::Errno::NOTEMPTY | rustix::io::Errno::EXIST) => {
+                            if let Err(rev_err) = renameat_with(
+                                parent_fd.as_fd(),
+                                dest_name,
+                                parent_fd.as_fd(),
+                                &stage_name,
+                                RenameFlags::EXCHANGE,
+                            ) {
+                                // Disarm TempDir drop unconditionally before returning.
+                                let preserved = stage.keep();
+                                bail!(
+                                    "destination `{}` became non-empty during atomic swap and reversal failed ({}); original contents preserved at `{}`",
+                                    dest_dir.display(),
+                                    io::Error::from(rev_err),
+                                    preserved.display()
+                                );
+                            }
+                            return Ok(Some(stage));
+                        }
+                        Err(err) => {
+                            // Disarm TempDir drop so the exchanged-out directory is never recursively deleted.
+                            let preserved = stage.keep();
+                            bail!(
+                                "failed to remove exchanged empty directory for `{}` ({}); preserved at `{}`",
+                                dest_dir.display(),
+                                io::Error::from(err),
+                                preserved.display()
+                            );
+                        }
+                    }
+                }
+                Err(
+                    rustix::io::Errno::NOSYS
+                    | rustix::io::Errno::INVAL
+                    | rustix::io::Errno::OPNOTSUPP,
+                ) => {
+                    // Filesystem does not support atomic exchange; fall through.
+                }
+                Err(err) => {
+                    return Err(io::Error::from(err))
+                        .with_context(|| format!("atomically replacing `{}`", dest_dir.display()));
+                }
+            }
+        }
+
+        // Fallback on Unix filesystems without RENAME_EXCHANGE: `rmdir` only
+        // succeeds if `dest_name` is still empty.
+        match unlinkat(parent_fd.as_fd(), dest_name, AtFlags::REMOVEDIR) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::NOTEMPTY | rustix::io::Errno::EXIST) => return Ok(Some(stage)),
+            Err(err) => {
+                return Err(io::Error::from(err))
+                    .with_context(|| format!("replacing empty `{}`", dest_dir.display()));
+            }
+        }
+        let stage_path = stage.keep();
+        if let Err(err) = renameat(parent_fd.as_fd(), &stage_name, parent_fd.as_fd(), dest_name) {
+            let _ = mkdirat(
+                parent_fd.as_fd(),
+                dest_name,
+                Mode::RUSR | Mode::WUSR | Mode::XUSR,
+            );
+            let _ = fs::remove_dir_all(&stage_path);
+            return Err(io::Error::from(err))
+                .with_context(|| format!("publishing `{}`", dest_dir.display()));
+        }
+        Ok(None)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (parent, dest_name, stage_name);
+        let meta = fs::symlink_metadata(dest_dir)?;
+        if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+            bail!(
+                "destination `{}` is no longer a directory",
+                dest_dir.display()
+            );
+        }
+        if fs::read_dir(dest_dir)?.next().is_some() {
+            return Ok(Some(stage));
+        }
+        if let Err(err) = fs::remove_dir(dest_dir) {
+            if err.kind() == io::ErrorKind::DirectoryNotEmpty {
+                return Ok(Some(stage));
+            }
+            return Err(err).with_context(|| format!("replacing empty `{}`", dest_dir.display()));
+        }
+        let stage_path = stage.keep();
+        if let Err(err) = fs::rename(&stage_path, dest_dir) {
+            let _ = fs::create_dir(dest_dir);
+            let _ = fs::remove_dir_all(&stage_path);
+            return Err(err).with_context(|| format!("publishing `{}`", dest_dir.display()));
+        }
+        Ok(None)
+    }
+}
+
+/// Extract a `.tar.gz` stream into a private staging directory with full
+/// hostile-tarball verification, returning a [`StagedExtract`] that publishes
+/// only when [`StagedExtract::commit`] is called.
+pub fn extract_tar_gz_staged<R: Read, F: FnMut(u64)>(
+    reader: R,
+    dest_dir: &Path,
+    limits: ExtractLimits,
+    on_compressed_bytes: F,
+) -> Result<StagedExtract> {
+    let existed = match fs::symlink_metadata(dest_dir) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                return Err(anyhow::anyhow!(
+                    "destination `{}` exists and is not a directory",
+                    dest_dir.display()
+                )
+                .context(CodedError::new(ExitCode::Usage)));
+            }
+            true
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspecting destination `{}`", dest_dir.display()));
+        }
+    };
+
+    // Stage on the same filesystem so publishing is rename-only and a failure
+    // leaves `dest_dir` completely untouched.
+    let (stage, placement) = if !existed {
+        let parent = dest_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating parent directory `{}`", parent.display()))?;
+        let tmp = tempfile::Builder::new()
+            .prefix(".wssp-pull-")
+            .tempdir_in(parent)
+            .with_context(|| format!("creating staging directory in `{}`", parent.display()))?;
+        (tmp, StagePlacement::New)
+    } else if can_swap_empty_dest(dest_dir) {
+        let parent = dest_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        match tempfile::Builder::new()
+            .prefix(".wssp-pull-")
+            .tempdir_in(parent)
+        {
+            Ok(tmp) => (tmp, StagePlacement::SiblingForEmpty),
+            Err(_) => {
+                // Parent not writable; stage inside `dest_dir`.
+                let tmp = tempfile::Builder::new()
+                    .prefix(".wssp-pull-")
+                    .tempdir_in(dest_dir)
+                    .with_context(|| {
+                        format!("creating staging directory in `{}`", dest_dir.display())
+                    })?;
+                (tmp, StagePlacement::InsideExisting)
+            }
+        }
+    } else {
+        let tmp = tempfile::Builder::new()
+            .prefix(".wssp-pull-")
+            .tempdir_in(dest_dir)
+            .with_context(|| format!("creating staging directory in `{}`", dest_dir.display()))?;
+        (tmp, StagePlacement::InsideExisting)
+    };
+
+    let counting = CountingReader {
+        inner: reader,
+        bytes: 0,
+        on_bytes: on_compressed_bytes,
+    };
+    let buf_reader = BufReader::new(counting);
+    let mut gz = GzDecoder::new(buf_reader);
+
+    let ExtractedStage {
+        mut stats,
+        symlinks,
+        entries,
+        dirs,
+        #[cfg(windows)]
+        deferred_symlinks,
+    } = extract_tar_stream(&mut gz, stage.path(), limits)?;
+    drain_tar_zero_trailer(&mut gz)?;
+    let mut buf_reader = gz.into_inner();
+    drain_gzip_trailing_nuls(&mut buf_reader)?;
+    stats.compressed_bytes = buf_reader.into_inner().bytes;
+
+    Ok(StagedExtract {
+        stage,
+        dest_dir: dest_dir.to_path_buf(),
+        placement,
+        stats,
+        staged_symlinks: symlinks,
+        staged_entries: entries,
+        staged_dirs: dirs,
+        #[cfg(windows)]
+        deferred_symlinks,
+    })
+}
+
+/// Extract and immediately publish a `.tar.gz` stream into `dest_dir`.
+#[cfg(test)]
+pub fn extract_tar_gz<R: Read, F: FnMut(u64)>(
+    reader: R,
+    dest_dir: &Path,
+    limits: ExtractLimits,
+    on_compressed_bytes: F,
+) -> Result<ExtractStats> {
+    extract_tar_gz_staged(reader, dest_dir, limits, on_compressed_bytes)?.commit()
+}
+
+fn limit_error(message: String) -> anyhow::Error {
+    anyhow::Error::msg(message).context(CodedError::new(ExitCode::LimitReached))
+}
+
+/// Drain the remaining decompressed bytes after the two-zero-block tar EOF
+/// marker so `GzDecoder` verifies the gzip CRC32 and ISIZE trailer. Only zero
+/// padding bytes (up to `MAX_TRAILING_AFTER_EOF`) are permitted.
+fn drain_tar_zero_trailer<R: Read>(reader: &mut R) -> Result<()> {
+    let mut buf = [0_u8; 8192];
+    let mut extra = 0_u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .context("verifying gzip archive trailer")?;
+        if n == 0 {
+            return Ok(());
+        }
+        if buf[..n].iter().any(|&b| b != 0) {
+            bail!("archive contains unexpected non-zero trailing data after tar EOF");
+        }
+        extra = extra.saturating_add(n as u64);
+        if extra > MAX_TRAILING_AFTER_EOF {
+            return Err(limit_error(
+                "archive contains excessive trailing padding after tar EOF".to_owned(),
+            ));
+        }
+    }
+}
+
+/// Validate all remaining raw bytes after the gzip member trailer through
+/// transport EOF. Only NUL block padding (up to `MAX_GZIP_TRAILING_NUL_BYTES`,
+/// matching BSD `tar`'s 10 KiB blocking factor) is allowed; any non-zero byte
+/// (corrupt suffix or hidden additional gzip member) is rejected.
+fn drain_gzip_trailing_nuls<R: Read>(reader: &mut R) -> Result<()> {
+    let mut buf = [0_u8; 8192];
+    let mut extra = 0_u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .context("reading compressed stream trailer")?;
+        if n == 0 {
+            return Ok(());
+        }
+        if buf[..n].iter().any(|&b| b != 0) {
+            bail!("compressed stream contains trailing non-zero data or extra gzip member");
+        }
+        extra = extra.saturating_add(n as u64);
+        if extra > MAX_GZIP_TRAILING_NUL_BYTES {
+            return Err(limit_error(
+                "compressed stream contains excessive trailing NUL padding".to_owned(),
+            ));
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct PaxOverrides {
+    path: Option<String>,
+    linkpath: Option<String>,
+    size: Option<u64>,
+}
+
+struct ExtractedStage {
+    stats: ExtractStats,
+    symlinks: BTreeMap<String, String>,
+    entries: BTreeSet<String>,
+    dirs: BTreeSet<String>,
+    #[cfg(windows)]
+    deferred_symlinks: Vec<(String, PathBuf, String)>,
+}
+
+fn extract_tar_stream<R: Read>(
+    reader: &mut R,
+    stage_root: &Path,
+    limits: ExtractLimits,
+) -> Result<ExtractedStage> {
+    let mut stats = ExtractStats::default();
+    let mut entries_seen: u64 = 0;
+    let mut non_payload_bytes: u64 = 0;
+    let non_payload_cap = limits
+        .max_entries
+        .saturating_mul(1024)
+        .clamp(16 * 1024 * 1024, 256 * 1024 * 1024);
+
+    let mut global_pax = PaxOverrides::default();
+    let mut next_pax = PaxOverrides::default();
+    let mut gnu_longname: Option<String> = None;
+    let mut gnu_longlink: Option<String> = None;
+    let mut symlinks: BTreeMap<String, String> = BTreeMap::new();
+    let mut staged_entries: BTreeSet<String> = BTreeSet::new();
+    let mut folded_components: BTreeMap<String, String> = BTreeMap::new();
+    let mut created_stage_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut created_dirs: Vec<(PathBuf, u32)> = Vec::new();
+    #[cfg(windows)]
+    let mut deferred_symlinks: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut saw_any_block = false;
+    let mut zero_blocks = 0_u8;
+    let mut header = [0_u8; BLOCK_SIZE];
+    let mut copy_buf = vec![0_u8; IO_BUF_SIZE];
+
+    loop {
+        match read_block(reader, &mut header)? {
+            BlockRead::Eof => {
+                if !saw_any_block {
+                    bail!("empty tar stream (missing end-of-archive blocks)");
+                }
+                if zero_blocks < 2 {
+                    bail!("unexpected EOF in tar stream (missing end-of-archive zero blocks)");
+                }
+                break;
+            }
+            BlockRead::Full => {
+                saw_any_block = true;
+            }
+        }
+        non_payload_bytes = non_payload_bytes.saturating_add(BLOCK_SIZE as u64);
+        if non_payload_bytes > non_payload_cap {
+            return Err(limit_error(
+                "archive metadata exceeds safety limit (possible tar bomb)".to_owned(),
+            ));
+        }
+
+        if header.iter().all(|&b| b == 0) {
+            zero_blocks += 1;
+            if zero_blocks >= 2 {
+                break;
+            }
+            continue;
+        }
+        if zero_blocks > 0 {
+            bail!("corrupt tar stream: single zero block followed by non-zero header");
+        }
+
+        verify_checksum(&header)?;
+        let typeflag = header[156];
+        let ustar_size =
+            parse_octal(&header[124..136]).context("invalid size field in tar header")?;
+
+        // Handle metadata pseudo-entries before counting them as filesystem entries.
+        if matches!(typeflag, b'x' | b'g' | b'L' | b'K') {
+            if ustar_size > MAX_EXTENDED_HEADER_BYTES {
+                return Err(limit_error(format!(
+                    "extended tar header ({ustar_size} bytes) exceeds {MAX_EXTENDED_HEADER_BYTES}-byte limit"
+                )));
+            }
+            non_payload_bytes = non_payload_bytes.saturating_add(ustar_size);
+            if non_payload_bytes > non_payload_cap {
+                return Err(limit_error(
+                    "archive metadata exceeds safety limit".to_owned(),
+                ));
+            }
+            let payload = read_exact_vec(reader, ustar_size as usize)?;
+            skip_padding(reader, ustar_size)?;
+            match typeflag {
+                b'x' => parse_pax_records(&payload, &mut next_pax)?,
+                b'g' => parse_pax_records(&payload, &mut global_pax)?,
+                b'L' => {
+                    let s = parse_gnu_string(&payload)?;
+                    gnu_longname = Some(s);
+                }
+                b'K' => {
+                    let s = parse_gnu_string(&payload)?;
+                    gnu_longlink = Some(s);
+                }
+                _ => unreachable!(),
+            }
+            continue;
+        }
+
+        entries_seen += 1;
+        if entries_seen > limits.max_entries {
+            return Err(limit_error(format!(
+                "pulled archive exceeds the {}-entry limit",
+                limits.max_entries
+            )));
+        }
+
+        let mode = u32::try_from(parse_octal(&header[100..108]).unwrap_or(0o644)).unwrap_or(0o644);
+        let size = next_pax.size.or(global_pax.size).unwrap_or(ustar_size);
+
+        let raw_name = if let Some(p) = next_pax.path.take() {
+            p
+        } else if let Some(p) = gnu_longname.take() {
+            p
+        } else if let Some(p) = global_pax.path.clone() {
+            p
+        } else {
+            ustar_name(&header)?
+        };
+
+        let raw_link = if let Some(l) = next_pax.linkpath.take() {
+            Some(l)
+        } else if let Some(l) = gnu_longlink.take() {
+            Some(l)
+        } else if let Some(l) = global_pax.linkpath.clone() {
+            Some(l)
+        } else {
+            let s = c_string(&header[157..257])?;
+            (!s.is_empty()).then_some(s)
+        };
+        next_pax = PaxOverrides::default();
+
+        match typeflag {
+            b'0' | 0 => {
+                let rel = validate_extract_path(&raw_name, false)?;
+                check_path_aliases(&mut folded_components, &rel)?;
+                let Some(new_total) = stats.extracted_bytes.checked_add(size) else {
+                    return Err(limit_error(size_cap_message(limits.max_bytes)));
+                };
+                if new_total > limits.max_bytes {
+                    return Err(limit_error(size_cap_message(limits.max_bytes)));
+                }
+                let target = safe_join_no_symlink(
+                    stage_root,
+                    &rel,
+                    true,
+                    &mut created_stage_dirs,
+                    &mut entries_seen,
+                    limits.max_entries,
+                )?;
+                if let Ok(existing) = fs::symlink_metadata(&target) {
+                    if is_reparse_or_symlink(&existing) || existing.is_dir() {
+                        bail!(
+                            "hostile archive entry `{}` collides with existing directory or symlink",
+                            safe_text(&rel)
+                        );
+                    }
+                    if !staged_entries.contains(&rel) {
+                        bail!(
+                            "hostile archive entry `{}` collides with a filesystem-aliased entry",
+                            safe_text(&rel)
+                        );
+                    }
+                    fs::remove_file(&target)?;
+                }
+                let mut file = create_new_nofollow(&target)
+                    .with_context(|| format!("creating extracted file `{}`", safe_text(&rel)))?;
+                let mut remaining = size;
+                while remaining > 0 {
+                    let want = usize::try_from(remaining.min(copy_buf.len() as u64))
+                        .unwrap_or(IO_BUF_SIZE);
+                    let n = reader
+                        .read(&mut copy_buf[..want])
+                        .with_context(|| format!("reading archive entry `{}`", safe_text(&rel)))?;
+                    if n == 0 {
+                        bail!(
+                            "unexpected EOF while reading archive entry `{}`",
+                            safe_text(&rel)
+                        );
+                    }
+                    stats.extracted_bytes = stats.extracted_bytes.saturating_add(n as u64);
+                    if stats.extracted_bytes > limits.max_bytes {
+                        return Err(limit_error(size_cap_message(limits.max_bytes)));
+                    }
+                    file.write_all(&copy_buf[..n])
+                        .with_context(|| format!("writing extracted file `{}`", safe_text(&rel)))?;
+                    remaining -= n as u64;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    // Strip setuid/setgid/sticky bits.
+                    let safe_mode = mode & 0o777;
+                    file.set_permissions(fs::Permissions::from_mode(safe_mode))
+                        .with_context(|| format!("setting permissions on `{}`", safe_text(&rel)))?;
+                }
+                skip_padding(reader, size)?;
+                staged_entries.insert(rel);
+                stats.files += 1;
+            }
+            b'5' => {
+                if size != 0 {
+                    bail!(
+                        "hostile archive directory `{}` carries non-zero payload size",
+                        safe_text(&raw_name)
+                    );
+                }
+                let rel = validate_extract_path(&raw_name, true)?;
+                if !rel.is_empty() {
+                    check_path_aliases(&mut folded_components, &rel)?;
+                    let target = safe_join_no_symlink(
+                        stage_root,
+                        &rel,
+                        true,
+                        &mut created_stage_dirs,
+                        &mut entries_seen,
+                        limits.max_entries,
+                    )?;
+                    match fs::symlink_metadata(&target) {
+                        Ok(meta) if meta.is_dir() && !is_reparse_or_symlink(&meta) => {
+                            if !created_stage_dirs.contains(&rel) {
+                                bail!(
+                                    "hostile archive directory `{}` collides with a filesystem-aliased directory",
+                                    safe_text(&rel)
+                                );
+                            }
+                        }
+                        Ok(_) => {
+                            bail!(
+                                "hostile archive directory `{}` collides with non-directory",
+                                safe_text(&rel)
+                            );
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            fs::create_dir(&target).with_context(|| {
+                                format!("creating directory `{}`", safe_text(&rel))
+                            })?;
+                            created_stage_dirs.insert(rel.clone());
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                    created_dirs.push((target, (mode & 0o777) | 0o700));
+                    staged_entries.insert(rel);
+                    stats.directories += 1;
+                }
+            }
+            b'2' => {
+                if size != 0 {
+                    bail!(
+                        "hostile archive symlink `{}` carries non-zero payload size",
+                        safe_text(&raw_name)
+                    );
+                }
+                let rel = validate_extract_path(&raw_name, false)?;
+                check_path_aliases(&mut folded_components, &rel)?;
+                let link_target = raw_link.filter(|s| !s.is_empty()).ok_or_else(|| {
+                    anyhow::anyhow!("symlink `{}` has an empty target", safe_text(&rel))
+                })?;
+                validate_symlink_target(&rel, &link_target)?;
+                let target = safe_join_no_symlink(
+                    stage_root,
+                    &rel,
+                    true,
+                    &mut created_stage_dirs,
+                    &mut entries_seen,
+                    limits.max_entries,
+                )?;
+                if fs::symlink_metadata(&target).is_ok() {
+                    bail!(
+                        "hostile archive symlink `{}` collides with an existing entry",
+                        safe_text(&rel)
+                    );
+                }
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&link_target, &target)
+                    .with_context(|| format!("creating symlink `{}`", safe_text(&rel)))?;
+                #[cfg(windows)]
+                deferred_symlinks.push((rel.clone(), target, link_target.clone()));
+                symlinks.insert(rel.clone(), link_target);
+                staged_entries.insert(rel);
+                stats.symlinks += 1;
+            }
+            b'1' => bail!(
+                "hostile archive entry `{}`: hard links are not allowed",
+                safe_text(&raw_name)
+            ),
+            b'3' | b'4' => bail!(
+                "hostile archive entry `{}`: device files are not allowed",
+                safe_text(&raw_name)
+            ),
+            b'6' => bail!(
+                "hostile archive entry `{}`: FIFO/named pipes are not allowed",
+                safe_text(&raw_name)
+            ),
+            other => bail!(
+                "unsupported archive entry `{}` (type 0x{other:02x})",
+                safe_text(&raw_name)
+            ),
+        }
+    }
+
+    // Verify no combination of extracted symlinks can chain out of the root
+    // (exact-case, Unicode case-folded, and normalization-safe).
+    verify_symlink_chains(&symlinks)?;
+
+    // Apply sanitized directory modes deepest-first (keeping user rwx).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (dir, mode) in created_dirs.into_iter().rev() {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(mode));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = created_dirs;
+
+    Ok(ExtractedStage {
+        stats,
+        symlinks,
+        entries: staged_entries,
+        dirs: created_stage_dirs,
+        #[cfg(windows)]
+        deferred_symlinks,
+    })
+}
+
+/// Check every component prefix of `rel` (including synthesized parent
+/// directories such as `Dir/a` vs `dir/b`) for Unicode case-folding collisions.
+fn check_path_aliases(folded: &mut BTreeMap<String, String>, rel: &str) -> Result<()> {
+    let mut prefix = String::new();
+    for seg in rel.split('/') {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        let key = prefix.to_lowercase();
+        if let Some(prev) = folded.get(&key)
+            && prev != &prefix
+        {
+            bail!(
+                "hostile archive path `{}` collides case-insensitively with `{}`",
+                safe_text(&prefix),
+                safe_text(prev)
+            );
+        }
+        folded.entry(key).or_insert_with(|| prefix.clone());
+    }
+    Ok(())
+}
+
+/// Determine whether a validated symlink at `entry_path` -> `target` resolves
+/// to a directory in the complete extracted namespace, independent of symlink
+/// creation order on disk (used for Windows `symlink_dir` vs `symlink_file`).
+#[cfg(any(windows, test))]
+fn resolve_symlink_is_dir(
+    entry_path: &str,
+    target: &str,
+    symlinks: &BTreeMap<String, String>,
+    dirs: &BTreeSet<String>,
+) -> bool {
+    let folded_syms: BTreeMap<String, &str> = symlinks
+        .iter()
+        .map(|(k, v)| (k.to_lowercase(), v.as_str()))
+        .collect();
+    let folded_dirs: BTreeSet<String> = dirs.iter().map(|d| d.to_lowercase()).collect();
+
+    let mut resolved: Vec<String> = entry_path.split('/').map(str::to_owned).collect();
+    resolved.pop();
+    let mut pending: VecDeque<String> = target.split('/').map(str::to_owned).collect();
+    let mut hops = 0_usize;
+
+    while let Some(seg) = pending.pop_front() {
+        match seg.as_str() {
+            "" | "." => continue,
+            ".." => {
+                if resolved.pop().is_none() {
+                    return false;
+                }
+                continue;
+            }
+            _ => resolved.push(seg),
+        }
+        let current = resolved.join("/");
+        let next = symlinks
+            .get(&current)
+            .map(String::as_str)
+            .or_else(|| folded_syms.get(&current.to_lowercase()).copied());
+        if let Some(next_target) = next {
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return false;
+            }
+            resolved.pop();
+            for part in next_target.split('/').collect::<Vec<_>>().into_iter().rev() {
+                pending.push_front(part.to_owned());
+            }
+        }
+    }
+    if resolved.is_empty() {
+        return true;
+    }
+    let final_path = resolved.join("/");
+    dirs.contains(&final_path) || folded_dirs.contains(&final_path.to_lowercase())
+}
+
+fn size_cap_message(max_bytes: u64) -> String {
+    format!(
+        "pulled archive exceeds the {} size limit (pass `--max-size` to raise it)",
+        format_bytes(max_bytes)
+    )
+}
+
+/// Format a byte count for human-readable output and diagnostics.
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+enum BlockRead {
+    Full,
+    Eof,
+}
+
+fn read_block<R: Read>(reader: &mut R, buf: &mut [u8; BLOCK_SIZE]) -> Result<BlockRead> {
+    let mut offset = 0;
+    while offset < BLOCK_SIZE {
+        let n = reader.read(&mut buf[offset..])?;
+        if n == 0 {
+            if offset == 0 {
+                return Ok(BlockRead::Eof);
+            }
+            bail!("truncated tar header block ({offset} of {BLOCK_SIZE} bytes)");
+        }
+        offset += n;
+    }
+    Ok(BlockRead::Full)
+}
+
+fn read_exact_vec<R: Read>(reader: &mut R, len: usize) -> Result<Vec<u8>> {
+    let mut buf = vec![0_u8; len];
+    reader
+        .read_exact(&mut buf)
+        .context("unexpected EOF in tar extended header")?;
+    Ok(buf)
+}
+
+fn skip_padding<R: Read>(reader: &mut R, size: u64) -> Result<()> {
+    let rem = (size % BLOCK_SIZE as u64) as usize;
+    if rem != 0 {
+        let mut pad = [0_u8; BLOCK_SIZE];
+        reader
+            .read_exact(&mut pad[..BLOCK_SIZE - rem])
+            .context("unexpected EOF in tar padding")?;
+    }
+    Ok(())
+}
+
+fn verify_checksum(header: &[u8; BLOCK_SIZE]) -> Result<()> {
+    let expected =
+        parse_octal(&header[148..156]).context("invalid checksum field in tar header")?;
+    let mut unsigned: u64 = 0;
+    let mut signed: i64 = 0;
+    for (idx, &byte) in header.iter().enumerate() {
+        let b = if (148..156).contains(&idx) {
+            b' '
+        } else {
+            byte
+        };
+        unsigned += u64::from(b);
+        signed += i64::from(b as i8);
+    }
+    if expected != unsigned && i64::try_from(expected).ok() != Some(signed) {
+        bail!("corrupt tar header checksum");
+    }
+    Ok(())
+}
+
+fn parse_octal(field: &[u8]) -> Result<u64> {
+    // Handle GNU base-256 binary encoding (high bit set on first byte).
+    if let Some(&first) = field.first()
+        && first & 0x80 != 0
+    {
+        if first & 0x40 != 0 {
+            bail!("negative binary tar header field");
+        }
+        let mut acc: u64 = u64::from(first & 0x7f);
+        for &b in &field[1..] {
+            acc = acc
+                .checked_mul(256)
+                .and_then(|v| v.checked_add(u64::from(b)))
+                .ok_or_else(|| anyhow::anyhow!("tar header field overflow"))?;
+        }
+        return Ok(acc);
+    }
+    let trimmed = field
+        .iter()
+        .copied()
+        .take_while(|&b| b != 0)
+        .collect::<Vec<u8>>();
+    let text = std::str::from_utf8(&trimmed)
+        .context("non-UTF-8 numeric tar field")?
+        .trim();
+    if text.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(text, 8).context("non-octal tar header field")
+}
+
+fn c_string(field: &[u8]) -> Result<String> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    let text = std::str::from_utf8(&field[..end]).context("non-UTF-8 path in tar header")?;
+    Ok(text.to_owned())
+}
+
+fn ustar_name(header: &[u8; BLOCK_SIZE]) -> Result<String> {
+    let name = c_string(&header[0..100])?;
+    let prefix = if &header[257..262] == b"ustar" {
+        c_string(&header[345..500])?
+    } else {
+        String::new()
+    };
+    if prefix.is_empty() {
+        Ok(name)
+    } else if name.is_empty() {
+        Ok(prefix)
+    } else {
+        Ok(format!("{prefix}/{name}"))
+    }
+}
+
+fn parse_gnu_string(payload: &[u8]) -> Result<String> {
+    let trimmed = payload.strip_suffix(b"\0").unwrap_or(payload);
+    if trimmed.contains(&0) {
+        bail!("NUL byte in GNU tar long path");
+    }
+    Ok(std::str::from_utf8(trimmed)
+        .context("non-UTF-8 GNU tar long path")?
+        .to_owned())
+}
+
+fn parse_pax_records(mut data: &[u8], out: &mut PaxOverrides) -> Result<()> {
+    while !data.is_empty() {
+        let Some(space) = data.iter().position(|&b| b == b' ') else {
+            bail!("malformed PAX header record");
+        };
+        let len_str = std::str::from_utf8(&data[..space]).context("invalid PAX length")?;
+        let len: usize = len_str.parse().context("invalid PAX record length")?;
+        if len < space + 2 || len > data.len() {
+            bail!("truncated or invalid PAX record length");
+        }
+        let record = &data[space + 1..len];
+        let record = record
+            .strip_suffix(b"\n")
+            .ok_or_else(|| anyhow::anyhow!("PAX record missing newline"))?;
+        if let Some(eq) = record.iter().position(|&b| b == b'=') {
+            let key = std::str::from_utf8(&record[..eq]).context("invalid PAX key")?;
+            let val = std::str::from_utf8(&record[eq + 1..]).context("invalid PAX value")?;
+            match key {
+                "path" => out.path = Some(val.to_owned()),
+                "linkpath" => out.linkpath = Some(val.to_owned()),
+                "size" => {
+                    let parsed: u64 = val.parse().context("invalid PAX size")?;
+                    out.size = Some(parsed);
+                }
+                _ => {}
+            }
+        }
+        data = &data[len..];
+    }
+    Ok(())
+}
+
+/// Validate and normalize an archive path; returns a clean relative forward-slash
+/// path (empty only for `.`/`./` when `allow_root_dir` is true).
+///
+/// Rejects NUL bytes, backslashes, leading `/`, `..`, colons / Windows drive
+/// prefixes in ANY component (including after leading `./`), and verifies every
+/// native `std::path::Component` is `Component::Normal`.
+pub fn validate_extract_path(raw: &str, allow_root_dir: bool) -> Result<String> {
+    if raw.len() > MAX_PATH_LEN {
+        bail!("hostile archive path exceeds {MAX_PATH_LEN}-byte length limit");
+    }
+    if raw.contains('\0') {
+        bail!("hostile archive path contains NUL byte");
+    }
+    if raw.contains('\\') {
+        bail!(
+            "hostile archive path `{}` contains backslash",
+            safe_text(raw)
+        );
+    }
+    if raw.starts_with('/') {
+        bail!(
+            "hostile archive path `{}`: absolute paths are not allowed",
+            safe_text(raw)
+        );
+    }
+    let mut parts = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => bail!(
+                "hostile archive path `{}`: `..` traversal is not allowed",
+                safe_text(raw)
+            ),
+            other => {
+                if other.contains(':') {
+                    bail!(
+                        "hostile archive path `{}`: drive prefixes and colons are not allowed",
+                        safe_text(raw)
+                    );
+                }
+                // Confirm the OS path parser agrees this is a single normal segment.
+                let mut comps = Path::new(other).components();
+                match (comps.next(), comps.next()) {
+                    (Some(Component::Normal(_)), None) => {}
+                    _ => bail!(
+                        "hostile archive path `{}`: invalid path component `{}`",
+                        safe_text(raw),
+                        safe_text(other)
+                    ),
+                }
+                parts.push(other);
+                if parts.len() > MAX_PATH_DEPTH {
+                    bail!("hostile archive path exceeds {MAX_PATH_DEPTH}-segment depth limit");
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        if allow_root_dir {
+            return Ok(String::new());
+        }
+        bail!("hostile archive path `{}`: empty path", safe_text(raw));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Validate that a symlink at relative `entry_path` with `link_target` is
+/// relative and lexically contained within the extraction root.
+pub fn validate_symlink_target(entry_path: &str, link_target: &str) -> Result<()> {
+    if link_target.len() > MAX_PATH_LEN {
+        bail!(
+            "hostile symlink `{}`: target exceeds {MAX_PATH_LEN}-byte limit",
+            safe_text(entry_path)
+        );
+    }
+    if link_target.is_empty() || link_target.contains('\0') {
+        bail!(
+            "hostile symlink `{}`: empty or NUL target",
+            safe_text(entry_path)
+        );
+    }
+    if link_target.contains('\\') {
+        bail!(
+            "hostile symlink `{}`: backslash in target `{}`",
+            safe_text(entry_path),
+            safe_text(link_target)
+        );
+    }
+    if link_target.starts_with('/') || link_target.contains(':') {
+        bail!(
+            "hostile symlink `{}` -> `{}`: absolute or drive-prefixed targets are not allowed",
+            safe_text(entry_path),
+            safe_text(link_target)
+        );
+    }
+    let parent_depth = entry_path.split('/').count().saturating_sub(1);
+    let mut depth = parent_depth;
+    for seg in link_target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if depth == 0 {
+                    bail!(
+                        "hostile symlink `{}` -> `{}`: target escapes destination directory",
+                        safe_text(entry_path),
+                        safe_text(link_target)
+                    );
+                }
+                depth -= 1;
+            }
+            _ => depth += 1,
+        }
+    }
+    Ok(())
+}
+
+/// True for Unicode default-ignorable / zero-width / format / bidi / variation
+/// selector code points that HFS+ ignores during filename comparison (Apple
+/// TN1150) or that can obscure paths.
+fn is_ignorable_format_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFF8}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
+/// Strip HFS+-ignorable formatting characters and apply Unicode casefolding.
+fn hfs_folded_key(path: &str) -> String {
+    path.chars()
+        .filter(|&c| !is_ignorable_format_char(c))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Coarse normalization-safe bucket key for paths containing non-ASCII
+/// components (after stripping HFS+-ignorable characters): ASCII segments are
+/// lowercased verbatim, while any remaining non-ASCII segment maps to a shared
+/// sentinel so macOS NFC/NFD/HFS+ and Windows Unicode equivalences are soundly
+/// over-approximated without false negatives.
+fn non_ascii_bucket_key(path: &str) -> Option<String> {
+    let stripped = hfs_folded_key(path);
+    if stripped.is_ascii() {
+        return None;
+    }
+    let mapped = stripped
+        .split('/')
+        .map(|seg| {
+            if seg.is_ascii() {
+                seg.to_owned()
+            } else {
+                "\0na".to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    Some(mapped)
+}
+
+/// Verify that resolving every symlink in `symlinks` through any chain of other
+/// symlinks stays strictly inside the root under exact-case, HFS+/Unicode
+/// ignorable-stripped case-folded, and normalization-safe (NFC/NFD) lookups,
+/// strictly bounding bucket sizes and total enqueued BFS states before
+/// allocation.
+pub fn verify_symlink_chains(symlinks: &BTreeMap<String, String>) -> Result<()> {
+    let mut folded: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut non_ascii_buckets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (path, target) in symlinks {
+        let fkey = hfs_folded_key(path);
+        let fset = folded.entry(fkey).or_default();
+        fset.insert(target.clone());
+        if fset.len() > MAX_ALIAS_BUCKET {
+            bail!(
+                "symlink verification exceeded alias bucket cap ({MAX_ALIAS_BUCKET}) around `{}`",
+                safe_text(path)
+            );
+        }
+        if let Some(bucket) = non_ascii_bucket_key(path) {
+            let bset = non_ascii_buckets.entry(bucket).or_default();
+            bset.insert(target.clone());
+            if bset.len() > MAX_ALIAS_BUCKET {
+                bail!(
+                    "symlink verification exceeded non-ASCII alias bucket cap ({MAX_ALIAS_BUCKET}) around `{}`",
+                    safe_text(path)
+                );
+            }
+        }
+    }
+
+    let mut total_states = 0_usize;
+    for (entry_path, target) in symlinks {
+        // Reject any symlink in the combined namespace that has an unsafe direct target.
+        validate_symlink_target(entry_path, target)?;
+
+        // Check exact-case chain and combined HFS+-folded + normalization-safe chain.
+        verify_one_chain(entry_path, target, &mut total_states, |cur| {
+            symlinks.get(cur).map(|t| {
+                let mut s = BTreeSet::new();
+                s.insert(t.as_str());
+                s
+            })
+        })?;
+        verify_one_chain(entry_path, target, &mut total_states, |cur| {
+            let mut out = BTreeSet::new();
+            if let Some(fset) = folded.get(&hfs_folded_key(cur)) {
+                out.extend(fset.iter().map(String::as_str));
+            }
+            if let Some(bucket) = non_ascii_bucket_key(cur)
+                && let Some(bset) = non_ascii_buckets.get(&bucket)
+            {
+                out.extend(bset.iter().map(String::as_str));
+            }
+            (!out.is_empty()).then_some(out)
+        })?;
+    }
+    Ok(())
+}
+
+fn verify_one_chain<'a, F>(
+    entry_path: &str,
+    target: &str,
+    total_states: &mut usize,
+    lookup: F,
+) -> Result<()>
+where
+    F: Fn(&str) -> Option<BTreeSet<&'a str>>,
+{
+    let mut base: Vec<String> = entry_path.split('/').map(str::to_owned).collect();
+    base.pop();
+    let initial_pending: VecDeque<String> = target.split('/').map(str::to_owned).collect();
+    let mut queue: VecDeque<(Vec<String>, VecDeque<String>, usize)> = VecDeque::new();
+    *total_states += 1;
+    if *total_states > MAX_SYMLINK_CHAIN_STATES {
+        bail!(
+            "symlink chain verification exceeded {MAX_SYMLINK_CHAIN_STATES}-state safety budget (ambiguous symlink aliases around `{}`)",
+            safe_text(entry_path)
+        );
+    }
+    queue.push_back((base, initial_pending, 0));
+
+    while let Some((mut resolved, mut pending, mut hops)) = queue.pop_front() {
+        while let Some(seg) = pending.pop_front() {
+            match seg.as_str() {
+                "" | "." => continue,
+                ".." => {
+                    if resolved.pop().is_none() {
+                        bail!(
+                            "hostile symlink chain from `{}` -> `{}` escapes destination directory",
+                            safe_text(entry_path),
+                            safe_text(target)
+                        );
+                    }
+                    continue;
+                }
+                _ => resolved.push(seg),
+            }
+            let current = resolved.join("/");
+            if let Some(next_targets) = lookup(&current) {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    bail!(
+                        "hostile symlink `{}`: symlink chain exceeds {MAX_SYMLINK_HOPS} hops",
+                        safe_text(entry_path)
+                    );
+                }
+                resolved.pop();
+                for next_target in next_targets {
+                    // Charge the aggregate state budget BEFORE cloning/enqueueing
+                    // so queue allocation is strictly bounded.
+                    *total_states += 1;
+                    if *total_states > MAX_SYMLINK_CHAIN_STATES {
+                        bail!(
+                            "symlink chain verification exceeded {MAX_SYMLINK_CHAIN_STATES}-state safety budget (ambiguous symlink aliases around `{}`)",
+                            safe_text(entry_path)
+                        );
+                    }
+                    if next_target.starts_with('/')
+                        || next_target.contains('\\')
+                        || next_target.contains(':')
+                    {
+                        bail!(
+                            "hostile symlink chain from `{}` -> `{}` traverses escaping destination symlink `{}` -> `{}`",
+                            safe_text(entry_path),
+                            safe_text(target),
+                            safe_text(&current),
+                            safe_text(next_target)
+                        );
+                    }
+                    let mut branch_pending = pending.clone();
+                    let parts: Vec<String> = next_target.split('/').map(str::to_owned).collect();
+                    for part in parts.into_iter().rev() {
+                        branch_pending.push_front(part);
+                    }
+                    queue.push_back((resolved.clone(), branch_pending, hops));
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+struct RetainedNamespace {
+    symlinks: BTreeMap<String, String>,
+    dirs: BTreeSet<String>,
+}
+
+/// Collect symlinks and directories already present in `dest_dir` that will be
+/// retained after merging `staged_entries` (never following symlinks).
+/// Fails closed if any entry cannot be inspected, is non-UTF-8, or if
+/// `dest_dir` exceeds the inspectable entry budget.
+fn collect_retained_namespace(
+    dest_dir: &Path,
+    skip_exact_top: Option<&str>,
+    staged_entries: &BTreeSet<String>,
+) -> Result<RetainedNamespace> {
+    let mut out = RetainedNamespace {
+        symlinks: BTreeMap::new(),
+        dirs: BTreeSet::new(),
+    };
+    let mut visited = 0_u64;
+    scan_dest_namespace(
+        dest_dir,
+        "",
+        skip_exact_top,
+        staged_entries,
+        &mut visited,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+fn scan_dest_namespace(
+    dir: &Path,
+    prefix: &str,
+    skip_exact_top: Option<&str>,
+    staged_entries: &BTreeSet<String>,
+    visited: &mut u64,
+    out: &mut RetainedNamespace,
+) -> Result<()> {
+    for item in fs::read_dir(dir)
+        .with_context(|| format!("inspecting destination directory `{}`", dir.display()))?
+    {
+        let item = item?;
+        let name = item.file_name();
+        let name_str = name.to_str().ok_or_else(|| {
+            anyhow::anyhow!(
+                "destination `{}` contains a non-UTF-8 entry; refusing to merge without full symlink verification",
+                dir.display()
+            )
+        })?;
+        if prefix.is_empty() && skip_exact_top == Some(name_str) {
+            continue;
+        }
+        *visited += 1;
+        if *visited > DEFAULT_PULL_MAX_ENTRIES {
+            return Err(limit_error(format!(
+                "destination `{}` exceeds {DEFAULT_PULL_MAX_ENTRIES} entries; refusing merge because symlink safety cannot be verified",
+                dir.display()
+            )));
+        }
+        let rel = if prefix.is_empty() {
+            name_str.to_owned()
+        } else {
+            format!("{prefix}/{name_str}")
+        };
+        let path = dir.join(&name);
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("inspecting destination entry `{}`", safe_text(&rel)))?;
+        if is_reparse_or_symlink(&meta) {
+            // Only exclude an existing symlink when the exact relative path is
+            // overwritten (never drop retained symlinks on case-sensitive FSes).
+            if staged_entries.contains(&rel) {
+                continue;
+            }
+            let target = fs::read_link(&path)
+                .with_context(|| format!("reading destination symlink `{}`", safe_text(&rel)))?;
+            let t = target.to_str().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "destination symlink `{}` has a non-UTF-8 target; refusing merge",
+                    safe_text(&rel)
+                )
+            })?;
+            out.symlinks.insert(rel, t.to_owned());
+        } else if meta.is_dir() {
+            out.dirs.insert(rel.clone());
+            scan_dest_namespace(&path, &rel, skip_exact_top, staged_entries, visited, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Join `rel` (validated forward-slash relative path) onto `root`, verifying no
+/// ancestor component inside `root` is a symlink. When `create_parents` is true,
+/// missing intermediate directories are created safely, counted against
+/// `max_entries`, and checked against OS-native filesystem alias collisions.
+fn safe_join_no_symlink(
+    root: &Path,
+    rel: &str,
+    create_parents: bool,
+    created_stage_dirs: &mut BTreeSet<String>,
+    entries_seen: &mut u64,
+    max_entries: u64,
+) -> Result<PathBuf> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let mut cur = root.to_path_buf();
+    let mut prefix = String::new();
+    for (idx, part) in parts.iter().enumerate() {
+        cur.push(part);
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        let is_last = idx + 1 == parts.len();
+        if !is_last {
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if is_reparse_or_symlink(&meta) {
+                        bail!(
+                            "hostile archive path `{}` traverses symlink `{}`",
+                            safe_text(rel),
+                            safe_text(&prefix)
+                        );
+                    }
+                    if !meta.is_dir() {
+                        bail!(
+                            "archive path `{}` crosses non-directory `{}`",
+                            safe_text(rel),
+                            safe_text(&prefix)
+                        );
+                    }
+                    if !created_stage_dirs.contains(&prefix) {
+                        bail!(
+                            "hostile archive path `{}` collides with a filesystem-aliased directory `{}`",
+                            safe_text(rel),
+                            safe_text(&prefix)
+                        );
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound && create_parents => {
+                    *entries_seen += 1;
+                    if *entries_seen > max_entries {
+                        return Err(limit_error(format!(
+                            "pulled archive exceeds the {max_entries}-entry limit (including synthesized parent directories)"
+                        )));
+                    }
+                    match fs::create_dir(&cur) {
+                        Ok(()) => {
+                            created_stage_dirs.insert(prefix.clone());
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                            bail!(
+                                "hostile archive path `{}` collides with a filesystem-aliased directory `{}`",
+                                safe_text(rel),
+                                safe_text(&prefix)
+                            );
+                        }
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!("creating parent directory `{}`", safe_text(&prefix))
+                            });
+                        }
+                    }
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn create_new_nofollow(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    opts.open(path)
+}
+
+// ------------------------------------------ transactional publication ----
+
+/// Publish `stage` into an existing non-empty `dest_dir` with full conflict
+/// preflight, no-follow directory anchoring (O(depth) descriptors, never
+/// holding descriptors per entry), link-backed zero-gap file replacement where
+/// supported, and backup preservation if rollback cannot restore every file.
+#[cfg(unix)]
+fn publish_staged_tree_transactional(
+    stage: &Path,
+    dest_dir: &Path,
+    backup: tempfile::TempDir,
+) -> Result<()> {
+    use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
+    use rustix::fs::{
+        AtFlags, CWD, FileType, Mode, OFlags, linkat, openat, renameat, statat, unlinkat,
+    };
+
+    fn open_dir_nofollow(dirfd: BorrowedFd<'_>, name: &Path) -> io::Result<OwnedFd> {
+        openat(
+            dirfd,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)
+    }
+
+    fn open_rel_dir_nofollow(
+        root_fd: BorrowedFd<'_>,
+        rel_dir: &[std::ffi::OsString],
+    ) -> io::Result<OwnedFd> {
+        let mut cur = rustix::io::fcntl_dupfd_cloexec(root_fd, 0).map_err(io::Error::from)?;
+        for seg in rel_dir {
+            cur = open_dir_nofollow(cur.as_fd(), Path::new(seg))?;
+        }
+        Ok(cur)
+    }
+
+    let dest_fd = open_dir_nofollow(CWD, dest_dir)
+        .with_context(|| format!("opening destination directory `{}`", dest_dir.display()))?;
+    let stage_fd = open_dir_nofollow(CWD, stage)
+        .with_context(|| format!("opening staging directory `{}`", stage.display()))?;
+    let backup_fd = open_dir_nofollow(CWD, backup.path())
+        .with_context(|| format!("opening backup directory `{}`", backup.path().display()))?;
+
+    enum Action {
+        MovedNew {
+            rel_dir: Vec<std::ffi::OsString>,
+            name: std::ffi::OsString,
+        },
+        Replaced {
+            rel_dir: Vec<std::ffi::OsString>,
+            name: std::ffi::OsString,
+            backup_name: String,
+        },
+    }
+
+    fn preflight(stage_path: &Path, dst_fd: BorrowedFd<'_>, prefix: &str) -> Result<()> {
+        let mut names: Vec<_> = fs::read_dir(stage_path)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|e| e.file_name())
+            .collect();
+        names.sort();
+
+        for name in names {
+            let src = stage_path.join(&name);
+            let src_meta = fs::symlink_metadata(&src)?;
+            let src_is_dir = src_meta.is_dir() && !src_meta.file_type().is_symlink();
+            let rel = if prefix.is_empty() {
+                name.to_string_lossy().into_owned()
+            } else {
+                format!("{prefix}/{}", name.to_string_lossy())
+            };
+            match statat(dst_fd, Path::new(&name), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(dst_st) => {
+                    let ft = FileType::from_raw_mode(dst_st.st_mode);
+                    if src_is_dir {
+                        if ft != FileType::Directory {
+                            bail!(
+                                "cannot replace non-directory `{}` with directory from archive",
+                                safe_text(&rel)
+                            );
+                        }
+                        let sub_dst =
+                            open_dir_nofollow(dst_fd, Path::new(&name)).with_context(|| {
+                                format!(
+                                    "opening destination subdirectory `{}` (no-follow)",
+                                    safe_text(&rel)
+                                )
+                            })?;
+                        preflight(&src, sub_dst.as_fd(), &rel)?;
+                    } else if ft == FileType::Directory {
+                        bail!(
+                            "cannot replace directory `{}` with file from archive",
+                            safe_text(&rel)
+                        );
+                    }
+                }
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(err) => {
+                    return Err(io::Error::from(err))
+                        .with_context(|| format!("inspecting destination `{}`", safe_text(&rel)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    preflight(stage, dest_fd.as_fd(), "")?;
+
+    let mut log: Vec<Action> = Vec::new();
+    let mut counter: u64 = 0;
+    let mut rollback_failures: Vec<String> = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply(
+        stage_path: &Path,
+        rel_dir: &mut Vec<std::ffi::OsString>,
+        src_fd: BorrowedFd<'_>,
+        dst_fd: BorrowedFd<'_>,
+        backup_fd: BorrowedFd<'_>,
+        log: &mut Vec<Action>,
+        counter: &mut u64,
+        rollback_failures: &mut Vec<String>,
+    ) -> Result<()> {
+        let mut names: Vec<_> = fs::read_dir(stage_path)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|e| e.file_name())
+            .collect();
+        names.sort();
+
+        for name in names {
+            let src_child = stage_path.join(&name);
+            let src_meta = fs::symlink_metadata(&src_child)?;
+            let src_is_dir = src_meta.is_dir() && !src_meta.file_type().is_symlink();
+            let name_path = Path::new(&name);
+
+            match statat(dst_fd, name_path, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(rustix::io::Errno::NOENT) => {
+                    // Allocate rollback entry BEFORE mutating filesystem.
+                    log.reserve(1);
+                    let action = Action::MovedNew {
+                        rel_dir: rel_dir.clone(),
+                        name: name.clone(),
+                    };
+                    renameat(src_fd, name_path, dst_fd, name_path).map_err(io::Error::from)?;
+                    log.push(action);
+                }
+                Ok(dst_st) => {
+                    let ft = FileType::from_raw_mode(dst_st.st_mode);
+                    if src_is_dir {
+                        if ft != FileType::Directory {
+                            bail!("destination entry changed type before publish");
+                        }
+                        let sub_src = open_dir_nofollow(src_fd, name_path)?;
+                        let sub_dst = open_dir_nofollow(dst_fd, name_path)?;
+                        rel_dir.push(name);
+                        let res = apply(
+                            &src_child,
+                            rel_dir,
+                            sub_src.as_fd(),
+                            sub_dst.as_fd(),
+                            backup_fd,
+                            log,
+                            counter,
+                            rollback_failures,
+                        );
+                        rel_dir.pop();
+                        res?;
+                    } else {
+                        if ft == FileType::Directory {
+                            bail!("destination entry changed into directory before publish");
+                        }
+                        *counter += 1;
+                        let bak_name = format!("b{}", *counter);
+                        let bak_path = Path::new(&bak_name);
+                        // Pre-allocate rollback record BEFORE mutating anything.
+                        log.reserve(1);
+                        let action = Action::Replaced {
+                            rel_dir: rel_dir.clone(),
+                            name: name.clone(),
+                            backup_name: bak_name.clone(),
+                        };
+
+                        // Prefer hard-linking original into backup_fd before atomic
+                        // in-place renameat so the destination entry is never absent.
+                        if linkat(dst_fd, name_path, backup_fd, bak_path, AtFlags::empty()).is_ok()
+                        {
+                            if let Err(err) = renameat(src_fd, name_path, dst_fd, name_path) {
+                                let _ = unlinkat(backup_fd, bak_path, AtFlags::empty());
+                                return Err(io::Error::from(err).into());
+                            }
+                        } else {
+                            // Fallback when hard-linking is unsupported (e.g. symlinks on some FSes).
+                            renameat(dst_fd, name_path, backup_fd, bak_path)
+                                .map_err(io::Error::from)?;
+                            if let Err(err) = renameat(src_fd, name_path, dst_fd, name_path) {
+                                if let Err(restore_err) =
+                                    renameat(backup_fd, bak_path, dst_fd, name_path)
+                                {
+                                    rollback_failures.push(format!(
+                                        "restore `{}` from backup `{bak_name}` failed: {}",
+                                        name.to_string_lossy(),
+                                        io::Error::from(restore_err)
+                                    ));
+                                }
+                                return Err(io::Error::from(err).into());
+                            }
+                        }
+                        log.push(action);
+                    }
+                }
+                Err(err) => return Err(io::Error::from(err).into()),
+            }
+        }
+        Ok(())
+    }
+
+    let mut rel_dir = Vec::new();
+    if let Err(err) = apply(
+        stage,
+        &mut rel_dir,
+        stage_fd.as_fd(),
+        dest_fd.as_fd(),
+        backup_fd.as_fd(),
+        &mut log,
+        &mut counter,
+        &mut rollback_failures,
+    ) {
+        // Transactional rollback in reverse order using bounded O(depth) descriptors.
+        for action in log.into_iter().rev() {
+            match action {
+                Action::MovedNew { rel_dir, name } => {
+                    match (
+                        open_rel_dir_nofollow(stage_fd.as_fd(), &rel_dir),
+                        open_rel_dir_nofollow(dest_fd.as_fd(), &rel_dir),
+                    ) {
+                        (Ok(sp), Ok(dp)) => {
+                            if let Err(re) =
+                                renameat(dp.as_fd(), Path::new(&name), sp.as_fd(), Path::new(&name))
+                            {
+                                rollback_failures.push(format!(
+                                    "undo new `{}`: {}",
+                                    name.to_string_lossy(),
+                                    io::Error::from(re)
+                                ));
+                            }
+                        }
+                        (Err(e), _) | (_, Err(e)) => {
+                            rollback_failures.push(format!(
+                                "open parent for undo `{}`: {e}",
+                                name.to_string_lossy()
+                            ));
+                        }
+                    }
+                }
+                Action::Replaced {
+                    rel_dir,
+                    name,
+                    backup_name,
+                } => {
+                    match (
+                        open_rel_dir_nofollow(stage_fd.as_fd(), &rel_dir),
+                        open_rel_dir_nofollow(dest_fd.as_fd(), &rel_dir),
+                    ) {
+                        (Ok(sp), Ok(dp)) => {
+                            let _ = renameat(
+                                dp.as_fd(),
+                                Path::new(&name),
+                                sp.as_fd(),
+                                Path::new(&name),
+                            );
+                            if let Err(re) = renameat(
+                                backup_fd.as_fd(),
+                                Path::new(&backup_name),
+                                dp.as_fd(),
+                                Path::new(&name),
+                            ) {
+                                rollback_failures.push(format!(
+                                    "restore `{}` from backup `{backup_name}`: {}",
+                                    name.to_string_lossy(),
+                                    io::Error::from(re)
+                                ));
+                            }
+                        }
+                        (Err(e), _) | (_, Err(e)) => {
+                            rollback_failures.push(format!(
+                                "open parent for restore `{}` (backup `{backup_name}`): {e}",
+                                name.to_string_lossy()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if !rollback_failures.is_empty() {
+            let kept = backup.keep();
+            bail!(
+                "{err}; rollback was incomplete ({}) — original files preserved in `{}`",
+                rollback_failures.join("; "),
+                kept.display()
+            );
+        }
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn publish_staged_tree_transactional(
+    stage: &Path,
+    dest_dir: &Path,
+    backup: tempfile::TempDir,
+) -> Result<()> {
+    publish_staged_tree_portable(stage, dest_dir, backup)
+}
+
+#[cfg(any(not(unix), test))]
+fn publish_staged_tree_portable(
+    stage: &Path,
+    dest_dir: &Path,
+    backup: tempfile::TempDir,
+) -> Result<()> {
+    enum Action {
+        MovedNew {
+            src: PathBuf,
+            dst: PathBuf,
+        },
+        Replaced {
+            src: PathBuf,
+            dst: PathBuf,
+            bak: PathBuf,
+        },
+    }
+
+    fn verify_dir_chain_no_reparse(root: &Path, rel: &[std::ffi::OsString]) -> Result<()> {
+        let root_meta = fs::symlink_metadata(root)?;
+        if is_reparse_or_symlink(&root_meta) || !root_meta.is_dir() {
+            bail!(
+                "destination root `{}` is a symlink/reparse point or not a directory",
+                root.display()
+            );
+        }
+        let mut cur = root.to_path_buf();
+        for seg in rel {
+            cur.push(seg);
+            let meta = fs::symlink_metadata(&cur)?;
+            if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                bail!(
+                    "destination directory `{}` changed to a symlink/reparse point",
+                    cur.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn preflight(
+        root: &Path,
+        rel: &mut Vec<std::ffi::OsString>,
+        stage_path: &Path,
+        dst_path: &Path,
+    ) -> Result<()> {
+        verify_dir_chain_no_reparse(root, rel)?;
+        let mut names: Vec<_> = fs::read_dir(stage_path)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|e| e.file_name())
+            .collect();
+        names.sort();
+        for name in names {
+            let src = stage_path.join(&name);
+            let dst = dst_path.join(&name);
+            let src_meta = fs::symlink_metadata(&src)?;
+            let src_is_dir = src_meta.is_dir() && !is_reparse_or_symlink(&src_meta);
+            match fs::symlink_metadata(&dst) {
+                Ok(dst_meta) => {
+                    if src_is_dir {
+                        if is_reparse_or_symlink(&dst_meta) || !dst_meta.is_dir() {
+                            bail!(
+                                "cannot replace non-directory `{}` with directory from archive",
+                                dst.display()
+                            );
+                        }
+                        rel.push(name);
+                        let res = preflight(root, rel, &src, &dst);
+                        rel.pop();
+                        res?;
+                    } else if dst_meta.is_dir() && !is_reparse_or_symlink(&dst_meta) {
+                        bail!(
+                            "cannot replace directory `{}` with file from archive",
+                            dst.display()
+                        );
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
+    }
+
+    let mut rel_chain = Vec::new();
+    preflight(dest_dir, &mut rel_chain, stage, dest_dir)?;
+
+    let mut log = Vec::new();
+    let mut counter = 0_u64;
+    let mut rollback_failures: Vec<String> = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply(
+        root: &Path,
+        rel: &mut Vec<std::ffi::OsString>,
+        stage_path: &Path,
+        dst_path: &Path,
+        backup_dir: &Path,
+        log: &mut Vec<Action>,
+        counter: &mut u64,
+        rollback_failures: &mut Vec<String>,
+    ) -> Result<()> {
+        verify_dir_chain_no_reparse(root, rel)?;
+        let mut names: Vec<_> = fs::read_dir(stage_path)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|e| e.file_name())
+            .collect();
+        names.sort();
+        for name in names {
+            verify_dir_chain_no_reparse(root, rel)?;
+            let src = stage_path.join(&name);
+            let dst = dst_path.join(&name);
+            let src_meta = fs::symlink_metadata(&src)?;
+            let src_is_dir = src_meta.is_dir() && !is_reparse_or_symlink(&src_meta);
+            match fs::symlink_metadata(&dst) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    log.reserve(1);
+                    let action = Action::MovedNew {
+                        src: src.clone(),
+                        dst: dst.clone(),
+                    };
+                    fs::rename(&src, &dst)?;
+                    log.push(action);
+                }
+                Ok(dst_meta) => {
+                    if src_is_dir {
+                        if is_reparse_or_symlink(&dst_meta) || !dst_meta.is_dir() {
+                            bail!("destination entry changed type before publish");
+                        }
+                        rel.push(name);
+                        let res = apply(
+                            root,
+                            rel,
+                            &src,
+                            &dst,
+                            backup_dir,
+                            log,
+                            counter,
+                            rollback_failures,
+                        );
+                        rel.pop();
+                        res?;
+                    } else {
+                        if dst_meta.is_dir() && !is_reparse_or_symlink(&dst_meta) {
+                            bail!("destination entry changed into directory before publish");
+                        }
+                        *counter += 1;
+                        let bak = backup_dir.join(format!("b{}", *counter));
+                        log.reserve(1);
+                        let action = Action::Replaced {
+                            src: src.clone(),
+                            dst: dst.clone(),
+                            bak: bak.clone(),
+                        };
+                        fs::rename(&dst, &bak)?;
+                        if let Err(err) = fs::rename(&src, &dst) {
+                            if let Err(re) = fs::rename(&bak, &dst) {
+                                rollback_failures.push(format!(
+                                    "restore `{}` from `{}`: {re}",
+                                    dst.display(),
+                                    bak.display()
+                                ));
+                            }
+                            return Err(err.into());
+                        }
+                        log.push(action);
+                    }
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
+    }
+
+    let mut apply_rel = Vec::new();
+    if let Err(err) = apply(
+        dest_dir,
+        &mut apply_rel,
+        stage,
+        dest_dir,
+        backup.path(),
+        &mut log,
+        &mut counter,
+        &mut rollback_failures,
+    ) {
+        for action in log.into_iter().rev() {
+            match action {
+                Action::MovedNew { src, dst } => {
+                    if let Err(re) = fs::rename(&dst, &src) {
+                        rollback_failures.push(format!("undo new `{}`: {re}", dst.display()));
+                    }
+                }
+                Action::Replaced { src, dst, bak } => {
+                    let _ = fs::rename(&dst, &src);
+                    if let Err(re) = fs::rename(&bak, &dst) {
+                        rollback_failures.push(format!(
+                            "restore `{}` from `{}`: {re}",
+                            dst.display(),
+                            bak.display()
+                        ));
+                    }
+                }
+            }
+        }
+        if !rollback_failures.is_empty() {
+            let kept = backup.keep();
+            bail!(
+                "{err}; rollback was incomplete ({}) — original files preserved in `{}`",
+                rollback_failures.join("; "),
+                kept.display()
+            );
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    fn gzip_tar(raw_tar: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(raw_tar).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn raw_entry(name: &str, typeflag: u8, body: &[u8], mode: u32, link: Option<&str>) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&build_ustar_header(
+            name,
+            typeflag,
+            body.len() as u64,
+            mode,
+            0,
+            link,
+        ));
+        out.extend_from_slice(body);
+        let rem = body.len() % BLOCK_SIZE;
+        if rem != 0 {
+            out.resize(out.len() + (BLOCK_SIZE - rem), 0);
+        }
+        out
+    }
+
+    fn finish_raw(mut tar: Vec<u8>) -> Vec<u8> {
+        tar.extend_from_slice(&[0_u8; BLOCK_SIZE * 2]);
+        gzip_tar(&tar)
+    }
+
+    #[test]
+    fn round_trip_files_dirs_long_paths_and_safe_symlinks() {
+        let mut buf = Vec::new();
+        let enc = GzEncoder::new(&mut buf, Compression::fast());
+        let mut writer = TarWriter::new(enc);
+        writer.add_dir("src", 0o755).unwrap();
+        writer
+            .add_bytes("src/hello.txt", b"hello world\n", 0o644)
+            .unwrap();
+        let long_path = format!("deep/{}/leaf.txt", "a".repeat(120));
+        writer
+            .add_bytes(&long_path, b"long-path-ok", 0o755)
+            .unwrap();
+        #[cfg(unix)]
+        writer.add_symlink("src/link.txt", "hello.txt").unwrap();
+        let (enc, wstats) = writer.finish().unwrap();
+        enc.finish().unwrap();
+
+        assert_eq!(wstats.files, 2);
+        assert_eq!(wstats.directories, 1);
+
+        let dest = tempfile::tempdir().unwrap();
+        let out_dir = dest.path().join("extracted");
+        let estats = extract_tar_gz(&buf[..], &out_dir, ExtractLimits::default(), |_| {}).unwrap();
+        assert_eq!(estats.files, 2);
+        assert_eq!(
+            fs::read_to_string(out_dir.join("src/hello.txt")).unwrap(),
+            "hello world\n"
+        );
+        assert_eq!(
+            fs::read_to_string(out_dir.join(&long_path)).unwrap(),
+            "long-path-ok"
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::read_link(out_dir.join("src/link.txt")).unwrap(),
+                PathBuf::from("hello.txt")
+            );
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(out_dir.join(&long_path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+    }
+
+    #[test]
+    fn rejects_outgoing_backslash_or_colon_filenames() {
+        let mut buf = Vec::new();
+        let mut writer = TarWriter::new(&mut buf);
+        assert!(writer.add_bytes(r"dir\file.txt", b"x", 0o644).is_err());
+        assert!(writer.add_bytes("C:foo.txt", b"x", 0o644).is_err());
+    }
+
+    #[test]
+    fn rejects_absolute_dotdot_and_hidden_drive_prefixes() {
+        for bad in [
+            "/etc/passwd",
+            "../escape.txt",
+            "a/../../escape.txt",
+            "C:/win.txt",
+            "./C:/win.txt",
+            "sub/D:evil.txt",
+            r"a\..\b",
+        ] {
+            let gz = finish_raw(raw_entry(bad, b'0', b"evil", 0o644, None));
+            let dest = tempfile::tempdir().unwrap();
+            let err = extract_tar_gz(
+                &gz[..],
+                &dest.path().join("out"),
+                ExtractLimits::default(),
+                |_| {},
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("hostile"),
+                "expected hostile rejection for `{bad}`, got: {err}"
+            );
+            assert!(!dest.path().join("out").exists());
+        }
+    }
+
+    #[test]
+    fn rejects_symlink_escapes_direct_chained_case_folded_and_existing_dest() {
+        let dest = tempfile::tempdir().unwrap();
+
+        // Direct escape via relative ..
+        let gz = finish_raw(raw_entry(
+            "sub/esc",
+            b'2',
+            &[],
+            0o777,
+            Some("../../etc/passwd"),
+        ));
+        let err = extract_tar_gz(
+            &gz[..],
+            &dest.path().join("out1"),
+            ExtractLimits::default(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("escapes"), "got: {err}");
+
+        // Direct escape via absolute target
+        let gz = finish_raw(raw_entry("abs", b'2', &[], 0o777, Some("/etc/passwd")));
+        let err = extract_tar_gz(
+            &gz[..],
+            &dest.path().join("out2"),
+            ExtractLimits::default(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("absolute"), "got: {err}");
+
+        // Chained escape: a/b -> .. (valid alone), then x -> a/b/.. (escapes!)
+        let mut tar = raw_entry("a/b", b'2', &[], 0o777, Some(".."));
+        tar.extend_from_slice(&raw_entry("x", b'2', &[], 0o777, Some("a/b/..")));
+        let gz = finish_raw(tar);
+        let err = extract_tar_gz(
+            &gz[..],
+            &dest.path().join("out3"),
+            ExtractLimits::default(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("escapes"), "got: {err}");
+        assert!(!dest.path().join("out3").exists());
+
+        // Case-insensitive chained escape: a/B -> .. and x -> a/b/..
+        let mut tar = raw_entry("a/B", b'2', &[], 0o777, Some(".."));
+        tar.extend_from_slice(&raw_entry("x", b'2', &[], 0o777, Some("a/b/..")));
+        let gz = finish_raw(tar);
+        let err = extract_tar_gz(
+            &gz[..],
+            &dest.path().join("out4"),
+            ExtractLimits::default(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("escapes"), "got: {err}");
+
+        // Pre-existing destination symlink + staged symlink chaining to escape.
+        #[cfg(unix)]
+        {
+            let existing = dest.path().join("existing");
+            fs::create_dir_all(existing.join("a")).unwrap();
+            std::os::unix::fs::symlink("..", existing.join("a/b")).unwrap();
+            let gz = finish_raw(raw_entry("x", b'2', &[], 0o777, Some("a/b/..")));
+            let err =
+                extract_tar_gz(&gz[..], &existing, ExtractLimits::default(), |_| {}).unwrap_err();
+            assert!(err.to_string().contains("escapes"), "got: {err}");
+            assert!(!existing.join("x").exists());
+        }
+
+        // Writing a file through an earlier symlink in the same archive.
+        let mut tar = raw_entry("a", b'5', &[], 0o755, None);
+        tar.extend_from_slice(&raw_entry("a/sub", b'2', &[], 0o777, Some("..")));
+        tar.extend_from_slice(&raw_entry("a/sub/payload", b'0', b"pwn", 0o644, None));
+        let gz = finish_raw(tar);
+        let err = extract_tar_gz(
+            &gz[..],
+            &dest.path().join("out5"),
+            ExtractLimits::default(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("traverses symlink"), "got: {err}");
+    }
+
+    #[test]
+    fn transactional_merge_preflights_conflicts_without_partial_overwrite() {
+        let dest = tempfile::tempdir().unwrap();
+        let existing = dest.path().join("existing");
+        fs::create_dir_all(existing.join("conflict_dir")).unwrap();
+        fs::write(existing.join("a_first.txt"), "original-content").unwrap();
+
+        // Archive overwrites a_first.txt (alphabetically first) AND conflicts on conflict_dir.
+        let mut tar = raw_entry("a_first.txt", b'0', b"new-content", 0o644, None);
+        tar.extend_from_slice(&raw_entry(
+            "conflict_dir",
+            b'0',
+            b"file-vs-dir",
+            0o644,
+            None,
+        ));
+        let gz = finish_raw(tar);
+
+        let err = extract_tar_gz(&gz[..], &existing, ExtractLimits::default(), |_| {}).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot replace directory"),
+            "got: {err}"
+        );
+        // Original content MUST remain untouched!
+        assert_eq!(
+            fs::read_to_string(existing.join("a_first.txt")).unwrap(),
+            "original-content"
+        );
+    }
+
+    #[test]
+    fn rejects_hardlinks_devices_and_fifos() {
+        for (flag, needle) in [
+            (b'1', "hard links"),
+            (b'3', "device"),
+            (b'4', "device"),
+            (b'6', "FIFO"),
+        ] {
+            let gz = finish_raw(raw_entry("bad", flag, &[], 0o644, Some("target")));
+            let dest = tempfile::tempdir().unwrap();
+            let err = extract_tar_gz(
+                &gz[..],
+                &dest.path().join("out"),
+                ExtractLimits::default(),
+                |_| {},
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(needle),
+                "flag `{}` expected `{needle}`, got: {err}",
+                flag as char
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_size_cap_and_leaves_no_partial_files() {
+        let mut tar = raw_entry("first.bin", b'0', &vec![b'a'; 600], 0o644, None);
+        tar.extend_from_slice(&raw_entry(
+            "second.bin",
+            b'0',
+            &vec![b'b'; 600],
+            0o644,
+            None,
+        ));
+        let gz = finish_raw(tar);
+
+        let dest = tempfile::tempdir().unwrap();
+        let existing = dest.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        let err = extract_tar_gz(
+            &gz[..],
+            &existing,
+            ExtractLimits {
+                max_bytes: 1000,
+                max_entries: 100,
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(crate::exit::code_for(&err), ExitCode::LimitReached);
+        let msg = crate::exit::message_for(&err);
+        assert!(msg.contains("size limit"), "got: {msg}");
+        // Neither file leaked into `existing`.
+        assert!(!existing.join("first.bin").exists());
+        assert!(!existing.join("second.bin").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn strips_setuid_and_setgid_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let gz = finish_raw(raw_entry("suid", b'0', b"bin", 0o6755, None));
+        let dest = tempfile::tempdir().unwrap();
+        let out = dest.path().join("out");
+        extract_tar_gz(&gz[..], &out, ExtractLimits::default(), |_| {}).unwrap();
+        let mode = fs::metadata(out.join("suid")).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o755);
+    }
+
+    #[test]
+    fn rejects_implicit_parent_case_and_unicode_collisions() {
+        let dest = tempfile::tempdir().unwrap();
+        // Implicit parent `Dir/a` vs `dir/b`.
+        let mut tar = raw_entry("Dir/a.txt", b'0', b"1", 0o644, None);
+        tar.extend_from_slice(&raw_entry("dir/b.txt", b'0', b"2", 0o644, None));
+        let err = extract_tar_gz(
+            &finish_raw(tar)[..],
+            &dest.path().join("out1"),
+            ExtractLimits::default(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("case-insensitively"), "got: {err}");
+
+        // Unicode case collision `Ä/a` vs `ä/b`.
+        let mut tar2 = raw_entry("Ä/a.txt", b'0', b"1", 0o644, None);
+        tar2.extend_from_slice(&raw_entry("ä/b.txt", b'0', b"2", 0o644, None));
+        let err2 = extract_tar_gz(
+            &finish_raw(tar2)[..],
+            &dest.path().join("out2"),
+            ExtractLimits::default(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err2.to_string().contains("case-insensitively"),
+            "got: {err2}"
+        );
+    }
+
+    #[test]
+    fn validates_complete_gzip_stream_and_strict_tar_eof() {
+        let dest = tempfile::tempdir().unwrap();
+        // 1. Empty gzip stream (0 tar bytes) -> rejected.
+        let empty_gz = gzip_tar(&[]);
+        assert!(
+            extract_tar_gz(
+                &empty_gz[..],
+                &dest.path().join("e1"),
+                ExtractLimits::default(),
+                |_| {}
+            )
+            .is_err()
+        );
+
+        // 2. Single zero block instead of two -> rejected.
+        let mut one_zero = raw_entry("ok.txt", b'0', b"hi", 0o644, None);
+        one_zero.extend_from_slice(&[0_u8; BLOCK_SIZE]);
+        assert!(
+            extract_tar_gz(
+                &gzip_tar(&one_zero)[..],
+                &dest.path().join("e2"),
+                ExtractLimits::default(),
+                |_| {}
+            )
+            .is_err()
+        );
+
+        // 3. Non-zero trailing garbage inside tar stream after 2 zero blocks -> rejected.
+        let mut bad_tar_pad = raw_entry("ok.txt", b'0', b"hi", 0o644, None);
+        bad_tar_pad.extend_from_slice(&[0_u8; BLOCK_SIZE * 2]);
+        bad_tar_pad.extend_from_slice(b"junk");
+        assert!(
+            extract_tar_gz(
+                &gzip_tar(&bad_tar_pad)[..],
+                &dest.path().join("e3"),
+                ExtractLimits::default(),
+                |_| {}
+            )
+            .is_err()
+        );
+
+        // 4. Trailing non-zero bytes after gzip footer -> rejected.
+        let mut bad_gz_suffix = finish_raw(raw_entry("ok.txt", b'0', b"hi", 0o644, None));
+        bad_gz_suffix.extend_from_slice(b"trailing");
+        assert!(
+            extract_tar_gz(
+                &bad_gz_suffix[..],
+                &dest.path().join("e4"),
+                ExtractLimits::default(),
+                |_| {}
+            )
+            .is_err()
+        );
+
+        // 5. Concatenated second gzip member -> rejected.
+        let mut two_members = finish_raw(raw_entry("a.txt", b'0', b"1", 0o644, None));
+        two_members.extend_from_slice(&finish_raw(raw_entry("b.txt", b'0', b"2", 0o644, None)));
+        assert!(
+            extract_tar_gz(
+                &two_members[..],
+                &dest.path().join("e5"),
+                ExtractLimits::default(),
+                |_| {}
+            )
+            .is_err()
+        );
+
+        // 6. BSD tar trailing NUL padding up to 10 KiB -> accepted!
+        let mut bsd_padded = finish_raw(raw_entry("ok.txt", b'0', b"hi", 0o644, None));
+        bsd_padded.resize(bsd_padded.len() + 10 * 1024, 0);
+        let out6 = dest.path().join("e6");
+        extract_tar_gz(&bsd_padded[..], &out6, ExtractLimits::default(), |_| {}).unwrap();
+        assert_eq!(fs::read_to_string(out6.join("ok.txt")).unwrap(), "hi");
+    }
+
+    #[test]
+    fn counts_synthesized_parent_directories_against_entry_cap_and_rejects_base256_overflow() {
+        let dest = tempfile::tempdir().unwrap();
+        // 1 file nested 10 dirs deep => 11 entries total; cap of 5 must trip LimitReached.
+        let tar = raw_entry("a/b/c/d/e/f/g/h/i/j/leaf.txt", b'0', b"x", 0o644, None);
+        let err = extract_tar_gz(
+            &finish_raw(tar)[..],
+            &dest.path().join("deep"),
+            ExtractLimits {
+                max_bytes: 1024 * 1024,
+                max_entries: 5,
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(crate::exit::code_for(&err), ExitCode::LimitReached);
+
+        // Base-256 numeric overflow (more than 64 bits set).
+        let mut overflow = [0_u8; 12];
+        overflow[0] = 0x80;
+        overflow[2] = 0x01; // > u64::MAX when shifted across remaining 9 bytes
+        assert!(parse_octal(&overflow).is_err());
+
+        // Negative base-256 value rejected.
+        let mut neg = [0xff_u8; 12];
+        neg[0] = 0xff;
+        assert!(parse_octal(&neg).is_err());
+    }
+
+    #[test]
+    fn sanitizes_terminal_escapes_in_archive_error_messages() {
+        let err = validate_extract_path("../\x1b[31mred\x1b[0m", false).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains('\x1b'),
+            "ANSI escape must be stripped from error message: {msg:?}"
+        );
+    }
+
+    #[test]
+    fn resolves_chained_windows_directory_symlinks_independent_of_order() {
+        let mut symlinks = BTreeMap::new();
+        symlinks.insert("link_a".to_owned(), "link_b".to_owned());
+        symlinks.insert("link_b".to_owned(), "real_dir".to_owned());
+        symlinks.insert("file_link".to_owned(), "real_dir/file.txt".to_owned());
+        let mut dirs = BTreeSet::new();
+        dirs.insert("real_dir".to_owned());
+
+        assert!(resolve_symlink_is_dir("link_a", "link_b", &symlinks, &dirs));
+        assert!(resolve_symlink_is_dir(
+            "link_b", "real_dir", &symlinks, &dirs
+        ));
+        assert!(!resolve_symlink_is_dir(
+            "file_link",
+            "real_dir/file.txt",
+            &symlinks,
+            &dirs
+        ));
+    }
+
+    #[test]
+    fn empty_dest_atomic_swap_and_portable_merge_and_large_merge_fd_bound() {
+        // 1. Existing empty directory takes the atomic swap path cleanly.
+        let dest = tempfile::tempdir().unwrap();
+        let empty = dest.path().join("empty_art");
+        fs::create_dir(&empty).unwrap();
+        let gz = finish_raw(raw_entry("steps.tsv", b'0', b"ok\n", 0o644, None));
+        extract_tar_gz(&gz[..], &empty, ExtractLimits::default(), |_| {}).unwrap();
+        assert_eq!(fs::read_to_string(empty.join("steps.tsv")).unwrap(), "ok\n");
+
+        // 2. Large merge (400 files overwriting existing files) succeeds without
+        // holding per-entry file descriptors.
+        let non_empty = dest.path().join("many");
+        fs::create_dir(&non_empty).unwrap();
+        let mut tar = Vec::new();
+        for i in 0..400 {
+            let name = format!("f{i:04}.txt");
+            fs::write(non_empty.join(&name), format!("old-{i}")).unwrap();
+            tar.extend_from_slice(&raw_entry(
+                &name,
+                b'0',
+                format!("new-{i}").as_bytes(),
+                0o644,
+                None,
+            ));
+        }
+        extract_tar_gz(
+            &finish_raw(tar)[..],
+            &non_empty,
+            ExtractLimits::default(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(non_empty.join("f0399.txt")).unwrap(),
+            "new-399"
+        );
+
+        // 3. Portable merge path works identically and rejects conflicts cleanly.
+        let p_dst = dest.path().join("portable");
+        fs::create_dir_all(p_dst.join("sub")).unwrap();
+        fs::write(p_dst.join("keep.txt"), "orig").unwrap();
+        let p_stage = tempfile::tempdir_in(dest.path()).unwrap();
+        fs::write(p_stage.path().join("keep.txt"), "updated").unwrap();
+        fs::write(p_stage.path().join("added.txt"), "hello").unwrap();
+        let p_bak = tempfile::tempdir_in(dest.path()).unwrap();
+        publish_staged_tree_portable(p_stage.path(), &p_dst, p_bak).unwrap();
+        assert_eq!(
+            fs::read_to_string(p_dst.join("keep.txt")).unwrap(),
+            "updated"
+        );
+        assert_eq!(
+            fs::read_to_string(p_dst.join("added.txt")).unwrap(),
+            "hello"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn anchored_source_archiver_refuses_symlink_ancestor_and_untrusted_dot_wssp_pull_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Outside secret file.
+        fs::write(tmp.path().join("secret.txt"), "top-secret").unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), root.join("sub")).unwrap();
+
+        let pinned = SourceRoot::open(&root).unwrap();
+        let mut writer = TarWriter::new(Vec::new());
+        assert!(
+            writer
+                .add_file_under(&pinned, "sub/secret.txt", 0o644)
+                .is_err(),
+            "add_file_under must refuse symlinked ancestor"
+        );
+
+        // Even if the source root path itself is later replaced with a symlink
+        // to an outside directory, `SourceRoot` stays pinned to the original dir.
+        let real_src = tmp.path().join("real_src");
+        fs::create_dir(&real_src).unwrap();
+        fs::write(real_src.join("inside.txt"), "safe").unwrap();
+        let pinned_root = SourceRoot::open(&real_src).unwrap();
+        let moved_aside = tmp.path().join("moved_aside");
+        fs::rename(&real_src, &moved_aside).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), &real_src).unwrap();
+        let mut w2 = TarWriter::new(Vec::new());
+        w2.add_file_under(&pinned_root, "inside.txt", 0o644)
+            .unwrap();
+        assert!(
+            w2.add_file_under(&pinned_root, "secret.txt", 0o644)
+                .is_err(),
+            "pinned SourceRoot must not follow replaced root symlink"
+        );
+
+        // Pre-existing destination symlink named `.wssp-pull-evil` MUST NOT be skipped!
+        let existing = tmp.path().join("existing");
+        fs::create_dir_all(existing.join("sub")).unwrap();
+        std::os::unix::fs::symlink("..", existing.join(".wssp-pull-evil")).unwrap();
+        let gz = finish_raw(raw_entry(
+            "jump",
+            b'2',
+            &[],
+            0o777,
+            Some(".wssp-pull-evil/.."),
+        ));
+        let err = extract_tar_gz(&gz[..], &existing, ExtractLimits::default(), |_| {}).unwrap_err();
+        assert!(err.to_string().contains("escapes"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_unicode_normalization_symlink_escape_and_bounds_ambiguous_chains() {
+        // 1. NFC symlink `\u{00e9}t\u{00e9}/up -> ..` traversed via NFD `e\u{0301}te\u{0301}/up/..`.
+        let mut syms = BTreeMap::new();
+        syms.insert("\u{00e9}t\u{00e9}/up".to_owned(), "..".to_owned());
+        syms.insert("jump".to_owned(), "e\u{0301}te\u{0301}/up/..".to_owned());
+        let err = verify_symlink_chains(&syms).unwrap_err();
+        assert!(err.to_string().contains("escapes"), "got: {err}");
+
+        // 1b. HFS+-ignorable zero-width char on retained symlink `a\u{200b}/up -> ..`
+        // traversed via pure-ASCII incoming symlink `jump -> a/up/..`.
+        let mut hfs = BTreeMap::new();
+        hfs.insert("a\u{200b}/up".to_owned(), "..".to_owned());
+        hfs.insert("jump".to_owned(), "a/up/..".to_owned());
+        let err_hfs = verify_symlink_chains(&hfs).unwrap_err();
+        assert!(err_hfs.to_string().contains("escapes"), "got: {err_hfs}");
+
+        // 2. Exponential ambiguous case-folded graph (2 distinct targets per
+        // colliding key => 2^16 states) hits the aggregate state budget cleanly.
+        let mut exp = BTreeMap::new();
+        for i in 0..16 {
+            let (t1, t2) = if i + 1 < 16 {
+                (format!("l{}/a", i + 1), format!("l{}/b", i + 1))
+            } else {
+                ("leaf_a".to_owned(), "leaf_b".to_owned())
+            };
+            exp.insert(format!("l{i}"), t1);
+            exp.insert(format!("L{i}"), t2);
+        }
+        let err_budget = verify_symlink_chains(&exp).unwrap_err();
+        assert!(
+            err_budget.to_string().contains("budget"),
+            "expected state budget refusal, got: {err_budget}"
+        );
+
+        // 3. Unsupported control-byte tar typeflag renders as hex (no raw ESC).
+        let dest = tempfile::tempdir().unwrap();
+        let bad_type = finish_raw(raw_entry("f", 0x1b, &[], 0o644, None));
+        let err_type = extract_tar_gz(
+            &bad_type[..],
+            &dest.path().join("out"),
+            ExtractLimits::default(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(!err_type.to_string().contains('\x1b'));
+        assert!(err_type.to_string().contains("0x1b"));
+    }
+}

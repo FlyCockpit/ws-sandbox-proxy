@@ -71,6 +71,9 @@ ring = "0.17.14"
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 # Temporary files for atomic config writes.
 tempfile = "3"
+# Gzip compression for `wssp sandbox push` / `pull` tar streams (already locked
+# through `ureq` and `xtask`; adds no package to `Cargo.lock`).
+flate2 = "1.1.11"
 toml = "1"
 # Device login and control-plane HTTP (no redirects; oRPC exchange polling).
 # Exact pin: the additive root store implements ureq's unversioned transport API.

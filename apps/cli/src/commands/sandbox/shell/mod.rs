@@ -265,6 +265,8 @@ pub(super) fn wssp_side(error: anyhow::Error) -> anyhow::Error {
 pub(super) enum Purpose {
     Shell,
     Forward,
+    Push,
+    Pull,
     #[cfg(feature = "ssh")]
     Ssh,
 }
@@ -293,6 +295,12 @@ fn scope_message(credential: &UserCredential, purpose: Purpose) -> Option<&'stat
         (Purpose::Forward, true, _) => {
             "this login cannot forward ports; log in again (`wssp login`) to get port forwarding"
         }
+        (Purpose::Push, true, _) => {
+            "this login cannot push trees to sandboxes; log in again with write access (`wssp login --access write`)"
+        }
+        (Purpose::Pull, true, _) => {
+            "this login cannot pull archives from sandboxes; log in again with write access (`wssp login --access write`), or use `wssp sandbox files read` for individual files"
+        }
         #[cfg(feature = "ssh")]
         (Purpose::Ssh, true, _) => {
             "this login cannot open ssh sessions; log in again (`wssp login`) to get shell access"
@@ -302,6 +310,12 @@ fn scope_message(credential: &UserCredential, purpose: Purpose) -> Option<&'stat
         }
         (Purpose::Forward, false, true) => {
             "the key may lack the `sandboxes:connect` scope or access to this sandbox; a dashboard SDK key needs that scope, or log in again (`wssp login`) to get port forwarding"
+        }
+        (Purpose::Push, false, true) => {
+            "the key may lack the `sandboxes:connect` scope or access to this sandbox; a dashboard SDK key needs that scope, or log in again (`wssp login --access write`)"
+        }
+        (Purpose::Pull, false, true) => {
+            "the key may lack the `sandboxes:connect` scope or access to this sandbox; a dashboard SDK key needs that scope, or log in again (`wssp login --access write`), or use `wssp sandbox files read` for individual files"
         }
         #[cfg(feature = "ssh")]
         (Purpose::Ssh, false, true) => {

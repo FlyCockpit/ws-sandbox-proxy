@@ -3121,6 +3121,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "dirs",
+ "flate2",
  "httparse",
  "login-definition",
  "nix 0.31.4",

@@ -424,6 +424,41 @@ wssp sandbox files rm [OPTIONS] <ID> <PATH>
 | `-r`, `--recursive` | Remove a directory and everything in it |  |
 | `--json` | Emit JSON instead of human-readable text |  |
 
+### `wssp sandbox push`
+
+Push a local working tree (or git checkout) into a sandbox.
+
+```text
+wssp sandbox push [OPTIONS] <SANDBOX> [LOCAL-DIR]
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<SANDBOX>` | Sandbox id or exact name | required |
+| `<LOCAL-DIR>` | Local directory to push (default: current directory) |  |
+| `--to <GUEST-DIR>` | Destination directory in the guest (absolute `/…` or `~/…`; default: `~/<local-dir-name>`) |  |
+| `--git <MODE>` | Git handling: `worktree` (default in a git repo), `exact` (full git checkout with `git write-tree` verification), or `none` (plain directory honoring `.wsspignore`, default outside git) | one of `exact`, `worktree`, `none` |
+| `--base <REF>` | With `--git exact`: base ref whose history is bundled (e.g. `origin/main`; default: `HEAD`) |  |
+| `--max-size <SIZE>` | Maximum uncompressed archive size accepted by the guest unpacker (e.g. `100M`, `2GiB`, or bytes; default `1GiB`) |  |
+| `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp sandbox pull`
+
+Pull a guest file or directory back as a verified tar stream.
+
+```text
+wssp sandbox pull [OPTIONS] <SANDBOX> <GUEST-PATH> [LOCAL-DIR]
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<SANDBOX>` | Sandbox id or exact name | required |
+| `<GUEST-PATH>` | Guest file or directory path to pull (absolute `/…` or `~/…`) | required |
+| `<LOCAL-DIR>` | Local destination directory (default: current directory) |  |
+| `--max-size <SIZE>` | Maximum extracted byte size (e.g. `100M`, `2GiB`, or bytes; default `1GiB`) |  |
+| `--exclude <PATTERN>` | Exclude paths matching PATTERN while archiving in the guest (repeatable) |  |
+| `--json` | Emit JSON instead of human-readable text |  |
+
 ### `wssp sandbox ports`
 
 Preview tunnel ports: show, expose, change, close and link.

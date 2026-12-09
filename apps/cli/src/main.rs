@@ -231,7 +231,7 @@ fn run(cli: &Cli, role: HostRole) -> anyhow::Result<()> {
         Command::Login(args) => commands::login::run(args, role),
         Command::Logout(args) => commands::user_logout::run(args),
         Command::Whoami(args) => commands::whoami::run(args),
-        Command::Sandbox(args) => commands::sandbox::run(args),
+        Command::Sandbox(args) => commands::sandbox::run(args, cli.quiet),
         Command::Template(args) => commands::template::run(args),
         Command::Pool(args) => commands::pool::run(args),
         #[cfg(feature = "ssh")]

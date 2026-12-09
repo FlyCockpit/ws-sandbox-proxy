@@ -7,6 +7,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 ### Added
 
 - Archived templates can now be permanently deleted from the dashboard (type-to-confirm dialog), `/v1` (`DELETE /v1/templates/{id}` / `client.templates.delete`), and MCP (`template_delete`). Deletion is refused while any sandbox, active operation, open transfer, unfinished capture, or unfinished build references the template; when allowed, it tombstones the template (keeping minimal revision metadata for foreign keys and audit history and keeping the slug reusable), drops tags, availability, and config payloads, deletes unreferenced S3 artifacts without waiting for `IMAGE_GC_GRACE_DAYS`, and releases host copies.
+- `wssp sandbox push` and `wssp sandbox pull` stream compressed tar archives directly over the connect plane (`sandboxes:connect`) for fast local-working-tree sync (tracked plus untracked non-ignored files, `--git exact` history checkout with in-guest `git write-tree` verification, `.wsspignore` outside git, atomic staging/rename) and traversal-safe, size-capped artifact pulls with `--json` output. See `docs/guide/cli.md#pushing-working-trees-and-pulling-artifacts`.
 
 ### Changed
 

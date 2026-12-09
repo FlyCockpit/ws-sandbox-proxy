@@ -13,6 +13,7 @@ mod ports;
 mod shell;
 #[cfg(feature = "ssh")]
 pub mod ssh;
+pub mod sync;
 
 use std::time::{Duration, Instant};
 
@@ -65,6 +66,10 @@ pub enum SandboxCommand {
     Destroy(LifecycleArgs),
     /// Guest files: list, stat, read, write, mkdir, move and remove.
     Files(files::Args),
+    /// Push a local working tree (or git checkout) into a sandbox.
+    Push(sync::PushArgs),
+    /// Pull a guest file or directory back as a verified tar stream.
+    Pull(sync::PullArgs),
     /// Preview tunnel ports: show, expose, change, close and link.
     Ports(ports::Args),
 }
@@ -189,7 +194,7 @@ pub struct StartArgs {
     pub timeout: Option<u64>,
 }
 
-pub fn run(args: &Args) -> Result<()> {
+pub fn run(args: &Args, quiet: bool) -> Result<()> {
     match &args.command {
         SandboxCommand::Create(args) => create(args),
         SandboxCommand::Capture(args) => capture::run(args),
@@ -204,6 +209,8 @@ pub fn run(args: &Args) -> Result<()> {
         SandboxCommand::Start(args) => lifecycle(&args.lifecycle, Lifecycle::Start(args.timeout)),
         SandboxCommand::Destroy(args) => lifecycle(args, Lifecycle::Destroy),
         SandboxCommand::Files(args) => files::run(args),
+        SandboxCommand::Push(args) => sync::push(args, quiet),
+        SandboxCommand::Pull(args) => sync::pull(args, quiet),
         SandboxCommand::Ports(args) => ports::run(args),
     }
 }

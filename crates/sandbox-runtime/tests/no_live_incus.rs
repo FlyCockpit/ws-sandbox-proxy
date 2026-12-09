@@ -228,13 +228,14 @@ fn typescript_wire_gate_overrides_incus_with_the_executable_fixture() {
 
 // All raw production builders belong to one audited construction boundary.
 // Test modules/files are inventoried separately; no executable or kill exemption.
-// The only other production sites are the two user-facing CLI programs below,
+// The only other production sites are the user-facing CLI programs below,
 // pinned by exact line. They run for the person at their own terminal, never
 // inside the daemon (`sandbox_relay`) or the runtime: `wssp ssh` `exec`s the
 // user's own ssh, which needs the user's environment (SSH_AUTH_SOCK, TERM,
-// HOME, ...), and `wssp ssh-config --install` asks `getent` for the passwd
-// home, keeping only PATH. Do not add a daemon or runtime child here.
-const USER_PROGRAMS: [(&str, &str); 2] = [
+// HOME, ...), `wssp ssh-config --install` asks `getent` for the passwd home,
+// keeping only PATH, and `wssp sandbox push` runs the user's `git` on their
+// local working tree. Do not add a daemon or runtime child here.
+const USER_PROGRAMS: [(&str, &str); 3] = [
     (
         "apps/cli/src/commands/sandbox/ssh/config.rs",
         "let getent = std::process::Command::new(\"getent\")",
@@ -242,6 +243,10 @@ const USER_PROGRAMS: [(&str, &str); 2] = [
     (
         "apps/cli/src/commands/sandbox/ssh/mod.rs",
         "let mut command = std::process::Command::new(&ssh);",
+    ),
+    (
+        "apps/cli/src/commands/sandbox/sync/git.rs",
+        "let mut command = std::process::Command::new(\"git\");",
     ),
 ];
 

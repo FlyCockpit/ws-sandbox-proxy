@@ -341,6 +341,62 @@ server and the node see the bytes, as for shells. `--rotate-host-key` replaces
 the local host key. See [ssh](./connect.md#ssh), and the
 [step-by-step guides](./ssh/README.md) for VS Code, rsync, scp and sftp.
 
+### Pushing working trees and pulling artifacts
+
+```sh
+wssp sandbox push <sandbox>                                      # push working tree to ~/<dir-name>
+wssp sandbox push <sandbox> ./my-app --to /home/user/app         # custom destination
+wssp sandbox push <sandbox> --git exact --to '~/repo'            # full git checkout + git write-tree check
+wssp sandbox push <sandbox> --git exact --base origin/main --to '~/repo'
+wssp sandbox push <sandbox> ./plain --git none --to '~/plain'    # plain dir honoring .wsspignore
+wssp sandbox pull <sandbox> /home/user/app/dist ./dist           # pull directory back safely
+wssp sandbox pull <sandbox> /var/tmp/fc-out ./out --exclude check.log --max-size 256M
+```
+
+`push` and `pull` stream gzipped POSIX tar archives directly over the
+`wssp.connect.v1` channel (the same authenticated channel and `sandboxes:connect`
+scope as `shell` and `ssh`, already granted to every `wssp login --access write`,
+with no new server authority and no external `ssh` binary required). Because
+bytes stream straight into the guest without per-chunk HTTP spooling, pushing a
+repository is roughly an order of magnitude faster than `sandbox files write`.
+
+- **Default in a git repository (`--git worktree`):** ships the working tree as
+  git sees it (tracked files plus untracked non-ignored files, uncommitted edits
+  included, deleted files omitted).
+- **`--git exact`:** computes the local working-tree `git write-tree` id using a
+  private temporary index and object directory (never modifying your local
+  `.git`), ships commit history (`HEAD` by default, or `--base <ref>`) plus the
+  delta object pack, creates a real git checkout in a staging directory in the
+  guest, verifies in-guest `git write-tree` matches the local tree id (printing
+  it and refusing on any mismatch), and swaps it into place atomically.
+- **Outside a git repository (or `--git none`):** streams a plain directory tar
+  honoring `.wsspignore` files (gitignore-style patterns, negation `!`, directory
+  rules `/`, and `**`).
+- **Atomic, hardened unpack on `push`:** every push unpacks through a hardened
+  extractor into a fresh sibling temporary directory as the guest user (enforcing
+  the same safety checks as `pull` — no absolute paths, no `..`, no direct or
+  chained symlink escapes, no hard links, devices or FIFOs, setuid/setgid bits
+  stripped, and `--max-size`, default `1GiB`) before renaming into `--to`, so an
+  interrupted transfer, rejected archive, or tree mismatch never leaves a
+  half-written directory behind. Progress is printed on interactive stderr and
+  suppressed under `--json` or `-q`.
+- **Safe extract on `pull`:** streams into a private local staging directory and
+  commits only after the remote command exits 0, the complete gzip stream
+  verifies through transport EOF, and every entry passes safety checks (no
+  absolute paths, no `..`, no backslashes or Windows drive prefixes, no direct
+  or chained symlink escapes across the full destination namespace, no hard
+  links, devices or FIFOs, and setuid/setgid bits stripped). Pulling into a new
+  or empty directory publishes atomically via rename/exchange; pulling into an
+  existing non-empty directory performs a preflighted, descriptor-bounded
+  transactional merge (preserving backups if rollback ever fails). Archives
+  exceeding `--max-size` (default `1GiB`) abort immediately with exit 9 and
+  leave no partial files. A missing guest path exits 3. Read-only logins without
+  `sandboxes:connect` exit 8 and point to `wssp sandbox files read` for single
+  files.
+- **Guest prerequisites:** `wssp sandbox push` requires `python3` in the guest
+  (plus `git` in the guest for `--git exact`). `wssp sandbox pull` requires
+  `tar` with gzip (`-z`) support in the guest.
+
 ### Files
 
 ```sh
@@ -524,7 +580,7 @@ operator logs at info.
 | 3    | not found (404); also a pool outside the login's pools: the server answers 404, so a login cannot learn which pools exist                                                 |
 | 7    | not logged in, or the server refused the key (401)                                                                                                                        |
 | 8    | forbidden: the login's scopes do not allow it (403)                                                                                                                       |
-| 9    | a limit was reached: `sandbox.key_limit_reached`, a quota, `sandbox.capacity_queue_full`                                                                                  |
+| 9    | a limit was reached: `sandbox.key_limit_reached`, a quota, `sandbox.capacity_queue_full`, or `sandbox pull --max-size`                                                    |
 | 10   | any other conflict (409)                                                                                                                                                  |
 | 11   | retryable: the server answered 429, 503 or 504                                                                                                                            |
 | 125  | `sandbox exec`/`shell`/`forward` and `ssh --stdio` only: wssp failed or ended the session, or the outcome is unknown (or the command exited 125)                          |
