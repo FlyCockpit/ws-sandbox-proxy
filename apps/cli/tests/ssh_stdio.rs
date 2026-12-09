@@ -715,6 +715,7 @@ impl Session {
                     reason: "end".into(),
                 }));
                 let _ = self.ws.flush();
+                self.finish_close();
                 break;
             }
             while let Ok(event) = events.try_recv() {
@@ -752,6 +753,28 @@ impl Session {
             }
         }
         self.kill_all();
+    }
+}
+
+impl Session {
+    /// Complete the WebSocket closing handshake, as a real server does:
+    /// read (and drop) what the client still sends until its Close frame or
+    /// the end of the stream. Dropping the socket at once could close it with
+    /// the client's bytes unread, and the resulting reset can discard the
+    /// `end` frame before the client read it.
+    fn finish_close(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match self.ws.read() {
+                // Data, or the client's Close reply (the next read ends).
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(error))
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                // `ConnectionClosed` once the handshake is done, or any failure.
+                Err(_) => return,
+            }
+            let _ = self.ws.flush();
+        }
     }
 }
 
@@ -1230,35 +1253,31 @@ fn free_ports(n: usize) -> Vec<u16> {
 }
 
 /// ssh's stderr, collected as it comes.
-struct Collected(Arc<Mutex<String>>);
+/// A child's output, read on its own thread; `ended` is set once the
+/// stream reached EOF (or failed), so a reader can tell a complete
+/// transcript from a snapshot the thread has not caught up with.
+struct Collected {
+    text: Arc<Mutex<String>>,
+    ended: Arc<AtomicBool>,
+}
 
 impl Collected {
     fn start(child: &mut ManagedChild) -> Self {
-        let mut stderr = child.stderr.take().unwrap();
-        let text = Arc::new(Mutex::new(String::new()));
-        let sink = text.clone();
-        thread::spawn(move || {
-            let mut buffer = [0_u8; 4096];
-            while let Ok(n) = stderr.read(&mut buffer) {
-                if n == 0 {
-                    break;
-                }
-                sink.lock()
-                    .unwrap()
-                    .push_str(&String::from_utf8_lossy(&buffer[..n]));
-            }
-        });
-        Self(text)
+        Self::collect(child.stderr.take().unwrap())
     }
 
     /// ssh's stdout, collected the same way.
     fn start_stdout(child: &mut ManagedChild) -> Self {
-        let mut stdout = child.stdout.take().unwrap();
+        Self::collect(child.stdout.take().unwrap())
+    }
+
+    fn collect(mut stream: impl Read + Send + 'static) -> Self {
         let text = Arc::new(Mutex::new(String::new()));
-        let sink = text.clone();
+        let ended = Arc::new(AtomicBool::new(false));
+        let (sink, done) = (text.clone(), ended.clone());
         thread::spawn(move || {
             let mut buffer = [0_u8; 4096];
-            while let Ok(n) = stdout.read(&mut buffer) {
+            while let Ok(n) = stream.read(&mut buffer) {
                 if n == 0 {
                     break;
                 }
@@ -1266,12 +1285,25 @@ impl Collected {
                     .unwrap()
                     .push_str(&String::from_utf8_lossy(&buffer[..n]));
             }
+            done.store(true, Ordering::SeqCst);
         });
-        Self(text)
+        Self { text, ended }
     }
 
     fn text(&self) -> String {
-        self.0.lock().unwrap().clone()
+        self.text.lock().unwrap().clone()
+    }
+
+    /// The whole output of a child that has exited: waits (up to `limit`)
+    /// until the stream reached EOF, since the exit can be observed before
+    /// the reader thread has read its last lines. After `limit` it returns
+    /// what it has, so a failure message still shows it.
+    fn text_to_end(&self, limit: Duration) -> String {
+        let deadline = Instant::now() + limit;
+        while !self.ended.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.text()
     }
 }
 
@@ -1307,6 +1339,10 @@ fn forwarding(
                 return (child, stderr, ports);
             }
             if child.try_wait().unwrap().is_some() {
+                // Judge why ssh ended from its whole stderr, never from the
+                // snapshot taken before the exit was seen: under load the
+                // reader thread can still be behind the last lines.
+                let text = stderr.text_to_end(Duration::from_secs(30));
                 assert!(text.contains("Address already in use"), "ssh ended: {text}");
                 break;
             }
@@ -3820,9 +3856,14 @@ fn a_wssp_abort_closes_a_channel_whose_client_stopped_reading() {
         "the aborted channel waited for its client",
         || stderr.text().matches("rcvd close").count() > before,
     );
-    // The client then sees the end of a cut stream.
+    // The client then sees the end of a cut stream: an EOF or a reset,
+    // never the read timeout of a socket left open.
     let mut back = Vec::new();
-    let _ = client.read_to_end(&mut back);
+    match client.read_to_end(&mut back) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+        Err(error) => panic!("the cut stream never ended: {error}"),
+    }
     assert!(back.len() < 256 * 1024 * 1024);
 }
 
@@ -4392,11 +4433,17 @@ fn only_modern_algorithms_are_offered() {
         stderr.contains("kex: host key algorithm: ssh-ed25519"),
         "{stderr}"
     );
+    // The markers the refusals below must lack appear on success.
+    assert!(
+        stderr.contains("SSH2_MSG_NEWKEYS received") && stderr.contains("Authenticated"),
+        "{stderr}"
+    );
     assert!(
         stderr.contains("kex: algorithm: mlkem768x25519-sha256")
             || stderr.contains("kex: algorithm: curve25519-sha256"),
         "{stderr}"
     );
+    let opened = world.fake.opens().len();
     for legacy in [
         ["-o", "Ciphers=aes128-ctr"],
         ["-o", "KexAlgorithms=diffie-hellman-group14-sha256"],
@@ -4405,7 +4452,7 @@ fn only_modern_algorithms_are_offered() {
         wssp_env(&mut ssh, world.root.path(), &world.fake.url);
         ssh.arg("-F")
             .arg(&world.config)
-            .args(["-o", "BatchMode=yes"])
+            .args(["-vv", "-o", "BatchMode=yes"])
             .args(legacy)
             .args(["sbx_1.wssp", "true"])
             .stdin(Stdio::null())
@@ -4414,6 +4461,24 @@ fn only_modern_algorithms_are_offered() {
         let output = run(ssh, None, LIMIT);
         let stderr = text(&output.stderr);
         assert_eq!(output.status.code(), Some(255), "{legacy:?}: {stderr}");
-        assert!(stderr.contains("no matching"), "{legacy:?}: {stderr}");
+        // Refused during key exchange. Which side notices first is a race:
+        // OpenSSH says "no matching …" when it read the endpoint's KEXINIT
+        // before the endpoint dropped the mismatch, else only that the
+        // connection closed. Either way nothing was negotiated or opened.
+        assert!(
+            stderr.contains("no matching") || stderr.contains("Connection closed"),
+            "{legacy:?}: {stderr}"
+        );
+        // `-vv` proves where it stopped: no key exchange finished, so
+        // nothing after it (authentication, a session) can have happened.
+        assert!(
+            stderr.contains("SSH2_MSG_KEXINIT sent"),
+            "{legacy:?}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("SSH2_MSG_NEWKEYS received") && !stderr.contains("Authenticated"),
+            "{legacy:?}: {stderr}"
+        );
+        assert_eq!(world.fake.opens().len(), opened, "{legacy:?}");
     }
 }

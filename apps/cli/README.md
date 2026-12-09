@@ -29,7 +29,7 @@ wssp ssh-config --install && ssh <name>.wssp # plain ssh/scp/rsync without keys 
 wssp sandbox files read <sandbox-id> /etc/os-release
 wssp sandbox ports link <sandbox-id> 3000
 wssp template list
-wssp logout                      # revoke the key on the server and remove the login
+wssp logout                      # name the login, ask, revoke its key and remove it (`--yes` in scripts)
 ```
 
 As a host operator, every host command lives under `wssp host`:

@@ -90,6 +90,7 @@ wssp logout [OPTIONS]
 | Argument | Description | Notes |
 | --- | --- | --- |
 | `--local` | Only remove the saved login; do not revoke its key on the server |  |
+| `-y`, `--yes` | Log out without asking; required with `--json` or when stdin is not a terminal |  |
 | `--json` | Emit JSON instead of human-readable text |  |
 
 ### `wssp whoami`
@@ -187,6 +188,7 @@ wssp sandbox get [OPTIONS] <ID>
 | Argument | Description | Notes |
 | --- | --- | --- |
 | `<ID>` | Sandbox id or exact name | required |
+| `--wait` | Wait until the sandbox is READY (or will not become READY), e.g. to resume an interrupted `sandbox create --wait` |  |
 | `--json` | Emit JSON instead of human-readable text |  |
 
 ### `wssp sandbox exec`

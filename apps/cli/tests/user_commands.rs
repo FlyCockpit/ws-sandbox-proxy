@@ -520,7 +520,33 @@ fn logout_revokes_then_removes_and_local_skips_the_server() {
         reply(200, json!({"id":"key-1","revoked":true}))
     });
     save_login(root, &server.url, &secret);
+    // Without a terminal, `--yes` is required: nothing is revoked or removed,
+    // and the refusal names the login, its server and where it is saved.
+    let out = wssp(root, &["logout"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    let refusal = text(&out.stderr);
+    assert!(
+        refusal.contains(&format!(
+            "`wssp logout` would revoke login `laptop` (key `key-1`) on {}/ (saved in `",
+            server.url
+        )) && refusal.contains("pass `--yes` to confirm"),
+        "{refusal}"
+    );
+    assert!(server.requests().is_empty());
+    assert!(login_file(root).exists());
     let out = wssp(root, &["logout", "--json"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    let line: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(line["error"]["code"], "usage");
+    assert!(
+        line["error"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("`--json` never asks, so pass `--yes` to confirm"),
+        "{line}"
+    );
+    assert!(server.requests().is_empty());
+    let out = wssp(root, &["logout", "--yes", "--json"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     let requests = server.requests();
     assert_eq!(requests.len(), 1);
@@ -531,14 +557,35 @@ fn logout_revokes_then_removes_and_local_skips_the_server() {
     let body: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["serverRevocation"], "revoked");
     assert!(!login_file(root).exists());
-    // Logged out: exit 7, no request.
-    let out = wssp(root, &["logout"]);
-    assert_eq!(out.status.code(), Some(7));
-    assert!(text(&out.stderr).contains("not logged in; run `wssp login --server <url>`"));
-    // --local: no request at all.
+    // Logged out: a no-op that says so, with or without `--yes`; no request.
+    for args in [vec!["logout"], vec!["logout", "--yes"]] {
+        let out = wssp(root, &args);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(
+            text(&out.stdout).starts_with("not logged in (no saved login in `")
+                && text(&out.stdout).contains("nothing to do"),
+            "{}",
+            text(&out.stdout)
+        );
+    }
+    let out = wssp(root, &["logout", "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!({"keyId":null,"server":null,"serverRevocation":"not_logged_in","removed":false})
+    );
+    // --local: no request at all; the text names what it removes.
     save_login(root, &server.url, &secret);
     let out = wssp(root, &["logout", "--local"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert!(login_file(root).exists());
+    let out = wssp(root, &["logout", "--local", "-y"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).starts_with("logout: remove the saved login `laptop` (key `key-1`) on "),
+        "{}",
+        text(&out.stderr)
+    );
     assert_eq!(server.requests().len(), 1);
     assert!(!login_file(root).exists());
 }
@@ -557,10 +604,10 @@ fn logout_treats_401_as_already_revoked_but_keeps_the_login_on_other_failures() 
         ),
     });
     save_login(root, &server.url, &sdk_key('G'));
-    let out = wssp(root, &["logout"]);
+    let out = wssp(root, &["logout", "--yes"]);
     assert_eq!(out.status.code(), Some(11), "{}", text(&out.stderr));
     assert!(login_file(root).exists());
-    let out = wssp(root, &["logout"]);
+    let out = wssp(root, &["logout", "--yes"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(text(&out.stdout).contains("no longer accepted"));
     assert!(!login_file(root).exists());
@@ -600,6 +647,51 @@ fn whoami_reads_the_key_and_offline_makes_no_request() {
     assert!(body.get("key").is_none());
     assert_eq!(server.requests().len(), 1);
     assert_no_secret(&out, &secret);
+}
+
+/// The login directory: `WSSP_USER_DIR`, else `WSSP_DATA_DIR/user`, else
+/// (Linux) `$XDG_DATA_HOME/wssp/user`. `XDG_CONFIG_HOME` never moves it, and
+/// a login in another place is never moved or read.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_login_directory_follows_its_documented_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let xdg = root.join("xdg-data/wssp/user");
+    let data = root.join("data/user");
+    let given = root.join("given");
+    for (dir, key) in [
+        (&xdg, "key-xdg"),
+        (&data, "key-data"),
+        (&given, "key-given"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        write_login(dir, "http://127.0.0.1:9", &sdk_key('X'), key);
+    }
+    let whoami = |user_dir: bool, data_dir: bool| {
+        let mut cmd = command(root, &["whoami", "--offline", "--json"]);
+        cmd.env("HOME", root.join("home"))
+            .env("XDG_DATA_HOME", root.join("xdg-data"))
+            .env("XDG_CONFIG_HOME", root.join("xdg-config"));
+        if !data_dir {
+            cmd.env_remove("WSSP_DATA_DIR")
+                .env_remove("WSSP_CONFIG_DIR");
+        }
+        if user_dir {
+            cmd.env("WSSP_USER_DIR", &given);
+        }
+        let out = run(cmd);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        body["login"]["keyId"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(whoami(true, true), "key-given");
+    assert_eq!(whoami(true, false), "key-given");
+    assert_eq!(whoami(false, true), "key-data");
+    assert_eq!(whoami(false, false), "key-xdg");
+    assert!(!root.join("xdg-config/wssp/user").exists());
+    assert!(!root.join("home/.local/share/wssp").exists());
 }
 
 #[test]
@@ -711,7 +803,6 @@ fn user_commands_without_a_login_exit_7_before_any_network_or_state() {
         vec!["template", "builds"],
         vec!["template", "builds", "get", "build-1"],
         vec!["whoami"],
-        vec!["logout"],
     ] {
         let out = wssp(root, &args);
         assert_eq!(out.status.code(), Some(7), "{args:?}");
@@ -2017,7 +2108,7 @@ fn logout_does_not_hold_the_login_lock_across_revocation() {
     });
     save_login(&root, &server.url, &sdk_key('O'));
     let logout_root = root.clone();
-    let logout = thread::spawn(move || wssp(&logout_root, &["logout", "--json"]));
+    let logout = thread::spawn(move || wssp(&logout_root, &["logout", "--yes", "--json"]));
     let deadline = Instant::now() + Duration::from_secs(20);
     while server.requests().is_empty() {
         assert!(Instant::now() < deadline, "logout never revoked");
@@ -2534,6 +2625,64 @@ fn json_usage_errors_of_user_commands_are_one_json_line_and_exit_2() {
     assert_eq!(out.status.code(), Some(0));
     assert!(text(&out.stdout).contains("Usage"), "{}", text(&out.stdout));
     assert!(out.stderr.is_empty());
+}
+
+/// A missing required argument (here the `--pool`/`--host` choice) is named
+/// in full in both modes: clap lists it on the lines below its message, and
+/// the one JSON line must keep them.
+#[test]
+fn a_missing_placement_is_named_in_text_and_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = wssp(
+        tmp.path(),
+        &["sandbox", "create", "--template", "tpl", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = text(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    let line: Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(line["error"]["code"], "usage");
+    let message = line["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("the following required arguments were not provided: --pool <ID>"),
+        "{message}"
+    );
+    assert!(
+        message.contains("; usage: wssp sandbox create"),
+        "{message}"
+    );
+    // A long echoed value never pushes the usage out of the one JSON line.
+    let long = "9".repeat(3000);
+    let out = wssp(
+        tmp.path(),
+        &[
+            "sandbox",
+            "create",
+            "--template",
+            "tpl",
+            "--pool",
+            "p",
+            "--timeout",
+            &long,
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let line: Value = serde_json::from_slice(&out.stderr).unwrap();
+    let message = line["error"]["message"].as_str().unwrap();
+    assert!(message.len() < 1024, "{}", message.len());
+    assert_eq!(
+        message,
+        format!(
+            "invalid value '{}…' for '--timeout <DUR>': needs a unit: ms, s, m, h or d",
+            "9".repeat(64)
+        )
+    );
+    let out = wssp(tmp.path(), &["sandbox", "create", "--template", "tpl"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("not provided:\n  --pool <ID>"), "{stderr}");
 }
 
 #[test]
@@ -3225,6 +3374,194 @@ fn sandbox_create_wait_json_returns_the_ready_record_with_id() {
         serde_json::from_slice::<Value>(&out.stdout).unwrap(),
         expected
     );
+}
+
+/// F5: once the create is accepted, a failed wait still names the sandbox:
+/// stdout carries the same answer as without `--wait` and the error says
+/// how to inspect, resume or remove it.
+#[test]
+fn a_failed_create_wait_still_names_the_accepted_sandbox() {
+    for json_mode in [true, false] {
+        for failure in ["operation failed", "read failed"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = Server::new(move |_, request| {
+                if request.is("GET", "/v1/hosts") {
+                    return reply(200, json!({"items":[host_row()],"nextCursor":null}));
+                }
+                if request.is("POST", "/v1/sandboxes") {
+                    return reply(
+                        202,
+                        json!({"operationId":"op-1","state":"QUEUED","location":"/v1/operations/op-1"}),
+                    );
+                }
+                if request.is("GET", "/v1/operations/op-1") {
+                    let held = request.target.contains("waitMs");
+                    return if held && failure == "operation failed" {
+                        reply(
+                            200,
+                            json!({"id":"op-1","sandboxId":"sbx-1","state":"FAILED","outcome":"failed","errorCode":"capacity_exhausted"}),
+                        )
+                    } else {
+                        reply(
+                            200,
+                            json!({"id":"op-1","sandboxId":"sbx-1","state":if held {"SUCCEEDED"} else {"QUEUED"},"outcome":if held {"succeeded"} else {"pending"}}),
+                        )
+                    };
+                }
+                assert!(request.is("GET", "/v1/sandboxes/sbx-1"), "{request:?}");
+                api_error(500, "INTERNAL_SERVER_ERROR", "Internal error.", None)
+            });
+            save_login(tmp.path(), &server.url, &sdk_key('C'));
+            let mut args = vec![
+                "sandbox",
+                "create",
+                "--template",
+                "revision/rev-1",
+                "--host",
+                "builder",
+                "--wait",
+            ];
+            if json_mode {
+                args.push("--json");
+            }
+            let out = wssp(tmp.path(), &args);
+            let stderr = text(&out.stderr);
+            assert!(!out.status.success(), "{failure}: {stderr}");
+            let hint = "inspect it with `wssp sandbox get sbx-1`, wait again with `wssp sandbox get sbx-1 --wait`, or remove it with `wssp sandbox destroy sbx-1`";
+            if json_mode {
+                let accepted: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(
+                    accepted,
+                    json!({"id":"sbx-1","operationId":"op-1","sandboxId":"sbx-1","state":"QUEUED"}),
+                    "{failure}"
+                );
+                assert_eq!(stderr.lines().count(), 1, "{stderr}");
+                let line: Value = serde_json::from_str(stderr.trim()).unwrap();
+                assert!(
+                    line["error"]["message"].as_str().unwrap().contains(hint),
+                    "{failure}: {stderr}"
+                );
+            } else {
+                assert_eq!(
+                    text(&out.stdout),
+                    "sandbox sbx-1 accepted (operation op-1, QUEUED)\n",
+                    "{failure}"
+                );
+                assert!(
+                    stderr.starts_with("accepted sandbox `sbx-1` (operation `op-1`)"),
+                    "{stderr}"
+                );
+                assert!(stderr.contains(hint), "{failure}: {stderr}");
+            }
+        }
+    }
+}
+
+/// When even the first read of the accepted operation fails (a server error,
+/// or an operation id the CLI refuses to put in a path), stdout still carries
+/// the operation id, sanitized like every server value, and nothing else.
+#[test]
+fn a_create_whose_operation_cannot_be_read_still_prints_the_operation() {
+    for (operation_id, shown) in [("op-1", "op-1"), ("op\u{1b}[31m/x", "op[31m/x")] {
+        for json_mode in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let receipt = json!({"operationId":operation_id,"state":"QUEUED","location":"/v1/operations/op-1"});
+            let server = Server::new(move |_, request| {
+                if request.is("GET", "/v1/hosts") {
+                    return reply(200, json!({"items":[host_row()],"nextCursor":null}));
+                }
+                if request.is("POST", "/v1/sandboxes") {
+                    return reply(202, receipt.clone());
+                }
+                assert!(request.is("GET", "/v1/operations/op-1"), "{request:?}");
+                api_error(500, "INTERNAL_SERVER_ERROR", "Internal error.", None)
+            });
+            save_login(tmp.path(), &server.url, &sdk_key('C'));
+            let mut args = vec![
+                "sandbox",
+                "create",
+                "--template",
+                "revision/rev-1",
+                "--host",
+                "builder",
+                "--wait",
+            ];
+            if json_mode {
+                args.push("--json");
+            }
+            let out = wssp(tmp.path(), &args);
+            let stderr = text(&out.stderr);
+            assert!(!out.status.success(), "{stderr}");
+            assert!(!stderr.contains('\u{1b}') && !text(&out.stdout).contains('\u{1b}'));
+            assert!(
+                stderr.contains(&format!(
+                    "the create was accepted as operation `{shown}`, but its sandbox id could not be read"
+                )),
+                "{stderr}"
+            );
+            if json_mode {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                    json!({"id":null,"operationId":shown,"sandboxId":null,"state":"QUEUED"})
+                );
+            } else {
+                assert_eq!(
+                    text(&out.stdout),
+                    format!(
+                        "create accepted (operation {shown}, QUEUED); its sandbox id could not be read\n"
+                    )
+                );
+            }
+        }
+    }
+}
+
+/// `get --wait` starts nothing: a stopped or offloaded sandbox ends the wait
+/// at once with the command that would make it READY.
+#[test]
+fn sandbox_get_wait_does_not_wait_for_a_sandbox_only_a_start_can_wake() {
+    for state in ["STOPPED", "STOPPING", "OFFLOADED"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(move |_, request| {
+            assert!(request.is("GET", "/v1/sandboxes/sbx-1"), "{request:?}");
+            reply(
+                200,
+                json!({"id":"sbx-1","name":"quiet-otter","state":state}),
+            )
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('C'));
+        let started = Instant::now();
+        let out = wssp(tmp.path(), &["sandbox", "get", "sbx-1", "--wait"]);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(
+            text(&out.stderr).contains(&format!(
+                "sandbox `sbx-1` is {state} and will not become READY by itself; start it with `wssp sandbox start sbx-1 --wait`"
+            )),
+            "{}",
+            text(&out.stderr)
+        );
+        assert_eq!(server.requests().len(), 2);
+    }
+}
+
+#[test]
+fn sandbox_get_wait_follows_the_sandbox_until_ready() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(move |i, request| {
+        assert!(request.is("GET", "/v1/sandboxes/sbx-1"), "{request:?}");
+        let state = if i < 2 { "PROVISIONING" } else { "READY" };
+        reply(
+            200,
+            json!({"id":"sbx-1","name":"quiet-otter","state":state}),
+        )
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('C'));
+    let out = wssp(tmp.path(), &["sandbox", "get", "sbx-1", "--wait", "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let sandbox: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(sandbox["state"], "READY");
+    assert_eq!(server.requests().len(), 3);
 }
 
 #[test]

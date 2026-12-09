@@ -256,7 +256,7 @@ fn ssh_config_prints_the_block_and_keeps_the_host_key() {
         run(command)
     };
     save_login("http://127.0.0.1:9");
-    let output = logout(&["--local"]);
+    let output = logout(&["--local", "--yes"]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert!(!login.exists());
     assert_eq!(files(&[&host_key, &known_hosts]), before);
@@ -296,7 +296,7 @@ fn ssh_config_prints_the_block_and_keeps_the_host_key() {
         text(&request)
     });
     save_login(&origin);
-    let output = logout(&["--json"]);
+    let output = logout(&["--yes", "--json"]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert!(revoker.join().unwrap().starts_with("DELETE /v1/key "));
     let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();

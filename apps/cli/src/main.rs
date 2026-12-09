@@ -44,17 +44,14 @@ fn main() {
     } else {
         HostRole::detect()
     };
-    let cli = match parse(role) {
+    let cli = match parse(role, std::env::args_os()) {
         Ok(cli) => cli,
         Err(error) => {
             let code = error.exit_code();
             let args: Vec<_> = std::env::args_os().skip(1).collect();
             if error.use_stderr() && user_json_in(&args) {
                 // A user command asked for JSON: one JSON error line only.
-                let rendered = error.render().to_string();
-                let first = rendered.lines().next().unwrap_or_default();
-                let message =
-                    output::remote_message(first.strip_prefix("error: ").unwrap_or(first));
+                let message = output::local_message(&json_usage_message(&error));
                 let _ = output::json_error(ExitCode::Usage.name(), None, &message, None);
             } else if error.use_stderr() {
                 let _ = output::diagnostic(error);
@@ -103,10 +100,58 @@ fn finish(result: anyhow::Result<()>) -> ! {
     std::process::exit(code as i32);
 }
 
+/// The one-line message of a usage error for `--json`, always from the
+/// original error: clap echoes argv tokens (a refused value, an unknown
+/// argument, a subcommand) inside its message, and none may crowd out the
+/// argument, the reason, the valid values, a tip or the usage.
+/// - A value a validator refused: clap's argument, the escaped and cut value
+///   ([`output::bounded_token`]) and the validator's own reason.
+/// - Anything else: the same error rebuilt from its own typed context with
+///   every echoed string bounded the same way, then flattened to one line.
+fn json_usage_message(error: &clap::Error) -> String {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if error.kind() == ErrorKind::ValueValidation
+        && let (Some(ContextValue::String(arg)), Some(ContextValue::String(value))) = (
+            error.get(ContextKind::InvalidArg),
+            error.get(ContextKind::InvalidValue),
+        )
+    {
+        let mut message = format!(
+            "invalid value '{}' for '{}'",
+            output::bounded_token(value),
+            output::bounded_token(arg)
+        );
+        if let Some(reason) = std::error::Error::source(error) {
+            message.push_str(": ");
+            message.push_str(&output::bounded_token_line(&reason.to_string()));
+        }
+        return message;
+    }
+    let mut bounded = clap::Error::new(error.kind());
+    for (kind, value) in error.context() {
+        let value = match value {
+            ContextValue::String(text) => ContextValue::String(output::bounded_token(text)),
+            ContextValue::Strings(texts) => ContextValue::Strings(
+                texts
+                    .iter()
+                    .map(|text| output::bounded_token(text))
+                    .collect(),
+            ),
+            other => other.clone(),
+        };
+        bounded.insert(kind, value);
+    }
+    output::usage_error_message(&bounded.render().to_string())
+}
+
 /// Parse argv. On a Linux machine that is not an enrolled host, `wssp host` help
 /// lists remote reads and `enroll` unless `--all` accompanies `--help`/`-h`. Completions
 /// and the generated reference use the unmodified `Cli::command()`.
-fn parse(role: HostRole) -> Result<Cli, clap::Error> {
+fn parse<I, T>(role: HostRole, argv: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
     let mut command = Cli::command();
     // Only Linux has local host subcommands to hide.
     if cfg!(target_os = "linux") && !role.is_enrolled() && !help_all_requested() {
@@ -125,7 +170,7 @@ fn parse(role: HostRole) -> Result<Cli, clap::Error> {
             host
         });
     }
-    let matches = command.try_get_matches()?;
+    let matches = command.try_get_matches_from(argv)?;
     Cli::from_arg_matches(&matches)
 }
 
@@ -271,6 +316,162 @@ fn run_host(args: &commands::host::Args, _role: HostRole) -> anyhow::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::{help_all_in, user_json_in};
+    use clap::CommandFactory;
+
+    /// Every command path (`["sandbox", "create"]`, …), leaves and groups.
+    fn command_paths(command: &clap::Command, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+        for sub in command.get_subcommands() {
+            if sub.get_name() == "help" {
+                continue;
+            }
+            path.push(sub.get_name().to_owned());
+            out.push(path.clone());
+            command_paths(sub, path, out);
+            path.pop();
+        }
+    }
+
+    /// Run with none of its arguments, every command that requires one
+    /// (an argument, a required group, `required_unless_present`) names
+    /// each missing argument and its usage in the one-line JSON message.
+    #[test]
+    fn every_missing_argument_error_lists_what_is_missing() {
+        let mut paths = Vec::new();
+        command_paths(&wssp::cli::Cli::command(), &mut Vec::new(), &mut paths);
+        let mut checked = Vec::new();
+        for path in paths {
+            let argv = std::iter::once("wssp".to_owned()).chain(path.iter().cloned());
+            let Err(error) = wssp::cli::Cli::command().try_get_matches_from(argv) else {
+                continue;
+            };
+            if error.kind() != clap::error::ErrorKind::MissingRequiredArgument {
+                continue;
+            }
+            checked.push(path.join(" "));
+            let message = wssp::output::usage_error_message(&error.render().to_string());
+            let (head, rest) = message
+                .split_once("not provided:")
+                .unwrap_or_else(|| panic!("{path:?}: {message}"));
+            assert_eq!(head, "the following required arguments were ", "{path:?}");
+            let (missing, usage) = rest
+                .split_once("; usage: wssp ")
+                .unwrap_or_else(|| panic!("{path:?} lacks its usage: {message}"));
+            let missing = missing.trim();
+            assert!(
+                !missing.is_empty()
+                    && missing
+                        .split(", ")
+                        .all(|arg| arg.contains('<') || arg.starts_with("--")),
+                "{path:?} lists no missing argument: {message}"
+            );
+            assert!(usage.starts_with(&path.join(" ")), "{path:?}: {message}");
+        }
+        for required in ["sandbox create", "sandbox capture", "sandbox ports set"] {
+            assert!(
+                checked.iter().any(|path| path == required),
+                "{required}: {checked:?}"
+            );
+        }
+    }
+
+    /// A typed token never crowds out the argument, the reason or the usage,
+    /// whatever its length, quotes or lines, in every error kind that echoes
+    /// one (validators, possible values, unknown arguments).
+    #[test]
+    fn an_echoed_token_never_crowds_out_the_explanation() {
+        let long = "9".repeat(3000);
+        let cut = format!("{}…", "9".repeat(64));
+        let quoted = format!("x'{long}");
+        // `x`, the escaped quote (two characters) and 61 digits.
+        let quoted_cut = format!("x\\'{}…", "9".repeat(61));
+        let message = |argv: &[&str]| {
+            let args: Vec<std::ffi::OsString> = argv.iter().map(Into::into).collect();
+            let error = super::parse(
+                wssp::host_role::HostRole::NotEnrolled,
+                std::iter::once(std::ffi::OsString::from("wssp")).chain(args.iter().cloned()),
+            )
+            .unwrap_err();
+            super::json_usage_message(&error)
+        };
+        fn with<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+            let mut argv = vec!["sandbox", "create", "--template", "t", "--pool", "p"];
+            argv.extend_from_slice(extra);
+            argv
+        }
+        assert_eq!(
+            message(&with(&["--timeout", &long])),
+            format!("invalid value '{cut}' for '--timeout <DUR>': needs a unit: ms, s, m, h or d")
+        );
+        assert_eq!(
+            message(&with(&["--timeout", "1\n2'x"])),
+            "invalid value '1\\n2\\'x' for '--timeout <DUR>': needs a unit: ms, s, m, h or d"
+        );
+        assert_eq!(
+            message(&with(&["--metadata", &long])),
+            format!("invalid value '{cut}' for '--metadata <K=V>': expected `KEY=VALUE`")
+        );
+        assert_eq!(
+            message(&["sandbox", "forward", "s", &long]),
+            format!(
+                "invalid value '{cut}' for '<PORTS>...': the guest port must be a number from 1 to 65535"
+            )
+        );
+        let size = format!("1{}", "x".repeat(3000));
+        assert_eq!(
+            message(&["sandbox", "push", "s", "--max-size", &size]),
+            format!(
+                "invalid value '1{}…' for '--max-size <SIZE>': unsupported unit (use B, K/KiB, M/MiB, or G/GiB)",
+                "x".repeat(63)
+            )
+        );
+        let access = message(&["login", "--json", "--access", &quoted]);
+        assert!(
+            access.starts_with(&format!(
+                "invalid value '{quoted_cut}' for '--access <ACCESS>'"
+            )),
+            "{access}"
+        );
+        assert!(
+            access.contains("[possible values: read, write]"),
+            "{access}"
+        );
+        let unknown = message(&with(&[&format!("--{long}")]));
+        assert!(
+            unknown.starts_with(&format!(
+                "unexpected argument '--{}…' found",
+                "9".repeat(62)
+            )),
+            "{unknown}"
+        );
+        assert!(unknown.contains("usage: wssp sandbox create"), "{unknown}");
+        // A long valid value before the failing one changes nothing: the
+        // message is always about the argument that failed.
+        let pools = "p".repeat(65);
+        assert_eq!(
+            message(&["login", "--json", "--pools", &pools, "--expires", "2"]),
+            "invalid value '2' for '--expires <DAYS>': expiry must be 1, 7, 30, or 90 days"
+        );
+        let late = message(&["login", "--json", "--pools", &pools, "--access", &quoted]);
+        assert!(
+            late.starts_with(&format!(
+                "invalid value '{quoted_cut}' for '--access <ACCESS>'"
+            )),
+            "{late}"
+        );
+        for line in [&access, &unknown, &late] {
+            assert!(line.len() < 1024 && !line.contains('\n'), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_create_without_a_placement_names_both_choices() {
+        let error = wssp::cli::Cli::command()
+            .try_get_matches_from(["wssp", "sandbox", "create", "--template", "tpl", "--json"])
+            .unwrap_err();
+        let message = wssp::output::usage_error_message(&error.render().to_string());
+        assert!(message.contains("not provided: --pool <ID>"), "{message}");
+        assert!(message.contains("usage: wssp sandbox create"), "{message}");
+    }
 
     #[test]
     fn json_usage_errors_only_for_user_commands_with_json() {

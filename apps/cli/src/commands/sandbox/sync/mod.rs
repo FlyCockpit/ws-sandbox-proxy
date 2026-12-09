@@ -1824,6 +1824,10 @@ fn validate_guest_common(path: &str, allow_tilde_alone: bool) -> Result<String> 
 }
 
 /// Parse a byte size such as `1024`, `50M`, `256MiB`, `2G`, `1GiB`.
+/// Validator reasons never repeat the value: clap already quotes it, and the
+/// JSON usage error bounds it (`json_usage_message` in `main.rs`).
+const NOT_A_SIZE: &str = "is not a valid size: a whole number and an optional unit, e.g. `25M`";
+
 pub fn parse_byte_size(text: &str) -> Result<u64, String> {
     let text = text.trim();
     if text.is_empty() {
@@ -1834,11 +1838,9 @@ pub fn parse_byte_size(text: &str) -> Result<u64, String> {
         .unwrap_or(text.len());
     let (num_str, unit) = text.split_at(split);
     if num_str.is_empty() {
-        return Err(format!("`{text}` is not a valid size"));
+        return Err(NOT_A_SIZE.to_owned());
     }
-    let num: u64 = num_str
-        .parse()
-        .map_err(|_| format!("`{text}` is not a valid size"))?;
+    let num: u64 = num_str.parse().map_err(|_| NOT_A_SIZE.to_owned())?;
     if num == 0 {
         return Err("size limit must be greater than 0".to_owned());
     }
@@ -1848,13 +1850,11 @@ pub fn parse_byte_size(text: &str) -> Result<u64, String> {
         "m" | "mb" | "mib" => 1024 * 1024,
         "g" | "gb" | "gib" => 1024 * 1024 * 1024,
         _ => {
-            return Err(format!(
-                "`{text}` has an unsupported unit (use B, K/KiB, M/MiB, or G/GiB)"
-            ));
+            return Err("unsupported unit (use B, K/KiB, M/MiB, or G/GiB)".to_owned());
         }
     };
     num.checked_mul(mult)
-        .ok_or_else(|| format!("`{text}` overflows maximum byte size"))
+        .ok_or_else(|| "overflows the maximum byte size".to_owned())
 }
 
 fn entry_mode(meta: &fs::Metadata, default_mode: u32) -> u32 {

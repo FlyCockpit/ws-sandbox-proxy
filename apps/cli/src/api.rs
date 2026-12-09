@@ -816,6 +816,17 @@ pub fn retry_delay(
     if !is_transient(error) {
         return None;
     }
+    backoff_delay(error, backoff, now, deadline)
+}
+
+/// The next delay of a retry loop: the server's `Retry-After`, else the
+/// doubling backoff; `None` when it would outlast `deadline`.
+fn backoff_delay(
+    error: &anyhow::Error,
+    backoff: &mut Duration,
+    now: Instant,
+    deadline: Instant,
+) -> Option<Duration> {
     let requested = api_error_of(error)
         .and_then(|e| e.retry_after_seconds)
         .filter(|&secs| secs > 0)
@@ -861,6 +872,42 @@ pub fn retry_transient<T>(deadline: Instant, mut attempt: impl FnMut() -> Result
                 std::thread::sleep(delay);
             }
         }
+    }
+}
+
+/// Whether name resolution failed (no answer, a resolver timeout, or the
+/// resolver's own error such as `EAI_AGAIN`, "Try again").
+pub fn is_name_resolution_failure(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| match cause.downcast_ref::<ureq::Error>() {
+            Some(ureq::Error::HostNotFound | ureq::Error::Timeout(ureq::Timeout::Resolve)) => true,
+            // std reports every `getaddrinfo` failure with this text.
+            Some(ureq::Error::Io(io)) => io
+                .to_string()
+                .starts_with("failed to lookup address information"),
+            _ => false,
+        })
+}
+
+/// [`retry_transient`] for reads that follow something the server already
+/// accepted (an operation, a sandbox): the server's name resolved moments
+/// ago, so a failed lookup is a resolver blip and is retried as well. A
+/// first request never retries one, so a mistyped server fails at once.
+pub fn retry_poll<T>(deadline: Instant, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut backoff = INITIAL_BACKOFF;
+    loop {
+        let error = match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let delay = (is_transient(&error) || is_name_resolution_failure(&error))
+            .then(|| backoff_delay(&error, &mut backoff, Instant::now(), deadline))
+            .flatten();
+        let Some(delay) = delay else {
+            return Err(error);
+        };
+        tracing::debug!(?delay, "retrying a poll of an accepted /v1 request");
+        std::thread::sleep(delay);
     }
 }
 
@@ -1052,6 +1099,50 @@ mod tests {
         }
         assert!(is_transient(&into_error(parse_error(503, "", None))));
         assert!(!is_transient(&into_error(parse_error(500, "", None))));
+    }
+
+    #[test]
+    fn polls_of_accepted_requests_also_retry_a_resolver_blip() {
+        use std::io::Error as IoError;
+        let wrap = |error: ureq::Error| anyhow::Error::new(error).context("request failed");
+        let blip = || {
+            ureq::Error::Io(IoError::other(
+                "failed to lookup address information: Try again",
+            ))
+        };
+        for resolution in [
+            blip(),
+            ureq::Error::HostNotFound,
+            ureq::Error::Timeout(ureq::Timeout::Resolve),
+        ] {
+            let error = wrap(resolution);
+            assert!(is_name_resolution_failure(&error));
+            assert!(!is_transient(&error), "a first request fails at once");
+        }
+        assert!(!is_name_resolution_failure(&wrap(ureq::Error::Tls(
+            "bad certificate"
+        ))));
+        let mut attempts = 0;
+        let value = retry_poll(Instant::now() + Duration::from_secs(30), || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(wrap(blip()))
+            } else {
+                Ok(attempts)
+            }
+        })
+        .unwrap();
+        assert_eq!(value, 3);
+        let mut attempts = 0;
+        let error = retry_poll(Instant::now() + Duration::from_secs(30), || {
+            attempts += 1;
+            Err::<(), _>(wrap(ureq::Error::Tls("bad certificate")))
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 1, "{error:#}");
+        // The deadline still ends the retries.
+        let error = retry_poll(Instant::now(), || Err::<(), _>(wrap(blip()))).unwrap_err();
+        assert!(is_name_resolution_failure(&error));
     }
 
     #[test]

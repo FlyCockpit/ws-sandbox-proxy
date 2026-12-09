@@ -48,7 +48,7 @@ pub enum SandboxCommand {
     )]
     List(ListArgs),
     /// Show one sandbox.
-    Get(IdArgs),
+    Get(GetArgs),
     /// Run a command in a sandbox and stream its output; exits with the command's exit code.
     Exec(exec::ExecArgs),
     /// Open a shell in a sandbox, or run a command there interactively; exits with the remote status.
@@ -167,9 +167,14 @@ pub struct ListArgs {
 }
 
 #[derive(Debug, clap::Args)]
-pub struct IdArgs {
+pub struct GetArgs {
     /// Sandbox id or exact name.
     pub id: String,
+
+    /// Wait until the sandbox is READY (or will not become READY), e.g. to
+    /// resume an interrupted `sandbox create --wait`.
+    #[arg(long)]
+    pub wait: bool,
 
     /// Emit JSON instead of human-readable text.
     #[arg(long)]
@@ -271,29 +276,33 @@ pub fn parse_duration_ms(text: &str) -> Result<u64, String> {
     }
     let split = text
         .find(|c: char| !c.is_ascii_digit())
-        .ok_or_else(|| format!("`{text}` needs a unit: ms, s, m, h or d"))?;
+        .ok_or_else(|| DURATION_UNIT.to_owned())?;
     let (number, unit) = text.split_at(split);
     let number: u64 = number
         .parse()
-        .map_err(|_| format!("`{text}` is not a duration"))?;
+        .map_err(|_| "is not a duration: a whole number and a unit, e.g. `30m`".to_owned())?;
     let factor = match unit {
         "ms" => 1,
         "s" => 1_000,
         "m" => 60_000,
         "h" => 3_600_000,
         "d" => 86_400_000,
-        _ => return Err(format!("`{text}` needs a unit: ms, s, m, h or d")),
+        _ => return Err(DURATION_UNIT.to_owned()),
     };
     number
         .checked_mul(factor)
-        .ok_or_else(|| format!("`{text}` is too long"))
+        .ok_or_else(|| "is too long a duration".to_owned())
 }
+
+/// Validator reasons never repeat the value: clap already quotes it (and the
+/// JSON usage error bounds it), so a reason stays readable whatever was typed.
+const DURATION_UNIT: &str = "needs a unit: ms, s, m, h or d";
 
 /// Parse `KEY=VALUE`.
 pub fn parse_key_value(text: &str) -> Result<(String, String), String> {
     match text.split_once('=') {
         Some((key, value)) if !key.is_empty() => Ok((key.to_owned(), value.to_owned())),
-        _ => Err(format!("expected `KEY=VALUE`, got `{text}`")),
+        _ => Err("expected `KEY=VALUE`".to_owned()),
     }
 }
 
@@ -308,7 +317,7 @@ pub(crate) fn await_operation(client: &Client, operation_id: &str) -> Result<Val
     let path = format!("/v1/operations/{}", segment(operation_id)?);
     loop {
         let operation: Value =
-            crate::api::retry_transient(deadline, || client.get_held(&path, &[], WAIT_MS))?;
+            crate::api::retry_poll(deadline, || client.get_held(&path, &[], WAIT_MS))?;
         let outcome = str_field(&operation, "outcome");
         if outcome != "pending" {
             return if outcome == "succeeded" {
@@ -362,7 +371,7 @@ fn read_operation_result(client: &Client, receipt: &MutationReceipt) -> Result<V
     let result_path = format!("/v1/operations/{}/result", segment(&receipt.operation_id)?);
     let deadline = Instant::now() + Duration::from_secs(120);
     let result: Value =
-        crate::api::retry_transient(deadline, || client.get_held(&result_path, &[], WAIT_MS))?;
+        crate::api::retry_poll(deadline, || client.get_held(&result_path, &[], WAIT_MS))?;
     result
         .get("result")
         .filter(|r| !r.is_null())
@@ -370,18 +379,53 @@ fn read_operation_result(client: &Client, receipt: &MutationReceipt) -> Result<V
         .context("the operation succeeded without a result")
 }
 
-/// Wait for a sandbox to be READY; stop on a state it cannot leave.
-fn wait_ready(client: &Client, sandbox_id: &str) -> Result<Value> {
+/// What a wait for READY does on one observed state.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadyWait {
+    Ready,
+    /// The sandbox can still reach READY on its own: keep following.
+    Follow,
+    /// It cannot reach READY any more (teardown or failure).
+    Never,
+    /// Only a start makes it READY.
+    NeedsStart,
+}
+
+/// The one READY-wait policy, by the server's transition table. With
+/// `only_reading` (`sandbox get --wait`, which starts nothing) a stopping,
+/// stopped or offloaded sandbox needs a start; after an accepted create or
+/// start those states are followed, as the operation still moves it. A state
+/// this CLI does not know yet is followed until the deadline.
+fn ready_wait(state: &str, only_reading: bool) -> ReadyWait {
+    match state {
+        "READY" => ReadyWait::Ready,
+        // RECLAIMING and HOST_LOST lead only to DELETED/ERROR/RECLAIMING;
+        // ERROR (and DELETED) is final for a wait.
+        "ERROR" | "DELETED" | "HOST_LOST" | "RECLAIMING" => ReadyWait::Never,
+        "STOPPING" | "STOPPED" | "OFFLOADED" if only_reading => ReadyWait::NeedsStart,
+        _ => ReadyWait::Follow,
+    }
+}
+
+/// Wait for a sandbox to be READY, by [`ready_wait`].
+fn wait_ready(client: &Client, sandbox_id: &str, only_reading: bool) -> Result<Value> {
     let deadline = Instant::now() + OPERATION_DEADLINE;
     let path = format!("/v1/sandboxes/{}", segment(sandbox_id)?);
     loop {
-        let sandbox: Value = crate::api::retry_transient(deadline, || client.get(&path, &[]))?;
-        match str_field(&sandbox, "state") {
-            "READY" => return Ok(sandbox),
-            state @ ("ERROR" | "DELETED" | "HOST_LOST") => {
+        let sandbox: Value = crate::api::retry_poll(deadline, || client.get(&path, &[]))?;
+        let state = str_field(&sandbox, "state");
+        match ready_wait(state, only_reading) {
+            ReadyWait::Ready => return Ok(sandbox),
+            ReadyWait::Never => {
                 anyhow::bail!("sandbox `{sandbox_id}` is {state} and will not become READY")
             }
-            state => {
+            ReadyWait::NeedsStart => {
+                anyhow::bail!(
+                    "sandbox `{sandbox_id}` is {state} and will not become READY by itself; start it with `wssp sandbox start {} --wait`",
+                    shell_quote(sandbox_id)
+                )
+            }
+            ReadyWait::Follow => {
                 if Instant::now() >= deadline {
                     anyhow::bail!("sandbox `{sandbox_id}` is still {state}");
                 }
@@ -465,9 +509,11 @@ struct CreateCredential<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Accepted<'a> {
-    id: &'a str,
+    /// `null` only when the create was accepted but its operation could not
+    /// be read (then `operationId` is what is known).
+    id: Option<&'a str>,
     operation_id: &'a str,
-    sandbox_id: &'a str,
+    sandbox_id: Option<&'a str>,
     state: &'a str,
 }
 
@@ -564,39 +610,95 @@ fn create(args: &CreateArgs) -> Result<()> {
                 error
             }
         })?;
-    if args.wait {
-        let operation = await_operation(&client, &receipt.operation_id)?;
+    // From here on the sandbox exists: every failure prints what is known
+    // on stdout and names what to look at, so a lost answer never leaves a
+    // sandbox nobody knows about.
+    let operation_id = output::remote_message(&receipt.operation_id);
+    let read = accepted_operation(&client, &receipt.operation_id).and_then(|operation| {
         let sandbox_id = operation
             .get("sandboxId")
             .and_then(Value::as_str)
+            .map(output::remote_message)
             .context("the create operation carries no sandbox id")?;
-        let sandbox = wait_ready(&client, sandbox_id)?;
-        return if args.json {
-            output::json(&sandbox)
-        } else {
-            print_sandbox(&sandbox)
-        };
-    }
-    let path = format!("/v1/operations/{}", segment(&receipt.operation_id)?);
-    let operation: Value = client.get(&path, &[])?;
-    let sandbox_id = operation
-        .get("sandboxId")
-        .and_then(Value::as_str)
-        .context("the create operation carries no sandbox id")?;
+        Ok((operation, sandbox_id))
+    });
+    let (operation, sandbox_id) = match read {
+        Ok(read) => read,
+        Err(error) => {
+            let state = output::remote_message(&receipt.state);
+            print_accepted(
+                &Accepted {
+                    id: None,
+                    operation_id: &operation_id,
+                    sandbox_id: None,
+                    state: &state,
+                },
+                args.json,
+            )?;
+            return Err(error.context(format!(
+                "the create was accepted as operation `{operation_id}`, but its sandbox id could not be read; look for it among the newest sandboxes in `wssp sandbox list` (by its name and template)"
+            )));
+        }
+    };
     let accepted = Accepted {
-        id: sandbox_id,
-        operation_id: &receipt.operation_id,
-        sandbox_id,
+        id: Some(&sandbox_id),
+        operation_id: &operation_id,
+        sandbox_id: Some(&sandbox_id),
         state: str_field(&operation, "state"),
     };
-    if args.json {
-        output::json(&accepted)
-    } else {
-        output::line(format!(
-            "sandbox {} accepted (operation {}, {})",
-            accepted.sandbox_id, accepted.operation_id, accepted.state
-        ))
+    if !args.wait {
+        return print_accepted(&accepted, args.json);
     }
+    if !args.json {
+        output::diagnostic(format!(
+            "accepted sandbox `{sandbox_id}` (operation `{operation_id}`); waiting until it is READY"
+        ))?;
+    }
+    let waited = await_operation(&client, &receipt.operation_id)
+        .and_then(|_| wait_ready(&client, &sandbox_id, false));
+    match waited {
+        Ok(sandbox) if args.json => output::json(&sandbox),
+        Ok(sandbox) => print_sandbox(&sandbox),
+        Err(error) => {
+            // stdout still names the sandbox (the same answer as without
+            // `--wait`); the error says how to go on.
+            print_accepted(&accepted, args.json)?;
+            Err(error.context(wait_failed_hint(&sandbox_id)))
+        }
+    }
+}
+
+/// The created operation, read with [`crate::api::retry_poll`] (the create
+/// is accepted, so a resolver blip is not a reason to lose its id).
+fn accepted_operation(client: &Client, operation_id: &str) -> Result<Value> {
+    let path = format!("/v1/operations/{}", segment(operation_id)?);
+    crate::api::retry_poll(Instant::now() + Duration::from_secs(120), || {
+        client.get(&path, &[])
+    })
+}
+
+fn print_accepted(accepted: &Accepted<'_>, json: bool) -> Result<()> {
+    if json {
+        return output::json(accepted);
+    }
+    match accepted.sandbox_id {
+        Some(sandbox_id) => output::line(format!(
+            "sandbox {sandbox_id} accepted (operation {}, {})",
+            accepted.operation_id, accepted.state
+        )),
+        None => output::line(format!(
+            "create accepted (operation {}, {}); its sandbox id could not be read",
+            accepted.operation_id, accepted.state
+        )),
+    }
+}
+
+/// What to do after `sandbox create --wait` lost track of an accepted sandbox.
+fn wait_failed_hint(sandbox_id: &str) -> String {
+    let id = shell_quote(sandbox_id);
+    format!(
+        "sandbox `{sandbox_id}` was created, but waiting for it failed; inspect it with `wssp sandbox get {id}`, wait again with `wssp sandbox get {id} --wait`, or remove it with `wssp sandbox destroy {id}`"
+    )
 }
 
 fn list(args: &ListArgs) -> Result<()> {
@@ -681,11 +783,16 @@ pub(crate) fn shell_quote(text: &str) -> String {
     }
 }
 
-fn get(args: &IdArgs) -> Result<()> {
+fn get(args: &GetArgs) -> Result<()> {
     let client = client(args.json)?;
-    let sandbox: Value = sandbox_action(&client, &args.id, crate::api::SANDBOX_NOT_FOUND, |id| {
-        client.get(&format!("/v1/sandboxes/{id}"), &[])
-    })?;
+    let mut sandbox: Value =
+        sandbox_action(&client, &args.id, crate::api::SANDBOX_NOT_FOUND, |id| {
+            client.get(&format!("/v1/sandboxes/{id}"), &[])
+        })?;
+    if args.wait {
+        let id = crate::commands::resolve::id(&sandbox)?.to_owned();
+        sandbox = wait_ready(&client, &id, true)?;
+    }
     if args.json {
         output::json(&sandbox)
     } else {
@@ -733,7 +840,7 @@ fn lifecycle(args: &LifecycleArgs, action: Lifecycle) -> Result<()> {
     }
     let operation = await_operation(&client, &receipt.operation_id)?;
     if matches!(action, Lifecycle::Start(_)) {
-        let sandbox = wait_ready(&client, &id)?;
+        let sandbox = wait_ready(&client, &id, false)?;
         return if args.json {
             output::json(&sandbox)
         } else {
@@ -765,6 +872,63 @@ mod tests {
         for bad in ["", "5", "m", "5x", "-1s", "1.5h"] {
             assert!(parse_duration_ms(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Every sandbox state the server declares (`SANDBOX_TRANSITIONS` in
+    /// `packages/api/src/sandbox/state-transitions.ts`, the `sandbox list` help).
+    const SANDBOX_STATES: [&str; 14] = [
+        "REQUESTED",
+        "SCHEDULED",
+        "PROVISIONING",
+        "READY",
+        "STOPPING",
+        "STOPPED",
+        "RECLAIMING",
+        "DELETED",
+        "UNREACHABLE",
+        "RECOVERED",
+        "HOST_LOST",
+        "ERROR",
+        "WAITING_FOR_CAPACITY",
+        "OFFLOADED",
+    ];
+
+    /// Every declared state has a deliberate verdict in both modes.
+    #[test]
+    fn the_ready_wait_covers_every_state() {
+        use ReadyWait::{Follow, NeedsStart, Never, Ready};
+        let expected = |state: &str| match state {
+            "READY" => (Ready, Ready),
+            "REQUESTED"
+            | "SCHEDULED"
+            | "PROVISIONING"
+            | "WAITING_FOR_CAPACITY"
+            | "UNREACHABLE"
+            | "RECOVERED" => (Follow, Follow),
+            "STOPPING" | "STOPPED" | "OFFLOADED" => (Follow, NeedsStart),
+            "RECLAIMING" | "DELETED" | "HOST_LOST" | "ERROR" => (Never, Never),
+            other => panic!("no verdict for `{other}`"),
+        };
+        for state in SANDBOX_STATES {
+            let (following, reading) = expected(state);
+            assert_eq!(ready_wait(state, false), following, "{state}");
+            assert_eq!(ready_wait(state, true), reading, "{state}");
+        }
+        assert_eq!(ready_wait("SOMETHING_NEW", true), Follow);
+        // The list is the one `sandbox list --help` documents.
+        let help = <crate::cli::Cli as clap::CommandFactory>::command()
+            .find_subcommand_mut("sandbox")
+            .and_then(|sandbox| sandbox.find_subcommand_mut("list"))
+            .and_then(|list| list.get_after_help().map(ToString::to_string))
+            .unwrap();
+        let documented: Vec<&str> = help
+            .trim_start_matches("Sandbox states: ")
+            .split('.')
+            .next()
+            .unwrap()
+            .split(", ")
+            .collect();
+        assert_eq!(documented, SANDBOX_STATES);
     }
 
     #[test]

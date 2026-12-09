@@ -126,7 +126,7 @@ fn parse_spec(text: &str) -> Result<Spec, String> {
         match value.parse::<u16>() {
             Ok(port) if port >= min && value.bytes().all(|b| b.is_ascii_digit()) => Ok(port),
             _ => Err(format!(
-                "`{text}`: the {what} port must be a number from {min} to 65535"
+                "the {what} port must be a number from {min} to 65535"
             )),
         }
     };

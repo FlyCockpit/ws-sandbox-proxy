@@ -87,6 +87,97 @@ pub fn remote_message(text: &str) -> String {
         .collect()
 }
 
+/// The longest message or detail line [`usage_error_message`] keeps.
+const USAGE_LINE_MAX: usize = 512;
+
+/// The longest argv token a usage error echoes ([`bounded_token`]).
+const USAGE_VALUE_MAX: usize = 64;
+
+/// `text` cut to [`USAGE_LINE_MAX`] characters, marked with `…` when cut.
+fn bounded(text: &str) -> String {
+    let mut out: String = text.chars().take(USAGE_LINE_MAX).collect();
+    if out.len() < text.len() {
+        out.push('…');
+    }
+    out
+}
+
+/// One argv token as a usage error may echo it: escaped (a newline, a quote
+/// or a control character becomes its escape, so it cannot end a line or a
+/// quoted value) and cut to [`USAGE_VALUE_MAX`] characters, marked with `…`.
+pub fn bounded_token(token: &str) -> String {
+    let escaped: String = token.chars().flat_map(char::escape_debug).collect();
+    let mut out: String = escaped.chars().take(USAGE_VALUE_MAX).collect();
+    if out.len() < escaped.len() {
+        out.push('…');
+    }
+    out
+}
+
+/// A free-text line (a validator's reason) for a one-line message: on one
+/// line and cut to [`USAGE_LINE_MAX`] characters.
+pub fn bounded_token_line(text: &str) -> String {
+    bounded(&text.replace(['\n', '\r'], " "))
+}
+
+/// Local text for one terminal or JSON line: product credentials redacted and
+/// control characters dropped, without [`remote_message`]'s length bound
+/// (the caller bounds what it built).
+pub fn local_message(text: &str) -> String {
+    redact_product_credentials(text)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
+}
+
+/// A rendered clap usage error as one line: the message with every detail
+/// line clap prints under it (the missing arguments, a tip) and the usage
+/// line, without the `error: ` prefix and the `--help` pointer. A JSON
+/// error carries one line, so nothing clap explains may be cut off.
+pub fn usage_error_message(rendered: &str) -> String {
+    let mut lines = rendered.lines();
+    let first = lines.next().unwrap_or_default().trim();
+    let first = first.strip_prefix("error: ").unwrap_or(first);
+    // Each line is bounded as a last resort; the echoed argv tokens are
+    // already short (`bounded_token`).
+    let mut message = bounded(first);
+    let mut details = Vec::new();
+    let mut usage: Option<String> = None;
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() {
+            if usage.is_some() {
+                break;
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Usage:") {
+            usage = Some(rest.trim().to_owned());
+        } else if let Some(usage) = usage.as_mut() {
+            // A usage line wrapped by the terminal width.
+            usage.push(' ');
+            usage.push_str(line);
+        } else if !line.starts_with("For more information") {
+            details.push(bounded(line));
+        }
+    }
+    let (tips, items): (Vec<_>, Vec<_>) = details.iter().partition(|line| line.starts_with("tip:"));
+    if !items.is_empty() {
+        let items: Vec<&str> = items.iter().map(|item| item.as_str()).collect();
+        message.push_str(if message.ends_with(':') { " " } else { ": " });
+        message.push_str(&items.join(", "));
+    }
+    for tip in tips {
+        message.push_str("; ");
+        message.push_str(tip);
+    }
+    if let Some(usage) = usage {
+        message.push_str("; usage: ");
+        message.push_str(&usage);
+    }
+    message
+}
+
 static JSON_ERRORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A user command with `--json` reports its failure as one JSON line on
@@ -199,6 +290,49 @@ mod redaction_tests {
         assert_eq!(
             super::redact_product_credentials("prefix wssp_agent_fixture-token suffix"),
             "prefix wssp_agent_[REDACTED] suffix"
+        );
+    }
+}
+
+#[cfg(test)]
+mod usage_error_tests {
+    use super::usage_error_message;
+
+    #[test]
+    fn missing_arguments_are_listed_with_the_usage() {
+        let rendered = "error: the following required arguments were not provided:\n  --pool <POOL>\n  <TEMPLATE>\n\nUsage: wssp sandbox create --pool <POOL> <TEMPLATE>\n\nFor more information, try '--help'.\n";
+        assert_eq!(
+            usage_error_message(rendered),
+            "the following required arguments were not provided: --pool <POOL>, <TEMPLATE>; usage: wssp sandbox create --pool <POOL> <TEMPLATE>"
+        );
+    }
+
+    #[test]
+    fn tips_and_wrapped_usage_are_kept() {
+        let rendered = "error: unexpected argument '--jsn' found\n\n  tip: a similar argument exists: '--json'\n\nUsage: wssp sandbox list [OPTIONS]\n       --more\n\nFor more information, try '--help'.\n";
+        assert_eq!(
+            usage_error_message(rendered),
+            "unexpected argument '--jsn' found; tip: a similar argument exists: '--json'; usage: wssp sandbox list [OPTIONS] --more"
+        );
+    }
+
+    #[test]
+    fn tokens_are_escaped_and_bounded() {
+        assert_eq!(super::bounded_token("30m"), "30m");
+        assert_eq!(super::bounded_token("a'b\nc"), "a\\'b\\nc");
+        let long = super::bounded_token(&"x".repeat(5000));
+        assert_eq!(long, format!("{}…", "x".repeat(64)));
+        // A line is bounded as a last resort.
+        let line = usage_error_message(&format!("error: {}\n", "y".repeat(5000)));
+        assert_eq!(line.chars().count(), 513);
+    }
+
+    #[test]
+    fn a_one_line_error_stays_as_it_is() {
+        let rendered = "error: invalid value '0' for '--limit <N>': 0 is not in 1..=100\n\nFor more information, try '--help'.\n";
+        assert_eq!(
+            usage_error_message(rendered),
+            "invalid value '0' for '--limit <N>': 0 is not in 1..=100"
         );
     }
 }

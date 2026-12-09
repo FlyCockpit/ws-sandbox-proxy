@@ -90,7 +90,25 @@ curl --proto '=https' --tlsv1.2 -fsSL --max-time 120 https://<your-server>/insta
 wssp login --server https://<your-server> --access write
 ```
 
-Replace `<your-server>` with your server's hostname. The CLI prints a user code
+Replace `<your-server>` with your server's hostname.
+
+> **Where the login lives.** The saved login is one file, `login.json`, in the
+> user login directory. The first of these that is set wins:
+>
+> 1. `WSSP_USER_DIR` (the directory itself);
+> 2. `WSSP_DATA_DIR`, then `<it>/user`;
+> 3. on Linux, `$XDG_DATA_HOME/wssp/user`, else `~/.local/share/wssp/user`;
+>    on macOS `~/Library/Application Support/wssp/user`; on Windows
+>    `%LOCALAPPDATA%\wssp\user`.
+>
+> `$XDG_CONFIG_HOME` does not move it: a login is a credential, not
+> configuration. To try things out or test without touching your real login,
+> give every command the same throwaway directory, for example
+> `export WSSP_USER_DIR="$(mktemp -d)"`, and check `wssp whoami --offline`
+> before `logout`. Nothing is ever moved between these locations; changing a
+> variable only changes which login a command reads.
+
+The CLI prints a user code
 and a URL; open the URL in a browser signed in to your account. The approval
 page pre-selects the request; the approver can narrow it freely and must
 explicitly confirm anything wider. With no access request, read is pre-selected.
@@ -179,9 +197,16 @@ wssp whoami --offline  # only what is saved here; no network call
 ## Log out and revocation
 
 ```sh
-wssp logout          # DELETE /v1/key (the key revokes itself), then remove the saved login
+wssp logout          # asks, then DELETE /v1/key (the key revokes itself) and removes the saved login
 wssp logout --local  # remove the saved login only; the key stays valid
+wssp logout --yes    # no question: required with --json or without a terminal (scripts, agents)
 ```
+
+Before it acts, `logout` names the login, its key, its server and the
+directory it is saved in, and asks for confirmation at a terminal. Without a
+terminal, or with `--json` (which never asks), it changes nothing unless `--yes` is given (exit 2, naming what it
+would revoke). With nothing saved it says so and exits 0 without a request
+(`"serverRevocation":"not_logged_in"` with `--json`).
 
 A key the server no longer accepts (401) counts as already revoked and the
 login is removed. Any other failure keeps the login so you can retry. If
@@ -211,7 +236,20 @@ an id, slug or name (see [Names and ids](#names-and-ids)).
 With `--json`, both modes put the sandbox identifier in `id`. Without
 `--wait`, the JSON also includes `sandboxId`, `operationId` and the operation's
 `state` (usually `QUEUED`). With `--wait`, the CLI follows the operation and
-returns the full sandbox record once its `state` is `READY`.
+returns the full sandbox record once its `state` is `READY`; in text mode it
+first reports the accepted sandbox ID on stderr. If the wait fails after the
+create was accepted (the operation failed, the sandbox reached `ERROR`, or the
+server stopped answering), stdout still carries the answer `create` gives
+without `--wait` (with `--json`: `id`, `sandboxId`, `operationId`, `state`) and
+the error says how to go on: `wssp sandbox get <id>` to inspect it,
+`wssp sandbox get <id> --wait` to wait again until it is `READY` (it starts
+nothing: a `STOPPING`, `STOPPED` or `OFFLOADED` sandbox ends the wait with the
+`wssp sandbox start <id> --wait` to run), or `wssp sandbox destroy <id>`. If
+even the accepted operation cannot be read, stdout carries its `operationId`
+with a `null` `id`; look for the sandbox among the newest in `wssp sandbox list`
+by its name and template. Reads that follow an accepted operation also
+retry a failed DNS lookup (a resolver blip) until the wait's deadline; a
+first request to a name that does not resolve still fails at once.
 `--timeout` is the lease (`30m`, `2h`, `1d`; `0` only where policy
 allows no lease). `start` re-arms the lease counted from when the start is
 accepted (a create counts from READY where the host supports it): without
@@ -618,15 +656,21 @@ Opt in separately with `wssp login --access write --credentials read,write --cre
 ## JSON output
 
 Every user command takes `--json`: stdout carries one JSON document, the
-server's typed DTO where one exists. On failure stdout stays empty and stderr
-carries exactly one line:
+server's typed DTO where one exists. On failure stdout stays empty (except
+`sandbox create --wait` after the create was accepted, which still prints the
+accepted sandbox; see [Sandboxes](#sandboxes)) and stderr carries exactly one
+line:
 
 ```text
 {"error":{"code":"sandbox.key_limit_reached","status":409,"message":"`sandbox.key_limit_reached`: This key's live sandbox limit is reached.","data":{"maxLiveSandboxes":3,"liveSandboxes":3}}}
 ```
 
 `code` is the server's error code (or, for a local failure, a stable name such
-as `not_logged_in`), `status` the HTTP status or `null`. The exit code is the
+as `not_logged_in`), `status` the HTTP status or `null`. A usage error
+(`"code":"usage"`, exit 2) carries everything clap would print in text mode on
+that one line: the message, each missing argument, any tip and the usage, for
+example `the following required arguments were not provided: --pool <ID>;
+usage: wssp sandbox create --template <SEL> <--pool <ID>|--host <ID>>`. The exit code is the
 contract; human error messages also name the server code.
 
 User commands write no logs to stderr by default, only errors; `-v` adds debug
@@ -664,7 +708,7 @@ wssp sandbox list --json
 ```
 
 Only one of the two is a usage error (exit 2). `wssp logout` acts on the saved
-login only and never revokes an environment key.
+login only and never revokes an environment key; in a script it needs `--yes`.
 
 ## Platform notes
 
@@ -692,7 +736,8 @@ interactive terminal.
 | host configuration     | `~/.config/wssp/config.toml`                                 |
 | ssh host key           | `~/.local/share/wssp/user/ssh/host_key` and `known_hosts`    |
 
-`WSSP_USER_DIR` moves the user login directory; it may not be, contain or lie
+The user login directory follows the order in
+[Log the CLI in](#log-the-cli-in). `WSSP_USER_DIR` moves it; it may not be, contain or lie
 inside the host data or config directory (exit 2). The default
 `<data dir>/user` must be a real directory, not a symlink: one that resolves
 anywhere else inside, onto or above the host directories is refused the same
