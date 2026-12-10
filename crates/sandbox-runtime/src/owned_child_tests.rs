@@ -226,3 +226,194 @@ fn group_scoping_refuses_init_the_daemon_and_its_own_group() {
         i32::try_from(child).ok()
     );
 }
+
+/// A leader that terminates by itself: a plain exit, a classic signal, or a
+/// real-time signal (`SIGRTMIN+2`, which nix's `Signal` cannot represent).
+/// Each case is (label, script, expected exit code, expected signal).
+fn terminations() -> Vec<(&'static str, String, Option<i32>, Option<i32>)> {
+    let rt = libc::SIGRTMIN() + 2;
+    vec![
+        ("exit", "exit 7".to_string(), Some(7), None),
+        (
+            "SIGTERM",
+            "kill -TERM $$; sleep 5".to_string(),
+            None,
+            Some(libc::SIGTERM),
+        ),
+        (
+            "SIGRTMIN+2",
+            format!("kill -{rt} $$; sleep 5"),
+            None,
+            Some(rt),
+        ),
+    ]
+}
+
+fn assert_status(label: &str, status: ExitStatus, code: Option<i32>, signal: Option<i32>) {
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(status.code(), code, "{label}: exit code");
+    assert_eq!(status.signal(), signal, "{label}: terminating signal");
+}
+
+fn assert_reaped(label: &str, pid: u32, handle: &GroupHandle) {
+    assert!(handle.is_reaped(), "{label}: slot still holds the child");
+    assert_eq!(handle.kill_group(), GroupSignal::Reaped, "{label}");
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "{label}: zombie left behind"
+    );
+}
+
+#[test]
+fn any_termination_including_a_real_time_signal_is_observed_and_reaped_on_every_path() {
+    for (label, script, code, signal) in terminations() {
+        // The observer itself: blocking and polling.
+        let mut child = spawn(&script);
+        assert_eq!(
+            exit_state(child.id(), true).expect("observe"),
+            ExitState::Exited,
+            "{label}: blocking observation"
+        );
+        assert!(child.exited().expect("exited"), "{label}");
+        assert!(!child.handle().is_reaped(), "{label}: observed, not reaped");
+        let (pid, handle) = (child.id(), child.handle());
+        assert_status(
+            label,
+            child.try_reap().expect("try_reap").expect("terminated"),
+            code,
+            signal,
+        );
+        assert_reaped(label, pid, &handle);
+        assert_eq!(
+            exit_state(pid, false).expect("gone"),
+            ExitState::Gone,
+            "{label}"
+        );
+
+        // `finish` (collect_output) and `reap`.
+        let mut child = spawn(&script);
+        let (pid, handle) = (child.id(), child.handle());
+        assert_status(label, child.finish().expect("finish"), code, signal);
+        assert_reaped(label, pid, &handle);
+        let mut child = spawn(&script);
+        let (pid, handle) = (child.id(), child.handle());
+        assert_status(label, child.reap().expect("reap"), code, signal);
+        assert_reaped(label, pid, &handle);
+
+        // `Drop` of a terminated leader.
+        let child = spawn(&script);
+        let (pid, handle) = (child.id(), child.handle());
+        wait_exited(&child);
+        drop(child);
+        assert_reaped(label, pid, &handle);
+    }
+}
+
+#[test]
+fn an_observation_error_keeps_custody_until_an_observation_succeeds() {
+    let mut child = spawn("exit 4");
+    let (pid, handle) = (child.id(), child.handle());
+    seam::fail_observations(pid, Some(libc::EIO));
+    // Terminated by now or soon: an error must never read as "gone".
+    thread::sleep(Duration::from_millis(50));
+    for _ in 0..3 {
+        assert!(child.try_reap().is_err());
+        assert!(child.exited().is_err());
+        assert!(child.wait_exited().is_err());
+        assert!(child.finish().is_err());
+        assert!(
+            !handle.is_reaped(),
+            "an observation error released the slot"
+        );
+    }
+    seam::fail_observations(pid, None);
+    assert_eq!(child.reap().expect("reap").code(), Some(4));
+    assert_reaped("after the error", pid, &handle);
+}
+
+#[test]
+fn the_abandoned_child_fallback_kills_the_group_then_reaps() {
+    let (mut child, descendant) = leader_with_descendant();
+    let (pid, handle) = (child.id(), child.handle());
+    seam::fail_observations(pid, Some(libc::EIO));
+    // The owner still holds the child but cannot observe it: its own reap
+    // fails, so only the registry fallback below may settle it.
+    assert!(child.try_reap().is_err());
+    assert!(!handle.is_reaped());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !handle.kill_and_reap_abandoned() {
+        assert!(Instant::now() < deadline, "abandoned child never reaped");
+        thread::sleep(Duration::from_millis(5));
+    }
+    seam::fail_observations(pid, None);
+    let sent = seam::signals_to(pid);
+    assert!(sent >= 1, "reaped without the group kill");
+    assert_reaped("abandoned", pid, &handle);
+    assert!(
+        gone_within(descendant, Duration::from_secs(5)),
+        "the group kill missed the descendant"
+    );
+    assert!(
+        handle.kill_and_reap_abandoned(),
+        "an empty slot stays released"
+    );
+    assert_eq!(seam::signals_to(pid), sent, "a signal after the reap");
+    // The owner learns the child was reaped elsewhere; nothing is adopted.
+    assert!(child.try_reap().is_err());
+    drop(child);
+}
+
+/// Custody survives the owner: a HostChild dropped while its exit cannot be
+/// observed (running, or already a zombie) passes to the process-wide
+/// custodian, which reaps it with no further call by anyone.
+#[test]
+fn an_owner_dropping_an_unobservable_child_hands_it_to_the_custodian() {
+    for exited_first in [false, true] {
+        let script = if exited_first {
+            "exit 0"
+        } else {
+            "sleep 0.3; exit 0"
+        };
+        let child = spawn(script);
+        let (pid, handle) = (child.id(), child.handle());
+        if exited_first {
+            wait_exited(&child);
+        }
+        seam::fail_observations(pid, Some(libc::EIO));
+        drop(child);
+        if !exited_first {
+            assert!(alive(pid), "custody must not kill a running child");
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "exited_first {exited_first}: dropped child left as a zombie"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(handle.is_reaped(), "reaped inside the slot");
+        assert_eq!(handle.kill_group(), GroupSignal::Reaped);
+        seam::fail_observations(pid, None);
+    }
+}
+
+/// The custodian runs before any child exists: a spawn whose custodian
+/// cannot start is refused before the program runs (so no child can ever be
+/// abandoned without a reaper), and a later spawn recovers.
+#[test]
+fn a_spawn_is_refused_before_the_program_runs_when_the_custodian_cannot_start() {
+    let dir = crate::scratch::ScratchDir::new("custody-refused");
+    let marker = dir.path().join("ran");
+    let script = format!("touch '{}'", marker.display());
+    custody::REFUSE_START.with(|refuse| refuse.set(true));
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", &script]);
+    assert!(HostChild::spawn(&mut command).is_err(), "spawn admitted");
+    custody::REFUSE_START.with(|refuse| refuse.set(false));
+    thread::sleep(Duration::from_millis(100));
+    assert!(!marker.exists(), "the refused program ran");
+    let mut child = spawn(&script);
+    assert_eq!(child.reap().expect("reap").code(), Some(0));
+    assert!(marker.exists());
+}

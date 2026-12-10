@@ -60,6 +60,14 @@ impl HostPtyOpener for LocalHostPtyOpener {
                 )
                 .into());
             }
+            // The custodian runs before a PTY child exists (custody rule,
+            // `owned_child::custody`).
+            crate::owned_child::custody::ensure_started().map_err(|_| {
+                RuntimeError::new(
+                    sandbox_protocol::SandboxErrorCode::Internal,
+                    "host terminal spawn failed",
+                )
+            })?;
             // portable-pty creates a session/group and closes non-stdio descriptors.
             // Effective uid/gid/supplementary groups are unchanged.
             let child = pair.slave.spawn_command(command).map_err(|_| {

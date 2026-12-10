@@ -277,16 +277,20 @@ enum Leader {
     /// Exited (zombie): its PID, and so its process-group id, stay pinned
     /// until we reap it.
     Exited,
-    /// Already reaped (portable-pty's `kill` waits internally) or not
-    /// observable: never signalled again; `try_wait` reports the status.
-    Unknown,
+    /// Already reaped (portable-pty's `kill` waits internally): never
+    /// signalled again; `try_wait` reports the status.
+    Gone,
+    /// The observation failed: proves nothing. Neither signal nor reap;
+    /// custody is kept and the next step observes again.
+    Unobservable,
 }
 
 fn leader_state(pid: u32) -> Leader {
     match crate::owned_child::exit_state(pid, false) {
         Ok(crate::owned_child::ExitState::Running) => Leader::Running,
         Ok(crate::owned_child::ExitState::Exited) => Leader::Exited,
-        Ok(crate::owned_child::ExitState::Gone) | Err(_) => Leader::Unknown,
+        Ok(crate::owned_child::ExitState::Gone) => Leader::Gone,
+        Err(_) => Leader::Unobservable,
     }
 }
 
@@ -325,9 +329,20 @@ impl IncusPtyChild {
     /// called while the leader is unreaped, so the group id is still pinned
     /// to this session: descendants that ignored SIGHUP and still hold the
     /// tty die with it instead of keeping the reader and master alive.
-    fn kill_group(&mut self) {
-        if self.group_killed || !self.unreaped() {
-            return;
+    ///
+    /// Returns whether the group is settled, so the leader may be reaped:
+    /// killed (now or before), already reaped, or nothing left to signal.
+    /// `false` while the leader cannot be observed: the reap must wait, since
+    /// after it the group id may be recycled with descendants still alive.
+    fn kill_group(&mut self) -> bool {
+        if self.group_killed || self.reaped.is_some() {
+            return true;
+        }
+        match self.child.process_id().map(leader_state) {
+            Some(Leader::Running | Leader::Exited) => {}
+            Some(Leader::Unobservable) => return false,
+            // Already reaped, or no pid: nothing pinned left to signal.
+            Some(Leader::Gone) | None => return true,
         }
         self.group_killed = true;
         // Scoping (C55): only a group this child leads. A leader whose
@@ -348,16 +363,7 @@ impl IncusPtyChild {
                 self.reaped = Some(exit_code(&status));
             }
         }
-    }
-
-    /// Provably still our unreaped child (running or a zombie), so its pid
-    /// and group id are pinned. Every signal checks this first.
-    fn unreaped(&self) -> bool {
-        self.reaped.is_none()
-            && self
-                .child
-                .process_id()
-                .is_some_and(|pid| matches!(leader_state(pid), Leader::Running | Leader::Exited))
+        true
     }
 }
 
@@ -371,9 +377,15 @@ impl PtyChild for IncusPtyChild {
         // outlive the session.
         if let Some(pid) = self.child.process_id() {
             match leader_state(pid) {
-                Leader::Running => return None,
-                Leader::Exited => self.kill_group(),
-                Leader::Unknown => {}
+                Leader::Running | Leader::Unobservable => return None,
+                Leader::Exited => {
+                    // `kill_group` observes again: an error there must not
+                    // fall through to the reap either.
+                    if !self.kill_group() {
+                        return None;
+                    }
+                }
+                Leader::Gone => {}
             }
         }
         match self.child.try_wait() {
@@ -466,11 +478,60 @@ impl PtyChild for IncusPtyChild {
 }
 
 impl Drop for IncusPtyChild {
-    /// Backstop: no path may drop an unreaped child (no zombies).
+    /// Backstop: no path may drop an unreaped child (no zombies). A reap
+    /// still uncertain after the bounded terminate (an unobservable leader,
+    /// uninterruptible sleep) passes the child to the process-wide
+    /// custodian, which keeps killing-then-reaping it.
     fn drop(&mut self) {
-        if self.reaped.is_none() {
-            self.terminate_and_reap();
+        if self.reaped.is_some() || self.terminate_and_reap().is_some() {
+            return;
         }
+        let abandoned = IncusPtyChild {
+            child: std::mem::replace(&mut self.child, Box::new(Released)),
+            master: None,
+            tty: None,
+            reaped: None,
+            group_killed: self.group_killed,
+        };
+        self.reaped = Some(None);
+        crate::owned_child::custody::adopt(Box::new(abandoned));
+    }
+}
+
+impl crate::owned_child::custody::Abandoned for IncusPtyChild {
+    /// Kill the group while the leader pins it, then reap; never blocks.
+    fn settle(&mut self) -> bool {
+        self.kill_group();
+        self.try_reap().is_some()
+    }
+}
+
+/// What a dropped [`IncusPtyChild`] keeps after its child moved to the
+/// custodian: no process at all.
+#[derive(Debug)]
+struct Released;
+
+impl portable_pty::ChildKiller for Released {
+    fn kill(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        Box::new(Released)
+    }
+}
+
+impl portable_pty::Child for Released {
+    fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        Ok(None)
+    }
+
+    fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+        Err(std::io::Error::other("the child moved to the custodian"))
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        None
     }
 }
 
@@ -489,3 +550,7 @@ mod scoping_tests {
         assert!(leads_own_group(4242, None));
     }
 }
+
+#[cfg(test)]
+#[path = "pty_custody_tests.rs"]
+mod custody_tests;

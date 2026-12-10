@@ -114,15 +114,9 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "crates/sandbox-runtime/src/owned_child.rs",
-        "use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid}",
+        "use rustix::process::{Pid as RawPid, WaitId, WaitIdOptions, WaitIdStatus, waitid}",
         1,
-        "WNOWAIT exit observation",
-    ),
-    (
-        "apps/cli/src/commands/guard/tools.rs",
-        "use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid}",
-        1,
-        "WNOWAIT exit observation of the guard's own tools",
+        "WNOWAIT exit observation with the raw si_code (any signal number); the only exit observer, the guard's tools use it too",
     ),
     (
         "apps/cli/src/sandbox_relay/tunnel.rs",
@@ -146,7 +140,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "crates/sandbox-runtime/src/owned_child.rs",
         "waitid(",
         1,
-        "WNOWAIT exit observation, never a reap",
+        "WNOWAIT exit observation, never a reap; raw si_code decoding so a real-time signal death is terminal",
     ),
     (
         "crates/sandbox-runtime/src/owned_child.rs",
@@ -195,12 +189,6 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "killpg(",
         1,
         "kill_and_reap_with: the unreaped leader pins the group, reaped after",
-    ),
-    (
-        "apps/cli/src/commands/guard/tools.rs",
-        "waitid(",
-        1,
-        "WNOWAIT exit observation",
     ),
 ];
 

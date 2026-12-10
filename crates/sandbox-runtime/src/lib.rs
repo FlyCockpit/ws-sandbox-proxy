@@ -69,7 +69,7 @@ pub use host_child::{
 };
 pub use host_pty::{HostPtyOpener, LocalHostPtyOpener};
 #[cfg(target_os = "linux")]
-pub use owned_child::{GroupHandle, GroupSignal, HostChild};
+pub use owned_child::{ExitState, GroupHandle, GroupSignal, HostChild, exit_state};
 mod image;
 mod image_validate;
 pub use image_validate::{

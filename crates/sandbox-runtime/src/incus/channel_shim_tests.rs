@@ -7,7 +7,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -23,8 +22,6 @@ use crate::{
 
 const FP: &str = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 
-/// Channel tests spawn real local processes; keep them from overlapping.
-static CHANNEL_TESTS: Mutex<()> = Mutex::new(());
 static DIRS: AtomicU64 = AtomicU64::new(0);
 
 const SHIM: &str = r#"#!/usr/bin/python3 -I
@@ -120,7 +117,9 @@ impl Drop for Shim {
 
 impl Shim {
     fn new() -> Self {
-        let serial = CHANNEL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // PTY channels open host PTYs: serialize with every other PTY test,
+        // whose descriptor baselines (`pty_fds`) count each open.
+        let serial = super::pty_shim_tests::lock();
         let dir = std::env::temp_dir().join(format!(
             "wssp-channel-shim-{}-{}",
             std::process::id(),

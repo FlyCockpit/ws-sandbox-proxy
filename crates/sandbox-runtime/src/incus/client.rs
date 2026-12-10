@@ -135,6 +135,13 @@ impl Drop for AclEditTurn {
 /// its owner reaps outside this lock, and a handle refuses to signal once
 /// its child is reaped (pid-reuse invariant, see `owned_child`). The registry
 /// lock is never held while a slot is taken.
+///
+/// CUSTODY RULE (one rule for every consumer): a registration is released
+/// only once its child is reaped (or the kernel reports it gone). Releasing
+/// the registration of an unreaped child (its owner's exit observation
+/// failed, or the owner unwound) moves the child to `abandoned`: the registry
+/// then kills its group and reaps it itself (on the next spawn, release or
+/// shutdown), so no zombie or live group is ever left unregistered.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HostChildren(std::sync::Arc<std::sync::Mutex<HostChildrenState>>);
 #[derive(Debug, Default)]
@@ -144,6 +151,8 @@ struct HostChildrenState {
     /// Keyed by registration, not pid: a recycled pid never aliases an
     /// entry whose owner has not unregistered yet.
     children: HashMap<u64, crate::GroupHandle>,
+    /// Unreaped children whose owner let go: the registry is their reaper.
+    abandoned: HashMap<u64, crate::GroupHandle>,
 }
 pub(crate) struct OwnedHostChild {
     children: HostChildren,
@@ -151,24 +160,57 @@ pub(crate) struct OwnedHostChild {
 }
 impl Drop for OwnedHostChild {
     fn drop(&mut self) {
-        self.children
-            .0
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .children
-            .remove(&self.key);
+        // The slot is read outside the registry lock; the entry then moves
+        // in one registry step, so shutdown never sees it in neither map.
+        // A reap after this read leaves an empty slot the sweep just drops.
+        let handle = self.children.state().children.get(&self.key).cloned();
+        let reaped = handle.is_none_or(|handle| handle.is_reaped());
+        {
+            let mut state = self.children.state();
+            if let Some(handle) = state.children.remove(&self.key)
+                && !reaped
+            {
+                state.abandoned.insert(self.key, handle);
+            }
+        }
+        self.children.reap_abandoned();
     }
 }
 impl HostChildren {
+    fn state(&self) -> std::sync::MutexGuard<'_, HostChildrenState> {
+        self.0.lock().unwrap_or_else(|err| err.into_inner())
+    }
     pub(super) fn is_closed(&self) -> bool {
-        self.0.lock().unwrap_or_else(|err| err.into_inner()).closed
+        self.state().closed
+    }
+    /// No child is registered or abandoned unreaped.
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        let state = self.state();
+        state.children.is_empty() && state.abandoned.is_empty()
+    }
+    /// Kill and reap every abandoned child that can be reaped now. Slots are
+    /// taken outside the registry lock.
+    fn reap_abandoned(&self) {
+        let abandoned: Vec<_> = self
+            .state()
+            .abandoned
+            .iter()
+            .map(|(key, handle)| (*key, handle.clone()))
+            .collect();
+        for (key, handle) in abandoned {
+            if handle.kill_and_reap_abandoned() {
+                self.state().abandoned.remove(&key);
+            }
+        }
     }
     pub(super) fn spawn(
         &self,
         before: crate::before_issue::BeforeIssue<'_>,
         command: &mut Command,
     ) -> EffectResult<crate::before_issue::Issued<(crate::HostChild, OwnedHostChild)>> {
-        let mut state = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        self.reap_abandoned();
+        let mut state = self.state();
         if state.closed {
             return Err(crate::before_issue::not_issued(RuntimeError::new(
                 SandboxErrorCode::UnknownOutcome,
@@ -196,7 +238,7 @@ impl HostChildren {
         // decided inside its child's slot, so a child its owner reaped
         // meanwhile is skipped, never its recycled pid.
         let handles: Vec<_> = {
-            let mut state = self.0.lock().unwrap_or_else(|err| err.into_inner());
+            let mut state = self.state();
             state.closed = true;
             state.children.values().cloned().collect()
         };
@@ -204,13 +246,14 @@ impl HostChildren {
             handle.kill_group();
         }
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !self
-            .0
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .children
-            .is_empty()
-        {
+        loop {
+            self.reap_abandoned();
+            {
+                let state = self.state();
+                if state.children.is_empty() && state.abandoned.is_empty() {
+                    return Ok(());
+                }
+            }
             if Instant::now() >= deadline {
                 return Err(RuntimeError::new(
                     SandboxErrorCode::UnknownOutcome,
@@ -219,7 +262,6 @@ impl HostChildren {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        Ok(())
     }
 }
 
@@ -5172,8 +5214,8 @@ fn run_process_cancellable_with_stdin(
 /// kill: a descendant that still holds a pipe (stdout/stderr, or only the
 /// stdin a body writer is blocked on) keeps the leader's pid and group
 /// pinned (zombie) until a group kill releases it (pid-reuse invariant,
-/// `owned_child`). `registration` leaves the service registry only after the
-/// reap.
+/// `owned_child`). `registration` is dropped after the reap; if the reap
+/// failed, the registry keeps custody of the unreaped child (`HostChildren`).
 fn collect_output(
     mut child: crate::HostChild,
     cap: Option<usize>,
@@ -6009,6 +6051,140 @@ mod tests {
         let out = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
         assert_eq!(out.exit_code, 0);
         worker.join().unwrap();
+    }
+
+    /// A registered helper that terminates by itself (exit, SIGTERM, or a
+    /// real-time signal nix's `Signal` cannot name) is reaped and leaves the
+    /// registry on both registry consumers (generic runner, `read_bounded`).
+    #[test]
+    fn registered_children_killed_by_any_signal_are_reaped_and_unregistered() {
+        let rt = libc::SIGRTMIN() + 2;
+        let cases = [
+            ("exit", "exit 7".to_string(), 7),
+            ("SIGTERM", "kill -TERM $$; sleep 5".to_string(), -1),
+            ("SIGRTMIN+2", format!("kill -{rt} $$; sleep 5"), -1),
+        ];
+        for (label, tail, code) in cases {
+            for bounded in [false, true] {
+                let (mut client, log) = crate::incus::shim_tests::client_for_with_log("running");
+                let started = log.parent().unwrap().join("terminating-child");
+                crate::incus::shim_tests::install_executable(
+                    Path::new(&client.binary),
+                    &format!(
+                        "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\n{tail}\n",
+                        started.display()
+                    ),
+                    0o700,
+                );
+                client.cancelled = None;
+                let out = if bounded {
+                    client.read_bounded(&["query", "/1.0"], Duration::from_secs(10), 1024)
+                } else {
+                    client.run(&["version"], false)
+                };
+                let pid = fs::read_to_string(&started).unwrap();
+                let out = out.unwrap_or_else(|err| {
+                    panic!("{label} (bounded {bounded}): a terminated child is reaped: {err:?}")
+                });
+                assert_eq!(out.exit_code, code, "{label} (bounded {bounded})");
+                assert!(
+                    client.host_children.is_empty(),
+                    "{label} (bounded {bounded}): registration left behind"
+                );
+                assert!(
+                    !Path::new(&format!("/proc/{pid}")).exists(),
+                    "{label} (bounded {bounded}): zombie left behind"
+                );
+            }
+        }
+    }
+
+    /// The registry's custody rule: when the owner's exit observation fails
+    /// (anything but ECHILD), releasing the registration never forgets the
+    /// unreaped child. At every moment the child is registered or gone; the
+    /// registry itself kills and reaps it (next spawn or shutdown).
+    #[test]
+    fn the_registry_keeps_custody_when_an_exit_observation_fails() {
+        for reaped_by in ["spawn", "shutdown", "dropped client"] {
+            let (mut client, log) = crate::incus::shim_tests::client_for_with_log("running");
+            let dir = log.parent().unwrap().to_path_buf();
+            let started = dir.join("observed-child");
+            let go = dir.join("observed-go");
+            crate::incus::shim_tests::install_executable(
+                Path::new(&client.binary),
+                &format!(
+                    "#!/bin/sh\nif [ -e '{go}' ]; then exit 0; fi\nprintf '%s' \"$$\" > '{}'\nwhile [ ! -e '{go}' ]; do sleep 0.01; done\nexit 0\n",
+                    started.display(),
+                    go = go.display()
+                ),
+                0o700,
+            );
+            client.cancelled = None;
+            let worker_client = client.clone();
+            let (tx, rx) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let _ = tx.send(worker_client.run(&["version"], false));
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while fs::read_to_string(&started).map_or(true, |pid| pid.is_empty()) {
+                assert!(Instant::now() < deadline, "shim did not start");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let pid: u32 = fs::read_to_string(&started).unwrap().parse().unwrap();
+            let proc_dir = format!("/proc/{pid}");
+            crate::owned_child::seam::fail_observations(pid, Some(libc::EIO));
+            // Settlement held: the release sweep, the owner's handoff and the
+            // custodian find the child "not yet" reaped until `hold` is
+            // released below, so custody is exercised, not raced.
+            let hold = crate::owned_child::seam::hold_reaps(pid);
+            fs::write(&go, b"").unwrap();
+            let result = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            worker.join().unwrap();
+            assert!(result.is_err(), "a failed observation is not an outcome");
+            // The registration stays (moved to `abandoned`) until a registry
+            // sweep finds the child reaped; the child is still unreaped.
+            assert!(
+                !client.host_children.is_empty(),
+                "registration released while the child is unreaped"
+            );
+            assert!(Path::new(&proc_dir).exists(), "reaped while held");
+            match reaped_by {
+                "spawn" => {
+                    // The custodian reaps it once released; the registration
+                    // leaves only with the next registry sweep.
+                    drop(hold);
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while Path::new(&proc_dir).exists() {
+                        assert!(Instant::now() < deadline, "custodian never reaped it");
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(!client.host_children.is_empty(), "released without a sweep");
+                    let out = client.run(&["version"], false).expect("next run");
+                    assert_eq!(out.exit_code, 0);
+                }
+                "shutdown" => {
+                    drop(hold);
+                    client.shutdown_local_children().expect("shutdown reaps it");
+                }
+                _ => {
+                    // A temporary client and its registry are gone: the
+                    // process-wide custodian still holds the child.
+                    drop(client);
+                    assert!(Path::new(&proc_dir).exists(), "reaped while held");
+                    drop(hold);
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while Path::new(&proc_dir).exists() {
+                        assert!(Instant::now() < deadline, "{reaped_by}: zombie left");
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    crate::owned_child::seam::fail_observations(pid, None);
+                    continue;
+                }
+            }
+            crate::owned_child::seam::fail_observations(pid, None);
+            assert!(client.host_children.is_empty(), "{reaped_by}");
+            assert!(!Path::new(&proc_dir).exists(), "{reaped_by}: zombie left");
+        }
     }
 
     /// Pid reuse: a deadline kill that races the waiter's reap waits for it

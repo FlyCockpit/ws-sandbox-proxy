@@ -24,15 +24,16 @@ thiserror.workspace = true
 # open-flag constants for the PTY input-queue drain
 # (`O_NOCTTY | O_NONBLOCK` differ per architecture). Constants only: no FFI.
 libc = "0.2.191"
-# `process` + `signal`: non-reaping exit observation (`waitid(WNOWAIT)`) and
-# the group kill of `owned_child`. apps/cli already enables both features of
-# this same nix, so nothing new is compiled.
+# `process` + `signal`: the group kill of `owned_child`. apps/cli already
+# enables both features of this same nix, so nothing new is compiled.
 nix = { workspace = true, features = ["process", "signal"] }
 portable-pty.workspace = true
 # The DNS stub's source check reads UDP socket owners from the kernel's
-# `sock_diag` netlink dump without `unsafe`. rustix is already in Cargo.lock
-# with these features (apps/cli); no new crate.
-rustix = { version = "1.1.6", default-features = false, features = ["std", "net"] }
+# `sock_diag` netlink dump without `unsafe`; `process`: `owned_child`'s
+# non-reaping exit observation (`waitid(WNOWAIT)`) with the raw `si_code`
+# (nix decodes the signal through an enum without real-time values).
+# rustix is already in Cargo.lock with these features (apps/cli); no new crate.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "net", "process"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # `fs` for the PTY test that clears FD_CLOEXEC on a sentinel (safe `fcntl`).

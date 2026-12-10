@@ -16,6 +16,11 @@
 //! never a raw pid. Nothing in the daemon reaps by wildcard (`waitpid(-1)`,
 //! `SIGCHLD` ignored), so the owner here is the only reaper; if the kernel
 //! ever reports the child gone (`ECHILD`), the slot is emptied as if reaped.
+//! Any other observation error proves nothing and keeps custody: an owner
+//! that lets go of an unreaped child hands it to the process-wide
+//! [`custody`] reaper, and the service registry
+//! (`incus::client::HostChildren`) also keeps the registration and kills the
+//! abandoned group itself.
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
@@ -23,8 +28,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
-use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
 use nix::unistd::Pid;
+use rustix::process::{Pid as RawPid, WaitId, WaitIdOptions, WaitIdStatus, waitid};
 
 #[derive(Debug)]
 struct Slot {
@@ -52,7 +57,8 @@ pub enum GroupSignal {
 }
 
 /// A cloneable, thread-safe right to signal one child's process group while
-/// that child is unreaped. It never reaps.
+/// that child is unreaped. It reaps only as a registry's custody fallback
+/// ([`GroupHandle::kill_and_reap_abandoned`]).
 #[derive(Debug, Clone)]
 pub struct GroupHandle(Arc<Slot>);
 
@@ -81,6 +87,33 @@ impl GroupHandle {
 
     pub fn is_reaped(&self) -> bool {
         lock(&self.0).is_none()
+    }
+
+    /// Custody fallback for a registry whose owner let go of this child
+    /// unreaped (an exit observation failed, or the owner unwound). Inside
+    /// one slot lock: SIGKILL the group while the unreaped leader still pins
+    /// its id, then reap the leader if it has terminated (`waitpid` through
+    /// std, which decodes any signal number). Returns whether the slot is
+    /// now empty (reaped, or the kernel no longer knows the child).
+    pub(crate) fn kill_and_reap_abandoned(&self) -> bool {
+        let mut slot = lock(&self.0);
+        let Some(child) = slot.as_mut() else {
+            return true;
+        };
+        signal_group_of(self.0.pid, Signal::SIGKILL);
+        #[cfg(test)]
+        if seam::reap_deferred(self.0.pid) {
+            return false;
+        }
+        let done = match child.try_wait() {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(err) => err.raw_os_error() == Some(Errno::ECHILD as i32),
+        };
+        if done {
+            slot.take();
+        }
+        done
     }
 }
 
@@ -123,33 +156,61 @@ fn own_process_group() -> Option<u32> {
 
 /// A direct child's state, observed WITHOUT reaping it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExitState {
+pub enum ExitState {
     Running,
-    /// Exited (zombie): its pid and group stay pinned until it is reaped.
+    /// Terminated (zombie): exited, or killed by ANY signal number (real-time
+    /// signals included). Its pid and group stay pinned until it is reaped.
     Exited,
     /// Not (or no longer) our unreaped child (`ECHILD`): already reaped.
     Gone,
 }
 
-/// `waitid(P_PID, pid, WEXITED | WNOWAIT [| WNOHANG])`: observes the exit of
-/// our own child without reaping it. `block` waits for the exit.
-pub(crate) fn exit_state(pid: u32, block: bool) -> io::Result<ExitState> {
-    let pid = i32::try_from(pid).map_err(|_| io::Error::from(Errno::EINVAL))?;
+/// The one non-reaping exit observer for every host child the daemon or CLI
+/// spawned: `waitid(P_PID, pid, WEXITED | WNOWAIT [| WNOHANG])`. `block`
+/// waits for the exit.
+///
+/// The terminal status is decoded from the raw `si_code`, never through a
+/// signal enum: nix's `WaitStatus` maps the killing signal through `Signal`,
+/// which has no real-time values, so a child killed by `SIGRTMIN+n` came
+/// back as `EINVAL` and was never reaped. An `Err` here proves nothing about
+/// the child: callers keep custody of it (only `Gone` ends custody without
+/// a reap).
+pub fn exit_state(pid: u32, block: bool) -> io::Result<ExitState> {
+    let raw = i32::try_from(pid).map_err(|_| io::Error::from(Errno::EINVAL))?;
+    let pid = RawPid::from_raw(raw).ok_or_else(|| io::Error::from(Errno::EINVAL))?;
     #[cfg(test)]
-    seam::observed(u32::try_from(pid).unwrap_or_default());
-    let mut flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT;
+    seam::observed(u32::try_from(raw).unwrap_or_default());
+    let mut options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
     if !block {
-        flags |= WaitPidFlag::WNOHANG;
+        options |= WaitIdOptions::NOHANG;
     }
     loop {
-        match waitid(Id::Pid(Pid::from_raw(pid)), flags) {
-            Ok(WaitStatus::StillAlive) => return Ok(ExitState::Running),
-            Ok(_) => return Ok(ExitState::Exited),
+        #[cfg(test)]
+        if let Some(err) = seam::observation_error(u32::try_from(raw).unwrap_or_default()) {
+            return Err(err);
+        }
+        match waitid(WaitId::Pid(pid), options) {
+            Ok(None) => return Ok(ExitState::Running),
+            Ok(Some(status)) => return terminal_state(&status),
             // A signal handler (quiesce, shutdown) interrupted the wait.
-            Err(Errno::EINTR) => continue,
-            Err(Errno::ECHILD) => return Ok(ExitState::Gone),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(rustix::io::Errno::CHILD) => return Ok(ExitState::Gone),
             Err(err) => return Err(err.into()),
         }
+    }
+}
+
+/// `WEXITED` reports only terminations: a normal exit (`CLD_EXITED`) or a
+/// death by any signal number (`CLD_KILLED` / `CLD_DUMPED`). Anything else
+/// is not proof of exit.
+fn terminal_state(status: &WaitIdStatus) -> io::Result<ExitState> {
+    if status.exited() || status.killed() || status.dumped() {
+        Ok(ExitState::Exited)
+    } else {
+        Err(io::Error::other(format!(
+            "waitid reported a non-terminal state (si_code {})",
+            status.raw_code()
+        )))
     }
 }
 
@@ -166,7 +227,11 @@ pub struct HostChild {
 impl HostChild {
     /// Spawn `command` as the leader of a new process group (pgid == pid),
     /// which every group signal relies on.
+    ///
+    /// Admitted only while the process-wide custodian runs, so a child that
+    /// is later let go of unreaped always has a reaper.
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
+        custody::ensure_started()?;
         command.process_group(0).spawn().map(Self::from_spawned)
     }
 
@@ -321,9 +386,153 @@ impl HostChild {
 }
 
 impl Drop for HostChild {
-    /// Reap a leader that already exited (no zombie); never blocks.
+    /// Reap a leader that already exited (no zombie); never blocks. A leader
+    /// still unreaped here (running, or its exit observation failed) passes
+    /// to the process-wide custodian, never out of custody.
     fn drop(&mut self) {
         let _ = self.try_reap();
+        if self.status.is_none() && !self.handle.is_reaped() {
+            custody::adopt(Box::new(SlotCustody(self.handle.0.clone())));
+        }
+    }
+}
+
+/// An abandoned [`HostChild`]'s slot: reaped by the custodian once the
+/// leader has terminated (`waitpid` through std, inside the slot lock, so
+/// handles held elsewhere see the reap and never signal the pid again).
+struct SlotCustody(Arc<Slot>);
+
+impl custody::Abandoned for SlotCustody {
+    fn settle(&mut self) -> bool {
+        let mut slot = lock(&self.0);
+        let Some(child) = slot.as_mut() else {
+            return true;
+        };
+        #[cfg(test)]
+        if seam::reap_deferred(self.0.pid) {
+            return false;
+        }
+        let done = match child.try_wait() {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(err) => err.raw_os_error() == Some(Errno::ECHILD as i32),
+        };
+        if done {
+            slot.take();
+        }
+        done
+    }
+}
+
+/// CUSTODY RULE (every owner, every registry): a direct child whose owner
+/// lets go of it unreaped is never forgotten. The process-wide custodian
+/// keeps it and settles it (reap, or kill-then-reap for a PTY session) on a
+/// background thread, without any further API call, until it is reaped or
+/// the kernel reports it gone. An observation error is never "gone".
+///
+/// The custodian thread is started BEFORE any child is spawned
+/// ([`custody::ensure_started`] gates `HostChild::spawn` and every PTY
+/// spawn), so adoption never depends on starting a thread: a child that can
+/// be abandoned always has a running reaper.
+pub(crate) mod custody {
+    use std::io;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+    use std::thread;
+    use std::time::Duration;
+
+    /// The custodian's poll while it holds unsettled children.
+    const POLL: Duration = Duration::from_millis(50);
+
+    /// A child its owner gave up unreaped.
+    pub(crate) trait Abandoned: Send {
+        /// One non-blocking custody step; `true` once nothing is left to
+        /// reap (reaped, or the kernel no longer knows the child).
+        fn settle(&mut self) -> bool;
+    }
+
+    #[derive(Default)]
+    struct Custodian {
+        pending: Mutex<Vec<Box<dyn Abandoned>>>,
+        wake: Condvar,
+        started: Mutex<bool>,
+    }
+
+    fn custodian() -> &'static Custodian {
+        static CUSTODIAN: OnceLock<Custodian> = OnceLock::new();
+        CUSTODIAN.get_or_init(Custodian::default)
+    }
+
+    fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// The spawn admission gate: start the custodian thread once (serialized;
+    /// a refused start is retried by the next spawn, which is refused until
+    /// it succeeds). Call before spawning any child that may be abandoned.
+    pub(crate) fn ensure_started() -> io::Result<()> {
+        #[cfg(test)]
+        if REFUSE_START.with(std::cell::Cell::get) {
+            return Err(io::Error::other("test: custodian start refused"));
+        }
+        let custodian = custodian();
+        let mut started = guard(&custodian.started);
+        if !*started {
+            thread::Builder::new()
+                .name("wssp-child-custody".into())
+                .spawn(run)?;
+            *started = true;
+        }
+        Ok(())
+    }
+
+    /// Take custody of `child` (settled at once when possible). Its spawn
+    /// passed [`ensure_started`], so the reaper thread is running.
+    pub(crate) fn adopt(mut child: Box<dyn Abandoned>) {
+        if settle(&mut child) {
+            return;
+        }
+        let custodian = custodian();
+        guard(&custodian.pending).push(child);
+        custodian.wake.notify_one();
+    }
+
+    /// One step; a panicking step keeps the child (custody is never lost)
+    /// and never takes the reaper thread down.
+    fn settle(child: &mut Box<dyn Abandoned>) -> bool {
+        catch_unwind(AssertUnwindSafe(|| child.settle())).unwrap_or(false)
+    }
+
+    fn run() {
+        let custodian = custodian();
+        loop {
+            let batch = {
+                let mut pending = guard(&custodian.pending);
+                while pending.is_empty() {
+                    pending = custodian
+                        .wake
+                        .wait(pending)
+                        .unwrap_or_else(|err| err.into_inner());
+                }
+                std::mem::take(&mut *pending)
+            };
+            // Settled outside the pending lock: a step takes a child's slot.
+            let left: Vec<_> = batch
+                .into_iter()
+                .filter_map(|mut child| (!settle(&mut child)).then_some(child))
+                .collect();
+            let wait = !left.is_empty();
+            guard(&custodian.pending).extend(left);
+            if wait {
+                thread::sleep(POLL);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// Refuse [`ensure_started`] on this test thread only.
+        pub(crate) static REFUSE_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 }
 
@@ -391,6 +600,71 @@ pub(crate) mod seam {
             .unwrap_or_else(|e| e.into_inner())
             .entry(pid)
             .or_insert(0) += 1;
+    }
+
+    /// Per pid: (errno, observations still allowed to succeed first).
+    fn failing() -> &'static Mutex<HashMap<u32, (i32, usize)>> {
+        static FAILING: OnceLock<Mutex<HashMap<u32, (i32, usize)>>> = OnceLock::new();
+        FAILING.get_or_init(Default::default)
+    }
+
+    /// Make every exit observation of `pid` fail with `errno` (`None` stops).
+    pub(crate) fn fail_observations(pid: u32, errno: Option<i32>) {
+        let mut failing = failing().lock().unwrap_or_else(|e| e.into_inner());
+        match errno {
+            Some(errno) => failing.insert(pid, (errno, 0)),
+            None => failing.remove(&pid),
+        };
+    }
+
+    /// Let the next `succeed` observations of `pid` through, then fail every
+    /// later one with `errno`.
+    pub(crate) fn fail_observations_after(pid: u32, succeed: usize, errno: i32) {
+        failing()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pid, (errno, succeed));
+    }
+
+    pub(crate) fn observation_error(pid: u32) -> Option<std::io::Error> {
+        let mut failing = failing().lock().unwrap_or_else(|e| e.into_inner());
+        let (errno, succeed) = failing.get_mut(&pid)?;
+        if *succeed > 0 {
+            *succeed -= 1;
+            return None;
+        }
+        Some(std::io::Error::from_raw_os_error(*errno))
+    }
+
+    fn held() -> &'static Mutex<std::collections::HashSet<u32>> {
+        static HELD: OnceLock<Mutex<std::collections::HashSet<u32>>> = OnceLock::new();
+        HELD.get_or_init(Default::default)
+    }
+
+    /// While the returned guard lives, every custody reap of `pid`
+    /// (abandoned fallback and custodian) reports "not yet" without reaping
+    /// and without blocking. Dropping the guard (also on unwind) releases it.
+    pub(crate) struct ReapHold(u32);
+
+    pub(crate) fn hold_reaps(pid: u32) -> ReapHold {
+        held().lock().unwrap_or_else(|e| e.into_inner()).insert(pid);
+        ReapHold(pid)
+    }
+
+    impl Drop for ReapHold {
+        fn drop(&mut self) {
+            held()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.0);
+        }
+    }
+
+    pub(crate) fn reap_deferred(pid: u32) -> bool {
+        held()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&pid)
     }
 
     /// `waitid` observations of `pid` so far.

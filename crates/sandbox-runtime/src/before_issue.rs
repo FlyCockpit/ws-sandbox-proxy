@@ -149,6 +149,14 @@ pub(crate) mod incus {
         builder: portable_pty::CommandBuilder,
     ) -> EffectResult<Issued<Box<dyn portable_pty::Child + Send + Sync>>> {
         before.issue(|| {
+            // The custodian runs before a PTY child exists (custody rule,
+            // `owned_child::custody`).
+            crate::owned_child::custody::ensure_started().map_err(|e| {
+                NotIssuedProof::failed(RuntimeError::new(
+                    SandboxErrorCode::HostEffectNotIssued,
+                    format!("incus pty spawn refused before issue: {e}"),
+                ))
+            })?;
             slave.spawn_command(builder).map_err(|e| {
                 NotIssuedProof::failed(RuntimeError::new(
                     SandboxErrorCode::HostEffectNotIssued,

@@ -12,9 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use nix::errno::Errno;
-use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
-use nix::unistd::Pid;
-use sandbox_runtime::{HostChildEnvironment, host_child_command};
+use sandbox_runtime::{ExitState, HostChildEnvironment, exit_state, host_child_command};
 
 /// Children never inherit the caller's PATH: the guard runs as root.
 pub const SYSTEM_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -88,13 +86,15 @@ fn kill_and_reap_with(
     child.wait()
 }
 
+/// The shared non-reaping observer (`sandbox_runtime::exit_state`), which
+/// decodes a death by any signal number, real-time signals included.
 fn exited_without_reaping(child: &Child) -> nix::Result<bool> {
-    let pid = i32::try_from(child.id()).map_err(|_| Errno::EINVAL)?;
-    waitid(
-        Id::Pid(Pid::from_raw(pid)),
-        WaitPidFlag::WNOWAIT | WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG,
-    )
-    .map(|status| !matches!(status, WaitStatus::StillAlive))
+    match exit_state(child.id(), false) {
+        Ok(ExitState::Running) => Ok(false),
+        Ok(ExitState::Exited) => Ok(true),
+        Ok(ExitState::Gone) => Err(Errno::ECHILD),
+        Err(err) => Err(err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)),
+    }
 }
 
 /// Run `program args…` to completion within `timeout`.
