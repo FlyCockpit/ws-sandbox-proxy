@@ -561,7 +561,10 @@ it("retired revisions block fresh creates while existing instance operations kee
   const { retireTemplateRevision } = await import(
     "../../../../packages/api/src/sandbox/services/templates"
   );
-  await retireTemplateRevision(owner, { id: f.revision.id });
+  await retireTemplateRevision(owner, {
+    id: f.revision.id,
+    tagMoves: [{ tag: "latest", revisionId: null }],
+  });
   await expect(
     createSandbox(owner, {
       template: `revision/${f.revision.id}`,

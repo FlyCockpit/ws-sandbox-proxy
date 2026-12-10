@@ -36,6 +36,7 @@ import {
   associateAvailabilityInput,
   listAvailabilityInput,
   listRevisionsInput,
+  retireRevisionInput,
   revisionChoicesInput,
   setTemplateTagInput,
 } from "../sandbox/template-input";
@@ -66,8 +67,9 @@ export const sandboxTemplatesRouter = {
     .handler(({ input, context }) =>
       pruneTemplateNow(sessionPrincipal(context.session.user.id), input),
     ),
+  /** Retire one revision; every tag on it moves or is removed as `tagMoves` names. */
   retireRevision: protectedProcedure
-    .input(templateIdInput)
+    .input(retireRevisionInput)
     .handler(({ input, context }) =>
       retireTemplateRevision(sessionPrincipal(context.session.user.id), input),
     ),

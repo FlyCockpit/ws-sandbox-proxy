@@ -73,6 +73,7 @@ Each is a documented exclusion (see docs/mcp.md).
 - templates.availability: not part of the CLI's sandbox surface
 - templates.append: not part of the CLI's sandbox surface
 - templates.associate: not part of the CLI's sandbox surface
+- templates.setTag: moving a tag changes what every unpinned create launches; a person moves tags with `/v1`, the CLI or the dashboard
 - templates.build: not part of the CLI's sandbox surface
 - templates.buildsRead: template-build metadata; no MCP build tool is exposed
 - sandboxes.probe: not part of the CLI's sandbox surface

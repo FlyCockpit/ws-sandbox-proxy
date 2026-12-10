@@ -50,8 +50,35 @@ with another owned host using `POST /v1/templates/{id}/availability` and
 `{revisionId, hostId}`. Association verifies the exact fingerprint, not a moved
 alias, and never copies an image. Revision and availability discovery use
 separate cursor pages. The dashboard exposes revision tags, retirement and
-host verification in **Manage revision**. Tags and retirement require a browser
-session. Archiving prevents future creates and preserves existing disks.
+host verification in **Manage revision**. Archiving prevents future creates and
+preserves existing disks.
+
+**Tags.** A tag (`latest`, `stable`, …) names one live revision; revision
+listings report each revision's `tags` (up to 32; `tagsTruncated: true` when a
+revision holds more, which only a build cache hit or an older server can cause:
+remove some before retiring it). Tag moves never put more than 32 tags on one
+revision. Move a tag with
+`PUT /v1/templates/{id}/tags/{tag}` (`{revisionId}`) or remove it with
+`DELETE /v1/templates/{id}/tags/{tag}` (an absent tag, or one on a revision a
+restricted key does not hold, answers `sandbox.template_not_found`), both `templates:write` (CLI
+`wssp template tag set|rm`; dashboard **Manage revision → Set tag**). A
+restricted key must hold the revision the tag leaves and the one it moves to.
+The server advertises both routes as the `templates.tags` feature.
+
+**A tag never stays on a retired revision.** Retiring a revision that a tag
+points at (`POST /v1/templates/{id}/revisions/{revisionId}/retire`) is refused
+with `sandbox.template_revision_tagged` (409) unless the request says where every
+such tag goes: `tagMoves: [{"tag": "latest", "revisionId": "<other live revision>"}]`,
+or `"revisionId": null` to remove the tag. The move and the retire commit
+together. Moving a tag this way also needs `templates:write` (and, for a
+restricted key, both revisions); removing one needs only `templates:retire`.
+The CLI's `wssp template retire <tpl> <rev> --move-tag latest=<rev>` /
+`--drop-tag latest` and the dashboard's retire sheet (a picker per tag,
+defaulting to the newest live revision) send the same request. Capture
+retention, **Prune now** and auto-prune never retire a tagged revision. A tag
+left on a retired revision by an older server shows in the dashboard with a
+warning; fix it with `wssp template tag set` (or `tag rm`), or retire that
+revision again naming the tag.
 
 Use `template: "my-template"`, `"my-template:tag"`, `"template/<logicalId>"`
 or `"revision/<revisionId>"` with exactly one pool or explicit host. Missing `latest`, retired,
@@ -372,15 +399,16 @@ revisions and tag moves into it are refused (`template.community_managed`).
 You may still archive it or retire its revisions. Build your own images _from_
 it (`fromTemplate("ubuntu-26-04")`) like any other base.
 
-Retiring the community `latest` revision moves `latest` to the newest remaining
-prepared revision (by revision number), including verified community builds on
-foreign hosts. Eligibility requires a live, launchable output of a COMMUNITY_PREP
-build; the root-taint recipe badge is independent. Pending verification outputs
-and upstream pins are never selected. If none remains, `latest` is removed; **Refresh now** or
-**Try again** starts a new preparation, even if the upstream pin is unchanged.
-Refresh also repairs a legacy tag that still points at a retired revision before
-checking for upstream changes. Private templates keep their tags when a revision
-is retired; their owner can move the tag with `setTag`.
+Retiring the community `latest` revision follows the same rule as any other
+template: name where `latest` goes (`tagMoves`), or remove it. A community
+`latest` may only move to a prepared revision: a live, launchable output of a
+COMMUNITY_PREP build, including verified community builds on foreign hosts (the
+root-taint recipe badge is independent); pending verification outputs and
+upstream pins are refused. If `latest` is removed, **Refresh now** or **Try
+again** starts a new preparation, even if the upstream pin is unchanged. Refresh
+also repairs a legacy `latest` that still points at a retired revision (to the
+newest prepared revision by revision number, or removes it) before checking for
+upstream changes.
 
 - **The pin.** The server reads the simplestreams index of
   `images.linuxcontainers.org` over HTTPS and pins the newest VM build of the
@@ -853,7 +881,7 @@ sandbox into a new revision of its template (or another template you own).
 - **Tags and retention.** Over the SDK a capture may only move `latest`; a
   browser session may name another tag. Each template keeps the newest
   `captureKeep` (default 3) captures per tag and retires older ones
-  (`retiredReason: retention`), never a revision another tag points to.
+  (`retiredReason: retention`), never a revision any tag points to.
   `pruneAfterDays` retires untagged revisions older than that many days
   (`auto_prune`).
 - **Foreign hosts.** A sandbox on another account's host can be captured only

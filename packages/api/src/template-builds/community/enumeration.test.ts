@@ -164,8 +164,14 @@ describe("tag writers (§8.6, I1t)", () => {
         // Community reconciliation: repair invalid latest to prepared, or remove it.
         "packages/api/src/template-builds/community/latest.ts",
         "packages/api/src/template-builds/community/latest.ts",
-        // setTag: `launchableRevisionWhere` on the target revision.
-        "packages/api/src/sandbox/services/templates.ts",
+        // setTag (session and /v1): `requireTagTargetLocked` on the target revision.
+        "packages/api/src/sandbox/services/template-tags.ts",
+        // /v1 tag removal: deletes only; no destination.
+        "packages/api/src/sandbox/services/template-tags.ts",
+        // Manual retire (tagretire I1/I2): removes or moves each tag on the
+        // revision, destinations through `requireTagTargetLocked`.
+        "packages/api/src/sandbox/services/template-tags.ts",
+        "packages/api/src/sandbox/services/template-tags.ts",
         // Cache hit: a SUCCEEDED build's revision (never pending).
         "packages/api/src/template-builds/service.ts",
         // Capture finalizer: skipped when the build is verifyRequired.
@@ -177,9 +183,13 @@ describe("tag writers (§8.6, I1t)", () => {
     const read = (path: string) => readFileSync(new URL(path, ROOT), "utf8");
     const captures = read("packages/api/src/sandbox/image-store/captures.ts");
     expect(captures).toMatch(/if \(!pendingVerify\) \{\s+await tx\.sandboxTemplateTag\.upsert/);
-    const templates = read("packages/api/src/sandbox/services/templates.ts");
-    expect(templates).toMatch(
-      /launchableRevisionWhere\(\),\s+\},\s+select: \{ id: true \},\s+\}\);\s+if \(!revision\) throw templateNotFound\(\);\s+await tx\.sandboxTemplateTag\.upsert/,
+    const tags = read("packages/api/src/sandbox/services/template-tags.ts");
+    expect(tags).toMatch(
+      /await requireTagTargetLocked\(tx, \{[^}]*\}\);\s+await tx\.sandboxTemplateTag\.upsert/,
+    );
+    expect(tags).toMatch(/retiredAt: null,[\s\S]*launchableRevisionWhere\(\)/);
+    expect(tags).toMatch(
+      /await requireTagTargetLocked\(tx, \{[^}]*\}\);\s+await tx\.sandboxTemplateTag\.update/,
     );
     const orchestrator = read("packages/api/src/template-builds/orchestrator.ts");
     expect(orchestrator).toMatch(
@@ -196,15 +206,81 @@ describe("tag writers (§8.6, I1t)", () => {
     expect(latest).toContain('orderBy: { revision: "desc" }');
   });
 
-  it("both manual retirement entries use the shared retirement and reconciliation boundary", () => {
+  it("both manual retirement entries settle every tag through the one chokepoint before retiring", () => {
     const read = (path: string) => readFileSync(new URL(path, ROOT), "utf8");
     const browser = read("packages/api/src/sandbox/services/templates.ts");
     const native = read("packages/api/src/sandbox/services/template-retire.ts");
-    expect(browser).toContain('await retireRevisionLocked(tx, owner, input.id, "manual")');
-    expect(native).toContain('await retireRevisionLocked(tx, owner, input.revisionId, "manual",');
-    expect(native).toContain("await reconcileCommunityLatestLocked(tx,");
+    expect(browser).toContain('await retireRevisionLocked(tx, owner, input.id, "manual", {');
+    expect(native).toContain('await retireRevisionLocked(tx, owner, input.revisionId, "manual", {');
+    expect(native).toMatch(
+      /await settleTagsForRetireLocked\(tx, \{[\s\S]*?\}\);\s+const updated = await tx\.sandboxTemplateRevision\.update\(/,
+    );
+    // A manual retire never moves a tag the caller did not name (I2).
+    expect(native).not.toContain("reconcileCommunityLatestLocked");
+    // Refresh still repairs a legacy latest left on a retired revision.
     const refresh = read("packages/api/src/template-builds/community/service.ts");
     expect(refresh).toContain("await reconcileCommunityLatestLocked(tx,");
+  });
+});
+
+/**
+ * tagretire I1: no path retires a revision a tag points at while the tag stays.
+ * Every writer that retires revisions is listed with the guard that keeps the
+ * invariant; a new writer fails here until it is reviewed.
+ */
+describe("revision retirement writers (tagretire I1)", () => {
+  it("every writer settles tags, skips tagged revisions, or touches only revisions no tag may point at", () => {
+    const writers: string[] = [];
+    for (const { path, lines } of sources())
+      lines.forEach((line, i) => {
+        const sets =
+          /SET "retiredAt"/.test(line) ||
+          (/\bretiredAt:(?!\s*(null|true|false)\b)(?!\s*\{)/.test(line) &&
+            /data:/.test(lines.slice(Math.max(0, i - 3), i + 1).join("\n")));
+        if (sets) writers.push(path);
+      });
+    expect(writers.sort()).toEqual(
+      [
+        // Manual retire: settleTagsForRetireLocked runs first (asserted above).
+        "packages/api/src/sandbox/services/template-retire.ts",
+        // Template delete: every tag row is deleted first, in the same transaction.
+        "packages/api/src/sandbox/services/templates.ts",
+        // Capture retention, prune now, auto-prune: NOT EXISTS any tag row.
+        "packages/api/src/sandbox/image-store/captures.ts",
+        "packages/api/src/sandbox/image-store/settings.ts",
+        "packages/api/src/sandbox/image-store/jobs.ts",
+        // Verify failure (x2) and build cancel: only the build's pending
+        // output, which no tag may point at (I1t).
+        "packages/api/src/template-builds/orchestrator.ts",
+        "packages/api/src/template-builds/orchestrator.ts",
+        "packages/api/src/template-builds/orchestrator.ts",
+        // Community refresh: only superseded UPSTREAM pins, never tagged (I1t).
+        "packages/api/src/template-builds/community/service.ts",
+        // Return-key rotation: another model (credential keys), not revisions.
+        "packages/api/src/credentials/return-keys.ts",
+      ].sort(),
+    );
+    const read = (path: string) => readFileSync(new URL(path, ROOT), "utf8");
+    const anyTag =
+      'AND NOT EXISTS (SELECT 1 FROM sandbox_template_tag g WHERE g."revisionId" = c.id)';
+    for (const path of [
+      "packages/api/src/sandbox/image-store/captures.ts",
+      "packages/api/src/sandbox/image-store/settings.ts",
+      "packages/api/src/sandbox/image-store/jobs.ts",
+    ])
+      expect(read(path), path).toContain(anyTag);
+    const orchestrator = read("packages/api/src/template-builds/orchestrator.ts");
+    expect(
+      orchestrator.match(/pendingVerifyBuildId: build\.id[^}]*\},\s+data: \{ retiredAt: now/g),
+    ).toHaveLength(3);
+    const community = read("packages/api/src/template-builds/community/service.ts");
+    expect(community).toMatch(
+      /sourceKind: "UPSTREAM",\s+retiredAt: null,[\s\S]{0,120}data: \{ retiredAt: input\.now, retiredReason: "superseded" \}/,
+    );
+    const templates = read("packages/api/src/sandbox/services/templates.ts");
+    expect(templates).toMatch(
+      /sandboxTemplateTag\.deleteMany\([\s\S]{0,400}sandboxTemplateRevision\.updateMany\(\{[^}]*retiredAt: null \},\s+data: \{ retiredAt: now/,
+    );
   });
 });
 

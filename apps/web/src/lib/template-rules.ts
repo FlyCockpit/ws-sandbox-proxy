@@ -261,6 +261,7 @@ export type TemplateProblem =
   | "hostUnavailable"
   | "hostDraining"
   | "hostDeleting"
+  | "revisionTagged"
   | "revisionExists"
   | "slugExists"
   | "notArchived"
@@ -289,6 +290,8 @@ export function templateProblem(error: unknown): TemplateProblem {
       return "hostDraining";
     case "sandbox.host_delete_conflict":
       return "hostDeleting";
+    case "sandbox.template_revision_tagged":
+      return "revisionTagged";
     case "sandbox.template_revision_exists":
       return "revisionExists";
     case "sandbox.template_slug_exists":

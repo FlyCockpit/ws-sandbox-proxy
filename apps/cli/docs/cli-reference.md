@@ -750,7 +750,7 @@ wssp template archive [OPTIONS] <TEMPLATE>
 
 ### `wssp template retire`
 
-Retire a single revision of a template.
+Retire a revision; its tags must move or be removed.
 
 ```text
 wssp template retire [OPTIONS] <TEMPLATE> <REVISION>
@@ -760,7 +760,49 @@ wssp template retire [OPTIONS] <TEMPLATE> <REVISION>
 | --- | --- | --- |
 | `<TEMPLATE>` | Template id, slug or name | required |
 | `<REVISION>` | Revision id or revision number (e.g. `2` or `#2`) | required |
+| `--move-tag <TAG=REV>` | Move a tag to another revision (repeatable) |  |
+| `--drop-tag <TAG>` | Remove a tag instead of moving it (repeatable) |  |
 | `-y`, `--yes` | Confirm retiring without prompting |  |
+| `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp template tag`
+
+Set or remove template tags.
+
+```text
+wssp template tag [OPTIONS] <COMMAND>
+```
+
+No command-specific options.
+
+### `wssp template tag set`
+
+Point a tag at a live revision.
+
+```text
+wssp template tag set [OPTIONS] <TEMPLATE> <TAG> <REVISION>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<TEMPLATE>` | Template id, slug or name | required |
+| `<TAG>` | Tag name, e.g. `latest` or `stable` | required |
+| `<REVISION>` | Revision id or revision number (e.g. `2` or `#2`); must be live | required |
+| `--json` | Emit JSON instead of human-readable text |  |
+
+### `wssp template tag rm`
+
+Remove a tag; creates using that name fail until it is set again.
+
+```text
+wssp template tag rm [OPTIONS] <TEMPLATE> <TAG>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<TEMPLATE>` | Template id, slug or name | required |
+| `<TAG>` | Tag name to remove | required |
+| `-y`, `--yes` | Confirm removing without prompting |  |
 | `--json` | Emit JSON instead of human-readable text |  |
 
 ### `wssp template delete`

@@ -115,6 +115,7 @@ const expected = {
     requiresHost: true,
     requiresTemplate: true,
   },
+  "templates.setTag": { scopes: ["templates:write"], requiresTemplate: true },
   "sandboxes.list": { scopes: ["sandboxes:read"] },
   "sandboxes.get": { scopes: ["sandboxes:read"], requiresSandbox: true },
   "sandboxes.probe": { scopes: ["sandboxes:read"], requiresSandbox: true },
@@ -680,6 +681,9 @@ describe("independent SDK scope and service inventory", () => {
         // Native /v1 template retirement (kind API only, templates:retire).
         "templates.retireFromApi",
         "templates.retireRevision",
+        // /v1 tag move and removal (templates:write); the dashboard's setTag
+        // is a session procedure.
+        "templates.setTag",
       ].sort(),
     ).toEqual(Object.keys(expected).sort());
     expect(production.SERVICE_ACTIONS.slice().sort()).toEqual(Object.keys(expected).sort());
@@ -780,6 +784,7 @@ describe("independent SDK scope and service inventory", () => {
       "templates.availability",
       "templates.append",
       "templates.associate",
+      "templates.setTag",
       "templates.build",
       "templates.buildsRead",
     ];

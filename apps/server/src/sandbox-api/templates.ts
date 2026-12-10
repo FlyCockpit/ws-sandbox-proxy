@@ -2,9 +2,11 @@ import { createTemplateInput } from "@wssp/api/sandbox/contracts";
 import {
   appendRevisionReceipt,
   associateAvailabilityReceipt,
+  deleteTemplateTagFromApi,
   registerTemplateReceipt,
   sdkRetireTemplate,
   sdkRetireTemplateRevision,
+  setTemplateTagFromApi,
 } from "@wssp/api/sandbox/sdk-mutations";
 import { deleteTemplate } from "@wssp/api/sandbox/services/templates";
 import { appendRevisionInput, associateAvailabilityInput } from "@wssp/api/sandbox/template-input";
@@ -27,12 +29,21 @@ export const templateMutationHandlers = {
   deleteTemplate: (owner, { params }) => deleteTemplate(owner, { id: params.id }),
   retireTemplate: (owner, { params, idempotencyKey }) =>
     sdkRetireTemplate(owner, { id: params.id, idempotencyKey }),
-  retireTemplateRevision: (owner, { params, idempotencyKey }) =>
+  retireTemplateRevision: (owner, { params, body, idempotencyKey }) =>
     sdkRetireTemplateRevision(owner, {
       templateId: params.id,
       revisionId: params.revisionId,
       idempotencyKey,
+      ...(body.tagMoves?.length ? { tagMoves: body.tagMoves } : {}),
     }),
+  setTemplateTag: (owner, { params, body }) =>
+    setTemplateTagFromApi(owner, {
+      templateId: params.id,
+      tag: params.tag,
+      revisionId: body.revisionId,
+    }),
+  deleteTemplateTag: (owner, { params }) =>
+    deleteTemplateTagFromApi(owner, { templateId: params.id, tag: params.tag }),
 } satisfies Pick<
   RouteHandlers,
   | "registerTemplate"
@@ -41,4 +52,6 @@ export const templateMutationHandlers = {
   | "deleteTemplate"
   | "retireTemplate"
   | "retireTemplateRevision"
+  | "setTemplateTag"
+  | "deleteTemplateTag"
 >;

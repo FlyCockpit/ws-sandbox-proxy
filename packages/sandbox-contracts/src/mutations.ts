@@ -422,6 +422,31 @@ export const associateTemplateAvailabilityBodySchema = z
   })
   .strict()
   .refine(validImageTarget, "Choose one image verification target.");
+/** A template tag name (`latest`, `stable`, …): what `<slug>:<tag>` selects. */
+export const templateTagNameSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/);
+/** Most tags one revision retirement may settle. */
+export const TEMPLATE_TAG_MOVES_MAX = 32;
+/**
+ * Where each tag on a revision goes when the revision retires: another live
+ * revision of the same template, or `null` to remove the tag. Retiring a
+ * tagged revision without naming every tag on it is refused
+ * (`sandbox.template_revision_tagged`); a tag never stays on a retired revision.
+ */
+export const templateTagMovesSchema = z
+  .array(z.object({ tag: templateTagNameSchema, revisionId: resourceIdSchema.nullable() }).strict())
+  .max(TEMPLATE_TAG_MOVES_MAX)
+  .refine(
+    (moves) => new Set(moves.map((move) => move.tag)).size === moves.length,
+    "Name each tag once.",
+  );
+export const retireTemplateRevisionBodySchema = z
+  .object({ tagMoves: templateTagMovesSchema.optional() })
+  .strict();
+export const setTemplateTagBodySchema = z.object({ revisionId: resourceIdSchema }).strict();
 export const mutationReceiptSchema = z
   .object({
     operationId: resourceIdSchema,

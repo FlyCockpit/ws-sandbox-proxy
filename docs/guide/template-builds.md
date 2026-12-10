@@ -417,11 +417,13 @@ a new revision from the current upstream image (see
 A [community base](../operations/templates.md#community-bases) is prepared by
 a template build that WS Sandbox Proxy composes; you never write its recipe.
 
-If you retire the revision tagged `latest`, WS Sandbox Proxy moves the tag to
-the newest remaining prepared revision. If none remains, it removes `latest`;
-**Refresh now** or **Try again** starts another preparation. Pending verification
-outputs and upstream pins never become the replacement. Private templates retain
-their tags on retirement; you can move those tags yourself.
+If you retire the revision tagged `latest`, say where `latest` goes: another
+prepared revision (`--move-tag latest=<rev>`, the dashboard picker, or `tagMoves`
+over `/v1`) or nowhere (`--drop-tag latest`). A retire that leaves `latest`
+unnamed is refused, on community and private templates alike, so a tag never
+points at a retired revision. Pending verification outputs and upstream pins
+are never valid destinations. With `latest` removed, **Refresh now** or **Try
+again** starts another preparation.
 
 It differs from a user build in four ways:
 

@@ -1,17 +1,17 @@
 import { ORPCError } from "@orpc/server";
 import type { Prisma } from "@wssp/db";
+import { SDK_ERRORS } from "@wssp/sandbox-contracts";
 
 /**
- * Community templates are wssp-managed (community-base D-G): preparation and
- * retirement reconciliation own their revisions and tags. User builds,
- * captures, registrations and tag moves are refused with
- * `template.community_managed`. Retire and archive stay available to the
- * owner (D-L).
+ * Community templates are wssp-managed (community-base D-G): preparation owns
+ * their revisions and tags. User builds, captures, registrations and tag
+ * moves are refused with `template.community_managed`. Retire and archive
+ * stay available to the owner (D-L); a retire names where `latest` goes, to
+ * a prepared revision only (tagretire I2/I3).
  */
 export function communityManaged(): ORPCError<"CONFLICT", { code: "template.community_managed" }> {
   return new ORPCError("CONFLICT", {
-    message:
-      "This community template is managed by wssp: only Refresh now and Try again change its revisions and tags. Use a private template to capture, build or tag (for a capture, pass newTemplate or an owned private templateId).",
+    message: SDK_ERRORS["template.community_managed"][1],
     data: { code: "template.community_managed" },
   });
 }

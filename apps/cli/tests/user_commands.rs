@@ -2752,7 +2752,7 @@ fn help_lists_user_commands_first_whether_or_not_this_is_a_host() {
         assert_eq!(
             top_level_commands(&template),
             [
-                "list", "get", "create", "builds", "archive", "retire", "delete", "help"
+                "list", "get", "create", "builds", "archive", "retire", "tag", "delete", "help"
             ]
         );
     }
@@ -6095,6 +6095,387 @@ fn login_retire_and_credentials_scope_warnings_and_whoami() {
 }
 
 #[test]
+fn template_tags_and_retirement_moves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, request| {
+        if request.is("GET", "/v1/capabilities") {
+            return reply(200, json!({"features": ["templates.tags"]}));
+        }
+        if request.is("GET", "/v1/templates") {
+            return reply(
+                200,
+                json!({"items": [{"id": "tpl-1", "slug": "tools", "label": "Tools", "archivedAt": null}], "nextCursor": null}),
+            );
+        }
+        if request.is("GET", "/v1/templates/tpl-1/revisions") {
+            return reply(
+                200,
+                json!({"items": [
+                {"id": "rev-2", "revision": 2, "tags": ["latest", "old"], "retiredAt": null},
+                {"id": "rev-3", "revision": 3, "tags": [], "retiredAt": null, "pendingVerify": false, "source": {"kind": "CAPTURE"}}
+            ], "nextCursor": null}),
+            );
+        }
+        if request.is("POST", "/v1/templates/tpl-1/revisions/rev-2/retire") {
+            if request.json() == json!({}) {
+                return api_error(409, "sandbox.template_revision_tagged", "tagged", None);
+            }
+            assert_eq!(
+                request.json(),
+                json!({"tagMoves": [{"tag": "latest", "revisionId": "rev-3"}, {"tag": "old", "revisionId": null}]})
+            );
+            return reply(
+                200,
+                json!({"id": "rev-2", "templateId": "tpl-1", "revision": 2, "retiredAt": "now"}),
+            );
+        }
+        if request.is("PUT", "/v1/templates/tpl-1/tags/latest") {
+            assert_eq!(request.json(), json!({"revisionId": "rev-3"}));
+            return reply(
+                200,
+                json!({"templateId": "tpl-1", "tag": "latest", "revisionId": "rev-3"}),
+            );
+        }
+        assert!(request.is("DELETE", "/v1/templates/tpl-1/tags/latest"));
+        assert!(request.body.is_empty());
+        reply(
+            200,
+            json!({"templateId": "tpl-1", "tag": "latest", "deleted": true}),
+        )
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('A'));
+    let duplicate = wssp(
+        tmp.path(),
+        &[
+            "template",
+            "retire",
+            "tools",
+            "2",
+            "--move-tag",
+            "latest=3",
+            "--drop-tag",
+            "latest",
+            "--yes",
+        ],
+    );
+    assert_eq!(duplicate.status.code(), Some(2));
+    assert!(server.requests().is_empty());
+    let invalid = wssp(
+        tmp.path(),
+        &["template", "tag", "set", "tools", "bad!", "3"],
+    );
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(server.requests().is_empty());
+    let unconfirmed = wssp(
+        tmp.path(),
+        &["template", "tag", "rm", "tools", "latest", "--json"],
+    );
+    assert_eq!(unconfirmed.status.code(), Some(2));
+    assert!(server.requests().is_empty());
+    let moved = wssp(
+        tmp.path(),
+        &[
+            "template",
+            "retire",
+            "tools",
+            "2",
+            "--move-tag",
+            "latest=#3",
+            "--drop-tag",
+            "old",
+            "--yes",
+        ],
+    );
+    assert!(moved.status.success(), "{}", text(&moved.stderr));
+    let conflict = wssp(tmp.path(), &["template", "retire", "tools", "2", "--yes"]);
+    assert_eq!(conflict.status.code(), Some(10));
+    let message = text(&conflict.stderr);
+    assert!(
+        message.contains("wssp template retire tpl-1 rev-2 --move-tag latest=rev-3"),
+        "{message}"
+    );
+    let set = wssp(
+        tmp.path(),
+        &["template", "tag", "set", "tools", "latest", "3"],
+    );
+    assert!(set.status.success(), "{}", text(&set.stderr));
+    assert!(
+        text(&set.stdout).contains("tag latest of template tools now points at revision rev-3")
+    );
+    let set_json = wssp(
+        tmp.path(),
+        &["template", "tag", "set", "tools", "latest", "3", "--json"],
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&set_json.stdout).unwrap()["revisionId"],
+        "rev-3"
+    );
+    let rm = wssp(
+        tmp.path(),
+        &["template", "tag", "rm", "tools", "latest", "--yes"],
+    );
+    assert!(rm.status.success(), "{}", text(&rm.stderr));
+    assert!(text(&rm.stdout).contains("removed tag latest"));
+    let rm_json = wssp(
+        tmp.path(),
+        &[
+            "template", "tag", "rm", "tools", "latest", "--yes", "--json",
+        ],
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&rm_json.stdout).unwrap()["deleted"],
+        true
+    );
+    let get = wssp(tmp.path(), &["template", "get", "tools"]);
+    assert!(get.status.success(), "{}", text(&get.stderr));
+    assert!(text(&get.stdout).contains("tags: latest, old"));
+    let get_json = wssp(tmp.path(), &["template", "get", "tools", "--json"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&get_json.stdout).unwrap()["revisions"][0]["tags"],
+        json!(["latest", "old"])
+    );
+
+    let old_tmp = tempfile::tempdir().unwrap();
+    let old_server = Server::new(|_, request| {
+        assert!(request.is("GET", "/v1/capabilities"));
+        reply(200, json!({"features": []}))
+    });
+    save_login(old_tmp.path(), &old_server.url, &sdk_key('A'));
+    for args in [
+        vec!["template", "tag", "set", "tools", "latest", "3"],
+        vec!["template", "tag", "rm", "tools", "latest", "--yes"],
+        vec![
+            "template",
+            "retire",
+            "tools",
+            "2",
+            "--drop-tag",
+            "latest",
+            "--yes",
+        ],
+    ] {
+        let result = wssp(old_tmp.path(), &args);
+        assert!(!result.status.success());
+        assert!(text(&result.stderr).contains("upgrade the server"));
+    }
+}
+
+#[test]
+fn retirement_overflow_and_capacity_advice() {
+    for overflow in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(move |_, request| {
+            if request.is("GET", "/v1/templates") {
+                return reply(
+                    200,
+                    json!({"items": [{"id": "tpl-1", "slug": "tools", "archivedAt": null, "community": null}], "nextCursor": null}),
+                );
+            }
+            if request.is("GET", "/v1/templates/tpl-1/revisions") {
+                return reply(
+                    200,
+                    json!({"items": [
+                    {"id": "old", "revision": 1, "retiredAt": null, "tags": ["first", "second"], "tagsTruncated": overflow},
+                    {"id": "space", "revision": 2, "retiredAt": null, "source": {"kind": "BUILD"}, "tags": (0..31).map(|i| format!("tag{i}")).collect::<Vec<_>>()},
+                    {"id": "full", "revision": 3, "retiredAt": null, "source": {"kind": "BUILD"}, "tags": (0..32).map(|i| format!("full{i}")).collect::<Vec<_>>()}
+                ], "nextCursor": null}),
+                );
+            }
+            api_error(409, "sandbox.template_revision_tagged", "tagged", None)
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('A'));
+        let get = wssp(tmp.path(), &["template", "get", "tools"]);
+        assert!(get.status.success(), "{}", text(&get.stderr));
+        assert_eq!(
+            text(&get.stdout).contains("(more tags not shown)"),
+            overflow
+        );
+        let out = wssp_at_terminal(
+            tmp.path(),
+            &["template", "retire", "tools", "1"],
+            "y\n",
+            BOTH,
+        );
+        assert_eq!(out.code, Some(10), "{}", out.screen);
+        if overflow {
+            assert!(out.screen.contains("more than 32 tags"), "{}", out.screen);
+            assert!(
+                out.screen.matches("wssp template tag rm").count() >= 2,
+                "{}",
+                out.screen
+            );
+        } else {
+            assert!(
+                out.screen.contains("--move-tag first=space"),
+                "{}",
+                out.screen
+            );
+            assert!(out.screen.contains("--drop-tag second"), "{}", out.screen);
+            assert!(
+                !out.screen.contains("--move-tag first=full"),
+                "{}",
+                out.screen
+            );
+        }
+    }
+}
+
+#[test]
+fn retirement_advice_respects_template_and_scopes() {
+    for kind in ["archived", "community"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(move |_, request| {
+            if request.is("GET", "/v1/templates") {
+                return reply(
+                    200,
+                    json!({"items": [{"id": "tpl-1", "slug": "tools", "archivedAt": if kind == "archived" { json!("now") } else { Value::Null }, "community": if kind == "community" { json!({"source": "ubuntu-26.04", "refresh": true}) } else { Value::Null }}], "nextCursor": null}),
+                );
+            }
+            if request.is("GET", "/v1/templates/tpl-1/revisions") {
+                return reply(
+                    200,
+                    json!({"items": [
+                    {"id": "old", "revision": 1, "retiredAt": null, "tags": ["latest"]},
+                    {"id": "build", "revision": 2, "retiredAt": null, "source": {"kind": "BUILD"}},
+                    {"id": "capture", "revision": 3, "retiredAt": null, "source": {"kind": "CAPTURE"}}
+                ], "nextCursor": null}),
+                );
+            }
+            api_error(409, "sandbox.template_revision_tagged", "tagged", None)
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('A'));
+        let out = wssp(tmp.path(), &["template", "retire", "tools", "1", "--yes"]);
+        let message = text(&out.stderr);
+        assert!(message.contains("--drop-tag latest"), "{message}");
+        assert!(!message.contains("--move-tag latest=capture"), "{message}");
+        if kind == "archived" {
+            assert!(!message.contains("wssp template archive"), "{message}");
+        }
+        assert_eq!(
+            message.contains("--move-tag latest=build"),
+            kind == "community",
+            "{message}"
+        );
+    }
+    for scope in ["templates:write", "templates:retire"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(move |_, request| {
+            if request.is("GET", "/v1/capabilities") {
+                return reply(200, json!({"features": ["templates.tags"]}));
+            }
+            if request.is("GET", "/v1/templates") {
+                return reply(
+                    200,
+                    json!({"items": [{"id": "tpl-1", "slug": "tools", "archivedAt": null}], "nextCursor": null}),
+                );
+            }
+            if request.is("GET", "/v1/templates/tpl-1/revisions") {
+                return reply(
+                    200,
+                    json!({"items": [{"id": "old", "revision": 1}, {"id": "new", "revision": 2}], "nextCursor": null}),
+                );
+            }
+            api_error(
+                403,
+                "forbidden",
+                "denied",
+                Some(json!({"missingScopes": [scope]})),
+            )
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('A'));
+        let out = wssp(
+            tmp.path(),
+            &[
+                "template",
+                "retire",
+                "tools",
+                "1",
+                "--move-tag",
+                "latest=2",
+                "--yes",
+            ],
+        );
+        let message = text(&out.stderr);
+        assert!(
+            message.contains("--access write --templates --templates-retire"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Also create, build and capture templates"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Also archive, retire and permanently delete templates"),
+            "{message}"
+        );
+        if scope == "templates:retire" {
+            let drop = wssp(
+                tmp.path(),
+                &[
+                    "template",
+                    "retire",
+                    "tools",
+                    "1",
+                    "--drop-tag",
+                    "latest",
+                    "--yes",
+                ],
+            );
+            let message = text(&drop.stderr);
+            assert!(
+                message.contains("--access write --templates-retire"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("Also create, build and capture templates"),
+                "{message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn template_tag_errors_are_json_and_missing_tag_is_explained() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, request| {
+        if request.is("GET", "/v1/capabilities") {
+            return reply(200, json!({"features": ["templates.tags"]}));
+        }
+        if request.is("GET", "/v1/templates") {
+            return reply(
+                200,
+                json!({"items": [{"id": "tpl-1", "slug": "tools", "archivedAt": null}], "nextCursor": null}),
+            );
+        }
+        if request.is("GET", "/v1/templates/tpl-1/revisions") {
+            return reply(
+                200,
+                json!({"items": [{"id": "rev-1", "revision": 1}], "nextCursor": null}),
+            );
+        }
+        api_error(404, "sandbox.template_not_found", "not found", None)
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('A'));
+    let rm = wssp(
+        tmp.path(),
+        &["template", "tag", "rm", "tools", "latest", "--yes"],
+    );
+    assert_eq!(rm.status.code(), Some(3));
+    assert!(text(&rm.stderr).contains("tag latest is not set on template tools"));
+    for args in [
+        vec!["template", "tag", "set", "tools", "latest", "1", "--json"],
+        vec![
+            "template", "tag", "rm", "tools", "latest", "--yes", "--json",
+        ],
+    ] {
+        let out = wssp(tmp.path(), &args);
+        assert_eq!(out.status.code(), Some(3));
+        let parsed: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(parsed["error"]["code"], "sandbox.template_not_found");
+    }
+}
+
+#[test]
 fn template_archive_retire_and_delete_commands() {
     // 1. Archive requires --yes non-interactively, resolves slug -> logical ID, sends Idempotency-Key.
     let tmp = tempfile::tempdir().unwrap();
@@ -6167,6 +6548,7 @@ fn template_archive_retire_and_delete_commands() {
         }
         assert!(request.is("POST", "/v1/templates/tpl-1/revisions/rev-2/retire"));
         assert!(request.header("idempotency-key").is_some());
+        assert_eq!(request.json(), json!({}));
         reply(
             200,
             json!({

@@ -4,6 +4,8 @@ import {
   revisionSizeOverridesSchema,
   templateIdentitySchema,
   templateListStatusSchema,
+  templateTagMovesSchema,
+  templateTagNameSchema,
 } from "@wssp/sandbox-contracts";
 import { z } from "zod";
 import { cursorPageInput } from "../lib/pagination";
@@ -92,6 +94,11 @@ export type ListTemplatesInput = z.output<typeof cursorPageInput> &
 
 export const templateIdInput = z.object({ id: entityId });
 export type TemplateIdInput = z.infer<typeof templateIdInput>;
+/** Session revision retire: where each tag on the revision goes (tagretire I2). */
+export const retireRevisionInput = z
+  .object({ id: entityId, tagMoves: templateTagMovesSchema.optional() })
+  .strict();
+export type RetireRevisionInput = z.infer<typeof retireRevisionInput>;
 
 export const appendRevisionInput = templateDefinitionInput
   .omit({ slug: true, label: true })
@@ -118,11 +125,7 @@ export const setTemplateTagInput = z
   .object({
     templateId: entityId,
     revisionId: entityId,
-    tag: z
-      .string()
-      .min(1)
-      .max(64)
-      .regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/),
+    tag: templateTagNameSchema,
   })
   .strict();
 export const revisionChoicesInput = cursorPageInput.extend({

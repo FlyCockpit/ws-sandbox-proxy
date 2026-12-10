@@ -660,6 +660,9 @@ command fails with exit 8 and says so.
 ```sh
 wssp template archive my-tools --yes
 wssp template retire my-tools 2 --yes
+wssp template retire my-tools 2 --move-tag latest=3 --drop-tag old --yes
+wssp template tag set my-tools latest 3
+wssp template tag rm my-tools old --yes
 wssp template delete <template-id> --yes
 ```
 
@@ -673,6 +676,18 @@ nothing references any of its revisions (`DELETE /v1/templates/{id}`). It needs
 `templates:retire` too (`templates:write` alone never deletes), asks for
 confirmation the same way, and refuses cleanly on a
 server too old to delete templates.
+
+A tag never stays on a retired revision. Move each tag with `--move-tag TAG=REV`
+or remove it with `--drop-tag TAG`; both flags can be repeated. Moving a tag
+requires `templates:write` as well as `templates:retire`. Use `template tag set`
+to point a tag at a live revision, and `template tag rm` to remove it. Creates
+using a removed tag fail until it is set again. These tag operations require a
+server advertising `templates.tags`. For archived templates, retirement can only
+remove tags. On community templates, tag destinations must be eligible build
+revisions. Removing a tag that is absent or not visible to the login returns a
+not-found error. A revision with more than 32 tags must first have some removed
+with `wssp template tag rm <template> <tag>`. A destination can hold at most
+32 tags, including tags moved to it during retirement.
 
 ### Tool sign-ins (credentials)
 

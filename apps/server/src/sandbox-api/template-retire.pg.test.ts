@@ -117,22 +117,25 @@ async function seedTemplate(ownerId: string, hostId: string, slug: string, fill:
 async function call(
   app: Hono,
   secret: string,
-  method: "GET" | "POST",
+  method: "GET" | "POST" | "PUT" | "DELETE",
   path: string,
   idempotencyKey?: string,
+  body: unknown = {},
 ) {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${secret}`,
   };
-  if (method === "POST") headers["Content-Type"] = "application/json";
+  const withBody = method === "POST" || method === "PUT";
+  if (withBody) headers["Content-Type"] = "application/json";
   if (idempotencyKey !== undefined) headers["Idempotency-Key"] = idempotencyKey;
   const res = await app.request(path, {
     method,
     headers,
-    ...(method === "POST" ? { body: "{}" } : {}),
+    ...(withBody ? { body: JSON.stringify(body) } : {}),
   });
   return { status: res.status, json: await res.json() };
 }
+const dropLatest = { tagMoves: [{ tag: "latest", revisionId: null }] };
 
 describe("/v1 template retire and revision retire (real PostgreSQL)", () => {
   it("enforces templates:retire scope, API-kind-only defense, atomic receipts and idempotent replay", async () => {
@@ -247,7 +250,23 @@ describe("/v1 template retire and revision retire (real PostgreSQL)", () => {
       "sandbox.idempotency_conflict",
     );
 
-    // Retiring one revision succeeds and records its own atomic receipt.
+    // A revision `latest` points at is never retired with the tag left on it.
+    const tagged = await call(
+      app,
+      retirer.secret,
+      "POST",
+      `/v1/templates/${rev2.templateId}/revisions/${rev2.id}/retire`,
+      `tag-${randomUUID()}`,
+    );
+    expect(tagged.status).toBe(409);
+    expect(sdkErrorEnvelopeSchema.parse(tagged.json).error.code).toBe(
+      "sandbox.template_revision_tagged",
+    );
+    expect(
+      (await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({ where: { id: rev2.id } }))
+        .retiredAt,
+    ).toBeNull();
+    // Retiring one revision (removing its tag) succeeds and records its own atomic receipt.
     wake.mockClear();
     const revKey = `rev-${randomUUID()}`;
     const retiredRev = await call(
@@ -256,6 +275,7 @@ describe("/v1 template retire and revision retire (real PostgreSQL)", () => {
       "POST",
       `/v1/templates/${rev2.templateId}/revisions/${rev2.id}/retire`,
       revKey,
+      dropLatest,
     );
     expect(retiredRev.status).toBe(200);
     expect(wake).toHaveBeenCalledTimes(1);
@@ -265,6 +285,30 @@ describe("/v1 template retire and revision retire (real PostgreSQL)", () => {
     expect(parsedRev.templateId).toBe(rev2.templateId);
     expect(parsedRev.retiredAt).not.toBeNull();
     expect(parsedRev.retiredReason).toBe("manual");
+    expect(
+      await db.inspect.sandboxTemplateTag.count({ where: { templateId: rev2.templateId } }),
+    ).toBe(0);
+    // Same key, same moves: replay. Same key, other moves: conflict.
+    const replayRev = await call(
+      app,
+      retirer.secret,
+      "POST",
+      `/v1/templates/${rev2.templateId}/revisions/${rev2.id}/retire`,
+      revKey,
+      dropLatest,
+    );
+    expect(replayRev.status).toBe(200);
+    const otherBody = await call(
+      app,
+      retirer.secret,
+      "POST",
+      `/v1/templates/${rev2.templateId}/revisions/${rev2.id}/retire`,
+      revKey,
+    );
+    expect(otherBody.status).toBe(409);
+    expect(sdkErrorEnvelopeSchema.parse(otherBody.json).error.code).toBe(
+      "sandbox.idempotency_conflict",
+    );
 
     // Revoking the key blocks replay (401) rather than returning cached success.
     await revokeSdkKey(sessionPrincipal(owner.id, owner.sessionId), { id: retirer.key.id });
@@ -391,6 +435,22 @@ describe("/v1 template retire and revision retire (real PostgreSQL)", () => {
       "sandbox.template_not_found",
     );
 
+    // Moving a tag is tag-write authority: a retire-only key may remove
+    // `latest`, never repoint it (tagretire I6).
+    const moveDenied = await call(
+      app,
+      restricted.secret,
+      "POST",
+      `/v1/templates/${partial.templateId}/revisions/${partial.id}/retire`,
+      `md-${randomUUID()}`,
+      { tagMoves: [{ tag: "latest", revisionId: ungrantedRev.id }] },
+    );
+    expect(moveDenied.status).toBe(403);
+    expect(
+      await db.inspect.sandboxTemplateTag.findFirstOrThrow({
+        where: { templateId: partial.templateId, tag: "latest" },
+      }),
+    ).toMatchObject({ revisionId: partial.id });
     // Can retire the granted revision `partial.id` and archive the fully covered `held.templateId`.
     const revOk = await call(
       app,
@@ -398,6 +458,7 @@ describe("/v1 template retire and revision retire (real PostgreSQL)", () => {
       "POST",
       `/v1/templates/${partial.templateId}/revisions/${partial.id}/retire`,
       `ro-${randomUUID()}`,
+      dropLatest,
     );
     expect(revOk.status).toBe(200);
     expect(templateRevisionSchema.parse(revOk.json).retiredAt).not.toBeNull();
@@ -587,5 +648,296 @@ describe("/v1 template retire and revision retire (real PostgreSQL)", () => {
     expect(sdkErrorEnvelopeSchema.parse(replayAfterDrop.json).error.code).toBe(
       "sandbox.template_not_found",
     );
+  });
+});
+
+describe("/v1 template tags (tagretire, real PostgreSQL)", () => {
+  /** A live revision with an availability on the host (restricted keys may hold it). */
+  async function addRevision(templateId: string, ownerId: string, hostId: string, n: number) {
+    const revision = await db.inspect.sandboxTemplateRevision.create({
+      data: {
+        userId: ownerId,
+        templateId,
+        revision: n,
+        incusFingerprint: `sha256:${String(n).repeat(64).slice(0, 64)}`,
+        architecture: "x86_64",
+        manifestDigest: `digest-${randomUUID()}`,
+      },
+    });
+    const host = await db.inspect.sandboxHost.findUniqueOrThrow({ where: { id: hostId } });
+    await db.inspect.sandboxTemplateAvailability.create({
+      data: {
+        userId: ownerId,
+        revisionId: revision.id,
+        hostId,
+        hostOwnerId: host.userId,
+        localFingerprint: revision.incusFingerprint,
+        architecture: revision.architecture,
+        manifestDigest: revision.manifestDigest,
+        status: "AVAILABLE",
+        verifiedConnectionEpoch: host.connectionEpoch,
+        observedAt: new Date(),
+      },
+    });
+    return revision;
+  }
+  async function twoRevisions(ownerId: string, hostId: string) {
+    const first = await seedTemplate(ownerId, hostId, `tag-${randomUUID().slice(0, 8)}`, "e");
+    const second = await addRevision(first.templateId, ownerId, hostId, 2);
+    return { first, second };
+  }
+  const latestOf = (templateId: string) =>
+    db.inspect.sandboxTemplateTag.findFirst({ where: { templateId, tag: "latest" } });
+
+  it("moves latest on retire with templates:write, sets and removes tags, and refuses retired destinations", async () => {
+    const app = buildApp();
+    const owner = await createOwner();
+    const { first, second } = await twoRevisions(owner.id, owner.host.id);
+    const key = await owner.mint(["templates:read", "templates:write", "templates:retire"]);
+    const base = `/v1/templates/${first.templateId}`;
+
+    // PUT a second tag, then move latest with the retire.
+    const put = await call(app, key.secret, "PUT", `${base}/tags/stable`, undefined, {
+      revisionId: first.id,
+    });
+    expect(put.status).toBe(200);
+    expect(put.json).toEqual({ templateId: first.templateId, tag: "stable", revisionId: first.id });
+    const named = await call(
+      app,
+      key.secret,
+      "POST",
+      `${base}/revisions/${first.id}/retire`,
+      `mv-${randomUUID()}`,
+      { tagMoves: [{ tag: "latest", revisionId: second.id }] },
+    );
+    // `stable` is on the revision too and was not named: refused, nothing moved.
+    expect(named.status).toBe(409);
+    expect(sdkErrorEnvelopeSchema.parse(named.json).error.code).toBe(
+      "sandbox.template_revision_tagged",
+    );
+    expect(await latestOf(first.templateId)).toMatchObject({ revisionId: first.id });
+    const moved = await call(
+      app,
+      key.secret,
+      "POST",
+      `${base}/revisions/${first.id}/retire`,
+      `mv-${randomUUID()}`,
+      {
+        tagMoves: [
+          { tag: "stable", revisionId: null },
+          { tag: "latest", revisionId: second.id },
+        ],
+      },
+    );
+    expect(moved.status).toBe(200);
+    expect(await latestOf(first.templateId)).toMatchObject({ revisionId: second.id });
+    expect(
+      await db.inspect.sandboxTemplateTag.count({
+        where: { templateId: first.templateId, tag: "stable" },
+      }),
+    ).toBe(0);
+
+    // A tag never points at a retired revision, also through PUT.
+    const toRetired = await call(app, key.secret, "PUT", `${base}/tags/stable`, undefined, {
+      revisionId: first.id,
+    });
+    expect(toRetired.status).toBe(404);
+    expect(sdkErrorEnvelopeSchema.parse(toRetired.json).error.code).toBe(
+      "sandbox.template_not_found",
+    );
+
+    // The listing reports each revision's tags.
+    const listed = await call(app, key.secret, "GET", `${base}/revisions`);
+    expect(listed.status).toBe(200);
+    const byId = new Map(
+      (listed.json as { items: { id: string; tags?: string[] }[] }).items.map((item) => [
+        item.id,
+        item.tags,
+      ]),
+    );
+    expect(byId.get(second.id)).toEqual(["latest"]);
+    expect(byId.get(first.id)).toEqual([]);
+
+    // DELETE removes the tag; an absent tag answers not-found.
+    const removed = await call(app, key.secret, "DELETE", `${base}/tags/latest`);
+    expect(removed.status).toBe(200);
+    expect(removed.json).toEqual({ templateId: first.templateId, tag: "latest", deleted: true });
+    expect(await latestOf(first.templateId)).toBeNull();
+    const again = await call(app, key.secret, "DELETE", `${base}/tags/latest`);
+    expect(again.status).toBe(404);
+    expect(sdkErrorEnvelopeSchema.parse(again.json).error.code).toBe("sandbox.template_not_found");
+  });
+
+  it("tag routes need templates:write and a restricted key holding both ends", async () => {
+    const app = buildApp();
+    const owner = await createOwner();
+    const { first, second } = await twoRevisions(owner.id, owner.host.id);
+    const base = `/v1/templates/${first.templateId}`;
+    const retireOnly = await owner.mint(["templates:read", "templates:retire"]);
+    const denied = await call(app, retireOnly.secret, "PUT", `${base}/tags/latest`, undefined, {
+      revisionId: second.id,
+    });
+    expect(denied.status).toBe(403);
+    expect((await call(app, retireOnly.secret, "DELETE", `${base}/tags/latest`)).status).toBe(403);
+    // Holds the destination but not the revision the tag leaves.
+    const partial = await owner.mint(["templates:read", "templates:write"], {
+      resourceMode: "ALLOWLIST",
+      hostIds: [owner.host.id],
+      templateRevisionIds: [second.id],
+    });
+    const leaves = await call(app, partial.secret, "PUT", `${base}/tags/latest`, undefined, {
+      revisionId: second.id,
+    });
+    expect(leaves.status).toBe(404);
+    expect(sdkErrorEnvelopeSchema.parse(leaves.json).error.code).toBe("sandbox.template_not_found");
+    // A tag on a hidden revision answers exactly like an absent one.
+    const hiddenDelete = await call(app, partial.secret, "DELETE", `${base}/tags/latest`);
+    const absentDelete = await call(app, partial.secret, "DELETE", `${base}/tags/nope`);
+    expect(hiddenDelete.status).toBe(404);
+    expect(absentDelete.status).toBe(404);
+    const codeAndMessage = (json: unknown) => {
+      const { error } = sdkErrorEnvelopeSchema.parse(json);
+      return [error.code, error.message];
+    };
+    expect(codeAndMessage(hiddenDelete.json)).toEqual(codeAndMessage(absentDelete.json));
+    expect(await latestOf(first.templateId)).toMatchObject({ revisionId: first.id });
+    // Holding both: allowed.
+    const both = await owner.mint(["templates:read", "templates:write"], {
+      resourceMode: "ALLOWLIST",
+      hostIds: [owner.host.id],
+      templateRevisionIds: [first.id, second.id],
+    });
+    const ok = await call(app, both.secret, "PUT", `${base}/tags/latest`, undefined, {
+      revisionId: second.id,
+    });
+    expect(ok.status).toBe(200);
+    expect(await latestOf(first.templateId)).toMatchObject({ revisionId: second.id });
+  });
+
+  it("retire moves authorize every named destination first, so hidden tags are never probed (I6)", async () => {
+    const app = buildApp();
+    const owner = await createOwner();
+    const { first, second } = await twoRevisions(owner.id, owner.host.id);
+    const third = await addRevision(first.templateId, owner.id, owner.host.id, 3);
+    const base = `/v1/templates/${first.templateId}`;
+    const writer = await owner.mint(["templates:read", "templates:write"]);
+    const stable = await call(app, writer.secret, "PUT", `${base}/tags/stable`, undefined, {
+      revisionId: second.id,
+    });
+    expect(stable.status).toBe(200);
+    // `latest` is on `first`; the key holds only `second` (tagged `stable`) and `third`.
+    const restricted = await owner.mint(["templates:read", "templates:write", "templates:retire"], {
+      resourceMode: "ALLOWLIST",
+      hostIds: [owner.host.id],
+      templateRevisionIds: [second.id, third.id],
+    });
+    const retireSecond = (tagMoves: { tag: string; revisionId: string | null }[]) =>
+      call(
+        app,
+        restricted.secret,
+        "POST",
+        `${base}/revisions/${second.id}/retire`,
+        `or-${randomUUID()}`,
+        { tagMoves: [{ tag: "stable", revisionId: null }, ...tagMoves] },
+      );
+    // Naming the hidden holder of `latest` or another hidden revision: the
+    // same refusal, decided before any tag comparison.
+    const onHolder = await retireSecond([{ tag: "latest", revisionId: first.id }]);
+    const elsewhere = await retireSecond([{ tag: "latest", revisionId: randomUUID() }]);
+    for (const res of [onHolder, elsewhere]) {
+      expect(res.status).toBe(404);
+      expect(sdkErrorEnvelopeSchema.parse(res.json).error.code).toBe("sandbox.template_not_found");
+    }
+    // A held destination for a tag on a hidden revision: refused like any tag
+    // that is not on this revision; nothing changed.
+    const heldDestination = await retireSecond([{ tag: "latest", revisionId: third.id }]);
+    expect(heldDestination.status).toBe(409);
+    expect(await latestOf(first.templateId)).toMatchObject({ revisionId: first.id });
+    // Moving a held revision's tag outside the allowlist is refused.
+    const outside = call(
+      app,
+      restricted.secret,
+      "POST",
+      `${base}/revisions/${second.id}/retire`,
+      `os-${randomUUID()}`,
+      { tagMoves: [{ tag: "stable", revisionId: first.id }] },
+    );
+    expect((await outside).status).toBe(404);
+    expect(
+      await db.inspect.sandboxTemplateTag.findFirstOrThrow({
+        where: { templateId: first.templateId, tag: "stable" },
+      }),
+    ).toMatchObject({ revisionId: second.id });
+    expect(
+      (await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({ where: { id: second.id } }))
+        .retiredAt,
+    ).toBeNull();
+    // Both ends held: the tag moves and the revision retires.
+    const inside = await call(
+      app,
+      restricted.secret,
+      "POST",
+      `${base}/revisions/${second.id}/retire`,
+      `in-${randomUUID()}`,
+      { tagMoves: [{ tag: "stable", revisionId: third.id }] },
+    );
+    expect(inside.status).toBe(200);
+    expect(
+      await db.inspect.sandboxTemplateTag.findFirstOrThrow({
+        where: { templateId: first.templateId, tag: "stable" },
+      }),
+    ).toMatchObject({ revisionId: third.id });
+  });
+
+  it("lists every revision's tags even when another revision on the page holds many", async () => {
+    const app = buildApp();
+    const owner = await createOwner();
+    const { first, second } = await twoRevisions(owner.id, owner.host.id);
+    const key = await owner.mint(["templates:read", "templates:write"]);
+    const base = `/v1/templates/${first.templateId}`;
+    // `latest` stays on `first`; `second` takes the per-revision maximum,
+    // with tag names sorting before `latest`.
+    for (let i = 0; i < 32; i++) {
+      const res = await call(
+        app,
+        key.secret,
+        "PUT",
+        `${base}/tags/a${String(i).padStart(3, "0")}`,
+        undefined,
+        { revisionId: second.id },
+      );
+      expect(res.status).toBe(200);
+    }
+    const over = await call(app, key.secret, "PUT", `${base}/tags/a999`, undefined, {
+      revisionId: second.id,
+    });
+    expect(over.status).toBe(409);
+    // A build cache hit or an older server can still add one past the bound.
+    await db.inspect.sandboxTemplateTag.create({
+      data: { userId: owner.id, templateId: first.templateId, tag: "a999", revisionId: second.id },
+    });
+    for (const limit of [1, 2]) {
+      const items: { id: string; tags?: string[]; tagsTruncated?: boolean }[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await call(
+          app,
+          key.secret,
+          "GET",
+          `${base}/revisions?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
+        );
+        expect(page.status).toBe(200);
+        const body = page.json as {
+          items: { id: string; tags?: string[]; tagsTruncated?: boolean }[];
+          nextCursor: string | null;
+        };
+        items.push(...body.items);
+        cursor = body.nextCursor ?? undefined;
+      } while (cursor);
+      const byId = new Map(items.map((item) => [item.id, item]));
+      expect(byId.get(first.id)).toMatchObject({ tags: ["latest"], tagsTruncated: false });
+      expect(byId.get(second.id)?.tags).toHaveLength(32);
+      expect(byId.get(second.id)?.tagsTruncated).toBe(true);
+    }
   });
 });

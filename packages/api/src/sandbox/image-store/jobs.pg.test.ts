@@ -797,7 +797,13 @@ describe("image store maintenance against real PostgreSQL", () => {
         update: { value: "" },
       });
       const actions = {
-        retire: () => retireTemplateRevision(session, { id: newest.id }),
+        // The retire names latest's destination (tagretire I2); a prune that
+        // retired that destination first makes the retire refuse instead.
+        retire: () =>
+          retireTemplateRevision(session, {
+            id: newest.id,
+            tagMoves: [{ tag: "latest", revisionId: older.id }],
+          }).catch((error: unknown) => error),
         prune: () => pruneTemplateRevisions(),
       };
       const second = first === "retire" ? "prune" : "retire";
@@ -828,7 +834,9 @@ describe("image store maintenance against real PostgreSQL", () => {
           },
         });
       } else {
-        expect(latest).toBeNull();
+        // The pruned destination refused the move: latest stays on the
+        // unretired newest revision, never on a retired one.
+        expect(latest).toMatchObject({ revisionId: newest.id, Revision: { retiredAt: null } });
         expect(
           await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({ where: { id: older.id } }),
         ).toMatchObject({ retiredAt: expect.any(Date), retiredReason: "auto_prune" });

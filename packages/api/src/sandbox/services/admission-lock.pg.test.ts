@@ -438,7 +438,11 @@ describe("SDK key mint vs concurrent template retirement (real PostgreSQL)", () 
       }),
     );
   const retire = (seeded: Seeded) =>
-    retireTemplate(session(seeded.ownerId), { id: seeded.templateId! });
+    retireTemplate(session(seeded.ownerId), {
+      id: seeded.templateId!,
+      // The seeded revision carries `latest`: a retire names where it goes.
+      tagMoves: [{ tag: "latest", revisionId: null }],
+    });
 
   it("a retirement that commits first makes the mint refuse the archived template", async () => {
     const seeded = await seedOwner("host+template");

@@ -679,6 +679,24 @@ export const templateDeletedSchema = z
   })
   .strict();
 export type TemplateDeletedDto = z.infer<typeof templateDeletedSchema>;
+/** Most tags a revision listing reports per revision. */
+export const TEMPLATE_REVISION_TAGS_MAX = 32;
+/** A tag and the revision it now points at (`PUT /v1/templates/{id}/tags/{tag}`). */
+export const templateTagSchema = z
+  .object({
+    templateId: resourceIdSchema,
+    tag: z.string().min(1).max(64),
+    revisionId: resourceIdSchema,
+  })
+  .strict();
+export type TemplateTagDto = z.infer<typeof templateTagSchema>;
+export const templateTagDeletedSchema = z
+  .object({
+    templateId: resourceIdSchema,
+    tag: z.string().min(1).max(64),
+    deleted: z.literal(true),
+  })
+  .strict();
 export const templateRevisionSchema = z
   .object({
     id: resourceIdSchema,
@@ -725,6 +743,17 @@ export const templateRevisionSchema = z
     /** Built by wssp's own verified base recipe (its root steps are not a taint). */
     builtWithWsspRecipe: z.boolean(),
     ...revisionImageShape,
+    /**
+     * Tags that point at this revision (revision listings only). A tag
+     * always points at a live revision: retire moves or removes it first.
+     */
+    tags: z.array(z.string().min(1).max(64)).max(TEMPLATE_REVISION_TAGS_MAX).optional(),
+    /**
+     * More tags point at this revision than `tags` lists (revision listings
+     * only). Remove some (`DELETE /v1/templates/{id}/tags/{tag}`) before
+     * retiring it: a retire must name every tag.
+     */
+    tagsTruncated: z.boolean().optional(),
   })
   .strict();
 export type TemplateRevisionDto = z.infer<typeof templateRevisionSchema>;
@@ -1059,6 +1088,8 @@ export const SDK_FEATURES = [
   "pools.capacity",
   "templates.build",
   "templates.retire",
+  /** Move and remove template tags; retire accepts `tagMoves`. */
+  "templates.tags",
   "credentials.read",
   "credentials.write",
   "credentials.use",

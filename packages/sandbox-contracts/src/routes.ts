@@ -56,6 +56,8 @@ import {
   templateRevisionPageSchema,
   templateRevisionSchema,
   templateSchema,
+  templateTagDeletedSchema,
+  templateTagSchema,
 } from "./dto";
 import { SDK_ERRORS, type SdkErrorCode } from "./errors";
 import {
@@ -97,12 +99,15 @@ import {
   reconnectBodySchema,
   removeBodySchema,
   renewBodySchema,
+  retireTemplateRevisionBodySchema,
   sandboxCredentialParamsSchema,
+  setTemplateTagBodySchema,
   statBodySchema,
   stdinBodySchema,
   stopBodySchema,
   teardownBodySchema,
   templateBodySchema,
+  templateTagNameSchema,
   updateSandboxBodySchema,
 } from "./mutations";
 import { commandOutputPageSchema, outputQuerySchema } from "./output";
@@ -1728,18 +1733,51 @@ export const JSON_ROUTES = {
     method: "post",
     path: "/v1/templates/{id}/revisions/{revisionId}/retire",
     summary:
-      "Retire one template revision so it can no longer launch new sandboxes. Existing sandboxes are preserved.",
+      "Retire one template revision so it can no longer launch new sandboxes. Existing sandboxes are preserved. A tag never stays on a retired revision: name where each tag on it moves (`tagMoves`: another live revision, or null to remove the tag); otherwise the retire is refused with `sandbox.template_revision_tagged`. Restricted keys must hold every destination.",
     feature: "templates.retire",
     scopes: ["templates:retire"],
     idempotency: true,
     successStatus: 200,
-    body: emptyBodySchema,
+    body: retireTemplateRevisionBodySchema,
     params: z.object({ id: resourceIdSchema, revisionId: resourceIdSchema }).strict(),
     query: emptyQuerySchema,
     response: { name: "TemplateRevision", schema: templateRevisionSchema },
     notFound: "sandbox.template_not_found",
     paginated: false,
-    errors: ["sandbox.idempotency_conflict"],
+    errors: ["sandbox.idempotency_conflict", "sandbox.template_revision_tagged"],
+  },
+  setTemplateTag: {
+    method: "put",
+    path: "/v1/templates/{id}/tags/{tag}",
+    summary:
+      "Point a tag (`latest`, `stable`, …) at a live revision of this template, creating the tag if needed. Creates that name `<slug>` or `<slug>:<tag>` launch that revision. Restricted keys must hold the destination and the revision the tag leaves. Community templates manage their own tags.",
+    feature: "templates.tags",
+    scopes: ["templates:write"],
+    // Setting a tag to the same revision twice is the same state: no key.
+    idempotency: false,
+    successStatus: 200,
+    body: setTemplateTagBodySchema,
+    params: z.object({ id: resourceIdSchema, tag: templateTagNameSchema }).strict(),
+    query: emptyQuerySchema,
+    response: { name: "TemplateTag", schema: templateTagSchema },
+    notFound: "sandbox.template_not_found",
+    paginated: false,
+    errors: ["template.community_managed"],
+  },
+  deleteTemplateTag: {
+    method: "delete",
+    path: "/v1/templates/{id}/tags/{tag}",
+    summary:
+      "Remove a tag from this template. Creates that name `<slug>:<tag>` (or `<slug>` for `latest`) then fail until the tag is set again. An absent tag, or one on a revision a restricted key does not hold, answers `sandbox.template_not_found`. Community templates manage their own tags.",
+    feature: "templates.tags",
+    scopes: ["templates:write"],
+    successStatus: 200,
+    params: z.object({ id: resourceIdSchema, tag: templateTagNameSchema }).strict(),
+    query: emptyQuerySchema,
+    response: { name: "TemplateTagDeleted", schema: templateTagDeletedSchema },
+    notFound: "sandbox.template_not_found",
+    paginated: false,
+    errors: ["template.community_managed"],
   },
 } as const satisfies Record<string, SdkRoute>;
 
@@ -1851,6 +1889,7 @@ export const SDK_FEATURE_ROUTES = {
     "putBuildContextChunk",
     "sealBuildContext",
   ],
+  "templates.tags": ["setTemplateTag", "deleteTemplateTag"],
   "templates.retire": ["retireTemplate", "retireTemplateRevision", "deleteTemplate"],
   "webhooks.write": [
     "listWebhookEndpoints",

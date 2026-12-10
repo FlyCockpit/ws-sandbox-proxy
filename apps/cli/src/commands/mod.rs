@@ -37,6 +37,7 @@ pub mod sandbox;
 pub mod service;
 pub mod template;
 pub(crate) mod template_builds;
+pub(crate) mod template_tags;
 #[cfg(target_os = "linux")]
 pub mod tunnel;
 pub mod user_logout;

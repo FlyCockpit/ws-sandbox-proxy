@@ -107,6 +107,8 @@ const actions = {
   registerTemplate: "templates.create",
   appendTemplateRevision: "templates.append",
   associateTemplateAvailability: "templates.associate",
+  setTemplateTag: "templates.setTag",
+  deleteTemplateTag: "templates.setTag",
   listWebhookEndpoints: "webhooks.list",
   createWebhookEndpoint: "webhooks.create",
   getWebhookEndpoint: "webhooks.get",

@@ -277,7 +277,7 @@ describe("image fetch placement against real PostgreSQL", () => {
     expect(await decide(f.owner, member, f.revision, pool)).not.toBeNull();
   });
 
-  it("capture retention keeps the newest N of a tag and never a revision another tag points to", async () => {
+  it("capture retention keeps the newest N of a tag and never a revision any tag points to", async () => {
     const f = await fixture();
     const base = await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({
       where: { id: f.revision.id },
@@ -298,9 +298,13 @@ describe("image fetch placement against real PostgreSQL", () => {
       });
       made.push(r.id);
     }
-    // Revision 2 is also tagged `pinned`, so retention must skip it.
+    // Revision 2 is also tagged `pinned`, so retention must skip it. Revision 3
+    // carries the capture's own tag (tagretire I1: no tag is ever stranded).
     await db.inspect.sandboxTemplateTag.create({
       data: { userId: f.owner, templateId: base.templateId, tag: "pinned", revisionId: made[0]! },
+    });
+    await db.inspect.sandboxTemplateTag.create({
+      data: { userId: f.owner, templateId: base.templateId, tag: "nightly", revisionId: made[1]! },
     });
     await db.inspect.$transaction((tx) =>
       applyCaptureRetention(tx, {
@@ -318,7 +322,7 @@ describe("image fetch placement against real PostgreSQL", () => {
     });
     expect(rows.map((r) => [r.revision, r.retiredReason])).toEqual([
       [2, null],
-      [3, "retention"],
+      [3, null],
       [4, "retention"],
       [5, null],
       [6, null],

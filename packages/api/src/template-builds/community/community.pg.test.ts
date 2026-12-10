@@ -229,37 +229,55 @@ async function latestFixture() {
 }
 
 type LatestFixture = Awaited<ReturnType<typeof latestFixture>>;
+type TagMoves = { tag: string; revisionId: string | null }[];
 const retireLatestRevision = (
   f: LatestFixture,
   revisionId: string,
   via: "browser" | "api",
+  tagMoves?: TagMoves,
   idempotencyKey = randomUUID(),
 ) =>
   via === "browser"
-    ? retireTemplateRevision(f.session, { id: revisionId })
+    ? retireTemplateRevision(f.session, { id: revisionId, ...(tagMoves ? { tagMoves } : {}) })
     : retireTemplateRevisionFromApi(f.session, {
         templateId: f.created.template.id,
         revisionId,
         idempotencyKey,
+        ...(tagMoves ? { tagMoves } : {}),
       });
+const moveLatest = (revisionId: string | null): TagMoves => [{ tag: "latest", revisionId }];
 
-describe("community latest retirement and legacy repair (R4)", () => {
+describe("community latest retirement and legacy repair (R4, tagretire)", () => {
   it.each(["browser", "api"] as const)(
-    "%s retirement promotes the remaining prepared revision, is idempotent, and refresh rebuilds the last",
+    "%s retirement refuses an unnamed latest, moves it where named, is idempotent, and refresh rebuilds after a drop",
     async (via) => {
       const f = await latestFixture();
-      await retireLatestRevision(f, f.newest.id, via);
+      // Never silent: the community latest does not move unless named.
+      await expect(retireLatestRevision(f, f.newest.id, via)).rejects.toMatchObject({
+        data: { code: "sandbox.template_revision_tagged" },
+      });
+      expect(await f.latest()).toMatchObject({ revisionId: f.newest.id });
+      expect(
+        await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({ where: { id: f.newest.id } }),
+      ).toMatchObject({ retiredAt: null });
+      await retireLatestRevision(f, f.newest.id, via, moveLatest(f.older.id));
       expect(await f.latest()).toMatchObject({ revisionId: f.older.id });
       expect(await f.resolve()).toMatchObject({ id: f.older.id });
       const first = await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({
         where: { id: f.newest.id },
       });
       expect(first).toMatchObject({ retiredAt: expect.any(Date), retiredReason: "manual" });
-      await retireLatestRevision(f, f.newest.id, via);
+      // A retry of the same request is a no-op (the tag already moved).
+      await retireLatestRevision(f, f.newest.id, via, moveLatest(f.older.id));
       expect(
         await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({ where: { id: first.id } }),
       ).toMatchObject({ retiredAt: first.retiredAt, retiredReason: first.retiredReason });
-      await retireLatestRevision(f, f.older.id, via);
+      // The last prepared revision: latest cannot move to a retired one.
+      await expect(
+        retireLatestRevision(f, f.older.id, via, moveLatest(f.newest.id)),
+      ).rejects.toMatchObject({ data: { code: "sandbox.template_not_found" } });
+      expect(await f.latest()).toMatchObject({ revisionId: f.older.id });
+      await retireLatestRevision(f, f.older.id, via, moveLatest(null));
       expect(await f.latest()).toBeNull();
       await expect(f.resolve()).rejects.toMatchObject({
         data: { code: "sandbox.template_not_found" },
@@ -276,24 +294,22 @@ describe("community latest retirement and legacy repair (R4)", () => {
     },
   );
 
-  it("chooses revision number order and excludes pending, upstream, manual, capture and USER build outputs", async () => {
+  it("a named community destination must be a live prepared revision: pending, upstream, manual, capture and USER build outputs are refused", async () => {
     const f = await latestFixture();
-    await db.inspect.sandboxTemplateRevision.update({
-      where: { id: f.older.id },
-      data: { createdAt: new Date("2040-01-01T00:00:00Z") },
-    });
     const replacement = await f.add(3, { createdAt: new Date("2000-01-01T00:00:00Z") });
-    await f.add(6, { pendingVerifyBuildId: randomUUID() });
-    await f.add(7, {
-      sourceKind: "UPSTREAM",
-      buildId: null,
-      builtWithRoot: false,
-      builtWithWsspRecipe: false,
-      recipeDigest: null,
-      captureTag: null,
-    });
-    await f.add(8, { sourceKind: "MANUAL", buildId: null, builtWithWsspRecipe: false });
-    await f.add(9, { sourceKind: "CAPTURE", buildId: null, builtWithWsspRecipe: false });
+    const refused = [
+      await f.add(6, { pendingVerifyBuildId: randomUUID() }),
+      await f.add(7, {
+        sourceKind: "UPSTREAM",
+        buildId: null,
+        builtWithRoot: false,
+        builtWithWsspRecipe: false,
+        recipeDigest: null,
+        captureTag: null,
+      }),
+      await f.add(8, { sourceKind: "MANUAL", buildId: null, builtWithWsspRecipe: false }),
+      await f.add(9, { sourceKind: "CAPTURE", buildId: null, builtWithWsspRecipe: false }),
+    ];
     const userOutput = await f.add(10, { builtWithWsspRecipe: false });
     await db.inspect.sandboxTemplateBuild.update({
       where: { id: userOutput.buildId! },
@@ -301,12 +317,38 @@ describe("community latest retirement and legacy repair (R4)", () => {
     });
     const orphan = await f.add(11, { builtWithWsspRecipe: false });
     await db.inspect.sandboxTemplateBuild.delete({ where: { id: orphan.buildId! } });
-    await retireLatestRevision(f, f.newest.id, "browser");
+    for (const target of [...refused, userOutput, orphan]) {
+      await expect(
+        retireLatestRevision(f, f.newest.id, "browser", moveLatest(target.id)),
+      ).rejects.toMatchObject({ data: { code: "sandbox.template_not_found" } });
+      expect(await f.latest()).toMatchObject({ revisionId: f.newest.id });
+    }
+    await retireLatestRevision(f, f.newest.id, "browser", moveLatest(replacement.id));
     expect(await f.latest()).toMatchObject({ revisionId: replacement.id });
     expect(await f.resolve()).toMatchObject({ id: replacement.id });
-    await retireLatestRevision(f, replacement.id, "browser");
-    await retireLatestRevision(f, f.older.id, "browser");
-    expect(await f.latest()).toBeNull();
+  });
+
+  it("refresh repairs a legacy latest left on a retired revision by revision number order, skipping ineligible outputs", async () => {
+    const f = await latestFixture();
+    await db.inspect.sandboxTemplateRevision.update({
+      where: { id: f.older.id },
+      data: { createdAt: new Date("2040-01-01T00:00:00Z") },
+    });
+    const replacement = await f.add(3, { createdAt: new Date("2000-01-01T00:00:00Z") });
+    await f.add(6, { pendingVerifyBuildId: randomUUID() });
+    await f.add(8, { sourceKind: "MANUAL", buildId: null, builtWithWsspRecipe: false });
+    // Legacy state from before tagretire: latest on a retired revision.
+    await db.inspect.sandboxTemplateRevision.update({
+      where: { id: f.newest.id },
+      data: { retiredAt: new Date(), retiredReason: "manual" },
+    });
+    await refreshCommunityTemplate(
+      f.session,
+      { templateId: f.created.template.id, idempotencyKey: randomUUID() },
+      new Date(),
+      index(),
+    );
+    expect(await f.latest()).toMatchObject({ revisionId: replacement.id });
   });
 
   it.each(["refresh", "scan", "browser", "api"] as const)(
@@ -333,10 +375,10 @@ describe("community latest retirement and legacy repair (R4)", () => {
     },
   );
 
-  it("selects a verified foreign-host COMMUNITY_PREP replacement without recipe provenance", async () => {
+  it("moves latest to a verified foreign-host COMMUNITY_PREP revision without recipe provenance", async () => {
     const f = await latestFixture();
     const foreign = await f.add(4, { builtWithWsspRecipe: false, builtOnForeignHost: true });
-    await retireLatestRevision(f, f.newest.id, "api");
+    await retireLatestRevision(f, f.newest.id, "api", moveLatest(foreign.id));
     expect(await f.latest()).toMatchObject({ revisionId: foreign.id });
     expect(await f.resolve()).toMatchObject({ id: foreign.id });
   });
@@ -432,7 +474,7 @@ describe("community latest retirement and legacy repair (R4)", () => {
     },
   );
 
-  it("re-retiring a different revision repairs any invalid latest and preserves its original retirement reason", async () => {
+  it("a legacy latest on a retired revision moves only when named, and re-retiring keeps the original reason", async () => {
     const f = await latestFixture();
     const retiredAt = new Date("2026-01-01T00:00:00Z");
     await db.inspect.sandboxTemplateRevision.update({
@@ -441,10 +483,20 @@ describe("community latest retirement and legacy repair (R4)", () => {
     });
     const other = await f.add(4, { retiredAt, retiredReason: "retention" });
     await retireLatestRevision(f, other.id, "api");
-    expect(await f.latest()).toMatchObject({ revisionId: f.older.id });
+    // Retiring an untagged revision never moves a tag it does not hold.
+    expect(await f.latest()).toMatchObject({ revisionId: f.newest.id });
     expect(
       await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({ where: { id: other.id } }),
     ).toMatchObject({ retiredAt, retiredReason: "retention" });
+    // The legacy holder is repaired through the same chokepoint, when named.
+    await expect(retireLatestRevision(f, f.newest.id, "api")).rejects.toMatchObject({
+      data: { code: "sandbox.template_revision_tagged" },
+    });
+    await retireLatestRevision(f, f.newest.id, "api", moveLatest(f.older.id));
+    expect(await f.latest()).toMatchObject({ revisionId: f.older.id });
+    expect(
+      await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({ where: { id: f.newest.id } }),
+    ).toMatchObject({ retiredAt, retiredReason: "auto_prune" });
   });
 
   it("rolls back retirement and tag repair together on write failure, then permits retry", async () => {
@@ -452,7 +504,7 @@ describe("community latest retirement and legacy repair (R4)", () => {
     const gate = db.pauseAt("retire-failure", { before: "sandboxTemplateTag.update" });
     const failure = new Error("injected tag write failure");
     const retiring = db.run("retire-failure", () =>
-      retireLatestRevision(f, f.newest.id, "browser"),
+      retireLatestRevision(f, f.newest.id, "browser", moveLatest(f.older.id)),
     );
     // The browser procedure masks internal causes; the rollback below is the assertion.
     const rejected = expect(retiring).rejects.toThrow();
@@ -466,7 +518,7 @@ describe("community latest retirement and legacy repair (R4)", () => {
     expect(
       await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({ where: { id: f.newest.id } }),
     ).toMatchObject({ retiredAt: null, retiredReason: null });
-    await retireLatestRevision(f, f.newest.id, "browser");
+    await retireLatestRevision(f, f.newest.id, "browser", moveLatest(f.older.id));
     expect(await f.resolve()).toMatchObject({ id: f.older.id });
   });
 
@@ -489,24 +541,36 @@ describe("community latest retirement and legacy repair (R4)", () => {
   });
 
   it.each(["browser", "api"] as const)(
-    "%s private retirement preserves the owner's tag",
+    "%s private retirement never leaves the owner's tag on a retired revision",
     async (via) => {
       const f = await latestFixture();
-      if (via === "browser") await retireTemplateRevision(f.session, { id: f.base.id });
-      else
-        await retireTemplateRevisionFromApi(f.session, {
-          templateId: f.base.templateId,
-          revisionId: f.base.id,
-          idempotencyKey: randomUUID(),
-        });
-      expect(
-        await db.inspect.sandboxTemplateTag.findUnique({
+      const retire = (tagMoves?: { tag: string; revisionId: string | null }[]) =>
+        via === "browser"
+          ? retireTemplateRevision(f.session, { id: f.base.id, ...(tagMoves ? { tagMoves } : {}) })
+          : retireTemplateRevisionFromApi(f.session, {
+              templateId: f.base.templateId,
+              revisionId: f.base.id,
+              idempotencyKey: randomUUID(),
+              ...(tagMoves ? { tagMoves } : {}),
+            });
+      const tag = () =>
+        db.inspect.sandboxTemplateTag.findUnique({
           where: { templateId_tag: { templateId: f.base.templateId, tag: "latest" } },
-        }),
-      ).toMatchObject({ revisionId: f.base.id });
-      await expect(
-        db.prisma.$transaction((tx) => resolveTemplateRevision(tx, f.session, f.base.slug)),
-      ).rejects.toMatchObject({ data: { code: "sandbox.template_not_found" } });
+        });
+      // Unnamed tag: refused, nothing changed, the tag still launches.
+      await expect(retire()).rejects.toMatchObject({
+        data: { code: "sandbox.template_revision_tagged" },
+      });
+      expect(await tag()).toMatchObject({ revisionId: f.base.id });
+      expect(
+        await db.prisma.$transaction((tx) => resolveTemplateRevision(tx, f.session, f.base.slug)),
+      ).toMatchObject({ id: f.base.id });
+      // Named: removed in the same transaction as the retire.
+      await retire([{ tag: "latest", revisionId: null }]);
+      expect(await tag()).toBeNull();
+      expect(
+        await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({ where: { id: f.base.id } }),
+      ).toMatchObject({ retiredAt: expect.any(Date) });
     },
   );
 
@@ -540,7 +604,14 @@ describe("community latest retirement and legacy repair (R4)", () => {
         },
       });
       const actions = {
-        retire: () => retireTemplateRevision(f.session, { id: older.id }),
+        // Either order ends with latest on the verified output: retire
+        // first drops latest then verify publishes; verify first moves it,
+        // and the retire's stale drop is refused without changing anything.
+        retire: () =>
+          retireTemplateRevision(f.session, {
+            id: older.id,
+            tagMoves: [{ tag: "latest", revisionId: null }],
+          }).catch((error: unknown) => error),
         verify: () =>
           finishVerify({ id: buildId, userId: f.id }, { pass: true, revisionId }, new Date()),
       };

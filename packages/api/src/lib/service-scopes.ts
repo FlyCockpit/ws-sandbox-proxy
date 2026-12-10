@@ -160,6 +160,7 @@ export const SERVICE_ACTIONS = [
   "templates.availability",
   "templates.append",
   "templates.associate",
+  "templates.setTag",
   "templates.build",
   "templates.buildsRead",
   "sandboxes.list",
@@ -379,6 +380,10 @@ export const SERVICE_ACTION_REQUIREMENTS: Record<ServiceAction, ActionRequiremen
     requiresHost: true,
     requiresTemplate: true,
   },
+  // Move a tag between existing revisions (`PUT /v1/templates/{id}/tags/{tag}`).
+  // Non-destructive: append already moves `latest` with templates:write, and
+  // a moved tag is moved back the same way; no revision retires.
+  "templates.setTag": { scopes: ["templates:write"], requiresTemplate: true },
   // DESTRUCTIVE_TEMPLATE_ACTIONS: archive authority, never templates:write alone.
   "templates.retire": { scopes: ["templates:write", "setup:write"], requiresTemplate: true },
   "templates.deleteFromAgent": {

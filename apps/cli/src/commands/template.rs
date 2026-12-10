@@ -30,8 +30,10 @@ pub enum TemplateCommand {
     Builds(crate::commands::template_builds::Args),
     /// Archive a template so it can no longer launch new sandboxes.
     Archive(ArchiveArgs),
-    /// Retire a single revision of a template.
+    /// Retire a revision; its tags must move or be removed.
     Retire(RetireArgs),
+    /// Set or remove template tags.
+    Tag(crate::commands::template_tags::Args),
     /// Permanently delete an archived template nothing references (needs templates:retire).
     Delete(DeleteArgs),
 }
@@ -92,6 +94,12 @@ pub struct RetireArgs {
     /// Revision id or revision number (e.g. `2` or `#2`).
     #[arg(value_name = "REVISION")]
     pub revision: String,
+    /// Move a tag to another revision (repeatable).
+    #[arg(long, value_name = "TAG=REV", value_parser = crate::commands::template_tags::parse_move)]
+    pub move_tag: Vec<(String, String)>,
+    /// Remove a tag instead of moving it (repeatable).
+    #[arg(long, value_name = "TAG", value_parser = crate::commands::template_tags::parse_tag)]
+    pub drop_tag: Vec<String>,
     /// Confirm retiring without prompting.
     #[arg(short, long)]
     pub yes: bool,
@@ -121,6 +129,7 @@ pub fn run(args: &Args) -> Result<()> {
         TemplateCommand::Builds(args) => crate::commands::template_builds::run(args),
         TemplateCommand::Archive(args) => archive(args),
         TemplateCommand::Retire(args) => retire(args),
+        TemplateCommand::Tag(args) => crate::commands::template_tags::run(args),
         TemplateCommand::Delete(args) => delete(args),
     }
 }
@@ -234,6 +243,22 @@ fn get(args: &GetArgs) -> Result<()> {
             field(revision, "architecture"),
             field(revision, "retiredAt")
         ))?;
+        let tags = crate::commands::template_tags::tags(revision);
+        let truncated = revision.get("tagsTruncated").and_then(Value::as_bool) == Some(true);
+        if !tags.is_empty() || truncated {
+            output::line(format!(
+                "  tags: {}{}",
+                tags.iter()
+                    .map(|tag| output::remote_text(tag))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if truncated {
+                    " (more tags not shown)"
+                } else {
+                    ""
+                }
+            ))?;
+        }
     }
     if let Some(cursor) = &detail.revisions_next_cursor {
         output::line(format!(
@@ -372,7 +397,7 @@ const TEMPLATES_RETIRE_LABEL: &str = "Also archive, retire and permanently delet
 /// A 403 scope refusal whose `missingScopes` names `scope`. Any other 403
 /// (an inactive credential, an allowlist, a different scope) keeps the
 /// server's error without scope advice.
-fn refused_for_scope(error: &anyhow::Error, scope: &str) -> bool {
+pub(crate) fn refused_for_scope(error: &anyhow::Error, scope: &str) -> bool {
     crate::api::api_error_of(error).is_some_and(|api| {
         api.status == 403
             && (api.code.eq_ignore_ascii_case("forbidden")
@@ -430,7 +455,7 @@ fn archive(args: &ArchiveArgs) -> Result<()> {
     output::line(format!("archivedAt: {}", field(&archived, "archivedAt")))
 }
 
-fn resolve_revision_id(
+pub(crate) fn resolve_revision_id(
     client: &crate::api::Client,
     template_id: &str,
     selector: &str,
@@ -489,6 +514,22 @@ fn resolve_revision_id(
 }
 
 fn retire(args: &RetireArgs) -> Result<()> {
+    output::set_json_errors(args.json);
+    let mut names = std::collections::HashSet::new();
+    for name in args
+        .move_tag
+        .iter()
+        .map(|(name, _)| name)
+        .chain(args.drop_tag.iter())
+    {
+        if !names.insert(name.as_str()) {
+            return Err(anyhow::anyhow!(
+                "tag `{}` was named more than once",
+                output::remote_text(name)
+            ))
+            .context(CodedError::new(ExitCode::Usage));
+        }
+    }
     let pending = confirm::preflight(
         args.yes,
         args.json,
@@ -499,21 +540,70 @@ fn retire(args: &RetireArgs) -> Result<()> {
         ),
     )?;
     let client = client(args.json)?;
+    if !names.is_empty() {
+        crate::commands::template_tags::require_feature(&client)?;
+    }
     let resolved = resolve::template(&client, &args.id, Archived::Fallback)?;
     let template_id = segment(resolve::id_or_value(resolved.as_ref(), &args.id)?)?.to_owned();
     let revision_id = resolve_revision_id(&client, &template_id, &args.revision)?;
-    pending.confirm(&format!(
-        "retire revision {} of template {}?",
+    let mut moves = Vec::new();
+    for (tag, selector) in &args.move_tag {
+        moves.push(json!({"tag": tag, "revisionId": resolve_revision_id(&client, &template_id, selector)?}));
+    }
+    for tag in &args.drop_tag {
+        moves.push(json!({"tag": tag, "revisionId": null}));
+    }
+    let revisions =
+        crate::commands::template_tags::revisions(&client, &template_id).unwrap_or_default();
+    let mut prompt = format!(
+        "retire revision {} of template {}",
         output::remote_text(&revision_id),
         output::remote_text(&template_id)
-    ))?;
+    );
+    if let Some(revision) = revisions
+        .iter()
+        .find(|r| r.get("id").and_then(Value::as_str) == Some(revision_id.as_str()))
+    {
+        if revision.get("tagsTruncated").and_then(Value::as_bool) == Some(true) {
+            prompt.push_str("; revision holds more than 32 tags; remove some with `wssp template tag rm <template> <tag>` first");
+        }
+        for tag in crate::commands::template_tags::tags(revision) {
+            let action = moves
+                .iter()
+                .find(|m| m["tag"].as_str() == Some(tag))
+                .map_or_else(
+                    || "must be moved or removed".to_owned(),
+                    |m| {
+                        m["revisionId"].as_str().map_or_else(
+                            || "is removed".to_owned(),
+                            |id| format!("moves to {}", output::remote_text(id)),
+                        )
+                    },
+                );
+            prompt.push_str(&format!("; tag {} {action}", output::remote_text(tag)));
+        }
+    }
+    pending.confirm(&format!("{prompt}?"))?;
+    let body = if moves.is_empty() {
+        json!({})
+    } else {
+        json!({"tagMoves": moves})
+    };
     let retired: Value = client
         .mutate(
             crate::api::Method::Post,
             &format!("/v1/templates/{template_id}/revisions/{revision_id}/retire"),
-            &json!({}),
+            &body,
         )
-        .map_err(retire_scope_error("archive templates or retire revisions"))?;
+        .map_err(|error| {
+            if crate::api::api_error_of(&error).is_some_and(|api| api.status == 409 && api.code == "sandbox.template_revision_tagged") {
+                crate::commands::template_tags::tagged_error(error, &client, &template_id, &revision_id, &names, &body, resolved.as_ref())
+            } else if !args.move_tag.is_empty() && (refused_for_scope(&error, "templates:write") || refused_for_scope(&error, "templates:retire")) {
+                error.context(format!("moving tags while retiring needs templates:write and templates:retire; log in again with 'wssp login --access write --templates --templates-retire' and tick \"Also create, build and capture templates\" and \"{TEMPLATES_RETIRE_LABEL}\" on the approval page"))
+            } else {
+                retire_scope_error("archive templates or retire revisions")(error)
+            }
+        })?;
     if args.json {
         return output::json(&retired);
     }

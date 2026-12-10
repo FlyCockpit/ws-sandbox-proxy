@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { ORPCError } from "@orpc/server";
 import prisma, { type Prisma } from "@wssp/db";
 import { lockOwnerForAdmission } from "@wssp/db/account-deletion";
+import { TEMPLATE_REVISION_TAGS_MAX } from "@wssp/sandbox-contracts";
 import { z } from "zod";
 import { cursorPage, pageTake, withCursor } from "../../lib/pagination";
 import { isPrismaUniqueViolation } from "../../lib/prisma-errors";
@@ -57,6 +58,7 @@ import {
   type ListTemplatesInput,
   listAvailabilityInput,
   listRevisionsInput,
+  type RetireRevisionInput,
   setTemplateTagInput,
   type TemplateIdInput,
 } from "../template-input";
@@ -70,6 +72,7 @@ import {
 import { revisionVmSize } from "../vm-size-input";
 
 import { retireRevisionLocked, templateSelect } from "./template-retire";
+import { setTagLocked } from "./template-tags";
 
 export const listTemplates = serviceProcedure(
   { action: "templates.list" },
@@ -496,9 +499,43 @@ export const listTemplateRevisions = serviceProcedure(
       take: pageTake(input.limit),
     });
     const page = cursorPage(rows, input.limit, "createdAt");
-    return { ...page, items: await withRevisionImages(owner.ownerId, page.items) };
+    const items = await withRevisionImages(owner.ownerId, page.items);
+    return { ...page, items: await withRevisionTags(owner.ownerId, input.templateId, items) };
   },
 );
+/** The tags that point at each listed revision: one lookup per page, bounded
+ * per revision, so one tag-heavy revision never hides another's tags. One
+ * sentinel row past TEMPLATE_REVISION_TAGS_MAX sets `tagsTruncated`: tag moves
+ * never grow a revision past the bound, but a build cache hit or an older
+ * server can, and such a revision must be trimmed (`tag rm`) before a retire
+ * can name all its tags. */
+async function withRevisionTags<T extends { id: string }>(
+  ownerId: string,
+  templateId: string,
+  rows: T[],
+): Promise<(T & { tags: string[]; tagsTruncated: boolean })[]> {
+  const tags =
+    rows.length === 0
+      ? []
+      : await prisma.$queryRaw<{ tag: string; revisionId: string }[]>`
+          SELECT tag, "revisionId" FROM (
+            SELECT tag, "revisionId",
+              row_number() OVER (PARTITION BY "revisionId" ORDER BY tag) AS n
+            FROM sandbox_template_tag
+            WHERE "userId" = ${ownerId} AND "templateId" = ${templateId}
+              AND "revisionId" = ANY(${rows.map((row) => row.id)}::text[])
+          ) bounded
+          WHERE n <= ${TEMPLATE_REVISION_TAGS_MAX + 1}
+          ORDER BY tag`;
+  return rows.map((row) => {
+    const own = tags.filter((tag) => tag.revisionId === row.id).map((tag) => tag.tag);
+    return {
+      ...row,
+      tags: own.slice(0, TEMPLATE_REVISION_TAGS_MAX),
+      tagsTruncated: own.length > TEMPLATE_REVISION_TAGS_MAX,
+    };
+  });
+}
 /** The image-store state of each revision's image (one bounded lookup per page). */
 async function withRevisionImages<T extends { incusFingerprint: string }>(
   ownerId: string,
@@ -703,39 +740,15 @@ export const setTemplateTag = serviceProcedure(
   { sessionOnly: true },
   async (owner: Principal, input: z.infer<typeof setTemplateTagInput>) => {
     await consumeSandboxWriteBudget(owner.ownerId, "tag");
-    return prisma.$transaction(async (tx) => {
+    await prisma.$transaction(async (tx) => {
       await lockOwnerForAdmission(tx, owner.ownerId);
       await authorizeServiceAction(owner, "templates.list", {}, tx);
-      await lockOwnerPlacement(tx, owner.ownerId);
-      await tx.$queryRaw`SELECT id FROM sandbox_logical_template WHERE id = ${input.templateId} AND "userId" = ${owner.ownerId} FOR UPDATE`;
-      await refuseCommunityWrite(tx, owner.ownerId, input.templateId);
-      const revision = await tx.sandboxTemplateRevision.findFirst({
-        where: {
-          id: input.revisionId,
-          templateId: input.templateId,
-          userId: owner.ownerId,
-          retiredAt: null,
-          Template: { archivedAt: null, deletedAt: null },
-          // No tag ever points at an UPSTREAM pin or a pending revision (I1t).
-          ...launchableRevisionWhere(),
-        },
-        select: { id: true },
-      });
-      if (!revision) throw templateNotFound();
-      await tx.sandboxTemplateTag.upsert({
-        where: { templateId_tag: { templateId: input.templateId, tag: input.tag } },
-        create: {
-          userId: owner.ownerId,
-          templateId: input.templateId,
-          revisionId: input.revisionId,
-          tag: input.tag,
-        },
-        update: { revisionId: input.revisionId },
-      });
-      return { ok: true as const };
+      await setTagLocked(tx, owner, input, async () => {});
     });
+    return { ok: true as const };
   },
 );
+
 export const retireTemplate = serviceProcedure(
   {
     action: "templates.retire",
@@ -1059,13 +1072,15 @@ export const getTemplateRevision = serviceProcedure(
 );
 export const retireTemplateRevision = serviceProcedure(
   { sessionOnly: true },
-  async (owner: Principal, input: TemplateIdInput) => {
+  async (owner: Principal, input: RetireRevisionInput) => {
     await consumeSandboxWriteBudget(owner.ownerId, "tag");
     const result = await prisma.$transaction(async (tx) => {
       await lockOwnerForAdmission(tx, owner.ownerId);
       await authorizeServiceAction(owner, "templates.list", {}, tx);
       await lockOwnerPlacement(tx, owner.ownerId);
-      await retireRevisionLocked(tx, owner, input.id, "manual");
+      await retireRevisionLocked(tx, owner, input.id, "manual", {
+        tagMoves: input.tagMoves ?? [],
+      });
       return { ok: true as const };
     });
     // Release every unreferenced host copy for this retired revision promptly.

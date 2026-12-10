@@ -500,7 +500,10 @@ describe("template delete lifecycle, references, S3 grace bypass and lock races"
     const f = await fixture();
     const t = await seedArchived(f, { archived: false });
     mocks.wakeCount = 0;
-    await retireTemplateRevision(f.principal, { id: t.revision.id });
+    await retireTemplateRevision(f.principal, {
+      id: t.revision.id,
+      tagMoves: [{ tag: "latest", revisionId: null }],
+    });
     expect(mocks.wakeCount).toBe(1);
     await retireTemplate(f.principal, { id: t.templateId });
     expect(mocks.wakeCount).toBe(2);

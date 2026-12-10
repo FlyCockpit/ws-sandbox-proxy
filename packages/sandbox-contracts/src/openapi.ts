@@ -37,6 +37,8 @@ import {
   templateRevisionPageSchema,
   templateRevisionSchema,
   templateSchema,
+  templateTagDeletedSchema,
+  templateTagSchema,
 } from "./dto";
 import { SDK_ERRORS, sdkErrorCodesForStatus, sdkErrorEnvelopeSchema } from "./errors";
 import { keyInfoSchema, keyRevokedSchema } from "./keys";
@@ -110,6 +112,8 @@ const COMPONENTS: ReadonlyArray<readonly [string, z.ZodType]> = [
   ["PoolMemberPage", poolMemberPageSchema],
   ["Template", templateSchema],
   ["TemplateDeleted", templateDeletedSchema],
+  ["TemplateTag", templateTagSchema],
+  ["TemplateTagDeleted", templateTagDeletedSchema],
   ["TemplatePage", templatePageSchema],
   ["TemplateRevision", templateRevisionSchema],
   ["TemplateRevisionPage", templateRevisionPageSchema],

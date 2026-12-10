@@ -166,6 +166,8 @@ export function toTemplateRevisionDto(
       store: "S3" | "PEER";
       sizeBytes: string;
     } | null;
+    tags?: string[];
+    tagsTruncated?: boolean;
   },
 ) {
   return {
@@ -195,6 +197,8 @@ export function toTemplateRevisionDto(
       captureTag: row.captureTag,
     },
     ...(row.image === undefined ? {} : { image: row.image }),
+    ...(row.tags === undefined ? {} : { tags: row.tags }),
+    ...(row.tagsTruncated === undefined ? {} : { tagsTruncated: row.tagsTruncated }),
     retiredReason: retiredReasonOf(row.retiredReason),
     pendingVerify: row.pendingVerifyBuildId !== null,
   };

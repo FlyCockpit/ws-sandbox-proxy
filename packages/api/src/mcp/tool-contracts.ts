@@ -838,6 +838,8 @@ export const MCP_EXCLUDED_ACTIONS = {
   "templates.availability": notCli,
   "templates.append": notCli,
   "templates.associate": notCli,
+  "templates.setTag":
+    "moving a tag changes what every unpinned create launches; a person moves tags with `/v1`, the CLI or the dashboard",
   "templates.build": notCli,
   "templates.buildsRead": "template-build metadata; no MCP build tool is exposed",
   "templates.retireFromApi":

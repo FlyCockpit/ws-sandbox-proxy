@@ -298,7 +298,9 @@ vi.mock("@/utils/orpc", () => {
           infiniteOptions: infinite(
             "listRevisions",
             (input) =>
-              server.revisions?.filter((row) => row.templateId === input.templateId) ??
+              server.revisions
+                ?.filter((row) => row.templateId === input.templateId)
+                .map((row) => ({ tags: [], ...row })) ??
               server.templates
                 .filter((row) => row.id === input.templateId)
                 .map((row) => ({
@@ -306,6 +308,7 @@ vi.mock("@/utils/orpc", () => {
                   id: `${row.id}-revision`,
                   templateId: row.id,
                   revision: 1,
+                  tags: [],
                 })),
             () => null,
           ),
@@ -378,6 +381,7 @@ vi.mock("@/utils/orpc", () => {
           mutationOptions: () => ({
             mutationFn: async (input: Record<string, unknown>) => {
               record("retireRevision", input);
+              if (server.retireError) throw server.retireError;
               const error = server.retireRevisionError;
               server.retireRevisionError = null;
               if (error) throw error;
@@ -1148,6 +1152,310 @@ it("revision edits use a Sheet with paged hosts, safe selection and typed retire
   await user.type(confirm.getByLabelText(enTemplates.retirePrompt), "tpl-a-revision");
   await user.click(action);
   await waitFor(() => expect(calls("retireRevision")[0]?.input).toEqual({ id: "tpl-a-revision" }));
+});
+
+it.each([false, true])(
+  "retiring tagged revisions sends the selected destination (remove: %s)",
+  async (remove) => {
+    server.templates = [templateRow()];
+    server.revisions = [
+      { ...templateRow(), id: "old", templateId: "tpl-a", revision: 1, tags: ["latest"] },
+      { ...templateRow(), id: "new", templateId: "tpl-a", revision: 3 },
+      { ...templateRow(), id: "middle", templateId: "tpl-a", revision: 2 },
+      {
+        ...templateRow(),
+        id: "retired",
+        templateId: "tpl-a",
+        revision: 4,
+        retiredAt: new Date(),
+        tags: ["legacy"],
+      },
+    ];
+    const user = userEvent.setup();
+    await mount();
+    const card = await expand("tpl-a");
+    const old = await waitFor(() => {
+      const node = card.querySelector('[data-revision="old"]');
+      expect(node).toBeTruthy();
+      return node as HTMLElement;
+    });
+    expect(old.querySelector("[data-revision-tags]")?.textContent).toContain("latest");
+    expect(card.querySelector('[data-revision="retired"] [data-dangling-tag]')?.textContent).toBe(
+      enTemplates.danglingTags,
+    );
+    await user.click(within(old).getByRole("button", { name: enTemplates.manageRevision }));
+    const sheet = within(dialog());
+    const select = sheet.getByLabelText("Move tag latest to");
+    expect(select.textContent).toContain("ubuntu v3");
+    if (remove) await selectOption(user, select, "Remove tag latest");
+    await user.click(sheet.getByRole("button", { name: enTemplates.retireRevision }));
+    const confirm = within(await screen.findByRole("alertdialog"));
+    expect(
+      confirm.getByText(
+        remove ? /Tag latest will be removed/ : /Tag latest will move to ubuntu v3/,
+      ),
+    ).toBeTruthy();
+    await user.type(confirm.getByLabelText(enTemplates.retirePrompt), "old");
+    await user.click(confirm.getByRole("button", { name: enTemplates.retireRevision }));
+    await waitFor(() =>
+      expect(calls("retireRevision")[0]?.input).toEqual({
+        id: "old",
+        tagMoves: [{ tag: "latest", revisionId: remove ? null : "new" }],
+      }),
+    );
+  },
+);
+
+it.each(
+  ["latest", "constructor", "toString", "__proto__"].flatMap((tag) =>
+    [0, 2].map((count) => [tag, count] as const),
+  ),
+)("reviews and submits tag %s with %i candidates", async (tag, count) => {
+  server.templates = [templateRow()];
+  server.revisions = [
+    { ...templateRow(), id: "old", templateId: "tpl-a", revision: 1, tags: [tag] },
+    ...Array.from({ length: count }, (_, index) => ({
+      ...templateRow(),
+      id: `new${index}`,
+      templateId: "tpl-a",
+      revision: index + 2,
+    })),
+  ];
+  const user = userEvent.setup();
+  await mount();
+  const card = await expand("tpl-a");
+  const old = await waitFor(() => {
+    const node = card.querySelector('[data-revision="old"]');
+    expect(node).toBeTruthy();
+    return node as HTMLElement;
+  });
+  await user.click(within(old).getByRole("button", { name: enTemplates.manageRevision }));
+  await user.click(within(dialog()).getByRole("button", { name: enTemplates.retireRevision }));
+  const confirm = within(await screen.findByRole("alertdialog"));
+  expect(
+    confirm.getByText(
+      count ? `Tag ${tag} will move to ubuntu v3.` : `Tag ${tag} will be removed.`,
+      { exact: false },
+    ),
+  ).toBeTruthy();
+  await user.type(confirm.getByLabelText(enTemplates.retirePrompt), "old");
+  await user.click(confirm.getByRole("button", { name: enTemplates.retireRevision }));
+  await waitFor(() =>
+    expect(calls("retireRevision")[0]?.input).toEqual({
+      id: "old",
+      tagMoves: [{ tag, revisionId: count ? "new1" : null }],
+    }),
+  );
+});
+
+it("shows overflow and disables retirement until tags are removed", async () => {
+  server.templates = [templateRow()];
+  server.revisions = [
+    {
+      ...templateRow(),
+      id: "old",
+      templateId: "tpl-a",
+      revision: 1,
+      tags: ["latest"],
+      tagsTruncated: true,
+    },
+  ];
+  const user = userEvent.setup();
+  await mount();
+  const card = await expand("tpl-a");
+  expect(await within(card).findByText(enTemplates.moreTags)).toBeTruthy();
+  await user.click(within(card).getByRole("button", { name: enTemplates.manageRevision }));
+  const sheet = within(dialog());
+  expect(sheet.getByText(enTemplates.tagsOverflow)).toBeTruthy();
+  expect(sheet.queryByLabelText("Move tag latest to")).toBeNull();
+  expect(
+    sheet.getByRole("button", { name: enTemplates.retireRevision }).hasAttribute("disabled"),
+  ).toBe(true);
+});
+
+it("defaults tags only into remaining destination capacity", async () => {
+  server.templates = [templateRow()];
+  server.revisions = [
+    { ...templateRow(), id: "old", templateId: "tpl-a", revision: 1, tags: ["first", "second"] },
+    {
+      ...templateRow(),
+      id: "full",
+      templateId: "tpl-a",
+      revision: 3,
+      tags: Array.from({ length: 32 }, (_, i) => `full${i}`),
+    },
+    {
+      ...templateRow(),
+      id: "space",
+      templateId: "tpl-a",
+      revision: 2,
+      tags: Array.from({ length: 31 }, (_, i) => `tag${i}`),
+    },
+  ];
+  const user = userEvent.setup();
+  await mount();
+  const card = await expand("tpl-a");
+  const old = await waitFor(() => {
+    const node = card.querySelector('[data-revision="old"]');
+    expect(node).toBeTruthy();
+    return node as HTMLElement;
+  });
+  await user.click(within(old).getByRole("button", { name: enTemplates.manageRevision }));
+  const sheet = within(dialog());
+  expect(sheet.getByLabelText("Move tag first to").textContent).toContain("ubuntu v2");
+  expect(sheet.getByLabelText("Move tag second to").textContent).toContain("Remove tag second");
+  await user.click(sheet.getByRole("button", { name: enTemplates.retireRevision }));
+  const confirm = within(await screen.findByRole("alertdialog"));
+  await user.type(confirm.getByLabelText(enTemplates.retirePrompt), "old");
+  await user.click(confirm.getByRole("button", { name: enTemplates.retireRevision }));
+  await waitFor(() =>
+    expect(calls("retireRevision")[0]?.input).toEqual({
+      id: "old",
+      tagMoves: [
+        { tag: "first", revisionId: "space" },
+        { tag: "second", revisionId: null },
+      ],
+    }),
+  );
+});
+
+it.each([false, true])(
+  "invalidates confirmation when a selected destination disappears (no alternatives: %s)",
+  async (none) => {
+    server.templates = [templateRow()];
+    server.revisions = [
+      { ...templateRow(), id: "old", templateId: "tpl-a", revision: 1, tags: ["latest"] },
+      { ...templateRow(), id: "a", templateId: "tpl-a", revision: 2 },
+      { ...templateRow(), id: "b", templateId: "tpl-a", revision: 3 },
+    ];
+    const user = userEvent.setup();
+    await mount();
+    const card = await expand("tpl-a");
+    const old = await waitFor(() => {
+      const node = card.querySelector('[data-revision="old"]');
+      expect(node).toBeTruthy();
+      return node as HTMLElement;
+    });
+    await user.click(within(old).getByRole("button", { name: enTemplates.manageRevision }));
+    await selectOption(user, within(dialog()).getByLabelText("Move tag latest to"), "ubuntu v2");
+    await user.click(within(dialog()).getByRole("button", { name: enTemplates.retireRevision }));
+    await user.type(
+      within(await screen.findByRole("alertdialog")).getByLabelText(enTemplates.retirePrompt),
+      "old",
+    );
+    server.revisions[1]!.retiredAt = new Date();
+    if (none) server.revisions[2]!.retiredAt = new Date();
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["listRevisions"] });
+    });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(screen.getByText(enTemplates.reviewTagMovesAgain)).toBeTruthy();
+    expect(within(dialog()).getByLabelText("Move tag latest to").textContent).toContain(
+      "ubuntu v2 (no longer available)",
+    );
+    expect(calls("retireRevision")).toHaveLength(0);
+    await selectOption(
+      user,
+      within(dialog()).getByLabelText("Move tag latest to"),
+      none ? "Remove tag latest" : "ubuntu v3",
+    );
+    await user.click(within(dialog()).getByRole("button", { name: enTemplates.retireRevision }));
+    const confirm = within(await screen.findByRole("alertdialog"));
+    await user.type(confirm.getByLabelText(enTemplates.retirePrompt), "old");
+    await user.click(confirm.getByRole("button", { name: enTemplates.retireRevision }));
+    await waitFor(() =>
+      expect(calls("retireRevision")[0]?.input).toEqual({
+        id: "old",
+        tagMoves: [{ tag: "latest", revisionId: none ? null : "b" }],
+      }),
+    );
+  },
+);
+
+it("closes retirement confirmation when another tag appears", async () => {
+  server.templates = [templateRow()];
+  server.revisions = [
+    { ...templateRow(), id: "old", templateId: "tpl-a", revision: 1, tags: ["latest"] },
+  ];
+  const user = userEvent.setup();
+  await mount();
+  await expand("tpl-a");
+  await user.click(await screen.findByRole("button", { name: enTemplates.manageRevision }));
+  await user.click(within(dialog()).getByRole("button", { name: enTemplates.retireRevision }));
+  await screen.findByRole("alertdialog");
+  server.revisions[0]!.tags = ["latest", "new"];
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ["listRevisions"] });
+  });
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  expect(screen.getByText(enTemplates.reviewTagMovesAgain)).toBeTruthy();
+  expect(calls("retireRevision")).toHaveLength(0);
+});
+
+it.each(["archived", "community"])(
+  "offers only eligible destinations for %s templates",
+  async (kind) => {
+    server.templates = [
+      templateRow(
+        kind === "archived" ? { archivedAt: new Date() } : { communitySource: { id: "community" } },
+      ),
+    ];
+    server.revisions = [
+      { ...templateRow(), id: "old", templateId: "tpl-a", revision: 1, tags: ["latest"] },
+      { ...templateRow(), id: "build", templateId: "tpl-a", revision: 2, sourceKind: "BUILD" },
+      { ...templateRow(), id: "capture", templateId: "tpl-a", revision: 3, sourceKind: "CAPTURE" },
+    ];
+    const user = userEvent.setup();
+    await mount();
+    if (kind === "archived")
+      await user.click(screen.getByRole("button", { name: enTemplates.filter.retired }));
+    const card = await expand("tpl-a");
+    const old = await waitFor(() => {
+      const node = card.querySelector('[data-revision="old"]');
+      expect(node).toBeTruthy();
+      return node as HTMLElement;
+    });
+    await user.click(within(old).getByRole("button", { name: enTemplates.manageRevision }));
+    const select = within(dialog()).getByLabelText("Move tag latest to");
+    const options = (await selectChoices(user, select)).map((option) => option.textContent ?? "");
+    expect(options.join(" ")).not.toContain("ubuntu v3");
+    expect(options.join(" ")).toContain("Remove tag latest");
+    expect(options.join(" ").includes("ubuntu v2")).toBe(kind === "community");
+  },
+);
+
+it("refreshes revisions after any retire error", async () => {
+  server.templates = [templateRow()];
+  server.revisions = [{ ...templateRow(), id: "old", templateId: "tpl-a", revision: 1, tags: [] }];
+  server.retireError = { code: "CONFLICT" };
+  const user = userEvent.setup();
+  await mount();
+  await expand("tpl-a");
+  await user.click(await screen.findByRole("button", { name: enTemplates.manageRevision }));
+  await user.click(within(dialog()).getByRole("button", { name: enTemplates.retireRevision }));
+  const confirm = within(await screen.findByRole("alertdialog"));
+  await user.type(confirm.getByLabelText(enTemplates.retirePrompt), "old");
+  await user.click(confirm.getByRole("button", { name: enTemplates.retireRevision }));
+  await waitFor(() => expect(calls("listRevisions").length).toBeGreaterThan(1));
+  expect(confirm.getByRole("alert")).toBeTruthy();
+});
+
+it("refreshes revision tags after a tagged conflict", async () => {
+  server.templates = [templateRow()];
+  server.revisions = [{ ...templateRow(), id: "old", templateId: "tpl-a", revision: 1, tags: [] }];
+  server.retireError = { code: "CONFLICT", data: { code: "sandbox.template_revision_tagged" } };
+  const user = userEvent.setup();
+  await mount();
+  await expand("tpl-a");
+  await user.click(await screen.findByRole("button", { name: enTemplates.manageRevision }));
+  await user.click(within(dialog()).getByRole("button", { name: enTemplates.retireRevision }));
+  const confirm = within(await screen.findByRole("alertdialog"));
+  await user.type(confirm.getByLabelText(enTemplates.retirePrompt), "old");
+  server.revisions[0]!.tags = ["latest"];
+  await user.click(confirm.getByRole("button", { name: enTemplates.retireRevision }));
+  expect(await screen.findByText(enTemplates.problem.revisionTagged)).toBeTruthy();
+  expect(await screen.findByLabelText("Move tag latest to")).toBeTruthy();
+  expect(calls("listRevisions").length).toBeGreaterThan(1);
 });
 
 it("links a version's defaults to a new version on the register page", async () => {

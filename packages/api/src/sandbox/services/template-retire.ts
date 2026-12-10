@@ -9,8 +9,8 @@ import {
   lockServiceWritePolicy,
   serviceAdmissionError,
   serviceProcedure,
+  serviceResourceFilter,
 } from "../../lib/sdk-key-access";
-import { reconcileCommunityLatestLocked } from "../../template-builds/community/latest";
 import { consumeSandboxWriteBudget } from "../budgets";
 import type { Principal } from "../contracts";
 import {
@@ -27,6 +27,7 @@ import { requireReplayPrincipal } from "../operation-transaction";
 import { isApiRetireActor, recordedKeyIdOf } from "../principal-kinds";
 import { assertBeforeResultQuota } from "../result-locks";
 import { revisionPublicSelect, visibleLogicalTemplate } from "../template-resolution";
+import { settleTagsForRetireLocked, type TemplateTagMove } from "./template-tags";
 
 export const templateSelect = {
   id: true,
@@ -49,14 +50,21 @@ const RETIRE_TRANSPORT: DigestTransport = {
 };
 
 /** Caller holds owner admission → owner placement; both manual entry points
- * retire and settle community tags atomically, under template → revision → tags.
+ * (session and `/v1`) retire here and settle every tag on the revision in the
+ * same transaction, under template → revision → tags (tagretire I1/I2).
  */
 export async function retireRevisionLocked(
   tx: Prisma.TransactionClient,
   owner: Principal,
   revisionId: string,
   reason: "manual",
-  options: { templateId?: string; beforeWrite?: () => Promise<void> } = {},
+  options: {
+    templateId?: string;
+    tagMoves?: readonly TemplateTagMove[];
+    beforeWrite?: () => Promise<void>;
+    authorizeTagMove?: (destination: string) => Promise<void>;
+    visibleRevisions?: Prisma.SandboxTemplateRevisionWhereInput;
+  } = {},
 ) {
   const revision = await tx.sandboxTemplateRevision.findFirst({
     where: {
@@ -81,6 +89,14 @@ export async function retireRevisionLocked(
   });
   if (!existing) throw templateNotFound();
   await options.beforeWrite?.();
+  await settleTagsForRetireLocked(tx, {
+    ownerId: owner.ownerId,
+    templateId: revision.templateId,
+    revisionId,
+    moves: options.tagMoves ?? [],
+    ...(options.authorizeTagMove ? { authorizeMove: options.authorizeTagMove } : {}),
+    ...(options.visibleRevisions ? { visibleRevisions: options.visibleRevisions } : {}),
+  });
   const updated = await tx.sandboxTemplateRevision.update({
     where: { id: revisionId, userId: owner.ownerId },
     data: {
@@ -88,10 +104,6 @@ export async function retireRevisionLocked(
       retiredReason: existing.retiredReason ?? reason,
     },
     select: revisionPublicSelect,
-  });
-  await reconcileCommunityLatestLocked(tx, {
-    ownerId: owner.ownerId,
-    templateId: revision.templateId,
   });
   return updated;
 }
@@ -105,6 +117,7 @@ type RetireRevisionApiInput = {
   templateId: string;
   revisionId: string;
   idempotencyKey: string;
+  tagMoves?: TemplateTagMove[];
 };
 
 function retireBodyHash(
@@ -113,8 +126,18 @@ function retireBodyHash(
   input: RetireTemplateApiInput | RetireRevisionApiInput,
   transport: DigestTransport = RETIRE_TRANSPORT,
 ) {
+  // An empty or absent tagMoves hashes like a request from before tagMoves
+  // existed, so a pre-upgrade receipt still replays.
+  // Moves are a set keyed by tag: their order never changes the hash.
+  let hashed: object = input;
+  if ("tagMoves" in input) {
+    const { tagMoves, ...rest } = input;
+    hashed = tagMoves?.length
+      ? { ...rest, tagMoves: [...tagMoves].sort((a, b) => (a.tag < b.tag ? -1 : 1)) }
+      : rest;
+  }
   return hashRequestBody(
-    { action, input },
+    { action, input: hashed },
     {
       domain: transport.domain,
       ownerId: owner.ownerId,
@@ -132,7 +155,7 @@ function retireBodyHash(
  * Lock order: policy(shared) → owner → idempotency key advisory lock (0) →
  * credential key (FOR SHARE, revalidated) → placement(31) → logical template
  * (FOR UPDATE) → revision (FOR UPDATE, when retiring one revision) → tag rows
- * (ORDER BY id FOR UPDATE, for community latest reconciliation).
+ * (ORDER BY id FOR UPDATE, to settle the revision's tags).
  * The action receipt commits in the exact same transaction as the state change.
  */
 async function withRetireReceipt<T>(
@@ -352,10 +375,26 @@ export const retireTemplateRevisionFromApi = serviceProcedure(
         await lockOwnerPlacement(tx, owner.ownerId);
         const updated = await retireRevisionLocked(tx, owner, input.revisionId, "manual", {
           templateId: input.templateId,
+          tagMoves: input.tagMoves ?? [],
           beforeWrite: async () => {
             await authorizeServiceAction(owner, "templates.retireRevision", target, tx);
             const stillValid = await credentialValidityCheck(owner, tx);
             stillValid();
+          },
+          // Moving a tag is tag-write authority (templates:write), never
+          // implied by templates:retire; a restricted key must hold both the
+          // revision the tag leaves and its destination (tagretire I6).
+          // Removing a tag needs only the retire authority checked above. A
+          // tag on a revision the key cannot see reads as absent.
+          visibleRevisions: serviceResourceFilter(owner, "revision"),
+          authorizeTagMove: async (destination) => {
+            for (const templateRevisionId of [input.revisionId, destination])
+              await authorizeServiceAction(
+                owner,
+                "templates.setTag",
+                { logicalTemplateId: input.templateId, templateRevisionId },
+                tx,
+              );
           },
         });
         return {

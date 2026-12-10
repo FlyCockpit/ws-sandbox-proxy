@@ -43,6 +43,7 @@ it("logical templates have no host invariant; revisions and tags enforce the com
   await db.inspect.sandboxTemplateTag.create({
     data: { userId: a, templateId: logical.id, revisionId: revision.id, tag: "latest" },
   });
+  await db.inspect.sandboxTemplateTag.deleteMany({ where: { revisionId: revision.id } });
   await db.inspect.sandboxTemplateRevision.update({
     where: { id: revision.id },
     data: { retiredAt: new Date() },

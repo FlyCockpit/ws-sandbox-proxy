@@ -577,6 +577,7 @@ function TemplateRevisionList({ template, lang }: { template: TemplateItem; lang
     meta: { skipGlobalErrorToast: true },
   });
   useTwoFactorRedirectOnError(lang, [revisions.error]);
+  const loaded = revisions.data?.pages.flatMap((page) => page.items) ?? [];
   return (
     <div className="flex min-w-0 flex-col gap-2">
       <p className="text-sm font-medium">{t("revisions")}</p>
@@ -588,81 +589,111 @@ function TemplateRevisionList({ template, lang }: { template: TemplateItem; lang
           {t("card.noVersionsHint")}
         </p>
       ) : null}
-      {revisions.data?.pages
-        .flatMap((page) => page.items)
-        .map((revision) => (
-          <div
-            key={revision.id}
-            data-revision={revision.id}
-            className="flex min-w-0 flex-col gap-2.5 rounded-lg border p-3"
-          >
-            <div className="flex min-w-0 flex-col gap-1">
-              <p data-revision-label="" className="text-sm font-medium">
-                <BidiText>
-                  {revisionLabel({ slug: template.slug, revision: revision.revision })}
-                </BidiText>
-                <span className="text-xs font-normal text-muted-foreground">
-                  {" · "}
-                  <BidiText>{revision.architecture}</BidiText>
-                </span>
-              </p>
-              <p data-revision-size="" className="text-xs tabular-nums">
-                {t("revisionSize", {
-                  cpuCount: revision.cpuCount,
-                  memoryGiB: formatMemoryGiB(revision.memoryMiB, i18n.language),
-                  defaultDiskGiB: revision.defaultDiskGiB,
-                })}
-              </p>
-              <p data-revision-min-disk="" className="text-xs tabular-nums text-muted-foreground">
-                {t("revisionMinDisk", { minDiskGiB: revision.minDiskGiB })}
-              </p>
-            </div>
-            <RevisionImageBadges revision={revision} lang={lang} />
-            <RevisionAvailability
-              templateId={templateId}
-              revisionId={revision.id}
-              upstream={revision.sourceKind === "UPSTREAM"}
-              lang={lang}
-            />
-            <div className="flex min-w-0 flex-wrap gap-x-6 gap-y-2 border-t pt-2.5">
-              <div className="flex min-w-0 flex-col gap-0.5">
-                <span className="text-xs text-muted-foreground">{t("revisionId")}</span>
-                <CopyableId value={revision.id} label={t("revisionId")} />
+      {loaded.map((revision) => (
+        <div
+          key={revision.id}
+          data-revision={revision.id}
+          className="flex min-w-0 flex-col gap-2.5 rounded-lg border p-3"
+        >
+          <div className="flex min-w-0 flex-col gap-1">
+            <p data-revision-label="" className="text-sm font-medium">
+              <BidiText>
+                {revisionLabel({ slug: template.slug, revision: revision.revision })}
+              </BidiText>
+              <span className="text-xs font-normal text-muted-foreground">
+                {" · "}
+                <BidiText>{revision.architecture}</BidiText>
+              </span>
+            </p>
+            <p data-revision-size="" className="text-xs tabular-nums">
+              {t("revisionSize", {
+                cpuCount: revision.cpuCount,
+                memoryGiB: formatMemoryGiB(revision.memoryMiB, i18n.language),
+                defaultDiskGiB: revision.defaultDiskGiB,
+              })}
+            </p>
+            <p data-revision-min-disk="" className="text-xs tabular-nums text-muted-foreground">
+              {t("revisionMinDisk", { minDiskGiB: revision.minDiskGiB })}
+            </p>
+            {revision.tags.length > 0 ? (
+              <div data-revision-tags="" className="flex flex-wrap gap-1">
+                {revision.tags.map((tag) => (
+                  <span key={tag} className="rounded border px-2 text-xs">
+                    <BidiText>{tag}</BidiText>
+                  </span>
+                ))}
+                {revision.tagsTruncated ? <p className="text-xs">{t("moreTags")}</p> : null}
+                {revision.retiredAt !== null ? (
+                  <p data-dangling-tag="" className="text-xs text-destructive">
+                    {t("danglingTags")}
+                  </p>
+                ) : null}
               </div>
-              <div data-fingerprint="" className="flex min-w-0 flex-col gap-0.5">
-                <span className="text-xs text-muted-foreground">{t("fingerprint")}</span>
-                <CopyableId value={revision.incusFingerprint} label={t("fingerprint")} />
-              </div>
+            ) : null}
+          </div>
+          <RevisionImageBadges revision={revision} lang={lang} />
+          <RevisionAvailability
+            templateId={templateId}
+            revisionId={revision.id}
+            upstream={revision.sourceKind === "UPSTREAM"}
+            lang={lang}
+          />
+          <div className="flex min-w-0 flex-wrap gap-x-6 gap-y-2 border-t pt-2.5">
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <span className="text-xs text-muted-foreground">{t("revisionId")}</span>
+              <CopyableId value={revision.id} label={t("revisionId")} />
             </div>
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              {template.archivedAt === null ? (
-                <PublishRevisionButton revision={revision} lang={lang} />
-              ) : null}
-              {template.archivedAt === null && !template.communitySource ? (
-                <Link
-                  to="/$lang/dashboard/templates/new/register"
-                  params={{ lang }}
-                  search={{ template: template.id, from: revision.id }}
-                  className={buttonVariants({ variant: "secondary", size: "touch" })}
-                >
-                  {t("appendWithSize")}
-                </Link>
-              ) : null}
-              {revision.retiredAt === null ? (
-                <RevisionActions
-                  templateId={templateId}
-                  revisionId={revision.id}
-                  title={revisionLabel({ slug: template.slug, revision: revision.revision })}
-                  lang={lang}
-                  launchable={isLaunchableRevision(revision)}
-                  taggable={!template.communitySource}
-                />
-              ) : (
-                <p className="text-xs text-muted-foreground">{t("usability.archived")}</p>
-              )}
+            <div data-fingerprint="" className="flex min-w-0 flex-col gap-0.5">
+              <span className="text-xs text-muted-foreground">{t("fingerprint")}</span>
+              <CopyableId value={revision.incusFingerprint} label={t("fingerprint")} />
             </div>
           </div>
-        ))}
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {template.archivedAt === null ? (
+              <PublishRevisionButton revision={revision} lang={lang} />
+            ) : null}
+            {template.archivedAt === null && !template.communitySource ? (
+              <Link
+                to="/$lang/dashboard/templates/new/register"
+                params={{ lang }}
+                search={{ template: template.id, from: revision.id }}
+                className={buttonVariants({ variant: "secondary", size: "touch" })}
+              >
+                {t("appendWithSize")}
+              </Link>
+            ) : null}
+            {revision.retiredAt === null ? (
+              <RevisionActions
+                templateId={templateId}
+                revisionId={revision.id}
+                title={revisionLabel({ slug: template.slug, revision: revision.revision })}
+                lang={lang}
+                launchable={isLaunchableRevision(revision)}
+                taggable={!template.communitySource}
+                tags={revision.tags}
+                tagsTruncated={revision.tagsTruncated}
+                candidates={loaded
+                  .filter(
+                    (item) =>
+                      template.archivedAt === null &&
+                      (!template.communitySource || item.sourceKind === "BUILD") &&
+                      item.id !== revision.id &&
+                      item.retiredAt === null &&
+                      isLaunchableRevision(item),
+                  )
+                  .sort((a, b) => b.revision - a.revision)
+                  .map((item) => ({
+                    id: item.id,
+                    label: revisionLabel({ slug: template.slug, revision: item.revision }),
+                    tagCount: item.tagsTruncated ? 32 : item.tags.length,
+                  }))}
+              />
+            ) : (
+              <p className="text-xs text-muted-foreground">{t("usability.archived")}</p>
+            )}
+          </div>
+        </div>
+      ))}
       {revisions.isPending ? <SkeletonList count={1} className="rounded-xl border" /> : null}
       <LoadMore
         hasNextPage={revisions.hasNextPage}
@@ -750,6 +781,9 @@ function RevisionActions({
   lang,
   launchable,
   taggable,
+  tags,
+  tagsTruncated,
+  candidates,
 }: {
   templateId: string;
   revisionId: string;
@@ -760,12 +794,48 @@ function RevisionActions({
   launchable: boolean;
   /** Community templates refuse tag moves (`template.community_managed`). */
   taggable: boolean;
+  tags: string[];
+  tagsTruncated: boolean;
+  candidates: { id: string; label: string; tagCount: number }[];
 }) {
   const { t } = useTranslation(["templates", "hosts", "common"]);
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
-  const [retiring, setRetiring] = useState(false);
+  const [snapshot, setSnapshot] = useState<{
+    moves: { tag: string; revisionId: string | null; label: string; available: boolean }[];
+  } | null>(null);
+  const [reviewAgain, setReviewAgain] = useState(false);
   const [problem, setProblem] = useState<TemplateProblem | null>(null);
+  const [selections, setSelections] = useState<Map<string, { id: string; label: string }>>(
+    () => new Map(),
+  );
+  const counts = new Map(candidates.map((candidate) => [candidate.id, candidate.tagCount]));
+  for (const tag of tags) {
+    const selected = selections.get(tag);
+    if (selected && counts.has(selected.id)) counts.set(selected.id, counts.get(selected.id)! + 1);
+  }
+  const moves = tags.map((tag) => {
+    const explicit = selections.get(tag);
+    const selected = explicit ??
+      candidates.find((item) => (counts.get(item.id) ?? 32) < 32) ?? {
+        id: "__remove__",
+        label: "",
+      };
+    if (!explicit && counts.has(selected.id)) counts.set(selected.id, counts.get(selected.id)! + 1);
+    const candidate = candidates.find((item) => item.id === selected.id);
+    return {
+      tag,
+      revisionId: selected.id === "__remove__" ? null : selected.id,
+      label: candidate?.label ?? selected.label,
+      available: selected.id === "__remove__" || !!candidate,
+    };
+  });
+  // A render with changed tags, default destinations, or destination eligibility invalidates
+  // the confirmation before its action can be invoked.
+  if (snapshot && (tagsTruncated || JSON.stringify(snapshot.moves) !== JSON.stringify(moves))) {
+    setSnapshot(null);
+    setReviewAgain(true);
+  }
   const [retireProblem, setRetireProblem] = useState<TemplateProblem | null>(null);
   const hostId = useId();
   const [poolTarget, setPoolTarget] = useState({ poolId: "", memberId: "" });
@@ -777,7 +847,7 @@ function RevisionActions({
       queryKey: orpc.sandboxTemplates.listRevisionChoices.key(),
     });
     setOpen(false);
-    setRetiring(false);
+    setSnapshot(null);
     setRetireProblem(null);
   };
   const tag = useMutation({
@@ -812,7 +882,8 @@ function RevisionActions({
       refresh();
     },
     onError: (error) => {
-      if (redirect(error)) setRetiring(false);
+      void queryClient.invalidateQueries({ queryKey: orpc.sandboxTemplates.listRevisions.key() });
+      if (redirect(error)) setSnapshot(null);
       else setRetireProblem(templateProblem(error));
     },
     meta: { skipGlobalErrorToast: true },
@@ -976,18 +1047,60 @@ function RevisionActions({
                 {t("templates:manageRevisionSections.retire")}
               </h3>
               <p className="text-xs text-muted-foreground">{t("templates:retireRevisionHint")}</p>
+              {tagsTruncated ? (
+                <p role="alert" className="text-sm">
+                  {t("templates:tagsOverflow")}
+                </p>
+              ) : tags.length > 0 ? (
+                <div className="flex flex-col gap-2">
+                  <p className="text-sm font-medium">{t("templates:tagsOnRevision")}</p>
+                  <p className="text-sm">{t("templates:retireTagsHint")}</p>
+                  {moves.map((move) => (
+                    <RevisionTagSelect
+                      key={move.tag}
+                      tag={move.tag}
+                      value={move.revisionId ?? "__remove__"}
+                      label={move.label}
+                      candidates={candidates}
+                      disabled={busy}
+                      onChange={(value) =>
+                        setSelections((current) => {
+                          const next = new Map(current);
+                          next.set(move.tag, {
+                            id: value,
+                            label:
+                              candidates.find((candidate) => candidate.id === value)?.label ?? "",
+                          });
+                          return next;
+                        })
+                      }
+                    />
+                  ))}
+                </div>
+              ) : null}
               <Button
                 type="button"
                 size="touch"
                 variant="destructive"
-                disabled={busy}
+                disabled={busy || tagsTruncated}
                 onClick={() => {
                   setRetireProblem(null);
-                  setRetiring(true);
+                  setReviewAgain(false);
+                  setSnapshot({ moves });
                 }}
               >
                 {t("templates:retireRevision")}
               </Button>
+              {reviewAgain ? (
+                <p role="alert" className="text-sm text-destructive">
+                  {t("templates:reviewTagMovesAgain")}
+                </p>
+              ) : null}
+              {retireProblem ? (
+                <p role="alert" className="text-sm text-destructive">
+                  {t(`templates:problem.${retireProblem}`)}
+                </p>
+              ) : null}
             </section>
           </SheetBody>
           <SheetFooter>
@@ -1004,22 +1117,81 @@ function RevisionActions({
         </SheetContent>
       </Sheet>
       <ConfirmDeleteDialog
-        open={retiring}
+        open={snapshot !== null}
         onOpenChange={(next) => {
-          setRetiring(next);
+          if (!next) setSnapshot(null);
           setRetireProblem(null);
         }}
         error={retireProblem ? t(`templates:problem.${retireProblem}`) : null}
         title={t("templates:retireRevision")}
-        description={t("templates:retireRevisionHint")}
+        description={
+          <>
+            {t("templates:retireRevisionHint")}
+            {snapshot?.moves.map(
+              (move) =>
+                ` ${move.revisionId === null ? t("templates:tagOutcomeRemoved", { tag: move.tag }) : t("templates:tagOutcomeMoved", { tag: move.tag, revision: move.label })}`,
+            )}
+          </>
+        }
         confirmToken={revisionId}
         typePrompt={t("templates:retirePrompt")}
         copyAriaLabel={t("templates:copyRevision")}
         isPending={retire.isPending}
         confirmLabel={t("templates:retireRevision")}
         pendingLabel={t("templates:retiringRevision")}
-        onConfirm={() => retire.mutate({ id: revisionId })}
+        onConfirm={() =>
+          snapshot &&
+          retire.mutate({
+            id: revisionId,
+            ...(snapshot.moves.length
+              ? { tagMoves: snapshot.moves.map(({ tag, revisionId }) => ({ tag, revisionId })) }
+              : {}),
+          })
+        }
       />
     </>
+  );
+}
+
+function RevisionTagSelect({
+  tag,
+  value,
+  label,
+  candidates,
+  disabled,
+  onChange,
+}: {
+  tag: string;
+  value: string;
+  label: string;
+  candidates: { id: string; label: string }[];
+  disabled: boolean;
+  onChange: (value: string) => void;
+}) {
+  const { t } = useTranslation("templates");
+  const id = useId();
+  return (
+    <div className="flex flex-col gap-1">
+      <Label htmlFor={id}>{t("moveTagTo", { tag })}</Label>
+      <FormSelect
+        id={id}
+        value={value}
+        onValueChange={onChange}
+        disabled={disabled}
+        autoComplete="off"
+      >
+        {value !== "__remove__" && !candidates.some((candidate) => candidate.id === value) ? (
+          <SelectItem value={value}>
+            {t("unavailableTagDestination", { revision: label })}
+          </SelectItem>
+        ) : null}
+        {candidates.map((candidate) => (
+          <SelectItem key={candidate.id} value={candidate.id}>
+            {candidate.label}
+          </SelectItem>
+        ))}
+        <SelectItem value="__remove__">{t("removeTag", { tag })}</SelectItem>
+      </FormSelect>
+    </div>
   );
 }

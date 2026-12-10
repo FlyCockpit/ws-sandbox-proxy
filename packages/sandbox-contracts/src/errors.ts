@@ -84,6 +84,10 @@ export const SDK_ERRORS = {
   "sandbox.managed": [409, "This sandbox is managed by wssp and cannot be used for this action."],
   "sandbox.template_not_found": [404, "Template not found."],
   "sandbox.template_not_archived": [409, "Archive the template before deleting it."],
+  "sandbox.template_revision_tagged": [
+    409,
+    "A tag points at this revision. Name where each tag moves (tagMoves) or remove it, then retire again.",
+  ],
   "sandbox.template_in_use": [
     409,
     "Template is still referenced by a sandbox, operation, transfer, capture, or build.",
@@ -205,7 +209,7 @@ export const SDK_ERRORS = {
   "template.community_unavailable": [409, "No tested community image is available right now."],
   "template.community_managed": [
     409,
-    "This community template is managed by wssp: only Refresh now and Try again change its revisions and tags. Use a private template to capture, build or tag (for a capture, pass newTemplate or an owned private templateId).",
+    "This community template is managed by wssp: only Refresh now, Try again and retiring a revision change its revisions and tags. Use a private template to capture, build or tag (for a capture, pass newTemplate or an owned private templateId).",
   ],
   "credential.not_found": [404, "Login not found."],
   "credential.account_not_found": [404, "Login account not found."],

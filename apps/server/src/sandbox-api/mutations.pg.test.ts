@@ -169,6 +169,8 @@ const routeIds = SDK_ROUTE_IDS.filter(
     SDK_ROUTES[id].feature !== "templates.build" &&
     // Template retire answers with the Template / TemplateRevision itself (templates.pg.test.ts).
     SDK_ROUTES[id].feature !== "templates.retire" &&
+    // Tag set/remove answer with the tag itself (template-retire.pg.test.ts).
+    SDK_ROUTES[id].feature !== "templates.tags" &&
     // Preview tunnels answer with the tunnel or link itself (no receipt).
     SDK_ROUTES[id].feature !== "sandboxes.tunnel" &&
     // The key self-revoke answers directly (no receipt); key.pg.test.ts covers it.

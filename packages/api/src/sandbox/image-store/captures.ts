@@ -594,7 +594,8 @@ async function failCapture(
   }
 }
 
-/** Retire captures of `tag` beyond the newest `keep`, skipping revisions another tag points to. */
+/** Retire captures of `tag` beyond the newest `keep`, skipping every revision a
+ * tag points to (tagretire I1: no automatic retire ever strands a tag). */
 export async function applyCaptureRetention(
   tx: Prisma.TransactionClient,
   input: { ownerId: string; templateId: string; tag: string; keep: number; now: Date },
@@ -606,8 +607,7 @@ export async function applyCaptureRetention(
       WHERE c."templateId" = ${input.templateId} AND c."userId" = ${input.ownerId}
         AND c."captureTag" = ${input.tag} AND c."retiredAt" IS NULL
         AND c."pendingVerifyBuildId" IS NULL
-        AND NOT EXISTS (SELECT 1 FROM sandbox_template_tag g
-          WHERE g."revisionId" = c.id AND g.tag <> ${input.tag})
+        AND NOT EXISTS (SELECT 1 FROM sandbox_template_tag g WHERE g."revisionId" = c.id)
         AND c.id NOT IN (SELECT k.id FROM sandbox_template_revision k
           WHERE k."templateId" = c."templateId" AND k."captureTag" = ${input.tag}
             AND k."retiredAt" IS NULL ORDER BY k.revision DESC LIMIT ${input.keep})

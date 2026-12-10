@@ -486,6 +486,7 @@ const READ_KIND: Record<SdkErrorCode, WsspErrorKind> = {
   "sandbox.template_not_found": "not_found",
   "sandbox.template_not_archived": "conflict",
   "sandbox.template_in_use": "conflict",
+  "sandbox.template_revision_tagged": "conflict",
   "sandbox.template_image_missing": "conflict",
   "sandbox.template_unavailable": "conflict",
   capacity_wait_exceeds_policy: "invalid_request",

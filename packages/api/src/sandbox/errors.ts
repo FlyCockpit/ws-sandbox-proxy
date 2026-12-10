@@ -22,6 +22,7 @@ const SandboxErrorCode = {
   templateNotFound: "sandbox.template_not_found",
   templateNotArchived: "sandbox.template_not_archived",
   templateInUse: "sandbox.template_in_use",
+  templateRevisionTagged: "sandbox.template_revision_tagged",
   templateImageRejected: "sandbox.template_image_rejected",
   templateImageMissing: "sandbox.template_image_missing",
   templateImageUnavailable: "sandbox.template_image_unavailable",
@@ -118,6 +119,16 @@ export function templateInUse() {
   return sandboxOrpcError(
     SandboxErrorCode.templateInUse,
     "Template is still referenced by a sandbox, operation, transfer, capture, or build.",
+    "CONFLICT",
+  );
+}
+
+/** A tag still points at the revision being retired and the request did not
+ * say where it goes (tagMoves). Clients list the revision's `tags` to ask. */
+export function templateRevisionTagged() {
+  return sandboxOrpcError(
+    SandboxErrorCode.templateRevisionTagged,
+    SDK_ERRORS[SandboxErrorCode.templateRevisionTagged][1],
     "CONFLICT",
   );
 }

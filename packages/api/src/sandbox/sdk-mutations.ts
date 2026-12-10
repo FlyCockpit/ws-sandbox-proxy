@@ -24,6 +24,9 @@ import {
 import { resolveTemplateImageTarget } from "./template-resolution";
 import { validateVmSizeOverrides } from "./vm-size-input";
 
+/** `/v1` tag routes (tagretire): `PUT|DELETE /v1/templates/{id}/tags/{tag}`. */
+export { deleteTemplateTagFromApi, setTemplateTagFromApi } from "./services/template-tags";
+
 function templateRegistration(authorizeAs: "templates.create" | "templates.registerFromAgent") {
   return actionReceipt(
     "templates.create",
@@ -147,7 +150,12 @@ export async function sdkRetireTemplate(
 
 export async function sdkRetireTemplateRevision(
   owner: Principal,
-  input: { templateId: string; revisionId: string; idempotencyKey: string },
+  input: {
+    templateId: string;
+    revisionId: string;
+    idempotencyKey: string;
+    tagMoves?: { tag: string; revisionId: string | null }[];
+  },
 ) {
   return toTemplateRevisionDto(await retireTemplateRevisionFromApi(owner, input));
 }

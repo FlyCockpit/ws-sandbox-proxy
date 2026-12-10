@@ -44,7 +44,8 @@ export async function findCommunityLatestEligibleRevision(
   }
 }
 
-/** Repair invalid community latest to a live prepared revision, or remove it.
+/** Refresh-time repair of a community latest an older server left invalid: to
+ * a live prepared revision, or remove it.
  * Caller holds owner admission → owner placement → template FOR UPDATE.
  */
 export async function reconcileCommunityLatestLocked(
@@ -56,7 +57,8 @@ export async function reconcileCommunityLatestLocked(
     where: { id: templateId, userId: ownerId },
     select: { communitySource: true },
   });
-  // Private tags remain owner-managed, including tags of retired revisions.
+  // Private tags are owner-managed; retire never leaves one on a retired
+  // revision (tagretire). This repairs only community rows older servers left.
   if (!template?.communitySource) return;
   await tx.$queryRaw`SELECT id FROM sandbox_template_tag WHERE "templateId" = ${templateId} AND "userId" = ${ownerId} ORDER BY id FOR UPDATE`;
   const latest = await tx.sandboxTemplateTag.findFirst({

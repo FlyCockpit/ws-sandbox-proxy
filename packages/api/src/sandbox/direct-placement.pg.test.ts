@@ -381,7 +381,12 @@ it("3E retirement committed before allocation refuses without tentative rows", a
   const f = await fixture();
   const { retireTemplateRevision } = await import("./services/templates");
   const gate = db.pauseAt("retire", { after: "sandboxTemplateRevision.update" });
-  const retiring = db.run("retire", () => retireTemplateRevision(f.owner, { id: f.revision.id }));
+  const retiring = db.run("retire", () =>
+    retireTemplateRevision(f.owner, {
+      id: f.revision.id,
+      tagMoves: [{ tag: "latest", revisionId: null }],
+    }),
+  );
   await gate.waitReached();
   const creating = db
     .run("create", () => createSandbox(f.owner, f.input))
