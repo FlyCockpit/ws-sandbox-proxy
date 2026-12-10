@@ -29,6 +29,9 @@ pub struct Session {
     /// Bound on `pending_len` for the current key exchange, set by
     /// `begin_rekey`.
     pub(crate) pending_limit: u64,
+    /// Flush fences dispatched since the last write into the transport,
+    /// acknowledged by the next one ([`Handle::flush_fence`]).
+    pub(crate) fences: Vec<oneshot::Sender<()>>,
     pub(crate) channels: HashMap<ChannelId, ChannelRef>,
     pub(crate) open_global_requests: VecDeque<GlobalRequestResponse>,
     pub(crate) kex: SessionKexState<ServerKex>,
@@ -95,6 +98,10 @@ pub enum Msg {
     WindowGrant {
         id: ChannelId,
         bytes: u32,
+    },
+    /// A flush fence (see [`Handle::flush_fence`]).
+    Fence {
+        flushed: oneshot::Sender<()>,
     },
 }
 
@@ -180,6 +187,33 @@ impl Handle {
         self.priority_sender
             .send(Msg::WindowGrant { id, bytes })
             .map_err(|_| crate::SendError {})
+    }
+
+    /// A flush fence: resolves once every message queued on this session
+    /// before it (through any `Handle` or [`Channel`] of the session, and
+    /// on the priority queue) was dispatched and its packets written into
+    /// the transport and flushed. Channel calls such as `exit_status`, `eof`
+    /// and `close` return once their message is queued; this says it left.
+    ///
+    /// The fence waits, like those messages, for an ongoing key exchange to
+    /// end and for channel data held back by a peer's window to go out, and
+    /// it may take as long as they do: bound it with a timeout. Fails at
+    /// once when the session ends or disconnects first (also while its
+    /// transport is stuck): a fence that failed acknowledges nothing.
+    pub async fn flush_fence(&self) -> Result<(), crate::SendError> {
+        let (flushed, done) = oneshot::channel();
+        self.sender
+            .send(Msg::Fence { flushed })
+            .await
+            .map_err(|_| crate::SendError {})?;
+        // A fence that reached a queue as it closed is never dispatched:
+        // the closed queue fails it, unless it was acknowledged after all.
+        let mut done = done;
+        tokio::select! {
+            biased;
+            done = &mut done => done.map_err(|_| crate::SendError {}),
+            () = self.sender.closed() => done.try_recv().map_err(|_| crate::SendError {}),
+        }
     }
 
     /// Send success to the session referenced by this handler.
@@ -650,6 +684,10 @@ impl Session {
                     enc.grant_window(id, bytes)?;
                 }
             }
+            // Dispatched outside a key exchange with no channel data held
+            // back (both receiver paths), so the flush after this dispatch
+            // writes every message before it; acknowledged after that.
+            Msg::Fence { flushed } => self.fences.push(flushed),
             other => {
                 // should be unreachable, since the receiver only gets
                 // messages from methods implemented within russh
@@ -722,18 +760,27 @@ impl Session {
                     };
                     self.dispatch_msg(msg)?;
                     drained += 1;
-                    if self.common.has_any_pending_data() {
+                    // A fence ends the batch (it is acknowledged by this
+                    // batch's flush), and nothing follows a disconnect.
+                    if self.common.has_any_pending_data()
+                        || self.common.disconnected
+                        || !self.fences.is_empty()
+                    {
                         break;
                     }
                 }
                 if drained > 0 {
                     self.flush()?;
+                    if self.common.disconnected {
+                        self.retire_dispatch();
+                    }
                     crate::flush_or_timeout(
                         &mut self.common.packet_writer,
                         &mut stream_write,
                         inactivity_timer.as_mut(),
                     )
                     .await?;
+                    self.acknowledge_fences();
                 }
                 // A drained Disconnect sets this; don't block in `select!` after.
                 if self.common.disconnected {
@@ -837,6 +884,9 @@ impl Session {
                 }
             }
             self.flush()?;
+            if self.common.disconnected {
+                self.retire_dispatch();
+            }
 
             crate::flush_or_timeout(
                 &mut self.common.packet_writer,
@@ -844,6 +894,7 @@ impl Session {
                 inactivity_timer.as_mut(),
             )
             .await?;
+            self.acknowledge_fences();
 
             if self.common.received_data {
                 // Reset the number of failed keepalive attempts. We don't
@@ -871,6 +922,9 @@ impl Session {
             }
         }
         debug!("disconnected");
+        // Whatever ended the loop (a disconnect either way, the peer's end
+        // of input), nothing is dispatched any more.
+        self.retire_dispatch();
         // Shutdown
         map_err!(stream_write.shutdown().await)?;
         loop {
@@ -897,6 +951,37 @@ impl Session {
         }
 
         Ok(())
+    }
+
+    /// The end of dispatch: nothing queued from here on is sent, so pending
+    /// flush fences and every later call fail at once, not when the
+    /// transport takes the disconnect or the peer hangs up. Runs when the
+    /// dispatch loop ends, whatever ended it, and before the session waits
+    /// on the transport once it disconnected (a queued or a handler's
+    /// disconnect, the authentication limit). Idempotent.
+    fn retire_dispatch(&mut self) {
+        self.fences.clear();
+        self.receiver.close();
+        while self.receiver.try_recv().is_ok() {}
+        self.priority_receiver.close();
+        while self.priority_receiver.try_recv().is_ok() {}
+    }
+
+    /// The transport took everything written so far: acknowledge the flush
+    /// fences dispatched before it, unless a packet is still held back
+    /// (they then wait for a later flush).
+    fn acknowledge_fences(&mut self) {
+        if self
+            .common
+            .encrypted
+            .as_ref()
+            .is_some_and(|enc| !enc.write.is_empty())
+        {
+            return;
+        }
+        for flushed in self.fences.drain(..) {
+            let _ = flushed.send(());
+        }
     }
 
     /// Get a handle to this session.
@@ -1750,6 +1835,7 @@ mod tests {
             pending_reads: Vec::new(),
             pending_len: 0,
             pending_limit: 0,
+            fences: Vec::new(),
             channels: HashMap::new(),
             open_global_requests: VecDeque::new(),
             kex: SessionKexState::Idle,

@@ -7,7 +7,13 @@
 (Apache-2.0 §4(b)). The patch adds `server::Config::manual_window` and
 `server::Handle::grant_window`: a channel's receive window then grows only when
 `wssp ssh --stdio` grants it, so a stuck channel holds back only its own sender
-(see `apps/cli/src/commands/sandbox/ssh/input.rs`).
+(see `apps/cli/src/commands/sandbox/ssh/input.rs`). It also adds
+`server::Handle::flush_fence`: it resolves once every message queued on the
+session before it was written into the transport, after a key exchange in
+progress (channel calls such as `exit_status` only say the message was
+queued). `wssp ssh --stdio` waits on it before it ends a session whose wssp
+connection ended right after a guest's exit
+(`apps/cli/src/commands/sandbox/ssh/server.rs`, `route`).
 
 How it is wired:
 
@@ -128,6 +134,7 @@ From the repository root (heavy jobs as the repository rules say):
 cd apps/cli && cargo xtask vendored-russh --check && cargo xtask vendored-russh --advisories && cd ../..
 cargo test -p xtask
 cargo test -p wssp --test russh_manual_window   # the patch still has effect
+cargo test -p wssp --test russh_flush_fence     # the fence still waits out a key exchange
 WSSP_REQUIRE_SSH_TOOLS=1 cargo test -p wssp --test ssh_stdio   # windows end to end
 cargo test -p wssp --lib ssh::
 cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -145,7 +152,14 @@ window (a grant of `u32::MAX` fits only then), and a server-initiated key
 exchange with granted data in flight, large or in one-byte packets, for an
 open channel or one the server has just closed, does not end the session
 (fails if the rekey bound ignores grants, counts whole messages or charges
-data it drops). The vendored crate's own unit tests cover grants to unconfirmed or
+data it drops). `tests/russh_flush_fence.rs` holds a key exchange open (the
+client reads nothing more) with exit statuses queued on two channels: a fence
+stays pending until the exchange ends, and once it resolved, cutting the
+server's transport loses nothing; the control cuts without a fence and loses
+the statuses (fails if a rebase loses the fence, or acknowledges it before the
+flush). It also proves that a fence fails at once, never succeeds, when the
+session ends first or either side disconnects, also while the transport is
+stuck, on one or two runtime threads. The vendored crate's own unit tests cover grants to unconfirmed or
 closing channels (`src/session.rs`) and the rekey bound's cost per message
 type, its saturation and the cut-off of a flooding peer
 (`src/server/session.rs`); two of upstream's own tests pin what wssp relies on
@@ -171,11 +185,12 @@ so 951bfb5 is a second line of defence there.
 
 ### When to drop the vendored copy
 
-As soon as a russh release offers the same thing (a server option under which
+As soon as a russh release offers the same things (a server option under which
 received data does not refill the window, plus a non-blocking way to grant
 window to a channel; proposed upstream with this patch, which is the
 `server-manual-window` branch of `christopher-kapic/russh` with only
-`#![allow(warnings)]` added):
+`#![allow(warnings)]` added; and a way to wait until everything queued on a
+session was written to its transport, the flush fence):
 
 1. switch `apps/cli/src/commands/sandbox/ssh/` to the upstream API;
 2. delete `third_party/russh-*` and its patch (with
@@ -186,5 +201,5 @@ window to a channel; proposed upstream with this patch, which is the
    `.github/dependabot.yml`;
 3. keep or relax the `=` pin as for any other dependency; cargo-deny then sees
    russh's advisories again;
-4. keep `tests/russh_manual_window.rs` (renamed to the upstream API): it pins
-   the behaviour wssp relies on.
+4. keep `tests/russh_manual_window.rs` and `tests/russh_flush_fence.rs`
+   (renamed to the upstream API): they pin the behaviour wssp relies on.

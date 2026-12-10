@@ -34,7 +34,7 @@ use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
@@ -217,12 +217,21 @@ pub struct Endpoint {
     slots: Arc<Slots>,
     caps: Caps,
     ending: Arc<Ending>,
+    /// The session's handle, for [`route`]'s flush fence: set by the first
+    /// [`Endpoint::launch`], so whenever a channel's exit can be routed.
+    session: Arc<OnceLock<Handle>>,
     next_local: u64,
     channels: HashMap<ChannelId, SshChannel>,
 }
 
 impl Endpoint {
-    fn new(commands: mpsc::Sender<Cmd>, routes: Routes, caps: Caps, ending: Arc<Ending>) -> Self {
+    fn new(
+        commands: mpsc::Sender<Cmd>,
+        routes: Routes,
+        caps: Caps,
+        ending: Arc<Ending>,
+        session: Arc<OnceLock<Handle>>,
+    ) -> Self {
         Self {
             commands,
             routes,
@@ -230,6 +239,7 @@ impl Endpoint {
             slots: Arc::new(Slots::default()),
             caps,
             ending,
+            session,
             next_local: 0,
             channels: HashMap::new(),
         }
@@ -303,6 +313,7 @@ impl Endpoint {
         let Some(write) = channel.write.take() else {
             return;
         };
+        let _ = self.session.set(handle.clone());
         channel.started = Some(kind);
         channel.stdin.start();
         let window = self.caps.stdin(kind);
@@ -1106,42 +1117,36 @@ where
 ///
 /// An exit that arrived before the connection ended (a reset right after
 /// it, say) still reaches the ssh client: the end starts at once (one
-/// absolute deadline, [`Ending`]), and the session ends only once the
-/// writers of the channels whose exit was routed finished (queued the exit
-/// status, the eof and the close, as sshd sends them) and russh's output
-/// reached stdout ([`Output::drained`]), or [`EXIT_DRAIN`] after the end
-/// started.
+/// absolute deadline, [`Ending`]), and the session ends only once what the
+/// writers of the channels whose exit was routed queued (the exit status,
+/// the eof and the close, as sshd sends them) reached stdout ([`deliver`]),
+/// or [`EXIT_DRAIN`] after the end started.
 async fn route(
     mut up: tokio_mpsc::UnboundedReceiver<Up>,
     routes: Routes,
     ending: Arc<Ending>,
     output: Arc<Output>,
+    session: Arc<OnceLock<Handle>>,
 ) -> anyhow::Error {
     // Channels whose exit was routed and whose writer may still run.
     let mut exiting: Vec<u64> = Vec::new();
-    let writing = |exiting: &[u64]| {
-        let routes = lock(&routes);
-        exiting.iter().any(|local| routes.contains_key(local))
-    };
     while let Some(event) = up.recv().await {
         match event {
             Up::Ended(error) => {
                 if exiting.is_empty() {
                     return error;
                 }
+                // Every routed exit's channel was launched, which set the
+                // handle.
+                let Some(session) = session.get() else {
+                    return error;
+                };
                 let deadline = tokio::time::Instant::from_std(ending.started() + EXIT_DRAIN);
-                while writing(&exiting) && tokio::time::Instant::now() < deadline {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                // What the writers queued, russh turns into output on its
-                // own turn: drained on two checks in a row, each after the
-                // other tasks had a turn.
-                let mut quiet = 0;
-                while quiet < 2 && tokio::time::Instant::now() < deadline {
-                    tokio::task::yield_now().await;
-                    quiet = if output.drained() { quiet + 1 } else { 0 };
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
+                let _ = tokio::time::timeout_at(
+                    deadline,
+                    deliver(&exiting, &routes, || session.flush_fence(), &output),
+                )
+                .await;
                 return error;
             }
             // An abort overtakes the channel's queued events.
@@ -1166,6 +1171,49 @@ async fn route(
         }
     }
     anyhow::anyhow!("the connection thread stopped")
+}
+
+/// Returns once everything the writers of `exiting` queued in russh reached
+/// stdout (or never will: the session ended, `fence` failed), each writer
+/// counted once it finished; the caller bounds it ([`EXIT_DRAIN`]). `fence`
+/// is russh's flush fence (`Handle::flush_fence`).
+///
+/// A writer finishes once russh has its messages queued, and russh may hold
+/// them without a byte of output (during a key exchange, or behind a full
+/// window of the client). The flush fence resolves only once every message
+/// queued before it was written into the transport; what russh had written
+/// by then (a watermark taken after the fence, so it may include later
+/// output and is never short) must then be settled by the stdout pump.
+/// After every writer that finishes, a fence again, so a writer the client
+/// holds up never holds up the exits of the others.
+async fn deliver<F, E>(exiting: &[u64], routes: &Routes, fence: impl Fn() -> F, output: &Output)
+where
+    F: std::future::Future<Output = std::result::Result<(), E>>,
+{
+    let writing = || {
+        let routes = lock(routes);
+        exiting
+            .iter()
+            .filter(|local| routes.contains_key(local))
+            .count()
+    };
+    loop {
+        let running = writing();
+        if fence().await.is_err() {
+            // The session ended: nothing more reaches the transport.
+            return;
+        }
+        let watermark = output.produced.load(Ordering::SeqCst);
+        while !output.settled(watermark) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if running == 0 {
+            return;
+        }
+        while writing() >= running {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
 }
 
 /// The end of the session: the first end (ssh's disconnect or its stdin
@@ -1235,9 +1283,10 @@ struct Output {
 }
 
 impl Output {
-    /// Everything russh wrote so far reached stdout (or never will).
-    fn drained(&self) -> bool {
-        self.settled.load(Ordering::SeqCst) >= self.produced.load(Ordering::SeqCst)
+    /// The first `watermark` bytes russh wrote reached stdout (or never
+    /// will).
+    fn settled(&self, watermark: u64) -> bool {
+        self.settled.load(Ordering::SeqCst) >= watermark
     }
 }
 
@@ -1452,7 +1501,14 @@ async fn session(
     ending: Arc<Ending>,
 ) -> End {
     let routes: Routes = Arc::new(Mutex::new(HashMap::new()));
-    let endpoint = Endpoint::new(commands, routes.clone(), caps, ending.clone());
+    let session = Arc::new(OnceLock::new());
+    let endpoint = Endpoint::new(
+        commands,
+        routes.clone(),
+        caps,
+        ending.clone(),
+        session.clone(),
+    );
     let (russh_side, pump_side) = tokio::io::duplex(TRANSPORT_BUFFER);
     let (from_russh, to_russh) = tokio::io::split(pump_side);
     tokio::spawn(stdin_pump(
@@ -1474,7 +1530,7 @@ async fn session(
         output: output.clone(),
         full: false,
     };
-    let router = route(up, routes, ending.clone(), output);
+    let router = route(up, routes, ending.clone(), output, session);
     tokio::pin!(router);
     // Once the end started, russh gets a fixed time (from that start) to
     // finish reading the client's side, whatever the healthy-session timers
@@ -1766,5 +1822,72 @@ mod tests {
                 assert!(!code.contains(pattern), "{name} uses `{pattern}`");
             }
         }
+    }
+
+    /// `deliver` (F4): it fences at once for the writers that finished, even
+    /// while another exiting channel's writer still runs (its client holds it
+    /// up), fences again once that one finishes, waits for stdout to settle
+    /// up to what russh had written by each fence, and stops at a failed
+    /// fence.
+    #[test]
+    fn deliver_fences_after_every_writer_and_waits_for_stdout() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        let route = || super::Route {
+            events: tokio::sync::mpsc::unbounded_channel().0,
+            abort: tokio::sync::watch::channel(None).0,
+        };
+        let routes: super::Routes = std::sync::Arc::new(std::sync::Mutex::new(
+            [(1, route()), (2, route())].into_iter().collect(),
+        ));
+        // Writer 1 finished (its exit is queued in russh); writer 2 runs on.
+        super::lock(&routes).remove(&1);
+        let output = std::sync::Arc::new(super::Output {
+            produced: AtomicU64::new(100),
+            settled: AtomicU64::new(40),
+        });
+        let fences = std::sync::Arc::new(AtomicUsize::new(0));
+        let runtime = current_thread();
+        let local = tokio::task::LocalSet::new();
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (exiting, routes_, output_, fences_, done_) = (
+            [1_u64, 2],
+            routes.clone(),
+            output.clone(),
+            fences.clone(),
+            done.clone(),
+        );
+        local.spawn_local(async move {
+            let fence = || {
+                fences_.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Ok::<(), ()>(()))
+            };
+            super::deliver(&exiting, &routes_, fence, &output_).await;
+            done_.set(true);
+        });
+        let settle = std::time::Duration::from_millis(100);
+        local.block_on(&runtime, async {
+            tokio::time::sleep(settle).await;
+            assert_eq!(
+                fences.load(Ordering::SeqCst),
+                1,
+                "no fence while writer 2 runs"
+            );
+            assert!(!done.get(), "returned before stdout settled");
+            output.settled.store(100, Ordering::SeqCst);
+            tokio::time::sleep(settle).await;
+            assert_eq!(fences.load(Ordering::SeqCst), 1);
+            assert!(!done.get(), "returned while writer 2 runs");
+            super::lock(&routes).remove(&2);
+            tokio::time::sleep(settle).await;
+            assert_eq!(fences.load(Ordering::SeqCst), 2, "no fence after writer 2");
+            assert!(done.get(), "did not return after the last fence");
+        });
+        // A failed fence (the session ended) returns at once, writers or not.
+        super::lock(&routes).insert(3, route());
+        let fence = || std::future::ready(Err::<(), ()>(()));
+        let returned = runtime.block_on(async {
+            tokio::time::timeout(settle, super::deliver(&[3], &routes, fence, &output)).await
+        });
+        assert!(returned.is_ok(), "a failed fence did not end the wait");
     }
 }

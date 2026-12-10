@@ -112,7 +112,9 @@ use russh or tokio from the node daemon or any other command.
 
 russh is vendored: `third_party/russh-0.65.4` (root `[patch.crates-io]`) is
 the published crate plus `third_party/russh-0.65.4.patch` (per-channel
-receive windows, `manual_window`). Change it only by editing that tree and
+receive windows, `manual_window`; the flush fence `Handle::flush_fence`, which
+`wssp ssh --stdio` waits on before it ends a session after a guest's exit).
+Change it only by editing that tree and
 regenerating the patch; `cargo xtask vendored-russh --check` (CI) proves the
 two match the checksum-pinned crate and that `Cargo.lock` uses the copy.
 
@@ -134,8 +136,9 @@ failure restores the files and removes the new tree. A failure deleting the
 old tree after that is a warning listing what is left (remove it by hand),
 not a failed update. Then run the checks in
 `third_party/README.md`, above all `tests/russh_manual_window.rs` (fails if
-`manual_window` stopped having effect). The manual fallback and when to drop
-the vendored copy (upstream ships manual windows) are there too.
+`manual_window` stopped having effect) and `tests/russh_flush_fence.rs` (fails
+if the fence stopped waiting out a key exchange). The manual fallback and when
+to drop the vendored copy (upstream ships both) are there too.
 
 ## Adding a Command
 

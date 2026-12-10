@@ -107,7 +107,9 @@ and `Apache-2.0.txt` next to this file in the CLI release archives.
 This project ships a modified copy: `third_party/russh-0.65.4` is the published
 crate plus `third_party/russh-0.65.4.patch` (`NOTICE-wssp.md` there lists the changed
 files). The change adds a server option under which a channel's receive window grows
-only when the application grants it; nothing else in the library changes.
+only when the application grants it, and a server flush fence that resolves once
+every message queued before it was written to the connection (a disconnect makes
+pending and later fences fail at once); nothing else in the library changes.
 
 ## musl libc — MIT and component notices
 

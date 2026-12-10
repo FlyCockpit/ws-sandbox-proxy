@@ -1141,6 +1141,7 @@ where
         pending_reads: Vec::new(),
         pending_len: 0,
         pending_limit: 0,
+        fences: Vec::new(),
         channels: HashMap::new(),
         open_global_requests: VecDeque::new(),
         kex: SessionKexState::Idle,

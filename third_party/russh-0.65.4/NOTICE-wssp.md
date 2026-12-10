@@ -20,7 +20,13 @@ published crate plus that patch is exactly this directory:
 - `src/server/encrypted.rs`: with `manual_window`, received data only uses up the
   channel's receive window instead of refilling it.
 - `src/server/session.rs`: `Msg::WindowGrant` and `Handle::grant_window`, sent on
-  the session's priority queue; with `manual_window`, the bound on what the
+  the session's priority queue; `Msg::Fence` and `Handle::flush_fence`, a
+  flush fence acknowledged once every message queued before it was written
+  into the transport (after a key exchange in progress). Dispatch ends with
+  the run loop (a disconnect from either side, the end of the peer's input)
+  or, for the server's own disconnect, before the session waits on the
+  transport again: both queues close then, so pending and later fences fail
+  at once, and nothing queued after a disconnect is dispatched; with `manual_window`, the bound on what the
   client may send during a server-initiated key exchange covers the window
   granted across channels (saturating) and counts channel data by payload
   (nothing for a channel that is not open), with unit tests.

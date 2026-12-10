@@ -115,6 +115,10 @@ struct Knobs {
     /// Drop the connection (a TCP shutdown: no `end`, no closing handshake)
     /// right after a command's `exit`, as a proxy or edge restart can.
     drop_after_exit: AtomicBool,
+    /// Commands whose `exit` was sent so far.
+    exits_sent: AtomicUsize,
+    /// The connection was dropped after an exit (`drop_after_exit`).
+    dropped: AtomicBool,
 }
 
 impl Knobs {
@@ -696,8 +700,12 @@ impl Session {
         for frame in frames {
             let _ = self.ws.send(frame);
         }
+        if command_exited {
+            self.knobs.exits_sent.fetch_add(1, Ordering::SeqCst);
+        }
         if command_exited && self.knobs.drop_after_exit.load(Ordering::SeqCst) {
             let _ = self.ws.get_mut().shutdown(std::net::Shutdown::Both);
+            self.knobs.dropped.store(true, Ordering::SeqCst);
         }
     }
 
@@ -2464,6 +2472,43 @@ mod direct {
         pub handle: Handle<Accept>,
         /// The endpoint's stdin, kept open whatever the client does.
         pub _stdin: Arc<Mutex<Option<std::process::ChildStdin>>>,
+        /// What happens to the endpoint's stdout on its way to the client.
+        pub tap: Arc<Tap>,
+    }
+
+    /// The endpoint's stdout on its way to the client: passed on, held back
+    /// from the client (still read from the endpoint), or not read at all
+    /// (a client that stopped reading: the endpoint's stdout fills up).
+    #[derive(Default)]
+    pub struct Tap {
+        mode: std::sync::atomic::AtomicU8,
+        /// Bytes held back from the client so far.
+        pub held: AtomicUsize,
+    }
+
+    const PASS: u8 = 0;
+    const HOLD: u8 = 1;
+    const BLOCK: u8 = 2;
+
+    impl Tap {
+        fn mode(&self) -> u8 {
+            self.mode.load(Ordering::SeqCst)
+        }
+
+        /// The client gets nothing more until [`Tap::pass`].
+        pub fn hold(&self) {
+            self.mode.store(HOLD, Ordering::SeqCst);
+        }
+
+        /// Stop reading the endpoint's stdout (from its next read on).
+        pub fn block(&self) {
+            self.mode.store(BLOCK, Ordering::SeqCst);
+        }
+
+        /// Pass everything on, what was held back first.
+        pub fn pass(&self) {
+            self.mode.store(PASS, Ordering::SeqCst);
+        }
     }
 
     /// Spawn the endpoint for `sbx_1.wssp` and log in.
@@ -2484,20 +2529,52 @@ mod direct {
         let stdin = Arc::new(Mutex::new(child.stdin.take()));
         let (client_io, bridge_io) = tokio::io::duplex(1 << 20);
         let (mut from_client, mut to_client) = tokio::io::split(bridge_io);
-        // Endpoint stdout → client. Once the client is gone, keep reading
+        let tap = Arc::new(Tap::default());
+        // Endpoint stdout → `chunks` (unless the tap blocks it) → client
+        // (unless the tap holds it). Once the client is gone, keep reading
         // (and dropping) so the endpoint never sees a broken pipe.
+        let (chunks, chunk) = mpsc::channel::<Vec<u8>>();
+        let reading = tap.clone();
+        thread::spawn(move || {
+            let mut buffer = vec![0_u8; 64 * 1024];
+            loop {
+                while reading.mode() == BLOCK {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                match stdout.read(&mut buffer) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        if chunks.send(buffer[..n].to_vec()).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        let passing = tap.clone();
         thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap();
-            let mut buffer = vec![0_u8; 64 * 1024];
+            let mut held: VecDeque<Vec<u8>> = VecDeque::new();
             let mut open = true;
-            while let Ok(n) = stdout.read(&mut buffer) {
-                if n == 0 {
-                    break;
+            let mut ended = false;
+            while !ended || !held.is_empty() {
+                match chunk.recv_timeout(Duration::from_millis(5)) {
+                    Ok(bytes) => held.push_back(bytes),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => ended = true,
                 }
-                if open {
-                    open = runtime.block_on(to_client.write_all(&buffer[..n])).is_ok();
+                if passing.mode() == HOLD && !ended {
+                    passing
+                        .held
+                        .store(held.iter().map(Vec::len).sum(), Ordering::SeqCst);
+                    continue;
+                }
+                for bytes in held.drain(..) {
+                    if open {
+                        open = runtime.block_on(to_client.write_all(&bytes)).is_ok();
+                    }
                 }
             }
         });
@@ -2534,6 +2611,7 @@ mod direct {
             runtime,
             handle,
             _stdin: stdin,
+            tap,
         }
     }
 
@@ -4067,6 +4145,211 @@ fn a_commands_exit_status_survives_a_drop_right_after_the_exit() {
         assert_eq!(status, Some(4), "output so far: {data:?}");
         assert_eq!(data, b"out\n");
     });
+}
+
+/// A guest command that prints nothing and exits with `code` once `go`
+/// exists.
+fn exit_on(go: &Path, code: u8) -> String {
+    format!(
+        "while [ ! -e '{}' ]; do sleep 0.01; done; exit {code}",
+        go.display()
+    )
+}
+
+/// Opens a session channel running `command` and waits for the endpoint's
+/// reply to the exec, so nothing more of it is on its way.
+async fn exec_started(
+    handle: &russh::client::Handle<direct::Accept>,
+    command: &str,
+) -> russh::Channel<russh::client::Msg> {
+    let mut channel = handle.channel_open_session().await.unwrap();
+    channel.exec(true, command).await.unwrap();
+    loop {
+        match direct::next(&mut channel).await {
+            russh::ChannelMsg::Success => return channel,
+            russh::ChannelMsg::Failure => panic!("the exec was refused"),
+            _ => {}
+        }
+    }
+}
+
+/// Starts a key exchange the endpoint cannot finish: the client asks for it
+/// and the endpoint answers, but the client gets nothing more until
+/// `tap.pass()`. The endpoint then holds every channel message back.
+async fn hold_a_rekey(handle: &russh::client::Handle<direct::Accept>, tap: &direct::Tap) {
+    tap.hold();
+    handle.rekey_soon().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while tap.held.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the endpoint never answered the key exchange"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The answer was its KEXINIT: from its send on, the exchange is on.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+/// What a channel got until it ended: exit status, eof, close.
+async fn channel_ends(
+    channel: &mut russh::Channel<russh::client::Msg>,
+) -> (Option<u32>, bool, bool) {
+    let (mut status, mut eof, mut close) = (None, false, false);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                russh::ChannelMsg::Eof => eof = true,
+                russh::ChannelMsg::Close => close = true,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the channel ended within 30 s");
+    (status, eof, close)
+}
+
+/// From the drop on: well past the time the session once ended after a
+/// wssp end with an exit routed (two quiet 5 ms checks), well before
+/// `EXIT_DRAIN` (1.5 s from the end).
+const REKEY_HELD: Duration = Duration::from_millis(300);
+
+/// Waits until the fake dropped the connection after an exit, then keeps
+/// the key exchange held for `REKEY_HELD` more.
+async fn hold_past_the_drop(world: &World) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !world.fake.knobs.dropped.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "the connection was never dropped"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    tokio::time::sleep(REKEY_HELD).await;
+}
+
+/// During a key exchange russh sends no channel message, so a command's
+/// end (exit status, eof, close) produces no output yet. The command exits
+/// and the wssp connection drops right after its exit; the exchange then
+/// ends before `EXIT_DRAIN`: the client still gets all three.
+#[test]
+fn an_exit_status_survives_a_drop_during_a_rekey() {
+    let world = World::new();
+    world
+        .fake
+        .knobs
+        .drop_after_exit
+        .store(true, Ordering::SeqCst);
+    let go = world.root.path().join("go");
+    let direct = direct::connect(&world, &[]);
+    let handle = &direct.handle;
+    direct.runtime.block_on(async {
+        let mut channel = exec_started(handle, &exit_on(&go, 4)).await;
+        hold_a_rekey(handle, &direct.tap).await;
+        std::fs::write(&go, b"").unwrap();
+        hold_past_the_drop(&world).await;
+        direct.tap.pass();
+        assert_eq!(channel_ends(&mut channel).await, (Some(4), true, true));
+    });
+}
+
+/// The same with two commands: the first exits during the exchange (its
+/// end waits in russh), the second exits and the connection drops right
+/// after: both ends reach the client.
+#[test]
+fn every_channels_exit_survives_a_drop_during_a_rekey() {
+    let world = World::new();
+    let (first, second) = (
+        world.root.path().join("go-1"),
+        world.root.path().join("go-2"),
+    );
+    let direct = direct::connect(&world, &[]);
+    let handle = &direct.handle;
+    direct.runtime.block_on(async {
+        let mut one = exec_started(handle, &exit_on(&first, 5)).await;
+        let mut two = exec_started(handle, &exit_on(&second, 6)).await;
+        hold_a_rekey(handle, &direct.tap).await;
+        std::fs::write(&first, b"").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while world.fake.knobs.exits_sent.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the first command never exited");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        world
+            .fake
+            .knobs
+            .drop_after_exit
+            .store(true, Ordering::SeqCst);
+        std::fs::write(&second, b"").unwrap();
+        hold_past_the_drop(&world).await;
+        direct.tap.pass();
+        assert_eq!(channel_ends(&mut one).await, (Some(5), true, true));
+        assert_eq!(channel_ends(&mut two).await, (Some(6), true, true));
+    });
+}
+
+/// Bound on the endpoint's exit after a wssp end when nothing can reach the
+/// client: `EXIT_DRAIN` (1.5 s), then the teardown bound (`TEARDOWN`, 5 s
+/// from the end), with margin.
+const BOUNDED_EXIT: Duration = Duration::from_secs(8);
+
+/// The endpoint ended on the wssp side within the bound: its exit status
+/// is the wssp error's, not 0. An ssh-side end (the 2 s disconnect drain
+/// cutting a wait that `EXIT_DRAIN` did not bound) exits 0.
+fn ends_on_the_wssp_side(child: &mut ManagedChild) {
+    let status = exit_within(child, BOUNDED_EXIT, "the endpoint");
+    assert!(
+        !status.success(),
+        "the endpoint ended on the ssh side ({status:?}), not at EXIT_DRAIN"
+    );
+}
+
+/// A key exchange that never ends (the client reads nothing more) does not
+/// keep the endpoint alive after a wssp end with an exit routed.
+#[test]
+fn a_stalled_rekey_does_not_hold_the_end() {
+    let world = World::new();
+    world
+        .fake
+        .knobs
+        .drop_after_exit
+        .store(true, Ordering::SeqCst);
+    let go = world.root.path().join("go");
+    let mut direct = direct::connect(&world, &[]);
+    let _channel = direct.runtime.block_on(async {
+        let channel = exec_started(&direct.handle, &exit_on(&go, 4)).await;
+        hold_a_rekey(&direct.handle, &direct.tap).await;
+        channel
+    });
+    std::fs::write(&go, b"").unwrap();
+    ends_on_the_wssp_side(&mut direct.child);
+}
+
+/// A client that stopped reading (the endpoint's stdout is full) does not
+/// keep the endpoint alive after a wssp end with an exit routed.
+#[test]
+fn a_blocked_stdout_does_not_hold_the_end() {
+    let world = World::new();
+    world
+        .fake
+        .knobs
+        .drop_after_exit
+        .store(true, Ordering::SeqCst);
+    let go = world.root.path().join("go");
+    let mut direct = direct::connect(&world, &[]);
+    // Half a MiB: within the wssp and SSH windows, far beyond the pipes.
+    let command = format!(
+        "while [ ! -e '{}' ]; do sleep 0.01; done; head -c 524288 /dev/zero; exit 4",
+        go.display()
+    );
+    let _channel = direct
+        .runtime
+        .block_on(async { exec_started(&direct.handle, &command).await });
+    direct.tap.block();
+    std::fs::write(&go, b"").unwrap();
+    ends_on_the_wssp_side(&mut direct.child);
 }
 
 /// Agent, X11 and remote (tcp and streamlocal) forwarding are refused at
