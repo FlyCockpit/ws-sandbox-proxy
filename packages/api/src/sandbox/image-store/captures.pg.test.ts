@@ -888,11 +888,11 @@ describe("the storage wait ends every capture with a cause (I1)", () => {
     expect(await captureRow(c.operationId)).toMatchObject({ errorDetail: "store_deadline" });
   });
 
-  it("more than one page of waiting captures is rotated: every one is finalized within the sweeps it needs", async () => {
-    const f = await fixture();
+  /** `count` waiting STORING captures of one sandbox (no upload yet). */
+  async function waiters(f: Awaited<ReturnType<typeof fixture>>, count: number, from: number) {
     store.s3 = true;
     const ours: string[] = [];
-    for (let i = 0; i < 55; i++) {
+    for (let i = 0; i < count; i++) {
       const op = await seedAcceptedOperation(db.inspect, {
         data: {
           userId: f.ownerId,
@@ -917,7 +917,7 @@ describe("the storage wait ends every capture with a cause (I1)", () => {
           hostId: f.host.id,
           hostOwnerId: f.ownerId,
           state: "STORING",
-          fingerprint: fp(1000 + i),
+          fingerprint: fp(from + i),
           sizeBytes: 4096n,
           architecture: "x86_64",
           capturedAt: new Date(),
@@ -925,16 +925,99 @@ describe("the storage wait ends every capture with a cause (I1)", () => {
       });
       ours.push(op.id);
     }
-    const active = await db.inspect.sandboxTemplateCapture.count({
-      where: { state: { in: ["PENDING", "CAPTURED", "STORING"] } },
-    });
+    return ours;
+  }
+
+  const ACTIVE = {
+    state: { in: ["PENDING" as const, "CAPTURED" as const, "STORING" as const] },
+  };
+
+  /** Runs ceil(active / 50) sweeps; returns those of `ours` none of them visited. */
+  async function sweepRounds(ours: string[], nows: () => Date | undefined) {
+    const active = await db.inspect.sandboxTemplateCapture.count({ where: ACTIVE });
     const seen = new Set<string>();
     for (let sweep = 0; sweep < Math.ceil(active / 50); sweep++)
-      for (const { operationId, outcome } of await sweepCaptures()) {
+      for (const { operationId, outcome } of await sweepCaptures(nows())) {
         seen.add(operationId);
         if (ours.includes(operationId)) expect(outcome).toEqual({ kind: "waiting" });
       }
+    return ours.filter((id) => !seen.has(id));
+  }
+
+  it("more than one page of waiting captures is rotated: every one is finalized within the sweeps it needs", async () => {
+    const f = await fixture();
+    const ours = await waiters(f, 55, 1000);
+    expect(await sweepRounds(ours, () => undefined)).toEqual([]);
+  });
+
+  it("the sweep's order is total and its stamp outruns every key: rows tied with its clock or written after it are reached, deadlines stay at its clock", async () => {
+    const f = await fixture();
+    const ours = await waiters(f, 57, 1100);
+    // Earlier tests' waiters go last, so the pages start with ours.
+    await db.inspect.sandboxTemplateCapture.updateMany({
+      where: { ...ACTIVE, operationId: { notIn: ours } },
+      data: { updatedAt: new Date("2100-01-01T00:00:00Z") },
+    });
+    // Sweep k reads its clock at t + k. 52 of ours tie one ms before t; the
+    // rest were written in t's millisecond or after it (a write racing the
+    // read, a writer whose clock is ahead), the last a day ahead.
+    const t = new Date();
+    const late = [0, 1, 2, 100, 24 * 60 * MIN];
+    for (const [i, operationId] of ours.entries())
+      await db.inspect.sandboxTemplateCapture.update({
+        where: { operationId },
+        data: { updatedAt: new Date(t.getTime() + (i < 52 ? -1 : late[i - 52]!)) },
+      });
+    // Ties go by operation id (the database's collation decides the order).
+    const first = await db.inspect.sandboxTemplateCapture.findMany({
+      where: { operationId: { in: ours.slice(0, 52) } },
+      select: { operationId: true },
+      orderBy: { operationId: "asc" },
+      take: 50,
+    });
+    const active = await db.inspect.sandboxTemplateCapture.count({ where: ACTIVE });
+    const seen = new Set<string>();
+    for (let sweep = 0; sweep < Math.ceil(active / 50); sweep++) {
+      const page = await sweepCaptures(new Date(t.getTime() + sweep));
+      if (sweep === 0)
+        expect(page.map((o) => o.operationId)).toEqual(first.map((o) => o.operationId));
+      for (const { operationId, outcome } of page) {
+        seen.add(operationId);
+        // Judged at the sweep's clock, not at its stamp (a day ahead here).
+        if (ours.includes(operationId)) expect(outcome).toEqual({ kind: "waiting" });
+      }
+    }
     expect(ours.filter((id) => !seen.has(id))).toEqual([]);
+    const keys = await db.inspect.sandboxTemplateCapture.findMany({
+      where: { operationId: { in: ours } },
+      select: { updatedAt: true },
+    });
+    // Later than every key the sweeps read: a day ahead alone, 2100 with leftovers.
+    const newest = t.getTime() + 24 * 60 * MIN;
+    expect(keys.every(({ updatedAt }) => updatedAt.getTime() > newest)).toBe(true);
+    const ops = await db.inspect.sandboxOperation.findMany({
+      where: { id: { in: ours } },
+      select: { progressAt: true },
+    });
+    const progress = ops.map(({ progressAt }) => progressAt?.getTime() ?? Number.NaN);
+    expect(progress.every((at) => at < t.getTime() + MIN)).toBe(true);
+  });
+
+  it("only the sweep moves the rotation key: repeated event-driven waits (PENDING, STORING) keep it", async () => {
+    const key = new Date("2001-01-01T00:00:00Z");
+    const pending = await capture(await fixture());
+    const { operationId: stored } = await storing(await fixture(), 112);
+    for (const operationId of [pending, stored]) {
+      await db.inspect.sandboxTemplateCapture.update({
+        where: { operationId },
+        data: { updatedAt: key },
+      });
+      for (let i = 0; i < 3; i++)
+        expect(await finalizeCapture(operationId)).toEqual({ kind: "waiting" });
+      expect((await captureRow(operationId)).updatedAt).toEqual(key);
+    }
+    expect((await captureRow(pending)).state).toBe("PENDING");
+    expect((await captureRow(stored)).state).toBe("STORING");
   });
 });
 

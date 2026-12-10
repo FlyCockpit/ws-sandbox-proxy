@@ -697,10 +697,15 @@ async function storingFailure(
  * Finalizer (scheduler + 15 s sweep): owner admission → owner placement →
  * template → H → S → O. Creates the revision, availability, artifact, moves
  * the tag, applies retention, releases the hold once and marks SUCCEEDED.
+ * `now` judges the deadlines. Only the sweep moves a waiting capture's
+ * rotation key (`updatedAt`), to its `rotateAt` stamp (see `sweepCaptures`):
+ * an event-driven call keeps it, so replayed host reports cannot keep
+ * pushing one capture off the sweep's page.
  */
 export async function finalizeCapture(
   operationId: string,
   now = new Date(),
+  { rotateAt }: { rotateAt?: Date } = {},
 ): Promise<FinalizeOutcome> {
   const head = await prisma.sandboxTemplateCapture.findUnique({
     where: { operationId },
@@ -776,8 +781,12 @@ export async function finalizeCapture(
           ...cancelsOf(),
         } as const;
       }
-      // Rotate: the sweep's oldest-first page never starves on waiters.
-      await tx.sandboxTemplateCapture.update({ where: { operationId }, data: { updatedAt: now } });
+      // Rotate (sweep only): the oldest-first page never starves on waiters.
+      if (rotateAt)
+        await tx.sandboxTemplateCapture.update({
+          where: { operationId },
+          data: { updatedAt: rotateAt },
+        });
       return { kind: "waiting" } as const;
     }
     const fingerprint = capture.fingerprint;
@@ -870,11 +879,12 @@ export async function finalizeCapture(
         }
         // A foreign capture must be durable before it becomes a revision (I9).
         if (foreign || mode === "s3") {
-          // Rotated on every wait (updatedAt): the sweep's oldest-first page
-          // never starves on more than one page of waiters.
+          // Rotated on every sweep wait (updatedAt): the oldest-first page
+          // never starves on more than one page of waiters. An event-driven
+          // wait keeps the key (an explicit value suppresses @updatedAt).
           await tx.sandboxTemplateCapture.update({
             where: { operationId },
-            data: { state: "STORING", updatedAt: now },
+            data: { state: "STORING", updatedAt: rotateAt ?? capture.updatedAt },
           });
           await tx.sandboxOperation.update({
             where: { id: operationId },
@@ -1186,36 +1196,58 @@ async function succeedBuild(
   });
 }
 
-/** Bounded sweep over unsettled captures (server scheduler, every 15 s). */
+/**
+ * Bounded sweep over unsettled captures (server scheduler, every 15 s).
+ *
+ * Fairness: with N active captures, every one is visited within
+ * ceil(N / 50) sweeps. The page is the 50 oldest by the total order
+ * (updatedAt, operationId), and every visited row that stays active is
+ * re-keyed to one stamp strictly later than every active key at the page
+ * read, so it goes behind every row this sweep did not reach. The sweep's
+ * clock reading alone is not enough: a row written in the same millisecond,
+ * or after it (a racing write, a writer whose clock is ahead), would tie
+ * with or sort behind the stamped page and be passed over again. Only the
+ * sweep moves the key of a waiting capture (`finalizeCapture`); the other
+ * writers (result, evidence, build cancel) move it at most once per attempt.
+ */
 export async function sweepCaptures(now = new Date()) {
+  const active = { state: { in: [...ACTIVE_CAPTURE_STATES] } };
   const pending = await prisma.sandboxTemplateCapture.findMany({
-    where: { state: { in: [...ACTIVE_CAPTURE_STATES] } },
+    where: active,
     select: { operationId: true },
-    orderBy: { updatedAt: "asc" },
+    orderBy: [{ updatedAt: "asc" }, { operationId: "asc" }],
     take: 50,
   });
+  // Read after the page, so it covers every key the page was chosen from.
+  const latest = await prisma.sandboxTemplateCapture.aggregate({
+    where: active,
+    _max: { updatedAt: true },
+  });
+  const rotateAt = new Date(Math.max(now.getTime(), (latest._max.updatedAt?.getTime() ?? 0) + 1));
   const outcomes: { operationId: string; outcome: FinalizeOutcome }[] = [];
   for (const capture of pending) {
-    const outcome = await finalizeCapture(capture.operationId, now).catch((error: unknown) => {
-      // One failing capture must not stop the page; the class is logged
-      // (never a message: it may quote row data).
-      console.error(
-        JSON.stringify({
-          event: "capture_finalize_failed",
-          operationId: capture.operationId,
-          error: error instanceof Error ? error.constructor.name : typeof error,
-          code: (error as { code?: unknown } | null)?.code ?? null,
-        }),
-      );
-      return { kind: "skipped" } as const;
-    });
+    const outcome = await finalizeCapture(capture.operationId, now, { rotateAt }).catch(
+      (error: unknown) => {
+        // One failing capture must not stop the page; the class is logged
+        // (never a message: it may quote row data).
+        console.error(
+          JSON.stringify({
+            event: "capture_finalize_failed",
+            operationId: capture.operationId,
+            error: error instanceof Error ? error.constructor.name : typeof error,
+            code: (error as { code?: unknown } | null)?.code ?? null,
+          }),
+        );
+        return { kind: "skipped" } as const;
+      },
+    );
     // Every visited row rotates (a waiter rotated itself): a skipped or
     // throwing one must not hold the head of the oldest-first page.
     if (outcome.kind === "skipped")
       await prisma.sandboxTemplateCapture
         .updateMany({
-          where: { operationId: capture.operationId, state: { in: [...ACTIVE_CAPTURE_STATES] } },
-          data: { updatedAt: now },
+          where: { operationId: capture.operationId, ...active },
+          data: { updatedAt: rotateAt },
         })
         .catch(() => {});
     outcomes.push({ operationId: capture.operationId, outcome });
