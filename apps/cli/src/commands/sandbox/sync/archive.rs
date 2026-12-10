@@ -18,7 +18,7 @@
 //!   backup/rollback so symlink-replacement races and partial overwrites are
 //!   prevented.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -26,6 +26,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use flate2::bufread::GzDecoder;
 
+use super::chains::{ChainWork, verify_symlink_chains, verify_symlink_chains_with};
 use super::links::{self, LinkCreator, LinkError, PendingLink, Settled, SymlinkFallback};
 use crate::exit::{CodedError, ExitCode};
 
@@ -43,12 +44,9 @@ pub const DEFAULT_PULL_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_PULL_MAX_ENTRIES: u64 = 200_000;
 /// Maximum symlink resolution hops when checking chained symlink escapes.
 pub(super) const MAX_SYMLINK_HOPS: usize = 40;
-/// Aggregate BFS state budget across symlink-chain verification so ambiguous
-/// case-folded or non-ASCII symlink aliases cannot cause exponential work.
-const MAX_SYMLINK_CHAIN_STATES: usize = 10_000;
 /// Maximum distinct symlink targets allowed to collide in a single folded or
 /// normalization bucket before refusing as an ambiguous alias explosion.
-const MAX_ALIAS_BUCKET: usize = 64;
+pub(super) const MAX_ALIAS_BUCKET: usize = 64;
 /// Maximum trailing zero bytes allowed inside the tar stream after the two-zero-block
 /// EOF marker (standard tar blocking-factor padding).
 const MAX_TRAILING_AFTER_EOF: u64 = 64 * 1024;
@@ -675,7 +673,7 @@ impl StagedExtract {
         match this.placement {
             StagePlacement::New => {
                 let (links, dirs) = (this.staged_symlinks.clone(), this.staged_dirs.clone());
-                this.materialize_links(&links, &dirs)?;
+                this.materialize_links(&links, &dirs, &mut ChainWork::default())?;
                 let stage_path = this.stage.keep();
                 if let Err(err) = fs::rename(&stage_path, &this.dest_dir) {
                     let _ = fs::remove_dir_all(&stage_path);
@@ -697,7 +695,7 @@ impl StagedExtract {
                     .is_some_and(|mut it| it.next().is_none());
                 if still_empty {
                     let (links, dirs) = (this.staged_symlinks.clone(), this.staged_dirs.clone());
-                    this.materialize_links(&links, &dirs)?;
+                    this.materialize_links(&links, &dirs, &mut ChainWork::default())?;
                     match try_atomic_swap_empty_dest(this.stage, &this.dest_dir)? {
                         None => {
                             return Ok(ExtractReport {
@@ -726,22 +724,28 @@ impl StagedExtract {
         } else {
             None
         };
+        // One work budget per namespace check: acquiring the destination,
+        // verifying the combined chains and indexing them again for typing
+        // and settling. A pull runs at most three such checks (staged,
+        // combined, and the published namespace after a fallback).
+        let mut work = ChainWork::default();
         let retained = collect_retained_namespace(
             &this.dest_dir,
             skip_exact.as_deref(),
             &this.staged_entries,
+            &mut work,
         )?;
         let mut combined_symlinks = retained.symlinks;
         for (k, v) in &this.staged_symlinks {
             combined_symlinks.insert(k.clone(), v.clone());
         }
-        verify_symlink_chains(&combined_symlinks)?;
+        verify_symlink_chains_with(&combined_symlinks, &mut work)?;
 
         let mut combined_dirs = retained.dirs;
         combined_dirs.extend(this.staged_dirs.iter().cloned());
         #[cfg(windows)]
-        this.retype_created_links(&combined_symlinks, &combined_dirs)?;
-        this.materialize_links(&combined_symlinks, &combined_dirs)?;
+        this.retype_created_links(&combined_symlinks, &combined_dirs, &mut work)?;
+        this.materialize_links(&combined_symlinks, &combined_dirs, &mut work)?;
 
         // A skipped link leaves whatever the destination holds at its path,
         // and a copied one is a file: re-verify the namespace that will
@@ -756,11 +760,16 @@ impl StagedExtract {
             for rel in &this.settled.copied {
                 staged.remove(rel);
             }
-            let retained =
-                collect_retained_namespace(&this.dest_dir, skip_exact.as_deref(), &entries)?;
+            let mut work = ChainWork::default();
+            let retained = collect_retained_namespace(
+                &this.dest_dir,
+                skip_exact.as_deref(),
+                &entries,
+                &mut work,
+            )?;
             let mut final_symlinks = retained.symlinks;
             final_symlinks.extend(staged);
-            verify_symlink_chains(&final_symlinks)?;
+            verify_symlink_chains_with(&final_symlinks, &mut work)?;
         }
 
         // Perform dirfd-anchored (on Unix), preflighted, descriptor-bounded
@@ -789,16 +798,27 @@ impl StagedExtract {
         &mut self,
         typing_symlinks: &BTreeMap<String, String>,
         typing_dirs: &BTreeSet<String>,
+        work: &mut ChainWork,
     ) -> Result<()> {
+        // Typing indexes the namespace (paid from `work`): only when a
+        // deferred link needs it.
         #[cfg(windows)]
-        let typing = LinkTyping::new(typing_symlinks, typing_dirs);
+        let deferred = std::mem::take(&mut self.deferred_symlinks);
         #[cfg(windows)]
-        for (rel, link_path, link_target) in std::mem::take(&mut self.deferred_symlinks) {
+        let typing = if deferred.is_empty() {
+            None
+        } else {
+            Some(LinkTyping::new(typing_symlinks, typing_dirs, work)?)
+        };
+        #[cfg(windows)]
+        for (rel, link_path, link_target) in deferred {
             if !self.refused_symlinks.is_empty() {
                 self.refused_symlinks.push((rel, link_path, link_target));
                 continue;
             }
-            let is_dir = typing.is_dir(&rel, &link_target);
+            let is_dir = typing
+                .as_ref()
+                .is_some_and(|t| t.is_dir(&rel, &link_target));
             match (self.options.create_link)(&link_target, &link_path, is_dir) {
                 Ok(()) => self
                     .created_links
@@ -833,6 +853,7 @@ impl StagedExtract {
             self.options.fallback,
             max_bytes.saturating_sub(self.stats.extracted_bytes),
             || limit_error(size_cap_message(max_bytes)),
+            work,
         )?;
         let not_written = u64::try_from(refused.len()).unwrap_or(u64::MAX);
         self.stats.symlinks = self.stats.symlinks.saturating_sub(not_written);
@@ -878,8 +899,12 @@ impl StagedExtract {
         &mut self,
         combined_symlinks: &BTreeMap<String, String>,
         combined_dirs: &BTreeSet<String>,
+        work: &mut ChainWork,
     ) -> Result<()> {
-        let typing = LinkTyping::new(combined_symlinks, combined_dirs);
+        if self.created_links.is_empty() {
+            return Ok(());
+        }
+        let typing = LinkTyping::new(combined_symlinks, combined_dirs, work)?;
         let mut refused = Vec::new();
         for idx in links_to_retype(&self.created_links, &typing) {
             let ((rel, link_path, link_target), was_dir) = &mut self.created_links[idx];
@@ -1338,7 +1363,7 @@ fn extract_tar_stream<R: Read>(
     let mut gnu_longlink: Option<String> = None;
     let mut symlinks: BTreeMap<String, String> = BTreeMap::new();
     let mut staged_entries: BTreeSet<String> = BTreeSet::new();
-    let mut folded_components: BTreeMap<String, String> = BTreeMap::new();
+    let mut path_aliases = PathAliases::default();
     let mut created_stage_dirs: BTreeSet<String> = BTreeSet::new();
     let mut created_dirs: Vec<(PathBuf, u32)> = Vec::new();
     #[cfg(windows)]
@@ -1434,11 +1459,16 @@ fn extract_tar_stream<R: Read>(
         let mode = u32::try_from(parse_octal(&header[100..108]).unwrap_or(0o644)).unwrap_or(0o644);
         let size = next_pax.size.or(global_pax.size).unwrap_or(ustar_size);
 
+        // A global PAX path or link target is stored once but copied into
+        // every later entry; each copy is charged to the metadata cap so one
+        // header cannot amplify into gigabytes of names and targets.
+        let mut inherited_bytes = 0_u64;
         let raw_name = if let Some(p) = next_pax.path.take() {
             p
         } else if let Some(p) = gnu_longname.take() {
             p
         } else if let Some(p) = global_pax.path.clone() {
+            inherited_bytes += p.len() as u64;
             p
         } else {
             ustar_name(&header)?
@@ -1449,24 +1479,32 @@ fn extract_tar_stream<R: Read>(
         } else if let Some(l) = gnu_longlink.take() {
             Some(l)
         } else if let Some(l) = global_pax.linkpath.clone() {
+            inherited_bytes += l.len() as u64;
             Some(l)
         } else {
             let s = c_string(&header[157..257])?;
             (!s.is_empty()).then_some(s)
         };
         next_pax = PaxOverrides::default();
+        non_payload_bytes = non_payload_bytes.saturating_add(inherited_bytes);
+        if non_payload_bytes > non_payload_cap {
+            return Err(limit_error(
+                "archive metadata exceeds safety limit (global PAX values repeated across entries)"
+                    .to_owned(),
+            ));
+        }
 
         match typeflag {
             b'0' | 0 => {
                 let rel = validate_extract_path(&raw_name, false)?;
-                check_path_aliases(&mut folded_components, &rel)?;
+                let checked = path_aliases.check(&rel)?;
                 let Some(new_total) = stats.extracted_bytes.checked_add(size) else {
                     return Err(limit_error(size_cap_message(limits.max_bytes)));
                 };
                 if new_total > limits.max_bytes {
                     return Err(limit_error(size_cap_message(limits.max_bytes)));
                 }
-                refuse_under_archive_link(&symlinks, &rel)?;
+                checked.refuse_under_link(&rel)?;
                 if symlinks.contains_key(&rel) {
                     bail!(
                         "hostile archive entry `{}` collides with existing directory or symlink",
@@ -1540,8 +1578,7 @@ fn extract_tar_stream<R: Read>(
                 }
                 let rel = validate_extract_path(&raw_name, true)?;
                 if !rel.is_empty() {
-                    check_path_aliases(&mut folded_components, &rel)?;
-                    refuse_under_archive_link(&symlinks, &rel)?;
+                    path_aliases.check(&rel)?.refuse_under_link(&rel)?;
                     if symlinks.contains_key(&rel) {
                         bail!(
                             "hostile archive directory `{}` collides with non-directory",
@@ -1592,12 +1629,12 @@ fn extract_tar_stream<R: Read>(
                     );
                 }
                 let rel = validate_extract_path(&raw_name, false)?;
-                check_path_aliases(&mut folded_components, &rel)?;
+                let checked = path_aliases.check(&rel)?;
                 let link_target = raw_link.filter(|s| !s.is_empty()).ok_or_else(|| {
                     anyhow::anyhow!("symlink `{}` has an empty target", safe_text(&rel))
                 })?;
                 validate_symlink_target(&rel, &link_target)?;
-                refuse_under_archive_link(&symlinks, &rel)?;
+                checked.refuse_under_link(&rel)?;
                 if symlinks.contains_key(&rel) {
                     bail!(
                         "hostile archive symlink `{}` collides with an existing entry",
@@ -1645,6 +1682,7 @@ fn extract_tar_stream<R: Read>(
                 }
                 #[cfg(windows)]
                 deferred_symlinks.push((rel.clone(), target, link_target.clone()));
+                path_aliases.mark_link(&checked);
                 symlinks.insert(rel.clone(), link_target);
                 staged_entries.insert(rel);
                 stats.symlinks += 1;
@@ -1695,51 +1733,97 @@ fn extract_tar_stream<R: Read>(
     })
 }
 
-/// Refuse an entry below an archive symlink from the archive's own namespace.
+/// Case-insensitive collision check over every component prefix of every
+/// extracted path (including synthesized parent directories such as `Dir/a`
+/// vs `dir/b`), and the archive's own symlinks among those prefixes.
 ///
-/// Invariant: no entry is written at or under a path the archive declared a
-/// symlink, on every OS. Created links make the on-disk checks in
-/// [`safe_join_no_symlink`] refuse it; deferred links (always on Windows, and
-/// links the OS refused to create) are not on disk, so this check (same
-/// wording) does it. Callers refuse an exact match with their arm's message.
-fn refuse_under_archive_link(symlinks: &BTreeMap<String, String>, rel: &str) -> Result<()> {
-    let mut end = 0;
-    while let Some(pos) = rel[end..].find('/') {
-        let prefix = &rel[..end + pos];
-        if symlinks.contains_key(prefix) {
+/// Invariants:
+/// - Two distinct prefixes never fold to the same lowercase path.
+/// - No entry is written at or under a path the archive declared a symlink,
+///   on every OS. Created links make the on-disk checks in
+///   [`safe_join_no_symlink`] refuse it; deferred links (always on Windows,
+///   and links the OS refused to create) are not on disk, so
+///   [`CheckedPath::refuse_under_link`] (same wording) does it. Callers refuse
+///   an exact match with their arm's message.
+///
+/// Kept as a trie of lowercased segments so checking a path costs O(its bytes)
+/// and storage stays O(distinct segment bytes), whatever the depth. Lowercasing
+/// per segment equals lowercasing the prefix: no case mapping crosses `/`. A
+/// checked path matches every node's first spelling, so a node is exactly one
+/// prefix and can carry its symlink mark.
+#[derive(Default)]
+struct PathAliases {
+    nodes: Vec<AliasNode>,
+}
+
+#[derive(Default)]
+struct AliasNode {
+    /// Lowercased segment -> (child node, first spelling seen).
+    children: HashMap<String, (usize, String)>,
+    /// The archive declared a symlink at exactly this path.
+    link: bool,
+}
+
+/// A path that passed [`PathAliases::check`].
+#[derive(Debug)]
+struct CheckedPath {
+    node: usize,
+    /// Byte length of the shortest proper prefix that is an archive symlink.
+    under_link: Option<usize>,
+}
+
+impl CheckedPath {
+    fn refuse_under_link(&self, rel: &str) -> Result<()> {
+        if let Some(end) = self.under_link {
             bail!(
                 "hostile archive path `{}` traverses symlink `{}`",
                 safe_text(rel),
-                safe_text(prefix)
+                safe_text(&rel[..end])
             );
         }
-        end += pos + 1;
+        Ok(())
     }
-    Ok(())
 }
 
-/// Check every component prefix of `rel` (including synthesized parent
-/// directories such as `Dir/a` vs `dir/b`) for Unicode case-folding collisions.
-fn check_path_aliases(folded: &mut BTreeMap<String, String>, rel: &str) -> Result<()> {
-    let mut prefix = String::new();
-    for seg in rel.split('/') {
-        if !prefix.is_empty() {
-            prefix.push('/');
+impl PathAliases {
+    fn check(&mut self, rel: &str) -> Result<CheckedPath> {
+        if self.nodes.is_empty() {
+            self.nodes.push(AliasNode::default());
         }
-        prefix.push_str(seg);
-        let key = prefix.to_lowercase();
-        if let Some(prev) = folded.get(&key)
-            && prev != &prefix
-        {
-            bail!(
-                "hostile archive path `{}` collides case-insensitively with `{}`",
-                safe_text(&prefix),
-                safe_text(prev)
-            );
+        let mut node = 0;
+        let mut start = 0;
+        let mut under_link = None;
+        for seg in rel.split('/') {
+            if under_link.is_none() && start > 0 && self.nodes[node].link {
+                under_link = Some(start - 1);
+            }
+            let key = seg.to_lowercase();
+            node = match self.nodes[node].children.get(&key) {
+                Some((child, first)) if first == seg => *child,
+                Some((_, first)) => bail!(
+                    "hostile archive path `{}` collides case-insensitively with `{}{}`",
+                    safe_text(&rel[..start + seg.len()]),
+                    safe_text(&rel[..start]),
+                    safe_text(first)
+                ),
+                None => {
+                    let child = self.nodes.len();
+                    self.nodes.push(AliasNode::default());
+                    self.nodes[node]
+                        .children
+                        .insert(key, (child, seg.to_owned()));
+                    child
+                }
+            };
+            start += seg.len() + 1;
         }
-        folded.entry(key).or_insert_with(|| prefix.clone());
+        Ok(CheckedPath { node, under_link })
     }
-    Ok(())
+
+    /// Record that the archive declared a symlink at `path`.
+    fn mark_link(&mut self, path: &CheckedPath) {
+        self.nodes[path.node].link = true;
+    }
 }
 
 /// File/dir typing of Windows links against one namespace, independent of
@@ -1754,12 +1838,20 @@ struct LinkTyping<'a> {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl<'a> LinkTyping<'a> {
-    fn new(symlinks: &'a BTreeMap<String, String>, dirs: &'a BTreeSet<String>) -> Self {
-        Self {
-            index: links::LinkIndex::folded(symlinks),
+    /// Paid from `work` before it is built.
+    fn new(
+        symlinks: &'a BTreeMap<String, String>,
+        dirs: &'a BTreeSet<String>,
+        work: &mut ChainWork,
+    ) -> Result<Self> {
+        let index = links::LinkIndex::folded(symlinks, work)?;
+        let dir_bytes: usize = dirs.iter().map(String::len).sum();
+        work.charge(dirs.len(), 2 * dir_bytes, "link typing")?;
+        Ok(Self {
+            index,
             dirs,
             folded_dirs: dirs.iter().map(|d| d.to_lowercase()).collect(),
-        }
+        })
     }
 
     fn is_dir(&self, entry_path: &str, target: &str) -> bool {
@@ -1792,7 +1884,8 @@ fn resolve_symlink_is_dir(
     symlinks: &BTreeMap<String, String>,
     dirs: &BTreeSet<String>,
 ) -> bool {
-    LinkTyping::new(symlinks, dirs).is_dir(entry_path, target)
+    LinkTyping::new(symlinks, dirs, &mut ChainWork::default())
+        .is_ok_and(|typing| typing.is_dir(entry_path, target))
 }
 
 fn size_cap_message(max_bytes: u64) -> String {
@@ -2089,207 +2182,6 @@ pub fn validate_symlink_target(entry_path: &str, link_target: &str) -> Result<()
     Ok(())
 }
 
-/// True for Unicode default-ignorable / zero-width / format / bidi / variation
-/// selector code points that HFS+ ignores during filename comparison (Apple
-/// TN1150) or that can obscure paths.
-fn is_ignorable_format_char(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00AD}'
-                | '\u{034F}'
-                | '\u{061C}'
-                | '\u{115F}'..='\u{1160}'
-                | '\u{17B4}'..='\u{17B5}'
-                | '\u{180B}'..='\u{180F}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{3164}'
-                | '\u{FE00}'..='\u{FE0F}'
-                | '\u{FEFF}'
-                | '\u{FFA0}'
-                | '\u{FFF0}'..='\u{FFF8}'
-                | '\u{1D173}'..='\u{1D17A}'
-                | '\u{E0000}'..='\u{E0FFF}'
-        )
-}
-
-/// Strip HFS+-ignorable formatting characters and apply Unicode casefolding.
-fn hfs_folded_key(path: &str) -> String {
-    path.chars()
-        .filter(|&c| !is_ignorable_format_char(c))
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
-/// Coarse normalization-safe bucket key for paths containing non-ASCII
-/// components (after stripping HFS+-ignorable characters): ASCII segments are
-/// lowercased verbatim, while any remaining non-ASCII segment maps to a shared
-/// sentinel so macOS NFC/NFD/HFS+ and Windows Unicode equivalences are soundly
-/// over-approximated without false negatives.
-fn non_ascii_bucket_key(path: &str) -> Option<String> {
-    let stripped = hfs_folded_key(path);
-    if stripped.is_ascii() {
-        return None;
-    }
-    let mapped = stripped
-        .split('/')
-        .map(|seg| {
-            if seg.is_ascii() {
-                seg.to_owned()
-            } else {
-                "\0na".to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("/");
-    Some(mapped)
-}
-
-/// Verify that resolving every symlink in `symlinks` through any chain of other
-/// symlinks stays strictly inside the root under exact-case, HFS+/Unicode
-/// ignorable-stripped case-folded, and normalization-safe (NFC/NFD) lookups,
-/// strictly bounding bucket sizes and total enqueued BFS states before
-/// allocation.
-pub fn verify_symlink_chains(symlinks: &BTreeMap<String, String>) -> Result<()> {
-    let mut folded: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut non_ascii_buckets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (path, target) in symlinks {
-        let fkey = hfs_folded_key(path);
-        let fset = folded.entry(fkey).or_default();
-        fset.insert(target.clone());
-        if fset.len() > MAX_ALIAS_BUCKET {
-            bail!(
-                "symlink verification exceeded alias bucket cap ({MAX_ALIAS_BUCKET}) around `{}`",
-                safe_text(path)
-            );
-        }
-        if let Some(bucket) = non_ascii_bucket_key(path) {
-            let bset = non_ascii_buckets.entry(bucket).or_default();
-            bset.insert(target.clone());
-            if bset.len() > MAX_ALIAS_BUCKET {
-                bail!(
-                    "symlink verification exceeded non-ASCII alias bucket cap ({MAX_ALIAS_BUCKET}) around `{}`",
-                    safe_text(path)
-                );
-            }
-        }
-    }
-
-    let mut total_states = 0_usize;
-    for (entry_path, target) in symlinks {
-        // Reject any symlink in the combined namespace that has an unsafe direct target.
-        validate_symlink_target(entry_path, target)?;
-
-        // Check exact-case chain and combined HFS+-folded + normalization-safe chain.
-        verify_one_chain(entry_path, target, &mut total_states, |cur| {
-            symlinks.get(cur).map(|t| {
-                let mut s = BTreeSet::new();
-                s.insert(t.as_str());
-                s
-            })
-        })?;
-        verify_one_chain(entry_path, target, &mut total_states, |cur| {
-            let mut out = BTreeSet::new();
-            if let Some(fset) = folded.get(&hfs_folded_key(cur)) {
-                out.extend(fset.iter().map(String::as_str));
-            }
-            if let Some(bucket) = non_ascii_bucket_key(cur)
-                && let Some(bset) = non_ascii_buckets.get(&bucket)
-            {
-                out.extend(bset.iter().map(String::as_str));
-            }
-            (!out.is_empty()).then_some(out)
-        })?;
-    }
-    Ok(())
-}
-
-fn verify_one_chain<'a, F>(
-    entry_path: &str,
-    target: &str,
-    total_states: &mut usize,
-    lookup: F,
-) -> Result<()>
-where
-    F: Fn(&str) -> Option<BTreeSet<&'a str>>,
-{
-    let mut base: Vec<String> = entry_path.split('/').map(str::to_owned).collect();
-    base.pop();
-    let initial_pending: VecDeque<String> = target.split('/').map(str::to_owned).collect();
-    let mut queue: VecDeque<(Vec<String>, VecDeque<String>, usize)> = VecDeque::new();
-    *total_states += 1;
-    if *total_states > MAX_SYMLINK_CHAIN_STATES {
-        bail!(
-            "symlink chain verification exceeded {MAX_SYMLINK_CHAIN_STATES}-state safety budget (ambiguous symlink aliases around `{}`)",
-            safe_text(entry_path)
-        );
-    }
-    queue.push_back((base, initial_pending, 0));
-
-    while let Some((mut resolved, mut pending, mut hops)) = queue.pop_front() {
-        while let Some(seg) = pending.pop_front() {
-            match seg.as_str() {
-                "" | "." => continue,
-                ".." => {
-                    if resolved.pop().is_none() {
-                        bail!(
-                            "hostile symlink chain from `{}` -> `{}` escapes destination directory",
-                            safe_text(entry_path),
-                            safe_text(target)
-                        );
-                    }
-                    continue;
-                }
-                _ => resolved.push(seg),
-            }
-            let current = resolved.join("/");
-            if let Some(next_targets) = lookup(&current) {
-                hops += 1;
-                if hops > MAX_SYMLINK_HOPS {
-                    bail!(
-                        "hostile symlink `{}`: symlink chain exceeds {MAX_SYMLINK_HOPS} hops",
-                        safe_text(entry_path)
-                    );
-                }
-                resolved.pop();
-                for next_target in next_targets {
-                    // Charge the aggregate state budget BEFORE cloning/enqueueing
-                    // so queue allocation is strictly bounded.
-                    *total_states += 1;
-                    if *total_states > MAX_SYMLINK_CHAIN_STATES {
-                        bail!(
-                            "symlink chain verification exceeded {MAX_SYMLINK_CHAIN_STATES}-state safety budget (ambiguous symlink aliases around `{}`)",
-                            safe_text(entry_path)
-                        );
-                    }
-                    if next_target.starts_with('/')
-                        || next_target.contains('\\')
-                        || next_target.contains(':')
-                    {
-                        bail!(
-                            "hostile symlink chain from `{}` -> `{}` traverses escaping destination symlink `{}` -> `{}`",
-                            safe_text(entry_path),
-                            safe_text(target),
-                            safe_text(&current),
-                            safe_text(next_target)
-                        );
-                    }
-                    let mut branch_pending = pending.clone();
-                    let parts: Vec<String> = next_target.split('/').map(str::to_owned).collect();
-                    for part in parts.into_iter().rev() {
-                        branch_pending.push_front(part);
-                    }
-                    queue.push_back((resolved.clone(), branch_pending, hops));
-                }
-                break;
-            }
-        }
-    }
-    Ok(())
-}
-
 struct RetainedNamespace {
     symlinks: BTreeMap<String, String>,
     dirs: BTreeSet<String>,
@@ -2303,86 +2195,81 @@ fn collect_retained_namespace(
     dest_dir: &Path,
     skip_exact_top: Option<&str>,
     staged_entries: &BTreeSet<String>,
+    work: &mut ChainWork,
 ) -> Result<RetainedNamespace> {
     let mut out = RetainedNamespace {
         symlinks: BTreeMap::new(),
         dirs: BTreeSet::new(),
     };
     let mut visited = 0_u64;
-    scan_dest_namespace(
-        dest_dir,
-        "",
-        skip_exact_top,
-        staged_entries,
-        &mut visited,
-        &mut out,
-    )?;
-    Ok(out)
-}
-
-fn scan_dest_namespace(
-    dir: &Path,
-    prefix: &str,
-    skip_exact_top: Option<&str>,
-    staged_entries: &BTreeSet<String>,
-    visited: &mut u64,
-    out: &mut RetainedNamespace,
-) -> Result<()> {
-    for item in fs::read_dir(dir)
-        .with_context(|| format!("inspecting destination directory `{}`", dir.display()))?
-    {
-        let item = item?;
-        let name = item.file_name();
-        let name_str = name.to_str().ok_or_else(|| {
-            anyhow::anyhow!(
-                "destination `{}` contains a non-UTF-8 entry; refusing to merge without full symlink verification",
-                dir.display()
-            )
-        })?;
-        if prefix.is_empty() && skip_exact_top == Some(name_str) {
-            continue;
-        }
-        *visited += 1;
-        if *visited > DEFAULT_PULL_MAX_ENTRIES {
-            return Err(limit_error(format!(
-                "destination `{}` exceeds {DEFAULT_PULL_MAX_ENTRIES} entries; refusing merge because symlink safety cannot be verified",
-                dir.display()
-            )));
-        }
-        let rel = if prefix.is_empty() {
-            name_str.to_owned()
-        } else {
-            format!("{prefix}/{name_str}")
-        };
-        let path = dir.join(&name);
-        let meta = fs::symlink_metadata(&path)
-            .with_context(|| format!("inspecting destination entry `{}`", safe_text(&rel)))?;
-        if is_reparse_or_symlink(&meta) {
-            // Only exclude an existing symlink when the exact relative path is
-            // overwritten (never drop retained symlinks on case-sensitive FSes).
-            if staged_entries.contains(&rel) {
-                continue;
-            }
-            let target = fs::read_link(&path)
-                .with_context(|| format!("reading destination symlink `{}`", safe_text(&rel)))?;
-            let t = target.to_str().ok_or_else(|| {
+    // Iterative, so a deep destination costs no stack; every entry's
+    // relative path, full path and link target is paid for (in `work`, the
+    // same budget that then verifies the namespace) before it is built.
+    let mut pending: Vec<(PathBuf, String)> = vec![(dest_dir.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = pending.pop() {
+        for item in fs::read_dir(&dir)
+            .with_context(|| format!("inspecting destination directory `{}`", dir.display()))?
+        {
+            let item = item?;
+            let name = item.file_name();
+            let name_str = name.to_str().ok_or_else(|| {
                 anyhow::anyhow!(
-                    "destination symlink `{}` has a non-UTF-8 target; refusing merge",
-                    safe_text(&rel)
+                    "destination `{}` contains a non-UTF-8 entry; refusing to merge without full symlink verification",
+                    dir.display()
                 )
             })?;
-            // Links `pull` created on Windows store `\\` separators.
-            #[cfg(windows)]
-            let t = links::native_relative_target(t).unwrap_or_else(|| t.to_owned());
-            #[cfg(not(windows))]
-            let t = t.to_owned();
-            out.symlinks.insert(rel, t);
-        } else if meta.is_dir() {
-            out.dirs.insert(rel.clone());
-            scan_dest_namespace(&path, &rel, skip_exact_top, staged_entries, visited, out)?;
+            if prefix.is_empty() && skip_exact_top == Some(name_str) {
+                continue;
+            }
+            visited += 1;
+            if visited > DEFAULT_PULL_MAX_ENTRIES {
+                return Err(limit_error(format!(
+                    "destination `{}` exceeds {DEFAULT_PULL_MAX_ENTRIES} entries; refusing merge because symlink safety cannot be verified",
+                    dir.display()
+                )));
+            }
+            work.charge(
+                1,
+                2 * (prefix.len() + 1 + name_str.len()) + dir.as_os_str().len(),
+                name_str,
+            )?;
+            let rel = if prefix.is_empty() {
+                name_str.to_owned()
+            } else {
+                format!("{prefix}/{name_str}")
+            };
+            let path = dir.join(&name);
+            let meta = fs::symlink_metadata(&path)
+                .with_context(|| format!("inspecting destination entry `{}`", safe_text(&rel)))?;
+            if is_reparse_or_symlink(&meta) {
+                // Only exclude an existing symlink when the exact relative path is
+                // overwritten (never drop retained symlinks on case-sensitive FSes).
+                if staged_entries.contains(&rel) {
+                    continue;
+                }
+                let target = fs::read_link(&path).with_context(|| {
+                    format!("reading destination symlink `{}`", safe_text(&rel))
+                })?;
+                let t = target.to_str().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "destination symlink `{}` has a non-UTF-8 target; refusing merge",
+                        safe_text(&rel)
+                    )
+                })?;
+                work.charge(0, t.len(), &rel)?;
+                // Links `pull` created on Windows store `\\` separators.
+                #[cfg(windows)]
+                let t = links::native_relative_target(t).unwrap_or_else(|| t.to_owned());
+                #[cfg(not(windows))]
+                let t = t.to_owned();
+                out.symlinks.insert(rel, t);
+            } else if meta.is_dir() {
+                out.dirs.insert(rel.clone());
+                pending.push((path, rel));
+            }
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Join `rel` (validated forward-slash relative path) onto `root`, verifying no
@@ -3378,6 +3265,131 @@ mod tests {
     }
 
     #[test]
+    fn global_pax_values_copied_into_entries_count_against_the_metadata_cap() {
+        // One ~1 KiB global link target reused by thousands of small symlink
+        // headers: every copy is charged, so the metadata cap stops it.
+        // About 1 KiB with short components (macOS caps a link target there).
+        let target = "t/".repeat(500);
+        let mut records = Vec::new();
+        append_pax_record(&mut records, "linkpath", &target);
+        let mut tar = raw_entry("pax_global", b'g', &records, 0o644, None);
+        // Fewer entries than the entry limit: only the charged copies can trip.
+        for i in 0..16_000 {
+            tar.extend_from_slice(&raw_entry(&format!("l{i}"), b'2', &[], 0o777, None));
+        }
+        let dest = tempfile::tempdir().unwrap();
+        let limits = ExtractLimits {
+            max_bytes: DEFAULT_PULL_MAX_BYTES,
+            max_entries: 16_384,
+        };
+        let err = extract_tar_gz(
+            &finish_raw(tar)[..],
+            &dest.path().join("out"),
+            limits,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("archive metadata exceeds safety limit"),
+            "got: {err:#}"
+        );
+
+        // A few inherited values are fine.
+        let mut tar = raw_entry("pax_global", b'g', &records, 0o644, None);
+        for i in 0..3 {
+            tar.extend_from_slice(&raw_entry(&format!("l{i}"), b'2', &[], 0o777, None));
+        }
+        extract_tar_gz(
+            &finish_raw(tar)[..],
+            &dest.path().join("ok"),
+            limits,
+            |_| {},
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn retained_destination_scan_is_paid_from_the_namespace_budget() {
+        let dest = tempfile::tempdir().unwrap();
+        let deep: PathBuf = (0..40).map(|i| format!("d{i}")).collect();
+        fs::create_dir_all(dest.path().join(&deep)).unwrap();
+        let mut work = ChainWork::default();
+        let ns =
+            collect_retained_namespace(dest.path(), None, &BTreeSet::new(), &mut work).unwrap();
+        assert_eq!(ns.dirs.len(), 40);
+        // Every relative path is paid for (twice: built and stored), so a
+        // deep destination's quadratic prefix bytes count in full.
+        let rel_bytes: usize = ns.dirs.iter().map(String::len).sum();
+        assert!(work.bytes >= 2 * rel_bytes as u64, "{work:?}");
+        assert_eq!(work.components, 40);
+        // An exhausted budget fails closed while scanning, before verifying.
+        let mut work = ChainWork {
+            components: super::super::chains::MAX_CHAIN_COMPONENTS,
+            ..ChainWork::default()
+        };
+        let err = collect_retained_namespace(dest.path(), None, &BTreeSet::new(), &mut work)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(err.to_string().contains("work budget"), "got: {err}");
+    }
+
+    #[test]
+    fn path_aliases_match_whole_prefix_lowercasing_and_store_segments_once() {
+        let mut aliases = PathAliases::default();
+        aliases.check("Dir/a.txt").unwrap();
+        aliases.check("Dir/b.txt").unwrap();
+        let err = aliases.check("dir/c.txt").unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "hostile archive path `dir` collides case-insensitively with `Dir`"
+        );
+        let err = aliases.check("Dir/A.TXT").unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "hostile archive path `Dir/A.TXT` collides case-insensitively with `Dir/a.txt`"
+        );
+        // Final sigma lowercases the same at a segment end as before a `/`.
+        let mut sigma = PathAliases::default();
+        sigma.check("ΑΣ/x").unwrap();
+        assert!(sigma.check("ας/y").is_err());
+        assert!(sigma.check("ΑΣ/y").is_ok());
+
+        // Many entries under one deep, long directory: storage holds each
+        // segment once instead of every prefix of every path.
+        let deep = (0..60)
+            .map(|i| format!("{i:0>60}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let mut big = PathAliases::default();
+        for i in 0..2_000 {
+            big.check(&format!("{deep}/f{i}")).unwrap();
+        }
+        let stored: usize = big
+            .nodes
+            .iter()
+            .flat_map(|n| n.children.iter())
+            .map(|(k, (_, first))| k.len() + first.len())
+            .sum();
+        assert!(stored < 2 * (60 * 60 + 2_000 * 6), "stored {stored} bytes");
+
+        // Archive symlinks among the prefixes: the shortest one is named.
+        let mut tree = PathAliases::default();
+        let link = tree.check("a/l").unwrap();
+        assert!(link.under_link.is_none());
+        tree.mark_link(&link);
+        let inner = tree.check("a/l/m").unwrap();
+        tree.mark_link(&inner);
+        let err = tree.check("a/l/m/x").unwrap().refuse_under_link("a/l/m/x");
+        assert_eq!(
+            err.unwrap_err().to_string(),
+            "hostile archive path `a/l/m/x` traverses symlink `a/l`"
+        );
+        // The link itself and its siblings are not under it.
+        assert!(tree.check("a/l").unwrap().under_link.is_none());
+        assert!(tree.check("a/lx/y").unwrap().under_link.is_none());
+    }
+
+    #[test]
     fn validates_complete_gzip_stream_and_strict_tar_eof() {
         let dest = tempfile::tempdir().unwrap();
         // 1. Empty gzip stream (0 tar bytes) -> rejected.
@@ -3644,10 +3656,11 @@ mod tests {
         assert!(err_hfs.to_string().contains("escapes"), "got: {err_hfs}");
 
         // 2. Exponential ambiguous case-folded graph (2 distinct targets per
-        // colliding key => 2^16 states) hits the aggregate state budget cleanly.
+        // colliding key => 2^40 chains within the hop limit) hits the
+        // aggregate work budget cleanly.
         let mut exp = BTreeMap::new();
-        for i in 0..16 {
-            let (t1, t2) = if i + 1 < 16 {
+        for i in 0..40 {
+            let (t1, t2) = if i + 1 < 40 {
                 (format!("l{}/a", i + 1), format!("l{}/b", i + 1))
             } else {
                 ("leaf_a".to_owned(), "leaf_b".to_owned())
@@ -3658,7 +3671,7 @@ mod tests {
         let err_budget = verify_symlink_chains(&exp).unwrap_err();
         assert!(
             err_budget.to_string().contains("budget"),
-            "expected state budget refusal, got: {err_budget}"
+            "expected work budget refusal, got: {err_budget}"
         );
 
         // 3. Unsupported control-byte tar typeflag renders as hex (no raw ESC).

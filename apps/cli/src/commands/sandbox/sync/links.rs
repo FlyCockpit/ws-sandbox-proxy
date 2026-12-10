@@ -19,6 +19,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use super::archive::{MAX_SYMLINK_HOPS, is_reparse_or_symlink, safe_text};
+use super::chains::{ChainWork, Cursor as TrieCursor, Trie};
 
 /// What `wssp sandbox pull` does with a symlink the OS refuses to create for
 /// lack of privilege. Links are always created where the OS permits it.
@@ -141,21 +142,23 @@ pub struct StagedNamespace<'a> {
 /// namespace, never leaving `stage_root` or crossing a link or reparse point
 /// on disk, and every copied byte counts against `remaining_bytes`
 /// (`--max-size`).
-pub fn settle(
+pub(super) fn settle(
     pending: &[PendingLink],
     stage_root: &Path,
     staged: &StagedNamespace<'_>,
     mode: SymlinkFallback,
     mut remaining_bytes: u64,
     on_limit: impl Fn() -> anyhow::Error,
+    work: &mut ChainWork,
 ) -> Result<Settled> {
     let mut out = Settled::default();
-    let index = LinkIndex::exact(staged.symlinks);
+    let index = LinkIndex::exact(staged.symlinks, work)?;
+    let dirs = DirIndex::new(staged.dirs, work)?;
     for (rel, link_path, target) in pending {
         let reason = match mode {
             SymlinkFallback::Skip => Some(SkipReason::NotPermitted),
             SymlinkFallback::CopyTarget => {
-                match staged_regular_file(rel, target, stage_root, staged, &index)? {
+                match staged_regular_file(rel, target, stage_root, staged, &index, &dirs)? {
                     Err(reason) => Some(reason),
                     Ok(source) => {
                         let written = copy_bounded(&source, link_path, remaining_bytes)
@@ -192,8 +195,9 @@ fn staged_regular_file(
     stage_root: &Path,
     staged: &StagedNamespace<'_>,
     index: &LinkIndex<'_>,
+    dirs: &DirIndex,
 ) -> Result<Result<PathBuf, SkipReason>> {
-    let Some(resolved) = resolve_link(rel, target, index, Some(staged.dirs)) else {
+    let Some(resolved) = resolve_link(rel, target, index, Some(dirs)) else {
         return Ok(Err(SkipReason::TargetNotInPulledTree));
     };
     // `..` out of a file or a missing path never resolves, even at the root.
@@ -233,31 +237,75 @@ fn staged_regular_file(
     Ok(Ok(cur))
 }
 
-/// A symlink map prepared once for many resolutions.
+/// A symlink map prepared once for many resolutions: component tries, so a
+/// lookup costs only the segment just entered, never the whole path.
 pub struct LinkIndex<'a> {
-    exact: &'a BTreeMap<String, String>,
-    folded: Option<BTreeMap<String, &'a str>>,
+    targets: Vec<&'a str>,
+    exact: Trie,
+    /// Lowercased keys (empty unless folding); for keys that lowercase
+    /// alike, the last in map order wins.
+    folded: Trie,
+    fold: bool,
 }
 
 impl<'a> LinkIndex<'a> {
-    /// Exact-case lookups (guest semantics).
-    pub fn exact(symlinks: &'a BTreeMap<String, String>) -> Self {
-        Self {
-            exact: symlinks,
-            folded: None,
-        }
+    /// Exact-case lookups (guest semantics). Paid from `work` before it is
+    /// built, like every index over a pulled namespace.
+    pub(super) fn exact(
+        symlinks: &'a BTreeMap<String, String>,
+        work: &mut ChainWork,
+    ) -> Result<Self> {
+        Self::build(symlinks, false, work)
     }
 
     /// Exact, then case-folded lookups (how Windows resolves a created link).
-    pub fn folded(symlinks: &'a BTreeMap<String, String>) -> Self {
-        let folded = symlinks
-            .iter()
-            .map(|(k, v)| (k.to_lowercase(), v.as_str()))
-            .collect();
-        Self {
-            exact: symlinks,
-            folded: Some(folded),
+    pub(super) fn folded(
+        symlinks: &'a BTreeMap<String, String>,
+        work: &mut ChainWork,
+    ) -> Result<Self> {
+        Self::build(symlinks, true, work)
+    }
+
+    fn build(
+        symlinks: &'a BTreeMap<String, String>,
+        fold: bool,
+        work: &mut ChainWork,
+    ) -> Result<Self> {
+        let bytes: usize = symlinks.iter().map(|(k, v)| k.len() + v.len()).sum();
+        let passes = if fold { 4 } else { 2 };
+        work.charge(passes * symlinks.len(), passes * bytes, "link index")?;
+        let mut index = Self {
+            targets: Vec::with_capacity(symlinks.len()),
+            exact: Trie::new(),
+            folded: Trie::new(),
+            fold,
+        };
+        for (id, (path, target)) in symlinks.iter().enumerate() {
+            let id = u32::try_from(id).unwrap_or(u32::MAX);
+            index.targets.push(target.as_str());
+            index.exact.set(path.split('/'), id);
+            if fold {
+                let keys: Vec<String> = path.split('/').map(str::to_lowercase).collect();
+                index.folded.set(keys.iter().map(String::as_str), id);
+            }
         }
+        Ok(index)
+    }
+}
+
+/// A directory set prepared once for many resolutions.
+pub struct DirIndex(Trie);
+
+impl DirIndex {
+    /// Paid from `work` before it is built.
+    pub(super) fn new(dirs: &BTreeSet<String>, work: &mut ChainWork) -> Result<Self> {
+        let bytes: usize = dirs.iter().map(String::len).sum();
+        work.charge(2 * dirs.len(), 2 * bytes, "directory index")?;
+        let mut trie = Trie::new();
+        for dir in dirs {
+            trie.set(dir.split('/'), 0);
+        }
+        Ok(Self(trie))
     }
 }
 
@@ -274,44 +322,42 @@ pub struct Resolved {
     pub crossed_non_dir: bool,
 }
 
-/// The path being resolved, kept joined (and case-folded when needed) so
-/// each step costs only its own segment: resolution is linear in the
-/// components processed, and no budget ever changes its answer.
+/// The path being resolved: the joined path (the answer) plus trie cursors
+/// for each lookup, so each step costs only its own segment and resolution
+/// is linear in the components processed. No budget ever changes its answer;
+/// the escape check already paid for a superset of these walks.
 struct Cursor {
     path: String,
-    folded: Option<String>,
-    /// (segment bytes, folded segment bytes) per component.
-    lens: Vec<(usize, usize)>,
+    /// Bytes of each component.
+    lens: Vec<usize>,
+    exact: TrieCursor,
+    folded: TrieCursor,
+    dirs: TrieCursor,
 }
 
 impl Cursor {
-    fn push(&mut self, seg: &str) {
-        let sep = usize::from(!self.lens.is_empty());
-        if sep == 1 {
+    fn push(&mut self, seg: &str, index: &LinkIndex<'_>, dirs: &Trie) {
+        if !self.lens.is_empty() {
             self.path.push('/');
         }
         self.path.push_str(seg);
-        let folded_len = match &mut self.folded {
-            Some(folded) => {
-                if sep == 1 {
-                    folded.push('/');
-                }
-                let lower = seg.to_lowercase();
-                folded.push_str(&lower);
-                lower.len()
-            }
-            None => 0,
-        };
-        self.lens.push((seg.len(), folded_len));
+        self.lens.push(seg.len());
+        self.exact.push(&index.exact, seg);
+        if index.fold && self.folded.on_trie() {
+            self.folded.push(&index.folded, &seg.to_lowercase());
+        } else {
+            self.folded.push(&index.folded, "");
+        }
+        self.dirs.push(dirs, seg);
     }
 
     fn pop(&mut self) -> Option<()> {
-        let (len, folded_len) = self.lens.pop()?;
+        let len = self.lens.pop()?;
         let sep = usize::from(!self.lens.is_empty());
         self.path.truncate(self.path.len() - len - sep);
-        if let Some(folded) = &mut self.folded {
-            folded.truncate(folded.len() - folded_len - sep);
-        }
+        self.exact.pop();
+        self.folded.pop();
+        self.dirs.pop();
         Some(())
     }
 }
@@ -324,17 +370,21 @@ pub fn resolve_link(
     entry_path: &str,
     target: &str,
     index: &LinkIndex<'_>,
-    dirs: Option<&BTreeSet<String>>,
+    dirs: Option<&DirIndex>,
 ) -> Option<Resolved> {
     let tail_is_dir = |t: &str| matches!(t.rsplit('/').next(), Some("" | "." | ".."));
+    let no_dirs = Trie::new();
+    let dir_trie = dirs.map_or(&no_dirs, |d| &d.0);
     let mut cur = Cursor {
         path: String::new(),
-        folded: index.folded.as_ref().map(|_| String::new()),
         lens: Vec::new(),
+        exact: TrieCursor::root(),
+        folded: TrieCursor::root(),
+        dirs: TrieCursor::root(),
     };
     if let Some((parent, _)) = entry_path.rsplit_once('/') {
         for seg in parent.split('/') {
-            cur.push(seg);
+            cur.push(seg, index, dir_trie);
         }
     }
     let mut must_be_dir = tail_is_dir(target);
@@ -345,19 +395,20 @@ pub fn resolve_link(
         match seg.as_str() {
             "" | "." => continue,
             ".." => {
-                if !cur.lens.is_empty() && dirs.is_some_and(|d| !d.contains(&cur.path)) {
+                if !cur.lens.is_empty() && dirs.is_some() && cur.dirs.links(dir_trie).is_empty() {
                     crossed_non_dir = true;
                 }
                 cur.pop()?;
                 continue;
             }
-            _ => cur.push(&seg),
+            _ => cur.push(&seg, index, dir_trie),
         }
-        let next = index.exact.get(&cur.path).map(String::as_str).or_else(|| {
-            let folded = index.folded.as_ref()?;
-            folded.get(cur.folded.as_deref()?).copied()
-        });
-        if let Some(next_target) = next {
+        let id = match cur.exact.links(&index.exact) {
+            [id, ..] => Some(*id),
+            [] => cur.folded.links(&index.folded).first().copied(),
+        };
+        if let Some(id) = id {
+            let next_target = index.targets[id as usize];
             hops += 1;
             if hops > MAX_SYMLINK_HOPS {
                 return None;

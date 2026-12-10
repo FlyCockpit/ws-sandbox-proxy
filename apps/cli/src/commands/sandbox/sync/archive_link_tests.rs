@@ -636,11 +636,20 @@ fn links_typed_for_an_empty_swap_are_retyped_for_the_merged_namespace() {
     let created = vec![(("l".to_owned(), PathBuf::from("l"), "d".to_owned()), false)];
     // Staged only: `d` does not exist, a file link is right.
     let staged_dirs = BTreeSet::new();
-    assert!(links_to_retype(&created, &LinkTyping::new(&staged_links, &staged_dirs)).is_empty());
+    assert!(
+        links_to_retype(
+            &created,
+            &LinkTyping::new(&staged_links, &staged_dirs, &mut ChainWork::default()).unwrap()
+        )
+        .is_empty()
+    );
     // The destination gained directory `d` before the swap fell back.
     let combined_dirs = BTreeSet::from(["d".to_owned()]);
     assert_eq!(
-        links_to_retype(&created, &LinkTyping::new(&staged_links, &combined_dirs)),
+        links_to_retype(
+            &created,
+            &LinkTyping::new(&staged_links, &combined_dirs, &mut ChainWork::default()).unwrap()
+        ),
         [0]
     );
 }
@@ -650,7 +659,11 @@ fn deep_retained_directories_type_links_as_directories() {
     let deep = vec!["d"; 70].join("/");
     let links = BTreeMap::from([("l".to_owned(), deep.clone())]);
     let dirs = BTreeSet::from([deep]);
-    assert!(LinkTyping::new(&links, &dirs).is_dir("l", &links["l"]));
+    assert!(
+        LinkTyping::new(&links, &dirs, &mut ChainWork::default())
+            .unwrap()
+            .is_dir("l", &links["l"])
+    );
 }
 
 fn fake_link(_: &str, link: &Path, is_dir: bool) -> Result<(), LinkError> {
@@ -695,7 +708,7 @@ fn retyping_recreates_or_falls_back_like_any_link() {
     let root = tempfile::tempdir().unwrap();
     let mut staged = staged_with_mistyped_link(root.path(), fake_link);
     staged
-        .retype_created_links(&typing_links, &no_dirs)
+        .retype_created_links(&typing_links, &no_dirs, &mut ChainWork::default())
         .unwrap();
     assert!(
         fs::metadata(staged.stage.path().join("l"))
@@ -709,11 +722,13 @@ fn retyping_recreates_or_falls_back_like_any_link() {
     let root = tempfile::tempdir().unwrap();
     let mut staged = staged_with_mistyped_link(root.path(), not_permitted);
     staged
-        .retype_created_links(&typing_links, &no_dirs)
+        .retype_created_links(&typing_links, &no_dirs, &mut ChainWork::default())
         .unwrap();
     assert!(staged.created_links.is_empty());
     assert_eq!(staged.refused_symlinks.len(), 1);
-    staged.materialize_links(&typing_links, &no_dirs).unwrap();
+    staged
+        .materialize_links(&typing_links, &no_dirs, &mut ChainWork::default())
+        .unwrap();
     assert_eq!(staged.settled.copied, ["l"]);
     assert_eq!(fs::read(staged.stage.path().join("l")).unwrap(), b"xx");
 
@@ -721,7 +736,7 @@ fn retyping_recreates_or_falls_back_like_any_link() {
     let root = tempfile::tempdir().unwrap();
     let mut staged = staged_with_mistyped_link(root.path(), other_error);
     let err = staged
-        .retype_created_links(&typing_links, &no_dirs)
+        .retype_created_links(&typing_links, &no_dirs, &mut ChainWork::default())
         .unwrap_err();
     assert!(
         format!("{err:#}").contains("creating symlink `l`"),

@@ -32,8 +32,8 @@ fn resolve_link_follows_chains_and_refuses_climbing_out() {
         ("loop1", "loop2"),
         ("loop2", "loop1"),
     ]);
-    let exact = LinkIndex::exact(&links);
-    let folded = LinkIndex::folded(&links);
+    let exact = LinkIndex::exact(&links, &mut ChainWork::default()).unwrap();
+    let folded = LinkIndex::folded(&links, &mut ChainWork::default()).unwrap();
     let r = |entry: &str, target: &str| resolve_link(entry, target, &exact, None);
     assert_eq!(final_path(r("b", "a/f.txt")), Some("d/f.txt".into()));
     assert_eq!(final_path(r("x/y/z", "../../d")), Some("d".into()));
@@ -53,7 +53,7 @@ fn resolve_link_follows_chains_and_refuses_climbing_out() {
     assert!(r("c", "slash").unwrap().must_be_dir);
     assert!(!r("c", "slash/f.txt").unwrap().must_be_dir);
     // `..` out of something not in the directory set is recorded.
-    let dirs = BTreeSet::from(["d".to_owned()]);
+    let dirs = DirIndex::new(&BTreeSet::from(["d".to_owned()]), &mut ChainWork::default()).unwrap();
     let up = resolve_link("c", "f.txt/../g.txt", &exact, Some(&dirs)).unwrap();
     assert!(up.crossed_non_dir);
     assert_eq!(up.path, "g.txt");
@@ -75,7 +75,7 @@ fn resolve_link_is_exact_for_long_and_deep_paths() {
         ("l2", &format!("{pad}l3")),
         ("l3", &format!("{pad}f.txt")),
     ]);
-    let exact = LinkIndex::exact(&links);
+    let exact = LinkIndex::exact(&links, &mut ChainWork::default()).unwrap();
     assert_eq!(
         final_path(resolve_link("l0", "l1", &exact, None)),
         Some("f.txt".into())
@@ -87,7 +87,7 @@ fn resolve_link_is_exact_for_long_and_deep_paths() {
     );
     // Case-folded cursor stays aligned through pops.
     let links = map(&[("Dir/Λink", "../T.txt")]);
-    let folded = LinkIndex::folded(&links);
+    let folded = LinkIndex::folded(&links, &mut ChainWork::default()).unwrap();
     assert_eq!(
         final_path(resolve_link("x", "dir/λINK", &folded, None)),
         Some("T.txt".into())
@@ -270,9 +270,15 @@ impl Stage {
             entries: &self.entries,
             dirs: &self.dirs,
         };
-        settle(&refused, self.dir.path(), &ns, mode, budget, || {
-            anyhow::anyhow!("over budget")
-        })
+        settle(
+            &refused,
+            self.dir.path(),
+            &ns,
+            mode,
+            budget,
+            || anyhow::anyhow!("over budget"),
+            &mut ChainWork::default(),
+        )
     }
 }
 
@@ -395,4 +401,23 @@ fn settle_copy_target_counts_copies_against_the_byte_budget() {
         .settle_only(&["a".into(), "b".into()], SymlinkFallback::CopyTarget, 20)
         .unwrap();
     assert_eq!(out.copied_bytes, 20);
+}
+
+/// Indexes over a pulled namespace pay for themselves before they are built.
+#[test]
+fn link_and_directory_indexes_are_paid_before_building() {
+    use super::super::chains::MAX_CHAIN_COMPONENTS;
+    let links = map(&[("a", "b")]);
+    let dirs = BTreeSet::from(["d".to_owned()]);
+    let exhausted = || ChainWork {
+        components: MAX_CHAIN_COMPONENTS,
+        ..ChainWork::default()
+    };
+    assert!(LinkIndex::exact(&links, &mut exhausted()).is_err());
+    assert!(LinkIndex::folded(&links, &mut exhausted()).is_err());
+    assert!(DirIndex::new(&dirs, &mut exhausted()).is_err());
+    let mut work = ChainWork::default();
+    LinkIndex::folded(&links, &mut work).unwrap();
+    DirIndex::new(&dirs, &mut work).unwrap();
+    assert!(work.bytes >= 4 * 2 + 2, "{work:?}");
 }

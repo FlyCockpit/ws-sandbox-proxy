@@ -11,6 +11,7 @@
 //!   grants to guest command execution.
 
 pub mod archive;
+mod chains;
 pub mod git;
 pub mod ignore;
 pub mod links;
@@ -234,6 +235,274 @@ impl PullOutput {
     }
 }
 
+/// The guest path-alias check and symlink-chain verifier shared by both push
+/// unpackers (one definition, so the two cannot drift). Python inside a single-quoted shell
+/// word: no `'` characters.
+macro_rules! guest_namespace_checks_py {
+    () => {
+        r#"import collections, re
+
+ignorable_ranges = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF))
+drop_ignorable = {cp: None for lo, hi in ignorable_ranges for cp in range(lo, hi + 1)}
+
+def fold_key(s):
+    # How Linux casefolding directories compare names (NFDICF): drop default
+    # ignorables, then canonical caseless matching, NFD(casefold(NFD(s))).
+    s = s.translate(drop_ignorable)
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", s).casefold())
+
+def fold_seg(s):
+    # ASCII has no ignorables and needs no normalization.
+    return s.lower() if s.isascii() else fold_key(s)
+
+fold_budget = [0]
+fold_cache = {}
+# What is being checked, for the folding budget error: (path or segments, phase).
+fold_at = ["", ""]
+
+scalar_facts = {}
+non_ascii = re.compile("[^\x00-\x7f]+")
+
+def mark_runs(stream):
+    # (leading marks, has a starter, marks after the last starter, run
+    # positions summed over marks after the first starter) of one stream.
+    flags = [unicodedata.combining(x) != 0 for x in stream]
+    lead = 0
+    while lead < len(flags) and flags[lead]:
+        lead += 1
+    if lead == len(flags):
+        return (lead, False, 0, 0)
+    run = 0
+    inner = 0
+    for flag in flags[lead:]:
+        if flag:
+            run += 1
+            inner += run
+        else:
+            run = 0
+    return (lead, True, run, inner)
+
+def scalar_fact(ch):
+    # Per scalar, once (paid when first seen): the length of the two
+    # decomposed streams fold_key orders and their combining-mark runs.
+    fact = scalar_facts.get(ch)
+    if fact is None:
+        fold_budget[0] += 64
+        first = unicodedata.normalize("NFD", ch)
+        second = unicodedata.normalize("NFD", first.casefold())
+        fact = (len(first) + len(second), mark_runs(first), mark_runs(second))
+        scalar_facts[ch] = fact
+    return fact
+
+def fold_cost(s):
+    # Characters to reserve before folding `s`: an upper bound on the work of
+    # fold_key as executed. Linear part: the decomposed streams it builds.
+    # Quadratic part: each pass orders a stream with an insertion sort, so
+    # every combining mark may move past the marks before it in its run. Runs
+    # are measured on the per-scalar decomposed stream of each pass (ordering
+    # only permutes marks inside a run, so run boundaries are the same as in
+    # the real stream); removed ignorables do not end a run; ASCII characters
+    # are starters in both streams.
+    if s.isascii():
+        return len(s)
+    cost = 2 * len(s)
+    # Common case: every non-ASCII scalar starts with a starter in both
+    # streams, so its runs never join the previous scalar and its cost does
+    # not depend on its neighbours: sum per distinct scalar.
+    simple = 0
+    for ch, count in collections.Counter(s).items():
+        if ch < "\x80" or ord(ch) in drop_ignorable:
+            continue
+        length, first, second = scalar_fact(ch)
+        if first[0] or second[0] or not first[1] or not second[1]:
+            simple = -1
+            break
+        simple += count * (length + first[3] + second[3])
+    if simple >= 0:
+        return cost + simple
+    run0 = 0
+    run1 = 0
+    last = 0
+    for m in non_ascii.finditer(s):
+        if m.start() > last:
+            run0 = 0
+            run1 = 0
+        last = m.end()
+        for ch in m.group():
+            if ord(ch) in drop_ignorable:
+                continue
+            length, first, second = scalar_fact(ch)
+            cost += length
+            lead, starter, trail, inner = first
+            cost += lead * run0 + lead * (lead + 1) // 2
+            run0 = trail if starter else run0 + lead
+            if starter:
+                cost += inner
+            lead, starter, trail, inner = second
+            cost += lead * run1 + lead * (lead + 1) // 2
+            run1 = trail if starter else run1 + lead
+            if starter:
+                cost += inner
+    return cost
+
+def fold_cached(s):
+    # Invariant: every fold in this unpacker goes through here. Each distinct
+    # segment is folded once, paid before folding (and before estimating its
+    # cost) from one per-process budget, so no name shape or repetition can
+    # make folding work exceed it.
+    key = fold_cache.get(s)
+    if key is None:
+        fold_budget[0] += len(s)
+        if fold_budget[0] <= 268435456:
+            fold_budget[0] += fold_cost(s)
+        if fold_budget[0] > 268435456:
+            path, phase = fold_at
+            if not isinstance(path, str):
+                path = "/".join(path)
+            bad(f"name folding{phase} exceeded its work budget (268435456 characters) at {path[:400]!r}, segment {s[:200]!r}")
+        key = fold_seg(s)
+        fold_cache[s] = key
+    return key
+
+def alias_check(root, segs, msg):
+    # Invariant: two distinct path prefixes never share a caseless key. A trie
+    # of folded segments (folding per segment equals folding the path: nothing
+    # composes or folds across "/"), so a path costs O(its length). Returns
+    # how many directory prefixes this path saw first.
+    fold_at[0] = segs
+    fold_at[1] = ""
+    node = root
+    new_dirs = 0
+    last = len(segs) - 1
+    for i, seg in enumerate(segs):
+        kk = fold_cached(seg)
+        nxt = node.get(kk)
+        if nxt is None:
+            nxt = [seg, {}, False]
+            node[kk] = nxt
+        elif nxt[0] != seg:
+            bad(msg)
+        if i < last and not nxt[2]:
+            nxt[2] = True
+            new_dirs += 1
+        node = nxt[1]
+    return new_dirs
+
+def verify_chains(symlinks, where):
+    # Invariant: no symlink chain resolves above the root, on a filesystem
+    # that matches names exactly or caselessly, in at most 40 hops. One walk
+    # per link with an exact and a caseless trie cursor: an exact link is
+    # followed (with its aliases); a caseless-only match may be the aliased
+    # link or a plain directory, so both are walked, the directory after the
+    # alias branches (live walks stay within hops x branches). Indexing and
+    # walking share one work budget (components and code points), charged
+    # before the work, that no target length, hop count, depth or alias
+    # branching can exceed.
+    max_components = 4194304
+    max_chars = 268435456
+    work = [0, 0]
+    at = [""]
+    def charge(components, chars):
+        work[0] += components
+        work[1] += chars
+        if work[0] > max_components or work[1] > max_chars:
+            bad(f"symlink chain verification{where} exceeded its work budget ({max_components} path components or {max_chars} characters) at {at[0]!r}")
+    keyfs = (lambda s: s, fold_cached)
+    tries = (({}, set()), ({}, set()))
+    fold_at[1] = where
+    for k, v in symlinks.items():
+        at[0] = k
+        fold_at[0] = k
+        charge(1, len(k) + len(v))
+        segs = k.split("/")
+        # Hashing exact and folded keys; folding is paid in fold_cached.
+        charge(2 * len(segs), 2 * len(k))
+        for trie, keyf in zip(tries, keyfs):
+            node = trie
+            for seg in segs:
+                kk = keyf(seg)
+                nxt = node[0].get(kk)
+                if nxt is None:
+                    nxt = ({}, set())
+                    node[0][kk] = nxt
+                node = nxt
+            node[1].add(v)
+    def push(cur, keyf, seg):
+        if cur[1]:
+            cur[1] += 1
+            return None
+        charge(0, len(seg))
+        nxt = cur[0][-1][0].get(keyf(seg))
+        if nxt is None:
+            cur[1] = 1
+            return None
+        cur[0].append(nxt)
+        return nxt[1] or None
+    def pop(cur):
+        if cur[1]:
+            cur[1] -= 1
+            return True
+        if len(cur[0]) > 1:
+            cur[0].pop()
+            return True
+        return False
+    for rel, target in symlinks.items():
+        at[0] = rel
+        fold_at[0] = rel
+        curs = [[[tries[0]], 0], [[tries[1]], 0]]
+        charge(1, len(rel))
+        for seg in rel.split("/")[:-1]:
+            charge(1, 0)
+            push(curs[0], keyfs[0], seg)
+            push(curs[1], keyfs[1], seg)
+        # Scanning a target is paid when it becomes pending.
+        charge(1, len(target))
+        stack = [(curs, [(target, 0)], 0)]
+        while stack:
+            curs, frames, hops = stack.pop()
+            while frames:
+                text, pos = frames[-1]
+                cut = text.find("/", pos)
+                if cut < 0:
+                    seg = text[pos:]
+                    frames.pop()
+                else:
+                    seg = text[pos:cut]
+                    if cut + 1 >= len(text):
+                        frames.pop()
+                    else:
+                        frames[-1] = (text, cut + 1)
+                charge(1, 0)
+                if seg in ("", "."):
+                    continue
+                if seg == "..":
+                    if not (pop(curs[0]) and pop(curs[1])):
+                        bad(f"hostile symlink chain{where} escapes destination")
+                    continue
+                exact = push(curs[0], keyfs[0], seg)
+                folded = push(curs[1], keyfs[1], seg)
+                if not exact and not folded:
+                    continue
+                if hops + 1 > 40:
+                    bad(f"hostile symlink chain{where} exceeds 40 hops")
+                charge(len(exact or ()) + len(folded or ()), 0)
+                found = (exact or set()) | (folded or set())
+                below = len(stack)
+                for t in found:
+                    size = len(curs[0][0]) + len(curs[1][0]) + len(frames) + 1
+                    charge(size, 8 * size + len(t))
+                    branch = [[list(c[0]), c[1]] for c in curs]
+                    pop(branch[0])
+                    pop(branch[1])
+                    stack.append((branch, frames + [(t, 0)], hops + 1))
+                if not exact:
+                    charge(len(found) + 1, 0)
+                    stack.insert(below, (curs, frames, hops))
+                break
+"#
+    };
+}
+
 /// Hardened guest unpacker & atomic publisher for `worktree` and `none` pushes.
 ///
 /// Security properties:
@@ -250,8 +519,9 @@ impl PullOutput {
 ///   cap, and checking Unicode NFC+casefold component aliases).
 /// - Publishes via `parent_fd` + `renameat2(..., RENAME_EXCHANGE)` on Linux
 ///   (kill-safe atomic swap with zero gap) with signal-protected rollback fallback.
-const PUSH_TAR_SCRIPT: &str = r#"exec python3 -I -c '
-import collections, ctypes, errno, os, shutil, signal, stat, sys, tempfile, unicodedata, zlib
+const PUSH_TAR_SCRIPT: &str = concat!(
+    r#"exec python3 -I -c '
+import ctypes, errno, os, shutil, signal, stat, sys, tempfile, unicodedata, zlib
 
 raw_dest = sys.argv[1]
 max_bytes = int(sys.argv[2])
@@ -456,8 +726,6 @@ def skip_pad(r, size):
     if rem:
         read_exact(r, 512 - rem)
 
-def fold_key(s):
-    return unicodedata.normalize("NFC", s).casefold()
 
 def clean_rel(raw, allow_root=False):
     if len(raw) > max_path_len:
@@ -484,14 +752,7 @@ def clean_rel(raw, allow_root=False):
     return "/".join(parts)
 
 def check_aliases(folded, rel):
-    prefix = ""
-    for seg in rel.split("/"):
-        prefix = seg if not prefix else prefix + "/" + seg
-        key = fold_key(prefix)
-        prev = folded.get(key)
-        if prev is not None and prev != prefix:
-            bad("hostile archive path collides case-insensitively or by Unicode normalization")
-        folded[key] = prefix
+    alias_check(folded, rel.split("/"), "hostile archive path collides case-insensitively or by Unicode normalization")
 
 def check_symlink_target(rel, target):
     if not target or len(target) > max_path_len or "\0" in target or "\\" in target:
@@ -509,47 +770,9 @@ def check_symlink_target(rel, target):
         else:
             depth += 1
 
-def verify_chains(symlinks):
-    folded = {}
-    for k, v in symlinks.items():
-        folded.setdefault(fold_key(k), []).append(v)
-    total_states = 0
-    max_states = 10000
-    def check_map(lookup):
-        nonlocal total_states
-        for rel, target in symlinks.items():
-            q = collections.deque([(rel.split("/")[:-1], collections.deque(target.split("/")), 0)])
-            while q:
-                total_states += 1
-                if total_states > max_states:
-                    bad("symlink chain verification exceeded complexity budget")
-                resolved, pending, hops = q.popleft()
-                while pending:
-                    seg = pending.popleft()
-                    if seg in ("", "."):
-                        continue
-                    if seg == "..":
-                        if not resolved:
-                            bad("hostile symlink chain escapes destination")
-                        resolved.pop()
-                        continue
-                    resolved.append(seg)
-                    cur = "/".join(resolved)
-                    nxt = lookup(cur)
-                    if nxt:
-                        hops += 1
-                        if hops > 40:
-                            bad("hostile symlink chain exceeds 40 hops")
-                        resolved.pop()
-                        for t in nxt:
-                            bp = collections.deque(pending)
-                            for part in reversed(t.split("/")):
-                                bp.appendleft(part)
-                            q.append((list(resolved), bp, hops))
-                        break
-    check_map(lambda c: [symlinks[c]] if c in symlinks else None)
-    check_map(lambda c: folded.get(fold_key(c)))
-
+"#,
+    guest_namespace_checks_py!(),
+    r#"
 def try_renameat2_exchange(pfd, a_name, b_name):
     try:
         libc = ctypes.CDLL(None, use_errno=True)
@@ -704,12 +927,16 @@ try:
                 bad(f"archive exceeds {max_entries}-entry limit", 9)
             mode = parse_num(hdr[100:108])
             size = next_pax.get("size", global_pax.get("size", usize))
+            # Global PAX values reused by every later entry count against the
+            # metadata cap each time, as the client counts them on pull.
+            inherited = 0
             if "path" in next_pax:
                 raw_name = next_pax["path"]
             elif gnu_name is not None:
                 raw_name = gnu_name
             elif "path" in global_pax:
                 raw_name = global_pax["path"]
+                inherited += len(raw_name.encode("utf-8"))
             else:
                 npart = hdr[0:100].split(b"\0", 1)[0].decode("utf-8", "strict")
                 ppart = hdr[345:500].split(b"\0", 1)[0].decode("utf-8", "strict") if hdr[257:263] == b"ustar\0" else ""
@@ -720,11 +947,15 @@ try:
                 raw_link = gnu_link
             elif "linkpath" in global_pax:
                 raw_link = global_pax["linkpath"]
+                inherited += len(raw_link.encode("utf-8"))
             else:
                 raw_link = hdr[157:257].split(b"\0", 1)[0].decode("utf-8", "strict")
             next_pax = {}
             gnu_name = None
             gnu_link = None
+            non_payload += inherited
+            if non_payload > non_payload_cap:
+                bad("archive metadata exceeds safety limit (global PAX values repeated across entries)", 9)
 
             if tf in (b"0", b"\0"):
                 rel = clean_rel(raw_name, False)
@@ -798,7 +1029,7 @@ try:
     except (EOFError, UnicodeDecodeError, ValueError, zlib.error, OSError) as e:
         bad(f"invalid archive: {e}")
 
-    verify_chains(symlinks)
+    verify_chains(symlinks, "")
     for dst_dir, mode in reversed(dir_modes):
         os.chmod(dst_dir, mode)
 
@@ -809,13 +1040,15 @@ finally:
     cleanup()
     os.close(parent_fd)
 ' "$1" "$2"
-"#;
+"#
+);
 
 /// Hardened guest unpacker, streaming git import (`index-pack --max-input-size`,
 /// `fetch.unpackLimit=1`), pre-checkout git tree validator, and atomic
 /// publisher for `--git exact` pushes.
-const PUSH_EXACT_SCRIPT: &str = r#"exec python3 -I -c '
-import collections, ctypes, errno, os, resource, shutil, signal, stat, subprocess, sys, tempfile, unicodedata, zlib
+const PUSH_EXACT_SCRIPT: &str = concat!(
+    r#"exec python3 -I -c '
+import ctypes, errno, os, resource, shutil, signal, stat, subprocess, sys, tempfile, unicodedata, zlib
 
 raw_dest, expected_tree, has_bundle, base_ref, branch, obj_fmt, origin_ref, max_bytes_s = sys.argv[1:9]
 max_bytes = int(max_bytes_s)
@@ -1024,8 +1257,6 @@ def skip_pad(r, size):
     if rem:
         read_exact(r, 512 - rem)
 
-def fold_key(s):
-    return unicodedata.normalize("NFC", s).casefold()
 
 def limit_fsize():
     try:
@@ -1079,6 +1310,9 @@ def read_bounded_blob(oid, cap):
         proc.wait()
         raise
 
+"#,
+    guest_namespace_checks_py!(),
+    r#"
 def validate_tree_before_checkout():
     # Stream git ls-tree incrementally BEFORE checking out any file so huge
     # object graphs cannot exhaust guest RAM before entry/depth/size limits fire.
@@ -1087,7 +1321,6 @@ def validate_tree_before_checkout():
     entry_count = 0
     symlinks = {}
     folded = {}
-    seen_dirs = set()
     max_rec_len = max_path_len + 256
     buf = bytearray()
     try:
@@ -1135,23 +1368,14 @@ def validate_tree_before_checkout():
                 if len(segs) > max_depth:
                     proc.kill()
                     bad("git tree path exceeds depth limit")
-                prefix = ""
-                for idx, seg in enumerate(segs):
+                for seg in segs:
                     if seg in ("", ".", "..") or ":" in seg:
                         proc.kill()
                         bad("hostile path component in git tree")
-                    prefix = seg if not prefix else prefix + "/" + seg
-                    low = fold_key(prefix)
-                    if low in folded and folded[low] != prefix:
-                        proc.kill()
-                        bad("git tree contains case-colliding or normalization-colliding paths")
-                    folded[low] = prefix
-                    if idx + 1 < len(segs) and prefix not in seen_dirs:
-                        seen_dirs.add(prefix)
-                        entry_count += 1
-                        if entry_count > max_entries:
-                            proc.kill()
-                            bad(f"git tree exceeds {max_entries}-entry limit (including directories)", 9)
+                entry_count += alias_check(folded, segs, "git tree contains case-colliding or normalization-colliding paths")
+                if entry_count > max_entries:
+                    proc.kill()
+                    bad(f"git tree exceeds {max_entries}-entry limit (including directories)", 9)
                 sz = 0
                 if obj_type == "blob" and size_s != "-":
                     sz = int(size_s)
@@ -1197,43 +1421,7 @@ def validate_tree_before_checkout():
         proc.wait()
         raise
 
-    # Verify chained symlinks (exact-case and Unicode NFC+casefold, bounded state budget).
-    sym_folded = {}
-    for k, v in symlinks.items():
-        sym_folded.setdefault(fold_key(k), []).append(v)
-    total_states = 0
-    max_states = 10000
-    for lookup in (lambda c: [symlinks[c]] if c in symlinks else None, lambda c: sym_folded.get(fold_key(c))):
-        for rel, target in symlinks.items():
-            q = collections.deque([(rel.split("/")[:-1], collections.deque(target.split("/")), 0)])
-            while q:
-                total_states += 1
-                if total_states > max_states:
-                    bad("git tree symlink verification exceeded complexity budget")
-                resolved, pending, hops = q.popleft()
-                while pending:
-                    seg = pending.popleft()
-                    if seg in ("", "."):
-                        continue
-                    if seg == "..":
-                        if not resolved:
-                            bad("hostile symlink chain in git tree escapes destination")
-                        resolved.pop()
-                        continue
-                    resolved.append(seg)
-                    cur = "/".join(resolved)
-                    nxt = lookup(cur)
-                    if nxt:
-                        hops += 1
-                        if hops > 40:
-                            bad("hostile symlink chain exceeds 40 hops in git tree")
-                        resolved.pop()
-                        for t in nxt:
-                            bp = collections.deque(pending)
-                            for part in reversed(t.split("/")):
-                                bp.appendleft(part)
-                            q.append((list(resolved), bp, hops))
-                        break
+    verify_chains(symlinks, " in git tree")
 
 def check_object_store_budget():
     proc = subprocess.Popen(git_base_cmd(["cat-file", "--batch-check=%(objectsize)", "--batch-all-objects"]), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env(), preexec_fn=limit_fsize)
@@ -1451,7 +1639,8 @@ finally:
     cleanup()
     os.close(parent_fd)
 ' "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8"
-"#;
+"#
+);
 
 const PULL_SCRIPT: &str = r#"set -eu
 raw=$1
@@ -2229,10 +2418,25 @@ mod tests {
         let mut two_members = gz(raw_ustar("a.txt", b'0', b"1", None));
         two_members.extend_from_slice(&gz(raw_ustar("b.txt", b'0', b"2", None)));
 
+        // One 4 KiB global PAX link target inherited by 50,000 symlink headers:
+        // every copy counts against the metadata cap (exit 9). Linux only:
+        // macOS refuses link targets over 1 KiB before the cap is reached.
+        let value = "t/".repeat(2000);
+        let mut record = format!(" linkpath={value}\n");
+        let mut len = record.len();
+        while format!("{len}{record}").len() != len {
+            len = format!("{len}{record}").len();
+        }
+        record = format!("{len}{record}");
+        let mut global_repeat = raw_ustar("pax_global", b'g', record.as_bytes(), None);
+        for i in 0..50_000 {
+            global_repeat.extend_from_slice(&raw_ustar(&format!("l{i}"), b'2', &[], None));
+        }
+
         let mut trailing_nul = gz(raw_ustar("ok.txt", b'0', b"hello", None));
         trailing_nul.extend_from_slice(&[0_u8; 16]);
 
-        let cases = [
+        let mut cases = vec![
             ("abs", gz(raw_ustar("/etc/evil", b'0', b"x", None)), 1),
             ("dotdot", gz(raw_ustar("../evil", b'0', b"x", None)), 1),
             ("drive", gz(raw_ustar("./C:/evil", b'0', b"x", None)), 1),
@@ -2251,6 +2455,9 @@ mod tests {
                 9,
             ),
         ];
+        if cfg!(target_os = "linux") {
+            cases.push(("global-pax-repeat", gz(global_repeat), 9));
+        }
 
         for (label, payload, expected_exit) in cases {
             let home = tempfile::tempdir().unwrap();
@@ -2399,5 +2606,228 @@ mod tests {
                 .unwrap()
                 .is_file()
         );
+    }
+
+    /// The shared guest checks, run directly: same answers as before for
+    /// escapes and collisions, alias-only matches also continue as a
+    /// directory, and total work stops at the budget instead of growing with
+    /// target length, hops or link count.
+    #[cfg(unix)]
+    #[test]
+    fn guest_namespace_checks_bound_work_and_follow_alias_continuations() {
+        let program = format!(
+            "{}\n{}\n{}",
+            r#"import sys, unicodedata
+class Bad(Exception):
+    pass
+def bad(msg, code=1):
+    raise Bad(msg)
+"#,
+            guest_namespace_checks_py!(),
+            r#"def run(links):
+    # One unpacker process checks one push: fresh fold budget per case.
+    fold_budget[0] = 0
+    fold_cache.clear()
+    try:
+        verify_chains(links, "")
+        return "ok"
+    except Bad as e:
+        return str(e)
+def chain(n, pad):
+    out = {}
+    for i in range(n):
+        nxt = "l%d" % (i + 1) if i + 1 < n else "leaf"
+        out["l%d" % i] = "x/" * pad + "../" * pad + nxt
+    return out
+cases = [
+    ({"a/up": "..", "jump": "a/up/.."}, "escapes"),
+    ({"A/up": "..", "jump": "a/up/.."}, "escapes"),
+    ({"été/up": "..", "jump": "été/up/.."}, "escapes"),
+    ({"A": "safe", "a/SUB": "..", "x": "a/sub/.."}, "escapes"),
+    ({"A": "safe", "x": "a/sub/.."}, "ok"),
+    ({"b/up": "..", "jump": "a/up/.."}, "ok"),
+    ({"stra\u00dfe/up": "..", "jump": "strasse/up/.."}, "escapes"),
+    ({"\u0390/up": "..", "jump": "\u03aa\u0301/up/.."}, "escapes"),
+    ({"a\u200b/up": "..", "jump": "a/up/.."}, "escapes"),
+    ({"a\U0001bca0/up": "..", "jump": "a/up/.."}, "escapes"),
+    (chain(42, 0), "40 hops"),
+    (chain(41, 800), "ok"),
+]
+hostile = chain(40, 817)
+hostile.update({"e%d" % i: "l0" for i in range(200)})
+cases.append((hostile, "work budget (4194304 path components or 268435456 characters) at"))
+cjk = "/".join(["\u6f22\u5b57\u30c6\u30b9\u30c8" * 4 + "%02d" % d for d in range(24)])
+deep = {"%s/l%06d" % (cjk, i): "leaf" for i in range(20000)}
+cases.append((deep, "ok"))
+marks = {"a%d%s/up" % (i, "\u0301" * 4000): "leaf" for i in range(80)}
+cases.append((marks, "name folding exceeded its work budget"))
+# Runs the raw text hides: decompositions made only of marks (U+0F73) and
+# marks separated by removed ignorables.
+tibetan = {"a%d%s/up" % (i, "\u0f73" * 1000): "leaf" for i in range(80)}
+cases.append((tibetan, "name folding exceeded its work budget"))
+joined = {"a%d%s/up" % (i, "\u0301\u200b\u0316" * 1300): "leaf" for i in range(80)}
+cases.append((joined, "name folding exceeded its work budget"))
+# The error names the link being checked and the phase.
+fold_budget[0] = 268435456
+fold_at[0] = ""
+try:
+    verify_chains({"outer/current-link": "other-target"}, " in git tree")
+    print("FAIL no folding refusal")
+    sys.exit(1)
+except Bad as e:
+    if "in git tree" not in str(e) or "outer/current-link" not in str(e):
+        print("FAIL context", e)
+        sys.exit(1)
+pnpm = {}
+for i in range(20000):
+    d = i % 997
+    pnpm["node_modules/.pnpm/p%d@1/node_modules/d%d" % (i, d)] = "../../d%d@1/node_modules/d%d" % (d, d)
+cases.append((pnpm, "ok"))
+for links, want in cases:
+    got = run(links)
+    if want not in got:
+        print("FAIL", len(links), want, got)
+        sys.exit(1)
+# One push process: alias checks then chain checks on one folding budget.
+for stem in (("\u00e9t\u00e9-r\u00e9sum\u00e9-na\u00efve-" * 12)[:176], ("ete-resume-naive-" * 12)[:176]):
+    fold_budget[0] = 0
+    fold_cache.clear()
+    names = {"docs/%s%06d" % (stem, i): "leaf" for i in range(100000)}
+    tree = {}
+    try:
+        for entry in ["docs/leaf"] + list(names):
+            alias_check(tree, entry.split("/"), "collides")
+        verify_chains(names, "")
+    except Bad as e:
+        print("FAIL distinct long names", e)
+        sys.exit(1)
+    if fold_budget[0] > 268435456 // 2:
+        print("FAIL folding headroom", fold_budget[0])
+        sys.exit(1)
+root = {}
+counts = [alias_check(root, p, "m") for p in (["Dir", "a"], ["Dir", "b"], ["Dir", "sub", "c"], ["top"])]
+if counts != [1, 0, 1, 0]:
+    print("FAIL new_dirs", counts)
+    sys.exit(1)
+greek = {}
+alias_check(greek, ["\u0390"], "m")
+try:
+    alias_check(greek, ["\u03aa\u0301"], "collides")
+    print("FAIL no canonical caseless collision")
+    sys.exit(1)
+except Bad:
+    pass
+try:
+    alias_check(root, ["dir", "b"], "collides")
+    print("FAIL no collision")
+    sys.exit(1)
+except Bad:
+    pass
+print("guest checks ok")
+"#
+        );
+        let out = std::process::Command::new("python3")
+            .args(["-I", "-c", &program])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Both guest scripts, as spliced by `concat!`, are one shell word holding
+    /// Python that compiles.
+    #[cfg(unix)]
+    #[test]
+    fn guest_scripts_splice_into_valid_shell_and_python() {
+        let dir = tempfile::tempdir().unwrap();
+        for script in [PUSH_TAR_SCRIPT, PUSH_EXACT_SCRIPT] {
+            let sh = std::process::Command::new("/bin/sh")
+                .args(["-n", "-c", script])
+                .status()
+                .unwrap();
+            assert!(sh.success());
+            let start = script.find("-c '").unwrap() + 4;
+            let end = script.rfind("' \"$1\"").unwrap();
+            let body = &script[start..end];
+            assert!(!body.contains('\''));
+            assert!(body.contains("def verify_chains(") && body.contains("def alias_check("));
+            let file = dir.path().join("guest.py");
+            std::fs::write(&file, body).unwrap();
+            let py = std::process::Command::new("python3")
+                .args([
+                    "-I",
+                    "-c",
+                    "import sys; compile(open(sys.argv[1]).read(), \"guest\", \"exec\")",
+                ])
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(
+                py.status.success(),
+                "{}",
+                String::from_utf8_lossy(&py.stderr)
+            );
+        }
+    }
+
+    /// `chains::ASCII_FOLDS` is every non-ASCII scalar whose canonical
+    /// caseless form is ASCII (the guest's Python Unicode tables must agree).
+    #[cfg(unix)]
+    #[test]
+    fn guest_ascii_fold_table_matches_unicode() {
+        let ranges = chains::IGNORABLE_RANGES
+            .iter()
+            .map(|(lo, hi)| format!("{lo:x}-{hi:x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let out = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                r#"import sys, unicodedata
+ranges = [tuple(int(x, 16) for x in r.split("-")) for r in sys.argv[1].split()]
+ignorable = lambda cp: any(lo <= cp <= hi for lo, hi in ranges)
+# Default_Ignorable_Code_Point is Cf plus variation selectors and fillers,
+# minus these documented exceptions; any other Cf outside the list is new.
+prepended = {0x600, 0x601, 0x602, 0x603, 0x604, 0x605, 0x6DD, 0x70F, 0x890, 0x891, 0x8E2, 0x110BD, 0x110CD}
+excluded = prepended | set(range(0xFFF9, 0xFFFC)) | set(range(0x13430, 0x13440))
+for cp in range(0x80, 0x110000):
+    if 0xD800 <= cp <= 0xDFFF:
+        continue
+    if unicodedata.category(chr(cp)) == "Cf" and not ignorable(cp) and cp not in excluded:
+        print("format character %x is not in the ignorable list" % cp)
+    if ignorable(cp):
+        continue
+    f = unicodedata.normalize("NFD", unicodedata.normalize("NFD", chr(cp)).casefold())
+    if f.isascii():
+        print("%x %s" % (cp, f))
+"#,
+                ranges.as_str(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let derived = String::from_utf8(out.stdout).unwrap();
+        let table: String = chains::ASCII_FOLDS
+            .iter()
+            .map(|(c, ascii)| format!("{:x} {ascii}\n", u32::from(*c)))
+            .collect();
+        assert_eq!(derived, table);
+    }
+
+    /// The guest drops the same default-ignorable ranges as the client.
+    #[test]
+    fn guest_ignorable_ranges_match_the_client() {
+        let ranges = chains::IGNORABLE_RANGES
+            .iter()
+            .map(|(lo, hi)| format!("(0x{lo:04X}, 0x{hi:04X})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let line = format!("ignorable_ranges = ({ranges})\n");
+        assert!(guest_namespace_checks_py!().contains(&line), "{line}");
     }
 }
