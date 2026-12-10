@@ -1796,31 +1796,89 @@ it("TQ-F3 a stream that credits an aborted capture leaves no coverage behind", a
 });
 
 // ---- C58 G4 r1 reviewer probes (grace admission, stale-row race, abort in grace) ----
-it("a grace resume racing a create never lets the owner exceed ownerActive", async () => {
-  const s = await seed(),
-    f = await start({ ...limits, ownerActive: 1, deliveredGraceMs: 60_000 });
-  const { row, operation, full } = await deliveredCapture(s, f, Buffer.from([1, 2, 3]));
-  await full();
-  await vi.waitFor(async () => expect((await rowOf(row.id)).state).toBe("EXPIRED"));
-  // Stagger the resume so both lock orders occur (create first at higher rounds).
-  const orders = new Set<string>();
-  for (let round = 0; round < 12; round++) {
-    const [resume, created] = await Promise.allSettled([
-      new Promise((r) => setTimeout(r, round * 3)).then(() =>
-        f.store.downloadSource(s.principal, operation.id),
-      ),
-      f.store.create(s.principal, s.input()),
-    ]);
-    orders.add(resume.status);
-    const won = [resume, created].filter((r) => r.status === "fulfilled");
-    expect(won).toHaveLength(1);
-    if (resume.status === "fulfilled") resume.value.close();
-    if (created.status === "fulfilled") await f.store.abort(s.principal, created.value.id);
-    expect(internals(f.store).slotted.has(row.id)).toBe(false);
+// Both sides take the transfer admission lock (pg_advisory_xact_lock 270027).
+// Each order is forced: `first` parks while it holds that lock, `second` is
+// parked just before requesting it, then let go and seen waiting on it in
+// pg_locks behind the holder, so neither order depends on the scheduler.
+const ADMISSION_LOCK = "sql:SELECT 1 FROM pg_advisory_xact_lock(270027)";
+async function admissionWaiterBehindHolder() {
+  const deadline = Date.now() + 10_000;
+  let last = "no lock rows";
+  for (;;) {
+    const rows = await db.inspect.$queryRaw<
+      { pid: number; granted: boolean; blockers: number[] }[]
+    >`
+      SELECT pid, granted, pg_blocking_pids(pid) AS blockers FROM pg_locks
+      WHERE locktype = 'advisory' AND classid = 0 AND objid = 270027 AND objsubid = 1
+        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`;
+    const holders = rows.filter((r) => r.granted).map((r) => Number(r.pid));
+    const waiters = rows.filter((r) => !r.granted);
+    last = JSON.stringify(rows);
+    if (
+      holders.length === 1 &&
+      waiters.length === 1 &&
+      waiters[0]?.blockers.map(Number).includes(holders[0] as number)
+    )
+      return;
+    if (Date.now() > deadline) throw new Error(`no waiter behind the admission lock: ${last}`);
+    // Polls the catalog only; the order is already fixed by the held lock.
+    await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  // Discriminating only if both winners were observed.
-  expect(orders).toEqual(new Set(["fulfilled", "rejected"]));
-});
+}
+it.each([
+  ["resume", "create"],
+  ["create", "resume"],
+] as const)(
+  "a grace resume racing a create never lets the owner exceed ownerActive (%s locks first)",
+  async (first, second) => {
+    const s = await seed(),
+      f = await start({ ...limits, ownerActive: 1, deliveredGraceMs: 60_000 });
+    const { row, operation, full } = await deliveredCapture(s, f, Buffer.from([1, 2, 3]));
+    await full();
+    await vi.waitFor(async () => expect((await rowOf(row.id)).state).toBe("EXPIRED"));
+    const actions = {
+      resume: () => db.run("resume", () => f.store.downloadSource(s.principal, operation.id)),
+      create: () => db.run("create", () => f.store.create(s.principal, s.input())),
+    };
+    const holding = db.pauseAt(first, { after: ADMISSION_LOCK });
+    const asking = db.pauseAt(second, { before: ADMISSION_LOCK });
+    const winning = actions[first]();
+    // A rejection before the assertions below must not surface as unhandled.
+    winning.catch(() => undefined);
+    let losing: ReturnType<(typeof actions)[typeof second]> | undefined;
+    try {
+      await holding.waitReached();
+      losing = actions[second]();
+      losing.catch(() => undefined);
+      await asking.waitReached();
+      asking.release();
+      await admissionWaiterBehindHolder();
+    } finally {
+      asking.release();
+      holding.release();
+    }
+    const won = await winning;
+    await expect(losing).rejects.toMatchObject({ status: 429 });
+    // Invariant: with the winner's slot taken, no further transfer fits; a
+    // resume fits only beside another stream of the same capture (shared slot).
+    await expect(f.store.create(s.principal, s.input())).rejects.toMatchObject({ status: 429 });
+    if (first === "create")
+      await expect(f.store.downloadSource(s.principal, operation.id)).rejects.toMatchObject({
+        status: 429,
+      });
+    if ("read" in won) {
+      expect([...(await won.read(0, 3))]).toEqual([1, 2, 3]);
+      won.close();
+    } else {
+      expect(won.state).toBe("OPEN");
+      await f.store.abort(s.principal, won.id);
+    }
+    expect(internals(f.store).slotted.has(row.id)).toBe(false);
+    // The winner's slot comes back: the owner can admit one transfer again.
+    const next = await f.store.create(s.principal, s.input());
+    await f.store.abort(s.principal, next.id);
+  },
+);
 
 it("a GET that read the row before the grace ended and retired gets 410 and leaks nothing", async () => {
   const s = await seed(),

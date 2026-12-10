@@ -445,25 +445,52 @@ describe("carried (c) interleavings on real PostgreSQL", () => {
     // Another process, 3 minutes later (A's hold expired), without a link.
     const later = () => t0 + 180_000;
     let cleanup: Promise<void> | null = null;
+    // B parks inside its label sweep (its clean-up hold committed) until A's
+    // whole tick, compensation included, has finished: no timers decide it.
+    let entered!: () => void;
+    const holding = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let releaseB!: () => void;
+    const parked = new Promise<void>((resolve) => {
+      releaseB = resolve;
+    });
     tun.createTunnel.mockImplementationOnce(async () => {
       // B: the expired hold becomes an owed sweep (generation bumped) ...
       await controller(later).tick();
       // ... and B's clean-up of it holds the row while A's create returns.
       tun.tunnelsByLabel.mockImplementationOnce(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 300));
+        entered();
+        await parked;
         return [];
       });
-      cleanup = controller(later).tick();
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      const tick = controller(later).tick();
+      cleanup = tick;
+      await Promise.race([
+        holding,
+        tick.then(() => {
+          throw new Error("B's clean-up finished without holding the row");
+        }),
+      ]);
       expect((await row(s.id))?.creatingUntil).not.toBeNull();
       return { id: "tunA", token: "t", hostTemplate: "{port}-a.example" };
     });
     // A's compensating delete fails: its fallback must record the sweep.
     tun.deleteTunnel.mockRejectedValueOnce(new Error("tunnel server down"));
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
-    await creatorA.tick();
-    await cleanup;
-    error.mockRestore();
+    try {
+      try {
+        await creatorA.tick();
+        // A settled while B still held the row.
+        expect(tun.deleteTunnel).toHaveBeenCalledWith(tunServer, "tunA");
+      } finally {
+        releaseB();
+      }
+      expect(cleanup).not.toBeNull();
+      await cleanup;
+    } finally {
+      error.mockRestore();
+    }
     const owed = await row(s.id);
     expect(owed).toMatchObject({ sweepLabel: true, serverKey: "key-1", creatingUntil: null });
     // The next pass sweeps A's leftover by its label.

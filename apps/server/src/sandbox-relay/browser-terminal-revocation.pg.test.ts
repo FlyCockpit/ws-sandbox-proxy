@@ -210,19 +210,55 @@ async function until(condition: () => boolean, ms = 3000) {
 
 const settle = (ms = 150) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** A service whose heartbeat is far away: every re-read below is notification-driven. */
+/** A service whose heartbeat is far away: every re-read below is notification-driven.
+ * `parkNextRead()` holds the next read after its real database check, before
+ * its verdict returns, so a test can deliver a notification during that read. */
 function terminalService() {
   const checks: string[] = [];
+  let done = 0;
+  let park: { reached: () => void; gate: Promise<void> } | undefined;
+  const releases: (() => void)[] = [];
   const stub = stubManager();
   const service = new BrowserTerminalService(
     () => stub.manager as never,
     async (binding, now) => {
       checks.push(binding.userId);
-      return checkTerminalBinding(binding, now);
+      try {
+        const verdict = await checkTerminalBinding(binding, now);
+        const held = park;
+        park = undefined;
+        if (held) {
+          held.reached();
+          await held.gate;
+        }
+        return verdict;
+      } finally {
+        done += 1;
+      }
     },
     600_000,
   );
-  return { service, checks, ...stub };
+  const parkNextRead = () => {
+    let reached = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    park = {
+      reached: () => {
+        reached = true;
+      },
+      gate,
+    };
+    releases.push(release);
+    return { reached: () => reached, release };
+  };
+  /** Failure cleanup: no read stays parked, and none parks later. */
+  const releaseAll = () => {
+    park = undefined;
+    for (const release of releases.splice(0)) release();
+  };
+  return { service, checks, finished: () => done, parkNextRead, releaseAll, ...stub };
 }
 
 async function attachedTerminal(
@@ -319,24 +355,36 @@ describe("real Better Auth session deletes → browser terminal (C53-CC-1 / C53-
   it("unscoped notifications (the genuinely-unknown fallback) racing real re-reads never close a live terminal", async () => {
     const victim = await signUp();
     const victimSession = await signIn(victim.email);
-    const { service, checks } = terminalService();
+    const { service, checks, finished, parkNextRead, releaseAll } = terminalService();
     const { notifyAuthSessionsRevoked } = await import("@wssp/db/session-revocation");
     try {
       const victimBrowser = await attachedTerminal(service, victim, victimSession);
       const before = count(checks, victim.userId);
-      // A sustained burst for 200 ms: one notification per event-loop turn,
-      // so (real re-reads taking milliseconds) every read is raced by one.
-      const end = Date.now() + 200;
-      while (Date.now() < end) {
+      const finishedBefore = finished();
+      // Round 0: an unscoped notification starts a read; it is held after its
+      // real check saw the live session.
+      let held = parkNextRead();
+      notifyAuthSessionsRevoked({});
+      await until(held.reached);
+      for (let round = 1; round <= 4; round += 1) {
+        // A notification arrives while that read is held (delivered on a
+        // microtask, so one macrotask turn later it has marked the read dirty)...
         notifyAuthSessionsRevoked({});
         await new Promise((resolve) => setImmediate(resolve));
+        const next = parkNextRead();
+        held.release();
+        // ...so the raced read is repeated rather than trusted or failed closed.
+        await until(next.reached);
+        held = next;
       }
-      await settle(300);
-      // The burst re-read the terminal many times (coalesced) and never ended it.
+      // The last read is not raced: it settles and nothing re-reads after it.
+      held.release();
+      await until(() => finished() === finishedBefore + 5);
+      expect(count(checks, victim.userId) - before).toBe(5);
       expect(victimBrowser.closes).toEqual([]);
-      expect(count(checks, victim.userId) - before).toBeGreaterThan(3);
       expect(service.count()).toBe(1);
     } finally {
+      releaseAll();
       service.dispose();
     }
   });
