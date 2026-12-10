@@ -90,6 +90,20 @@ export function userLoginGrantFromDraft(draft: UserLoginDraft): UserLoginGrant |
   return parsed.success ? parsed.data : null;
 }
 
+/**
+ * Why a chosen-access draft has no grant yet, so the approval summary always
+ * says what is missing instead of going blank (an empty "selected" list must
+ * never read as "approves nothing" or as "approves everything").
+ */
+export type UserLoginDraftGap = "credentials" | "pools" | "invalid";
+
+export function userLoginDraftGap(draft: UserLoginDraft): UserLoginDraftGap | null {
+  if (draft.access === "" || userLoginGrantFromDraft(draft)) return null;
+  if (draft.credentialsUse === "selected" && draft.credentialIds.length === 0) return "credentials";
+  if (draft.poolMode === "SELECTED" && draft.poolIds.length === 0) return "pools";
+  return "invalid";
+}
+
 /** Narrow wire summary, parsed defensively while the router rolls out `requested`. */
 const requestedSchema = z.object({
   access: z.enum(["read", "write"]).optional(),

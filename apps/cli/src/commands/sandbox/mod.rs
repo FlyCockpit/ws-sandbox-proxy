@@ -64,7 +64,7 @@ pub enum SandboxCommand {
     /// Start a stopped sandbox again (cold reconnect).
     Start(StartArgs),
     /// Destroy a sandbox and its disk.
-    Destroy(LifecycleArgs),
+    Destroy(DestroyArgs),
     /// Guest files: list, stat, read, write, mkdir, move and remove.
     Files(files::Args),
     /// Push a local working tree (or git checkout) into a sandbox.
@@ -196,6 +196,16 @@ pub struct LifecycleArgs {
 }
 
 #[derive(Debug, clap::Args)]
+pub struct DestroyArgs {
+    #[command(flatten)]
+    pub lifecycle: LifecycleArgs,
+
+    /// Accepted for scripts that pass it to every destructive command; destroy does not ask for confirmation.
+    #[arg(short, long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, clap::Args)]
 pub struct StartArgs {
     #[command(flatten)]
     pub lifecycle: LifecycleArgs,
@@ -220,7 +230,9 @@ pub fn run(args: &Args, quiet: bool) -> Result<()> {
         SandboxCommand::Logs(args) => exec::logs(args),
         SandboxCommand::Stop(args) => lifecycle(args, Lifecycle::Stop),
         SandboxCommand::Start(args) => lifecycle(&args.lifecycle, Lifecycle::Start(args.timeout)),
-        SandboxCommand::Destroy(args) => lifecycle(args, Lifecycle::Destroy),
+        // `--yes` is accepted but destroy does not ask (yet): making it
+        // confirm like `template delete` would break scripts, an owner call.
+        SandboxCommand::Destroy(args) => lifecycle(&args.lifecycle, Lifecycle::Destroy),
         SandboxCommand::Files(args) => files::run(args),
         SandboxCommand::Push(args) => sync::push(args, quiet),
         SandboxCommand::Pull(args) => sync::pull(args, quiet),
@@ -697,7 +709,7 @@ fn print_accepted(accepted: &Accepted<'_>, json: bool) -> Result<()> {
 fn wait_failed_hint(sandbox_id: &str) -> String {
     let id = shell_quote(sandbox_id);
     format!(
-        "sandbox `{sandbox_id}` was created, but waiting for it failed; inspect it with `wssp sandbox get {id}`, wait again with `wssp sandbox get {id} --wait`, or remove it with `wssp sandbox destroy {id}`"
+        "sandbox `{sandbox_id}` was created, but waiting for it failed; inspect it with `wssp sandbox get {id}`, wait again with `wssp sandbox get {id} --wait`, or remove it with `wssp sandbox destroy {id} --yes`"
     )
 }
 

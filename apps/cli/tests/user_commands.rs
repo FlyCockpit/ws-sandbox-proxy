@@ -1218,6 +1218,7 @@ fn sandbox_commands_lookup_exact_names_and_keep_the_resolved_id_for_waits() {
         ("get", "GET", "", vec!["--json"]),
         ("stop", "POST", "/stop", vec!["--json"]),
         ("start", "POST", "/reconnect", vec!["--wait", "--json"]),
+        // Destroy does not ask: it works without `--yes` in scripts.
         ("destroy", "DELETE", "", vec!["--json"]),
         (
             "capture",
@@ -1288,6 +1289,66 @@ fn sandbox_commands_lookup_exact_names_and_keep_the_resolved_id_for_waits() {
 }
 
 #[test]
+fn destructive_commands_need_yes_without_a_terminal_and_send_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, request| panic!("must not send {request:?}"));
+    save_login(tmp.path(), &server.url, &sdk_key('S'));
+    // Every verb that asks refuses before ANY request (discovery and
+    // capability checks included) when it cannot ask. (`sandbox destroy`
+    // accepts `--yes` but does not ask: see the name lookup test.)
+    for (args, needle) in [
+        (
+            vec!["template", "archive", "base"],
+            "archive template `base`",
+        ),
+        (
+            vec!["template", "retire", "base", "2"],
+            "retire revision `2` of template `base`",
+        ),
+        (vec!["template", "delete", "base"], "delete template `base`"),
+        (
+            vec!["credentials", "definitions", "archive", "def-1"],
+            "archive login definition `def-1`",
+        ),
+    ] {
+        let out = wssp(tmp.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        assert!(
+            text(&out.stderr).contains(&format!("pass `--yes` to {needle}")),
+            "{}",
+            text(&out.stderr)
+        );
+        // `--json` refuses the same way, as one JSON error line.
+        let mut json_args = args.clone();
+        json_args.push("--json");
+        let out = wssp(tmp.path(), &json_args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{json_args:?}: {}",
+            text(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        let line: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(line["error"]["code"], "usage", "{line}");
+        assert!(
+            line["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("pass `--yes` to {needle}")),
+            "{line}"
+        );
+    }
+    assert!(server.requests().is_empty());
+}
+
+#[test]
 fn mutating_a_sandbox_name_refuses_ambiguous_matches() {
     let tmp = tempfile::tempdir().unwrap();
     let server = Server::new(|index, request| match index {
@@ -1308,7 +1369,7 @@ fn mutating_a_sandbox_name_refuses_ambiguous_matches() {
         _ => panic!("must not submit the destroy against an ambiguous name"),
     });
     save_login(tmp.path(), &server.url, &sdk_key('S'));
-    let out = wssp(tmp.path(), &["sandbox", "destroy", "quiet-otter"]);
+    let out = wssp(tmp.path(), &["sandbox", "destroy", "quiet-otter", "--yes"]);
     assert_eq!(out.status.code(), Some(10));
     let stderr = text(&out.stderr);
     assert!(
@@ -3427,7 +3488,7 @@ fn a_failed_create_wait_still_names_the_accepted_sandbox() {
             let out = wssp(tmp.path(), &args);
             let stderr = text(&out.stderr);
             assert!(!out.status.success(), "{failure}: {stderr}");
-            let hint = "inspect it with `wssp sandbox get sbx-1`, wait again with `wssp sandbox get sbx-1 --wait`, or remove it with `wssp sandbox destroy sbx-1`";
+            let hint = "inspect it with `wssp sandbox get sbx-1`, wait again with `wssp sandbox get sbx-1 --wait`, or remove it with `wssp sandbox destroy sbx-1 --yes`";
             if json_mode {
                 let accepted: Value = serde_json::from_slice(&out.stdout).unwrap();
                 assert_eq!(
@@ -5952,6 +6013,82 @@ fn template_archive_retire_and_delete_commands() {
 }
 
 #[test]
+fn template_commands_resolve_a_slug_like_its_id_whatever_its_status() {
+    // E6: `template delete <active slug>` must reach the same server answer
+    // as the id ("archive it first", rc 10), not a local "not found".
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, request| {
+        if request.is("GET", "/v1/capabilities") {
+            return reply(200, json!({"features": ["templates.retire"]}));
+        }
+        if request.is("GET", "/v1/templates") {
+            return reply(
+                200,
+                json!({"items": [
+                    {"id": "tpl-active", "slug": "base", "label": "Base", "archivedAt": null},
+                    {"id": "tpl-old", "slug": "legacy", "label": "Legacy", "archivedAt": "2026-12-01T00:00:00Z"},
+                    // An archived label equal to the active slug never wins over it.
+                    {"id": "tpl-decoy", "slug": "base-2025", "label": "base", "archivedAt": "2026-11-01T00:00:00Z"}
+                ], "nextCursor": null}),
+            );
+        }
+        if request.is("GET", "/v1/template-builds") {
+            assert!(request.target.contains("templateId=tpl-old"), "{request:?}");
+            return reply(200, json!({"items": [], "nextCursor": null}));
+        }
+        if request.is("GET", "/v1/templates/tpl-old/revisions") {
+            return reply(200, json!({"items": [], "nextCursor": null}));
+        }
+        if request.is("POST", "/v1/templates/tpl-old/retire") {
+            return reply(
+                200,
+                json!({"id": "tpl-old", "slug": "legacy", "archivedAt": "2026-12-01T00:00:00Z"}),
+            );
+        }
+        assert!(
+            request.is("DELETE", "/v1/templates/tpl-active"),
+            "{request:?}"
+        );
+        api_error(
+            409,
+            "sandbox.template_not_archived",
+            "Archive the template before deleting it.",
+            None,
+        )
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('D'));
+    let out = wssp(tmp.path(), &["template", "delete", "base", "--yes"]);
+    assert_eq!(out.status.code(), Some(10), "{}", text(&out.stderr));
+    // Discovery lists every status (no `status=` filter), so both match.
+    assert!(
+        server
+            .requests()
+            .iter()
+            .filter(|request| request.is("GET", "/v1/templates"))
+            .all(|request| !request.target.contains("status=")),
+        "{:?}",
+        server.requests()
+    );
+    assert!(text(&out.stderr).contains("Archive the template before deleting it."));
+    // An archived template's slug resolves for get and archive too.
+    let out = wssp(tmp.path(), &["template", "get", "legacy", "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["template"]["id"], "tpl-old");
+    let out = wssp(
+        tmp.path(),
+        &["template", "archive", "legacy", "--yes", "--json"],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    // A read filter resolves an archived slug too.
+    let out = wssp(
+        tmp.path(),
+        &["template", "builds", "--template", "legacy", "--json"],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+}
+
+#[test]
 fn credentials_cli_definitions_list_get_add_archive_and_local_validation() {
     // Invalid definition fails locally with exit 2 BEFORE any network call or login check.
     let tmp = tempfile::tempdir().unwrap();
@@ -6116,9 +6253,28 @@ fn credentials_cli_definitions_list_get_add_archive_and_local_validation() {
     assert!(def_get.status.success(), "{}", text(&def_get.stderr));
     assert!(text(&def_get.stdout).contains("displayName: Demo Tool"));
 
+    // E7: archiving asks first; without a terminal it needs `--yes` and
+    // sends nothing (the same rule as `template archive`).
+    let before = server.requests().len();
+    for args in [
+        vec!["credentials", "definitions", "archive", "def-1", "--json"],
+        vec!["credentials", "definitions", "archive", "def-1"],
+    ] {
+        let refused = wssp(tmp.path(), &args);
+        assert_eq!(refused.status.code(), Some(2), "{}", text(&refused.stderr));
+        assert!(text(&refused.stderr).contains("pass `--yes` to archive login definition `def-1`"));
+    }
+    assert_eq!(server.requests().len(), before);
     let def_arch = wssp(
         tmp.path(),
-        &["credentials", "definitions", "archive", "def-1", "--json"],
+        &[
+            "credentials",
+            "definitions",
+            "archive",
+            "def-1",
+            "--yes",
+            "--json",
+        ],
     );
     assert!(def_arch.status.success(), "{}", text(&def_arch.stderr));
     assert_eq!(

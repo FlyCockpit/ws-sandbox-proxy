@@ -15,6 +15,7 @@ import { RadioGroup, RadioGroupItem } from "@wssp/ui/components/radio-group";
 import { SelectItem } from "@wssp/ui/components/select";
 import { Skeleton } from "@wssp/ui/components/skeleton";
 import { FieldError, TextField } from "@wssp/ui/components/text-field";
+import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
 import type { TFunction } from "i18next";
 import { TriangleAlert } from "lucide-react";
 import { useId, useRef, useState } from "react";
@@ -32,6 +33,7 @@ import {
   resolvedRequestedPoolIds,
   type UserLoginDraft,
   type UserLoginRequested,
+  userLoginDraftGap,
   userLoginGrantFromDraft,
   userLoginGrantSummary,
 } from "@/lib/user-login-grant";
@@ -143,6 +145,7 @@ export function UserLoginApproval({
   const [confirmedGrant, setConfirmedGrant] = useState<string | null>(null);
   const [confirmError, setConfirmError] = useState(false);
   const confirmRef = useRef<HTMLButtonElement>(null);
+  const formRef = useRef<HTMLFormElement>(null);
   const confirmErrorId = useId();
   const requestedPoolIds = resolvedRequestedPoolIds(requested);
   const requestedCredentialIds = resolvedRequestedCredentialIds(requested);
@@ -150,6 +153,7 @@ export function UserLoginApproval({
   const form = useForm({
     defaultValues: draftFromRequest(requested),
     validators: { onSubmit: draftSchema(t) },
+    onSubmitInvalid: () => focusFirstInvalidField(formRef.current),
     onSubmit: ({ value }) => {
       const grant = userLoginGrantFromDraft(value);
       if (!grant) return;
@@ -195,6 +199,7 @@ export function UserLoginApproval({
     credentialNames.set(login.id, login.name);
   }
   const grant = userLoginGrantFromDraft(draft);
+  const draftGap = userLoginDraftGap(draft);
   const widened = grant
     ? userLoginGrantWidening(request, grant, requestedPoolIds, requestedCredentialIds)
     : [];
@@ -202,6 +207,7 @@ export function UserLoginApproval({
 
   return (
     <form
+      ref={formRef}
       noValidate
       className="flex min-w-0 flex-col gap-5"
       onKeyDown={(event) => {
@@ -577,9 +583,9 @@ export function UserLoginApproval({
           ? t("device.user.willApprove", {
               summary: userLoginGrantSummary(t, grant, poolNames, credentialNames),
             })
-          : draft.access === ""
-            ? t("device.user.chooseAccess")
-            : null}
+          : draftGap
+            ? t(`device.user.summaryGap.${draftGap}`)
+            : t("device.user.chooseAccess")}
       </p>
       {widened.length > 0 ? (
         <div className="space-y-2 rounded-md border border-destructive p-3 text-sm">
@@ -675,6 +681,10 @@ function UserLoginPoolPicker({
     <fieldset
       className="flex min-w-0 flex-col gap-1"
       aria-describedby={errors.length > 0 ? errorId : undefined}
+      // An empty selection is the group's error: submit focuses the group
+      // itself, which works even while its list is loading or empty.
+      aria-invalid={errors.length > 0 || undefined}
+      tabIndex={-1}
     >
       <legend className="sr-only">{t("device.user.poolMode.SELECTED")}</legend>
       {selected.length > 0 ? (
@@ -782,6 +792,10 @@ function UserLoginCredentialPicker({
       data-credentials-use-picker=""
       className="flex min-w-0 flex-col gap-1"
       aria-describedby={errors.length > 0 ? errorId : undefined}
+      // An empty selection is the group's error: submit focuses the group
+      // itself, which works even while its list is loading or empty.
+      aria-invalid={errors.length > 0 || undefined}
+      tabIndex={-1}
     >
       <legend className="sr-only">{t("device.user.credentialsUseMode.selected")}</legend>
       {selected.length > 0 ? (

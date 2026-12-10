@@ -494,7 +494,7 @@ lists the granted allowlist or `all`:
 wssp credentials definitions add definition.json
 wssp credentials definitions list
 wssp credentials definitions get <definition-id>
-wssp credentials definitions archive <definition-id>
+wssp credentials definitions archive <definition-id>  # asks first; --yes in scripts
 wssp credentials list
 wssp credentials get <login>
 wssp sandbox create --template ubuntu-26-04 --pool my-pool --credential <login> --wait

@@ -297,7 +297,12 @@ describe("admin users mutations", () => {
     expect(screen.getByRole("alertdialog")).toBeTruthy();
     expect(server.users.some((entry) => entry.id === "u-1")).toBe(true);
 
+    // The refused attempt used up the typed email: confirm is disabled until
+    // it is typed again (each attempt is confirmed on its own).
+    expect((within(dialog).getByRole("textbox") as HTMLInputElement).value).toBe("");
+    expect(confirm).toHaveProperty("disabled", true);
     // Once the owner has cleaned up, the same dialog deletes on retry.
+    await u.type(within(dialog).getByRole("textbox"), "one@example.com");
     await u.click(confirm);
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     expect(toast.success).toHaveBeenCalledWith(enAdmin.users.userDeleted);

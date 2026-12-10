@@ -314,6 +314,9 @@ function TemplateCard({
   const detailsId = useId();
   const [confirming, setConfirming] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  // A delete refusal stays inside the open dialog (cleared with it), so the
+  // person sees why and must retype the slug to try again.
+  const [deleteProblem, setDeleteProblem] = useState<TemplateProblem | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [problem, setProblem] = useState<TemplateProblem | null>(null);
   const archived = template.archivedAt !== null;
@@ -340,14 +343,19 @@ function TemplateCard({
   const remove = useMutation({
     ...orpc.sandboxTemplates.deleteTemplate.mutationOptions(),
     meta: { skipGlobalErrorToast: true },
-    onMutate: () => setProblem(null),
+    onMutate: () => {
+      setProblem(null);
+      setDeleteProblem(null);
+    },
     onSuccess: () => {
       setConfirmingDelete(false);
       toast.success(t("templates:delete.done", { label: template.label }));
     },
     onError: (error) => {
-      setConfirmingDelete(false);
-      if (!redirect(error)) setProblem(templateProblem(error));
+      // The dialog cannot be dismissed while the request is pending, so the
+      // refusal always lands in the dialog that made the attempt.
+      if (redirect(error)) setConfirmingDelete(false);
+      else setDeleteProblem(templateProblem(error));
     },
     onSettled: () => invalidateTemplates(queryClient),
   });
@@ -430,7 +438,10 @@ function TemplateCard({
             variant="destructive"
             size="touch"
             disabled={remove.isPending}
-            onClick={() => setConfirmingDelete(true)}
+            onClick={() => {
+              setDeleteProblem(null);
+              setConfirmingDelete(true);
+            }}
           >
             <Trash2 aria-hidden="true" />
             {t("templates:delete.action")}
@@ -516,7 +527,11 @@ function TemplateCard({
       {archived ? (
         <ConfirmDeleteDialog
           open={confirmingDelete}
-          onOpenChange={setConfirmingDelete}
+          onOpenChange={(open) => {
+            setConfirmingDelete(open);
+            setDeleteProblem(null);
+          }}
+          error={deleteProblem ? t(`templates:problem.${deleteProblem}`) : null}
           title={t("templates:delete.title", { label: template.label })}
           description={t("templates:delete.description", { label: template.label })}
           confirmToken={template.slug}

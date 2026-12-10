@@ -11,6 +11,7 @@
 pub mod completions;
 #[cfg(target_os = "linux")]
 pub mod config;
+pub(crate) mod confirm;
 pub mod credentials;
 #[cfg(target_os = "linux")]
 pub mod daemon;

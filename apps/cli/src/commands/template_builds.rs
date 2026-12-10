@@ -94,7 +94,9 @@ fn list(args: &BuildListArgs) -> Result<()> {
     let template = args
         .template
         .as_deref()
-        .map(|value| resolve::resolve(&client, Resource::Template, value))
+        // A read filter: an archived template's builds are listed by its
+        // slug as by its id.
+        .map(|value| resolve::template(&client, value, resolve::Archived::Fallback))
         .transpose()?
         .flatten();
     let mut query = crate::commands::pool::page_query(&args.page);

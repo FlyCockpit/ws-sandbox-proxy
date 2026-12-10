@@ -7,6 +7,7 @@ import {
   parseUserLoginRequested,
   requestAsUserLoginRequest,
   resolvedRequestedPoolIds,
+  userLoginDraftGap,
   userLoginGrantFromDraft,
 } from "./user-login-grant";
 
@@ -215,5 +216,20 @@ it("preselects only requested template authoring; never preselects retirement or
   expect(userLoginGrantFromDraft({ ...draft, credentialsUse: "all" })).toMatchObject({
     credentialsUse: "all",
     credentialIds: [],
+  });
+});
+
+describe("userLoginDraftGap", () => {
+  const write = { ...DEFAULT_USER_LOGIN_DRAFT, access: "write" as const };
+  it("names the empty selection that keeps a draft from being a grant", () => {
+    expect(userLoginDraftGap(DEFAULT_USER_LOGIN_DRAFT)).toBeNull();
+    expect(userLoginDraftGap(write)).toBeNull();
+    expect(userLoginDraftGap({ ...write, credentialsUse: "selected" })).toBe("credentials");
+    expect(
+      userLoginDraftGap({ ...write, credentialsUse: "selected", credentialIds: ["cred-1"] }),
+    ).toBeNull();
+    expect(userLoginDraftGap({ ...write, poolMode: "SELECTED" })).toBe("pools");
+    expect(userLoginDraftGap({ ...write, maxLiveSandboxes: "1e" })).toBe("invalid");
+    expect(userLoginDraftGap({ ...write, name: "" })).toBe("invalid");
   });
 });

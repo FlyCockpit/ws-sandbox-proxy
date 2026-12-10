@@ -302,3 +302,25 @@ it("requires widening confirmation when enabling unrequested retire or credentia
     ),
   );
 });
+
+it("says nothing will be approved while 'Only selected tool sign-ins' has none checked", async () => {
+  const { approve, user } = await mount({ access: "write" });
+  const summary = () => document.querySelector("[data-grant-summary]")?.textContent ?? "";
+  expect(summary()).toContain("You will approve:");
+  await user.click(credentialsUseOption("selected"));
+  await waitFor(() => expect(document.querySelector("[data-credential-id='cred-1']")).toBeTruthy());
+  // Never blank, never a grant: the summary names the gap and the next step.
+  expect(summary()).toBe(en.device.user.summaryGap.credentials);
+  // Approving refuses inline and sends nothing.
+  await user.click(screen.getByRole("button", { name: en.device.user.approveAccess.write }));
+  expect(await screen.findByText(en.device.user.credentialsRequired)).toBeTruthy();
+  // Focus lands on the invalid group (repo form rule), even with no checkbox.
+  await waitFor(() =>
+    expect(document.activeElement).toBe(document.querySelector("[data-credentials-use-picker]")),
+  );
+  expect(approve).not.toHaveBeenCalled();
+  // Checking one login restores a scoped summary naming it.
+  await user.click(screen.getByRole("checkbox", { name: /codex/ }));
+  await waitFor(() => expect(summary()).toContain("codex"));
+  expect(summary()).toContain("You will approve:");
+});

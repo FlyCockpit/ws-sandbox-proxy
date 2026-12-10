@@ -45,6 +45,11 @@ type ConfirmDeleteDialogProps = {
   /** Extra disable signal OR'd with the built-in checks (e.g. count === 0 for bulk). */
   disabled?: boolean;
   /**
+   * A refusal to show inside the dialog (translated), e.g. "still in use".
+   * The caller keeps the dialog open and clears it on the next attempt.
+   */
+  error?: React.ReactNode;
+  /**
    * Called with the operator's *typed* value (guaranteed === confirmToken,
    * since the action is disabled until they match). Pass it through to the
    * server so the confirmation reflects deliberate keystrokes rather than a
@@ -67,22 +72,37 @@ export function ConfirmDeleteDialog({
   pendingLabel,
   isPending = false,
   disabled = false,
+  error,
   onConfirm,
 }: ConfirmDeleteDialogProps) {
   const [confirm, setConfirm] = useState("");
+  // Invariant: the typed token only ever confirms ONE attempt. It is cleared
+  // whenever the dialog opens or closes, however `open` changed (a caller
+  // closing it after a refusal included), and as soon as it is submitted; the
+  // field is locked while that attempt is pending. So a refused or reopened
+  // dialog never starts with confirm already enabled.
+  // A dialog reused for another target (a new token) starts over too.
+  const [seen, setSeen] = useState({ open, confirmToken });
+  if (seen.open !== open || seen.confirmToken !== confirmToken) {
+    setSeen({ open, confirmToken });
+    setConfirm("");
+  }
   const inputId = useId();
+  const errorId = useId();
   const { t } = useTranslation("common");
-
-  const handleOpenChange = (next: boolean) => {
-    if (!next) setConfirm("");
-    onOpenChange(next);
-  };
 
   const matches = confirm === confirmToken && confirmToken.length > 0;
   const actionDisabled = !matches || isPending || disabled;
 
   return (
-    <AlertDialog open={open} onOpenChange={handleOpenChange}>
+    <AlertDialog
+      open={open}
+      // Not dismissible while the attempt is pending: its answer (success or
+      // refusal) must land in the dialog that made it.
+      onOpenChange={(next) => {
+        if (next || !isPending) onOpenChange(next);
+      }}
+    >
       {/*
         Confirm-delete dialogs carry a typed token + two touch-sized actions.
         The default alert max-width (xs/sm) is too narrow for the footer on
@@ -108,22 +128,33 @@ export function ConfirmDeleteDialog({
             id={inputId}
             value={confirm}
             onChange={(e) => setConfirm(e.target.value)}
+            disabled={isPending}
             placeholder={placeholder}
             spellCheck={false}
             autoCapitalize="none"
             autoComplete="off"
             inputMode={inputMode}
+            aria-describedby={error ? errorId : undefined}
           />
         </div>
+        {error ? (
+          <p id={errorId} role="alert" className="min-w-0 text-sm text-destructive">
+            {error}
+          </p>
+        ) : null}
         <AlertDialogFooter className="sm:flex-wrap">
-          <AlertDialogCancel className="min-h-[44px] w-full sm:w-auto">
+          <AlertDialogCancel className="min-h-[44px] w-full sm:w-auto" disabled={isPending}>
             {t("actions.cancel")}
           </AlertDialogCancel>
           <AlertDialogAction
             variant="destructive"
             className="min-h-[44px] w-full sm:w-auto"
             disabled={actionDisabled}
-            onClick={() => onConfirm(confirm)}
+            onClick={() => {
+              const typed = confirm;
+              setConfirm("");
+              onConfirm(typed);
+            }}
           >
             {isPending
               ? (pendingLabel ?? t("actions.deleting"))

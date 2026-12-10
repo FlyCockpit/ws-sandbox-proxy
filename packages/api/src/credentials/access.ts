@@ -12,6 +12,14 @@ import { credentialError } from "./errors";
  * logins named in `SdkKeyCredentialAllowlist`, read live from the row on every
  * call, so a removed grant takes effect at once. Compose into every login
  * WHERE before cursor/take; a hidden login is indistinguishable from none.
+ *
+ * This is the only reader of a key's stored credential mode that decides
+ * access, and every caller sits behind a `credentials:*` scope or a
+ * session-only procedure. So a `wssp login` key minted without tool sign-ins
+ * (stored ALL_OWNED, like an explicit all-logins grant) gains nothing from
+ * the mode: its scopes are fixed at mint (each device exchange inserts a new
+ * key; nothing rewrites a CLI-login key in place). A new caller must keep
+ * that scope gate in front of this filter.
  */
 export function credentialAccessFilter(principal: Principal): Prisma.CredentialWhereInput {
   const owned: Prisma.CredentialWhereInput = { userId: principal.ownerId, deletedAt: null };

@@ -49,7 +49,7 @@ pub enum DefinitionsCommand {
     /// Validate a login definition file locally and upload it as the next version.
     Add(AddDefinitionArgs),
     /// Archive a login definition version so new logins cannot pin it.
-    Archive(DefinitionIdArgs),
+    Archive(ArchiveDefinitionArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -73,10 +73,13 @@ pub struct DefinitionGetArgs {
 }
 
 #[derive(Debug, clap::Args)]
-pub struct DefinitionIdArgs {
+pub struct ArchiveDefinitionArgs {
     /// Login definition id.
     #[arg(value_name = "ID")]
     pub id: String,
+    /// Confirm archiving without prompting; required with `--json` or when stdin is not a terminal.
+    #[arg(short, long)]
+    pub yes: bool,
     /// Emit JSON instead of human-readable text.
     #[arg(long)]
     pub json: bool,
@@ -328,9 +331,16 @@ fn add_definition(args: &AddDefinitionArgs) -> Result<()> {
     Ok(())
 }
 
-fn archive_definition(args: &DefinitionIdArgs) -> Result<()> {
+fn archive_definition(args: &ArchiveDefinitionArgs) -> Result<()> {
     let client = client(args.json)?;
     let id = segment(&args.id)?;
+    let shown = output::remote_message(id);
+    crate::commands::confirm::destructive(
+        args.yes,
+        args.json,
+        &format!("archive login definition `{shown}`? New logins can no longer pin it"),
+        &format!("archive login definition `{shown}`"),
+    )?;
     let archived: Value = client
         .send::<Value, Value>(
             Method::Delete,

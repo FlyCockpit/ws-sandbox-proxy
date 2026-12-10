@@ -129,10 +129,44 @@ pub(crate) fn all(client: &Client, resource: Resource) -> Result<Vec<Value>> {
     Ok(items)
 }
 
+/// How an archived template's slug or label takes part in name resolution.
+/// An id always matches whatever the template's status.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Archived {
+    /// Only usable templates match by name (create, build, capture: an
+    /// archived template cannot be used, and a build may reuse its slug).
+    Skip,
+    /// Active names win; an archived template matches when no active one does
+    /// (get, archive, retire), so the server's own state error is shown.
+    Fallback,
+    /// Archived names win; an active template matches when no archived one
+    /// does (delete), so a slug gets the same answer as the template's id.
+    Prefer,
+}
+
 /// Discovery is optional for literal ids. Only an HTTP 403 permits callers to
 /// use the original value; every other lookup failure remains authoritative.
 pub(crate) fn resolve(client: &Client, resource: Resource, value: &str) -> Result<Option<Value>> {
-    match resolve_with(resource, value, |cursor| page(client, resource, cursor)) {
+    resolve_archived(client, resource, value, Archived::Skip)
+}
+
+/// Template management commands: like [`resolve`], with `archived` deciding
+/// whether archived templates match by slug or label. Invariant: a template
+/// command given a template's slug acts on the same template, and gets the
+/// same server answer, as when given that template's id.
+pub(crate) fn template(client: &Client, value: &str, archived: Archived) -> Result<Option<Value>> {
+    resolve_archived(client, Resource::Template, value, archived)
+}
+
+fn resolve_archived(
+    client: &Client,
+    resource: Resource,
+    value: &str,
+    archived: Archived,
+) -> Result<Option<Value>> {
+    match resolve_with(resource, value, archived, |cursor| {
+        page(client, resource, cursor)
+    }) {
         Ok(found) => Ok(Some(found)),
         Err(error) if crate::api::api_error_of(&error).is_some_and(|api| api.status == 403) => {
             Ok(None)
@@ -173,11 +207,14 @@ pub(crate) fn sandbox_action<T>(
 fn resolve_with(
     resource: Resource,
     value: &str,
+    archived: Archived,
     fetch: impl FnMut(Option<&str>) -> Result<Value>,
 ) -> Result<Value> {
     let mut exact = None;
     let mut slugs = Vec::new();
     let mut labels = Vec::new();
+    let mut archived_slugs = Vec::new();
+    let mut archived_labels = Vec::new();
     let label = value.trim().to_lowercase();
     let mut ids = std::collections::HashSet::new();
     scan(
@@ -188,9 +225,9 @@ fn resolve_with(
                 exact = Some(item.clone());
                 return true;
             }
-            if matches!(resource, Resource::Template)
-                && item.get("archivedAt").is_some_and(|v| !v.is_null())
-            {
+            let is_archived = matches!(resource, Resource::Template)
+                && item.get("archivedAt").is_some_and(|v| !v.is_null());
+            if is_archived && archived == Archived::Skip {
                 return false;
             }
             // A resource repeated across pages is still a single match.
@@ -199,6 +236,11 @@ fn resolve_with(
             {
                 return false;
             }
+            let (slugs, labels) = if is_archived {
+                (&mut archived_slugs, &mut archived_labels)
+            } else {
+                (&mut slugs, &mut labels)
+            };
             if item.get("slug").and_then(Value::as_str) == Some(value) {
                 slugs.push(item.clone());
             }
@@ -227,7 +269,18 @@ fn resolve_with(
     if let Some(exact) = exact {
         return Ok(exact);
     }
-    let matches = if slugs.is_empty() { labels } else { slugs };
+    // An exact slug always beats a (case-insensitive) label, whatever the
+    // status; status only orders matches of the same kind. Ranking statuses
+    // first would let an archived template's label beat an active slug, and
+    // `template delete <active slug>` would delete the archived one.
+    let tiers = match archived {
+        Archived::Prefer => [archived_slugs, slugs, archived_labels, labels],
+        Archived::Fallback | Archived::Skip => [slugs, archived_slugs, labels, archived_labels],
+    };
+    let matches = tiers
+        .into_iter()
+        .find(|tier| !tier.is_empty())
+        .unwrap_or_default();
     let name = resource.name();
     let plural = resource.plural();
     match matches.as_slice() {
@@ -283,7 +336,7 @@ mod tests {
 
     #[test]
     fn id_wins_over_slug_and_label_and_stops_early() {
-        let found = resolve_with(Resource::Pool, "chosen", |_| {
+        let found = resolve_with(Resource::Pool, "chosen", Archived::Skip, |_| {
             Ok(json!({"items":[
             {"id":"other","slug":"chosen","label":"chosen"},
             {"id":"chosen","slug":"different"}
@@ -300,11 +353,20 @@ mod tests {
             {"id":"b","slug":"name","label":"Different"}
         ]));
         assert_eq!(
-            resolve_with(Resource::Host, "name", |_| Ok(items.clone())).unwrap()["id"],
+            resolve_with(
+                Resource::Host,
+                "name",
+                Archived::Skip,
+                |_| Ok(items.clone())
+            )
+            .unwrap()["id"],
             "b"
         );
         assert_eq!(
-            resolve_with(Resource::Host, " NaMe ", |_| Ok(items.clone())).unwrap()["id"],
+            resolve_with(Resource::Host, " NaMe ", Archived::Skip, |_| Ok(
+                items.clone()
+            ))
+            .unwrap()["id"],
             "a"
         );
     }
@@ -312,11 +374,18 @@ mod tests {
     #[test]
     fn sandbox_name_is_exact_and_duplicate_names_are_ambiguous_across_pages() {
         let find = |value| {
-            resolve_with(Resource::Sandbox, value, |cursor| match cursor {
-                None => Ok(json!({"items":[{"id":"sbx-1","name":"test-vm"}],"nextCursor":"more"})),
-                Some("more") => Ok(rows(json!([{"id":"sbx-2","name":"test-vm"}]))),
-                other => panic!("unexpected cursor: {other:?}"),
-            })
+            resolve_with(
+                Resource::Sandbox,
+                value,
+                Archived::Skip,
+                |cursor| match cursor {
+                    None => {
+                        Ok(json!({"items":[{"id":"sbx-1","name":"test-vm"}],"nextCursor":"more"}))
+                    }
+                    Some("more") => Ok(rows(json!([{"id":"sbx-2","name":"test-vm"}]))),
+                    other => panic!("unexpected cursor: {other:?}"),
+                },
+            )
         };
         let error = find("test-vm").unwrap_err();
         assert_eq!(crate::exit::code_for(&error), ExitCode::Conflict);
@@ -330,7 +399,7 @@ mod tests {
 
     #[test]
     fn ambiguity_lists_matches_and_owners() {
-        let error = resolve_with(Resource::Pool, "same", |_| {
+        let error = resolve_with(Resource::Pool, "same", Archived::Skip, |_| {
             Ok(rows(json!([
                 {"id":"a","slug":"same","label":"One"},
                 {"id":"b","slug":"same","label":"Two","owner":{"name":"Alice"}}
@@ -353,20 +422,139 @@ mod tests {
     fn archived_templates_only_match_by_id_and_not_found_has_hint() {
         let item = rows(json!([{"id":"a","slug":"old","label":"Old","archivedAt":"date"}]));
         for value in ["old", " OLD "] {
-            let error = resolve_with(Resource::Template, value, |_| Ok(item.clone())).unwrap_err();
+            let error = resolve_with(Resource::Template, value, Archived::Skip, |_| {
+                Ok(item.clone())
+            })
+            .unwrap_err();
             assert_eq!(crate::exit::code_for(&error), ExitCode::NotFound);
             assert!(crate::exit::message_for(&error).contains("run 'wssp template list'"));
         }
         assert_eq!(
-            resolve_with(Resource::Template, "a", |_| Ok(item.clone())).unwrap()["id"],
+            resolve_with(
+                Resource::Template,
+                "a",
+                Archived::Skip,
+                |_| Ok(item.clone())
+            )
+            .unwrap()["id"],
             "a"
+        );
+    }
+
+    #[test]
+    fn template_commands_resolve_a_slug_whatever_its_status() {
+        let find = |value, archived, items: Value| {
+            resolve_with(Resource::Template, value, archived, |_| {
+                Ok(rows(items.clone()))
+            })
+        };
+        let active = json!([{"id":"act","slug":"base","label":"Base"}]);
+        let old = json!([{"id":"old","slug":"base","label":"Base","archivedAt":"date"}]);
+        let both = json!([
+            {"id":"old","slug":"base","label":"Base","archivedAt":"date"},
+            {"id":"act","slug":"base","label":"Base"}
+        ]);
+        // E6: delete of an ACTIVE template's slug resolves it, so the server
+        // answers "archive it first" exactly as for its id.
+        assert_eq!(
+            find("base", Archived::Prefer, active.clone()).unwrap()["id"],
+            "act"
+        );
+        assert_eq!(
+            find("base", Archived::Prefer, old.clone()).unwrap()["id"],
+            "old"
+        );
+        assert_eq!(
+            find("base", Archived::Prefer, both.clone()).unwrap()["id"],
+            "old"
+        );
+        // get/archive/retire: active wins, archived is the fallback.
+        assert_eq!(
+            find("base", Archived::Fallback, active.clone()).unwrap()["id"],
+            "act"
+        );
+        assert_eq!(
+            find("base", Archived::Fallback, old.clone()).unwrap()["id"],
+            "old"
+        );
+        assert_eq!(
+            find("base", Archived::Fallback, both.clone()).unwrap()["id"],
+            "act"
+        );
+        assert_eq!(
+            find(" BASE ", Archived::Fallback, old.clone()).unwrap()["id"],
+            "old"
+        );
+        // create/build/capture: an archived name never matches.
+        assert_eq!(
+            crate::exit::code_for(&find("base", Archived::Skip, old.clone()).unwrap_err()),
+            ExitCode::NotFound
+        );
+        assert_eq!(find("base", Archived::Skip, both).unwrap()["id"], "act");
+        // Ids match in every mode; unknown names stay not-found (rc 3).
+        for mode in [Archived::Skip, Archived::Fallback, Archived::Prefer] {
+            assert_eq!(find("old", mode, old.clone()).unwrap()["id"], "old");
+            assert_eq!(
+                crate::exit::code_for(&find("nope", mode, active.clone()).unwrap_err()),
+                ExitCode::NotFound
+            );
+        }
+        // A slug beats a label of the other status (never the reverse).
+        let crossed = json!([
+            {"id":"act","slug":"base","label":"Other"},
+            {"id":"old","slug":"base-2025","label":"Base","archivedAt":"date"}
+        ]);
+        assert_eq!(
+            find("base", Archived::Prefer, crossed.clone()).unwrap()["id"],
+            "act"
+        );
+        assert_eq!(
+            find("base-2025", Archived::Fallback, crossed.clone()).unwrap()["id"],
+            "old"
+        );
+        let crossed_back = json!([
+            {"id":"act","slug":"main","label":"Legacy"},
+            {"id":"old","slug":"legacy","label":"Old","archivedAt":"date"}
+        ]);
+        assert_eq!(
+            find("legacy", Archived::Fallback, crossed_back.clone()).unwrap()["id"],
+            "old"
+        );
+        assert_eq!(
+            find("legacy", Archived::Prefer, crossed_back).unwrap()["id"],
+            "old"
+        );
+        // Two matches in the winning tier stay ambiguous; they never fall
+        // through to a lower tier.
+        let two_active = json!([
+            {"id":"a1","slug":"base"},
+            {"id":"a2","slug":"base"},
+            {"id":"old","slug":"base","archivedAt":"date"}
+        ]);
+        assert_eq!(
+            crate::exit::code_for(
+                &find("base", Archived::Fallback, two_active.clone()).unwrap_err()
+            ),
+            ExitCode::Conflict
+        );
+        assert_eq!(
+            find("base", Archived::Prefer, two_active).unwrap()["id"],
+            "old"
+        );
+        let two_old = json!([
+            {"id":"o1","slug":"base","archivedAt":"date"},
+            {"id":"o2","slug":"base","archivedAt":"date"}
+        ]);
+        assert_eq!(
+            crate::exit::code_for(&find("base", Archived::Prefer, two_old).unwrap_err()),
+            ExitCode::Conflict
         );
     }
 
     #[test]
     fn scans_pages_before_deciding_slug_or_label() {
         let mut calls = 0;
-        let found = resolve_with(Resource::Pool, "pick", |cursor| {
+        let found = resolve_with(Resource::Pool, "pick", Archived::Skip, |cursor| {
             calls += 1;
             Ok(if cursor.is_none() {
                 json!({"items":[{"id":"a","label":"pick"}],"nextCursor":"second"})
@@ -382,7 +570,7 @@ mod tests {
 
     #[test]
     fn exact_id_on_a_later_page_beats_earlier_slug_matches() {
-        let found = resolve_with(Resource::Pool, "chosen", |cursor| {
+        let found = resolve_with(Resource::Pool, "chosen", Archived::Skip, |cursor| {
             Ok(if cursor.is_none() {
                 json!({"items":[{"id":"a","slug":"chosen"},{"id":"b","slug":"chosen"}],"nextCursor":"second"})
             } else {
@@ -394,13 +582,13 @@ mod tests {
 
     #[test]
     fn guards_no_progress_and_page_cap() {
-        let error = resolve_with(Resource::Pool, "missing", |_| {
+        let error = resolve_with(Resource::Pool, "missing", Archived::Skip, |_| {
             Ok(json!({"items":[],"nextCursor":"same"}))
         })
         .unwrap_err();
         assert!(error.to_string().contains("made no progress"));
         let mut pages = 0;
-        let error = resolve_with(Resource::Pool, "missing", |_| {
+        let error = resolve_with(Resource::Pool, "missing", Archived::Skip, |_| {
             pages += 1;
             Ok(json!({"items":[],"nextCursor":pages.to_string()}))
         })

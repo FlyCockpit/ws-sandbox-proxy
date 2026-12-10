@@ -313,6 +313,7 @@ wssp sandbox destroy [OPTIONS] <ID>
 | `<ID>` | Sandbox id or exact name | required |
 | `--wait` | Wait until the operation finishes (and, for `start`, the sandbox is READY) |  |
 | `--json` | Emit JSON instead of human-readable text |  |
+| `-y`, `--yes` | Accepted for scripts that pass it to every destructive command; destroy does not ask for confirmation |  |
 
 ### `wssp sandbox files`
 
@@ -771,7 +772,7 @@ wssp template delete [OPTIONS] <TEMPLATE>
 
 | Argument | Description | Notes |
 | --- | --- | --- |
-| `<TEMPLATE>` | Archived template id (or archived slug/name) | required |
+| `<TEMPLATE>` | Template id, slug or name; only an archived template can be deleted | required |
 | `-y`, `--yes` | Confirm deleting without prompting |  |
 | `--json` | Emit JSON instead of human-readable text |  |
 
@@ -883,6 +884,7 @@ wssp credentials definitions archive [OPTIONS] <ID>
 | Argument | Description | Notes |
 | --- | --- | --- |
 | `<ID>` | Login definition id | required |
+| `-y`, `--yes` | Confirm archiving without prompting; required with `--json` or when stdin is not a terminal |  |
 | `--json` | Emit JSON instead of human-readable text |  |
 
 ### `wssp credentials list`

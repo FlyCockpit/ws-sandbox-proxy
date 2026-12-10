@@ -216,6 +216,21 @@ new login is kept. Only a
 CLI-login key may revoke itself; you can also revoke it on the dashboard at any
 time, after which every command exits 7.
 
+## Commands that ask first
+
+These commands ask before they act, by the same rule as `logout`: at a
+terminal they ask `[y/N]`; `--yes` (`-y`) skips the question; with `--json` or
+without a terminal (scripts, agents) they send nothing unless `--yes` is given
+(exit 2, naming what they would do): `wssp template archive|retire|delete`,
+`wssp credentials definitions archive` and `wssp logout`. `wssp sandbox destroy` accepts `--yes` too, but does not
+ask: it destroys at once, in scripts as at a terminal.
+
+Not covered, because they are undone by another command or act only inside a
+guest: `sandbox stop` (`start`), `sandbox ports close` (`ports expose`),
+`sandbox credentials free` (`attach`), `template builds cancel`, and
+`sandbox files rm` (guest files, the same authority as `sandbox exec rm`).
+Host commands run by the node operator (`wssp host …`) keep their own flows.
+
 ## Sandboxes
 
 ```sh
@@ -245,7 +260,7 @@ without `--wait` (with `--json`: `id`, `sandboxId`, `operationId`, `state`) and
 the error says how to go on: `wssp sandbox get <id>` to inspect it,
 `wssp sandbox get <id> --wait` to wait again until it is `READY` (it starts
 nothing: a `STOPPING`, `STOPPED` or `OFFLOADED` sandbox ends the wait with the
-`wssp sandbox start <id> --wait` to run), or `wssp sandbox destroy <id>`. If
+`wssp sandbox start <id> --wait` to run), or `wssp sandbox destroy <id> --yes`. If
 even the accepted operation cannot be read, stdout carries its `operationId`
 with a `null` `id`; look for the sandbox among the newest in `wssp sandbox list`
 by its name and template. Reads that follow an accepted operation also
@@ -634,7 +649,7 @@ server too old to delete templates.
 wssp credentials definitions list
 wssp credentials definitions get <definition-id>
 wssp credentials definitions add definition.json
-wssp credentials definitions archive <definition-id>
+wssp credentials definitions archive <definition-id>  # asks first; --yes in scripts
 wssp credentials list
 wssp credentials get <login>
 wssp sandbox create --template ubuntu-26-04 --pool my-pool --credential <login> --wait

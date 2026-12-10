@@ -805,21 +805,32 @@ describe("archive a template", () => {
       data: { code: "sandbox.template_in_use" },
     });
     await user.click(confirmButton);
-    expect((await within(card("tpl-old")!).findByRole("alert")).textContent).toBe(
-      enTemplates.problem.inUse,
-    );
+    // E2/E3: the refusal shows inside the still-open dialog; the typed slug is
+    // gone, so confirm is disabled until it is typed again.
+    expect((await within(confirm).findByRole("alert")).textContent).toBe(enTemplates.problem.inUse);
+    expect(screen.getByRole("alertdialog")).toBe(confirm);
+    expect((input as HTMLInputElement).value).toBe("");
+    expect(confirmButton.disabled).toBe(true);
+    expect(within(card("tpl-old")!).queryByRole("alert")).toBeNull();
+    // Closing and reopening starts empty, without the old refusal.
+    await user.click(within(confirm).getByRole("button", { name: enCommon.actions.cancel }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
-    // Second attempt: succeeds and removes the card.
     await user.click(
       within(card("tpl-old")!).getByRole("button", { name: enTemplates.delete.action }),
     );
     const retry = await screen.findByRole("alertdialog");
+    expect(within(retry).queryByRole("alert")).toBeNull();
+    const retryButton = within(retry).getByRole("button", {
+      name: enTemplates.delete.confirm,
+    }) as HTMLButtonElement;
+    expect(retryButton.disabled).toBe(true);
     const retryInput = within(retry).getByLabelText(
       enTemplates.delete.typePrompt.replace("{{slug}}", "ubuntu-old"),
-    );
-    await user.clear(retryInput);
+    ) as HTMLInputElement;
+    expect(retryInput.value).toBe("");
+    // Second attempt: succeeds and removes the card.
     await user.type(retryInput, "ubuntu-old");
-    await user.click(within(retry).getByRole("button", { name: enTemplates.delete.confirm }));
+    await user.click(retryButton);
     await waitFor(() =>
       expect(calls("deleteTemplate")).toEqual([
         { procedure: "deleteTemplate", input: { id: "tpl-old" } },

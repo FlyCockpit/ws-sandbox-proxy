@@ -1,13 +1,12 @@
 //! `wssp template list|get`: templates visible to the login's key
 //! (`GET /v1/templates`, `GET /v1/templates/{id}/revisions`).
 
-use std::io::{BufRead, IsTerminal, Read, Write};
-
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::commands::resolve::{self, Resource, field};
+use crate::commands::confirm;
+use crate::commands::resolve::{self, Archived, Resource, field};
 use crate::commands::sandbox::{client, print_next_cursor, segment};
 use crate::exit::{CodedError, ExitCode};
 use crate::output;
@@ -103,7 +102,7 @@ pub struct RetireArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct DeleteArgs {
-    /// Archived template id (or archived slug/name).
+    /// Template id, slug or name; only an archived template can be deleted.
     #[arg(value_name = "TEMPLATE")]
     pub id: String,
     /// Confirm deleting without prompting.
@@ -192,7 +191,7 @@ fn get(args: &GetArgs) -> Result<()> {
     let client = client(args.json)?;
     // Without discovery permission, only the supplied id is known; the
     // revisions route remains authoritative for access and existence.
-    let template = resolve::resolve(&client, Resource::Template, &args.id)?
+    let template = resolve::template(&client, &args.id, Archived::Fallback)?
         .unwrap_or_else(|| serde_json::json!({"id": args.id}));
     let id = resolve::id(&template)?.to_owned();
     // The revisions route answers `sandbox.template_not_found` (404, exit 3)
@@ -395,42 +394,20 @@ fn retire_scope_error(what: &'static str) -> impl Fn(anyhow::Error) -> anyhow::E
     }
 }
 
-fn confirm_action(yes: bool, json_mode: bool, prompt: &str, flag_hint: &str) -> Result<()> {
-    if yes {
-        return Ok(());
-    }
-    if json_mode || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        return Err(anyhow::anyhow!("pass `--yes` to {flag_hint}"))
-            .context(CodedError::new(ExitCode::Usage));
-    }
-    let mut stderr = std::io::stderr().lock();
-    write!(stderr, "{prompt} [y/N] ")?;
-    stderr.flush()?;
-    drop(stderr);
-    let mut line = String::new();
-    std::io::stdin().lock().take(64).read_line(&mut line)?;
-    let answer = line.trim().to_ascii_lowercase();
-    if answer == "y" || answer == "yes" {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("cancelled")).context(CodedError::new(ExitCode::Usage))
-    }
-}
-
 fn archive(args: &ArchiveArgs) -> Result<()> {
+    let pending = confirm::preflight(
+        args.yes,
+        args.json,
+        &format!("archive template `{}`", output::remote_message(&args.id)),
+    )?;
     let client = client(args.json)?;
-    let resolved = resolve::resolve(&client, Resource::Template, &args.id)?;
+    let resolved = resolve::template(&client, &args.id, Archived::Fallback)?;
     let id = segment(resolve::id_or_value(resolved.as_ref(), &args.id)?)?.to_owned();
     let label = resolved.as_ref().map_or_else(
         || output::remote_message(&id),
         |item| format!("{} ({})", field(item, "slug"), field(item, "id")),
     );
-    confirm_action(
-        args.yes,
-        args.json,
-        &format!("archive template {label}?"),
-        &format!("archive template `{}`", output::remote_message(&id)),
-    )?;
+    pending.confirm(&format!("archive template {label}?"))?;
     let archived: Value = client
         .mutate(
             crate::api::Method::Post,
@@ -508,24 +485,24 @@ fn resolve_revision_id(
 }
 
 fn retire(args: &RetireArgs) -> Result<()> {
-    let client = client(args.json)?;
-    let resolved = resolve::resolve(&client, Resource::Template, &args.id)?;
-    let template_id = segment(resolve::id_or_value(resolved.as_ref(), &args.id)?)?.to_owned();
-    let revision_id = resolve_revision_id(&client, &template_id, &args.revision)?;
-    confirm_action(
+    let pending = confirm::preflight(
         args.yes,
         args.json,
         &format!(
-            "retire revision {} of template {}?",
-            output::remote_message(&revision_id),
-            output::remote_message(&template_id)
-        ),
-        &format!(
             "retire revision `{}` of template `{}`",
-            output::remote_message(&revision_id),
-            output::remote_message(&template_id)
+            output::remote_message(&args.revision),
+            output::remote_message(&args.id)
         ),
     )?;
+    let client = client(args.json)?;
+    let resolved = resolve::template(&client, &args.id, Archived::Fallback)?;
+    let template_id = segment(resolve::id_or_value(resolved.as_ref(), &args.id)?)?.to_owned();
+    let revision_id = resolve_revision_id(&client, &template_id, &args.revision)?;
+    pending.confirm(&format!(
+        "retire revision {} of template {}?",
+        output::remote_message(&revision_id),
+        output::remote_message(&template_id)
+    ))?;
     let retired: Value = client
         .mutate(
             crate::api::Method::Post,
@@ -545,68 +522,12 @@ fn retire(args: &RetireArgs) -> Result<()> {
     output::line(format!("retiredAt: {}", field(&retired, "retiredAt")))
 }
 
-fn resolve_archived_template(client: &crate::api::Client, selector: &str) -> Result<Option<Value>> {
-    let mut cursor: Option<String> = None;
-    let mut seen = std::collections::HashSet::new();
-    let mut matches = Vec::new();
-    for _ in 0..100 {
-        let mut query = vec![
-            ("limit", "100".to_owned()),
-            ("status", "retired".to_owned()),
-        ];
-        if let Some(c) = &cursor {
-            query.push(("cursor", c.clone()));
-        }
-        let page: Value = match client.get("/v1/templates", &query) {
-            Ok(page) => page,
-            Err(error) if crate::api::api_error_of(&error).is_some_and(|a| a.status == 403) => {
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
-        if let Some(items) = page.get("items").and_then(Value::as_array) {
-            for item in items {
-                if item.get("id").and_then(Value::as_str) == Some(selector) {
-                    return Ok(Some(item.clone()));
-                }
-                if item.get("slug").and_then(Value::as_str) == Some(selector) {
-                    matches.push(item.clone());
-                }
-            }
-        }
-        let Some(next) = page.get("nextCursor").and_then(Value::as_str) else {
-            break;
-        };
-        anyhow::ensure!(
-            seen.insert(next.to_owned()),
-            "the archived template list made no progress"
-        );
-        cursor = Some(next.to_owned());
-    }
-    match matches.as_slice() {
-        [one] => Ok(Some(one.clone())),
-        [] => Ok(None),
-        _ => {
-            let mut message = format!(
-                "archived template \"{}\" is ambiguous; it matches {} templates:",
-                output::remote_message(selector),
-                matches.len()
-            );
-            for item in &matches {
-                message.push_str(&format!(
-                    "\n  {}  {}  {}",
-                    field(item, "id"),
-                    field(item, "slug"),
-                    field(item, "label")
-                ));
-            }
-            message.push_str("\npass the template id instead");
-            Err(anyhow::anyhow!(message)).context(CodedError::new(ExitCode::Conflict))
-        }
-    }
-}
-
 fn delete(args: &DeleteArgs) -> Result<()> {
+    let pending = confirm::preflight(
+        args.yes,
+        args.json,
+        &format!("delete template `{}`", output::remote_message(&args.id)),
+    )?;
     let client = client(args.json)?;
     let capabilities: Value = client
         .get("/v1/capabilities", &[])
@@ -626,18 +547,25 @@ fn delete(args: &DeleteArgs) -> Result<()> {
             "template deletion is not supported by this server yet (it does not advertise the `templates.retire` capability); upgrade the server"
         );
     }
-    let resolved = resolve_archived_template(&client, &args.id)?;
+    // An archived name wins (only an archived template can be deleted); an
+    // active one still resolves, so the server's "archive it first" answer is
+    // the same for a slug as for the id. A name nothing lists goes to the
+    // server as given: its not-found (rc 3) is the authoritative one.
+    let resolved = match resolve::template(&client, &args.id, Archived::Prefer) {
+        Err(error)
+            if crate::api::api_error_of(&error).is_none()
+                && crate::exit::code_for(&error) == ExitCode::NotFound =>
+        {
+            None
+        }
+        result => result?,
+    };
     let id = segment(resolve::id_or_value(resolved.as_ref(), &args.id)?)?.to_owned();
     let label = resolved.as_ref().map_or_else(
         || output::remote_message(&id),
         |item| format!("{} ({})", field(item, "slug"), field(item, "id")),
     );
-    confirm_action(
-        args.yes,
-        args.json,
-        &format!("permanently delete archived template {label}?"),
-        &format!("delete archived template `{}`", output::remote_message(&id)),
-    )?;
+    pending.confirm(&format!("permanently delete template {label}?"))?;
     let deleted: Value = client
         .send::<Value, Value>(
             crate::api::Method::Delete,
