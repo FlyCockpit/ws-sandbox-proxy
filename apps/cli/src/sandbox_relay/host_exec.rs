@@ -1085,66 +1085,100 @@ time.sleep(300)'"#
     /// F-D: processes exiting anywhere on the host (some caught mid-exit in
     /// state `X`, with pgrp/session -1) must not end a long command. Runs
     /// hundreds of scan cycles on both the supervisor and the daemon side.
+    /// The churn is a precondition, not a throughput assertion: the command
+    /// stays alive (waiting for `go`) until processes exited throughout its
+    /// life (counted only while it was observed running, across many polls);
+    /// a loaded host only takes longer. The daemon and the supervisor scan
+    /// on their own ~10 ms loops while it runs.
     #[test]
     fn a_long_command_survives_host_process_churn() {
         /// Stops and joins the churn threads even when an assertion fails.
         struct Churn {
             stop: Arc<AtomicBool>,
-            threads: Vec<std::thread::JoinHandle<u32>>,
-        }
-        impl Churn {
-            fn finish(&mut self) -> u32 {
-                self.stop.store(true, Ordering::Release);
-                self.threads.drain(..).map(|t| t.join().unwrap_or(0)).sum()
-            }
+            threads: Vec<std::thread::JoinHandle<()>>,
         }
         impl Drop for Churn {
             fn drop(&mut self) {
-                self.finish();
+                self.stop.store(true, Ordering::Release);
+                for thread in self.threads.drain(..) {
+                    let _ = thread.join();
+                }
             }
         }
+        /// Processes that exited while the command was observed running.
+        const CHURNED: usize = 200;
+        /// Polls (15 ms apart) across which more processes exited.
+        const RACED_POLLS: usize = 100;
+        let spawned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
-        let mut churn = Churn {
+        let churn = Churn {
             threads: (0..4)
                 .map(|_| {
-                    let stop = stop.clone();
+                    let (stop, spawned) = (stop.clone(), spawned.clone());
                     std::thread::spawn(move || {
-                        let mut spawned = 0u32;
                         while !stop.load(Ordering::Acquire) {
                             if let Ok(mut short) = crate::managed_child::ManagedChild::spawn(
                                 &mut sandbox_runtime::host_agent_command("/bin/true"),
                             ) {
                                 let _ = short.wait();
-                                spawned += 1;
+                                spawned.fetch_add(1, Ordering::Relaxed);
                             }
                         }
-                        spawned
                     })
                 })
                 .collect(),
             stop,
         };
+        let dir = tempfile::tempdir().unwrap();
         let mut r = HostExecRegistry::new(b"fixture");
         let mut p = policy();
-        p.max_ms = 30_000;
-        let mut request = req(1, "for i in 1 2 3 4 5 6; do sleep 0.5; echo $i; done");
-        request.timeout_ms = 30_000;
+        p.max_ms = 300_000;
+        let mut request = req(
+            1,
+            "for i in 1 2 3 4 5 6; do sleep 0.5; echo $i; done; \
+             until [ -e go ]; do sleep 0.05; done",
+        );
+        request.timeout_ms = 300_000;
+        request.cwd = Some(dir.path().display().to_string());
         let id = request.command_id.clone();
         assert!(matches!(
             r.start(request, &p, "owner"),
             DaemonControlMessage::HostExecStarted(_)
         ));
-        let until = Instant::now() + Duration::from_secs(20);
+        // Bounded: churn that never overlaps fails clearly instead of hanging.
+        let until = Instant::now() + Duration::from_secs(240);
+        let mut base = None;
+        let (mut last, mut raced_polls) = (None, 0);
+        let mut released = false;
         let ended = loop {
             r.finished();
             let s = status(&r, &id);
             if s.state != HostExecState::Running {
                 break s;
             }
-            assert!(Instant::now() < until, "host process did not finish");
+            let now = spawned.load(Ordering::SeqCst);
+            // Counted from the first poll that saw the command running.
+            let start = *base.get_or_insert(now);
+            if last.is_some_and(|last| last != now) {
+                raced_polls += 1;
+            }
+            last = Some(now);
+            let churned = now - start;
+            if !released && churned >= CHURNED && raced_polls >= RACED_POLLS {
+                std::fs::write(dir.path().join("go"), b"").unwrap();
+                released = true;
+            }
+            assert!(
+                Instant::now() < until,
+                "host process did not finish ({churned} churned across {raced_polls} polls)"
+            );
             std::thread::sleep(Duration::from_millis(15));
         };
-        assert!(churn.finish() > 0, "no churn ran");
+        drop(churn);
+        assert!(
+            released,
+            "the command ended before the churn ran: {ended:?}"
+        );
         assert_eq!(ended.state, HostExecState::Succeeded, "{:?}", ended.reason);
         assert_eq!(ended.exit_code, Some(0));
         assert_eq!(ended.reason, None);

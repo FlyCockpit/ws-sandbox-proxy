@@ -1034,30 +1034,38 @@ it("holds response bytes while the credential is re-read, and withholds them whe
     expect(recheck.mock.calls.length).toBeLessThanOrEqual(3 * 6);
     recheck.mockReset();
 
+    // 5-7 control the clock: only Date is faked (timers stay real), so an
+    //    admission never outlives a deadline however slow the host is, and a
+    //    deadline passes only once the test moves the clock after admission.
+    const now = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"], now });
+    const pass = (deadline: number) => vi.setSystemTime(deadline + 1);
+
     // 5. Time alone settles no change: a result consumed after the
     //    credential expired is withheld without any authority commit.
-    agent.mockResolvedValueOnce({ ...p, expiresAt: new Date(Date.now() + 150) });
+    agent.mockResolvedValueOnce({ ...p, expiresAt: new Date(now + 150) });
     const expiring = await pending(106);
+    pass(now + 150);
     expiring.result.resolve({ state: "late" });
-    await new Promise<void>((resolve) => setTimeout(resolve, 200));
     await expect(expiring.response.text()).rejects.toThrow();
     expect(recheck).not.toHaveBeenCalled();
 
     // 6. The same for the presented OAuth access token's own expiry (its
     //    backing grant key has none).
+    vi.setSystemTime(now);
     state.claims = {
       sub: "owner",
       client_id: "client",
       wssp_grant_id: "grant",
       scope: [...p.scopes].join(" "),
-      exp: (Date.now() + 150) / 1000,
+      exp: (now + 150) / 1000,
     };
     const oauthExpiring = await pending(107, "Bearer jwt");
+    pass(now + 150);
     oauthExpiring.result.resolve({ state: "late" });
-    await new Promise<void>((resolve) => setTimeout(resolve, 200));
     await expect(oauthExpiring.response.text()).rejects.toThrow();
     // Before its expiry, the same token's result is delivered.
-    state.claims = { ...state.claims, exp: Date.now() / 1000 + 60 };
+    vi.setSystemTime(now);
     const oauthLive = await pending(108, "Bearer jwt");
     oauthLive.result.resolve({ state: "on-time" });
     expect(await oauthLive.response.text()).toContain("on-time");
@@ -1066,22 +1074,27 @@ it("holds response bytes while the credential is re-read, and withholds them whe
     //    withholds delivery with no authority commit; enrolling in 2FA before
     //    the deadline clears the grace cap on re-check so delivery succeeds.
     recheck.mockReset();
-    agent.mockResolvedValueOnce({ ...p, twoFactorGraceEndsAt: new Date(Date.now() + 150) });
+    vi.setSystemTime(now);
+    agent.mockResolvedValueOnce({ ...p, twoFactorGraceEndsAt: new Date(now + 150) });
     const graceExpiring = await pending(109);
+    pass(now + 150);
     graceExpiring.result.resolve({ state: "after-grace" });
-    await new Promise<void>((resolve) => setTimeout(resolve, 200));
     await expect(graceExpiring.response.text()).rejects.toThrow();
     expect(recheck).not.toHaveBeenCalled();
 
-    agent.mockResolvedValueOnce({ ...p, twoFactorGraceEndsAt: new Date(Date.now() + 150) });
+    vi.setSystemTime(now);
+    agent.mockResolvedValueOnce({ ...p, twoFactorGraceEndsAt: new Date(now + 150) });
     recheck.mockResolvedValueOnce({ verdict: "same", principal: p });
     const graceEnrolled = await pending(110);
     await withAuthorityChange({ ownerId: p.ownerId }, async () => {});
     await tick();
+    expect(recheck).toHaveBeenCalledOnce();
+    // The re-read cleared the grace cap: past the old deadline, it delivers.
+    pass(now + 150);
     graceEnrolled.result.resolve({ state: "enrolled-in-time" });
-    await new Promise<void>((resolve) => setTimeout(resolve, 200));
     expect(await graceEnrolled.response.text()).toContain("enrolled-in-time");
   } finally {
+    vi.useRealTimers();
     await realTransport.close();
   }
 });

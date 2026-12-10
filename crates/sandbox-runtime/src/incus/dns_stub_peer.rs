@@ -1354,14 +1354,32 @@ mod tests {
             }));
         }
         started.wait();
-        let missed = (0..2000)
-            .filter(|_| kernel_socket_owners(port).expect("the kernel's UDP sock_diag") != [uid])
-            .count();
-        let churned = binds.load(Ordering::Relaxed);
+        // The race is a precondition, not a throughput assertion: lookups go
+        // on until at least 2000 ran AND at least 500 of them overlapped a
+        // churned bind (the bind counter moved during that very lookup); a
+        // loaded host only takes longer. Bounded, so churn that never
+        // overlaps fails clearly instead of hanging.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        let (mut lookups, mut raced, mut missed) = (0usize, 0usize, 0usize);
+        while lookups < 2000 || raced < 500 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "only {raced} of {lookups} lookups overlapped socket churn"
+            );
+            let churned = binds.load(Ordering::SeqCst);
+            if kernel_socket_owners(port).expect("the kernel's UDP sock_diag") != [uid] {
+                missed += 1;
+            }
+            if binds.load(Ordering::SeqCst) != churned {
+                raced += 1;
+            }
+            lookups += 1;
+        }
         drop(churn);
-        assert_eq!(missed, 0, "lookups that missed the bound socket");
-        // The race was exercised: sockets came and went throughout.
-        assert!(churned >= 1000, "only {churned} sockets churned");
+        assert_eq!(
+            missed, 0,
+            "of {lookups} lookups, these missed the bound socket"
+        );
     }
 
     /// F6: a dnsmasq restart (new pid, new uid) is picked up at the next

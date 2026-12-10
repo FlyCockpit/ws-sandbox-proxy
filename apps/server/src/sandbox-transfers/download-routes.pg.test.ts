@@ -859,40 +859,60 @@ it("E-17 an interrupted or partial download keeps its slot until a resume comple
 });
 
 it("TQ-F1 a client that lost the tail of a full download resumes it within the grace, then gets 410", async () => {
-  await state.store!.close();
-  state.store = new Store(root, { ...limits, deliveredGraceMs: 1_500 });
-  await state.store.start();
-  const f = await seed();
-  const bytes = randomBytes(CHUNK + 77);
-  const operationId = await requestDownload(f);
-  const done = await capture(f, operationId, bytes);
-  const etag = `"${sha(bytes)}"`;
-  // The server hands every byte over: the capture counts as delivered.
-  const whole = await get(f, operationId);
-  expect(whole.status).toBe(200);
-  expect(sha(new Uint8Array(await whole.arrayBuffer()))).toBe(sha(bytes));
-  await vi.waitFor(async () =>
-    expect(
-      await db.inspect.sandboxTransfer.findUniqueOrThrow({ where: { id: done.transferId } }),
-    ).toMatchObject({ state: "EXPIRED", reservationHeld: true }),
-  );
-  // The client never got the last 77 bytes; inside the grace it resumes them.
-  const tail = await get(f, operationId, { range: `bytes=${CHUNK}-`, "if-range": etag });
-  expect(tail.status).toBe(206);
-  expect(tail.headers.get("content-range")).toBe(`bytes ${CHUNK}-${CHUNK + 76}/${bytes.length}`);
-  expect(Buffer.from(await tail.arrayBuffer()).equals(bytes.subarray(CHUNK))).toBe(true);
-  // After the grace the content is gone.
-  await vi.waitFor(
-    async () =>
+  // The test holds the grace timer: the tail resumes inside the grace however
+  // slow the host is, and the grace ends only when the test fires it.
+  const GRACE_MS = 987_654; // armed by the grace timer alone
+  const graceEnds: (() => void)[] = [];
+  const realSetTimeout = globalThis.setTimeout;
+  const timers = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+    callback: (...args: unknown[]) => void,
+    ms?: number,
+    ...args: unknown[]
+  ) => {
+    if (ms !== GRACE_MS) return realSetTimeout(callback, ms, ...args);
+    graceEnds.push(() => callback(...args));
+    return realSetTimeout(() => undefined, ms);
+  }) as unknown as typeof setTimeout);
+  try {
+    await state.store!.close();
+    state.store = new Store(root, { ...limits, deliveredGraceMs: GRACE_MS });
+    await state.store.start();
+    const f = await seed();
+    const bytes = randomBytes(CHUNK + 77);
+    const operationId = await requestDownload(f);
+    const done = await capture(f, operationId, bytes);
+    const etag = `"${sha(bytes)}"`;
+    // The server hands every byte over: the capture counts as delivered.
+    const whole = await get(f, operationId);
+    expect(whole.status).toBe(200);
+    expect(sha(new Uint8Array(await whole.arrayBuffer()))).toBe(sha(bytes));
+    await vi.waitFor(async () =>
       expect(
         await db.inspect.sandboxTransfer.findUniqueOrThrow({ where: { id: done.transferId } }),
-      ).toMatchObject({ state: "EXPIRED", reservationHeld: false }),
-    { timeout: 5_000 },
-  );
-  const late = await get(f, operationId, { range: `bytes=${CHUNK}-`, "if-range": etag });
-  expect(late.status).toBe(410);
-  expect(await errorCode(late)).toBe("TRANSFER_EXPIRED");
-  expect(transferSlotsInUse()).toBe(0);
+      ).toMatchObject({ state: "EXPIRED", reservationHeld: true }),
+    );
+    // The client never got the last 77 bytes; inside the grace it resumes them.
+    const tail = await get(f, operationId, { range: `bytes=${CHUNK}-`, "if-range": etag });
+    expect(tail.status).toBe(206);
+    expect(tail.headers.get("content-range")).toBe(`bytes ${CHUNK}-${CHUNK + 76}/${bytes.length}`);
+    expect(Buffer.from(await tail.arrayBuffer()).equals(bytes.subarray(CHUNK))).toBe(true);
+    // The grace ends: the content is gone.
+    expect(graceEnds).toHaveLength(1);
+    graceEnds[0]!();
+    await vi.waitFor(
+      async () =>
+        expect(
+          await db.inspect.sandboxTransfer.findUniqueOrThrow({ where: { id: done.transferId } }),
+        ).toMatchObject({ state: "EXPIRED", reservationHeld: false }),
+      { timeout: 5_000 },
+    );
+    const late = await get(f, operationId, { range: `bytes=${CHUNK}-`, "if-range": etag });
+    expect(late.status).toBe(410);
+    expect(await errorCode(late)).toBe("TRANSFER_EXPIRED");
+    expect(transferSlotsInUse()).toBe(0);
+  } finally {
+    timers.mockRestore();
+  }
 });
 
 it.each(["between pulls", "during read", "during failed read"])(

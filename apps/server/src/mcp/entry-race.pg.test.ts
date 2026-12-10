@@ -393,7 +393,9 @@ it("withholds an in-flight MCP result when an unenrolled admin's 2FA grace expir
   const { invalidateForceTwoFactorSettingsCache } = await import("@wssp/api/lib/two-factor-policy");
   invalidateForceTwoFactorSettingsCache();
   const userId = randomUUID();
-  // Admin defaults to forced 2FA; createdAt puts the 24h grace deadline ~350ms ahead.
+  // Admin defaults to forced 2FA; createdAt puts the 24h grace deadline an
+  // hour ahead, so admission is inside the grace however slow the host is.
+  const graceEndsAt = Date.now() + 60 * 60_000;
   await db.inspect.user.create({
     data: {
       id: userId,
@@ -401,7 +403,7 @@ it("withholds an in-flight MCP result when an unenrolled admin's 2FA grace expir
       email: `${userId}@example.test`,
       role: "admin",
       twoFactorEnabled: false,
-      createdAt: new Date(Date.now() - TWO_FACTOR_ENROLLMENT_GRACE_MS + 350),
+      createdAt: new Date(graceEndsAt - TWO_FACTOR_ENROLLMENT_GRACE_MS),
     },
   });
   await db.inspect.sandboxPool.create({
@@ -421,8 +423,10 @@ it("withholds an in-flight MCP result when an unenrolled admin's 2FA grace expir
     const live = await response;
     expect(live.status).toBe(200);
     const reading = observe(bodyText(live));
-    // Let the clock pass the 2FA grace deadline with zero authority writes.
-    await sleep(450);
+    // Only after the admission is acknowledged does the clock pass the 2FA
+    // grace deadline, with zero authority writes (timers stay real).
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(graceEndsAt + 1);
     gate.release();
     const ended = await reading;
     expect(ended).toMatchObject({ ok: false });
@@ -430,6 +434,7 @@ it("withholds an in-flight MCP result when an unenrolled admin's 2FA grace expir
     // Follow-up request after grace expiry is refused with 401.
     expect((await authenticate(request(token.raw, randomUUID()))).status).toBe(401);
   } finally {
+    vi.useRealTimers();
     gate.release();
     await transport.close();
   }

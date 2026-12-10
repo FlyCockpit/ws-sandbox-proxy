@@ -216,10 +216,15 @@ describe("runtime tunnel-port changes (PostgreSQL)", () => {
       updateSandboxTunnelPorts(f.owner, { id: s.id, add: [4000] }),
     );
     await gate.waitReached();
-    const second = updateSandboxTunnelPorts(f.owner, { id: s.id, add: [5000] });
-    // The second waits for the first's row lock.
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    gate.release();
+    const second = db.run("second", () =>
+      updateSandboxTunnelPorts(f.owner, { id: s.id, add: [5000] }),
+    );
+    // Observed, not assumed: the second waits for the first's row lock.
+    try {
+      await db.waitUntilBlocked("second", { by: "first" });
+    } finally {
+      gate.release();
+    }
     await Promise.all([first, second]);
     const stored = await db.inspect.sandbox.findUniqueOrThrow({ where: { id: s.id } });
     expect([...stored.tunnelPorts].sort((a, b) => a - b)).toEqual([3000, 4000, 5000]);

@@ -176,36 +176,52 @@ describe("template build deadline vs quiesce hold (WP7)", () => {
     const host = await hostOf(f);
     await markHostQuiescing(host, new Date(now.getTime() - 4 * MINUTE));
     const before = (await row(buildId)).deadlineAt!;
-    let locked!: () => void;
-    const holding = new Promise<void>((resolve) => (locked = resolve));
+    let locked!: (pid: number) => void;
+    const holding = new Promise<number>((resolve) => (locked = resolve));
     let release!: () => void;
     const released = new Promise<void>((resolve) => (release = resolve));
-    // A tick: it holds the build row (as the orchestrator does), then reads
-    // the deadline and the marker.
+    // A tick: it holds the build row (as the orchestrator does), reads the
+    // deadline and the marker, then moves the deadline before it commits.
+    const ticked = new Date(before.getTime() + MINUTE);
     const tick = db.inspect.$transaction(
       async (tx) => {
         await tx.$queryRaw`SELECT id FROM sandbox_template_build WHERE id = ${buildId} FOR UPDATE`;
-        locked();
+        const rows = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+        locked(Number(rows[0]?.pid));
         await released;
         const build = await tx.sandboxTemplateBuild.findUniqueOrThrow({ where: { id: buildId } });
         const marker = await tx.sandboxHost.findUniqueOrThrow({ where: { id: f.host.id } });
+        await tx.sandboxTemplateBuild.update({
+          where: { id: buildId },
+          data: { deadlineAt: ticked },
+        });
         return { deadlineAt: build.deadlineAt, quiescingSince: marker.quiescingSince };
       },
       { timeout: 10_000 },
     );
-    await holding;
+    const tickPid = await holding;
     let settled = false;
-    const settling = settleHostQuiesce(host, now).then((count) => {
-      settled = true;
-      return count;
-    });
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(settled).toBe(false);
-    release();
+    const settling = db
+      .run("settle", () => settleHostQuiesce(host, now))
+      .then((count) => {
+        settled = true;
+        return count;
+      });
+    // Observed, not assumed: the settlement waits on the tick's lock at its
+    // own build-row lock, before it read the deadline it extends.
+    try {
+      const blocked = await db.waitUntilBlocked("settle");
+      expect(blocked.blockers).toContain(tickPid);
+      expect(blocked.query).toMatch(/FROM sandbox_template_build WHERE .* FOR UPDATE/);
+      expect(settled).toBe(false);
+    } finally {
+      release();
+    }
     // Neither cleared marker with the old deadline: the hold stays visible.
     expect(await tick).toEqual({ deadlineAt: before, quiescingSince: expect.any(Date) });
     expect(await settling).toBe(1);
-    expect((await row(buildId)).deadlineAt!.getTime()).toBe(before.getTime() + 3 * MINUTE);
+    // The hold is folded into the tick's committed deadline, never a stale one.
+    expect((await row(buildId)).deadlineAt!.getTime()).toBe(ticked.getTime() + 3 * MINUTE);
     expect((await hostRow(f.host.id)).quiescingSince).toBeNull();
   });
 

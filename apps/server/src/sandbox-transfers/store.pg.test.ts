@@ -1630,65 +1630,98 @@ const internals = (store: InstanceType<typeof TransferStore>) =>
   };
 const rowOf = (id: string) => db.inspect.sandboxTransfer.findUniqueOrThrow({ where: { id } });
 
+/** Holds the delivery grace timer (armed with a delay nothing else uses): a
+ * test fires it explicitly, so no wall-clock window decides whether a stream
+ * opens inside the grace. Restore it in `finally`. */
+function holdGraceTimer() {
+  const graceMs = 987_654;
+  const ends: (() => void)[] = [];
+  const realSetTimeout = globalThis.setTimeout;
+  const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+    callback: (...args: unknown[]) => void,
+    ms?: number,
+    ...args: unknown[]
+  ) => {
+    if (ms !== graceMs) return realSetTimeout(callback, ms, ...args);
+    ends.push(() => callback(...args));
+    return realSetTimeout(() => undefined, ms);
+  }) as unknown as typeof setTimeout);
+  return {
+    graceMs,
+    /** Ends the one grace armed so far. */
+    end() {
+      expect(ends).toHaveLength(1);
+      ends[0]!();
+    },
+    restore: () => spy.mockRestore(),
+  };
+}
+
 // Adopted from reviews/transfer-quota-r1-probe.patch; the expectations after
 // the settlement follow decision D-3 (b): the content is kept for the grace.
 it("a re-stream opened while a delivered capture settles is served whole and leaks no coverage", async () => {
-  const s = await seed(),
-    f = await start({ ...limits, ownerActive: 1, deliveredGraceMs: 400 });
-  const { row, operation } = await deliveredCapture(s, f, Buffer.from([7, 9]));
-  const a = await f.store.downloadSource(s.principal, operation.id);
-  await a.read(0, 2);
-  a.delivered(0, 2);
-  // Hold the row lock so the settlement's EXPIRED write waits.
-  let unlock!: () => void;
-  const hold = new Promise<void>((r) => {
-    unlock = r;
-  });
-  let locked!: () => void;
-  const isLocked = new Promise<void>((r) => {
-    locked = r;
-  });
-  const lock = db.inspect.$transaction(
-    async (tx) => {
-      await tx.$queryRaw`SELECT id FROM sandbox_stream_transfer WHERE id = ${row.id} FOR UPDATE`;
-      locked();
-      await hold;
-    },
-    { timeout: 30_000 },
-  );
-  await isLocked;
-  a.close(); // settlement starts, blocked on the row lock
-  const b = await f.store.downloadSource(s.principal, operation.id); // re-stream racing it
-  // Row is still SEALED and held: the owner budget is full.
-  await expect(f.store.create(s.principal, s.input())).rejects.toMatchObject({ status: 429 });
-  unlock();
-  await lock;
-  await vi.waitFor(async () =>
-    expect(await rowOf(row.id)).toMatchObject({ state: "EXPIRED", reservationHeld: true }),
-  );
-  // TQ-N1: the capture's own slot is free, but B's admitted stream still counts.
-  await expect(f.store.create(s.principal, s.input())).rejects.toMatchObject({ status: 429 });
-  // TQ-F2: the racing stream is not retired under it; it reads the content.
-  expect([...(await b.read(0, 2))]).toEqual([7, 9]);
-  // The racing stream reports a partial delivery, then closes.
-  b.delivered(0, 1);
-  // TQ-F3: a kept capture records no coverage.
-  expect(internals(f.store).coverage.has(row.id)).toBe(false);
-  b.close();
-  await f.store.create(s.principal, s.input());
-  // The grace ends and the capture is retired; nothing is left in memory.
-  await vi.waitFor(async () =>
-    expect(await rowOf(row.id)).toMatchObject({ state: "EXPIRED", reservationHeld: false }),
-  );
-  const mem = internals(f.store);
-  expect(mem.streams.has(row.id)).toBe(false);
-  expect(mem.slotted.has(row.id)).toBe(false);
-  expect(mem.delivered.has(row.id)).toBe(false);
-  expect(mem.graces.has(row.id)).toBe(false);
-  expect(mem.coverage.has(row.id)).toBe(false);
-  await expect(f.store.downloadSource(s.principal, operation.id)).rejects.toMatchObject({
-    status: 410,
-  });
+  const grace = holdGraceTimer();
+  try {
+    const s = await seed(),
+      f = await start({ ...limits, ownerActive: 1, deliveredGraceMs: grace.graceMs });
+    const { row, operation } = await deliveredCapture(s, f, Buffer.from([7, 9]));
+    const a = await f.store.downloadSource(s.principal, operation.id);
+    await a.read(0, 2);
+    a.delivered(0, 2);
+    // Hold the row lock so the settlement's EXPIRED write waits.
+    let unlock!: () => void;
+    const hold = new Promise<void>((r) => {
+      unlock = r;
+    });
+    let locked!: () => void;
+    const isLocked = new Promise<void>((r) => {
+      locked = r;
+    });
+    const lock = db.inspect.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM sandbox_stream_transfer WHERE id = ${row.id} FOR UPDATE`;
+        locked();
+        await hold;
+      },
+      { timeout: 30_000 },
+    );
+    await isLocked;
+    a.close(); // settlement starts, blocked on the row lock
+    const b = await f.store.downloadSource(s.principal, operation.id); // re-stream racing it
+    // Row is still SEALED and held: the owner budget is full.
+    await expect(f.store.create(s.principal, s.input())).rejects.toMatchObject({ status: 429 });
+    unlock();
+    await lock;
+    await vi.waitFor(async () =>
+      expect(await rowOf(row.id)).toMatchObject({ state: "EXPIRED", reservationHeld: true }),
+    );
+    // TQ-N1: the capture's own slot is free, but B's admitted stream still counts.
+    await expect(f.store.create(s.principal, s.input())).rejects.toMatchObject({ status: 429 });
+    // TQ-F2: the racing stream is not retired under it; it reads the content.
+    expect([...(await b.read(0, 2))]).toEqual([7, 9]);
+    // The racing stream reports a partial delivery, then closes.
+    b.delivered(0, 1);
+    // TQ-F3: a kept capture records no coverage.
+    expect(internals(f.store).coverage.has(row.id)).toBe(false);
+    b.close();
+    await f.store.create(s.principal, s.input());
+    // The grace ends and the capture is retired; nothing is left in memory.
+    grace.end();
+    await vi.waitFor(async () =>
+      expect(await rowOf(row.id)).toMatchObject({ state: "EXPIRED", reservationHeld: false }),
+    );
+    const mem = internals(f.store);
+    expect(mem.streams.has(row.id)).toBe(false);
+    expect(mem.slotted.has(row.id)).toBe(false);
+    expect(mem.delivered.has(row.id)).toBe(false);
+    expect(mem.graces.has(row.id)).toBe(false);
+    expect(mem.coverage.has(row.id)).toBe(false);
+    await expect(f.store.downloadSource(s.principal, operation.id)).rejects.toMatchObject({
+      status: 410,
+    });
+  } finally {
+    grace.restore();
+  }
 });
 
 it("TQ-F1 a delivered capture frees its slot at once and stays resumable for the grace", async () => {
@@ -1730,30 +1763,35 @@ it("TQ-F1 a delivered capture frees its slot at once and stays resumable for the
 });
 
 it("TQ-F1 the grace keeps charging disk, ends with a 410, and waits for a stream still open", async () => {
-  const s = await seed(),
-    f = await start({ ...limits, diskBytes: 4, deliveredGraceMs: 300 });
-  const { row, operation, full } = await deliveredCapture(s, f, Buffer.from([1, 2, 3]));
-  await full();
-  await vi.waitFor(async () => expect((await rowOf(row.id)).state).toBe("EXPIRED"));
-  // The kept 3 bytes are still on the disk budget.
-  await expect(f.store.create(s.principal, s.input(2))).rejects.toMatchObject({ status: 429 });
-  // A stream opened inside the grace outlives it, and the capture waits for it.
-  const late = await f.store.downloadSource(s.principal, operation.id);
-  await new Promise((r) => setTimeout(r, 600));
-  await f.store.sweep();
-  expect(await rowOf(row.id)).toMatchObject({ state: "EXPIRED", reservationHeld: true });
-  expect([...(await late.read(0, 3))]).toEqual([1, 2, 3]);
-  // After the grace no new stream opens.
-  await expect(f.store.downloadSource(s.principal, operation.id)).rejects.toMatchObject({
-    status: 410,
-  });
-  late.close();
-  await vi.waitFor(async () =>
-    expect(await rowOf(row.id)).toMatchObject({ state: "EXPIRED", reservationHeld: false }),
-  );
-  expect(await fs.readdir(f.root)).toEqual([]);
-  expect(internals(f.store).graces.size).toBe(0);
-  await f.store.create(s.principal, s.input(2));
+  const grace = holdGraceTimer();
+  try {
+    const s = await seed(),
+      f = await start({ ...limits, diskBytes: 4, deliveredGraceMs: grace.graceMs });
+    const { row, operation, full } = await deliveredCapture(s, f, Buffer.from([1, 2, 3]));
+    await full();
+    await vi.waitFor(async () => expect((await rowOf(row.id)).state).toBe("EXPIRED"));
+    // The kept 3 bytes are still on the disk budget.
+    await expect(f.store.create(s.principal, s.input(2))).rejects.toMatchObject({ status: 429 });
+    // A stream opened inside the grace outlives it, and the capture waits for it.
+    const late = await f.store.downloadSource(s.principal, operation.id);
+    grace.end();
+    await f.store.sweep();
+    expect(await rowOf(row.id)).toMatchObject({ state: "EXPIRED", reservationHeld: true });
+    expect([...(await late.read(0, 3))]).toEqual([1, 2, 3]);
+    // After the grace no new stream opens.
+    await expect(f.store.downloadSource(s.principal, operation.id)).rejects.toMatchObject({
+      status: 410,
+    });
+    late.close();
+    await vi.waitFor(async () =>
+      expect(await rowOf(row.id)).toMatchObject({ state: "EXPIRED", reservationHeld: false }),
+    );
+    expect(await fs.readdir(f.root)).toEqual([]);
+    expect(internals(f.store).graces.size).toBe(0);
+    await f.store.create(s.principal, s.input(2));
+  } finally {
+    grace.restore();
+  }
 });
 
 it("TQ-F1 a restart drops the grace: kept content is retired by recovery", async () => {

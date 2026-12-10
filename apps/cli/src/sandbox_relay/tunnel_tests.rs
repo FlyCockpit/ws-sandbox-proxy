@@ -112,22 +112,35 @@ fn a_stand_in_executes_at_once_while_other_threads_fork() {
     started.wait();
     let dir = tempfile::tempdir().unwrap();
     let mut failures = Vec::new();
-    for i in 0..200 {
+    // The race is a precondition, not a throughput assertion: stand-ins are
+    // installed until at least 200 ran AND at least 50 of them overlapped a
+    // concurrent fork (the fork counter moved between that install and its
+    // exec finishing); a loaded host only takes longer. Bounded, so forkers
+    // that never overlap fail clearly instead of hanging.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let (mut i, mut raced) = (0, 0);
+    while i < 200 || raced < 50 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "only {raced} of {i} installs overlapped a concurrent fork"
+        );
+        let forked = forks.load(Ordering::SeqCst);
         let path = dir.path().join(format!("stand-in-{i}"));
         install_executable(&path, "#!/bin/sh\nexit 0\n", 0o555);
         match std::process::Command::new(&path).status() {
             Ok(status) if status.success() => {}
             other => failures.push(format!("{i}: {other:?}")),
         }
+        if forks.load(Ordering::SeqCst) != forked {
+            raced += 1;
+        }
+        i += 1;
     }
-    let forked = forks.load(Ordering::Relaxed);
     drop(forkers);
     assert!(
         failures.is_empty(),
         "stand-ins that did not run: {failures:?}"
     );
-    // The race was exercised: the other threads forked throughout.
-    assert!(forked >= 50, "only {forked} concurrent forks");
 }
 
 fn fixture(tamper: bool) -> Fixture {

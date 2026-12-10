@@ -199,10 +199,23 @@ it("applies concurrent duplicates once; the duplicate waits and replays the firs
   const input = write(f.host.id, "race");
   const first = files.writeHostFile(f.principal, input);
   await expect.poll(() => held.length).toBe(1);
-  const second = files.writeHostFile(f.principal, input);
-  // The duplicate observes the PENDING reservation and must not dispatch.
-  await new Promise((resolve) => setTimeout(resolve, 600));
-  expect(held).toHaveLength(1);
+  // Observed, not assumed: the duplicate reads the PENDING reservation, and
+  // reads it again on its next poll, without having dispatched.
+  let seen = db.pauseAt("second", { after: "hostFileReceipt.findUnique" });
+  const second = db.run("second", () => files.writeHostFile(f.principal, input));
+  for (let poll = 0; poll < 2; poll += 1) {
+    await seen.waitReached();
+    expect(
+      await db.inspect.hostFileReceipt.findMany({
+        where: { userId: f.ownerId },
+        select: { state: true },
+      }),
+    ).toEqual([{ state: "PENDING" }]);
+    expect(held).toHaveLength(1);
+    const parked = seen;
+    if (poll === 0) seen = db.pauseAt("second", { after: "hostFileReceipt.findUnique" });
+    parked.release();
+  }
   const socket = f.daemon.socket;
   if (!socket) throw new Error("fixture disconnected");
   manager.handleTextFrame(

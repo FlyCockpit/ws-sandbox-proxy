@@ -212,24 +212,53 @@ it("a committed output chunk wakes the operation's waiter", async () => {
 
 it("a held output read answers right after the commit, with the committed page", async () => {
   const s = await seed();
-  const started = Date.now();
-  const held = waiters.withOperationWait({
-    ownerId: s.id,
-    operationId: s.operation.id,
-    waitMs: 20_000,
-    read: () => s.page(),
-    ready: (page) => page.complete || page.chunks.length > 0,
-  });
-  await new Promise((resolve) => setTimeout(resolve, 200));
-  expect(await acceptFencedBinaryChunk(s.chunk(0, 0, [111, 107]))).toBe(true);
-  const committedAt = Date.now();
-  expect(
-    await applyOperationResult(s.result("succeeded", { result: { exitCode: 0, outputBytes: 2 } })),
-  ).toEqual({ written: true });
-  const page = await held;
-  const answeredAt = Date.now();
-  expect(page.chunks.length + (page.complete ? 1 : 0)).toBeGreaterThan(0);
-  expect(answeredAt - started).toBeGreaterThanOrEqual(200);
-  // Woken by the commit, not by the 5 s recheck or the 20 s hold.
-  expect(answeredAt - committedAt).toBeLessThan(2_000);
+  // The hold's re-check timers (the watch's `fire("timeout")`) are kept from
+  // firing, so only the commit's wake can answer; arming one is the observed
+  // proof the read is held. Every other timer (Prisma's, pg's) runs as usual.
+  let parked!: () => void;
+  const holding = new Promise<void>((resolve) => (parked = resolve));
+  const realSetTimeout = globalThis.setTimeout;
+  const timers = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+    callback: (...args: unknown[]) => void,
+    ms?: number,
+    ...args: unknown[]
+  ) => {
+    const recheck =
+      ms === waiters.OPERATION_WAIT_RECHECK_MS && /fire\(["']timeout["']\)/.test(String(callback));
+    if (!recheck) return realSetTimeout(callback, ms, ...args);
+    parked();
+    return realSetTimeout(() => undefined, ms);
+  }) as unknown as typeof setTimeout);
+  try {
+    let reads = 0;
+    const held = waiters.withOperationWait({
+      ownerId: s.id,
+      operationId: s.operation.id,
+      waitMs: 60_000,
+      read: async () => {
+        reads += 1;
+        return s.page();
+      },
+      ready: (page) => page.complete || page.chunks.length > 0,
+    });
+    await Promise.race([
+      holding,
+      held.then(() => {
+        throw new Error("the read answered before it was held");
+      }),
+    ]);
+    expect(reads).toBe(2);
+    expect(await acceptFencedBinaryChunk(s.chunk(0, 0, [111, 107]))).toBe(true);
+    expect(
+      await applyOperationResult(
+        s.result("succeeded", { result: { exitCode: 0, outputBytes: 2 } }),
+      ),
+    ).toEqual({ written: true });
+    // Woken by the commit (the re-check never fires), with the committed page.
+    const page = await held;
+    expect(page.chunks.length + (page.complete ? 1 : 0)).toBeGreaterThan(0);
+    expect(reads).toBe(3);
+  } finally {
+    timers.mockRestore();
+  }
 });

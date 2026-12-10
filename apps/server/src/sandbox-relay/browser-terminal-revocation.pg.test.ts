@@ -451,6 +451,7 @@ describe("PTY open waits for a clean session read (C53-CC-1 inverse)", () => {
         return verdict;
       },
       600_000,
+      600_000, // the check timeout never ends the read the test holds
     );
     try {
       const sandbox = await readySandbox(owner.userId);
@@ -486,33 +487,69 @@ describe("PTY open waits for a clean session read (C53-CC-1 inverse)", () => {
     const attacker = await signUp();
     const attackerSessions = [];
     for (let i = 0; i < 12; i += 1) attackerSessions.push(await signIn(attacker.email));
-    const { service, checks, opens } = terminalService();
+    const stub = stubManager();
+    const checks: string[] = [];
+    let readStarted!: () => void;
+    const started = new Promise<void>((resolve) => (readStarted = resolve));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const service = new BrowserTerminalService(
+      () => stub.manager as never,
+      async (binding, now) => {
+        checks.push(binding.userId);
+        const verdict = await checkTerminalBinding(binding, now);
+        if (checks.length === 1) {
+          readStarted();
+          await gate; // the victim's attach read is held while sign-outs land
+        }
+        return verdict;
+      },
+      600_000,
+      600_000, // the check timeout never ends the read the test holds
+    );
+    // Every listener runs in the same microtask turn, so a payload seen here
+    // means the service's listener has handled that sign-out too.
+    const payloads: unknown[] = [];
+    const off = onAuthSessionsRevoked((payload) => payloads.push(payload));
+    const signOut = async (session: { cookie: string }) => {
+      const before = payloads.length;
+      expect((await post("/sign-out", {}, session.cookie)).status).toBe(200);
+      await until(() => payloads.length > before);
+    };
     try {
-      const signOuts: Promise<Response>[] = [];
       const sandbox = await readySandbox(victim.userId);
       const browser = new FakeBrowser();
-      for (const [i, session] of attackerSessions.entries()) {
-        signOuts.push(post("/sign-out", {}, session.cookie));
-        if (i === 3)
-          service
-            .attach({
-              userId: victim.userId,
-              sessionId: victimSession.sessionId,
-              ...sandbox,
-              generation: 3,
-              rows: 24,
-              cols: 80,
-            })
-            .opened(browser);
-        await new Promise((resolve) => setTimeout(resolve, 1));
-      }
-      for (const r of await Promise.all(signOuts)) expect(r.status).toBe(200);
+      service
+        .attach({
+          userId: victim.userId,
+          sessionId: victimSession.sessionId,
+          ...sandbox,
+          generation: 3,
+          rows: 24,
+          cols: 80,
+        })
+        .opened(browser);
+      await started;
+      // Half the burst lands while the victim's attach read is in flight...
+      for (const session of attackerSessions.slice(0, 6)) await signOut(session);
+      expect(stub.opens).toEqual([]);
+      release();
       await until(() => browser.text.some((f) => f.type === "ready"));
-      await settle(200);
-      expect(opens).toHaveLength(1);
+      // ...and half while its PTY is open.
+      for (const session of attackerSessions.slice(6)) await signOut(session);
+      // Each one a scoped notification of the attacker's own session.
+      expect(payloads).toEqual(
+        attackerSessions.map((session) => ({
+          userId: attacker.userId,
+          sessionId: session.sessionId,
+        })),
+      );
+      expect(stub.opens).toHaveLength(1);
       expect(browser.closes).toEqual([]);
       expect(count(checks, victim.userId)).toBe(1);
     } finally {
+      off();
+      release();
       service.dispose();
     }
   });
