@@ -521,10 +521,13 @@ impl tungstenite::handshake::server::Callback for RelayHandshake {
         tungstenite::handshake::server::Response,
         tungstenite::handshake::server::ErrorResponse,
     > {
-        if let Some(protocol) = request.headers().get("Sec-WebSocket-Protocol") {
-            response
-                .headers_mut()
-                .insert("Sec-WebSocket-Protocol", protocol.clone());
+        // Select one offered token, as a server does: the plain relay
+        // token, like a released 1.5.x server.
+        if request.headers().contains_key("Sec-WebSocket-Protocol") {
+            response.headers_mut().insert(
+                "Sec-WebSocket-Protocol",
+                tungstenite::http::HeaderValue::from_static("ws-sandbox-proxy.relay.v1"),
+            );
         }
         Ok(response)
     }

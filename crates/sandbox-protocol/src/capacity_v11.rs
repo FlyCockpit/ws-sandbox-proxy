@@ -343,6 +343,23 @@ checked!(DaemonCapabilitiesBaseV11, RawDaemonCapabilitiesBaseV11, {
     policy_revision: u64,
     host_managed_sandbox_ceiling: u32,
 }, v, scalar(v.policy_revision) && v.binary_frames && v.cancellation && v.operation_wal && v.host_inventory && v.max_binary_chunk_bytes as usize == crate::SANDBOX_BINARY_CHUNK_MAX_BYTES && v.stream_window_chunks as usize == crate::SANDBOX_STREAM_WINDOW_CHUNKS && vm_size_limits().is_ok_and(|l| v.host_managed_sandbox_ceiling == l.host_managed_sandbox_ceiling));
+/// The wire keys of [`DaemonCapabilitiesBaseV11`].
+const DAEMON_CAPABILITIES_BASE_KEYS: &[&str] = &[
+    "protocolVersion",
+    "binaryFrames",
+    "cancellation",
+    "operationWal",
+    "hostInventory",
+    "maxBinaryChunkBytes",
+    "streamWindowChunks",
+    "runtimeKind",
+    "egressPolicy",
+    "terminal",
+    "hostTerminal",
+    "requireHostTerminalTotp",
+    "policyRevision",
+    "hostManagedSandboxCeiling",
+];
 /// Hello capabilities with a required lease ceiling; null means unlimited.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", try_from = "serde_json::Value")]
@@ -620,6 +637,10 @@ impl TryFrom<serde_json::Value> for DaemonCapabilitiesV11 {
                 Some(capability)
             }
         };
+        // Every other key was removed above. Like the server (1.6 and later),
+        // keep only the base keys: an unknown capability key is ignored, never
+        // refused, and never reaches the parsed value (it grants nothing).
+        object.retain(|key, _| DAEMON_CAPABILITIES_BASE_KEYS.contains(&key.as_str()));
         Ok(Self {
             host_commands,
             host_files,

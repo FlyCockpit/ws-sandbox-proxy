@@ -471,7 +471,8 @@ impl TerminalFenceV11 {
 /// `terminalResume: true` in
 /// `hello.ok` only to a daemon that offered it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+// Hello capability: unknown keys are ignored, like the server (1.6+).
+#[serde(rename_all = "camelCase")]
 pub struct TerminalResumeCapabilityV11 {
     pub grace_ms: u64,
 }

@@ -74,7 +74,8 @@ const urlSchema = z
   .refine((value) => value.startsWith("https://") || value.startsWith("http://"));
 
 export const imageCapabilitiesV11Schema = z
-  .strictObject({
+  // Hello capability: unknown keys are dropped (see daemonCapabilitiesV11Schema).
+  .object({
     fetch: z.boolean(),
     serve: z.boolean(),
     publish: z.boolean(),

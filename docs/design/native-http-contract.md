@@ -2792,7 +2792,10 @@ add zero; warm renewal adds no hold. Shrinking any cap preserves overcommit and
 existing running work. Global host drain refuses cold starts; pool drain does not.
 
 Only relay protocol 1.0 (`ws-sandbox-proxy.relay.v1`) is accepted; old/unknown peers and
-removed fields are rejected. Terminal and all retained files/process/private-config/
+removed fields are rejected. The daemon also offers `ws-sandbox-proxy.relay.v1.hello2`
+(the same protocol; the server ignores unknown `daemon.capabilities` keys, top level and
+nested) and sends only the 1.5.0 capability keys when the server selects the plain token;
+see [Upgrade order](../guide/hosts.md#upgrade-order). Terminal and all retained files/process/private-config/
 admission semantics are unconditional on a valid relay session while runtime and
 authority checks remain. Hello/admission binds static RAM/vCPU/per-VM and storage
 identity/cap tuples to an epoch. Monotonic inventory observations update health/

@@ -37,11 +37,11 @@ use sandbox_protocol::SandboxErrorCode;
 use sandbox_protocol::{
     DaemonCapabilities, DaemonControlMessage, DaemonHello, HostInventorySnapshot,
     OperationDispatch, OperationState, ProtocolErrorDetail, SANDBOX_BINARY_CHUNK_MAX_BYTES,
-    SANDBOX_RELAY_PROTOCOL_VERSION, SANDBOX_RELAY_SUBPROTOCOL, ServerControlMessage,
+    SANDBOX_RELAY_HELLO2_SUBPROTOCOL, SANDBOX_RELAY_PROTOCOL_VERSION, ServerControlMessage,
     StreamBinaryMetadata, StreamKind, WireCodes, parse_binary_frame_ref,
 };
 #[cfg(test)]
-use sandbox_protocol::{encode_binary_frame, parse_binary_frame};
+use sandbox_protocol::{SANDBOX_RELAY_SUBPROTOCOL, encode_binary_frame, parse_binary_frame};
 #[cfg(target_os = "linux")]
 use sandbox_runtime::{ExecSupervisor, IncusConfig, IncusKvmRuntime};
 use sandbox_runtime::{HostRuntimeKind, SandboxRuntime, resolve_managed_instance_name};
@@ -538,9 +538,12 @@ fn run_connect_service_with_tls(
         "Authorization",
         format!("Bearer {}", options.host_token).parse()?,
     );
-    request
-        .headers_mut()
-        .insert("Sec-WebSocket-Protocol", SANDBOX_RELAY_SUBPROTOCOL.parse()?);
+    // Offer the tolerant hello first; a released 1.5.x server selects the
+    // plain token and gets the 1.5.0 capability keys only (`HelloDialect`).
+    request.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        sandbox_protocol::SANDBOX_RELAY_OFFER.parse()?,
+    );
 
     let mut binding = TransportBindingV11 {
         server: canonical_server_binding(&ws_url),
@@ -1987,7 +1990,7 @@ fn relay_session(
     // Every failure before the socket carries a session (census, capacity,
     // dial) is local or network, never a server verdict: carried work stays
     // detached for the next attempt (still bounded by the grace).
-    let (mut socket, advertised, observe_after_hello) = relay_session_prepare(
+    let (mut socket, advertised, observe_after_hello, dialect) = relay_session_prepare(
         tls,
         options,
         request,
@@ -2005,6 +2008,7 @@ fn relay_session(
     relay_session_active(
         advertised,
         observe_after_hello.then_some((config, observed)),
+        dialect,
         protocol_runtime,
         binding,
         runtime,
@@ -2094,9 +2098,49 @@ struct HostObservations {
     advertised: Option<HostObservation>,
 }
 
-/// The socket, what its hello advertises, and whether the host observation
-/// still has to run after `hello.ok` (a reconnect that dialed at once).
-type PreparedSession = (RelaySocket, HostObservation, bool);
+/// The socket, what its hello advertises, whether the host observation
+/// still has to run after `hello.ok` (a reconnect that dialed at once), and
+/// which hello the server accepts.
+type PreparedSession = (RelaySocket, HostObservation, bool, HelloDialect);
+
+/// Which hello the server accepts, from the subprotocol it selected.
+///
+/// Invariant: a newer daemon never locks itself out of an older server. A
+/// released 1.5.x server refuses every `daemon.capabilities` key it does not
+/// know and selects the plain relay token; servers from 1.6 on drop unknown
+/// keys and select the hello2 token. Anything but the hello2 token
+/// (including a proxy that hides the header; the handshake already refuses a
+/// token this daemon did not offer) means strict, which only withholds offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HelloDialect {
+    /// Advertise every capability.
+    Tolerant,
+    /// Advertise only `sandbox_protocol::STRICT_SERVER_CAPABILITY_KEYS`.
+    Strict,
+}
+
+impl HelloDialect {
+    pub(super) fn of(response: &tungstenite::handshake::client::Response) -> Self {
+        match response
+            .headers()
+            .get("Sec-WebSocket-Protocol")
+            .and_then(|value| value.to_str().ok())
+        {
+            Some(protocol) if protocol.trim() == SANDBOX_RELAY_HELLO2_SUBPROTOCOL => Self::Tolerant,
+            _ => Self::Strict,
+        }
+    }
+
+    /// The capabilities this session's hello may carry.
+    fn capabilities(self, capabilities: DaemonCapabilities) -> Result<DaemonCapabilities> {
+        match self {
+            Self::Tolerant => Ok(capabilities),
+            Self::Strict => capabilities
+                .for_strict_server()
+                .context("restrict hello capabilities to the 1.5.0 keys"),
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn relay_session_prepare(
@@ -2176,7 +2220,7 @@ fn relay_session_prepare(
         }
     };
     stop_requested()?;
-    let (socket, _response) = connect_relay_socket_with_tls(
+    let (socket, response) = connect_relay_socket_with_tls(
         request,
         tungstenite::protocol::WebSocketConfig::default()
             .max_message_size(Some(
@@ -2192,7 +2236,13 @@ fn relay_session_prepare(
         tls,
     )
     .map_err(|error| transport(relay_dial_error(*error, &options.server_url, reconnect)))?;
-    Ok((socket, advertised, observe_after_hello))
+    let dialect = HelloDialect::of(&response);
+    if dialect == HelloDialect::Strict {
+        tracing::info!(
+            "the server selected the plain relay subprotocol (a 1.5.x server): advertising only the capabilities it knows; upgrade the server to use every feature of this daemon"
+        );
+    }
+    Ok((socket, advertised, observe_after_hello, dialect))
 }
 
 /// One host observation: census (and the expiry pass it may need), host
@@ -2357,6 +2407,7 @@ fn observe_after_hello(
 fn relay_session_active(
     advertised: HostObservation,
     observe: Option<(&crate::config::Config, &mut HostObservations)>,
+    dialect: HelloDialect,
     protocol_runtime: sandbox_protocol::RuntimeKind,
     binding: &mut TransportBindingV11,
     runtime: Arc<dyn SandboxRuntime>,
@@ -2376,6 +2427,7 @@ fn relay_session_active(
     let result = relay_session_loop(
         advertised,
         observe,
+        dialect,
         protocol_runtime,
         binding,
         runtime,
@@ -2444,6 +2496,7 @@ impl Drop for SessionServices<'_> {
 fn relay_session_loop(
     advertised: HostObservation,
     mut observe: Option<(&crate::config::Config, &mut HostObservations)>,
+    dialect: HelloDialect,
     protocol_runtime: sandbox_protocol::RuntimeKind,
     binding: &mut TransportBindingV11,
     runtime: Arc<dyn SandboxRuntime>,
@@ -2511,7 +2564,9 @@ fn relay_session_loop(
             label: options.label.clone(),
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
             incus_version,
-            capabilities: DaemonCapabilities {
+            // Built whole, then restricted for a strict server: `hello` is
+            // exactly what was sent (`hello_disk_offload` etc. read it).
+            capabilities: dialect.capabilities(DaemonCapabilities {
                 host_terminal: local_policy.enabled
                     && matches!(protocol_runtime, sandbox_protocol::RuntimeKind::IncusKvm),
                 host_commands: host_policy.agent().enabled,
@@ -2553,7 +2608,7 @@ fn relay_session_loop(
                     sandbox_protocol::RuntimeKind::Unsupported
                 ),
                 ..daemon_capabilities(protocol_runtime.clone(), egress_policy)
-            },
+            })?,
         }),
         inventory: HostInventorySnapshot {
             host_id: options.host_id.clone(),
@@ -8067,6 +8122,136 @@ mod tests {
             "wssp-sbx-sbx-1"
         );
     }
+    /// A relay handshake that selects `select` and records what was offered.
+    #[cfg(unix)]
+    struct SelectingHandshake {
+        select: &'static str,
+        offered: Arc<Mutex<Option<String>>>,
+    }
+    #[cfg(unix)]
+    impl tungstenite::handshake::server::Callback for SelectingHandshake {
+        fn on_request(
+            self,
+            request: &tungstenite::handshake::server::Request,
+            mut response: tungstenite::handshake::server::Response,
+        ) -> std::result::Result<
+            tungstenite::handshake::server::Response,
+            tungstenite::handshake::server::ErrorResponse,
+        > {
+            *self.offered.lock().unwrap() = request
+                .headers()
+                .get("Sec-WebSocket-Protocol")
+                .map(|value| value.to_str().unwrap().to_owned());
+            response.headers_mut().insert(
+                "Sec-WebSocket-Protocol",
+                self.select.parse().expect("header"),
+            );
+            Ok(response)
+        }
+    }
+
+    /// Invariant: a newer daemon never locks itself out of an older server.
+    /// It offers the tolerant hello first; a server that selects it gets every
+    /// capability (here `bootIdentity`), a server that selects the plain token
+    /// (released 1.5.x) gets only the frozen 1.5.0 keys, and that registration
+    /// proceeds. The released parser itself is checked by
+    /// `pnpm test:released-server`.
+    #[cfg(unix)]
+    #[test]
+    fn the_hello_follows_the_subprotocol_the_server_selected() {
+        use std::net::TcpListener;
+        let _staging = crate::sandbox_relay::test_support::staging_quota();
+        for (select, tolerant) in [
+            (SANDBOX_RELAY_HELLO2_SUBPROTOCOL, true),
+            (SANDBOX_RELAY_SUBPROTOCOL, false),
+        ] {
+            let shutdown = ShutdownSignal::default();
+            let daemon_shutdown = shutdown.clone();
+            let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
+            let address = listener.local_addr().expect("address");
+            let client = thread::spawn(move || {
+                let state_dir = std::env::temp_dir().join(format!(
+                    "wssp-hello-dialect-{}-{}",
+                    std::process::id(),
+                    address.port()
+                ));
+                crate::sandbox_relay::test_support::run_fixture_connect(&ConnectOptions {
+                    host_terminal: None,
+                    server_url: format!("ws://{address}"),
+                    host_token: "test-only-token".into(),
+                    host_id: "host-1".into(),
+                    label: "test".into(),
+                    runtime: HostRuntimeKind::Fake,
+                    incus_project: None,
+                    state_dir: Some(state_dir),
+                    heartbeat: Duration::from_secs(30),
+                    sandbox_memory_mib: None,
+                    max_sandbox_cpu_count: None,
+                    sandbox_vcpu_budget: Some(4),
+                    max_concurrent_commands: 16,
+                    shutdown: daemon_shutdown,
+                })
+            });
+            let (tcp, _) = listener.accept().expect("accept");
+            tcp.set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
+            let offered = Arc::new(Mutex::new(None));
+            let mut wire = tungstenite::accept_hdr(
+                RelayStream::from(tcp),
+                SelectingHandshake {
+                    select,
+                    offered: offered.clone(),
+                },
+            )
+            .expect("handshake");
+            assert_eq!(
+                offered.lock().unwrap().as_deref(),
+                Some(sandbox_protocol::SANDBOX_RELAY_OFFER)
+            );
+            let hello: serde_json::Value =
+                serde_json::from_str(wire.read().expect("hello").to_text().expect("text"))
+                    .expect("json");
+            let capabilities = hello["daemon"]["capabilities"]
+                .as_object()
+                .expect("capabilities");
+            // The Fake runtime boots guests, so a tolerant server hears it.
+            assert_eq!(
+                capabilities.get("bootIdentity"),
+                tolerant.then_some(&json!(1)),
+                "{select}"
+            );
+            if !tolerant {
+                for key in capabilities.keys() {
+                    assert!(
+                        sandbox_protocol::STRICT_SERVER_CAPABILITY_KEYS.contains(&key.as_str()),
+                        "{key} is not a 1.5.0 capability"
+                    );
+                }
+                for (key, nested) in sandbox_protocol::STRICT_SERVER_NESTED_CAPABILITY_KEYS {
+                    for inner in capabilities
+                        .get(*key)
+                        .and_then(|v| v.as_object())
+                        .map(|o| o.keys().cloned().collect::<Vec<_>>())
+                        .unwrap_or_default()
+                    {
+                        assert!(nested.contains(&inner.as_str()), "{key}.{inner}");
+                    }
+                }
+            }
+            crate::sandbox_relay::test_support::send_sized_hello(
+                &mut wire,
+                &TransportBindingV11 {
+                    server: format!("ws://{address}/ws/sandbox-host"),
+                    host_owner_id: "owner-1".into(),
+                    host_id: "host-1".into(),
+                },
+            );
+            crate::sandbox_relay::test_support::ack_registration(&mut wire);
+            shutdown.request();
+            client.join().expect("client thread").expect("connect loop");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn real_wire_rejects_stale_put_cancel_and_lifecycle_dispatch() {

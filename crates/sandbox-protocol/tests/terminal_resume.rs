@@ -81,6 +81,16 @@ fn the_capability_is_optional_and_range_checked() {
             "{value}"
         );
     }
+    // Unknown keys in a hello capability are ignored, not refused (1.6+).
+    for case in fixture["ignoredOffers"].as_array().unwrap() {
+        let mut caps = hello_caps();
+        caps["terminalResume"] = case["offer"].clone();
+        let parsed: DaemonCapabilitiesV11 = serde_json::from_value(caps).unwrap();
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["terminalResume"],
+            case["expected"]
+        );
+    }
 }
 
 #[test]

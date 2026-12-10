@@ -630,6 +630,7 @@ describe("plane separation, session, Origin, CSRF and policy", () => {
       [terminal!, `wssp_sdk_${"A".repeat(43)}`],
       [terminal!, `wssp.terminal.ticket.wssp_host_${"B".repeat(20)}`],
       ["ws-sandbox-proxy.relay.v1", ...(body.protocols as string[])],
+      ["ws-sandbox-proxy.relay.v1.hello2", ...(body.protocols as string[])],
     ])
       await refusedWithoutPty(
         upgrade({ protocols, cookie: "sid=auth-1" }),

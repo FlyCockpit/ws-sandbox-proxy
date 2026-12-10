@@ -243,7 +243,8 @@ fn unique<'a>(items: impl Iterator<Item = &'a str>) -> bool {
 /// slot epoch (0 = no key yet); a lower value than the server's current
 /// epoch makes the server issue and send the current key (§4.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+// Hello capability: unknown keys are ignored, like the server (1.6+).
+#[serde(rename_all = "camelCase")]
 pub struct CredentialCapabilitiesV11 {
     pub files: bool,
     pub env: bool,

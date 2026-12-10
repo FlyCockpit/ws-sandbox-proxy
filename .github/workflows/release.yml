@@ -231,6 +231,8 @@ jobs:
           workspaces: . -> target
       - run: pnpm install --frozen-lockfile
       - run: pnpm test:cancel-wire
+      # The previous release's server must accept this release's daemon.
+      - run: pnpm test:released-server
 
   node-relay-chaos:
     name: Relay chaos tests

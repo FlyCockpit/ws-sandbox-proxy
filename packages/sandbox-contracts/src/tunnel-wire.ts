@@ -22,7 +22,8 @@ export const tunnelWireDeclaredPortsSchema = z
   .max(TUNNEL_MAX_PORTS)
   .refine((ports) => ports.every((port, i) => i === 0 || (ports[i - 1] ?? 0) < port));
 
-export const tunnelCapabilityV11Schema = z.strictObject({
+// Hello capability: unknown keys are dropped (see daemonCapabilitiesV11Schema).
+export const tunnelCapabilityV11Schema = z.object({
   clientSha256: z.string().regex(/^[0-9a-f]{64}$/),
   maxTunnels: z.number().int().min(1).max(256),
   allowForOthers: z.boolean(),

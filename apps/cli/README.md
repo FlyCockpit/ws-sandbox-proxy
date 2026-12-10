@@ -494,8 +494,12 @@ content (32 KiB each), for up to 24 hours. Expired content is explicitly marked
 are not journaled: they live in the server's transfer store once captured, so a
 host recovery without the download window reports an unknown outcome. Corrupt receipts or failed durable writes
 fail closed. Both peers speak exactly relay protocol `1.0`
-(`ws-sandbox-proxy.relay.v1`) and refuse any other version. When upgrading,
-update the server first, then the daemons.
+(`ws-sandbox-proxy.relay.v1`) and refuse any other version. The daemon also
+offers `ws-sandbox-proxy.relay.v1.hello2`: a server that selects it (1.6 and
+later) ignores hello capabilities it does not know; otherwise the daemon
+advertises only the capabilities a 1.5.0 server knows. When upgrading, update
+the server first, then the daemons; a daemon one release ahead of its server
+still works (see [Upgrade order](../../docs/guide/hosts.md#upgrade-order)).
 
 Incus operations use bounded background queues. Heartbeats and cancellation
 admission continue on the socket reader; a separate bounded worker handles
@@ -817,8 +821,10 @@ content, owner-wide 100/600/30 budgets, byte quotas and the
 
 A host may serve multiple pools/creators within one resource budget. Incus guest
 identity remains creator-scoped; the daemon journal binds one host transport and many
-workload owners. The server and every daemon must run the same release (relay
-protocol 1.0); a journal with an unknown version is refused, never converted.
+workload owners. The server and every daemon run the same release, or a daemon
+one release ahead (relay protocol 1.0; see
+[Upgrade order](../../docs/guide/hosts.md#upgrade-order)); a journal with an
+unknown version is refused, never converted.
 
 Host terminals default off with TOTP required. Local commands are
 `wssp host config set-host-terminal on|off` and

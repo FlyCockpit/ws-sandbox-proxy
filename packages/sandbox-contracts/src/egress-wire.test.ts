@@ -25,6 +25,15 @@ describe("egress wire (shared fixture with crates/sandbox-protocol)", () => {
     expect(parsed.daemon.capabilities.egress).toEqual("egress" in c ? c.egress : undefined);
   });
 
+  it("drops unknown keys in hello egress capabilities (1.6+)", () => {
+    for (const { egress, expected } of cases.ignoredHelloEgress) {
+      expect(egressCapabilitiesV11Schema.parse(egress)).toEqual(expected);
+      const frame = structuredClone(hello) as { daemon: { capabilities: Record<string, unknown> } };
+      frame.daemon.capabilities.egress = egress;
+      expect(hostHelloV11Schema.parse(frame).daemon.capabilities.egress).toEqual(expected);
+    }
+  });
+
   it("refuses malformed hello egress capabilities", () => {
     for (const invalid of cases.invalidHelloEgress) {
       expect(egressCapabilitiesV11Schema.safeParse(invalid).success).toBe(false);

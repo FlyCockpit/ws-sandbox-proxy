@@ -34,12 +34,23 @@
     },
     {},
     {
-      "graceMs": 120000,
+      "graceMs": 0,
       "ring": 262144
     },
     true,
     null,
     120000
+  ],
+  "ignoredOffers": [
+    {
+      "offer": {
+        "graceMs": 120000,
+        "ring": 262144
+      },
+      "expected": {
+        "graceMs": 120000
+      }
+    }
   ],
   "helloOk": {
     "type": "hello.ok",

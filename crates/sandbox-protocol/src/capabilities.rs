@@ -176,6 +176,116 @@ pub fn valid_lease_ceiling(value: Option<u64>) -> bool {
     value.is_none_or(|ms| (LEASE_CEILING_MIN_MS..=LEASE_CEILING_MAX_MS).contains(&ms))
 }
 
+/// Every `daemon.capabilities` key a released 1.5.x server's hello parser
+/// knows (v1.5.0 `daemonCapabilitiesV11Schema` plus the relay's agent-policy
+/// fields). That parser refuses any other key, at the top level and inside
+/// the nested objects ([`STRICT_SERVER_NESTED_CAPABILITY_KEYS`]), so over a
+/// socket whose server selected plain [`crate::SANDBOX_RELAY_SUBPROTOCOL`] the
+/// daemon advertises only these ([`DaemonCapabilities::for_strict_server`]).
+/// Frozen: servers from 1.6 on select [`crate::SANDBOX_RELAY_HELLO2_SUBPROTOCOL`]
+/// and ignore keys they do not know, so a new capability is never added here.
+/// Checked against the released parser by `pnpm test:released-server`.
+pub const STRICT_SERVER_CAPABILITY_KEYS: &[&str] = &[
+    "protocolVersion",
+    "binaryFrames",
+    "cancellation",
+    "operationWal",
+    "hostInventory",
+    "maxBinaryChunkBytes",
+    "streamWindowChunks",
+    "runtimeKind",
+    "egressPolicy",
+    "terminal",
+    "hostTerminal",
+    "requireHostTerminalTotp",
+    "policyRevision",
+    "hostManagedSandboxCeiling",
+    "maxLeaseMs",
+    "image",
+    "egressRefusedHints",
+    "templateStartup",
+    "credentials",
+    "egress",
+    "maxOutputChunkBytes",
+    "quiesce",
+    "censusEntryResults",
+    "pendingReceipts",
+    "expiryStatusResults",
+    "expiryObservationStatus",
+    "observationFence",
+    "commandRetire",
+    "guestSudo",
+    "nestedVirt",
+    "nestedVirtForOthers",
+    "nestedVirtReason",
+    "diskOffload",
+    "terminalResume",
+    "tunnel",
+    "tunnelPorts",
+    "channels",
+    "hostCommands",
+    "hostFiles",
+    "hostCommandMaxMs",
+    "agentPolicyRevision",
+];
+
+/// The keys a released 1.5.x server knows inside each nested capability
+/// object (v1.5.0 `image-wire.ts`, `credential-wire.ts`, `egress-wire.ts`,
+/// `tunnel-wire.ts`, `vm-size.ts`). Frozen like [`STRICT_SERVER_CAPABILITY_KEYS`].
+pub const STRICT_SERVER_NESTED_CAPABILITY_KEYS: &[(&str, &[&str])] = &[
+    (
+        "image",
+        &[
+            "fetch",
+            "serve",
+            "publish",
+            "capture",
+            "acceptForeign",
+            "leaseFromReady",
+            "formats",
+            "build",
+            "acceptForeignBuilds",
+        ],
+    ),
+    (
+        "credentials",
+        &[
+            "files",
+            "env",
+            "proxy",
+            "sealedReturn",
+            "checkpoint",
+            "specTransfer",
+            "maxBundleBytes",
+            "returnKeyEpoch",
+        ],
+    ),
+    ("egress", &["open", "guard"]),
+    ("tunnel", &["clientSha256", "maxTunnels", "allowForOthers"]),
+    ("terminalResume", &["graceMs"]),
+    ("channels", &["kinds"]),
+];
+
+impl DaemonCapabilities {
+    /// These capabilities as a strict (released 1.5.x) server accepts them:
+    /// an allowlist on the wire form, so a key added later is withheld by
+    /// default. Withholding is always safe: a capability key is an offer, and
+    /// an absent key means the daemon does not offer that feature. (Enum values
+    /// and value ranges of known keys never widen; a widening is a new key.)
+    pub fn for_strict_server(&self) -> Result<Self, serde_json::Error> {
+        let mut wire = serde_json::to_value(self)?;
+        if let Some(object) = wire.as_object_mut() {
+            object.retain(|key, _| STRICT_SERVER_CAPABILITY_KEYS.contains(&key.as_str()));
+            for (key, nested) in STRICT_SERVER_NESTED_CAPABILITY_KEYS {
+                if let Some(inner) = object.get_mut(*key).and_then(|v| v.as_object_mut()) {
+                    inner.retain(|key, _| nested.contains(&key.as_str()));
+                }
+            }
+        }
+        serde_json::from_value(wire)
+    }
+}
+
 impl Default for DaemonCapabilities {
     fn default() -> Self {
         Self {
@@ -381,6 +491,39 @@ mod boot_identity_tests {
     use super::*;
     use crate::capacity_v11::DaemonCapabilitiesV11;
     use serde_json::{Value, json};
+
+    #[test]
+    fn a_strict_server_gets_only_the_frozen_keys_and_nothing_else_changes() {
+        let mut full = DaemonCapabilities {
+            boot_identity: BOOT_IDENTITY_VERSION,
+            ..DaemonCapabilities::default()
+        };
+        full.host_commands = true;
+        full.host_command_max_ms = Some(60_000);
+        full.agent_policy_revision = 3;
+        let strict = full.for_strict_server().unwrap();
+        let wire = serde_json::to_value(&strict).unwrap();
+        for key in wire.as_object().unwrap().keys() {
+            assert!(
+                STRICT_SERVER_CAPABILITY_KEYS.contains(&key.as_str()),
+                "{key}"
+            );
+        }
+        assert!(wire.get("bootIdentity").is_none());
+        assert_eq!(
+            strict,
+            DaemonCapabilities {
+                boot_identity: 0,
+                ..full.clone()
+            }
+        );
+        // Already-strict capabilities pass through unchanged.
+        assert_eq!(strict.for_strict_server().unwrap(), strict);
+        let mut keys = STRICT_SERVER_CAPABILITY_KEYS.to_vec();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), STRICT_SERVER_CAPABILITY_KEYS.len());
+    }
 
     #[test]
     fn boot_identity_is_absent_or_exactly_one_in_both_parsers() {

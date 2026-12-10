@@ -16,8 +16,9 @@ the web client).
 The server implements host proof/tickets and live revocation on relay protocol
 1.0. Browser owner controls use the shared target-neutral panel;
 operator qualification is a separately invoked checklist.
-Server and daemons are deployed from the same release; see the
-[journal version](./terminal-relay-contract.md#journal-version) rule.
+Server and daemons are deployed from the same release (a daemon one release
+ahead of its server is supported, see [Upgrade order](../guide/hosts.md#upgrade-order));
+see the [journal version](./terminal-relay-contract.md#journal-version) rule.
 
 The upgrade selects its consumer by path before consumption: host path
 `/api/dashboard/hosts/:hostId/terminal/ws` accepts only

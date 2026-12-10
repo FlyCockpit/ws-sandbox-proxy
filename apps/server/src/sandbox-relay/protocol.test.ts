@@ -1666,11 +1666,14 @@ it("accepts the credential hello capability strictly, like Rust", () => {
   for (const [key, bad] of [
     ["maxBundleBytes", 4_823_130],
     ["returnKeyEpoch", 9_007_199_254_740_992],
-    ["extra", true],
+    ["files", "yes"],
   ] as const) {
     hello.daemon.capabilities.credentials = { ...credentials, [key]: bad };
     expect(hostHelloV11Schema.safeParse(hello).success, key).toBe(false);
   }
+  // An unknown key is dropped, not refused (servers from 1.6 on).
+  hello.daemon.capabilities.credentials = { ...credentials, extra: true };
+  expect(hostHelloV11Schema.parse(hello).daemon.capabilities.credentials).toEqual(credentials);
 });
 
 it("credential paths and the spec cap match the Rust rules", () => {

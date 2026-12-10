@@ -95,7 +95,8 @@ pub use capabilities::{
     BOOT_IDENTITY_VERSION, DEFAULT_MAX_LEASE_MS, DaemonCapabilities, HostInventorySnapshot,
     HostLeasePolicyV11, HostQuiesceAckV11, HostQuiesceV11, HostTerminalPolicyV11,
     LEASE_CEILING_MAX_MS, LEASE_CEILING_MIN_MS, NegotiatedCapabilities, NestedVirtReason,
-    PolicyReconcilerHealth, RuntimeKind, valid_lease_ceiling,
+    PolicyReconcilerHealth, RuntimeKind, STRICT_SERVER_CAPABILITY_KEYS,
+    STRICT_SERVER_NESTED_CAPABILITY_KEYS, valid_lease_ceiling,
 };
 pub use command::{
     CommandRunSpec, serialized_command_payload_bytes, validate_command_run_spec,
@@ -128,7 +129,8 @@ pub use frame::{
 pub use state::{OperationState, SandboxLifecycleState};
 pub use terminal::*;
 pub use version::{
-    SANDBOX_RELAY_PROTOCOL_VERSION, SANDBOX_RELAY_SUBPROTOCOL, known_protocol_version,
+    SANDBOX_RELAY_HELLO2_SUBPROTOCOL, SANDBOX_RELAY_OFFER, SANDBOX_RELAY_PROTOCOL_VERSION,
+    SANDBOX_RELAY_SUBPROTOCOL, known_protocol_version,
 };
 
 mod receipt;

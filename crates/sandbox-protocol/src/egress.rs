@@ -97,7 +97,8 @@ impl EgressPolicy {
 /// Hello capability (`daemon.capabilities.egress`), required in every hello:
 /// whether this daemon run can offer open egress and has a healthy guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+// Hello capability: unknown keys are ignored, like the server (1.6+).
+#[serde(rename_all = "camelCase")]
 pub struct EgressCapabilitiesV11 {
     /// Static per daemon run: the guard was healthy at startup and the host
     /// resolver probe works, so open-mode policies can be enforced.

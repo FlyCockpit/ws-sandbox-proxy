@@ -25,6 +25,7 @@ const fixture = read("terminal_resume.json") as {
   graceMaxMs: number;
   validOffers: unknown[];
   rejectedOffers: unknown[];
+  ignoredOffers: { offer: unknown; expected: unknown }[];
   helloOk: { capabilities: Record<string, unknown> } & Record<string, unknown>;
   rejectedAnswers: unknown[];
   resume: Record<string, unknown>[];
@@ -65,6 +66,11 @@ describe("WP8 terminal resume parity with Rust", () => {
         daemonCapabilitiesV11Schema.safeParse({ ...caps, terminalResume: offer }).success,
         JSON.stringify(offer),
       ).toBe(false);
+    // Unknown keys in a hello capability are dropped, not refused (1.6+).
+    for (const { offer, expected } of fixture.ignoredOffers)
+      expect(
+        daemonCapabilitiesV11Schema.parse({ ...caps, terminalResume: offer }).terminalResume,
+      ).toEqual(expected);
   });
 
   it("encodes the shared hello.ok and refuses an invalid answer", () => {

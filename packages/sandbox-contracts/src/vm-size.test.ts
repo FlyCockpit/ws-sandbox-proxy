@@ -166,11 +166,16 @@ it("accepts an optional, strict, duplicate-free channels hello capability", () =
   expect(hostHelloV11Schema.safeParse(helloV11).success).toBe(true);
   for (const kinds of [["pty", "exec"], ["exec"], ["pty"]])
     expect(hostHelloV11Schema.safeParse(withChannels({ kinds })).success).toBe(true);
+  // An unknown key in a hello capability is dropped, not refused (1.6+).
+  expect(
+    hostHelloV11Schema.parse(withChannels({ kinds: ["exec"], extra: 1 })).daemon.capabilities
+      .channels,
+  ).toEqual({ kinds: ["exec"] });
   for (const bad of [
     { kinds: [] },
     { kinds: ["pty", "pty"] },
     { kinds: ["shell"] },
-    { kinds: ["exec"], extra: 1 },
+    { kinds: ["shell"], extra: 1 },
     null,
   ])
     expect(hostHelloV11Schema.safeParse(withChannels(bad)).success, JSON.stringify(bad)).toBe(

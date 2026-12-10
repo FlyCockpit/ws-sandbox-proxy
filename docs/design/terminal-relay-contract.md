@@ -18,7 +18,8 @@ parity-tested against it and against the shared fixtures
 ## Negotiation
 
 The only supported relay protocol is **1.0**, with subprotocol
-`ws-sandbox-proxy.relay.v1`. Any other version is refused; there is no
+`ws-sandbox-proxy.relay.v1` (or `ws-sandbox-proxy.relay.v1.hello2`, the same
+protocol with a tolerant hello). Any other version is refused; there is no
 adapter or downgrade path. Browser wire is
 `wssp.terminal.v1`, plus `wssp.terminal.v2` for sandbox terminals that can
 reattach (see [Reattach](#reattach)). Server, worker and daemon must
@@ -59,7 +60,8 @@ TOTP; it does not enable terminals. See the [node commands](../guide/hosts.md#no
 
 The daemon journal version is **1**. A journal with any other version fails
 before receipts load; there is no converter, reset or guessed lineage. Server
-and daemons are deployed from the same release.
+and daemons are deployed from the same release, or the daemon one release
+ahead ([Upgrade order](../guide/hosts.md#upgrade-order)).
 
 ### Contract pins and activation boundary
 

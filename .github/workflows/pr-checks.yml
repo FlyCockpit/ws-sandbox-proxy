@@ -263,6 +263,12 @@ jobs:
       - name: Relay chaos PR subset (loopback fault proxy)
         run: pnpm test:relay-chaos
 
+      # The previous release's own server code (built from its commit, its own
+      # lockfile) must accept this tree's daemon hello (docs/guide/hosts.md
+      # "Upgrade order"; apps/cli/docs/releasing.md).
+      - name: Released server accepts this daemon
+        run: pnpm test:released-server
+
   # ── Agent docs drift check ─────────────────────────────────────────
 
   agent-docs:

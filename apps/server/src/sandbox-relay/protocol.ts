@@ -124,6 +124,14 @@ const canonicalBodyHashSchema = z
   .regex(/^[0-9a-f]+$/);
 
 export const SANDBOX_RELAY_SUBPROTOCOL = "ws-sandbox-proxy.relay.v1";
+/**
+ * Relay 1.0 with a tolerant hello (Rust `SANDBOX_RELAY_HELLO2_SUBPROTOCOL`).
+ * Selecting it tells the daemon that this server drops capability keys it
+ * does not know (`daemonCapabilitiesV11Schema`), so the daemon advertises
+ * everything it has. Released 1.5.x servers select only
+ * `SANDBOX_RELAY_SUBPROTOCOL`; the daemon then advertises only the 1.5.0 keys.
+ */
+export const SANDBOX_RELAY_HELLO2_SUBPROTOCOL = "ws-sandbox-proxy.relay.v1.hello2";
 export { SANDBOX_RELAY_PROTOCOL_VERSION } from "@wssp/sandbox-contracts";
 
 type NegotiatedVersion = RelayProtocolVersion;

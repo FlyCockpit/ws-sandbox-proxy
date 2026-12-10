@@ -315,7 +315,7 @@ export const outputChunkBytesSchema = z.number().int().min(OUTPUT_CHUNK_MIN_BYTE
  */
 export const TERMINAL_RESUME_GRACE_MIN_MS = 1_000;
 export const TERMINAL_RESUME_GRACE_MAX_MS = 600_000;
-export const terminalResumeCapabilitySchema = z.strictObject({
+export const terminalResumeCapabilitySchema = z.object({
   graceMs: z.number().int().min(TERMINAL_RESUME_GRACE_MIN_MS).max(TERMINAL_RESUME_GRACE_MAX_MS),
 });
 /**
@@ -324,14 +324,28 @@ export const terminalResumeCapabilitySchema = z.strictObject({
  */
 export const CHANNEL_KINDS = ["pty", "exec", "tcp", "unix"] as const;
 /** Optional hello capability: the channel kinds a node opens (Rust `ChannelsCapability`). */
-export const channelsCapabilitySchema = z.strictObject({
+export const channelsCapabilitySchema = z.object({
   kinds: z
     .array(z.enum(CHANNEL_KINDS))
     .min(1)
     .refine((kinds) => new Set(kinds).size === kinds.length, "duplicate channel kind"),
 });
+/**
+ * Hello capabilities. Unlike the rest of the hello, this subtree is not
+ * strict: an unknown key here or in any nested capability object (`image`,
+ * `credentials`, `egress`, `tunnel`, `terminalResume`, `channels`) is dropped,
+ * never refused (servers from 1.6 on; the relay selects
+ * `ws-sandbox-proxy.relay.v1.hello2` to tell the daemon). So a newer daemon's
+ * new capability never locks it out of this server. A dropped key reaches no
+ * parsed value, so it grants nothing. That is safe because a capability key is
+ * only ever an offer (absent = not offered). Every known key, required or
+ * optional, is validated as strictly as before. Not tolerable, so never added
+ * this way: a new required key, a restriction, a new value of an existing
+ * key's enum or range (add a new key instead), and new keys outside this
+ * subtree; those need a further relay subprotocol token.
+ */
 export const daemonCapabilitiesV11Schema = z
-  .strictObject({
+  .object({
     protocolVersion: z.literal("1.0"),
     binaryFrames: z.literal(true),
     cancellation: z.literal(true),

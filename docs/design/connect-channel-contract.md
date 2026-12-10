@@ -26,10 +26,10 @@ owner gets at most half of the host's bulk-frame cap; the scope unit is `wssp-ch
 - The server never sends a `channel.*` frame to a host that did not negotiate channels. A daemon that receives one
   without the echo closes the connection (protocol error), and the server treats an unsolicited daemon `channel.*`
   frame the same way.
-- Both peers accept exactly relay protocol `1.0` (subprotocol `ws-sandbox-proxy.relay.v1`); there is no version
+- Both peers accept exactly relay protocol `1.0` (subprotocol `ws-sandbox-proxy.relay.v1`, or its tolerant-hello variant `…v1.hello2`); there is no version
   negotiation. Channels are capability-gated within that version: a node whose runtime does not offer a kind gets
-  `unsupported_capability` for it. Mixed-version deployments are not supported: run the server, daemons and SDK
-  from the same release, updating the server first, then the daemons.
+  `unsupported_capability` for it. Update the server first, then the daemons; a daemon one release ahead of
+  its server still connects with the capabilities that server knows ([Upgrade order](../guide/hosts.md#upgrade-order)).
 
 ## Fence
 

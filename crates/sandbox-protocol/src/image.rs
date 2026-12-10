@@ -74,7 +74,8 @@ pub fn encrypted_image_len(plain: u64) -> u64 {
 /// Hello capability: what this daemon's image cache can do. Omitted entirely
 /// when the cache is disabled (`image_cache_gib = 0`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+// Hello capability: unknown keys are ignored, like the server (1.6+).
+#[serde(rename_all = "camelCase")]
 pub struct ImageCapabilitiesV11 {
     pub fetch: bool,
     pub serve: bool,

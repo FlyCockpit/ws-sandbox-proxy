@@ -197,7 +197,8 @@ pub struct ChannelExitFrames {
 
 /// Optional hello capability: the channel kinds this node can open.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+// Hello capability: unknown keys are ignored, like the server (1.6+).
+#[serde(rename_all = "camelCase")]
 pub struct ChannelsCapability {
     pub kinds: Vec<ChannelKind>,
 }

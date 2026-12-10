@@ -768,10 +768,29 @@ describe("ordered socket authority", () => {
     expect(host.sends.some((s) => JSON.parse(s).type === "hello.ok")).toBe(false);
     expect(store.hosts.get("host-1")!.connectionEpoch).toBe(0);
   });
+  // Servers from 1.6 on: a newer daemon's unknown capability never locks it
+  // out, and the dropped key reaches neither storage nor the hello.ok echo.
+  it("registers a hello with an unknown capability and drops the key", async () => {
+    const host = socket();
+    manager.handleTextFrame(
+      host,
+      helloFrame("host-1", "1.0", false, false, {
+        futureCapability: true,
+        egress: { open: false, guard: false, futureNested: true },
+      }),
+    );
+    await manager.drain(host);
+    expect(host.closes).toEqual([]);
+    const ok = host.sends.map((s) => JSON.parse(s)).find((f) => f.type === "hello.ok");
+    expect(ok).toBeDefined();
+    expect(JSON.stringify(ok)).not.toMatch(/future/i);
+    expect(JSON.stringify(store.hosts.get("host-1"))).not.toMatch(/future/i);
+    expect(store.hosts.get("host-1")!.connectionEpoch).toBe(1);
+  });
   it.each([
     [
-      "an unknown capability",
-      helloFrame("host-1", "1.0", false, false, { futureCapability: true }),
+      "an unknown top-level key",
+      JSON.stringify({ ...JSON.parse(helloFrame("host-1")), futureTopLevel: true }),
     ],
     [
       "a malformed hello",

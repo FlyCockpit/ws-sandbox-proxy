@@ -108,3 +108,17 @@ it("both paths select the public protocol and never echo a ticket", () => {
     ),
   ).toBe("wssp.terminal.v1");
 });
+it("the relay selects the tolerant hello only alongside the plain relay token", () => {
+  const relay = "ws-sandbox-proxy.relay.v1";
+  const tolerant = "ws-sandbox-proxy.relay.v1.hello2";
+  const select = (offered: string[], path = "/ws/sandbox-host") =>
+    selectWebSocketSubprotocol(new Set(offered), path);
+  // A released 1.5.x daemon offers only the plain token.
+  expect(select([relay])).toBe(relay);
+  expect(select([tolerant, relay])).toBe(tolerant);
+  expect(select([relay, tolerant])).toBe(tolerant);
+  expect(select([tolerant])).toBe(false);
+  expect(select([])).toBe(false);
+  // Never on another plane.
+  expect(select([tolerant, relay], "/api/dashboard/hosts/host/terminal/ws")).toBe(false);
+});

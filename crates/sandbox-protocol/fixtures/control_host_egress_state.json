@@ -30,6 +30,19 @@
       }
     }
   ],
+  "ignoredHelloEgress": [
+    {
+      "egress": {
+        "open": true,
+        "guard": true,
+        "extra": true
+      },
+      "expected": {
+        "open": true,
+        "guard": true
+      }
+    }
+  ],
   "invalidHelloEgress": [
     {
       "open": true
@@ -43,7 +56,6 @@
     },
     {
       "open": true,
-      "guard": true,
       "extra": true
     },
     null,

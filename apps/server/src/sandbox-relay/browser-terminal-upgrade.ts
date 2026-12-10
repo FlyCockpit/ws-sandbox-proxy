@@ -36,7 +36,7 @@ import {
   type BrowserTerminalVersion,
   browserTerminalService,
 } from "./browser-terminal.js";
-import { SANDBOX_RELAY_SUBPROTOCOL } from "./protocol.js";
+import { SANDBOX_RELAY_HELLO2_SUBPROTOCOL, SANDBOX_RELAY_SUBPROTOCOL } from "./protocol.js";
 
 export const BROWSER_TERMINAL_ROUTE = "/api/dashboard/sandboxes/:sandboxId/terminal/ws";
 const BROWSER_TERMINAL_PATH_PATTERN = /^\/api\/dashboard\/sandboxes\/[^/]+\/terminal\/ws$/;
@@ -65,8 +65,14 @@ export function selectWebSocketSubprotocol(
   url: string | undefined,
 ): string | false {
   const path = new URL(url ?? "/", "http://localhost").pathname;
+  // The relay: the hello2 token only alongside the plain one (the
+  // upgrade middleware requires the plain token; released 1.5.x servers pick it).
   if (path === "/ws/sandbox-host")
-    return protocols.has(SANDBOX_RELAY_SUBPROTOCOL) ? SANDBOX_RELAY_SUBPROTOCOL : false;
+    return !protocols.has(SANDBOX_RELAY_SUBPROTOCOL)
+      ? false
+      : protocols.has(SANDBOX_RELAY_HELLO2_SUBPROTOCOL)
+        ? SANDBOX_RELAY_HELLO2_SUBPROTOCOL
+        : SANDBOX_RELAY_SUBPROTOCOL;
   if (CONNECT_PATH_PATTERN.test(path))
     return protocols.has(CONNECT_SUBPROTOCOL) ? CONNECT_SUBPROTOCOL : false;
   if (BROWSER_TERMINAL_PATH_PATTERN.test(path) && protocols.has(BROWSER_TERMINAL_SUBPROTOCOL_V2))
@@ -134,7 +140,12 @@ export function createBrowserTerminalUpgradeMiddleware(
     // bearer header, or smuggled as a subprotocol) never authorize this plane.
     if (
       c.req.header("authorization") !== undefined ||
-      offered.some((part) => part === SANDBOX_RELAY_SUBPROTOCOL || MACHINE_CREDENTIAL.test(part))
+      offered.some(
+        (part) =>
+          part === SANDBOX_RELAY_SUBPROTOCOL ||
+          part === SANDBOX_RELAY_HELLO2_SUBPROTOCOL ||
+          MACHINE_CREDENTIAL.test(part),
+      )
     )
       return refuse(401, "CREDENTIAL_PLANE");
     if (!isAllowedBrowserOrigin(c.req.header("origin"))) return refuse(403, "ORIGIN_REFUSED");

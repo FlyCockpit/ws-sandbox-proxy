@@ -67,7 +67,8 @@ fn valid_generation(generation: u64) -> bool {
 
 /// Hello capability: the node has a hash-verified client installed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+// Hello capability: unknown keys are ignored, like the server (1.6+).
+#[serde(rename_all = "camelCase")]
 pub struct TunnelCapabilityV11 {
     /// SHA-256 (lowercase hex) of the pinned client binary.
     pub client_sha256: String,

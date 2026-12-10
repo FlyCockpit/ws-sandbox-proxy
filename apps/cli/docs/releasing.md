@@ -124,6 +124,27 @@ names the source build (`cargo install --git … --rev <commit>` when the image
 carries its commit in `BUILD_VERSION`). Point `WSSP_CLI_RELEASE_BASE_URL` at a
 mirror to install before the release exists.
 
+## Released server compatibility
+
+A daemon must keep working against the previous released server (hosts are
+often upgraded before a self-hosted server; see
+[Upgrade order](../../../docs/guide/hosts.md#upgrade-order)).
+`pnpm test:released-server` (PR checks and the release workflow) checks it:
+for each release listed in `packages/config/src/released-server.json` it
+extracts that release from its commit, installs it from its own lockfile, and
+asks that server's own code which relay subprotocol it selects for the daemon's
+offer and whether it accepts, as a full hello, each hello this tree's daemon
+sends in that dialect (the most complete hellos, kept in
+`crates/sandbox-protocol/fixtures/released_server_hello.json` and checked
+against the daemon code by
+`cargo test -p sandbox-protocol --test released_server_hello`).
+
+After a release is published, add it to the list (`version`, `tag`,
+`commit` = `git rev-parse vX.Y.Z^{commit}`) in a normal follow-up commit. Until
+then the check keeps testing the earlier releases, which stays valid; nothing
+turns red in between. Keep 1.5.0 in the list while the daemon still sends its
+strict (1.5.0) hello: it is the only release that selects the plain token.
+
 ## Failed or partial releases
 
 Re-running a failed release run is safe, with **Re-run failed jobs** or **Re-run

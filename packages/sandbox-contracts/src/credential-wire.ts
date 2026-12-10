@@ -79,7 +79,8 @@ function validOrigin(value: string): boolean {
 
 // --- capability and dispatch ----------------------------------------------------
 
-export const credentialCapabilitiesV11Schema = z.strictObject({
+// Hello capability: unknown keys are dropped (see daemonCapabilitiesV11Schema).
+export const credentialCapabilitiesV11Schema = z.object({
   files: z.boolean(),
   env: z.boolean(),
   proxy: z.boolean(),

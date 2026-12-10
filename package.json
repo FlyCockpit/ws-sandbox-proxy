@@ -82,6 +82,7 @@
     "setup:app": "tsx scripts/setup.ts",
     "test:cancel-wire": "cargo build -p wssp --bin wssp --locked && vitest run --config scripts/vitest-cancel-wire.config.ts",
     "test:wire:affected": "node scripts/test-wire-affected.ts",
+    "test:released-server": "node scripts/released-server-hello.mjs",
     "test:relay-chaos": "cargo build -p wssp --bin wssp --locked && vitest run --config scripts/vitest-relay-chaos.config.ts",
     "test:relay-chaos:full": "cargo build -p wssp --bin wssp --locked && vitest run --config scripts/vitest-relay-chaos.config.ts --mode full",
     "test:e2e:mcp": "node --import tsx scripts/e2e/mcp-agent-access.mjs",

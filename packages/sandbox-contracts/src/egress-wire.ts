@@ -9,7 +9,8 @@ import { z } from "zod";
  */
 
 /** Required hello evidence for open egress and guard support. */
-export const egressCapabilitiesV11Schema = z.strictObject({
+// Hello capability: unknown keys are dropped (see daemonCapabilitiesV11Schema).
+export const egressCapabilitiesV11Schema = z.object({
   /** Static per daemon run: open-mode policies are enforceable on this host. */
   open: z.boolean(),
   /** Egress guard health at hello time (live value: `host.egress-state`). */

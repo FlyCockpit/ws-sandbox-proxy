@@ -509,11 +509,15 @@ fn channels_capability_is_optional_strict_and_echoed() {
         serde_json::json!({ "kinds": ["shell"] }),
         serde_json::json!({ "kinds": ["udp"] }),
         serde_json::json!({ "kinds": ["tcp", "tcp"] }),
-        serde_json::json!({ "kinds": ["exec"], "extra": 1 }),
+        serde_json::json!({ "kinds": ["shell"], "extra": 1 }),
         serde_json::json!(null),
     ] {
         assert!(parse_daemon_control(&with(bad.clone())).is_err(), "{bad}");
     }
+    // An unknown key in a hello capability is ignored, not refused (1.6+).
+    assert!(
+        parse_daemon_control(&with(serde_json::json!({ "kinds": ["exec"], "extra": 1 }))).is_ok()
+    );
     let mut hello_ok: serde_json::Value =
         serde_json::from_str(&fixture("control_hello_ok_server.json")).unwrap();
     let ServerControlMessage::HelloOk { capabilities, .. } =
@@ -877,12 +881,16 @@ fn hello_credential_capability_is_strict() {
             "returnKeyEpoch",
             serde_json::json!(9_007_199_254_740_992u64),
         ),
-        ("extra", serde_json::json!(true)),
+        ("files", serde_json::json!("yes")),
     ] {
         let mut wrong = hello.clone();
         wrong["daemon"]["capabilities"]["credentials"][key] = bad;
         assert!(parse_daemon_control(&wrong.to_string()).is_err(), "{key}");
     }
+    // An unknown key in a hello capability is ignored, not refused (1.6+).
+    let mut extra = hello.clone();
+    extra["daemon"]["capabilities"]["credentials"]["extra"] = serde_json::json!(true);
+    assert!(parse_daemon_control(&extra.to_string()).is_ok());
 }
 
 /// Egress launch policy (relay 1.0, additive): every normalized case of the
@@ -981,6 +989,19 @@ fn host_egress_state_fixtures_match_typescript() {
         // The checked 1.0 hello shape accepts it too.
         serde_json::from_value::<sandbox_protocol::capacity_v11::HostHelloV11>(frame)
             .expect("checked hello");
+    }
+    // Unknown keys in a hello capability are ignored, not refused (1.6+).
+    for case in cases["ignoredHelloEgress"].as_array().expect("ignored") {
+        let mut frame = hello.clone();
+        frame["daemon"]["capabilities"]["egress"] = case["egress"].clone();
+        let parsed = parse_daemon_control(&frame.to_string()).expect("ignored key");
+        let DaemonControlMessage::Hello { daemon, .. } = &parsed else {
+            panic!("hello")
+        };
+        assert_eq!(
+            serde_json::to_value(daemon.capabilities.egress).unwrap(),
+            case["expected"]
+        );
     }
     for invalid in cases["invalidHelloEgress"].as_array().expect("invalid") {
         let mut frame = hello.clone();

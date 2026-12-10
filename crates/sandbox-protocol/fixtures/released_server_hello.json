@@ -1,0 +1,1037 @@
+{
+  "hello2": [
+    {
+      "daemon": {
+        "capabilities": {
+          "agentPolicyRevision": 7,
+          "binaryFrames": true,
+          "bootIdentity": 1,
+          "cancellation": true,
+          "censusEntryResults": true,
+          "channels": {
+            "kinds": ["pty", "exec", "tcp", "unix"]
+          },
+          "commandRetire": true,
+          "credentials": {
+            "checkpoint": true,
+            "env": true,
+            "files": true,
+            "maxBundleBytes": 1048576,
+            "proxy": true,
+            "returnKeyEpoch": 2,
+            "sealedReturn": true,
+            "specTransfer": true
+          },
+          "diskOffload": true,
+          "egress": {
+            "guard": true,
+            "open": true
+          },
+          "egressPolicy": true,
+          "egressRefusedHints": true,
+          "expiryObservationStatus": true,
+          "expiryStatusResults": true,
+          "guestSudo": true,
+          "hostCommandMaxMs": 60000,
+          "hostCommands": true,
+          "hostFiles": true,
+          "hostInventory": true,
+          "hostManagedSandboxCeiling": 250,
+          "hostTerminal": true,
+          "image": {
+            "acceptForeign": true,
+            "acceptForeignBuilds": true,
+            "build": true,
+            "capture": true,
+            "fetch": true,
+            "formats": ["unified"],
+            "leaseFromReady": true,
+            "publish": true,
+            "serve": true
+          },
+          "maxBinaryChunkBytes": 1048576,
+          "maxLeaseMs": 86400000,
+          "maxOutputChunkBytes": 65536,
+          "nestedVirt": true,
+          "nestedVirtForOthers": true,
+          "observationFence": true,
+          "operationWal": true,
+          "pendingReceipts": true,
+          "policyRevision": 3,
+          "protocolVersion": "1.0",
+          "quiesce": true,
+          "requireHostTerminalTotp": true,
+          "runtimeKind": "incus_kvm",
+          "streamWindowChunks": 4,
+          "templateStartup": true,
+          "terminal": true,
+          "terminalResume": {
+            "graceMs": 120000
+          },
+          "tunnel": {
+            "allowForOthers": true,
+            "clientSha256": "abababababababababababababababababababababababababababababababab",
+            "maxTunnels": 16
+          },
+          "tunnelPorts": true
+        },
+        "hostId": "host-fixture",
+        "incusVersion": "6.0.5",
+        "label": "Fixture host",
+        "version": "1.6.0"
+      },
+      "id": "hello-1",
+      "inventory": {
+        "hostId": "host-fixture",
+        "sandboxCount": 0,
+        "schedulable": true
+      },
+      "protocolVersion": "1.0",
+      "quiescing": true,
+      "storagePools": [
+        {
+          "capacityGiB": 160,
+          "capacitySource": "implicit",
+          "derivationActualBytes": 0,
+          "derivationCommittedBytes": 0,
+          "derivationFreeBytes": 193273528320,
+          "derivationHeadroomBytes": 10737418240,
+          "derivationTotalBytes": 214748364800,
+          "draining": false,
+          "freeBytes": 193273528320,
+          "health": "healthy",
+          "implicitCeilingGiB": 160,
+          "marker": "storage_1",
+          "name": "default",
+          "reason": null,
+          "totalBasedCapacityGiB": 160,
+          "totalBytes": 214748364800,
+          "usedBytes": 21474836480
+        }
+      ],
+      "supportedProtocolVersions": ["1.0"],
+      "type": "hello",
+      "update": {
+        "channel": 1,
+        "guardVersion": null,
+        "method": "homebrew",
+        "pendingAction": {
+          "binary": "/home/u/.local/share/wssp/update/guard/wssp-1.2.0",
+          "daemonUser": "u",
+          "kind": "guard_install",
+          "sha256": "abababababababababababababababababababababababababababababababab",
+          "version": "1.2.0"
+        },
+        "remote": "off",
+        "target": "aarch64-unknown-linux-musl",
+        "underService": false
+      },
+      "vmCapacity": {
+        "maxCpuCount": 4,
+        "memoryBudgetMiB": 4096,
+        "vcpuBudget": 8
+      }
+    },
+    {
+      "daemon": {
+        "capabilities": {
+          "agentPolicyRevision": 7,
+          "binaryFrames": true,
+          "bootIdentity": 1,
+          "cancellation": true,
+          "censusEntryResults": true,
+          "channels": {
+            "kinds": ["pty", "exec", "tcp", "unix"]
+          },
+          "commandRetire": true,
+          "credentials": {
+            "checkpoint": true,
+            "env": true,
+            "files": true,
+            "maxBundleBytes": 1048576,
+            "proxy": true,
+            "returnKeyEpoch": 2,
+            "sealedReturn": true,
+            "specTransfer": true
+          },
+          "diskOffload": true,
+          "egress": {
+            "guard": true,
+            "open": true
+          },
+          "egressPolicy": true,
+          "egressRefusedHints": true,
+          "expiryObservationStatus": true,
+          "expiryStatusResults": true,
+          "guestSudo": true,
+          "hostCommandMaxMs": 60000,
+          "hostCommands": true,
+          "hostFiles": true,
+          "hostInventory": true,
+          "hostManagedSandboxCeiling": 250,
+          "hostTerminal": true,
+          "image": {
+            "acceptForeign": true,
+            "acceptForeignBuilds": true,
+            "build": true,
+            "capture": true,
+            "fetch": true,
+            "formats": ["unified"],
+            "leaseFromReady": true,
+            "publish": true,
+            "serve": true
+          },
+          "maxBinaryChunkBytes": 1048576,
+          "maxLeaseMs": 86400000,
+          "maxOutputChunkBytes": 65536,
+          "nestedVirtReason": "kernel_disabled",
+          "observationFence": true,
+          "operationWal": true,
+          "pendingReceipts": true,
+          "policyRevision": 3,
+          "protocolVersion": "1.0",
+          "quiesce": true,
+          "requireHostTerminalTotp": true,
+          "runtimeKind": "fake",
+          "streamWindowChunks": 4,
+          "templateStartup": true,
+          "terminal": true,
+          "terminalResume": {
+            "graceMs": 120000
+          },
+          "tunnel": {
+            "allowForOthers": true,
+            "clientSha256": "abababababababababababababababababababababababababababababababab",
+            "maxTunnels": 16
+          },
+          "tunnelPorts": true
+        },
+        "hostId": "host-fixture",
+        "incusVersion": "6.0.5",
+        "label": "Fixture host",
+        "version": "1.6.0"
+      },
+      "id": "hello-1",
+      "inventory": {
+        "hostId": "host-fixture",
+        "sandboxCount": 0,
+        "schedulable": true
+      },
+      "protocolVersion": "1.0",
+      "quiescing": true,
+      "storagePools": [
+        {
+          "capacityGiB": 160,
+          "capacitySource": "implicit",
+          "derivationActualBytes": 0,
+          "derivationCommittedBytes": 0,
+          "derivationFreeBytes": 193273528320,
+          "derivationHeadroomBytes": 10737418240,
+          "derivationTotalBytes": 214748364800,
+          "draining": false,
+          "freeBytes": 193273528320,
+          "health": "healthy",
+          "implicitCeilingGiB": 160,
+          "marker": "storage_1",
+          "name": "default",
+          "reason": null,
+          "totalBasedCapacityGiB": 160,
+          "totalBytes": 214748364800,
+          "usedBytes": 21474836480
+        }
+      ],
+      "supportedProtocolVersions": ["1.0"],
+      "type": "hello",
+      "update": {
+        "channel": 1,
+        "disabled": true,
+        "disabledReason": "state file permissions",
+        "guardVersion": 1,
+        "method": "self-replace",
+        "pendingAction": null,
+        "remote": "off",
+        "target": "x86_64-unknown-linux-musl",
+        "underService": true
+      },
+      "vmCapacity": {
+        "maxCpuCount": 4,
+        "memoryBudgetMiB": 4096,
+        "vcpuBudget": 8
+      }
+    },
+    {
+      "daemon": {
+        "capabilities": {
+          "agentPolicyRevision": 7,
+          "binaryFrames": true,
+          "bootIdentity": 1,
+          "cancellation": true,
+          "censusEntryResults": true,
+          "channels": {
+            "kinds": ["pty", "exec", "tcp", "unix"]
+          },
+          "commandRetire": true,
+          "credentials": {
+            "checkpoint": true,
+            "env": true,
+            "files": true,
+            "maxBundleBytes": 1048576,
+            "proxy": true,
+            "returnKeyEpoch": 2,
+            "sealedReturn": true,
+            "specTransfer": true
+          },
+          "diskOffload": true,
+          "egress": {
+            "guard": true,
+            "open": true
+          },
+          "egressPolicy": true,
+          "egressRefusedHints": true,
+          "expiryObservationStatus": true,
+          "expiryStatusResults": true,
+          "guestSudo": true,
+          "hostCommandMaxMs": 60000,
+          "hostCommands": true,
+          "hostFiles": true,
+          "hostInventory": true,
+          "hostManagedSandboxCeiling": 250,
+          "hostTerminal": true,
+          "image": {
+            "acceptForeign": true,
+            "acceptForeignBuilds": true,
+            "build": true,
+            "capture": true,
+            "fetch": true,
+            "formats": ["unified"],
+            "leaseFromReady": true,
+            "publish": true,
+            "serve": true
+          },
+          "maxBinaryChunkBytes": 1048576,
+          "maxLeaseMs": 86400000,
+          "maxOutputChunkBytes": 65536,
+          "nestedVirtReason": "runtime_unsupported",
+          "observationFence": true,
+          "operationWal": true,
+          "pendingReceipts": true,
+          "policyRevision": 3,
+          "protocolVersion": "1.0",
+          "quiesce": true,
+          "requireHostTerminalTotp": true,
+          "runtimeKind": "unsupported",
+          "streamWindowChunks": 4,
+          "templateStartup": true,
+          "terminal": true,
+          "terminalResume": {
+            "graceMs": 120000
+          },
+          "tunnel": {
+            "allowForOthers": true,
+            "clientSha256": "abababababababababababababababababababababababababababababababab",
+            "maxTunnels": 16
+          },
+          "tunnelPorts": true
+        },
+        "hostId": "host-fixture",
+        "incusVersion": "6.0.5",
+        "label": "Fixture host",
+        "version": "1.6.0"
+      },
+      "id": "hello-1",
+      "inventory": {
+        "hostId": "host-fixture",
+        "sandboxCount": 0,
+        "schedulable": true
+      },
+      "protocolVersion": "1.0",
+      "quiescing": true,
+      "storagePools": [
+        {
+          "capacityGiB": 160,
+          "capacitySource": "implicit",
+          "derivationActualBytes": 0,
+          "derivationCommittedBytes": 0,
+          "derivationFreeBytes": 193273528320,
+          "derivationHeadroomBytes": 10737418240,
+          "derivationTotalBytes": 214748364800,
+          "draining": false,
+          "freeBytes": 193273528320,
+          "health": "healthy",
+          "implicitCeilingGiB": 160,
+          "marker": "storage_1",
+          "name": "default",
+          "reason": null,
+          "totalBasedCapacityGiB": 160,
+          "totalBytes": 214748364800,
+          "usedBytes": 21474836480
+        }
+      ],
+      "supportedProtocolVersions": ["1.0"],
+      "type": "hello",
+      "update": {
+        "channel": 1,
+        "guardVersion": null,
+        "method": "homebrew",
+        "pendingAction": {
+          "binary": "/home/u/.local/share/wssp/update/guard/wssp-1.2.0",
+          "daemonUser": "u",
+          "kind": "guard_install",
+          "sha256": "abababababababababababababababababababababababababababababababab",
+          "version": "1.2.0"
+        },
+        "remote": "off",
+        "target": "aarch64-unknown-linux-musl",
+        "underService": false
+      },
+      "vmCapacity": {
+        "maxCpuCount": 4,
+        "memoryBudgetMiB": 4096,
+        "vcpuBudget": 8
+      }
+    },
+    {
+      "daemon": {
+        "capabilities": {
+          "agentPolicyRevision": 7,
+          "binaryFrames": true,
+          "bootIdentity": 1,
+          "cancellation": true,
+          "censusEntryResults": true,
+          "channels": {
+            "kinds": ["pty", "exec", "tcp", "unix"]
+          },
+          "commandRetire": true,
+          "credentials": {
+            "checkpoint": true,
+            "env": true,
+            "files": true,
+            "maxBundleBytes": 1048576,
+            "proxy": true,
+            "returnKeyEpoch": 2,
+            "sealedReturn": true,
+            "specTransfer": true
+          },
+          "diskOffload": true,
+          "egress": {
+            "guard": true,
+            "open": true
+          },
+          "egressPolicy": true,
+          "egressRefusedHints": true,
+          "expiryObservationStatus": true,
+          "expiryStatusResults": true,
+          "guestSudo": true,
+          "hostCommandMaxMs": 60000,
+          "hostCommands": true,
+          "hostFiles": true,
+          "hostInventory": true,
+          "hostManagedSandboxCeiling": 250,
+          "hostTerminal": true,
+          "image": {
+            "acceptForeign": true,
+            "acceptForeignBuilds": true,
+            "build": true,
+            "capture": true,
+            "fetch": true,
+            "formats": ["unified"],
+            "leaseFromReady": true,
+            "publish": true,
+            "serve": true
+          },
+          "maxBinaryChunkBytes": 1048576,
+          "maxLeaseMs": 86400000,
+          "maxOutputChunkBytes": 65536,
+          "nestedVirtReason": "node_policy",
+          "observationFence": true,
+          "operationWal": true,
+          "pendingReceipts": true,
+          "policyRevision": 3,
+          "protocolVersion": "1.0",
+          "quiesce": true,
+          "requireHostTerminalTotp": true,
+          "runtimeKind": "incus_kvm",
+          "streamWindowChunks": 4,
+          "templateStartup": true,
+          "terminal": true,
+          "terminalResume": {
+            "graceMs": 120000
+          },
+          "tunnel": {
+            "allowForOthers": true,
+            "clientSha256": "abababababababababababababababababababababababababababababababab",
+            "maxTunnels": 16
+          },
+          "tunnelPorts": true
+        },
+        "hostId": "host-fixture",
+        "incusVersion": "6.0.5",
+        "label": "Fixture host",
+        "version": "1.6.0"
+      },
+      "id": "hello-1",
+      "inventory": {
+        "hostId": "host-fixture",
+        "sandboxCount": 0,
+        "schedulable": true
+      },
+      "protocolVersion": "1.0",
+      "quiescing": true,
+      "storagePools": [
+        {
+          "capacityGiB": 160,
+          "capacitySource": "implicit",
+          "derivationActualBytes": 0,
+          "derivationCommittedBytes": 0,
+          "derivationFreeBytes": 193273528320,
+          "derivationHeadroomBytes": 10737418240,
+          "derivationTotalBytes": 214748364800,
+          "draining": false,
+          "freeBytes": 193273528320,
+          "health": "healthy",
+          "implicitCeilingGiB": 160,
+          "marker": "storage_1",
+          "name": "default",
+          "reason": null,
+          "totalBasedCapacityGiB": 160,
+          "totalBytes": 214748364800,
+          "usedBytes": 21474836480
+        }
+      ],
+      "supportedProtocolVersions": ["1.0"],
+      "type": "hello",
+      "update": {
+        "channel": 1,
+        "disabled": true,
+        "disabledReason": "state file permissions",
+        "guardVersion": 1,
+        "method": "self-replace",
+        "pendingAction": null,
+        "remote": "off",
+        "target": "x86_64-unknown-linux-musl",
+        "underService": true
+      },
+      "vmCapacity": {
+        "maxCpuCount": 4,
+        "memoryBudgetMiB": 4096,
+        "vcpuBudget": 8
+      }
+    }
+  ],
+  "offer": "ws-sandbox-proxy.relay.v1.hello2, ws-sandbox-proxy.relay.v1",
+  "strict": [
+    {
+      "daemon": {
+        "capabilities": {
+          "agentPolicyRevision": 7,
+          "binaryFrames": true,
+          "cancellation": true,
+          "censusEntryResults": true,
+          "channels": {
+            "kinds": ["pty", "exec", "tcp", "unix"]
+          },
+          "commandRetire": true,
+          "credentials": {
+            "checkpoint": true,
+            "env": true,
+            "files": true,
+            "maxBundleBytes": 1048576,
+            "proxy": true,
+            "returnKeyEpoch": 2,
+            "sealedReturn": true,
+            "specTransfer": true
+          },
+          "diskOffload": true,
+          "egress": {
+            "guard": true,
+            "open": true
+          },
+          "egressPolicy": true,
+          "egressRefusedHints": true,
+          "expiryObservationStatus": true,
+          "expiryStatusResults": true,
+          "guestSudo": true,
+          "hostCommandMaxMs": 60000,
+          "hostCommands": true,
+          "hostFiles": true,
+          "hostInventory": true,
+          "hostManagedSandboxCeiling": 250,
+          "hostTerminal": true,
+          "image": {
+            "acceptForeign": true,
+            "acceptForeignBuilds": true,
+            "build": true,
+            "capture": true,
+            "fetch": true,
+            "formats": ["unified"],
+            "leaseFromReady": true,
+            "publish": true,
+            "serve": true
+          },
+          "maxBinaryChunkBytes": 1048576,
+          "maxLeaseMs": 86400000,
+          "maxOutputChunkBytes": 65536,
+          "nestedVirt": true,
+          "nestedVirtForOthers": true,
+          "observationFence": true,
+          "operationWal": true,
+          "pendingReceipts": true,
+          "policyRevision": 3,
+          "protocolVersion": "1.0",
+          "quiesce": true,
+          "requireHostTerminalTotp": true,
+          "runtimeKind": "incus_kvm",
+          "streamWindowChunks": 4,
+          "templateStartup": true,
+          "terminal": true,
+          "terminalResume": {
+            "graceMs": 120000
+          },
+          "tunnel": {
+            "allowForOthers": true,
+            "clientSha256": "abababababababababababababababababababababababababababababababab",
+            "maxTunnels": 16
+          },
+          "tunnelPorts": true
+        },
+        "hostId": "host-fixture",
+        "incusVersion": "6.0.5",
+        "label": "Fixture host",
+        "version": "1.6.0"
+      },
+      "id": "hello-1",
+      "inventory": {
+        "hostId": "host-fixture",
+        "sandboxCount": 0,
+        "schedulable": true
+      },
+      "protocolVersion": "1.0",
+      "quiescing": true,
+      "storagePools": [
+        {
+          "capacityGiB": 160,
+          "capacitySource": "implicit",
+          "derivationActualBytes": 0,
+          "derivationCommittedBytes": 0,
+          "derivationFreeBytes": 193273528320,
+          "derivationHeadroomBytes": 10737418240,
+          "derivationTotalBytes": 214748364800,
+          "draining": false,
+          "freeBytes": 193273528320,
+          "health": "healthy",
+          "implicitCeilingGiB": 160,
+          "marker": "storage_1",
+          "name": "default",
+          "reason": null,
+          "totalBasedCapacityGiB": 160,
+          "totalBytes": 214748364800,
+          "usedBytes": 21474836480
+        }
+      ],
+      "supportedProtocolVersions": ["1.0"],
+      "type": "hello",
+      "update": {
+        "channel": 1,
+        "guardVersion": null,
+        "method": "homebrew",
+        "pendingAction": {
+          "binary": "/home/u/.local/share/wssp/update/guard/wssp-1.2.0",
+          "daemonUser": "u",
+          "kind": "guard_install",
+          "sha256": "abababababababababababababababababababababababababababababababab",
+          "version": "1.2.0"
+        },
+        "remote": "off",
+        "target": "aarch64-unknown-linux-musl",
+        "underService": false
+      },
+      "vmCapacity": {
+        "maxCpuCount": 4,
+        "memoryBudgetMiB": 4096,
+        "vcpuBudget": 8
+      }
+    },
+    {
+      "daemon": {
+        "capabilities": {
+          "agentPolicyRevision": 7,
+          "binaryFrames": true,
+          "cancellation": true,
+          "censusEntryResults": true,
+          "channels": {
+            "kinds": ["pty", "exec", "tcp", "unix"]
+          },
+          "commandRetire": true,
+          "credentials": {
+            "checkpoint": true,
+            "env": true,
+            "files": true,
+            "maxBundleBytes": 1048576,
+            "proxy": true,
+            "returnKeyEpoch": 2,
+            "sealedReturn": true,
+            "specTransfer": true
+          },
+          "diskOffload": true,
+          "egress": {
+            "guard": true,
+            "open": true
+          },
+          "egressPolicy": true,
+          "egressRefusedHints": true,
+          "expiryObservationStatus": true,
+          "expiryStatusResults": true,
+          "guestSudo": true,
+          "hostCommandMaxMs": 60000,
+          "hostCommands": true,
+          "hostFiles": true,
+          "hostInventory": true,
+          "hostManagedSandboxCeiling": 250,
+          "hostTerminal": true,
+          "image": {
+            "acceptForeign": true,
+            "acceptForeignBuilds": true,
+            "build": true,
+            "capture": true,
+            "fetch": true,
+            "formats": ["unified"],
+            "leaseFromReady": true,
+            "publish": true,
+            "serve": true
+          },
+          "maxBinaryChunkBytes": 1048576,
+          "maxLeaseMs": 86400000,
+          "maxOutputChunkBytes": 65536,
+          "nestedVirtReason": "kernel_disabled",
+          "observationFence": true,
+          "operationWal": true,
+          "pendingReceipts": true,
+          "policyRevision": 3,
+          "protocolVersion": "1.0",
+          "quiesce": true,
+          "requireHostTerminalTotp": true,
+          "runtimeKind": "fake",
+          "streamWindowChunks": 4,
+          "templateStartup": true,
+          "terminal": true,
+          "terminalResume": {
+            "graceMs": 120000
+          },
+          "tunnel": {
+            "allowForOthers": true,
+            "clientSha256": "abababababababababababababababababababababababababababababababab",
+            "maxTunnels": 16
+          },
+          "tunnelPorts": true
+        },
+        "hostId": "host-fixture",
+        "incusVersion": "6.0.5",
+        "label": "Fixture host",
+        "version": "1.6.0"
+      },
+      "id": "hello-1",
+      "inventory": {
+        "hostId": "host-fixture",
+        "sandboxCount": 0,
+        "schedulable": true
+      },
+      "protocolVersion": "1.0",
+      "quiescing": true,
+      "storagePools": [
+        {
+          "capacityGiB": 160,
+          "capacitySource": "implicit",
+          "derivationActualBytes": 0,
+          "derivationCommittedBytes": 0,
+          "derivationFreeBytes": 193273528320,
+          "derivationHeadroomBytes": 10737418240,
+          "derivationTotalBytes": 214748364800,
+          "draining": false,
+          "freeBytes": 193273528320,
+          "health": "healthy",
+          "implicitCeilingGiB": 160,
+          "marker": "storage_1",
+          "name": "default",
+          "reason": null,
+          "totalBasedCapacityGiB": 160,
+          "totalBytes": 214748364800,
+          "usedBytes": 21474836480
+        }
+      ],
+      "supportedProtocolVersions": ["1.0"],
+      "type": "hello",
+      "update": {
+        "channel": 1,
+        "disabled": true,
+        "disabledReason": "state file permissions",
+        "guardVersion": 1,
+        "method": "self-replace",
+        "pendingAction": null,
+        "remote": "off",
+        "target": "x86_64-unknown-linux-musl",
+        "underService": true
+      },
+      "vmCapacity": {
+        "maxCpuCount": 4,
+        "memoryBudgetMiB": 4096,
+        "vcpuBudget": 8
+      }
+    },
+    {
+      "daemon": {
+        "capabilities": {
+          "agentPolicyRevision": 7,
+          "binaryFrames": true,
+          "cancellation": true,
+          "censusEntryResults": true,
+          "channels": {
+            "kinds": ["pty", "exec", "tcp", "unix"]
+          },
+          "commandRetire": true,
+          "credentials": {
+            "checkpoint": true,
+            "env": true,
+            "files": true,
+            "maxBundleBytes": 1048576,
+            "proxy": true,
+            "returnKeyEpoch": 2,
+            "sealedReturn": true,
+            "specTransfer": true
+          },
+          "diskOffload": true,
+          "egress": {
+            "guard": true,
+            "open": true
+          },
+          "egressPolicy": true,
+          "egressRefusedHints": true,
+          "expiryObservationStatus": true,
+          "expiryStatusResults": true,
+          "guestSudo": true,
+          "hostCommandMaxMs": 60000,
+          "hostCommands": true,
+          "hostFiles": true,
+          "hostInventory": true,
+          "hostManagedSandboxCeiling": 250,
+          "hostTerminal": true,
+          "image": {
+            "acceptForeign": true,
+            "acceptForeignBuilds": true,
+            "build": true,
+            "capture": true,
+            "fetch": true,
+            "formats": ["unified"],
+            "leaseFromReady": true,
+            "publish": true,
+            "serve": true
+          },
+          "maxBinaryChunkBytes": 1048576,
+          "maxLeaseMs": 86400000,
+          "maxOutputChunkBytes": 65536,
+          "nestedVirtReason": "runtime_unsupported",
+          "observationFence": true,
+          "operationWal": true,
+          "pendingReceipts": true,
+          "policyRevision": 3,
+          "protocolVersion": "1.0",
+          "quiesce": true,
+          "requireHostTerminalTotp": true,
+          "runtimeKind": "unsupported",
+          "streamWindowChunks": 4,
+          "templateStartup": true,
+          "terminal": true,
+          "terminalResume": {
+            "graceMs": 120000
+          },
+          "tunnel": {
+            "allowForOthers": true,
+            "clientSha256": "abababababababababababababababababababababababababababababababab",
+            "maxTunnels": 16
+          },
+          "tunnelPorts": true
+        },
+        "hostId": "host-fixture",
+        "incusVersion": "6.0.5",
+        "label": "Fixture host",
+        "version": "1.6.0"
+      },
+      "id": "hello-1",
+      "inventory": {
+        "hostId": "host-fixture",
+        "sandboxCount": 0,
+        "schedulable": true
+      },
+      "protocolVersion": "1.0",
+      "quiescing": true,
+      "storagePools": [
+        {
+          "capacityGiB": 160,
+          "capacitySource": "implicit",
+          "derivationActualBytes": 0,
+          "derivationCommittedBytes": 0,
+          "derivationFreeBytes": 193273528320,
+          "derivationHeadroomBytes": 10737418240,
+          "derivationTotalBytes": 214748364800,
+          "draining": false,
+          "freeBytes": 193273528320,
+          "health": "healthy",
+          "implicitCeilingGiB": 160,
+          "marker": "storage_1",
+          "name": "default",
+          "reason": null,
+          "totalBasedCapacityGiB": 160,
+          "totalBytes": 214748364800,
+          "usedBytes": 21474836480
+        }
+      ],
+      "supportedProtocolVersions": ["1.0"],
+      "type": "hello",
+      "update": {
+        "channel": 1,
+        "guardVersion": null,
+        "method": "homebrew",
+        "pendingAction": {
+          "binary": "/home/u/.local/share/wssp/update/guard/wssp-1.2.0",
+          "daemonUser": "u",
+          "kind": "guard_install",
+          "sha256": "abababababababababababababababababababababababababababababababab",
+          "version": "1.2.0"
+        },
+        "remote": "off",
+        "target": "aarch64-unknown-linux-musl",
+        "underService": false
+      },
+      "vmCapacity": {
+        "maxCpuCount": 4,
+        "memoryBudgetMiB": 4096,
+        "vcpuBudget": 8
+      }
+    },
+    {
+      "daemon": {
+        "capabilities": {
+          "agentPolicyRevision": 7,
+          "binaryFrames": true,
+          "cancellation": true,
+          "censusEntryResults": true,
+          "channels": {
+            "kinds": ["pty", "exec", "tcp", "unix"]
+          },
+          "commandRetire": true,
+          "credentials": {
+            "checkpoint": true,
+            "env": true,
+            "files": true,
+            "maxBundleBytes": 1048576,
+            "proxy": true,
+            "returnKeyEpoch": 2,
+            "sealedReturn": true,
+            "specTransfer": true
+          },
+          "diskOffload": true,
+          "egress": {
+            "guard": true,
+            "open": true
+          },
+          "egressPolicy": true,
+          "egressRefusedHints": true,
+          "expiryObservationStatus": true,
+          "expiryStatusResults": true,
+          "guestSudo": true,
+          "hostCommandMaxMs": 60000,
+          "hostCommands": true,
+          "hostFiles": true,
+          "hostInventory": true,
+          "hostManagedSandboxCeiling": 250,
+          "hostTerminal": true,
+          "image": {
+            "acceptForeign": true,
+            "acceptForeignBuilds": true,
+            "build": true,
+            "capture": true,
+            "fetch": true,
+            "formats": ["unified"],
+            "leaseFromReady": true,
+            "publish": true,
+            "serve": true
+          },
+          "maxBinaryChunkBytes": 1048576,
+          "maxLeaseMs": 86400000,
+          "maxOutputChunkBytes": 65536,
+          "nestedVirtReason": "node_policy",
+          "observationFence": true,
+          "operationWal": true,
+          "pendingReceipts": true,
+          "policyRevision": 3,
+          "protocolVersion": "1.0",
+          "quiesce": true,
+          "requireHostTerminalTotp": true,
+          "runtimeKind": "incus_kvm",
+          "streamWindowChunks": 4,
+          "templateStartup": true,
+          "terminal": true,
+          "terminalResume": {
+            "graceMs": 120000
+          },
+          "tunnel": {
+            "allowForOthers": true,
+            "clientSha256": "abababababababababababababababababababababababababababababababab",
+            "maxTunnels": 16
+          },
+          "tunnelPorts": true
+        },
+        "hostId": "host-fixture",
+        "incusVersion": "6.0.5",
+        "label": "Fixture host",
+        "version": "1.6.0"
+      },
+      "id": "hello-1",
+      "inventory": {
+        "hostId": "host-fixture",
+        "sandboxCount": 0,
+        "schedulable": true
+      },
+      "protocolVersion": "1.0",
+      "quiescing": true,
+      "storagePools": [
+        {
+          "capacityGiB": 160,
+          "capacitySource": "implicit",
+          "derivationActualBytes": 0,
+          "derivationCommittedBytes": 0,
+          "derivationFreeBytes": 193273528320,
+          "derivationHeadroomBytes": 10737418240,
+          "derivationTotalBytes": 214748364800,
+          "draining": false,
+          "freeBytes": 193273528320,
+          "health": "healthy",
+          "implicitCeilingGiB": 160,
+          "marker": "storage_1",
+          "name": "default",
+          "reason": null,
+          "totalBasedCapacityGiB": 160,
+          "totalBytes": 214748364800,
+          "usedBytes": 21474836480
+        }
+      ],
+      "supportedProtocolVersions": ["1.0"],
+      "type": "hello",
+      "update": {
+        "channel": 1,
+        "disabled": true,
+        "disabledReason": "state file permissions",
+        "guardVersion": 1,
+        "method": "self-replace",
+        "pendingAction": null,
+        "remote": "off",
+        "target": "x86_64-unknown-linux-musl",
+        "underService": true
+      },
+      "vmCapacity": {
+        "maxCpuCount": 4,
+        "memoryBudgetMiB": 4096,
+        "vcpuBudget": 8
+      }
+    }
+  ]
+}
