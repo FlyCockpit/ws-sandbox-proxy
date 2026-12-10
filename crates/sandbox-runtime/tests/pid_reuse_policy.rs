@@ -3,9 +3,9 @@
 //! while known unreaped, through `sandbox_runtime::HostChild` / `GroupHandle`
 //! (the reap and every signal share one slot lock), by a single `&mut` owner
 //! that has not observed the reap yet. Processes that are not our children
-//! are signalled through a pidfd pinned before the identity check, with one
-//! listed, pre-existing exception (the tunnel startup sweep, marked KNOWN
-//! RESIDUAL below and tracked as a separate follow-up). Nothing reaps by
+//! are signalled through a pidfd pinned before the identity check (also the
+//! tunnel startup sweep, now only a backstop: clients die with the daemon by
+//! construction, see `apps/cli/src/tunnel_client_exec.rs`). Nothing reaps by
 //! wildcard. A new raw site (or one more call at a listed site) fails here
 //! until it is reviewed against that rule and added below with its reason.
 //!
@@ -96,15 +96,9 @@ fn reviewed_import(item: &str) -> bool {
 const ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "apps/cli/src/sandbox_relay/tunnel.rs",
-        "killpg(",
+        "pidfd_send_signal(",
         1,
-        "KNOWN RESIDUAL (pre-existing): startup sweep of a crashed daemon's non-child leftover clients signals by number after a /proc identity read; pidfd redesign is a separate follow-up",
-    ),
-    (
-        "apps/cli/src/sandbox_relay/tunnel.rs",
-        "signal::kill",
-        1,
-        "KNOWN RESIDUAL (pre-existing): same startup sweep, leader kill",
+        "kill_leftover: startup backstop for an older daemon's leftover clients; pidfd pinned, then uid+argv re-read while the pidfd is not yet readable",
     ),
     (
         "crates/sandbox-runtime/src/owned_child.rs",

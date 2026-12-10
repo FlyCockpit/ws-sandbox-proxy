@@ -506,7 +506,7 @@ pub(crate) fn command(report: &Path, argv: &[String]) -> io::Result<Command> {
 /// so search the ancestors instead of assuming either layout's depth, but
 /// never above the target dir (the one Cargo marks with `CACHEDIR.TAG`).
 #[cfg(test)]
-fn test_wssp_binary() -> io::Result<std::path::PathBuf> {
+pub(crate) fn test_wssp_binary() -> io::Result<std::path::PathBuf> {
     if let Some(exe) = std::env::var_os("NEXTEST_BIN_EXE_wssp") {
         return Ok(exe.into());
     }

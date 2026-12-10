@@ -66,7 +66,7 @@ struct Fixture {
     /// Sandboxes with no lease row here at all.
     absent: Arc<Mutex<std::collections::HashSet<String>>>,
     runtime: Arc<FakeRuntime>,
-    manager: TunnelManager,
+    manager: Arc<TunnelManager>,
 }
 
 /// Threads that fork and exec `true` without pause until dropped (also when
@@ -197,7 +197,7 @@ fn fixture(tamper: bool) -> Fixture {
             }
         }
     });
-    let manager = TunnelManager::with_base(
+    let manager = Arc::new(TunnelManager::with_base(
         TunnelSettings {
             client,
             client_sha256: sha,
@@ -207,7 +207,7 @@ fn fixture(tamper: bool) -> Fixture {
         runtime.clone(),
         holder.clone(),
         base.clone(),
-    );
+    ));
     Fixture {
         _dir: dir,
         _run: run,
@@ -507,6 +507,14 @@ fn a_new_daemon_sweeps_an_earlier_daemons_clients_whatever_their_binary() {
         "client still running: {state}"
     );
     assert!(!base.join("sbx-1").exists() && !base.join("sbx-2").exists());
+}
+
+/// Alive and not yet a zombie (`/proc/<pid>/stat`).
+fn process_alive(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(") ")
+            .is_none_or(|(_, rest)| !rest.starts_with('Z'))
+    })
 }
 
 /// A client that obeys SIGTERM may leave a descendant that ignores it. The
@@ -1050,7 +1058,8 @@ fn full_session_to_update_only_stops_active_client_and_fences_supervision() {
                     .lock()
                     .unwrap()
                     .get("sbx-1")
-                    .is_none_or(|entry| entry.child.is_none())
+                    .is_none(),
+                "update-only entry must not take an apply, not even a refused start"
             );
             assert!(!inspected.base.join("sbx-1").exists());
         }
@@ -1187,4 +1196,211 @@ fn update_only_drops_stale_connected_and_connecting_events_before_next_full_sess
         && e.generation == 5
         && e.state == TunnelStateV11::Stopped));
     f.manager.stop_all();
+}
+
+/// A client's death signal follows the thread that forked it, so no other
+/// thread starts one.
+#[test]
+fn only_the_manager_thread_starts_a_client() {
+    let f = fixture(false);
+    f.runtime
+        .set_tunnel_target("sbx-1", "10.9.8.2".parse().unwrap(), vec![3000]);
+    let mut entry = Entry {
+        generation: 1,
+        server: "https://tunnel.example.com".into(),
+        token: zeroize::Zeroizing::new("tntun_secretsecretsecret08".into()),
+        ports: vec![3000],
+        target: "10.9.8.2".parse().unwrap(),
+        child: None,
+        restarts: 0,
+        restart_at: None,
+        reported: None,
+        terminal: false,
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let refused = f.manager.spawn("sbx-1", &mut entry).unwrap_err();
+            assert!(
+                refused.to_string().contains("manager's thread"),
+                "{refused}"
+            );
+        });
+    });
+    assert!(entry.child.is_none());
+    // The manager's own thread starts clients.
+    f.manager
+        .apply(apply("sbx-1", 1, "secretsecretsecret08", vec![3000]));
+    f.manager.poll();
+    client_pid(&f, "sbx-1");
+    f.manager.stop_all();
+}
+
+/// The daemon crashes (no graceful stop): its clients die with the thread
+/// that started them, and the next daemon's sweep finds nothing to kill.
+#[test]
+fn a_crashed_managers_clients_die_with_it() {
+    // The "daemon": a thread that builds the manager (its spawner) and
+    // starts the client, then ends without stop_all (a crash: the manager
+    // never signals or reaps the client). The fixture's files outlive it.
+    let (f, pid) = std::thread::spawn(|| {
+        let f = fixture(false);
+        f.runtime
+            .set_tunnel_target("sbx-1", "10.9.8.2".parse().unwrap(), vec![3000]);
+        f.manager
+            .apply(apply("sbx-1", 1, "secretsecretsecret09", vec![3000]));
+        f.manager.poll();
+        let pid = client_pid(&f, "sbx-1");
+        // Running and serving: the stand-in binds its socket last.
+        let socket = f.base.join("sbx-1").join("client").join("daemon.sock");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !socket.exists() {
+            assert!(Instant::now() < deadline, "the client never served");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::mem::forget(f.manager.clone());
+        (f, pid)
+    })
+    .join()
+    .unwrap();
+    let pinned = rustix::process::pidfd_open(
+        rustix::process::Pid::from_raw(pid).unwrap(),
+        rustix::process::PidfdFlags::empty(),
+    )
+    .unwrap();
+    assert!(
+        pidfd_exited_by(&pinned, Instant::now() + Duration::from_secs(10)).unwrap(),
+        "the client outlived the thread that started it"
+    );
+    // Its zombie is no client any more (its argv is gone): nothing to kill.
+    let found: Vec<i32> = std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter(|pid: &i32| {
+            runs_client_of(
+                &std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default(),
+                &f.key,
+            )
+        })
+        .collect();
+    assert!(found.is_empty(), "leftover clients: {found:?}");
+    sweep_leftovers_of(&f.key, Some(&f.base)).unwrap();
+}
+
+/// The production hand-off: `supervise` gives the spawner role to its own
+/// thread, which then starts the clients and is their parent.
+#[test]
+fn the_supervising_thread_starts_clients_and_is_their_parent() {
+    let f = fixture(false);
+    f.runtime
+        .set_tunnel_target("sbx-1", "10.9.8.2".parse().unwrap(), vec![3000]);
+    f.manager.supervise().unwrap();
+    f.manager
+        .apply(apply("sbx-1", 1, "secretsecretsecret10", vec![3000]));
+    // Not polled here: this (test) thread is no longer the spawner.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let pid = loop {
+        let child = f
+            .manager
+            .entries
+            .lock()
+            .unwrap()
+            .get("sbx-1")
+            .and_then(|entry| entry.child.as_ref().map(|child| child.id()));
+        if let Some(pid) = child {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "no client started");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let parent_thread = std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .flatten()
+        .find(|task| {
+            std::fs::read_to_string(task.path().join("children"))
+                .unwrap_or_default()
+                .split_whitespace()
+                .any(|child| child == pid.to_string())
+        })
+        .map(|task| std::fs::read_to_string(task.path().join("comm")).unwrap());
+    assert_eq!(
+        parent_thread.as_deref().map(str::trim),
+        Some("wssp-tunnels")
+    );
+    assert!(f.manager.drain_events().iter().all(|e| e.error.is_none()));
+    f.manager.stop_all();
+}
+
+/// A client that cannot run (here: not executable) is refused when its
+/// start is planned, at once, not through the launch entry and restarts.
+#[test]
+fn a_client_that_cannot_start_is_refused_at_once() {
+    let f = fixture(false);
+    f.runtime
+        .set_tunnel_target("sbx-1", "10.9.8.2".parse().unwrap(), vec![3000]);
+    std::fs::set_permissions(
+        &f.manager.settings.client,
+        std::fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+    f.manager
+        .apply(apply("sbx-1", 1, "secretsecretsecret11", vec![3000]));
+    f.manager.poll();
+    let events = f.manager.drain_events();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.error == Some(TunnelErrorV11::Refused)),
+        "{events:?}"
+    );
+    let entries = f.manager.entries.lock().unwrap();
+    assert!(entries["sbx-1"].terminal && entries["sbx-1"].child.is_none());
+}
+
+/// The backstop sweep's kill: pinned first, re-verified under the pin,
+/// signalled only through the pidfd.
+#[test]
+fn a_leftover_is_killed_only_through_its_verified_pin() {
+    use crate::managed_child::ManagedChild;
+    let spawn_sleeper =
+        || ManagedChild::spawn(std::process::Command::new("sleep").arg("60")).unwrap();
+    // Not the client once pinned: nothing is sent.
+    let mut other = spawn_sleeper();
+    let pid = i32::try_from(other.id()).unwrap();
+    assert!(kill_leftover(pid, &|_| false).unwrap().is_none());
+    assert!(
+        other.try_wait().unwrap().is_none(),
+        "a non-client was signalled"
+    );
+    // A verified client is killed through the pin.
+    let pinned = kill_leftover(pid, &|candidate| candidate == pid)
+        .unwrap()
+        .expect("a live client is pinned and killed");
+    assert!(pidfd_exited_by(&pinned, Instant::now() + Duration::from_secs(10)).unwrap());
+    assert!(other.wait().unwrap().code().is_none());
+    // Exited (a zombie, number not yet reusable): nothing to kill.
+    let mut done = ManagedChild::spawn(&mut std::process::Command::new("true")).unwrap();
+    let pid = i32::try_from(done.id()).unwrap();
+    let watch = rustix::process::pidfd_open(
+        rustix::process::Pid::from_raw(pid).unwrap(),
+        rustix::process::PidfdFlags::empty(),
+    )
+    .unwrap();
+    assert!(pidfd_exited_by(&watch, Instant::now() + Duration::from_secs(10)).unwrap());
+    assert!(kill_leftover(pid, &|_| true).unwrap().is_none());
+    done.wait().unwrap();
+    // Gone or impossible numbers: nothing to pin.
+    for pid in [i32::MAX, 0, -1] {
+        assert!(kill_leftover(pid, &|_| true).unwrap().is_none());
+    }
+    // A live process stays unexited until the deadline.
+    let mut alive = spawn_sleeper();
+    let watch = rustix::process::pidfd_open(
+        rustix::process::Pid::from_raw(i32::try_from(alive.id()).unwrap()).unwrap(),
+        rustix::process::PidfdFlags::empty(),
+    )
+    .unwrap();
+    assert!(!pidfd_exited_by(&watch, Instant::now() + Duration::from_millis(100)).unwrap());
+    alive.kill().unwrap();
+    alive.wait().unwrap();
 }

@@ -35,6 +35,9 @@ pub mod state;
 #[cfg(target_os = "linux")]
 pub mod storage_capacity;
 pub mod tls;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod tunnel_client_exec;
 pub mod user_state;
 #[cfg(target_os = "linux")]
 pub mod vm_capacity;

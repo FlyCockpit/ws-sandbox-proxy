@@ -12,11 +12,19 @@
 //!   configured SHA-256.
 //! - A client never outlives its sandbox's network: the runtime's teardown
 //!   hook stops and reaps it before the bridge (and its subnet) is released.
-//! - Clients do not survive the daemon: a graceful stop kills them, a
-//!   service restart kills the unit's cgroup, and a fresh daemon kills every
-//!   process whose argv names a state directory under this node's base
-//!   (found in `/proc`, not through files a race could remove) before the
-//!   runtime starts any cleanup.
+//! - Clients do not survive the daemon, by construction: each is started
+//!   through `wssp __wssp-tunnel-client` (`crate::tunnel_client_exec`), which
+//!   sets `PR_SET_PDEATHSIG = SIGKILL`, checks that its parent is still this
+//!   daemon, sets `no_new_privs` (no exec can change credentials and so
+//!   clear the signal) and then executes the client in place. The client
+//!   must run as one process (a forked child does not inherit the signal;
+//!   the `tunnel` client does not fork). The death signal belongs
+//!   to the daemon THREAD that forked, so clients are spawned only on the
+//!   manager's `wssp-tunnels` thread, which lives as long as the process.
+//!   A graceful stop also kills them, and a service restart kills the
+//!   unit's cgroup. A fresh daemon still kills, through a pinned pidfd,
+//!   every process whose argv names a state directory under this node's
+//!   base (clients started by a daemon from before this mechanism).
 //!   The control plane re-applies (with a rotated token) after the next
 //!   registration.
 
@@ -214,6 +222,10 @@ pub(crate) struct TunnelManager {
     shutdown: std::sync::atomic::AtomicBool,
     /// Compatibility sessions cannot supervise clients. Changed under entries.
     suspended: std::sync::atomic::AtomicBool,
+    /// The only thread that may start a client: a client's parent-death
+    /// signal fires when the thread that forked it ends, so this must be a
+    /// thread that lives as long as the daemon (`wssp-tunnels`).
+    spawner: Mutex<Option<std::thread::ThreadId>>,
 }
 
 enum Cmd {
@@ -272,18 +284,41 @@ impl TunnelManager {
             tracing::warn!(%error, "cannot prepare the tunnel state directory; preview tunnels are off");
             return None;
         }
+        if let Err(reason) = crate::tunnel_client_exec::ExecPlan::open(
+            &settings.client,
+            &crate::tunnel_client_exec::has_file_capabilities,
+        ) {
+            tracing::warn!(
+                client = %settings.client.display(),
+                "the tunnel client could outlive the daemon ({reason}); preview tunnels are off"
+            );
+            return None;
+        }
         let manager = Arc::new(Self::with_base(settings, runtime, holder, base));
-        let monitor = Arc::downgrade(&manager);
+        manager.supervise()?;
+        Some(manager)
+    }
+
+    /// Start the manager's thread, the only one that starts clients. The
+    /// manager stays installed for the life of the process, so this thread
+    /// (the clients' parent) ends only with the daemon.
+    fn supervise(self: &Arc<Self>) -> Option<()> {
+        *self.spawner.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let monitor = Arc::downgrade(self);
         std::thread::Builder::new()
             .name("wssp-tunnels".into())
             .spawn(move || {
+                if let Some(manager) = monitor.upgrade() {
+                    *manager.spawner.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(std::thread::current().id());
+                }
                 while let Some(manager) = monitor.upgrade() {
                     manager.poll();
                     manager.idle(POLL_INTERVAL);
                 }
             })
             .ok()?;
-        Some(manager)
+        Some(())
     }
 
     fn with_base(
@@ -305,7 +340,14 @@ impl TunnelManager {
             wake: std::sync::Condvar::new(),
             shutdown: std::sync::atomic::AtomicBool::new(false),
             suspended: std::sync::atomic::AtomicBool::new(false),
+            // `start` hands this to its own thread; tests drive the manager
+            // from the thread that built it.
+            spawner: Mutex::new(Some(std::thread::current().id())),
         }
+    }
+
+    fn on_spawner_thread(&self) -> bool {
+        *self.spawner.lock().unwrap_or_else(|e| e.into_inner()) == Some(std::thread::current().id())
     }
 
     pub(crate) fn capability(&self) -> TunnelCapabilityV11 {
@@ -449,6 +491,8 @@ impl TunnelManager {
         self.enqueue(Cmd::Clear(clear.clone(), false));
     }
 
+    /// Runs queued frames in order; only `poll` calls it (the manager's
+    /// thread in a daemon).
     fn run_commands(&self) {
         loop {
             let next = self
@@ -693,10 +737,19 @@ impl TunnelManager {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         // Clears carry generation fences and refusal reports; they must run
         // even though update-only entry abandons queued applies and snapshots.
-        self.commands
+        // Taken out and run below on this (relay) thread; an apply queued
+        // later stays for the manager's thread, the only one that may start
+        // a client.
+        let clears: Vec<(TunnelClearV11, bool)> = self
+            .commands
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|command| matches!(command, Cmd::Clear(..)));
+            .drain(..)
+            .filter_map(|command| match command {
+                Cmd::Clear(clear, refused) => Some((clear, refused)),
+                Cmd::Apply(_) | Cmd::ReportAll => None,
+            })
+            .collect();
         let mut children = Vec::new();
         // Drop the entries: a later FULL report_all must omit these clients so
         // the server can reapply its desired state. No local restart survives.
@@ -716,7 +769,9 @@ impl TunnelManager {
                     || event.error == Some(TunnelErrorV11::Refused)
             });
         drop(entries);
-        self.run_commands();
+        for (clear, refused) in clears {
+            self.clear_now(&clear, refused);
+        }
     }
 
     pub(crate) fn on_full_hello(&self) {
@@ -768,11 +823,28 @@ impl TunnelManager {
     }
 
     fn spawn(&self, sandbox_id: &str, entry: &mut Entry) -> anyhow::Result<()> {
+        // The client dies when the thread that forks it ends (see the
+        // module docs): only the manager's long-lived thread forks.
+        anyhow::ensure!(
+            self.on_spawner_thread(),
+            "a tunnel client may start only on the tunnel manager's thread"
+        );
         // Re-hashed before every start: a swapped binary never runs.
         anyhow::ensure!(
             verify_client(&self.settings.client, &self.settings.client_sha256),
             "the tunnel client no longer matches its pinned SHA-256"
         );
+        // The entry plans (and checks) its exec the same way right before
+        // it; planned here too so that what the plan rules out (a client
+        // that would not die with the daemon, or visibly cannot run) fails
+        // at once instead of by restarts.
+        crate::tunnel_client_exec::ExecPlan::open(
+            &self.settings.client,
+            &crate::tunnel_client_exec::has_file_capabilities,
+        )
+        .map_err(|reason| {
+            anyhow::anyhow!("the tunnel client could outlive the daemon: {reason}")
+        })?;
         // Re-checked before every start (restarts too): the recorded plan
         // must still declare every port, at the same target.
         anyhow::ensure!(
@@ -801,11 +873,20 @@ impl TunnelManager {
             .mode(0o600)
             .open(dir.join(LOG_FILE))?;
         let state_dir = dir.join(STATE_SUBDIR);
+        #[cfg(not(test))]
+        let wssp = PathBuf::from("/proc/self/exe");
+        #[cfg(test)]
+        let wssp = crate::host_process::test_wssp_binary()?;
         // The audited constructor clears the environment and inherits only
         // PATH, which is then pinned to a fixed value: the client sees
-        // exactly the variables set here.
+        // exactly the variables set here. `wssp __wssp-tunnel-client` ties
+        // the client to this thread's life and then becomes the client
+        // (same pid and process group, same argv from `--state-dir` on).
         let child = sandbox_runtime::HostChild::spawn(
-            host_child_command(&self.settings.client, HostChildEnvironment::PathOnly)
+            host_child_command(&wssp, HostChildEnvironment::PathOnly)
+                .arg(crate::tunnel_client_exec::ENTRY)
+                .arg(std::process::id().to_string())
+                .arg(&self.settings.client)
                 .arg("--state-dir")
                 .arg(&state_dir)
                 .arg("daemon")
@@ -819,7 +900,7 @@ impl TunnelManager {
                 .stdout(log.try_clone()?)
                 .stderr(log),
         )?;
-        // Owned at once; a crashed daemon's successor finds it by its argv.
+        // Owned at once; it dies with this thread (the daemon).
         entry.child = Some(child);
         Ok(())
     }
@@ -1072,8 +1153,11 @@ fn prepare_base(runtime_dir: &Path, base: &Path) -> std::io::Result<()> {
 /// Before the runtime starts any cleanup, every client an earlier daemon
 /// of this node left running is killed and the node's directory emptied —
 /// whether or not tunnels are configured now, whichever client binary ran
-/// and whatever `XDG_RUNTIME_DIR` is now. Clients are found by scanning
-/// `/proc` for this user's processes whose own arguments are
+/// and whatever `XDG_RUNTIME_DIR` is now. Clients started through
+/// `__wssp-tunnel-client` already died with their daemon; this is the
+/// backstop for clients of a daemon from before that (a crash, then an
+/// upgrade). Clients are found by scanning `/proc` for this user's
+/// processes whose own arguments are
 /// `--state-dir …/wssp/tunnels/<node key>/<sandbox>/client … daemon`, so a
 /// client whose directory a race already removed is still found. A client
 /// that survives SIGKILL fails the daemon's start (its network must not be
@@ -1088,6 +1172,15 @@ pub(crate) fn sweep_leftovers(state_dir: &Path) -> anyhow::Result<()> {
 
 fn sweep_leftovers_of(key: &str, base: Option<&Path>) -> anyhow::Result<()> {
     let uid = nix::unistd::geteuid().as_raw();
+    let is_client = |pid: i32| {
+        // The process's own effective uid: the real client makes itself
+        // non-dumpable, which leaves its `/proc/<pid>` owned by root.
+        effective_uid(pid) == Some(uid)
+            && runs_client_of(
+                &std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default(),
+                key,
+            )
+    };
     let mut killed = Vec::new();
     if let Ok(procs) = std::fs::read_dir("/proc") {
         for proc_entry in procs.flatten() {
@@ -1099,35 +1192,21 @@ fn sweep_leftovers_of(key: &str, base: Option<&Path>) -> anyhow::Result<()> {
             else {
                 continue;
             };
-            // The process's own effective uid: the real client makes itself
-            // non-dumpable, which leaves its `/proc/<pid>` owned by root.
-            if effective_uid(pid) != Some(uid) {
+            if !is_client(pid) {
                 continue;
             }
-            let cmdline = std::fs::read(proc_entry.path().join("cmdline")).unwrap_or_default();
-            if runs_client_of(&cmdline, key) {
-                // Known residual (pre-existing; not a child of this daemon,
-                // so no reap pins its pid): these numeric signals follow a
-                // `/proc` identity read, so a client that exits in between
-                // leaves a window for a recycled pid. A pidfd-based redesign
-                // is tracked as a separate follow-up.
-                // Its own process group (spawned as a group leader) too.
-                let target = nix::unistd::Pid::from_raw(pid);
-                let _ = nix::sys::signal::killpg(target, nix::sys::signal::Signal::SIGKILL);
-                let _ = nix::sys::signal::kill(target, nix::sys::signal::Signal::SIGKILL);
-                killed.push(pid);
+            if let Some(pinned) = kill_leftover(pid, &is_client)? {
+                killed.push((pid, pinned));
             }
         }
     }
-    // Not our children (no wait): bounded until the kernel drops them.
+    // Not our children (no wait): bounded until the kernel ends them.
     let deadline = Instant::now() + STOP_GRACE;
-    for pid in &killed {
-        while process_alive(*pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-    if let Some(pid) = killed.iter().find(|pid| process_alive(**pid)) {
-        anyhow::bail!("an earlier preview-tunnel client (pid {pid}) survived SIGKILL");
+    for (pid, pinned) in &killed {
+        anyhow::ensure!(
+            pidfd_exited_by(pinned, deadline)?,
+            "an earlier preview-tunnel client (pid {pid}) survived SIGKILL"
+        );
     }
     if let Some(base) = base
         && let Ok(read) = std::fs::read_dir(base)
@@ -1137,6 +1216,67 @@ fn sweep_leftovers_of(key: &str, base: Option<&Path>) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// SIGKILL one leftover client through a pidfd, never by number: the pid
+/// is pinned first, then the pinned process is shown to be the client (the
+/// `/proc` read happened while the pidfd was not yet readable, so it named
+/// the pinned process, not a reuse of its number). `None`: gone, or not a
+/// client once pinned; nothing was sent.
+fn kill_leftover(
+    pid: i32,
+    is_client: &dyn Fn(i32) -> bool,
+) -> anyhow::Result<Option<std::os::fd::OwnedFd>> {
+    let Some(number) = Some(pid)
+        .filter(|pid| *pid > 0)
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return Ok(None);
+    };
+    let pinned = match rustix::process::pidfd_open(number, rustix::process::PidfdFlags::empty()) {
+        Ok(pinned) => pinned,
+        Err(rustix::io::Errno::SRCH) => return Ok(None),
+        Err(error) => {
+            anyhow::bail!("cannot pin the earlier preview-tunnel client (pid {pid}): {error}")
+        }
+    };
+    if !is_client(pid) || pidfd_exited_by(&pinned, Instant::now())? {
+        return Ok(None);
+    }
+    match rustix::process::pidfd_send_signal(&pinned, rustix::process::Signal::KILL) {
+        // Exited meanwhile: waited for like a killed one.
+        Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(Some(pinned)),
+        Err(error) => {
+            anyhow::bail!("cannot kill the earlier preview-tunnel client (pid {pid}): {error}")
+        }
+    }
+}
+
+/// Whether the pinned process has exited (a zombie counts), waiting until
+/// `deadline` at most.
+fn pidfd_exited_by(pinned: &std::os::fd::OwnedFd, deadline: Instant) -> anyhow::Result<bool> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        // Short slices: the deadline is checked between them.
+        let timeout = rustix::event::Timespec {
+            tv_sec: 0,
+            tv_nsec: left.min(Duration::from_millis(20)).subsec_nanos().into(),
+        };
+        let mut fds = [rustix::event::PollFd::new(
+            pinned,
+            rustix::event::PollFlags::IN,
+        )];
+        match rustix::event::poll(&mut fds, Some(&timeout)) {
+            Ok(_) if fds[0].revents().contains(rustix::event::PollFlags::IN) => return Ok(true),
+            Ok(_) => {}
+            // Interrupted: no answer yet, ask again (also at the deadline).
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => anyhow::bail!("cannot watch an earlier preview-tunnel client: {error}"),
+        }
+        if left.is_zero() {
+            return Ok(false);
+        }
+    }
 }
 
 /// The effective uid of `pid` (`Uid:` line of `/proc/<pid>/status`).
@@ -1149,14 +1289,6 @@ fn effective_uid(pid: i32) -> Option<u32> {
         .nth(1)?
         .parse()
         .ok()
-}
-
-/// Alive and not yet a zombie.
-fn process_alive(pid: i32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-        stat.rsplit_once(") ")
-            .is_none_or(|(_, rest)| !rest.starts_with('Z'))
-    })
 }
 
 /// `cmdline` (NUL-separated argv) is a tunnel client of the node `key`:

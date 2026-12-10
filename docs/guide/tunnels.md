@@ -34,7 +34,18 @@ exactly as before: `GET /v1/capabilities` reports `ports.tunnel: false` and no
    environment only (never argv), its state directory on tmpfs
    (`$XDG_RUNTIME_DIR/wssp/tunnels/<node>/<sandbox>/`), and the target address
    taken from the recorded plan. The client dials the tunnel server outbound and
-   forwards visitor streams only to the exposed ports.
+   forwards visitor streams only to the exposed ports. The kernel kills the
+   client when the daemon ends, even on a crash (a parent-death signal). The
+   client runs with `no_new_privs` (set-user-ID bits are ignored) and must
+   be a native executable, or a `#!` script whose interpreter is one (it
+   then runs as `interpreter [arg] script`, showing the interpreter's
+   name), and stay one process (a wrapper script has to `exec` the client:
+   a forked child would not be tied to the daemon). The program actually
+   executed (the client, or a script's interpreter) must have no file
+   capabilities, since its exec could drop that tie (remove them with
+   `setcap -r`), and the daemon must not run with differing real and
+   effective user or group ids. The daemon logs why and
+   leaves tunnels off.
 4. **Link.** `POST /v1/sandboxes/{id}/tunnel/links` `{port, ttlSeconds?,
    singleUse?, sessionTtlSeconds?}` returns a one-time URL (default: valid
    60 s, single use, a 1 h browser session) and the link's stable `id`.

@@ -8,6 +8,10 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 - Sandbox readiness after a boot is up to about 2 s faster: the host daemon wakes on Incus's `instance-agent-started` lifecycle event instead of waiting for its next 2 s poll (every probe still runs behind the enforcement check), and a hung guest agent probe is cut after 5 s so enforcement is re-checked promptly.
 
+### Fixed
+
+- Preview-tunnel clients now die with the node daemon by construction, also when the daemon is killed (`PR_SET_PDEATHSIG`, set before the client starts; the client runs with `no_new_privs`; it must be a native executable or a `#!` script with a native interpreter, and the executed program must have no file capabilities, else tunnels stay off with a warning). A client the daemon can tell will not start (not executable, not a native program) is refused at once instead of after five restarts. The startup sweep for clients of an older crashed daemon signals only through a pinned pidfd, never by pid number.
+
 ## 1.5.0 - 2026-12-10
 
 ### Upgrade notes

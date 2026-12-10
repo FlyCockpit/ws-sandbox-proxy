@@ -1,7 +1,8 @@
 //! Binary entry point.
 //!
 //! Responsibilities, in order:
-//!   1. Dispatch the internal entries (`__wssp-host-child`, `__wssp-guard`).
+//!   1. Dispatch the internal entries (`__wssp-host-child`, `__wssp-tunnel-client`,
+//!      `__wssp-guard`).
 //!   2. Parse arguments (clap), shaping `wssp host` help by the local host role.
 //!   3. Initialize logging.
 //!   4. Dispatch to the chosen subcommand.
@@ -31,6 +32,10 @@ fn main() {
         let entry = std::env::args_os().nth(1);
         if entry.as_deref() == Some(std::ffi::OsStr::new(wssp::host_process::ENTRY)) {
             std::process::exit(wssp::host_process::run());
+        }
+        // A preview-tunnel client tied to the daemon: no clap, no logging.
+        if entry.as_deref() == Some(std::ffi::OsStr::new(wssp::tunnel_client_exec::ENTRY)) {
+            std::process::exit(wssp::tunnel_client_exec::run(std::env::args_os().skip(2)));
         }
         // The root guard service: no clap, no host role, no auth store.
         if entry.as_deref() == Some(std::ffi::OsStr::new(commands::guard::ENTRY)) {
