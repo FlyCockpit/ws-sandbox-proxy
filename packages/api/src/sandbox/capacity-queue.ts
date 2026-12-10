@@ -59,6 +59,7 @@ import {
 } from "./placement-materialize";
 import { lockPoolGraph, MAX_ACTIVE_POOL_MEMBERSHIPS } from "./pool-locks";
 import {
+  buildTargetCapabilities,
   type CapacityBlocker,
   eligibleHostIds,
   isEgressGuardRefusal,
@@ -426,6 +427,7 @@ async function headEligibleHosts(
       architecture: true,
       manifestDigest: true,
       sourceKind: true,
+      requiredCapabilities: true,
     },
   });
   if (!revision) return [];
@@ -499,6 +501,8 @@ async function headEligibleHosts(
       "compatible",
       "builder",
       "tunnel",
+      // imgcap: never reserve a host the head can never be created on.
+      "hostCapability",
       "templateKnown",
       "online",
       "guard",
@@ -612,6 +616,7 @@ type EndCode = Extract<
   | "placement_infeasible"
   | "lease_exceeds_policy"
   | "image_unavailable"
+  | "host_capability_missing"
 >;
 
 /** The deadline passed while the placer waited for a lock: roll back. */
@@ -774,6 +779,7 @@ async function followRebuild(
   const rebuild = await rebuildOnMissLocked(tx, principal, sandbox.originalSelector, revision, {
     retryFailed: false,
     now,
+    capabilities: buildTargetCapabilities,
   });
   if (rebuild.kind === "none") return { revisionId: wait.templateRevisionId };
   if (rebuild.kind === "rebuilding") {
@@ -785,7 +791,17 @@ async function followRebuild(
     return "waiting";
   }
   if (rebuild.kind === "refused")
-    return (await endWaitLocked(tx, wait, "FAILED", "image_unavailable", now)) ? "ended" : "gone";
+    return (await endWaitLocked(
+      tx,
+      wait,
+      "FAILED",
+      rebuild.reason === "host_capability_missing"
+        ? "host_capability_missing"
+        : "image_unavailable",
+      now,
+    ))
+      ? "ended"
+      : "gone";
   // Rebuilt: re-resolve the creator's selector (its own allowlists) and
   // follow it. A refusal here ends the wait through `endCodeFor`.
   const next = await resolveTemplateRevision(tx, principal, sandbox.originalSelector);
@@ -947,6 +963,8 @@ async function endCodeFor(wait: Wait, error: unknown): Promise<EndCode | null> {
   }
   if (!(error instanceof ORPCError)) return null;
   const code = (error.data as { code?: unknown } | undefined)?.code;
+  // imgcap I5: no host in the pool can create from this image any more.
+  if (code === "sandbox.host_capability_missing") return "host_capability_missing";
   if (isStaticRefusal(error)) {
     if (code === "lease_exceeds_policy") return "lease_exceeds_policy";
     if (error.code === "FORBIDDEN") return "access_denied";

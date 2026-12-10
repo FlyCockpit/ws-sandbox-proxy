@@ -40,6 +40,7 @@ const templateForDispatch = {
   id: "template-1",
   sandboxHostId: "host-1",
   incusFingerprint: TEMPLATE_FP,
+  requiredCapabilities: [],
   cpuCount: 1,
   memoryMiB: 1024,
   diskGiB: 32,

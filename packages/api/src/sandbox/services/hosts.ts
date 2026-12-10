@@ -60,6 +60,7 @@ import {
   tryFinalizeTombstonedHost,
 } from "../host-admission";
 import { hostCredentialLabels } from "../host-audit";
+import { admittedHostCapabilities } from "../host-capabilities";
 import { auditHostDrain, setHostDrainInTransaction } from "../host-drain";
 import { readHostExpiryObservation } from "../host-expiry-observation";
 import { readHostTerminalPolicy } from "../host-terminal-policy";
@@ -263,6 +264,8 @@ function hostView(
   return {
     nestedVirt,
     nestedVirtForOthers: nestedVirt && features.nestedVirtForOthers === true,
+    // Same currency as nesting: only this admitted connection's report.
+    hostCapabilities: nestedCurrent ? admittedHostCapabilities(features) : [],
     ...(nestedVirtReason === undefined ? {} : { nestedVirtReason }),
     updateOnly: relayUpdateOnly,
     update: {

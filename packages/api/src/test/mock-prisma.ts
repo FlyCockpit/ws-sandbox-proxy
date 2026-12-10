@@ -39,6 +39,9 @@ export async function createMockPrisma() {
     db.sandboxConnectSession.groupBy as unknown as { mockResolvedValue(value: unknown): unknown }
   ).mockResolvedValue([]);
   db.sandboxPool.findMany.mockResolvedValue([]);
+  // Template registration's fingerprint inheritance (imgcap): nothing published.
+  db.sandboxTemplateRevision.findMany.mockResolvedValue([]);
+  db.sandboxTemplateCapture.findFirst.mockResolvedValue(null);
   db.sandboxPoolMember.findMany.mockResolvedValue([]);
   db.session.findUnique.mockResolvedValue({ id: "test-session-id" } as never);
   db.$queryRaw.mockImplementation((query) => {

@@ -140,7 +140,7 @@ export function BuildFailureNextStep({
         >
           {t("templates:builds.nextStep.openImageSettings")}
         </Link>
-      ) : key === "hostCapacity" || key === "hostUnavailable" ? (
+      ) : key === "hostCapacity" || key === "hostUnavailable" || key === "hostCapabilityMissing" ? (
         <Link
           to="/$lang/settings/hosts"
           params={{ lang }}

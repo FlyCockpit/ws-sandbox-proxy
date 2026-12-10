@@ -89,6 +89,9 @@ beforeEach(() => {
     incusFingerprint: FP,
     architecture: "x86_64",
   } as never);
+  // No wssp-published image with this fingerprint (imgcap inheritance).
+  db.sandboxTemplateRevision.findMany.mockResolvedValue([]);
+  db.sandboxTemplateCapture.findFirst.mockResolvedValue(null);
   bindHostImageVerifier(async () => ({ incusFingerprint: FP, architecture: "x86_64" }));
 });
 it("requires a browser session", async () => {

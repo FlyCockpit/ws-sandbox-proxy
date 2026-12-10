@@ -1066,6 +1066,16 @@ sandbox into a new revision of its template (or another template you own).
     endpoint must not sit behind a short request-body timeout.
 - Snapshot restore and fork stay unsupported (`UNSUPPORTED_CAPABILITY`).
 
+### Host capability of captured revisions
+
+Every revision a capture or build publishes records
+`requiredCapabilities: ["image.bootIdentity"]` (shown on the revision in `/v1`
+and as **Needs an updated host** in the dashboard). The server sets it; no
+request can set or clear it. A registered image inherits the requirement when
+wssp ever published the same fingerprint. Placement creates sandboxes from such
+a revision only on hosts whose current connection admitted the capability; see
+`docs/guide/hosts.md` (Host updates and template images).
+
 ## Image store
 
 With `IMAGE_S3_BUCKET` set (R2, MinIO or S3), images live in

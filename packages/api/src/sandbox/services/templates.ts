@@ -34,6 +34,7 @@ import {
 import { executionEnvPairs } from "../execution-config";
 import { normalizeGuestIdentity } from "../guest-identity";
 import { lockAdmissionHost, lockWorkAdmissionHost } from "../host-admission";
+import { publishedImageCapabilities } from "../host-capabilities";
 import {
   HostImageMissing,
   HostImageRejected,
@@ -237,6 +238,32 @@ async function append(
     ...guest,
     guestVersion: input.guestVersion ?? null,
   };
+  // imgcap I1: a registered image is user-supplied, so it requires nothing
+  // unless wssp ever published these exact bytes (a capture or build of any
+  // account, retired or deleted revisions included): then it keeps their
+  // requirement, so re-registering a capture never sheds it. Never an input.
+  // Not an oracle: verify proved the caller's host holds this sha256 image,
+  // and the answer is only this revision's requirement.
+  const published = await tx.sandboxTemplateRevision.findMany({
+    where: {
+      incusFingerprint: verified.fingerprint,
+      NOT: { requiredCapabilities: { isEmpty: true } },
+    },
+    select: { requiredCapabilities: true },
+    take: 16,
+  });
+  const captured =
+    published.length === 0 &&
+    (await tx.sandboxTemplateCapture.findFirst({
+      where: { fingerprint: verified.fingerprint },
+      select: { operationId: true },
+    })) != null;
+  const requiredCapabilities = [
+    ...new Set([
+      ...published.flatMap((row) => row.requiredCapabilities),
+      ...(captured ? publishedImageCapabilities() : []),
+    ]),
+  ];
   const revision = await tx.sandboxTemplateRevision.create({
     data: {
       userId: owner.ownerId,
@@ -245,6 +272,7 @@ async function append(
       ...manifest,
       ...size,
       nestedVirt: input.nestedVirt ?? false,
+      requiredCapabilities,
       manifestDigest: createHash("sha256").update(JSON.stringify(manifest)).digest("hex"),
     },
     select: revisionPublicSelect,

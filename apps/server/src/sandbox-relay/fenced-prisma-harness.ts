@@ -159,6 +159,7 @@ export function createFenceStore(init: {
           diskGiB: 32,
           defaultDiskGiB: 32,
           minDiskGiB: 32,
+          requiredCapabilities: [],
           ...r,
         },
       ]),
@@ -830,7 +831,20 @@ export function installFenceTransaction(
                     pending.get("sandboxes")?.get(String(row.sandboxId)) ??
                     store.sandboxes.get(String(row.sandboxId)),
                 }
-              : (row ?? null),
+              : row && name === "sandboxes"
+                ? {
+                    ...row,
+                    // The revision relation the launch gates read (imgcap).
+                    SandboxTemplateRevision: {
+                      requiredCapabilities:
+                        (
+                          store.templates.get(String(row.templateRevisionId)) as
+                            | { requiredCapabilities?: string[] }
+                            | undefined
+                        )?.requiredCapabilities ?? [],
+                    },
+                  }
+                : (row ?? null),
           );
         },
         findFirstOrThrow: async ({ where }: { where: Record<string, unknown> }) => {
@@ -959,7 +973,9 @@ export function installFenceTransaction(
             ...(["sandboxes", "placements", "templates"].includes(name)
               ? { cpuCount: 1, memoryMiB: 1024, diskGiB: 32 }
               : {}),
-            ...(name === "templates" ? { defaultDiskGiB: 32, minDiskGiB: 32 } : {}),
+            ...(name === "templates"
+              ? { defaultDiskGiB: 32, minDiskGiB: 32, requiredCapabilities: [] }
+              : {}),
             ...(name === "operations"
               ? {
                   dispatchAttempt: 0,

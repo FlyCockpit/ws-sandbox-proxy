@@ -199,6 +199,7 @@ const templateRow = {
   capturedWithGuestRoot: false,
   builtWithWsspRecipe: false,
   nestedVirt: false,
+  requiredCapabilities: [],
   retiredReason: null,
   createdAt: T,
   updatedAt: T,

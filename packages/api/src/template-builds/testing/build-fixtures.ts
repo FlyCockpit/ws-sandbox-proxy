@@ -52,7 +52,12 @@ export async function buildOwnerFixture(db: PgTestDatabase) {
   await db.inspect.sandboxHost.update({
     where: { id: host.id },
     data: {
-      daemonFeatures: { egressPolicy: true, terminal: true, image: BUILDER_IMAGE_FEATURES },
+      daemonFeatures: {
+        egressPolicy: true,
+        terminal: true,
+        bootIdentity: 1,
+        image: BUILDER_IMAGE_FEATURES,
+      },
       imageCacheEpoch: host.connectionEpoch,
     },
   });

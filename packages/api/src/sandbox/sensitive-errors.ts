@@ -4,6 +4,8 @@ import {
   capacityReasonSchema,
   capacityWaitMaxSchema,
   egressRefusalReasonSchema,
+  hostCapabilityFixSchema,
+  hostCapabilitySchema,
   isRetryableRefusalCode,
   isSdkErrorCode,
   keyLimitReachedDataSchema,
@@ -81,7 +83,12 @@ export function rethrowSensitiveSandboxError(error: unknown): never {
       typeof data === "object" &&
       "capability" in data
         ? safeCapability(data.capability)
-        : undefined;
+        : domain === "sandbox.host_capability_missing" &&
+            data &&
+            typeof data === "object" &&
+            "capability" in data
+          ? hostCapabilitySchema.safeParse(data.capability).data
+          : undefined;
     const capabilityReasonSchema =
       domain === "sandbox.unsupported_capability"
         ? nestedVirtRefusalReasonSchema
@@ -179,6 +186,13 @@ export function rethrowSensitiveSandboxError(error: unknown): never {
             data: {
               code: domain,
               ...(capability ? { capability } : {}),
+              ...(domain === "sandbox.host_capability_missing" &&
+              data &&
+              typeof data === "object" &&
+              "fix" in data &&
+              hostCapabilityFixSchema.safeParse(data.fix).success
+                ? { fix: "upgrade_host" }
+                : {}),
               ...(reason?.success ? { reason: reason.data } : {}),
               ...(capabilityReason?.success ? { reason: capabilityReason.data } : {}),
               ...(resource ? { resource } : {}),
@@ -408,6 +422,8 @@ const OPERATION_ERRORS = {
   transport: "Host transport failed.",
   unknown_outcome: "Operation outcome is unknown.",
   unsupported_capability: "Capability is unsupported.",
+  host_capability_missing:
+    "The host's daemon cannot create a sandbox from this template's image (image.bootIdentity); update the host daemon (wssp host update) or use an updated host, then retry.",
   expiry_failed: "Host could not enforce sandbox expiry.",
   image_unavailable: "No eligible host could provide the template image.",
   image_cache_full: "The host image cache has no room for this image.",

@@ -86,6 +86,7 @@ it.each([true, false])(
           enabled: true,
           compatible: true,
           nestedVirt: true,
+          hostCapability: true,
           startup: true,
           online: true,
           guard,

@@ -65,6 +65,7 @@ type FakeHost = {
   nestedVirt?: boolean;
   nestedVirtForOthers?: boolean;
   nestedVirtReason?: "node_policy" | "runtime_unsupported" | "kernel_disabled";
+  hostCapabilities?: "image.bootIdentity"[];
   egressGuard: { ok: boolean; reason: string | null; leaseActive: boolean };
   daemonRuntime: "FAKE" | "INCUS_KVM" | "UNSUPPORTED" | null;
   daemonVersion: string | null;
@@ -598,6 +599,20 @@ describe("network guard and open-egress consent (default-open egress)", () => {
     expect(card("blocked").querySelector("[data-host-nested-virt]")?.textContent).toBe(
       enHosts.nestedVirt.reason.kernel_disabled,
     );
+  });
+
+  it("shows whether a connected host can create sandboxes from new template images", async () => {
+    server.hosts = [
+      fakeHost({ id: "updated", hostCapabilities: ["image.bootIdentity"] }),
+      fakeHost({ id: "old", hostCapabilities: [] }),
+    ];
+    mount();
+    await screen.findByRole("list", { name: enHosts.listRegion });
+    const row = (id: string) => card(id).querySelector<HTMLElement>("[data-host-boot-identity]");
+    expect(row("updated")?.dataset.hostBootIdentity).toBe("on");
+    expect(row("updated")?.textContent).toBe(enHosts.bootIdentity.on);
+    expect(row("old")?.dataset.hostBootIdentity).toBe("off");
+    expect(row("old")?.textContent).toBe(enHosts.bootIdentity.off);
   });
 
   it("guest root consent for other users' sandboxes defaults to allowed and names the command", async () => {

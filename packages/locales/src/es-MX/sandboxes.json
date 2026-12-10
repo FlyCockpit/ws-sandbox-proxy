@@ -760,6 +760,7 @@
     "egress": "Las entradas de red saliente fueron rechazadas. Verifica los dominios y rangos CIDR e inténtalo de nuevo.",
     "hostNoEgress": "Este host no puede crear sandboxes porque no aplica las reglas de red saliente. Su tarjeta en la página Hosts indica qué revisar.",
     "nestedVirtUnavailable": "Ningún host elegible permite la virtualización anidada. Revisa la configuración del host o elige uno que la permita.",
+    "hostCapabilityMissing": "Ningún host elegible puede crear sandboxes a partir de la imagen de esta plantilla todavía: su daemon necesita una actualización. Actualiza el host (wssp host update) o elige un host actualizado.",
     "openEgressNotPermitted": "El propietario del host no permite internet abierta para los sandboxes de otros usuarios. Crea un sandbox nuevo, o desactiva el acceso a internet e indica los destinos que necesita.",
     "invalid": "La solicitud no es válida. Revisa los valores e inténtalo de nuevo.",
     "forbidden": "Esta acción no está permitida. Revisa tu sesión y la autenticación de dos factores.",

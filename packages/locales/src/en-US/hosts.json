@@ -112,6 +112,12 @@
     "incusUntested": "Incus {{version}} has not been tested with this wssp release (tested: {{tested}}). Sandboxes may still work. Hold the Incus package on your hosts and upgrade one host first.",
     "incusUntestedLink": "Tested Incus versions"
   },
+  "bootIdentity": {
+    "label": "Template images",
+    "offline": "Host unavailable",
+    "on": "Creates sandboxes from every template, including new captures and builds",
+    "off": "Update this host (wssp host update): templates captured or built by newer wssp versions can't start here"
+  },
   "nestedVirt": {
     "label": "Nested virtualization",
     "offline": "Host unavailable",
@@ -590,6 +596,7 @@
     "excluded": {
       "template_startup": "Can't run this template's start command.",
       "nested_virt": "Nested virtualization is unavailable for this sandbox.",
+      "host_capability": "Its daemon is too old for this template's image. Update the host.",
       "template_unavailable": "Doesn't have this template.",
       "lease_policy": "Its lifetime limit is too short.",
       "vm_size": "Too small for this size.",

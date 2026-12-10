@@ -514,6 +514,12 @@ model SandboxTemplate {
 model SandboxTemplateRevision {
   /// Immutable workload default; image metadata cannot grant nested virtualization.
   nestedVirt            Boolean                       @default(false)
+  /// Host capabilities every daemon that creates a sandbox from this image
+  /// must have admitted (`host-capabilities.ts`). Server-derived, never from a
+  /// request, immutable: every capture/build revision requires
+  /// `image.bootIdentity`; a registered image inherits it by fingerprint.
+  /// Empty for revisions that predate the fence.
+  requiredCapabilities  String[]                      @default([])
   /// The disk a create gets when it omits `diskGiB`. Every writer sets both
   /// disk columns; the defaults only keep hand-written fixtures valid.
   defaultDiskGiB        Int                           @default(32)
@@ -586,8 +592,11 @@ model SandboxTemplateRevision {
   // @check sandbox_revision_template_build: ("sourceKind"::text = 'BUILD') = ("buildId" IS NOT NULL) AND ("buildId" IS NULL OR "recipeDigest" ~ '^[0-9a-f]{64}$') AND ("defaultCwd" IS NULL OR ("defaultCwd" LIKE '/%' AND octet_length("defaultCwd") <= 4096)) AND ("startCmd" IS NULL OR octet_length("startCmd") <= 4096) AND ("readyCmd" IS NULL OR octet_length("readyCmd") <= 4096) AND ("readyTimeoutMs" IS NULL OR "readyTimeoutMs" BETWEEN 1000 AND 600000)
   // @check sandbox_revision_retired_reason: "retiredReason" IS NULL OR "retiredReason" IN ('manual', 'retention', 'auto_prune', 'verify_failed', 'superseded')
   // @check sandbox_revision_upstream: "sourceKind"::text <> 'UPSTREAM' OR ("parentRevisionId" IS NULL AND "buildId" IS NULL AND "pendingVerifyBuildId" IS NULL AND "captureTag" IS NULL)
+  // @check sandbox_revision_capabilities: "requiredCapabilities" IS NOT NULL AND "requiredCapabilities" <@ ARRAY['image.bootIdentity']::text[]
   // @check sandbox_revision_wssp_recipe: NOT "builtWithWsspRecipe" OR ("sourceKind"::text = 'BUILD' AND "builtWithRoot" AND NOT "capturedWithGuestRoot" AND NOT "builtOnForeignHost")
   @@index([templateId, captureTag, revision])
+  /// Registration inherits `requiredCapabilities` by fingerprint (imgcap I1).
+  @@index([incusFingerprint])
   @@index([parentRevisionId, userId])
   @@map("sandbox_template_revision")
 }
@@ -2049,6 +2058,7 @@ model SandboxTemplateCapture {
   @@index([hostId, state])
   @@index([sandboxId, state])
   @@index([state, updatedAt])
+  @@index([fingerprint])
   @@map("sandbox_template_capture")
 }
 

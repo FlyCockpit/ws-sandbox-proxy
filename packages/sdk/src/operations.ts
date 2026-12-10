@@ -104,6 +104,7 @@ const FAILED_KIND_BY_OPERATION_CODE = {
   transport: "unavailable",
   unknown_outcome: "unknown",
   unsupported_capability: "unsupported",
+  host_capability_missing: "unsupported",
   image_unavailable: "unavailable",
   image_cache_full: "capacity",
   image_corrupt: "unavailable",

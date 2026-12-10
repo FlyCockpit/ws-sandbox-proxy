@@ -93,6 +93,8 @@ export async function commitHostHello(input: {
           ...(message.daemon.capabilities.nestedVirtReason
             ? { helloNestedVirtReason: message.daemon.capabilities.nestedVirtReason }
             : {}),
+          // `image.bootIdentity`, admitted as `bootIdentity` for this epoch.
+          ...(message.daemon.capabilities.bootIdentity === 1 ? { helloBootIdentity: 1 } : {}),
           // CLI logins: folded into `credentials` at admission (placement §8).
           ...(message.daemon.capabilities.credentials
             ? { helloCredentials: message.daemon.capabilities.credentials }

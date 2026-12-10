@@ -124,6 +124,7 @@ export {
   type CredentialValueInvalidDetail,
   FileSystemError,
   type FileSystemErrorKind,
+  type HostCapabilityDetail,
   isCapacityWaitTimeout,
   isWsspError,
   type KeySandboxLimitDetail,

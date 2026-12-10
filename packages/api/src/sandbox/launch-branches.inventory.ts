@@ -64,6 +64,8 @@ export const LAUNCH_BRANCH_INVENTORY: Readonly<
     'kind: "RECONNECT_SANDBOX",': "launch-mode-routed",
   },
   "apps/server/src/sandbox-relay/dispatch-gates.ts": {
+    // imgcap I3/I3a: image host capabilities gate creates only.
+    'if (input.kind === "sandbox.create") {': "create-only",
     'if (input.restore && input.kind !== "sandbox.reconnect") return false;': "launch-mode-routed",
     'const newRoot = input.kind === "sandbox.create" || input.restore;': "launch-mode-routed",
     'if (!(newRoot || (input.kind === "sandbox.reconnect" && input.sandboxState === "STOPPED")))':
@@ -145,6 +147,9 @@ export const LAUNCH_BRANCH_INVENTORY: Readonly<
       "kind-agnostic",
   },
   "apps/server/src/sandbox-relay/outbox-processor.ts": {
+    // imgcap I3/I3a: image host capabilities gate creates only.
+    'kind === "sandbox.create"': "create-only",
+    'operation.kind === "CREATE_SANDBOX" &&': "create-only",
     // Preview tunnels: a tunnel sandbox's ports and revision ride on any launch.
     '(kind === "sandbox.create" || kind === "sandbox.reconnect") && sandbox.tunnelEnabled':
       "kind-agnostic",
@@ -189,6 +194,8 @@ export const LAUNCH_BRANCH_INVENTORY: Readonly<
     '(message.kind !== "sandbox.create" && message.kind !== "sandbox.reconnect"))': "kind-agnostic",
   },
   "apps/server/src/sandbox-relay/session-manager.ts": {
+    // imgcap I3/I3a: image host capabilities gate creates only.
+    'input.kind === "sandbox.create" &&': "create-only",
     'if (input.kind === "sandbox.create" || input.kind === "sandbox.reconnect") {': "kind-agnostic",
     'const launch = message.kind === "sandbox.create" || message.kind === "sandbox.reconnect";':
       "kind-agnostic",

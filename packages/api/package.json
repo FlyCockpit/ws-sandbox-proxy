@@ -223,6 +223,9 @@
     "./sandbox/host-admission": {
       "default": "./src/sandbox/host-admission.ts"
     },
+    "./sandbox/host-capabilities": {
+      "default": "./src/sandbox/host-capabilities.ts"
+    },
     "./sandbox/nested-virt": {
       "default": "./src/sandbox/nested-virt.ts"
     },

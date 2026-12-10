@@ -32,6 +32,7 @@ vi.mock("@wssp/db", async () => ({
 }));
 
 import { randomUUID } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { isUniqueConstraintViolation } from "../../lib/prisma-errors";
@@ -65,6 +66,7 @@ afterAll(() => db.close());
 const FEATURES = {
   egressPolicy: true,
   terminal: true,
+  bootIdentity: 1,
   image: {
     fetch: true,
     serve: true,
@@ -157,6 +159,108 @@ it.each([false, true])(
     ).toEqual({ nestedVirt });
   },
 );
+
+it("a published capture requires image.bootIdentity whatever its parent required (imgcap I1)", async () => {
+  const f = await fixture();
+  // The parent predates the fence (requires nothing); its capture never does.
+  expect(
+    (
+      await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({
+        where: { id: f.revision.id },
+        select: { requiredCapabilities: true },
+      })
+    ).requiredCapabilities,
+  ).toEqual([]);
+  const operationId = await capture(f);
+  await hostResult(f, operationId, 92);
+  const result = await finalizeCapture(operationId);
+  if (result.kind !== "finalized") throw new Error("Capture did not finalize");
+  expect(
+    await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({
+      where: { id: result.revisionId },
+      select: { requiredCapabilities: true },
+    }),
+  ).toEqual({ requiredCapabilities: ["image.bootIdentity"] });
+});
+
+/** The migration's own backfill statement (between its markers); found by
+ * name, so a re-timestamp (`db:migrate:rebase`) keeps the test. */
+function backfillSql(): string {
+  const dir = new URL("../../../../db/prisma/migrations/", import.meta.url);
+  const folder = readdirSync(dir).find((name) => name.endsWith("_host_capability_fence"));
+  if (!folder) throw new Error("host_capability_fence migration missing");
+  const sql = readFileSync(new URL(`${folder}/migration.sql`, dir), "utf8");
+  const start = sql.indexOf("-- wssp:backfill-boot-identity:start");
+  const end = sql.indexOf("-- wssp:backfill-boot-identity:end");
+  if (start < 0 || end < start) throw new Error("backfill markers missing");
+  return sql.slice(start, end);
+}
+
+describe("boot-identity backfill from recorded host updates (imgcap, migration)", () => {
+  it.each([
+    { label: "1.5.0 confirmed before the capture", updates: [["1.5.0", -60]], requires: true },
+    { label: "a 1.5.0 release candidate", updates: [["1.5.0-rc.1", -60]], requires: true },
+    { label: "a later release", updates: [["1.6.2+build.7", -60]], requires: true },
+    { label: "1.4.1 only", updates: [["1.4.1", -60]], requires: false },
+    { label: "1.5.0 confirmed after the capture", updates: [["1.5.0", 60]], requires: false },
+    {
+      label: "rolled forward then back before the capture",
+      updates: [
+        ["1.5.0", -120],
+        ["1.4.1", -60],
+      ],
+      requires: false,
+    },
+    { label: "an unparseable version", updates: [["v1.5", -60]], requires: false },
+    { label: "no recorded update", updates: [], requires: false },
+  ] as const)("$label → requires=$requires", async ({ updates, requires }) => {
+    const f = await fixture();
+    const operationId = await capture(f);
+    await hostResult(f, operationId, 93);
+    const result = await finalizeCapture(operationId);
+    if (result.kind !== "finalized") throw new Error("Capture did not finalize");
+    // As if published before the fence: no requirement recorded yet.
+    await db.inspect.sandboxTemplateRevision.update({
+      where: { id: result.revisionId },
+      data: { requiredCapabilities: [] },
+    });
+    const { capturedAt } = await db.inspect.sandboxTemplateCapture.findUniqueOrThrow({
+      where: { operationId },
+      select: { capturedAt: true },
+    });
+    for (const [toVersion, offsetSeconds] of updates)
+      await db.inspect.sandboxHostUpdate.create({
+        data: {
+          id: randomUUID(),
+          hostId: f.host.id,
+          userId: f.ownerId,
+          toVersion,
+          artifactSha256: "a".repeat(64),
+          rollbackAfterSecs: 300,
+          phase: "CONFIRMED",
+          endedAt: new Date(capturedAt!.getTime() + offsetSeconds * 1000),
+        },
+      });
+    await db.inspect.$executeRawUnsafe(backfillSql());
+    expect(
+      (
+        await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({
+          where: { id: result.revisionId },
+          select: { requiredCapabilities: true },
+        })
+      ).requiredCapabilities,
+    ).toEqual(requires ? ["image.bootIdentity"] : []);
+    // Revisions of other kinds never change.
+    expect(
+      (
+        await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({
+          where: { id: f.revision.id },
+          select: { requiredCapabilities: true },
+        })
+      ).requiredCapabilities,
+    ).toEqual([]);
+  });
+});
 
 async function capture(f: Awaited<ReturnType<typeof fixture>>, tag = "nightly") {
   const { operationId } = await captureSandbox(f.owner, {

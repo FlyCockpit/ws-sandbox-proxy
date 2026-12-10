@@ -61,7 +61,8 @@ it.each([new ORPCError("FORBIDDEN"), new Error("database fault"), unsupportedCap
 
 it("orders the build and startup stages right after compatible, in the static set too", async () => {
   const { PLACEMENT_STAGES, STATIC_STAGES } = await import("./pool-placement");
-  // The tunnel stage and CLI logins' static owner stage follow them, before templateKnown.
+  // The tunnel stage and CLI logins' static owner stage follow them, then the
+  // image's host capabilities (imgcap), before templateKnown.
   const head = [
     "enabled",
     "compatible",
@@ -70,10 +71,11 @@ it("orders the build and startup stages right after compatible, in the static se
     "startup",
     "tunnel",
     "credentialOwner",
+    "hostCapability",
     "templateKnown",
   ];
-  expect(PLACEMENT_STAGES.slice(0, 8)).toEqual(head);
-  expect(STATIC_STAGES.slice(0, 8)).toEqual(head);
+  expect(PLACEMENT_STAGES.slice(0, 9)).toEqual(head);
+  expect(STATIC_STAGES.slice(0, 9)).toEqual(head);
 });
 
 it("the tunnel stage is inert unless the create declares tunnel ports", async () => {
@@ -88,6 +90,7 @@ it("the tunnel stage is inert unless the create declares tunnel ports", async ()
       incusFingerprint: "f",
       architecture: "x86_64",
       manifestDigest: "d",
+      requiredCapabilities: [],
     } as never,
     size: { cpuCount: 1, memoryMiB: 1024, diskGiB: 32 },
     now: new Date(),
@@ -107,7 +110,13 @@ it("the startup stage is inert unless the revision has a start command", async (
   const query = {
     viewer: viewerOf(sessionPrincipal("owner-1")),
     poolId: "pool-1",
-    revision: { id: "r", incusFingerprint: "f", architecture: "x86_64", manifestDigest: "d" },
+    revision: {
+      id: "r",
+      incusFingerprint: "f",
+      architecture: "x86_64",
+      manifestDigest: "d",
+      requiredCapabilities: [],
+    },
     size: { cpuCount: 1, memoryMiB: 512, diskGiB: 1 },
     now: new Date(0),
   };
@@ -124,7 +133,13 @@ it("the builder stage is inert unless the query is a build", async () => {
   const query = {
     viewer: viewerOf(sessionPrincipal("owner-1")),
     poolId: "pool-1",
-    revision: { id: "r", incusFingerprint: "f", architecture: "x86_64", manifestDigest: "d" },
+    revision: {
+      id: "r",
+      incusFingerprint: "f",
+      architecture: "x86_64",
+      manifestDigest: "d",
+      requiredCapabilities: [],
+    },
     size: { cpuCount: 1, memoryMiB: 512, diskGiB: 1 },
     now: new Date(0),
   };
@@ -154,7 +169,13 @@ it("explains the first failed stage with one bounded query and the placement fra
   const query = {
     viewer: viewerOf(sessionPrincipal("owner-1")),
     poolId: "pool-1",
-    revision: { id: "r", incusFingerprint: "f", architecture: "x86_64", manifestDigest: "d" },
+    revision: {
+      id: "r",
+      incusFingerprint: "f",
+      architecture: "x86_64",
+      manifestDigest: "d",
+      requiredCapabilities: [],
+    },
     size: { cpuCount: 1, memoryMiB: 512, diskGiB: 1 },
     now: new Date(0),
     build: {

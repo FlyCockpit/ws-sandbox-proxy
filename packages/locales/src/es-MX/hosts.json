@@ -61,6 +61,12 @@
     "labelRequired": "Escribe un nombre.",
     "saved": "Host actualizado."
   },
+  "bootIdentity": {
+    "label": "Imágenes de plantilla",
+    "offline": "Host no disponible",
+    "on": "Crea sandboxes a partir de todas las plantillas, incluidas las capturas y compilaciones nuevas",
+    "off": "Actualiza este host (wssp host update): las plantillas capturadas o compiladas con versiones más nuevas de wssp no pueden iniciarse aquí"
+  },
   "nestedVirt": {
     "label": "Virtualización anidada",
     "offline": "Host no disponible",
@@ -272,6 +278,7 @@
     "excluded": {
       "template_startup": "No puede ejecutar el comando de inicio de esta plantilla.",
       "nested_virt": "La virtualización anidada no está disponible para este sandbox.",
+      "host_capability": "Su daemon es demasiado antiguo para la imagen de esta plantilla. Actualiza el host.",
       "template_unavailable": "No tiene esta plantilla.",
       "lease_policy": "Su límite de duración es demasiado corto.",
       "vm_size": "Es demasiado pequeño para este tamaño.",

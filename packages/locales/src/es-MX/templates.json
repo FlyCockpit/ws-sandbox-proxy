@@ -203,6 +203,7 @@
       "contextUpload": "La compilación fue aceptada, pero la carga del contexto falló. Inicia una nueva compilación para intentar de nuevo.",
       "notCancellable": "La compilación ya terminó.",
       "egressModeUnavailable": "El egress abierto aún no está disponible en este servidor. Elige la lista de permitidos.",
+      "hostCapabilityMissing": "Ningún host de aquí puede ejecutar todavía las imágenes que necesita esta compilación: su daemon necesita una actualización. Actualiza el host (wssp host update) o compila en un host o grupo actualizado.",
       "notFound": "La plantilla, host o grupo no fue encontrado.",
       "forbidden": "No tienes acceso a eso.",
       "rateLimited": "Demasiadas solicitudes. Espera un momento e inténtalo de nuevo.",
@@ -217,6 +218,8 @@
       "root": "Compilada con pasos root",
       "guestRoot": "Capturada con root de invitado",
       "guestRootHint": "Los sandboxes de esta revisión pueden alcanzar root, incluso con root (sudo) desactivado.",
+      "bootIdentity": "Requiere un host actualizado",
+      "bootIdentityHint": "Los sandboxes de esta revisión solo se inician en hosts cuyo daemon da a cada sandbox su propio nombre de host y claves SSH de host. Los hosts que necesitan una actualización se omiten; actualízalos con wssp host update.",
       "wsspRecipe": "Compilada por la receta base de WS Sandbox Proxy",
       "wsspRecipeHint": "Sus pasos root son la receta base verificada de WS Sandbox Proxy, así que no permiten que los sandboxes de ella se ejecuten como root.",
       "upstream": "Imagen upstream",
@@ -363,6 +366,7 @@
       "hostCapacity": "El host de compilación no tenía suficiente memoria, vCPU o disco libres. Espera a que se detengan los sandboxes ahí, compila en otro host o pool, o pide menos en Recursos de compilación. Luego compila de nuevo.",
       "placementTimeout": "Ningún host de compilación tomó la compilación antes de su límite de tiempo. Comprueba que el host esté conectado o compila en otro host o pool. Luego compila de nuevo.",
       "hostUnavailable": "El host de compilación no estaba disponible (sin conexión, vaciándose o desactivado para este pool). Revísalo en la página de Hosts o compila en otro host o pool. Luego compila de nuevo.",
+      "hostCapabilityMissing": "Los hosts del destino todavía no pueden crear sandboxes a partir de las imágenes de esta compilación: su daemon es más antiguo que este servidor. Actualiza el host (wssp host update) o compila en un host o grupo actualizado. Después vuelve a compilar.",
       "openImageSettings": "Abrir Configuración › Imágenes y compilaciones"
     }
   },
@@ -418,7 +422,8 @@
         "too_recent": "Se actualizó hace poco.",
         "quota": "Tus límites de compilación están agotados. Inténtalo más tarde.",
         "other": "No se inició nada.",
-        "no_target": "No hay host o grupo compartido disponible de la última preparación. Usa Inténtalo de nuevo con un destino."
+        "no_target": "No hay host o grupo compartido disponible de la última preparación. Usa Inténtalo de nuevo con un destino.",
+        "host_capability_missing": "Ningún host del destino de la última preparación puede ejecutar todavía las plantillas que publica este servidor. Actualiza el host (wssp host update) o usa Inténtalo de nuevo con un host actualizado."
       }
     }
   },
@@ -809,6 +814,7 @@
       "not_builder": "las compilaciones de plantillas están desactivadas",
       "foreign_builds_off": "no se permiten compilaciones ni imágenes de otras cuentas",
       "failed_attempt": "ya falló en esta compilación",
+      "host_capability_missing": "el daemon del host es demasiado antiguo para esta imagen",
       "startup_unsupported": "no admite el inicio de plantillas",
       "image_unknown": "la imagen base no está disponible",
       "offline": "el host está desconectado o vaciándose",

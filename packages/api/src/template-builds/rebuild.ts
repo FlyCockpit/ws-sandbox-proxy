@@ -5,8 +5,10 @@ import { lockOwnerForAdmission } from "@wssp/db/account-deletion";
 import { parseTemplateSelector } from "@wssp/sandbox-contracts";
 import { canonicalJson, sha256Hex } from "@wssp/template-recipe";
 import { isPrismaUniqueViolation } from "../lib/prisma-errors";
-import type { Principal } from "../sandbox/contracts";
+import { type Principal, sessionPrincipal } from "../sandbox/contracts";
 import { lockOwnerPlacement } from "../sandbox/direct-placement";
+import { hostCapabilityMissing } from "../sandbox/errors";
+import { publishedImageCapabilities } from "../sandbox/host-capabilities";
 import { buildIdOf } from "../sandbox/principal-kinds";
 import { resolveTemplateRevision } from "../sandbox/template-resolution";
 import { communityFirstCreateBuildLocked, communityRefreshOnMissLocked } from "./community/service";
@@ -50,7 +52,14 @@ export type RebuildOnMiss =
   /** The revision cannot be rebuilt now (no row was written). */
   | {
       kind: "refused";
-      reason: "rebuild_quota" | "rebuild_required" | "rebuild_failed" | "pinned";
+      reason:
+        | "rebuild_quota"
+        | "rebuild_required"
+        | "rebuild_failed"
+        | "pinned"
+        // imgcap: no host of the build's target could create from the
+        // rebuilt (published) image, or from its base.
+        | "host_capability_missing";
     };
 
 type MissingRevision = {
@@ -122,12 +131,32 @@ const sourceSelect = {
  * `retryFailed`: whether a newest FAILED/CANCELLED rebuild may be retried
  * (a fresh create may; a waiting create re-evaluated by the queue may not).
  */
+/**
+ * The capability verdict of build acceptance (`buildTargetCapabilities` in
+ * pool-placement.ts, passed in by every caller so this module does not import
+ * placement): the capability a target lacks for a build's base (on an
+ * eligible builder) or output (on any member), or null. Computed on its own,
+ * so no other acceptance refusal can stand in for it (imgcap I3).
+ */
+export type BuildTargetCapabilities = (
+  tx: Prisma.TransactionClient,
+  owner: Principal,
+  target: { poolId: string | null; requestedHostId: string | null },
+  build: {
+    templateId: string;
+    baseRevisionId: string;
+    size: { cpuCount: number; memoryMiB: number; diskGiB: number };
+    timeoutMs: number;
+    outputRequires?: readonly string[];
+  },
+) => Promise<string | null>;
+
 export async function rebuildOnMissLocked(
   tx: Prisma.TransactionClient,
   principal: Principal,
   selector: string,
   revision: MissingRevision,
-  options: { retryFailed: boolean; now?: Date },
+  options: { retryFailed: boolean; now?: Date; capabilities: BuildTargetCapabilities },
 ): Promise<RebuildOnMiss> {
   const ownerId = principal.ownerId;
   // A build VM's own create (its base) never triggers another build.
@@ -152,9 +181,10 @@ export async function rebuildOnMissLocked(
       return { kind: "rebuilding", buildId: outcome.buildId, started: true };
     if (outcome.kind === "active")
       return { kind: "rebuilding", buildId: outcome.buildId, started: false };
-    return outcome.reason === "quota"
-      ? { kind: "refused", reason: "rebuild_quota" }
-      : { kind: "none" };
+    if (outcome.reason === "quota") return { kind: "refused", reason: "rebuild_quota" };
+    if (outcome.reason === "host_capability_missing")
+      return { kind: "refused", reason: "host_capability_missing" };
+    return { kind: "none" };
   }
   // A pinned revision is never rebuilt (a rebuild is a new revision): it
   // fails `image_unavailable` instead of waiting for an image that cannot come.
@@ -227,6 +257,23 @@ export async function rebuildOnMissLocked(
   });
   if (twin) return { kind: "rebuilding", buildId: twin.id, started: false };
   const now = options.now ?? new Date();
+  // Build acceptance, as for every new build (imgcap I3): a builder that can
+  // create from the base, and a target member that can create from the
+  // rebuilt image. Owner-level view: a system build sees what its owner's
+  // session sees (principal-kinds.ts viewerOf).
+  const missing = await options.capabilities(
+    tx,
+    sessionPrincipal(ownerId),
+    { poolId: source.poolId, requestedHostId: source.requestedHostId },
+    {
+      templateId: revision.templateId,
+      baseRevisionId: base.id,
+      size: { cpuCount: source.cpuCount, memoryMiB: source.memoryMiB, diskGiB: source.diskGiB },
+      timeoutMs: templateBuildLeaseMs(timeoutMinutes, config.captureWindowMinutes),
+      outputRequires: publishedImageCapabilities(),
+    },
+  );
+  if (missing !== null) return { kind: "refused", reason: "host_capability_missing" };
   // Charged to the template owner (the creator's owner: templates are
   // owner-scoped), whoever's create noticed the miss.
   if (await buildQuotaRefusal(tx, ownerId, timeoutMinutes, now, config))
@@ -279,6 +326,8 @@ export async function rebuildOnMissLocked(
 
 /** `sandbox.template_image_unavailable` with the rebuild reason or hint. */
 export function rebuildRefusal(outcome: RebuildOnMiss) {
+  if (outcome.kind === "refused" && outcome.reason === "host_capability_missing")
+    return hostCapabilityMissing(publishedImageCapabilities()[0] ?? "image.bootIdentity");
   const extra =
     outcome.kind === "rebuilding"
       ? { reason: "rebuilding" }
@@ -312,6 +361,7 @@ export async function rebuildAfterRefusal(
   principal: Principal,
   selector: string,
   refusal: unknown,
+  capabilities: BuildTargetCapabilities,
 ): Promise<unknown> {
   if (!(refusal instanceof ORPCError)) return refusal;
   const code = (refusal.data as { code?: unknown } | undefined)?.code;
@@ -336,7 +386,10 @@ export async function rebuildAfterRefusal(
         await lockOwnerForAdmission(tx, principal.ownerId);
         await lockOwnerPlacement(tx, principal.ownerId);
         const revision = await resolveTemplateRevision(tx, principal, selector);
-        return rebuildOnMissLocked(tx, principal, selector, revision, { retryFailed: true });
+        return rebuildOnMissLocked(tx, principal, selector, revision, {
+          retryFailed: true,
+          capabilities,
+        });
       });
       if (outcome.kind === "rebuilding" && outcome.started) notifyTemplateBuildsChanged();
       return outcome.kind === "none" || outcome.kind === "rebuilt"

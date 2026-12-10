@@ -558,3 +558,38 @@ it("DELETE /v1/templates/{id} enforces scope, archived state, references, and hi
   expect(body.items.map((item) => item.id)).not.toContain(rev.templateId);
   expect((await call(retireKey.secret, "DELETE", `/templates/${rev.templateId}`)).status).toBe(404);
 });
+
+it("a registered image requires what wssp ever published with its fingerprint, and no input can set it (imgcap I1)", async () => {
+  const fresh = `sha256:${"1".repeat(64)}`;
+  const published = `sha256:${"2".repeat(64)}`;
+  const f = await owner();
+  const g = await owner();
+  // Another account's retired capture revision of the same bytes.
+  const source = await template(g.id, g.host.id, "src", published);
+  await db.inspect.sandboxTemplateRevision.update({
+    where: { id: source.id },
+    data: { requiredCapabilities: ["image.bootIdentity"], retiredAt: new Date() },
+  });
+  const register = async (fp: string, slug: string, extra: Record<string, unknown> = {}) => {
+    bindHostImageVerifier(async () => ({ incusFingerprint: fp, architecture: "x86_64" }));
+    const logical = await f.templates.createTemplate({
+      hostId: f.host.id,
+      slug,
+      label: slug,
+      imageRef: `images:${slug}`,
+      ...extra,
+    } as never);
+    return db.inspect.sandboxTemplateRevision.findUniqueOrThrow({
+      where: { id: logical.firstRevisionId },
+      select: { requiredCapabilities: true },
+    });
+  };
+  expect(await register(fresh, "fresh")).toEqual({ requiredCapabilities: [] });
+  expect(await register(published, "again")).toEqual({
+    requiredCapabilities: ["image.bootIdentity"],
+  });
+  // The field is not part of the input: a forged one is refused, never stored.
+  await expect(register(fresh, "forged", { requiredCapabilities: [] })).rejects.toBeInstanceOf(
+    ORPCError,
+  );
+});

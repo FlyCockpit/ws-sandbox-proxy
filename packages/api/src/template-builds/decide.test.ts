@@ -849,6 +849,20 @@ describe("community verify (community-base S9, review4 U9)", () => {
     ).toEqual({ kind: "transition", to: "SUCCEEDED", phase: null, revisionId: "rev-1" });
   });
 
+  it("no host able to create from the image ends the build at once (imgcap)", () => {
+    const missing = new ORPCError("CONFLICT", {
+      data: { code: "sandbox.host_capability_missing", capability: "image.bootIdentity" },
+    });
+    expect(classifyServiceError("vcreate", missing)).toEqual({
+      kind: "terminal",
+      failure: { errorCode: "build_verify_failed", errorDetail: "host_capability_missing" },
+    });
+    expect(classifyServiceError("create", missing)).toEqual({
+      kind: "terminal",
+      failure: { errorCode: "build_placement_failed", errorDetail: "host_capability_missing" },
+    });
+  });
+
   it("a refused verify create retries (bounded by the deadline), a refused smoke is terminal", () => {
     const refused = new ORPCError("NOT_FOUND", { data: { code: "sandbox.template_not_found" } });
     expect(classifyServiceError("vcreate", refused)).toEqual({

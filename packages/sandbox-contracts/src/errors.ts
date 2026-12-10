@@ -151,6 +151,10 @@ export const SDK_ERRORS = {
   "sandbox.invalid_transition": [409, "Sandbox transition is invalid."],
   UNSUPPORTED_CAPABILITY: [400, "Capability is unsupported."],
   "sandbox.unsupported_capability": [400, "No eligible host allows nested virtualization."],
+  "sandbox.host_capability_missing": [
+    409,
+    "No eligible host's daemon supports a capability this template's image needs. Update the host daemon (wssp host update) or use an updated host, then retry.",
+  ],
   "sandbox.tunnel_not_found": [404, "This sandbox has no tunnel."],
   "sandbox.tunnel_link_not_found": [404, "This sandbox has no such tunnel link."],
   "sandbox.tunnel_port_undeclared": [400, "The port is not declared for tunnels on this sandbox."],
@@ -354,6 +358,20 @@ export const egressRefusalReasonSchema = z.enum(EGRESS_REFUSAL_REASONS);
 export type EgressRefusalReason = z.infer<typeof egressRefusalReasonSchema>;
 
 export const nestedVirtRefusalReasonSchema = z.literal("nested_virt");
+
+/**
+ * Host capabilities a template revision can require of every daemon that
+ * boots its image (the DB CHECK `sandbox_revision_capabilities` allows these).
+ * `image.bootIdentity`: readiness gives an image without Incus templates or
+ * cloud-init (every image wssp 1.5+ publishes) its own hostname and SSH host
+ * keys. A host lacking one refuses with `sandbox.host_capability_missing`.
+ */
+export const HOST_CAPABILITIES = ["image.bootIdentity"] as const;
+export const hostCapabilitySchema = z.enum(HOST_CAPABILITIES);
+export type HostCapability = z.infer<typeof hostCapabilitySchema>;
+/** The remedy a `sandbox.host_capability_missing` refusal names: update the
+ * host daemon (or use an updated host). */
+export const hostCapabilityFixSchema = z.literal("upgrade_host");
 
 /**
  * Which guest readiness check failed: the relay `details.reason` of a
@@ -634,6 +652,7 @@ const nonCapacityCodes = SDK_ERROR_CODES.filter(
     code !== "sandbox.template_image_unavailable" &&
     code !== "UNSUPPORTED_CAPABILITY" &&
     code !== "sandbox.unsupported_capability" &&
+    code !== "sandbox.host_capability_missing" &&
     code !== "credential.value_invalid" &&
     !isTemplateBuildErrorExtrasCode(code),
 );
@@ -795,6 +814,14 @@ export const sdkErrorEnvelopeSchema = z.strictObject({
       code: z.literal("sandbox.unsupported_capability"),
       ...errorFields,
       reason: nestedVirtRefusalReasonSchema.optional(),
+    }),
+    z.strictObject({
+      code: z.literal("sandbox.host_capability_missing"),
+      ...errorFields,
+      /** The capability no eligible host admits. */
+      capability: hostCapabilitySchema.optional(),
+      /** What lifts the refusal: update the host daemon. */
+      fix: hostCapabilityFixSchema.optional(),
     }),
     z.strictObject({
       code: z.literal("credential.value_invalid"),

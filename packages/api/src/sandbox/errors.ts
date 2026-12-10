@@ -55,6 +55,7 @@ const SandboxErrorCode = {
   invalidTransition: "sandbox.invalid_transition",
   unsupportedCapability: "UNSUPPORTED_CAPABILITY",
   nestedVirtUnsupported: "sandbox.unsupported_capability",
+  hostCapabilityMissing: "sandbox.host_capability_missing",
   leaseExceedsPolicy: "lease_exceeds_policy",
   tunnelNotFound: "sandbox.tunnel_not_found",
   tunnelLinkNotFound: "sandbox.tunnel_link_not_found",
@@ -363,6 +364,20 @@ export function unsupportedCapability(
     `Unsupported capability: ${capability}.`,
     "BAD_REQUEST",
     { capability, ...(capability === "nested_virt" ? { reason: "nested_virt" } : {}) },
+  );
+}
+
+/**
+ * No eligible host admits a capability the revision's image needs (imgcap
+ * I5): `data.capability` names it (`host-capabilities.ts`); the fix is to
+ * update the host daemons. Static, never a capacity wait.
+ */
+export function hostCapabilityMissing(capability: string) {
+  return sandboxOrpcError(
+    SandboxErrorCode.hostCapabilityMissing,
+    `No eligible host supports ${capability}, which this template's image needs. Update the host daemon (wssp host update) or use an updated host, then retry.`,
+    "CONFLICT",
+    { capability, fix: "upgrade_host" },
   );
 }
 

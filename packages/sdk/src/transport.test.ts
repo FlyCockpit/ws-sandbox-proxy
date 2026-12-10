@@ -405,6 +405,7 @@ const READ_KIND: Record<SdkErrorCode, WsspErrorKind> = {
   "sandbox.vm_size_invalid": "invalid_request",
   "sandbox.vm_size_unsupported": "unsupported",
   "sandbox.unsupported_capability": "unsupported",
+  "sandbox.host_capability_missing": "unsupported",
   "sandbox.vm_size_mismatch": "conflict",
   "sandbox.disk_below_image": "invalid_request",
   "sandbox.metadata_invalid": "invalid_request",
@@ -1373,6 +1374,30 @@ describe("E2-B-01 credential.value_invalid", () => {
       envelope("sandbox.key_limit_reached", { data: { maxLiveSandboxes: "x", liveSandboxes: 1 } }),
     );
     expect(await failure(write(bad))).toMatchObject({ code: null, reason: "invalid_response" });
+  });
+  it("a host capability refusal exposes the capability and its fix (imgcap)", async () => {
+    const { transport } = transportWith(
+      envelope("sandbox.host_capability_missing", {
+        capability: "image.bootIdentity",
+        fix: "upgrade_host",
+      }),
+    );
+    const error = await failure(write(transport));
+    expect(error).toMatchObject({
+      kind: "unsupported",
+      code: "sandbox.host_capability_missing",
+      status: 409,
+      hostCapability: { capability: "image.bootIdentity", fix: "upgrade_host" },
+    });
+    expect(Object.isFrozen(error.hostCapability)).toBe(true);
+    expect(error.toJSON()).toMatchObject({
+      hostCapability: { capability: "image.bootIdentity", fix: "upgrade_host" },
+    });
+    // An older server without the details: still the same typed refusal.
+    const { transport: bare } = transportWith(envelope("sandbox.host_capability_missing", {}));
+    const plain = await failure(write(bare));
+    expect(plain).toMatchObject({ code: "sandbox.host_capability_missing", hostCapability: null });
+    expect(plain.toJSON()).not.toHaveProperty("hostCapability");
   });
   it("an unknown code or a status mismatch still fails as invalid_response", async () => {
     const requestId = "0b7c8f5e-2a4d-4c1e-9f3a-6d5e4c3b2a19";

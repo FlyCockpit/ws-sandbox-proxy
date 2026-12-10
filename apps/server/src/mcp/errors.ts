@@ -5,6 +5,7 @@ import {
   CAPTURE_UNSUPPORTED_REASONS,
   capacityReasonSchema,
   egressRefusalReasonSchema,
+  hostCapabilitySchema,
   hostFileErrorReasonSchema,
   isRetryableRefusalCode,
   isSdkErrorCode,
@@ -65,6 +66,13 @@ export function mcpError(error: unknown, idempotencyKey?: string) {
     if (code === "sandbox.unsupported_capability") {
       const parsed = nestedVirtRefusalReasonSchema.safeParse(data.reason);
       if (parsed.success) extras.reason = parsed.data;
+    }
+    if (code === "sandbox.host_capability_missing") {
+      const parsed = hostCapabilitySchema.safeParse(data.capability);
+      if (parsed.success) {
+        extras.capability = parsed.data;
+        extras.fix = "upgrade_host";
+      }
     }
     if (
       code === "sandbox.capture_unsupported" &&

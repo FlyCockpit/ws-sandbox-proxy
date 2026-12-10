@@ -125,6 +125,11 @@ export function RevisionImageBadges({ revision, lang }: { revision: Revision; la
           {t("builds.revisionBadge.guestRoot")}
         </Badge>
       ) : null}
+      {(revision.requiredCapabilities ?? []).includes("image.bootIdentity") ? (
+        <Badge data-revision-boot-identity="" title={t("builds.revisionBadge.bootIdentityHint")}>
+          {t("builds.revisionBadge.bootIdentity")}
+        </Badge>
+      ) : null}
       {revision.builtWithWsspRecipe ? (
         <Badge data-revision-wssp-recipe="" title={t("builds.revisionBadge.wsspRecipeHint")}>
           {t("builds.revisionBadge.wsspRecipe")}

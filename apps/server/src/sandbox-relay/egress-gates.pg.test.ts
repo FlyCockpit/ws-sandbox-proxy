@@ -291,8 +291,13 @@ describe("host.egress-state (lease, fences)", () => {
 });
 
 /** A direct own-host create (allowlist), pending in the outbox. */
-async function ownCreate(nestedVirt = false) {
+async function ownCreate(nestedVirt = false, bootIdentity = false) {
   const { ownerId, hostId } = await ownHost(1);
+  if (bootIdentity)
+    await db.inspect.sandboxHost.update({
+      where: { id: hostId },
+      data: { daemonFeatures: { egressPolicy: true, terminal: true, bootIdentity: 1 } },
+    });
   if (nestedVirt)
     await db.inspect.sandboxHost.update({
       where: { id: hostId },
@@ -311,6 +316,11 @@ async function ownCreate(nestedVirt = false) {
       incusFingerprint: `sha256:${"d".repeat(64)}`,
     },
   });
+  if (bootIdentity)
+    await db.inspect.sandboxTemplateRevision.update({
+      where: { id: template.id },
+      data: { requiredCapabilities: ["image.bootIdentity"] },
+    });
   const sandbox = await createSandbox(
     { kind: "session", ownerId },
     createSandboxInput.parse({
@@ -411,6 +421,33 @@ const expireLease = (hostId: string) =>
   });
 
 describe("createEgressAdmissible: creates only, both paths (M7)", () => {
+  it("refuses a create whose admitted host loses image.bootIdentity before dispatch (imgcap I3)", async () => {
+    const f = await ownCreate(false, true);
+    const create = await op(f.sandboxId, "CREATE_SANDBOX");
+    expect(await reclaimVerdict(f, create.id, "sandbox.create")).toBe("active");
+    // A new hello (the host was rolled back) whose admission is pending.
+    await db.inspect.sandboxHost.update({
+      where: { id: f.hostId },
+      data: { admissionEpoch: null, daemonFeatures: {} },
+    });
+    expect(await reclaimVerdict(f, create.id, "sandbox.create")).toBe("indeterminate");
+    await processSandboxOutboxBatch();
+    expect(manager.dispatchOperation).not.toHaveBeenCalled();
+    expect(await op(f.sandboxId, "CREATE_SANDBOX")).toMatchObject({ state: "QUEUED" });
+    // Its admission lands without the capability: refused, never sent.
+    await db.inspect.sandboxHost.update({
+      where: { id: f.hostId },
+      data: { admissionEpoch: 1, daemonFeatures: { egressPolicy: true, terminal: true } },
+    });
+    expect(await reclaimVerdict(f, create.id, "sandbox.create")).toBe("refused");
+    await processSandboxOutboxBatch();
+    expect(manager.dispatchOperation).not.toHaveBeenCalled();
+    expect(await op(f.sandboxId, "CREATE_SANDBOX")).toMatchObject({
+      state: "FAILED",
+      errorCode: "host_capability_missing",
+    });
+  });
+
   it("refuses opted-in creates if the admitted host loses nesting before dispatch", async () => {
     const f = await ownCreate(true);
     const create = await op(f.sandboxId, "CREATE_SANDBOX");

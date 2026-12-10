@@ -97,6 +97,7 @@ export function wireStore(kind: string): FenceStore {
     guestHome: "/home/user",
     guestShell: "/bin/bash",
     retiredAt: null,
+    requiredCapabilities: [],
   });
   // This fixture's recorded boot uses the wire image above. Updating a
   // revision row cannot change the immutable placement snapshot.

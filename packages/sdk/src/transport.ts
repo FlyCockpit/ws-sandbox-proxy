@@ -677,6 +677,11 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
           hint: "hint" in error ? (error.hint ?? null) : null,
           keyLimit: error.code === "sandbox.key_limit_reached" ? error.data : null,
           missingScopes: error.code === "FORBIDDEN" ? (error.data?.missingScopes ?? null) : null,
+          // A detail this SDK cannot read is dropped, never the refusal.
+          hostCapability:
+            error.code === "sandbox.host_capability_missing" && error.capability
+              ? { capability: error.capability, fix: "upgrade_host" }
+              : null,
           valueInvalid:
             error.code === "credential.value_invalid"
               ? { entry: error.entry ?? null, path: error.path ?? null }

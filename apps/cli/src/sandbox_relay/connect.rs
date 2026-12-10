@@ -364,6 +364,16 @@ fn daemon_capabilities(
         nested_virt: false,
         nested_virt_for_others: false,
         nested_virt_reason: None,
+        // `image.bootIdentity`: the Incus runtime's readiness root helper sets
+        // the hostname and generates SSH host keys for images without Incus
+        // templates or cloud-init (every image this daemon publishes). The fake
+        // runtime boots no guest and needs nothing. Placement keeps revisions
+        // published that way off daemons that do not say this.
+        boot_identity: if matches!(runtime_kind, sandbox_protocol::RuntimeKind::Unsupported) {
+            0
+        } else {
+            sandbox_protocol::BOOT_IDENTITY_VERSION
+        },
         runtime_kind,
         // Set in the hello literal from the credential service (C8a).
         credentials: None,
@@ -7753,6 +7763,25 @@ mod tests {
                 SANDBOX_RELAY_PROTOCOL_VERSION
             );
         }
+    }
+
+    #[test]
+    fn boot_identity_is_advertised_by_every_runtime_that_boots_guests() {
+        for (runtime_kind, expected) in [
+            (sandbox_protocol::RuntimeKind::Fake, 1),
+            (sandbox_protocol::RuntimeKind::IncusKvm, 1),
+            (sandbox_protocol::RuntimeKind::Unsupported, 0),
+        ] {
+            let capabilities = daemon_capabilities(runtime_kind, true);
+            assert_eq!(capabilities.boot_identity, expected);
+            let wire = serde_json::to_value(&capabilities).unwrap();
+            assert_eq!(
+                wire.get("bootIdentity").cloned(),
+                (expected != 0).then(|| serde_json::json!(1)),
+                "absent while 0, else the protocol version"
+            );
+        }
+        assert_eq!(sandbox_protocol::BOOT_IDENTITY_VERSION, 1);
     }
 
     #[test]

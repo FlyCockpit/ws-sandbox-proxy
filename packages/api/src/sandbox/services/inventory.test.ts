@@ -145,6 +145,7 @@ describe("SDK principal without a browser session", () => {
       templateId: "template-1",
       revision: 1,
       retiredAt: null,
+      requiredCapabilities: [],
       id: "template-1",
       sandboxHostId: "host-1",
       cpuCount: 1,

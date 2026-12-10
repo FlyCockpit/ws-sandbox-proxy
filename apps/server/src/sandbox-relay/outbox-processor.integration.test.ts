@@ -325,6 +325,7 @@ beforeEach(() => {
     guestGid: 1000,
     guestHome: "/home/user",
     guestShell: "/bin/bash",
+    requiredCapabilities: [],
   });
   Object.assign(store.operations.get("op-1")!, {
     dispatchAttempt: 0,

@@ -109,9 +109,9 @@ const REVIEWED_LOADERS: Record<string, { count: number; reason: string }> = {
     reason: "foreign-copy access rule scoped to live revisions (metadata)",
   },
   "packages/api/src/sandbox/services/templates.ts": {
-    count: 10,
+    count: 11,
     reason:
-      "owner metadata views (DTO shows source and pendingVerify), registration numbering, associate in-tx re-read, retire and delete (D-L)",
+      "owner metadata views (DTO shows source and pendingVerify), registration numbering, associate in-tx re-read, retire and delete (D-L), registration's capability inheritance by fingerprint (reads requirements only)",
   },
   "packages/api/src/lib/sdk-key-access.ts": {
     count: 2,
@@ -122,8 +122,9 @@ const REVIEWED_LOADERS: Record<string, { count: number; reason: string }> = {
     reason: "I12 dispatch gate input (sourceKind)",
   },
   "apps/server/src/sandbox-relay/dispatch-gates.ts": {
-    count: 1,
-    reason: "dispatch read of an already-resolved revision",
+    count: 2,
+    reason:
+      "dispatch reads of an already-resolved revision (image host capabilities of the launch's own revision)",
   },
   "apps/server/src/sandbox-relay/image-handlers.ts": {
     count: 2,

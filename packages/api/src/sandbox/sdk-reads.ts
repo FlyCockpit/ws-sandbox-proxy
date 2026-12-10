@@ -29,6 +29,7 @@ import { SERVICE_ACTION_REQUIREMENTS, type ServiceScope } from "../lib/service-s
 import { getActionReceipt } from "./action-receipts";
 import { poolCapacityLimits } from "./capacity-limits";
 import type { Principal, SandboxListStatus, UpdateSandboxInput } from "./contracts";
+import { knownHostCapabilities } from "./host-capabilities";
 import { grantOf } from "./principal-kinds";
 import { toOperationDto, toSandboxDto } from "./public-dto";
 import { getKeyGrant, type KeyGrant } from "./services/capabilities";
@@ -84,6 +85,7 @@ type HostRow = {
   nestedVirt?: boolean;
   nestedVirtForOthers?: boolean;
   nestedVirtReason?: HostDto["nestedVirtReason"];
+  hostCapabilities?: HostDto["hostCapabilities"];
   egressGuard: HostDto["egressGuard"];
   policyReconciler?: HostDto["policyReconciler"];
   deletionRequestedAt: Date | null;
@@ -111,6 +113,7 @@ export function toHostDto(row: HostRow): HostDto {
     nestedVirt: row.nestedVirt ?? false,
     nestedVirtForOthers: row.nestedVirtForOthers ?? false,
     ...(row.nestedVirtReason ? { nestedVirtReason: row.nestedVirtReason } : {}),
+    hostCapabilities: row.hostCapabilities ?? [],
     egressGuard: { ...row.egressGuard },
     ...(row.policyReconciler ? { policyReconciler: row.policyReconciler } : {}),
     liveSandboxCount: row.liveCount,
@@ -170,6 +173,7 @@ export function toTemplateRevisionDto(
     templateId: row.templateId,
     revision: row.revision,
     nestedVirt: row.nestedVirt,
+    requiredCapabilities: knownHostCapabilities(row.requiredCapabilities),
     cpuCount: row.cpuCount,
     memoryMiB: row.memoryMiB,
     defaultCpu: row.cpuCount,

@@ -53,7 +53,7 @@ it("revision checks are nonsecret and all private env-bearing tables have no CHE
   const rows = await db.inspect.$queryRaw<
     { table: string; name: string }[]
   >`SELECT c.conrelid::regclass::text AS table, c.conname AS name FROM pg_constraint c WHERE c.contype = 'c' AND c.conrelid IN ('sandbox_template_revision'::regclass, 'sandbox_revision_config'::regclass, 'sandbox_execution_config'::regclass, 'sandbox_dispatch_outbox'::regclass)`;
-  expect(rows).toHaveLength(7);
+  expect(rows).toHaveLength(8);
   expect(rows).toEqual(
     expect.arrayContaining([
       {
@@ -88,6 +88,11 @@ it("revision checks are nonsecret and all private env-bearing tables have no CHE
         // Nonsecret: the shape of an UPSTREAM community pin (no parent, build, tag).
         table: "sandbox_template_revision",
         name: expect.stringMatching(/^sandbox_revision_upstream_ck[0-9a-f]{8}$/),
+      },
+      {
+        // Nonsecret: the closed list of required host capabilities (imgcap).
+        table: "sandbox_template_revision",
+        name: expect.stringMatching(/^sandbox_revision_capabilities_ck[0-9a-f]{8}$/),
       },
     ]),
   );

@@ -6,6 +6,8 @@ import { EGRESS_MODES, normalizedEgressPolicySchema } from "./egress";
 import { assertUniqueMetadataKeys } from "./env-json";
 import {
   capacityReasonSchema,
+  HOST_CAPABILITIES,
+  hostCapabilitySchema,
   readinessCheckFits,
   readinessCheckSchema,
   readinessErrorCodeFits,
@@ -288,6 +290,9 @@ export const OPERATION_ERROR_CODES = [
   "transport",
   "unknown_outcome",
   "unsupported_capability",
+  // No host (or not the dispatched host) admits a host capability the
+  // revision's image needs, e.g. `image.bootIdentity`: update the host.
+  "host_capability_missing",
   // Template image distribution and capture (docs/operations/templates.md).
   "image_unavailable",
   "image_cache_full",
@@ -573,6 +578,12 @@ export const hostSchema = z
     nestedVirtForOthers: z.boolean().optional(),
     nestedVirtReason: z.enum(["node_policy", "runtime_unsupported", "kernel_disabled"]).optional(),
     /**
+     * Host capabilities the daemon admitted on its current connection
+     * (`image.bootIdentity`: it can boot templates published by wssp 1.5 or
+     * later). Empty while offline or on an older daemon.
+     */
+    hostCapabilities: z.array(hostCapabilitySchema).max(HOST_CAPABILITIES.length).optional(),
+    /**
      * The host's root-owned egress guard. A host without an active lease is
      * not schedulable in either mode. `reason` is a bounded machine code.
      */
@@ -674,6 +685,12 @@ export const templateRevisionSchema = z
     templateId: resourceIdSchema,
     revision: z.number().int().positive(),
     nestedVirt: z.boolean(),
+    /**
+     * Host capabilities every daemon that boots this revision must have
+     * (server-derived at publish, never settable). Hosts lacking one are
+     * skipped; `sandbox.host_capability_missing` when none is left.
+     */
+    requiredCapabilities: z.array(hostCapabilitySchema).max(HOST_CAPABILITIES.length),
     cpuCount: vmCpuCountSchema,
     memoryMiB: vmMemoryMiBSchema,
     /** Default vCPU and RAM allocations used when a create omits them. */
@@ -1442,6 +1459,9 @@ const resourceTriple = z
   .strict();
 export const CAPACITY_HOST_EXCLUSIONS = [
   "nested_virt",
+  /** The host's daemon cannot create sandboxes from this template's image
+   * (a capability the revision requires, e.g. `image.bootIdentity`). */
+  "host_capability",
   /** The revision has a start command; this host's daemon cannot run it. */
   "template_startup",
   "template_unavailable",

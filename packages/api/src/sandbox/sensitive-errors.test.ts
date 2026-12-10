@@ -229,6 +229,33 @@ describe("sensitive producer errors", () => {
       }
   });
 
+  it("preserves only a known host capability through the sensitive boundary", () => {
+    for (const [capability, kept] of [
+      ["image.bootIdentity", true],
+      [sentinel, false],
+    ] as const)
+      try {
+        rethrowSensitiveSandboxError(
+          new ORPCError("CONFLICT", {
+            data: {
+              code: "sandbox.host_capability_missing",
+              capability,
+              fix: kept ? "upgrade_host" : sentinel,
+              detail: sentinel,
+            },
+          }),
+        );
+      } catch (safe) {
+        expect(safe).toMatchObject({
+          data: {
+            code: "sandbox.host_capability_missing",
+            ...(kept ? { capability, fix: "upgrade_host" } : {}),
+          },
+        });
+        expect(inspect(safe, { depth: 10 })).not.toContain(sentinel);
+      }
+  });
+
   it("preserves the nested-virtualization refusal through the sensitive boundary", () => {
     try {
       rethrowSensitiveSandboxError(

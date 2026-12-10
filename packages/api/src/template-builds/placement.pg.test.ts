@@ -67,10 +67,17 @@ const IMAGE = {
 };
 type Flags = { build?: boolean; acceptForeignBuilds?: boolean; acceptForeign?: boolean };
 
-async function setFlags(hostId: string, flags: Flags) {
+async function setFlags(hostId: string, flags: Flags, bootIdentity = false) {
   await db.inspect.sandboxHost.update({
     where: { id: hostId },
-    data: { daemonFeatures: { egressPolicy: true, terminal: true, image: { ...IMAGE, ...flags } } },
+    data: {
+      daemonFeatures: {
+        egressPolicy: true,
+        terminal: true,
+        image: { ...IMAGE, ...flags },
+        ...(bootIdentity ? { bootIdentity: 1 } : {}),
+      },
+    },
   });
 }
 
@@ -454,6 +461,78 @@ describe("build acceptance (requireBuildTarget)", () => {
       noBuilder({ builder: false, capture_policy: false, lease: true }),
     );
     expect(await accept(s, direct, 300_000)).toBe("accepted");
+  });
+
+  it("needs a builder that can create from the base and, for a verify VM, the output (imgcap)", async () => {
+    const s = await sharedPool();
+    const direct = { poolId: null, requestedHostId: s.own.id };
+    const missing = {
+      data: { code: "sandbox.host_capability_missing", capability: "image.bootIdentity" },
+    };
+    const check = (
+      target: { poolId: string | null; requestedHostId: string | null },
+      outputRequires?: string[],
+    ) =>
+      db.prisma.$transaction(async (tx) => {
+        await lockOwnerPlacement(tx, s.grantee);
+        await requireBuildTarget(tx, s.principal, target, {
+          templateId: s.revision.templateId,
+          baseRevisionId: s.revision.id,
+          size: SIZE,
+          timeoutMs: 3_600_000,
+          ...(outputRequires ? { outputRequires } : {}),
+        });
+        return "accepted";
+      });
+    await setFlags(s.own.id, { build: true });
+    // An old base on an old builder: accepted, unless its output must be verified there.
+    expect(await check(direct)).toBe("accepted");
+    expect(await check({ poolId: s.f.pool.id, requestedHostId: null })).toBe("accepted");
+    await expect(check(direct, ["image.bootIdentity"])).rejects.toMatchObject(missing);
+    await expect(
+      check({ poolId: s.f.pool.id, requestedHostId: null }, ["image.bootIdentity"]),
+    ).rejects.toMatchObject(missing);
+    // A new base needs it too.
+    await db.inspect.sandboxTemplateRevision.update({
+      where: { id: s.revision.id },
+      data: { requiredCapabilities: ["image.bootIdentity"] },
+    });
+    await expect(check(direct)).rejects.toMatchObject(missing);
+    await expect(check({ poolId: s.f.pool.id, requestedHostId: null })).rejects.toMatchObject(
+      missing,
+    );
+    await setFlags(s.own.id, { build: true }, true);
+    expect(await check(direct, ["image.bootIdentity"])).toBe("accepted");
+    expect(
+      await check({ poolId: s.f.pool.id, requestedHostId: null }, ["image.bootIdentity"]),
+    ).toBe("accepted");
+  });
+
+  it("the base needs ONE builder that is eligible for this owner and can create from it (imgcap)", async () => {
+    const s = await sharedPool();
+    const missing = { data: { code: "sandbox.host_capability_missing" } };
+    await db.inspect.sandboxTemplateRevision.update({
+      where: { id: s.revision.id },
+      data: { requiredCapabilities: ["image.bootIdentity"] },
+    });
+    // Own builder: eligible but old. Foreign hosts: builders that can create
+    // from the base, but the owner has not opted in to foreign builds.
+    await setFlags(s.own.id, { build: true });
+    for (const id of s.foreign)
+      await setFlags(id, { build: true, acceptForeignBuilds: true, acceptForeign: true }, true);
+    await expect(accept(s)).rejects.toMatchObject(missing);
+    // With the opt-in, a foreign builder is eligible and capable.
+    await s.foreignReady();
+    for (const id of s.foreign)
+      await setFlags(id, { build: true, acceptForeignBuilds: true, acceptForeign: true }, true);
+    expect(await accept(s)).toBe("accepted");
+    // Foreign builders that refuse foreign builds are not eligible again.
+    for (const id of s.foreign)
+      await setFlags(id, { build: true, acceptForeignBuilds: false, acceptForeign: true }, true);
+    await expect(accept(s)).rejects.toMatchObject(missing);
+    // The own builder updated: accepted.
+    await setFlags(s.own.id, { build: true }, true);
+    expect(await accept(s)).toBe("accepted");
   });
 
   it("a host between hello and admission (no admitted features yet) never refuses", async () => {

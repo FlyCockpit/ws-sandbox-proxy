@@ -2283,6 +2283,11 @@ export async function recordHostAdmission(
         : {};
     const guestSudo = hello.helloGuestSudo === true;
     const nestedVirt = message.runtimeKind === "incus_kvm" && hello.helloNestedVirt === true;
+    // `image.bootIdentity` (host-capabilities.ts): only this epoch's hello says
+    // so, and only a runtime that boots guests.
+    const bootIdentity =
+      (message.runtimeKind === "incus_kvm" || message.runtimeKind === "fake") &&
+      hello.helloBootIdentity === 1;
     const written = await tx.sandboxHost.updateMany({
       where: {
         id: sender.hostId,
@@ -2317,6 +2322,7 @@ export async function recordHostAdmission(
             ? { nestedVirtReason: hello.helloNestedVirtReason }
             : {}),
           ...(helloCredentials ? { credentials: helloCredentials } : {}),
+          ...(bootIdentity ? { bootIdentity: 1 } : {}),
         },
         ...(helloImage && message.image
           ? {

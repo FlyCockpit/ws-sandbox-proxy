@@ -1950,6 +1950,40 @@ describe("2A admission and epoch-bound censuses", () => {
     ).toMatchObject({ daemonSchedulable: false });
   });
 
+  it.each([
+    ["fake", { helloBootIdentity: 1 }, 1],
+    ["incus_kvm", { helloBootIdentity: 1 }, 1],
+    ["fake", {}, undefined],
+    ["fake", { helloBootIdentity: true }, undefined],
+    ["fake", { bootIdentity: 1 }, undefined],
+  ] as const)(
+    "admission admits image.bootIdentity only from this epoch's hello (%s, %j) (imgcap I2)",
+    async (runtimeKind, hello, admitted) => {
+      const { recordHostAdmission } = await import("./inventory-reconcile.js");
+      const f = await seedHost();
+      await db.inspect.sandboxHost.update({
+        where: { id: f.hostId },
+        data: { daemonFeatures: hello },
+      });
+      const sender = { userId: f.owner.ownerId, hostId: f.hostId, connectionEpoch: 1 };
+      const report = {
+        vmCapacity: capacityFixture(f.hostId).vmCapacity,
+        storagePools: capacityFixture(f.hostId).storagePools,
+        journalId: "1234567890abcdef1234567890abcdef",
+        type: "host.admission" as const,
+        connectionEpoch: 1,
+        runtimeKind,
+        schedulable: true,
+        egressPolicy: true,
+        terminal: false,
+      };
+      expect(await recordHostAdmission(sender, report, clock(), {})).toBe(true);
+      const row = await db.inspect.sandboxHost.findUniqueOrThrow({ where: { id: f.hostId } });
+      expect((row.daemonFeatures as Record<string, unknown>).bootIdentity).toBe(admitted);
+      expect(row.daemonFeatures).not.toHaveProperty("helloBootIdentity");
+    },
+  );
+
   it("inventory_ack_epoch_requires_complete_current_census", async () => {
     const f = await seedHost();
     // A complete census never substitutes for a journal key ACK.

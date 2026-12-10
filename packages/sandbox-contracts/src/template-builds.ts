@@ -103,6 +103,8 @@ export const TEMPLATE_BUILD_HOST_REASONS = [
   "not_builder",
   "foreign_builds_off",
   "failed_attempt",
+  // The host's daemon lacks a capability the base image needs (host update).
+  "host_capability_missing",
   "startup_unsupported",
   "image_unknown",
   "offline",

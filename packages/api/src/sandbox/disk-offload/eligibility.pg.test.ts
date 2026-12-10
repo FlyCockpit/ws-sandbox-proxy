@@ -247,6 +247,22 @@ describe("restoreHostEligibility (§5 matrix)", () => {
     expect(reason(await w.verdict())).toBe("ok");
   });
 
+  it("a restore of a sandbox whose revision requires image.bootIdentity is not gated by it (imgcap I3a)", async () => {
+    const w = await eligibleWorld();
+    await db.inspect.sandboxTemplateRevision.update({
+      where: { id: w.sandbox.templateRevisionId },
+      data: { requiredCapabilities: ["image.bootIdentity"] },
+    });
+    // The host never admitted the capability: the stored disk still restores here.
+    const host = await db.inspect.sandboxHost.findUniqueOrThrow({ where: { id: w.host.id } });
+    const { bootIdentity: _admitted, ...older } = host.daemonFeatures as Record<string, unknown>;
+    await db.inspect.sandboxHost.update({
+      where: { id: w.host.id },
+      data: { daemonFeatures: older },
+    });
+    expect(reason(await w.verdict())).toBe("ok");
+  });
+
   it.each([
     ["host_unavailable", { status: "DISCONNECTED" as const }],
     ["host_unavailable", { lastHeartbeatAt: new Date(Date.now() - 120_000) }],

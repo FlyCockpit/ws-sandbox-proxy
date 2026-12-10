@@ -784,6 +784,12 @@ impl std::fmt::Display for OperationError {
                         }
                     }
                 }
+                if code == "host_capability_missing" {
+                    write!(
+                        f,
+                        "; the host's daemon is too old for this template's image: update it (`wssp host update`) or use an updated host"
+                    )?;
+                }
                 Ok(())
             }
             (None, outcome) => write!(f, "operation `{}` {outcome}", self.operation_id),
@@ -965,6 +971,23 @@ pub fn retry_rate_limited<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_capability_failure_names_the_update() {
+        let error = OperationError {
+            operation_id: "op-1".into(),
+            outcome: "failed".into(),
+            state: "FAILED".into(),
+            error_code: Some("host_capability_missing".into()),
+            reason: None,
+            readiness_reason: None,
+            readiness_check: None,
+            guest_tooling_hint: false,
+        };
+        let text = error.to_string();
+        assert!(text.starts_with("operation `op-1` failed: `host_capability_missing`"));
+        assert!(text.contains("wssp host update"));
+    }
 
     #[test]
     fn a_bodyless_refusal_takes_its_code_and_reason_from_the_headers() {

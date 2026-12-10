@@ -16,6 +16,8 @@ import {
   type ForbiddenData,
   forbiddenDataSchema,
   HOST_FILE_ERROR_REASONS,
+  type HostCapability,
+  hostCapabilitySchema,
   IMAGE_QUOTA_SCOPES,
   isRetryableRefusalCode,
   isSdkErrorCode,
@@ -158,6 +160,8 @@ export function sdkErrorResponse(c: Context, error: unknown): Response {
   /** `sandbox.key_limit_reached`: the key's limit and its live creates. */
   let keyLimitData: KeyLimitReachedData | undefined;
   let forbiddenData: ForbiddenData | undefined;
+  /** `sandbox.host_capability_missing`: the capability no eligible host has. */
+  let hostCapability: HostCapability | undefined;
   if (error instanceof SdkRequestValidationError) {
     code = "BAD_REQUEST";
   } else if (error instanceof ORPCError) {
@@ -207,6 +211,13 @@ export function sdkErrorResponse(c: Context, error: unknown): Response {
       "reason" in data
     )
       reason = nestedVirtRefusalReasonSchema.safeParse(data.reason).data;
+    if (
+      code === "sandbox.host_capability_missing" &&
+      data &&
+      typeof data === "object" &&
+      "capability" in data
+    )
+      hostCapability = hostCapabilitySchema.safeParse(data.capability).data;
     if (
       code === "sandbox.image_quota_exceeded" &&
       data &&
@@ -357,7 +368,7 @@ export function sdkErrorResponse(c: Context, error: unknown): Response {
     // was (e.g. `skipped` of a share_quota without its resource).
     reason = resource = scope = maxTimeoutMs = maxWaitMs = undefined;
     skipped = image = valueInvalid = buildExtras = retryAfterSeconds = retryable = undefined;
-    keyLimitData = forbiddenData = undefined;
+    keyLimitData = forbiddenData = hostCapability = undefined;
   }
   // Backoff advice only for a refusal current usage or state can clear; a
   // permanent (`retryable: false`) refusal never carries Retry-After.
@@ -398,6 +409,9 @@ export function sdkErrorResponse(c: Context, error: unknown): Response {
         ...(code === "FORBIDDEN" && forbiddenData ? { data: forbiddenData } : {}),
         ...(buildExtras && isTemplateBuildErrorExtrasCode(code) ? buildExtras : {}),
         ...(image && code === "sandbox.template_image_unavailable" ? image : {}),
+        ...(hostCapability && code === "sandbox.host_capability_missing"
+          ? { capability: hostCapability, fix: "upgrade_host" }
+          : {}),
         ...(valueInvalid && code === "credential.value_invalid" ? valueInvalid : {}),
         ...(reason ? { reason } : {}),
         ...(resource ? { resource } : {}),

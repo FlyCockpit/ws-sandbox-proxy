@@ -98,6 +98,7 @@ import {
   createEgressAdmissible,
   diskOffloadHostUnsupported,
   guestSudoHostUnsupported,
+  launchCapabilityVerdict,
   launchEgressAdvertised,
   launchNestedVirtVerdict,
   launchStartup,
@@ -1063,6 +1064,14 @@ async function dispatchClaimedEvent(
         : "admitted";
       if (nestedVirtVerdict === "pending") return null;
       const nestedVirtRefused = nestedVirtVerdict === "refused";
+      // imgcap I3: a create boots the revision's image here (a restore boots
+      // the sandbox's stored disk: I3a).
+      const capabilityVerdict =
+        kind === "sandbox.create"
+          ? await launchCapabilityVerdict(tx, hostId, host!.userId, sandbox)
+          : "admitted";
+      if (capabilityVerdict === "pending") return null;
+      const capabilityRefused = capabilityVerdict !== "admitted";
       const egressRefusal =
         advertised && (kind === "sandbox.create" || restore)
           ? await createEgressAdmissible(tx, {
@@ -1073,15 +1082,19 @@ async function dispatchClaimedEvent(
               now,
             })
           : null;
-      if (!advertised || egressRefusal || nestedVirtRefused) {
+      if (!advertised || egressRefusal || nestedVirtRefused || capabilityRefused) {
         const refusalCode = nestedVirtRefused
           ? "unsupported_capability"
-          : (egressRefusal ?? "unsupported_capability");
+          : capabilityRefused
+            ? "host_capability_missing"
+            : (egressRefusal ?? "unsupported_capability");
         const refusalDetail = nestedVirtRefused
           ? safeOperationError("unsupported_capability").message
-          : egressRefusal
-            ? safeOperationError(egressRefusal).message
-            : "Host no longer advertises egress-policy enforcement.";
+          : capabilityRefused
+            ? safeOperationError("host_capability_missing").message
+            : egressRefusal
+              ? safeOperationError(egressRefusal).message
+              : "Host no longer advertises egress-policy enforcement.";
         // The durable event payload keeps dispatchAttempt 0 forever; the
         // operation row alone carries the incremented attempt, so the
         // FAILED/UNKNOWN_OUTCOME split reads the operation, not the payload.
@@ -2129,8 +2142,16 @@ async function settleRefusedDispatch(input: {
       support?.status === "CONNECTED" &&
       support.admissionEpoch === support.connectionEpoch &&
       !nestedVirtHostAdmits(support, host.userId !== input.event.userId);
+    // imgcap I3: a create refused because the admitted daemon lacks a host
+    // capability the revision requires (the session's own hello gate).
+    const capabilityUnsupported =
+      operation.kind === "CREATE_SANDBOX" &&
+      support?.status === "CONNECTED" &&
+      support.admissionEpoch === support.connectionEpoch &&
+      (await launchCapabilityVerdict(tx, input.hostId, host.userId, sandbox)) !== "admitted";
     const unsupported =
       nestedVirtUnsupported ||
+      capabilityUnsupported ||
       // U9.2: the capability re-check at the current epoch. A restore (or a
       // cached cold reconnect's `expectDisk`) on an admitted daemon without
       // `diskOffload` is refused unsupported, never sent.
@@ -2162,7 +2183,9 @@ async function settleRefusedDispatch(input: {
     // so no writer can change them between the read and CAS.
     const reconciledUnknown =
       operation.state === "UNKNOWN_OUTCOME" &&
-      ["unknown_outcome", "unsupported_capability"].includes(operation.errorCode ?? "") &&
+      ["unknown_outcome", "unsupported_capability", "host_capability_missing"].includes(
+        operation.errorCode ?? "",
+      ) &&
       operation.processPid === null &&
       first &&
       unsupported &&
@@ -2246,15 +2269,19 @@ async function settleRefusedDispatch(input: {
       attempt: input.prepared.attempt,
       hostId: input.hostId,
     };
+    const unsupportedCode =
+      capabilityUnsupported && !nestedVirtUnsupported
+        ? "host_capability_missing"
+        : "unsupported_capability";
     const failureCode = cancelled
       ? "cancelled"
       : unsupported
-        ? "unsupported_capability"
+        ? unsupportedCode
         : "credential_inactive";
     const failureDetail = cancelled
       ? "Operation cancelled."
       : unsupported
-        ? safeOperationError("unsupported_capability").message
+        ? safeOperationError(unsupportedCode).message
         : "Accepted dispatch authority is inactive.";
     const data: Prisma.SandboxOperationUpdateManyMutationInput =
       state === "QUEUED"
@@ -2284,7 +2311,9 @@ async function settleRefusedDispatch(input: {
         where: {
           ...operationActiveFenceWhere(fence),
           state: "UNKNOWN_OUTCOME",
-          errorCode: { in: ["unknown_outcome", "unsupported_capability"] },
+          errorCode: {
+            in: ["unknown_outcome", "unsupported_capability", "host_capability_missing"],
+          },
           acceptedAttempt: null,
           processPid: null,
           dispatchedConnectionEpoch: input.prepared.epoch,

@@ -1,6 +1,7 @@
 import { inspect } from "node:util";
 import {
   type CapacityReason,
+  type HostCapability,
   type HostFileErrorReason,
   type OperationErrorCode,
   type OperationFailure,
@@ -196,6 +197,7 @@ const KIND_BY_CODE = {
   "sandbox.invalid_transition": "conflict",
   UNSUPPORTED_CAPABILITY: "unsupported",
   "sandbox.unsupported_capability": "unsupported",
+  "sandbox.host_capability_missing": "unsupported",
   "sandbox.tunnel_not_found": "not_found",
   "sandbox.tunnel_link_not_found": "not_found",
   "sandbox.tunnel_port_undeclared": "invalid_request",
@@ -354,6 +356,8 @@ export type WsspErrorInit = {
   keyLimit?: KeySandboxLimitDetail | null;
   /** `FORBIDDEN` for a missing scope: the scopes the action needs that the key lacks. */
   missingScopes?: readonly SdkScope[] | null;
+  /** `sandbox.host_capability_missing`: the capability and its fix. */
+  hostCapability?: HostCapabilityDetail | null;
   cause?: unknown;
 };
 
@@ -362,6 +366,9 @@ export type WsspErrorInit = {
  * Authorization header, a response body or an original error object: `cause`
  * is a redacted copy built by `redactCause`.
  */
+/** `WsspError.hostCapability`: what a host must support, and how to get it. */
+export type HostCapabilityDetail = { capability: HostCapability; fix: "upgrade_host" };
+
 export class WsspError extends Error {
   override readonly name: string = "WsspError";
   readonly phase: WsspErrorPhase | null;
@@ -411,6 +418,13 @@ export class WsspError extends Error {
   readonly keyLimit: KeySandboxLimitDetail | null;
   /** `FORBIDDEN` for a missing scope: exactly the scopes to add to the key; null otherwise. */
   readonly missingScopes: readonly SdkScope[] | null;
+  /**
+   * `sandbox.host_capability_missing`: the host capability the template's
+   * image needs that no eligible host admits (`image.bootIdentity`), and the
+   * fix (`upgrade_host`: update the host daemon or use an updated host);
+   * null otherwise.
+   */
+  readonly hostCapability: HostCapabilityDetail | null;
 
   constructor(init: WsspErrorInit) {
     super(init.message, init.cause === undefined ? undefined : { cause: init.cause });
@@ -440,6 +454,7 @@ export class WsspError extends Error {
     this.valueInvalid = init.valueInvalid ? Object.freeze({ ...init.valueInvalid }) : null;
     this.keyLimit = init.keyLimit ? Object.freeze({ ...init.keyLimit }) : null;
     this.missingScopes = init.missingScopes ? Object.freeze([...init.missingScopes]) : null;
+    this.hostCapability = init.hostCapability ? Object.freeze({ ...init.hostCapability }) : null;
   }
 
   [inspect.custom]() {
@@ -476,6 +491,7 @@ export class WsspError extends Error {
       ...(this.valueInvalid ? { valueInvalid: this.valueInvalid } : {}),
       ...(this.keyLimit ? { keyLimit: this.keyLimit } : {}),
       ...(this.missingScopes ? { missingScopes: this.missingScopes } : {}),
+      ...(this.hostCapability ? { hostCapability: this.hostCapability } : {}),
     };
   }
 }

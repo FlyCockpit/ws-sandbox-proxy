@@ -52,6 +52,7 @@ import {
   vmSizeInvalid,
 } from "../errors";
 import { lockHostForSandboxOperation } from "../host-admission";
+import { publishedImageCapabilities } from "../host-capabilities";
 import { requestDigestMetadata } from "../idempotency";
 import { defaultIncusInstanceName } from "../incus-name";
 import { operationTransaction } from "../operation-transaction";
@@ -974,6 +975,8 @@ export async function finalizeCapture(
         revision: (last?.revision ?? 0) + 1,
         ...manifest,
         nestedVirt: built?.nestedVirt ?? parent.nestedVirt,
+        // imgcap I1: wssp-published images boot only with the identity step.
+        requiredCapabilities: publishedImageCapabilities(),
         cpuCount: built?.cpuCount ?? capture.defaultCpu ?? parent.cpuCount,
         memoryMiB: built?.memoryMiB ?? capture.defaultMemoryMiB ?? parent.memoryMiB,
         minDiskGiB,

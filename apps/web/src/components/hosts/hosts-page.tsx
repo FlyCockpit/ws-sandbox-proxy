@@ -874,6 +874,24 @@ function HostNetwork({ host, connected }: { host: HostItem; connected: boolean }
                   : t(`hosts:nestedVirt.reason.${host.nestedVirtReason ?? "node_policy"}`)}
           </dd>
         </div>
+        <div className="min-w-0">
+          <dt className="text-xs text-muted-foreground">{t("hosts:bootIdentity.label")}</dt>
+          <dd
+            data-host-boot-identity={
+              !connected
+                ? "offline"
+                : (host.hostCapabilities ?? []).includes("image.bootIdentity")
+                  ? "on"
+                  : "off"
+            }
+          >
+            {!connected
+              ? t("hosts:bootIdentity.offline")
+              : (host.hostCapabilities ?? []).includes("image.bootIdentity")
+                ? t("hosts:bootIdentity.on")
+                : t("hosts:bootIdentity.off")}
+          </dd>
+        </div>
       </dl>
       {unhealthy ? (
         <div data-host-guard-hint={guard} className="flex min-w-0 flex-col gap-2">

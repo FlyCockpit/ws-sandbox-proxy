@@ -185,9 +185,15 @@ type RestoreTarget = {
 };
 
 /** Pool stages a restore needs: no template image stages (the root comes
- * from the stored disk) and no builder (managed sandboxes never offload). */
+ * from the stored disk), no builder (managed sandboxes never offload) and no
+ * image host capabilities (imgcap I3a: a restore boots its stored disk, whose
+ * identity its first boot already set; the runtime skips the identity step). */
 const RESTORE_POOL_STAGES: readonly PlacementStage[] = PLACEMENT_STAGES.filter(
-  (stage) => stage !== "templateKnown" && stage !== "templateCurrent" && stage !== "builder",
+  (stage) =>
+    stage !== "templateKnown" &&
+    stage !== "templateCurrent" &&
+    stage !== "builder" &&
+    stage !== "hostCapability",
 );
 /** Own-host candidates one page of a selection reads. */
 const OWN_HOST_CANDIDATES = 64;
@@ -418,6 +424,8 @@ async function selectRestoreTargetOrNull(
               size,
               credential,
               nestedVirt: sandbox.nestedVirt,
+              // I3a: the stored disk boots, never the revision image.
+              requiredCapabilities: [],
             }),
           seen,
         );
@@ -444,11 +452,13 @@ async function selectRestoreTargetOrNull(
   // The requester's pool use grant (and its share quota on acquisition).
   const pooled = await admitOrNull(() => requirePoolUse(tx, principal, poolId), seen);
   if (!pooled) return null;
-  const revision = await tx.sandboxTemplateRevision.findFirst({
+  const row = await tx.sandboxTemplateRevision.findFirst({
     where: { id: sandbox.templateRevisionId, userId: ownerId },
     select: { id: true, incusFingerprint: true, architecture: true, manifestDigest: true },
   });
-  if (!revision) return null;
+  if (!row) return null;
+  // I3a: no image host capability applies to a restore (stage excluded too).
+  const revision = { ...row, requiredCapabilities: [] };
   const selected = await selectPoolTarget(
     tx,
     {
@@ -502,6 +512,7 @@ async function selectRestoreTargetOrNull(
       size,
       credential,
       nestedVirt: sandbox.nestedVirt,
+      requiredCapabilities: [],
     });
     await requirePoolMemberAcquisition(
       tx,

@@ -134,6 +134,17 @@ pub struct DaemonCapabilities {
         deserialize_with = "crate::egress::present"
     )]
     pub nested_virt_reason: Option<crate::NestedVirtReason>,
+    /// `image.bootIdentity` version: the runtime's readiness gives every
+    /// sandbox booted from a wssp-published image (no Incus templates,
+    /// cloud-init off) its own hostname and SSH host keys. The control plane
+    /// places revisions that need it only on hosts admitting it. Omitted
+    /// while 0; [`BOOT_IDENTITY_VERSION`] is the only other value.
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero_u32",
+        deserialize_with = "boot_identity_on_wire"
+    )]
+    pub boot_identity: u32,
     /// Optional stopped-disk transfer support; requires image fetching.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disk_offload: bool,
@@ -208,6 +219,7 @@ impl Default for DaemonCapabilities {
             nested_virt: false,
             nested_virt_for_others: false,
             nested_virt_reason: None,
+            boot_identity: 0,
             disk_offload: false,
             tunnel: None,
             tunnel_ports: false,
@@ -340,6 +352,80 @@ impl HostLeasePolicyV11 {
 
 fn is_zero(value: &u64) -> bool {
     *value == 0
+}
+
+pub(crate) fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+/// `bootIdentity` when present on the wire: exactly [`BOOT_IDENTITY_VERSION`]
+/// (0 is encoded by omission), like `DaemonCapabilitiesV11` and the server.
+fn boot_identity_on_wire<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    let value = u32::deserialize(deserializer)?;
+    if value == BOOT_IDENTITY_VERSION {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom(
+            "bootIdentity must be 1 when present",
+        ))
+    }
+}
+
+/// The `image.bootIdentity` capability version this protocol defines.
+pub const BOOT_IDENTITY_VERSION: u32 = 1;
+
+#[cfg(test)]
+mod boot_identity_tests {
+    use super::*;
+    use crate::capacity_v11::DaemonCapabilitiesV11;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn boot_identity_is_absent_or_exactly_one_in_both_parsers() {
+        let legacy = serde_json::to_value(DaemonCapabilities::default()).unwrap();
+        assert!(legacy.get("bootIdentity").is_none());
+        assert_eq!(
+            serde_json::from_value::<DaemonCapabilities>(legacy.clone())
+                .unwrap()
+                .boot_identity,
+            0
+        );
+        let mut one = legacy.clone();
+        one["bootIdentity"] = json!(1);
+        assert_eq!(
+            serde_json::from_value::<DaemonCapabilities>(one.clone())
+                .unwrap()
+                .boot_identity,
+            BOOT_IDENTITY_VERSION
+        );
+        assert_eq!(
+            serde_json::from_value::<DaemonCapabilitiesV11>(one)
+                .unwrap()
+                .boot_identity,
+            BOOT_IDENTITY_VERSION
+        );
+        for bad in [
+            json!(0),
+            json!(2),
+            json!(true),
+            Value::Null,
+            json!("1"),
+            json!(1.5),
+        ] {
+            let mut raw = legacy.clone();
+            raw["bootIdentity"] = bad.clone();
+            assert!(
+                serde_json::from_value::<DaemonCapabilities>(raw.clone()).is_err(),
+                "{bad}"
+            );
+            assert!(
+                serde_json::from_value::<DaemonCapabilitiesV11>(raw).is_err(),
+                "{bad}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

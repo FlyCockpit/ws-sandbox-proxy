@@ -380,6 +380,10 @@ export const daemonCapabilitiesV11Schema = z
     nestedVirt: z.boolean().optional(),
     nestedVirtForOthers: z.boolean().optional(),
     nestedVirtReason: z.enum(["node_policy", "runtime_unsupported", "kernel_disabled"]).optional(),
+    /** `image.bootIdentity` version (Rust `BOOT_IDENTITY_VERSION`): readiness gives
+     * images without Incus templates or cloud-init their own hostname and SSH
+     * host keys. Absent on older daemons. */
+    bootIdentity: z.literal(1).optional(),
     /** Optional stopped-disk offload support; requires image fetching. */
     diskOffload: z.literal(true).optional(),
     /** WP8 terminal reattach grace; omitted by daemons that never detach a PTY. */

@@ -276,7 +276,8 @@ export async function seedLaunchHost(
             admissionRuntime: "FAKE" as const,
             inventoryAcknowledgedEpoch: epoch,
             daemonSchedulable: true,
-            daemonFeatures: { egressPolicy: true, terminal: true },
+            // A current daemon also admits `image.bootIdentity` (imgcap).
+            daemonFeatures: { egressPolicy: true, terminal: true, bootIdentity: 1 },
             journalKeyVersion: 1,
             journalKeyId: requestDigestMetadata().requestDigestKeyId,
             journalKeyAcknowledgedEpoch: epoch,

@@ -13,6 +13,8 @@ export const revisionPublicSelect = {
   templateId: true,
   revision: true,
   nestedVirt: true,
+  // Placement reads it from here (imgcap I3); the revision DTO shows it.
+  requiredCapabilities: true,
   cpuCount: true,
   memoryMiB: true,
   defaultDiskGiB: true,

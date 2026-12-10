@@ -154,3 +154,20 @@ it("bounds BAD_REQUEST issues and drops malformed ones", () => {
     mcpError(new ORPCError("CONFLICT", { data: { issues } })).structuredContent.error,
   ).not.toHaveProperty("issues");
 });
+it("names a host capability refusal's capability and fix, and drops an unknown one", () => {
+  const refusal = (capability: string) =>
+    mcpError(
+      new ORPCError("CONFLICT", {
+        data: { code: "sandbox.host_capability_missing", capability, fix: "upgrade_host" },
+      }),
+    );
+  expect(refusal("image.bootIdentity").structuredContent.error).toMatchObject({
+    code: "sandbox.host_capability_missing",
+    capability: "image.bootIdentity",
+    fix: "upgrade_host",
+  });
+  const unknown = refusal("private_internal_identifier").structuredContent.error;
+  expect(unknown).toMatchObject({ code: "sandbox.host_capability_missing" });
+  expect(unknown).not.toHaveProperty("capability");
+  expect(unknown).not.toHaveProperty("fix");
+});

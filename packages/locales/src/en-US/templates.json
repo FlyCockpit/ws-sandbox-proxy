@@ -449,6 +449,7 @@
       "contextUpload": "The build was accepted, but the context upload failed. Start a new build to try again.",
       "notCancellable": "The build already finished.",
       "egressModeUnavailable": "Open egress isn't available on this server yet. Choose the allowlist.",
+      "hostCapabilityMissing": "No host here can run the images this build needs yet: its daemon needs an update. Update the host (wssp host update), or build on an updated host or pool.",
       "notFound": "The template, host or pool was not found.",
       "forbidden": "You don't have access to that.",
       "rateLimited": "Too many requests. Wait a moment and try again.",
@@ -463,6 +464,8 @@
       "root": "Built with root steps",
       "guestRoot": "Captured with guest root",
       "guestRootHint": "Sandboxes from this revision may reach root, even with root (sudo) turned off.",
+      "bootIdentity": "Needs an updated host",
+      "bootIdentityHint": "Sandboxes from this revision start only on hosts whose daemon gives each sandbox its own hostname and SSH host keys. Hosts that need an update are skipped; update them with wssp host update.",
       "wsspRecipe": "Built by WS Sandbox Proxy's base recipe",
       "wsspRecipeHint": "Its root steps are WS Sandbox Proxy's own verified base recipe, so they don't let sandboxes from it run as root.",
       "upstream": "Upstream image",
@@ -609,6 +612,7 @@
       "hostCapacity": "The builder host didn't have enough free memory, vCPU or disk. Wait for sandboxes there to stop, build on another host or pool, or ask for less in Build resources. Then build again.",
       "placementTimeout": "No builder host took the build before its time limit. Check that the host is connected, or build on another host or pool. Then build again.",
       "hostUnavailable": "The builder host wasn't available (offline, draining or switched off for this pool). Check it on the Hosts page, or build on another host or pool. Then build again.",
+      "hostCapabilityMissing": "The target's hosts can't create sandboxes from this build's images yet: their daemon is older than this server. Update the host (wssp host update), or build on an updated host or pool. Then build again.",
       "openImageSettings": "Open Settings › Images & builds"
     }
   },
@@ -668,6 +672,7 @@
         "too_recent": "Refreshed recently.",
         "quota": "Your build limits are used up. Try again later.",
         "no_target": "No host or pool from the last preparation is available. Use Try again with a target.",
+        "host_capability_missing": "No host of the last preparation's target can run templates this server publishes yet. Update the host (wssp host update), or use Try again with an updated host.",
         "other": "Nothing was started."
       }
     }
@@ -809,6 +814,7 @@
       "not_builder": "template builds are disabled",
       "foreign_builds_off": "builds or images from other accounts are not allowed",
       "failed_attempt": "already failed this build",
+      "host_capability_missing": "the host daemon is too old for this image",
       "startup_unsupported": "template startup is unsupported",
       "image_unknown": "base image is unavailable",
       "offline": "host is offline or draining",

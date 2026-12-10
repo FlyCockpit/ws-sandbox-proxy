@@ -11,6 +11,7 @@ import {
 import type { Principal } from "../../sandbox/contracts";
 import { lockOwnerPlacement } from "../../sandbox/direct-placement";
 import { hostNotFound, templateNotFound } from "../../sandbox/errors";
+import { publishedImageCapabilities, targetHasCapabilities } from "../../sandbox/host-capabilities";
 import { imageDistributionMode } from "../../sandbox/image-store/config";
 import { requireBuildTarget } from "../../sandbox/pool-placement";
 import {
@@ -212,6 +213,9 @@ async function upsertUpstreamRevision(
       defaultDiskGiB: entry.resources.diskGiB,
       manifestDigest: await sha256Hex(canonicalJson(manifest)),
       sourceKind: "UPSTREAM",
+      // An upstream image keeps its Incus templates and cloud-init: it
+      // boots on any daemon (imgcap I1).
+      requiredCapabilities: [],
     },
     select: { id: true },
   });
@@ -479,6 +483,8 @@ export async function createCommunityTemplate(
       baseRevisionId: base.id,
       size: entry.resources,
       timeoutMs: templateBuildLeaseMs(timeoutMinutes, config.captureWindowMinutes),
+      // The verify VM boots the published output on the same target.
+      outputRequires: publishedImageCapabilities(),
     });
     const build = await insertCommunityBuild(tx, {
       ownerId: principal.ownerId,
@@ -604,6 +610,8 @@ export async function retryCommunityTemplate(
       baseRevisionId: base.id,
       size: entry.resources,
       timeoutMs: templateBuildLeaseMs(timeoutMinutes, config.captureWindowMinutes),
+      // The verify VM boots the published output on the same target.
+      outputRequires: publishedImageCapabilities(),
     });
     const build = await insertCommunityBuild(tx, {
       ownerId: principal.ownerId,
@@ -639,7 +647,8 @@ export type RefreshOutcome =
         | "unchanged"
         | "too_recent"
         | "quota"
-        | "no_target";
+        | "no_target"
+        | "host_capability_missing";
     };
 
 /**
@@ -733,6 +742,12 @@ async function refreshCommunityTemplateLocked(
   }
   const target = await lastTarget(tx, input.ownerId, input.templateId);
   if (!target) return { kind: "skipped", reason: "no_target" };
+  // imgcap: build acceptance's output obligation (its verify VM and every
+  // create boot the published output on this target). The base obligation
+  // holds trivially: an UPSTREAM pin requires nothing. Checked before the
+  // pin is written, so a skip changes nothing.
+  if (!(await targetHasCapabilities(tx, input.ownerId, target, publishedImageCapabilities())))
+    return { kind: "skipped", reason: "host_capability_missing" };
   const base = await upsertUpstreamRevision(tx, input.ownerId, input.templateId, entry, input.pin);
   // Older pins that no active build uses retire as `superseded`.
   await tx.sandboxTemplateRevision.updateMany({

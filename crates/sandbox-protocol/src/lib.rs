@@ -92,10 +92,10 @@ pub use vm_size::{
 };
 
 pub use capabilities::{
-    DEFAULT_MAX_LEASE_MS, DaemonCapabilities, HostInventorySnapshot, HostLeasePolicyV11,
-    HostQuiesceAckV11, HostQuiesceV11, HostTerminalPolicyV11, LEASE_CEILING_MAX_MS,
-    LEASE_CEILING_MIN_MS, NegotiatedCapabilities, NestedVirtReason, PolicyReconcilerHealth,
-    RuntimeKind, valid_lease_ceiling,
+    BOOT_IDENTITY_VERSION, DEFAULT_MAX_LEASE_MS, DaemonCapabilities, HostInventorySnapshot,
+    HostLeasePolicyV11, HostQuiesceAckV11, HostQuiesceV11, HostTerminalPolicyV11,
+    LEASE_CEILING_MAX_MS, LEASE_CEILING_MIN_MS, NegotiatedCapabilities, NestedVirtReason,
+    PolicyReconcilerHealth, RuntimeKind, valid_lease_ceiling,
 };
 pub use command::{
     CommandRunSpec, serialized_command_payload_bytes, validate_command_run_spec,

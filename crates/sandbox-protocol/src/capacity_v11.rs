@@ -408,6 +408,9 @@ pub struct DaemonCapabilitiesV11 {
         deserialize_with = "crate::egress::present"
     )]
     pub nested_virt_reason: Option<crate::NestedVirtReason>,
+    /// Optional `image.bootIdentity` version (0 = absent, else 1).
+    #[serde(default, skip_serializing_if = "crate::capabilities::is_zero_u32")]
+    pub boot_identity: u32,
     /// Optional stopped-disk transfer support; requires image fetching.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disk_offload: bool,
@@ -544,6 +547,15 @@ impl TryFrom<serde_json::Value> for DaemonCapabilitiesV11 {
         {
             return Err(VmSizeError);
         }
+        // Absent on older daemons; otherwise exactly the version this
+        // protocol defines (never 0, which is encoded by omission).
+        let boot_identity = match object.remove("bootIdentity") {
+            None => 0,
+            Some(raw) if raw.as_u64() == Some(u64::from(crate::BOOT_IDENTITY_VERSION)) => {
+                crate::BOOT_IDENTITY_VERSION
+            }
+            Some(_) => return Err(VmSizeError),
+        };
         // Offload staging and restore fetch ride on the image cache.
         if disk_offload && !image.as_ref().is_some_and(|image| image.fetch) {
             return Err(VmSizeError);
@@ -633,6 +645,7 @@ impl TryFrom<serde_json::Value> for DaemonCapabilitiesV11 {
             nested_virt,
             nested_virt_for_others,
             nested_virt_reason,
+            boot_identity,
             disk_offload,
             tunnel,
             tunnel_ports,

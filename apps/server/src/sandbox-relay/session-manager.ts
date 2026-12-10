@@ -306,6 +306,8 @@ type SessionState = {
   guestSudo?: boolean;
   nestedVirt?: boolean;
   nestedVirtForOthers?: boolean;
+  /** Hello `image.bootIdentity` (host-capabilities.ts), as admitted. */
+  hostCapabilities?: readonly string[];
   /** Hello `diskOffload`: the daemon speaks the `disk.*`
    * frames and accepts the reconnect disk fields. */
   diskOffload?: boolean;
@@ -1726,10 +1728,20 @@ export class SandboxRelaySessionManager {
               currentPlacementId: true,
               nestedVirt: true,
               purpose: true,
+              SandboxTemplateRevision: { select: { requiredCapabilities: true } },
             },
           });
           // Missing or superseded S is stale dispatch, not allocation evidence.
           if (!sandbox) return null;
+          // imgcap I3, second layer behind the outbox gate: a create boots
+          // the revision's image on this session's daemon.
+          if (
+            input.kind === "sandbox.create" &&
+            sandbox.SandboxTemplateRevision.requiredCapabilities.some(
+              (capability) => !session.hostCapabilities?.includes(capability),
+            )
+          )
+            return null;
           if (
             (sandbox.nestedVirt === true) !== (input.nestedVirt === true) ||
             (input.nestedVirt === true && sandbox.purpose !== "WORKLOAD")
@@ -3010,7 +3022,13 @@ export class SandboxRelaySessionManager {
           );
           return;
         case "host.admission":
-          await recordHostAdmission(sender, message, now, session.admissionState);
+          if (await recordHostAdmission(sender, message, now, session.admissionState))
+            // Admission decides the runtime the capability is admitted for
+            // (inventory-reconcile.ts): keep this session's view the same.
+            session.hostCapabilities =
+              message.runtimeKind === "incus_kvm" || message.runtimeKind === "fake"
+                ? (session.hostCapabilities ?? [])
+                : [];
           return;
         case "availability.result":
           await session.availabilityCensus?.accept(message);
@@ -4303,6 +4321,11 @@ export class SandboxRelaySessionManager {
       full.daemon.capabilities.nestedVirt === true;
     session.nestedVirtForOthers =
       session.nestedVirt && full.daemon.capabilities.nestedVirtForOthers === true;
+    session.hostCapabilities =
+      full.daemon.capabilities.runtimeKind !== "unsupported" &&
+      full.daemon.capabilities.bootIdentity === 1
+        ? ["image.bootIdentity"]
+        : [];
     session.diskOffload = full.daemon.capabilities.diskOffload === true;
     session.tunnelCapable = full.daemon.capabilities.tunnel !== undefined;
     session.tunnelPorts = full.daemon.capabilities.tunnelPorts === true;

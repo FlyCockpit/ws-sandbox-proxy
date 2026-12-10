@@ -122,6 +122,7 @@
     "transport": "Error de transporte",
     "unknown_outcome": "Resultado desconocido",
     "unsupported_capability": "No admitido",
+    "host_capability_missing": "El daemon del host es demasiado antiguo para la imagen de esta plantilla. Actualiza el host (wssp host update) o usa un host actualizado.",
     "digest_key_changed": "La clave de verificación cambió",
     "digest_key_unavailable": "La clave de verificación no está disponible",
     "receipt_digest_pruned": "No se puede reproducir el recibo",

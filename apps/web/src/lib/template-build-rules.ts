@@ -97,12 +97,14 @@ const FAILURE_DETAIL_KEYS: Readonly<Record<string, string>> = {
   "sandbox.host_capacity": "hostCapacity",
   placement_timeout: "placementTimeout",
   "sandbox.host_unavailable": "hostUnavailable",
+  host_capability_missing: "hostCapabilityMissing",
 };
 export type FailureDetailKey =
   | "noBuilder"
   | "hostCapacity"
   | "placementTimeout"
-  | "hostUnavailable";
+  | "hostUnavailable"
+  | "hostCapabilityMissing";
 
 /** The sentence key of a known failure detail, or null (shown raw, as secondary text). */
 export function failureDetailKey(detail: string | null): FailureDetailKey | null {
@@ -472,6 +474,7 @@ export type BuildProblem =
   | { kind: "contextMismatch" }
   | { kind: "notCancellable" }
   | { kind: "egressModeUnavailable" }
+  | { kind: "hostCapabilityMissing" }
   | { kind: "communityKeyScope" }
   | { kind: "communityUnavailable"; reason: "index_unreachable" | "no_tested_version" }
   | { kind: "communityManaged" }
@@ -538,6 +541,8 @@ export function buildProblem(error: unknown, route?: "createBuild"): BuildProble
       return { kind: "notCancellable" };
     case "template.build_egress_mode_unavailable":
       return { kind: "egressModeUnavailable" };
+    case "sandbox.host_capability_missing":
+      return { kind: "hostCapabilityMissing" };
     case "template.community_key_scope":
       return { kind: "communityKeyScope" };
     case "template.community_unavailable":
@@ -605,6 +610,7 @@ const COMMUNITY_REFRESH_SKIPS = [
   "too_recent",
   "quota",
   "no_target",
+  "host_capability_missing",
 ] as const;
 export type CommunityRefreshSkip = (typeof COMMUNITY_REFRESH_SKIPS)[number] | "other";
 const REFRESH_SKIPS: ReadonlySet<string> = new Set(COMMUNITY_REFRESH_SKIPS);

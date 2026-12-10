@@ -189,7 +189,12 @@ import {
   materializePlacement,
 } from "../placement-materialize";
 import { lockPoolGraph, lockPoolGraphShared } from "../pool-locks";
-import { type PlacedResult, resolvePlacement, retryPlacement } from "../pool-placement";
+import {
+  buildTargetCapabilities,
+  type PlacedResult,
+  resolvePlacement,
+  retryPlacement,
+} from "../pool-placement";
 import {
   attributionOf,
   budgetSubjectOf,
@@ -1397,7 +1402,9 @@ export const createSandbox = serviceProcedure(
       },
       async (error: unknown) =>
         rethrowSensitiveSandboxError(
-          serviceAdmissionError(await rebuildAfterRefusal(owner, input.template, error)),
+          serviceAdmissionError(
+            await rebuildAfterRefusal(owner, input.template, error, buildTargetCapabilities),
+          ),
         ),
     );
   },

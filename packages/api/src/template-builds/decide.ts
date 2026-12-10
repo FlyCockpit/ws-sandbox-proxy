@@ -893,6 +893,17 @@ export function classifyServiceError(
   if (action === "capture" && code && RETRYABLE_CAPTURE_CODES.has(code))
     return { kind: "retryable" };
   if (error.code === "FORBIDDEN") return { kind: "ambiguous" };
+  // No host the build may use can create a VM from the base (create) or the
+  // published output (vcreate) image: static until a host update, so the
+  // build ends now with the cause instead of spending its deadline (imgcap).
+  if (code === "sandbox.host_capability_missing" && (action === "create" || action === "vcreate"))
+    return {
+      kind: "terminal",
+      failure: {
+        errorCode: action === "vcreate" ? "build_verify_failed" : "build_placement_failed",
+        errorDetail: "host_capability_missing",
+      },
+    };
   // A verify create refused before its VM row exists retries until the
   // verify deadline (`deadlineFailure`), never ends the build early.
   if (action === "vcreate") return { kind: "retryable", phase: "verifying" };

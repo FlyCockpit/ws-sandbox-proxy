@@ -132,6 +132,7 @@
     "transport": "Transport error",
     "unknown_outcome": "Outcome unknown",
     "unsupported_capability": "Not supported",
+    "host_capability_missing": "The host's daemon is too old for this template's image. Update the host (wssp host update) or use an updated host.",
     "digest_key_changed": "Verification key changed",
     "digest_key_unavailable": "Verification key unavailable",
     "receipt_digest_pruned": "Receipt replay is unavailable",

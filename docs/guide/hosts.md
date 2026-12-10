@@ -1569,6 +1569,27 @@ vCPU or the chosen storage pool's committed GiB, whichever is fullest); see
 
 ## Upgrades
 
+### Host updates and template images
+
+Revisions captured or built on this release require the host capability
+`image.bootIdentity`: their images have no Incus templates and boot with
+cloud-init turned off, so the daemon's readiness gives each new sandbox its own
+hostname and SSH host keys. Hosts that do not report this capability (daemons
+older than this release, including 1.5.x) are skipped when a sandbox, build VM
+or verify VM is created from such a revision. If no eligible host is left, the
+create fails with `sandbox.host_capability_missing` (`capability:
+"image.bootIdentity"`) instead of waiting; template builds end with
+`build_placement_failed` or `build_verify_failed` and detail
+`host_capability_missing`. Update the host (`wssp host update`, or **Update** on
+the dashboard); its next connection lifts the refusal. The host page shows
+**Template images** for each connected host. Existing revisions keep running on every
+host, except capture/build revisions captured on a host whose latest confirmed
+dashboard update before the capture installed 1.5.0 or later: the upgrade marks
+those as well. Revisions captured on 1.5.x hosts updated by hand are not
+recorded and stay unmarked, so update every host before capturing templates you
+share across hosts. Starting or restoring an existing sandbox is
+never refused for this: its disk already has its identity.
+
 ### Dashboard updates
 
 The host owner can press **Update** on a host or **Update all** on the hosts

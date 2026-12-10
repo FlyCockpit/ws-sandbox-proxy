@@ -52,6 +52,9 @@ it("returns only catalog fields for every supported error and redacts unknown an
           ...(code === "lease_exceeds_policy" ? { maxTimeoutMs: 21_600_000 } : {}),
           ...(code === "sandbox.capture_unsupported" ? { reason: "storage" } : {}),
           ...(code === "sandbox.unsupported_capability" ? { reason: "nested_virt" } : {}),
+          ...(code === "sandbox.host_capability_missing"
+            ? { capability: "image.bootIdentity", fix: "upgrade_host" }
+            : {}),
           ...(code === "sandbox.image_quota_exceeded" ? { scope: "stored" } : {}),
           ...(code === "capacity_wait_exceeds_policy" ? { maxWaitMs: 3_600_000 } : {}),
           ...(code === "sandbox.capacity_queue_full" ? { scope: "key" } : {}),
@@ -99,6 +102,9 @@ it("returns only catalog fields for every supported error and redacts unknown an
           ...(code === "lease_exceeds_policy" ? { maxTimeoutMs: 21_600_000 } : {}),
           ...(code === "sandbox.capture_unsupported" ? { reason: "storage" } : {}),
           ...(code === "sandbox.unsupported_capability" ? { reason: "nested_virt" } : {}),
+          ...(code === "sandbox.host_capability_missing"
+            ? { capability: "image.bootIdentity", fix: "upgrade_host" }
+            : {}),
           ...(code === "sandbox.image_quota_exceeded" ? { scope: "stored" } : {}),
           ...(code === "capacity_wait_exceeds_policy" ? { maxWaitMs: 3_600_000 } : {}),
           ...(code === "sandbox.capacity_queue_full" ? { scope: "key" } : {}),
