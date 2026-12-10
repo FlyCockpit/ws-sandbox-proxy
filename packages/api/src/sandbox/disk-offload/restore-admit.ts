@@ -37,6 +37,7 @@ import {
   leaseTransactionNow,
   rememberedLeaseTimeoutMs,
   resolveLeaseTimeout,
+  validateRequestLeaseTimeout,
 } from "../lease";
 import { leaseRequestOf, readLockedPathLimit, requireLeaseWithinPolicy } from "../lease-policy";
 import { createSandboxOutboxEvent, sandboxOutboxTransaction } from "../outbox";
@@ -871,6 +872,7 @@ export async function acceptRestore(
   // A start without a lease reuses the remembered one; the stored wait intent
   // carries the resolved value. A concurrent acceptance moves the generation,
   // which the locked re-read below refuses.
+  validateRequestLeaseTimeout(input.request.timeoutMs);
   const request: RestoreRequest = {
     ...input.request,
     timeoutMs: input.request.timeoutMs ?? (await rememberedLeaseTimeoutMs(tx, head)),
@@ -1042,7 +1044,7 @@ export async function placeRestore(
     return "ended";
   }
   try {
-    authorizeRestoreIntent(principal, intentShape(request));
+    authorizeRestoreIntent(principal, intentShape(request), "stored");
     await authorizeServiceAction(principal, "sandboxes.reconnect", { sandboxId: head.id }, tx);
   } catch (error) {
     if (!(error instanceof ORPCError)) throw error;

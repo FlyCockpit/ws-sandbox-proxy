@@ -1,22 +1,22 @@
 import { createHash } from "node:crypto";
-import { ORPCError } from "@orpc/server";
 import type { Prisma } from "@wssp/db";
 import { metadataSchema, SANDBOX_STATES } from "@wssp/sandbox-contracts";
 import { cursorWhere } from "../lib/pagination";
+import { parseRequestInput, requestInputRefusal } from "../lib/request-input";
 import { serviceResourceFilter } from "../lib/sdk-key-access";
 import { type ListSandboxesInput, listDashboardSandboxesInput, type Principal } from "./contracts";
 import { managedSandboxListFilter } from "./managed-sandbox";
 import { recordedKeyIdOf, viewerOf } from "./principal-kinds";
 
 function invalidCursor(): never {
-  throw new ORPCError("BAD_REQUEST", { message: "Invalid sandbox pagination cursor." });
+  throw requestInputRefusal(["cursor"], "invalid cursor", {
+    message: "Invalid sandbox pagination cursor.",
+  });
 }
 
 /** One SQL predicate shared by discovery and the dashboard, before cursor/take. */
 function sandboxListQuery(owner: Principal, raw: ListSandboxesInput) {
-  const parsed = listDashboardSandboxesInput.safeParse(raw);
-  if (!parsed.success) throw new ORPCError("BAD_REQUEST");
-  const input = parsed.data;
+  const input = parseRequestInput(listDashboardSandboxesInput, raw, "Bad Request");
   const status = input.status ?? (input.states ? "all" : "active");
   const states = [...new Set(input.states ?? SANDBOX_STATES)]
     .filter((state) =>

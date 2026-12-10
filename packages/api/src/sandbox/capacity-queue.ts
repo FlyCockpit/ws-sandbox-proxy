@@ -804,7 +804,7 @@ async function followRebuild(
       : "gone";
   // Rebuilt: re-resolve the creator's selector (its own allowlists) and
   // follow it. A refusal here ends the wait through `endCodeFor`.
-  const next = await resolveTemplateRevision(tx, principal, sandbox.originalSelector);
+  const next = await resolveTemplateRevision(tx, principal, sandbox.originalSelector, "stored");
   if (next.id === wait.templateRevisionId) return { revisionId: next.id };
   const moved = await tx.sandbox.updateMany({
     where: { id: wait.sandboxId, userId: wait.userId, state: "WAITING_FOR_CAPACITY" },
@@ -866,7 +866,12 @@ async function placeLocked(
       egressMode: intent.egress.request.mode,
       tunnel: intent.tunnelPorts !== undefined,
     },
-    { gate: capacityGate(wait.seq), allowWait: true, buildId: wait.Sandbox.buildId },
+    {
+      gate: capacityGate(wait.seq),
+      allowWait: true,
+      buildId: wait.Sandbox.buildId,
+      inputSource: "stored",
+    },
   );
   if ("kind" in outcome) {
     await tx.sandboxCapacityWait.updateMany({

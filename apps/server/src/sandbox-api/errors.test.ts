@@ -474,7 +474,7 @@ it("returns a retryable authority-change envelope without internal-error logging
 
 it("names the field and the refused code point for a name with a line break or bidi control, never the value", async () => {
   const { captureBodySchema, createCredentialBodySchema } = await import("@wssp/sandbox-contracts");
-  const { SdkRequestValidationError } = await import("./errors.js");
+  const { RequestInputError, requestIssues } = await import("@wssp/api/lib/request-input");
   for (const [schema, body, path, codePoint] of [
     [
       createCredentialBodySchema,
@@ -499,7 +499,7 @@ it("names the field and the refused code point for a name with a line break or b
     app.post("/", () => {
       const parsed = (schema as typeof createCredentialBodySchema).safeParse(body);
       if (parsed.success) throw new Error("expected a validation failure");
-      throw new SdkRequestValidationError(schema, parsed.error);
+      throw new RequestInputError(requestIssues(schema, parsed.error.issues));
     });
     const response = await app.request("/", { method: "POST" });
     expect(response.status).toBe(400);
@@ -519,21 +519,22 @@ it("names the field and the refused code point for a name with a line break or b
 
 it("never echoes an input-derived record key in a validation path", async () => {
   const { createSandboxBodySchema } = await import("@wssp/sandbox-contracts");
-  const { SdkRequestValidationError } = await import("./errors.js");
+  const { RequestInputError, requestIssues } = await import("@wssp/api/lib/request-input");
   const parsed = createSandboxBodySchema.safeParse({
     template: "base",
     envs: { PRIVATE_KEY_NAME: ["not a string"] },
   });
   expect(parsed.success).toBe(false);
   if (parsed.success) return;
-  const error = new SdkRequestValidationError(createSandboxBodySchema, parsed.error);
-  expect(JSON.stringify(error.issues)).not.toContain("PRIVATE_KEY_NAME");
-  expect(error.issues.some((issue) => issue.path[0] === "envs" && issue.path.length === 1)).toBe(
-    true,
-  );
+  const error = new RequestInputError(requestIssues(createSandboxBodySchema, parsed.error.issues));
+  expect(JSON.stringify(error.data.issues)).not.toContain("PRIVATE_KEY_NAME");
+  expect(
+    error.data.issues.some((issue) => issue.path[0] === "envs" && issue.path.length === 1),
+  ).toBe(true);
 });
 
-it("passes a service name refusal through as BAD_REQUEST issues, rebuilt from the code point only", async () => {
+it("preserves the service display-text refusal wire output", async () => {
+  const { requestInputRefusal } = await import("@wssp/api/lib/request-input");
   const app = new Hono<{ Variables: { requestId: string } }>();
   app.use("*", async (c, next) => {
     c.set("requestId", "generated-id");
@@ -541,16 +542,10 @@ it("passes a service name refusal through as BAD_REQUEST issues, rebuilt from th
   });
   app.onError((e, c) => sdkErrorResponse(c, e));
   app.post("/", () => {
-    throw new ORPCError("BAD_REQUEST", {
-      message: "private service text",
-      data: {
-        issues: [
-          { path: ["displayName"], displayTextCodePoint: "U+202E" },
-          { path: ["private value"], displayTextCodePoint: "U+000A" },
-          { path: ["displayName"], displayTextCodePoint: "not a code point" },
-        ],
-      },
-    });
+    throw requestInputRefusal(
+      ["displayName"],
+      "Line breaks, control characters and text-direction controls are not allowed (found U+202E).",
+    );
   });
   const response = await app.request("/", { method: "POST" });
   expect(response.status).toBe(400);

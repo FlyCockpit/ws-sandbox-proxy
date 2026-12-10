@@ -12,6 +12,7 @@ import {
 import { z } from "zod";
 import { isPrismaUniqueViolation } from "../../lib/prisma-errors";
 import { createProcedureBudget } from "../../lib/procedure-budget";
+import { parseRequestInput } from "../../lib/request-input";
 import { authorizeServiceAction, serviceProcedure } from "../../lib/sdk-key-access";
 import { consumeSandboxWriteBudget } from "../budgets";
 import type { Principal } from "../contracts";
@@ -139,10 +140,11 @@ async function pollUntil(
 export const runHostCommand = serviceProcedure(
   { action: "hostCommands.run", target },
   async (principal: Principal, input: HostInput & HostCommandInput) => {
-    const parsed = hostCommandBodySchema.safeParse(
+    const parsed = parseRequestInput(
+      hostCommandBodySchema,
       (({ hostId: _h, idempotencyKey: _k, ...body }) => body)(input),
+      "Bad Request",
     );
-    if (!parsed.success) throw new ORPCError("BAD_REQUEST");
     const sdkKeyId = hostCredentialId(principal);
     await startBudget(sdkKeyId);
     await consumeSandboxWriteBudget(principal.ownerId, "ordinary");
@@ -155,7 +157,7 @@ export const runHostCommand = serviceProcedure(
           .toString("base64url")
       : randomBytes(16).toString("base64url");
     // Persist acceptance before dispatch. A retry can poll, never start it twice.
-    const subjectHmac = hostSubjectHmac(JSON.stringify(parsed.data));
+    const subjectHmac = hostSubjectHmac(JSON.stringify(parsed));
     const row = await prisma.hostAuditEvent
       .upsert({
         where: { commandId },
@@ -167,7 +169,7 @@ export const runHostCommand = serviceProcedure(
           kind: "COMMAND",
           commandId,
           state: "running",
-          program: hostCommandProgram(parsed.data),
+          program: hostCommandProgram(parsed),
           subjectHmac,
         },
         update: {},
@@ -213,7 +215,7 @@ export const runHostCommand = serviceProcedure(
       try {
         await authorizeServiceAction(principal, "hostCommands.run", target(input));
         const status = await hostAccess().start(principal, input.hostId, {
-          ...parsed.data,
+          ...parsed,
           commandId,
         });
         await prisma.hostAuditEvent.updateMany({
@@ -279,9 +281,8 @@ export const getHostCommand = serviceProcedure(
       waitMs?: number;
     },
   ) => {
-    const parsed = pollInputSchema.safeParse(input);
-    if (!parsed.success) throw new ORPCError("BAD_REQUEST");
-    return pollUntil(principal, { hostId: input.hostId, ...parsed.data });
+    const parsed = parseRequestInput(pollInputSchema, input, "Bad Request");
+    return pollUntil(principal, { hostId: input.hostId, ...parsed });
   },
 );
 export const writeHostCommandStdin = serviceProcedure(
@@ -290,15 +291,18 @@ export const writeHostCommandStdin = serviceProcedure(
     principal: Principal,
     input: HostInput & { commandId: string; data: string; eof: boolean },
   ) => {
-    const parsed = hostCommandStdinBodySchema.safeParse({ data: input.data, eof: input.eof });
-    if (!parsed.success || !hostCommandIdSchema.safeParse(input.commandId).success)
-      throw new ORPCError("BAD_REQUEST");
+    const parsed = parseRequestInput(
+      hostCommandStdinBodySchema,
+      { data: input.data, eof: input.eof },
+      "Bad Request",
+    );
+    parseRequestInput(hostCommandIdSchema, input.commandId, "Bad Request", ["commandId"]);
     const row = await ownedCommand(principal, input);
     await consumeSandboxWriteBudget(principal.ownerId, "stdin");
     if (row.state !== "running")
       return { commandId: input.commandId, accepted: false, reason: "not_running" };
     return hostAccess().stdin(principal, input.hostId, {
-      ...parsed.data,
+      ...parsed,
       commandId: input.commandId,
     });
   },

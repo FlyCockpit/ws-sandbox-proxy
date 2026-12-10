@@ -8,12 +8,17 @@ import type {
 } from "@wssp/db";
 import prisma from "@wssp/db";
 import { lockOwnerForAdmission } from "@wssp/db/account-deletion";
-import type { ReadinessCheck, ReadinessFailureReason } from "@wssp/sandbox-contracts";
+import {
+  type ReadinessCheck,
+  type ReadinessFailureReason,
+  sandboxTimeoutSchema,
+} from "@wssp/sandbox-contracts";
 import {
   hasOpenCredentialLeases,
   settleCredentialTeardown,
   settleOperationCredentials,
 } from "../credentials/teardown";
+import { requestInputRefusal } from "../lib/request-input";
 import { type AuthorizingPrincipal, OPERATION_DISPATCH_KIND } from "./contracts";
 import {
   type DigestContextSnapshot,
@@ -86,9 +91,19 @@ export function parseLeaseExpireAction(
  * `requireLeaseWithinPolicy` inside NEW acceptance, never during replay.
  */
 export function resolveLeaseTimeout(timeoutMs = LEASE_DEFAULT_MS, now = Date.now()): Date {
+  // J3: deadline arithmetic also consumes remembered leases and durable waits.
+  // Request acceptance validates its own value before selecting a stored fallback.
   if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > LEASE_FINITE_MAX_MS)
     throw new ORPCError("BAD_REQUEST", { message: "Invalid sandbox timeout." });
   return leaseDeadline(leaseRequestOf(timeoutMs), now);
+}
+
+/** Validate the current request's shape; lease policy owns the finite ceiling. */
+export function validateRequestLeaseTimeout(timeoutMs: number | undefined): void {
+  if (timeoutMs !== undefined && !sandboxTimeoutSchema.safeParse(timeoutMs).success)
+    throw requestInputRefusal(["timeoutMs"], "Invalid sandbox timeout.", {
+      message: "Invalid sandbox timeout.",
+    });
 }
 
 export function acceptedLeaseFields(input: {

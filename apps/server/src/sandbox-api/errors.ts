@@ -1,17 +1,11 @@
 import { ORPCError } from "@orpc/server";
+import { RequestInputError } from "@wssp/api/lib/request-input";
 import { isTransientDatabaseOverload } from "@wssp/api/sandbox/sensitive-errors";
-import {
-  TEMPLATE_IMAGE_REF_MESSAGE,
-  TEMPLATE_IMAGE_TARGET_MESSAGE,
-  TEMPLATE_VERIFICATION_TARGET_MESSAGE,
-} from "@wssp/api/sandbox/template-input";
-import { displayTextIssueCodePoint, displayTextMessage } from "@wssp/config/display-text";
 import { env } from "@wssp/env/server";
 import {
   CAPACITY_QUEUE_SCOPES,
   CAPTURE_UNSUPPORTED_REASONS,
   type CapacityReason,
-  COMMAND_PAYLOAD_MAX_BYTES,
   type ConnectRefusalReason,
   capacityReasonSchema,
   capacityWaitMaxSchema,
@@ -35,8 +29,6 @@ import {
   type PoolFullReason,
   poolFullReasonSchema,
   SDK_ERRORS,
-  SDK_VALIDATION_ISSUE_LIMIT,
-  SDK_VALIDATION_PATH_LIMIT,
   type SdkErrorCode,
   type SkippedHostReason,
   sdkErrorEnvelopeSchema,
@@ -50,6 +42,7 @@ import {
 import type { Context } from "hono";
 import { z } from "zod";
 
+export { parseRequestInput as requestInput } from "@wssp/api/lib/request-input";
 /** Public HTTP catalog, owned by @wssp/sandbox-contracts (OpenAPI and SDK consume it too). */
 export { SDK_ERRORS } from "@wssp/sandbox-contracts";
 
@@ -85,165 +78,6 @@ const HOST_RECONNECTING_RETRY_AFTER_SECONDS = 1;
 /** A stale post-body authority ticket may follow a committed write. */
 const AUTHORITY_CHANGED_RETRY_AFTER_SECONDS = 1;
 
-/**
- * Public request validation only. The raw Zod issue message, input, and
- * dynamic field names can contain private values. Use the path segments the
- * schema itself declares (object keys, walked through optional/nullable/
- * default wrappers, and array indexes) and a reason built from schema bounds;
- * the walk stops at the first segment the schema does not declare (a record
- * key, a union branch), so an input-derived key is never echoed.
- */
-export class SdkRequestValidationError extends Error {
-  readonly issues: z.infer<typeof sdkValidationIssuesSchema>;
-
-  constructor(schema: z.ZodType, error: z.ZodError) {
-    super(SDK_ERRORS.BAD_REQUEST[1]);
-    this.issues = error.issues.slice(0, SDK_VALIDATION_ISSUE_LIMIT).map((issue) => ({
-      path: declaredPath(schema, issue.path),
-      message: validationReason(issue),
-    }));
-  }
-}
-
-/**
- * THE handler-level request-input chokepoint (I1). A /v1 handler or MCP tool
- * dispatch that re-parses request input with a service input schema (stricter
- * than the public contract, e.g. cross-field rules) goes through here, so a
- * refusal is a sanitized 400 BAD_REQUEST with field issues. A bare `.parse()`
- * there would throw a ZodError, which the /v1 route treats as an internal
- * parse failure (500). `errors.request-input.test.ts` keeps those files free of it.
- */
-export function requestInput<S extends z.ZodType>(schema: S, value: unknown): z.output<S> {
-  const parsed = schema.safeParse(value);
-  if (!parsed.success) throw new SdkRequestValidationError(schema, parsed.error);
-  return parsed.data as z.output<S>;
-}
-
-/**
- * Constant, value-free messages of service input refinements that tell a
- * caller how to fix the request; any other custom message stays generic.
- */
-const PUBLIC_REFINE_MESSAGES: ReadonlySet<string> = new Set([
-  TEMPLATE_IMAGE_TARGET_MESSAGE,
-  TEMPLATE_IMAGE_REF_MESSAGE,
-  TEMPLATE_VERIFICATION_TARGET_MESSAGE,
-  "Choose exactly one placement target.",
-  "Choose at most one restore target.",
-  "Each login may be named once.",
-  "Empty stdin requires EOF.",
-  "Set name, offload or both.",
-]);
-
-/** The schema-declared prefix of a zod issue path (at most SDK_VALIDATION_PATH_LIMIT segments). */
-function declaredPath(schema: z.ZodType, issuePath: readonly PropertyKey[]): (string | number)[] {
-  const path: (string | number)[] = [];
-  let current: z.ZodType | undefined = schema;
-  for (const part of issuePath.slice(0, SDK_VALIDATION_PATH_LIMIT)) {
-    current = current && unwrapped(current);
-    if (
-      typeof part === "string" &&
-      current instanceof z.ZodObject &&
-      Object.hasOwn(current.shape, part)
-    ) {
-      path.push(part);
-      current = current.shape[part] as z.ZodType;
-    } else if (
-      typeof part === "number" &&
-      Number.isSafeInteger(part) &&
-      part >= 0 &&
-      path.length > 0
-    ) {
-      // Indexes are never private; past a non-array the walk keeps only indexes.
-      path.push(part);
-      current = current instanceof z.ZodArray ? (current.element as z.ZodType) : undefined;
-    } else break;
-  }
-  return path;
-}
-
-/** The schema inside optional/nullable/default/readonly/catch wrappers and pipes. */
-function unwrapped(schema: z.ZodType): z.ZodType {
-  let current = schema;
-  for (let depth = 0; depth < 16; depth += 1) {
-    if (
-      current instanceof z.ZodOptional ||
-      current instanceof z.ZodNullable ||
-      current instanceof z.ZodDefault ||
-      current instanceof z.ZodReadonly ||
-      current instanceof z.ZodCatch ||
-      current instanceof z.ZodNonOptional
-    )
-      current = current.unwrap() as z.ZodType;
-    else if (current instanceof z.ZodPipe) current = current.in as z.ZodType;
-    else break;
-  }
-  return current;
-}
-
-/**
- * Issues a service attached to a `BAD_REQUEST` for the shared name rule
- * (`{ path, displayTextCodePoint }`, e.g. a login definition's `displayName`).
- * Only identifier-shaped path segments and a validated code point pass; the
- * message is rebuilt here, so no service text or input value is echoed.
- */
-function serviceDisplayTextIssues(
-  data: unknown,
-): z.infer<typeof sdkValidationIssuesSchema> | undefined {
-  if (!data || typeof data !== "object" || !("issues" in data) || !Array.isArray(data.issues))
-    return undefined;
-  const issues = data.issues.slice(0, SDK_VALIDATION_ISSUE_LIMIT).flatMap((issue: unknown) => {
-    if (!issue || typeof issue !== "object") return [];
-    // The service carries the code point under the same key zod issues use.
-    const codePoint = displayTextIssueCodePoint({ params: issue });
-    const path = (issue as { path?: unknown }).path;
-    if (
-      !codePoint ||
-      !Array.isArray(path) ||
-      path.length > SDK_VALIDATION_PATH_LIMIT ||
-      !path.every((part) => typeof part === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(part))
-    )
-      return [];
-    return [{ path: path as string[], message: displayTextMessage(codePoint) }];
-  });
-  return issues.length > 0 ? issues : undefined;
-}
-
-function validationReason(issue: z.core.$ZodIssue): string {
-  switch (issue.code) {
-    case "invalid_type":
-      return `expected ${issue.expected}`;
-    case "too_big":
-    case "too_small": {
-      const [comparison, limit] =
-        issue.code === "too_big"
-          ? [issue.inclusive ? "at most" : "less than", issue.maximum]
-          : [issue.inclusive ? "at least" : "more than", issue.minimum];
-      if (issue.origin === "string") return `must contain ${comparison} ${limit} characters`;
-      if (issue.origin === "array") return `must contain ${comparison} ${limit} items`;
-      return `must be ${comparison} ${limit}`;
-    }
-    case "unrecognized_keys":
-      return "unknown fields are not allowed";
-    case "invalid_value":
-      return "choose a supported value";
-    case "invalid_format":
-      return "invalid format";
-    case "custom": {
-      if (issue.message === "sandbox.command_too_large")
-        return `command payload exceeds ${COMMAND_PAYLOAD_MAX_BYTES} bytes`;
-      if (issue.message === "Provide exactly one of argv or script.")
-        return "provide exactly one of argv or script";
-      if (PUBLIC_REFINE_MESSAGES.has(issue.message)) return issue.message;
-      // Names and labels: the refused character's code point, never the value.
-      const codePoint = displayTextIssueCodePoint(issue);
-      if (codePoint) return displayTextMessage(codePoint);
-      return "does not meet the field constraints";
-    }
-    default:
-      return "invalid value";
-  }
-}
-
 export function sdkErrorResponse(c: Context, error: unknown): Response {
   let code: SdkErrorCode = "INTERNAL_SERVER_ERROR";
   let retryAfterSeconds: number | undefined;
@@ -267,15 +101,12 @@ export function sdkErrorResponse(c: Context, error: unknown): Response {
   let forbiddenData: ForbiddenData | undefined;
   /** `sandbox.host_capability_missing`: the capability no eligible host has. */
   let hostCapability: HostCapability | undefined;
-  /** A service-level name refusal (`BAD_REQUEST`): field path and code point only. */
-  let displayTextIssues: z.infer<typeof sdkValidationIssuesSchema> | undefined;
-  if (error instanceof SdkRequestValidationError) {
+  if (error instanceof RequestInputError) {
     code = "BAD_REQUEST";
   } else if (error instanceof ORPCError) {
     const data = error.data;
     const domain = data && typeof data === "object" && "code" in data ? data.code : undefined;
     code = isCode(domain) ? domain : isCode(error.code) ? error.code : code;
-    if (code === "BAD_REQUEST") displayTextIssues = serviceDisplayTextIssues(data);
     if (
       isRetryableRefusalCode(code) &&
       data &&
@@ -511,11 +342,7 @@ export function sdkErrorResponse(c: Context, error: unknown): Response {
         code,
         message,
         requestId,
-        ...(error instanceof SdkRequestValidationError
-          ? { issues: error.issues }
-          : displayTextIssues
-            ? { issues: displayTextIssues }
-            : {}),
+        ...(error instanceof RequestInputError ? { issues: error.data.issues } : {}),
         ...(code === "host.file_error" && hostFileData ? { data: hostFileData } : {}),
         ...(code === "sandbox.key_limit_reached" && keyLimitData ? { data: keyLimitData } : {}),
         ...(code === "FORBIDDEN" && forbiddenData ? { data: forbiddenData } : {}),

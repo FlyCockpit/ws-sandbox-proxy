@@ -134,6 +134,7 @@ export async function buildPlacementView(
         principal,
         { ...input, poolId: build.poolId ?? "", egressMode: input.egress?.mode ?? "open" },
         buildId,
+        "stored",
       );
       // The create's host allowlist intersected with the viewer's visibility.
       if (filter.allowedHostIds !== "allOwned") {

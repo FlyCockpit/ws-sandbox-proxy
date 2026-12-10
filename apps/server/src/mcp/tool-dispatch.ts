@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { ORPCError } from "@orpc/server";
+import { parseRequestInput, requestInputRefusal } from "@wssp/api/lib/request-input";
 import type { ServicePrincipal } from "@wssp/api/lib/sdk-key-access";
 import { SERVICE_ACTION_REQUIREMENTS, type ServiceAction } from "@wssp/api/lib/service-scopes";
 import { MCP_TOOLS, type McpToolName } from "@wssp/api/mcp/tool-contracts";
@@ -112,9 +113,7 @@ type Input<N extends McpToolName> = z.output<
 >;
 function parse<N extends McpToolName>(name: N, raw: unknown): Input<N> {
   const tool = MCP_TOOLS.find((tool) => tool.name === name)!;
-  const result = tool.input.safeParse(raw);
-  if (!result.success) throw new ORPCError("BAD_REQUEST");
-  return result.data as Input<N>;
+  return parseRequestInput(tool.input, raw, "Bad Request") as Input<N>;
 }
 async function pause(signal?: AbortSignal) {
   await delay(250, undefined, { signal });
@@ -217,7 +216,10 @@ export async function dispatchMcpTool(
       return stopSandbox(p, requestInput(stopSandboxInput, parse(name, raw)));
     case "sandbox_capture": {
       const { idempotencyKey, ...input } = parse(name, raw);
-      if (idempotencyKey === undefined) throw new ORPCError("BAD_REQUEST");
+      if (idempotencyKey === undefined)
+        throw requestInputRefusal(["idempotencyKey"], "invalid idempotency key", {
+          message: "Bad Request",
+        });
       return captureSandbox(p, { ...input, idempotencyKey });
     }
     case "sandbox_destroy": {

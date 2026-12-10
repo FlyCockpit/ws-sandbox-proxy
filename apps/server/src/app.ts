@@ -11,6 +11,7 @@ import {
   pushSubscriptionInputSchema,
   upsertPushSubscription,
 } from "@wssp/api/lib/push-subscription";
+import { requestInputInterceptor } from "@wssp/api/lib/request-input";
 import { isSensitiveSessionTwoFactorPolicySatisfied } from "@wssp/api/lib/sensitive-session-two-factor-gate";
 import { appRouter } from "@wssp/api/routers/index";
 import { safeErrorLog } from "@wssp/api/sandbox/sensitive-errors";
@@ -686,6 +687,7 @@ export async function createApp(
       ...csrfPlugins,
     ],
     interceptors: [onError(logOrpcError)],
+    clientInterceptors: [requestInputInterceptor],
   });
 
   // `BatchHandlerPlugin` matches the client's `BatchLinkPlugin` (see
@@ -706,6 +708,7 @@ export async function createApp(
       ...csrfPlugins,
     ],
     interceptors: [onError(logOrpcError)],
+    clientInterceptors: [requestInputInterceptor],
   });
 
   app.use("/*", async (c, next) => {

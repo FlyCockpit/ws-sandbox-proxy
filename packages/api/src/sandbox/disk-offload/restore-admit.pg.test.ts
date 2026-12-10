@@ -710,6 +710,35 @@ describe("restore candidate paging (§8.3, review)", () => {
   });
 });
 
+it("keeps the normal pool refusal and queued verdict for leases beyond the SQL int range", async () => {
+  const f = await poolFixture(db);
+  await capable([f.host.id, f.other.id]);
+  const id = await offloaded(f.id, f.owner, { poolId: f.pool.id, template: "base" }, f.host.id);
+  for (const timeoutMs of [2_147_483_647, 2_147_483_648]) {
+    await expect(restore(f.owner, id, { poolId: f.pool.id, timeoutMs })).rejects.toMatchObject({
+      code: "CONFLICT",
+      data: { code: "restore_no_allowed_host" },
+    });
+  }
+
+  const timeoutMs = 2_147_483_648;
+  const accepted = await restore(f.owner, id, {
+    poolId: f.pool.id,
+    timeoutMs,
+    waitForCapacityMs: 60_000,
+  });
+  await runRestoreWaitPass(leaseNow);
+  await expect(
+    db.inspect.sandboxRestoreWait.findUniqueOrThrow({
+      where: { operationId: accepted.operationId },
+    }),
+  ).resolves.toMatchObject({
+    state: "WAITING",
+    lastAttemptAt: expect.any(Date),
+    intent: { poolId: f.pool.id, timeoutMs },
+  });
+});
+
 describe("a restore without timeoutMs reuses the remembered lease", () => {
   const H2 = 7_200_000;
   const row = (id: string) => db.inspect.sandbox.findUniqueOrThrow({ where: { id } });

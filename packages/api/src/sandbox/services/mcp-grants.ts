@@ -4,6 +4,7 @@ import { lockOwnerForAdmission } from "@wssp/db/account-deletion";
 import { withAuthorityChange } from "@wssp/db/authority";
 import { z } from "zod";
 import { cursorPage, cursorPageInput, pageTake, withCursor } from "../../lib/pagination";
+import { parseRequestInput } from "../../lib/request-input";
 import { entityId } from "../../lib/schemas";
 import { serviceProcedure } from "../../lib/sdk-key-access";
 import { notifyCapacityChanged } from "../capacity-queue-wake";
@@ -22,10 +23,7 @@ export function bindMcpGrantTokenRevocation(hook: typeof revokeTokens): void {
 export const listMcpGrants = serviceProcedure(
   { sessionOnly: true },
   async (owner: Principal, input: z.infer<typeof listMcpGrantsInput>) => {
-    const result = listMcpGrantsInput.safeParse(input);
-    if (!result.success)
-      throw new ORPCError("BAD_REQUEST", { message: "Invalid OAuth grant list input." });
-    const parsed = result.data;
+    const parsed = parseRequestInput(listMcpGrantsInput, input, "Invalid OAuth grant list input.");
     const rows = await prisma.mcpGrant.findMany({
       where: withCursor(
         { userId: owner.ownerId, ...(parsed.includeRevoked ? {} : { revokedAt: null }) },

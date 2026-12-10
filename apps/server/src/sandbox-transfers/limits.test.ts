@@ -5,7 +5,7 @@ import {
   transferCreateSchema,
 } from "@wssp/sandbox-contracts";
 import { expect, it } from "vitest";
-import { checkChunk, checkReservation } from "./limits.js";
+import { checkChunk, checkReservation, transferError } from "./limits.js";
 
 const limits = {
   maxBytes: TRANSFER_MAX_BYTES,
@@ -77,4 +77,41 @@ it("requires exact fixed chunks and declared lengths with bounded guest-only pat
     { guestPath: `/${"é".repeat(2048)}` },
   ])
     expect(transferCreateSchema.safeParse({ ...valid, ...bad }).success).toBe(false);
+});
+
+it("adds common issues to transfer input checks while retaining data.code and stored-bound refusals", async () => {
+  const { RequestInputError } = await import("@wssp/api/lib/request-input");
+  const error = transferError("BAD_REQUEST", [{ path: ["cursor"], message: "invalid cursor" }]);
+  expect(error).toBeInstanceOf(RequestInputError);
+  expect(error).toMatchObject({
+    code: "BAD_REQUEST",
+    status: 400,
+    message: "Bad Request",
+    data: {
+      code: "BAD_REQUEST",
+      issues: [{ path: ["cursor"], message: "invalid cursor" }],
+    },
+  });
+  expect(() => checkReservation(-1, limits, 0n, 0, 0)).toThrow(RequestInputError);
+  expect(() => checkChunk(TRANSFER_CHUNK_BYTES, 1, 1)).toThrow(RequestInputError);
+  try {
+    checkChunk(TRANSFER_CHUNK_BYTES + 1, TRANSFER_CHUNK_BYTES, 2);
+    throw new Error("expected stored-bound refusal");
+  } catch (caught) {
+    expect(caught).not.toBeInstanceOf(RequestInputError);
+    expect(caught).toMatchObject({ data: { code: "BAD_REQUEST" } });
+  }
+});
+
+it("stored reservation totals cannot blame a current request", async () => {
+  const { RequestInputError } = await import("@wssp/api/lib/request-input");
+  try {
+    checkReservation(-1, limits, 0n, 0, 0, "stored");
+    throw new Error("expected stored reservation refusal");
+  } catch (error) {
+    expect(error).not.toBeInstanceOf(RequestInputError);
+    expect(error).toMatchObject({ code: "BAD_REQUEST", data: { code: "BAD_REQUEST" } });
+    expect(error).not.toHaveProperty("data.issues");
+  }
+  expect(() => checkReservation(0, limits, 0n, 0, 0, "stored")).not.toThrow();
 });

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { ORPCError } from "@orpc/server";
 import { createProcedureBudget } from "@wssp/api/lib/procedure-budget";
+import { requestInputRefusal } from "@wssp/api/lib/request-input";
 import { authorizeServiceIntent } from "@wssp/api/lib/sdk-key-access";
 import { env } from "@wssp/env/server";
 import { assertUniqueInputMapKeys, JSON_BODY_MAX_BYTES } from "@wssp/sandbox-contracts";
@@ -93,7 +94,10 @@ export function createJsonBodyLimit(options: {
     if (!body) return next();
     const declared = c.req.header("content-length");
     if (declared && (!/^\d+$/.test(declared) || Number(declared) > SDK_JSON_MAX_BYTES)) {
-      throw new ORPCError(/^\d+$/.test(declared) ? "PAYLOAD_TOO_LARGE" : "BAD_REQUEST");
+      if (/^\d+$/.test(declared)) throw new ORPCError("PAYLOAD_TOO_LARGE");
+      throw requestInputRefusal(["Content-Length"], "invalid Content-Length", {
+        message: "Bad Request",
+      });
     }
     const release = acquireJsonBodyReader(c.get("principal").ownerId);
     const reader = body.getReader();
@@ -142,7 +146,7 @@ export function createJsonBodyLimit(options: {
       } catch (error) {
         if (error instanceof Error && error.message === "sandbox.metadata_invalid")
           throw new ORPCError("BAD_REQUEST", { data: { code: "sandbox.metadata_invalid" } });
-        throw new ORPCError("BAD_REQUEST");
+        throw requestInputRefusal([], "body must be valid JSON", { message: "Bad Request" });
       }
     }
     await next();

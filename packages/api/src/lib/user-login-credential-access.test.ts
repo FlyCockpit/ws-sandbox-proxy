@@ -32,7 +32,7 @@ vi.mock("./owner-credential-policy", () => ({
   isOwnerCredentialPolicySatisfied: vi.fn().mockResolvedValue(true),
 }));
 const { default: prisma } = await import("@wssp/db");
-const { insertSdkKey } = await import("../sandbox/sdk-key-mint");
+const { assertMintableGrant, insertSdkKey } = await import("../sandbox/sdk-key-mint");
 const { mintUserLoginFromApprovedDeviceCode: exchange } = await import(
   "./user-login-credential-access"
 );
@@ -218,4 +218,28 @@ it("a CLI request for templates-retire and credentials never mints them when the
   ]) {
     expect(minted.scopes).not.toContain(scope);
   }
+});
+
+it("approved exchange marks the stored grant explicitly, without changing its mint", async () => {
+  approved(grant);
+  await exchange({ deviceCode: "secret-code" });
+  expect(assertMintableGrant).toHaveBeenCalledWith(
+    expect.any(Array),
+    expect.objectContaining({ poolMode: grant.poolMode, poolIds: [] }),
+    "stored",
+  );
+  expect(insertSdkKey).toHaveBeenCalledTimes(1);
+});
+
+it("an incompatible persisted pool grant stays untyped and cannot consume or mint", async () => {
+  const { RequestInputError } = await import("./request-input");
+  approved({ ...grant, poolIds: ["pool-1"] });
+  const failure = await exchange({ deviceCode: "secret-code" }).catch((error: unknown) => error);
+  expect(failure).not.toBeInstanceOf(RequestInputError);
+  expect(failure).toMatchObject({
+    code: "CONFLICT",
+    message: "Device request has no approved login grant.",
+  });
+  expect(insertSdkKey).not.toHaveBeenCalled();
+  expect(prisma.deviceCode.deleteMany).not.toHaveBeenCalled();
 });

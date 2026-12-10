@@ -57,9 +57,11 @@ export async function resolveDirectPlacement(
   resolved?: { revision: Awaited<ReturnType<typeof resolveTemplateRevision>>; size: VmSize },
   credential: CredentialPlacementContext | null = null,
   nestedVirt?: boolean,
+  inputSource: "request" | "stored" = "request",
 ) {
   await lockOwnerPlacement(tx, owner.ownerId);
-  const revision = resolved?.revision ?? (await resolveTemplateRevision(tx, owner, selector));
+  const revision =
+    resolved?.revision ?? (await resolveTemplateRevision(tx, owner, selector, inputSource));
   const size =
     resolved?.size ??
     resolveVmSize(

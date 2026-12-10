@@ -7,7 +7,8 @@ vi.mock("@wssp/env/server", () => ({ env: { CAPACITY_RETRY_AFTER_SECONDS: 5 } })
 vi.mock("@wssp/db", () => ({ default: {} }));
 vi.mock("@wssp/queue", () => ({ redisConnection: {} }));
 
-const { requestInput, SdkRequestValidationError } = await import("./errors.js");
+const { requestInput } = await import("./errors.js");
+const { RequestInputError } = await import("@wssp/api/lib/request-input");
 const contracts = await import("@wssp/api/sandbox/contracts");
 const templates = await import("@wssp/api/sandbox/template-input");
 const pools = await import("@wssp/api/sandbox/pool-input");
@@ -104,9 +105,9 @@ describe("request-input chokepoint", () => {
       } catch (error) {
         thrown = error;
       }
-      expect(thrown).toBeInstanceOf(SdkRequestValidationError);
+      expect(thrown).toBeInstanceOf(RequestInputError);
       expect(thrown).not.toBeInstanceOf(ZodError);
-      const issues = (thrown as InstanceType<typeof SdkRequestValidationError>).issues;
+      const issues = (thrown as InstanceType<typeof RequestInputError>).data.issues;
       expect(issues.length).toBeGreaterThan(0);
       // Paths are schema-declared names only; messages never echo the input.
       expect(JSON.stringify(issues)).not.toContain(fingerprint);
@@ -121,7 +122,7 @@ describe("request-input chokepoint", () => {
       } catch (error) {
         thrown = error;
       }
-      expect((thrown as InstanceType<typeof SdkRequestValidationError>).issues).toContainEqual({
+      expect((thrown as InstanceType<typeof RequestInputError>).data.issues).toContainEqual({
         path: ["imageRef"],
         message: templates.TEMPLATE_IMAGE_TARGET_MESSAGE,
       });
@@ -162,4 +163,70 @@ describe("request-input chokepoint", () => {
       expect([value, input.success]).toEqual([value, service]);
     }
   });
+});
+
+it("every manual refusal and public refinement constant fits the contract and renders /v1 issues", async () => {
+  const { Hono } = await import("hono");
+  const { sdkErrorResponse } = await import("./errors.js");
+  const { PUBLIC_REFINE_MESSAGES, requestInputRefusal } = await import(
+    "@wssp/api/lib/request-input"
+  );
+  const { sdkValidationIssuesSchema } = await import("@wssp/sandbox-contracts");
+  const root = fileURLToPath(new URL("../../../../", import.meta.url));
+  function files(dir: string): string[] {
+    return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+      const path = `${dir}/${entry.name}`;
+      return entry.isDirectory()
+        ? files(path)
+        : entry.name.endsWith(".ts") && !/\.(test|spec)\./.test(entry.name)
+          ? [path]
+          : [];
+    });
+  }
+  const constants = [...PUBLIC_REFINE_MESSAGES].map((message) => ({
+    path: [] as (string | number)[],
+    message,
+  }));
+  let found = 0;
+  for (const file of ["packages/api/src", "apps/server/src"].flatMap((dir) =>
+    files(`${root}${dir}`),
+  )) {
+    const text = readFileSync(file, "utf8");
+    const calls = [...text.matchAll(/\brequestInputRefusal\(\s*(\[[\s\S]*?\]),\s*([^\n]*)/g)];
+    for (const call of calls) {
+      // The sole nonliteral message producer is the already-sanitized display-name code point.
+      if (call[2]!.startsWith("displayTextMessage(nameProblem)")) {
+        constants.push({
+          path: ["displayName"],
+          message:
+            "Line breaks, control characters and text-direction controls are not allowed (found U+202E).",
+        });
+      } else {
+        const message = /^"(?:\\.|[^"\\])*"/.exec(call[2]!);
+        expect(message, file).not.toBeNull();
+        constants.push({ path: JSON.parse(call[1]!), message: JSON.parse(message![0]) });
+      }
+      found += 1;
+    }
+    const expected =
+      [...text.matchAll(/\brequestInputRefusal\(/g)].length -
+      (file.endsWith("/lib/request-input.ts")
+        ? [...text.matchAll(/export function requestInputRefusal\(/g)].length
+        : 0);
+    expect(calls.length, file).toBe(expected);
+  }
+  expect(found).toBeGreaterThan(25);
+  for (const issue of constants) {
+    expect(sdkValidationIssuesSchema.safeParse([issue]).success, issue.message).toBe(true);
+    const app = new Hono<{ Variables: { requestId: string } }>();
+    app.get("/", (c) => {
+      c.set("requestId", "123e4567-e89b-42d3-a456-426614174000");
+      return sdkErrorResponse(c, requestInputRefusal(issue.path, issue.message));
+    });
+    const response = await app.request("/");
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      error: { code: "BAD_REQUEST", issues: [issue] },
+    });
+  }
 });

@@ -185,10 +185,16 @@ Success responses contain text plus `structuredContent.result`. Errors contain
 `structuredContent.error` with `code`, a public `message`, and applicable
 `reason`, `retryable`, `retryAfterSeconds`, `idempotencyKey`, and, for
 `lease_exceeds_policy`, the allowed `maxTimeoutMs`. A refused argument is
-`BAD_REQUEST` with at most 20 `issues`, each a field `path` (map keys included)
-and the validation `message`, never an argument value; an unknown argument is
-reported on its parent object, with its name in the `message`. Internal exception
-messages are never returned. Host file text/output is masked by the daemon.
+`BAD_REQUEST` with one to eight sanitized `issues`, each a field `path` and a
+validation `message`. Paths contain only schema-declared names and array/list
+indexes (at most eight segments, each name 1–64 characters); caller-chosen map keys are omitted.
+Messages are 1–160 characters. Unknown
+arguments are reported on their parent object without naming the unknown key.
+Reasons use schema bounds or fixed public hints, never submitted values. The
+same issue shape appears in `/v1` `error.issues` and dashboard oRPC
+`error.data.issues`. These bounds apply to typed request-input errors; untyped
+BAD_REQUEST data is never rendered as argument issues. JSON-RPC transport and
+OAuth protocol errors retain their protocol envelopes. Internal exception messages are never returned. Host file text/output is masked by the daemon.
 
 Host tools (`host_get`, `host_command_*`, `host_file_*`) take a host `id` from
 `host_list`. Another user's host, an owned host outside the credential's host

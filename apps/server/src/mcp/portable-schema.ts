@@ -333,13 +333,13 @@ export function normalizePortableInput(
           isObject(entry) &&
           Object.keys(entry).every((key) => key === "name" || key === "value") &&
           typeof entry.name === "string" &&
-          typeof entry.value === "string",
+          Object.hasOwn(entry, "value"),
       )
     )
       continue;
     const map: Json = Object.create(null);
     const names = new Map<string, number>();
-    for (const [index, entry] of (list as { name: string; value: string }[]).entries()) {
+    for (const [index, entry] of (list as { name: string; value: unknown }[]).entries()) {
       if (Object.hasOwn(map, entry.name))
         issues.push({ path: [property, index, "name"], message: "Each name may appear once." });
       map[entry.name] = entry.value;

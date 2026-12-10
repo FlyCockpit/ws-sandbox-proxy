@@ -1,8 +1,8 @@
-import { ORPCError } from "@orpc/server";
 import prisma, { type Prisma } from "@wssp/db";
 import { z } from "zod";
 import { DataKeyStaleWriter, staleWriterError } from "../crypto/data-key-epoch";
 import { cursorPage, cursorPageInput, decodeCursor, pageTake, withCursor } from "../lib/pagination";
+import { parseRequestInput } from "../lib/request-input";
 import { entityId } from "../lib/schemas";
 import { authorizeServiceAction, serviceProcedure } from "../lib/sdk-key-access";
 import type { Principal } from "../sandbox/contracts";
@@ -45,9 +45,7 @@ const NON_TERMINAL = [
 ] as const;
 
 function parse<T extends z.ZodType>(schema: T, input: unknown): z.output<T> {
-  const parsed = schema.safeParse(input);
-  if (!parsed.success) throw new ORPCError("BAD_REQUEST", { message: "Invalid login input." });
-  return parsed.data;
+  return parseRequestInput(schema, input, "Invalid login input.");
 }
 
 const iso = (date: Date) => date.toISOString();

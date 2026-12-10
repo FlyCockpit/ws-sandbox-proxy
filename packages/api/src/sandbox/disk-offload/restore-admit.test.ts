@@ -63,7 +63,7 @@ import { sandboxStateConflict } from "../errors";
 import { sandboxOutboxTransaction } from "../outbox";
 import { hostDatabaseNow } from "../relay-fence";
 import { lockPlacementPrincipals } from "../sharing-authority";
-import { runRestoreWaitPass } from "./restore-admit";
+import { acceptRestore, runRestoreWaitPass } from "./restore-admit";
 import {
   PERMANENT_RESTORE_LOGIN_CODES,
   TRANSIENT_RESTORE_LOGIN_CODES,
@@ -374,4 +374,26 @@ describe("runRestoreWaitPass login refusals", () => {
     expect(sandboxOutboxTransaction).toHaveBeenCalledTimes(1);
     expect(row.lastLoginRefusal).toBe("credential.busy");
   });
+});
+
+it("restore acceptance validates only its CURRENT request timeout", async () => {
+  const { RequestInputError } = await import("../../lib/request-input");
+  const failure = await acceptRestore(
+    db,
+    { kind: "session", ownerId: "owner" },
+    {
+      sandboxId: row.sandboxId,
+      idempotencyKey: "restore-invalid-timeout",
+      bodyHash: () => "hash",
+      request: { timeoutMs: -1, target: null, overrideCreatorAllowlist: false },
+      clock: () => now,
+    },
+  ).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(RequestInputError);
+  expect(failure).toMatchObject({
+    code: "BAD_REQUEST",
+    data: { issues: [{ path: ["timeoutMs"], message: "Invalid sandbox timeout." }] },
+  });
+  expect(db.sandboxRestoreWait.create).not.toHaveBeenCalled();
+  expect(db.sandboxOperation.create).not.toHaveBeenCalled();
 });

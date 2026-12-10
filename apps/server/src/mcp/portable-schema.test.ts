@@ -391,7 +391,11 @@ describe("normalizePortableInput", () => {
     // A zod issue on a map entry points back at the list position that was sent.
     expect(normalized.listPath(["envs", "B"])).toEqual(["envs", 1]);
     expect(normalized.listPath(["metadata", "team"])).toEqual(["metadata", "team"]);
-    const wrong = { envs: [{ name: "A", value: 1 }] };
+    const invalidValue = normalizePortableInput({ envs: [{ name: "A", value: 1 }] }, portable);
+    expect(invalidValue.input).toEqual({ envs: { A: 1 } });
+    expect(invalidValue.listPath(["envs", "A"])).toEqual(["envs", 0]);
+    // Malformed list structure stays for the input schema to refuse.
+    const wrong = { envs: [{ name: 1, value: "A" }] };
     expect(normalizePortableInput(wrong, portable).input).toEqual(wrong);
   });
 

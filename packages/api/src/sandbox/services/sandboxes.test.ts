@@ -22,6 +22,7 @@ vi.mock("@wssp/env/server", () => ({
   ADMIN_EMAILS: new Set<string>(),
 }));
 vi.mock("@wssp/env/shared", () => ({ env: {} }));
+vi.mock("@wssp/queue", () => ({ redisConnection: {} }));
 const { default: db } = await import("@wssp/db");
 const services = await import("./sandboxes");
 const hosts = await import("./hosts");
@@ -955,4 +956,216 @@ describe("updateSandbox", () => {
     expect(consumeSandboxWriteBudget).not.toHaveBeenCalled();
     expect(db.sandbox.update).not.toHaveBeenCalled();
   });
+});
+
+it.each(["public-command", "tb:build-1:step-1"])(
+  "command shape failures use typed issues before resource IO: %s",
+  async (idempotencyKey) => {
+    const { RequestInputError } = await import("../../lib/request-input");
+    const actor = principal();
+    db.sandbox.findFirst.mockClear();
+    const failure = await services
+      .runCommand(actor, { id: "sbx-1", idempotencyKey, argv: ["true"], script: "PRIVATE_VALUE" })
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(RequestInputError);
+    expect(failure).toMatchObject({
+      code: "BAD_REQUEST",
+      message: "Invalid command payload.",
+      data: {
+        issues: expect.arrayContaining([
+          expect.objectContaining({
+            path: ["argv"],
+            message: "provide exactly one of argv or script",
+          }),
+        ]),
+      },
+    });
+    expect(JSON.stringify(failure)).not.toContain("PRIVATE_VALUE");
+    expect(db.sandbox.findFirst).not.toHaveBeenCalled();
+  },
+);
+
+it("a well-shaped command with a reserved build key remains an authority refusal", async () => {
+  const { RequestInputError } = await import("../../lib/request-input");
+  const failure = await services
+    .runCommand(principal(), { id: "sbx-1", idempotencyKey: "tb:build-1:step-1", argv: ["true"] })
+    .catch((error: unknown) => error);
+  expect(failure).not.toBeInstanceOf(RequestInputError);
+  expect(failure).toMatchObject({ code: "BAD_REQUEST", message: "Invalid command payload." });
+});
+
+it("initial stdin decoded bytes use the same typed boundary as process-control writes", async () => {
+  const { STDIN_CHUNK_MAX_BYTES } = await import("@wssp/sandbox-contracts");
+  const { RequestInputError } = await import("../../lib/request-input");
+  const failure = await services
+    .runCommand(principal(), {
+      id: "sbx-1",
+      idempotencyKey: "stdin-size",
+      argv: ["true"],
+      // This encodes to the same number of characters as the byte limit.
+      stdinBase64: Buffer.alloc(STDIN_CHUNK_MAX_BYTES + 1).toString("base64"),
+    })
+    .catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(RequestInputError);
+  expect(failure).toMatchObject({
+    code: "BAD_REQUEST",
+    data: { issues: [{ path: ["stdinBase64"], message: "invalid stdin content" }] },
+  });
+  expect(db.sandboxOperation.create).not.toHaveBeenCalled();
+});
+
+it.each(["sdk", "agent"] as const)(
+  "%s creation rejects an all-usable pool selection with typed issues before mint effects",
+  async (kind) => {
+    const { RequestInputError } = await import("../../lib/request-input");
+    const { createAgentToken } = await import("./agent-tokens");
+    const input = {
+      name: "key",
+      scopes: ["sandboxes:read"] as ["sandboxes:read"],
+      resourceMode: "ALL_OWNED" as const,
+      poolMode: "ALL_USABLE" as const,
+      poolIds: ["pool-1"],
+      hostIds: [],
+      templateRevisionIds: [],
+      expiresAt: new Date(Date.now() + 60_000),
+    };
+    const owner = { kind: "session" as const, ownerId: "user-a" };
+    const failure = await (kind === "sdk"
+      ? keys.createSdkKey(owner, input)
+      : createAgentToken(owner, input)
+    ).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(RequestInputError);
+    expect(failure).toMatchObject({
+      code: "BAD_REQUEST",
+      message: "ALL_USABLE keys cannot select pools.",
+      data: { issues: [{ path: ["poolIds"], message: "ALL_USABLE keys cannot select pools." }] },
+    });
+    expect(db.sdkKey.create).not.toHaveBeenCalled();
+    expect(db.sandboxPool.findMany).not.toHaveBeenCalled();
+    expect(db.$transaction).not.toHaveBeenCalled();
+  },
+);
+
+it("frozen build claims and stored login verify commands keep plain errors before IO", async () => {
+  const { RequestInputError } = await import("../../lib/request-input");
+  const { credentialLoginFlowPrincipal } = await import("../principal-kinds");
+  const owners: Principal[] = [
+    { kind: "build", ownerId: "user-a", buildId: "b1", keyId: null } as never,
+    credentialLoginFlowPrincipal("user-a"),
+  ];
+  for (const owner of owners) {
+    const failure = await services
+      .runCommand(owner, {
+        id: "sbx-1",
+        idempotencyKey: "stored",
+        argv: ["true"],
+        script: "stored-script",
+      })
+      .catch((error: unknown) => error);
+    expect(failure).not.toBeInstanceOf(RequestInputError);
+    expect(failure).toMatchObject({ code: "BAD_REQUEST", message: "Invalid command payload." });
+    expect(failure).not.toHaveProperty("data.issues");
+  }
+  expect(db.sandbox.findFirst).not.toHaveBeenCalled();
+  expect(db.$transaction).not.toHaveBeenCalled();
+});
+
+it("native create validates its CURRENT lease input before writing or queueing", async () => {
+  const { RequestInputError } = await import("../../lib/request-input");
+  const failure = await services
+    .createSandbox(
+      { kind: "session", ownerId: "user-a" },
+      {
+        template: "revision/tpl-1",
+        sandboxHostId: "host-1",
+        idempotencyKey: "invalid-lease",
+        timeoutMs: -1,
+      },
+    )
+    .catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(RequestInputError);
+  expect(failure).toMatchObject({
+    data: { issues: [{ path: ["timeoutMs"], message: "Invalid sandbox timeout." }] },
+  });
+  expect(db.sandbox.create).not.toHaveBeenCalled();
+  expect(db.sandboxCapacityWait.create).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["current", -1, 60_000],
+  ["remembered", undefined, -1],
+] as const)(
+  "reconnect distinguishes an invalid %s lease from CURRENT input",
+  async (source, timeoutMs, rememberedTimeout) => {
+    const { RequestInputError } = await import("../../lib/request-input");
+    const owner = { kind: "session" as const, ownerId: "user-a" };
+    const ready = {
+      ...sandbox,
+      state: "READY",
+      sandboxHostId: "host-1",
+      hostOwnerId: "user-a",
+      storagePoolId: null,
+      storagePoolName: null,
+      storageMarker: null,
+      SandboxHost: { id: "host-1", userId: "user-a", connectionEpoch: 1 },
+      CurrentPlacement: {
+        id: "placement",
+        userId: "user-a",
+        sandboxId: sandbox.id,
+        generation: 1,
+        originHostId: "host-1",
+        hostOwnerId: "user-a",
+        storagePoolId: null,
+        storagePoolName: null,
+        storageMarker: null,
+      },
+    };
+    db.sandbox.findFirst.mockImplementation(async ({ where, select }: Query) =>
+      matches(ready, where) ? project(ready, select) : null,
+    );
+    db.sandboxHost.findFirst.mockResolvedValue({
+      id: "host-1",
+      userId: owner.ownerId,
+      connectionEpoch: 1,
+    } as never);
+    db.$queryRaw.mockResolvedValue([{ id: "locked" }]);
+    const originalLookup = db.sandboxOperation.findFirst.getMockImplementation()!;
+    db.sandboxOperation.findFirst.mockImplementation((async (args: Query) =>
+      args.select?.leaseTimeoutMs
+        ? project({ leaseTimeoutMs: rememberedTimeout }, args.select)
+        : originalLookup(args as never)) as never);
+    const failure = await services
+      .reconnectSandbox(
+        owner,
+        {
+          id: sandbox.id,
+          mode: "warm",
+          idempotencyKey: `invalid-${source}`,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        },
+        () => now,
+      )
+      .catch((error: unknown) => error);
+    expect(failure instanceof RequestInputError).toBe(source === "current");
+    expect(failure).toMatchObject({ code: "BAD_REQUEST" });
+    if (source === "current") expect(failure).toHaveProperty("data.issues.0.path", ["timeoutMs"]);
+    else expect(failure).not.toHaveProperty("data.issues");
+    expect(db.sandboxOperation.create).not.toHaveBeenCalled();
+    expect(db.outboxEvent.create).not.toHaveBeenCalled();
+  },
+);
+
+it("a stored selector failure is not mislabeled as current request input", async () => {
+  const { resolveTemplateRevision } = await import("../template-resolution");
+  const { sessionPrincipal } = await import("../contracts");
+  const { RequestInputError } = await import("../../lib/request-input");
+  const failure = await resolveTemplateRevision(
+    db,
+    sessionPrincipal("owner-a"),
+    "base:",
+    "stored",
+  ).catch((error: unknown) => error);
+  expect(failure).not.toBeInstanceOf(RequestInputError);
+  expect(failure).toMatchObject({ code: "BAD_REQUEST", message: "Invalid template selector." });
+  expect(failure).not.toHaveProperty("data.issues");
 });

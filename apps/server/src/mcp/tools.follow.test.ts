@@ -57,7 +57,7 @@ it("registers a JSON schema in which every tool input property is described", ()
   });
 });
 
-it("refuses a misspelt template_create field with its path before dispatch", async () => {
+it("refuses a misspelt template_create field without echoing its name before dispatch", async () => {
   const refused = await callMcpTool(
     p,
     "template_create",
@@ -68,7 +68,7 @@ it("refuses a misspelt template_create field with its path before dispatch", asy
     isError: true,
     structuredContent: { error: { code: "BAD_REQUEST", issues: [{ path: [] }] } },
   });
-  expect(JSON.stringify(refused)).toContain("guestUID");
+  expect(JSON.stringify(refused)).not.toContain("guestUID");
   expect(dispatch).not.toHaveBeenCalled();
 });
 

@@ -345,8 +345,8 @@ const BUILD_ID_SITES: Record<string, { count: number; note: string }> = {
     note: "role-keyed fields, queued guard, build binding on the build VM only",
   },
   "packages/api/src/sandbox/services/sandboxes.ts": {
-    count: 3,
-    note: "create role assert, L3 build command fields, reserved key namespace",
+    count: 5,
+    note: "create role assert, L3 build command fields, reserved key namespace; stored command provenance and request-only lease validation do not grant build authority",
   },
   "packages/api/src/sandbox/template-resolution.ts": {
     count: 1,

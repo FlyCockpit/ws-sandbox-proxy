@@ -1,5 +1,6 @@
 import type { HttpBindings } from "@hono/node-server";
 import { ORPCError } from "@orpc/server";
+import { requestInputRefusal } from "@wssp/api/lib/request-input";
 import { authenticateSdkKeySecret, type ServicePrincipal } from "@wssp/api/lib/sdk-key-access";
 import type { MiddlewareHandler } from "hono";
 
@@ -38,7 +39,9 @@ export const sdkAuthentication: MiddlewareHandler<SandboxApiEnv> = async (c, nex
       credentialNames.has(name.toLowerCase().replace(/[-_\s]/g, "")) ||
       /wssp_(?:sdk|host|device|agent)_|^Bearer /i.test(value)
     ) {
-      throw new ORPCError("BAD_REQUEST");
+      throw requestInputRefusal([], "credentials are not allowed in query parameters", {
+        message: "Bad Request",
+      });
     }
   }
   // Fetch Headers merges duplicates, but Node may expose a single Authorization

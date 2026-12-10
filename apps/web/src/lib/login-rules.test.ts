@@ -115,3 +115,26 @@ describe("fileToBase64", () => {
     expect(await fileToBase64(blob)).toBe("AAEC+vv8");
   });
 });
+
+it("keeps legacy definition issues but drops untranslated array-path issues", () => {
+  expect(
+    loginProblemIssues({
+      data: {
+        issues: [
+          { path: ["displayName"], message: "constant display-text reason" },
+          { path: ["rows", 1, "name"], message: "expected string" },
+          { path: "credentials.env", message: "legacy parser reason", codePoint: "U+202E" },
+          { path: [null], message: "invalid path" },
+        ],
+      },
+    }),
+  ).toEqual([{ path: "credentials.env", message: "legacy parser reason", codePoint: "U+202E" }]);
+});
+
+it("retains translated display-text rendering for sanitized server issues", () => {
+  const message =
+    "Line breaks, control characters and text-direction controls are not allowed (found U+202E).";
+  expect(loginProblemIssues({ data: { issues: [{ path: ["displayName"], message }] } })).toEqual([
+    { path: "displayName", message, codePoint: "U+202E" },
+  ]);
+});

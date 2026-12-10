@@ -28,6 +28,7 @@ import {
 import { z } from "zod";
 import { DataKeyStaleWriter, staleWriterError } from "../crypto/data-key-epoch";
 import { cursorPage, cursorPageInput, pageTake, withCursor } from "../lib/pagination";
+import { parseRequestInput, requestInputRefusal } from "../lib/request-input";
 import { entityId } from "../lib/schemas";
 import { authorizeServiceAction, serviceProcedure } from "../lib/sdk-key-access";
 import type { Principal } from "../sandbox/contracts";
@@ -68,9 +69,7 @@ import {
 type Tx = Prisma.TransactionClient;
 
 function parse<T extends z.ZodType>(schema: T, input: unknown): z.output<T> {
-  const parsed = schema.safeParse(input);
-  if (!parsed.success) throw new ORPCError("BAD_REQUEST", { message: "Invalid login input." });
-  return parsed.data;
+  return parseRequestInput(schema, input, "Invalid login input.");
 }
 
 const iso = (value: Date) => value.toISOString();
@@ -447,9 +446,8 @@ export const createDefinition = serviceProcedure(
     // value-free BAD_REQUEST naming `displayName` and the refused character.
     const nameProblem = definitionNameProblem(body);
     if (nameProblem)
-      throw new ORPCError("BAD_REQUEST", {
+      throw requestInputRefusal(["displayName"], displayTextMessage(nameProblem), {
         message: displayTextMessage(nameProblem),
-        data: { issues: [{ path: ["displayName"], displayTextCodePoint: nameProblem }] },
       });
     let parsed: ReturnType<typeof parseLoginDefinition>;
     let document: Record<string, unknown>;

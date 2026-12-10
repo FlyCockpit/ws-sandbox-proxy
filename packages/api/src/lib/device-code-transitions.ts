@@ -15,6 +15,7 @@ import { precheckOwnerHostCapacity } from "../sandbox/owner-host-cap";
 import { requireCredentialMintSession } from "../sandbox/sdk-key-mint";
 import { resolveUsablePoolRefs } from "../sandbox/services/sharing";
 import { requirePoolUse } from "../sandbox/sharing-authority";
+import { parseRequestInput } from "./request-input";
 
 export function userCodeCandidates(userCode: string): string[] {
   const normalized = userCode.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
@@ -55,17 +56,16 @@ export function deviceRequestKind(scope: string | null | undefined): DeviceReque
  * access refuses the exchange instead.
  */
 async function requireApprovableLoginGrant(userId: string, raw: unknown): Promise<UserLoginGrant> {
-  const parsed = userLoginGrantSchema.safeParse(raw);
-  if (!parsed.success) throw new ORPCError("BAD_REQUEST", { message: "Invalid login grant." });
-  for (const poolId of parsed.data.poolIds)
+  const parsed = parseRequestInput(userLoginGrantSchema, raw, "Invalid login grant.", ["grant"]);
+  for (const poolId of parsed.poolIds)
     await requirePoolUse(prisma, sessionPrincipal(userId), poolId);
-  if (parsed.data.credentialsUse === "selected") {
+  if (parsed.credentialsUse === "selected") {
     const owned = await prisma.credential.count({
-      where: { userId, id: { in: parsed.data.credentialIds }, deletedAt: null },
+      where: { userId, id: { in: parsed.credentialIds }, deletedAt: null },
     });
-    if (owned !== parsed.data.credentialIds.length) throw credentialError("credential.not_found");
+    if (owned !== parsed.credentialIds.length) throw credentialError("credential.not_found");
   }
-  return parsed.data;
+  return parsed;
 }
 
 /** The conditional write owns the transition; a terminal status is not a lock. */

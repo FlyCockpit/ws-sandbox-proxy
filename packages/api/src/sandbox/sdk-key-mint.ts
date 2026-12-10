@@ -8,6 +8,7 @@ import {
   hmacDigestForProductPurpose,
 } from "@wssp/db/credential-security";
 import { isPrismaForeignKeyViolation, isPrismaUniqueViolation } from "../lib/prisma-errors";
+import { requestInputRefusal } from "../lib/request-input";
 import {
   digestSdkKeySecret,
   type generateSdkKeySecret,
@@ -192,7 +193,9 @@ export function assertMintableGrant(
     poolIds: readonly string[];
     credentialIds: readonly string[];
   },
+  inputSource: "request" | "stored",
 ): void {
+  // J3: approved device grants are durable; only create inputs get issues.
   if (hostScopesNeedHostGrant(scopes, input.resourceMode, [...input.hostIds]))
     throw new ORPCError("BAD_REQUEST", {
       message: "Host scopes need at least one owned host grant.",
@@ -226,11 +229,21 @@ export function assertMintableGrant(
   const effectiveCredentialMode =
     input.credentialMode ?? (input.resourceMode === "ALL_OWNED" ? "ALL_OWNED" : "SELECTED");
   if (effectiveCredentialMode === "ALL_OWNED" && input.credentialIds.length > 0)
-    throw new ORPCError("BAD_REQUEST", {
-      message: "ALL_OWNED credential keys cannot select logins.",
-    });
+    throw requestInputRefusal(
+      ["credentialIds"],
+      "ALL_OWNED credential keys cannot select logins.",
+      {
+        message: "ALL_OWNED credential keys cannot select logins.",
+      },
+      inputSource,
+    );
   if (input.poolMode === "ALL_USABLE" && input.poolIds.length > 0)
-    throw new ORPCError("BAD_REQUEST", { message: "ALL_USABLE keys cannot select pools." });
+    throw requestInputRefusal(
+      ["poolIds"],
+      "ALL_USABLE keys cannot select pools.",
+      { message: "ALL_USABLE keys cannot select pools." },
+      inputSource,
+    );
 }
 
 /** Owners of the selected pools, read before the mint transaction so their

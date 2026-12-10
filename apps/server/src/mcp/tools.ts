@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { McpServer, StandardSchemaWithJSON } from "@modelcontextprotocol/server";
-import { ORPCError } from "@orpc/server";
+import { RequestInputError, requestIssues } from "@wssp/api/lib/request-input";
 import type { ServicePrincipal } from "@wssp/api/lib/sdk-key-access";
 import {
   MCP_TOOLS,
@@ -21,7 +21,6 @@ import {
 import { mcpError } from "./errors.js";
 import {
   normalizePortableInput,
-  type PortableInputIssue,
   type PortableMcpSchema,
   portableMcpSchema,
 } from "./portable-schema.js";
@@ -50,7 +49,8 @@ export async function callMcpTool(
   try {
     // The only validation of a call: the SDK's registered validator passes input through.
     const normalized = normalizePortableInput(raw, portableInput(tool));
-    if (normalized.issues.length) throw badRequest(normalized.issues);
+    if (normalized.issues.length)
+      throw new RequestInputError(normalized.issues, { message: "Bad Request" });
     let input = normalized.input;
     // Unkeyed mutations (preview tunnels) take no key: none is invented or echoed.
     if (tool.keyed) {
@@ -60,22 +60,27 @@ export async function callMcpTool(
           : {};
       const checkedKey = keySchema.safeParse(body.idempotencyKey ?? randomUUID());
       if (!checkedKey.success)
-        throw badRequest(
-          checkedKey.error.issues.map((issue) => ({
-            path: ["idempotencyKey", ...issue.path.map(pathSegment)],
-            message: issue.message,
+        throw new RequestInputError(
+          requestIssues(keySchema, checkedKey.error.issues).map((issue) => ({
+            ...issue,
+            path: ["idempotencyKey", ...issue.path],
           })),
+          { message: "Bad Request" },
         );
       idempotencyKey = checkedKey.data;
       input = { ...body, idempotencyKey };
     }
     const parsed = tool.input.safeParse(input);
     if (!parsed.success)
-      throw badRequest(
-        parsed.error.issues.map((issue) => ({
-          path: normalized.listPath(issue.path.map(pathSegment)),
-          message: issue.message,
-        })),
+      throw new RequestInputError(
+        requestIssues(
+          tool.input,
+          parsed.error.issues.map((issue) => ({
+            ...issue,
+            path: normalized.listPath(issue.path.map(pathSegment)),
+          })),
+        ),
+        { message: "Bad Request" },
       );
     // Both boot a VM: one per-credential budget, like the service's create/connect budget.
     if (name === "sandbox_create" || name === "sandbox_start")
@@ -143,11 +148,6 @@ async function withFailureDetail(
 
 const pathSegment = (segment: PropertyKey): string | number =>
   typeof segment === "number" ? segment : String(segment);
-/** A refused call names each offending field (zod issue paths), so a model can fix and retry. */
-function badRequest(issues: PortableInputIssue[]) {
-  return new ORPCError("BAD_REQUEST", { data: { issues } });
-}
-
 type McpTool = (typeof MCP_TOOLS)[number];
 const portable = new Map<string, PortableMcpSchema>();
 /** The tool's advertised input schema, lowered once to the portable subset

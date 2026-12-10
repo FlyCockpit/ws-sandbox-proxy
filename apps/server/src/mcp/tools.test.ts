@@ -514,3 +514,46 @@ it("answers a dispatch-level input refusal as BAD_REQUEST with issues, never an 
   });
   expect(JSON.stringify(result)).not.toContain("b".repeat(64));
 });
+
+it.each([
+  [{ envs: { PRIVATE_MAP_KEY: ["PRIVATE_VALUE"] } }, ["envs"]],
+  [
+    {
+      envs: [
+        { name: "GOOD", value: "ok" },
+        { name: "PRIVATE_MAP_KEY", value: ["PRIVATE_VALUE"] },
+      ],
+    },
+    // envs is a record schema; an array-shaped value stops at that declared field.
+    ["envs"],
+  ],
+  [{ envs: {}, PRIVATE_UNKNOWN_NAME: "PRIVATE_VALUE" }, []],
+  [{ idempotencyKey: "PRIVATE KEY VALUE" }, ["idempotencyKey"]],
+] as const)(
+  "never echoes map keys, unknown names or invalid keys in issues: %j",
+  async (bad, path) => {
+    const result = await callMcpTool(
+      creator,
+      "sandbox_create",
+      {
+        template: "base",
+        poolId: "pool",
+        ...bad,
+      },
+      { createQuota: vi.fn() },
+    );
+    expect(result).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: {
+          code: "BAD_REQUEST",
+          issues: expect.arrayContaining([
+            expect.objectContaining({ path: [...path], message: expect.any(String) }),
+          ]),
+        },
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain("PRIVATE");
+    expect(dispatch).not.toHaveBeenCalled();
+  },
+);

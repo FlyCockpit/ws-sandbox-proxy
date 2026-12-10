@@ -12,6 +12,7 @@ import {
   claimFirstAdmin,
 } from "../lib/admin-bootstrap";
 import { createProcedureBudget } from "../lib/procedure-budget";
+import { RequestInputError, requestIssues } from "../lib/request-input";
 
 /** Error code the web reset-password page treats as "this link is dead". */
 const SETUP_LINK_INVALID = "SETUP_LINK_INVALID";
@@ -138,7 +139,9 @@ export const setupRouter = {
       const parsed = claimInput.safeParse(rawInput);
       if (!parsed.success) {
         auditClaim("invalid_request", ip);
-        throw new ORPCError("BAD_REQUEST", { message: "Invalid input." });
+        throw new RequestInputError(requestIssues(claimInput, parsed.error.issues), {
+          message: "Invalid input.",
+        });
       }
 
       let result: ClaimFirstAdminResult;
@@ -192,7 +195,9 @@ export const setupRouter = {
       const parsed = bootstrapInput.safeParse(rawInput);
       if (!parsed.success) {
         auditBootstrap("invalid_request", ip);
-        throw new ORPCError("BAD_REQUEST", { message: "Invalid input." });
+        throw new RequestInputError(requestIssues(bootstrapInput, parsed.error.issues), {
+          message: "Invalid input.",
+        });
       }
 
       let result: ClaimBootstrapAdminResult;

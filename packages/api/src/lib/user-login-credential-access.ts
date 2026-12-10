@@ -119,14 +119,18 @@ export async function mintUserLoginFromApprovedDeviceCode({
   );
   const credentialMode = grant.credentialsUse === "selected" ? "SELECTED" : "ALL_OWNED";
   const credentialIds = grant.credentialsUse === "selected" ? grant.credentialIds : [];
-  assertMintableGrant(scopes, {
-    resourceMode: "ALL_OWNED",
-    poolMode: grant.poolMode,
-    credentialMode,
-    hostIds: [],
-    poolIds: grant.poolIds,
-    credentialIds,
-  });
+  assertMintableGrant(
+    scopes,
+    {
+      resourceMode: "ALL_OWNED",
+      poolMode: grant.poolMode,
+      credentialMode,
+      hostIds: [],
+      poolIds: grant.poolIds,
+      credentialIds,
+    },
+    "stored",
+  );
   const credential = generateSdkKeySecret();
   const poolOwnerIds = await selectedPoolOwnerIds(grant.poolIds);
 

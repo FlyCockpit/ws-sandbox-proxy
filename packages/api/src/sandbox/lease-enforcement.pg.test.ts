@@ -187,13 +187,13 @@ it("above the 24-day ceiling: dashboard inputs parse and refuse with lease_excee
     timeoutMs: over,
   });
   await expect(setSandboxTimeout(f.owner, renewal)).rejects.toMatchObject(exceeds(86_400_000));
-  expect(
-    reconnectSandboxInput.safeParse({
-      id: created.id,
-      idempotencyKey: randomUUID(),
-      timeoutMs: over,
-    }).success,
-  ).toBe(true);
+  const reconnect = reconnectSandboxInput.parse({
+    id: created.id,
+    idempotencyKey: randomUUID(),
+    timeoutMs: over,
+    mode: "warm",
+  });
+  await expect(reconnectSandbox(f.owner, reconnect)).rejects.toMatchObject(exceeds(86_400_000));
   // Malformed values stay shape errors.
   for (const timeoutMs of [1.5, -1, Number.MAX_SAFE_INTEGER + 1])
     expect(setSandboxTimeoutInput.safeParse({ ...renewal, timeoutMs }).success).toBe(false);

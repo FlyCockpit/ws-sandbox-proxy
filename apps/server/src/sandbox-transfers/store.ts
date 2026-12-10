@@ -5,6 +5,7 @@ import {
   isOwnerCredentialPolicySatisfied,
   ownerCredentialPolicyUserSelect,
 } from "@wssp/api/lib/owner-credential-policy";
+import { requestIssues } from "@wssp/api/lib/request-input";
 import { authorizeServiceAction } from "@wssp/api/lib/sdk-key-access";
 import { idempotencyKey, type Principal } from "@wssp/api/sandbox/contracts";
 import {
@@ -433,7 +434,7 @@ export class TransferStore implements RelayCaptures {
       await lockTransferAdmission(tx);
       const held = await this.slots(tx, owner.ownerId, id);
       // Its bytes are already charged to the disk budget.
-      if (!held.self) checkReservation(0, this.limits, 0n, held.active, held.owned);
+      if (!held.self) checkReservation(0, this.limits, 0n, held.active, held.owned, "stored");
       // Counted before the lock is released: later admissions see this stream.
       stream.slot();
     });
@@ -520,7 +521,11 @@ export class TransferStore implements RelayCaptures {
     });
   }
   private async owned(owner: Principal, id: string, tx: Prisma.TransactionClient = prisma) {
-    if (!transferIdSchema.safeParse(id).success) throw transferError("BAD_REQUEST");
+    const checkedId = transferIdSchema.safeParse(id);
+    if (!checkedId.success)
+      // J3: this helper also receives IDs read from transfer/operation rows.
+      // HTTP params are validated at the route boundary before calling the store.
+      throw transferError("BAD_REQUEST");
     const row = await tx.sandboxTransfer.findFirst({
       where: { id, userId: owner.ownerId, keyId: keyId(owner) },
     });
@@ -586,8 +591,20 @@ export class TransferStore implements RelayCaptures {
   async create(owner: Principal, input: TransferCreate) {
     if (this.closed) throw transferError("TRANSFER_IO");
     const validation = transferCreateSchema.safeParse(input);
-    if (!validation.success || !idempotencyKey.safeParse(validation.data.idempotencyKey).success)
-      throw transferError("BAD_REQUEST");
+    if (!validation.success)
+      throw transferError(
+        "BAD_REQUEST",
+        requestIssues(transferCreateSchema, validation.error.issues),
+      );
+    const checkedKey = idempotencyKey.safeParse(validation.data.idempotencyKey);
+    if (!checkedKey.success)
+      throw transferError(
+        "BAD_REQUEST",
+        requestIssues(idempotencyKey, checkedKey.error.issues).map((issue) => ({
+          ...issue,
+          path: ["idempotencyKey", ...issue.path],
+        })),
+      );
     const parsed = validation.data;
     const action = parsed.direction === "UPLOAD" ? "files.write" : "files.read";
     const hash = hashEnvFreeBody(parsed);
@@ -805,7 +822,7 @@ export class TransferStore implements RelayCaptures {
             throw transferError("CONFLICT");
           await lockTransferAdmission(tx);
           const held = await this.slots(tx, owner.ownerId);
-          checkReservation(totalBytes, this.limits, held.used, held.active, held.owned);
+          checkReservation(totalBytes, this.limits, held.used, held.active, held.owned, "stored");
           const now = Date.now();
           const created = await tx.sandboxTransfer.create({
             data: {
@@ -999,7 +1016,12 @@ export class TransferStore implements RelayCaptures {
     const keyValid = internal
       ? BUILD_CONTEXT_COMMIT_KEY.test(key)
       : idempotencyKey.safeParse(key).success;
-    if (!keyValid || !/^[a-f0-9]{64}$/.test(sha256)) throw transferError("BAD_REQUEST");
+    if (!keyValid || !/^[a-f0-9]{64}$/.test(sha256)) {
+      if (internal) throw transferError("BAD_REQUEST");
+      throw transferError("BAD_REQUEST", [
+        { path: [], message: "invalid idempotency key or sha256" },
+      ]);
+    }
     return this.ownerRun(owner, id, async (check) => {
       const row = await this.owned(owner, id);
       if (row.direction !== "UPLOAD") throw transferError("NOT_FOUND");
@@ -1399,7 +1421,14 @@ export class TransferStore implements RelayCaptures {
       await lockTransferAdmission(tx);
       const held = await this.slots(tx, owner.userId);
       try {
-        checkReservation(this.limits.maxBytes, this.limits, held.used, held.active, held.owned);
+        checkReservation(
+          this.limits.maxBytes,
+          this.limits,
+          held.used,
+          held.active,
+          held.owned,
+          "stored",
+        );
       } catch {
         throw new CaptureRefused("transfer_quota", "Transfer reservation refused.");
       }

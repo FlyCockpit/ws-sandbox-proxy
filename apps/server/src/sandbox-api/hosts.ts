@@ -1,4 +1,9 @@
 import { ORPCError } from "@orpc/server";
+import {
+  parseRequestInput,
+  RequestInputError,
+  requestInputRefusal,
+} from "@wssp/api/lib/request-input";
 import { setHostDrainingInput } from "@wssp/api/sandbox/contracts";
 import { setHostDrainingWithCredential } from "@wssp/api/sandbox/host-drain";
 import { Hono } from "hono";
@@ -11,7 +16,15 @@ export function createHostControlApi() {
   app.onError((error, c) => {
     const status = error instanceof ORPCError ? error.status : 500;
     const code = error instanceof ORPCError ? error.code : "INTERNAL_SERVER_ERROR";
-    return c.json({ error: { code } }, status as 400 | 401 | 403 | 404 | 409 | 500);
+    return c.json(
+      {
+        error: {
+          code,
+          ...(error instanceof RequestInputError ? { issues: error.data.issues } : {}),
+        },
+      },
+      status as 400 | 401 | 403 | 404 | 409 | 500,
+    );
   });
   app.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
@@ -33,11 +46,16 @@ export function createHostControlApi() {
       c.req.header("content-encoding") ||
       !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(c.req.header("content-type") ?? "")
     ) {
-      throw new ORPCError("BAD_REQUEST");
+      throw requestInputRefusal([], "invalid request headers or query parameters", {
+        message: "Bad Request",
+      });
     }
-    const input = setHostDrainingInput.safeParse(await c.req.json().catch(() => null));
-    if (!input.success) throw new ORPCError("BAD_REQUEST");
-    return c.json(await setHostDrainingWithCredential(secret, input.data));
+    const input = parseRequestInput(
+      setHostDrainingInput,
+      await c.req.json().catch(() => null),
+      "Bad Request",
+    );
+    return c.json(await setHostDrainingWithCredential(secret, input));
   });
   app.all("*", (c) => c.json({ error: { code: "NOT_FOUND" } }, 404));
   return app;

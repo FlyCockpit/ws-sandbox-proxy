@@ -1,6 +1,7 @@
 import { ORPCError } from "@orpc/server";
 import type { Prisma } from "@wssp/db";
 import { parseTemplateSelector } from "@wssp/sandbox-contracts";
+import { requestInputRefusal } from "../lib/request-input";
 import { authorizeServiceAction, serviceResourceFilter } from "../lib/sdk-key-access";
 import type { Principal } from "./contracts";
 import { hostNotFound, templateNotFound } from "./errors";
@@ -110,12 +111,19 @@ export async function resolveTemplateRevision(
   tx: Prisma.TransactionClient,
   owner: Principal,
   selector: string,
+  inputSource: "request" | "stored" = "request",
 ) {
   let parsed: ReturnType<typeof parseTemplateSelector>;
   try {
     parsed = parseTemplateSelector(selector);
   } catch {
-    throw new ORPCError("BAD_REQUEST", { message: "Invalid template selector." });
+    // J3: queue re-entry and frozen build placement read durable state;
+    // retain the old plain refusal there. Request selectors alone get issues.
+    if (inputSource === "stored")
+      throw new ORPCError("BAD_REQUEST", { message: "Invalid template selector." });
+    throw requestInputRefusal([], "invalid template selector", {
+      message: "Invalid template selector.",
+    });
   }
   const visibility = serviceResourceFilter(owner, "revision");
   const launchable = await resolvableRevisionWhere(tx, owner);
@@ -201,7 +209,9 @@ export async function resolveTemplateImageTarget(
     };
   }
   if (input.hostId || !input.poolId || !input.memberId)
-    throw new ORPCError("BAD_REQUEST", { message: "Choose one image verification target." });
+    throw requestInputRefusal([], "Choose one image verification target.", {
+      message: "Choose one image verification target.",
+    });
   const { pool } = await requirePoolUse(tx, owner, input.poolId);
   const member = await tx.sandboxPoolMember.findFirst({
     where: { id: input.memberId, poolId: pool.id, enabled: true, removedAt: null },

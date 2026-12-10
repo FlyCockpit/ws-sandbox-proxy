@@ -173,7 +173,7 @@ export function leaseFitsSql(
 ): Prisma.Sql {
   return request.kind === "none"
     ? pathUnlimitedSql(deployment, PrismaValue.sql`${requesterId}`)
-    : PrismaValue.sql`(${request.ms}::int <= ${pathLimitSql(deployment)})`;
+    : PrismaValue.sql`(${request.ms}::bigint <= ${pathLimitSql(deployment)})`;
 }
 
 type PathLayerRow = {

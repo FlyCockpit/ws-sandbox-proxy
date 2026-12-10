@@ -142,13 +142,28 @@ export function loginProblemIssues(error: unknown): DefinitionIssue[] {
   const issues = errorData(error).issues;
   if (!Array.isArray(issues)) return [];
   return issues
-    .filter(
-      (issue): issue is DefinitionIssue =>
-        !!issue &&
-        typeof issue === "object" &&
-        typeof (issue as DefinitionIssue).path === "string" &&
-        typeof (issue as DefinitionIssue).message === "string",
-    )
+    .flatMap((issue: unknown): DefinitionIssue[] => {
+      if (
+        !issue ||
+        typeof issue !== "object" ||
+        !("message" in issue) ||
+        typeof issue.message !== "string" ||
+        !("path" in issue)
+      )
+        return [];
+      if (typeof issue.path === "string") return [issue as DefinitionIssue];
+      // Only this canonical display-name issue has a translated array-path renderer.
+      const codePoint = /\(found (U\+[0-9A-F]{4,6})\)\.$/.exec(issue.message)?.[1];
+      if (
+        !Array.isArray(issue.path) ||
+        issue.path.length !== 1 ||
+        issue.path[0] !== "displayName" ||
+        !codePoint ||
+        issue.message !== displayTextMessage(codePoint)
+      )
+        return [];
+      return [{ path: "displayName", message: issue.message, codePoint }];
+    })
     .slice(0, 20);
 }
 

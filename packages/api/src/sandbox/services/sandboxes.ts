@@ -39,6 +39,7 @@ import {
   settleSupersededLaunchLeases,
 } from "../../credentials/teardown";
 import { findOwnedOrThrow } from "../../lib/ownership";
+import { parseRequestInput, requestInputRefusal } from "../../lib/request-input";
 import {
   authorizeServiceAction,
   buildRoleOf,
@@ -164,6 +165,7 @@ import {
   rememberedLeaseTimeoutMs,
   requeueRestoreCleanup,
   resolveLeaseTimeout,
+  validateRequestLeaseTimeout,
 } from "../lease";
 import {
   leasePathPools,
@@ -200,6 +202,7 @@ import {
   budgetSubjectOf,
   buildIdOf,
   isBrowserSession,
+  managedFlowOf,
   recordedKeyIdOf,
 } from "../principal-kinds";
 import { cancelAction, writeStdinAction } from "../process-controls";
@@ -314,12 +317,17 @@ async function ownedOperation<TSelect extends Prisma.SandboxOperationSelect>(
 
 /** Stdin is one bounded chunk carried in the outbox payload; file bytes never
  * travel through this path (C30: transfers own every file payload). */
-function stdinByteLength(contentBase64: string): number {
+function stdinByteLength(contentBase64: string, inputSource: "request" | "stored"): number {
   const bytes = Buffer.from(contentBase64, "base64");
   if (bytes.byteLength > STDIN_CHUNK_MAX_BYTES) {
-    throw new ORPCError("BAD_REQUEST", {
-      message: `Stdin exceeds ${STDIN_CHUNK_MAX_BYTES} bytes.`,
-    });
+    throw requestInputRefusal(
+      ["stdinBase64"],
+      "invalid stdin content",
+      {
+        message: `Stdin exceeds ${STDIN_CHUNK_MAX_BYTES} bytes.`,
+      },
+      inputSource,
+    );
   }
   return bytes.byteLength;
 }
@@ -729,6 +737,7 @@ async function enqueueOwnedOperation(
           const timeoutMs =
             spec.rearmLease.timeoutMs ??
             (await rememberedLeaseTimeoutMs(tx, { id: sandbox.id, userId: owner.ownerId }));
+          validateRequestLeaseTimeout(spec.rearmLease.timeoutMs);
           // G (lease path), H and S are held: the limit is stable until commit.
           // The origin path of an own-host row is unaffected by the usage clear.
           requireLeaseWithinPolicy(
@@ -1215,6 +1224,7 @@ export const createSandbox = serviceProcedure(
     // admission, so a rejected create records no sandbox, operation or outbox
     // row. The resolved policy/hash below are the only values ever persisted.
     const egress = resolveCreateEgressPolicy(input.egress);
+    if (buildId === null) validateRequestLeaseTimeout(input.timeoutMs);
     validateVmSizeOverrides(input);
     // guestSudo (DG-6, R13): only a WORKLOAD sandbox may have it, and it
     // defaults on there. A build VM or a CLI-login session resolves to false
@@ -1299,6 +1309,7 @@ export const createSandbox = serviceProcedure(
             if (input.waitForCapacityMs !== undefined && input.poolId) {
               const outcome = await resolvePlacement(tx, owner, placementInput, {
                 gate,
+                inputSource: buildId !== null ? "stored" : "request",
                 allowWait: true,
                 buildId: buildRole === "build" ? buildId : null,
                 rebuildOnMiss: true,
@@ -1321,6 +1332,7 @@ export const createSandbox = serviceProcedure(
             else {
               resolved = await resolvePlacement(tx, owner, placementInput, {
                 gate,
+                inputSource: buildId !== null ? "stored" : "request",
                 buildId: buildRole === "build" ? buildId : null,
               });
               // Under the placement lock resolvePlacement took (direct or pool path).
@@ -1671,27 +1683,39 @@ async function revisionDefaultCwd(owner: Principal, sandboxId: string) {
   return row?.SandboxTemplateRevision.defaultCwd ?? undefined;
 }
 
+/** J3: build claims and login verify scripts are frozen/stored inputs. Public
+ * command handlers use session/SDK principals; they alone construct issues. */
+function commandInputSource(owner: Principal): "request" | "stored" {
+  return buildIdOf(owner) !== null || managedFlowOf(owner) !== null ? "stored" : "request";
+}
+
 export const runCommand = serviceProcedure(
   {
     action: "commands.run",
     intentOnly: true,
-    target: (input: RunCommandInput) => {
+    target: (input: RunCommandInput, owner: Principal) => {
       // Validate before the authorization resolver performs resource IO. A
       // `tb:` key is bound to the build principal in the body below.
-      const parsed = commandInputSchemaFor(input).safeParse(input);
-      if (!parsed.success)
-        throw new ORPCError("BAD_REQUEST", { message: "Invalid command payload." });
-      return { sandboxId: parsed.data.id };
+      const parsed = parseRequestInput(
+        commandInputSchemaFor(input),
+        input,
+        "Invalid command payload.",
+        [],
+        commandInputSource(owner),
+      );
+      return { sandboxId: parsed.id };
     },
   },
   async (owner: Principal, input: RunCommandInput, buildExtras?: BuildCommandExtras) => {
     // Native service callers share the router contract; types alone do not
     // enforce exclusivity or encoded byte budgets at runtime.
-    const parsed = commandInputSchemaFor(input).safeParse(input);
-    if (!parsed.success) {
-      throw new ORPCError("BAD_REQUEST", { message: "Invalid command payload." });
-    }
-    input = parsed.data;
+    input = parseRequestInput(
+      commandInputSchemaFor(input),
+      input,
+      "Invalid command payload.",
+      [],
+      commandInputSource(owner),
+    );
     // The reserved `tb:` namespace belongs to the orchestrator: only the build
     // principal, only under its own build id.
     if (isReservedInternalIdempotencyKey(input.idempotencyKey)) {
@@ -1704,7 +1728,7 @@ export const runCommand = serviceProcedure(
     // template's final WORKDIR), as the start command and terminal do. Build
     // VMs and login sandboxes keep the guest home: their steps name a cwd.
     const cwd = input.cwd ?? (buildExtras ? undefined : await revisionDefaultCwd(owner, input.id));
-    if (input.stdinBase64 != null) stdinByteLength(input.stdinBase64);
+    if (input.stdinBase64 != null) stdinByteLength(input.stdinBase64, commandInputSource(owner));
     const envs = input.envs;
     // The only public-map → private-wire adapter; keys are unique and sorted.
     const env =
@@ -2051,6 +2075,7 @@ export const setSandboxTimeout = serviceProcedure(
           "Sandbox lease cannot be renewed in this state.",
         );
         const now = await leaseTransactionNow(tx, clock);
+        if (buildIdOf(owner) === null) validateRequestLeaseTimeout(input.timeoutMs);
         requireLeaseWithinPolicy(
           leaseRequestOf(input.timeoutMs),
           await readLockedPathLimit(tx, sandbox),

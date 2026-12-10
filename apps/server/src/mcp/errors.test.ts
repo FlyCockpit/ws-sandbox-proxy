@@ -137,23 +137,31 @@ it("keeps a validated maxTimeoutMs on lease_exceeds_policy, like /v1, and nothin
   );
   expect(JSON.stringify(valid)).not.toMatch(/private/);
 });
-it("bounds BAD_REQUEST issues and drops malformed ones", () => {
-  const issues = [
-    { path: ["x".repeat(500), 1], message: "m".repeat(1000) },
-    { path: "not-an-array", message: "dropped" },
-    { path: [{ nested: true }], message: "dropped" },
-    ...Array.from({ length: 30 }, (_, index) => ({ path: ["field", index], message: "bad" })),
-  ];
-  const error = mcpError(new ORPCError("BAD_REQUEST", { data: { issues } })).structuredContent
-    .error as unknown as { issues: { path: (string | number)[]; message: string }[] };
-  // At most 20 inputs are looked at; malformed ones are dropped, not repaired.
-  expect(error.issues).toHaveLength(18);
-  expect(error.issues[0]).toEqual({ path: ["x".repeat(128), 1], message: "m".repeat(300) });
-  expect(JSON.stringify(error)).not.toContain("dropped");
-  expect(
-    mcpError(new ORPCError("CONFLICT", { data: { issues } })).structuredContent.error,
-  ).not.toHaveProperty("issues");
+it("only renders typed issues within the shared contract bounds", async () => {
+  const { RequestInputError } = await import("@wssp/api/lib/request-input");
+  const { SDK_VALIDATION_ISSUE_LIMIT, sdkValidationIssuesSchema } = await import(
+    "@wssp/sandbox-contracts"
+  );
+  const issues = Array.from({ length: 30 }, () => ({
+    path: ["x".repeat(500), 1],
+    message: "m".repeat(1000),
+  }));
+  const typed = new RequestInputError(issues);
+  expect(typed.data.issues).toHaveLength(SDK_VALIDATION_ISSUE_LIMIT);
+  expect(sdkValidationIssuesSchema.safeParse(typed.data.issues).success).toBe(true);
+  expect(mcpError(typed).structuredContent.error).toMatchObject({ issues: typed.data.issues });
+  expect(typed.data.issues[0]).toEqual({ path: [], message: "m".repeat(160) });
+  for (const code of ["BAD_REQUEST", "CONFLICT"]) {
+    expect(
+      mcpError(new ORPCError(code, { data: { issues } })).structuredContent.error,
+    ).not.toHaveProperty("issues");
+    expect(
+      mcpError(new ORPCError(code, { data: { issues: [{ path: [null], message: 1 }] } }))
+        .structuredContent.error,
+    ).not.toHaveProperty("issues");
+  }
 });
+
 it("names a host capability refusal's capability and fix, and drops an unknown one", () => {
   const refusal = (capability: string) =>
     mcpError(

@@ -362,3 +362,28 @@ describe("build_no_builder hints", () => {
     ).toEqual({ code: "template.build_no_builder" });
   });
 });
+
+it("preserves typed sanitized issues through repeated reconstruction, with normalized message and no cause", async () => {
+  const { RequestInputError } = await import("../lib/request-input");
+  let error: unknown = new RequestInputError([{ path: [], message: "invalid template selector" }], {
+    message: "Invalid template selector.",
+    cause: new Error(sentinel),
+  });
+  for (let pass = 0; pass < 3; pass += 1) {
+    try {
+      rethrowSensitiveSandboxError(error);
+    } catch (safe) {
+      error = safe;
+    }
+    expect(error).toBeInstanceOf(RequestInputError);
+    expect(error).toMatchObject({
+      code: "BAD_REQUEST",
+      status: 400,
+      message: SDK_ERRORS.BAD_REQUEST[1],
+      data: { issues: [{ path: [], message: "invalid template selector" }] },
+    });
+    if (!(error instanceof RequestInputError)) throw new Error("expected typed refusal");
+    expect(error.cause).toBeUndefined();
+    expect(inspect(error)).not.toContain(sentinel);
+  }
+});

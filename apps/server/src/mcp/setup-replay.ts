@@ -1,4 +1,4 @@
-import { ORPCError } from "@orpc/server";
+import { requestInputRefusal } from "@wssp/api/lib/request-input";
 import type { ServicePrincipal } from "@wssp/api/lib/sdk-key-access";
 import type { ServiceAction } from "@wssp/api/lib/service-scopes";
 import { idempotencyConflict } from "@wssp/api/sandbox/errors";
@@ -100,7 +100,10 @@ export async function withSetupReplay(
   deps: SetupReplayDeps = {},
 ): Promise<unknown> {
   const { idempotencyKey } = input;
-  if (!idempotencyKey) throw new ORPCError("BAD_REQUEST");
+  if (!idempotencyKey)
+    throw requestInputRefusal(["idempotencyKey"], "invalid idempotency key", {
+      message: "Bad Request",
+    });
   const { findSetupReceipt, SetupReceiptTaken, setupReceiptRequest } = await receipts();
   const request = setupReceiptRequest(tool, { ...input, idempotencyKey });
   const find = deps.findReceipt ?? findSetupReceipt;

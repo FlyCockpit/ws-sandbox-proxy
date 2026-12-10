@@ -8,6 +8,7 @@ import {
 } from "@wssp/sandbox-contracts";
 import { z } from "zod";
 import { cursorPage, cursorPageInput, pageTake, withCursor } from "../../lib/pagination";
+import { parseRequestInput } from "../../lib/request-input";
 import { serviceProcedure } from "../../lib/sdk-key-access";
 import { consumeSandboxWriteBudget } from "../budgets";
 import type { Principal } from "../contracts";
@@ -41,12 +42,15 @@ export const queueHostCommand = serviceProcedure(
   },
   async (principal: Principal, input: QueueInput) => {
     const sdkKeyId = hostCredentialId(principal);
-    const parsed = queueHostCommandBodySchema.safeParse({
-      command: input.command,
-      reason: input.reason,
-      expiresInHours: input.expiresInHours,
-    });
-    if (!parsed.success) throw new ORPCError("BAD_REQUEST");
+    const parsed = parseRequestInput(
+      queueHostCommandBodySchema,
+      {
+        command: input.command,
+        reason: input.reason,
+        expiresInHours: input.expiresInHours,
+      },
+      "Bad Request",
+    );
     await consumeSandboxWriteBudget(principal.ownerId, "ordinary");
     return prisma.$transaction(async (tx) => {
       await lockOwnerForAdmission(tx, principal.ownerId);
@@ -87,8 +91,8 @@ export const queueHostCommand = serviceProcedure(
           userId: principal.ownerId,
           sandboxHostId: input.hostId,
           sdkKeyId: sdkKeyId,
-          command: parsed.data.command,
-          reason: parsed.data.reason,
+          command: parsed.command,
+          reason: parsed.reason,
           expiresAt: new Date(now.getTime() + (input.expiresInHours ?? 24) * 3600000),
         },
         select: publicSelect,

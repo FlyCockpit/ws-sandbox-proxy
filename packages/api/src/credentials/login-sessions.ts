@@ -8,6 +8,7 @@ import {
 } from "@wssp/sandbox-contracts";
 import { z } from "zod";
 import { cursorPage, cursorPageInput, pageTake, withCursor } from "../lib/pagination";
+import { parseRequestInput } from "../lib/request-input";
 import { entityId } from "../lib/schemas";
 import { serviceProcedure } from "../lib/sdk-key-access";
 import { sandboxStateConflict } from "../sandbox";
@@ -113,9 +114,7 @@ export const listLoginSessionsInput = cursorPageInput.extend({
 });
 
 function parse<T extends z.ZodType>(schema: T, input: unknown): z.output<T> {
-  const parsed = schema.safeParse(input);
-  if (!parsed.success) throw new ORPCError("BAD_REQUEST", { message: "Invalid login input." });
-  return parsed.data;
+  return parseRequestInput(schema, input, "Invalid login input.");
 }
 
 const sessionSelect = {

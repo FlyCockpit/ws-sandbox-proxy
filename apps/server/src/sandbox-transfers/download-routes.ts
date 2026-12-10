@@ -1,4 +1,5 @@
 import { ORPCError } from "@orpc/server";
+import { requestInputRefusal } from "@wssp/api/lib/request-input";
 import type { Principal } from "@wssp/api/sandbox/contracts";
 import { isBrowserSession } from "@wssp/api/sandbox/principal-kinds";
 import { DOWNLOAD_ROUTES, type SdkRoute, TRANSFER_CHUNK_BYTES } from "@wssp/sandbox-contracts";
@@ -199,7 +200,8 @@ async function handle(
   checkNow: () => Promise<void>,
 ): Promise<Response> {
   const owner = await authorize();
-  if (new URL(c.req.url).search) throw new ORPCError("BAD_REQUEST");
+  if (new URL(c.req.url).search)
+    throw requestInputRefusal([], "query parameters are not allowed", { message: "Bad Request" });
   if (!route.params) throw new ORPCError("BAD_REQUEST");
   const operationId = (requestInput(route.params, c.req.param()) as { id: string }).id;
   const release = acquireTransferSlot(owner);

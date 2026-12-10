@@ -12,10 +12,10 @@
  * `openedAt` in bounded batches (`connect-session-retention.ts`, which the
  * worker imports without the server environment).
  */
-import { ORPCError } from "@orpc/server";
 import prisma, { connectAuditPrisma, type Prisma, type SdkKeyOrigin } from "@wssp/db";
 import { z } from "zod";
 import { cursorPage, cursorPageInput, pageTake, withCursor } from "../lib/pagination";
+import { parseRequestInput } from "../lib/request-input";
 import { entityId } from "../lib/schemas";
 import { serviceProcedure } from "../lib/sdk-key-access";
 import type { Principal } from "./contracts";
@@ -204,10 +204,11 @@ export const listSandboxConnectSessions = serviceProcedure(
     owner: Principal,
     raw: z.input<typeof listSandboxConnectSessionsInput>,
   ): Promise<{ items: SandboxConnectSessionDto[]; nextCursor: string | null }> => {
-    const parsed = listSandboxConnectSessionsInput.safeParse(raw);
-    if (!parsed.success)
-      throw new ORPCError("BAD_REQUEST", { message: "Invalid connection list input." });
-    const page = parsed.data;
+    const page = parseRequestInput(
+      listSandboxConnectSessionsInput,
+      raw,
+      "Invalid connection list input.",
+    );
     const sandbox = await prisma.sandbox.findFirst({
       where: { id: page.id, userId: owner.ownerId },
       select: { id: true } satisfies Prisma.SandboxSelect,

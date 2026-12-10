@@ -19,6 +19,7 @@ import {
   tunnelRefusalReasonSchema,
 } from "@wssp/sandbox-contracts";
 import resultErrors from "../../../config/src/sandbox-result-errors.json";
+import { RequestInputError } from "../lib/request-input";
 
 /** Corrupt accounting is a server fault, never an ordinary relay fence miss. */
 export class SandboxIntegrityError extends Error {
@@ -68,6 +69,9 @@ function safeCapability(value: unknown) {
 export function rethrowSensitiveSandboxError(error: unknown): never {
   if (error && typeof error === "object" && "code" in error && error.code === "P2003")
     throw new ORPCError("CONFLICT", { message: "A referenced resource was removed concurrently." });
+  // Typed issues are already sanitized; normalize the message and discard all raw causes.
+  if (error instanceof RequestInputError)
+    throw new RequestInputError(error.data.issues, { message: SDK_ERRORS.BAD_REQUEST[1] });
   if (error instanceof ORPCError) {
     const data: unknown = error.data;
     const domain = data && typeof data === "object" && "code" in data ? data.code : undefined;

@@ -9,6 +9,7 @@ import {
   OUTPUT_RETENTION_MS,
   OUTPUT_TAIL_BYTES,
 } from "@wssp/sandbox-contracts";
+import { requestInputRefusal } from "../lib/request-input";
 import { operationNotFound, sandboxStateConflict } from "./errors";
 import { requireRelayFence } from "./relay-fence";
 
@@ -519,7 +520,10 @@ export function buildCommandOutputPage(input: {
   let reset = false;
   if (input.cursor !== undefined) {
     const cursor = decodeOutputCursor(input.cursor);
-    if (!cursor) throw new ORPCError("BAD_REQUEST", { message: "Invalid output cursor." });
+    if (!cursor)
+      throw requestInputRefusal(["cursor"], "invalid cursor", {
+        message: "Invalid output cursor.",
+      });
     if (cursor.attempt !== attempt) reset = true;
     else if (cursor.offset > bound)
       throw new ORPCError("BAD_REQUEST", { message: "Invalid output cursor." });

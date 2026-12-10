@@ -22,6 +22,7 @@ import {
 import { z } from "zod";
 import { DataKeyStaleWriter, fenceWriteKey, staleWriterError } from "../crypto/data-key-epoch";
 import { cursorPage, cursorTokenSchema, pageTake, withCursor } from "../lib/pagination";
+import { parseRequestInput } from "../lib/request-input";
 import { authorizeServiceAction, serviceProcedure } from "../lib/sdk-key-access";
 import { isAdminAccountAuthorized } from "../lib/sensitive-session-two-factor-gate";
 import type { Principal } from "../sandbox/contracts";
@@ -266,9 +267,7 @@ function newEndpointId(): string {
 }
 
 function parse<T extends z.ZodType>(schema: T, input: unknown): z.output<T> {
-  const parsed = schema.safeParse(input);
-  if (!parsed.success) throw new ORPCError("BAD_REQUEST", { message: "Invalid webhook input." });
-  return parsed.data;
+  return parseRequestInput(schema, input, "Invalid webhook input.");
 }
 
 // --- Inputs (oRPC and /v1 share them) ---------------------------------------

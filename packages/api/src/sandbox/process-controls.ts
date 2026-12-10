@@ -9,6 +9,7 @@ import {
   STDIN_CHUNK_MAX_BYTES,
   stdinBase64Schema,
 } from "@wssp/sandbox-contracts";
+import { parseRequestInput, requestInputRefusal } from "../lib/request-input";
 import {
   authorizeServiceAction,
   authorizeServiceIntent,
@@ -72,11 +73,19 @@ export async function locateControlTarget(
   tx: Prisma.TransactionClient,
   owner: Principal,
   input: ControlTarget,
+  inputSource: "request" | "stored" = "request",
 ) {
   if (input.process !== undefined) {
-    if (input.operationId !== undefined) throw new ORPCError("BAD_REQUEST");
-    const parsed = processRefSchema.safeParse(input.process);
-    if (!parsed.success) throw new ORPCError("BAD_REQUEST");
+    if (input.operationId !== undefined)
+      throw requestInputRefusal(
+        [],
+        "Choose exactly one process or operation target.",
+        {
+          message: "Bad Request",
+        },
+        inputSource,
+      );
+    parseRequestInput(processRefSchema, input.process, "Bad Request", ["process"], inputSource);
     const row = await tx.sandboxOperation.findFirst({
       where: {
         userId: owner.ownerId,
@@ -90,7 +99,13 @@ export async function locateControlTarget(
     if (!row) return processError("sandbox.process_not_found");
     return row;
   }
-  if (!resourceIdSchema.safeParse(input.operationId).success) throw new ORPCError("BAD_REQUEST");
+  parseRequestInput(
+    resourceIdSchema,
+    input.operationId,
+    "Bad Request",
+    ["operationId"],
+    inputSource,
+  );
   const row = await tx.sandboxOperation.findFirst({
     where: { id: input.operationId, userId: owner.ownerId, Sandbox: { userId: owner.ownerId } },
     select: controlSelect,
@@ -110,7 +125,7 @@ export function validateControlRef(
   },
   ref: ProcessRef,
 ) {
-  if (!processRefSchema.safeParse(ref).success) throw new ORPCError("BAD_REQUEST");
+  parseRequestInput(processRefSchema, ref, "Bad Request", ["process"]);
   if (
     row.generation !== ref.generation ||
     (row.dispatchAttempt > 0 && row.dispatchAttempt !== ref.attempt) ||
@@ -244,16 +259,17 @@ function controlReceipt(action: "commands.writeStdin" | "operations.cancel") {
   return serviceProcedure(
     { action, intentOnly: true },
     async (owner: Principal, input: StdinInput | ControlInput) => {
-      if (!idempotencyKey.safeParse(input.idempotencyKey).success)
-        throw new ORPCError("BAD_REQUEST");
+      parseRequestInput(idempotencyKey, input.idempotencyKey, "Bad Request", ["idempotencyKey"]);
       if (action === "commands.writeStdin") {
         const stdin = input as StdinInput;
+        parseRequestInput(stdinBase64Schema, stdin.contentBase64, "Bad Request", ["contentBase64"]);
         if (
-          !stdinBase64Schema.safeParse(stdin.contentBase64).success ||
           Buffer.from(stdin.contentBase64, "base64").byteLength > STDIN_CHUNK_MAX_BYTES ||
           (stdin.contentBase64 === "" && stdin.eof !== true)
         )
-          throw new ORPCError("BAD_REQUEST");
+          throw requestInputRefusal(["contentBase64"], "invalid stdin content or EOF", {
+            message: "Bad Request",
+          });
       }
       const lookup = async (tx: Prisma.TransactionClient) => {
         await authorizeServiceIntent(owner, action, tx);
@@ -282,9 +298,14 @@ function controlReceipt(action: "commands.writeStdin" | "operations.cancel") {
         await authorizeServiceAction(owner, action, { operationId: prior.targetOperationId }, tx);
         // Resolve the already-authorized identity, never inspect a different
         // target's qualifiers/state to decide a same-key conflict.
-        const target = await locateControlTarget(tx, owner, {
-          operationId: prior.targetOperationId,
-        });
+        const target = await locateControlTarget(
+          tx,
+          owner,
+          {
+            operationId: prior.targetOperationId,
+          },
+          "stored",
+        );
         if (
           prior.action !== action ||
           (input.process

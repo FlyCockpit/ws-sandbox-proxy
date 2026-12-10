@@ -1,4 +1,5 @@
 import { ORPCError } from "@orpc/server";
+import { RequestInputError } from "@wssp/api/lib/request-input";
 import { AGENT_TOKEN_NO_EXPIRY_BLOCKED_CODE } from "@wssp/config/agent-token-limits";
 import { env } from "@wssp/env/server";
 import {
@@ -14,41 +15,12 @@ import {
   poolFullReasonSchema,
   SDK_ERRORS,
 } from "@wssp/sandbox-contracts";
-import { SdkRequestValidationError } from "../sandbox-api/errors.js";
 
-const MAX_ISSUES = 20;
-const MAX_ISSUE_MESSAGE = 300;
-/**
- * The field paths and zod messages of a refused tool call (the input's own
- * argument names, never its values), bounded so a huge input cannot grow the reply.
- */
-function badRequestIssues(value: unknown): { path: (string | number)[]; message: string }[] {
-  if (!Array.isArray(value)) return [];
-  return value.slice(0, MAX_ISSUES).flatMap((issue) => {
-    if (typeof issue !== "object" || issue === null) return [];
-    const { path, message } = issue as { path?: unknown; message?: unknown };
-    if (!Array.isArray(path) || typeof message !== "string") return [];
-    if (!path.every((part) => typeof part === "string" || typeof part === "number")) return [];
-    return [
-      {
-        path: path.map((part) => (typeof part === "string" ? part.slice(0, 128) : part)),
-        message: message.slice(0, MAX_ISSUE_MESSAGE),
-      },
-    ];
-  });
-}
 export function mcpError(error: unknown, idempotencyKey?: string) {
   let code = "INTERNAL_SERVER_ERROR",
     message = "Internal server error";
   const extras: Record<string, unknown> = {};
-  // A dispatch-level re-parse refused the arguments (`requestInput`): a 400
-  // with the same sanitized field issues /v1 answers, never an internal error.
-  if (error instanceof SdkRequestValidationError) {
-    code = "BAD_REQUEST";
-    message = SDK_ERRORS.BAD_REQUEST[1];
-    const issues = badRequestIssues(error.issues);
-    if (issues.length) extras.issues = issues;
-  } else if (error instanceof ORPCError) {
+  if (error instanceof ORPCError) {
     const data =
       error.data && typeof error.data === "object" ? (error.data as Record<string, unknown>) : {};
     code = isSdkErrorCode(data.code) ? data.code : isSdkErrorCode(error.code) ? error.code : code;
@@ -91,10 +63,7 @@ export function mcpError(error: unknown, idempotencyKey?: string) {
     const maxTimeoutMs =
       code === "lease_exceeds_policy" ? leaseMaxTimeoutMsSchema.safeParse(data.maxTimeoutMs) : null;
     if (maxTimeoutMs?.success) extras.maxTimeoutMs = maxTimeoutMs.data;
-    if (code === "BAD_REQUEST") {
-      const issues = badRequestIssues(data.issues);
-      if (issues.length) extras.issues = issues;
-    }
+    if (error instanceof RequestInputError) extras.issues = error.data.issues;
     if (typeof data.retryable === "boolean") extras.retryable = data.retryable;
     if (isRetryableRefusalCode(code) && extras.retryable === true)
       extras.retryAfterSeconds = env.CAPACITY_RETRY_AFTER_SECONDS;

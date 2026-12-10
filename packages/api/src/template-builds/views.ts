@@ -26,6 +26,7 @@ import {
 } from "@wssp/sandbox-contracts";
 import { z } from "zod";
 import { cursorPage, cursorTokenSchema, pageTake, withCursor } from "../lib/pagination";
+import { parseRequestInput } from "../lib/request-input";
 import { serviceProcedure } from "../lib/sdk-key-access";
 import { consumeSandboxWriteBudget } from "../sandbox/budgets";
 import type { Principal } from "../sandbox/contracts";
@@ -243,9 +244,7 @@ export const templateBuildLogsInput = templateBuildIdInput.extend({
 });
 
 function parse<T extends z.ZodType>(schema: T, input: unknown): z.output<T> {
-  const parsed = schema.safeParse(input);
-  if (!parsed.success) throw new ORPCError("BAD_REQUEST");
-  return parsed.data;
+  return parseRequestInput(schema, input, "Bad Request");
 }
 
 const TERMINAL: ReadonlySet<TemplateBuildStateDto> = new Set(["SUCCEEDED", "FAILED", "CANCELLED"]);

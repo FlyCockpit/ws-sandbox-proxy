@@ -20,6 +20,7 @@ import {
   credentialCapabilitySql,
   credentialOwnerSql,
 } from "../credentials/placement";
+import { requestInputRefusal } from "../lib/request-input";
 import {
   type BuildPlacement,
   builderSql,
@@ -794,7 +795,12 @@ export async function resolvePlacement(
   tx: Prisma.TransactionClient,
   owner: Principal,
   input: PlacementInput,
-  options?: { gate?: PlacementGate; allowWait?: false; buildId?: string | null },
+  options?: {
+    inputSource?: "request" | "stored";
+    gate?: PlacementGate;
+    allowWait?: false;
+    buildId?: string | null;
+  },
 ): Promise<PlacedResult>;
 /** `rebuildOnMiss` (a new waiting create only): a tag whose context-free
  * BUILD revision is gone everywhere starts or joins its rebuild and waits
@@ -804,6 +810,7 @@ export async function resolvePlacement(
   owner: Principal,
   input: PlacementInput,
   options: {
+    inputSource?: "request" | "stored";
     gate?: PlacementGate;
     allowWait: true;
     buildId?: string | null;
@@ -815,6 +822,7 @@ export async function resolvePlacement(
   owner: Principal,
   input: PlacementInput,
   options: {
+    inputSource?: "request" | "stored";
     gate?: PlacementGate;
     allowWait?: boolean;
     buildId?: string | null;
@@ -822,7 +830,14 @@ export async function resolvePlacement(
   } = {},
 ): Promise<PlacedResult | WaitablePlacement> {
   if ((input.poolId === undefined) === (input.sandboxHostId === undefined))
-    throw new ORPCError("BAD_REQUEST", { message: "Choose exactly one placement target." });
+    throw requestInputRefusal(
+      [],
+      "Choose exactly one placement target.",
+      {
+        message: "Choose exactly one placement target.",
+      },
+      options.inputSource ?? "request",
+    );
   const leaseRequest = leaseRequestOf(input.timeoutMs ?? LEASE_DEFAULT_MS);
   // The deployment layer needs no row: refuse before taking any lock.
   requireLeaseWithinPolicy(leaseRequest, deploymentPathLimit());
@@ -838,6 +853,7 @@ export async function resolvePlacement(
       undefined,
       input.credential ?? null,
       input.nestedVirt,
+      options.inputSource ?? "request",
     );
     // A direct target is always an own host: only `image.build` matters.
     // Owner placement and H are held, so the build inputs and the host's
@@ -898,7 +914,15 @@ export async function resolvePlacement(
     };
   }
   const poolId = input.poolId;
-  if (!poolId) throw new ORPCError("BAD_REQUEST");
+  if (!poolId)
+    throw requestInputRefusal(
+      ["poolId"],
+      "Choose exactly one placement target.",
+      {
+        message: "Bad Request",
+      },
+      options.inputSource ?? "request",
+    );
   await lockOwnerPlacement(tx, owner.ownerId);
   await lockPoolGraph(tx, [poolId]);
   const context = await requirePoolShareAcquisition(tx, owner, poolId, {
@@ -914,7 +938,13 @@ export async function resolvePlacement(
       data: { code: "sandbox.pool_policy_changed" },
       message: "Pool grace decreased. Review the policy before retrying.",
     });
-  const query = await poolPlacementQuery(tx, owner, { ...input, poolId }, options.buildId);
+  const query = await poolPlacementQuery(
+    tx,
+    owner,
+    { ...input, poolId },
+    options.buildId,
+    options.inputSource ?? "request",
+  );
   const { revision, size, now: sampledAt } = query;
   const added = {
     memoryMiB: BigInt(vmLiveMemoryChargeMiB(size.memoryMiB)),
@@ -1055,8 +1085,9 @@ export async function poolPlacementQuery(
   owner: Principal,
   input: PlacementInput & { poolId: string },
   buildId?: string | null,
+  inputSource: "request" | "stored" = "request",
 ) {
-  const revision = await resolveTemplateRevision(tx, owner, input.template);
+  const revision = await resolveTemplateRevision(tx, owner, input.template, inputSource);
   const size = resolveVmSize(
     {
       cpuCount: revision.cpuCount,

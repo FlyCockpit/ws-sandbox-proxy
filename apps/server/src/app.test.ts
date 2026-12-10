@@ -1487,3 +1487,28 @@ it("cuts off cookie floods at the coarse pre-session /rpc/* IP guard without inv
   }
   expect(state.getSession.mock.calls.length).toBe(lookupsBeforeBlock);
 });
+
+it.each(["/rpc/sandboxes/runCommand", "/api-reference/sandboxes/runCommand"])(
+  "wires sanitized input issues into the application handler at %s",
+  async (path) => {
+    const input = {
+      id: "sbx-1",
+      script: "true",
+      idempotencyKey: "wire-check",
+      PRIVATE_FIELD: "PRIVATE_VALUE",
+    };
+    const response = await app.request(path, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json", "x-csrf-token": "orpc" },
+      body: JSON.stringify(path.startsWith("/rpc/") ? { json: input } : input),
+    });
+    expect(response.status).toBe(400);
+    const text = await response.text();
+    const raw = JSON.parse(text) as { json?: unknown };
+    expect(path.startsWith("/rpc/") ? raw.json : raw).toMatchObject({
+      code: "BAD_REQUEST",
+      data: { issues: [{ path: [], message: "unknown fields are not allowed" }] },
+    });
+    expect(text).not.toContain("PRIVATE");
+  },
+);

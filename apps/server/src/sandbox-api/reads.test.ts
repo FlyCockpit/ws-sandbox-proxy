@@ -1275,3 +1275,174 @@ describe("operation long-poll (waitMs)", () => {
     expect(outputPageReady({ ...empty, state: "SUCCEEDED" })).toBe(true);
   });
 });
+
+it.each([
+  [
+    "repeated query",
+    "/v1/hosts?limit=5&limit=6",
+    "GET",
+    undefined,
+    "repeated query parameters are not allowed",
+  ],
+  [
+    "unknown query key",
+    "/v1/hosts?PRIVATE_QUERY=PRIVATE_VALUE",
+    "GET",
+    undefined,
+    "unknown fields are not allowed",
+  ],
+  ["service cursor", "/v1/hosts?cursor=a", "GET", undefined, "invalid cursor"],
+  [
+    "template selector",
+    "/v1/pools/pool1/capacity?template=base:",
+    "GET",
+    undefined,
+    "invalid template selector",
+  ],
+  ["malformed JSON", "/v1/sandboxes", "POST", '{"PRIVATE_VALUE":', "body must be valid JSON"],
+] as const)(
+  "request input refusals include sanitized issues: %s",
+  async (_name, path, method, body, reason) => {
+    if (reason === "invalid template selector") db.user.count.mockResolvedValue(1);
+    const response = await app.request(path, {
+      method,
+      headers: {
+        ...bearer,
+        "content-type": "application/json",
+        "idempotency-key": "sanitized-input",
+      },
+      ...(body ? { body } : {}),
+    });
+    expect(response.status).toBe(400);
+    const envelope = sdkErrorEnvelopeSchema.parse(await response.json());
+    expect(envelope.error.code).toBe("BAD_REQUEST");
+    if (envelope.error.code !== "BAD_REQUEST") throw new Error("expected BAD_REQUEST");
+    expect(envelope.error.issues?.length).toBeGreaterThan(0);
+    expect(envelope.error.issues).toContainEqual({
+      path: reason === "invalid cursor" ? ["cursor"] : [],
+      message: reason,
+    });
+    expect(JSON.stringify(envelope)).not.toContain("PRIVATE");
+    if (body) expect(JSON.stringify(envelope)).not.toContain(body);
+  },
+);
+
+it.each([
+  ["direct", { sandboxHostId: "host1" }],
+  ["pool", { poolId: "pool1" }],
+  ["capacity wait", { poolId: "pool1", waitForCapacityMs: 1000 }],
+] as const)(
+  "keeps real create-service selector issues across all renderers: %s",
+  async (_name, target) => {
+    const { createSandbox } = await import("@wssp/api/sandbox/services/sandboxes");
+    const { sessionPrincipal } = await import("@wssp/api/sandbox/contracts");
+    const { RequestInputError } = await import("@wssp/api/lib/request-input");
+    const { sdkErrorResponse } = await import("./errors.js");
+    const { mcpError } = await import("../mcp/errors.js");
+    db.user.count.mockResolvedValue(1);
+    db.sandboxOperation.findFirst.mockResolvedValue(null);
+    db.sandboxOperation.findUnique.mockResolvedValue(null);
+    db.sandboxActionReceipt.findUnique.mockResolvedValue(null);
+    db.sandboxTransfer.findUnique.mockResolvedValue(null);
+    let refused: unknown;
+    try {
+      await createSandbox(sessionPrincipal("owner-a"), {
+        template: "base:",
+        idempotencyKey: "selector-service",
+        ...target,
+      });
+    } catch (error) {
+      refused = error;
+    }
+    expect(refused).toBeInstanceOf(RequestInputError);
+    if (!(refused instanceof RequestInputError)) throw new Error("expected service input refusal");
+    const issues = [{ path: [], message: "invalid template selector" }];
+    expect(refused).toMatchObject({
+      code: "BAD_REQUEST",
+      status: 400,
+      message: "Invalid request.",
+      data: { issues },
+    });
+    expect(refused.cause).toBeUndefined();
+    // Serialize the actual service failure through oRPC, not just its in-memory data.
+    const { os } = await import("@orpc/server");
+    const { RPCHandler } = await import("@orpc/server/fetch");
+    const rpc = new RPCHandler({
+      create: os.handler(() => {
+        throw refused;
+      }),
+    });
+    const rpcResult = await rpc.handle(
+      new Request("http://localhost/create", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ json: {} }),
+      }),
+    );
+    if (!rpcResult.matched) throw new Error("expected RPC route match");
+    expect(rpcResult.response.status).toBe(400);
+    expect(await rpcResult.response.json()).toMatchObject({
+      json: { code: "BAD_REQUEST", data: { issues } },
+    });
+    expect(mcpError(refused).structuredContent.error).toMatchObject({
+      code: "BAD_REQUEST",
+      issues,
+    });
+    const wire = new Hono<{ Variables: { requestId: string } }>();
+    wire.get("/", (c) => {
+      c.set("requestId", "123e4567-e89b-42d3-a456-426614174000");
+      return sdkErrorResponse(c, refused);
+    });
+    const response = await wire.request("/");
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: "BAD_REQUEST", issues } });
+    expect(JSON.stringify(refused.data)).not.toContain("base:");
+    expect(db.sandbox.create).not.toHaveBeenCalled();
+    expect(db.sandboxOperation.create).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["invalid", "1e4", "-1"])(
+  "malformed Content-Length gets issues and never a size refusal: %s",
+  async (length) => {
+    const response = await app.request("/v1/sandboxes", {
+      method: "POST",
+      headers: { ...bearer, "content-type": "application/json", "content-length": length },
+      body: "{}",
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      error: {
+        code: "BAD_REQUEST",
+        issues: [{ path: ["Content-Length"], message: "invalid Content-Length" }],
+      },
+    });
+  },
+);
+
+it("numeric oversized Content-Length keeps the existing 413 size refusal", async () => {
+  const { SDK_JSON_MAX_BYTES } = await import("./middleware.js");
+  const response = await app.request("/v1/sandboxes", {
+    method: "POST",
+    headers: {
+      ...bearer,
+      "content-type": "application/json",
+      "content-length": String(SDK_JSON_MAX_BYTES + 1),
+    },
+    body: "{}",
+  });
+  expect(response.status).toBe(413);
+  expect(await response.json()).toMatchObject({ error: { code: "PAYLOAD_TOO_LARGE" } });
+});
+
+it("names the fixed Idempotency-Key header on /v1 refusals", async () => {
+  const response = await app.request("/v1/sandboxes", {
+    method: "POST",
+    headers: { ...bearer, "content-type": "application/json", "idempotency-key": "PRIVATE KEY" },
+    body: "{}",
+  });
+  expect(response.status).toBe(400);
+  expect(await response.json()).toMatchObject({
+    error: { code: "BAD_REQUEST", issues: [{ path: ["Idempotency-Key"] }] },
+  });
+});

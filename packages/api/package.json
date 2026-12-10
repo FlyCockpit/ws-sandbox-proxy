@@ -16,6 +16,9 @@
     "./lib/push-subscription": {
       "default": "./src/lib/push-subscription.ts"
     },
+    "./lib/request-input": {
+      "default": "./src/lib/request-input.ts"
+    },
     "./lib/slug": {
       "default": "./src/lib/slug.ts"
     },

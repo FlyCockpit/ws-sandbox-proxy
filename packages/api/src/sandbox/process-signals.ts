@@ -1,6 +1,6 @@
-import { ORPCError } from "@orpc/server";
 import prisma from "@wssp/db";
 import { type ProcessRef, processSignalSchema } from "@wssp/sandbox-contracts";
+import { parseRequestInput } from "../lib/request-input";
 import { authorizeServiceAction, serviceProcedure } from "../lib/sdk-key-access";
 import type { Principal } from "./contracts";
 import { operationDigestContext } from "./digest-context";
@@ -29,7 +29,7 @@ export const signalProcessAction = serviceProcedure(
       idempotencyKey: string;
     },
   ) => {
-    if (!processSignalSchema.safeParse(input.signal).success) throw new ORPCError("BAD_REQUEST");
+    parseRequestInput(processSignalSchema, input.signal, "Bad Request", ["signal"]);
     if (input.signal === "SIGKILL") return cancelAction(owner, input);
     const target = await locateControlTarget(prisma, owner, input);
     await authorizeServiceAction(owner, "processes.signal", { operationId: target.id });

@@ -1,4 +1,5 @@
 import { ORPCError } from "@orpc/server";
+import { requestInputRefusal } from "@wssp/api/lib/request-input";
 import type { Principal } from "@wssp/api/sandbox/contracts";
 import { idempotencyKey } from "@wssp/api/sandbox/contracts";
 import { isBrowserSession } from "@wssp/api/sandbox/principal-kinds";
@@ -26,7 +27,9 @@ export async function readBody(
     throw new ORPCError("UNSUPPORTED_MEDIA_TYPE");
   const declared = c.req.header("content-length");
   if (declared && (!/^\d+$/.test(declared) || !Number.isSafeInteger(Number(declared))))
-    throw new ORPCError("BAD_REQUEST");
+    throw requestInputRefusal(["Content-Length"], "invalid Content-Length", {
+      message: "Bad Request",
+    });
   if (declared && Number(declared) > limit) throw new ORPCError("PAYLOAD_TOO_LARGE");
   if (c.req.raw.signal.aborted) throw new ORPCError("BAD_REQUEST");
   const reader = c.req.raw.body?.getReader();
@@ -64,7 +67,10 @@ export async function readBody(
       if (size > limit) throw new ORPCError("PAYLOAD_TOO_LARGE");
       buffer.set(value, size - value.byteLength);
     }
-    if (declared && Number(declared) !== size) throw new ORPCError("BAD_REQUEST");
+    if (declared && Number(declared) !== size)
+      throw requestInputRefusal([], "body length does not match Content-Length", {
+        message: "Bad Request",
+      });
     const type = c.req.header("content-type") ?? "";
     if (
       (size || binary) &&
@@ -98,7 +104,10 @@ async function handle(
     const route: SdkRoute = UPLOAD_ROUTES[id];
     let result: unknown;
     try {
-      if (new URL(c.req.url).search) throw new ORPCError("BAD_REQUEST");
+      if (new URL(c.req.url).search)
+        throw requestInputRefusal([], "query parameters are not allowed", {
+          message: "Bad Request",
+        });
       if (route.params) requestInput(route.params, c.req.param());
       const transferId = c.req.param("id") ?? "";
       const store = transferStore();
@@ -109,15 +118,16 @@ async function handle(
       let length = 0;
       if (route.binary) {
         const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(c.req.header("content-range") ?? "");
-        if (!match) throw new ORPCError("BAD_REQUEST");
+        if (!match)
+          throw requestInputRefusal(["Content-Range"], "invalid Content-Range", {
+            message: "Bad Request",
+          });
         const [start, end, total] = match.slice(1).map(Number);
-        if (
-          ![start, end, total].every(Number.isSafeInteger) ||
-          total !== prior?.totalBytes ||
-          end! < start! ||
-          end! >= total!
-        )
-          throw new ORPCError("BAD_REQUEST");
+        if (![start, end, total].every(Number.isSafeInteger) || end! < start! || end! >= total!)
+          throw requestInputRefusal(["Content-Range"], "invalid Content-Range", {
+            message: "Bad Request",
+          });
+        if (total !== prior?.totalBytes) throw new ORPCError("BAD_REQUEST");
         offset = start!;
         length = end! - start! + 1;
         checkChunk(total!, offset, length);
@@ -130,15 +140,16 @@ async function handle(
             ? JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))
             : {};
         } catch {
-          throw new ORPCError("BAD_REQUEST");
+          throw requestInputRefusal([], "body must be valid JSON", { message: "Bad Request" });
         }
         body = requestInput(route.body, body);
-      } else if (!route.binary && bytes.length) throw new ORPCError("BAD_REQUEST");
+      } else if (!route.binary && bytes.length)
+        throw requestInputRefusal([], "this request takes no body", { message: "Bad Request" });
       let key = "";
       if (route.body && route.idempotency !== false) {
-        const parsed = idempotencyKey.safeParse(c.req.header("Idempotency-Key"));
-        if (!parsed.success) throw new ORPCError("BAD_REQUEST");
-        key = parsed.data;
+        key = requestInput(idempotencyKey, c.req.header("Idempotency-Key"), "Bad Request", [
+          "Idempotency-Key",
+        ]);
       }
       // In particular, browser 2FA/ban policy cannot be cached across a slow body.
       await authorize();
@@ -154,7 +165,10 @@ async function handle(
           result = await store.status(owner, transferId);
           break;
         case "putUploadChunk":
-          if (bytes.length !== length) throw new ORPCError("BAD_REQUEST");
+          if (bytes.length !== length)
+            throw requestInputRefusal([], "body length does not match Content-Range", {
+              message: "Bad Request",
+            });
           // The store hashes its own defensive copy once.
           result = await store.write(owner, transferId, offset, bytes);
           break;

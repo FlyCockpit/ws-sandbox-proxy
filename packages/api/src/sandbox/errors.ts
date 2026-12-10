@@ -4,6 +4,7 @@ import {
   SDK_ERRORS,
   type TunnelRefusalReason,
 } from "@wssp/sandbox-contracts";
+import { RequestInputError } from "../lib/request-input";
 
 /**
  * Stable sandbox control-plane error codes. Node daemons, adapters, and clients
@@ -326,6 +327,7 @@ export function hostCapacityConflict(reason: CapacityReason, retryable: boolean)
  * placement reclassifies against static feasibility (`placePool`'s refuse).
  */
 export function withRetryable(error: ORPCError<string, unknown>, retryable: boolean) {
+  if (error instanceof RequestInputError) return error;
   const data = error.data;
   if (!data || typeof data !== "object") return error;
   return new ORPCError(error.code, {

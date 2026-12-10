@@ -6,6 +6,7 @@ import {
   TEMPLATE_TAG_MOVES_MAX,
   type TemplateTagDto,
 } from "@wssp/sandbox-contracts";
+import { requestInputRefusal } from "../../lib/request-input";
 import {
   authorizeServiceAction,
   credentialValidityCheck,
@@ -133,7 +134,9 @@ export async function settleTagsForRetireLocked(
 ): Promise<void> {
   const { ownerId, templateId, revisionId, moves } = input;
   if (moves.length > TEMPLATE_TAG_MOVES_MAX)
-    throw new ORPCError("BAD_REQUEST", { message: "Too many tag moves." });
+    throw requestInputRefusal(["tagMoves"], "Too many tag moves.", {
+      message: "Too many tag moves.",
+    });
   const template = await tx.sandboxTemplate.findFirst({
     where: { id: templateId, userId: ownerId },
     select: { communitySource: true },

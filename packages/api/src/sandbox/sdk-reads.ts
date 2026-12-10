@@ -1,4 +1,3 @@
-import { ORPCError } from "@orpc/server";
 import type {
   HostConnectionStatus,
   OperationState,
@@ -25,6 +24,7 @@ import {
 } from "@wssp/sandbox-contracts";
 import type { z } from "zod";
 import { decodeCursor } from "../lib/pagination";
+import { requestInputRefusal } from "../lib/request-input";
 import { SERVICE_ACTION_REQUIREMENTS, type ServiceScope } from "../lib/service-scopes";
 import { getActionReceipt } from "./action-receipts";
 import { poolCapacityLimits } from "./capacity-limits";
@@ -212,7 +212,9 @@ export type SdkPageQuery = { limit?: number; cursor?: string };
 /** A syntactically valid but undecodable cursor is rejected, never read as "first page". */
 function pageInput(query: SdkPageQuery) {
   if (query.cursor !== undefined && decodeCursor(query.cursor) === null) {
-    throw new ORPCError("BAD_REQUEST", { message: "Invalid pagination cursor." });
+    throw requestInputRefusal(["cursor"], "invalid cursor", {
+      message: "Invalid pagination cursor.",
+    });
   }
   return { limit: query.limit ?? PAGE_SIZE_DEFAULT, cursor: query.cursor };
 }

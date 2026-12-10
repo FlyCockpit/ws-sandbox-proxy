@@ -8,6 +8,7 @@ import {
   isOwnerCredentialPolicySatisfied,
   ownerCredentialPolicyUserSelect,
 } from "../../lib/owner-credential-policy";
+import { parseRequestInput, requestInputRefusal } from "../../lib/request-input";
 import {
   credentialsUseNeedsLogins,
   hostScopesNeedHostGrant,
@@ -209,19 +210,23 @@ async function recordMcpConsentAttempt(input: McpConsentInput, retried: boolean)
     input.choices && typeof input.choices === "object"
       ? (input.choices as Record<string, unknown>)
       : {};
-  const parsed = createSdkKeyInput.safeParse({
-    name: "MCP application",
-    scopes: raw.scopes,
-    resourceMode: raw.resourceMode,
-    hostIds: raw.hostIds,
-    templateRevisionIds: raw.templateRevisionIds,
-    poolIds: raw.poolIds,
-    credentialIds: raw.credentialIds,
-    poolMode: raw.poolMode,
-    ownSandboxesOnly: raw.ownSandboxesOnly ?? true,
-  });
-  if (!parsed.success) throw new ORPCError("BAD_REQUEST");
-  const choices = parsed.data;
+  const parsed = parseRequestInput(
+    createSdkKeyInput,
+    {
+      name: "MCP application",
+      scopes: raw.scopes,
+      resourceMode: raw.resourceMode,
+      hostIds: raw.hostIds,
+      templateRevisionIds: raw.templateRevisionIds,
+      poolIds: raw.poolIds,
+      credentialIds: raw.credentialIds,
+      poolMode: raw.poolMode,
+      ownSandboxesOnly: raw.ownSandboxesOnly ?? true,
+    },
+    "Bad Request",
+    ["choices"],
+  );
+  const choices = parsed;
   const poolMode =
     choices.poolMode ?? (choices.resourceMode === "ALL_OWNED" ? "ALL_USABLE" : "SELECTED");
   if (
@@ -233,7 +238,7 @@ async function recordMcpConsentAttempt(input: McpConsentInput, retried: boolean)
     credentialsUseNeedsLogins(choices.scopes, choices.resourceMode, choices.credentialIds) ||
     (poolMode === "ALL_USABLE" && choices.poolIds.length)
   )
-    throw new ORPCError("BAD_REQUEST");
+    throw requestInputRefusal([], "invalid consent choices", { message: "Bad Request" });
   const selectedPools = choices.poolIds.length
     ? await prisma.sandboxPool.findMany({
         where: { id: { in: choices.poolIds } },

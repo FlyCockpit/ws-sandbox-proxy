@@ -295,3 +295,60 @@ it("a transient DB failure at the body fence stays internal and releases without
   expect(state.store.write).not.toHaveBeenCalled();
   expect(transferSlotsInUse()).toBe(0);
 });
+
+it.each([
+  [
+    "unexpected query",
+    (): string => `/transfers/${id}?PRIVATE_NAME=PRIVATE_VALUE`,
+    "GET",
+    undefined,
+    undefined,
+  ],
+  ["malformed JSON", (): string => "/transfers", "POST", '{"PRIVATE_VALUE":', "application/json"],
+] as const)("sanitizes request input: %s", async (_name, path, method, body, contentType) => {
+  const response = await app.request(path(), {
+    method,
+    ...(body ? { body } : {}),
+    headers: { ...(contentType ? { "content-type": contentType } : {}) },
+  });
+  expect(response.status).toBe(400);
+  const text = await response.text();
+  const envelope = JSON.parse(text) as {
+    error: { code: string; issues: { path: (string | number)[]; message: string }[] };
+  };
+  expect(envelope.error.code).toBe("BAD_REQUEST");
+  expect(envelope.error.issues.length).toBeGreaterThan(0);
+  expect(envelope.error.issues[0]?.path).toEqual([]);
+  expect(text).not.toContain("PRIVATE");
+  expect(state.store.create).not.toHaveBeenCalled();
+});
+
+it("distinguishes malformed Content-Range from a valid range for a different stored total", async () => {
+  const malformed = await chunk(new Uint8Array([1]), "bytes 0-0/9007199254740992");
+  expect(malformed.status).toBe(400);
+  expect(await malformed.json()).toMatchObject({
+    error: {
+      code: "BAD_REQUEST",
+      issues: [{ path: ["Content-Range"], message: "invalid Content-Range" }],
+    },
+  });
+  const storedMismatch = await chunk(new Uint8Array([1]), "bytes 0-0/2");
+  expect(storedMismatch.status).toBe(400);
+  expect(await storedMismatch.json()).toMatchObject({ error: { code: "BAD_REQUEST" } });
+  expect(state.store.write).not.toHaveBeenCalled();
+});
+
+it("names the fixed Idempotency-Key header on transfer refusals", async () => {
+  const response = await app.request("/transfers", {
+    method: "POST",
+    headers: { "content-type": "application/json", "idempotency-key": "PRIVATE KEY" },
+    body: JSON.stringify({ sandboxId: "sandbox", guestPath: "/tmp/upload", totalBytes: 1 }),
+  });
+  expect(response.status).toBe(400);
+  const text = await response.text();
+  expect(JSON.parse(text)).toMatchObject({
+    error: { code: "BAD_REQUEST", issues: [{ path: ["Idempotency-Key"] }] },
+  });
+  expect(text).not.toContain("PRIVATE");
+  expect(state.store.create).not.toHaveBeenCalled();
+});

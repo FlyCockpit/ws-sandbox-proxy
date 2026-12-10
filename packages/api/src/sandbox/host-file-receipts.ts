@@ -2,6 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ORPCError } from "@orpc/server";
 import prisma, { type Prisma } from "@wssp/db";
 import { isPrismaUniqueViolation } from "../lib/prisma-errors";
+import { requestInputRefusal } from "../lib/request-input";
 import type { Principal } from "./contracts";
 import { idempotencyConflict } from "./errors";
 import {
@@ -68,7 +69,10 @@ export async function withHostFileReceipt<R>(
 ): Promise<R> {
   const sdkKeyId = hostCredentialId(principal);
   const idempotencyKey = input.idempotencyKey;
-  if (!idempotencyKey) throw new ORPCError("BAD_REQUEST");
+  if (!idempotencyKey)
+    throw requestInputRefusal(["idempotencyKey"], "invalid idempotency key", {
+      message: "Bad Request",
+    });
   const where = { sdkKeyId_idempotencyKey: { sdkKeyId, idempotencyKey } };
   for (;;) {
     const now = new Date();

@@ -1,5 +1,6 @@
 import { ORPCError } from "@orpc/server";
 import { readCredentialsAvailability } from "@wssp/api/credentials/availability";
+import { RequestInputError, requestInputRefusal, requestIssues } from "@wssp/api/lib/request-input";
 import type { ServicePrincipal } from "@wssp/api/lib/sdk-key-access";
 import {
   deploymentQueuePerKey,
@@ -76,7 +77,6 @@ import { getHost } from "../../../../packages/api/src/sandbox/services/hosts.js"
 import type { SandboxApiEnv } from "./auth.js";
 import { commandMutationHandlers } from "./commands.js";
 import { credentialHandlers } from "./credentials.js";
-import { SdkRequestValidationError } from "./errors.js";
 import { fileMutationHandlers } from "./files.js";
 import { readOperation } from "./operation-read.js";
 import { sandboxMutationHandlers } from "./sandboxes.js";
@@ -293,26 +293,26 @@ export function honoPath(path: string): string {
   return path.replace(/^\/v1/, "").replace(/\{([A-Za-z]+)\}/g, ":$1");
 }
 
-function badRequest(): never {
-  throw new ORPCError("BAD_REQUEST");
-}
-
 /** Strict query parsing: repeated or undeclared parameters are rejected. */
 function parseQuery(route: SdkRoute, url: string): unknown {
   const raw: Record<string, string> = Object.create(null);
   for (const [name, value] of new URL(url).searchParams) {
-    if (Object.hasOwn(raw, name)) badRequest();
+    if (Object.hasOwn(raw, name))
+      throw requestInputRefusal([], "repeated query parameters are not allowed", {
+        message: "Bad Request",
+      });
     raw[name] = value;
   }
   const parsed = route.query.safeParse(raw);
-  if (!parsed.success) throw new SdkRequestValidationError(route.query, parsed.error);
+  if (!parsed.success) throw new RequestInputError(requestIssues(route.query, parsed.error.issues));
   return parsed.data;
 }
 
 function parseParams(route: SdkRoute, params: Record<string, string>): unknown {
   if (!route.params) return {};
   const parsed = route.params.safeParse(params);
-  if (!parsed.success) throw new SdkRequestValidationError(route.params, parsed.error);
+  if (!parsed.success)
+    throw new RequestInputError(requestIssues(route.params, parsed.error.issues));
   return parsed.data;
 }
 
@@ -357,7 +357,13 @@ export function registerSdkReadRoutes(
       if (route.body) {
         if (route.idempotency !== false) {
           const parsedKey = idempotencyKey.safeParse(c.req.header("Idempotency-Key"));
-          if (!parsedKey.success) badRequest();
+          if (!parsedKey.success)
+            throw new RequestInputError(
+              requestIssues(idempotencyKey, parsedKey.error.issues, ["Idempotency-Key"]),
+              {
+                message: "Bad Request",
+              },
+            );
           key = parsedKey.data;
         }
         const text = await c.req.text();
@@ -365,7 +371,7 @@ export function registerSdkReadRoutes(
         try {
           raw = text.length ? JSON.parse(text) : {};
         } catch {
-          badRequest();
+          throw requestInputRefusal([], "body must be valid JSON", { message: "Bad Request" });
         }
         const parsed = route.body.safeParse(raw);
         if (!parsed.success) {
@@ -401,7 +407,7 @@ export function registerSdkReadRoutes(
             )
           )
             throw new ORPCError("BAD_REQUEST", { data: { code: "sandbox.vm_size_invalid" } });
-          throw new SdkRequestValidationError(route.body, parsed.error);
+          throw new RequestInputError(requestIssues(route.body, parsed.error.issues));
         }
         body = parsed.data;
       }
@@ -422,7 +428,7 @@ export function registerSdkReadRoutes(
         }
       } catch (error) {
         // Validation 400s come from the request parsing above and from the
-        // handlers' `requestInput` (SdkRequestValidationError). Any other
+        // handlers' `requestInput` (RequestInputError). Any other
         // ZodError is a service/read parse failure: internal, never exposed.
         if (error instanceof ZodError) throw new ORPCError("INTERNAL_SERVER_ERROR");
         throw routeError(route, error);

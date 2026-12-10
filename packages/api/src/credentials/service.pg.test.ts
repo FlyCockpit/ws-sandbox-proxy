@@ -92,7 +92,14 @@ describe("credential services (pg)", () => {
         await expect(service.createDefinition(actor, body)).rejects.toMatchObject({
           code: "BAD_REQUEST",
           message: `Line breaks, control characters and text-direction controls are not allowed (found ${codePoint}).`,
-          data: { issues: [{ path: ["displayName"], displayTextCodePoint: codePoint }] },
+          data: {
+            issues: [
+              {
+                path: ["displayName"],
+                message: `Line breaks, control characters and text-direction controls are not allowed (found ${codePoint}).`,
+              },
+            ],
+          },
         });
     }
     await expect(

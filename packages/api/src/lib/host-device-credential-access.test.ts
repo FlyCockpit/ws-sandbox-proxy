@@ -419,3 +419,32 @@ it("expiry crossing the final credential write rolls back consumption", async ()
   expect(store.state.sandboxHost.size).toBe(0);
   expect(store.state.hostDeviceCredential.size).toBe(0);
 });
+
+it("host-slug syntax is current request input; stored slug binding failures stay plain", async () => {
+  const { RequestInputError } = await import("./request-input");
+  const invalid = await exchange({ deviceCode: "secret-code-1", hostSlug: "Bad_Slug" }).catch(
+    (error: unknown) => error,
+  );
+  expect(invalid).toBeInstanceOf(RequestInputError);
+  expect(invalid).toMatchObject({
+    code: "BAD_REQUEST",
+    data: {
+      issues: [
+        {
+          path: ["hostSlug"],
+          message: "Host slug must use lowercase letters, numbers, and hyphens only.",
+        },
+      ],
+    },
+  });
+  expect(store.state.deviceCode.size).toBe(1);
+  const mismatch = await exchange({ deviceCode: "secret-code-1", hostSlug: "other" }).catch(
+    (error: unknown) => error,
+  );
+  expect(mismatch).not.toBeInstanceOf(RequestInputError);
+  expect(mismatch).toMatchObject({
+    code: "BAD_REQUEST",
+    message: "Device authorization was requested for a different host slug.",
+  });
+  expect(store.state.hostDeviceCredential.size).toBe(0);
+});

@@ -1,4 +1,5 @@
 import { ORPCError } from "@orpc/server";
+import prisma from "@wssp/db";
 import { expect, it, vi } from "vitest";
 
 vi.mock("@wssp/db", () => ({ default: {} }));
@@ -210,4 +211,56 @@ it("explains the first failed stage with one bounded query and the placement fra
   expect(full.values).toContain(250);
   expect(full.values).toContain("egress_guard");
   expect(sql).toContain("LIMIT");
+});
+
+it.each(["request", "stored"] as const)("placement target provenance: %s", async (inputSource) => {
+  const { RequestInputError } = await import("../lib/request-input");
+  const { resolvePlacement } = await import("./pool-placement");
+  const failure = await resolvePlacement(
+    {} as never,
+    sessionPrincipal("owner"),
+    {
+      template: "revision/rev",
+      poolId: "pool",
+      sandboxHostId: "host",
+    },
+    { inputSource },
+  ).catch((error: unknown) => error);
+  expect(failure instanceof RequestInputError).toBe(inputSource === "request");
+  expect(failure).toMatchObject({
+    code: "BAD_REQUEST",
+    message: "Choose exactly one placement target.",
+  });
+  if (inputSource === "stored") expect(failure).not.toHaveProperty("data.issues");
+});
+
+it("placement shape rules carry root issues and restore accepts single targets", async () => {
+  const { resolvePlacement } = await import("./pool-placement");
+  const { authorizeRestoreIntent } = await import("../lib/sdk-key-access");
+  const { sessionPrincipal } = await import("./contracts");
+  const owner = sessionPrincipal("owner-a");
+  const refusal = {
+    code: "BAD_REQUEST",
+    message: "Choose exactly one placement target.",
+    data: { issues: [{ path: [], message: "Choose exactly one placement target." }] },
+  };
+  for (const target of [{}, { poolId: "pool1", sandboxHostId: "host1" }]) {
+    await expect(
+      resolvePlacement(prisma, owner, {
+        template: "base",
+        ...target,
+      }),
+    ).rejects.toMatchObject(refusal);
+  }
+  expect(() =>
+    authorizeRestoreIntent(owner, {
+      target: { hostId: "host1", poolId: "pool1" },
+      overrideCreatorAllowlist: false,
+    }),
+  ).toThrow(expect.objectContaining(refusal));
+  for (const target of [null, { hostId: "host1" }, { poolId: "pool1" }]) {
+    expect(() =>
+      authorizeRestoreIntent(owner, { target, overrideCreatorAllowlist: false }),
+    ).not.toThrow();
+  }
 });

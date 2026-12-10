@@ -9,6 +9,7 @@ import { generateProductCredentialSecret } from "@wssp/db/credential-security";
 import { env } from "@wssp/env/server";
 import { z } from "zod";
 import { cursorPage, cursorPageInput, pageTake, withCursor } from "../../lib/pagination";
+import { parseRequestInput } from "../../lib/request-input";
 import { entityId, shortText } from "../../lib/schemas";
 import {
   generateSdkKeySecret,
@@ -164,10 +165,7 @@ function serializeSdkKey(row: Prisma.SdkKeyGetPayload<{ select: typeof sdkKeyLis
 export const listCredentialKeys = serviceProcedure(
   { sessionOnly: true },
   async (owner: Principal, raw: ListSdkKeysInputRaw, kind: "API" | "AGENT_TOKEN") => {
-    const parsed = listSdkKeysInput.safeParse(raw);
-    if (!parsed.success)
-      throw new ORPCError("BAD_REQUEST", { message: "Invalid SDK key list input." });
-    const input = parsed.data;
+    const input = parseRequestInput(listSdkKeysInput, raw, "Invalid SDK key list input.");
     const rows = await prisma.sdkKey.findMany({
       where: withCursor(
         {
@@ -209,12 +207,15 @@ export const listCredentialKeys = serviceProcedure(
 export const mintCredentialKey = serviceProcedure(
   { sessionOnly: true },
   async (owner: Principal, input: CreateSdkKeyInput, kind: "API" | "AGENT_TOKEN") => {
-    const parsed = createSdkKeyInput.safeParse({
-      ...input,
-      ownSandboxesOnly: input.ownSandboxesOnly ?? kind === "AGENT_TOKEN",
-    });
-    if (!parsed.success) throw new ORPCError("BAD_REQUEST", { message: "Invalid SDK key input." });
-    input = parsed.data;
+    const parsed = parseRequestInput(
+      createSdkKeyInput,
+      {
+        ...input,
+        ownSandboxesOnly: input.ownSandboxesOnly ?? kind === "AGENT_TOKEN",
+      },
+      "Invalid SDK key input.",
+    );
+    input = parsed;
     const scopes = parseServiceScopeSet(input.scopes);
     // CLI shells: kind API only (agent tokens never connect).
     if (scopesUnusableForKind(scopes, kind))
@@ -238,13 +239,17 @@ export const mintCredentialKey = serviceProcedure(
       });
     const poolMode =
       input.poolMode ?? (input.resourceMode === "ALL_OWNED" ? "ALL_USABLE" : "SELECTED");
-    assertMintableGrant(scopes, {
-      resourceMode: input.resourceMode,
-      poolMode,
-      hostIds: input.hostIds,
-      poolIds: input.poolIds ?? [],
-      credentialIds: input.credentialIds ?? [],
-    });
+    assertMintableGrant(
+      scopes,
+      {
+        resourceMode: input.resourceMode,
+        poolMode,
+        hostIds: input.hostIds,
+        poolIds: input.poolIds ?? [],
+        credentialIds: input.credentialIds ?? [],
+      },
+      "request",
+    );
     await consumeSandboxWriteBudget(owner.ownerId, "pool");
     const credential =
       kind === "API" ? generateSdkKeySecret() : generateProductCredentialSecret("agentToken");

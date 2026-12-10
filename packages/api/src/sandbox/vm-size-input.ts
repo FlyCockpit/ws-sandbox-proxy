@@ -6,6 +6,7 @@ import {
   vmRevisionSizeSchema,
   vmSizeOverridesSchema,
 } from "@wssp/sandbox-contracts";
+import { RequestInputError } from "../lib/request-input";
 import { diskBelowImage, egressPolicyInvalid, sandboxNameInvalid, vmSizeInvalid } from "./errors";
 
 export function validateVmSizeOverrides(input: VmSizeOverrides): VmSizeOverrides {
@@ -49,6 +50,7 @@ export function rethrowLaunchInputValidationError(
 ): void {
   if (
     !(error instanceof ORPCError) ||
+    error instanceof RequestInputError ||
     error.code !== "BAD_REQUEST" ||
     !error.data ||
     typeof error.data !== "object" ||

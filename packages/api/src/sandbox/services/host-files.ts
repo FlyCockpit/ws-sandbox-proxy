@@ -11,6 +11,7 @@ import {
   hostFileWriteSchema,
 } from "@wssp/sandbox-contracts";
 import type { z } from "zod";
+import { parseRequestInput } from "../../lib/request-input";
 import { serviceProcedure } from "../../lib/sdk-key-access";
 import { consumeSandboxWriteBudget } from "../budgets";
 import type { Principal } from "../contracts";
@@ -47,31 +48,28 @@ const body = <T extends HostInput>(input: T) =>
 export const readHostFile = serviceProcedure(
   { action: "hostFiles.read", target },
   async (principal: Principal, input: HostInput & z.output<typeof hostFileReadBodySchema>) => {
-    const parsed = hostFileReadBodySchema.safeParse(body(input));
-    if (!parsed.success) throw new ORPCError("BAD_REQUEST");
-    await audit(principal, input.hostId, parsed.data.path, "FILE_READ");
+    const parsed = parseRequestInput(hostFileReadBodySchema, body(input), "Bad Request");
+    await audit(principal, input.hostId, parsed.path, "FILE_READ");
     return hostFileReadSchema.parse(
-      await hostAccess().file(principal, input.hostId, { op: "read", ...parsed.data }),
+      await hostAccess().file(principal, input.hostId, { op: "read", ...parsed }),
     );
   },
 );
 export const listHostDir = serviceProcedure(
   { action: "hostFiles.list", target },
   async (principal: Principal, input: HostInput & z.output<typeof hostFileListBodySchema>) => {
-    const parsed = hostFileListBodySchema.safeParse(body(input));
-    if (!parsed.success) throw new ORPCError("BAD_REQUEST");
-    await audit(principal, input.hostId, parsed.data.path, "FILE_LIST");
+    const parsed = parseRequestInput(hostFileListBodySchema, body(input), "Bad Request");
+    await audit(principal, input.hostId, parsed.path, "FILE_LIST");
     return hostFileListSchema.parse(
-      await hostAccess().file(principal, input.hostId, { op: "list", ...parsed.data }),
+      await hostAccess().file(principal, input.hostId, { op: "list", ...parsed }),
     );
   },
 );
 export const writeHostFile = serviceProcedure(
   { action: "hostFiles.write", target },
   async (principal: Principal, input: HostInput & z.output<typeof hostFileWriteBodySchema>) => {
-    const parsed = hostFileWriteBodySchema.safeParse(body(input));
-    if (!parsed.success) throw new ORPCError("BAD_REQUEST");
-    const { path, content, expectedEtag, createOnly } = parsed.data;
+    const parsed = parseRequestInput(hostFileWriteBodySchema, body(input), "Bad Request");
+    const { path, content, expectedEtag, createOnly } = parsed;
     return withHostFileReceipt(
       principal,
       input,
@@ -87,7 +85,7 @@ export const writeHostFile = serviceProcedure(
         prepare: () => audit(principal, input.hostId, path, "FILE_WRITE"),
         dispatch: async () =>
           hostFileWriteSchema.parse(
-            await hostAccess().file(principal, input.hostId, { op: "write", ...parsed.data }),
+            await hostAccess().file(principal, input.hostId, { op: "write", ...parsed }),
           ),
       },
     );
@@ -96,11 +94,10 @@ export const writeHostFile = serviceProcedure(
 export const editHostFile = serviceProcedure(
   { action: "hostFiles.edit", target },
   async (principal: Principal, input: HostInput & z.output<typeof hostFileEditBodySchema>) => {
-    const parsed = hostFileEditBodySchema.safeParse(body(input));
-    if (!parsed.success) throw new ORPCError("BAD_REQUEST");
+    const parsed = parseRequestInput(hostFileEditBodySchema, body(input), "Bad Request");
     // Rust's wire bound includes all edit text in one 256 KiB budget.
     if (
-      parsed.data.edits.reduce(
+      parsed.edits.reduce(
         (n, edit) => n + Buffer.byteLength(edit.oldText) + Buffer.byteLength(edit.newText),
         0,
       ) > 262144
@@ -108,7 +105,7 @@ export const editHostFile = serviceProcedure(
       throw new ORPCError("UNPROCESSABLE_CONTENT", {
         data: { code: "host.file_error", reason: "too_large" },
       });
-    const { path, edits, expectedEtag } = parsed.data;
+    const { path, edits, expectedEtag } = parsed;
     return withHostFileReceipt(
       principal,
       input,
@@ -123,7 +120,7 @@ export const editHostFile = serviceProcedure(
         prepare: () => audit(principal, input.hostId, path, "FILE_EDIT"),
         dispatch: async () =>
           hostFileEditSchema.parse(
-            await hostAccess().file(principal, input.hostId, { op: "edit", ...parsed.data }),
+            await hostAccess().file(principal, input.hostId, { op: "edit", ...parsed }),
           ),
       },
     );

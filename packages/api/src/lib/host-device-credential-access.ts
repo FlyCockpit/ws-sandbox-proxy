@@ -17,6 +17,7 @@ import {
   ownerCredentialPolicyUserSelect,
 } from "./owner-credential-policy";
 import { isPrismaForeignKeyViolation, isPrismaUniqueViolation } from "./prisma-errors";
+import { requestInputRefusal } from "./request-input";
 import { getForcedTwoFactorSettingsRecord } from "./two-factor-policy";
 
 function digestHostDeviceCredentialSecret(rawSecret: string): string {
@@ -45,9 +46,13 @@ export async function mintHostDeviceCredentialFromApprovedDeviceCode({
   secret: string;
 }> {
   if (!isValidHostSlug(hostSlug)) {
-    throw new ORPCError("BAD_REQUEST", {
-      message: "Host slug must use lowercase letters, numbers, and hyphens only.",
-    });
+    throw requestInputRefusal(
+      ["hostSlug"],
+      "Host slug must use lowercase letters, numbers, and hyphens only.",
+      {
+        message: "Host slug must use lowercase letters, numbers, and hyphens only.",
+      },
+    );
   }
 
   const row = await prisma.deviceCode.findUnique({

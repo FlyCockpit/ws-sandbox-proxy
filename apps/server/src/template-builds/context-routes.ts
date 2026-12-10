@@ -1,4 +1,4 @@
-import { ORPCError } from "@orpc/server";
+import { requestInputRefusal } from "@wssp/api/lib/request-input";
 import { consumeSandboxWriteBudget } from "@wssp/api/sandbox/budgets";
 import type { Principal } from "@wssp/api/sandbox/contracts";
 import { budgetSubjectOf, isBrowserSession } from "@wssp/api/sandbox/principal-kinds";
@@ -41,7 +41,10 @@ export function registerBuildContextRoutes<E extends SandboxApiEnv>(
     return admitted(owner, async () => {
       let result: unknown;
       try {
-        if (new URL(c.req.url).search) throw new ORPCError("BAD_REQUEST");
+        if (new URL(c.req.url).search)
+          throw requestInputRefusal([], "query parameters are not allowed", {
+            message: "Bad Request",
+          });
         result = await action(owner, recheck);
       } finally {
         // Disclosure-only after acceptance (as transfer uploads).
@@ -54,7 +57,7 @@ export function registerBuildContextRoutes<E extends SandboxApiEnv>(
   const emptyBody = async (c: Context, recheck: () => Promise<void>) => {
     const bytes = await readBody(c, false, recheck);
     if (bytes.length && new TextDecoder().decode(bytes).trim() !== "{}")
-      throw new ORPCError("BAD_REQUEST");
+      throw requestInputRefusal([], "this request takes no body", { message: "Bad Request" });
   };
 
   app.post("/template-builds/:id/context", (c) =>
@@ -70,7 +73,8 @@ export function registerBuildContextRoutes<E extends SandboxApiEnv>(
     handle(c, async (owner, recheck) => {
       const buildId = c.req.param("id") ?? "";
       const raw = c.req.param("offset") ?? "";
-      if (!/^\d{1,16}$/.test(raw)) throw new ORPCError("BAD_REQUEST");
+      if (!/^\d{1,16}$/.test(raw))
+        throw requestInputRefusal(["offset"], "invalid offset", { message: "Bad Request" });
       const offset = Number(raw);
       // Authorize the resource before consuming bytes; the store rechecks after IO.
       const prior = await store().status(owner, buildId);

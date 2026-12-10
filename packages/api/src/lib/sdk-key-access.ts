@@ -53,6 +53,7 @@ import {
   ownerTwoFactorGraceDeadline,
 } from "./owner-credential-policy";
 import { isPrismaForeignKeyViolation } from "./prisma-errors";
+import { requestInputRefusal } from "./request-input";
 import {
   mutationScopeForOperationKind,
   parseStoredSdkKeyScopeSet,
@@ -1649,7 +1650,11 @@ export function serviceAdmissionError(error: unknown): unknown {
 
 /** How a service procedure authorizes at entry: an SDK-scoped action, or browser-only. */
 export type ServiceEntry<I> =
-  | { action: ServiceAction; target?: (input: I) => ServiceActionContext; intentOnly?: true }
+  | {
+      action: ServiceAction;
+      target?: (input: I, principal: Principal) => ServiceActionContext;
+      intentOnly?: true;
+    }
   | { sessionOnly: true };
 
 const serviceProcedures = new WeakSet<object>();
@@ -1666,8 +1671,16 @@ export function isServiceProcedure(fn: unknown): boolean {
  * replaces the result or error with 503 `key.authority_changed`,
  * so replays, owned-row NOT_FOUNDs and kind conflicts disclose nothing post-revoke.
  */
-export function serviceProcedure<I, R, Rest extends unknown[] = []>(
-  entry: ServiceEntry<I>,
+export function serviceProcedure<
+  TargetInput,
+  I extends TargetInput,
+  R,
+  Rest extends unknown[] = [],
+>(
+  // The target may need only a subset of the body's input. Infer these
+  // separately so a narrow target never drops required body fields; bodies
+  // without an annotation still inherit the target's input constraint.
+  entry: ServiceEntry<TargetInput>,
   body: (principal: Principal, input: I, ...rest: Rest) => Promise<R>,
 ): (principal: Principal, input: I, ...rest: Rest) => Promise<R> {
   const procedure = async (principal: Principal, input: I, ...rest: Rest): Promise<R> => {
@@ -1681,7 +1694,7 @@ export function serviceProcedure<I, R, Rest extends unknown[] = []>(
       let context: ServiceActionContext = {};
       if ("sessionOnly" in entry) authorizeSessionManagement(principal);
       else {
-        const target = entry.target?.(input);
+        const target = entry.target?.(input, principal);
         context = entry.intentOnly
           ? await authorizeServiceIntent(principal, entry.action)
           : await authorizeServiceAction(principal, entry.action, target);
@@ -2561,11 +2574,22 @@ export type RestoreIntentShape = {
  * principal sending it (an unrestricted key included) and any build is
  * refused `forbidden`. A target hint names at most one host or pool.
  */
-export function authorizeRestoreIntent(principal: Principal, intent: RestoreIntentShape): void {
+export function authorizeRestoreIntent(
+  principal: Principal,
+  intent: RestoreIntentShape,
+  inputSource: "request" | "stored" = "request",
+): void {
   if (intent.overrideCreatorAllowlist && !isBrowserSession(principal))
     throw forbidden("Only the owner can restore outside the creating key's allowlists.");
   if (intent.target && "hostId" in intent.target && "poolId" in intent.target)
-    throw new ORPCError("BAD_REQUEST", { message: "Choose exactly one placement target." });
+    throw requestInputRefusal(
+      [],
+      "Choose exactly one placement target.",
+      {
+        message: "Choose exactly one placement target.",
+      },
+      inputSource,
+    );
 }
 
 function needsCurrentUsability(action: ServiceAction) {

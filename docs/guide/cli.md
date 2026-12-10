@@ -321,7 +321,9 @@ takes the operation ID from `sandbox exec --detach`.
 If the server rejects command input and supplies validation details, the CLI
 prints the affected field or argument index and the reason. For example,
 `argv[2]` identifies the third argument sent to the server. With `--json`,
-the validation details are also available in `error.data.issues`. Each inline
+the validation details are also available in `error.data.issues`. Issue paths
+contain schema-declared field names and indexes, with caller-chosen map keys
+omitted; reasons never include submitted values. Each inline
 argument is limited to 512 UTF-16 code units. For a longer shell script,
 upload it with `wssp sandbox files write` and pass its guest path to the shell.
 

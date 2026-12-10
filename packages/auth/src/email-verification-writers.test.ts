@@ -108,14 +108,16 @@ const reviewed: Record<string, string> = {
     "2aa4705a8815f360e7fe7cdbec2f67887ba88ef0cfe8a86c80507cf739fbb48e",
   "packages/api/src/lib/owner-device-session-gate.ts":
     "4bdd48a03e1b376842e83130e15f763b583eac0dc5b5e911d4c334797c4d26e4",
+  // The host slug refusal adds a field issue. The emailVerified read is unchanged.
   "packages/api/src/lib/host-device-credential-access.ts":
-    "7287f6e4b29bd4d638f783cd86b4a1aac08749cb662caf2224fa175b2221c871",
+    "8bcfe576f692d0bdb4eda0762c086f81fca4c96931681f65d82a28bb27fccea5",
   // `wssp login` mint: reads the owner's emailVerified for the credential policy (read only).
   // Reviewed 12-08 (login-wssp-1208): returns the approved expiresInDays; the emailVerified read is unchanged, read only.
   // Reviewed 12-08 (cli-wssp-1208): mints the approved template opt-in scopes; the emailVerified read is unchanged, read only.
   // Reviewed 12-09 (cliopt-wssp-1209): mints approved template-retire and credential opt-ins + live per-login allowlist (stored scope fence hidden from the mint result); the emailVerified read is unchanged, read only.
+  // Stored grant validation preserves its error shape. The emailVerified read is unchanged.
   "packages/api/src/lib/user-login-credential-access.ts":
-    "e3e37fe8f6d2d25d6062e4f11b8ba0eaede93046a70d6526af0e059f42f8f96b",
+    "4be6f3e6cb6799e753a45aae56e821cfdba4b9040acaf8ed73048dc920f9788a",
   // First-admin bootstrap (`SETUP_KEY` claimFirstAdmin + boot-log `[bootstrap]`
   // claimBootstrapAdmin): the one non-Better-Auth writer. Creates the first
   // administrator with emailVerified=true on the word of the operator secret
