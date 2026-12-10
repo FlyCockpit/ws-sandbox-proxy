@@ -55,6 +55,17 @@ export function artifactReferencedSql(owner: Prisma.Sql, fingerprint: Prisma.Sql
           AND c.state::text IN ('PENDING', 'CAPTURED', 'STORING')))`;
 }
 
+/**
+ * A sandbox row (`s`) whose VM may still have its revision's image as base
+ * image: any sandbox not DELETED, and a DELETED one whose remnant VM is still
+ * charged to its node (`liveResourcesHeld`, destroyed later by
+ * `obligeRemnantDestroy`). Releasing the image under such a VM only defers on
+ * the host (it stays managed until the VM is gone).
+ */
+function sandboxHoldsImageSql(): Prisma.Sql {
+  return PrismaValue.sql`(s.state::text <> 'DELETED' OR s."liveResourcesHeld")`;
+}
+
 /** Whether `artifactReferencedSql` holds for `owner`'s image `fingerprint`. */
 export async function artifactReferenced(
   tx: Prisma.TransactionClient,
@@ -90,7 +101,7 @@ export async function originImageReferenced(
       OR EXISTS (SELECT 1 FROM sandbox_instance s
         JOIN sandbox_template_revision r ON r.id = s."templateRevisionId"
         WHERE r."userId" = ${ownerId} AND r."incusFingerprint" = ${fingerprint}
-          AND s.state::text <> 'DELETED')
+          AND ${sandboxHoldsImageSql()})
       OR EXISTS (SELECT 1 FROM sandbox_template_build b
         JOIN sandbox_template_revision r ON r.id = b."baseRevisionId"
         WHERE r."userId" = ${ownerId} AND r."incusFingerprint" = ${fingerprint}
@@ -133,7 +144,7 @@ export async function physicalHostImageReferencedByOther(
         WHERE NOT (s."userId" = ANY(${excluded}::text[]))
           AND r."incusFingerprint" = ${input.fingerprint}
           AND s."sandboxHostId" = ${input.hostId}
-          AND s.state::text <> 'DELETED')
+          AND ${sandboxHoldsImageSql()})
       OR EXISTS (SELECT 1 FROM sandbox_placement p
         JOIN sandbox_mutation_operation o ON o.id = p."operationId"
         WHERE NOT (p."userId" = ANY(${excluded}::text[]))

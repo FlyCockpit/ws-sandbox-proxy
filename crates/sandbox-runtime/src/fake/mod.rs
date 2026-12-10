@@ -205,6 +205,15 @@ struct FakeState {
     image_bytes: HashMap<String, Vec<u8>>,
     /// Fault injection: the image inventory read fails.
     image_inventory_fails: bool,
+    /// Fault injection: the image protection read fails.
+    image_protection_fails: bool,
+    /// Fault injection: `delete_image` fails.
+    image_delete_fails: bool,
+    /// Protection reads so far (`image_protection`).
+    image_protection_reads: u64,
+    /// Instances outside the fake's own sandboxes and their base images
+    /// (`set_instance_base_image`).
+    foreign_instance_images: HashMap<String, String>,
     /// Captures published so far (makes each capture's bytes distinct).
     captures: u32,
     /// `(sandbox_id, operation_id)` of every `discard_capture` call.
@@ -2091,6 +2100,36 @@ impl FakeRuntime {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.images.contains_key(fingerprint)
     }
+    pub fn fail_image_protection(&self, fails: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .image_protection_fails = fails;
+    }
+    /// An instance (`sandbox_id`) whose base image is `fingerprint`, as one
+    /// outside the daemon's own sandboxes would be (`None` removes it).
+    pub fn set_instance_base_image(&self, sandbox_id: &str, fingerprint: Option<&str>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match fingerprint {
+            Some(fp) => state
+                .foreign_instance_images
+                .insert(sandbox_id.into(), fp.into()),
+            None => state.foreign_instance_images.remove(sandbox_id),
+        };
+    }
+    pub fn fail_image_delete(&self, fails: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .image_delete_fails = fails;
+    }
+    /// How many protection reads (`image_protection`) ran so far.
+    pub fn image_protection_reads(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .image_protection_reads
+    }
     pub fn fail_image_inventory(&self, fails: bool) {
         self.state
             .lock()
@@ -2279,6 +2318,12 @@ impl SandboxRuntime for FakeRuntime {
 
     fn delete_image(&self, fingerprint: &str) -> Result<(), RuntimeError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.image_delete_fails {
+            return Err(RuntimeError::new(
+                SandboxErrorCode::Internal,
+                "fake image delete failed",
+            ));
+        }
         state.images.remove(fingerprint);
         state.image_sizes.remove(fingerprint);
         state.image_bytes.remove(fingerprint);
@@ -2336,13 +2381,37 @@ impl SandboxRuntime for FakeRuntime {
         Ok(state.images.keys().cloned().collect())
     }
 
-    fn image_protected(&self, fingerprint: &str) -> Result<bool, RuntimeError> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(state
-            .image_aliases
-            .values()
-            .any(|(fp, _)| fp == fingerprint)
-            || state.sandbox_images.values().any(|fp| fp == fingerprint))
+    fn image_protection(&self, fingerprint: &str) -> Result<crate::ImageProtection, RuntimeError> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.image_protection_reads += 1;
+        if state.image_protection_fails {
+            return Err(RuntimeError::new(
+                SandboxErrorCode::Internal,
+                "fake image protection read failed",
+            ));
+        }
+        Ok(
+            if state
+                .image_aliases
+                .values()
+                .any(|(fp, _)| fp == fingerprint)
+            {
+                crate::ImageProtection::Aliased
+            } else if state
+                .sandbox_images
+                .iter()
+                // Like Incus: only an instance that still exists holds its base image.
+                .any(|(id, fp)| fp == fingerprint && state.sandboxes.contains_key(id))
+                || state
+                    .foreign_instance_images
+                    .values()
+                    .any(|fp| fp == fingerprint)
+            {
+                crate::ImageProtection::BaseImage
+            } else {
+                crate::ImageProtection::None
+            },
+        )
     }
 
     fn discard_capture(&self, sandbox_id: &str, operation_id: &str) -> Result<(), RuntimeError> {
@@ -3346,6 +3415,40 @@ impl FakeRuntime {
 
 #[cfg(test)]
 mod tests {
+    /// Like Incus, a sandbox's template image is protected as a base image
+    /// only while the sandbox's instance exists; an alias protects for good.
+    #[test]
+    fn base_image_protection_ends_with_the_instance() {
+        let runtime = FakeRuntime::new();
+        let create = CreateSandboxRequest::for_test("s", "create");
+        runtime.create_fixture(&create).unwrap();
+        let fp = create.template_digest.clone();
+        assert_eq!(
+            runtime.image_protection(&fp).unwrap(),
+            crate::ImageProtection::BaseImage
+        );
+        runtime
+            .kill_fixture(&KillSandboxRequest {
+                template_fingerprint: fp.clone(),
+                sandbox_id: "s".into(),
+                instance_name: "wssp-sbx-s".into(),
+                operation_id: "kill".into(),
+                idempotency_key: "kill".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            runtime.image_protection(&fp).unwrap(),
+            crate::ImageProtection::None
+        );
+        let aliased = runtime.seed_image_bytes(b"aliased", "x86_64", true);
+        assert_eq!(
+            runtime.image_protection(&aliased).unwrap(),
+            crate::ImageProtection::Aliased
+        );
+        runtime.fail_image_protection(true);
+        assert!(runtime.image_protection(&fp).is_err());
+    }
+
     /// The fake mirrors Incus — login paths are
     /// resolved against the guest home, and an invalid one fails the
     /// capture before any effect.

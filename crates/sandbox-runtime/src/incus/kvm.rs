@@ -1024,8 +1024,8 @@ impl SandboxRuntime for IncusKvmRuntime {
         self.client.image_fingerprints()
     }
 
-    fn image_protected(&self, fingerprint: &str) -> Result<bool, RuntimeError> {
-        self.client.image_protected(fingerprint)
+    fn image_protection(&self, fingerprint: &str) -> Result<crate::ImageProtection, RuntimeError> {
+        self.client.image_protection(fingerprint)
     }
 
     fn publish_stopped_instance(

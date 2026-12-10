@@ -381,7 +381,10 @@ impl IncusClient {
     }
 
     /// Aliased, or the `volatile.base_image` of any instance in any project.
-    pub fn image_protected(&self, fingerprint: &str) -> Result<bool, RuntimeError> {
+    pub fn image_protection(
+        &self,
+        fingerprint: &str,
+    ) -> Result<crate::ImageProtection, RuntimeError> {
         let fingerprint = crate::normalize_incus_fingerprint(fingerprint)?;
         let image = self.query_raw(&image_query_url(&fingerprint[7..], &self.project)?)?;
         if image
@@ -389,10 +392,10 @@ impl IncusClient {
             .and_then(|a| a.as_array())
             .is_some_and(|a| !a.is_empty())
         {
-            return Ok(true);
+            return Ok(crate::ImageProtection::Aliased);
         }
         let instances = self.query_raw("/1.0/instances?all-projects=true&recursion=1")?;
-        Ok(instances.as_array().is_some_and(|list| {
+        let base = instances.as_array().is_some_and(|list| {
             list.iter().any(|instance| {
                 instance
                     .get("config")
@@ -400,7 +403,12 @@ impl IncusClient {
                     .and_then(|v| v.as_str())
                     .is_some_and(|base| base == &fingerprint[7..])
             })
-        }))
+        });
+        Ok(if base {
+            crate::ImageProtection::BaseImage
+        } else {
+            crate::ImageProtection::None
+        })
     }
 
     /// Publish a stopped managed instance under its offload

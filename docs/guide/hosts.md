@@ -1858,6 +1858,14 @@ quiesce_max = "10m"             # wait for running commands before a reload rest
   sees the same images. The daemon manages only images it imported or
   published itself; operator images are never evicted. An image with an
   alias, or the base image of any instance in any project, is never evicted.
+  An aliased image stops being managed (it is someone else's now). A base
+  image stays managed and counted: eviction skips it while an instance uses
+  it (and looks again only after the foreign grace, or after other copies),
+  and the server's release (re-sent about once a minute) or, for another
+  account's copy, the foreign grace sweep deletes it once none does. So size
+  `image_cache_gib` for the distinct images your running sandboxes use plus
+  the largest image you fetch or capture; below that, fetches and captures
+  fail with `image_cache_full`.
 - **Accounting.** The cache budget (compressed bytes plus staging) is carved
   out of every configured storage pool's derived capacity at connect, frozen
   like the other derivation inputs, so placement never counts it as free.
@@ -1884,6 +1892,32 @@ quiesce_max = "10m"             # wait for running commands before a reload rest
   [--dry-run] [--json]` asks the running daemon to evict every unpinned,
   unused image (fetched copies, and in S3 mode stored captures), never a
   pinned capture.
+- **Copies an older daemon stopped tracking.** Before 1.6 a daemon could stop
+  tracking a released template copy (when an instance still used it at the
+  moment of release) and leave it in the image store, where nothing releases
+  it. wssp never deletes images it does not manage (the store is shared with
+  other daemons and the operator), so find and remove such copies by hand
+  after updating, with every wssp daemon on the host stopped (so no restore
+  or capture is between steps):
+
+  ```sh
+  d=$(mktemp -d)
+  # Images each daemon on this host manages: run as EVERY user that runs one.
+  wssp host images list --json | jq -r '.[].fingerprint | sub("^sha256:"; "")' >> "$d/managed"
+  # Base images of all instances in all projects.
+  incus query '/1.0/instances?all-projects=true&recursion=1' \
+    | jq -r '.[].config["volatile.base_image"] // empty' >> "$d/managed"
+  # Unaliased images that Incus did not cache from a remote itself.
+  incus query '/1.0/images?project=wssp&recursion=1' \
+    | jq -r '.[] | select((.aliases | length) == 0 and (.cached | not)) | .fingerprint' \
+    | sort -u > "$d/store"
+  sort -u "$d/managed" | comm -23 "$d/store" -    # candidates
+  ```
+
+  Check each candidate with `incus image info <fingerprint>` (an image you
+  imported yourself without an alias shows up too) and delete the ones you
+  do not need with `incus image delete <fingerprint>`, then start the
+  daemons again.
 - **Capture** needs copy-on-write storage (btrfs, ZFS, LVM-thin) for a
   running sandbox; a stopped sandbox can be captured on `dir`. Templates
   without cloud-init must regenerate SSH host keys at boot (capture removes them).

@@ -535,6 +535,385 @@ fn released_reason_evicts_fetched_and_pinned_captured_copies_and_respects_in_use
     assert!(!runtime.has_image(&shared_cap));
 }
 
+/// F9: an image still the base of an instance when its release arrives
+/// stays managed (owner kept, unpinned, in the journal and so in the census)
+/// instead of being forgotten, so the server's release retry evicts it once
+/// the instance is gone. Covers both orders, the Incus-read failure, and a
+/// daemon restart between the deferred release and the retry.
+#[test]
+fn release_of_a_base_image_stays_managed_until_the_retry_can_evict_it() {
+    let runtime = FakeRuntime::default();
+    let dir = tempfile::tempdir().unwrap();
+    let size = crate::config::ImageCacheSize::Gib(4);
+    let images = service(&runtime, dir.path(), size, "http://127.0.0.1:9");
+    let managed = |images: &ImageService, fp: &str| {
+        images
+            .lock_journal()
+            .file
+            .entries
+            .get(fp)
+            .map(|e| (e.pinned, e.owners.iter().cloned().collect::<Vec<_>>()))
+    };
+    let evicted_frames = |images: &ImageService, fp: &str| {
+        images
+            .drain()
+            .into_iter()
+            .filter(|f| matches!(f, DaemonControlMessage::ImageEvicted(e) if e.fingerprint == fp))
+            .count()
+    };
+
+    // Retire first, last use ends later: the release finds the image as an
+    // instance's base image and keeps it managed.
+    let used = runtime.seed_image_bytes(b"retired-still-used", "x86_64", false);
+    images.record(&used, "owner-1", GIB / 4, Origin::Captured, true);
+    runtime.set_instance_base_image("sbx-live", Some(&used));
+    images.release(&used, "owner-1", ImageReleaseReason::Released);
+    assert!(runtime.has_image(&used));
+    assert_eq!(
+        managed(&images, &used),
+        Some((false, vec!["owner-1".into()]))
+    );
+    assert_eq!(
+        evicted_frames(&images, &used),
+        0,
+        "no eviction reported yet"
+    );
+    // The census still reports it, so the server keeps its row and retries.
+    assert!(images.census_pages().iter().any(|f| matches!(
+        f,
+        DaemonControlMessage::ImageCacheCensus(c)
+            if c.entries.iter().any(|e| e.fingerprint == used && e.owners == ["owner-1"])
+    )));
+
+    // A failed protection read proves nothing: still managed.
+    runtime.set_instance_base_image("sbx-live", None);
+    runtime.fail_image_protection(true);
+    images.release(&used, "owner-1", ImageReleaseReason::Released);
+    assert!(runtime.has_image(&used));
+    assert!(managed(&images, &used).is_some());
+    runtime.fail_image_protection(false);
+
+    // Crash between the deferred release and the retry, with the instance
+    // still there: the restarted daemon still manages the copy and defers
+    // again; once the instance is gone the server's retry evicts it.
+    runtime.set_instance_base_image("sbx-live", Some(&used));
+    drop(images);
+    let images = service(&runtime, dir.path(), size, "http://127.0.0.1:9");
+    assert_eq!(
+        managed(&images, &used),
+        Some((false, vec!["owner-1".into()]))
+    );
+    images.release(&used, "owner-1", ImageReleaseReason::Released);
+    assert!(runtime.has_image(&used));
+    assert!(managed(&images, &used).is_some());
+    runtime.set_instance_base_image("sbx-live", None);
+    images.release(&used, "owner-1", ImageReleaseReason::Released);
+    assert!(!runtime.has_image(&used));
+    assert!(managed(&images, &used).is_none());
+    assert_eq!(evicted_frames(&images, &used), 1);
+
+    // An aliased image is still handed over for good (never deleted).
+    let aliased = runtime.seed_image_bytes(b"operator-aliased", "x86_64", true);
+    images.record(&aliased, "owner-1", GIB / 4, Origin::Fetched, false);
+    images.release(&aliased, "owner-1", ImageReleaseReason::Released);
+    assert!(runtime.has_image(&aliased));
+    assert!(managed(&images, &aliased).is_none());
+}
+
+/// Codex F9-R1 (round 2): whatever defers a destructive release of a foreign
+/// copy (an instance on it, an upload using it, an unreadable store, a failed
+/// delete) and even a crash right after the release was accepted, the copy
+/// stays managed with its idle clock running from that same journal save, so
+/// the daemon's foreign sweep alone (no further server frame: the server may
+/// have settled its rowless fence on reconnect) evicts it once nothing uses
+/// it, and reports it for its owner.
+#[test]
+fn every_deferred_foreign_release_is_swept_by_the_daemon_alone_even_after_a_crash() {
+    #[derive(Clone, Copy, Debug)]
+    enum Cause {
+        BaseImage,
+        InUse,
+        ReadError,
+        DeleteFails,
+    }
+    for reason in [
+        ImageReleaseReason::Gc,
+        ImageReleaseReason::AccessLost,
+        ImageReleaseReason::Released,
+    ] {
+        for cause in [
+            Cause::BaseImage,
+            Cause::InUse,
+            Cause::ReadError,
+            Cause::DeleteFails,
+        ] {
+            let case = format!("{reason:?}/{cause:?}");
+            let runtime = FakeRuntime::default();
+            let dir = tempfile::tempdir().unwrap();
+            let size = crate::config::ImageCacheSize::Gib(4);
+            let images = service(&runtime, dir.path(), size, "http://127.0.0.1:9");
+            images.on_registered("host-owner");
+            let fp = runtime.seed_image_bytes(case.as_bytes(), "x86_64", false);
+            images.record(&fp, "other", GIB / 4, Origin::Captured, true);
+            match cause {
+                Cause::BaseImage => runtime.set_instance_base_image("sbx", Some(&fp)),
+                Cause::InUse => images.mark_in_use(&fp, 1),
+                Cause::ReadError => runtime.fail_image_protection(true),
+                Cause::DeleteFails => runtime.fail_image_delete(true),
+            }
+            images.release(&fp, "other", reason);
+            assert!(runtime.has_image(&fp), "{case}: deferred");
+            // Crash: only the journal survives.
+            drop(images);
+            let images = service(&runtime, dir.path(), size, "http://127.0.0.1:9");
+            images.on_registered("host-owner");
+            {
+                let journal = images.lock_journal();
+                let entry = &journal.file.entries[&fp];
+                assert!(!entry.pinned, "{case}");
+                assert!(
+                    entry.idle_since_unix_ms.is_some(),
+                    "{case}: idle clock runs"
+                );
+                assert!(entry.owners.contains("other"), "{case}: owner kept");
+            }
+            match cause {
+                Cause::BaseImage => runtime.set_instance_base_image("sbx", None),
+                Cause::InUse => {} // in-memory use ended with the old process
+                Cause::ReadError => runtime.fail_image_protection(false),
+                Cause::DeleteFails => runtime.fail_image_delete(false),
+            }
+            images
+                .lock_journal()
+                .file
+                .entries
+                .get_mut(&fp)
+                .unwrap()
+                .idle_since_unix_ms = Some(0);
+            images.drain();
+            images.sweep_foreign();
+            assert!(!runtime.has_image(&fp), "{case}: swept");
+            assert!(
+                images.drain().iter().any(|f| matches!(
+                    f,
+                    DaemonControlMessage::ImageEvicted(e)
+                        if e.fingerprint == fp && e.image_owner_id == "other"
+                )),
+                "{case}: eviction reported"
+            );
+        }
+    }
+}
+
+/// Codex F9-R3: an eviction owns the fingerprint's fetch single flight for
+/// its whole check → delete → journal step. While a fetch (import + record)
+/// of that fingerprint holds the flight nothing is evicted (no stale
+/// eviction can remove the entry the fetch records), the claim is released
+/// afterwards, and a sweep's stale candidate is revalidated under the claim.
+#[test]
+fn eviction_never_overlaps_a_fetch_of_the_same_image_and_revalidates_sweep_candidates() {
+    let runtime = FakeRuntime::default();
+    let dir = tempfile::tempdir().unwrap();
+    let images = service(
+        &runtime,
+        dir.path(),
+        crate::config::ImageCacheSize::Gib(4),
+        "http://127.0.0.1:9",
+    );
+    images.on_registered("host-owner");
+    let fp = runtime.seed_image_bytes(b"fetch-racing-eviction", "x86_64", false);
+    images.record(&fp, "other", GIB / 4, Origin::Fetched, false);
+    // A fetch of the same fingerprint holds the flight.
+    let fetch = images.try_claim_flight(&fp).expect("flight free");
+    assert!(
+        images.try_claim_flight(&fp).is_none(),
+        "one holder at a time"
+    );
+    images.release(&fp, "other", ImageReleaseReason::Released);
+    assert!(runtime.has_image(&fp), "no eviction during the fetch");
+    assert!(images.lock_journal().file.entries.contains_key(&fp));
+    // The fetch ends: the next release (server re-send) evicts, and the
+    // eviction gives the flight back.
+    drop(fetch);
+    images.release(&fp, "other", ImageReleaseReason::Released);
+    assert!(!runtime.has_image(&fp));
+    assert!(images.try_claim_flight(&fp).is_some(), "claim released");
+
+    // A sweep candidate that became ineligible after selection (here: the
+    // host owner recorded it again) is not evicted.
+    let reused = runtime.seed_image_bytes(b"reused-after-selection", "x86_64", false);
+    images.record(&reused, "other", GIB / 4, Origin::Fetched, false);
+    images.record(&reused, "host-owner", GIB / 4, Origin::Fetched, false);
+    assert!(!images.evict_if(&reused, ImageEvictReason::Released, &|e| {
+        !e.owners.contains("host-owner")
+    }));
+    assert!(runtime.has_image(&reused));
+    assert!(images.lock_journal().file.entries.contains_key(&reused));
+}
+
+/// Upgrade: an unpinned entry an older daemon left without an idle clock
+/// (so the foreign sweep never saw it) gets one when the journal is opened.
+#[test]
+fn opening_the_journal_starts_the_idle_clock_of_unpinned_entries() {
+    let runtime = FakeRuntime::default();
+    let dir = tempfile::tempdir().unwrap();
+    let size = crate::config::ImageCacheSize::Gib(4);
+    let images = service(&runtime, dir.path(), size, "http://127.0.0.1:9");
+    let old = runtime.seed_image_bytes(b"old-daemon-released", "x86_64", false);
+    let pinned = runtime.seed_image_bytes(b"still-pinned", "x86_64", false);
+    images.record(&old, "other", GIB / 4, Origin::Captured, false);
+    images.record(&pinned, "other", GIB / 4, Origin::Captured, true);
+    {
+        let mut journal = images.lock_journal();
+        for entry in journal.file.entries.values_mut() {
+            entry.idle_since_unix_ms = None;
+        }
+        journal.save_or_warn();
+    }
+    drop(images);
+    let images = service(&runtime, dir.path(), size, "http://127.0.0.1:9");
+    let journal = images.lock_journal();
+    assert!(journal.file.entries[&old].idle_since_unix_ms.is_some());
+    assert!(journal.file.entries[&pinned].idle_since_unix_ms.is_none());
+}
+
+/// A released foreign copy whose instance outlives the release is probed at
+/// most once per foreign grace (not every 5 s sweep), and the foreign sweep
+/// evicts it once the instance is gone even if the server no longer tracks
+/// it (a rowless release fence settled by a reconnect census).
+#[test]
+fn a_kept_foreign_copy_is_probed_once_per_grace_and_swept_after_its_instance() {
+    let runtime = FakeRuntime::default();
+    let dir = tempfile::tempdir().unwrap();
+    let images = service(
+        &runtime,
+        dir.path(),
+        crate::config::ImageCacheSize::Gib(4),
+        "http://127.0.0.1:9",
+    );
+    images.on_registered("host-owner");
+    let foreign = runtime.seed_image_bytes(b"foreign-capture", "x86_64", false);
+    images.record(&foreign, "other", GIB / 4, Origin::Captured, true);
+    runtime.set_instance_base_image("sbx-foreign", Some(&foreign));
+    images.release(&foreign, "other", ImageReleaseReason::Gc);
+    assert!(runtime.has_image(&foreign));
+    let expire_grace = |images: &ImageService| {
+        images
+            .lock_journal()
+            .file
+            .entries
+            .get_mut(&foreign)
+            .unwrap()
+            .idle_since_unix_ms = Some(0);
+    };
+    assert!(
+        images.lock_journal().file.entries[&foreign]
+            .idle_since_unix_ms
+            .is_some(),
+        "a kept copy starts its foreign grace"
+    );
+    // Inside the grace the sweep does not ask Incus again.
+    let reads = runtime.image_protection_reads();
+    for _ in 0..5 {
+        images.sweep_foreign();
+    }
+    assert_eq!(runtime.image_protection_reads(), reads);
+    // Past the grace with the instance still there: one probe, kept, and
+    // the grace starts again.
+    expire_grace(&images);
+    images.sweep_foreign();
+    images.sweep_foreign();
+    assert_eq!(runtime.image_protection_reads(), reads + 1);
+    assert!(runtime.has_image(&foreign));
+    // The instance is gone: past the grace the sweep evicts and reports it.
+    runtime.set_instance_base_image("sbx-foreign", None);
+    expire_grace(&images);
+    images.drain();
+    images.sweep_foreign();
+    assert!(!runtime.has_image(&foreign));
+    assert!(images.drain().iter().any(|f| matches!(
+        f,
+        DaemonControlMessage::ImageEvicted(e)
+            if e.fingerprint == foreign && e.image_owner_id == "other"
+    )));
+}
+
+/// LRU skips an instance's base image (kept managed and counted) and evicts
+/// the next least recently used copy instead of failing or forgetting it.
+#[test]
+fn lru_skips_a_base_image_and_keeps_managing_it() {
+    let runtime = FakeRuntime::default();
+    let dir = tempfile::tempdir().unwrap();
+    let images = service(
+        &runtime,
+        dir.path(),
+        crate::config::ImageCacheSize::Gib(1),
+        "http://127.0.0.1:9",
+    );
+    let base = runtime.seed_image_bytes(b"lru-base", "x86_64", false);
+    let next = runtime.seed_image_bytes(b"lru-next", "x86_64", false);
+    images.record(&base, "o", GIB / 2, Origin::Fetched, false);
+    images.record(&next, "o", GIB / 4, Origin::Fetched, false);
+    // `base` is the oldest: make it least recently used.
+    images
+        .lock_journal()
+        .file
+        .entries
+        .get_mut(&base)
+        .unwrap()
+        .last_used_unix_ms = 0;
+    runtime.set_instance_base_image("sbx-running", Some(&base));
+    images
+        .make_room(GIB / 2)
+        .expect("room from the next victim");
+    assert!(runtime.has_image(&base) && !runtime.has_image(&next));
+    assert!(images.lock_journal().file.entries.contains_key(&base));
+    // Only the base image is left and it must stay: full, still managed.
+    assert_eq!(
+        images.make_room(GIB * 3 / 4).unwrap_err().code,
+        SandboxErrorCode::ImageCacheFull
+    );
+    assert!(images.lock_journal().file.entries.contains_key(&base));
+    assert_eq!(images.charged_bytes(), GIB / 2, "a kept copy stays charged");
+    assert!(!images.drain().iter().any(|f| matches!(
+        f,
+        DaemonControlMessage::ImageEvicted(e) if e.fingerprint == base
+    )));
+    // Once its instance is gone it is an ordinary LRU victim.
+    runtime.set_instance_base_image("sbx-running", None);
+    images.make_room(GIB * 3 / 4).expect("room");
+    assert!(!runtime.has_image(&base));
+}
+
+/// Handing an aliased victim over frees its charge: LRU counts that as
+/// progress and admits the request without deleting another copy.
+#[test]
+fn lru_counts_an_alias_hand_over_as_room() {
+    let runtime = FakeRuntime::default();
+    let dir = tempfile::tempdir().unwrap();
+    let images = service(
+        &runtime,
+        dir.path(),
+        crate::config::ImageCacheSize::Gib(1),
+        "http://127.0.0.1:9",
+    );
+    let aliased = runtime.seed_image_bytes(b"lru-aliased", "x86_64", true);
+    let other = runtime.seed_image_bytes(b"lru-other", "x86_64", false);
+    images.record(&aliased, "o", GIB * 3 / 4, Origin::Fetched, false);
+    images.record(&other, "o", GIB / 8, Origin::Fetched, false);
+    images
+        .lock_journal()
+        .file
+        .entries
+        .get_mut(&aliased)
+        .unwrap()
+        .last_used_unix_ms = 0;
+    images.make_room(GIB / 2).expect("room after the hand-over");
+    assert!(runtime.has_image(&aliased), "handed over, never deleted");
+    assert!(runtime.has_image(&other), "no extra copy deleted");
+    assert!(!images.lock_journal().file.entries.contains_key(&aliased));
+}
+
 #[test]
 fn released_absent_image_acknowledges_only_the_named_owner() {
     let runtime = FakeRuntime::default();

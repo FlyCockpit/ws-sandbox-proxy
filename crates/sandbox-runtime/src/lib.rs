@@ -144,7 +144,7 @@ pub use r#trait::{
     CommandStream, CommandStreamChunk, ConfiguredSize, CreateSandboxRequest, CreateSandboxResponse,
     DnsRefreshReport, EnforcementLossIntent, EnforcementLossLifecycle, EnforcementLossStage,
     ForkSandboxRequest, ForkSandboxResponse, GuestIdentity, GuestLinger, GuestPathKind,
-    GuestPrivilege, GuestProcess, INCUS_INSTANCE_NAME_PREFIX, KillSandboxRequest,
+    GuestPrivilege, GuestProcess, INCUS_INSTANCE_NAME_PREFIX, ImageProtection, KillSandboxRequest,
     KillSandboxResponse, ListDirRequest, ListDirResponse, ListProcessesRequest,
     ListProcessesResponse, MAX_REPORTED_DENIED_GRANT_BYTES, MAX_REPORTED_DENIED_GRANTS,
     MkdirRequest, MkdirResponse, MovePathRequest, ProbeSandboxRequest, ProbeSandboxResponse,

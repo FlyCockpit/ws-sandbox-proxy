@@ -3061,7 +3061,7 @@ fn relay_session_loop(
                 if last_image_sweep.elapsed() >= Duration::from_secs(5) {
                     last_image_sweep = Instant::now();
                     images.resend_reports();
-                    images.sweep_foreign();
+                    images.spawn_sweep_foreign();
                     images.sweep_staging();
                     images.poll_prune_request();
                     images.poll_list_request();

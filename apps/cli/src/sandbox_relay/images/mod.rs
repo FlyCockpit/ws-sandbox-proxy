@@ -24,7 +24,7 @@ use sandbox_protocol::{
     ImageUploadedPartV11, OperationDispatch, OperationProgressV11, OperationState, ProgressPhase,
     SandboxErrorCode, ServerControlMessage,
 };
-use sandbox_runtime::SandboxRuntime;
+use sandbox_runtime::{ImageProtection, SandboxRuntime};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -34,6 +34,28 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) use failure::{UploadEnd, UploadFailure};
 use journal::{CacheEntry, CacheJournal, Origin};
+
+/// Due foreign images one foreign sweep looks at (the rest wait for the next).
+const FOREIGN_SWEEP_BATCH: usize = 16;
+
+/// An eviction's hold on a fingerprint's fetch single flight; released (and
+/// waiting fetches woken) on drop, also on unwind.
+struct FlightClaim<'a> {
+    service: &'a ImageService,
+    fingerprint: String,
+}
+
+impl Drop for FlightClaim<'_> {
+    fn drop(&mut self) {
+        self.service
+            .inner
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.fingerprint);
+        self.service.inner.inflight_cv.notify_all();
+    }
+}
 
 const OUTBOX_MAX: usize = 512;
 /// Frames one `take_batch` takes for a socket write.
@@ -417,6 +439,8 @@ struct Inner {
     admission: Mutex<()>,
     /// One background inventory reconcile at a time.
     reconciling: std::sync::atomic::AtomicBool,
+    /// One background foreign sweep at a time.
+    sweeping: std::sync::atomic::AtomicBool,
     /// Community bases: the agent for upstream split images, webpki roots
     /// only and no redirects (`None`: no TLS config, upstream refused).
     upstream_http: Option<ureq::Agent>,
@@ -1110,7 +1134,21 @@ impl ImageService {
         }
         let initial = settings.size.bytes_for(0);
         let dir = state_dir.join("images");
-        let journal = CacheJournal::open(&dir)?;
+        let mut journal = CacheJournal::open(&dir)?;
+        // Upgrade: an older daemon unpinned released copies without starting
+        // their idle clock, so the foreign sweep never saw them. Start it now
+        // (an unpinned entry is never exempt from the foreign grace).
+        let now = now_ms();
+        let mut normalized = false;
+        for entry in journal.file.entries.values_mut() {
+            if !entry.pinned && entry.idle_since_unix_ms.is_none() {
+                entry.idle_since_unix_ms = Some(now);
+                normalized = true;
+            }
+        }
+        if normalized {
+            journal.save_or_warn();
+        }
         let staging = dir.join("staging");
         std::fs::create_dir_all(&staging)?;
         let base = url::Url::parse(server_url)?;
@@ -1141,6 +1179,7 @@ impl ImageService {
                 reserved: Mutex::new(HashMap::new()),
                 admission: Mutex::new(()),
                 reconciling: std::sync::atomic::AtomicBool::new(false),
+                sweeping: std::sync::atomic::AtomicBool::new(false),
                 upstream_http: super::credentials::proxy::upstream::webpki_client_config()
                     .and_then(|tls| {
                         crate::tls::Trust::http_agent_from(
@@ -2304,7 +2343,8 @@ impl ImageService {
     }
 
     /// LRU eviction until `needed` more bytes fit. Never evicts an image in
-    /// use, origin-pinned, aliased, or the base image of any instance.
+    /// use, origin-pinned, aliased, or the base image of any instance (those
+    /// still count against the budget: they are on disk).
     pub fn make_room(&self, needed: u64) -> Result<(), ImageError> {
         let _admission = self
             .inner
@@ -2316,32 +2356,47 @@ impl ImageService {
 
     fn make_room_locked(&self, needed: u64) -> Result<(), ImageError> {
         let cap = self.cap();
+        // Victims that had to stay during this call, asked about only once.
+        let mut kept: HashSet<String> = HashSet::new();
         loop {
             let staging = self.staging_bytes();
-            let (used, victim) = {
+            let (used, victims) = {
                 let journal = self.lock_journal();
                 let mut candidates: Vec<&CacheEntry> = journal
                     .file
                     .entries
                     .values()
-                    .filter(|e| !e.pinned && !self.is_in_use(&e.fingerprint))
+                    .filter(|e| {
+                        !e.pinned
+                            && !self.is_in_use(&e.fingerprint)
+                            && !kept.contains(&e.fingerprint)
+                    })
                     .collect();
                 candidates.sort_by_key(|e| e.last_used_unix_ms);
                 (
                     journal.used_bytes().saturating_add(staging),
-                    candidates.first().map(|e| e.fingerprint.clone()),
+                    candidates
+                        .iter()
+                        .map(|e| e.fingerprint.clone())
+                        .collect::<Vec<_>>(),
                 )
             };
             if used.saturating_add(needed) <= cap {
                 return Ok(());
             }
-            let Some(victim) = victim else {
-                return Err(ImageError::new(
-                    SandboxErrorCode::ImageCacheFull,
-                    "image cache full",
-                ));
-            };
-            if !self.evict(&victim, ImageEvictReason::Lru) {
+            // Least recently used first; a victim that must stay (an
+            // instance's base image) is skipped, not forgotten.
+            // Progress is any change to the accounting: a deleted copy, or
+            // one handed over to its alias (no longer charged).
+            let evicted = victims.into_iter().any(|victim| {
+                let gone = self.evict(&victim, ImageEvictReason::Lru)
+                    || !self.lock_journal().file.entries.contains_key(&victim);
+                if !gone {
+                    kept.insert(victim);
+                }
+                gone
+            });
+            if !evicted {
                 return Err(ImageError::new(
                     SandboxErrorCode::ImageCacheFull,
                     "image cache full",
@@ -2352,22 +2407,70 @@ impl ImageService {
 
     /// Delete one managed image and report it; false when it must stay.
     fn evict(&self, fingerprint: &str, reason: ImageEvictReason) -> bool {
-        if self.is_in_use(fingerprint)
-            || self
-                .inner
-                .runtime
-                .image_protected(fingerprint)
-                .unwrap_or(true)
-        {
-            // Protected now (aliased or a base image): stop managing it.
-            if !self.is_in_use(fingerprint) {
-                let mut journal = self.lock_journal();
-                journal.file.entries.remove(fingerprint);
-                journal.save_or_warn();
-            }
+        self.evict_if(fingerprint, reason, &|_| true)
+    }
+
+    /// `evict`, only while the entry still satisfies `eligible` once this
+    /// eviction owns the fingerprint (a sweep's snapshot may be stale).
+    fn evict_if(
+        &self,
+        fingerprint: &str,
+        reason: ImageEvictReason,
+        eligible: &dyn Fn(&CacheEntry) -> bool,
+    ) -> bool {
+        if self.is_in_use(fingerprint) {
             return false;
         }
-        if self.inner.runtime.delete_image(fingerprint).is_err() {
+        // Invariant: one lifecycle step per fingerprint at a time. Eviction
+        // takes the fetch single flight (never waiting: a fetch of it is
+        // running, or `make_room` runs inside a fetch's own flight) for the
+        // whole check → delete → journal retirement, so a create cannot
+        // import and record the same fingerprint in between and have its new
+        // entry removed by this older eviction (stranding the copy).
+        let Some(_flight) = self.try_claim_flight(fingerprint) else {
+            return false;
+        };
+        if !self
+            .lock_journal()
+            .file
+            .entries
+            .get(fingerprint)
+            .is_some_and(eligible)
+        {
+            return false;
+        }
+        // Invariant: a managed image leaves the journal only when it is
+        // deleted (and reported `image.evicted`) or claimed for good by an
+        // alias. A base image is protected only while its instance exists and
+        // an unreadable store proves nothing, so both stay managed (owners
+        // kept, still in the census): the server's release re-send, the
+        // foreign grace sweep, prune or LRU evicts them once nothing uses
+        // them. Forgetting them instead left the copy on the host with
+        // nothing that could ever release it.
+        match self.inner.runtime.image_protection(fingerprint) {
+            Ok(ImageProtection::None) => {}
+            Ok(ImageProtection::Aliased) => {
+                if !self.is_in_use(fingerprint) {
+                    let mut journal = self.lock_journal();
+                    journal.file.entries.remove(fingerprint);
+                    journal.save_or_warn();
+                }
+                return false;
+            }
+            Ok(ImageProtection::BaseImage) => {
+                self.keep_managed(fingerprint);
+                return false;
+            }
+            Err(error) => {
+                tracing::warn!(%fingerprint, code = ?error.code,
+                    "image protection unreadable; eviction deferred");
+                self.keep_managed(fingerprint);
+                return false;
+            }
+        }
+        if let Err(error) = self.inner.runtime.delete_image(fingerprint) {
+            tracing::warn!(%fingerprint, code = ?error.code, "image delete failed; eviction deferred");
+            self.keep_managed(fingerprint);
             return false;
         }
         let owners = {
@@ -2385,6 +2488,37 @@ impl ImageService {
             self.report_image_evicted(fingerprint, &owner, reason);
         }
         true
+    }
+
+    /// The fetch single flight of `fingerprint`, if nobody holds it.
+    fn try_claim_flight(&self, fingerprint: &str) -> Option<FlightClaim<'_>> {
+        let mut inflight = self
+            .inner
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !inflight.insert(fingerprint.to_owned()) {
+            return None;
+        }
+        Some(FlightClaim {
+            service: self,
+            fingerprint: fingerprint.to_owned(),
+        })
+    }
+
+    /// An image that had to stay counts as used now: LRU and the foreign
+    /// sweep look at it again only after others (LRU) or a full foreign grace
+    /// (so a long-lived instance is not probed every sweep), and a released
+    /// foreign copy the server may no longer track still gets evicted by the
+    /// foreign sweep once its instance is gone.
+    fn keep_managed(&self, fingerprint: &str) {
+        let mut journal = self.lock_journal();
+        if let Some(entry) = journal.file.entries.get_mut(fingerprint) {
+            let now = now_ms();
+            entry.last_used_unix_ms = now;
+            entry.idle_since_unix_ms = Some(now);
+            journal.save_or_warn();
+        }
     }
 
     fn report_image_evicted(&self, fingerprint: &str, owner: &str, reason: ImageEvictReason) {
@@ -2416,6 +2550,13 @@ impl ImageService {
                 }
                 return;
             };
+            // Invariant: a release is retryable by the daemon itself from the
+            // same journal save that accepts it (every arm below saves): the
+            // idle clock starts here, so whatever happens next (in use, base
+            // image, unreadable store, failed delete, crash) a foreign copy
+            // the server may stop tracking is evicted by the foreign sweep
+            // once nothing uses it, and an own copy by the server's re-send.
+            entry.idle_since_unix_ms.get_or_insert_with(now_ms);
             match reason {
                 ImageReleaseReason::Stored | ImageReleaseReason::Replicated => {
                     entry.pinned = false;
@@ -2484,12 +2625,32 @@ impl ImageService {
             .collect()
     }
 
-    /// Foreign grace and access policy: evict foreign images idle past the grace.
+    /// The periodic foreign sweep, off the connect loop (each due image is
+    /// an Incus round trip); skipped while the previous one still runs.
+    pub fn spawn_sweep_foreign(&self) {
+        if self.inner.sweeping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let service = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("wssp-image-sweep".into())
+            .spawn(move || {
+                service.sweep_foreign();
+                service.inner.sweeping.store(false, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            self.inner.sweeping.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Foreign grace and access policy: evict foreign images idle past the
+    /// grace, longest idle first, at most `FOREIGN_SWEEP_BATCH` per run (a
+    /// kept one waits a full grace again, see `keep_managed`).
     pub fn sweep_foreign(&self) {
         let owner = self.host_owner();
         let grace = self.inner.settings.foreign_grace.as_millis() as u64;
         let now = now_ms();
-        let due: Vec<String> = self
+        let mut due: Vec<(u64, String)> = self
             .lock_journal()
             .file
             .entries
@@ -2501,10 +2662,18 @@ impl ImageService {
                     && e.idle_since_unix_ms
                         .is_some_and(|idle| now.saturating_sub(idle) >= grace)
             })
-            .map(|e| e.fingerprint.clone())
+            .map(|e| (e.idle_since_unix_ms.unwrap_or(0), e.fingerprint.clone()))
             .collect();
-        for fp in due {
-            self.evict(&fp, ImageEvictReason::Released);
+        due.sort();
+        due.truncate(FOREIGN_SWEEP_BATCH);
+        let still_due = |e: &CacheEntry| {
+            owner.as_ref().is_some_and(|o| !e.owners.contains(o))
+                && !e.pinned
+                && e.idle_since_unix_ms
+                    .is_some_and(|idle| now_ms().saturating_sub(idle) >= grace)
+        };
+        for (_, fp) in due {
+            self.evict_if(&fp, ImageEvictReason::Released, &still_due);
         }
     }
 

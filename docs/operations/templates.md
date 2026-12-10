@@ -488,7 +488,15 @@ verify the fingerprint on a selected owned host. **Retire revision** requires
 the exact revision ID as confirmation and prevents fresh creates; existing
 sandboxes keep their original revision, disk and private configuration, while
 every recorded host copy that nothing references any more is released with
-`image.release` (`reason: "released"`).
+`image.release` (`reason: "released"`). The order does not matter: a copy still
+used when the revision is retired (a sandbox, a build based on it, a capture or
+transfer, or a deleted sandbox's VM still on its node) is released by the
+same 15 s image scheduler pass once its last reference is gone: the pass
+reads 200 recorded copies at a time from a rotating cursor, so the delay is
+one full scan of all recorded copies (about a minute up to 800), and a copy is
+re-sent at most once a minute; an offline host releases on its reconnect
+census. A copy whose host still has an instance on that image when the
+release arrives stays managed and is deleted by a later re-send.
 Archiving the logical template (`retireTemplate`) prevents new selector
 resolution, even while retained sandboxes use it. It does not release live VM
 slots or destroy existing sandboxes, and it releases every recorded managed

@@ -1378,6 +1378,18 @@ pub struct DnsRefreshReport {
     pub warning: Option<crate::EgressRefusal>,
 }
 
+/// What keeps an image from being evicted right now
+/// ([`SandboxRuntime::image_protection`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageProtection {
+    /// Nothing: the image may be deleted.
+    None,
+    /// It has an alias: someone else claimed it for good.
+    Aliased,
+    /// It is the base image of an instance: protected only while one exists.
+    BaseImage,
+}
+
 pub trait SandboxRuntime: Send + Sync {
     /// The restore base the daemon's journaled lease
     /// record (or the server's `diskBaseFingerprint`) binds `sandbox_id` to.
@@ -1747,7 +1759,7 @@ pub trait SandboxRuntime: Send + Sync {
         Err(image_unsupported())
     }
 
-    /// Delete an image the daemon imported. Callers check [`Self::image_protected`] first.
+    /// Delete an image the daemon imported. Callers check [`Self::image_protection`] first.
     fn delete_image(&self, fingerprint: &str) -> Result<(), RuntimeError> {
         let _ = fingerprint;
         Err(image_unsupported())
@@ -1760,9 +1772,10 @@ pub trait SandboxRuntime: Send + Sync {
         Err(image_unsupported())
     }
 
-    /// An image the daemon must never evict: it has an alias, or it is the
-    /// base image of any instance in any project.
-    fn image_protected(&self, fingerprint: &str) -> Result<bool, RuntimeError> {
+    /// Why the daemon must not evict an image now: it has an alias (a lasting
+    /// claim by an operator or another tool), or it is the base image of any
+    /// instance in any project (only while that instance exists).
+    fn image_protection(&self, fingerprint: &str) -> Result<ImageProtection, RuntimeError> {
         let _ = fingerprint;
         Err(image_unsupported())
     }

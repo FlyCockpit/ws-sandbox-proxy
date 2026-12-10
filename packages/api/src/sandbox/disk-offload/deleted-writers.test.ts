@@ -77,7 +77,8 @@ const READS: Record<string, number> = {
   // + captureStoreDeadline: a deleted build VM ends its capture's storage.
   "packages/api/src/sandbox/image-store/captures.ts": 2,
   "packages/api/src/sandbox/image-store/jobs.ts": 3,
-  "packages/api/src/sandbox/image-store/references.ts": 3,
+  // sandboxHoldsImageSql (one read for both release gates) + templateReferenced.
+  "packages/api/src/sandbox/image-store/references.ts": 2,
   "packages/api/src/sandbox/image-store/settings.ts": 1,
   // A key's live-sandbox count excludes destroyed sandboxes; read.
   "packages/api/src/sandbox/key-sandbox-limit.ts": 1,

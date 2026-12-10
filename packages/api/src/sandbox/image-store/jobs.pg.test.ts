@@ -1010,6 +1010,84 @@ describe("origin-pin GC (peer mode: captured copies of retired revisions)", () =
     expect(await pass()).toContain(live.fingerprint);
   });
 
+  it("a revision retired while a sandbox uses it is released on every host once that sandbox is deleted, and re-sent while the host still reports it", async () => {
+    // F9: retire → last use ends later. Two hosts hold copies; a sandbox on
+    // the first still runs from the retired revision at retire time.
+    const f = await fixture();
+    const hostB = await db.inspect.sandboxHost.create({
+      data: {
+        userId: f.ownerId,
+        slug: `h-b-${randomUUID().slice(0, 8)}`,
+        label: "Host B",
+        status: "CONNECTED",
+        connectionEpoch: 3,
+      },
+      select: { id: true, connectionEpoch: true },
+    });
+    const retired = await originCopy(f, { retired: true });
+    await db.inspect.sandboxHostImageCache.create({
+      data: {
+        hostId: hostB.id,
+        hostOwnerId: f.ownerId,
+        imageOwnerId: f.ownerId,
+        fingerprint: retired.fingerprint,
+        compressedBytes: 4096n,
+        origin: "fetched",
+        pinned: false,
+        connectionEpoch: hostB.connectionEpoch,
+        reportedAt: new Date(),
+      },
+    });
+    const sandbox = await seedSandboxInstance(db.inspect, {
+      data: {
+        userId: f.ownerId,
+        templateId: retired.revision.id,
+        sandboxHostId: f.host.id,
+        originHostId: f.host.id,
+        state: "READY",
+      },
+    });
+    // At retire time nothing is released (the sandbox references the image
+    // on any host) and no attempt is stamped, so the next pass looks again.
+    expect(await pass()).not.toContain(retired.fingerprint);
+    const unstamped = await db.inspect.sandboxHostImageCache.findMany({
+      where: { fingerprint: retired.fingerprint },
+      select: { releaseSentAt: true },
+    });
+    expect(unstamped.map((row) => row.releaseSentAt)).toEqual([null, null]);
+    // Deleted, but its VM is still on the node (a remnant charged to it):
+    // its base image is still in use, so nothing is released yet.
+    await db.inspect.sandbox.update({
+      where: { id: sandbox.id },
+      data: { state: "DELETED", liveResourcesHeld: true },
+    });
+    expect(await pass()).not.toContain(retired.fingerprint);
+    // The last use ends (the VM is destroyed): the very next pass releases
+    // both copies.
+    await db.inspect.sandbox.update({
+      where: { id: sandbox.id },
+      data: { liveResourcesHeld: false, diskReservationHeld: false },
+    });
+    const now = new Date();
+    await db.inspect.appSetting.deleteMany({
+      where: { key: "image-store.origin-release.cursor" },
+    });
+    const due = (await unreferencedHostImagesToRelease(now))
+      .filter((copy) => copy.fingerprint === retired.fingerprint)
+      .map((copy) => copy.hostId)
+      .sort();
+    expect(due).toEqual([f.host.id, hostB.id].sort());
+    // The host could not evict yet (its VM was still being torn down) and
+    // keeps reporting the copy: the release is re-sent after the retry
+    // interval, until the host's image.evicted removes the row.
+    await db.inspect.sandboxHostImageCache.updateMany({
+      where: { fingerprint: retired.fingerprint },
+      data: { pinned: false, reportedAt: new Date() },
+    });
+    expect(await pass(new Date(now.getTime() + 1_000))).not.toContain(retired.fingerprint);
+    expect(await pass(new Date(now.getTime() + 61_000))).toContain(retired.fingerprint);
+  });
+
   it("archiving a template releases EVERY recorded host copy (captured unpinned, fetched, replica) across all connected hosts", async () => {
     const f = await fixture();
     const hostB = await db.inspect.sandboxHost.create({
