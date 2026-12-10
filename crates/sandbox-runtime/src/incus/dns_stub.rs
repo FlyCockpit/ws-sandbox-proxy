@@ -426,10 +426,10 @@ impl DnsStubs {
         let mut failures = Vec::new();
         for stub in recorded() {
             if let Err(err) = self.prepare(&stub.sandbox_id, stub.granted, Some(stub.port)) {
-                eprintln!(
+                crate::diagnostic::warn(format_args!(
                     "wssp: DNS stub recovery for sandbox {} failed (retrying): {}",
                     stub.sandbox_id, err.message
-                );
+                ));
                 failures.push((stub.sandbox_id, err.message));
             }
         }
@@ -517,7 +517,9 @@ impl HintMaintenance {
         {
             Ok(spawned) => *handle = Some(spawned),
             // Retried by the next drain.
-            Err(err) => eprintln!("wssp: cannot start the DNS hint maintenance: {err}"),
+            Err(err) => crate::diagnostic::warn(format_args!(
+                "wssp: cannot start the DNS hint maintenance: {err}"
+            )),
         }
     }
 

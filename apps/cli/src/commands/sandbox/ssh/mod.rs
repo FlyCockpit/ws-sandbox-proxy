@@ -211,7 +211,7 @@ struct BackupReport {
 
 /// Ask before `~/.ssh/config` changes (stdin and stderr must be terminals).
 fn confirm(path: &std::path::Path, yes: bool, json: bool) -> Result<bool> {
-    use std::io::{IsTerminal, Write};
+    use std::io::IsTerminal;
     if yes {
         return Ok(true);
     }
@@ -222,17 +222,11 @@ fn confirm(path: &std::path::Path, yes: bool, json: bool) -> Result<bool> {
         )
         .context(CodedError::new(ExitCode::Usage)));
     }
-    {
-        let mut stderr = std::io::stderr().lock();
-        write!(
-            stderr,
-            "Add `{}` at the top of `{}`? [y/N] ",
-            config::INCLUDE_LINE,
-            path.display()
-        )
-        .context("writing to stderr")?;
-        stderr.flush().context("writing to stderr")?;
-    }
+    crate::output::prompt(format_args!(
+        "Add `{}` at the top of `{}`? [y/N] ",
+        config::INCLUDE_LINE,
+        path.display()
+    ))?;
     crate::commands::confirm::read_yes(
         std::io::stdin().lock(),
         crate::commands::confirm::ANSWER_LIMIT,

@@ -9,6 +9,11 @@
 //! platforms the user commands are the whole CLI and `wssp host` refuses
 //! (`commands::host`).
 
+// Everything printed goes through `output` (terminal-safe text, raw byte
+// streams); `output::tests::direct_std_streams_are_only_the_audited_ones`
+// covers direct writers to the standard streams.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 pub mod api;
 pub mod auth;
 pub mod cli;

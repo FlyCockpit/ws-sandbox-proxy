@@ -5,7 +5,7 @@
 //! a non-terminal stdin/stderr refuses with exit 2 before anything is sent. `wssp logout`
 //! keeps its own wording under the same rule (`user_logout.rs`).
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, IsTerminal};
 
 use anyhow::{Context, Result};
 
@@ -47,10 +47,7 @@ impl Pending {
         if !self.ask {
             return Ok(());
         }
-        let mut stderr = std::io::stderr().lock();
-        write!(stderr, "{prompt} [y/N] ")?;
-        stderr.flush()?;
-        drop(stderr);
+        crate::output::prompt(format_args!("{prompt} [y/N] "))?;
         if read_yes(std::io::stdin().lock(), ANSWER_LIMIT)? {
             Ok(())
         } else {

@@ -155,12 +155,7 @@ pub fn run(args: &Args) -> Result<()> {
             if args.json {
                 return output::json(&ports);
             }
-            output::line(format!(
-                "declared ports: {} (revision {}, {})",
-                join_ports(ports.get("ports")),
-                ports.get("revision").unwrap_or(&Value::Null),
-                str_field(&ports, "state")
-            ))
+            output::line(declared_ports_line(&ports))
         }
         PortsCommand::Close(args) => {
             let client = client(args.json)?;
@@ -191,16 +186,8 @@ pub fn run(args: &Args) -> Result<()> {
             if args.json {
                 return output::json(&link);
             }
-            output::line(output::remote_message(str_field(&link, "url")))?;
-            output::diagnostic(format!(
-                "wssp: {} link, expires {}; treat it as a secret",
-                if link.get("singleUse").and_then(Value::as_bool) == Some(false) {
-                    "multi-use"
-                } else {
-                    "single-use"
-                },
-                str_field(&link, "expiresAt")
-            ))
+            output::line(output::remote_text(str_field(&link, "url")))?;
+            output::diagnostic(link_notice(&link))
         }
     }
 }
@@ -210,7 +197,7 @@ fn join_ports(ports: Option<&Value>) -> String {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .map(Value::to_string)
+        .map(|port| output::remote_text(&port.to_string()))
         .collect();
     if ports.is_empty() {
         "none".to_owned()
@@ -223,10 +210,40 @@ fn print_tunnel(tunnel: &Value, json: bool) -> Result<()> {
     if json {
         return output::json(tunnel);
     }
-    output::line(format!("state: {}", str_field(tunnel, "state")))?;
-    output::line(format!("ports: {}", join_ports(tunnel.get("ports"))))?;
+    for line in tunnel_lines(tunnel) {
+        output::line(line)?;
+    }
+    Ok(())
+}
+
+fn declared_ports_line(ports: &Value) -> String {
+    format!(
+        "declared ports: {} (revision {}, {})",
+        join_ports(ports.get("ports")),
+        output::remote_text(&ports.get("revision").unwrap_or(&Value::Null).to_string()),
+        output::remote_text(str_field(ports, "state"))
+    )
+}
+
+fn link_notice(link: &Value) -> String {
+    format!(
+        "wssp: {} link, expires {}; treat it as a secret",
+        if link.get("singleUse").and_then(Value::as_bool) == Some(false) {
+            "multi-use"
+        } else {
+            "single-use"
+        },
+        output::remote_text(str_field(link, "expiresAt"))
+    )
+}
+
+fn tunnel_lines(tunnel: &Value) -> Vec<String> {
+    let mut lines = vec![
+        format!("state: {}", output::remote_text(str_field(tunnel, "state"))),
+        format!("ports: {}", join_ports(tunnel.get("ports"))),
+    ];
     if let Some(error) = tunnel.get("lastError").and_then(Value::as_str) {
-        output::line(format!("last error: {error}"))?;
+        lines.push(format!("last error: {}", output::remote_text(error)));
     }
     for url in tunnel
         .get("urls")
@@ -234,11 +251,40 @@ fn print_tunnel(tunnel: &Value, json: bool) -> Result<()> {
         .into_iter()
         .flatten()
     {
-        output::line(format!(
+        lines.push(format!(
             "{} {}",
-            url.get("port").unwrap_or(&Value::Null),
-            output::remote_message(str_field(url, "url"))
-        ))?;
+            output::remote_text(&url.get("port").unwrap_or(&Value::Null).to_string()),
+            output::remote_text(str_field(url, "url"))
+        ));
     }
-    Ok(())
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_tunnel_fields_are_one_line() {
+        let hostile = "value\u{202e}\x1b\n\tforged";
+        let tunnel = serde_json::json!({
+            "state":hostile,"lastError":hostile,"ports":[hostile],
+            "urls":[{"port":hostile,"url":hostile}],
+            "revision":hostile,"expiresAt":hostile
+        });
+        for line in tunnel_lines(&tunnel)
+            .into_iter()
+            .chain([declared_ports_line(&tunnel), link_notice(&tunnel)])
+        {
+            let line = crate::output::one_line(&line);
+            assert!(
+                !line.trim_end().chars().any(output::is_terminal_unsafe),
+                "{line:?}"
+            );
+            assert!(line.contains("\\u202e"));
+        }
+        assert_eq!(tunnel["state"], hostile);
+        assert_eq!(join_ports(Some(&serde_json::json!([80, 443]))), "80, 443");
+        assert_eq!(tunnel_lines(&Value::Null), ["state: -", "ports: none"]);
+    }
 }

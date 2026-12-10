@@ -759,7 +759,7 @@ fn run_exec(client: &Client, id: &str, args: &ExecArgs) -> Result<()> {
                 state: &receipt.state,
             })
         } else {
-            output::line(&receipt.operation_id)
+            output::line(output::remote_text(&receipt.operation_id))
         }
         .map_err(super::output_closed);
     }
@@ -781,14 +781,14 @@ fn run_exec(client: &Client, id: &str, args: &ExecArgs) -> Result<()> {
     let Some(exit_code) = end.exit_code else {
         anyhow::bail!(
             "command `{}` ended ({}) without an exit code",
-            receipt.operation_id,
-            end.state
+            output::remote_text(&receipt.operation_id),
+            output::remote_text(&end.state)
         );
     };
     let Ok(exit_code) = u8::try_from(exit_code) else {
         anyhow::bail!(
             "command `{}` reported exit code {exit_code}, outside 0–255",
-            receipt.operation_id
+            output::remote_text(&receipt.operation_id)
         );
     };
     let truncated = end.truncated || collected.truncated();
@@ -862,18 +862,19 @@ pub fn logs(args: &LogsArgs) -> Result<()> {
             "wssp: the output was truncated: the server keeps the first 256 KiB and the last 768 KiB",
         )?;
     }
+    output::diagnostic(logs_status_line(&end))
+}
+
+fn logs_status_line(end: &FollowEnd) -> String {
+    let state = output::remote_text(&end.state);
     if end.complete {
-        output::diagnostic(format!(
-            "wssp: {} exit code {}",
-            end.state,
+        format!(
+            "wssp: {state} exit code {}",
             end.exit_code
                 .map_or_else(|| "none".to_owned(), |c| c.to_string())
-        ))
+        )
     } else {
-        output::diagnostic(format!(
-            "wssp: the command is still {}; `--follow` keeps reading",
-            end.state
-        ))
+        format!("wssp: the command is still {state}; `--follow` keeps reading")
     }
 }
 
@@ -901,29 +902,73 @@ pub fn ps(args: &PsArgs) -> Result<()> {
         ))?;
     }
     for item in &items {
-        let pid = item
-            .pointer("/process/pid")
-            .and_then(Value::as_i64)
-            .unwrap_or_default();
-        let mut command = vec![output::remote_message(str_field(item, "cmd"))];
-        if let Some(args) = item.get("args").and_then(Value::as_array) {
-            command.extend(
-                args.iter()
-                    .filter_map(Value::as_str)
-                    .map(output::remote_message),
-            );
-        }
-        output::line(format!(
-            "{:<8} {:<26} {:<25} {}",
-            pid,
-            output::remote_message(str_field(item, "operationId")),
-            str_field(item, "startedAt"),
-            command.join(" ")
-        ))?;
+        output::line(process_line(item))?;
     }
     let mut command = format!("wssp sandbox ps {}", super::shell_quote(&args.id));
     if let Some(limit) = args.limit {
         command.push_str(&format!(" --limit {limit}"));
     }
     super::print_next_cursor(&result, &command)
+}
+
+fn process_line(item: &Value) -> String {
+    let pid = item
+        .pointer("/process/pid")
+        .and_then(Value::as_i64)
+        .unwrap_or_default();
+    let mut command = vec![output::remote_text(str_field(item, "cmd"))];
+    if let Some(args) = item.get("args").and_then(Value::as_array) {
+        command.extend(
+            args.iter()
+                .filter_map(Value::as_str)
+                .map(output::remote_text),
+        );
+    }
+    format!(
+        "{:<8} {:<26} {:<25} {}",
+        pid,
+        output::remote_text(str_field(item, "operationId")),
+        output::remote_text(str_field(item, "startedAt")),
+        command.join(" ")
+    )
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+
+    #[test]
+    fn process_and_status_fields_are_one_line() {
+        let hostile = "value\u{202e}\x1b\n\tforged";
+        let item = serde_json::json!({"operationId":hostile,"startedAt":hostile,"cmd":hostile,"args":[hostile]});
+        for complete in [false, true] {
+            let end = FollowEnd {
+                state: hostile.into(),
+                exit_code: None,
+                truncated: false,
+                complete,
+            };
+            for text in [process_line(&item), logs_status_line(&end)] {
+                let text = crate::output::one_line(&text);
+                assert!(
+                    !text.trim_end().chars().any(output::is_terminal_unsafe),
+                    "{text:?}"
+                );
+                assert!(text.contains("\\u202e"));
+            }
+            assert_eq!(end.state, hostile);
+        }
+        let end = FollowEnd {
+            state: "SUCCEEDED".into(),
+            exit_code: Some(0),
+            truncated: false,
+            complete: true,
+        };
+        assert_eq!(logs_status_line(&end), "wssp: SUCCEEDED exit code 0");
+        assert!(
+            !process_line(&Value::Null)
+                .chars()
+                .any(output::is_terminal_unsafe)
+        );
+    }
 }

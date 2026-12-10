@@ -415,6 +415,29 @@ struct Exchanged {
     expires_in_days: Option<u32>,
 }
 
+impl Exchanged {
+    // Login fields are persisted data; Granted::lines owns human escaping.
+    fn into_login(self, origin: String, ca_file: Option<PathBuf>) -> UserLogin {
+        UserLogin {
+            origin,
+            key_id: self.key_id,
+            name: crate::output::remote_text(&self.name),
+            secret: self.secret,
+            scopes: self.scopes,
+            pool_mode: self.pool_mode,
+            pool_ids: self.pool_ids,
+            credential_mode: self.credential_mode,
+            credential_ids: self.credential_ids,
+            own_sandboxes_only: self.own_sandboxes_only,
+            expires_at: self.expires_at,
+            max_live_sandboxes: self.max_live_sandboxes,
+            user_email: crate::output::remote_text(&self.email),
+            created_at: crate::user_state::utc_now_iso(),
+            ca_file,
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Started<'a> {
@@ -539,15 +562,33 @@ impl<'a> Granted<'a> {
         pool_slugs: Option<&[String]>,
         credential_names: Option<&[String]>,
     ) -> Result<()> {
-        output::line(format!("server: {}", self.server))?;
-        output::line(format!("user: {}", self.user_email))?;
-        output::line(format!("login: {} ({})", self.name, self.key_id))?;
-        output::line(format!("access: {}", self.access))?;
-        output::line(format!("template authoring: {}", self.templates))?;
-        output::line(format!(
-            "template archive, retire and delete: {}",
-            self.templates_retire
-        ))?;
+        for line in self.lines(pool_slugs, credential_names) {
+            output::line(line)?;
+        }
+        Ok(())
+    }
+
+    // Saved/JSON fields stay raw; human fields must be escaped at this boundary.
+    fn lines(
+        &self,
+        pool_slugs: Option<&[String]>,
+        credential_names: Option<&[String]>,
+    ) -> Vec<String> {
+        let mut lines = vec![
+            format!("server: {}", output::remote_text(self.server)),
+            format!("user: {}", output::remote_text(self.user_email)),
+            format!(
+                "login: {} ({})",
+                output::remote_text(self.name),
+                output::remote_text(self.key_id)
+            ),
+            format!("access: {}", self.access),
+            format!("template authoring: {}", self.templates),
+            format!(
+                "template archive, retire and delete: {}",
+                self.templates_retire
+            ),
+        ];
         let cred_use = CredentialUseSummary::of(
             self.scopes,
             Some("allOwned"),
@@ -555,26 +596,30 @@ impl<'a> Granted<'a> {
             self.credential_ids,
             credential_names,
         );
-        output::line(format!(
+        lines.push(format!(
             "credentials: {}",
             format_credential_permissions(&self.credentials, cred_use.as_ref())
-        ))?;
+        ));
         let pools = pools_line(self.pool_mode, self.pool_ids, pool_slugs);
-        output::line(format!("pools: {pools}"))?;
-        output::line(format!(
+        lines.push(format!("pools: {pools}"));
+        lines.push(format!(
             "sandboxes: {}",
             if self.own_sandboxes_only {
                 "only those this login creates"
             } else {
                 "all of yours"
             }
-        ))?;
-        output::line(format!(
+        ));
+        lines.push(format!(
             "live sandbox limit: {}",
             self.max_live_sandboxes
                 .map_or_else(|| "none".to_owned(), |n| n.to_string())
-        ))?;
-        output::line(format!("expires: {}", self.expires_at.unwrap_or("never")))
+        ));
+        lines.push(format!(
+            "expires: {}",
+            output::remote_text(self.expires_at.unwrap_or("never"))
+        ));
+        lines
     }
 }
 
@@ -626,7 +671,7 @@ pub fn format_credential_permissions(
                 Some(CredentialUseSummary::Selected(items)) => {
                     let list = items
                         .iter()
-                        .map(|item| output::remote_message(item))
+                        .map(|item| output::remote_text(item))
                         .collect::<Vec<_>>()
                         .join(", ");
                     format!("use ({list})")
@@ -680,10 +725,14 @@ fn pools_line(pool_mode: &str, pool_ids: &[String], pool_slugs: Option<&[String]
     match pool_slugs {
         Some(slugs) => slugs
             .iter()
-            .map(|slug| output::remote_message(slug))
+            .map(|slug| output::remote_text(slug))
             .collect::<Vec<_>>()
             .join(", "),
-        None => pool_ids.join(", "),
+        None => pool_ids
+            .iter()
+            .map(|id| output::remote_text(id))
+            .collect::<Vec<_>>()
+            .join(", "),
     }
 }
 
@@ -792,8 +841,14 @@ pub fn run(args: &Args, role: HostRole) -> Result<()> {
         })?;
     } else {
         output::line(format!("requesting: {}", args.description()))?;
-        output::line(format!("user code: {}", started.user_code))?;
-        output::line(format!("open this URL in a signed-in browser: {approval}"))?;
+        output::line(format!(
+            "user code: {}",
+            output::remote_text(&started.user_code)
+        ))?;
+        output::line(format!(
+            "open this URL in a signed-in browser: {}",
+            output::remote_text(&approval)
+        ))?;
         output::diagnostic(
             "approve only if you started this login yourself; waiting for approval…",
         )?;
@@ -815,23 +870,7 @@ pub fn run(args: &Args, role: HostRole) -> Result<()> {
         .context("the server returned a credential that is not a `wssp_sdk_` key")?;
     let key_id = exchanged.key_id.clone();
     let expires_in_days = exchanged.expires_in_days;
-    let login = UserLogin {
-        origin: origin.clone(),
-        key_id: exchanged.key_id,
-        name: crate::output::remote_message(&exchanged.name),
-        secret: exchanged.secret,
-        scopes: exchanged.scopes,
-        pool_mode: exchanged.pool_mode,
-        pool_ids: exchanged.pool_ids,
-        credential_mode: exchanged.credential_mode,
-        credential_ids: exchanged.credential_ids,
-        own_sandboxes_only: exchanged.own_sandboxes_only,
-        expires_at: exchanged.expires_at,
-        max_live_sandboxes: exchanged.max_live_sandboxes,
-        user_email: crate::output::remote_message(&exchanged.email),
-        created_at: crate::user_state::utc_now_iso(),
-        ca_file: saved_ca_file,
-    };
+    let login = exchanged.into_login(origin.clone(), saved_ca_file);
     let saved = (|| -> Result<()> {
         anyhow::ensure!(
             !login.key_id.is_empty(),
@@ -846,7 +885,8 @@ pub fn run(args: &Args, role: HostRole) -> Result<()> {
     if let Some(previous) = previous.filter(|p| p.key_id != login.key_id) {
         late.push(format!(
             "replaced the previous login `{}` ({}); it stays valid until it expires or you revoke it under Settings → wssp CLI",
-            previous.name, previous.key_id
+            output::remote_text(&previous.name),
+            output::remote_text(&previous.key_id)
         ));
     }
     if crate::user_state::env_credential_present() {
@@ -1072,7 +1112,7 @@ fn revoke_unsaved(
     let label = if key_id.is_empty() {
         "the new key".to_owned()
     } else {
-        format!("the new key `{}`", output::remote_message(key_id))
+        format!("the new key `{}`", output::remote_text(key_id))
     };
     match revoked {
         Ok(_) => error.context(format!(
@@ -1098,6 +1138,60 @@ mod tests {
 
     fn args(values: &[&str]) -> Args {
         TestCli::try_parse_from(values).unwrap().args
+    }
+
+    #[test]
+    fn saved_login_data_keeps_zwnj_and_all_human_fields_are_one_line() {
+        let hostile = "value\u{200c}\u{202e}\x1b\n\tforged";
+        let exchanged = Exchanged {
+            key_id: hostile.into(),
+            name: hostile.into(),
+            email: hostile.into(),
+            secret: String::new(),
+            scopes: vec!["credentials:use".into()],
+            pool_mode: "selected".into(),
+            pool_ids: vec![hostile.into()],
+            credential_mode: Some("selected".into()),
+            credential_ids: vec![hostile.into()],
+            own_sandboxes_only: false,
+            expires_at: Some(hostile.into()),
+            max_live_sandboxes: None,
+            expires_in_days: None,
+        };
+        let login = exchanged.into_login(hostile.into(), None);
+        // The same serialization as login.json, without changing a real user store.
+        let saved: UserLogin =
+            serde_json::from_slice(&serde_json::to_vec(&login).unwrap()).unwrap();
+        assert_eq!(saved.name, hostile);
+        assert_eq!(saved.user_email, hostile);
+        let granted = Granted::of(&saved);
+        assert_eq!(serde_json::to_value(&granted).unwrap()["name"], hostile);
+        for slugs in [None, Some(saved.pool_ids.as_slice())] {
+            // As the one-line writer prints them.
+            let lines: Vec<String> = granted
+                .lines(slugs, Some(&saved.credential_ids))
+                .iter()
+                .map(|line| crate::output::one_line(line))
+                .collect();
+            for line in &lines {
+                assert!(
+                    !line.trim_end().chars().any(output::is_terminal_unsafe),
+                    "{line:?}"
+                );
+            }
+            assert!(
+                lines.iter().any(
+                    |line| line.starts_with("login: ") && line.contains("value\u{200c}\\u202e")
+                )
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.starts_with("user: ") && line.contains("value\u{200c}\\u202e"))
+            );
+        }
+        assert_eq!(pools_line("selected", &[], None), "");
+        assert_eq!(pools_line("all", &[], None), "all usable pools");
     }
 
     #[test]

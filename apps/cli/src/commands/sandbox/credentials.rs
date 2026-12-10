@@ -164,8 +164,8 @@ fn finish_operation(
         } else {
             output::line(format!(
                 "{verb} accepted (operation {}, {})",
-                output::remote_message(&receipt.operation_id),
-                output::remote_message(&receipt.state)
+                output::remote_text(&receipt.operation_id),
+                output::remote_text(&receipt.state)
             ))
         };
     }
@@ -175,7 +175,7 @@ fn finish_operation(
     } else {
         output::line(format!(
             "{verb} succeeded (operation {})",
-            output::remote_message(&receipt.operation_id)
+            output::remote_text(&receipt.operation_id)
         ))
     }
 }

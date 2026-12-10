@@ -46,7 +46,14 @@ pub struct ApiError {
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "`{}`: {}", self.code, self.message)?;
+        // Raw (bounded) data: the JSON `message` keeps it; the one-line
+        // writer escapes it for a person.
+        write!(
+            f,
+            "`{}`: {}",
+            crate::output::remote_text(&self.code),
+            crate::output::remote_text(&self.message)
+        )?;
         if let Some(seconds) = self.retry_after_seconds {
             write!(f, "; server retry delay: {seconds} s")?;
         }
@@ -217,8 +224,8 @@ fn parse_envelope(status: u16, body: &str, retry_after: Option<u64>) -> Option<A
     }
     Some(ApiError {
         status,
-        code: crate::output::remote_message(&code),
-        message: crate::output::remote_message(&message),
+        code: crate::output::remote_text(&code),
+        message: crate::output::remote_text(&message),
         data,
         retry_after_seconds,
     })
@@ -750,14 +757,19 @@ pub struct OperationError {
 
 impl std::fmt::Display for OperationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let operation_id = crate::output::remote_text(&self.operation_id);
         match (&self.error_code, self.outcome.as_str()) {
             (_, "unknown") => write!(
                 f,
-                "operation `{}` has an unknown outcome: the server cannot tell whether it took effect; check the resource before retrying",
-                self.operation_id
+                "operation `{operation_id}` has an unknown outcome: the server cannot tell whether it took effect; check the resource before retrying"
             ),
             (Some(code), outcome) => {
-                write!(f, "operation `{}` {outcome}: `{code}`", self.operation_id)?;
+                let outcome = crate::output::remote_text(outcome);
+                write!(
+                    f,
+                    "operation `{operation_id}` {outcome}: `{}`",
+                    crate::output::remote_text(code)
+                )?;
                 if let Some(reason) = self.reason {
                     write!(f, " (`{reason}`)")?;
                 }
@@ -792,7 +804,11 @@ impl std::fmt::Display for OperationError {
                 }
                 Ok(())
             }
-            (None, outcome) => write!(f, "operation `{}` {outcome}", self.operation_id),
+            (None, outcome) => write!(
+                f,
+                "operation `{operation_id}` {}",
+                crate::output::remote_text(outcome)
+            ),
         }
     }
 }
@@ -973,6 +989,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn error_data_stays_raw_and_all_display_fields_are_one_line() {
+        let hostile = "value\u{202e}\x1b\nforged";
+        let body = serde_json::json!({"error": {"code": hostile, "message": hostile}});
+        let api = parse_error(400, &body.to_string(), None);
+        assert_eq!(api.code, hostile);
+        assert_eq!(api.message, hostile);
+        let operation = OperationError {
+            operation_id: hostile.into(),
+            outcome: hostile.into(),
+            state: hostile.into(),
+            error_code: Some(hostile.into()),
+            reason: None,
+            readiness_reason: None,
+            readiness_check: None,
+            guest_tooling_hint: false,
+        };
+        assert_eq!(operation.code(), hostile);
+        // Display is raw data (the JSON `message`); the one-line writer
+        // makes it one escaped line.
+        for text in [api.to_string(), operation.to_string()] {
+            assert!(text.contains(hostile));
+            let line = crate::output::one_line(&text);
+            assert_eq!(line.matches('\n').count(), 1, "{line:?}");
+            assert!(
+                !line
+                    .trim_end()
+                    .chars()
+                    .any(crate::output::is_terminal_unsafe)
+            );
+            assert!(line.contains("\\u202e"));
+            assert!(line.contains("\\u001b"));
+            assert!(line.contains("\\u000a"));
+        }
+        for (error_code, outcome) in [(None, hostile), (Some(hostile.into()), "unknown")] {
+            let error = OperationError {
+                error_code,
+                outcome: outcome.into(),
+                ..operation.clone()
+            };
+            let line = crate::output::one_line(&error.to_string());
+            assert!(
+                !line
+                    .trim_end()
+                    .chars()
+                    .any(crate::output::is_terminal_unsafe)
+            );
+            assert!(line.contains("\\u202e"));
+        }
+        let data = serde_json::json!({"code": api.code, "message": api.message});
+        let decoded: Value =
+            serde_json::from_str(&crate::output::json_line(&data).unwrap()).unwrap();
+        assert_eq!(decoded["code"], hostile);
+        assert_eq!(decoded["message"], hostile);
+        let long = format!("{}tail", "x".repeat(512));
+        let body = serde_json::json!({"error": {"code": long, "message": long}});
+        let api = parse_error(400, &body.to_string(), None);
+        assert_eq!(api.message, "x".repeat(512));
+        assert_eq!(api.code, "x".repeat(512));
+    }
+
+    #[test]
     fn a_host_capability_failure_names_the_update() {
         let error = OperationError {
             operation_id: "op-1".into(),
@@ -987,6 +1064,62 @@ mod tests {
         let text = error.to_string();
         assert!(text.starts_with("operation `op-1` failed: `host_capability_missing`"));
         assert!(text.contains("wssp host update"));
+    }
+
+    /// A hostile server message or operation outcome reaches the `error:`
+    /// line escaped and on one line, and the `--json` error line stays valid
+    /// JSON whose `data` keeps the server's raw values.
+    #[test]
+    fn hostile_server_text_in_a_failure_line_is_escaped_and_json_stays_data() {
+        let body = serde_json::json!({"error": {
+            "code": "sandbox.not_found",
+            "message": "sandbox \u{202E}exe.sh\u{202C} gone\x1b]0;pwned\x07\nerror: forged",
+            "data": {"name": "\u{2066}prod\u{2069}\x1b[2J"}
+        }})
+        .to_string();
+        let api = parse_error(404, &body, None);
+        let operation = OperationError {
+            operation_id: "op-1".into(),
+            outcome: "failed\u{202E}\nerror: forged".into(),
+            state: "FAILED\x1b[31m".into(),
+            error_code: None,
+            reason: None,
+            readiness_reason: None,
+            readiness_check: None,
+            guest_tooling_hint: false,
+        };
+        let api_data = api.data.clone();
+        let operation_data = serde_json::json!({ "state": operation.state.clone() });
+        for (error, code, data) in [
+            (anyhow::Error::new(api), "sandbox.not_found", api_data),
+            (
+                anyhow::Error::new(operation),
+                "operation.failed",
+                Some(operation_data),
+            ),
+        ] {
+            // `failure_lines`' two shapes (built here directly: its switch
+            // is process-global and other tests flip it).
+            let message = crate::exit::message_for(&error);
+            let human = crate::output::one_line(&format!("error: {message}"));
+            assert_eq!(human.matches('\n').count(), 1, "{human:?}");
+            assert!(
+                human
+                    .chars()
+                    .all(|c| c == '\n' || !crate::output::is_terminal_unsafe(c)),
+                "{human:?}"
+            );
+            assert!(human.contains("\\u202e"), "{human:?}");
+            let json = crate::output::json_error_line(code, None, &message, data.as_ref()).unwrap();
+            // As `diagnostic` prints it: unchanged (the encoder escaped it).
+            let printed = crate::output::one_line(&json);
+            assert_eq!(printed, format!("{json}\n"));
+            let decoded: serde_json::Value = serde_json::from_str(&printed).unwrap();
+            assert_eq!(decoded["error"]["data"], data.unwrap(), "{printed}");
+            // The message is the raw text, not escape text.
+            assert_eq!(decoded["error"]["message"], message.as_str());
+            assert!(message.contains('\u{202E}'), "{message:?}");
+        }
     }
 
     #[test]
@@ -1092,7 +1225,7 @@ mod tests {
         let error = parse_error(400, &body, None);
         assert_eq!(
             error.to_string(),
-            "`BAD_REQUEST`: the server answered HTTP 400 `envs[1].name`: invalid name; choose exactly one target"
+            "`BAD_REQUEST`: the server answered HTTP 400 `envs[1].name`: invalid\u{1b} name; choose exactly one target"
         );
         assert_eq!(error.exit_code(), ExitCode::Usage);
     }

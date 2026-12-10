@@ -383,6 +383,16 @@ fn configure_firewall(args: &InstallArgs, steps: &mut Steps) -> Result<()> {
     Ok(())
 }
 
+/// The host-firewall fix, one warning line per line of it (one-line
+/// writers keep nothing on a second line).
+fn warn_host_firewall() -> Result<()> {
+    let mut lines = sandbox_runtime::guard::path::HOST_FIREWALL_FIX.lines();
+    if let Some(first) = lines.next() {
+        output::warning(first)?;
+    }
+    lines.try_for_each(|line| output::diagnostic(format!("  {}", line.trim_start())))
+}
+
 fn has_host_firewall_reason(status: &GuardStatus) -> bool {
     status.reasons.iter().any(|reason| {
         reason.split(':').next() == Some(sandbox_runtime::guard::path::HOST_FIREWALL_REASON)
@@ -607,7 +617,7 @@ fn install_live(args: &InstallArgs, source_binary: PathBuf) -> Result<()> {
             Some(pushed) => pushed,
             None => {
                 if has_host_firewall_reason(&status) {
-                    output::warning(sandbox_runtime::guard::path::HOST_FIREWALL_FIX)?;
+                    warn_host_firewall()?;
                 }
                 return output::line(PUSH_TIMEOUT_HINT);
             }
@@ -617,7 +627,7 @@ fn install_live(args: &InstallArgs, source_binary: PathBuf) -> Result<()> {
     };
     super::status::print_text(&status, "socket")?;
     if has_host_firewall_reason(&status) {
-        output::warning(sandbox_runtime::guard::path::HOST_FIREWALL_FIX)?;
+        warn_host_firewall()?;
         return Ok(());
     }
     if status.quarantined.is_some() {

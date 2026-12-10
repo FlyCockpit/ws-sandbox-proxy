@@ -65,7 +65,9 @@ pub const EXIT_EXEC: i32 = 127;
 pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
     let mut args = args.into_iter();
     let (Some(parent), Some(client)) = (args.next(), args.next()) else {
-        eprintln!("wssp: {ENTRY} needs the daemon pid and the client path");
+        fail(format!(
+            "wssp: {ENTRY} needs the daemon pid and the client path"
+        ));
         return EXIT_SETUP;
     };
     let Some(parent) = parent
@@ -74,14 +76,16 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
         .filter(|pid| *pid > 0)
         .and_then(rustix::process::Pid::from_raw)
     else {
-        eprintln!("wssp: {ENTRY}: the daemon pid is not a process id");
+        fail(format!("wssp: {ENTRY}: the daemon pid is not a process id"));
         return EXIT_SETUP;
     };
     let client = PathBuf::from(client);
     if let Err(error) =
         rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))
     {
-        eprintln!("wssp: cannot tie the tunnel client to the daemon: {error}");
+        fail(format!(
+            "wssp: cannot tie the tunnel client to the daemon: {error}"
+        ));
         return EXIT_SETUP;
     }
     // Checked after the death signal is set: from here on the daemon's exit
@@ -89,29 +93,38 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
     // reparented process's parent is an older process, never the daemon's
     // number).
     if rustix::process::getppid() != Some(parent) {
-        eprintln!("wssp: the daemon that started this tunnel client is gone");
+        fail("wssp: the daemon that started this tunnel client is gone");
         return EXIT_SETUP;
     }
     if let Err(error) = nix::sys::prctl::set_no_new_privs() {
-        eprintln!("wssp: cannot keep the tunnel client from gaining privileges: {error}");
+        fail(format!(
+            "wssp: cannot keep the tunnel client from gaining privileges: {error}"
+        ));
         return EXIT_SETUP;
     }
     let plan = match ExecPlan::open(&client, &has_file_capabilities) {
         Ok(plan) => plan,
         Err(reason) => {
-            eprintln!(
+            fail(format!(
                 "wssp: refusing the tunnel client `{}`: {reason}",
                 client.display()
-            );
+            ));
             return EXIT_REFUSED;
         }
     };
     let error = plan.exec(args);
-    eprintln!(
+    fail(format!(
         "wssp: cannot run the tunnel client `{}`: {error}",
         client.display()
-    );
+    ));
     EXIT_EXEC
+}
+
+/// A setup failure on stderr (before the client runs; the daemon logs it).
+/// Through [`crate::output::diagnostic`]: the client path and its `#!`
+/// interpreter are printed terminal-safe.
+fn fail(message: impl std::fmt::Display) {
+    let _ = crate::output::diagnostic(message);
 }
 
 /// The one native ELF the kernel will execute for a client and the

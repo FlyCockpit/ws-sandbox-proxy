@@ -65,9 +65,9 @@ fn describe(login: &UserLogin, local: bool, dir: &Path) -> String {
     format!(
         "{} login `{}` (key `{}`) on {} (saved in `{}`)",
         if local { "remove the saved" } else { "revoke" },
-        output::remote_message(&login.name),
-        output::remote_message(&login.key_id),
-        output::remote_message(&login.origin),
+        output::remote_text(&login.name),
+        output::remote_text(&login.key_id),
+        output::remote_text(&login.origin),
         dir.display()
     )
 }
@@ -93,11 +93,7 @@ fn confirm(args: &Args, what: &str) -> Result<()> {
         ))
         .context(CodedError::new(ExitCode::Usage)),
         Confirmation::Ask => {
-            use std::io::Write;
-            let mut stderr = std::io::stderr().lock();
-            write!(stderr, "{what}? [y/N] ").context("writing to stderr")?;
-            stderr.flush().context("flushing stderr")?;
-            drop(stderr);
+            output::prompt(format_args!("{what}? [y/N] "))?;
             let mut answer = String::new();
             std::io::stdin()
                 .read_line(&mut answer)
@@ -196,12 +192,13 @@ pub fn run(args: &Args) -> Result<()> {
         match revocation {
             "revoked" => output::line(format!(
                 "revoked login `{}` on {}",
-                login.name, login.origin
+                output::remote_text(&login.name),
+                output::remote_text(&login.origin)
             ))?,
             "already_invalid" => output::line("the server no longer accepted this login")?,
             _ => output::warning(format!(
                 "the key `{}` stays valid on the server until it expires or you revoke it on the dashboard",
-                login.key_id
+                output::remote_text(&login.key_id)
             ))?,
         }
         output::line("logged out")
@@ -211,6 +208,43 @@ pub fn run(args: &Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{Confirmation, confirmation};
+
+    #[test]
+    fn logout_description_escapes_saved_remote_fields() {
+        let hostile = "name\u{200c}\x1b\n\tforged";
+        let login = crate::user_state::UserLogin {
+            origin: hostile.into(),
+            key_id: hostile.into(),
+            name: hostile.into(),
+            secret: String::new(),
+            scopes: vec![],
+            pool_mode: String::new(),
+            pool_ids: vec![],
+            credential_mode: None,
+            credential_ids: vec![],
+            own_sandboxes_only: false,
+            expires_at: None,
+            max_live_sandboxes: None,
+            user_email: String::new(),
+            created_at: String::new(),
+            ca_file: None,
+        };
+        for local in [false, true] {
+            // Raw in the description (data for the `--json` refusal); escaped
+            // by the writer that prints it.
+            let text = super::describe(&login, local, std::path::Path::new("/local"));
+            assert!(text.contains(hostile));
+            let text = crate::output::one_line(&text);
+            assert!(
+                !text
+                    .trim_end()
+                    .chars()
+                    .any(crate::output::is_terminal_unsafe)
+            );
+            assert!(text.contains("name\u{200c}\\u001b"), "{text:?}");
+        }
+        assert_eq!(login.name, hostile);
+    }
 
     #[test]
     fn only_a_terminal_may_confirm_without_yes() {

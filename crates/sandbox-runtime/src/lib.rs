@@ -9,8 +9,12 @@
     not(target_os = "linux"),
     allow(dead_code, reason = "helpers of the Linux-only Incus runtime")
 )]
+// Warnings go through `diagnostic::warn` (the binary's log), never print.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 mod before_issue;
+mod diagnostic;
+pub use diagnostic::set_diagnostic_sink;
 mod teardown_hook;
 pub use teardown_hook::{
     NetworkCreatedHook, NetworkRemovedHook, NetworkTeardownHook, TunnelPortsUpdate,

@@ -63,11 +63,14 @@ pub fn resolve_connect(
     if device.origin != origin {
         anyhow::bail!(
             "device credential was issued for `{}`; run `wssp host enroll` again to change servers",
-            device.origin
+            crate::output::remote_text(&device.origin)
         );
     }
     if host_id_override.is_some_and(|id| id != device.host_id) {
-        anyhow::bail!("device credential is bound to host `{}`", device.host_id);
+        anyhow::bail!(
+            "device credential is bound to host `{}`",
+            crate::output::remote_text(&device.host_id)
+        );
     }
     Ok(ResolvedConnect {
         server_url: origin,
@@ -311,9 +314,9 @@ struct DeviceStartRefusal {
 
 impl std::fmt::Display for DeviceStartRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", crate::output::remote_message(&self.code))?;
+        write!(f, "{}", crate::output::remote_text(&self.code))?;
         if let Some(description) = &self.description {
-            write!(f, ": {}", crate::output::remote_message(description))?;
+            write!(f, ": {}", crate::output::remote_text(description))?;
         }
         Ok(())
     }
@@ -688,7 +691,7 @@ fn classify_exchange_error(
     let terminal = |message: &str| {
         ExchangeError::Other(anyhow::anyhow!(
             "device credential exchange failed (HTTP {status}): {}; run `{again}` again",
-            crate::output::remote_message(message)
+            crate::output::remote_text(message)
         ))
     };
     let Ok(RpcResponse { json: error }) = serde_json::from_str::<RpcResponse<RpcErrorBody>>(body)
@@ -780,13 +783,37 @@ pub fn approval_url(started: &DeviceCodeStartResponse) -> Result<String> {
         .verification_uri_complete
         .as_ref()
         .unwrap_or(&started.verification_uri);
-    verification_url(value)?;
-    Ok(value.clone())
+    // Return the URL we validated: parsing removes raw tabs/newlines and normalizes it.
+    Ok(verification_url(value)?.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_returns_the_validated_normalized_url() {
+        let mut started = DeviceCodeStartResponse {
+            device_code: String::new(),
+            user_code: String::new(),
+            verification_uri: "https://EXAMPLE.com/approve\t\n\r?code=abc".into(),
+            verification_uri_complete: None,
+            expires_in: 60,
+            interval: 5,
+        };
+        assert_eq!(
+            approval_url(&started).unwrap(),
+            "https://example.com/approve?code=abc"
+        );
+        assert!(started.verification_uri.contains('\n'));
+        started.verification_uri_complete = Some("https://example.com/complete?code=abc".into());
+        assert_eq!(
+            approval_url(&started).unwrap(),
+            "https://example.com/complete?code=abc"
+        );
+        started.verification_uri_complete = Some("http://example.com/approve".into());
+        assert!(approval_url(&started).is_err());
+    }
 
     #[test]
     fn exact_contract_cross_product() {

@@ -150,7 +150,7 @@ fn list(args: &BuildListArgs) -> Result<()> {
     if let Some(template) = &args.template {
         command.push_str(&format!(
             " --template {}",
-            shell_quote(&output::remote_message(template))
+            shell_quote(&output::remote_text(template))
         ));
     }
     if let Some(state) = &args.state {
@@ -498,7 +498,7 @@ fn start(args: &StartArgs) -> Result<()> {
             cancel_build(&client, id).with_context(|| {
                 format!(
                     "{COPY_HINT}; cancelling accepted build `{}`",
-                    output::remote_message(id)
+                    output::remote_text(id)
                 )
             })?;
         }

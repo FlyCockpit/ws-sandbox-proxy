@@ -741,7 +741,7 @@ fn install_interrupt_flag() -> Arc<AtomicBool> {
 
 pub fn remote_push_error(outcome: Outcome, stderr: &[u8]) -> anyhow::Error {
     if outcome == Outcome::Code(9) {
-        let detail = crate::output::remote_message(String::from_utf8_lossy(stderr).trim());
+        let detail = crate::output::remote_text(String::from_utf8_lossy(stderr).trim());
         let msg = if detail.is_empty() {
             "pushed archive exceeded guest size or entry limit".to_owned()
         } else {
@@ -753,7 +753,7 @@ pub fn remote_push_error(outcome: Outcome, stderr: &[u8]) -> anyhow::Error {
 }
 
 pub fn remote_channel_error(verb: &str, outcome: Outcome, stderr: &[u8]) -> anyhow::Error {
-    let detail = crate::output::remote_message(String::from_utf8_lossy(stderr).trim());
+    let detail = crate::output::remote_text(String::from_utf8_lossy(stderr).trim());
     match outcome {
         Outcome::Code(code) => {
             if detail.is_empty() {
@@ -780,8 +780,8 @@ pub fn remote_channel_error(verb: &str, outcome: Outcome, stderr: &[u8]) -> anyh
             };
             anyhow::anyhow!(
                 "sandbox refused {verb} channel (`{}`: {})",
-                crate::output::remote_message(&error.code),
-                crate::output::remote_message(&error.message)
+                crate::output::remote_text(&error.code),
+                crate::output::remote_text(&error.message)
             )
             .context(CodedError::new(code))
         }
@@ -791,7 +791,7 @@ pub fn remote_channel_error(verb: &str, outcome: Outcome, stderr: &[u8]) -> anyh
 }
 
 fn remote_pull_error(outcome: Outcome, stderr: &str) -> anyhow::Error {
-    let detail = crate::output::remote_message(stderr.trim());
+    let detail = crate::output::remote_text(stderr.trim());
     if outcome == Outcome::Code(3) {
         let msg = if detail.is_empty() {
             "guest path not found".to_owned()

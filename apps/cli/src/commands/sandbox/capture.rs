@@ -97,9 +97,9 @@ pub(super) fn run(args: &Args) -> Result<()> {
         } else {
             output::line(format!(
                 "capture accepted (operation {}, {}); follow: GET /v1/operations/{} (or use --wait on submission)",
-                output::remote_message(&receipt.operation_id),
-                output::remote_message(&receipt.state),
-                output::remote_message(&receipt.operation_id)
+                output::remote_text(&receipt.operation_id),
+                output::remote_text(&receipt.state),
+                output::remote_text(&receipt.operation_id)
             ))
         };
     }
@@ -124,12 +124,12 @@ pub(super) fn run(args: &Args) -> Result<()> {
     {
         output::diagnostic(format!(
             "scrub removed symlink `{}`",
-            output::remote_message(path)
+            output::remote_text(path)
         ))?;
     }
     output::line(format!(
         "template: {}; inspect: wssp template get {}",
-        output::remote_message(&template),
-        shell_quote(&output::remote_message(&template))
+        output::remote_text(&template),
+        shell_quote(&output::remote_text(&template))
     ))
 }

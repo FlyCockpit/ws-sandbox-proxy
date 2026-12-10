@@ -149,19 +149,21 @@ fn entry_line(entry: &Value) -> String {
     };
     let mut line = format!(
         "{kind}{} {:>12} {:<24} {}",
-        str_field(entry, "permissions"),
+        output::remote_text(str_field(entry, "permissions")),
         entry
             .get("size")
             .and_then(Value::as_u64)
             .unwrap_or_default(),
-        entry
-            .get("modifiedTime")
-            .and_then(Value::as_str)
-            .unwrap_or("-"),
-        output::remote_message(str_field(entry, "path"))
+        output::remote_text(
+            entry
+                .get("modifiedTime")
+                .and_then(Value::as_str)
+                .unwrap_or("-")
+        ),
+        output::remote_text(str_field(entry, "path"))
     );
     if let Some(target) = entry.get("symlinkTarget").and_then(Value::as_str) {
-        line.push_str(&format!(" -> {}", output::remote_message(target)));
+        line.push_str(&format!(" -> {}", output::remote_text(target)));
     }
     line
 }
@@ -556,5 +558,40 @@ fn abort(client: &Client, transfer_id: &str) {
             &format!("/v1/transfers/{id}"),
             Some(&json!({})),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_entry_field_is_one_line() {
+        let hostile = "value\u{202e}\x1b\n\tforged";
+        for key in [
+            "permissions",
+            "modifiedTime",
+            "path",
+            "symlinkTarget",
+            "type",
+        ] {
+            let mut entry = serde_json::json!({"type":"file","permissions":"rw","size":12,"modifiedTime":"now","path":"/file"});
+            entry[key] = hostile.into();
+            let text = crate::output::one_line(&entry_line(&entry));
+            assert!(
+                !text.trim_end().chars().any(output::is_terminal_unsafe),
+                "{key}: {text:?}"
+            );
+            assert_eq!(entry[key], hostile);
+        }
+        assert!(
+            !entry_line(&Value::Null)
+                .chars()
+                .any(output::is_terminal_unsafe)
+        );
+        let entry = serde_json::json!({"type":"file","permissions":"rw","path":"/file"});
+        let text = entry_line(&entry);
+        assert!(text.starts_with("-rw "));
+        assert!(text.ends_with(" /file"));
     }
 }

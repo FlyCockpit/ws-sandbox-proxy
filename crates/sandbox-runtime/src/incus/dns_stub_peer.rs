@@ -134,11 +134,11 @@ impl ResolverPeer {
             // Fail closed: answered, never recorded.
             if self.warned_at.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
                 self.warned_at = Some(Instant::now());
-                eprintln!(
+                crate::diagnostic::warn(format_args!(
                     "wssp: blocked-name hints for bridge {} are off: its dnsmasq cannot be \
                      verified from the Incus pid file (queries are still answered)",
                     self.bridge
-                );
+                ));
             }
             return false;
         };
@@ -151,12 +151,12 @@ impl ResolverPeer {
                 Err(DiagError::Unsupported(error)) => {
                     if !self.diag_warned {
                         self.diag_warned = true;
-                        eprintln!(
+                        crate::diagnostic::warn(format_args!(
                             "wssp: the kernel's UDP socket diag is unavailable ({error}); \
                              blocked-name hints for bridge {} read /proc/net/udp, which can \
                              miss a socket on a busy host",
                             self.bridge
-                        );
+                        ));
                     }
                     socket_owners(&self.roots.proc_root, from.port())
                 }
@@ -167,11 +167,11 @@ impl ResolverPeer {
                         .is_none_or(|at| at.elapsed() >= WARN_EVERY)
                     {
                         self.diag_failed_at = Some(Instant::now());
-                        eprintln!(
+                        crate::diagnostic::warn(format_args!(
                             "wssp: a blocked-name hint for bridge {} was dropped: the kernel's \
                              UDP socket lookup failed ({error})",
                             self.bridge
-                        );
+                        ));
                     }
                     Vec::new()
                 }

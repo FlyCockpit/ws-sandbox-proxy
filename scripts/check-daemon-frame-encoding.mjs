@@ -258,7 +258,9 @@ const reviewed = new Map([
   ["apps/cli/src/commands/config.rs|to_string_pretty ( & config )", 1],
   // Read-only TOML inspection comments on stdout, never relay frames.
   ["apps/cli/src/commands/config.rs|to_string_pretty ( & capacity )", 1],
-  ["apps/cli/src/output.rs|to_string ( value )", 1],
+  // The command-output JSON encoder (`output::encode`, terminal-safe string
+  // escaping): stdout documents and stderr error lines, never relay frames.
+  ["apps/cli/src/output.rs|serialize ( & mut serializer )", 1],
   // User commands (`wssp sandbox …`): typed `/v1` HTTP request bodies sent
   // to the control plane with the user login, never a relay frame.
   ["apps/cli/src/api.rs|to_vec ( body )", 1],

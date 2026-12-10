@@ -108,7 +108,8 @@ struct TokenEnrolled<'a> {
 /// The egress guard line every enrollment ends with.
 fn print_guard_hint(guard: &crate::guard_report::GuardReport) -> Result<()> {
     if let Some(hint) = guard.hint() {
-        output::line(hint)
+        // The hint lays out its install command on a line of its own.
+        hint.lines().try_for_each(output::line)
     } else {
         output::line("egress guard: ok")
     }
@@ -155,8 +156,8 @@ fn enroll_device(args: &Args, slug: &str) -> Result<()> {
         })?;
     } else {
         output::line(format!("host slug: {host_slug}"))?;
-        output::line(format!("user code: {}", started.user_code))?;
-        output::line(format!("verification URI: {approval}"))?;
+        output::line(device_code_line(&started.user_code))?;
+        output::line(approval_line(&approval))?;
     }
 
     poll_device_flow(&timing, !args.json, || {
@@ -177,6 +178,14 @@ fn enroll_device(args: &Args, slug: &str) -> Result<()> {
         output::line("device enrollment complete")?;
     }
     node_setup(args, &host_slug)
+}
+
+fn device_code_line(code: &str) -> String {
+    format!("user code: {}", output::remote_text(code))
+}
+
+fn approval_line(approval: &str) -> String {
+    format!("verification URI: {}", output::remote_text(approval))
 }
 
 const OPEN_EGRESS_QUESTION: &str =
@@ -283,6 +292,22 @@ struct LoginStarted<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enrollment_fields_are_one_line() {
+        let hostile = "value\u{202e}\x1b\n\tforged";
+        for text in [device_code_line(hostile), approval_line(hostile)] {
+            // As the one-line writer prints it.
+            let text = crate::output::one_line(&text);
+            assert!(!text.trim_end().chars().any(output::is_terminal_unsafe));
+            assert!(text.contains("\\u202e"));
+        }
+        assert_eq!(device_code_line("ABCD"), "user code: ABCD");
+        assert_eq!(
+            approval_line("https://example.com/"),
+            "verification URI: https://example.com/"
+        );
+    }
 
     #[test]
     fn next_steps_name_the_run_command_for_each_path() {

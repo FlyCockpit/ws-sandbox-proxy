@@ -210,7 +210,7 @@ fn get_definition(args: &DefinitionGetArgs) -> Result<()> {
         Err(_) => resolve_definition_id(&client, &args.id)?.ok_or_else(|| {
             anyhow::anyhow!(
                 "login definition `{}` not found; run 'wssp credentials definitions list' to see your definitions",
-                output::remote_message(&args.id)
+                output::remote_text(&args.id)
             )
             .context(CodedError::new(ExitCode::NotFound))
         })?,
@@ -241,13 +241,13 @@ fn print_definition_detail(detail: &Value, json_mode: bool) -> Result<()> {
     }
     if let Some(warnings) = detail.get("warnings").and_then(Value::as_array) {
         for warning in warnings.iter().filter_map(Value::as_str) {
-            output::line(format!("warning: {}", output::remote_message(warning)))?;
+            output::line(format!("warning: {}", output::remote_text(warning)))?;
         }
     }
     if let Some(document) = detail.get("document") {
         output::line(format!(
             "document: {}",
-            output::remote_message(&format!("{document}"))
+            output::remote_text(&format!("{document}"))
         ))?;
     }
     Ok(())
@@ -325,7 +325,7 @@ fn add_definition(args: &AddDefinitionArgs) -> Result<()> {
     }
     if let Some(warnings) = created.get("warnings").and_then(Value::as_array) {
         for warning in warnings.iter().filter_map(Value::as_str) {
-            output::warning(output::remote_message(warning))?;
+            output::warning(output::remote_text(warning))?;
         }
     }
     Ok(())
@@ -334,7 +334,7 @@ fn add_definition(args: &AddDefinitionArgs) -> Result<()> {
 fn archive_definition(args: &ArchiveDefinitionArgs) -> Result<()> {
     let client = client(args.json)?;
     let id = segment(&args.id)?;
-    let shown = output::remote_message(id);
+    let shown = output::remote_text(id);
     crate::commands::confirm::destructive(
         args.yes,
         args.json,
@@ -498,23 +498,26 @@ fn resolve_definition_id(client: &Client, selector: &str) -> Result<Option<Strin
                 .to_owned(),
         )),
         [] => Ok(None),
-        _ => {
-            let mut message = format!(
+        _ => Err(anyhow::Error::new(output::Listing {
+            head: format!(
                 "login definition \"{}\" is ambiguous; it matches {} active versions:",
-                output::remote_message(selector),
+                output::remote_text(selector),
                 matches.len()
-            );
-            for item in &matches {
-                message.push_str(&format!(
-                    "\n  {}  {}  v{}",
-                    field(item, "id"),
-                    field(item, "slug"),
-                    field(item, "version")
-                ));
-            }
-            message.push_str("\npass the definition id instead");
-            Err(anyhow::anyhow!(message)).context(CodedError::new(ExitCode::Conflict))
-        }
+            ),
+            items: matches
+                .iter()
+                .map(|item| {
+                    format!(
+                        "{}  {}  v{}",
+                        field(item, "id"),
+                        field(item, "slug"),
+                        field(item, "version")
+                    )
+                })
+                .collect(),
+            tail: Some("pass the definition id instead".to_owned()),
+        }))
+        .context(CodedError::new(ExitCode::Conflict)),
     }
 }
 
@@ -591,25 +594,22 @@ pub(crate) fn resolve_credential(client: &Client, selector: &str) -> Result<(Str
         )),
         [] => Err(anyhow::anyhow!(
             "tool sign-in `{}` not found; run 'wssp credentials list' to see your tool sign-ins",
-            output::remote_message(selector)
+            output::remote_text(selector)
         ))
         .context(CodedError::new(ExitCode::NotFound)),
-        _ => {
-            let mut message = format!(
+        _ => Err(anyhow::Error::new(output::Listing {
+            head: format!(
                 "tool sign-in \"{}\" is ambiguous; it matches {} tool sign-ins:",
-                output::remote_message(selector),
+                output::remote_text(selector),
                 matches.len()
-            );
-            for item in &matches {
-                message.push_str(&format!(
-                    "\n  {}  {}",
-                    field(item, "id"),
-                    field(item, "name")
-                ));
-            }
-            message.push_str("\npass the tool sign-in id instead");
-            Err(anyhow::anyhow!(message)).context(CodedError::new(ExitCode::Conflict))
-        }
+            ),
+            items: matches
+                .iter()
+                .map(|item| format!("{}  {}", field(item, "id"), field(item, "name")))
+                .collect(),
+            tail: Some("pass the tool sign-in id instead".to_owned()),
+        }))
+        .context(CodedError::new(ExitCode::Conflict)),
     }
 }
 
@@ -639,20 +639,25 @@ fn resolve_from_self_key(client: &Client, selector: &str) -> Result<(String, boo
             return Ok((segment(&one.id)?.to_owned(), false));
         }
         if matches.len() > 1 {
-            let mut message = format!(
-                "tool sign-in \"{}\" is ambiguous; it matches {} allowlisted tool sign-ins:",
-                output::remote_message(selector),
-                matches.len()
-            );
-            for item in &matches {
-                message.push_str(&format!(
-                    "\n  {}  {}",
-                    output::remote_message(&item.id),
-                    output::remote_message(&item.name)
-                ));
-            }
-            message.push_str("\npass the tool sign-in id instead");
-            return Err(anyhow::anyhow!(message)).context(CodedError::new(ExitCode::Conflict));
+            return Err(anyhow::Error::new(output::Listing {
+                head: format!(
+                    "tool sign-in \"{}\" is ambiguous; it matches {} allowlisted tool sign-ins:",
+                    output::remote_text(selector),
+                    matches.len()
+                ),
+                items: matches
+                    .iter()
+                    .map(|item| {
+                        format!(
+                            "{}  {}",
+                            output::remote_text(&item.id),
+                            output::remote_text(&item.name)
+                        )
+                    })
+                    .collect(),
+                tail: Some("pass the tool sign-in id instead".to_owned()),
+            }))
+            .context(CodedError::new(ExitCode::Conflict));
         }
     }
     Ok((segment(selector)?.to_owned(), true))

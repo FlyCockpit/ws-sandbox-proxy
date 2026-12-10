@@ -37,12 +37,13 @@ impl Resource {
     }
 }
 
-/// Safe human rendering of API fields; JSON output retains the original values.
+/// An API field as text for a person: bounded and redacted, `-` when absent
+/// ([`output::remote_text`]; the writer that prints it escapes it).
 pub(crate) fn field(value: &Value, key: &str) -> String {
     match value.get(key) {
-        Some(Value::String(text)) => output::remote_message(text),
+        Some(Value::String(text)) => output::remote_text(text),
         Some(Value::Null) | None => "-".to_owned(),
-        Some(other) => output::remote_message(&other.to_string()),
+        Some(other) => output::remote_text(&other.to_string()),
     }
 }
 
@@ -109,7 +110,7 @@ fn scan(
     if let Some(value) = searching {
         anyhow::bail!(
             "searched {searched} {plural} without finding {name} `{}` (the search stops after {MAX_PAGES} pages)",
-            output::remote_message(value)
+            output::remote_text(value)
         );
     }
     anyhow::bail!("the {name} list search stops after {MAX_PAGES} pages")
@@ -287,40 +288,46 @@ fn resolve_with(
         [found] => Ok(found.clone()),
         [] => Err(anyhow::anyhow!(
             "{name} `{}` not found; run 'wssp {name} list' to see your {plural}",
-            output::remote_message(value)
+            output::remote_text(value)
         ))
         .context(CodedError::new(ExitCode::NotFound)),
         _ => {
-            let mut message = format!(
+            let head = format!(
                 "{name} \"{}\" is ambiguous; it matches {} {plural}:",
-                output::remote_message(value),
+                output::remote_text(value),
                 matches.len()
             );
-            if matches!(resource, Resource::Sandbox) {
-                for item in &matches {
-                    message.push_str(&format!(
-                        "\n  {}  {}",
-                        field(item, "id"),
-                        field(item, "name")
-                    ));
-                }
-                message.push_str("\npass the sandbox id instead");
+            let (items, tail) = if matches!(resource, Resource::Sandbox) {
+                let items = matches
+                    .iter()
+                    .map(|item| format!("{}  {}", field(item, "id"), field(item, "name")))
+                    .collect();
+                (items, "pass the sandbox id instead".to_owned())
             } else {
-                for item in &matches {
-                    message.push_str(&format!(
-                        "\n  {}  {}  {}  (owner: {})",
-                        field(item, "id"),
-                        field(item, "slug"),
-                        field(item, "label"),
-                        owner(item)
-                    ));
-                }
-                message.push_str(&format!(
-                    "\npass the id instead, e.g. --{name} {}",
+                let items = matches
+                    .iter()
+                    .map(|item| {
+                        format!(
+                            "{}  {}  {}  (owner: {})",
+                            field(item, "id"),
+                            field(item, "slug"),
+                            field(item, "label"),
+                            owner(item)
+                        )
+                    })
+                    .collect();
+                let tail = format!(
+                    "pass the id instead, e.g. --{name} {}",
                     field(&matches[0], "id")
-                ));
-            }
-            Err(anyhow::anyhow!(message)).context(CodedError::new(ExitCode::Conflict))
+                );
+                (items, tail)
+            };
+            Err(anyhow::Error::new(output::Listing {
+                head,
+                items,
+                tail: Some(tail),
+            }))
+            .context(CodedError::new(ExitCode::Conflict))
         }
     }
 }

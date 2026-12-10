@@ -3784,10 +3784,11 @@ fn a_failed_create_wait_still_names_the_accepted_sandbox() {
 
 /// When even the first read of the accepted operation fails (a server error,
 /// or an operation id the CLI refuses to put in a path), stdout still carries
-/// the operation id, sanitized like every server value, and nothing else.
+/// the operation id and nothing else: escaped where a person reads it, the
+/// server's raw value in `--json` (data).
 #[test]
 fn a_create_whose_operation_cannot_be_read_still_prints_the_operation() {
-    for (operation_id, shown) in [("op-1", "op-1"), ("op\u{1b}[31m/x", "op[31m/x")] {
+    for (operation_id, shown) in [("op-1", "op-1"), ("op\u{1b}[31m/x", "op\\u001b[31m/x")] {
         for json_mode in [true, false] {
             let tmp = tempfile::tempdir().unwrap();
             let receipt = json!({"operationId":operation_id,"state":"QUEUED","location":"/v1/operations/op-1"});
@@ -3827,7 +3828,7 @@ fn a_create_whose_operation_cannot_be_read_still_prints_the_operation() {
             if json_mode {
                 assert_eq!(
                     serde_json::from_slice::<Value>(&out.stdout).unwrap(),
-                    json!({"id":null,"operationId":shown,"sandboxId":null,"state":"QUEUED"})
+                    json!({"id":null,"operationId":operation_id,"sandboxId":null,"state":"QUEUED"})
                 );
             } else {
                 assert_eq!(

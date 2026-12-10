@@ -1602,10 +1602,10 @@ pub fn serve(connection: Connection, key: PrivateKey) -> Result<()> {
             std::thread::sleep(Duration::from_millis(10));
         }
     };
-    let (line, status) = match end {
+    let (lines, status) = match end {
         End::Ssh => {
             close_channels(started + BRIDGE_DEADLINE);
-            (None, 0)
+            (Vec::new(), 0)
         }
         End::Stuck => {
             close_channels(started + BRIDGE_DEADLINE);
@@ -1614,7 +1614,7 @@ pub fn serve(connection: Connection, key: PrivateKey) -> Result<()> {
                 FINAL_WRITE.as_secs()
             );
             (
-                crate::commands::failure_line(&error),
+                crate::commands::failure_lines(&error),
                 crate::exit::code_for(&error) as i32,
             )
         }
@@ -1623,14 +1623,14 @@ pub fn serve(connection: Connection, key: PrivateKey) -> Result<()> {
         End::Wssp(error) => {
             let error = super::super::shell::wssp_side(error);
             (
-                crate::commands::failure_line(&error),
+                crate::commands::failure_lines(&error),
                 crate::exit::code_for(&error) as i32,
             )
         }
     };
     // A blocked tokio stdout write may hold the stdout lock: the final line
     // and the exit never wait on it past the deadline.
-    super::super::shell::final_report_by(line, status, started + TEARDOWN)
+    super::super::shell::final_report_by(lines, status, started + TEARDOWN)
 }
 
 #[cfg(test)]

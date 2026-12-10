@@ -165,7 +165,7 @@ struct PullReport {
 /// skipped-symlink warning, built from one commit report.
 struct PullOutput {
     report: PullReport,
-    warning: Option<String>,
+    warning: Option<output::Listing>,
 }
 
 impl PullOutput {
@@ -1569,7 +1569,7 @@ pub fn push(args: &PushArgs, quiet: bool) -> Result<()> {
             if stats.files == 1 { "file" } else { "files" },
             format_bytes(compressed_bytes),
             format_bytes(stats.raw_bytes),
-            output::remote_message(&resolved_dest)
+            output::remote_text(&resolved_dest)
         ))
     }
 }
@@ -1667,7 +1667,7 @@ fn push_exact(
             "pushed git checkout (tree {}, {} compressed) to {}",
             guest_tree,
             format_bytes(compressed_bytes),
-            output::remote_message(&resolved_dest)
+            output::remote_text(&resolved_dest)
         ))
     }
 }
@@ -1683,7 +1683,7 @@ pub fn pull(args: &PullArgs, quiet: bool) -> Result<()> {
         if pat.is_empty() || pat.contains('\0') || pat.chars().any(char::is_control) {
             return Err(anyhow::anyhow!(
                 "invalid `--exclude` pattern `{}`",
-                output::remote_message(pat)
+                output::remote_text(pat)
             )
             .context(CodedError::new(ExitCode::Usage)));
         }
@@ -1749,7 +1749,7 @@ pub fn pull(args: &PullArgs, quiet: bool) -> Result<()> {
     );
     // One warning per pull, always on stderr (stdout stays the JSON document).
     if let Some(warning) = &out.warning {
-        output::warning(warning)?;
+        output::warning_listing(warning)?;
     }
     if args.json {
         output::json(&out.report)
@@ -1854,7 +1854,7 @@ pub fn validate_guest_dest(path: &str) -> Result<String> {
     if cleaned == "/" || cleaned == "~" || cleaned == "~/" {
         return Err(anyhow::anyhow!(
             "refusing to replace `{}` with `sandbox push`; specify a subdirectory (for example `'~/app'`)",
-            output::remote_message(path)
+            output::remote_text(path)
         )
         .context(CodedError::new(ExitCode::Usage)));
     }
@@ -1877,7 +1877,7 @@ pub fn validate_guest_source(path: &str) -> Result<String> {
 fn validate_guest_common(path: &str, allow_tilde_alone: bool) -> Result<String> {
     if path.is_empty() || path.contains('\0') || path.chars().any(char::is_control) {
         return Err(
-            anyhow::anyhow!("invalid guest path `{}`", output::remote_message(path))
+            anyhow::anyhow!("invalid guest path `{}`", output::remote_text(path))
                 .context(CodedError::new(ExitCode::Usage)),
         );
     }
@@ -1886,7 +1886,7 @@ fn validate_guest_common(path: &str, allow_tilde_alone: bool) -> Result<String> 
     if !valid_prefix || path.starts_with("~//") {
         return Err(anyhow::anyhow!(
             "guest path `{}` must be absolute (`/...`) or start with `~/` (without repeated slashes)",
-            output::remote_message(path)
+            output::remote_text(path)
         )
         .context(CodedError::new(ExitCode::Usage)));
     }
@@ -1894,7 +1894,7 @@ fn validate_guest_common(path: &str, allow_tilde_alone: bool) -> Result<String> 
     if body.split('/').any(|seg| seg == "..") {
         return Err(anyhow::anyhow!(
             "guest path `{}` must not contain `..`",
-            output::remote_message(path)
+            output::remote_text(path)
         )
         .context(CodedError::new(ExitCode::Usage)));
     }
@@ -2337,7 +2337,7 @@ mod tests {
         assert_eq!(listed[0]["path"], "l000");
         assert_eq!(listed[99]["path"], "l099");
         assert_eq!(listed[0]["reason"], "not_permitted");
-        let warning = out.warning.as_deref().unwrap();
+        let warning = out.warning.as_ref().unwrap().to_string();
         assert!(warning.starts_with("skipped 150 symlinks"), "{warning}");
         assert!(warning.contains("l000 -> t"), "{warning}");
         assert!(

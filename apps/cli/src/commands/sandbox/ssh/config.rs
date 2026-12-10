@@ -253,11 +253,17 @@ pub fn quoted(path: &Path) -> Result<String> {
     let plain = path.is_absolute()
         && !text
             .chars()
-            .any(|c| c.is_control() || matches!(c, '"' | '\\' | '%' | '$' | '`' | '!'));
+            // Not terminal-safe text (controls, bidi and other format
+            // characters) is refused: the printed block and the written
+            // file must say the same thing.
+            .any(|c| {
+                crate::output::is_terminal_unsafe(c)
+                    || matches!(c, '"' | '\\' | '%' | '$' | '`' | '!')
+            });
     if !plain {
         return Err(usage(format!(
-            "`{}` cannot be written into an ssh config (it needs an absolute path without quotes, `\\`, `%`, `$`, backticks, `!` or control characters)",
-            crate::output::remote_message(text)
+            "`{}` cannot be written into an ssh config (it needs an absolute path without quotes, `\\`, `%`, `$`, backticks, `!`, control or invisible formatting characters)",
+            crate::output::remote_text(text)
         )));
     }
     Ok(format!("\"{text}\""))
@@ -273,11 +279,11 @@ pub fn quoted(path: &Path) -> Result<String> {
     if !path.is_absolute()
         || text
             .chars()
-            .any(|c| c.is_control() || matches!(c, '"' | '%'))
+            .any(|c| crate::output::is_terminal_unsafe(c) || matches!(c, '"' | '%'))
     {
         return Err(usage(format!(
-            "`{}` cannot be written into an ssh config (it needs an absolute path without double quotes, `%` or control characters)",
-            crate::output::remote_message(text)
+            "`{}` cannot be written into an ssh config (it needs an absolute path without double quotes, `%`, control or invisible formatting characters)",
+            crate::output::remote_text(text)
         )));
     }
     let text = text.replace('\\', "/");
@@ -1824,6 +1830,8 @@ Host *.wssp \"!*'*\" \"!*\\*\"
             "/a`x`",
             "/a\nb",
             "/a\\b",
+            "/home/u\u{202E}nib/wssp",
+            "/home/u\u{200B}/wssp",
         ] {
             assert!(quoted(Path::new(bad)).is_err(), "{bad:?}");
         }

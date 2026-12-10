@@ -4,6 +4,10 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+### Security
+
+- The `wssp` CLI no longer prints control or invisible formatting characters that come from the server, a guest, a template, a login definition or any other remote text. Escape sequences (C0/C1 controls, `ESC`, DEL), Unicode bidi controls (embeddings, overrides, isolates, LRM/RLM/ALM), other invisible format characters (zero-width space, BOM, tags; ZWJ and ZWNJ stay, for emoji and Persian/Indic text) and the line/paragraph separators are shown as visible `\uXXXX` escapes, so a sandbox name, label, error message or log field can no longer reorder what you read (trojan-source style), add a fake line or drive your terminal. This covers every human line, prompt, error, usage error and log event; text logs keep their colours. `--json` output is valid JSON that decodes to the server's raw values (such characters appear as JSON `\uXXXX` escapes, and error messages now carry the raw text instead of dropping control characters). Raw byte streams (`sandbox exec` output, shell sessions, `sandbox files get` to stdout, template build logs) are passed through unchanged, as before.
+
 ### Changed
 
 - **Breaking for scripts:** `wssp sandbox destroy` without `--yes` now refuses under `--json` or without a terminal (exit 2, one stderr line naming `--yes`, or one JSON error line with `--json`; nothing is sent), like `wssp template delete`. This ends the deprecation announced in 1.5.0, whose stderr warning is gone. A terminal is still asked `[y/N]`, and `--yes` (`-y`) still destroys without asking.

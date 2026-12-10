@@ -10,6 +10,9 @@
 //!
 //! Keep this file small. Real work belongs in `src/commands/`.
 
+// Everything printed goes through `wssp::output` (terminal-safe text).
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 #[cfg(target_os = "linux")]
 use anyhow::Context;
 use clap::{CommandFactory, FromArgMatches};
@@ -27,6 +30,7 @@ use wssp::logging::LogFormat;
 use wssp::{commands, exit, logging, output};
 
 fn main() {
+    output::install_panic_hook();
     #[cfg(target_os = "linux")]
     {
         let entry = std::env::args_os().nth(1);
@@ -56,11 +60,14 @@ fn main() {
             let args: Vec<_> = std::env::args_os().skip(1).collect();
             if error.use_stderr() && user_json_in(&args) {
                 // A user command asked for JSON: one JSON error line only.
-                let message = output::local_message(&json_usage_message(&error));
+                // Raw data: the JSON encoder escapes what a terminal must not see.
+                let message = json_usage_message(&error);
                 let _ = output::json_error(ExitCode::Usage.name(), None, &message, None);
             } else if error.use_stderr() {
-                let _ = output::diagnostic(error);
+                // clap lays out its own multi-line error (usage, tips).
+                let _ = output::document_err(format_args!("{}\n", human_usage_error(&error)));
             } else {
+                // Help and version: the program's own text.
                 let _ = output::text(error);
             }
             std::process::exit(code);
@@ -97,6 +104,59 @@ fn finish(result: anyhow::Result<()>) -> ! {
 
     let _ = output::flush_stdout();
     std::process::exit(code as i32);
+}
+
+/// A clap usage error as clap lays it out, for the stderr document writer,
+/// rebuilt from its typed context with every value that came from argv (a
+/// refused value, an unknown argument, a tip that quotes one, a validator's
+/// reason) escaped as one field before clap places it: only clap's own
+/// separators start lines. The usage line is the program's own text (its
+/// program name is pinned in [`parse`], never argv's).
+fn human_usage_error(error: &clap::Error) -> String {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    // Help shown for a missing subcommand (and help or version) is clap's
+    // document of the program's own command tree, with the program name
+    // pinned in `parse`: it holds no argv value, and its text is not in the
+    // context a rebuild copies.
+    if matches!(
+        error.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            | ErrorKind::DisplayVersion
+    ) {
+        return error.render().to_string();
+    }
+    let field = |text: &str| output::terminal_safe(text, output::Keep::Nothing);
+    let mut rebuilt = clap::Error::new(error.kind()).with_cmd(&wssp::cli::Cli::command());
+    for (kind, value) in error.context() {
+        let value = match value {
+            ContextValue::String(text) => ContextValue::String(field(text)),
+            ContextValue::Strings(texts) => {
+                ContextValue::Strings(texts.iter().map(|text| field(text)).collect())
+            }
+            ContextValue::StyledStr(text) if kind != ContextKind::Usage => {
+                ContextValue::StyledStr(field(&text.to_string()).into())
+            }
+            ContextValue::StyledStrs(texts) => ContextValue::StyledStrs(
+                texts
+                    .iter()
+                    .map(|text| field(&text.to_string()).into())
+                    .collect(),
+            ),
+            other => other.clone(),
+        };
+        rebuilt.insert(kind, value);
+    }
+    let mut rendered = rebuilt.render().to_string();
+    // A validator's reason is the error's source, which a rebuilt error has
+    // not: it follows the first line, as clap shows it.
+    if error.kind() == ErrorKind::ValueValidation
+        && let Some(reason) = std::error::Error::source(error)
+    {
+        let end = rendered.find('\n').unwrap_or(rendered.len());
+        rendered.insert_str(end, &format!(": {}", field(&reason.to_string())));
+    }
+    rendered
 }
 
 /// The one-line message of a usage error for `--json`, always from the
@@ -151,7 +211,9 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    let mut command = Cli::command();
+    // The program name in usage and help is the product's, never argv[0]'s
+    // (a file name a terminal would show as it is).
+    let mut command = Cli::command().bin_name("wssp");
     // Only Linux has local host subcommands to hide.
     if cfg!(target_os = "linux") && !role.is_enrolled() && !help_all_requested() {
         command = command.mut_subcommand("host", |host| {

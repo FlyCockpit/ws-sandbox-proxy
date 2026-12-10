@@ -407,36 +407,40 @@ pub const WARNING_LIST_CAP: usize = 10;
 /// Number of skipped links listed in JSON output.
 pub const JSON_LIST_CAP: usize = 100;
 
-/// The single per-pull warning for skipped links, or `None` when none were.
-pub fn skipped_warning(skipped: &[SkippedSymlink], mode: SymlinkFallback) -> Option<String> {
+/// The single per-pull warning for skipped links, or `None` when none were:
+/// a head line, one line per named link (raw guest names: the one-line
+/// writer escapes each, so none can add a line), and how many more.
+pub fn skipped_warning(
+    skipped: &[SkippedSymlink],
+    mode: SymlinkFallback,
+) -> Option<crate::output::Listing> {
     if skipped.is_empty() {
         return None;
     }
     let n = skipped.len();
-    let mut text = format!(
+    let mut head = format!(
         "skipped {n} {} that this account may not create",
         if n == 1 { "symlink" } else { "symlinks" }
     );
-    text.push_str(match mode {
+    head.push_str(match mode {
         SymlinkFallback::Skip => {
             " (enable Windows Developer Mode, or pass `--symlinks copy-target` to write each target file's content instead):"
         }
         SymlinkFallback::CopyTarget => " and whose target is not a file in the pulled tree:",
     });
-    for item in skipped.iter().take(WARNING_LIST_CAP) {
-        text.push_str(&format!(
-            "\n  {} -> {}",
-            safe_text(&item.path),
-            safe_text(&item.target)
-        ));
-        if item.reason != SkipReason::NotPermitted {
-            text.push_str(&format!(" ({})", item.reason.label()));
-        }
-    }
-    if n > WARNING_LIST_CAP {
-        text.push_str(&format!("\n  … and {} more", n - WARNING_LIST_CAP));
-    }
-    Some(text)
+    let items = skipped
+        .iter()
+        .take(WARNING_LIST_CAP)
+        .map(|item| {
+            let mut line = format!("{} -> {}", safe_text(&item.path), safe_text(&item.target));
+            if item.reason != SkipReason::NotPermitted {
+                line.push_str(&format!(" ({})", item.reason.label()));
+            }
+            line
+        })
+        .collect();
+    let tail = (n > WARNING_LIST_CAP).then(|| format!("  … and {} more", n - WARNING_LIST_CAP));
+    Some(crate::output::Listing { head, items, tail })
 }
 
 /// Convert a Windows link target as stored on disk (`\\` separators) to

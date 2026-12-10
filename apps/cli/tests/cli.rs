@@ -1368,3 +1368,67 @@ fn completions_list_every_host_command_whatever_the_role() {
     }
     assert_eq!(outputs[0], outputs[1], "completions are state-independent");
 }
+
+/// A refused argv token that holds a newline, an escape sequence or a bidi
+/// control is shown escaped inside clap's own layout: it cannot start a line
+/// or reach the terminal raw, and clap's own lines stay lines (also when the
+/// token is nothing but a newline).
+#[test]
+fn a_hostile_argv_token_cannot_add_lines_to_a_usage_error() {
+    let usage_error = |token: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        let output = cli(tmp.path())
+            .args(["--log-format", token])
+            .args(["host", "config", "path"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let stderr = usage_error("text\nerror: forged\u{202E}\u{1b}[2J");
+    assert!(
+        stderr.contains("invalid value 'text\\u000aerror: forged\\u202e\\u001b[2J'"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("error: forged")),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains('\u{1b}') && !stderr.contains('\u{202E}'),
+        "{stderr}"
+    );
+    // clap's own detail lines are still lines of their own.
+    let detail = |stderr: &str| {
+        stderr.lines().any(|line| {
+            line.trim_start()
+                .starts_with("[possible values: text, json]")
+        })
+    };
+    assert!(detail(&stderr), "{stderr}");
+    let stderr = usage_error("\n");
+    assert!(
+        stderr.starts_with("error: invalid value '\\u000a' for '--log-format"),
+        "{stderr}"
+    );
+    assert!(detail(&stderr), "{stderr}");
+}
+
+/// A group without its subcommand still shows the group's help (clap's own
+/// document) on stderr with exit 2, not a rebuilt usage error.
+#[test]
+fn a_bare_command_group_still_shows_its_help() {
+    let tmp = tempfile::tempdir().unwrap();
+    for group in [
+        &["sandbox"][..],
+        &["template"],
+        &["credentials", "definitions"],
+    ] {
+        let output = cli(tmp.path()).args(group).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{group:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!stderr.contains("unknown cause"), "{stderr}");
+        assert!(stderr.contains("Usage: wssp "), "{stderr}");
+        assert!(stderr.contains("Commands:"), "{stderr}");
+    }
+}

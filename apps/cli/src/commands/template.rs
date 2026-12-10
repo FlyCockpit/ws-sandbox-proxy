@@ -238,7 +238,7 @@ fn get(args: &GetArgs) -> Result<()> {
     if let Some(cursor) = &detail.revisions_next_cursor {
         output::line(format!(
             "more revisions: wssp template get {id} --cursor {}",
-            crate::commands::sandbox::shell_quote(&output::remote_message(cursor))
+            crate::commands::sandbox::shell_quote(&output::remote_text(cursor))
         ))?;
     }
     Ok(())
@@ -402,13 +402,13 @@ fn archive(args: &ArchiveArgs) -> Result<()> {
     let pending = confirm::preflight(
         args.yes,
         args.json,
-        &format!("archive template `{}`", output::remote_message(&args.id)),
+        &format!("archive template `{}`", output::remote_text(&args.id)),
     )?;
     let client = client(args.json)?;
     let resolved = resolve::template(&client, &args.id, Archived::Fallback)?;
     let id = segment(resolve::id_or_value(resolved.as_ref(), &args.id)?)?.to_owned();
     let label = resolved.as_ref().map_or_else(
-        || output::remote_message(&id),
+        || output::remote_text(&id),
         |item| format!("{} ({})", field(item, "slug"), field(item, "id")),
     );
     pending.confirm(&format!("archive template {label}?"))?;
@@ -481,9 +481,9 @@ fn resolve_revision_id(
     }
     Err(anyhow::anyhow!(
         "revision `{}` not found on template `{}`; run 'wssp template get {}' to see its revisions",
-        output::remote_message(selector),
-        output::remote_message(template_id),
-        output::remote_message(template_id)
+        output::remote_text(selector),
+        output::remote_text(template_id),
+        output::remote_text(template_id)
     ))
     .context(CodedError::new(ExitCode::NotFound))
 }
@@ -494,8 +494,8 @@ fn retire(args: &RetireArgs) -> Result<()> {
         args.json,
         &format!(
             "retire revision `{}` of template `{}`",
-            output::remote_message(&args.revision),
-            output::remote_message(&args.id)
+            output::remote_text(&args.revision),
+            output::remote_text(&args.id)
         ),
     )?;
     let client = client(args.json)?;
@@ -504,8 +504,8 @@ fn retire(args: &RetireArgs) -> Result<()> {
     let revision_id = resolve_revision_id(&client, &template_id, &args.revision)?;
     pending.confirm(&format!(
         "retire revision {} of template {}?",
-        output::remote_message(&revision_id),
-        output::remote_message(&template_id)
+        output::remote_text(&revision_id),
+        output::remote_text(&template_id)
     ))?;
     let retired: Value = client
         .mutate(
@@ -530,7 +530,7 @@ fn delete(args: &DeleteArgs) -> Result<()> {
     let pending = confirm::preflight(
         args.yes,
         args.json,
-        &format!("delete template `{}`", output::remote_message(&args.id)),
+        &format!("delete template `{}`", output::remote_text(&args.id)),
     )?;
     let client = client(args.json)?;
     let capabilities: Value = client
@@ -566,7 +566,7 @@ fn delete(args: &DeleteArgs) -> Result<()> {
     };
     let id = segment(resolve::id_or_value(resolved.as_ref(), &args.id)?)?.to_owned();
     let label = resolved.as_ref().map_or_else(
-        || output::remote_message(&id),
+        || output::remote_text(&id),
         |item| format!("{} ({})", field(item, "slug"), field(item, "id")),
     );
     pending.confirm(&format!("permanently delete template {label}?"))?;
@@ -585,6 +585,6 @@ fn delete(args: &DeleteArgs) -> Result<()> {
         deleted
             .get("id")
             .and_then(Value::as_str)
-            .map_or_else(|| output::remote_message(&id), output::remote_message)
+            .map_or_else(|| output::remote_text(&id), output::remote_text)
     ))
 }

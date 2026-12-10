@@ -56,8 +56,10 @@ const MAX_TRAILING_AFTER_EOF: u64 = 64 * 1024;
 /// pads compressed output to its 10 KiB blocking factor with NUL bytes).
 const MAX_GZIP_TRAILING_NUL_BYTES: u64 = 64 * 1024;
 
+/// Archive text (guest names, paths) for an error: bounded and redacted, raw
+/// data until a writer prints it escaped.
 pub(super) fn safe_text(raw: &str) -> String {
-    crate::output::remote_message(raw)
+    crate::output::remote_text(raw)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -3483,10 +3485,14 @@ mod tests {
     #[test]
     fn sanitizes_terminal_escapes_in_archive_error_messages() {
         let err = validate_extract_path("../\x1b[31mred\x1b[0m", false).unwrap_err();
+        // The message keeps the raw name (data for `--json`); the one-line
+        // writer that prints it escapes the sequence.
         let msg = err.to_string();
+        assert!(msg.contains("../\x1b[31m"), "{msg:?}");
+        let line = crate::output::one_line(&msg);
         assert!(
-            !msg.contains('\x1b'),
-            "ANSI escape must be stripped from error message: {msg:?}"
+            !line.contains('\x1b') && line.contains("\\u001b[31m"),
+            "ANSI escape must not reach the terminal: {line:?}"
         );
     }
 

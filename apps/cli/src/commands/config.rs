@@ -420,14 +420,10 @@ pub fn run(args: &Args) -> Result<()> {
             let others = matches!(&args.command, Sub::SetAllowNestedVirtForOthers { .. });
             if on {
                 check_local_update_raise()?;
-                use std::io::Write;
-                let mut stderr = std::io::stderr().lock();
-                writeln!(
-                    stderr,
-                    "nested virtualization exposes additional host KVM kernel attack surface; shared-pool workloads may belong to other users"
+                crate::output::diagnostic(
+                    "nested virtualization exposes additional host KVM kernel attack surface; shared-pool workloads may belong to other users",
                 )?;
-                write!(stderr, "type on to allow nested virtualization: ")?;
-                stderr.flush()?;
+                crate::output::prompt("type on to allow nested virtualization: ")?;
                 let mut answer = String::new();
                 std::io::stdin().read_line(&mut answer)?;
                 anyhow::ensure!(
@@ -622,7 +618,18 @@ pub fn run(args: &Args) -> Result<()> {
                     incus: &incus,
                 })?;
             } else {
-                output::text(toml::to_string_pretty(&config)?)?;
+                let shown = toml::to_string_pretty(&config)?;
+                if shown
+                    .chars()
+                    .any(|c| output::is_terminal_unsafe(c) && !matches!(c, '\n' | '\t'))
+                {
+                    // The terminal sees `\uXXXX` escapes, which TOML would
+                    // not read back as the same value.
+                    output::warning(
+                        "a value holds control or invisible formatting characters; they are shown escaped, so this output is not valid to paste into config.toml",
+                    )?;
+                }
+                output::text(shown)?;
                 // Resolved values are read-only comments, so pasting this output
                 // into config.toml never creates overrides or diagnostic keys.
                 output::line("# Runtime selection follows `wssp host run` (WSSP_RUNTIME)")?;
@@ -886,7 +893,7 @@ struct CaFileSelection<'a> {
 
 /// This gate is deliberately independent of JSON output and has no bypass flag.
 pub(crate) fn confirm_host_access_raise() -> Result<()> {
-    use std::io::{IsTerminal, Write};
+    use std::io::IsTerminal;
     check_raise_context(
         std::io::stdin().is_terminal(),
         std::io::stderr().is_terminal(),
@@ -894,13 +901,10 @@ pub(crate) fn confirm_host_access_raise() -> Result<()> {
             || std::env::var_os("WSSP_HOST_TERMINAL").is_some(),
     )?;
     host_context::check()?;
-    let mut stderr = std::io::stderr().lock();
-    writeln!(
-        stderr,
-        "the daemon user is an Incus admin; host access can reach every sandbox on this node, including other users' shared-pool sandboxes. own sandboxes only does not limit host commands."
+    crate::output::diagnostic(
+        "the daemon user is an Incus admin; host access can reach every sandbox on this node, including other users' shared-pool sandboxes. own sandboxes only does not limit host commands.",
     )?;
-    write!(stderr, "type on to enable or raise host access: ")?;
-    stderr.flush()?;
+    crate::output::prompt("type on to enable or raise host access: ")?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
     anyhow::ensure!(answer.trim() == "on", "host access raise was not confirmed");

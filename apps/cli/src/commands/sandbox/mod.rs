@@ -255,11 +255,8 @@ pub(crate) fn segment(id: &str) -> Result<&str> {
     if valid {
         Ok(id)
     } else {
-        Err(anyhow::anyhow!(
-            "invalid id `{}`",
-            output::remote_message(id)
-        ))
-        .context(CodedError::new(ExitCode::Usage))
+        Err(anyhow::anyhow!("invalid id `{}`", output::remote_text(id)))
+            .context(CodedError::new(ExitCode::Usage))
     }
 }
 
@@ -339,7 +336,7 @@ pub(crate) fn await_operation(client: &Client, operation_id: &str) -> Result<Val
         if Instant::now() >= deadline {
             anyhow::bail!(
                 "operation `{operation_id}` is still {}; follow it with `wssp sandbox get` or rerun with a later check",
-                str_field(&operation, "state")
+                output::remote_text(str_field(&operation, "state"))
             );
         }
     }
@@ -392,7 +389,7 @@ pub(crate) fn operation_failure(operation_id: &str, operation: &Value) -> anyhow
         error_code: operation
             .get("errorCode")
             .and_then(Value::as_str)
-            .map(output::remote_message),
+            .map(output::remote_text),
         reason: (operation["errorCode"] == "unsupported_capability"
             && operation["reason"] == "nested_virt")
             .then_some("nested_virt"),
@@ -463,20 +460,23 @@ fn wait_ready(client: &Client, sandbox_id: &str, only_reading: bool) -> Result<V
     loop {
         let sandbox: Value = crate::api::retry_poll(deadline, || client.get(&path, &[]))?;
         let state = str_field(&sandbox, "state");
-        match ready_wait(state, only_reading) {
+        let readiness = ready_wait(state, only_reading);
+        let display_state = output::remote_text(state);
+        let display_id = output::remote_text(sandbox_id);
+        match readiness {
             ReadyWait::Ready => return Ok(sandbox),
             ReadyWait::Never => {
-                anyhow::bail!("sandbox `{sandbox_id}` is {state} and will not become READY")
+                anyhow::bail!("sandbox `{display_id}` is {display_state} and will not become READY")
             }
             ReadyWait::NeedsStart => {
                 anyhow::bail!(
-                    "sandbox `{sandbox_id}` is {state} and will not become READY by itself; start it with `wssp sandbox start {} --wait`",
-                    shell_quote(sandbox_id)
+                    "sandbox `{display_id}` is {display_state} and will not become READY by itself; start it with `wssp sandbox start {} --wait`",
+                    shell_quote(&display_id)
                 )
             }
             ReadyWait::Follow => {
                 if Instant::now() >= deadline {
-                    anyhow::bail!("sandbox `{sandbox_id}` is still {state}");
+                    anyhow::bail!("sandbox `{display_id}` is still {display_state}");
                 }
                 tracing::debug!(state, "waiting for the sandbox to be READY");
                 std::thread::sleep(Duration::from_secs(2));
@@ -498,24 +498,24 @@ fn print_sandbox(sandbox: &Value) -> Result<()> {
         "createdAt",
     ] {
         let value = match sandbox.get(key) {
-            Some(Value::String(text)) => output::remote_message(text),
+            Some(Value::String(text)) => output::remote_text(text),
             Some(Value::Null) | None => "-".to_owned(),
-            Some(other) => other.to_string(),
+            Some(other) => output::remote_text(&other.to_string()),
         };
         output::line(format!("{key}: {value}"))?;
     }
     output::line(format!(
         "size: {} vCPU, {} MiB, {} GiB",
-        sandbox.get("cpuCount").unwrap_or(&Value::Null),
-        sandbox.get("memoryMiB").unwrap_or(&Value::Null),
-        sandbox.get("diskGiB").unwrap_or(&Value::Null)
+        output::remote_text(&sandbox.get("cpuCount").unwrap_or(&Value::Null).to_string()),
+        output::remote_text(&sandbox.get("memoryMiB").unwrap_or(&Value::Null).to_string()),
+        output::remote_text(&sandbox.get("diskGiB").unwrap_or(&Value::Null).to_string())
     ))?;
     if let Some(Value::Object(metadata)) = sandbox.get("metadata") {
         for (key, value) in metadata {
             output::line(format!(
                 "metadata: {}={}",
-                output::remote_message(key),
-                output::remote_message(value.as_str().unwrap_or_default())
+                output::remote_text(key),
+                output::remote_text(value.as_str().unwrap_or_default())
             ))?;
         }
     }
@@ -607,7 +607,7 @@ fn create(args: &CreateArgs) -> Result<()> {
         if !seen_credentials.insert(id.clone()) {
             return Err(anyhow::anyhow!(
                 "duplicate tool sign-in `{}` in `--credential`",
-                output::remote_message(&id)
+                output::remote_text(&id)
             ))
             .context(CodedError::new(ExitCode::Usage));
         }
@@ -662,19 +662,19 @@ fn create(args: &CreateArgs) -> Result<()> {
     // From here on the sandbox exists: every failure prints what is known
     // on stdout and names what to look at, so a lost answer never leaves a
     // sandbox nobody knows about.
-    let operation_id = output::remote_message(&receipt.operation_id);
+    let operation_id = output::remote_text(&receipt.operation_id);
     let read = accepted_operation(&client, &receipt.operation_id).and_then(|operation| {
         let sandbox_id = operation
             .get("sandboxId")
             .and_then(Value::as_str)
-            .map(output::remote_message)
+            .map(output::remote_text)
             .context("the create operation carries no sandbox id")?;
         Ok((operation, sandbox_id))
     });
     let (operation, sandbox_id) = match read {
         Ok(read) => read,
         Err(error) => {
-            let state = output::remote_message(&receipt.state);
+            let state = output::remote_text(&receipt.state);
             print_accepted(
                 &Accepted {
                     id: None,
@@ -689,11 +689,12 @@ fn create(args: &CreateArgs) -> Result<()> {
             )));
         }
     };
+    let state = output::remote_text(str_field(&operation, "state"));
     let accepted = Accepted {
         id: Some(&sandbox_id),
         operation_id: &operation_id,
         sandbox_id: Some(&sandbox_id),
-        state: str_field(&operation, "state"),
+        state: &state,
     };
     if !args.wait {
         return print_accepted(&accepted, args.json);
@@ -730,21 +731,28 @@ fn print_accepted(accepted: &Accepted<'_>, json: bool) -> Result<()> {
     if json {
         return output::json(accepted);
     }
+    output::line(accepted_line(accepted))
+}
+
+// Accepted values are shared with JSON: escape each field only at human rendering.
+fn accepted_line(accepted: &Accepted<'_>) -> String {
+    let operation_id = output::remote_text(accepted.operation_id);
+    let state = output::remote_text(accepted.state);
     match accepted.sandbox_id {
-        Some(sandbox_id) => output::line(format!(
-            "sandbox {sandbox_id} accepted (operation {}, {})",
-            accepted.operation_id, accepted.state
-        )),
-        None => output::line(format!(
-            "create accepted (operation {}, {}); its sandbox id could not be read",
-            accepted.operation_id, accepted.state
-        )),
+        Some(sandbox_id) => format!(
+            "sandbox {} accepted (operation {operation_id}, {state})",
+            output::remote_text(sandbox_id)
+        ),
+        None => format!(
+            "create accepted (operation {operation_id}, {state}); its sandbox id could not be read"
+        ),
     }
 }
 
 /// What to do after `sandbox create --wait` lost track of an accepted sandbox.
 fn wait_failed_hint(sandbox_id: &str) -> String {
-    let id = shell_quote(sandbox_id);
+    let sandbox_id = output::remote_text(sandbox_id);
+    let id = shell_quote(&sandbox_id);
     format!(
         "sandbox `{sandbox_id}` was created, but waiting for it failed; inspect it with `wssp sandbox get {id}`, wait again with `wssp sandbox get {id} --wait`, or remove it with `wssp sandbox destroy {id} --yes`"
     )
@@ -781,16 +789,20 @@ fn list(args: &ListArgs) -> Result<()> {
         ))?;
     }
     for item in &items {
-        output::line(format!(
-            "{:<36} {:<28} {:<22} {:<26} {}",
-            output::remote_message(str_field(item, "id")),
-            output::remote_message(str_field(item, "name")),
-            str_field(item, "state"),
-            output::remote_message(str_field(item, "hostId")),
-            str_field(item, "createdAt")
-        ))?;
+        output::line(sandbox_list_row(item))?;
     }
     print_next_cursor(&page, &list_next_command(args))
+}
+
+fn sandbox_list_row(item: &Value) -> String {
+    format!(
+        "{:<36} {:<28} {:<22} {:<26} {}",
+        output::remote_text(str_field(item, "id")),
+        output::remote_text(str_field(item, "name")),
+        output::remote_text(str_field(item, "state")),
+        output::remote_text(str_field(item, "hostId")),
+        output::remote_text(str_field(item, "createdAt"))
+    )
 }
 
 /// `wssp sandbox list` with every option the cursor binds (all but it).
@@ -812,7 +824,7 @@ pub(crate) fn print_next_cursor(page: &Value, command: &str) -> Result<()> {
     if let Some(cursor) = page.get("nextCursor").and_then(Value::as_str) {
         output::line(format!(
             "next page: {command} --cursor {}",
-            shell_quote(&output::remote_message(cursor))
+            shell_quote(&output::remote_text(cursor))
         ))?;
     }
     Ok(())
@@ -861,7 +873,7 @@ enum Lifecycle {
 /// (`confirm::destructive`): `--yes`, or a `[y/N]` at a terminal; with
 /// `--json` or without a terminal it refuses with exit 2 before any request.
 fn destroy(args: &DestroyArgs) -> Result<()> {
-    let shown = output::remote_message(&args.lifecycle.id);
+    let shown = output::remote_text(&args.lifecycle.id);
     crate::commands::confirm::destructive(
         args.yes,
         args.lifecycle.json,
@@ -897,7 +909,8 @@ fn lifecycle(args: &LifecycleArgs, action: Lifecycle) -> Result<()> {
         } else {
             output::line(format!(
                 "{verb} accepted (operation {}, {})",
-                receipt.operation_id, receipt.state
+                output::remote_text(&receipt.operation_id),
+                output::remote_text(&receipt.state)
             ))
         };
     }
@@ -915,7 +928,7 @@ fn lifecycle(args: &LifecycleArgs, action: Lifecycle) -> Result<()> {
     } else {
         output::line(format!(
             "{verb} succeeded (operation {})",
-            receipt.operation_id
+            output::remote_text(&receipt.operation_id)
         ))
     }
 }
@@ -923,6 +936,58 @@ fn lifecycle(args: &LifecycleArgs, action: Lifecycle) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepted_and_list_fields_are_one_line_but_json_keeps_data() {
+        let hostile = "value\u{202e}\x1b\n\tforged";
+        let row = json!({"id":hostile,"name":hostile,"state":hostile,"hostId":hostile,"createdAt":hostile});
+        let accepted = Accepted {
+            id: Some(hostile),
+            operation_id: hostile,
+            sandbox_id: Some(hostile),
+            state: hostile,
+        };
+        assert_eq!(
+            serde_json::to_value(&accepted).unwrap()["operationId"],
+            hostile
+        );
+        for text in [
+            sandbox_list_row(&row),
+            accepted_line(&accepted),
+            accepted_line(&Accepted {
+                sandbox_id: None,
+                ..accepted
+            }),
+            wait_failed_hint(hostile),
+        ] {
+            let text = crate::output::one_line(&text);
+            assert!(
+                !text.trim_end().chars().any(output::is_terminal_unsafe),
+                "{text:?}"
+            );
+            assert!(text.contains("\\u202e"));
+        }
+        assert_eq!(
+            accepted_line(&Accepted {
+                id: None,
+                operation_id: "op",
+                sandbox_id: None,
+                state: "PENDING",
+            }),
+            "create accepted (operation op, PENDING); its sandbox id could not be read"
+        );
+        let operation = json!({"outcome":"failed","errorCode":hostile});
+        let error = operation_failure(hostile, &operation);
+        assert_eq!(
+            crate::api::operation_error_of(&error).unwrap().code(),
+            hostile
+        );
+        // The chain message is raw data; its printed line is escaped.
+        let message = crate::exit::message_for(&error);
+        assert!(message.contains(hostile), "{message:?}");
+        let line = crate::output::one_line(&message);
+        assert!(!line.trim_end().chars().any(output::is_terminal_unsafe));
+    }
 
     #[test]
     fn operation_failure_names_python3_for_commands_and_all_file_operations() {

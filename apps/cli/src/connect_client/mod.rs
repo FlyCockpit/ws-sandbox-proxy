@@ -115,8 +115,8 @@ impl std::fmt::Display for SessionEnded {
             write!(
                 f,
                 " (`{}`: {})",
-                crate::output::remote_message(&error.code),
-                crate::output::remote_message(&error.message)
+                crate::output::remote_text(&error.code),
+                crate::output::remote_text(&error.message)
             )?;
         }
         Ok(())

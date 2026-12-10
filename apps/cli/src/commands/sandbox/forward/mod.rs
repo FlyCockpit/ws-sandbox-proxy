@@ -847,8 +847,8 @@ impl Forward {
                             }
                             return Err(anyhow::anyhow!(
                                 "the sandbox cannot forward ports (`{}`: {})",
-                                output::remote_message(&error.code),
-                                output::remote_message(&error.message)
+                                output::remote_text(&error.code),
+                                output::remote_text(&error.message)
                             )
                             .context(CodedError::new(ExitCode::ExecFailure)));
                         }
@@ -863,8 +863,8 @@ impl Forward {
                         self.refusal(lines, now, || {
                             format!(
                                 "{what} (`{}`: {})",
-                                output::remote_message(&error.code),
-                                output::remote_message(&error.message)
+                                output::remote_text(&error.code),
+                                output::remote_text(&error.message)
                             )
                         });
                     }
@@ -879,8 +879,8 @@ impl Forward {
                             if let Some(error) = &error {
                                 text.push_str(&format!(
                                     " (`{}`: {})",
-                                    output::remote_message(&error.code),
-                                    output::remote_message(&error.message)
+                                    output::remote_text(&error.code),
+                                    output::remote_text(&error.message)
                                 ));
                             }
                             text
@@ -1123,10 +1123,10 @@ fn session(
         Ok(status) => *status,
         Err(error) => crate::exit::code_for(error) as i32,
     };
-    if let Err(error) = &result
-        && let Some(line) = crate::commands::failure_line(error)
-    {
-        lines.err(line);
+    if let Err(error) = &result {
+        for line in crate::commands::failure_lines(error) {
+            lines.err(line);
+        }
     }
     let drained = lines.drain();
     if !drained {

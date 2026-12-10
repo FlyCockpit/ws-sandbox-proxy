@@ -305,10 +305,10 @@ pub(crate) mod incus {
                 match client.dns_stubs.prepare(&request.sandbox_id, granted, None) {
                     Ok(port) => Some(port),
                     Err(err) => {
-                        eprintln!(
+                        crate::diagnostic::warn(format_args!(
                             "wssp: DNS hints disabled for sandbox {}: {}",
                             request.sandbox_id, err.message
-                        );
+                        ));
                         None
                     }
                 };

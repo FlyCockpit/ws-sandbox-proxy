@@ -102,7 +102,7 @@ pub fn run(args: &Args) -> Result<()> {
     match &view.login {
         Some(login) => login.print(key_slugs.as_deref(), key_credential_names.as_deref())?,
         None => {
-            output::line(format!("server: {}", view.server))?;
+            output::line(format!("server: {}", output::remote_text(view.server)))?;
             output::line("login: `WSSP_API_KEY` from the environment")?;
         }
     }
@@ -123,30 +123,74 @@ pub fn run(args: &Args) -> Result<()> {
         }
     }
     if let Some(key) = &view.key {
-        output::line(format!(
-            "key: {} ({}, {})",
-            output::remote_message(&key.name),
-            key.id,
-            key.origin
-        ))?;
-        output::line(format!("scopes: {}", key.scopes.join(" ")))?;
-        // A saved login already printed its pools (as slugs) above.
-        if view.login.is_none() && key.pool_mode == "selected" {
-            let pools: Vec<String> = key
-                .pools
-                .iter()
-                .map(|p| output::remote_message(&p.slug))
-                .collect();
-            output::line(format!("key pools: {}", pools.join(", ")))?;
+        for line in key_lines(key, view.login.is_some()) {
+            output::line(line)?;
         }
-        let limit = key
-            .max_live_sandboxes
-            .map_or_else(|| "no limit".to_owned(), |n| format!("limit {n}"));
-        output::line(format!("live sandboxes: {} ({limit})", key.live_sandboxes))?;
-        output::line(format!(
-            "key expires: {}",
-            key.expires_at.as_deref().unwrap_or("never")
-        ))?;
     }
     Ok(())
+}
+
+fn key_lines(key: &KeyInfo, has_login: bool) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "key: {} ({}, {})",
+            output::remote_text(&key.name),
+            output::remote_text(&key.id),
+            output::remote_text(&key.origin)
+        ),
+        format!(
+            "scopes: {}",
+            key.scopes
+                .iter()
+                .map(|scope| output::remote_text(scope))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+    ];
+    // A saved login already printed its pools (as slugs) above.
+    if !has_login && key.pool_mode == "selected" {
+        let pools: Vec<String> = key
+            .pools
+            .iter()
+            .map(|p| output::remote_text(&p.slug))
+            .collect();
+        lines.push(format!("key pools: {}", pools.join(", ")));
+    }
+    let limit = key
+        .max_live_sandboxes
+        .map_or_else(|| "no limit".to_owned(), |n| format!("limit {n}"));
+    lines.push(format!("live sandboxes: {} ({limit})", key.live_sandboxes));
+    lines.push(format!(
+        "key expires: {}",
+        output::remote_text(key.expires_at.as_deref().unwrap_or("never"))
+    ));
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_key_field_is_one_line_but_json_stays_raw() {
+        let hostile = "value\u{202e}\x1b\n\tforged";
+        let key: KeyInfo = serde_json::from_value(serde_json::json!({
+            "id":hostile,"name":hostile,"origin":hostile,"scopes":[hostile],
+            "resourceMode":"allOwned","poolMode":"selected",
+            "pools":[{"id":hostile,"slug":hostile,"label":hostile}],
+            "ownSandboxesOnly":false,"expiresAt":hostile,"maxLiveSandboxes":null,"liveSandboxes":0
+        }))
+        .unwrap();
+        for has_login in [false, true] {
+            for line in key_lines(&key, has_login) {
+                let line = crate::output::one_line(&line);
+                assert!(
+                    !line.trim_end().chars().any(output::is_terminal_unsafe),
+                    "{line:?}"
+                );
+            }
+        }
+        assert_eq!(serde_json::to_value(&key).unwrap()["id"], hostile);
+        assert!(crate::output::one_line(&key_lines(&key, false)[0]).contains("\\u202e"));
+    }
 }

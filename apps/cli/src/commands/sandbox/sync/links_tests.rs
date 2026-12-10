@@ -154,7 +154,9 @@ fn warning_is_single_capped_and_names_the_fix() {
             reason: SkipReason::NotPermitted,
         })
         .collect();
-    let text = skipped_warning(&skipped, SymlinkFallback::Skip).unwrap();
+    let text = skipped_warning(&skipped, SymlinkFallback::Skip)
+        .unwrap()
+        .to_string();
     assert!(text.starts_with("skipped 12 symlinks"), "{text}");
     assert!(text.contains("Developer Mode"), "{text}");
     assert!(text.contains("--symlinks copy-target"), "{text}");
@@ -174,16 +176,20 @@ fn warning_is_single_capped_and_names_the_fix() {
         target: "t\rx".to_owned(),
         reason: SkipReason::NotPermitted,
     }];
-    let text = skipped_warning(&hostile, SymlinkFallback::Skip).unwrap();
-    assert!(!text.contains('\u{1b}') && !text.contains('\r'), "{text:?}");
-    assert_eq!(text.lines().count(), 2, "{text:?}");
+    // Raw guest names (data); each printed line is escaped as one line.
+    let listing = skipped_warning(&hostile, SymlinkFallback::Skip).unwrap();
+    assert_eq!(listing.items, ["a\u{1b}[31m\nb -> t\rx"]);
+    let line = crate::output::one_line(&format!("  {}", listing.items[0]));
+    assert_eq!(line, "  a\\u001b[31m\\u000ab -> t\\u000dx\n");
 
     let one = [SkippedSymlink {
         path: "dl".to_owned(),
         target: "dir".to_owned(),
         reason: SkipReason::TargetIsDirectory,
     }];
-    let text = skipped_warning(&one, SymlinkFallback::CopyTarget).unwrap();
+    let text = skipped_warning(&one, SymlinkFallback::CopyTarget)
+        .unwrap()
+        .to_string();
     assert!(text.starts_with("skipped 1 symlink "), "{text}");
     assert!(text.contains("dl -> dir (target is a directory)"), "{text}");
 }

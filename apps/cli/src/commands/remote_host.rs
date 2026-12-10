@@ -29,7 +29,7 @@ fn guard(host: &Value) -> String {
                 .get("reason")
                 .and_then(Value::as_str)
                 .filter(|reason| !reason.is_empty())
-                .map_or_else(|| "not ok".to_owned(), output::remote_message);
+                .map_or_else(|| "not ok".to_owned(), output::remote_text);
             if !lease_active {
                 status.push_str(", lease expired");
             }

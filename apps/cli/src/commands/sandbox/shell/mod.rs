@@ -125,7 +125,7 @@ fn term_of(explicit: Option<&str>, local: Option<&str>) -> Result<String> {
         if !sandbox_protocol::valid_channel_term(term) {
             return Err(usage(format!(
                 "`TERM={}` is not a usable terminal name",
-                output::remote_message(term)
+                output::remote_text(term)
             )));
         }
         return Ok(term.to_owned());
@@ -147,7 +147,7 @@ fn request(args: &ShellArgs, tty: bool, local_term: Option<&str>) -> Result<Requ
         } else {
             return Err(usage(format!(
                 "`--env {}` is not allowed; only `TERM`, `COLORTERM`, `LANG` and `LC_*` travel to a shell",
-                output::remote_message(name)
+                output::remote_text(name)
             )));
         }
     }
@@ -212,8 +212,8 @@ fn outcome_status(outcome: Outcome, local: Option<i32>) -> Result<i32> {
             };
             Err(anyhow::anyhow!(
                 "the sandbox could not open the shell (`{}`: {})",
-                output::remote_message(&error.code),
-                output::remote_message(&error.message)
+                output::remote_text(&error.code),
+                output::remote_text(&error.message)
             )
             .context(CodedError::new(code)))
         }
@@ -577,8 +577,9 @@ fn spawn_stdin(max: usize) -> Result<mpsc::Receiver<Input>> {
 enum Item {
     /// An output frame, acknowledged once delivered.
     Output(OutputStream, u64, Vec<u8>),
-    /// One line of the CLI's own on stderr (a notice, a stdin failure).
-    Diagnostic(String),
+    /// Lines of the CLI's own on stderr (a notice, a stdin failure, the
+    /// failure lines), each through the one-line writer.
+    Diagnostic(Vec<String>),
 }
 
 /// Diagnostic lines queued and not yet written; later ones are dropped. The
@@ -616,10 +617,12 @@ impl Writer {
                 for item in receiver {
                     let (stream, seq, bytes) = match item {
                         Item::Output(stream, seq, bytes) => (stream, seq, bytes),
-                        Item::Diagnostic(line) => {
+                        Item::Diagnostic(lines) => {
                             // A diagnostic that cannot be written is lost,
                             // as on the main thread; output may still work.
-                            let _ = output::diagnostic(line);
+                            for line in lines {
+                                let _ = output::diagnostic(line);
+                            }
                             if events.send(Local::Noted).is_err() {
                                 return None;
                             }
@@ -684,10 +687,15 @@ impl Writer {
     /// [`MAX_QUEUED_DIAGNOSTICS`] are still queued or the writer stopped (it
     /// stops only on a failed write).
     fn note(&mut self, line: String) -> bool {
+        self.note_lines(vec![line])
+    }
+
+    /// [`Self::note`] for lines that belong together (one failure).
+    fn note_lines(&mut self, lines: Vec<String>) -> bool {
         if !self.running || self.diagnostics >= MAX_QUEUED_DIAGNOSTICS {
             return false;
         }
-        if self.sender.send(Item::Diagnostic(line)).is_err() {
+        if self.sender.send(Item::Diagnostic(lines)).is_err() {
             return false;
         }
         self.undelivered += 1;
@@ -835,17 +843,14 @@ fn session(credential: &UserCredential, target: &str, request: &Request) -> Resu
         Ok(status) => *status,
         Err(error) => crate::exit::code_for(error) as i32,
     };
-    let line = match &result {
-        Err(error) if !stuck => crate::commands::failure_line(error),
-        _ => None,
+    let lines = match &result {
+        Err(error) if !stuck => crate::commands::failure_lines(error),
+        _ => Vec::new(),
     };
-    // A live writer takes the error line after the output, with the same
+    // A live writer takes the error lines after the output, with the same
     // bounded time.
-    let mut written = line.is_none();
-    if let Some(line) = &line
-        && writer.running
-        && writer.note(line.clone())
-    {
+    let mut written = lines.is_empty();
+    if !lines.is_empty() && writer.running && writer.note_lines(lines.clone()) {
         stuck = writer.stuck(&events);
         written = writer.running && writer.undelivered == 0;
     }
@@ -867,7 +872,7 @@ fn session(credential: &UserCredential, target: &str, request: &Request) -> Resu
         // or after the line was queued, or refused the line: the line, if
         // unwritten, and the stdout flush get a thread of their own and the
         // same bounded time.
-        final_report(if written { None } else { line }, status);
+        final_report(if written { Vec::new() } else { lines }, status);
     }
     // The writer is alive and idle (it flushed every stdout frame, so
     // stdout holds nothing buffered) and wrote the error line: `main` only
@@ -885,20 +890,20 @@ fn session(credential: &UserCredential, target: &str, request: &Request) -> Resu
 /// process exits, so the at-exit stdout cleanup (`try_lock`, see
 /// [`session`]) skips stdout instead of retrying bytes a failed write left
 /// buffered.
-pub(super) fn final_report(line: Option<String>, status: i32) -> ! {
-    final_report_by(line, status, Instant::now() + WRITER_SETTLE)
+pub(super) fn final_report(lines: Vec<String>, status: i32) -> ! {
+    final_report_by(lines, status, Instant::now() + WRITER_SETTLE)
 }
 
 /// [`final_report`], waiting for the stdout flush and the line only until
 /// `deadline` (`wssp ssh --stdio`'s one teardown deadline).
-pub(super) fn final_report_by(line: Option<String>, status: i32, deadline: Instant) -> ! {
+pub(super) fn final_report_by(lines: Vec<String>, status: i32, deadline: Instant) -> ! {
     let (done_tx, done) = mpsc::channel::<()>();
     let spawned = std::thread::Builder::new()
         .name("wssp-shell-final".into())
         .spawn(move || {
             let mut out = std::io::stdout().lock();
             let _ = std::io::Write::flush(&mut out);
-            if let Some(line) = line {
+            for line in lines {
                 let _ = output::diagnostic(line);
             }
             let _ = done_tx.send(());
