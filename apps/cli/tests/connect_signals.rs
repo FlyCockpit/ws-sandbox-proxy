@@ -109,6 +109,8 @@ fn accept(listener: &TcpListener, daemon: &mut ManagedChild) -> TcpStream {
     }
 }
 
+/// A raw signal, only for a process that is not our child (the namespace
+/// init the wrapper forks); our own children go through `ManagedChild`.
 fn signal(target: &str, signal: &str) {
     let status = std::process::Command::new("kill")
         .args([signal, "--", target])
@@ -175,15 +177,21 @@ fn establish(tcp: TcpStream) -> tungstenite::WebSocket<TcpStream> {
 /// its parent sees death by signal rather than an exit status.
 #[test]
 fn c55_shutdown_signal_closes_the_relay_normally_then_dies_by_that_signal() {
-    for (sent, to_group, expected) in [("-TERM", false, SIGTERM), ("-INT", true, SIGINT)] {
+    use sandbox_runtime::ChildSignal;
+    for (sent, to_group, expected) in [
+        (ChildSignal::SIGTERM, false, SIGTERM),
+        (ChildSignal::SIGINT, true, SIGINT),
+    ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let temp = tempfile::tempdir().unwrap();
         let mut daemon = spawn_daemon(&listener, &temp);
         let tcp = accept(&listener, &mut daemon);
         let mut wire = establish(tcp);
-        let pid = daemon.id().to_string();
-        let target = if to_group { format!("-{pid}") } else { pid };
-        signal(&target, sent);
+        if to_group {
+            daemon.signal_group(sent).unwrap();
+        } else {
+            daemon.signal(sent).unwrap();
+        }
         let close = loop {
             match wire.read() {
                 Ok(Message::Close(frame)) => break frame,
@@ -217,7 +225,9 @@ fn c55_l11_a_shutdown_signal_ends_a_stalled_relay_handshake() {
     // Accepted but never answered: the upgrade stalls.
     let _stalled = accept(&listener, &mut daemon);
     let sent = Instant::now();
-    signal(&daemon.id().to_string(), "-TERM");
+    daemon
+        .signal(sandbox_runtime::ChildSignal::SIGTERM)
+        .unwrap();
     let status = wait_for_exit(&mut daemon, Duration::from_secs(5));
     assert_eq!(status.signal(), Some(SIGTERM), "{status:?}");
     assert!(
@@ -242,15 +252,18 @@ fn c55_a_second_signal_during_shutdown_exits_at_once_by_that_signal() {
     .expect("spawn wssp host run");
     // Accepted but never answered: the daemon is mid-handshake.
     let _stalled = accept(&listener, &mut daemon);
-    let pid = daemon.id().to_string();
-    signal(&pid, "-TERM");
+    daemon
+        .signal(sandbox_runtime::ChildSignal::SIGTERM)
+        .unwrap();
     thread::sleep(Duration::from_millis(500));
     assert!(
         daemon.try_wait().unwrap().is_none(),
         "the first signal only requests a graceful shutdown"
     );
     let sent = Instant::now();
-    signal(&format!("-{pid}"), "-INT");
+    daemon
+        .signal_group(sandbox_runtime::ChildSignal::SIGINT)
+        .unwrap();
     let status = wait_for_exit(&mut daemon, Duration::from_secs(5));
     assert_eq!(status.signal(), Some(SIGINT), "{status:?}");
     assert!(sent.elapsed() < Duration::from_secs(5));

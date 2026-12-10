@@ -1,5 +1,7 @@
 //! Pid-reuse policy: every raw signal or wait primitive in the daemon and CLI
-//! production sources is a reviewed site. Host children are signalled only
+//! production sources, and in the shared test-child helper
+//! (`tests/support/managed_child.rs`, which must have none), is a reviewed
+//! site. Host children are signalled only
 //! while known unreaped, through `sandbox_runtime::HostChild` / `GroupHandle`
 //! (the reap and every signal share one slot lock), by a single `&mut` owner
 //! that has not observed the reap yet. Processes that are not our children
@@ -138,6 +140,18 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "crates/sandbox-runtime/src/owned_child.rs",
+        "signal::kill",
+        1,
+        "GroupHandle::signal_leader: the leader alone, under the slot lock while unreaped",
+    ),
+    (
+        "crates/sandbox-runtime/src/lib.rs",
+        "use nix::sys::signal::Signal as ChildSignal",
+        1,
+        "the signal type of HostChild/GroupHandle signals, re-exported (no primitive)",
+    ),
+    (
+        "crates/sandbox-runtime/src/owned_child.rs",
         "kill_unreaped_pty_group(",
         1,
         "definition",
@@ -153,6 +167,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "clone_killer()",
         1,
         "terminate_and_reap: SIGHUP only while WNOWAIT reports the unreaped leader running, same owner",
+    ),
+    (
+        "crates/sandbox-runtime/tests/support/managed_child.rs",
+        "pidfd_send_signal(",
+        1,
+        "Pinned::kill: a test's non-child process, through a pidfd verified (after the open) against the pid + start ticks the fixture published",
     ),
     (
         "apps/cli/src/host_process.rs",
@@ -227,6 +247,11 @@ fn every_raw_signal_or_wait_site_is_a_reviewed_pid_reuse_site() {
     for dir in &dirs {
         sources(dir, &mut files);
     }
+    // The shared test-child helper every asynchronous test spawn goes
+    // through: it signals only through the slot (`HostChild`), never raw.
+    let helper = root.join("crates/sandbox-runtime/tests/support/managed_child.rs");
+    assert!(helper.is_file(), "the shared test-child helper moved");
+    files.push(helper);
     assert!(
         files
             .iter()
@@ -253,6 +278,144 @@ fn every_raw_signal_or_wait_site_is_a_reviewed_pid_reuse_site() {
         found, allowed,
         "raw signal/wait sites changed: review each against the pid-reuse rule \
          (signal only while known unreaped) and update ALLOWED"
+    );
+}
+
+/// Test code: the same primitives in test files (`tests/`, `*_tests.rs`,
+/// `tests.rs`) and inline test modules. A test signals its own children only
+/// through `ManagedChild` (the `HostChild` slot) and a non-child only through
+/// a `Pinned` pidfd verified against its published identity, so every raw
+/// site left here targets a process proven unreaped at that moment, or sends
+/// nothing. (file, pattern or
+/// import, count, why the target cannot be a recycled pid).
+const ALLOWED_IN_TESTS: &[(&str, &str, usize, &str)] = &[
+    (
+        "apps/cli/tests/connect_signals.rs",
+        "Command::new(\"kill\")",
+        1,
+        "signal(): the PID-1 wrapper's namespace init, a live descendant whose NSpid was just read",
+    ),
+    (
+        "apps/cli/tests/ssh_stdio.rs",
+        "kill_process(",
+        1,
+        "signal(): the ProxyCommand's `cat` (not our child), found among the live session's descendants while ssh runs",
+    ),
+    (
+        "crates/sandbox-runtime/src/incus/channel_shim_tests.rs",
+        "Command::new(\"kill\")",
+        1,
+        "the relay's wrapper, just seen blocked writing READY: alive, so its group id is pinned",
+    ),
+    (
+        "crates/sandbox-runtime/src/incus/channel_shim_tests.rs",
+        "SigIgn",
+        1,
+        "a /proc status field name; no disposition is changed",
+    ),
+    (
+        "crates/sandbox-runtime/src/incus/client.rs",
+        "Command::new(\"kill\")",
+        1,
+        "kill -0 sends no signal: a liveness probe a recycled pid could only fail",
+    ),
+    (
+        "crates/sandbox-runtime/src/incus/client/lifecycle_monitor.rs",
+        "Command::new(\"kill\")",
+        2,
+        "the registered monitor (the client registry's HostChild), alive in its endless loop; only its registry reaps it, after it dies",
+    ),
+    (
+        "crates/sandbox-runtime/src/incus/pty_shim_tests.rs",
+        "kill_unreaped_pty_group(",
+        1,
+        "asserts the refusal of pid 0, this process and its own group: nothing is signalled",
+    ),
+    (
+        "crates/sandbox-runtime/src/incus/signal_helper_tests.rs",
+        "Command::new(\"kill\")",
+        2,
+        "leader-only TERM/INT/HUP to the wrapper session leader right after READY; Leader::drop's group kill only while our stopped `setsid -w` child still parents that leader",
+    ),
+    (
+        "crates/sandbox-runtime/src/owned_child_tests.rs",
+        "waitid(",
+        1,
+        "the test's own WNOWAIT observation of its child, never a reap",
+    ),
+];
+
+fn test_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            test_sources(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn every_raw_signal_or_wait_site_in_test_code_is_reviewed() {
+    let root = root();
+    let mut dirs = vec![root.join("apps/cli/src"), root.join("apps/cli/tests")];
+    for crate_dir in std::fs::read_dir(root.join("crates"))
+        .expect("crates")
+        .flatten()
+    {
+        dirs.push(crate_dir.path().join("src"));
+        dirs.push(crate_dir.path().join("tests"));
+    }
+    let mut files = Vec::new();
+    for dir in &dirs {
+        test_sources(dir, &mut files);
+    }
+    let mut found = BTreeMap::new();
+    for file in &files {
+        let relative = file
+            .strip_prefix(&root)
+            .expect("under root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        // This file names every pattern; the shared helper is scanned (and
+        // must stay clean) with the production sources.
+        if relative.ends_with("tests/pid_reuse_policy.rs")
+            || relative.ends_with("tests/support/managed_child.rs")
+        {
+            continue;
+        }
+        let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let test_file = relative.split('/').any(|part| part == "tests")
+            || name.ends_with("_tests.rs")
+            || name == "tests.rs";
+        let code = strip_comments(&std::fs::read_to_string(file).expect("source"));
+        let all = raw_sites_in(&code);
+        let production = if test_file {
+            BTreeMap::new()
+        } else {
+            raw_sites_in(&strip_test_modules(&code))
+        };
+        for (pattern, count) in all {
+            let count = count - production.get(&pattern).copied().unwrap_or(0);
+            if count > 0 {
+                found.insert((relative.clone(), pattern), count);
+            }
+        }
+    }
+    let allowed: BTreeMap<_, _> = ALLOWED_IN_TESTS
+        .iter()
+        .map(|(file, pattern, count, _)| (((*file).to_string(), (*pattern).to_string()), *count))
+        .collect();
+    assert_eq!(
+        found, allowed,
+        "raw signal/wait sites in test code changed: signal a test's own child through \
+         ManagedChild and a non-child through a Pinned pidfd; otherwise review the site \
+         (its target must be seen alive and unreaped, or nothing is sent) and update \
+         ALLOWED_IN_TESTS"
     );
 }
 
@@ -433,7 +596,11 @@ fn strip_test_modules(code: &str) -> String {
 
 /// Occurrences of each pattern in production code.
 fn raw_sites(text: &str) -> BTreeMap<String, usize> {
-    let code = strip_test_modules(&strip_comments(text));
+    raw_sites_in(&strip_test_modules(&strip_comments(text)))
+}
+
+/// The raw sites of already comment-stripped code.
+fn raw_sites_in(code: &str) -> BTreeMap<String, usize> {
     let mut found = BTreeMap::new();
     for (at, _) in code.match_indices("use ") {
         let start_of_item = code[..at]

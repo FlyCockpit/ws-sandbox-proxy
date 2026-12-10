@@ -672,6 +672,9 @@ ns.update(time=VirtualClock, started=0.0)
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The shared test-child helper is Unix-only (it owns children through
+    // `HostChild`); only the freezer fixture below spawns through it.
+    #[cfg(unix)]
     use crate::managed_child::ManagedChild;
     use crate::scratch::ScratchDir;
 
@@ -1483,6 +1486,7 @@ ns.update(fcntl=fake, CLOUD_DIR={cloud:?}, TRIM_ROOT={root:?})
     /// helper freezes PID 1 and the writer, scrubs, verifies, and the
     /// credential stays gone. Runs in a private user+PID+net+cgroup namespace
     /// inside a delegated systemd user scope; skipped where unavailable.
+    #[cfg(unix)]
     #[test]
     fn freeze_holds_against_pid1_sigcont_and_escaping_writers() {
         if !delegated_freezer_available() {

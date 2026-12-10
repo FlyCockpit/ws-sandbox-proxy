@@ -1093,11 +1093,7 @@ fn a_signal_before_ready_closes_the_pending_channel() {
             bytes
         });
         opened.recv_timeout(Duration::from_secs(15)).unwrap();
-        rustix::process::kill_process(
-            rustix::process::Pid::from_raw(child.id() as i32).unwrap(),
-            signal,
-        )
-        .unwrap();
+        child.signal(rustix_signal(signal)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);
         let exit = loop {
             if let Some(exit) = child.try_wait().unwrap() {
@@ -2067,11 +2063,9 @@ fn pty_shell_is_raw_echoes_resizes_and_restores_the_terminal() {
         thread::sleep(Duration::from_millis(10));
     }
     pty::resize(&pair.master, 40, 120);
-    rustix::process::kill_process(
-        rustix::process::Pid::from_raw(child.id() as i32).unwrap(),
-        rustix::process::Signal::WINCH,
-    )
-    .unwrap();
+    child
+        .signal(rustix_signal(rustix::process::Signal::WINCH))
+        .unwrap();
     to_peer.send("resized").unwrap();
     let resize = next("resize");
     assert_eq!(
@@ -2169,11 +2163,9 @@ fn sigquit_in_a_pty_session_closes_the_channel_and_restores_the_terminal() {
         assert!(Instant::now() < deadline, "the terminal never went raw");
         thread::sleep(Duration::from_millis(10));
     }
-    rustix::process::kill_process(
-        rustix::process::Pid::from_raw(child.id() as i32).unwrap(),
-        rustix::process::Signal::QUIT,
-    )
-    .unwrap();
+    child
+        .signal(rustix_signal(rustix::process::Signal::QUIT))
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -2213,11 +2205,12 @@ fn collect(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> 
 }
 
 fn kill(child: &ManagedChild, signal: rustix::process::Signal) {
-    rustix::process::kill_process(
-        rustix::process::Pid::from_raw(child.id() as i32).unwrap(),
-        signal,
-    )
-    .unwrap();
+    child.signal(rustix_signal(signal)).unwrap();
+}
+
+/// A test's rustix signal as the helper's (slot-checked) signal type.
+fn rustix_signal(signal: rustix::process::Signal) -> sandbox_runtime::ChildSignal {
+    sandbox_runtime::ChildSignal::try_from(signal.as_raw()).unwrap()
 }
 
 /// Limits whose silence limit, `max(3 × ping, idle)`, is 1 s.

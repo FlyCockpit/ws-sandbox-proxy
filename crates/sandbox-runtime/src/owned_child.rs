@@ -85,6 +85,29 @@ impl GroupHandle {
         sent
     }
 
+    /// Signal the leader alone (not its group), only while it is unreaped:
+    /// the same slot rule as [`Self::signal_group`]. Refused for pid 0/1 and
+    /// this process.
+    pub fn signal_leader(&self, signal: Signal) -> GroupSignal {
+        let child = lock(&self.0);
+        if child.is_none() {
+            return GroupSignal::Reaped;
+        }
+        let pid = self.0.pid;
+        let Some(raw) = i32::try_from(pid)
+            .ok()
+            .filter(|_| pid > 1 && pid != std::process::id())
+        else {
+            return GroupSignal::Refused;
+        };
+        let sent = match nix::sys::signal::kill(Pid::from_raw(raw), signal) {
+            Ok(()) => GroupSignal::Sent,
+            Err(_) => GroupSignal::Failed,
+        };
+        drop(child);
+        sent
+    }
+
     pub fn is_reaped(&self) -> bool {
         lock(&self.0).is_none()
     }
@@ -183,11 +206,11 @@ pub fn exit_state(pid: u32, block: bool) -> io::Result<ExitState> {
     })
 }
 
-/// One non-reaping observation: running, terminated (with the exit code when
-/// it exited normally, `None` when a signal killed it), or gone (`ECHILD`).
+/// One non-reaping observation: running, terminated (with its exit status:
+/// the code, or the signal that killed it), or gone (`ECHILD`).
 enum Observation {
     Running,
-    Terminated(Option<i32>),
+    Terminated(ExitStatus),
     Gone,
 }
 
@@ -208,7 +231,7 @@ fn observe(pid: u32, block: bool) -> io::Result<Observation> {
         }
         match waitid(WaitId::Pid(pid), options) {
             Ok(None) => return Ok(Observation::Running),
-            Ok(Some(status)) => return terminal_code(&status).map(Observation::Terminated),
+            Ok(Some(status)) => return terminal_status(&status).map(Observation::Terminated),
             // A signal handler (quiesce, shutdown) interrupted the wait.
             Err(rustix::io::Errno::INTR) => continue,
             Err(rustix::io::Errno::CHILD) => return Ok(Observation::Gone),
@@ -220,13 +243,20 @@ fn observe(pid: u32, block: bool) -> io::Result<Observation> {
 /// `WEXITED` reports only terminations: a normal exit (`CLD_EXITED`) or a
 /// death by any signal number (`CLD_KILLED` / `CLD_DUMPED`). Anything else
 /// is not proof of exit.
-/// The exit code is read from the same raw status (`si_status` of
-/// `CLD_EXITED`); a signal death has none.
-fn terminal_code(status: &WaitIdStatus) -> io::Result<Option<i32>> {
+/// The status is rebuilt from the same raw `siginfo` in the wait-status
+/// encoding `ExitStatus` decodes on Linux and macOS alike: the code
+/// (`si_status` of `CLD_EXITED`) in bits 8..16, or the signal number (any,
+/// real-time included) in bits 0..7 with 0x80 for a core dump.
+fn terminal_status(status: &WaitIdStatus) -> io::Result<ExitStatus> {
+    use std::os::unix::process::ExitStatusExt;
     if status.exited() {
-        Ok(status.exit_status())
+        Ok(ExitStatus::from_raw(
+            (status.exit_status().unwrap_or_default() & 0xff) << 8,
+        ))
     } else if status.killed() || status.dumped() {
-        Ok(None)
+        let signal = status.terminating_signal().unwrap_or_default() & 0x7f;
+        let core = if status.dumped() { 0x80 } else { 0 };
+        Ok(ExitStatus::from_raw(signal | core))
     } else {
         Err(io::Error::other(format!(
             "waitid reported a non-terminal state (si_code {})",
@@ -307,6 +337,10 @@ impl HostChild {
         self.handle.signal_group(signal)
     }
 
+    pub fn signal_leader(&self, signal: Signal) -> GroupSignal {
+        self.handle.signal_leader(signal)
+    }
+
     /// The child was lost (`ECHILD`): its pid may already be recycled, so
     /// not even `waitid` may name it again.
     fn lost(&self) -> bool {
@@ -341,7 +375,7 @@ impl HostChild {
         }
         match observe(self.id(), false)? {
             Observation::Running => Ok(None),
-            Observation::Terminated(code) => Ok(Some(code.unwrap_or(-1))),
+            Observation::Terminated(status) => Ok(Some(status.code().unwrap_or(-1))),
             Observation::Gone => {
                 self.forget_lost();
                 Ok(Some(-1))
@@ -350,6 +384,26 @@ impl HostChild {
     }
 
     /// The kernel no longer knows this child: nothing may signal its pid.
+    /// The leader's exit status once it has exited, WITHOUT reaping it: the
+    /// pid and group stay pinned until [`Self::try_reap`] / [`Self::reap`].
+    /// `None` while it runs; `ECHILD` once it was lost.
+    pub fn exit_status(&self) -> io::Result<Option<ExitStatus>> {
+        if let Some(status) = self.status {
+            return Ok(Some(status));
+        }
+        if self.lost() {
+            return Err(Errno::ECHILD.into());
+        }
+        match observe(self.id(), false)? {
+            Observation::Running => Ok(None),
+            Observation::Terminated(status) => Ok(Some(status)),
+            Observation::Gone => {
+                self.forget_lost();
+                Err(Errno::ECHILD.into())
+            }
+        }
+    }
+
     fn forget_lost(&self) {
         lock(&self.handle.0).take();
     }
@@ -729,6 +783,7 @@ pub(crate) mod seam {
     }
 }
 
-#[cfg(test)]
+/// Linux-only: the tests use `/proc`, real-time signals and Linux `waitid`.
+#[cfg(all(test, target_os = "linux"))]
 #[path = "owned_child_tests.rs"]
 mod tests;

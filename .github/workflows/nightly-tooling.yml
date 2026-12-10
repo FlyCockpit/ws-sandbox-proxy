@@ -108,8 +108,10 @@ jobs:
         with:
           workspaces: . -> target
 
-      - name: Build the daemon
-        run: cargo build -p wssp --bin wssp --locked
+      - name: Build the daemon and the leak check
+        run: |
+          cargo build -p wssp --bin wssp --locked
+          cargo build -p xtask --locked
 
       - name: Validate the seed
         run: |
@@ -122,6 +124,7 @@ jobs:
       # test files than shards; the cells themselves never skip silently.
       - name: Relay chaos full matrix
         run: >-
+          target/debug/xtask leak-check --
           pnpm test:relay-chaos:full
           --shard=${{ matrix.shard }}/2
           --sequence.seed="$RELAY_CHAOS_SEED"

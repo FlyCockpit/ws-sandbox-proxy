@@ -1880,13 +1880,7 @@ fn run_interrupted(mut cmd: Command, ready: impl Fn() -> bool) -> (Output, Durat
     // Let the CLI reach its retry wait.
     thread::sleep(Duration::from_millis(200));
     let interrupted = Instant::now();
-    assert!(
-        Command::new("kill")
-            .args(["-INT", &child.id().to_string()])
-            .status()
-            .unwrap()
-            .success()
-    );
+    child.signal(sandbox_runtime::ChildSignal::SIGINT).unwrap();
     let out = child.wait_with_output().unwrap();
     (out, interrupted.elapsed())
 }
@@ -2335,13 +2329,7 @@ fn exec_interrupted_while_its_output_is_blocked_cancels_and_exits_130() {
     thread::sleep(Duration::from_millis(300));
     assert!(child.try_wait().unwrap().is_none(), "the CLI exited early");
     let interrupted = Instant::now();
-    assert!(
-        Command::new("kill")
-            .args(["-INT", &child.id().to_string()])
-            .status()
-            .unwrap()
-            .success()
-    );
+    child.signal(sandbox_runtime::ChildSignal::SIGINT).unwrap();
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;

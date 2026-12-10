@@ -148,8 +148,9 @@ enum Queued {
 struct GuestChan {
     kind: Kind,
     stdin: Option<mpsc::Sender<StdinMsg>>,
-    /// The process group to signal (process channels).
-    pid: Option<u32>,
+    /// The process group to signal (process channels), through the child's
+    /// slot: a no-op once the waiter thread has reaped it.
+    group: Option<sandbox_runtime::GroupHandle>,
     queue: VecDeque<Queued>,
     sent: [u64; 2],
     acked: [u64; 2],
@@ -342,7 +343,7 @@ impl Session {
         let mut chan = GuestChan {
             kind,
             stdin: None,
-            pid: None,
+            group: None,
             queue: VecDeque::new(),
             sent: [0; 2],
             acked: [0; 2],
@@ -398,7 +399,7 @@ impl Session {
                         return;
                     }
                 };
-                chan.pid = Some(child.id());
+                chan.group = Some(child.handle());
                 // A pty has one output stream: stderr joins stdout.
                 let err_stream = if kind == Kind::Pty {
                     OutputStream::Stdout
@@ -512,17 +513,19 @@ impl Session {
                 }
             }
             ClientControl::Signal { channel, signal } => {
-                if let Some(pid) = self.channels.get(&channel).and_then(|chan| chan.pid) {
+                if let Some(group) = self
+                    .channels
+                    .get(&channel)
+                    .and_then(|chan| chan.group.as_ref())
+                {
+                    use sandbox_runtime::ChildSignal;
                     let signal = match signal {
-                        wire::Signal::Int => rustix::process::Signal::INT,
-                        wire::Signal::Term => rustix::process::Signal::TERM,
-                        wire::Signal::Hup => rustix::process::Signal::HUP,
-                        wire::Signal::Kill => rustix::process::Signal::KILL,
+                        wire::Signal::Int => ChildSignal::SIGINT,
+                        wire::Signal::Term => ChildSignal::SIGTERM,
+                        wire::Signal::Hup => ChildSignal::SIGHUP,
+                        wire::Signal::Kill => ChildSignal::SIGKILL,
                     };
-                    let _ = rustix::process::kill_process_group(
-                        rustix::process::Pid::from_raw(pid as i32).unwrap(),
-                        signal,
-                    );
+                    group.signal_group(signal);
                 }
             }
             ClientControl::Close { channel } => self.close(channel, Intent::Client),
@@ -540,11 +543,8 @@ impl Session {
         chan.done = true;
         chan.credit.finish();
         chan.stdin = None;
-        if let Some(pid) = chan.pid {
-            let _ = rustix::process::kill_process_group(
-                rustix::process::Pid::from_raw(pid as i32).unwrap(),
-                rustix::process::Signal::KILL,
-            );
+        if let Some(group) = &chan.group {
+            group.kill_group();
         }
         let frames = ExitFrames {
             stdout: chan.sent[0],
@@ -712,11 +712,8 @@ impl Session {
     fn kill_all(&mut self) {
         for chan in self.channels.values() {
             chan.credit.finish();
-            if let Some(pid) = chan.pid {
-                let _ = rustix::process::kill_process_group(
-                    rustix::process::Pid::from_raw(pid as i32).unwrap(),
-                    rustix::process::Signal::KILL,
-                );
+            if let Some(group) = &chan.group {
+                group.kill_group();
             }
         }
     }
@@ -1142,13 +1139,11 @@ fn run(mut command: Command, stdin: Option<Vec<u8>>, limit: Duration) -> std::pr
         });
     }
     let (done, finished) = mpsc::channel();
-    let pid = child.id();
+    // Through the slot: the watchdog never signals a reaped (recyclable) pid.
+    let group = child.handle();
     let watchdog = thread::spawn(move || {
         if finished.recv_timeout(limit).is_err() {
-            let _ = rustix::process::kill_process_group(
-                rustix::process::Pid::from_raw(pid as i32).unwrap(),
-                rustix::process::Signal::KILL,
-            );
+            group.kill_group();
         }
     });
     let output = child.wait_with_output().unwrap();
@@ -1424,6 +1419,8 @@ const WRITE_SYSCALL: &str = "1";
 #[cfg(target_arch = "aarch64")]
 const WRITE_SYSCALL: &str = "64";
 
+/// A raw signal, only for a process that is not our child (the ProxyCommand's
+/// `cat`); our own children are signalled through `ManagedChild`'s slot.
 fn signal(pid: u32, signal: rustix::process::Signal) {
     let _ =
         rustix::process::kill_process(rustix::process::Pid::from_raw(pid as i32).unwrap(), signal);
@@ -1776,10 +1773,7 @@ fn a_transfer_runs_at_the_pace_of_its_window() {
             let _ = done.send((first.map(|at| at.elapsed()), got));
         });
         let Ok((elapsed, got)) = finished.recv_timeout(Duration::from_secs(300)) else {
-            let _ = rustix::process::kill_process_group(
-                rustix::process::Pid::from_raw(child.id() as i32).unwrap(),
-                rustix::process::Signal::KILL,
-            );
+            let _ = child.signal_group(sandbox_runtime::ChildSignal::SIGKILL);
             panic!("the download did not end within 300 s");
         };
         let down = per_mib(elapsed.expect("no download").as_secs_f64());
@@ -3385,7 +3379,7 @@ fn ssh_killed_while_a_forward_is_jammed_ends_the_endpoint_within_the_bound() {
     });
     let endpoint = endpoint_of(session.id());
     let _jam = Jam::start(&world, ports[0]);
-    signal(session.id(), rustix::process::Signal::KILL);
+    let _ = session.signal(rustix_signal(rustix::process::Signal::KILL));
     let _ = session.wait();
     wait_until(
         Duration::from_secs(10),
@@ -3469,7 +3463,9 @@ impl PipedProxy {
     /// Let `cat` go and wait for ssh.
     fn release(mut self) {
         signal(self.cat, rustix::process::Signal::CONT);
-        signal(self.session.id(), rustix::process::Signal::TERM);
+        let _ = self
+            .session
+            .signal(rustix_signal(rustix::process::Signal::TERM));
         let _ = exit_within(&mut self.session, Duration::from_secs(20), "ssh");
         join_within(self.output, LIMIT, "the reader of ssh's stdout");
     }
@@ -3516,7 +3512,9 @@ fn the_end_of_stdin_ends_the_endpoint_while_its_stdout_is_blocked() {
     });
     proxy.block_stdout();
     // ssh holds the only writer of the endpoint's stdin.
-    signal(proxy.session.id(), rustix::process::Signal::KILL);
+    let _ = proxy
+        .session
+        .signal(rustix_signal(rustix::process::Signal::KILL));
     let closed = Instant::now();
     wait_until(
         Duration::from_secs(15),
@@ -3575,7 +3573,9 @@ fn the_end_of_stdin_behind_a_full_read_ahead_ends_the_endpoint() {
         || world.last_note_is("read-ahead full", "read-ahead open"),
     );
     // ssh holds the only writer of the endpoint's stdin.
-    signal(proxy.session.id(), rustix::process::Signal::KILL);
+    let _ = proxy
+        .session
+        .signal(rustix_signal(rustix::process::Signal::KILL));
     let closed = Instant::now();
     wait_until(
         Duration::from_secs(15),
@@ -3818,7 +3818,7 @@ fn a_control_master_with_a_jammed_forward_serves_new_sessions() {
     }
     assert!(world.window_exhausted(jam.local), "the jammed window moved");
     assert_eq!(world.fake.upgrades.load(Ordering::SeqCst), 1);
-    signal(master.id(), rustix::process::Signal::TERM);
+    let _ = master.signal(rustix_signal(rustix::process::Signal::TERM));
     let _ = exit_within(&mut master, LIMIT, "the master");
 }
 
@@ -4585,7 +4585,7 @@ fn a_control_master_serves_more_than_128_completed_and_refused_channels() {
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(text(&output.stdout), "still\n");
     assert_eq!(world.fake.upgrades.load(Ordering::SeqCst), 1);
-    signal(master.id(), rustix::process::Signal::TERM);
+    let _ = master.signal(rustix_signal(rustix::process::Signal::TERM));
     let _ = exit_within(&mut master, LIMIT, "the master");
 }
 
@@ -4844,4 +4844,9 @@ fn only_modern_algorithms_are_offered() {
         );
         assert_eq!(world.fake.opens().len(), opened, "{legacy:?}");
     }
+}
+
+/// A test's rustix signal as the helper's (slot-checked) signal type.
+fn rustix_signal(signal: rustix::process::Signal) -> sandbox_runtime::ChildSignal {
+    sandbox_runtime::ChildSignal::try_from(signal.as_raw()).unwrap()
 }

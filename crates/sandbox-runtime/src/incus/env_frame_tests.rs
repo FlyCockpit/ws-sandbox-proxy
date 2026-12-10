@@ -695,12 +695,20 @@ fn env_frame_preserves_timeout_cancel_and_expiry_cleanup() {
         let request = req.clone();
         let handle = thread::spawn(move || run_stream(&worker, &request));
         let until = Instant::now() + Duration::from_secs(5);
-        let pid = loop {
-            if let Some(pid) = supervisor.active_guest_pid(&req.operation_id) {
-                break pid;
+        // The wrapper's published start identity: pid and kernel start time.
+        let birth = loop {
+            if let Some(birth) = supervisor.active_birth(&req.operation_id) {
+                break birth;
             }
             assert!(Instant::now() < until);
             thread::sleep(Duration::from_millis(5));
+        };
+        let pid = birth.pid;
+        // The modeled guest group is cleaned up even if an assertion below
+        // fails first (see the expiry case).
+        let guest_group = crate::managed_child::GroupCleanup {
+            leader: pid,
+            start: birth.start_ticks,
         };
         if mode == "timeout" || mode == "expiry" {
             let args: Vec<String> =
@@ -724,13 +732,10 @@ fn env_frame_preserves_timeout_cancel_and_expiry_cleanup() {
         let result = handle.join().unwrap();
         // Expired authority leaves guest outcome uncertain; the test owns this
         // modeled guest group and reaps it without inventing runtime evidence.
+        // Killed member by member through identity-verified pidfds, while
+        // its leader still runs as the wrapper that published its birth.
         if mode == "expiry" {
-            let _ =
-                crate::host_child::command("/bin/kill", crate::host_child::Environment::PathOnly)
-                    .args(["-KILL", "--", &format!("-{pid}")])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+            drop(guest_group);
         }
         match mode {
             "timeout" => assert_eq!(result.unwrap_err().code, SandboxErrorCode::Timeout),

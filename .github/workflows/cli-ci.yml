@@ -97,18 +97,27 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends openssh-client openssh-sftp-server rsync
+      # Every test binary runs under the leak check, as Cargo's target
+      # runner: a process a test started (daemon, ssh, tunnel client,
+      # helper) that outlives its binary fails the step and is named.
+      - run: cargo build -p xtask --locked
       - run: cargo test --workspace --all-targets --locked
         env:
           WSSP_REQUIRE_SSH_TOOLS: "1"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/target/debug/xtask leak-check --
       # `--all-targets` skips doctests; run them explicitly.
       - run: cargo test --workspace --doc --locked
       # Slow tests are `#[ignore]`d so local runs stay fast; CI still runs them.
       - run: cargo test -p wssp --locked -- --ignored census_registers_after_more_than_thirty_seconds_of_acl_writer_contention
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/target/debug/xtask leak-check --
       # Reconnect chaos timing knob (`WSSP_TEST_RELAY_TIMING`) and the
       # widen-only runtime timing knob (`WSSP_TEST_RUNTIME_TIMING`) are
       # debug-only: the release unit tests prove them inert, and the shipped
       # binary must not even name the variables.
       - name: Release build ignores the debug-only test knobs
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/target/debug/xtask leak-check --
         run: |
           cargo test -p wssp --release --locked --lib sandbox_relay::test_timing
           cargo test -p wssp --release --locked --lib shared_incus_override

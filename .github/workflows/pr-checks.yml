@@ -237,8 +237,14 @@ jobs:
         with:
           workspaces: . -> target
 
+      # The JS unit suite and the wire suites run under the leak check: a
+      # process they start (daemon, ssh, tunnel client, helper) that
+      # outlives them fails the step.
+      - name: Build the leak check
+        run: cargo build -p xtask --locked
+
       - name: Test
-        run: pnpm test
+        run: target/debug/xtask leak-check -- pnpm test
 
       # Real-PostgreSQL layer (`*.pg.test.ts`): one disposable PostgreSQL
       # container per run, owned and removed by scripts/test-pg.mjs, which never
@@ -258,10 +264,10 @@ jobs:
         run: pnpm exec vitest run apps/web/src/components/device-page.test.ts
 
       - name: Cancellation wire contract (builds CLI; local transport double only)
-        run: pnpm test:cancel-wire
+        run: target/debug/xtask leak-check -- pnpm test:cancel-wire
 
       - name: Relay chaos PR subset (loopback fault proxy)
-        run: pnpm test:relay-chaos
+        run: target/debug/xtask leak-check -- pnpm test:relay-chaos
 
       # The previous release's own server code (built from its commit, its own
       # lockfile) must accept this tree's daemon hello (docs/guide/hosts.md

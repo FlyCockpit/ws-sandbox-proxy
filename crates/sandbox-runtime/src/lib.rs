@@ -21,8 +21,12 @@ pub use teardown_hook::{
     set_network_created_hook, set_network_removed_hook, set_network_teardown_hook,
 };
 mod capture;
-/// Shared test-only child ownership (one module for the whole crate).
+/// The crate under its own name, so the shared test helper's
+/// `sandbox_runtime::` paths resolve here as in the CLI's tests.
 #[cfg(test)]
+extern crate self as sandbox_runtime;
+/// Shared test-only child ownership (one module for the whole crate).
+#[cfg(all(test, unix))]
 #[path = "../tests/support/managed_child.rs"]
 mod managed_child;
 /// Shared test-only canonicalized scratch directory (one module for the whole crate).
@@ -65,14 +69,20 @@ pub mod guard;
 mod host_child;
 mod host_pty;
 /// Host children signalled only while known unreaped (pid-reuse safety).
-#[cfg(target_os = "linux")]
+/// Every Unix: the shared test helper (`tests/support/managed_child.rs`)
+/// owns its children through it on macOS too.
+#[cfg(unix)]
 mod owned_child;
 pub use host_child::{
     Environment as HostChildEnvironment, agent_command as host_agent_command,
     command as host_child_command,
 };
 pub use host_pty::{HostPtyOpener, LocalHostPtyOpener};
-#[cfg(target_os = "linux")]
+/// The signal type of [`HostChild`] / [`GroupHandle`] signals, for callers
+/// that do not depend on nix themselves (the shared test helper on macOS).
+#[cfg(unix)]
+pub use nix::sys::signal::Signal as ChildSignal;
+#[cfg(unix)]
 pub use owned_child::{ExitState, GroupHandle, GroupSignal, HostChild, exit_state};
 mod image;
 mod image_validate;

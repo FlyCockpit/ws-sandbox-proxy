@@ -20,20 +20,25 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# `owned_child` (every Unix: the shared test helper owns its children through
+# it on macOS too). `process` + `signal`: its slot-checked group kill. apps/cli
+# already enables both features of this same nix; both crates are in
+# Cargo.lock already, so no new crate.
+nix = { workspace = true, features = ["process", "signal"] }
+# `process`: `owned_child`'s non-reaping exit observation (`waitid(WNOWAIT)`)
+# with the raw `si_code` (nix decodes the signal through an enum without
+# real-time values).
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # open-flag constants for the PTY input-queue drain
 # (`O_NOCTTY | O_NONBLOCK` differ per architecture). Constants only: no FFI.
 libc = "0.2.191"
-# `process` + `signal`: the group kill of `owned_child`. apps/cli already
-# enables both features of this same nix, so nothing new is compiled.
-nix = { workspace = true, features = ["process", "signal"] }
 portable-pty.workspace = true
 # The DNS stub's source check reads UDP socket owners from the kernel's
-# `sock_diag` netlink dump without `unsafe`; `process`: `owned_child`'s
-# non-reaping exit observation (`waitid(WNOWAIT)`) with the raw `si_code`
-# (nix decodes the signal through an enum without real-time values).
-# rustix is already in Cargo.lock with these features (apps/cli); no new crate.
-rustix = { version = "1.1.6", default-features = false, features = ["std", "net", "process"] }
+# `sock_diag` netlink dump without `unsafe`.
+rustix = { version = "1.1.6", default-features = false, features = ["net"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # `fs` for the PTY test that clears FD_CLOEXEC on a sentinel (safe `fcntl`).

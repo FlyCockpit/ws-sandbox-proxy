@@ -32,6 +32,15 @@ semver = "1.0.28"
 serde_json = { workspace = true }
 toml = "1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# `leak-check`: become a child subreaper, reap and kill adopted orphans.
+# Already locked through the CLI and sandbox-runtime; no new crate.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
+# `leak-check`: an interrupted check still kills and reaps what it started
+# (a flag set from SIGINT/SIGTERM/SIGHUP, no `unsafe`). Already locked
+# through the CLI; no new crate.
+signal-hook = { version = "0.4.6", default-features = false }
+
 # Never distribute the dev tool as a release artifact.
 [package.metadata.dist]
 dist = false

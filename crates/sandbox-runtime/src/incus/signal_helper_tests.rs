@@ -4,10 +4,10 @@ use super::effect_completion::pidfd_signal_outcome;
 use super::exec::{set_test_guest_ops_dir, wrap_user_command};
 use super::frames::parse_supervised_frames;
 use crate::IncusCommandOutput;
+use crate::managed_child::ManagedChild;
 use sandbox_protocol::SandboxErrorCode;
 use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const HELPER: &str = include_str!("signal-helper.py");
@@ -39,7 +39,9 @@ fn run_helper(prelude: &str, args: &[&str]) -> (String, String) {
 }
 
 struct Leader {
-    child: Child,
+    /// Our child: `setsid -w`, which waits for (and alone reaps) the wrapper
+    /// session leader `pid`.
+    child: ManagedChild,
     pid: u32,
     nonce: String,
     _ops: super::exec::test_guest_ops::Override,
@@ -47,14 +49,40 @@ struct Leader {
 }
 
 impl Drop for Leader {
+    /// The wrapper's session group is killed only while its leader `pid` is
+    /// provably unreaped, so never through a recycled group id: our child
+    /// (`setsid -w`, its only reaper) is stopped first and seen stopped, and
+    /// `pid` is then still its child. Dropping `child` kills and reaps it.
     fn drop(&mut self) {
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", self.pid)])
-            .stderr(Stdio::null())
-            .status();
-        let _ = self.child.wait();
+        let _ = self.child.signal(crate::ChildSignal::SIGSTOP);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(
+            proc_stat(self.child.id()),
+            Some(('T' | 't' | 'Z', _)) | None
+        ) && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if matches!(proc_stat(self.child.id()), Some(('T' | 't', _)))
+            && proc_stat(self.pid).is_some_and(|(_, parent)| parent == self.child.id())
+        {
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", self.pid)])
+                .stderr(Stdio::null())
+                .status();
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// `(state, parent)` from `/proc/<pid>/stat`, `None` once it is gone.
+fn proc_stat(pid: u32) -> Option<(char, u32)> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.iter().rposition(|&b| b == b')')?;
+    let tail = String::from_utf8_lossy(&stat[close + 1..]).into_owned();
+    let mut fields = tail.split_ascii_whitespace();
+    let state = fields.next()?.chars().next()?;
+    Some((state, fields.next()?.parse().ok()?))
 }
 
 /// Spawn the EXACT production wrapper; return once its start record exists.
@@ -72,14 +100,14 @@ fn spawn_wrapper(user: &str) -> (Leader, super::frames::StartReady) {
         &Default::default(),
     )
     .unwrap();
-    let mut child = Command::new(&wrapped[0])
-        .args(&wrapped[1..])
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = ManagedChild::spawn(
+        Command::new(&wrapped[0])
+            .args(&wrapped[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .unwrap();
     let mut stderr = child.stderr.take().unwrap();
     let mut head = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -146,7 +174,7 @@ fn args_ref(args: &[String]) -> Vec<&str> {
     args.iter().map(String::as_str).collect()
 }
 
-fn wait_exit(child: &mut Child, limit: Duration) -> Option<std::process::ExitStatus> {
+fn wait_exit(child: &mut ManagedChild, limit: Duration) -> Option<std::process::ExitStatus> {
     let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait().unwrap() {

@@ -100,7 +100,8 @@ fn run(mut command: Command) -> Output {
             .stderr(Stdio::piped()),
     )
     .unwrap();
-    let group = format!("-{}", child.id());
+    // Through the slot: the watchdog never signals a reaped (recyclable) pid.
+    let group = child.handle();
     let deadline = Instant::now() + LIMIT;
     let (done, finished) = std::sync::mpsc::channel::<()>();
     let watchdog = thread::spawn(move || {
@@ -108,7 +109,7 @@ fn run(mut command: Command) -> Output {
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .is_err()
         {
-            let _ = Command::new("kill").args(["-KILL", "--", &group]).status();
+            group.kill_group();
         }
     });
     let output = child.wait_with_output().unwrap();

@@ -318,12 +318,12 @@ fn parse_stat(pid: u32, stat: &[u8]) -> Stat {
         return Stat::Dead;
     }
     let parse = |index: usize| fields.get(index).and_then(|s| s.parse::<u32>().ok());
-    let Some((parent, group, session, start)) = parse(1)
-        .zip(parse(2))
-        .zip(parse(3))
-        .zip(fields.get(19).and_then(|s| s.parse::<u64>().ok()))
-        .map(|(((a, b), c), d)| (a, b, c, d))
+    let Some((((parent, group), session), threads)) =
+        parse(1).zip(parse(2)).zip(parse(3)).zip(parse(17))
     else {
+        return Stat::Malformed;
+    };
+    let Some(start) = fields.get(19).and_then(|s| s.parse::<u64>().ok()) else {
         return Stat::Malformed;
     };
     Stat::Live(Process {
@@ -332,7 +332,13 @@ fn parse_stat(pid: u32, stat: &[u8]) -> Stat {
         group,
         session,
         start,
-        zombie: fields.first() == Some(&"Z"),
+        // INVARIANT: a process is finished only when its whole thread group
+        // has exited. `stat` describes the thread-group leader: one that
+        // called `pthread_exit` shows `Z` while its other threads run (the
+        // kernel keeps it unreapable until they are gone). `num_threads`,
+        // read in the same `stat`, still counts the leader and every thread
+        // not yet released, so only `Z` with one thread left is finished.
+        zombie: fields.first() == Some(&"Z") && threads <= 1,
     })
 }
 
@@ -459,6 +465,11 @@ impl Tree {
             self.root_group.kill_group();
         }
     }
+    /// Kill the tree until only the reaped root is left. A zombie (its
+    /// whole thread group exited) is not killed again: it waits for its
+    /// reaper (this supervisor for adopted orphans, else its parent or
+    /// init), and a chain of zombies clears one level per scan, so the scan
+    /// repeats until the deadline instead of judging the first result.
     pub fn finish(&mut self) -> bool {
         let until = Instant::now() + Duration::from_millis(750);
         // After a failed strict scan, cleanup goes on through the lenient
@@ -466,20 +477,14 @@ impl Tree {
         let mut proven = true;
         loop {
             proven &= self.cleanup_scan();
-            if self
-                .known
-                .values()
-                .all(|p| p.zombie || (p.pid == self.root && self.root_reaped()))
-            {
-                // One more refresh removes the orphans just reaped above.
-                proven &= self.cleanup_scan();
-                return proven
-                    && self
-                        .known
-                        .values()
-                        .all(|p| p.pid == self.root && self.root_reaped());
+            let root_done = self.root_reaped();
+            let left = |p: &Process| !(p.pid == self.root && root_done);
+            if !self.known.values().any(left) {
+                return proven;
             }
-            self.kill();
+            if self.known.values().any(|p| left(p) && !p.zombie) {
+                self.kill();
+            }
             if Instant::now() >= until {
                 return false;
             }
@@ -634,6 +639,105 @@ mod tests {
         })
         .unwrap();
         assert_eq!(found.keys().copied().collect::<Vec<_>>(), vec![43]);
+    }
+    /// A `Z` leader is finished only once its thread group is empty: a
+    /// leader that called `pthread_exit` while another thread runs is live.
+    #[test]
+    fn a_zombie_leader_with_live_threads_is_a_live_process() {
+        // `num_threads` is field 20 of `stat`.
+        let stat = |state: &str, threads: u32| {
+            format!(
+                "42 (child) {state} 1 42 42 {}{threads} 0 99",
+                "0 ".repeat(13)
+            )
+            .into_bytes()
+        };
+        let zombie = |state, threads| match parse_stat(42, &stat(state, threads)) {
+            Stat::Live(p) => {
+                assert_eq!(p.start, 99);
+                p.zombie
+            }
+            _ => panic!("{state} {threads}: not parsed"),
+        };
+        assert!(!zombie("Z", 2), "a leader with a live thread is live");
+        assert!(!zombie("Z", 9));
+        assert!(zombie("Z", 1), "only the leader is left");
+        assert!(!zombie("S", 1));
+        assert!(!zombie("S", 3));
+        // Without the thread count the stat proves nothing.
+        assert!(matches!(
+            parse_stat(
+                42,
+                format!("42 (child) Z 1 42 42 {}", "0 ".repeat(13)).as_bytes()
+            ),
+            Stat::Malformed
+        ));
+    }
+    /// The real case: a descendant whose main thread exited (`pthread_exit`)
+    /// while another thread runs, outside the command's process group.
+    /// `finish` must kill it instead of counting the zombie leader as gone.
+    #[test]
+    fn finish_kills_a_descendant_whose_leader_exited_before_its_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("threaded.pid");
+        // The thread outlives the leader; `pthread_exit` ends only the main thread.
+        let program = "import ctypes, threading, time\n\
+                       threading.Thread(target=time.sleep, args=(60,)).start()\n\
+                       ctypes.CDLL(None).pthread_exit(None)\n";
+        let mut child = sandbox_runtime::HostChild::spawn(
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg(r#"setsid python3 -c "$1" </dev/null >/dev/null 2>&1 & echo $! > "$2"; exec /bin/sleep 60"#)
+                .arg("sh")
+                .arg(program)
+                .arg(&pidfile),
+        )
+        .unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let threaded = loop {
+            if let Some(pid) = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+            assert!(Instant::now() < until, "threaded child did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let task_count =
+            || std::fs::read_dir(format!("/proc/{threaded}/task")).map_or(0, |tasks| tasks.count());
+        // Wait for the shape under test: a `Z` leader plus a running thread.
+        let leader_exited = || {
+            std::fs::read_to_string(format!("/proc/{threaded}/stat")).is_ok_and(|s| {
+                s.rsplit_once(") ")
+                    .is_some_and(|(_, tail)| tail.starts_with('Z'))
+            })
+        };
+        while !(leader_exited() && task_count() >= 2) {
+            assert!(
+                Instant::now() < until,
+                "leader did not exit before its thread"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut tree = Tree::new(&child, false);
+        tree.refresh().unwrap();
+        assert!(
+            tree.known.get(&threaded).is_some_and(|p| !p.zombie),
+            "the threaded descendant is tracked as live"
+        );
+        // The command exits; its detached descendant is left behind.
+        child.kill_group();
+        child.reap().unwrap();
+        let _ = tree.finish();
+        let until = Instant::now() + Duration::from_secs(5);
+        while task_count() > 1 {
+            assert!(
+                Instant::now() < until,
+                "a thread of the descendant survived the cleanup"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     #[test]
     fn transient_read_errors_and_partial_stats_of_a_vanished_process_are_skipped() {

@@ -230,7 +230,8 @@ jobs:
         with:
           workspaces: . -> target
       - run: pnpm install --frozen-lockfile
-      - run: pnpm test:cancel-wire
+      - run: cargo build -p xtask --locked
+      - run: target/debug/xtask leak-check -- pnpm test:cancel-wire
       # The previous release's server must accept this release's daemon.
       - run: pnpm test:released-server
 
@@ -253,7 +254,8 @@ jobs:
         with:
           workspaces: . -> target
       - run: pnpm install --frozen-lockfile
-      - run: pnpm test:relay-chaos
+      - run: cargo build -p xtask --locked
+      - run: target/debug/xtask leak-check -- pnpm test:relay-chaos
 
   # Publishes ghcr.io/<owner>/<repo> (app) and ghcr.io/<owner>/<repo>-worker.
   # Each platform builds on a native runner and pushes by digest only; the

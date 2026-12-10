@@ -84,15 +84,18 @@ fn missing_python3_proof_rejects_output_wrong_nonce_extra_records_and_status() {
 
 #[test]
 fn available_python3_preserves_argv_and_exit_status() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!(
         "wssp-python-launch-{}",
         super::super::client::random_nonce().unwrap()
     ));
     std::fs::create_dir(&dir).unwrap();
     let python = dir.join("python3");
-    std::fs::write(&python, "#!/bin/sh\nprintf '%s\\n' \"$@\"; exit 23\n").unwrap();
-    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Installed by `cp` (no in-process write descriptor: ETXTBSY).
+    crate::incus::shim_tests::install_executable(
+        &python,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\"; exit 23\n",
+        0o700,
+    );
     let argv = wrap_python3_launch(
         NONCE,
         Record::Line,

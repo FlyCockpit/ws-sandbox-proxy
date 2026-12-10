@@ -7,10 +7,12 @@
 //!   cargo xtask vendored-russh --check # CI: third_party/russh-0.65.4 is the crate plus its patch, in use
 //!   cargo xtask vendored-russh --advisories # CI: RustSec advisories cargo-deny cannot see
 //!   cargo xtask vendored-russh --update <version> # move the vendored copy (third_party/README.md)
+//!   cargo xtask leak-check -- <command…> # CI (Linux): fail when a process the command started outlives it
 //!
 //! Written in Rust (not bash) so it behaves identically on every platform and
 //! needs no tools beyond cargo.
 
+mod leak;
 mod sync;
 mod vendored;
 
@@ -71,6 +73,8 @@ enum Command {
     SyncDocs(sync::Args),
     /// Check, audit or upgrade the vendored `third_party/russh-0.65.4`.
     VendoredRussh(vendored::Args),
+    /// Run a test command; fail when a process it started outlives it (Linux).
+    LeakCheck(leak::Args),
 }
 
 fn main() -> Result<()> {
@@ -78,6 +82,7 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::SyncDocs(args) => sync::run(args),
         Command::VendoredRussh(args) => vendored::run(args),
+        Command::LeakCheck(args) => leak::run(args),
     }
 }
 

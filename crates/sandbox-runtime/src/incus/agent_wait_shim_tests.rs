@@ -49,19 +49,19 @@ impl Rig {
         self.control("monitor-script", &format!("d=$1\np=$2\n{body}\n"));
     }
     fn wrap_cli(&mut self, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
         let wrapper = self.dir().join("agent-wait-cli");
-        fs::write(
+        // Installed by `cp`: a write descriptor held by a child another
+        // test thread forks would make exec fail with ETXTBSY.
+        super::shim_tests::install_executable(
             &wrapper,
-            format!(
+            &format!(
                 "#!/bin/sh\nd={}\noriginal={}\n{body}\nexec \"$original\" \"$@\"\n",
                 quote(self.dir().to_str().unwrap()),
                 quote(&self.client.binary),
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         self.client.binary = wrapper.to_str().unwrap().to_owned();
         // A binding includes the client binary. Rebind before arming faults,
         // and exclude this fixture setup from readiness command evidence.
@@ -1028,30 +1028,33 @@ fn refused_monitor_reader_reaps_and_preserves_two_second_polling() {
 }
 
 /// Even on assertion unwind the test must close the escaped pipe holder.
-struct EscapedHolder(PathBuf);
-impl Drop for EscapedHolder {
-    fn drop(&mut self) {
-        if let Ok(pid) = fs::read_to_string(&self.0) {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", "--", pid.trim()])
-                .status();
-        }
-    }
-}
 
 #[test]
 fn monitor_escaped_stdout_holder_does_not_delay_or_leak_the_wait() {
     for exit in [false, true] {
         let rig = Rig::new("default", false);
-        let _holder = EscapedHolder(rig.dir().join("escaped-pid"));
         rig.control("agent-probe-script", "if [ ! -f \"$1/probe-first\" ]; then touch \"$1/probe-first\"; exit 1; fi\ntouch \"$1/ready-probe\"\nwhile [ ! -f \"$1/release-probe\" ]; do sleep 0.005; done\nexit 0");
+        // The escaped sleeper publishes its own identity (pid and kernel
+        // start time) before it sleeps.
+        rig.control(
+            "escape.sh",
+            &format!(
+                "wssp_pid=$$ wssp_at=\"$1/escaped-pid\"\n{}\nexec sleep 60\n",
+                crate::managed_child::PUBLISH_IDENTITY
+            ),
+        );
         rig.monitor(&format!(
-            "setsid /bin/sh -c 'echo $$ > \"$1/escaped-pid\"; exec sleep 60' sh \"$d\" < /dev/null 2>/dev/null &\nwhile [ ! -f \"$d/escaped-pid\" ]; do sleep 0.005; done\n{}",
+            "setsid /bin/sh \"$d/escape.sh\" \"$d\" < /dev/null 2>/dev/null &\nwhile [ ! -f \"$d/escaped-pid\" ]; do sleep 0.005; done\n{}",
             if exit { "exit 0" } else { "exec sleep 60" }
         ));
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| rig.wait(false));
-            wait_file(&rig.dir().join("escaped-pid"));
+            // The escaped `setsid` sleeper (not our child): killed at the end
+            // of this iteration through a pidfd verified against the
+            // identity it published.
+            let (pid, start) =
+                crate::managed_child::published_identity(&rig.dir().join("escaped-pid"));
+            let _escaped = crate::managed_child::Pinned::new(pid, start);
             wait_file(&rig.dir().join("ready-probe"));
             // Start timing only when readiness is about to return: the
             // ordinary two-second poll is outside the reader cleanup bound.

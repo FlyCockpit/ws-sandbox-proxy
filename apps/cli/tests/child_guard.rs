@@ -51,8 +51,9 @@ fn asynchronous_cli_children_use_the_shared_guard() {
         // A new zero-argument process spawn in ANY Rust test fails this gate.
         let relative = path.strip_prefix(&root).unwrap().to_str().unwrap();
         let expected = match relative {
-            // Python signal-helper and exact-wrapper fixtures (4b, no wssp binary).
-            "crates/sandbox-runtime/src/incus/signal_helper_tests.rs" => 2,
+            // The Python signal-helper fixture (4b, no wssp binary); the exact
+            // wrapper goes through ManagedChild.
+            "crates/sandbox-runtime/src/incus/signal_helper_tests.rs" => 1,
             // Bounded-output shell fixtures (streaming excess and exact cap), never wssp.
             "crates/sandbox-runtime/src/incus/client.rs" => 2,
             // Disposable shell/setsid fixtures exercising guest wrappers.
@@ -69,8 +70,6 @@ fn asynchronous_cli_children_use_the_shared_guard() {
             "crates/sandbox-runtime/src/image_validate_tests.rs" => 1,
             // sleep bystanders in process-group isolation tests.
             "crates/sandbox-runtime/src/incus/pty_shim_tests.rs" => 2,
-            // Contained libtest subprocess, never wssp.
-            "crates/sandbox-runtime/src/incus/shim_tests.rs" => 1,
             // The guest sudo helper run locally against a temp tree, never wssp.
             "crates/sandbox-runtime/src/incus/guest_sudo_tests.rs" => 1,
             // The root-grow helper run locally against a temp tree, never wssp.
@@ -81,8 +80,6 @@ fn asynchronous_cli_children_use_the_shared_guard() {
             "crates/sandbox-runtime/src/incus/dns_stub.rs" => 1,
             // A /bin/sh fake tool for the guard's process-group kill tests, never wssp.
             "apps/cli/src/commands/guard/tools.rs" => 1,
-            // The single shared construction boundary under test.
-            "crates/sandbox-runtime/tests/support/managed_child.rs" => 1,
             _ => 0,
         };
         assert_eq!(
@@ -155,4 +152,170 @@ fn drop_kills_and_reaps_on_panic_including_the_process_group() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
+}
+
+/// `wait` reports the leader's exit without reaping it: the exited leader
+/// pins its process-group id, the rest of the group is left alone (a test of
+/// what dies with its leader stays honest), and `Drop` then kills what is
+/// left of the group and reaps. After that nothing signals the (recyclable)
+/// pid or group again, from any handle.
+#[test]
+fn wait_leaves_the_group_pinned_and_drop_cleans_it_up() {
+    use sandbox_runtime::{ChildSignal, GroupSignal};
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("sleeper.pid");
+    let mut child = ManagedChild::spawn(
+        Command::new("sh")
+            .args(["-c", "sleep 60 & echo $! > \"$1\"", "sh"])
+            .arg(&pidfile)
+            .stdin(std::process::Stdio::null()),
+    )
+    .unwrap();
+    let group = child.handle();
+    assert!(child.wait().unwrap().success());
+    assert!(child.try_wait().unwrap().is_some_and(|s| s.success()));
+    assert!(!group.is_reaped(), "the exited leader still pins its group");
+    let sleeper = std::fs::read_to_string(&pidfile).unwrap();
+    let sleeper = sleeper.trim();
+    // `ps` state of the sleeper: running/sleeping, or a zombie/absent once dead.
+    let running = || {
+        Command::new("ps")
+            .args(["-o", "stat=", "-p", sleeper])
+            .output()
+            .is_ok_and(|out| {
+                let stat = String::from_utf8_lossy(&out.stdout);
+                out.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+            })
+    };
+    assert!(running(), "wait left the rest of the group alone");
+    // Signals to the exited leader are harmless while it is pinned.
+    child.signal(ChildSignal::SIGTERM).unwrap();
+    child.kill().unwrap();
+    drop(child);
+    assert!(group.is_reaped());
+    assert_eq!(group.kill_group(), GroupSignal::Reaped);
+    assert_eq!(
+        group.signal_leader(ChildSignal::SIGKILL),
+        GroupSignal::Reaped
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while running() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "drop left the group member running"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// A non-child is armed for cleanup only by its own published identity,
+/// checked after the pidfd is open: a wrong start time leaves an inert
+/// guard (the process survives its drop), the right one kills it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pinned_process_is_killed_only_under_its_own_identity() {
+    use managed_child::{PUBLISH_IDENTITY, Pinned, published_identity, start_ticks};
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("identity");
+    let mut sleeper = ManagedChild::spawn(
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "wssp_pid=$$ wssp_at=\"$1\"\n{PUBLISH_IDENTITY}\nexec sleep 30\n"
+            ))
+            .arg("sh")
+            .arg(&at)
+            .stdin(std::process::Stdio::null()),
+    )
+    .unwrap();
+    // The fixture published itself: exactly its own pid and start time.
+    let (pid, start) = published_identity(&at);
+    assert_eq!(pid, sleeper.id());
+    assert_eq!(Some(start), start_ticks(pid));
+    let wrong = Pinned::new(pid, start + 1);
+    assert!(!wrong.is_pinned());
+    drop(wrong);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(
+        sleeper.try_wait().unwrap().is_none(),
+        "an inert guard killed"
+    );
+    let right = Pinned::new(pid, start);
+    assert!(right.is_pinned());
+    drop(right);
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(sleeper.wait().unwrap().signal(), Some(9));
+}
+
+/// A fixture's group is frozen, then killed member by member, only under its
+/// leader's published identity: a wrong identity kills nothing, and a leader
+/// that keeps forking cannot slip a member past the cleanup. A bystander
+/// outside the group survives.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fixture_group_dies_only_under_its_leaders_identity() {
+    use managed_child::{kill_group, start_ticks};
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("members");
+    // Forks a new member every few milliseconds, all through the cleanup.
+    let mut leader = ManagedChild::spawn(
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg("while :; do sleep 30 & echo $! >> \"$1\"; sleep 0.003; done")
+            .arg("sh")
+            .arg(&pids)
+            .stdin(std::process::Stdio::null()),
+    )
+    .unwrap();
+    let mut bystander = ManagedChild::spawn(
+        Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null()),
+    )
+    .unwrap();
+    let members = || -> Vec<u32> {
+        std::fs::read_to_string(&pids)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while members().len() < 5 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "members never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let start = start_ticks(leader.id()).unwrap();
+    kill_group(leader.id(), start + 1);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(
+        leader.try_wait().unwrap().is_none(),
+        "a wrong identity killed"
+    );
+    kill_group(leader.id(), start);
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(leader.wait().unwrap().signal(), Some(9));
+    // Every member the leader ever started is dead (a zombie at most).
+    for member in members() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::fs::read_to_string(format!("/proc/{member}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, t)| !t.starts_with('Z'))
+        }) && std::fs::read_to_string(format!("/proc/{member}/cmdline"))
+            .is_ok_and(|line| line.starts_with("sleep\x0030"))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "group member {member} survived"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    assert!(
+        bystander.try_wait().unwrap().is_none(),
+        "the bystander died"
+    );
 }

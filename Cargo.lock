@@ -3155,10 +3155,12 @@ dependencies = [
  "anyhow",
  "clap",
  "flate2",
+ "rustix",
  "rustls",
  "semver",
  "serde_json",
  "sha2",
+ "signal-hook",
  "toml",
  "ureq",
 ]

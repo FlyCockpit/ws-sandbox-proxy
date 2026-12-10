@@ -115,29 +115,26 @@ pub(super) fn contained_dir() -> Option<PathBuf> {
 /// group, never the test runner; such a death fails here. The child's stdin
 /// is a pipe, never /dev/null, so it can tell an inherited stdin apart.
 pub(super) fn run_contained(name: &str, dir: &Path) {
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::os::unix::process::ExitStatusExt;
     use std::process::Stdio;
     let exe = std::env::current_exe().expect("test binary");
-    let child = Command::new("/bin/sh")
-        // Not `exec`: the shell stays the group leader the child belongs to.
-        .args(["-c", "\"$@\"; exit $?", "sh"])
-        .arg(exe)
-        .args([name, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CONTAINED_ENV, dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .expect("spawn contained test child");
-    let group = child.id();
-    let output = child.wait_with_output().expect("contained test child");
-    // Leftovers of a failed child (its own-group processes) die with the
-    // group this test created; never the runner's group.
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{group}")])
-        .stderr(Stdio::null())
-        .status();
+    // A new process group (`HostChild`); `wait_with_output` kills what is
+    // left of it (a failed child's own-group processes) before the reap, so
+    // never through a recycled group id, and never the runner's group.
+    let output = crate::managed_child::ManagedChild::spawn(
+        Command::new("/bin/sh")
+            // Not `exec`: the shell stays the group leader the child belongs to.
+            .args(["-c", "\"$@\"; exit $?", "sh"])
+            .arg(exe)
+            .args([name, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CONTAINED_ENV, dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .expect("spawn contained test child")
+    .wait_with_output()
+    .expect("contained test child");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -6026,6 +6023,12 @@ fn in_flight_tracked_signal_helper_is_preempted_by_stop_or_kill_with_no_late_eff
             assert!(Instant::now() < deadline, "no start identity");
             thread::sleep(Duration::from_millis(20));
         };
+        // The modeled guest group is cleaned up even if an assertion below
+        // fails first.
+        let guest_group = crate::managed_child::GroupCleanup {
+            leader: birth.pid,
+            start: birth.start_ticks,
+        };
         let target = crate::SignalTarget {
             target_operation_id: "preempt-op".into(),
             generation: request.generation,
@@ -6100,6 +6103,13 @@ fn in_flight_tracked_signal_helper_is_preempted_by_stop_or_kill_with_no_late_eff
         // Clean up through the command's own single cancellation owner.
         let _ = supervisor.cancel("preempt-op");
         let _ = command_rx.recv_timeout(Duration::from_secs(10));
+        // The fake lifecycle stops no local process, so after a stop or
+        // kill the cancellation may find nothing to signal: the test owns
+        // this modeled guest group (wrapper, user shell, `sleep 120`) and
+        // kills it itself: member by member through identity-verified
+        // pidfds, while its leader still runs as the wrapper that published
+        // its birth (never a group id by number).
+        drop(guest_group);
         command.join().unwrap();
         assert!(
             !marker.exists(),

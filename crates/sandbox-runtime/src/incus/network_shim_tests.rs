@@ -6189,7 +6189,8 @@ fn cancelled_boot_starts_teardown_before_readiness_gate_opens() {
         let root = log.parent().unwrap();
         let binary = &runtime.client().binary;
         let script = fs::read_to_string(binary).unwrap().replace("      true)\n", "      true)\n        touch \"$statedir/boot-entered\"\n        while [ ! -f \"$statedir/boot-release\" ]; do sleep 0.01; done\n");
-        fs::write(binary, script).unwrap();
+        // Installed by `cp` (no in-process write descriptor: ETXTBSY).
+        super::shim_tests::install_executable(std::path::Path::new(binary), &script, 0o755);
         let permit = Arc::new(crate::RuntimePermit::default());
         let boot = runtime.with_cancellation(permit.clone());
         let (finished_tx, finished_rx) = mpsc::channel();

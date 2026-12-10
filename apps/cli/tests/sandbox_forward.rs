@@ -607,11 +607,7 @@ impl Forward {
     }
 
     fn signal(&self, signal: rustix::process::Signal) {
-        rustix::process::kill_process(
-            rustix::process::Pid::from_raw(self.child.id() as i32).unwrap(),
-            signal,
-        )
-        .unwrap();
+        self.child.signal(rustix_signal(signal)).unwrap();
     }
 
     /// Wait for the exit; its code and stderr.
@@ -1719,11 +1715,9 @@ fn ctrl_c_while_connecting_leaves_no_unix_socket_behind() {
         assert!(Instant::now() < deadline, "the listener was never bound");
         thread::sleep(Duration::from_millis(5));
     }
-    rustix::process::kill_process(
-        rustix::process::Pid::from_raw(child.id() as i32).unwrap(),
-        rustix::process::Signal::INT,
-    )
-    .unwrap();
+    child
+        .signal(rustix_signal(rustix::process::Signal::INT))
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -1874,4 +1868,9 @@ fn a_failure_after_ready_is_not_logged_as_a_refusal() {
         "{stderr}"
     );
     assert!(!stderr.contains("refused"), "{stderr}");
+}
+
+/// A test's rustix signal as the helper's (slot-checked) signal type.
+fn rustix_signal(signal: rustix::process::Signal) -> sandbox_runtime::ChildSignal {
+    sandbox_runtime::ChildSignal::try_from(signal.as_raw()).unwrap()
 }

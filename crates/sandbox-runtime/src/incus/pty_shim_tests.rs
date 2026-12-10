@@ -61,8 +61,9 @@ case "$cmd" in
     # SIGHUP and holds the tty (C51-TB-1).
     case "$(cat "$dir/mode")" in
       grandkid*)
-        ( trap '' HUP; exec sleep 60 ) &
-        echo $! > "$dir/gk.pid"
+        # The grandchild's own shell publishes its identity (pid and
+        # kernel start time) before it becomes `sleep 60`.
+        ( trap '' HUP; exec /bin/sh "$dir/grandkid.sh" "$dir/gk.pid" ) &
         ;;
     esac
     exec python3 -I "$dir/child.py" "$(cat "$dir/mode")"
@@ -138,6 +139,15 @@ impl Shim {
         super::shim_tests::install_executable(&binary, SHIM, 0o755);
         fs::write(dir.join("child.py"), CHILD).unwrap();
         fs::write(dir.join("mode"), mode).unwrap();
+        // Run by `/bin/sh`, never exec'd itself: a plain write is fine.
+        fs::write(
+            dir.join("grandkid.sh"),
+            format!(
+                "wssp_pid=$$ wssp_at=\"$1\"\n{}\nexec sleep 60\n",
+                crate::managed_child::PUBLISH_IDENTITY
+            ),
+        )
+        .unwrap();
         let client = IncusClient::new(binary.to_string_lossy().into_owned(), "default");
         // Static pin: the only binary these tests can run is the temp shim.
         assert!(Path::new(&client.binary).starts_with(std::env::temp_dir()));
@@ -866,30 +876,13 @@ fn c51_failed_stop_or_delete_closes_with_an_unconfirmed_intent() {
     }
 }
 
-/// Kills the grandchild whatever the test outcome.
-struct KillOnDrop(u32);
+// The grandchild (not our child) is killed at drop through a pidfd
+// verified against the identity it published, whatever the test outcome.
+use crate::managed_child::Pinned;
 
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", &self.0.to_string()])
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-}
-
-fn grandchild_pid(dir: &Path) -> u32 {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(pid) = fs::read_to_string(dir.join("gk.pid"))
-            .ok()
-            .and_then(|t| t.trim().parse().ok())
-        {
-            return pid;
-        }
-        assert!(Instant::now() < deadline, "grandchild never started");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+/// The grandchild's published identity: pid and kernel start time.
+fn grandchild_identity(dir: &Path) -> (u32, u64) {
+    crate::managed_child::published_identity(&dir.join("gk.pid"))
 }
 
 fn wait_until(what: &str, cond: impl Fn() -> bool) {
@@ -916,8 +909,8 @@ fn c51_session_end_kills_descendants_that_hold_the_tty() {
         let mut session = shim.runtime.open_pty(&request("term-gk")).unwrap();
         read_until(&mut session, "READY");
         let pid = shim.child_pid();
-        let grandchild = grandchild_pid(&shim.dir);
-        let _cleanup = KillOnDrop(grandchild);
+        let (grandchild, gk_start) = grandchild_identity(&shim.dir);
+        let _cleanup = Pinned::new(grandchild, gk_start);
         assert!(!process_gone(grandchild));
         let started = Instant::now();
         let termination = match ending {
@@ -986,16 +979,13 @@ fn c55_close_kill_scope_is_the_shell_group_only() {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        // The unrelated-group bystander outlives a failed child; kill it.
+        // The contained child kills its own bystanders. If it failed first,
+        // its unrelated-group `sleep 60` outlives it for at most a minute:
+        // a pid read back here could be recycled, so nothing signals it
+        // (`xtask leak-check` reports it under CI).
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                if let Some(pid) = fs::read_to_string(self.0.join("bystander.pid"))
-                    .ok()
-                    .and_then(|t| t.trim().parse::<u32>().ok())
-                {
-                    drop(KillOnDrop(pid));
-                }
                 let _ = fs::remove_dir_all(&self.0);
             }
         }
@@ -1037,8 +1027,8 @@ fn c55_close_kill_scope_is_the_shell_group_only() {
     let mut session = shim.runtime.open_pty(&request("term-scope")).unwrap();
     read_until(&mut session, "READY");
     let pid = shim.child_pid();
-    let grandchild = grandchild_pid(&shim.dir);
-    let _gk_cleanup = KillOnDrop(grandchild);
+    let (grandchild, gk_start) = grandchild_identity(&shim.dir);
+    let _gk_cleanup = Pinned::new(grandchild, gk_start);
     assert!(!process_gone(grandchild) && !process_gone(pid));
     let done = session.close(PtyCloseIntent::Client);
     assert!(

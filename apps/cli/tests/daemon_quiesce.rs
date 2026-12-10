@@ -264,25 +264,21 @@ fn wp7_sigterm_still_works_while_quiescing() {
     let mut daemon = spawn_daemon(&listener, &temp);
     let (mut wire, _) = establish(&listener, &mut daemon, 1);
     control_file(&temp);
-    signal(daemon.id(), "-USR1");
+    daemon
+        .signal(sandbox_runtime::ChildSignal::SIGUSR1)
+        .unwrap();
     read_host_quiesce(&mut wire);
     thread::sleep(Duration::from_millis(200));
     assert!(
         daemon.try_wait().unwrap().is_none(),
         "no ack yet: still quiescing"
     );
-    signal(daemon.id(), "-TERM");
+    daemon
+        .signal(sandbox_runtime::ChildSignal::SIGTERM)
+        .unwrap();
     read_close(&mut wire);
     let status = wait_for_exit(&mut daemon, Duration::from_secs(30));
     assert_eq!(status.signal(), Some(SIGTERM), "{status:?}");
-}
-
-fn signal(pid: u32, signal: &str) {
-    let status = std::process::Command::new("kill")
-        .args([signal, "--", &pid.to_string()])
-        .status()
-        .expect("spawn kill");
-    assert!(status.success(), "kill {signal} {pid}: {status}");
 }
 
 fn sleeper() -> ManagedChild {

@@ -133,10 +133,8 @@ impl Guest {
              sys.stdout.write({props:?}.replace('{{elapsed}}', str(now - {elapsed_ms} * 1000)))\n\
              sys.exit({code})\n"
         );
-        let path = self.path("systemctl");
-        std::fs::write(&path, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Installed by `cp` (no in-process write descriptor: ETXTBSY).
+        crate::incus::shim_tests::install_executable(&self.path("systemctl"), &script, 0o755);
     }
     fn active_for(&self, elapsed_ms: u64) {
         self.systemctl(

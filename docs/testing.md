@@ -445,6 +445,48 @@ wall-clock landing window. Many other DNS race tests still use real
 lease waits; converting those requires preserving their individual barrier
 and cancellation assertions.
 
+## Test processes never outlive their run
+
+Every process a test starts (a daemon, ssh, a tunnel client, a helper) ends
+with the test, and the test signals it only while it cannot be a recycled
+pid:
+
+- Asynchronous Rust test spawns go through `ManagedChild`
+  (`crates/sandbox-runtime/tests/support/managed_child.rs`), which owns the
+  child through the daemon's own `HostChild` slot. `wait`/`try_wait` return
+  the leader's status without reaping it and leave the rest of its group
+  alone (a test of what dies with its leader stays honest); the exited
+  leader keeps its group id pinned until `Drop` kills what is left of the
+  group and reaps. `wait_with_output` kills the rest of the group before the
+  reap, so no descendant holds its pipes. Signals (`signal`,
+  `signal_group`, `handle()` for a watchdog thread) are no-ops once the
+  child is reaped.
+- A process that is not the test's child (a grandchild, an escaped
+  `setsid` sleeper) is killed through `Pinned`: the fixture publishes its
+  own identity (pid and kernel start time, written all at once with
+  `PUBLISH_IDENTITY`), and the test opens a pidfd and only then checks that
+  identity, so a recycled pid is never signalled. A fixture's process group
+  is killed with `kill_group`: its leader (verified against the identity it
+  published) is stopped first, which pins the group id; its members are
+  stopped through verified pidfds until none is left running (so none can
+  fork past the cleanup), then all are killed. No group id is ever
+  signalled by number.
+- `crates/sandbox-runtime/tests/pid_reuse_policy.rs` pins every remaining
+  raw signal or wait primitive, in production and in test code, as a
+  reviewed site; `apps/cli/tests/child_guard.rs` pins the raw spawns.
+- `cargo xtask leak-check -- <command…>` (Linux) runs a command as a child
+  subreaper and fails when a process it started is still alive 5 s after the
+  command exits (also one detached with `setsid`, with any name, or whose
+  main thread exited while another runs), listing and killing each one; an
+  interrupted check still kills what it started. CI runs every Linux
+  `cargo test` under it as Cargo's target runner, so a leak is caught with
+  the test binary that caused it (doctests excepted: rustdoc ignores the
+  runner), every wire-suite run (`pnpm test:cancel-wire`,
+  `pnpm test:relay-chaos*`) and the PR run of `pnpm test` inside it; `apps/cli/xtask/tests/ci_leak_wiring.rs`
+  fails on a CI step that bypasses it. Locally:
+  `cargo build -p xtask && CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/target/debug/xtask leak-check --" cargo test -p wssp --test ssh_stdio`
+  (x86_64; on arm64 the variable is `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER`).
+
 ## Rust mutation checks and stale builds
 
 Cargo decides whether a crate is fresh from file modification times. Restoring

@@ -207,6 +207,7 @@ fn dropping_an_exited_child_reaps_it() {
 fn try_reap_leaves_a_running_child_unreaped() {
     let mut child = spawn("sleep 30");
     assert!(child.try_reap().expect("try_reap").is_none());
+    assert!(child.exit_status().expect("exit_status").is_none());
     assert_eq!(child.kill_group(), GroupSignal::Sent);
     assert!(child.reap().expect("reap").code().is_none());
 }
@@ -276,6 +277,13 @@ fn any_termination_including_a_real_time_signal_is_observed_and_reaped_on_every_
         );
         assert!(child.exited().expect("exited"), "{label}");
         assert!(!child.handle().is_reaped(), "{label}: observed, not reaped");
+        // The full status, still without reaping: the same as the reap's.
+        let observed = child.exit_status().expect("exit_status").expect("exited");
+        assert_status(label, observed, code, signal);
+        assert!(
+            !child.handle().is_reaped(),
+            "{label}: status read, not reaped"
+        );
         let (pid, handle) = (child.id(), child.handle());
         assert_status(
             label,
@@ -284,6 +292,11 @@ fn any_termination_including_a_real_time_signal_is_observed_and_reaped_on_every_
             signal,
         );
         assert_reaped(label, pid, &handle);
+        assert_eq!(
+            child.exit_status().expect("kept"),
+            Some(observed),
+            "{label}"
+        );
         assert_eq!(
             exit_state(pid, false).expect("gone"),
             ExitState::Gone,

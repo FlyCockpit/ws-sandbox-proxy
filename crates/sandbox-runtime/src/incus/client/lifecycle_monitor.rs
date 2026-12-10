@@ -879,14 +879,14 @@ sleep 60
 
     #[test]
     fn boot_settle_observes_shutdown_while_signal_registry_lock_is_held() {
-        use std::os::unix::fs::PermissionsExt;
         let (mut client, log) = client_for_with_log("running");
         let dir = log.parent().unwrap();
         let wrapper = dir.join("settle-cli");
         let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
-        fs::write(
+        // Installed by `cp` (no in-process write descriptor: ETXTBSY).
+        crate::incus::shim_tests::install_executable(
             &wrapper,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 d={}
 case "$*" in
@@ -901,9 +901,8 @@ exec {} "$@"
                 quote(dir.to_str().unwrap()),
                 quote(&client.binary)
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         client.binary = wrapper.to_str().unwrap().to_owned();
         let bound = client
             .bind_instance(
