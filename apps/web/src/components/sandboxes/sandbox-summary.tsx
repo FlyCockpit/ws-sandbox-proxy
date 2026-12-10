@@ -47,18 +47,20 @@ export function SandboxSummary({
   locale,
   onRenew,
   canRenew,
+  hideErrorHint = false,
 }: {
   sandbox: SandboxView;
   locale: string;
   onRenew: () => void;
   canRenew: boolean;
+  hideErrorHint?: boolean;
 }) {
   const { t } = useTranslation(["sandboxes"]);
   const display = sandboxDisplayOverride(sandbox);
   const phase = sandboxPhase(sandbox.state);
   const hint = display
     ? t(`sandboxes:displayHint.${display}`)
-    : phase === "ready"
+    : phase === "ready" || (hideErrorHint && sandbox.state === "ERROR")
       ? null
       : t(`sandboxes:stateHint.${phase}`);
   return (

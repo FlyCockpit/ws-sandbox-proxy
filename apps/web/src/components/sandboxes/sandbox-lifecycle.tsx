@@ -208,6 +208,15 @@ export function useSandboxLifecycle(
 
 export type SandboxLifecycle = ReturnType<typeof useSandboxLifecycle>;
 
+/** Copy key for the Destroy description in both the Danger Zone card and the confirmation dialog. */
+export function destroyDescriptionKey(state: SandboxView["state"], waiting: boolean) {
+  return waiting
+    ? "sandboxes:destroy.waitingDescription"
+    : state === "STOPPING"
+      ? "sandboxes:destroy.recoveryDescription"
+      : "sandboxes:destroy.description";
+}
+
 const ALERT_WIDTH =
   "max-w-[calc(100%-2rem)]! sm:max-w-md! data-[size=default]:max-w-[calc(100%-2rem)]! data-[size=default]:sm:max-w-md! data-[size=sm]:max-w-[calc(100%-2rem)]!";
 const DIALOG_CLASS = "sm:max-w-md";
@@ -397,13 +406,7 @@ export function SandboxLifecycleDialogs({
         title={t(waiting ? "sandboxes:destroy.waitingTitle" : "sandboxes:destroy.title")}
         description={
           <>
-            {t(
-              waiting
-                ? "sandboxes:destroy.waitingDescription"
-                : sandbox.state === "STOPPING"
-                  ? "sandboxes:destroy.recoveryDescription"
-                  : "sandboxes:destroy.description",
-            )}
+            {t(destroyDescriptionKey(sandbox.state, waiting))}
             {hasStoredCopy(sandbox.disk) ? (
               <span data-destroy-stored-copy="" className="mt-2 block">
                 {t("sandboxes:destroy.storedCopy")}

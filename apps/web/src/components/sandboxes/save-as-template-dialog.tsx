@@ -229,97 +229,109 @@ export function SaveAsTemplateDialog({
               )}
             </form.Field>
             <form.Subscribe selector={(state) => state.values}>
-              {(current) => (
-                <AdvancedSection
-                  title={t("sandboxes:capture.options")}
-                  data-capture-options=""
-                  gridClassName="lg:grid-cols-1"
-                  summary={t("sandboxes:capture.optionsSummary", {
-                    tag: current.tag || "—",
-                    count: splitPaths(current.scrubPaths).length,
-                  })}
-                >
-                  <form.Field name="tag">
-                    {(field) => (
-                      <TextField
-                        field={field}
-                        label={t("sandboxes:capture.tag")}
-                        description={t("sandboxes:capture.tagHint")}
-                        autoComplete="off"
-                        inputMode="text"
-                        maxLength={63}
-                        inputClassName="min-h-11 font-mono"
-                      />
-                    )}
-                  </form.Field>
-                  <form.Field name="defaultDiskGiB">
-                    {(field) => (
-                      <TextField
-                        field={field}
-                        label={t("sandboxes:capture.defaultDisk")}
-                        description={t("sandboxes:capture.minDiskHint", {
-                          diskGiB: sandbox.diskGiB,
-                        })}
-                        type="number"
-                        inputMode="numeric"
-                        min={VM_SIZE_LIMITS.diskGiBMin}
-                        max={VM_SIZE_LIMITS.diskGiBMax}
-                        step={1}
-                        autoComplete="off"
-                        inputClassName="min-h-11"
-                      />
-                    )}
-                  </form.Field>
-                  <p className="text-sm text-muted-foreground">
-                    {t("sandboxes:capture.inheritDefaults")}
-                  </p>
-                  <div className="grid min-w-0 gap-3 sm:grid-cols-2">
-                    <form.Field name="defaultCpu">
+              {(current) => {
+                const customSize = Boolean(
+                  current.defaultDiskGiB.trim() ||
+                    current.defaultCpu.trim() ||
+                    current.defaultMemoryGiB.trim(),
+                );
+                return (
+                  <AdvancedSection
+                    title={t("sandboxes:capture.options")}
+                    data-capture-options=""
+                    gridClassName="lg:grid-cols-1"
+                    summary={t("sandboxes:capture.optionsSummary", {
+                      tag: current.tag || "—",
+                      size: t(
+                        customSize
+                          ? "sandboxes:capture.optionsSizeCustom"
+                          : "sandboxes:capture.optionsSizeInherited",
+                      ),
+                      count: splitPaths(current.scrubPaths).length,
+                    })}
+                  >
+                    <form.Field name="tag">
                       {(field) => (
                         <TextField
                           field={field}
-                          label={t("templates:form.cpuCount")}
+                          label={t("sandboxes:capture.tag")}
+                          description={t("sandboxes:capture.tagHint")}
+                          autoComplete="off"
+                          inputMode="text"
+                          maxLength={63}
+                          inputClassName="min-h-11 font-mono"
+                        />
+                      )}
+                    </form.Field>
+                    <form.Field name="defaultDiskGiB">
+                      {(field) => (
+                        <TextField
+                          field={field}
+                          label={t("sandboxes:capture.defaultDisk")}
+                          description={t("sandboxes:capture.minDiskHint", {
+                            diskGiB: sandbox.diskGiB,
+                          })}
                           type="number"
                           inputMode="numeric"
-                          min={VM_SIZE_LIMITS.cpuCountMin}
-                          max={VM_SIZE_LIMITS.cpuCountMax}
+                          min={VM_SIZE_LIMITS.diskGiBMin}
+                          max={VM_SIZE_LIMITS.diskGiBMax}
                           step={1}
                           autoComplete="off"
                           inputClassName="min-h-11"
                         />
                       )}
                     </form.Field>
-                    <form.Field name="defaultMemoryGiB">
+                    <p className="text-sm text-muted-foreground">
+                      {t("sandboxes:capture.inheritDefaults")}
+                    </p>
+                    <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+                      <form.Field name="defaultCpu">
+                        {(field) => (
+                          <TextField
+                            field={field}
+                            label={t("templates:form.cpuCount")}
+                            type="number"
+                            inputMode="numeric"
+                            min={VM_SIZE_LIMITS.cpuCountMin}
+                            max={VM_SIZE_LIMITS.cpuCountMax}
+                            step={1}
+                            autoComplete="off"
+                            inputClassName="min-h-11"
+                          />
+                        )}
+                      </form.Field>
+                      <form.Field name="defaultMemoryGiB">
+                        {(field) => (
+                          <TextField
+                            field={field}
+                            label={t("sandboxes:capture.defaultMemory")}
+                            type="number"
+                            inputMode="decimal"
+                            min={VM_SIZE_LIMITS.memoryMiBMin / 1024}
+                            max={VM_SIZE_LIMITS.memoryMiBMax / 1024}
+                            step={VM_SIZE_LIMITS.memoryMiBStep / 1024}
+                            autoComplete="off"
+                            inputClassName="min-h-11"
+                          />
+                        )}
+                      </form.Field>
+                    </div>
+                    <form.Field name="scrubPaths">
                       {(field) => (
-                        <TextField
+                        <TextareaField
                           field={field}
-                          label={t("sandboxes:capture.defaultMemory")}
-                          type="number"
-                          inputMode="decimal"
-                          min={VM_SIZE_LIMITS.memoryMiBMin / 1024}
-                          max={VM_SIZE_LIMITS.memoryMiBMax / 1024}
-                          step={VM_SIZE_LIMITS.memoryMiBStep / 1024}
+                          label={t("sandboxes:capture.scrubPaths")}
+                          description={t("sandboxes:capture.scrubPathsHint")}
                           autoComplete="off"
-                          inputClassName="min-h-11"
+                          rows={3}
+                          maxLength={16_384}
+                          inputClassName="font-mono"
                         />
                       )}
                     </form.Field>
-                  </div>
-                  <form.Field name="scrubPaths">
-                    {(field) => (
-                      <TextareaField
-                        field={field}
-                        label={t("sandboxes:capture.scrubPaths")}
-                        description={t("sandboxes:capture.scrubPathsHint")}
-                        autoComplete="off"
-                        rows={3}
-                        maxLength={16_384}
-                        inputClassName="font-mono"
-                      />
-                    )}
-                  </form.Field>
-                </AdvancedSection>
-              )}
+                  </AdvancedSection>
+                );
+              }}
             </form.Subscribe>
             {problem ? (
               <p role="alert" data-capture-problem={problem} className="text-sm text-destructive">

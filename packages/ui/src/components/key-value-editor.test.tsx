@@ -157,6 +157,8 @@ describe("KeyValueEditor markup", () => {
     expect(inputNamed(html, "Value for DB_PASSWORD")).toContain('type="password"');
     expect(html).not.toContain("Show value of PUBLIC_URL");
     expect(html).toContain("Show value of DB_PASSWORD");
+    expect(html).toContain('<span aria-hidden="true" class="size-11 shrink-0"></span>');
+    expect(html).not.toContain("md:size-8");
   });
 
   it("offers the Rows / .env text switch and file import by default", () => {
@@ -174,11 +176,13 @@ describe("KeyValueEditor markup", () => {
     expect(html).not.toContain('type="file"');
   });
 
-  it("keeps 44px touch targets below md: on the switch", () => {
+  it("keeps 44px touch targets at all viewports on the switch", () => {
     const html = render([]);
     const item = html.match(/<button[^>]*data-slot="toggle-group-item"[^>]*>/)?.[0] ?? "";
-    expect(item).toContain("h-11");
-    expect(item).toContain("md:h-8");
+    expect(item).toContain("min-h-11");
+    expect(item).toContain("min-w-11");
+    expect(item).not.toContain("md:h-8");
+    expect(item).not.toContain("md:min-w-8");
   });
 
   it("shows field-level errors under the editor and describes the fieldset with them", () => {

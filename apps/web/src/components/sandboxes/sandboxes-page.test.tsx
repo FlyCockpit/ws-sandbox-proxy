@@ -197,8 +197,21 @@ describe("sandboxes list", () => {
     expect(calls("listHosts:first")[0]?.input).toMatchObject({ limit: 20 });
     for (const procedure of ["listPools:first", "listTemplates:first"])
       expect(calls(procedure)[0]?.input, procedure).toMatchObject({ limit: 1 });
-    // The empty Active list still says what it is, below the checklist.
+    // The empty Active list still says what it is, below the checklist, with actionable CTAs.
     expect(screen.getByText(enSandboxes.empty.activeTitle)).toBeTruthy();
+    expect(screen.getByRole("button", { name: enSandboxes.empty.viewDeleted })).toBeTruthy();
+    expect(
+      screen.getAllByRole("link", { name: enSandboxes.create.action }).length,
+    ).toBeGreaterThanOrEqual(2);
+  });
+
+  it("formats row memory in GiB consistently with UsageCard", async () => {
+    server.current.sandboxes = [sandboxRow({ cpuCount: 2, memoryMiB: 3072, diskGiB: 32 })];
+    await mount();
+    await screen.findByText("quiet-otter");
+    expect(document.querySelector("[data-sandbox-allocation]")?.textContent).toBe(
+      "2\u00a0vCPU · 3\u00a0GiB · 32\u00a0GiB",
+    );
   });
 
   it("an enrolled host that cannot take sandboxes yet points at Hosts, not at enrolling another", async () => {

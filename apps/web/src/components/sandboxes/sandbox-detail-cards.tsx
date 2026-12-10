@@ -13,6 +13,7 @@ import { translateText } from "@/i18n/translate-text";
 import { dateTimeTitle } from "@/lib/format-date-time";
 import { hostExpiryObservationDisplayState } from "@/lib/host-status";
 import { isUnlimitedLeaseEnd, type LeaseTerm, leaseView, sandboxPhase } from "@/lib/sandbox-rules";
+import { formatMemoryGiB } from "@/lib/sandbox-size";
 import { formatSpan, runningSinceMs } from "@/lib/sandbox-status";
 import { orpc } from "@/utils/orpc";
 import { formatRelativeTime } from "@/utils/relative-time";
@@ -40,7 +41,7 @@ export function Card({ title, id, children }: { title: string; id: string; child
 function GrantList({ title, items, kind }: { title: string; items: string[]; kind: string }) {
   return (
     <div className="flex min-w-0 flex-col gap-1">
-      <h3 className="text-xs font-medium text-muted-foreground">{title}</h3>
+      <h4 className="text-xs font-medium text-muted-foreground">{title}</h4>
       <ul className="flex flex-wrap gap-1">
         {items.map((item) => (
           <li
@@ -300,7 +301,10 @@ export function TemplateCard({
         </dl>
       ) : null}
       {query.data ? (
-        <AdvancedDetails>
+        <AdvancedDetails
+          summary={t("sandboxes:detail.fingerprint")}
+          preview={query.data.incusFingerprint.slice(0, 12)}
+        >
           <div data-fingerprint="">
             <IdRow label={t("sandboxes:detail.fingerprint")} value={query.data.incusFingerprint} />
           </div>
@@ -501,11 +505,6 @@ export function IdRow({ label, value }: { label: string; value: string }) {
   );
 }
 
-/** "0.5", "2", "1.25": GiB from MiB without trailing zeros. */
-function gib(memoryMiB: number, locale: string): string {
-  return new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(memoryMiB / 1024);
-}
-
 /**
  * Usage (design review #11): what this sandbox has reserved on its host
  * (allocation) and how long it has run since its last start, both from the
@@ -531,7 +530,7 @@ export function UsageCard({
           <span data-sandbox-allocation="" className="tabular-nums">
             {t("sandboxes:usage.allocation", {
               cpuCount: sandbox.cpuCount,
-              memoryGiB: gib(sandbox.memoryMiB, locale),
+              memoryGiB: formatMemoryGiB(sandbox.memoryMiB, locale),
               diskGiB: sandbox.diskGiB,
             })}
           </span>

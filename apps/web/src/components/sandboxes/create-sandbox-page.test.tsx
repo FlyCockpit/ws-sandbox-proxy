@@ -897,10 +897,12 @@ describe("creating a sandbox", () => {
     expect(page().querySelector("[data-egress-hint]")?.textContent).toBe(
       enSandboxes.create.internetAccessOnHint,
     );
-    // The collapsed fallback list says what it holds (never a bare "allow:").
-    expect(page().querySelector("[data-egress-fallback] summary")?.textContent).toBe(
-      `${enSandboxes.create.fallbackSummary}${enSandboxes.create.summary.none}`,
-    );
+    // The fallback list sits flattened inside Network (no nested <details>) and says what it holds.
+    const fallback = page().querySelector("[data-egress-fallback]")!;
+    expect(fallback.tagName).toBe("DIV");
+    expect(fallback.querySelector("summary")).toBeNull();
+    expect(fallback.textContent).toContain(enSandboxes.create.fallbackSummary);
+    expect(fallback.textContent).toContain(enSandboxes.create.summary.none);
     await pickHost(user);
     await chooseRevision(user, "tpl-1");
     await submit(user);
@@ -1496,7 +1498,7 @@ describe("size sliders", () => {
     const version = await openSection(user, "version");
     expect(
       version.getByRole("combobox", { name: enSandboxes.create.revision }).textContent,
-    ).toContain("2 vCPU · 2048 MiB");
+    ).toContain("2 vCPU · 2 GiB");
     await submit(user);
     await form().findByText(enSandboxes.problem.generic);
     const first = created();
@@ -1509,7 +1511,7 @@ describe("size sliders", () => {
     await waitFor(() =>
       expect(
         version.getByRole("combobox", { name: enSandboxes.create.revision }).textContent,
-      ).toContain("8 vCPU · 8192 MiB"),
+      ).toContain("8 vCPU · 8 GiB"),
     );
     await submit(user);
     await waitFor(() => expect(navigate).toHaveBeenCalled());
@@ -2277,5 +2279,63 @@ describe("first-time walk fixes", () => {
     const inline = await body().findByText(enSandboxes.problem.tunnelUnavailable);
     expect(inline.closest('details[data-section="network"]')).not.toBeNull();
     await waitFor(() => expect(document.activeElement).toBe(inline));
+  });
+
+  it("moves focus to the first invalid control on the very first blank submit", async () => {
+    server.current.hosts = [];
+    server.current.pools = [];
+    server.current.templates = [];
+    const user = userEvent.setup();
+    await openCreate(user);
+    await submit(user);
+    const templateSelect = form().getByLabelText(enSandboxes.create.template);
+    await waitFor(() => expect(templateSelect.getAttribute("aria-invalid")).toBe("true"));
+    await waitFor(() => expect(document.activeElement).toBe(templateSelect));
+    expect(
+      page().querySelector('[data-no-hosts] a[href="/en-US/settings/hosts"]')?.textContent,
+    ).toBe(enSandboxes.create.addHost);
+    await user.click(form().getByRole("button", { name: enSandboxes.create.placementPool }));
+    expect(
+      page().querySelector('[data-no-pools] a[href="/en-US/settings/pools"]')?.textContent,
+    ).toBe(enSandboxes.create.openPools);
+  });
+
+  it("cancels pending deferred focus cleanly when unmounted right after an invalid submit", async () => {
+    const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout");
+    const { unmount } = await mount();
+    await waitFor(() =>
+      expect(
+        (form().getByRole("combobox", { name: enSandboxes.create.template }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(false),
+    );
+    const template = form().getByRole("combobox", { name: enSandboxes.create.template });
+    const focusSpy = vi.spyOn(template, "focus");
+    // Synchronous submit so unmount runs while the deferred focus timer is still pending.
+    fireEvent.submit(page());
+    unmount();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(clearTimeoutSpy).toHaveBeenCalled();
+    expect(focusSpy).not.toHaveBeenCalled();
+  });
+
+  it("focuses [data-draft-problem='noHost'] on submit and Jump to field when a template is chosen with 0 hosts", async () => {
+    server.current.hosts = [];
+    server.current.pools = [];
+    const user = userEvent.setup();
+    await openCreate(user);
+    await pickTemplate(user);
+    await submit(user);
+    const problem = await waitFor(() => {
+      const found = page().querySelector<HTMLElement>('[data-draft-problem="noHost"]');
+      if (!found) throw new Error("noHost alert missing");
+      return found;
+    });
+    expect(problem.getAttribute("tabindex")).toBe("-1");
+    await waitFor(() => expect(document.activeElement).toBe(problem));
+    // Move focus away, then Jump to field returns focus to the inline alert.
+    problem.blur();
+    await user.click(form().getByRole("button", { name: enSandboxes.create.showProblem }));
+    await waitFor(() => expect(document.activeElement).toBe(problem));
   });
 });

@@ -58,9 +58,9 @@ export function DiskCard({
       data-sandbox-disk=""
       className="flex min-w-0 flex-col gap-3 rounded-xl border bg-card p-4 text-card-foreground"
     >
-      <h2 id="sandbox-disk" className="font-heading text-sm font-semibold">
+      <h3 id="sandbox-disk" className="font-heading text-sm font-semibold">
         {t("sandboxes:disk.title")}
-      </h2>
+      </h3>
       <dl className="grid min-w-0 gap-3 text-sm sm:grid-cols-2">
         <div className="min-w-0 sm:col-span-2">
           <dt className="text-xs text-muted-foreground">{t("sandboxes:disk.location.label")}</dt>
@@ -117,6 +117,7 @@ export function DiskCard({
                 size="touch"
                 variant="ghost"
                 data-disk-pin-edit=""
+                aria-label={t("sandboxes:disk.pin.changeLabel")}
                 onClick={() => setEditing("pin")}
               >
                 {t("sandboxes:disk.pin.change")}

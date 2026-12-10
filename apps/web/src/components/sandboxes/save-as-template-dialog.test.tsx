@@ -196,10 +196,15 @@ it("keeps tag, default disk and scrub paths in one collapsed Options section wit
   const options = document.querySelector<HTMLDetailsElement>("[data-capture-options]")!;
   expect(options.open).toBe(false);
   expect(options.querySelector('[data-slot="advanced-section-summary"]')?.textContent).toBe(
-    "Tag latest · 0 extra paths",
+    "latest · default size · 0 extra",
   );
   // Template, the options section, and the two actions: a short dialog.
   expect(screen.getByRole("combobox", { name: en.capture.template })).toBeTruthy();
+  await userEvent.click(screen.getByText(en.capture.options));
+  await userEvent.type(screen.getByLabelText(templatesEn.form.cpuCount), "4");
+  expect(options.querySelector('[data-slot="advanced-section-summary"]')?.textContent).toBe(
+    "latest · custom size · 0 extra",
+  );
 });
 
 it("saves optional sizing defaults and reports an unshrunk capture", async () => {

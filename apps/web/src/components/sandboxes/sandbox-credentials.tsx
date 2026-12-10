@@ -166,9 +166,9 @@ function SandboxCredentialsPanel({
       className="flex min-w-0 flex-col gap-3 rounded-xl border bg-card p-4 text-card-foreground"
     >
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-        <h2 id="sandbox-credentials" className="text-sm font-medium">
+        <h3 id="sandbox-credentials" className="font-heading text-sm font-semibold">
           {t("sandboxes:credentials.heading")}
-        </h2>
+        </h3>
         {canAttach ? (
           <Button type="button" size="touch" variant="outline" onClick={() => setAttaching(true)}>
             <Plus aria-hidden="true" />
@@ -468,7 +468,7 @@ function FreeLoginDialog({
           <Button
             type="button"
             size="touch"
-            variant="outline"
+            variant="destructive"
             disabled={free.isPending}
             onClick={() => void run(true)}
           >
@@ -477,11 +477,13 @@ function FreeLoginDialog({
           <Button
             type="button"
             size="touch"
-            variant="destructive"
+            variant="default"
             disabled={free.isPending}
             onClick={() => void run(false)}
           >
-            {free.isPending ? t("sandboxes:credentials.freeing") : t("sandboxes:credentials.free")}
+            {free.isPending
+              ? t("sandboxes:credentials.freeing")
+              : t("sandboxes:credentials.freeConfirm")}
           </Button>
         </AlertDialogFooter>
       </AlertDialogContent>

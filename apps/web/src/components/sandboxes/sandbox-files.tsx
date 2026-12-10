@@ -359,7 +359,7 @@ function DownloadForm({ sandboxId, lang }: { sandboxId: string; lang: string }) 
           id={pathId}
           value={path}
           aria-invalid={attempted && !pathOk}
-          aria-describedby={attempted && !pathOk ? `${pathId}-error` : undefined}
+          aria-describedby={`${pathId}-hint${attempted && !pathOk ? ` ${pathId}-error` : ""}`}
           autoComplete="off"
           inputMode="url"
           maxLength={4096}
@@ -367,6 +367,9 @@ function DownloadForm({ sandboxId, lang }: { sandboxId: string; lang: string }) 
           className="min-h-11 font-mono"
           onChange={(event) => setPath(event.target.value)}
         />
+        <p id={`${pathId}-hint`} className="text-xs text-muted-foreground">
+          {t("sandboxes:files.guestPathHint")}
+        </p>
         {attempted && !pathOk ? (
           <p id={`${pathId}-error`} role="alert" className="text-sm text-destructive">
             {t("sandboxes:files.badPath")}

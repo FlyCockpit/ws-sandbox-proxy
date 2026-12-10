@@ -70,14 +70,30 @@ export function PoolTrustNotice({
   return (
     <div className="flex min-w-0 flex-col gap-1 text-sm text-muted-foreground">
       <p data-pool-trust-line="">{t("sandboxes:create.poolTrustLine")}</p>
-      <details data-pool-trust-more="" className="group/trust min-w-0">
+      <details
+        data-pool-trust-more=""
+        className="min-w-0 [&[open]>summary>[data-pool-trust-chevron]]:rotate-90 [&[open]>summary_[data-pool-trust-grace-summary]]:hidden"
+      >
         {/* The same turning chevron as the Advanced sections, so it reads as a disclosure. */}
         <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 font-medium text-foreground [&::-webkit-details-marker]:hidden">
           <ChevronRightIcon
             aria-hidden="true"
-            className="size-4 shrink-0 text-muted-foreground transition-transform duration-150 group-open/trust:rotate-90 motion-reduce:transition-none"
+            data-pool-trust-chevron=""
+            className="size-4 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none"
           />
-          {t("sandboxes:create.learnMore")}
+          <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2">
+            <span>{t("sandboxes:create.learnMore")}</span>
+            {graceSeconds !== undefined ? (
+              <span
+                data-pool-trust-grace-summary=""
+                className="min-w-0 truncate text-xs font-normal text-muted-foreground"
+              >
+                {t("sandboxes:create.poolTrustGraceSummary", {
+                  duration: formatGraceDuration(graceSeconds, lang),
+                })}
+              </span>
+            ) : null}
+          </span>
         </summary>
         <div className="flex min-w-0 flex-col gap-2 pb-2">
           <SharingNotice />

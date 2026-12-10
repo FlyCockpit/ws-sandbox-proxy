@@ -738,7 +738,8 @@ function KeyValueEditor({
       ? keyValueTextMessages(activeDraft.text, labels, validation)
       : [];
 
-  const toolbarButtonClass = "h-11 min-w-11 px-3 md:h-8 md:min-w-8 md:px-2.5";
+  // wssp: keep 44px touch targets at tablet and desktop widths too (template follow-up)
+  const toolbarButtonClass = "min-h-11 min-w-11 px-3";
 
   const registerControl = (index: number) => (element: HTMLElement | null) => {
     if (element) rowControls.current.set(index, element);
@@ -943,7 +944,7 @@ function KeyValueEditor({
                   ) : secret ? (
                     // Same width as the reveal button, so the value column
                     // lines up across secret and plain rows.
-                    <span aria-hidden="true" className="size-11 shrink-0 md:size-8" />
+                    <span aria-hidden="true" className="size-11 shrink-0" />
                   ) : null}
                   {isPlaceholder ? null : removeButton(entry.key, index)}
                 </div>

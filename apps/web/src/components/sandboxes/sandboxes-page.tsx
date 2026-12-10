@@ -43,6 +43,7 @@ import {
   sandboxPhase,
   sandboxTitle,
 } from "@/lib/sandbox-rules";
+import { formatMemoryGiB } from "@/lib/sandbox-size";
 import { sandboxDisplayOverride } from "@/lib/sandbox-status";
 import { orpc } from "@/utils/orpc";
 import { formatRelativeTime } from "@/utils/relative-time";
@@ -276,6 +277,35 @@ export function SandboxesPage({
                       ? "sandboxes:empty.activeDescription"
                       : "sandboxes:empty.description",
                 )}
+                action={
+                  status === "deleted" ? undefined : (
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      <Link
+                        to="/$lang/dashboard/sandboxes/new"
+                        params={{ lang }}
+                        className={buttonVariants({ size: "touch" })}
+                      >
+                        <Plus aria-hidden="true" className="size-4" />
+                        {t("sandboxes:create.action")}
+                      </Link>
+                      {status === "active" ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="touch"
+                          onClick={() =>
+                            onSearchChange({
+                              status: "deleted",
+                              name: filter.invalid ? undefined : filter.value || undefined,
+                            })
+                          }
+                        >
+                          {t("sandboxes:empty.viewDeleted")}
+                        </Button>
+                      ) : null}
+                    </div>
+                  )
+                }
               />
             )
           }
@@ -398,7 +428,7 @@ function SandboxRow({
               <dd data-sandbox-allocation="" className="font-medium text-foreground tabular-nums">
                 {t("sandboxes:allocation", {
                   cpuCount: sandbox.cpuCount,
-                  memoryMiB: sandbox.memoryMiB,
+                  memoryGiB: formatMemoryGiB(sandbox.memoryMiB, locale),
                   diskGiB: sandbox.diskGiB,
                 })}
               </dd>

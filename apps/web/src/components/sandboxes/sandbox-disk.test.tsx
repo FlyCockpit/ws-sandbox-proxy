@@ -135,13 +135,15 @@ describe("DiskCard", () => {
   it("a managed sandbox is never offloaded and offers no pin", () => {
     mount({ ...DISK, eligibility: "never" });
     expect(screen.getByText(enSandboxes.disk.eligibility.never)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: enSandboxes.disk.pin.change })).toBeNull();
+    expect(screen.queryByRole("button", { name: enSandboxes.disk.pin.changeLabel })).toBeNull();
   });
 
   it("the pin Sheet saves OWN_HOSTS once and explains a narrowed sandbox", async () => {
     const user = userEvent.setup();
     mount({ ...DISK, eligibility: "own_hosts" });
-    await user.click(screen.getByRole("button", { name: enSandboxes.disk.pin.change }));
+    const pinButton = screen.getByRole("button", { name: enSandboxes.disk.pin.changeLabel });
+    expect(pinButton.textContent).toBe(enSandboxes.disk.pin.change);
+    await user.click(pinButton);
     const sheet = screen.getByRole("dialog");
     expect(within(sheet).getByText(enSandboxes.disk.pin.narrowed)).toBeTruthy();
     await user.click(
@@ -157,7 +159,7 @@ describe("DiskCard", () => {
     pin.fail = true;
     const user = userEvent.setup();
     mount(DISK);
-    await user.click(screen.getByRole("button", { name: enSandboxes.disk.pin.change }));
+    await user.click(screen.getByRole("button", { name: enSandboxes.disk.pin.changeLabel }));
     const sheet = screen.getByRole("dialog");
     await user.click(within(sheet).getByRole("button", { name: enSandboxes.disk.pin.save }));
     await waitFor(() =>

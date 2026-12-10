@@ -122,6 +122,7 @@ export function SandboxFileList({ sandboxId }: { sandboxId: string }) {
                 <TextField
                   field={field}
                   label={t("sandboxes:observations.directoryPath")}
+                  description={t("sandboxes:observations.directoryPathHint")}
                   autoComplete="off"
                   inputMode="text"
                   inputClassName="min-h-11 font-mono"

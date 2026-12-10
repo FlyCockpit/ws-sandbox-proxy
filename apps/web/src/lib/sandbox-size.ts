@@ -100,3 +100,8 @@ export function hostChoice(
 export function gibFromMib(memoryMiB: number): number {
   return Math.round((memoryMiB / 1024) * 100) / 100;
 }
+
+/** Locale-formatted memory in GiB without trailing zeros ("0.5", "2", "1.25"). */
+export function formatMemoryGiB(memoryMiB: number, locale: string): string {
+  return new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(memoryMiB / 1024);
+}

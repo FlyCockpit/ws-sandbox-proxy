@@ -3,6 +3,7 @@ import { env } from "@wssp/env/web";
 import { Badge } from "@wssp/ui/components/badge";
 import { BidiText } from "@wssp/ui/components/bidi-text";
 import { CopyField } from "@wssp/ui/components/copy-field";
+import { ChevronRightIcon } from "lucide-react";
 import { Trans, useTranslation } from "react-i18next";
 import { DASHBOARD_PAGE_LIMIT } from "@/components/dashboard/resource-list";
 import { LoadMore } from "@/components/load-more";
@@ -93,8 +94,16 @@ export function SandboxConnectHint({ target }: { target: string }) {
       </ul>
       <p className="text-sm text-muted-foreground">{t("sandboxes:connect.sshSetup")}</p>
       <CopyField value={SSH_CONFIG_INSTALL} copyLabel={t("sandboxes:connect.copySetup")} />
-      <details data-get-cli="" className="group min-w-0 text-sm">
-        <summary className="inline-flex min-h-11 cursor-pointer items-center font-medium underline-offset-4 hover:underline">
+      <details
+        data-get-cli=""
+        className="min-w-0 text-sm [&[open]>summary>[data-get-cli-chevron]]:rotate-90"
+      >
+        <summary className="inline-flex min-h-11 cursor-pointer list-none items-center gap-2 font-medium underline-offset-4 hover:underline [&::-webkit-details-marker]:hidden">
+          <ChevronRightIcon
+            aria-hidden="true"
+            data-get-cli-chevron=""
+            className="size-4 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none"
+          />
           {t("sandboxes:connect.getCli")}
         </summary>
         <div className="flex min-w-0 flex-col gap-2 pt-1">
@@ -104,7 +113,7 @@ export function SandboxConnectHint({ target }: { target: string }) {
             value={`wssp login --server ${shellWord(env.VITE_SERVER_URL)}`}
             copyLabel={t("sandboxes:connect.copyLogin")}
           />
-          <SandboxDocLink page="cliInstall" label={t("sandboxes:connect.getCli")} />
+          <SandboxDocLink page="cliInstall" label={t("sandboxes:connect.cliGuide")} />
         </div>
       </details>
     </section>
@@ -137,9 +146,9 @@ export function SandboxConnections({ lang, sandboxId }: { lang: string; sandboxI
       data-sandbox-connections=""
       className="flex min-w-0 flex-col gap-3 rounded-xl border bg-card p-4 text-card-foreground"
     >
-      <h2 id="sandbox-connections" className="text-sm font-medium">
+      <h3 id="sandbox-connections" className="font-heading text-sm font-semibold">
         {t("sandboxes:connections.heading")}
-      </h2>
+      </h3>
       <p className="text-sm text-muted-foreground">
         <Trans
           t={t}

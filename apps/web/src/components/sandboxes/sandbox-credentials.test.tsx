@@ -204,7 +204,16 @@ describe("sandbox Credentials panel", () => {
     await user.click(await screen.findByRole("button", { name: enSandboxes.credentials.free }));
     let dialog = await screen.findByRole("alertdialog");
     expect(within(dialog).getByText(enSandboxes.credentials.freeTerminals)).toBeTruthy();
-    await user.click(within(dialog).getByRole("button", { name: enSandboxes.credentials.free }));
+    const copyBackButton = within(dialog).getByRole("button", {
+      name: enSandboxes.credentials.freeConfirm,
+    });
+    const discardButton = within(dialog).getByRole("button", {
+      name: enSandboxes.credentials.freeDiscard,
+    });
+    // Safe copy-back is default; lossy discard is styled destructive.
+    expect(copyBackButton.className).toContain("bg-primary");
+    expect(discardButton.className).toContain("text-destructive");
+    await user.click(copyBackButton);
     await waitFor(() => expect(server.calls).toHaveLength(1));
     expect(server.calls[0]?.input).toMatchObject({ id: "sbx_1", credentialId: "cred_1" });
     expect(server.calls[0]?.input).not.toHaveProperty("credentialCapture");

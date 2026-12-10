@@ -166,12 +166,15 @@ const stateShown = () =>
 /** The destroy prompt names the sandbox ("Type quiet-otter to confirm"). */
 const DESTROY_PROMPT = new RegExp(`^${enSandboxes.destroy.prompt.replace("{{name}}", ".+")}$`);
 const moreActions = () => screen.queryByRole("button", { name: enSandboxes.actionsLabel });
+const pageActions = () => document.querySelector<HTMLElement>("[data-page-actions]");
 /**
- * Whether the page offers the header action `name`: a visible button, or an
- * item of the "Sandbox actions" menu (opened, read and closed again).
+ * Whether the page offers the header action `name`: a visible button in the
+ * header action bar, or an item of the "Sandbox actions" menu (opened, read
+ * and closed again).
  */
 async function offered(name: string): Promise<boolean> {
-  if (screen.queryByRole("button", { name })) return true;
+  const header = pageActions();
+  if (header && within(header).queryByRole("button", { name })) return true;
   const trigger = moreActions();
   if (!trigger) return false;
   const user = userEvent.setup();
@@ -182,10 +185,11 @@ async function offered(name: string): Promise<boolean> {
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   return found;
 }
-/** Runs the header action `name`: its button, or its item in the "Sandbox actions" menu. */
+/** Runs the header action `name`: its header button, or its item in the "Sandbox actions" menu. */
 async function chooseAction(user: ReturnType<typeof userEvent.setup>, name: string) {
   const target = await waitFor(() => {
-    const found = screen.queryByRole("button", { name }) ?? moreActions();
+    const header = pageActions();
+    const found = (header ? within(header).queryByRole("button", { name }) : null) ?? moreActions();
     if (!found) throw new Error(`no ${name} action`);
     return found;
   });
@@ -438,10 +442,22 @@ describe("reading a sandbox", () => {
     const section = document.querySelector('[data-sandbox-egress="allowlist"]');
     expect(section).not.toBeNull();
     expect(within(section as HTMLElement).getByText(enSandboxes.egress.cidrs)).toBeTruthy();
+    expect(
+      within(section as HTMLElement).getByRole("heading", {
+        level: 4,
+        name: enSandboxes.egress.cidrs,
+      }),
+    ).toBeTruthy();
     expect(section?.querySelector('[data-egress-cidr="128.66.0.0/24"]')?.textContent).toBe(
       "128.66.0.0/24",
     );
     expect(within(section as HTMLElement).getByText(enSandboxes.egress.domains)).toBeTruthy();
+    expect(
+      within(section as HTMLElement).getByRole("heading", {
+        level: 4,
+        name: enSandboxes.egress.domains,
+      }),
+    ).toBeTruthy();
     expect(section?.querySelector('[data-egress-domain="registry.example.com"]')?.textContent).toBe(
       "registry.example.com",
     );
@@ -1659,7 +1675,12 @@ describe("disk offload (C8)", () => {
     ];
     const user = userEvent.setup();
     mount();
-    const retry = await screen.findByRole("button", { name: enSandboxes.retryCleanup.action });
+    const banner = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>("[data-sandbox-error-banner]");
+      if (!found) throw new Error("no error banner");
+      return found;
+    });
+    const retry = within(banner).getByRole("button", { name: enSandboxes.retryCleanup.action });
     await user.click(retry);
     await waitFor(() => expect(calls("retryCleanup")).toHaveLength(1));
     expect(calls("retryCleanup")[0]!.input).toEqual({ id: "sbx-1" });
@@ -1669,14 +1690,14 @@ describe("disk offload (C8)", () => {
     server.current.sandboxes = [sandboxRow({ state: "ERROR", lastErrorCode: "instance_missing" })];
     mount();
     await waitFor(() => expect(stateShown()).toBe("ERROR"));
-    expect(await offered(enSandboxes.retryCleanup.action)).toBe(false);
+    expect(screen.queryByRole("button", { name: enSandboxes.retryCleanup.action })).toBeNull();
   });
 
   it("the restore pin is edited in a Sheet and saved through setOffloadPin", async () => {
     server.current.sandboxes = [sandboxRow({ state: "STOPPED" })];
     const user = userEvent.setup();
     mount();
-    await user.click(await screen.findByRole("button", { name: enSandboxes.disk.pin.change }));
+    await user.click(await screen.findByRole("button", { name: enSandboxes.disk.pin.changeLabel }));
     const sheet = screen.getByRole("dialog");
     await user.click(
       within(sheet).getByRole("radio", { name: new RegExp(enSandboxes.disk.pin.OWN_HOSTS) }),
@@ -2479,13 +2500,18 @@ describe("header summary and structure (design review #7)", () => {
     expect(open.getAttribute("href")).toBe("#sandbox-section-terminal");
     expect(document.getElementById("sandbox-section-terminal")).not.toBeNull();
     expect(screen.getByRole("button", { name: enSandboxes.stop.action })).toBeTruthy();
-    // Destroy, Rename and Reconnect are not header buttons.
+    // Destroy, Rename and Reconnect are not header buttons (Destroy is also surfaced in Danger Zone).
+    const header = pageActions()!;
     for (const name of [
       enSandboxes.destroy.action,
       enSandboxes.rename.action,
       enSandboxes.reconnect.action,
     ])
-      expect(screen.queryByRole("button", { name })).toBeNull();
+      expect(within(header).queryByRole("button", { name })).toBeNull();
+    const dangerZone = document.querySelector<HTMLElement>("[data-sandbox-danger-zone]")!;
+    expect(
+      within(dangerZone).getByRole("button", { name: enSandboxes.destroy.action }),
+    ).toBeTruthy();
     const user = userEvent.setup();
     await user.click(moreActions()!);
     const items = await screen.findAllByRole("menuitem");
@@ -2708,9 +2734,8 @@ it("destroy shows the name to type as text: no placeholder and no copy button (d
   expect(input.placeholder).toBe("");
   expect(input.value).toBe("");
   expect(within(confirm).queryByRole("button", { name: /copy/i })).toBeNull();
-  // The confirm button is named apart from the menu item that opened the dialog.
+  // The confirm button uses Verb + Object copy inside the type-to-confirm dialog.
   expect(within(confirm).getByRole("button", { name: enSandboxes.destroy.confirm })).toBeTruthy();
-  expect(enSandboxes.destroy.confirm).not.toBe(enSandboxes.destroy.action);
 });
 
 describe("ports & previews, connect and usage (design review #4, #11, #22)", () => {
@@ -2779,5 +2804,118 @@ describe("ports & previews, connect and usage (design review #4, #11, #22)", () 
     expect(usage.querySelector("[data-sandbox-running]")?.textContent).toBe(
       "2 hr 5 min since the last start",
     );
+  });
+
+  it("ERROR sandbox hides Open terminal, promotes destructive Destroy CTA, and shows recovery banner", async () => {
+    server.current.sandboxes = [sandboxRow({ state: "ERROR", lastErrorCode: "instance_missing" })];
+    const user = userEvent.setup();
+    mount();
+    const banner = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>("[data-sandbox-error-banner]");
+      if (!found) throw new Error("no error banner");
+      return found;
+    });
+    expect(banner.getAttribute("role")).toBe("alert");
+    expect(banner.textContent).toContain(enSandboxes.lifetime.instanceMissing);
+    // SandboxSummary omits the generic problem hint when the dedicated error banner is shown.
+    expect(document.querySelector("[data-sandbox-summary]")?.textContent).not.toContain(
+      enSandboxes.stateHint.problem,
+    );
+    expect(screen.queryByRole("link", { name: enSandboxes.openTerminal })).toBeNull();
+    const primary = document.querySelector<HTMLButtonElement>('[data-primary-action="destroy"]');
+    expect(primary?.textContent).toBe(enSandboxes.destroy.action);
+    expect(within(banner).getByRole("link", { name: enSandboxes.create.action })).toBeTruthy();
+    await user.click(within(banner).getByRole("button", { name: enSandboxes.destroy.action }));
+    expect(await screen.findByRole("alertdialog")).toBeTruthy();
+  });
+
+  it("PROVISIONING sandbox hides dead-end Open terminal primary action", async () => {
+    server.current.sandboxes = [sandboxRow({ state: "PROVISIONING" })];
+    mount();
+    await waitFor(() => expect(stateShown()).toBe("PROVISIONING"));
+    expect(screen.queryByRole("link", { name: enSandboxes.openTerminal })).toBeNull();
+    expect(document.querySelector("[data-sandbox-error-banner]")).toBeNull();
+  });
+
+  it("Layer 1 Danger Zone opens Destroy confirmation and preserves overflow menu action", async () => {
+    const user = userEvent.setup();
+    mount();
+    const dangerZone = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>("[data-sandbox-danger-zone]");
+      if (!found) throw new Error("no danger zone");
+      return found;
+    });
+    await user.click(within(dangerZone).getByRole("button", { name: enSandboxes.destroy.action }));
+    expect(await screen.findByRole("alertdialog")).toBeTruthy();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    await user.click(moreActions()!);
+    expect(await screen.findByRole("menuitem", { name: enSandboxes.destroy.action })).toBeTruthy();
+    expect(document.querySelector('[data-overflow-action="destroy"]')).not.toBeNull();
+  });
+
+  it("disclosure labels show specific topics with closed previews, and DownloadForm shows guestPathHint", async () => {
+    mount();
+    await screen.findByRole("heading", { level: 1, name: "quiet-otter" });
+    const overviewDetails = document.querySelector<HTMLElement>(
+      'section[aria-labelledby="sandbox-overview"] [data-advanced-details]',
+    )!;
+    expect(overviewDetails.querySelector("summary")?.textContent).toContain(
+      enSandboxes.detail.identifiersTitle,
+    );
+    expect(overviewDetails.querySelector("[data-advanced-details-preview]")?.textContent).toBe(
+      "sbx-1",
+    );
+    const templateDetails = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>(
+        'section[aria-labelledby="sandbox-template"] [data-advanced-details]',
+      );
+      if (!found) throw new Error("no template details");
+      return found;
+    });
+    expect(templateDetails.querySelector("summary")?.textContent).toContain(
+      enSandboxes.detail.fingerprint,
+    );
+    const downloadPathInput = screen.getAllByLabelText(enSandboxes.files.guestPath)[1]!;
+    const describedBy = downloadPathInput.getAttribute("aria-describedby") ?? "";
+    expect(describedBy).toContain("-hint");
+    expect(document.getElementById(describedBy.trim())?.textContent).toBe(
+      enSandboxes.files.guestPathHint,
+    );
+  });
+
+  it("STOPPING recovery Danger Zone shows recoveryDescription matching the confirm dialog", async () => {
+    server.current.sandboxes = [
+      sandboxRow({
+        state: "STOPPING",
+        lastLifecycleOperation: receipt("KILL_SANDBOX", "UNKNOWN_OUTCOME"),
+      }),
+    ];
+    mount();
+    const dangerZone = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>("[data-sandbox-danger-zone]");
+      if (!found) throw new Error("no danger zone");
+      return found;
+    });
+    expect(dangerZone.textContent).toContain(enSandboxes.destroy.recoveryDescription);
+    expect(dangerZone.textContent).not.toContain(enSandboxes.destroy.description);
+  });
+
+  it("ERROR sandbox with an active destroy hides primary Destroy CTA and avoids duplicate generic hint", async () => {
+    server.current.sandboxes = [
+      sandboxRow({
+        state: "ERROR",
+        lastErrorCode: null,
+        lastLifecycleOperation: receipt("KILL_SANDBOX", "RUNNING"),
+      }),
+    ];
+    mount();
+    await waitFor(() =>
+      expect(document.querySelector("[data-sandbox-display]")?.textContent).toBe(
+        enSandboxes.displayState.DESTROYING,
+      ),
+    );
+    expect(document.querySelector('[data-primary-action="destroy"]')).toBeNull();
+    expect(screen.getAllByText(enSandboxes.stateHint.problem)).toHaveLength(1);
   });
 });

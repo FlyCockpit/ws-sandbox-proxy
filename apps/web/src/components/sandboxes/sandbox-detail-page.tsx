@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button, buttonVariants } from "@wssp/ui/components/button";
+import type { TFunction } from "i18next";
 import { ArrowLeft, SquareTerminal, Trash2 } from "lucide-react";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -25,6 +26,7 @@ import {
 import { DiskCard } from "@/components/sandboxes/sandbox-disk";
 import { SandboxFiles } from "@/components/sandboxes/sandbox-files";
 import {
+  destroyDescriptionKey,
   type SandboxLifecycle,
   SandboxLifecycleDialogs,
   useSandboxLifecycle,
@@ -272,7 +274,7 @@ function SandboxDetail({
     >
       {t(offloaded ? "sandboxes:start.restoreAction" : "sandboxes:start.action")}
     </Button>
-  ) : (
+  ) : sandbox.state === "READY" ? (
     <a
       href={`#${sectionId("terminal")}`}
       data-primary-action="terminal"
@@ -292,7 +294,21 @@ function SandboxDetail({
       <SquareTerminal aria-hidden="true" className="size-4" />
       {t("sandboxes:openTerminal")}
     </a>
-  );
+  ) : (sandbox.state === "ERROR" || sandbox.state === "HOST_LOST" || waiting) &&
+    actions.has("destroy") &&
+    display !== "DESTROYING" ? (
+    <Button
+      type="button"
+      variant="destructive"
+      size="touch"
+      data-primary-action="destroy"
+      disabled={pending}
+      onClick={lifecycle.openDestroy}
+    >
+      <Trash2 aria-hidden="true" className="size-4" />
+      {t(waiting ? "sandboxes:destroy.waitingAction" : "sandboxes:destroy.action")}
+    </Button>
+  ) : null;
   const stopButton = (
     <Button
       type="button"
@@ -401,6 +417,7 @@ function SandboxDetail({
         locale={locale}
         canRenew={actions.has("renew") && !pending}
         onRenew={() => setOpen("renew")}
+        hideErrorHint={sandbox.state === "ERROR"}
       />
       <SandboxNotices
         sandbox={sandbox}
@@ -411,6 +428,10 @@ function SandboxDetail({
         loginWait={loginWait}
         restored={restored}
         problem={problem}
+        canDestroy={actions.has("destroy") && display !== "DESTROYING"}
+        pending={pending}
+        onDestroy={lifecycle.openDestroy}
+        onRetryCleanup={() => lifecycle.mutations.retryCleanup.mutate({ id: sandbox.id })}
       />
       <SandboxPageIndex sections={sections} />
 
@@ -481,6 +502,36 @@ function SandboxDetail({
             sandboxState={sandbox.state}
           />
         )}
+        {actions.has("destroy") ? (
+          <section
+            aria-labelledby="sandbox-danger-zone"
+            data-sandbox-danger-zone=""
+            className="flex min-w-0 flex-col gap-3 rounded-xl border border-destructive/40 bg-card p-4 text-card-foreground"
+          >
+            <h3
+              id="sandbox-danger-zone"
+              className="font-heading text-sm font-semibold text-destructive"
+            >
+              {t(waiting ? "sandboxes:destroy.waitingAction" : "sandboxes:destroy.action")}
+            </h3>
+            <p className="text-sm text-muted-foreground">
+              {t(destroyDescriptionKey(sandbox.state, waiting))}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                variant="destructive"
+                size="touch"
+                data-danger-zone-destroy=""
+                disabled={pending}
+                onClick={lifecycle.openDestroy}
+              >
+                <Trash2 aria-hidden="true" className="size-4" />
+                {t(waiting ? "sandboxes:destroy.waitingAction" : "sandboxes:destroy.action")}
+              </Button>
+            </div>
+          </section>
+        ) : null}
       </SandboxSectionBlock>
 
       <SandboxSectionBlock section="activity">
@@ -515,6 +566,49 @@ function SandboxDetail({
   );
 }
 
+/** Specific explanation for a known `lastErrorCode`, shared between the error banner and Overview. */
+function sandboxErrorExplanation(
+  t: TFunction,
+  sandbox: SandboxView,
+): { attr: string; text: string } | null {
+  switch (sandbox.lastErrorCode) {
+    case "host_effect_not_issued":
+      if (sandbox.state === "ERROR")
+        return {
+          attr: "data-effect-not-issued",
+          text: t("sandboxes:lifetime.hostEffectNotIssued"),
+        };
+      if (sandbox.state === "STOPPED")
+        return { attr: "data-start-not-issued", text: t("sandboxes:lifetime.startNotIssued") };
+      return null;
+    case "host_disconnect_expired":
+      return {
+        attr: "data-host-disconnect-expired",
+        text: t("sandboxes:lifetime.hostDisconnectExpired"),
+      };
+    case "open_egress_not_permitted":
+      return { attr: "data-egress-revoked", text: t("sandboxes:egress.revoked") };
+    case "guest_sudo_not_permitted":
+      return { attr: "data-guest-sudo-revoked", text: t("sandboxes:guestRoot.revoked") };
+    case "egress_guard_unavailable":
+      return {
+        attr: "data-egress-guard-unavailable",
+        text: t("sandboxes:egress.guardUnavailable"),
+      };
+    case "instance_missing":
+      return { attr: "data-instance-missing", text: t("sandboxes:lifetime.instanceMissing") };
+    case "expiry_failed":
+      return {
+        attr: "data-expiry-failed",
+        text: t("sandboxes:lifetime.expiryFailed", {
+          reason: sandbox.expiryFailureReason ?? "",
+        }),
+      };
+    default:
+      return null;
+  }
+}
+
 /** Host, access and request warnings between the summary and the sections. */
 function SandboxNotices({
   sandbox,
@@ -525,6 +619,10 @@ function SandboxNotices({
   loginWait,
   restored,
   problem,
+  canDestroy,
+  pending,
+  onDestroy,
+  onRetryCleanup,
 }: {
   sandbox: SandboxView;
   lang: string;
@@ -534,11 +632,63 @@ function SandboxNotices({
   loginWait: ReturnType<typeof restoreLoginWait>;
   restored: boolean;
   problem: SandboxLifecycle["problem"];
+  canDestroy: boolean;
+  pending: boolean;
+  onDestroy: () => void;
+  onRetryCleanup: () => void;
 }) {
   const { t, i18n } = useTranslation(["sandboxes", "hosts"]);
   const live = sandbox.state !== "DELETED";
+  const cleanupPending =
+    sandbox.state === "ERROR" && sandbox.lastErrorCode === "restore_cleanup_pending";
+  const errorDetail = sandboxErrorExplanation(t, sandbox);
   return (
     <>
+      {sandbox.state === "ERROR" ? (
+        <div
+          role="alert"
+          data-sandbox-error-banner=""
+          className="flex min-w-0 flex-col gap-3 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm"
+        >
+          <p className="font-medium text-destructive">
+            {errorDetail?.text ?? t("sandboxes:stateHint.problem")}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            {cleanupPending ? (
+              <Button
+                type="button"
+                size="touch"
+                variant="secondary"
+                data-error-banner-retry-cleanup=""
+                disabled={pending}
+                onClick={onRetryCleanup}
+              >
+                {t("sandboxes:retryCleanup.action")}
+              </Button>
+            ) : null}
+            {canDestroy ? (
+              <Button
+                type="button"
+                size="touch"
+                variant="destructive"
+                data-error-banner-destroy=""
+                disabled={pending}
+                onClick={onDestroy}
+              >
+                <Trash2 aria-hidden="true" className="size-4" />
+                {t("sandboxes:destroy.action")}
+              </Button>
+            ) : null}
+            <Link
+              to="/$lang/dashboard/sandboxes/new"
+              params={{ lang }}
+              className={buttonVariants({ variant: "outline", size: "touch" })}
+            >
+              {t("sandboxes:create.action")}
+            </Link>
+          </div>
+        </div>
+      ) : null}
       {sandbox.capacityWait ? <CapacityWaitLine wait={sandbox.capacityWait} lang={lang} /> : null}
       {hostOffline && sandbox.host && live ? (
         <p
@@ -628,6 +778,7 @@ function StateCard({
   const retryCleanup = lifecycle.mutations.retryCleanup;
   const cleanupPending =
     sandbox.state === "ERROR" && sandbox.lastErrorCode === "restore_cleanup_pending";
+  const errorDetail = sandboxErrorExplanation(t, sandbox);
   return (
     <Card title={t("sandboxes:fields.state")} id="sandbox-overview">
       <dl className="grid min-w-0 gap-3 text-sm sm:grid-cols-2">
@@ -677,6 +828,9 @@ function StateCard({
             <span data-accepted-grace="">
               {formatGraceDuration(sandbox.acceptedGraceSeconds, locale)}
             </span>
+            <span className="block text-xs text-muted-foreground">
+              {t("sandboxes:fields.acceptedGraceHint")}
+            </span>
           </Field>
         ) : null}
         <Field label={t("sandboxes:fields.labels")} wide>
@@ -698,42 +852,9 @@ function StateCard({
         {sandbox.lastErrorCode ? (
           <Field label={t("sandboxes:fields.error")}>
             <span className="font-mono text-xs">{sandbox.lastErrorCode}</span>
-            {sandbox.lastErrorCode === "host_effect_not_issued" && sandbox.state === "ERROR" ? (
-              <span data-effect-not-issued="" className="block text-xs text-muted-foreground">
-                {t("sandboxes:lifetime.hostEffectNotIssued")}
-              </span>
-            ) : null}
-            {sandbox.lastErrorCode === "host_effect_not_issued" && sandbox.state === "STOPPED" ? (
-              <span data-start-not-issued="" className="block text-xs text-muted-foreground">
-                {t("sandboxes:lifetime.startNotIssued")}
-              </span>
-            ) : null}
-            {sandbox.lastErrorCode === "host_disconnect_expired" ? (
-              <span data-host-disconnect-expired="" className="block text-xs text-muted-foreground">
-                {t("sandboxes:lifetime.hostDisconnectExpired")}
-              </span>
-            ) : null}
-            {sandbox.lastErrorCode === "open_egress_not_permitted" ? (
-              <span data-egress-revoked="" className="block text-xs text-muted-foreground">
-                {t("sandboxes:egress.revoked")}
-              </span>
-            ) : null}
-            {sandbox.lastErrorCode === "guest_sudo_not_permitted" ? (
-              <span data-guest-sudo-revoked="" className="block text-xs text-muted-foreground">
-                {t("sandboxes:guestRoot.revoked")}
-              </span>
-            ) : null}
-            {sandbox.lastErrorCode === "egress_guard_unavailable" ? (
-              <span
-                data-egress-guard-unavailable=""
-                className="block text-xs text-muted-foreground"
-              >
-                {t("sandboxes:egress.guardUnavailable")}
-              </span>
-            ) : null}
-            {sandbox.lastErrorCode === "instance_missing" ? (
-              <span data-instance-missing="" className="block text-xs text-muted-foreground">
-                {t("sandboxes:lifetime.instanceMissing")}
+            {errorDetail ? (
+              <span {...{ [errorDetail.attr]: "" }} className="block text-xs text-muted-foreground">
+                {errorDetail.text}
               </span>
             ) : null}
             {cleanupPending ? (
@@ -749,17 +870,10 @@ function StateCard({
                 {t("sandboxes:retryCleanup.action")}
               </Button>
             ) : null}
-            {sandbox.lastErrorCode === "expiry_failed" ? (
-              <span data-expiry-failed="" className="block text-xs text-muted-foreground">
-                {t("sandboxes:lifetime.expiryFailed", {
-                  reason: sandbox.expiryFailureReason ?? "",
-                })}
-              </span>
-            ) : null}
           </Field>
         ) : null}
       </dl>
-      <AdvancedDetails>
+      <AdvancedDetails summary={t("sandboxes:detail.identifiersTitle")} preview={sandbox.id}>
         <IdRow label={t("sandboxes:detail.sandboxId")} value={sandbox.id} />
         <IdRow label={t("sandboxes:detail.revisionId")} value={sandbox.templateRevisionId} />
         {sandbox.originPoolId ? (

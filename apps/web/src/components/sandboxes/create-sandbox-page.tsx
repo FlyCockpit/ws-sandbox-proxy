@@ -37,6 +37,7 @@ import {
 } from "@/components/sandboxes/create-sandbox-parts";
 import { LifetimeFields } from "@/components/sandboxes/sandbox-parts";
 import { SegmentedControl } from "@/components/segmented-control";
+import { useDeferredFocus } from "@/hooks/use-deferred-focus";
 import { useKeyValueEditorLabels } from "@/hooks/use-form-field-labels";
 import { useRerenderAt } from "@/hooks/use-rerender-at";
 import { useRevealSettledProblem } from "@/hooks/use-reveal-settled-problem";
@@ -46,7 +47,6 @@ import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-t
 import { isolateDisplayText } from "@/i18n/interpolation";
 import { translateText } from "@/i18n/translate-text";
 import { credentialErrorKey } from "@/lib/credential-errors";
-import { focusFirstInvalidControl, hasInvalidControl } from "@/lib/focus-invalid-control";
 import { hostConnectionState, nextHostStateChangeAt } from "@/lib/host-status";
 import {
   entriesFitDotenvText,
@@ -72,7 +72,13 @@ import {
   sandboxDraftProblems,
   sandboxProblem,
 } from "@/lib/sandbox-rules";
-import { gibFromMib, hostChoice, hostSizeCap, type SizeCap } from "@/lib/sandbox-size";
+import {
+  formatMemoryGiB,
+  gibFromMib,
+  hostChoice,
+  hostSizeCap,
+  type SizeCap,
+} from "@/lib/sandbox-size";
 import { withFieldError } from "@/lib/with-field-error";
 import { orpc } from "@/utils/orpc";
 
@@ -254,7 +260,7 @@ export function CreateSandboxPage({
   /** `?host=<id>` (e.g. "Create a sandbox on it" after enrolling a host): start on that host. */
   initialHostId?: string;
 }) {
-  const { t } = useTranslation(["sandboxes", "hosts", "common"]);
+  const { t, i18n } = useTranslation(["sandboxes", "hosts", "common"]);
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   // Forced 2FA enrolment wins over the unsaved-changes prompt below.
@@ -269,6 +275,7 @@ export function CreateSandboxPage({
     problem: useId(),
   };
   const formRef = useRef<HTMLFormElement>(null);
+  const scheduleFocus = useDeferredFocus();
   const fence = useSubmissionFence();
   const [logicalId, setLogicalId] = useState("");
   const intents = useRef(new IntentKeys());
@@ -446,19 +453,7 @@ export function CreateSandboxPage({
   const reveal = (place: ProblemPlace | null) => {
     const target = place ? SECTION_OF[place] : undefined;
     if (target) openSection(target);
-    setTimeout(() => {
-      const root = formRef.current;
-      if (hasInvalidControl(root)) {
-        focusFirstInvalidControl(root);
-        return;
-      }
-      const message = root?.querySelector<HTMLElement>("[data-create-problem-inline]");
-      if (!message) return;
-      for (let node = message.parentElement; node && node !== root; node = node.parentElement)
-        if (node instanceof HTMLDetailsElement && !node.open) node.open = true;
-      message.focus();
-      message.scrollIntoView?.({ block: "center" });
-    }, 0);
+    scheduleFocus(() => formRef.current);
   };
 
   const create = useMutation({
@@ -767,7 +762,13 @@ export function CreateSandboxPage({
   const inline = (place: ProblemPlace): ReactNode => (
     <>
       {draftMessages(place).map((item) => (
-        <p key={item} role="alert" data-draft-problem={item} className="text-sm text-destructive">
+        <p
+          key={item}
+          role="alert"
+          tabIndex={-1}
+          data-draft-problem={item}
+          className="text-sm text-destructive outline-none"
+        >
           {t(`sandboxes:draft.${item}`)}
         </p>
       ))}
@@ -817,8 +818,9 @@ export function CreateSandboxPage({
         .filter((section): section is Section => section !== undefined);
       for (const name of new Set(sections)) openSection(name);
       // After the invalid fields render, move focus to the first one (its
-      // section opens).
-      focusFirstInvalidControl(formRef.current);
+      // section opens). Defer past the commit of setAttempted(true) so
+      // aria-invalid attributes are already present in the DOM.
+      scheduleFocus(() => formRef.current);
     }
     submitCap.current = against;
     try {
@@ -1116,7 +1118,16 @@ export function CreateSandboxPage({
                 holdsPlace
               />
               {poolsQuery.isSuccess && pools.length === 0 ? (
-                <p className="text-sm text-muted-foreground">{t("sandboxes:create.noPools")}</p>
+                <p data-no-pools="" className="text-sm text-muted-foreground">
+                  {t("sandboxes:create.noPools")}{" "}
+                  <Link
+                    to="/$lang/settings/pools"
+                    params={{ lang }}
+                    className="inline-flex min-h-11 items-center font-medium text-primary underline-offset-4 hover:underline"
+                  >
+                    {t("sandboxes:create.openPools")}
+                  </Link>
+                </p>
               ) : (
                 <FormSelect
                   id={ids.pool}
@@ -1173,7 +1184,16 @@ export function CreateSandboxPage({
                 holdsPlace
               />
               {hostsQuery.isSuccess && hosts.length === 0 ? (
-                <p className="text-sm text-muted-foreground">{t("sandboxes:create.noHosts")}</p>
+                <p data-no-hosts="" className="text-sm text-muted-foreground">
+                  {t("sandboxes:create.noHosts")}{" "}
+                  <Link
+                    to="/$lang/settings/hosts"
+                    params={{ lang }}
+                    className="inline-flex min-h-11 items-center font-medium text-primary underline-offset-4 hover:underline"
+                  >
+                    {t("sandboxes:create.addHost")}
+                  </Link>
+                </p>
               ) : hostsQuery.isSuccess || hostsQuery.isPending ? (
                 <FormSelect
                   id={ids.host}
@@ -1366,7 +1386,7 @@ export function CreateSandboxPage({
                         revision: revision.revision,
                         architecture: revision.architecture,
                         cpuCount: revision.cpuCount,
-                        memoryMiB: revision.memoryMiB,
+                        memoryGiB: formatMemoryGiB(revision.memoryMiB, i18n.language),
                         defaultDiskGiB: revision.defaultDiskGiB,
                         minDiskGiB: revision.minDiskGiB,
                       })}
@@ -1542,22 +1562,20 @@ export function CreateSandboxPage({
                 )}
               </p>
               {values.internetAccess ? (
-                <details data-egress-fallback="" className="min-w-0 text-sm">
-                  <summary className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-2 font-medium">
-                    {t("sandboxes:create.fallbackSummary")}
-                    <span className="font-normal text-muted-foreground">
+                <div data-egress-fallback="" className="flex min-w-0 flex-col gap-3 border-t pt-3">
+                  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-sm">
+                    <span className="font-medium">{t("sandboxes:create.fallbackSummary")}</span>
+                    <span className="text-muted-foreground">
                       {grants > 0
                         ? t("sandboxes:create.summary.allowlist", { count: grants })
                         : t("sandboxes:create.summary.none")}
                     </span>
-                  </summary>
-                  <div className="flex min-w-0 flex-col gap-3 pt-2">
-                    <p className="text-xs text-muted-foreground">
-                      {t("sandboxes:create.fallbackHint")}
-                    </p>
-                    {grantFields}
                   </div>
-                </details>
+                  <p className="text-xs text-muted-foreground">
+                    {t("sandboxes:create.fallbackHint")}
+                  </p>
+                  {grantFields}
+                </div>
               ) : (
                 grantFields
               )}
