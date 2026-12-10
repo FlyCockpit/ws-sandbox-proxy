@@ -732,6 +732,11 @@ pub struct IncusClient {
     /// agent wait's fence: lock wait, every enforcement read, the coherence
     /// retries). `None` everywhere else. See [`Self::until`].
     pub(super) read_deadline: Option<Instant>,
+    /// The host-call bound before the first [`Self::bounded`] narrowed it:
+    /// restrictive enforcement scopes exempt from a caller's readiness
+    /// deadline (DNS expiry recovery, breach halt) restore it
+    /// ([`Self::readiness_exempt`]) instead of inheriting a sliver.
+    pub(super) unbounded_timeout: Option<Duration>,
     /// How long readiness tolerates a VM, once seen Running, being out of
     /// Running (a guest-initiated reboot) before it is a stopped VM.
     pub reboot_settle: Duration,
@@ -1447,6 +1452,16 @@ impl AgentWait {
         self.deadline.saturating_duration_since(self.now())
     }
 
+    /// The readiness deadline as a real-time instant (what `until` takes).
+    /// Under a test clock: now plus what the clock says is left.
+    fn deadline_instant(&self) -> Instant {
+        #[cfg(test)]
+        if self.clock.is_some() {
+            return Instant::now() + self.remaining();
+        }
+        self.deadline
+    }
+
     /// Record one restart; past the bound it is a readiness failure.
     fn restarted(&mut self, name: &str) -> Result<(), RuntimeError> {
         self.restarts += 1;
@@ -1548,6 +1563,7 @@ impl IncusClient {
             project: project.into(),
             agent_timeout: agent_timeout_from_env(),
             read_deadline: None,
+            unbounded_timeout: None,
             reboot_settle: REBOOT_SETTLE,
             command_timeout: Duration::from_secs(120),
             query_body_mode: Default::default(),
@@ -2275,12 +2291,21 @@ impl IncusClient {
     /// coherence retries ([`Self::read_budget`]): sequential calls draw from
     /// it instead of each getting the whole bound again.
     pub(super) fn until(&self, deadline: Instant) -> IncusClient {
+        // An earlier outer deadline wins for both bounds (never widened).
+        let deadline = self
+            .read_deadline
+            .map_or(deadline, |outer| outer.min(deadline));
         let mut until = self.bounded(deadline.saturating_duration_since(Instant::now()));
-        until.read_deadline = Some(
-            self.read_deadline
-                .map_or(deadline, |outer| outer.min(deadline)),
-        );
+        until.read_deadline = Some(deadline);
         until
+    }
+
+    /// The end of a wait this client starts now with its own `budget`:
+    /// never past [`Self::read_deadline`] (a readiness step's wait, lock
+    /// wait or guest file IO is cut by the readiness deadline, D2).
+    pub(super) fn io_deadline(&self, budget: Duration) -> Instant {
+        let own = Instant::now() + budget;
+        self.read_deadline.map_or(own, |deadline| deadline.min(own))
     }
 
     /// The client for ONE enforcement read under [`Self::read_deadline`]:
@@ -2297,6 +2322,27 @@ impl IncusClient {
         Ok(std::borrow::Cow::Owned(
             self.bounded(left.min(self.agent_timeout)),
         ))
+    }
+
+    /// A client for restrictive enforcement work that a caller's readiness
+    /// deadline must never cut (DNS expiry recovery, a confirmed-breach
+    /// halt and its re-verification): no `read_deadline`, and the host-call
+    /// bound the client had before any readiness narrowing. These scopes
+    /// keep their own fixed budgets (the withdrawal deadline, the cleanup
+    /// permit); readiness classification after them is unchanged.
+    pub(super) fn readiness_exempt(&self) -> IncusClient {
+        let mut exempt = self.clone();
+        exempt.read_deadline = None;
+        if let Some(timeout) = exempt.unbounded_timeout.take() {
+            exempt.agent_timeout = timeout;
+        }
+        exempt
+    }
+
+    /// What is left of [`Self::read_deadline`] (`None` without one).
+    fn read_deadline_left(&self) -> Option<Duration> {
+        self.read_deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
     }
 
     /// A lock wait or read that ended because [`Self::read_deadline`] was
@@ -2319,6 +2365,7 @@ impl IncusClient {
 
     pub(super) fn bounded(&self, limit: Duration) -> IncusClient {
         let mut bounded = self.clone();
+        bounded.unbounded_timeout.get_or_insert(self.agent_timeout);
         bounded.agent_timeout = limit.max(Duration::from_millis(1));
         bounded
     }
@@ -3244,7 +3291,9 @@ impl IncusClient {
                     ExecTimeout::ReadinessBudget { wait, .. } => {
                         let remaining = wait.remaining();
                         if remaining.is_zero() {
-                            return Err(crate::before_issue::not_issued(wait.deadline_error(name)));
+                            return Err(crate::before_issue::not_issued(
+                                self.agent_budget_spent(wait.deadline_error(name)),
+                            ));
                         }
                         Some(self.bounded(remaining))
                     }
@@ -3268,7 +3317,21 @@ impl IncusClient {
                     pre::path(&before, cwd, false)?;
                 }
                 let exec_deadline = match &mut timeout {
-                    ExecTimeout::Fixed(limit) => limit.unwrap_or_else(|| self.host_call_timeout()),
+                    // Under a readiness deadline (`until`) a fixed bound is
+                    // also cut to what is left of it (D2): nothing is issued
+                    // on a spent deadline (D1). `Deadline` is already
+                    // absolute and `ReadinessBudget` draws from the same
+                    // deadline through `wait.remaining()`.
+                    ExecTimeout::Fixed(limit) => {
+                        let limit = limit.unwrap_or_else(|| self.host_call_timeout());
+                        match self.read_deadline_left() {
+                            Some(left) if left.is_zero() => {
+                                return Err(crate::before_issue::not_issued(read_deadline_spent()));
+                            }
+                            Some(left) => limit.min(left),
+                            None => limit,
+                        }
+                    }
                     ExecTimeout::Deadline(deadline) => {
                         let left = deadline.saturating_duration_since(Instant::now());
                         if left.is_zero() {
@@ -3286,7 +3349,9 @@ impl IncusClient {
                     } => {
                         let remaining = wait.remaining();
                         if remaining.is_zero() {
-                            return Err(crate::before_issue::not_issued(wait.deadline_error(name)));
+                            return Err(crate::before_issue::not_issued(
+                                self.agent_budget_spent(wait.deadline_error(name)),
+                            ));
                         }
                         let (deadline, bound_kind) = bound_exec_deadline(*own_deadline, remaining);
                         **bound_out = bound_kind;
@@ -3341,7 +3406,10 @@ impl IncusClient {
                         },
                         |child| {
                             let wait_deadline = match &mut timeout {
-                                ExecTimeout::Fixed(_) => exec_deadline,
+                                // Never renewed by admission or spawn time.
+                                ExecTimeout::Fixed(_) => self
+                                    .read_deadline_left()
+                                    .map_or(exec_deadline, |left| exec_deadline.min(left)),
                                 // What is left of the one deadline after the
                                 // spawn (zero: the wait kills at once).
                                 ExecTimeout::Deadline(deadline) => {
@@ -3463,8 +3531,9 @@ impl IncusClient {
         // Early in a boot the system bus may not be up yet: a non-root
         // `systemctl` then fails at once with no state. That is not a restart,
         // so it is retried within the cap (live 26.04 receipt); only an agent
-        // that went away, or the cap, ends the pass as `Unsettled`.
-        let deadline = Instant::now() + cap;
+        // that went away, or the cap, ends the pass as `Unsettled`. Under a
+        // readiness deadline the retries and their pauses end with it (D2).
+        let deadline = self.io_deadline(cap);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -3585,14 +3654,17 @@ impl IncusClient {
 
     /// The guest has an IPv4 default route (its DHCP lease), or the typed
     /// `guest_network_unavailable` once [`GUEST_NETWORK_TRIES`] seconds pass.
-    /// `cap` bounds the whole check (the readiness pass's remaining budget).
+    /// The whole check (binding check, exec) runs under the readiness
+    /// deadline of `wait` (`readiness_step`); its own cap is one host call
+    /// plus the tries, whichever ends first.
     pub(super) fn verify_guest_network(
         &self,
         bound: &BoundInstance,
-        cap: Duration,
+        wait: &AgentWait,
     ) -> Result<(), RuntimeError> {
+        let step = self.readiness_step(wait, bound.name())?;
         let nonce = random_nonce()?;
-        let out = self.exec_argv_opts(
+        let out = step.exec_argv_opts(
             bound,
             &[
                 "/bin/sh".into(),
@@ -3604,9 +3676,7 @@ impl IncusClient {
                 GUEST_NETWORK_TRIES.to_string(),
             ],
             Some("/"),
-            Some(
-                (self.agent_timeout + Duration::from_secs(u64::from(GUEST_NETWORK_TRIES))).min(cap),
-            ),
+            Some(self.host_call_timeout() + Duration::from_secs(u64::from(GUEST_NETWORK_TRIES))),
         )?;
         if out.exit_code != 0 || out.stdout != format!("WSSP_NET {nonce}\n") {
             return Err(RuntimeError::new(
@@ -3710,13 +3780,11 @@ impl IncusClient {
         bound: &BoundInstance,
         wait: &AgentWait,
     ) -> Result<Option<String>, RuntimeError> {
-        let remaining = wait.remaining();
-        if remaining.is_zero() {
-            return Err(wait.deadline_error(bound.name()));
-        }
+        // The binding check and the exec share the readiness deadline (D2).
+        let step = self.readiness_step(wait, bound.name())?;
         let nonce = random_nonce()?;
         // cwd `/`: like every readiness exec, independent of HOME access.
-        let out = self.bounded(remaining).exec_argv_effect_with_limit(
+        let out = step.exec_argv_effect_with_limit(
             bound,
             &[
                 "/bin/sh".into(),
@@ -3726,13 +3794,15 @@ impl IncusClient {
                 nonce.clone(),
             ],
             Some("/"),
-            ExecTimeout::Fixed(Some(remaining.min(Duration::from_secs(10)))),
+            ExecTimeout::Fixed(Some(Duration::from_secs(10))),
             Some(512),
             false,
         );
         match out {
             // A record that arrived after the deadline is not accepted.
-            _ if wait.remaining().is_zero() => Err(wait.deadline_error(bound.name())),
+            _ if wait.remaining().is_zero() => {
+                Err(self.agent_budget_spent(wait.deadline_error(bound.name())))
+            }
             Ok(out) if out.exit_code == 0 => Ok(super::frames::parse_boot_record(
                 &nonce,
                 &out.stdout,
@@ -3769,12 +3839,14 @@ impl IncusClient {
         let name = bound.name();
         let remaining = wait.remaining();
         if remaining.is_zero() {
-            return Err(wait.deadline_error(name));
+            return Err(self.agent_budget_spent(wait.deadline_error(name)));
         }
         let state =
             match self.query_instance_state_timed(bound, remaining.min(self.host_call_timeout())) {
                 Ok(state) => state,
-                Err(_) if wait.remaining().is_zero() => return Err(wait.deadline_error(name)),
+                Err(_) if wait.remaining().is_zero() => {
+                    return Err(self.agent_budget_spent(wait.deadline_error(name)));
+                }
                 Err(_) => return Ok(PassValidation::Unobserved),
             };
         if !state.is_running() {
@@ -3811,7 +3883,7 @@ impl IncusClient {
         }
         // Stable only inside the budget.
         if wait.remaining().is_zero() {
-            return Err(wait.deadline_error(name));
+            return Err(self.agent_budget_spent(wait.deadline_error(name)));
         }
         Ok(PassValidation::Stable)
     }
@@ -3819,10 +3891,49 @@ impl IncusClient {
     /// THE budget exit of the agent wait (every `agent_timeout` it returns
     /// goes through here): a revoked/closed permit or daemon shutdown is
     /// reported as such, never as the readiness budget's exhaustion.
-    fn agent_budget_spent(&self, timeout: RuntimeError) -> RuntimeError {
+    pub(super) fn agent_budget_spent(&self, timeout: RuntimeError) -> RuntimeError {
         match self.wait_readiness_poll(Duration::ZERO) {
             Err(cancelled) => cancelled,
             Ok(()) => timeout,
+        }
+    }
+
+    /// THE client of every readiness-phase step after the agent wait
+    /// (`kvm.rs::check_readiness`). Invariant (D1/D2): every Incus call of
+    /// readiness runs under ONE absolute deadline, the readiness budget's:
+    /// its `read_deadline` bounds each read, lock wait, guest spawn
+    /// admission and exec wait (`until`), so sequential calls draw from it
+    /// and none starts once it is spent. A spent budget issues nothing and
+    /// is `agent_timeout` (or the revocation/shutdown that ended it).
+    pub(super) fn readiness_step(
+        &self,
+        wait: &AgentWait,
+        name: &str,
+    ) -> Result<IncusClient, RuntimeError> {
+        if wait.remaining().is_zero() {
+            return Err(self.agent_budget_spent(wait.deadline_error(name)));
+        }
+        Ok(self.until(wait.deadline_instant()))
+    }
+
+    /// Invariant (D3): a readiness step cut by the readiness deadline ends
+    /// `Timeout` at its boundary (a read, lock wait, admission or exec
+    /// deadline kill, a fence's inconclusive `Timeout`, a guest file
+    /// mutation's typed deadline cut); once the budget is spent that is
+    /// `agent_timeout`, never `enforcement_inconclusive`, and a
+    /// revoked/closed permit or shutdown reports itself (checked first).
+    /// Every other error (an output overflow, a lost wait, a verdict) and
+    /// any error with budget left keeps its own meaning.
+    pub(super) fn readiness_budget_cut(
+        &self,
+        wait: &AgentWait,
+        name: &str,
+        err: RuntimeError,
+    ) -> RuntimeError {
+        if err.code == SandboxErrorCode::Timeout && wait.remaining().is_zero() {
+            self.agent_budget_spent(wait.deadline_error(name))
+        } else {
+            err
         }
     }
 
@@ -4000,16 +4111,7 @@ impl IncusClient {
                 // `agent_timeout`, never a late `enforcement_inconclusive`.
                 // Confirmed drift, a policy refusal, every other failure and
                 // a revoked/closed permit or shutdown keep their own error.
-                let result = match result {
-                    Err(err)
-                        if err.code == SandboxErrorCode::Timeout && wait.remaining().is_zero() =>
-                    {
-                        return Err(
-                            self.agent_budget_spent(guest_unavailable_timeout(name, budget))
-                        );
-                    }
-                    result => result,
-                };
+                let result = result.map_err(|err| self.readiness_budget_cut(wait, name, err));
                 match result {
                     Err(err) if err.is_enforcement_inconclusive() => return Err(err),
                     Ok(out) if out.exit_code == 0 => return Ok(()),
@@ -4162,11 +4264,8 @@ impl IncusClient {
         &self,
         lock: &'a std::sync::Mutex<T>,
     ) -> Result<std::sync::MutexGuard<'a, T>, RuntimeError> {
-        let deadline = Instant::now() + self.agent_timeout;
         // Under a readiness read deadline the wait never outlasts it.
-        let deadline = self
-            .read_deadline
-            .map_or(deadline, |read| read.min(deadline));
+        let deadline = self.io_deadline(self.agent_timeout);
         loop {
             if self.io_cancelled() || Instant::now() >= deadline {
                 return Err(RuntimeError::new(
@@ -4559,10 +4658,10 @@ fn agent_timeout_from_env() -> Duration {
     Duration::from_secs(secs.max(1))
 }
 
-fn read_deadline_spent() -> RuntimeError {
+pub(super) fn read_deadline_spent() -> RuntimeError {
     RuntimeError::new(
         SandboxErrorCode::Timeout,
-        "readiness budget exhausted during the enforcement observation",
+        "call deadline spent before the call completed",
     )
 }
 
@@ -5813,6 +5912,46 @@ fn map_output(output: Output) -> IncusCommandOutput {
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    // Pre-B clears the deadline but leaves the last narrowed host-call
+    // timeout behind. Nested narrowing must restore the FIRST bound.
+    #[test]
+    fn readiness_exempt_restores_original_timeout_after_nested_until() {
+        let mut client = IncusClient::new("/nonexistent/wssp-test-incus", "default");
+        let original = Duration::from_secs(17);
+        client.agent_timeout = original;
+        let unchanged = client.readiness_exempt();
+        assert_eq!(unchanged.read_deadline, None);
+        assert_eq!(unchanged.agent_timeout, original);
+        assert_eq!(unchanged.unbounded_timeout, None);
+
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let narrowed = client.until(deadline);
+        assert_eq!(narrowed.read_deadline, Some(deadline));
+        assert!(narrowed.agent_timeout <= Duration::from_millis(50));
+        let nested = narrowed.until(Instant::now() + Duration::from_secs(1));
+        assert_eq!(nested.read_deadline, Some(deadline));
+        let tighter = narrowed.until(Instant::now() + Duration::from_millis(5));
+        assert!(tighter.read_deadline <= narrowed.read_deadline);
+        for bounded in [
+            narrowed,
+            nested,
+            tighter,
+            client.bounded(Duration::from_millis(10)),
+        ] {
+            let exempt = bounded.readiness_exempt();
+            assert_eq!(exempt.read_deadline, None);
+            assert_eq!(exempt.agent_timeout, original);
+            assert_eq!(exempt.unbounded_timeout, None);
+            // Exemption starts a fresh lineage; subsequent narrowing must
+            // still recover the original rather than a stale 50 ms bound.
+            let again = exempt
+                .until(Instant::now() + Duration::from_millis(5))
+                .readiness_exempt();
+            assert_eq!(again.agent_timeout, original);
+            assert_eq!(again.read_deadline, None);
+        }
+    }
 
     #[test]
     fn vm_nesting_mask_uses_native_incus_support_and_fixed_x86_fallback() {

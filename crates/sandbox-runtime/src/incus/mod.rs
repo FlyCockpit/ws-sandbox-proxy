@@ -54,6 +54,8 @@ mod network_shim_tests;
 #[cfg(test)]
 pub(crate) mod pty_shim_tests;
 #[cfg(test)]
+mod readiness_deadline_shim_tests;
+#[cfg(test)]
 mod restore_shim_tests;
 #[cfg(test)]
 mod shim_tests;

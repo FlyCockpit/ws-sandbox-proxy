@@ -177,13 +177,8 @@ impl IncusClient {
     ) -> Result<bool, RuntimeError> {
         let step_client = || -> Result<IncusClient, RuntimeError> {
             match wait {
-                Some(wait) => {
-                    let remaining = wait.remaining();
-                    if remaining.is_zero() {
-                        return Err(wait.deadline_error(bound.name()));
-                    }
-                    Ok(self.bounded(remaining))
-                }
+                // Readiness: both reads under the one readiness deadline.
+                Some(wait) => self.readiness_step(wait, bound.name()),
                 None => Ok(self.clone()),
             }
         };

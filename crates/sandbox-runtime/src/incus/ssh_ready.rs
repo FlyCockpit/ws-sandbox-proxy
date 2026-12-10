@@ -154,7 +154,7 @@ impl IncusClient {
             }
         };
         if record == Some(SshState::Late) && exec_bound == ExecBound::Budget {
-            return Err(wait.deadline_error(bound.name()));
+            return Err(self.agent_budget_spent(wait.deadline_error(bound.name())));
         }
         decide_ssh(record).map_err(incomplete)
     }

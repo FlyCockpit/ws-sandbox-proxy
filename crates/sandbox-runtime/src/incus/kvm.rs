@@ -1852,7 +1852,12 @@ fn check_readiness(
     // never reaches this point (bind_instance raises it pre-issue) and must
     // never trigger that cleanup.
     let sandbox_id = crate::sandbox_id_from_instance_name(name.name())?;
-    client.verify_bound_enforcement(sandbox_id, true)?;
+    // Before the readiness budget starts: its lock wait, reads and
+    // coherence retries share ONE absolute host-call bound (never one each);
+    // a cut is still its own retryable inconclusive `Timeout`.
+    client
+        .until(std::time::Instant::now() + client.agent_timeout)
+        .verify_bound_enforcement(sandbox_id, true)?;
     #[cfg(test)]
     if let Some(barrier) = &client.readiness_barrier {
         barrier.wait();
@@ -1871,16 +1876,11 @@ fn check_readiness(
     // Bootstrap: the last pass's boot settle saw no settled system.
     let mut unsettled = false;
     let guest = loop {
-        // A clone of the client whose host and guest calls end with the budget.
-        let clamped = |wait: &AgentWait| {
-            let remaining = wait.remaining();
-            if remaining.is_zero() {
-                return Err(wait.deadline_error(name.name()));
-            }
-            let mut step = client.clone();
-            step.agent_timeout = remaining;
-            Ok(step)
-        };
+        // D1/D2: every step's client runs under the ONE readiness deadline
+        // (`readiness_step`): its fence lock wait, reads, admissions and
+        // execs draw from what is left of it, none starts once it is spent,
+        // and a helper's own cap applies only when smaller.
+        let clamped = |wait: &AgentWait| client.readiness_step(wait, name.name());
         let pass = (|| {
             client.wait_for_agent_fenced(name, &mut wait)?;
             #[cfg(test)]
@@ -1918,11 +1918,8 @@ fn check_readiness(
                             .verify_guest_architecture(name, architecture)
                             .map(|_| ())
                     })?;
-                    let remaining = wait.remaining();
-                    if remaining.is_zero() {
-                        return Err(wait.deadline_error(name.name()));
-                    }
-                    if clamped(&wait)?.guest_boot_settle(name, remaining)?
+                    let settle = clamped(&wait)?;
+                    if settle.guest_boot_settle(name, wait.remaining())?
                         == super::client::BootSettle::Unsettled
                     {
                         unsettled = true;
@@ -1936,7 +1933,7 @@ fn check_readiness(
             if let RootGrowth::Create { disk_bytes } = root {
                 let step = clamped(&wait)?;
                 step.with_verified_enforcement(sandbox_id, true, || {
-                    client.guest_root_grow_step_readiness(name, disk_bytes, &wait)
+                    step.guest_root_grow_step_readiness(name, disk_bytes, &wait)
                 })?;
             }
             // Guest sudo (plan step 11, M2): its own short fenced section once
@@ -1949,17 +1946,13 @@ fn check_readiness(
             let step = clamped(&wait)?;
             step.with_verified_enforcement(sandbox_id, true, || {
                 guest_sudo_spec_check(&step, name, sudo)?;
-                client.guest_nested_virt_step_readiness(name, &wait)?;
-                client.guest_sudo_step_readiness(name, sudo, &wait)
+                step.guest_nested_virt_step_readiness(name, &wait)?;
+                step.guest_sudo_step_readiness(name, sudo, &wait)
             })?;
             // E1-A-01: a guest without a DHCP lease is never Ready. Waited for
             // after the fenced verification (it can take seconds, and the fence
             // must observe first), outside it.
-            let remaining = wait.remaining();
-            if remaining.is_zero() {
-                return Err(wait.deadline_error(name.name()));
-            }
-            client.verify_guest_network(name, remaining)?;
+            client.verify_guest_network(name, &wait)?;
             // SSH identity (create only, after the root helper's best-effort
             // identity step and the network, which an sshd may wait for): on
             // an image without cloud-init the host keys are complete and every
@@ -1968,11 +1961,15 @@ fn check_readiness(
             if matches!(root, RootGrowth::Create { .. }) && mode == crate::ReadinessMode::Standard {
                 let step = clamped(&wait)?;
                 step.with_verified_enforcement(sandbox_id, true, || {
-                    client.guest_ssh_ready_step_readiness(name, &wait)
+                    step.guest_ssh_ready_step_readiness(name, &wait)
                 })?;
             }
             Ok(())
         })();
+        // D3: a step cut by the spent readiness deadline (`Timeout`, a fence's
+        // inconclusive `Timeout` included) is `agent_timeout`, never a late
+        // `enforcement_inconclusive`; the checks below see it as such.
+        let pass = pass.map_err(|err| client.readiness_budget_cut(&wait, name.name(), err));
         // Bootstrap: an unsettled boot re-passes, counted like a restart
         // (once: a restart the validation sees is that count).
         if std::mem::take(&mut unsettled) {

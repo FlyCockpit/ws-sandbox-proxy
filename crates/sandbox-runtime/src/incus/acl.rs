@@ -2126,13 +2126,13 @@ impl IncusClient {
     /// worker's permit. The fresh permit carries only a deadline; it is not
     /// linked to relay cancellation, and every teardown stays tag-fenced.
     fn cleanup_scoped(&self) -> Self {
-        let mut client = self.clone();
+        let mut client = self.readiness_exempt();
         client.cancelled = Some(std::sync::Arc::new(crate::RuntimePermit::with_timeout(
             std::time::Duration::from_secs(60),
         )));
         // Breach halt and its re-verification never inherit a readiness
-        // read deadline: the caller's budget must not cut restrictive cleanup.
-        client.read_deadline = None;
+        // deadline or its narrowed host-call bound (`readiness_exempt`):
+        // the caller's budget must not cut or starve restrictive cleanup.
         client
     }
 
@@ -3232,11 +3232,10 @@ impl IncusClient {
         // Recovery keeps its own withdrawal budget: a readiness read
         // deadline bounds only the reads below, never the recovery.
         let recovery_failed = match self.read_deadline {
-            Some(_) => {
-                let mut recovery = self.clone();
-                recovery.read_deadline = None;
-                recovery.recover_dns_expiry_obligations(sandbox_id).err()
-            }
+            Some(_) => self
+                .readiness_exempt()
+                .recover_dns_expiry_obligations(sandbox_id)
+                .err(),
             None => self.recover_dns_expiry_obligations(sandbox_id).err(),
         };
         if let Some((parent, before)) = read_budget
@@ -4682,6 +4681,45 @@ mod plan_record_tests {
 mod host_readiness_tests {
     use super::{EgressSupport, IncusClient, server_egress_support};
     use sandbox_protocol::SandboxErrorCode;
+
+    // Pre-B cleanup drops read_deadline but retains the 50 ms timeout.
+    // Its independent permit must also survive the caller's cancellation.
+    #[test]
+    fn cleanup_scope_restores_original_bound_and_owns_its_permit() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let mut client = IncusClient::new("/nonexistent/wssp-test-incus", "default");
+        let original = Duration::from_secs(17);
+        client.agent_timeout = original;
+        let parent = Arc::new(crate::RuntimePermit::default());
+        client.cancelled = Some(parent.clone());
+        let narrowed = client.until(Instant::now() + Duration::from_millis(50));
+        let nested = narrowed.until(Instant::now() + Duration::from_secs(1));
+        parent.close();
+        assert!(parent.admit().is_err());
+        for source in [client, narrowed, nested] {
+            let cleanup = source.cleanup_scoped();
+            assert_eq!(cleanup.read_deadline, None);
+            assert_eq!(cleanup.agent_timeout, original);
+            let permit = cleanup
+                .cancelled
+                .as_ref()
+                .expect("cleanup has its own permit");
+            assert!(!Arc::ptr_eq(permit, &parent));
+            assert!(!permit.is_cancelled());
+            drop(
+                permit
+                    .admit()
+                    .expect("cleanup admission survives caller close"),
+            );
+            let remaining = permit
+                .remaining()
+                .expect("cleanup permit has a fixed bound");
+            assert!(remaining > Duration::from_secs(55));
+            assert!(remaining <= Duration::from_secs(60));
+        }
+    }
 
     #[test]
     fn acl_etag_matches_incus_go_encoding_including_null_and_html_escaping() {

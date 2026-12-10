@@ -52,6 +52,9 @@ pub(super) struct PutRun {
     pub interrupted: bool,
     pub output: IncusCommandOutput,
     pub body: Vec<u8>,
+    /// The run was cut at the caller's readiness deadline
+    /// (`read_deadline`), not by its own bound, a revocation or a fault.
+    pub readiness_cut: bool,
 }
 impl IncusClient {
     fn file_command(
@@ -131,7 +134,7 @@ impl IncusClient {
                 .map_err(error)?;
             String::from_utf8(bytes).map_err(|_| crate::metadata::invalid())
         });
-        let deadline = Instant::now() + crate::metadata::observation_budgets(self.agent_timeout).0;
+        let deadline = self.io_deadline(crate::metadata::observation_budgets(self.agent_timeout).0);
         let outcome = loop {
             if self.cancelled.as_ref().is_some_and(|p| p.is_cancelled())
                 || Instant::now() >= deadline
@@ -269,7 +272,18 @@ impl IncusClient {
         if let Some(refusal) = host_refusal(&token, &run) {
             return Err(refusal);
         }
-        let proof = put_outcome(&token, &path, &run)?;
+        // An unknown outcome of a run cut at the readiness deadline is that
+        // deadline's `Timeout` (effect still unknown); a completed guest
+        // verdict keeps its own error.
+        let proof = put_outcome(&token, &path, &run).map_err(|err| match err {
+            crate::EffectError::Unknown(_) if run.readiness_cut => {
+                crate::EffectError::Unknown(crate::effect::Observation::from(
+                    super::client::read_deadline_spent()
+                        .filesystem(sandbox_protocol::results::FailureEffect::Unknown),
+                ))
+            }
+            err => err,
+        })?;
         // Parsing failure AFTER the fence/completion cannot turn into a safe
         // retry. Rename's metadata must come from this very helper invocation.
         let response =
@@ -407,7 +421,7 @@ impl IncusClient {
                 .map_err(error)?;
             Ok::<_, RuntimeError>(bytes)
         });
-        let deadline = Instant::now() + self.agent_timeout;
+        let deadline = self.io_deadline(self.agent_timeout);
         let outcome = loop {
             if self.cancelled.as_ref().is_some_and(|p| p.is_cancelled())
                 || Instant::now() >= deadline
@@ -530,7 +544,11 @@ impl IncusClient {
             let complete = stderr.take(16 * 1024).read_to_end(&mut bytes).is_ok();
             (bytes, complete)
         });
-        let deadline = Instant::now() + self.agent_timeout;
+        let deadline = self.io_deadline(self.agent_timeout);
+        // Typed cause (D3): a cut at the readiness deadline is reported as
+        // that deadline's `Timeout`, never inferred from an error code.
+        let readiness_deadline = self.read_deadline == Some(deadline);
+        let mut readiness_cut = false;
         let mut ready = false;
         let mut fence = Fence::Pending;
         let mut grace: Option<Instant> = None;
@@ -556,13 +574,14 @@ impl IncusClient {
             }
             if fence == Fence::Pending
                 && ready
+                && Instant::now() < deadline
                 && let Some(handle) = writer.as_mut()
             {
                 #[cfg(test)]
                 if let Some(hook) = &self.mutation_commit_hook {
                     (hook.0)();
                 }
-                fence = issue_commit(handle, self.cancelled.as_deref());
+                fence = issue_commit(handle, self.cancelled.as_deref(), deadline);
                 drop(writer.take());
             }
             if fence == Fence::Refused && grace.is_none() {
@@ -579,6 +598,7 @@ impl IncusClient {
                 || Instant::now() >= deadline
                 || grace.is_some_and(|until| Instant::now() >= until)
             {
+                readiness_cut = readiness_deadline && Instant::now() >= deadline && !revoked();
                 interrupted = true;
                 break None;
             }
@@ -617,6 +637,7 @@ impl IncusClient {
                 exit_code: status.and_then(|s| s.code()).unwrap_or(-1),
             },
             body: rest,
+            readiness_cut,
         })
     }
     /// Test/diagnostic entry with a random staging identity. Production writes
@@ -739,7 +760,15 @@ fn read_metadata(reader: impl Read) -> Result<Vec<u8>, RuntimeError> {
     Ok(bytes)
 }
 
-fn issue_commit(writer: &mut UnixStream, permit: Option<&crate::RuntimePermit>) -> Fence {
+/// Authorizes the guest commit with one nonblocking byte under the permit.
+/// `deadline` is rechecked AFTER admission, immediately before the write: a
+/// run whose deadline passed while admission waited is refused, never
+/// committed (D1).
+fn issue_commit(
+    writer: &mut UnixStream,
+    permit: Option<&crate::RuntimePermit>,
+    deadline: Instant,
+) -> Fence {
     if writer.set_nonblocking(true).is_err() {
         return Fence::Refused;
     }
@@ -747,6 +776,9 @@ fn issue_commit(writer: &mut UnixStream, permit: Option<&crate::RuntimePermit>) 
         Ok(guard) => guard,
         Err(_) => return Fence::Refused,
     };
+    if Instant::now() >= deadline {
+        return Fence::Refused;
+    }
     let written = writer.write_all(b"C").and_then(|()| writer.flush());
     drop(guard);
     match written {
@@ -853,6 +885,204 @@ mod tests {
     use super::*;
     use std::fs;
     use std::io::Write;
+
+    // A: exercise the actual mutation_io cause and metadata_mutation's
+    // adapter together. An own-timeout Unknown and a missing record are
+    // controls; only an outer readiness cut may become Timeout. A completed
+    // guest failure stays completed even on a deadline-carrying client.
+    #[test]
+    fn metadata_mutation_timeout_requires_a_typed_readiness_cut() {
+        use super::super::shim_tests::{client_for_project, create_req, install_executable};
+        for (case, outer, expected, completed) in [
+            ("readiness-cut", true, SandboxErrorCode::Timeout, false),
+            ("own-cut", false, SandboxErrorCode::UnknownOutcome, false),
+            (
+                "missing-record",
+                true,
+                SandboxErrorCode::UnknownOutcome,
+                false,
+            ),
+            (
+                "guest-failure",
+                true,
+                SandboxErrorCode::FsPermissionDenied,
+                true,
+            ),
+        ] {
+            let (mut client, log) = client_for_project("running", "default");
+            let request = create_req();
+            let original = client.binary.clone();
+            let wrapper = log.parent().unwrap().join("mutation-cut-cli");
+            let quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
+            install_executable(
+                &wrapper,
+                &format!(
+                    r#"#!/bin/sh
+original={}
+mode={}
+next=none
+for arg do
+  if [ "$next" = token ]; then
+    case "$mode" in
+      readiness-cut|own-cut) sleep 60; exit 1 ;;
+      missing-record) exit 1 ;;
+      guest-failure) printf 'WSSP_STATUS %s fs_permission_denied none\n' "$arg" >&2; exit 1 ;;
+    esac
+  fi
+  if [ "$next" = path ]; then next=token; fi
+  if [ "$arg" = ensure-dir ]; then next=path; fi
+done
+exec "$original" "$@"
+"#,
+                    quote(&original),
+                    quote(case)
+                ),
+                0o700,
+            );
+            client.binary = wrapper.to_string_lossy().into_owned();
+            let bound = client
+                .bind_instance(
+                    &request.instance_name,
+                    &request.sandbox_id,
+                    &request.template_digest,
+                    None,
+                )
+                .unwrap();
+            let bounded = || {
+                if outer {
+                    client.until(Instant::now() + Duration::from_millis(500))
+                } else {
+                    client.bounded(Duration::from_millis(500))
+                }
+            };
+            // Observe the typed cause at its producer, without reconstructing
+            // or guessing it from UnknownOutcome in the assertion below.
+            let io = bounded();
+            let token = "a".repeat(64);
+            let command = io
+                .file_command(&bound, "ensure-dir", "/home/test/repo", &token, 0, "{}")
+                .unwrap();
+            let run = io.mutation_io(&bound, command, None, &token).unwrap();
+            assert_eq!(
+                run.readiness_cut,
+                case == "readiness-cut",
+                "{case}: {run:?}"
+            );
+            let raw = put_outcome(&token, "/home/test/repo", &run).unwrap_err();
+            assert_eq!(
+                matches!(&raw, crate::EffectError::Completed(_)),
+                completed,
+                "{case}: {raw:?}"
+            );
+            assert_eq!(
+                raw.into_error().code,
+                if completed {
+                    expected
+                } else {
+                    SandboxErrorCode::UnknownOutcome
+                },
+                "{case}"
+            );
+
+            let adapted = bounded()
+                .metadata_mutation(
+                    &bound,
+                    "ensure-dir",
+                    "/home/test/repo",
+                    serde_json::json!({}),
+                )
+                .unwrap_err();
+            assert_eq!(
+                matches!(&adapted, crate::EffectError::Completed(_)),
+                completed,
+                "{case}: {adapted:?}"
+            );
+            let error = adapted.into_error();
+            assert_eq!(error.code, expected, "{case}: {error:?}");
+            assert_eq!(
+                error.failure().unwrap().effect,
+                if completed {
+                    sandbox_protocol::results::FailureEffect::None
+                } else {
+                    sandbox_protocol::results::FailureEffect::Unknown
+                },
+                "{case}: {error:?}"
+            );
+            assert!(
+                client.host_children.is_empty(),
+                "{case}: HostChildren leaked"
+            );
+        }
+    }
+    // r2 (D1): the deadline is rechecked AFTER commit admission, right before
+    // the byte: a readiness deadline that passes between the outer check and
+    // the write refuses the commit (no `C` reaches the guest) and the run is
+    // a typed readiness cut (`Timeout`).
+    #[test]
+    fn commit_crossing_the_readiness_deadline_is_refused_not_issued() {
+        use super::super::client::TestMutationCommitHook;
+        use super::super::shim_tests::{client_for_project, create_req, install_executable};
+        let (mut client, log) = client_for_project("running", "default");
+        let request = create_req();
+        let dir = log.parent().unwrap().to_path_buf();
+        let original = client.binary.clone();
+        let wrapper = dir.join("commit-gate-cli");
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
+        install_executable(
+            &wrapper,
+            &format!(
+                r#"#!/bin/sh
+original={}
+d={}
+next=none
+for arg do
+  if [ "$next" = token ]; then
+    printf 'WSSP_COMMIT_READY %s\n' "$arg"
+    head -c 1 > "$d/commit-byte"
+    sleep 60
+    exit 1
+  fi
+  if [ "$next" = path ]; then next=token; fi
+  if [ "$arg" = ensure-dir ]; then next=path; fi
+done
+exec "$original" "$@"
+"#,
+                quote(&original),
+                quote(dir.to_str().unwrap())
+            ),
+            0o700,
+        );
+        client.binary = wrapper.to_string_lossy().into_owned();
+        let bound = client
+            .bind_instance(
+                &request.instance_name,
+                &request.sandbox_id,
+                &request.template_digest,
+                None,
+            )
+            .unwrap();
+        // The hook runs after the outer deadline check, before admission:
+        // it consumes the rest of the readiness deadline.
+        client.mutation_commit_hook = Some(TestMutationCommitHook(std::sync::Arc::new(|| {
+            std::thread::sleep(Duration::from_millis(400));
+        })));
+        let io = client.until(Instant::now() + Duration::from_millis(300));
+        let token = "b".repeat(64);
+        let command = io
+            .file_command(&bound, "ensure-dir", "/home/test/repo", &token, 0, "{}")
+            .unwrap();
+        let run = io.mutation_io(&bound, command, None, &token).unwrap();
+        assert_eq!(run.fence, Fence::Refused, "{run:?}");
+        assert!(run.readiness_cut, "{run:?}");
+        assert!(run.interrupted, "{run:?}");
+        assert_eq!(
+            fs::read(dir.join("commit-byte")).unwrap_or_default(),
+            Vec::<u8>::new(),
+            "a commit byte reached the guest after the deadline"
+        );
+        assert!(client.host_children.is_empty(), "HostChildren leaked");
+    }
+
     /// Runs the real helper locally. `stdin` is written in full, then closed.
     fn helper(
         mode: &str,
@@ -1230,6 +1460,7 @@ mod fence_tests {
             fence,
             interrupted,
             body,
+            readiness_cut: false,
             output: IncusCommandOutput {
                 stdout: String::new(),
                 stderr: format!("WSSP_PYTHON3_MISSING {token}\n"),
@@ -1674,7 +1905,11 @@ mod metadata_boundary_tests {
         let worker = {
             let permit = permit.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(issue_commit(&mut writer, Some(&permit)));
+                let _ = tx.send(issue_commit(
+                    &mut writer,
+                    Some(&permit),
+                    Instant::now() + Duration::from_secs(60),
+                ));
             })
         };
         let result = rx.recv_timeout(Duration::from_secs(2));
@@ -1692,6 +1927,7 @@ mod metadata_boundary_tests {
             fence: Fence::PossiblyIssued,
             interrupted: false,
             body: Vec::new(),
+            readiness_cut: false,
             output: IncusCommandOutput {
                 stdout: String::new(),
                 stderr: "WSSP_STATUS token ok\n".into(),
