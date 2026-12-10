@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import type { BackupFreshness } from "@wssp/api/lib/backup-freshness";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import {
   Card,
@@ -132,7 +133,9 @@ export function BackupStatusCard({ className }: { className?: string }) {
       </CardHeader>
       <CardContent className="space-y-3">
         {status?.state === "error" && (
-          <p className="break-words text-xs text-muted-foreground">{status.message}</p>
+          <p className="break-words text-xs text-muted-foreground">
+            <BidiText>{status.message}</BidiText>
+          </p>
         )}
         {reason && <p className="break-words text-xs text-muted-foreground">{reason}</p>}
         {(status?.state === "fresh" || status?.state === "stale") && (

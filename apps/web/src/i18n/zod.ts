@@ -15,6 +15,8 @@
 import type { i18n as I18nInstance } from "i18next";
 import { z } from "zod";
 
+import { isolateDisplayList } from "./interpolation";
+
 let installed = false;
 let activeI18n: I18nInstance | null = null;
 let activeListener: (() => void) | null = null;
@@ -132,7 +134,7 @@ function buildErrorMap(i18n: I18nInstance) {
       }
       case "unrecognized_keys": {
         return {
-          message: t("unrecognizedKeys", { keys: (issue.keys ?? []).join(", ") }),
+          message: t("unrecognizedKeys", { keys: isolateDisplayList(issue.keys ?? [], ", ") }),
         };
       }
       case "invalid_union":

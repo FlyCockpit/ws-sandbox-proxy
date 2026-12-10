@@ -13,6 +13,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@wssp/ui/components/alert-dialog";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button, buttonVariants } from "@wssp/ui/components/button";
 import { AdvancedSection } from "@wssp/ui/components/form-page";
 import { Label } from "@wssp/ui/components/label";
@@ -403,7 +404,9 @@ function TemplateCard({
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <h2 className="min-w-0 truncate text-sm font-medium">{template.label}</h2>
+            <h2 className="min-w-0 truncate text-sm font-medium">
+              <BidiText>{template.label}</BidiText>
+            </h2>
             {community ? <CommunityBadge /> : null}
             <span
               data-template-status={status}
@@ -416,7 +419,9 @@ function TemplateCard({
             </span>
           </div>
           {template.slug !== template.label ? (
-            <p className="truncate font-mono text-xs text-muted-foreground">{template.slug}</p>
+            <p className="truncate font-mono text-xs text-muted-foreground">
+              <BidiText>{template.slug}</BidiText>
+            </p>
           ) : null}
           <p data-template-summary="" className="text-xs text-muted-foreground">
             {versionsText}
@@ -578,7 +583,7 @@ function TemplateRevisionList({ template, lang }: { template: TemplateItem; lang
               {revisionLabel({ slug: template.slug, revision: revision.revision })}
               <span className="text-xs font-normal text-muted-foreground">
                 {" · "}
-                {revision.architecture}
+                <BidiText>{revision.architecture}</BidiText>
               </span>
             </p>
             <p data-revision-size="" className="text-xs tabular-nums">

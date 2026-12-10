@@ -1,6 +1,7 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
 import type { AppRouterClient } from "@wssp/api/routers/index";
 import { env } from "@wssp/env/web";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import { useTranslation } from "react-i18next";
 import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
@@ -14,6 +15,7 @@ import { SettingsBackLink } from "@/components/settings/settings-back-link";
 import { SkeletonList } from "@/components/skeleton-list";
 import { WideContent } from "@/components/wide-content";
 import { useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { isolateDisplayList } from "@/i18n/interpolation";
 import { hostCommands, shellWord } from "@/lib/host-status";
 import { isQueryAccessError } from "@/lib/query-access-error";
 import { orpc } from "@/utils/orpc";
@@ -110,7 +112,9 @@ function CliKey({
   );
   return (
     <li className="flex min-w-0 flex-col gap-3 rounded-xl border p-4">
-      <h3 className="break-words font-semibold">{item.name}</h3>
+      <h3 className="break-words font-semibold">
+        <BidiText>{item.name}</BidiText>
+      </h3>
       <p>
         {t("settings:cli.access")}:{" "}
         {t(item.scopes.includes("sandboxes:create") ? "settings:cli.write" : "settings:cli.read")}
@@ -119,7 +123,10 @@ function CliKey({
         {t("settings:cli.pools")}:{" "}
         {item.poolMode === "ALL_USABLE"
           ? t("settings:cli.allPools")
-          : item.poolAllowlist.map((pool) => pool.label).join(", ") || "—"}
+          : isolateDisplayList(
+              item.poolAllowlist.map((pool) => pool.label),
+              ", ",
+            ) || "—"}
       </p>
       <CredentialDates
         createdAt={item.createdAt}

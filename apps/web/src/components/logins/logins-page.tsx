@@ -12,6 +12,7 @@ import {
   AlertDialogTitle,
 } from "@wssp/ui/components/alert-dialog";
 import { Badge } from "@wssp/ui/components/badge";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import { Checkbox } from "@wssp/ui/components/checkbox";
 import { CodeSnippet } from "@wssp/ui/components/code-snippet";
@@ -169,7 +170,7 @@ export function LoginsPage({ lang }: { lang: string }) {
                             params={{ lang, loginId: login.id }}
                             className="inline-flex min-h-11 min-w-0 items-center break-all font-medium underline underline-offset-4"
                           >
-                            {login.name}
+                            <BidiText>{login.name}</BidiText>
                           </Link>
                           <div className="flex flex-wrap gap-1.5">
                             <Badge>{t(`logins:mode.${login.mode}`)}</Badge>
@@ -270,7 +271,7 @@ function DefinitionsSection({ lang, writable }: { lang: string; writable: boolea
                       })}
                     </p>
                     <p className="break-all font-mono text-xs text-muted-foreground">
-                      {definition.slug} · {definition.digest.slice(0, 12)}
+                      <BidiText>{definition.slug}</BidiText> · {definition.digest.slice(0, 12)}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">

@@ -7,6 +7,7 @@ import {
   grantPoolShareInput,
   updatePoolShareInput,
 } from "@wssp/api/sandbox/sharing-input";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import { Checkbox } from "@wssp/ui/components/checkbox";
 import {
@@ -42,6 +43,7 @@ import { LoadMore } from "@/components/load-more";
 import { PageActions } from "@/components/page-actions";
 import { WideSheet } from "@/components/wide-sheet";
 import { useTwoFactorRedirect } from "@/hooks/use-two-factor-redirect";
+import { isolateDisplayList, isolateDisplayText } from "@/i18n/interpolation";
 import { formatDateTime } from "@/lib/format-date-time";
 import { formatGraceDuration, formatWait } from "@/lib/format-duration";
 import { leaseLimitText, parseLeaseLimit } from "@/lib/lease-duration";
@@ -72,7 +74,9 @@ function OwnHostName({ hostId }: { hostId: string }) {
   });
   return (
     <span className="break-all" data-contributed-host={hostId}>
-      {host.data ? `${host.data.label} (${host.data.slug})` : hostId}
+      {host.data
+        ? `${isolateDisplayText(host.data.label)} (${isolateDisplayText(host.data.slug)})`
+        : hostId}
     </span>
   );
 }
@@ -261,12 +265,16 @@ function SharedPoolRow({ pool, lang }: { pool: SharedPool; lang: string }) {
           beside them, Leave in the menu. The slug and id are secondary. */}
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
         <div className="flex min-w-0 flex-col gap-1">
-          <h2 className="break-words font-medium">{pool.label}</h2>
+          <h2 className="break-words font-medium">
+            <BidiText>{pool.label}</BidiText>
+          </h2>
           {"owner" in pool && pool.owner?.name ? (
             <p className="text-sm">{t("hosts:sharing.sharedBy", { name: pool.owner.name })}</p>
           ) : null}
           <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
-            <span className="break-all font-mono">{pool.slug}</span>
+            <span className="break-all font-mono">
+              <BidiText>{pool.slug}</BidiText>
+            </span>
             <span>{t("hosts:sharing.poolIdLabel")}</span>
             <CopyableId value={pool.id} label={t("hosts:sharing.poolId")} />
           </div>
@@ -744,7 +752,7 @@ export function PoolSharing({
               className="flex min-w-0 flex-col gap-2 rounded-lg border p-3 text-sm"
             >
               <span className="break-all font-medium">
-                {share.Grantee?.name} · {share.Grantee?.email}
+                {isolateDisplayList([share.Grantee?.name ?? "", share.Grantee?.email ?? ""], " · ")}
               </span>
               {/* The owner reads each person's usage: theirs, not "yours". */}
               <p>
@@ -804,7 +812,9 @@ export function PoolSharing({
               key={invite.id}
               className="flex min-w-0 flex-col gap-2 rounded-lg border p-3 text-sm"
             >
-              <span className="break-all font-medium">{invite.email}</span>
+              <span className="break-all font-medium">
+                <BidiText>{invite.email}</BidiText>
+              </span>
               {invite.revokedAt ? (
                 <span>{t("hosts:sharing.inviteRevoked")}</span>
               ) : invite.acceptedAt ? (
@@ -1011,7 +1021,7 @@ function ContributionForm({
                         checked={field.state.value === h.id}
                         onChange={() => field.handleChange(h.id)}
                       />
-                      {h.label} ({h.slug})
+                      {`${isolateDisplayText(h.label)} (${isolateDisplayText(h.slug)})`}
                     </label>
                   ))}
               </fieldset>

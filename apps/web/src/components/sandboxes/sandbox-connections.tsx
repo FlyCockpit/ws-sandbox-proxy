@@ -1,6 +1,7 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { env } from "@wssp/env/web";
 import { Badge } from "@wssp/ui/components/badge";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { CopyField } from "@wssp/ui/components/copy-field";
 import { Trans, useTranslation } from "react-i18next";
 import { DASHBOARD_PAGE_LIMIT } from "@/components/dashboard/resource-list";
@@ -67,12 +68,11 @@ function bytes(value: string, locale: string): string {
 export function SandboxConnectHint({ target }: { target: string }) {
   const { t } = useTranslation(["sandboxes"]);
   const cli = hostCommands(env.VITE_SERVER_URL);
+  // Commands are data (they go on the clipboard), so they are built here and
+  // never through t(), whose values are display text.
   const commands = [
-    {
-      value: t("sandboxes:connect.shellCommand", { target }),
-      copy: t("sandboxes:connect.copyShell"),
-    },
-    { value: t("sandboxes:connect.sshCommand", { target }), copy: t("sandboxes:connect.copySsh") },
+    { value: `wssp sandbox shell ${target}`, copy: t("sandboxes:connect.copyShell") },
+    { value: `ssh ${target}.wssp`, copy: t("sandboxes:connect.copySsh") },
   ];
   return (
     <section
@@ -183,7 +183,11 @@ export function SandboxConnections({ lang, sandboxId }: { lang: string; sandboxI
                   >
                     <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
                       <span className="min-w-0 break-words font-medium">
-                        {row.keyName ?? t("sandboxes:connections.unknownKey")}
+                        {row.keyName ? (
+                          <BidiText>{row.keyName}</BidiText>
+                        ) : (
+                          t("sandboxes:connections.unknownKey")
+                        )}
                       </span>
                       <span className="flex flex-wrap items-center gap-2">
                         <Badge variant="outline" data-origin={row.origin}>

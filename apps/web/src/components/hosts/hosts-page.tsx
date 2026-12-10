@@ -14,6 +14,7 @@ import {
   AlertDialogTitle,
 } from "@wssp/ui/components/alert-dialog";
 import { Badge } from "@wssp/ui/components/badge";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button, buttonVariants } from "@wssp/ui/components/button";
 import { CopyField } from "@wssp/ui/components/copy-field";
 import {
@@ -976,7 +977,9 @@ function StorageCard({ pool, now, locale }: { pool: StorageSummary; now: number;
       data-storage-state={state}
       className="flex min-w-0 flex-col gap-2 rounded-lg border p-3 text-sm"
     >
-      <h4 className="break-all font-medium">{pool.name}</h4>
+      <h4 className="break-all font-medium">
+        <BidiText>{pool.name}</BidiText>
+      </h4>
       <div className="flex flex-wrap gap-2">
         <Badge variant={state === "healthy" ? "outline" : "destructive"}>
           {t(`storage.${state}`)}

@@ -11,6 +11,7 @@ import {
   AlertDialogTitle,
 } from "@wssp/ui/components/alert-dialog";
 import { Badge } from "@wssp/ui/components/badge";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import {
   Dialog,
@@ -39,6 +40,7 @@ import {
 import { QueryBoundary } from "@/components/query-boundary";
 import { SkeletonList } from "@/components/skeleton-list";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { isolateDisplayList } from "@/i18n/interpolation";
 import { credentialErrorCode } from "@/lib/credential-errors";
 import { createIdleBackoff } from "@/lib/poll-backoff";
 import { IntentKeys } from "@/lib/sandbox-rules";
@@ -211,17 +213,20 @@ function SandboxCredentialsPanel({
                       params={{ lang, loginId: row.credentialId }}
                       className="inline-flex min-h-11 items-center break-words font-medium underline underline-offset-4"
                     >
-                      {row.name}
+                      <BidiText>{row.name}</BidiText>
                     </Link>
                     <span className="break-words text-muted-foreground">
-                      {[
-                        row.account
-                          ? accountLabel(t, row.account)
-                          : t("sandboxes:credentials.anyAccount"),
-                        row.instance
-                          ? instanceLabel(t, row.instance)
-                          : t("sandboxes:credentials.anyInstance"),
-                      ].join(" · ")}
+                      {isolateDisplayList(
+                        [
+                          row.account
+                            ? accountLabel(t, row.account)
+                            : t("sandboxes:credentials.anyAccount"),
+                          row.instance
+                            ? instanceLabel(t, row.instance)
+                            : t("sandboxes:credentials.anyInstance"),
+                        ],
+                        " · ",
+                      )}
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">

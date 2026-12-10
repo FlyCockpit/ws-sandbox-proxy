@@ -1,6 +1,7 @@
 import { useForm } from "@tanstack/react-form";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Badge } from "@wssp/ui/components/badge";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import {
   Dialog,
@@ -46,6 +47,7 @@ import { StartLoginDialog, type StartLoginTarget } from "@/components/logins/sta
 import { QueryBoundary } from "@/components/query-boundary";
 import { SkeletonList } from "@/components/skeleton-list";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { isolateDisplayText } from "@/i18n/interpolation";
 import { dateTimeTitle } from "@/lib/format-date-time";
 import {
   definitionFiles,
@@ -237,7 +239,9 @@ function AccountCard({
     >
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <h3 className="break-words font-medium">{label}</h3>
+          <h3 className="break-words font-medium">
+            <BidiText>{label}</BidiText>
+          </h3>
           {account.paused ? (
             <Badge variant="destructive">{t("logins:accounts.paused")}</Badge>
           ) : null}
@@ -665,7 +669,9 @@ function InstanceRow({
     <li data-instance-id={instance.id} className="flex min-w-0 flex-col gap-2 px-3 py-3 text-sm">
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <span className="break-words font-medium">{label}</span>
+          <span className="break-words font-medium">
+            <BidiText>{label}</BidiText>
+          </span>
           <Badge variant={STATE_VARIANT[instance.state]}>
             {t(`logins:instances.state.${instance.state}`)}
           </Badge>
@@ -1123,10 +1129,12 @@ function UploadValueDialog({
                     type="password"
                     label={
                       entry.required
-                        ? entry.name
+                        ? isolateDisplayText(entry.name)
                         : t("logins:upload.optional", { name: entry.name })
                     }
-                    description={entry.description}
+                    description={
+                      entry.description ? <BidiText>{entry.description}</BidiText> : undefined
+                    }
                     autoComplete="off"
                     inputClassName="min-h-11 font-mono"
                     maxLength={4096}
@@ -1139,9 +1147,11 @@ function UploadValueDialog({
               return (
                 <div key={entry.path} className="flex min-w-0 flex-col gap-2">
                   <Label htmlFor={inputId} className="break-all font-mono text-xs">
-                    {entry.required
-                      ? `~/${entry.path}`
-                      : t("logins:upload.optional", { name: `~/${entry.path}` })}
+                    {entry.required ? (
+                      <BidiText>{`~/${entry.path}`}</BidiText>
+                    ) : (
+                      t("logins:upload.optional", { name: `~/${entry.path}` })
+                    )}
                   </Label>
                   <Input
                     id={inputId}

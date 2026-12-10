@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button, buttonVariants } from "@wssp/ui/components/button";
 import { ArrowLeft, SquareTerminal, Trash2 } from "lucide-react";
 import { useRef, useState } from "react";
@@ -54,6 +55,7 @@ import { useRerenderAt } from "@/hooks/use-rerender-at";
 import { useSharingRestoration } from "@/hooks/use-sharing-restoration";
 import { useStatusClock } from "@/hooks/use-status-clock";
 import { useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { isolateDisplayText } from "@/i18n/interpolation";
 import { translateText } from "@/i18n/translate-text";
 import { dateTimeTitle, formatDateTime } from "@/lib/format-date-time";
 import { formatGraceDuration } from "@/lib/format-duration";
@@ -636,7 +638,11 @@ function StateCard({
         </Field>
         <Field label={t("sandboxes:fields.storage")}>
           <span data-sandbox-storage="">
-            {sandbox.storagePoolName ?? t("sandboxes:storageUnknown")}
+            {sandbox.storagePoolName ? (
+              <BidiText>{sandbox.storagePoolName}</BidiText>
+            ) : (
+              t("sandboxes:storageUnknown")
+            )}
           </span>
         </Field>
         <Field label={t("sandboxes:detail.templateVersion")}>
@@ -683,7 +689,7 @@ function StateCard({
                   key={key}
                   className="max-w-full truncate rounded border bg-muted/50 px-1.5 py-0.5 font-mono text-xs"
                 >
-                  {key}={value}
+                  {`${isolateDisplayText(key)}=${isolateDisplayText(value)}`}
                 </li>
               ))}
             </ul>

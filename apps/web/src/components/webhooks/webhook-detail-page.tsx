@@ -13,6 +13,7 @@ import {
   AlertDialogTitle,
 } from "@wssp/ui/components/alert-dialog";
 import { Badge } from "@wssp/ui/components/badge";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import { CodeSnippet } from "@wssp/ui/components/code-snippet";
 import {
@@ -48,6 +49,8 @@ import {
 } from "@/components/webhooks/webhooks-page";
 import { WideSheet } from "@/components/wide-sheet";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { isolateDisplayText } from "@/i18n/interpolation";
+import { translateOrRaw } from "@/i18n/translate-text";
 import { dateTimeTitle, formatDateTime } from "@/lib/format-date-time";
 import {
   ROTATION_OVERLAPS,
@@ -247,7 +250,9 @@ function EndpointSummary({
         </p>
       )}
       <div className="flex min-w-0 flex-col gap-1 rounded-xl border bg-card p-4 text-sm">
-        <p className="break-all font-mono text-xs">{endpoint.url}</p>
+        <p className="break-all font-mono text-xs">
+          <BidiText>{endpoint.url}</BidiText>
+        </p>
         <div className="flex flex-wrap gap-1.5">
           {endpoint.events.map((event) => (
             <Badge key={event}>{t(`webhooks:event.${event}`)}</Badge>
@@ -442,7 +447,13 @@ function EditWebhookSheet({
         <AdvancedSection
           gridClassName="lg:grid-cols-1"
           title={t("webhooks:form.details")}
-          summary={values.description.trim() || t("webhooks:form.noDescription")}
+          summary={
+            values.description.trim() ? (
+              <BidiText>{values.description.trim()}</BidiText>
+            ) : (
+              t("webhooks:form.noDescription")
+            )
+          }
         >
           <form.Field name="description">
             {(field) => (
@@ -700,7 +711,7 @@ function DeliveryRow({
             {t(`webhooks:deliveries.state.${delivery.state}`)}
           </Badge>
           <span>
-            {t(`webhooks:event.${delivery.eventType}`, { defaultValue: delivery.eventType })}
+            {translateOrRaw(t, `webhooks:event.${delivery.eventType}`, delivery.eventType)}
           </span>
           <span className="text-muted-foreground">
             {t(`webhooks:deliveries.kind.${delivery.kind}`)}
@@ -760,7 +771,9 @@ function DeliveryDialog({
         <DialogHeader>
           <DialogTitle>{t("webhooks:delivery.title", { id: deliveryId })}</DialogTitle>
           <DialogDescription>
-            {detail.data ? `${t("webhooks:delivery.eventId")}: ${detail.data.eventId}` : null}
+            {detail.data
+              ? `${t("webhooks:delivery.eventId")}: ${isolateDisplayText(detail.data.eventId)}`
+              : null}
           </DialogDescription>
         </DialogHeader>
         <QueryBoundary

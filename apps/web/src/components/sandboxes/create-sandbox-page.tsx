@@ -43,6 +43,7 @@ import { useRevealSettledProblem } from "@/hooks/use-reveal-settled-problem";
 import { useStatusClock } from "@/hooks/use-status-clock";
 import { useSubmissionFence } from "@/hooks/use-submission-fence";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { isolateDisplayText } from "@/i18n/interpolation";
 import { translateText } from "@/i18n/translate-text";
 import { credentialErrorKey } from "@/lib/credential-errors";
 import { focusFirstInvalidControl, hasInvalidControl } from "@/lib/focus-invalid-control";
@@ -616,7 +617,9 @@ export function CreateSandboxPage({
       {
         template: selectedTemplate.label,
         host: selectedHost.label,
-        hosts: new Intl.ListFormat(lang, { type: "disjunction" }).format(elsewhere),
+        hosts: new Intl.ListFormat(lang, { type: "disjunction" }).format(
+          elsewhere.map(isolateDisplayText),
+        ),
       },
     );
   };

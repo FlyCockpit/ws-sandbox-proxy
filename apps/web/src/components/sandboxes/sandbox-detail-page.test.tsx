@@ -323,7 +323,6 @@ describe("reading a sandbox", () => {
     expect(within(commands).getByText("ssh quiet-otter.wssp")).toBeTruthy();
     expect(within(panel).getByText("wssp ssh-config --install", { selector: "code" })).toBeTruthy();
     expect(panel.textContent).toContain(enSandboxes.connect.sshSetup.replace(/<\/?code>/g, ""));
-    expect(esSandboxes.connect.sshCommand).toBe(enSandboxes.connect.sshCommand);
   });
 
   it.each([401, 403, 404])(

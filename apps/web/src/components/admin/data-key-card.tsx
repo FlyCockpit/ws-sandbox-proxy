@@ -17,6 +17,8 @@ import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
 import { InlineRetry } from "@/components/inline-retry";
 import { LoadMore } from "@/components/load-more";
 import { WideContent } from "@/components/wide-content";
+import { isolateDisplayList } from "@/i18n/interpolation";
+import { translateOrRaw } from "@/i18n/translate-text";
 import { formatDateTime } from "@/lib/format-date-time";
 import { orpc } from "@/utils/orpc";
 
@@ -255,8 +257,8 @@ function Heartbeats({
           {heartbeats.map((beat, index) => (
             <li key={`${beat.role}-${beat.at}-${index}`} className="break-all">
               {t("dataKey.heartbeat", {
-                role: t(`dataKey.roles.${beat.role}`, { defaultValue: beat.role }),
-                kids: beat.keysHeld.join(", ") || t("dataKey.noKids"),
+                role: translateOrRaw(t, `dataKey.roles.${beat.role}`, beat.role),
+                kids: isolateDisplayList(beat.keysHeld, ", ") || t("dataKey.noKids"),
               })}
             </li>
           ))}

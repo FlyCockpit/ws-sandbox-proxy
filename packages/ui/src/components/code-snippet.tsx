@@ -9,6 +9,11 @@ type CodeSnippetProps = Omit<React.ComponentProps<"div">, "children"> & {
   /** The snippet — rendered in the `<pre>` and placed on the clipboard. */
   code: string;
   /**
+   * Rendered instead of `code` (e.g. with invisible and direction controls
+   * shown as visible tags); the clipboard still gets `code` exactly.
+   */
+  displayCode?: string;
+  /**
    * aria-label for the copy button. The default is accessibility text (the
    * allowed hardcoded-string exception) — pass a translated string where the
    * call site has one.
@@ -45,6 +50,7 @@ type CodeSnippetProps = Omit<React.ComponentProps<"div">, "children"> & {
  */
 function CodeSnippet({
   code,
+  displayCode,
   copyLabel = "Copy code",
   onCopied,
   onCopyError,
@@ -56,7 +62,8 @@ function CodeSnippet({
 }: CodeSnippetProps) {
   const { copied, copy } = useCopyToClipboard();
   const preRef = React.useRef<HTMLPreElement>(null);
-  const edges = useScrollEdges(preRef, code);
+  const shown = displayCode ?? code;
+  const edges = useScrollEdges(preRef, shown);
 
   return (
     <div
@@ -75,7 +82,7 @@ function CodeSnippet({
           preClassName,
         )}
       >
-        {code}
+        {shown}
       </pre>
       <Button
         type="button"

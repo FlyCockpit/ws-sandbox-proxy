@@ -10,6 +10,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@wssp/ui/components/alert-dialog";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import { ArrowLeft } from "lucide-react";
 import { type ReactNode, useState } from "react";
@@ -34,7 +35,7 @@ import type { OutputTiming } from "@/hooks/use-command-output";
 import { useRerenderAt } from "@/hooks/use-rerender-at";
 import { useSensitiveAccessUnavailable } from "@/hooks/use-sensitive-access-unavailable";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
-import { translateText } from "@/i18n/translate-text";
+import { translateOrRaw, translateText } from "@/i18n/translate-text";
 import { formatDateTime } from "@/lib/format-date-time";
 import { hostConnectionState, nextHostStateChangeAt } from "@/lib/host-status";
 import {
@@ -345,7 +346,7 @@ function OperationDetail({
                 params={{ lang, sandboxId: operation.sandbox.id }}
                 className="break-all font-mono text-xs underline-offset-4 hover:underline"
               >
-                {sandboxTitle(operation.sandbox)}
+                <BidiText>{sandboxTitle(operation.sandbox)}</BidiText>
               </Link>
               <span data-operation-sandbox-state="">
                 <StatePill state={operation.sandbox.state} />
@@ -389,9 +390,11 @@ function OperationDetail({
           {operation.progress && operation.completedAt === null ? (
             <Field label={t("operations:detail.fields.progress")}>
               <span data-detail-progress={operation.progress.phase}>
-                {t(`operations:progress.${operation.progress.phase}`, {
-                  defaultValue: operation.progress.phase,
-                })}
+                {translateOrRaw(
+                  t,
+                  `operations:progress.${operation.progress.phase}`,
+                  operation.progress.phase,
+                )}
                 {operation.progress.bytesDone != null && operation.progress.bytesTotal
                   ? ` ${Math.min(
                       100,

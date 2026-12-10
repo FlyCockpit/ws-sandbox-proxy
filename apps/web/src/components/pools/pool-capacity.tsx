@@ -1,5 +1,6 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { VM_SIZE_LIMITS } from "@wssp/api/sandbox/contracts";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import { Label } from "@wssp/ui/components/label";
 import { SelectItem } from "@wssp/ui/components/select";
@@ -280,7 +281,9 @@ export function PoolCapacityDialog({
                     className="flex min-w-0 flex-col gap-1 rounded-lg border p-3"
                     data-capacity-host={host.id}
                   >
-                    <span className="break-words font-medium">{host.label}</span>
+                    <span className="break-words font-medium">
+                      <BidiText>{host.label}</BidiText>
+                    </span>
                     <Meter
                       label={t("hosts:poolCapacity.ram")}
                       used={toGiB(host.memory.reservedMiB)}

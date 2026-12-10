@@ -1,6 +1,7 @@
 import { type QueryClient, useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Badge } from "@wssp/ui/components/badge";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { buttonVariants } from "@wssp/ui/components/button";
 import { Checkbox } from "@wssp/ui/components/checkbox";
 import { cn } from "@wssp/ui/lib/utils";
@@ -129,7 +130,7 @@ export function WebhooksPage({ lang }: { lang: string }) {
                           aria-label={t("webhooks:list.open", { host: webhookHost(endpoint.url) })}
                           className="inline-flex min-h-11 min-w-0 items-center break-all font-medium underline underline-offset-4"
                         >
-                          {endpoint.url}
+                          <BidiText>{endpoint.url}</BidiText>
                         </Link>
                         {/* An enabled endpoint whose latest deliveries fail is not healthy:
                           say so in the badge, not only in grey text below. */}
@@ -150,7 +151,7 @@ export function WebhooksPage({ lang }: { lang: string }) {
                       </div>
                       {endpoint.description ? (
                         <p className="break-words text-sm text-muted-foreground">
-                          {endpoint.description}
+                          <BidiText>{endpoint.description}</BidiText>
                         </p>
                       ) : null}
                       <ul

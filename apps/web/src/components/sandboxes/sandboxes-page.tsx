@@ -27,6 +27,7 @@ import { SkeletonList } from "@/components/skeleton-list";
 import { useRerenderAt } from "@/hooks/use-rerender-at";
 import { useStatusClock } from "@/hooks/use-status-clock";
 import { useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { isolateDisplayText } from "@/i18n/interpolation";
 import { translateText } from "@/i18n/translate-text";
 import { dateTimeTitle } from "@/lib/format-date-time";
 import { hostConnectionState, nextHostStateChangeAt } from "@/lib/host-status";
@@ -452,7 +453,7 @@ function SandboxRow({
                   key={key}
                   className="max-w-full truncate rounded border bg-muted/50 px-1.5 py-0.5 font-mono text-xs"
                 >
-                  {key}={value}
+                  {`${isolateDisplayText(key)}=${isolateDisplayText(value)}`}
                 </li>
               ))}
             </ul>

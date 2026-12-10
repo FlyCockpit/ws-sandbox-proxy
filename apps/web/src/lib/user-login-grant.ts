@@ -15,6 +15,8 @@ import {
 import type { TFunction } from "i18next";
 import { z } from "zod";
 
+import { isolateDisplayList } from "@/i18n/interpolation";
+
 /**
  * The `wssp login` approval form's draft. Inputs keep their raw text (the
  * live-sandbox limit and expiry are strings); `userLoginGrantFromDraft` turns
@@ -224,12 +226,14 @@ export function userLoginGrantSummary(
   if (grant.credentialsRead) parts.push(t("device.user.credentialsRead"));
   if (grant.credentialsWrite) parts.push(t("device.user.credentialsWrite"));
   if (grant.credentialsUse === "selected")
-    parts.push(t("device.user.summaryCredentialsUseSelected", { logins: logins.join(", ") }));
+    parts.push(
+      t("device.user.summaryCredentialsUseSelected", { logins: isolateDisplayList(logins, ", ") }),
+    );
   else if (grant.credentialsUse === "all") parts.push(t("device.user.summaryCredentialsUseAll"));
   parts.push(
     grant.poolMode === "ALL_USABLE"
       ? t("device.user.poolMode.ALL_USABLE")
-      : t("device.user.summaryPools", { pools: pools.join(", ") }),
+      : t("device.user.summaryPools", { pools: isolateDisplayList(pools, ", ") }),
     grant.ownSandboxesOnly
       ? t("device.user.ownSandboxesOnly")
       : t("device.user.summaryAllSandboxes"),

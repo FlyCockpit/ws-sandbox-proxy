@@ -5,6 +5,7 @@ import { CheckCircle2, RefreshCcw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { InlineRetry } from "@/components/inline-retry";
 import { WideContent } from "@/components/wide-content";
+import { translateOrRaw } from "@/i18n/translate-text";
 import { formatDateTime } from "@/lib/format-date-time";
 import { createIdleBackoff } from "@/lib/poll-backoff";
 import { orpc } from "@/utils/orpc";
@@ -42,7 +43,7 @@ export function MaintenanceStatus() {
 function QueueName({ name }: { name: string }) {
   const { t } = useTranslation("admin");
   // Unknown queue names (a newer worker) render verbatim rather than blank.
-  return <>{t(`observability.maintenance.queueNames.${name}`, { defaultValue: name })}</>;
+  return <>{translateOrRaw(t, `observability.maintenance.queueNames.${name}`, name)}</>;
 }
 
 function QueueCounts() {

@@ -14,6 +14,7 @@ import { Label } from "@wssp/ui/components/label";
 import type * as React from "react";
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { confirmedToken } from "@/lib/confirm-token";
 
 type ConfirmDeleteDialogProps = {
   open: boolean;
@@ -91,7 +92,11 @@ export function ConfirmDeleteDialog({
   const errorId = useId();
   const { t } = useTranslation("common");
 
-  const matches = confirm === confirmToken && confirmToken.length > 0;
+  // The shared type-to-confirm rule (lib/confirm-token.ts): exact, except for
+  // the display isolate marks a copy from the prompt carries; what is
+  // submitted is the raw token.
+  const confirmed = confirmedToken(confirm, confirmToken);
+  const matches = confirmed !== null;
   const actionDisabled = !matches || isPending || disabled;
 
   return (
@@ -134,6 +139,8 @@ export function ConfirmDeleteDialog({
             autoCapitalize="none"
             autoComplete="off"
             inputMode={inputMode}
+            // Names may be right-to-left.
+            dir="auto"
             aria-describedby={error ? errorId : undefined}
           />
         </div>
@@ -151,9 +158,9 @@ export function ConfirmDeleteDialog({
             className="min-h-[44px] w-full sm:w-auto"
             disabled={actionDisabled}
             onClick={() => {
-              const typed = confirm;
+              if (confirmed === null) return;
               setConfirm("");
-              onConfirm(typed);
+              onConfirm(confirmed);
             }}
           >
             {isPending

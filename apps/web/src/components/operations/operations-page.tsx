@@ -1,5 +1,6 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button, buttonVariants } from "@wssp/ui/components/button";
 import { Label } from "@wssp/ui/components/label";
 import { SelectItem } from "@wssp/ui/components/select";
@@ -295,7 +296,7 @@ function useOperationCells({ item, lang, locale, now }: OperationRowProps) {
           params={{ lang, sandboxId: item.sandboxId }}
           className="inline-flex min-h-11 max-w-full items-center break-all font-mono underline-offset-4 hover:underline"
         >
-          {item.sandboxName}
+          <BidiText>{item.sandboxName}</BidiText>
         </Link>
         {item.sandboxState === "DELETED" ? (
           <span data-sandbox-deleted="" className="block text-muted-foreground">

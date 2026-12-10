@@ -1,4 +1,5 @@
 import { env } from "@wssp/env/web";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import { Checkbox } from "@wssp/ui/components/checkbox";
 import {
@@ -615,7 +616,9 @@ function PhotoDialog({
                 />
               ) : null}
               <div className="min-w-0 text-sm">
-                <p className="truncate">{file.name || t("terminal:photo.unnamed")}</p>
+                <p className="truncate">
+                  <BidiText>{file.name || t("terminal:photo.unnamed")}</BidiText>
+                </p>
                 <p className="text-muted-foreground">{formatBytes(file.size, i18n.language)}</p>
               </div>
             </div>
@@ -643,7 +646,9 @@ function PhotoDialog({
           {phase.kind === "placed" ? (
             <p role="status" data-photo-phase="placed" className="text-sm">
               {t("terminal:photo.placed")}{" "}
-              <code className="break-all font-mono text-xs">{phase.path}</code>
+              <code className="break-all font-mono text-xs">
+                <BidiText>{phase.path}</BidiText>
+              </code>
             </p>
           ) : null}
           {problem ? (

@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import type { UserLoginGrant } from "@wssp/config/user-device-login";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import {
   Card,
@@ -368,7 +369,10 @@ function DevicePageRequest({
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="rounded-md border bg-muted/40 px-3 py-2 font-mono text-sm">
-          {t("device.userCodeLabel")} <strong>{userCode}</strong>
+          {t("device.userCodeLabel")}{" "}
+          <strong>
+            <BidiText>{userCode}</BidiText>
+          </strong>
         </div>
         {/* Stays mounted through a background refetch of the same request, so
             the approver's choices survive it (approval waits for the refetch:

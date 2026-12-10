@@ -42,7 +42,10 @@ const { AccountSettingsLayout } = await import("@/components/settings/account-se
 
 function h1s(html: string): string[] {
   expect(html).not.toContain('role="heading"');
-  return [...html.matchAll(/<h1\b[^>]*>([\s\S]*?)<\/h1>/g)].map(([, inner = ""]) => inner);
+  // PageHeader renders its title as a bidi isolate (<bdi>); the text is what counts.
+  return [...html.matchAll(/<h1\b[^>]*>([\s\S]*?)<\/h1>/g)].map(([, inner = ""]) =>
+    inner.replace(/<\/?bdi\b[^>]*>/g, ""),
+  );
 }
 
 describe.each([false, true])("404 (signed in: %s)", (signedIn) => {

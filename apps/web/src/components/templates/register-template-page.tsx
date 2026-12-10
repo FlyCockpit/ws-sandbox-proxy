@@ -2,6 +2,7 @@ import { useForm, useStore } from "@tanstack/react-form";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { VM_SIZE_LIMITS } from "@wssp/api/sandbox/contracts";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button, buttonVariants } from "@wssp/ui/components/button";
 import { AdvancedSection, FormPage, FormSection } from "@wssp/ui/components/form-page";
 import {
@@ -564,7 +565,9 @@ function RegisterTemplateForm({
           }
         >
           {logical ? (
-            <p className="text-sm font-medium">{logical.label}</p>
+            <p className="text-sm font-medium">
+              <BidiText>{logical.label}</BidiText>
+            </p>
           ) : (
             <form.Field name="label">
               {(field) => (

@@ -32,6 +32,7 @@ import {
   usePoolBuildCheck,
 } from "@/components/template-builds/build-target-check";
 import { useTwoFactorRedirect } from "@/hooks/use-two-factor-redirect";
+import { isolateDisplayList } from "@/i18n/interpolation";
 import { HOST_STATUS_REFETCH_MS } from "@/lib/host-status";
 import { newIntentKey } from "@/lib/sandbox-rules";
 import {
@@ -307,7 +308,7 @@ export function CreateCommunityTemplateDialog({
                     <SelectItem value="">{t("templates:builds.dialog.chooseHost")}</SelectItem>
                     {hostItems.map((host) => (
                       <SelectItem key={host.id} value={host.id}>
-                        {`${host.label} · ${host.slug}`}
+                        {isolateDisplayList([host.label, host.slug], " · ")}
                       </SelectItem>
                     ))}
                   </FormSelect>
@@ -327,7 +328,7 @@ export function CreateCommunityTemplateDialog({
                   <SelectItem value="">{t("templates:builds.dialog.choosePool")}</SelectItem>
                   {poolItems.map((pool) => (
                     <SelectItem key={pool.id} value={pool.id}>
-                      {`${pool.label} · ${pool.slug}`}
+                      {isolateDisplayList([pool.label, pool.slug], " · ")}
                     </SelectItem>
                   ))}
                 </FormSelect>

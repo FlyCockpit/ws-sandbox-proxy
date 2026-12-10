@@ -2,6 +2,7 @@ import { Link } from "@tanstack/react-router";
 import type { AppRouterClient } from "@wssp/api/routers/index";
 import { VM_SIZE_LIMITS } from "@wssp/api/sandbox/contracts";
 import { Badge } from "@wssp/ui/components/badge";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { cn } from "@wssp/ui/lib/utils";
 import { ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -92,10 +93,12 @@ export function HostRow({
       >
         <div className="flex min-w-0 flex-1 flex-col gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <span className="min-w-0 truncate font-medium">{host.label}</span>
+            <span className="min-w-0 truncate font-medium">
+              <BidiText>{host.label}</BidiText>
+            </span>
             {host.slug !== host.label ? (
               <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">
-                {host.slug}
+                <BidiText>{host.slug}</BidiText>
               </span>
             ) : null}
             <Pill tone={STATE_TONE[state]} data-host-status={state}>

@@ -3,6 +3,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import type { AppRouterClient } from "@wssp/api/routers/index";
 import { createPoolInput } from "@wssp/api/sandbox/pool-input";
 import { Badge } from "@wssp/ui/components/badge";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import { Checkbox } from "@wssp/ui/components/checkbox";
 import {
@@ -44,6 +45,7 @@ import { SettingsBackLink } from "@/components/settings/settings-back-link";
 import { SkeletonList } from "@/components/skeleton-list";
 import { WideSheet } from "@/components/wide-sheet";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { isolateDisplayList } from "@/i18n/interpolation";
 import { type CredentialProblem, credentialProblem } from "@/lib/credential-rules";
 import { formatLeaseDuration, leaseLimitText, parseLeaseLimit } from "@/lib/lease-duration";
 import { orpc } from "@/utils/orpc";
@@ -616,11 +618,14 @@ function EditPoolSheet({ pool, lang, onClose }: { pool: Pool; lang: string; onCl
         <AdvancedSection
           gridClassName="lg:grid-cols-1"
           title={t("hosts:pools.edit.queue")}
-          summary={[
-            values.capacityWaitMinutes.trim() || operatorLimit,
-            values.capacityQueuePerKey.trim() || operatorLimit,
-            values.capacityQueuePerOwner.trim() || operatorLimit,
-          ].join(" · ")}
+          summary={isolateDisplayList(
+            [
+              values.capacityWaitMinutes.trim() || operatorLimit,
+              values.capacityQueuePerKey.trim() || operatorLimit,
+              values.capacityQueuePerOwner.trim() || operatorLimit,
+            ],
+            " · ",
+          )}
         >
           <p className="text-sm text-muted-foreground">
             {t("hosts:poolCapacity.operatorLimits", {
@@ -704,8 +709,12 @@ function PoolRow({ pool, lang }: { pool: Pool; lang: string }) {
     >
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="break-words font-medium">{pool.label}</h2>
-          <p className="break-all font-mono text-xs text-muted-foreground">{pool.slug}</p>
+          <h2 className="break-words font-medium">
+            <BidiText>{pool.label}</BidiText>
+          </h2>
+          <p className="break-all font-mono text-xs text-muted-foreground">
+            <BidiText>{pool.slug}</BidiText>
+          </p>
         </div>
         <PageActions
           primary={
@@ -1035,7 +1044,9 @@ function MemberRow({ member, pool, lang }: { member: Member; pool: Pool; lang: s
         <ResourceIdentity label={member.Host.label} slug={member.Host.slug} />
       </p>
       {member.Host.User?.name ? (
-        <p className="text-sm text-muted-foreground">{member.Host.User.name}</p>
+        <p className="text-sm text-muted-foreground">
+          <BidiText>{member.Host.User.name}</BidiText>
+        </p>
       ) : null}
       <p data-member-caps="" className="text-sm">
         {/* Owner-local members are exempt from member caps (placement and the

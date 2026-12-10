@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import { CodeSnippet } from "@wssp/ui/components/code-snippet";
 import { toast } from "@wssp/ui/components/sileo";
@@ -250,13 +251,17 @@ function BuildDetail({
       <dl className="grid min-w-0 gap-3 text-sm sm:grid-cols-2">
         <Field label={t("templates:builds.detail.template")}>
           {build.templateName ? (
-            <span className="break-all">{build.templateName}</span>
+            <span className="break-all">
+              <BidiText>{build.templateName}</BidiText>
+            </span>
           ) : (
             <span className="break-all font-mono text-xs">{build.templateId}</span>
           )}
         </Field>
         <Field label={t("templates:builds.detail.tag")}>
-          <span className="font-mono">{build.tag}</span>
+          <span className="font-mono">
+            <BidiText>{build.tag}</BidiText>
+          </span>
         </Field>
         <Field label={t("templates:builds.detail.acceptedBy")}>
           {t(`templates:builds.acceptedBy.${build.acceptedBy}`)}

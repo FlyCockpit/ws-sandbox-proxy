@@ -5,6 +5,7 @@ import { InlineRetry } from "@/components/inline-retry";
 import { LoadMore } from "@/components/load-more";
 import { SkeletonList } from "@/components/skeleton-list";
 import { useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { translateOrRaw } from "@/i18n/translate-text";
 import { formatBytes } from "@/lib/format-bytes";
 import { revisionLabel } from "@/lib/template-rules";
 import { orpc } from "@/utils/orpc";
@@ -116,7 +117,7 @@ export function HostImageCacheCard({ hostId, lang }: { hostId: string; lang: str
                     })}
               </p>
               <p className="text-muted-foreground">
-                {t(`imageCache.origin.${entry.origin}`, { defaultValue: entry.origin })}
+                {translateOrRaw(t, `imageCache.origin.${entry.origin}`, entry.origin)}
                 {entry.pinned ? ` · ${t("imageCache.pinned")}` : ""}
               </p>
               <CopyableId

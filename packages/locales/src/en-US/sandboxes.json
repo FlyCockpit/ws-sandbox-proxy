@@ -750,8 +750,6 @@
     "heading": "Connect",
     "description": "From a terminal where the wssp CLI is logged in with shell access:",
     "label": "Connect commands",
-    "shellCommand": "wssp sandbox shell {{target}}",
-    "sshCommand": "ssh {{target}}.wssp",
     "sshSetup": "For ssh, scp, rsync and editors such as VS Code, run this once (no SSH keys needed):",
     "copyShell": "Copy shell command",
     "copySsh": "Copy ssh command",

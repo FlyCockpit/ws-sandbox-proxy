@@ -41,8 +41,9 @@ const reviewed: Record<string, string> = {
   // Reviewed 11-26 (viewport-pass): row/badge class names only; the emailVerified read is unchanged, read only.
   // Reviewed 11-26 (tpl-e2e5-fups lane C): invite "Email language" select and the archive Undo toast; the emailVerified read is unchanged, read only.
   // Reviewed 11-26 (e2e5-fups): the invite's temporary password uses the masked secret panel; the emailVerified read is unchanged, read only.
+  // Reviewed 12-10 (bidiweb-wssp-1210): name, email and ban reason render as bidi isolates (BidiText); the emailVerified read is unchanged, read only.
   "apps/web/src/components/admin/admin-users-page.tsx":
-    "355c2c0081fcf0c6c3d64b6bdd9d3789a782158ba1db6317c2a2eebb538a275b",
+    "e72a19c145acc37f26c54a9705c2419467bf5315cf676f98281ee31b39ac7314",
   "apps/worker/src/operational-alerts.ts":
     "c60c93d8c519bfb0a69f84a088a27b57799a4f7e368070a872d7673cc9497d59",
   // Reviewed 11-24: comment only (sign-up answers are address-independent).

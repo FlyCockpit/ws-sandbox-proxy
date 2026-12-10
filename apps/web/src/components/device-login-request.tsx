@@ -1,3 +1,4 @@
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Skeleton } from "@wssp/ui/components/skeleton";
 import { useTranslation } from "react-i18next";
 
@@ -25,11 +26,15 @@ export function DeviceLoginRequestDetails({ request }: { request: DeviceLoginReq
         {existing ? (
           <>
             <dt className="text-muted-foreground">{t("device.request.hostLabel")}</dt>
-            <dd className="min-w-0 break-words">{existing.label}</dd>
+            <dd className="min-w-0 break-words">
+              <BidiText>{existing.label}</BidiText>
+            </dd>
           </>
         ) : null}
         <dt className="text-muted-foreground">{t("device.request.slugLabel")}</dt>
-        <dd className="min-w-0 break-all font-mono">{request.slug}</dd>
+        <dd className="min-w-0 break-all font-mono">
+          <BidiText>{request.slug}</BidiText>
+        </dd>
       </dl>
       <p className="text-muted-foreground">{t("device.request.checkSlug")}</p>
       {existing ? <p className="text-muted-foreground">{t("device.request.replaceNote")}</p> : null}

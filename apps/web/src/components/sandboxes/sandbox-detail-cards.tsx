@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { cn } from "@wssp/ui/lib/utils";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -47,7 +48,7 @@ function GrantList({ title, items, kind }: { title: string; items: string[]; kin
             {...{ [`data-egress-${kind}`]: item }}
             className="max-w-full truncate rounded border bg-muted/50 px-1.5 py-0.5 font-mono text-xs"
           >
-            {item}
+            <BidiText>{item}</BidiText>
           </li>
         ))}
       </ul>

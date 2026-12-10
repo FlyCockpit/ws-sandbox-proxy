@@ -433,3 +433,26 @@ it.each([
   expect(screen.getByText(requested(markup))).toBeTruthy();
   expect(document.querySelector("img")).toBeNull();
 });
+
+it("shows a queued command's direction controls as visible tags and copies it exactly", async () => {
+  const command = "rm -rf ./\u202etxt.exe";
+  fake.queueItems = [
+    {
+      id: "bidi",
+      command,
+      reason: "spoof",
+      credential: { kind: "AGENT_TOKEN", name: "agent" },
+      state: "QUEUED",
+      expiresAt: new Date(Date.now() + 3600000).toISOString(),
+    },
+  ];
+  // userEvent.setup() installs its own clipboard: spy on that one, after it.
+  const user = userEvent.setup();
+  const writeText = vi.spyOn(navigator.clipboard, "writeText");
+  await mount(<QueuedHostCommands hostId="h1" lang="en-US" policy={policy} />);
+  const shown = await screen.findByRole("region", { name: en.queue.commandLabel });
+  // The person approving sees the override as a tag, not as reordered text.
+  expect(shown.textContent).toBe("rm -rf ./\u27e8U+202E\u27e9txt.exe");
+  await user.click(screen.getByRole("button", { name: en.queue.copyCommand }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith(command));
+});

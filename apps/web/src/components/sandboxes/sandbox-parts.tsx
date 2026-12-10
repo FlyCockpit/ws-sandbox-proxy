@@ -1,5 +1,6 @@
 import type { AppRouterClient } from "@wssp/api/routers/index";
 import { Badge } from "@wssp/ui/components/badge";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Label } from "@wssp/ui/components/label";
 import { RadioGroup, RadioGroupItem } from "@wssp/ui/components/radio-group";
 import { SelectItem } from "@wssp/ui/components/select";
@@ -99,9 +100,11 @@ export function TemplateText({ template }: { template: SandboxView["template"] }
   const { t } = useTranslation(["sandboxes"]);
   return (
     <>
-      {template.retiredAt == null
-        ? template.label
-        : t("sandboxes:templateArchived", { label: template.label })}
+      {template.retiredAt == null ? (
+        <BidiText>{template.label}</BidiText>
+      ) : (
+        t("sandboxes:templateArchived", { label: template.label })
+      )}
     </>
   );
 }

@@ -1,3 +1,4 @@
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { cn } from "@wssp/ui/lib/utils";
 import type { ReactNode } from "react";
 
@@ -46,6 +47,7 @@ export function PageShell({
 type PageHeaderProps = {
   /** A back link above the title, e.g. `<SettingsBackLink />` on Settings pages. */
   back?: ReactNode;
+  /** Often a resource name: rendered as its own bidi isolate (`BidiText`). */
   title: string;
   description?: string;
   actions?: ReactNode;
@@ -60,10 +62,12 @@ export function PageHeader({ back, title, description, actions, className }: Pag
       <header className="min-w-0 space-y-1.5">
         {back}
         <h1 className="font-heading text-2xl font-semibold tracking-tight text-balance [overflow-wrap:anywhere]">
-          {title}
+          <BidiText>{title}</BidiText>
         </h1>
         {description ? (
-          <p className="max-w-prose text-sm text-muted-foreground">{description}</p>
+          <p className="max-w-prose text-sm text-muted-foreground">
+            <BidiText>{description}</BidiText>
+          </p>
         ) : null}
       </header>
       {actions}

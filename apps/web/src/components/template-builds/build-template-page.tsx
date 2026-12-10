@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { EGRESS_PRESET_NAMES, VM_SIZE_LIMITS } from "@wssp/api/sandbox/contracts";
 import { env } from "@wssp/env/web";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import { AdvancedSection, FormPage, FormSection } from "@wssp/ui/components/form-page";
 import {
@@ -29,6 +30,7 @@ import { useAbortOnUnmount } from "@/hooks/use-abort-on-unmount";
 import { useKeyValueEditorLabels } from "@/hooks/use-form-field-labels";
 import { useSubmissionFence } from "@/hooks/use-submission-fence";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { isolateDisplayList } from "@/i18n/interpolation";
 import { HOST_STATUS_REFETCH_MS } from "@/lib/host-status";
 import { PROTOTYPE_NAMES, stateField } from "@/lib/key-value-entries";
 import { isQueryAccessError } from "@/lib/query-access-error";
@@ -685,7 +687,7 @@ export function BuildTemplateForm({
                 <SelectItem value="">{t("templates:builds.dialog.chooseHost")}</SelectItem>
                 {hostItems.map((host) => (
                   <SelectItem key={host.id} value={host.id}>
-                    {`${host.label} · ${host.slug}`}
+                    {isolateDisplayList([host.label, host.slug], " · ")}
                   </SelectItem>
                 ))}
               </FormSelect>
@@ -705,7 +707,7 @@ export function BuildTemplateForm({
               <SelectItem value="">{t("templates:builds.dialog.choosePool")}</SelectItem>
               {poolItems.map((pool) => (
                 <SelectItem key={pool.id} value={pool.id}>
-                  {`${pool.label} · ${pool.slug}`}
+                  {isolateDisplayList([pool.label, pool.slug], " · ")}
                 </SelectItem>
               ))}
             </FormSelect>
@@ -728,7 +730,7 @@ export function BuildTemplateForm({
           <AdvancedSection
             gridClassName="lg:grid-cols-1"
             title={t("templates:buildPage.sections.tag")}
-            summary={values.tag}
+            summary={values.tag ? <BidiText>{values.tag}</BidiText> : undefined}
             data-advanced="tag"
           >
             <form.Field name="tag">
@@ -779,7 +781,9 @@ export function BuildTemplateForm({
                 data-secret-warning=""
                 className="text-sm text-amber-700 dark:text-amber-400"
               >
-                {t("templates:builds.dialog.secretWarning", { names: secretNames.join(", ") })}
+                {t("templates:builds.dialog.secretWarning", {
+                  names: isolateDisplayList(secretNames, ", "),
+                })}
               </p>
             ) : null}
           </AdvancedSection>

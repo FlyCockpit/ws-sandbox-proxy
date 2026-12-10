@@ -2,6 +2,7 @@ import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import type { AppRouterClient } from "@wssp/api/routers/index";
 import { Badge } from "@wssp/ui/components/badge";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { cn } from "@wssp/ui/lib/utils";
 import { useTranslation } from "react-i18next";
 import { shortId } from "@/components/copyable-id";
@@ -9,6 +10,7 @@ import { InlineRetry } from "@/components/inline-retry";
 import { LoadMore } from "@/components/load-more";
 import { SkeletonList } from "@/components/skeleton-list";
 import { useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { isolateDisplayList, isolateDisplayText } from "@/i18n/interpolation";
 import { dateTimeTitle } from "@/lib/format-date-time";
 import {
   type BaseProblem,
@@ -182,8 +184,8 @@ export function useRecipeProblemText() {
       problem.code === "recipe_arg_undeclared" && problem.names && problem.names.length > 0
         ? t("templates:builds.recipe.argUndeclared", {
             count: problem.names.length,
-            names: problem.names.join(", "),
-            fix: problem.names.map((name) => `ARG ${name}`).join(", "),
+            names: isolateDisplayList(problem.names, ", "),
+            fix: problem.names.map((name) => `ARG ${isolateDisplayText(name)}`).join(", "),
           })
         : t(`templates:builds.recipe.code.${recipeCodeKey(problem.code)}`);
     if (problem.line !== undefined && problem.column !== undefined)
@@ -211,7 +213,7 @@ export function useBaseProblemText() {
     const next =
       problem.examples.length > 0
         ? t("templates:builds.base.example", {
-            examples: problem.examples.map((slug) => `FROM ${slug}`).join(", "),
+            examples: problem.examples.map((slug) => `FROM ${isolateDisplayText(slug)}`).join(", "),
           })
         : t("templates:builds.base.none");
     return `${main} ${next}`;
@@ -244,9 +246,10 @@ export function useBuildProblemText() {
   };
 }
 
-/** A build as people name it: `slug:tag` (the short template id if the template is gone). */
+/** A build as people name it: `slug:tag` (the short template id if the template is gone).
+ * Display only: slug and tag are each isolated so neither can reorder the other. */
 export function buildName(build: Pick<TemplateBuild, "templateSlug" | "templateId" | "tag">) {
-  return `${build.templateSlug ?? shortId(build.templateId)}:${build.tag}`;
+  return `${isolateDisplayText(build.templateSlug ?? shortId(build.templateId))}:${isolateDisplayText(build.tag)}`;
 }
 
 /** The build's result revision as `slug vN`, else its short id. */
@@ -286,9 +289,11 @@ export function BuildRow({
         <span className="flex min-w-0 flex-wrap items-center gap-2">
           <BuildStatePill state={build.state} />
           <span className="min-w-0 truncate text-sm font-medium">
-            {showTemplate ? (build.templateSlug ?? shortId(build.templateId)) : null}
+            {showTemplate ? (
+              <BidiText>{build.templateSlug ?? shortId(build.templateId)}</BidiText>
+            ) : null}
             {showTemplate ? " · " : null}
-            {build.tag}
+            <BidiText>{build.tag}</BidiText>
             {" · "}
             <span
               className="font-normal text-muted-foreground"

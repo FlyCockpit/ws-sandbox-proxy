@@ -4,6 +4,7 @@ import { isKnownServiceScope } from "@wssp/api/lib/service-scopes";
 import type { AppRouterClient } from "@wssp/api/routers/index";
 import type { AgentTokenExpiryPolicy } from "@wssp/config/agent-token-limits";
 import { Badge } from "@wssp/ui/components/badge";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import { Checkbox } from "@wssp/ui/components/checkbox";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@wssp/ui/components/dialog";
@@ -45,6 +46,7 @@ import { SettingsBackLink } from "@/components/settings/settings-back-link";
 import { SkeletonList } from "@/components/skeleton-list";
 import { type OneTimeSecret, useOneTimeSecret } from "@/hooks/use-one-time-secret";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { isolateDisplayText } from "@/i18n/interpolation";
 import { translateText } from "@/i18n/translate-text";
 import { agentTokenExpiry, agentTokenExpiryPresets } from "@/lib/agent-token-expiry";
 import {
@@ -294,7 +296,9 @@ function SdkKeyRow({
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <p className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">{sdkKey.name}</p>
+            <p className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">
+              <BidiText>{sdkKey.name}</BidiText>
+            </p>
             {sdkKey.origin === "CLI_LOGIN" ? (
               <Badge data-origin={sdkKey.origin} className="shrink-0">
                 {t("sdkKeys:list.cliLogin")}
@@ -493,9 +497,11 @@ function SdkKeyRow({
   );
 }
 
-/** "A, B and C" in the UI locale. */
+/** "A, B and C" in the UI locale; each name is its own bidi isolate. */
 function listNames(names: string[], locale: string): string {
-  return new Intl.ListFormat(locale, { style: "long", type: "conjunction" }).format(names);
+  return new Intl.ListFormat(locale, { style: "long", type: "conjunction" }).format(
+    names.map(isolateDisplayText),
+  );
 }
 
 function toggle<T>(list: readonly T[], value: T, on: boolean): T[] {
@@ -965,10 +971,14 @@ function GrantEditor({
                   onChange={(e) => setRevisionPoolId(e.target.value)}
                 >
                   <option value="">{t("sdkKeys:form.pools")}</option>
+                  {/* A native option holds text only: names are isolated inside the string. */}
                   {pools.map((pool) => (
                     <option key={pool.id} value={pool.id}>
-                      {pool.label} ·{" "}
-                      {"owner" in pool ? pool.owner?.name : t("sdkKeys:form.ownedPool")} · {pool.id}
+                      {`${isolateDisplayText(pool.label)} · ${
+                        "owner" in pool
+                          ? isolateDisplayText(pool.owner?.name ?? "")
+                          : t("sdkKeys:form.ownedPool")
+                      } · ${pool.id}`}
                     </option>
                   ))}
                 </select>
@@ -1434,7 +1444,9 @@ function PoolGrantPicker({
           />
           <span className="min-w-0 break-words">
             <ResourceIdentity label={pool.label} slug={pool.slug} />
-            <span className="block">{pool.owner?.name ?? t("sdkKeys:form.ownedPool")}</span>
+            <span className="block">
+              <BidiText>{pool.owner?.name ?? t("sdkKeys:form.ownedPool")}</BidiText>
+            </span>
             <span className="block break-all font-mono text-xs">{pool.id}</span>
           </span>
         </label>
@@ -1495,7 +1507,9 @@ function LoginAllowlistPicker({
               checked={selected.includes(login.id)}
               onCheckedChange={(checked) => onChange(toggle(selected, login.id, checked === true))}
             />
-            <span className="min-w-0 break-words">{login.name}</span>
+            <span className="min-w-0 break-words">
+              <BidiText>{login.name}</BidiText>
+            </span>
           </label>
         ))
       )}

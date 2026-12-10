@@ -1,5 +1,6 @@
 import type { AppRouterClient } from "@wssp/api/routers/index";
 import { Badge } from "@wssp/ui/components/badge";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { cn } from "@wssp/ui/lib/utils";
 import { useTranslation } from "react-i18next";
 import { AdvancedDetails } from "@/components/advanced-details";
@@ -20,7 +21,7 @@ export function OperationServerMessage({ message }: { message: string | null | u
   return (
     <AdvancedDetails summary={t("serverMessage")}>
       <span data-error-message="" className="whitespace-pre-wrap break-words font-mono text-xs">
-        {message}
+        <BidiText>{message}</BidiText>
       </span>
     </AdvancedDetails>
   );

@@ -10,6 +10,7 @@ import {
   NAMESPACES,
   SUPPORTED_LOCALES,
 } from "./config";
+import { I18N_INTERPOLATION } from "./interpolation";
 import { installZodErrorMap } from "./zod";
 
 type ResourceBundle = Record<string, unknown>;
@@ -236,7 +237,7 @@ export function createRequestI18n(): I18nInstance {
     supportedLngs: SUPPORTED_LOCALES as unknown as string[],
     ns: NAMESPACES as unknown as string[],
     defaultNS: "common",
-    interpolation: { escapeValue: false },
+    interpolation: I18N_INTERPOLATION,
     initAsync: false,
     react: {
       useSuspense: false,
@@ -306,7 +307,7 @@ if (!i18n.isInitialized) {
       supportedLngs: SUPPORTED_LOCALES as unknown as string[],
       ns: NAMESPACES as unknown as string[],
       defaultNS: "common",
-      interpolation: { escapeValue: false },
+      interpolation: I18N_INTERPOLATION,
       // The detection chain is split between this synchronous detector list
       // and the async `useUserLocaleSync()` hook. Order of precedence:
       //   1. `urlPath` — the URL is the most explicit signal. The `$lang`
@@ -365,7 +366,7 @@ export async function ensureI18nInitialized(): Promise<void> {
         supportedLngs: SUPPORTED_LOCALES as unknown as string[],
         ns: NAMESPACES as unknown as string[],
         defaultNS: "common",
-        interpolation: { escapeValue: false },
+        interpolation: I18N_INTERPOLATION,
         initAsync: false,
         react: {
           useSuspense: false,

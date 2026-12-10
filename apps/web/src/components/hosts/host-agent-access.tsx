@@ -11,6 +11,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@wssp/ui/components/alert-dialog";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import { CodeSnippet } from "@wssp/ui/components/code-snippet";
 import {
@@ -26,6 +27,7 @@ import { LoadMore } from "@/components/load-more";
 import { QueryBoundary } from "@/components/query-boundary";
 import { SkeletonList } from "@/components/skeleton-list";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { displayText } from "@/lib/command-output-buffer";
 import { formatDateTime } from "@/lib/format-date-time";
 import { createIdleBackoff } from "@/lib/poll-backoff";
 import { pretypeRefusal } from "@/lib/terminal-client";
@@ -363,14 +365,20 @@ export function QueuedHostCommands({
             <ul className="flex min-w-0 flex-col gap-3">
               {items.map((row) => (
                 <li key={row.id} className="flex min-w-0 flex-col gap-2 rounded-xl border p-4">
+                  {/* A person approves this command: show its direction and
+                      invisible controls as visible tags (no reordering
+                      inside the command), copy it exactly. */}
                   <CodeSnippet
                     code={row.command}
+                    displayCode={displayText(row.command)}
                     copyLabel={t("queue.copyCommand")}
                     wrap
                     preClassName={COMMAND_PRE_CLASS}
                     preLabel={t("queue.commandLabel")}
                   />
-                  <p className="break-words">{row.reason}</p>
+                  <p className="break-words">
+                    <BidiText>{row.reason}</BidiText>
+                  </p>
                   <p className="break-words">
                     {t("queue.credential", {
                       name: !row.credential
@@ -445,6 +453,7 @@ export function QueuedHostCommands({
               ) : null}
               <CodeSnippet
                 code={handoff.typedCommand}
+                displayCode={displayText(handoff.typedCommand)}
                 copyLabel={t("queue.copy")}
                 wrap
                 preClassName={COMMAND_PRE_CLASS}

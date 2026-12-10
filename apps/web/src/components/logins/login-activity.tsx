@@ -1,6 +1,7 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Badge } from "@wssp/ui/components/badge";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { useTranslation } from "react-i18next";
 import { DASHBOARD_PAGE_LIMIT } from "@/components/dashboard/resource-list";
 import { LoadMore } from "@/components/load-more";
@@ -142,11 +143,11 @@ export function LoginActivity({ lang, login }: { lang: string; login: LoginItem 
                     className="flex min-w-0 flex-wrap items-baseline justify-between gap-2 px-3 py-2"
                   >
                     <span className="min-w-0 break-words">
-                      {key ? t(key) : event.type}
+                      {key ? t(key) : <BidiText>{event.type}</BidiText>}
                       {event.reason ? (
                         <span className="text-muted-foreground">
                           {" · "}
-                          {event.reason}
+                          <BidiText>{event.reason}</BidiText>
                         </span>
                       ) : null}
                     </span>

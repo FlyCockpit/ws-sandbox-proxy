@@ -1,6 +1,7 @@
 import { Button } from "@wssp/ui/components/button";
 import { useCopyToClipboard } from "@wssp/ui/hooks/use-copy-to-clipboard";
 import { edgeAttributes, useScrollEdges } from "@wssp/ui/hooks/use-scroll-edges";
+import { balanceBidiControls } from "@wssp/ui/lib/bidi";
 import { cn } from "@wssp/ui/lib/utils";
 import { Check, Copy } from "lucide-react";
 import * as React from "react";
@@ -31,7 +32,9 @@ type CopyFieldProps = React.ComponentProps<"div"> & {
  * more to scroll (`edge-fade-x`). The border sits on the outer box, not on
  * the masked scroller, so the fade dims text and never the outline. Code text
  * is `font-mono text-xs leading-5`, the same as `CodeSnippet`
- * (docs/design/shell-rules.md).
+ * (docs/design/shell-rules.md). The shown value sits alone in its own block,
+ * so it cannot reorder text outside it; `dir="auto"` gives it its own
+ * direction. The clipboard always gets the raw `value`.
  */
 function CopyField({
   value,
@@ -59,11 +62,12 @@ function CopyField({
       <code
         ref={valueRef}
         data-slot="copy-field-value"
+        dir="auto"
         {...edgeAttributes(edges)}
         className="min-w-0 flex-1 overflow-x-auto overscroll-x-contain no-scrollbar edge-fade-x px-2.5 py-1.5 font-mono text-xs leading-5 whitespace-nowrap"
         title={displayValue !== undefined && displayValue !== value ? value : undefined}
       >
-        {shown}
+        {balanceBidiControls(shown)}
       </code>
       <Button
         type="button"

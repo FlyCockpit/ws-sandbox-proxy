@@ -8,6 +8,7 @@ import {
   type UserLoginGrant,
   userLoginGrantWidening,
 } from "@wssp/config/user-device-login";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import { Checkbox } from "@wssp/ui/components/checkbox";
 import { Label } from "@wssp/ui/components/label";
@@ -25,6 +26,7 @@ import { FormSelect } from "@/components/form-select";
 import { InlineRetry } from "@/components/inline-retry";
 import { LoadMore } from "@/components/load-more";
 import { ResourceIdentity } from "@/components/resource-identity";
+import { isolateDisplayList, isolateDisplayText } from "@/i18n/interpolation";
 import {
   draftFromRequest,
   draftMaxLiveSandboxes,
@@ -124,6 +126,23 @@ export type UserLoginApprovalProps = {
 };
 
 /**
+ * A ref the CLI sent, as typed (not a name we resolved). A component child,
+ * never a Trans value: values are parsed as markup by Trans.
+ */
+function UnresolvedRef({ value }: { value: string }) {
+  return (
+    <code>
+      <BidiText>{value}</BidiText>
+    </code>
+  );
+}
+
+/** "label (slug)" for display, each part its own bidi isolate. */
+function poolDisplayName(pool: { label: string; slug: string }): string {
+  return `${isolateDisplayText(pool.label)} (${isolateDisplayText(pool.slug)})`;
+}
+
+/**
  * `wssp login` (user login) approval: the approver alone chooses what the
  * minted `/v1` key may do, starting from the CLI request.
  */
@@ -184,10 +203,10 @@ export function UserLoginApproval({
   );
   const poolNames = new Map<string, string>();
   for (const { pool } of requested?.pools ?? []) {
-    if (pool) poolNames.set(pool.id, `${pool.label} (${pool.slug})`);
+    if (pool) poolNames.set(pool.id, poolDisplayName(pool));
   }
   for (const pool of pools.data?.pages.flatMap((page) => page.items) ?? []) {
-    poolNames.set(pool.id, `${pool.label} (${pool.slug})`);
+    poolNames.set(pool.id, poolDisplayName(pool));
   }
   const credentialNames = new Map<string, string>();
   if (Array.isArray(requested?.credentialsUse)) {
@@ -729,7 +748,11 @@ function UserLoginPoolPicker({
             <span className="min-w-0 break-words">
               <ResourceIdentity label={pool.label} slug={pool.slug} />
               <span className="block text-xs text-muted-foreground">
-                {"owner" in pool && pool.owner ? pool.owner.name : t("device.user.ownedPool")}
+                {"owner" in pool && pool.owner ? (
+                  <BidiText>{pool.owner.name}</BidiText>
+                ) : (
+                  t("device.user.ownedPool")
+                )}
               </span>
             </span>
           </label>
@@ -835,7 +858,9 @@ function UserLoginCredentialPicker({
               checked={selected.includes(login.id)}
               onCheckedChange={(checked) => toggle(login.id, checked === true)}
             />
-            <span className="min-w-0 break-words">{login.name}</span>
+            <span className="min-w-0 break-words">
+              <BidiText>{login.name}</BidiText>
+            </span>
           </label>
         ))
       )}
@@ -873,16 +898,20 @@ function RequestedLoginNote({ requested }: { requested?: UserLoginRequested }) {
           ? t("device.user.credentialsUseAllRequested")
           : Array.isArray(requested.credentialsUse)
             ? t("device.user.summaryCredentialsUseSelected", {
-                logins: requested.credentialsUse
-                  .map(({ ref, credential }) => (credential ? credential.name : ref))
-                  .join(", "),
+                logins: isolateDisplayList(
+                  requested.credentialsUse.map(({ ref, credential }) =>
+                    credential ? credential.name : ref,
+                  ),
+                  ", ",
+                ),
               })
             : null,
         requested.pools
           ? t("device.user.summaryPools", {
-              pools: requested.pools
-                .map(({ ref, pool }) => (pool ? `${pool.label} (${pool.slug})` : ref))
-                .join(", "),
+              pools: isolateDisplayList(
+                requested.pools.map(({ ref, pool }) => (pool ? poolDisplayName(pool) : ref)),
+                ", ",
+              ),
             })
           : null,
         requested.ownSandboxesOnly ? t("device.user.ownSandboxesOnly") : null,
@@ -916,8 +945,7 @@ function RequestedLoginNote({ requested }: { requested?: UserLoginRequested }) {
                 <Trans
                   t={t}
                   i18nKey="device.user.unresolvedCredential"
-                  values={{ ref }}
-                  components={{ code: <code /> }}
+                  components={{ ref: <UnresolvedRef value={ref} /> }}
                 />
               </p>
             ))
@@ -929,8 +957,7 @@ function RequestedLoginNote({ requested }: { requested?: UserLoginRequested }) {
             <Trans
               t={t}
               i18nKey="device.user.unresolvedPool"
-              values={{ ref }}
-              components={{ code: <code /> }}
+              components={{ ref: <UnresolvedRef value={ref} /> }}
             />
           </p>
         ))}

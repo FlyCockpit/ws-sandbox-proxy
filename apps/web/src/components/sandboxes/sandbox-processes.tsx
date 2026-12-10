@@ -13,12 +13,26 @@ import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
 import { CommandOutputView } from "@/components/operations/command-output-view";
 import { observationProblem, useSandboxObservation } from "@/hooks/use-sandbox-observation";
 import { useSensitiveAccessUnavailable } from "@/hooks/use-sensitive-access-unavailable";
+import { isolateDisplayList } from "@/i18n/interpolation";
 import { displayText } from "@/lib/command-output-buffer";
 import { formatDateTime } from "@/lib/format-date-time";
 import { isOperationActive } from "@/lib/sandbox-rules";
 import { orpc } from "@/utils/orpc";
 import { ObservationError, ObservationNotice } from "./sandbox-observation";
 
+/**
+ * A guest process's argv for display: controls shown as visible tags, each
+ * argument quoted, and each quoted argument its own bidi isolate so an
+ * argument in a right-to-left script cannot swap places with its neighbours.
+ * Order matters: tags and quotes first, isolation last (displayText would
+ * show the isolate marks as tags).
+ */
+export function processCommandLine(cmd: string, args: readonly string[]): string {
+  return isolateDisplayList(
+    [cmd, ...args].map((argument) => JSON.stringify(displayText(argument))),
+    " ",
+  );
+}
 export function SandboxProcesses({
   sandboxId,
   available,
@@ -264,9 +278,7 @@ function AuthorizedProcesses({ sandboxId }: { sandboxId: string }) {
                       className="flex min-w-0 flex-col gap-3 rounded-lg border p-3"
                     >
                       <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] font-mono text-sm">
-                        {[item.cmd, ...item.args]
-                          .map((argument) => JSON.stringify(displayText(argument)))
-                          .join(" ")}
+                        {processCommandLine(item.cmd, item.args)}
                       </p>
                       <dl className="grid min-w-0 gap-3 text-sm sm:grid-cols-3">
                         <div className="min-w-0">

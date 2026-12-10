@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { FormSelect } from "@/components/form-select";
 import { InlineRetry } from "@/components/inline-retry";
 import { LoadMore } from "@/components/load-more";
+import { isolateDisplayText } from "@/i18n/interpolation";
 import { orpc } from "@/utils/orpc";
 import { SharingNotice } from "./pool-sharing";
 
@@ -56,8 +57,11 @@ export function PoolImageTarget({
           .flatMap((p) => p.items)
           .map((pool) => (
             <SelectItem key={pool.id} value={pool.id}>
-              {pool.label} · {"owner" in pool ? pool.owner?.name : t("hosts:sharing.owned")} ·{" "}
-              {pool.id}
+              {`${isolateDisplayText(pool.label)} · ${
+                "owner" in pool
+                  ? isolateDisplayText(pool.owner?.name ?? "")
+                  : t("hosts:sharing.owned")
+              } · ${pool.id}`}
             </SelectItem>
           ))}
       </FormSelect>

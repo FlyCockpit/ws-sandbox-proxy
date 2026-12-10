@@ -1,5 +1,6 @@
 import { type QueryClient, useQuery } from "@tanstack/react-query";
 import type { AppRouterClient } from "@wssp/api/routers/index";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import type { DefinitionIssue, LoginProblem } from "@/lib/login-rules";
@@ -69,8 +70,12 @@ export function DefinitionIssues({ issues }: { issues: readonly DefinitionIssue[
     <ul aria-label={t("logins:definitions.issues")} className="flex min-w-0 flex-col gap-1">
       {issues.map((issue, index) => (
         <li key={`${issue.path}-${index}`} className="break-words font-mono text-xs">
-          {issue.path ? `${issue.path}: ` : ""}
-          {issue.message}
+          {issue.path ? (
+            <>
+              <BidiText>{issue.path}</BidiText>:{" "}
+            </>
+          ) : null}
+          <BidiText>{issue.message}</BidiText>
         </li>
       ))}
     </ul>

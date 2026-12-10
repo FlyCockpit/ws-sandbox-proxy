@@ -52,6 +52,7 @@ import { PageHeader } from "@/components/page-shell";
 import { QueryBoundary } from "@/components/query-boundary";
 import { SkeletonList } from "@/components/skeleton-list";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { confirmedToken } from "@/lib/confirm-token";
 import {
   type LoginProblem,
   loginProblem,
@@ -516,7 +517,9 @@ function RepinDialog({
         await repin.mutateAsync({
           id: login.id,
           definitionId: value.definitionId,
-          ...(needsErase ? { confirmErase: value.confirmErase } : {}),
+          ...(needsErase
+            ? { confirmErase: confirmedToken(value.confirmErase, login.name) ?? value.confirmErase }
+            : {}),
         });
       } catch (error) {
         if (redirect(error)) return;
@@ -532,7 +535,10 @@ function RepinDialog({
     },
   });
   const values = useStore(form.store, (state) => state.values);
-  const ready = values.definitionId !== "" && (!needsErase || values.confirmErase === login.name);
+  // The shared type-to-confirm rule (lib/confirm-token.ts).
+  const ready =
+    values.definitionId !== "" &&
+    (!needsErase || confirmedToken(values.confirmErase, login.name) !== null);
 
   return (
     <Dialog open onOpenChange={(open) => (open || repin.isPending ? undefined : onClose())}>
@@ -600,9 +606,9 @@ function RepinDialog({
                   field={field}
                   label={t("logins:repin.confirmErase", { name: login.name })}
                   inputMode="text"
+                  dir="auto"
                   autoComplete="off"
                   inputClassName="min-h-11"
-                  maxLength={80}
                 />
               )}
             </form.Field>

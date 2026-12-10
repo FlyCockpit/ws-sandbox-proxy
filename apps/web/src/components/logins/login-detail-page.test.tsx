@@ -6,10 +6,11 @@ import userEvent from "@testing-library/user-event";
 import enCommon from "@wssp/locales/src/en-US/common.json";
 import enDashboard from "@wssp/locales/src/en-US/dashboard.json";
 import enLogins from "@wssp/locales/src/en-US/logins.json";
-import { createInstance } from "i18next";
+import { createInstance, type InterpolationOptions } from "i18next";
 import type { ReactNode } from "react";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { I18N_INTERPOLATION, isolateDisplayText } from "@/i18n/interpolation";
 import { formatRelativeTime } from "@/utils/relative-time";
 
 /**
@@ -107,12 +108,12 @@ vi.mock("@/utils/orpc", () => {
 
 const { LoginDetailPage } = await import("./login-detail-page");
 
-function renderPage() {
+function renderPage(interpolation: InterpolationOptions = { escapeValue: false }) {
   const i18n = createInstance();
   void i18n.init({
     lng: "en-US",
     resources: { "en-US": { logins: enLogins, common: enCommon, dashboard: enDashboard } },
-    interpolation: { escapeValue: false },
+    interpolation,
   });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
@@ -303,6 +304,36 @@ describe("LoginDetailPage", () => {
           input: { id: "cred_1", definitionId: "def_2", confirmErase: "work" },
         },
       ]),
+    );
+  });
+
+  it("confirms a re-pin erase with a maximum-length RTL name pasted from its prompt", async () => {
+    const name = "\u05e9\u05dc\u05d5\u05dd".repeat(20);
+    server.login = { ...server.login, name };
+    server.repinErrors = [{ data: { code: "credential.repin_confirm_erase" } }];
+    const user = userEvent.setup();
+    renderPage(I18N_INTERPOLATION);
+    await user.click(await screen.findByRole("button", { name: enLogins.repin.action }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("combobox"));
+    await user.click(await screen.findByRole("option", { name: "Tool v2" }));
+    await user.click(within(dialog).getByRole("button", { name: enLogins.repin.submit }));
+    // The label isolates the name; a copy from it carries the marks along.
+    const pasted = isolateDisplayText(name);
+    const confirm = await within(dialog).findByLabelText(
+      enLogins.repin.confirmErase.replace("{{name}}", pasted),
+    );
+    await user.click(confirm);
+    await user.paste(pasted);
+    expect((confirm as HTMLInputElement).value).toBe(pasted);
+    const erase = within(dialog).getByRole("button", { name: enLogins.repin.submitErase });
+    expect(erase.hasAttribute("disabled")).toBe(false);
+    await user.click(erase);
+    await waitFor(() =>
+      expect(server.calls).toContainEqual({
+        name: "repinLogin",
+        input: { id: "cred_1", definitionId: "def_2", confirmErase: name },
+      }),
     );
   });
 });

@@ -1,6 +1,7 @@
 import { useForm, useStore } from "@tanstack/react-form";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button, buttonVariants } from "@wssp/ui/components/button";
 import { AdvancedSection, FormPage, FormSection } from "@wssp/ui/components/form-page";
 import { FieldError, TextField } from "@wssp/ui/components/text-field";
@@ -252,7 +253,13 @@ function CreateWebhookForm({
         <AdvancedSection
           gridClassName="lg:grid-cols-1"
           title={t("webhooks:form.details")}
-          summary={values.description.trim() || t("webhooks:form.noDescription")}
+          summary={
+            values.description.trim() ? (
+              <BidiText>{values.description.trim()}</BidiText>
+            ) : (
+              t("webhooks:form.noDescription")
+            )
+          }
         >
           <form.Field name="description">
             {(field) => (

@@ -10,6 +10,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@wssp/ui/components/alert-dialog";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button, buttonVariants } from "@wssp/ui/components/button";
 import { toast } from "@wssp/ui/components/sileo";
 import { cn } from "@wssp/ui/lib/utils";
@@ -279,7 +280,7 @@ function TerminalRow({
               {...targetLink(terminal.target, lang)}
               className="inline-flex min-h-11 min-w-0 items-center truncate font-medium underline-offset-4 hover:underline"
             >
-              {name}
+              <BidiText>{name}</BidiText>
             </Link>
             <span className="text-xs text-muted-foreground">
               {t(`terminal:page.kind.${terminal.target.kind}`)}
@@ -292,7 +293,9 @@ function TerminalRow({
           <dl className="grid min-w-0 grid-cols-1 gap-x-4 gap-y-1 text-sm text-muted-foreground sm:grid-cols-[auto_1fr] lg:flex lg:flex-wrap">
             <div className="flex min-w-0 gap-1">
               <dt>{t("terminal:page.openedFrom")}</dt>
-              <dd className="min-w-0 truncate text-foreground">{device}</dd>
+              <dd className="min-w-0 truncate text-foreground">
+                <BidiText>{device}</BidiText>
+              </dd>
             </div>
             <div className="flex min-w-0 gap-1">
               <dt>{t("terminal:page.started")}</dt>
@@ -583,7 +586,9 @@ function TargetGroup({
                 className="flex min-w-0 items-center gap-3 rounded-lg border p-3"
               >
                 <div className="min-w-0 flex-1">
-                  <p className="truncate font-medium">{row.name}</p>
+                  <p className="truncate font-medium">
+                    <BidiText>{row.name}</BidiText>
+                  </p>
                   {row.detail || row.disabledReason || row.open ? (
                     <p className="text-xs text-muted-foreground">
                       {[

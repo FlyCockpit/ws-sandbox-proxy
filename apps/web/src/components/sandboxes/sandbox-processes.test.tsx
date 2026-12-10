@@ -51,7 +51,7 @@ vi.mock("@/utils/orpc", async () => {
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
 
 import { SandboxFiles } from "./sandbox-files";
-import { SandboxProcesses } from "./sandbox-processes";
+import { processCommandLine, SandboxProcesses } from "./sandbox-processes";
 
 const REF = { sandboxId: "sbx", generation: 1, processId: "tracked-process", attempt: 1, pid: 42 };
 const argvText = (cmd: string, args: string[]) =>
@@ -823,3 +823,12 @@ it.each([null, "unknown"] as const)(
     expect(screen.queryByText(enSandboxes.observations.alreadyExited)).toBeNull();
   },
 );
+
+it("isolates each argument of a process's command line, after showing its controls", () => {
+  // Two adjacent right-to-left arguments stay in their own isolates, in order.
+  expect(processCommandLine("runner", ["\u05d0\u05d1", "\u05d2\u05d3"])).toBe(
+    `"runner" \u2068"\u05d0\u05d1"\u2069 \u2068"\u05d2\u05d3"\u2069`,
+  );
+  // A direction control is shown as a tag, never isolated as a live control.
+  expect(processCommandLine("echo", ["\u202ex"])).toBe(`"echo" "\u27e8U+202E\u27e9x"`);
+});

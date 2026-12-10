@@ -1,6 +1,7 @@
 import { useForm } from "@tanstack/react-form";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { hasRole } from "@wssp/auth/roles";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import {
   Card,
@@ -297,7 +298,9 @@ export function AdminUsersPage({ currentUserId }: { currentUserId: string }) {
                             browser font size on a phone). */}
                         <div className="min-w-0 grow basis-48">
                           <p className="flex flex-wrap items-center gap-2 font-medium">
-                            <span className="truncate">{user.name || user.email}</span>
+                            <span className="truncate">
+                              <BidiText>{user.name || user.email}</BidiText>
+                            </span>
                             {isSelf && (
                               <span className="min-w-0 rounded-full border bg-muted px-1.5 py-0.5 text-xs font-medium uppercase text-muted-foreground [overflow-wrap:anywhere]">
                                 {t("admin:users.youBadge")}
@@ -308,11 +311,16 @@ export function AdminUsersPage({ currentUserId }: { currentUserId: string }) {
                             {!user.emailVerified && <UnverifiedPill />}
                           </p>
                           <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere] sm:truncate">
-                            {user.email} · {t("admin:users.joined")}{" "}
+                            <BidiText>{user.email}</BidiText> · {t("admin:users.joined")}{" "}
                             <time dateTime={new Date(user.createdAt).toISOString()}>
                               {joinedDate.format(new Date(user.createdAt))}
                             </time>
-                            {user.banReason ? ` · ${user.banReason}` : ""}
+                            {user.banReason ? (
+                              <>
+                                {" · "}
+                                <BidiText>{user.banReason}</BidiText>
+                              </>
+                            ) : null}
                           </p>
                           {user.cliLogins.logins > 0 ? (
                             <p data-cli-logins="" className="text-xs text-muted-foreground">
@@ -387,7 +395,9 @@ export function AdminUsersPage({ currentUserId }: { currentUserId: string }) {
               <span className="block">
                 {t(`admin:users.confirm.${pendingChange.kind}Description`)}
               </span>
-              <span className="block">{pendingChange.user.email}</span>
+              <span className="block">
+                <BidiText>{pendingChange.user.email}</BidiText>
+              </span>
             </>
           }
           confirmLabel={t(`admin:users.confirm.${pendingChange.kind}Action`)}

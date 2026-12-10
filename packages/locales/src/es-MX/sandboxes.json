@@ -267,8 +267,6 @@
     "heading": "Conectar",
     "description": "Desde una terminal donde la CLI de wssp tenga una sesión iniciada con acceso a shell:",
     "label": "Comandos para conectarse",
-    "shellCommand": "wssp sandbox shell {{target}}",
-    "sshCommand": "ssh {{target}}.wssp",
     "sshSetup": "Para ssh, scp, rsync y editores como VS Code, ejecuta esto una vez (no se necesitan llaves SSH):",
     "copyShell": "Copiar comando de shell",
     "copySsh": "Copiar comando de ssh",

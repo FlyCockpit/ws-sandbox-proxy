@@ -2,6 +2,7 @@ import { useForm } from "@tanstack/react-form";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { type EntryInfo, FS_PROCESS_LIMITS, listDirInput } from "@wssp/api/sandbox/contracts";
 import { Badge } from "@wssp/ui/components/badge";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import { ResponsiveDialog } from "@wssp/ui/components/responsive-dialog";
 import { TextField } from "@wssp/ui/components/text-field";
@@ -179,7 +180,9 @@ export function SandboxFileList({ sandboxId }: { sandboxId: string }) {
                         ) : (
                           <FileIcon aria-hidden="true" />
                         )}
-                        <span className="min-w-0">{displayInlineText(item.name)}</span>
+                        <span className="min-w-0">
+                          <BidiText>{displayInlineText(item.name)}</BidiText>
+                        </span>
                       </Button>
                       <Badge>{t(`sandboxes:entryType.${item.type}`)}</Badge>
                       {item.type === "dir" ? (
@@ -251,11 +254,13 @@ export function SandboxFileList({ sandboxId }: { sandboxId: string }) {
                           "font-mono",
                       )}
                     >
-                      {value === null
-                        ? t("sandboxes:observations.notRecorded")
-                        : key === "type"
-                          ? t(`sandboxes:entryType.${value}`)
-                          : displayInlineText(String(value))}
+                      {value === null ? (
+                        t("sandboxes:observations.notRecorded")
+                      ) : key === "type" ? (
+                        t(`sandboxes:entryType.${value}`)
+                      ) : (
+                        <BidiText>{displayInlineText(String(value))}</BidiText>
+                      )}
                     </dd>
                   </div>
                 ))}

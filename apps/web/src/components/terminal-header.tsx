@@ -9,6 +9,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@wssp/ui/components/alert-dialog";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import {
   DropdownMenu,
@@ -43,6 +44,7 @@ import {
   type UtilityItemsProps,
   UtilityMenuItems,
 } from "@/components/terminal-utilities";
+import { isolateDisplayText } from "@/i18n/interpolation";
 import type { TerminalNotice } from "@/lib/terminal-protocol";
 
 /** Phones get the one-row terminal header; wider screens keep the actions row. */
@@ -172,13 +174,15 @@ function TerminalPicker({
             variant="ghost"
             data-terminal-picker=""
             aria-label={t("terminal:header.picker", { name, state })}
-            title={`${name} · ${state}`}
+            title={`${isolateDisplayText(name)} · ${state}`}
             className="min-w-[150px] flex-1 justify-start gap-2 px-2"
           />
         }
       >
         <TerminalStatusIcon indicator={indicator} />
-        <span className="min-w-0 flex-1 truncate text-start font-medium">{name}</span>
+        <span className="min-w-0 flex-1 truncate text-start font-medium">
+          <BidiText>{name}</BidiText>
+        </span>
         <ChevronDown aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-80 max-w-[calc(100vw-1rem)]">
@@ -192,7 +196,9 @@ function TerminalPicker({
           >
             <TerminalStatusIcon indicator={indicator} />
             <span className="flex min-w-0 flex-1 flex-col">
-              <span className="truncate font-medium">{name}</span>
+              <span className="truncate font-medium">
+                <BidiText>{name}</BidiText>
+              </span>
               <small className="text-xs text-muted-foreground">{state}</small>
             </span>
             <Check aria-hidden="true" />

@@ -1,6 +1,7 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import type { AppRouterClient } from "@wssp/api/routers/index";
 import { AsyncCombobox } from "@wssp/ui/components/async-combobox";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import { Input } from "@wssp/ui/components/input";
 import { Label } from "@wssp/ui/components/label";
@@ -24,6 +25,7 @@ import { LoadMore } from "@/components/load-more";
 import { PageHeader, PageShell } from "@/components/page-shell";
 import { SegmentedControl } from "@/components/segmented-control";
 import { WideContent } from "@/components/wide-content";
+import { isolateDisplayText } from "@/i18n/interpolation";
 import {
   formatAgeSeconds,
   HOST_STATUSES,
@@ -263,7 +265,9 @@ function WebhookEndpoints({ onOwner }: { onOwner: (id: string, owner: Owner) => 
               data-webhook-endpoint={row.id}
               className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 p-3"
             >
-              <span className="break-all font-medium">{row.host}</span>
+              <span className="break-all font-medium">
+                <BidiText>{row.host}</BidiText>
+              </span>
               <OwnerCell ownerId={row.ownerId} owner={row.owner} onFilter={onOwner} />
               <span>{t(`observability.webhooks.state.${row.state}`)}</span>
               <span className="text-muted-foreground">
@@ -447,7 +451,7 @@ function OwnerFilter({
             aria-describedby={invalid ? hintId : undefined}
           >
             {owner
-              ? `${owner.name} (${owner.email})`
+              ? `${isolateDisplayText(owner.name)} (${isolateDisplayText(owner.email)})`
               : t("observability.filters.ownerId", { id: ownerId })}
           </span>
           <Button
@@ -479,8 +483,12 @@ function OwnerFilter({
           getLabel={(user) => user.name || user.email}
           renderItem={(user) => (
             <span className="min-w-0">
-              <span className="block truncate">{user.name}</span>
-              <span className="block truncate text-xs text-muted-foreground">{user.email}</span>
+              <span className="block truncate">
+                <BidiText>{user.name}</BidiText>
+              </span>
+              <span className="block truncate text-xs text-muted-foreground">
+                <BidiText>{user.email}</BidiText>
+              </span>
             </span>
           )}
         />
@@ -514,9 +522,11 @@ function OwnerCell({
         title={t("observability.filterByOwner", { id: ownerId })}
         className="inline-flex min-h-[44px] max-w-full items-center truncate rounded-sm text-left font-medium underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
-        {owner.name || owner.email}
+        <BidiText>{owner.name || owner.email}</BidiText>
       </button>
-      <span className="max-w-full truncate text-muted-foreground">{owner.email}</span>
+      <span className="max-w-full truncate text-muted-foreground">
+        <BidiText>{owner.email}</BidiText>
+      </span>
       <CopyableId value={ownerId} label={t("observability.ids.owner")} />
     </div>
   );
@@ -541,7 +551,7 @@ function IdCell({
     <div className="flex min-w-0 flex-col items-start">
       {name ? (
         <span data-admin-name="" className="max-w-full truncate font-medium" title={name}>
-          {name}
+          <BidiText>{name}</BidiText>
         </span>
       ) : null}
       <CopyableId value={id} label={idLabel} />

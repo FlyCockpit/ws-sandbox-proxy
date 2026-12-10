@@ -3,6 +3,7 @@ import { type QueryClient, useInfiniteQuery, useQueryClient } from "@tanstack/re
 import { Link } from "@tanstack/react-router";
 import type { AppRouterClient } from "@wssp/api/routers/index";
 import { env } from "@wssp/env/web";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import { CopyField } from "@wssp/ui/components/copy-field";
 import {
@@ -314,7 +315,9 @@ function HostTokenRow({
     >
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
-          <p className="text-sm font-medium [overflow-wrap:anywhere]">{token.name}</p>
+          <p className="text-sm font-medium [overflow-wrap:anywhere]">
+            <BidiText>{token.name}</BidiText>
+          </p>
           <p className="truncate font-mono text-xs text-muted-foreground">
             {t("credentials:prefix", { prefix: token.lookupPrefix })}
           </p>

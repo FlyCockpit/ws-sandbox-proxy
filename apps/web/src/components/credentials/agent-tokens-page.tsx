@@ -1,5 +1,6 @@
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { env } from "@wssp/env/web";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import { CodeSnippet } from "@wssp/ui/components/code-snippet";
 import { CopyField } from "@wssp/ui/components/copy-field";
@@ -95,7 +96,7 @@ function ConnectedApp({ lang, grant }: { lang: string; grant: Grant }) {
   return (
     <li className="flex min-w-0 flex-col gap-2 rounded-xl border p-4">
       <p className="font-medium [overflow-wrap:anywhere]">
-        <bdi>{name}</bdi>
+        <BidiText>{name}</BidiText>
       </p>
       <p className="break-all font-mono text-xs text-muted-foreground">{grant.clientId}</p>
       <ul className="flex flex-wrap gap-2">
