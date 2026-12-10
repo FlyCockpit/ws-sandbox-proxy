@@ -1,0 +1,31 @@
+{
+  "pattern": "^released daemon:|^1\\.0 wire: a precise missing-path stat|^offload wire: the real host advertises diskOffload|^keyed 1\\.0 command env|^C10 wire: complete natural EXIT before cancel retains exit 0|^C14 readiness-create:",
+  "helloPattern": "^released daemon: the hello",
+  "names": [
+    "released daemon: the hello matches the recorded hello and is admitted with every published capability",
+    "released daemon: a create of a revision that requires every published capability readies, runs a command, round-trips a file through the guest, stats it natively, and is destroyed",
+    "1.0 wire: a precise missing-path stat keeps the session open",
+    "offload wire: the real host advertises diskOffload and serves offload frames, the restore and the cached cold reconnect",
+    "keyed 1.0 command env reaches the guest and retains separate private receipt MACs",
+    "C10 wire: complete natural EXIT before cancel retains exit 0",
+    "C14 readiness-create: runtime → relay → durable journal/restart → server cleanup"
+  ],
+  "rejectionLiterals": [
+    "failed to parse control message",
+    "JSON control frame exceeds",
+    "invalid update channel frame",
+    "invalid receipt bounds",
+    "invalid admission or availability frame",
+    "invalid inventory page",
+    "invalid terminal frame",
+    "invalid channel frame",
+    "invalid environment map",
+    "invalid image frame",
+    "invalid build fields",
+    "invalid startup field",
+    "invalid credential frame",
+    "invalid disk offload frame",
+    "invalid journal key binding or install",
+    "invalid private config binding or install"
+  ]
+}

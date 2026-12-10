@@ -2,11 +2,15 @@ import { HOST_CAPABILITIES, templateRevisionSchema } from "@wssp/sandbox-contrac
 import { describe, expect, it } from "vitest";
 import {
   admittedHostCapabilities,
+  admittedHostCapabilityEvidence,
   helloHasBootIdentity,
+  helloHostCapabilities,
+  helloHostCapabilityEvidence,
   hostCapabilitiesSql,
   knownHostCapabilities,
   missingHostCapability,
   publishedImageCapabilities,
+  runtimeBootsGuests,
   withoutHostCapabilityEvidence,
 } from "./host-capabilities";
 
@@ -43,6 +47,49 @@ describe("missingHostCapability (imgcap I2/I3)", () => {
   it("lists the capabilities a host view shows", () => {
     expect(admittedHostCapabilities({ bootIdentity: 1 })).toEqual(["image.bootIdentity"]);
     expect(admittedHostCapabilities({ helloBootIdentity: 1 })).toEqual([]);
+  });
+});
+
+describe("hello capability evidence has one derivation", () => {
+  it("recognizes exactly the guest-booting admission runtimes", () => {
+    for (const runtime of ["fake", "incus_kvm"]) expect(runtimeBootsGuests(runtime)).toBe(true);
+    for (const runtime of ["unsupported", "incus", "", "future"])
+      expect(runtimeBootsGuests(runtime)).toBe(false);
+  });
+
+  it("derives advertisements and final release floors, with the hello runtime veto", () => {
+    for (const runtimeKind of ["fake", "incus_kvm", undefined]) {
+      for (const daemon of [
+        { version: "1.4.1", capabilities: { runtimeKind, bootIdentity: 1 } },
+        { version: "1.5.0", capabilities: { runtimeKind } },
+      ]) {
+        expect(helloHostCapabilities(daemon)).toEqual(["image.bootIdentity"]);
+        expect(helloHostCapabilityEvidence(daemon)).toEqual({ helloBootIdentity: 1 });
+      }
+    }
+    const unsupported = {
+      version: "1.5.0",
+      capabilities: { runtimeKind: "unsupported", bootIdentity: 1 },
+    };
+    expect(helloHostCapabilities(unsupported)).toEqual([]);
+    expect(helloHostCapabilityEvidence(unsupported)).toEqual({});
+    for (const version of ["1.4.1", "1.5.0-rc.1", "1.5.0+build", "garbage", undefined]) {
+      const daemon = { version, capabilities: { runtimeKind: "incus_kvm" } };
+      expect(helloHostCapabilities(daemon)).toEqual([]);
+      expect(helloHostCapabilityEvidence(daemon)).toEqual({});
+    }
+  });
+
+  it("admits only this hello's numeric evidence on a guest-booting runtime", () => {
+    for (const runtime of ["fake", "incus_kvm"]) {
+      expect(admittedHostCapabilityEvidence({ helloBootIdentity: 1 }, runtime)).toEqual({
+        bootIdentity: 1,
+      });
+      for (const evidence of [null, {}, { bootIdentity: 1 }, { helloBootIdentity: "1" }])
+        expect(admittedHostCapabilityEvidence(evidence, runtime)).toEqual({});
+    }
+    for (const runtime of ["unsupported", "future", ""])
+      expect(admittedHostCapabilityEvidence({ helloBootIdentity: 1 }, runtime)).toEqual({});
   });
 });
 

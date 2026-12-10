@@ -1,6 +1,6 @@
 import { bindHostStaticCapacity } from "@wssp/api/sandbox/host-admission";
 import {
-  helloHasBootIdentity,
+  helloHostCapabilityEvidence,
   withoutHostCapabilityEvidence,
 } from "@wssp/api/sandbox/host-capabilities";
 import { requestDigestMetadata } from "@wssp/api/sandbox/idempotency";
@@ -97,9 +97,9 @@ export async function commitHostHello(input: {
           ...(message.daemon.capabilities.nestedVirtReason
             ? { helloNestedVirtReason: message.daemon.capabilities.nestedVirtReason }
             : {}),
-          // `image.bootIdentity` (advertised, or a 1.5.0+ release), admitted
-          // as `bootIdentity` for this epoch.
-          ...(helloHasBootIdentity(message.daemon) ? { helloBootIdentity: 1 } : {}),
+          // Host capabilities (`image.bootIdentity`: advertised, or a release
+          // at or above its first release), admitted for this epoch.
+          ...helloHostCapabilityEvidence(message.daemon),
           // CLI logins: folded into `credentials` at admission (placement §8).
           ...(message.daemon.capabilities.credentials
             ? { helloCredentials: message.daemon.capabilities.credentials }

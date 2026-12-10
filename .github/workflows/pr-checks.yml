@@ -199,6 +199,62 @@ jobs:
       - name: Lazy xterm chunk check
         run: pnpm check:lazy-xterm
 
+  released-daemon:
+    name: Released daemon compatibility
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+
+      - name: Restore workspace
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            node_modules
+            apps/*/node_modules
+            packages/*/node_modules
+            packages/db/prisma/generated
+          key: workspace-${{ github.sha }}
+          fail-on-cache-miss: true
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      - name: Released daemon compiler version
+        id: released-rustc
+        run: echo "version=$(rustc -V)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache released daemon
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/released-daemon
+          key: released-daemon-${{ runner.os }}-${{ steps.released-rustc.outputs.version }}-${{ hashFiles('packages/config/src/released-daemon/released-daemon.json') }}
+
+      - run: cargo build -p xtask --locked
+
+      - name: Check process leak test wiring
+        run: cargo test -p xtask --test ci_leak_wiring --locked
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: "target/debug/xtask leak-check --"
+
+      - name: Released daemon compatibility
+        run: target/debug/xtask leak-check -- pnpm test:released-daemon
+
   test:
     name: Test
     needs: setup
@@ -268,12 +324,6 @@ jobs:
 
       - name: Relay chaos PR subset (loopback fault proxy)
         run: target/debug/xtask leak-check -- pnpm test:relay-chaos
-
-      # The previous release's own server code (built from its commit, its own
-      # lockfile) must accept this tree's daemon hello (docs/guide/hosts.md
-      # "Upgrade order"; apps/cli/docs/releasing.md).
-      - name: Released server accepts this daemon
-        run: pnpm test:released-server
 
   # ── Agent docs drift check ─────────────────────────────────────────
 
@@ -752,6 +802,7 @@ jobs:
       - typecheck
       - build
       - test
+      - released-daemon
       - agent-docs
       - policy-checks
       - prisma-validate
@@ -772,6 +823,7 @@ jobs:
           TYPECHECK_RESULT: ${{ needs['typecheck'].result }}
           BUILD_RESULT: ${{ needs['build'].result }}
           TEST_RESULT: ${{ needs['test'].result }}
+          RELEASED_DAEMON_RESULT: ${{ needs['released-daemon'].result }}
           AGENT_DOCS_RESULT: ${{ needs['agent-docs'].result }}
           POLICY_CHECKS_RESULT: ${{ needs['policy-checks'].result }}
           MIGRATIONS_RESULT: ${{ needs.migrations.result }}
@@ -795,6 +847,7 @@ jobs:
             "$TYPECHECK_RESULT" \
             "$BUILD_RESULT" \
             "$TEST_RESULT" \
+            "$RELEASED_DAEMON_RESULT" \
             "$AGENT_DOCS_RESULT" \
             "$POLICY_CHECKS_RESULT" \
             "$MIGRATIONS_RESULT" \

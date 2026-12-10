@@ -235,6 +235,35 @@ jobs:
       # The previous release's server must accept this release's daemon.
       - run: pnpm test:released-server
 
+  node-released-daemon:
+    name: Released daemon compatibility
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - name: Released daemon compiler version
+        id: released-rustc
+        run: echo "version=$(rustc -V)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/released-daemon
+          key: released-daemon-${{ runner.os }}-${{ steps.released-rustc.outputs.version }}-${{ hashFiles('packages/config/src/released-daemon/released-daemon.json') }}
+      - run: pnpm install --frozen-lockfile
+      - run: cargo build -p xtask --locked
+      - run: target/debug/xtask leak-check -- pnpm test:released-daemon
+
   node-relay-chaos:
     name: Relay chaos tests
     needs: validate
@@ -275,6 +304,7 @@ jobs:
       - node-static-and-unit
       - node-pg-checks
       - node-cancel-wire
+      - node-released-daemon
       - node-relay-chaos
       - release-preflight
     if: >-
@@ -284,6 +314,7 @@ jobs:
       && needs.node-static-and-unit.result == 'success'
       && needs.node-pg-checks.result == 'success'
       && needs.node-cancel-wire.result == 'success'
+      && needs.node-released-daemon.result == 'success'
       && needs.node-relay-chaos.result == 'success'
       && needs.release-preflight.result == 'success'
     # id-token and attestations sign each platform image's SBOM (keyless, like the CLI archives).
@@ -428,6 +459,7 @@ jobs:
       - node-static-and-unit
       - node-pg-checks
       - node-cancel-wire
+      - node-released-daemon
       - node-relay-chaos
       - release-preflight
     if: >-
@@ -437,6 +469,7 @@ jobs:
       && needs.node-static-and-unit.result == 'success'
       && needs.node-pg-checks.result == 'success'
       && needs.node-cancel-wire.result == 'success'
+      && needs.node-released-daemon.result == 'success'
       && needs.node-relay-chaos.result == 'success'
       && needs.release-preflight.result == 'success'
     permissions:
@@ -1048,6 +1081,7 @@ jobs:
       - node-static-and-unit
       - node-pg-checks
       - node-cancel-wire
+      - node-released-daemon
       - node-relay-chaos
       - plan-cli-release
       - build-cli-local-artifacts
@@ -1059,6 +1093,7 @@ jobs:
       && needs.node-static-and-unit.result == 'success'
       && needs.node-pg-checks.result == 'success'
       && needs.node-cancel-wire.result == 'success'
+      && needs.node-released-daemon.result == 'success'
       && needs.node-relay-chaos.result == 'success'
       && needs.plan-cli-release.result == 'success'
       && needs.build-cli-local-artifacts.result == 'success'
@@ -1288,6 +1323,7 @@ jobs:
       - node-static-and-unit
       - node-pg-checks
       - node-cancel-wire
+      - node-released-daemon
       - node-relay-chaos
       - build-containers-dry-run
       - plan-cli-release
@@ -1300,6 +1336,7 @@ jobs:
       && needs.node-static-and-unit.result == 'success'
       && needs.node-pg-checks.result == 'success'
       && needs.node-cancel-wire.result == 'success'
+      && needs.node-released-daemon.result == 'success'
       && needs.node-relay-chaos.result == 'success'
       && needs.build-containers-dry-run.result == 'success'
       && needs.plan-cli-release.result == 'success'

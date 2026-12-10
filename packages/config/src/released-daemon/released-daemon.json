@@ -1,0 +1,15 @@
+{
+  "$comment": "The newest released wssp daemon (and the one before it). Every server build on main must fully serve `current` (pnpm test:released-daemon, docs/testing.md#released-daemon-compatibility). Bump after each release, once its tag exists: `previous` = the old `current`, `current` = the new tag and its commit, then `pnpm test:released-daemon --record` to record the new hello. Preserve each release's explicit hostCapabilities verdict when rotating roles. Keep hello-1.4.1.json permanently as a negative regression vector.",
+  "current": {
+    "version": "1.5.0",
+    "tag": "v1.5.0",
+    "commit": "a781f1db757a24924632a196f06e819daa23b16d",
+    "hostCapabilities": ["image.bootIdentity"]
+  },
+  "previous": {
+    "version": "1.4.1",
+    "tag": "v1.4.1",
+    "commit": "56ea553b3a7d5d0f708e4a44d1b41e0acaecf96c",
+    "hostCapabilities": []
+  }
+}

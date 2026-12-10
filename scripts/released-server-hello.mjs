@@ -28,6 +28,10 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import process from "node:process";
+import releasedDaemon from "../packages/config/src/released-daemon/released-daemon.json" with {
+  type: "json",
+};
+import { ensureReleasedTagCommit } from "./lib/released-source.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const RECORD = "packages/config/src/released-server.json";
@@ -39,10 +43,16 @@ const fail = (message) => {
   process.exit(1);
 };
 
-const { source, releases } = JSON.parse(readFileSync(join(ROOT, RECORD), "utf8"));
-if (typeof source !== "string" || !source.startsWith("https://"))
-  fail(`${RECORD}: source must be the public https repository URL`);
+const { releases } = JSON.parse(readFileSync(join(ROOT, RECORD), "utf8"));
 if (!Array.isArray(releases) || releases.length === 0) fail(`${RECORD}: no releases`);
+const { version, tag, commit } = releasedDaemon.current;
+if (
+  !releases.some(
+    (release) => release.version === version && release.tag === tag && release.commit === commit,
+  )
+) {
+  fail(`${RECORD}: must include the current released server, ${tag} at ${commit}`);
+}
 const golden = JSON.parse(readFileSync(HELLOS, "utf8"));
 const offer = String(golden.offer ?? "")
   .split(",")
@@ -53,32 +63,7 @@ const [hello2Token, plainToken] = offer;
 for (const release of releases) check(release);
 
 function check(record) {
-  if (!/^\d+\.\d+\.\d+$/.test(record.version) || record.tag !== `v${record.version}`)
-    fail(`${RECORD}: version and tag must name one release (v<version>)`);
-  if (!/^[0-9a-f]{40}$/.test(record.commit)) fail(`${RECORD}: commit must be a full SHA`);
-
-  // The commit is an ancestor of every later main, but a shallow or synthetic
-  // checkout (CI, gate runners) may not have it: fetch just that commit, from
-  // origin, then from the public repository (git checks the object id, so the
-  // source cannot substitute other code). A local tag must agree too.
-  const hasCommit = () =>
-    spawnSync("git", ["cat-file", "-e", `${record.commit}^{commit}`], { cwd: ROOT }).status === 0;
-  for (const remote of ["origin", source]) {
-    if (hasCommit()) break;
-    console.log(`released-server: fetching ${record.commit} from ${remote}`);
-    spawnSync("git", ["fetch", "--quiet", "--no-tags", "--depth=1", remote, record.commit], {
-      cwd: ROOT,
-      stdio: "inherit",
-      timeout: 5 * 60_000,
-    });
-  }
-  if (!hasCommit()) fail(`commit ${record.commit} (${record.tag}) is not available`);
-  const tagged = spawnSync("git", ["rev-parse", "--verify", "--quiet", `${record.tag}^{commit}`], {
-    cwd: ROOT,
-    encoding: "utf8",
-  });
-  if (tagged.status === 0 && tagged.stdout.trim() !== record.commit)
-    fail(`${record.tag} is ${tagged.stdout.trim()}, but ${RECORD} records ${record.commit}`);
+  ensureReleasedTagCommit(ROOT, record, { allowUntaggedCommit: !process.env.GITHUB_ACTIONS });
 
   const dir = join(ROOT, "target/released-server", record.version);
   const marker = join(dir, ".released-server-commit");

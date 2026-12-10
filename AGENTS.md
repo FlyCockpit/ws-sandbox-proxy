@@ -200,6 +200,12 @@ Safe alternatives:
 ## Sandbox runtime
 
 - Relay protocol changes must keep [update channel v1](docs/design/host-update-channel.md) and its fixture; remote updates never run sudo.
+- Main's server must fully serve the newest released daemon (prod deploys main
+  first): `pnpm test:released-daemon`, record in
+  `packages/config/src/released-daemon/`, bumped after each release. A hello's
+  host capabilities come only from `helloHostCapabilities`; never require a
+  capability or hello field the released daemon does not send
+  ([released daemon compatibility](docs/testing.md#released-daemon-compatibility)).
 
 - Control plane never calls Incus. Node daemons drive Incus KVM VMs through
   `crates/sandbox-runtime`. Tests use `FakeRuntime`.

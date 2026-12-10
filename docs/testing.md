@@ -554,6 +554,103 @@ The dev web port proxies `/v1` for SDK requests and `/ws` (including
 `/llms.txt` also forward to the server. The SDK and node daemon can use the dev
 profile's published web port.
 
+## Released daemon compatibility
+
+Main's server must keep serving the newest released daemon. The full product
+contract includes image fetch and native file transfer; this compatibility lane
+currently proves the bounded surfaces below, with the remaining wire gaps explicit.
+
+- **One record:** `packages/config/src/released-daemon/released-daemon.json`
+  pins current/previous versions, tags, commits and expected `hostCapabilities`.
+  Expectations belong to the release, never its role. Main expects
+  `HOST_CAPABILITIES` minus `UNRELEASED_HOST_CAPABILITIES`, independently of the
+  derivation under test. The rollover test promotes current to previous and
+  uses a synthetic final release of main. Keep `hello-1.4.1.json` permanently:
+  the filename-bound negative test must still prove nothing after future bumps.
+- **One rule:** hello capability evidence comes from `helloHostCapabilities`
+  (`packages/api/src/sandbox/host-capabilities.ts`). A released implementation
+  that predates advertising a capability gets its `firstRelease` there.
+  Current's recorded verdict must include every published image requirement.
+- **Closed hello keys:** the unit matrix compares main/current hello keys with
+  `MAIN_ONLY_HELLO_CAPABILITIES` and `MAIN_ONLY_HELLO_FIELDS`. Each entry names
+  the rule handling absence. `OPTIONAL_HELLO_CAPABILITIES` records optional keys
+  absent from both fixtures (nested virtualization and tunnel advertisement).
+  A new hello key read by the server needs a table entry and an explicit
+  compatibility decision. A source scan covers direct dot/optional-dot reads
+  in non-test TypeScript under `sandbox-relay/` and `api/src/sandbox/`, plus
+  `hello<Name>` stash writers in `host-hello.ts`. It is a lexical guard:
+  destructuring, computed keys and aliases require review; method calls on
+  non-hello capability maps are excluded.
+- **Unit matrix** (`pnpm test`, `released-daemon-compat.test.ts`): previous,
+  current and main through hello parse/classification, capability derivation,
+  admission evidence, published requirements, runtime/egress, image feature
+  evidence and optional-policy degradation.
+- **PostgreSQL leg** (`pnpm test:pg`, `released-daemon-compat.pg.test.ts`):
+  recorded hellos through production hello commit, pending/admitted SQL,
+  admission, launch dispatch verdict and real direct/pool placement.
+- **Wire leg** (`pnpm test:released-daemon`): extracts the pinned tag with
+  `git archive`, builds its daemon in debug, then uses this tree's server with
+  Incus/guard doubles. It checks hello equality, admission and session
+  capability evidence; creates from a revision requiring published capabilities;
+  waits for readiness; runs a command; round-trips a file using guest exec;
+  performs native `file.stat`; and destroys through `killSandbox` acceptance,
+  asserting DELETED and released live capacity. Five sampled cases also cover
+  missing-path stat, disk offload/restore/cold reconnect, keyed command env,
+  natural command exit and readiness-failure cleanup/restart. The JSON reporter
+  must contain exactly the passed names in `wire-cases.json`, with zero selected
+  skips (currently seven). Previous is a hello-only probe, not a serving verdict.
+  `--role main` builds `target/debug/wssp` from the tree and selects the single
+  hello case; `--role previous` also selects that one case via `helloPattern`.
+  Harness knobs and every shared stderr rejection literal must exist in the
+  daemon's Rust source before building; observed parse/validation rejection fails.
+
+The wire leg does **not** exercise native `file.put`/`file.get` transfer, a
+create-time image fetch, the released CLI's `/v1` client, or the complete frame
+surface. Image fetch is **covered by: unit F9 capability + pg placement only**.
+Native file transfer has no released-daemon wire proof in this lane. Conditional
+or unsolicited frames such as `host.policy.lower`, and nested-virt, tunnel and
+credential dispatch fields, are not enumerated or driven by this lane. Incus and
+guard doubles prove server decisions and sampled protocol exchanges, not real VM
+behaviour; release binaries compile the debug harness knobs out.
+
+Hello normalization keeps keys, update presence and every capability value.
+Only identity/display, temporary paths, machine-derived `update.method`,
+`update.target`, `update.underService`, `update.guardVersion`, and main's
+`daemon.version` change. Main uses `0.0.0-main` and must prove capabilities by
+advertisement. The wire harness pins the daemon's guest memory budget because the
+daemon also reads kernel-reported memory. The Incus double supplies CPU and
+storage totals and the Incus version. Re-record main with
+`pnpm test:released-daemon --role main --record`. Recording is refused under `CI`.
+
+Freshness is deterministic for each commit: `record.current.tag` must be the
+newest final `v*` tag reachable from HEAD (`git tag --merged HEAD --list 'v*'`),
+counting a release tagged at HEAD itself or not. Prereleases are ignored. A
+release rerun and an older release retried on its original branch therefore keep
+their original baseline, the bump can be prepared on the tagged release commit,
+and every commit after a release requires the bump. There is
+no `ls-remote` check. With no visible `v*` tags, GitHub Actions fails with a
+checkout instruction (`fetch-depth: 0` and tags); other environments warn and
+continue using the pinned commit. Both relay compatibility scripts fetch the
+named tag from the canonical GitHub repository if the pinned object is
+missing, and verify that the fetched tag resolves to the recorded commit.
+The two CI jobs cache `target/released-daemon` by record hash and `rustc -V`.
+They use stable Rust; if a future stable cannot compile the old tag, pin the
+toolchain for this job, never skip compatibility coverage.
+
+When it fails, fix the server (or a drifted harness double); never skip a case
+or loosen the record. Capabilities the released daemon cannot prove belong in
+`UNRELEASED_HOST_CAPABILITIES`, which published revisions cannot require.
+Dropping support requires an owner decision and changelog entry.
+
+**After every release**, once its tag exists: move the entire old `current`
+record (including `hostCapabilities`) to `previous`; set the new current version,
+tag, commit and independently reviewed expected capabilities; record with
+`pnpm test:released-daemon --record`; commit the record and hello together.
+Reconcile the main-only key tables when a newly released hello advertises those
+keys, retaining any still-needed absence rules. The immutable 1.4.1 negative
+fixture stays. Freshness fails only on commits whose reachable release history
+has advanced beyond their recorded baseline (a release at HEAD may count or not).
+
 ## Relay chaos
 
 Three layers, from cheapest to real VMs:

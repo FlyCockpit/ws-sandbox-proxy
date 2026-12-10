@@ -12,7 +12,7 @@ import {
   buildCommandRunOperationDispatchMessage,
   commandRunDispatchBuildInputFromOutboxPayload,
 } from "@wssp/api/sandbox/dispatch-control-envelope";
-import { helloHasBootIdentity } from "@wssp/api/sandbox/host-capabilities";
+import { helloHostCapabilities, runtimeBootsGuests } from "@wssp/api/sandbox/host-capabilities";
 import type { LiveHostExpiryObservation } from "@wssp/api/sandbox/host-expiry-observation";
 import {
   HostImageMissing,
@@ -3026,10 +3026,9 @@ export class SandboxRelaySessionManager {
           if (await recordHostAdmission(sender, message, now, session.admissionState))
             // Admission decides the runtime the capability is admitted for
             // (inventory-reconcile.ts): keep this session's view the same.
-            session.hostCapabilities =
-              message.runtimeKind === "incus_kvm" || message.runtimeKind === "fake"
-                ? (session.hostCapabilities ?? [])
-                : [];
+            session.hostCapabilities = runtimeBootsGuests(message.runtimeKind)
+              ? (session.hostCapabilities ?? [])
+              : [];
           return;
         case "availability.result":
           await session.availabilityCensus?.accept(message);
@@ -4322,10 +4321,7 @@ export class SandboxRelaySessionManager {
       full.daemon.capabilities.nestedVirt === true;
     session.nestedVirtForOthers =
       session.nestedVirt && full.daemon.capabilities.nestedVirtForOthers === true;
-    session.hostCapabilities =
-      full.daemon.capabilities.runtimeKind !== "unsupported" && helloHasBootIdentity(full.daemon)
-        ? ["image.bootIdentity"]
-        : [];
+    session.hostCapabilities = helloHostCapabilities(full.daemon);
     session.diskOffload = full.daemon.capabilities.diskOffload === true;
     session.tunnelCapable = full.daemon.capabilities.tunnel !== undefined;
     session.tunnelPorts = full.daemon.capabilities.tunnelPorts === true;

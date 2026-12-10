@@ -96,7 +96,7 @@ import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import prisma from "@wssp/db";
 import { afterEach, expect, it, vi } from "vitest";
@@ -115,6 +115,7 @@ import {
   stopEveryWireHost,
   stopWireHost,
   WIRE_FINGERPRINT,
+  wireDaemonBinary,
   wireStore,
   writeBootstrapVm,
   writeWireShim,
@@ -1100,7 +1101,7 @@ cell("C15", async (c) => {
   };
   delete env.MAINPID;
   const quiesce = spawn(
-    resolve("target/debug/wssp"),
+    wireDaemonBinary(),
     ["host", "daemon", "quiesce", "--pid", String(daemon.pid)],
     { env, stdio: ["ignore", "pipe", "pipe"] },
   );

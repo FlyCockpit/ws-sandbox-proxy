@@ -32,6 +32,7 @@ import {
   requireStaticCapacityMatch,
   STORAGE_HEALTH_STALE_MS,
 } from "@wssp/api/sandbox/host-admission";
+import { admittedHostCapabilityEvidence } from "@wssp/api/sandbox/host-capabilities";
 import { hashOperationRequestBody, requestDigestMetadata } from "@wssp/api/sandbox/idempotency";
 import { defaultIncusInstanceName } from "@wssp/api/sandbox/incus-name";
 import { restoreOffloadOf } from "@wssp/api/sandbox/launch-mode";
@@ -2283,11 +2284,9 @@ export async function recordHostAdmission(
         : {};
     const guestSudo = hello.helloGuestSudo === true;
     const nestedVirt = message.runtimeKind === "incus_kvm" && hello.helloNestedVirt === true;
-    // `image.bootIdentity` (host-capabilities.ts): only this epoch's hello says
+    // Host capabilities (host-capabilities.ts): only this epoch's hello says
     // so, and only a runtime that boots guests.
-    const bootIdentity =
-      (message.runtimeKind === "incus_kvm" || message.runtimeKind === "fake") &&
-      hello.helloBootIdentity === 1;
+    const hostCapabilities = admittedHostCapabilityEvidence(helloFeatures, message.runtimeKind);
     const written = await tx.sandboxHost.updateMany({
       where: {
         id: sender.hostId,
@@ -2322,7 +2321,7 @@ export async function recordHostAdmission(
             ? { nestedVirtReason: hello.helloNestedVirtReason }
             : {}),
           ...(helloCredentials ? { credentials: helloCredentials } : {}),
-          ...(bootIdentity ? { bootIdentity: 1 } : {}),
+          ...hostCapabilities,
         },
         ...(helloImage && message.image
           ? {
@@ -2351,7 +2350,7 @@ export async function recordHostAdmission(
  * capability at hello reports its cache at admission); otherwise the host
  * never takes part in image distribution on this connection.
  */
-function admittedImageFeatures(
+export function admittedImageFeatures(
   stored: Prisma.JsonValue | null,
   admission: ImageAdmissionV11 | undefined,
 ): (ImageCapabilitiesV11 & { captureStorageMarkers: string[] }) | null {

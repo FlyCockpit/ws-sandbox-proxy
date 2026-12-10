@@ -39,6 +39,9 @@ import {
   relayStore,
 } from "./fenced-prisma-harness.js";
 
+// Shared with the source runner's positive wording check against the extracted tag.
+export { SERVER_CONTROL_REJECTION_LITERALS } from "@wssp/config/released-daemon";
+
 /** The fixture VM's image: its template, placement and dispatches agree. */
 /**
  * Read a file a directory listing just returned. The daemon retires receipts
@@ -110,7 +113,7 @@ export function wireStore(kind: string): FenceStore {
     dispatchedHostId: null,
     dispatchedConnectionEpoch: null,
     idempotencyKey: "key-1",
-    ...requestDigestMetadata(),
+    ...requestDigestMetadata(kind),
     // The created row (nullable columns read NULL), then the acceptance
     // writers (sandboxes.ts): a scalar result kind is versioned at creation
     // and a command is born with its process identity.
@@ -248,6 +251,11 @@ export type WireHostOptions = {
   env?: Readonly<Record<string, string>>;
 };
 
+/** All wire subprocesses use this binary, including enrollment and restart siblings. */
+export function wireDaemonBinary(): string {
+  return resolve(process.env.WSSP_WIRE_DAEMON_BIN ?? "target/debug/wssp");
+}
+
 /**
  * Spawn the real debug `target/debug/wssp host run` against the case's incus
  * shim, guard double and data dir. Build it first with
@@ -271,7 +279,9 @@ export async function spawnWireHost({
     `host_token_env = "WSSP_CANCEL_WIRE_HOST_TOKEN"\nserver_url = "${serverUrl}"\n`,
   );
   const child = spawn(
-    resolve("target/debug/wssp"),
+    // The released-daemon leg (`pnpm test:released-daemon`) points this at the
+    // newest release's own daemon source, built in debug mode.
+    wireDaemonBinary(),
     [
       "host",
       "run",
@@ -283,6 +293,10 @@ export async function spawnWireHost({
       "incus",
       "--incus-project",
       "default",
+      // The daemon caps detected Incus RAM at the runner's /proc/meminfo total.
+      // Use a fixed guest budget so the hello fixture is portable across CI hosts.
+      "--sandbox-memory-mib",
+      "12288",
       ...args,
     ],
     {
@@ -1144,7 +1158,7 @@ if cmd == "list":
     # it is managed, i.e. carries the durable lease a real launch writes.
     rows = []
     mode_now = (root / "mode").read_text()
-    if mode_now.startswith("readiness-"):
+    if mode_now.startswith("readiness-") or mode_now == "released-create":
         cp = root / "config.json"
         if cp.exists() and not (root / "deleted").exists():
             cfg = json.loads(cp.read_text())
@@ -1337,7 +1351,7 @@ if cmd == "query" and (args[-1].startswith("/1.0?") or "/1.0/networks/" in args[
     sys.exit(0)
 # C14 lifecycle scenarios use the same production CLI/relay/journal transport.
 mode = (root / "mode").read_text()
-if mode.startswith("readiness-"):
+if mode.startswith("readiness-") or (mode == "released-create" and cmd != "exec"):
     fp = "abcdef0123456789" * 4
     config_path = root / "config.json"
     if cmd == "query":

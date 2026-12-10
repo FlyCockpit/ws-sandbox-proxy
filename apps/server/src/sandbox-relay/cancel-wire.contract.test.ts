@@ -1,4 +1,14 @@
+import {
+  missingHostCapability,
+  publishedImageCapabilities,
+} from "@wssp/api/sandbox/host-capabilities";
 import { bindHostTerminalPolicy } from "@wssp/api/sandbox/host-terminal-policy";
+import {
+  type DaemonRole,
+  helloFixture,
+  normalizeRecordedHello,
+  recordHelloFixture,
+} from "@wssp/config/released-daemon";
 import { vmLiveMemoryChargeMiB } from "@wssp/sandbox-contracts";
 
 vi.mock("@wssp/api/sandbox/budgets", () => ({
@@ -32,7 +42,7 @@ import {
 } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { serve } from "@hono/node-server";
@@ -46,7 +56,10 @@ import { Hono } from "hono";
 import { afterEach, expect, it, vi } from "vitest";
 import { type WebSocket, WebSocketServer } from "ws";
 import { reserveOperationResult } from "../../../../packages/api/src/sandbox/operation-results";
-import { cancelOperation } from "../../../../packages/api/src/sandbox/services/sandboxes";
+import {
+  cancelOperation,
+  killSandbox,
+} from "../../../../packages/api/src/sandbox/services/sandboxes";
 import { mintTerminalTicket } from "../../../../packages/api/src/sandbox/terminal-tickets";
 import type { SandboxHostWebsocketIdentity } from "./auth.js";
 import { killBrowserClients, upgradeBrowserTerminal } from "./browser-terminal-client-harness.js";
@@ -66,6 +79,7 @@ import {
   readListedFile,
   releaseWireFixture,
   removeWireDir,
+  SERVER_CONTROL_REJECTION_LITERALS,
   spawnWireHost,
   startFakeGuard,
   stopEveryWireHost,
@@ -74,6 +88,7 @@ import {
   WIRE_GUEST_TERMINATE_MS,
   WIRE_STORAGE_POLL_MS,
   watchWireHost,
+  wireDaemonBinary,
   wireJournalLock,
   pinnedSize as wirePinnedSize,
   wireStore,
@@ -82,6 +97,7 @@ import {
 } from "./cancel-wire-fixtures.js";
 import {
   installFenceTransaction,
+  matches,
   prismaPromise,
   relayStore,
   storedCommandOutput,
@@ -344,7 +360,9 @@ async function setup(
   dropConfirmation = true;
   // Each case's operation is seeded as acceptance writes it for its kind
   // (result version and process identity included), never as a legacy row.
+  const lifecycle = mode.startsWith("readiness-") || mode === "released-create";
   const create =
+    mode === "released-create" ||
     mode === "readiness-create" ||
     mode === "readiness-adopt-create" ||
     mode === "readiness-create-root" ||
@@ -353,12 +371,19 @@ async function setup(
   store = wireStore(
     mode === "stat-missing"
       ? "STAT_PATH"
-      : mode.startsWith("readiness-")
+      : lifecycle
         ? create
           ? "CREATE_SANDBOX"
           : "RECONNECT_SANDBOX"
         : "RUN_COMMAND",
   );
+  if (mode === "released-create") {
+    store.templates.get("tpl-1")!.requiredCapabilities = publishedImageCapabilities();
+    expect(store.templates.get("tpl-1")!.requiredCapabilities).toEqual(
+      publishedImageCapabilities(),
+    );
+    expect(publishedImageCapabilities().length).toBeGreaterThan(0);
+  }
   dir = await mkdtemp(join(tmpdir(), "wssp-c10-wire-"));
   if (mode === "enforcement-loss") await writeFile(join(dir, "one-slot"), "");
   if (mode === "readiness-adopt-create") await writeFile(join(dir, "hold-create-effect"), "");
@@ -369,7 +394,7 @@ async function setup(
       cancelWriterFixture,
   );
   if (holdWrapper) await writeFile(join(dir, "hold-wrapper"), "");
-  if (!mode.startsWith("readiness-")) await writeBootstrapVm(dir);
+  if (!lifecycle) await writeBootstrapVm(dir);
   Object.assign(store.outbox.get("evt-1")!.payload, {
     dispatchAttempt: 0,
     idempotencyKey: "key-1",
@@ -384,7 +409,7 @@ async function setup(
       path: join(dir, "missing"),
     });
   }
-  if (mode.startsWith("readiness-")) {
+  if (lifecycle) {
     const kind = create ? "sandbox.create" : "sandbox.reconnect";
     store.outbox.get("evt-1")!.eventType = create
       ? "sandbox.create_requested"
@@ -415,7 +440,13 @@ async function setup(
         .digest("hex"),
     });
   }
-  installWireDelegates(prisma, store);
+  installWireDelegates(
+    prisma,
+    store,
+    mode === "released-create"
+      ? (where) => [...store.operations.values()].find((row) => matches(row, where)) ?? null
+      : undefined,
+  );
   let imageCensusAcknowledged = false;
   // A content kind is versioned by its result hold, reserved at acceptance.
   if (mode === "stat-missing")
@@ -542,6 +573,14 @@ async function setup(
   seeded.state = "PROVISIONING";
   await beforeStart?.();
   await startHost();
+  if (mode === "released-hello" && releasedDaemonRole() === "previous") {
+    await until(
+      () => frames.some((frame) => frame.type === "hello"),
+      "previous hello captured",
+      SESSION_TIMEOUT_MS,
+    );
+    return;
+  }
   await until(
     () => frames.some((f) => f.type === "reconcile.complete"),
     "initial reconciliation",
@@ -569,13 +608,15 @@ async function setup(
     daemonMaxCpuCount: expect.any(Number),
   });
   store.sandboxes.get("sbx-1")!.state = seededState;
-  if (mode.startsWith("readiness-")) {
+  if (mode === "released-hello") return;
+  if (lifecycle) {
     // These tests exercise runtime readiness, not egress. The current CLI
     // advertises egressPolicy:false (C34), and the launch dispatch gate
     // refuses a downgraded capability, so the harness simulates a capable
     // (C35+) daemon after its hello committed.
-    store.hosts.get("host-1")!.egressEnforcement = true;
-    if (mode === "readiness-adopt-create") {
+    if (mode === "released-create") expect(store.hosts.get("host-1")!.egressEnforcement).toBe(true);
+    else store.hosts.get("host-1")!.egressEnforcement = true;
+    if (mode === "released-create" || mode === "readiness-adopt-create") {
       // The create readies normally; the relay drop is the scenario.
     } else if (mode === "readiness-create") {
       // The very first start's identity readiness fails.
@@ -608,6 +649,12 @@ async function setup(
     }
   } else await armHostLease(undefined, mode === "guest-root");
   if (mode === "enforcement-loss" || mode.startsWith("terminal-")) return;
+  if (mode === "released-create") {
+    expect(store.templates.get("tpl-1")!.requiredCapabilities).toEqual(
+      publishedImageCapabilities(),
+    );
+    expect(store.templates.get("tpl-1")!.requiredCapabilities).not.toEqual([]);
+  }
   await processSandboxOutboxBatch();
   await until(() => store.operations.get("op-1")!.acceptedAttempt === 1, "host accepted");
 }
@@ -686,8 +733,220 @@ afterEach(async () => {
       guard = undefined;
       if (dir) await removeWireDir(dir);
       dir = "";
+      const stderr = failures.join("");
+      failures.length = 0;
+      if (process.env.WSSP_WIRE_DAEMON_BIN) {
+        for (const literal of SERVER_CONTROL_REJECTION_LITERALS) {
+          expect(stderr, "released daemon rejected a server control frame").not.toContain(literal);
+        }
+      }
     }
   }
+});
+
+function releasedDaemonRole(): DaemonRole {
+  const role = process.env.WSSP_RELEASED_DAEMON_ROLE ?? "main";
+  if (role !== "current" && role !== "previous" && role !== "main")
+    throw new Error(`Invalid released daemon role: ${role}`);
+  return role;
+}
+
+it("released daemon: the hello matches the recorded hello and is admitted with every published capability", {
+  timeout: CASE_BUDGET.oneSession,
+}, async () => {
+  await setup("released-hello");
+  const role = releasedDaemonRole();
+  const actual = normalizeRecordedHello(
+    frames.find((frame) => frame.type === "hello"),
+    role,
+  );
+  expect(actual).toBeDefined();
+  const json = `${JSON.stringify(actual, null, 2)}\n`;
+  if (process.env.WSSP_RECORD_HELLO === "1") {
+    recordHelloFixture(role, json);
+  } else {
+    expect(actual, `Recorded hello drift (${role}). Normalized actual JSON:\n${json}`).toEqual(
+      helloFixture(role),
+    );
+  }
+  // Previous release is a hello-only probe: never wait for unsupported startup steps.
+  if (role === "previous") return;
+  const required = publishedImageCapabilities();
+  expect(
+    missingHostCapability(
+      store.hosts.get("host-1")!.daemonFeatures as Parameters<typeof missingHostCapability>[0],
+      required,
+    ),
+  ).toBeNull();
+  // Inspect the live backstop, independently of the persisted admission features.
+  const sessions = (
+    manager as unknown as {
+      sessionsBySocket: Map<unknown, { identity: { hostId: string }; hostCapabilities?: string[] }>;
+    }
+  ).sessionsBySocket;
+  const session = [...sessions.values()].find((entry) => entry.identity.hostId === "host-1");
+  expect(session).toBeDefined();
+  for (const capability of required) expect(session?.hostCapabilities).toContain(capability);
+});
+
+/** Acceptance-shaped rows for follow-up commands and file stats. Destroy uses the service. */
+async function releasedOperation(
+  id: string,
+  kind: "RUN_COMMAND" | "STAT_PATH",
+  wireKind: "command.run" | "file.stat",
+  payload: Record<string, unknown> = {},
+) {
+  const seed = wireStore(kind);
+  const generation = store.sandboxes.get("sbx-1")!.generation;
+  store.operations.set(id, {
+    ...seed.operations.get("op-1")!,
+    id,
+    idempotencyKey: id,
+    generation,
+  });
+  const event = seed.outbox.get("evt-1")!;
+  store.outbox.set(`evt-${id}`, {
+    ...event,
+    id: `evt-${id}`,
+    operationId: id,
+    eventType: kind === "STAT_PATH" ? "sandbox.file_stat_requested" : "sandbox.command_requested",
+    payload: {
+      ...event.payload,
+      operationId: id,
+      idempotencyKey: id,
+      dispatchAttempt: 0,
+      kind: wireKind,
+      generation,
+      timeoutMs: COMMAND_TIMEOUT_MS,
+      // The running sandbox's template fingerprint, as acceptance records it.
+      incusFingerprint: store.outbox.get("evt-1")!.payload.incusFingerprint,
+      ...payload,
+    },
+  });
+  if (kind === "STAT_PATH") {
+    await prisma.$transaction((tx) =>
+      reserveOperationResult(tx, { ownerId: "user-1", operationId: id }),
+    );
+  }
+  await processSandboxOutboxBatch();
+  await until(() => store.operations.get(id)?.state === "SUCCEEDED", `${wireKind} settled`, 12_000);
+  return store.operations.get(id)!;
+}
+
+it("released daemon: a create of a revision that requires every published capability readies, runs a command, round-trips a file through the guest, stats it natively, and is destroyed", {
+  timeout: CASE_BUDGET.sessionAndTwoLifecycles,
+}, async () => {
+  // Every seeded sibling must retain the digest scheme selected for its kind.
+  for (const kind of ["RUN_COMMAND", "STOP_SANDBOX", "KILL_SANDBOX"]) {
+    expect(wireStore(kind).operations.get("op-1")).toMatchObject(requestDigestMetadata(kind));
+  }
+  await setup("released-create");
+  await until(
+    () => store.operations.get("op-1")!.state === "SUCCEEDED",
+    "create readied",
+    BOOTSTRAP_TIMEOUT_MS,
+  );
+  expect(store.sandboxes.get("sbx-1")!.state).toBe("READY");
+  expect(store.templates.get("tpl-1")!.requiredCapabilities).toEqual(publishedImageCapabilities());
+  expect(store.templates.get("tpl-1")!.requiredCapabilities).not.toEqual([]);
+  const path = join(dir, "released-roundtrip");
+  const content = "released daemon round-trip\n";
+  // The Incus double runs guest-user exec locally; paths stay inside this case directory.
+  const command = await releasedOperation("released-command", "RUN_COMMAND", "command.run", {
+    argv: ["python3", "-c", "import sys; print('released command OK')"],
+  });
+  expect(command.result).toMatchObject({ exitCode: 0 });
+  expect(storedCommandOutput(store, "released-command")?.stdout.toString("utf8")).toContain(
+    "released command OK",
+  );
+  await releasedOperation("released-write", "RUN_COMMAND", "command.run", {
+    argv: [
+      "python3",
+      "-c",
+      "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])",
+      path,
+      content,
+    ],
+  });
+  await releasedOperation("released-read", "RUN_COMMAND", "command.run", {
+    argv: [
+      "python3",
+      "-c",
+      "import pathlib,sys; print(pathlib.Path(sys.argv[1]).read_text(),end='')",
+      path,
+    ],
+  });
+  expect(storedCommandOutput(store, "released-read")?.stdout.toString("utf8")).toBe(content);
+  await releasedOperation("released-stat", "STAT_PATH", "file.stat", { path });
+  expect(
+    frames.find(
+      (frame) => frame.type === "operation.result" && frame.operationId === "released-stat",
+    ),
+  ).toMatchObject({ state: "succeeded" });
+  // The production acceptance writer owns generation, principal, env-free digest and
+  // teardown intent. The old wireStore override used a keyed command digest:
+  // encodeServerControlMessage rejects that for key-free KILL before sending a frame.
+  const generation = store.sandboxes.get("sbx-1")!.generation;
+  const owner = { kind: "session" as const, ownerId: "user-1" };
+  const destroy = { id: "sbx-1", idempotencyKey: "released-destroy" };
+  await killSandbox(owner, destroy);
+  const kills = [...store.operations.values()].filter(
+    (op) => op.idempotencyKey === destroy.idempotencyKey,
+  );
+  expect(kills).toHaveLength(1);
+  const kill = kills[0]!;
+  expect(kill).toMatchObject({
+    kind: "KILL_SANDBOX",
+    state: "QUEUED",
+    generation: generation + 1,
+    teardownPriorState: "READY",
+    authorizingKeyId: null,
+    ...requestDigestMetadata("KILL_SANDBOX"),
+  });
+  const event = [...store.outbox.values()].find((row) => row.operationId === kill.id);
+  expect(event).toMatchObject({
+    userId: "user-1",
+    eventType: "sandbox.kill_requested",
+    payload: {
+      operationId: kill.id,
+      sandboxId: "sbx-1",
+      sandboxHostId: "host-1",
+      generation: generation + 1,
+      dispatchAttempt: 0,
+      kind: "sandbox.kill",
+      incusName: "wssp-sbx-sbx-1",
+      templateDigest: store.outbox.get("evt-1")!.payload.templateDigest,
+      incusFingerprint: store.outbox.get("evt-1")!.payload.incusFingerprint,
+      authorizingPrincipal: { kind: "session" },
+    },
+  });
+  expect(store.sandboxes.get("sbx-1")).toMatchObject({
+    state: "STOPPING",
+    generation: generation + 1,
+    liveResourcesHeld: true,
+  });
+  expect(store.hosts.get("host-1")!.liveCount).toBe(1);
+  // Re-entry reuses durable intent, rather than advancing the generation twice.
+  await killSandbox(owner, destroy);
+  expect([...store.operations.values()].filter((op) => op.kind === "KILL_SANDBOX")).toHaveLength(1);
+  expect(store.sandboxes.get("sbx-1")!.generation).toBe(generation + 1);
+  await processSandboxOutboxBatch();
+  await until(
+    () => store.operations.get(kill.id)?.state === "SUCCEEDED",
+    "sandbox.kill settled",
+    BOOTSTRAP_TIMEOUT_MS,
+  );
+  expect(
+    frames.find((frame) => frame.type === "operation.result" && frame.operationId === kill.id),
+  ).toMatchObject({ state: "succeeded" });
+  await until(
+    () => store.sandboxes.get("sbx-1")!.state === "DELETED",
+    "destroyed sandbox deleted",
+    BOOTSTRAP_TIMEOUT_MS,
+  );
+  expect(store.sandboxes.get("sbx-1")!.liveResourcesHeld).toBe(false);
+  expect(store.hosts.get("host-1")!.liveCount).toBe(0);
+  expect(await exists("deleted")).toBe(true);
 });
 
 /** Abruptly drop the daemon's relay socket (no close handshake) and wait for
@@ -2790,7 +3049,7 @@ it.each([false, true])(
     let login: ChildProcess | undefined;
     try {
       login = spawn(
-        resolve("target/debug/wssp"),
+        wireDaemonBinary(),
         [
           "-vv",
           "host",
@@ -2808,16 +3067,15 @@ it.each([false, true])(
       const loginDeadline = setTimeout(() => login?.kill("SIGKILL"), 15_000);
       expect((await loginExit)[0]).toBe(0);
       clearTimeout(loginDeadline);
-      deviceHost = spawn(
-        resolve("target/debug/wssp"),
-        ["-vv", "host", "run", "--runtime", "fake"],
-        {
-          env,
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      );
+      deviceHost = spawn(wireDaemonBinary(), ["-vv", "host", "run", "--runtime", "fake"], {
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
       deviceHost.stdout!.on("data", (chunk) => output.push(String(chunk)));
-      deviceHost.stderr!.on("data", (chunk) => output.push(String(chunk)));
+      deviceHost.stderr!.on("data", (chunk) => {
+        output.push(String(chunk));
+        failures.push(String(chunk));
+      });
       if (mismatch) {
         await until(
           () => seen.some((frame) => frame.type === "protocol.error"),

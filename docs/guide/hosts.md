@@ -1571,11 +1571,12 @@ vCPU or the chosen storage pool's committed GiB, whichever is fullest); see
 
 ### Upgrade order
 
-Upgrade the server first, then the hosts. Both orders work for one release
-apart, so a host and a server never have to be upgraded at the same moment:
+Upgrade the server first, then the hosts. Each server landing checks
+compatibility with the newest released daemon. Release preflight checks that a
+daemon one release ahead of its server can connect.
 
 - **Newer server, older host** (server 1.6, daemon 1.5): served as before.
-- **Newer host, older server** (daemon 1.6 or later, server 1.5.x): the daemon
+- **Newer host, older server** (daemon 1.6, server 1.5.x): the daemon
   connects and works. A daemon offers the relay subprotocol
   `ws-sandbox-proxy.relay.v1.hello2` next to `ws-sandbox-proxy.relay.v1`.
   Servers from 1.6 on select `hello2` and ignore hello capabilities they do
@@ -1585,11 +1586,9 @@ apart, so a host and a server never have to be upgraded at the same moment:
   against a 1.5.x server leaves out `image.bootIdentity`; 1.5.x servers never
   ask for it.
 
-Only one release apart is supported and tested (each release checks its
-daemon against the previous released server, `pnpm test:released-server`):
-upgrade the server before the next host upgrade. A reverse proxy in front of
-the server must pass the `Sec-WebSocket-Protocol` header through unchanged
-(common proxies do); without it the WebSocket upgrade fails.
+For wider version gaps, check the release notes and follow the server-first
+upgrade order. A reverse proxy in front of the server must pass the
+`Sec-WebSocket-Protocol` header through unchanged for the WebSocket upgrade.
 
 ### Host updates and template images
 
