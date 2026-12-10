@@ -94,6 +94,10 @@ pub enum ImageCli<'a> {
         root: bool,
         command: &'a [&'a str],
     },
+    /// `monitor --type=lifecycle --format=json`: the agent wait's wake-up
+    /// hint (one JSON event per line, never authority; see
+    /// `incus/client/lifecycle_monitor.rs`).
+    LifecycleMonitor,
 }
 
 /// Declares [`ImageCliForm`], its `ALL` list and names from one list, so a
@@ -141,6 +145,7 @@ image_cli_forms! {
     DeleteForce => "delete --force",
     ExportInstance => "export --instance-only",
     GuestExec => "exec",
+    LifecycleMonitor => "monitor --type=lifecycle",
 }
 
 impl ImageCli<'_> {
@@ -171,6 +176,7 @@ impl ImageCli<'_> {
             Self::DeleteForce { .. } => ImageCliForm::DeleteForce,
             Self::ExportInstance { .. } => ImageCliForm::ExportInstance,
             Self::GuestExec { .. } => ImageCliForm::GuestExec,
+            Self::LifecycleMonitor => ImageCliForm::LifecycleMonitor,
         }
     }
 }
@@ -255,8 +261,68 @@ impl ImageCli<'_> {
                 argv.extend(owned(command));
                 argv
             }
+            Self::LifecycleMonitor => owned(&["monitor", "--type=lifecycle", "--format=json"]),
         }
     }
+}
+
+/// One `incus monitor --type=lifecycle --format=json` line, as far as the
+/// agent wait reads it. Parsed from untrusted text: it only ever selects
+/// whether a sleep may end early.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleEvent {
+    /// `metadata.action`, e.g. `instance-agent-started`.
+    pub action: String,
+    /// The instance name of `metadata.source` (`/1.0/instances/<name>`).
+    pub instance: String,
+    /// The `project=` query of `metadata.source`, else the top-level
+    /// `project`; `None` when both are absent (the default project).
+    pub project: Option<String>,
+}
+
+/// Parse one monitor line; `None` for anything that is not a lifecycle event
+/// on exactly one instance (`/1.0/instances/<name>[?query]`).
+pub fn parse_lifecycle_event(line: &str) -> Option<LifecycleEvent> {
+    let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if value.get("type")?.as_str()? != "lifecycle" {
+        return None;
+    }
+    let metadata = value.get("metadata")?;
+    let action = metadata.get("action")?.as_str()?;
+    let source = metadata.get("source")?.as_str()?;
+    let rest = source.strip_prefix("/1.0/instances/")?;
+    let (instance, query) = match rest.split_once('?') {
+        Some((instance, query)) => (instance, Some(query)),
+        None => (rest, None),
+    };
+    if instance.is_empty() || instance.contains('/') {
+        return None;
+    }
+    let mut project = None;
+    for pair in query.into_iter().flat_map(|query| query.split('&')) {
+        if let Some(value) = pair.strip_prefix("project=") {
+            // Two `project=` values are ambiguous: not an event we read.
+            if project.replace(value.to_owned()).is_some() {
+                return None;
+            }
+        }
+    }
+    // Newer Incus also names the project at the top level: two different
+    // names are not an event we read.
+    if let Some(top) = value.get("project").and_then(serde_json::Value::as_str)
+        && !top.is_empty()
+    {
+        match &project {
+            Some(query) if query != top => return None,
+            Some(_) => {}
+            None => project = Some(top.to_owned()),
+        }
+    }
+    Some(LifecycleEvent {
+        action: action.to_owned(),
+        instance: instance.to_owned(),
+        project,
+    })
 }
 
 /// The `sha256:<hex>` an `incus publish` / `image import` printed
@@ -273,6 +339,90 @@ pub fn printed_fingerprint(stdout: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{CaptureSource, ImageCli, ImageCliForm};
+
+    #[test]
+    fn lifecycle_monitor_exact_argv() {
+        assert_eq!(
+            ImageCli::LifecycleMonitor.argv(),
+            ["monitor", "--type=lifecycle", "--format=json"]
+        );
+        assert_eq!(
+            ImageCli::LifecycleMonitor.form(),
+            ImageCliForm::LifecycleMonitor
+        );
+    }
+
+    #[test]
+    fn lifecycle_event_parser_table() {
+        use super::{LifecycleEvent, parse_lifecycle_event};
+        for (source, top, project, valid) in [
+            ("/1.0/instances/wssp-sbx-a", None, None, true),
+            ("/1.0/instances/wssp-sbx-a?project=p", None, Some("p"), true),
+            (
+                "/1.0/instances/wssp-sbx-a?x=1&project=p&y=2",
+                None,
+                Some("p"),
+                true,
+            ),
+            (
+                "/1.0/instances/wssp-sbx-a?project=p",
+                Some("p"),
+                Some("p"),
+                true,
+            ),
+            ("/1.0/instances/wssp-sbx-a", Some("p"), Some("p"), true),
+            ("/1.0/instances/wssp-sbx-a?x=1", None, None, true),
+            (
+                "/1.0/instances/wssp-sbx-a?project=p&project=p",
+                None,
+                None,
+                false,
+            ),
+            (
+                "/1.0/instances/wssp-sbx-a?project=p&project=q",
+                None,
+                None,
+                false,
+            ),
+            (
+                "/1.0/instances/wssp-sbx-a?project=p",
+                Some("q"),
+                None,
+                false,
+            ),
+            ("/1.0/instances/", None, None, false),
+            ("/1.0/instances/wssp-sbx-a/state", None, None, false),
+            ("/1.0/instances/wssp-sbx-a/", None, None, false),
+            ("/1.0/containers/wssp-sbx-a", None, None, false),
+            ("https://host/1.0/instances/wssp-sbx-a", None, None, false),
+        ] {
+            let mut value = serde_json::json!({"type":"lifecycle","metadata":{"action":"instance-started","source":source}});
+            if let Some(top) = top {
+                value["project"] = top.into();
+            }
+            let expected = valid.then(|| LifecycleEvent {
+                action: "instance-started".into(),
+                instance: "wssp-sbx-a".into(),
+                project: project.map(str::to_owned),
+            });
+            assert_eq!(
+                parse_lifecycle_event(&value.to_string()),
+                expected,
+                "{value}"
+            );
+        }
+        for line in [
+            "{broken",
+            "null",
+            "[]",
+            "1",
+            r#"{"type":"logging","metadata":{"source":"/1.0/instances/wssp-sbx-a","action":"instance-started"}}"#,
+            r#"{"type":"lifecycle","metadata":[]}"#,
+            r#"{"type":"lifecycle","metadata":{"source":"/1.0/instances/wssp-sbx-a","action":1}}"#,
+        ] {
+            assert_eq!(parse_lifecycle_event(line), None, "{line}");
+        }
+    }
 
     #[test]
     fn form_names_are_unique() {

@@ -2130,6 +2130,9 @@ impl IncusClient {
         client.cancelled = Some(std::sync::Arc::new(crate::RuntimePermit::with_timeout(
             std::time::Duration::from_secs(60),
         )));
+        // Breach halt and its re-verification never inherit a readiness
+        // read deadline: the caller's budget must not cut restrictive cleanup.
+        client.read_deadline = None;
         client
     }
 
@@ -3226,7 +3229,16 @@ impl IncusClient {
             .cancelled
             .as_ref()
             .and_then(|permit| permit.remaining().map(|left| (permit.clone(), left)));
-        let recovery_failed = self.recover_dns_expiry_obligations(sandbox_id).err();
+        // Recovery keeps its own withdrawal budget: a readiness read
+        // deadline bounds only the reads below, never the recovery.
+        let recovery_failed = match self.read_deadline {
+            Some(_) => {
+                let mut recovery = self.clone();
+                recovery.read_deadline = None;
+                recovery.recover_dns_expiry_obligations(sandbox_id).err()
+            }
+            None => self.recover_dns_expiry_obligations(sandbox_id).err(),
+        };
         if let Some((parent, before)) = read_budget
             && !before.is_zero()
             && !parent.is_revoked()
@@ -3278,6 +3290,12 @@ impl IncusClient {
                     "enforcement observation permit expired or was revoked",
                 ));
             }
+            // A readiness read deadline (`until`) bounds the whole loop:
+            // spent, the observation is inconclusive `Timeout`, never a
+            // snapshot started late and never the 25 s coherence budget.
+            if let Err(err) = self.read_budget() {
+                return EnforcementVerdict::Inconclusive(err);
+            }
             let before = self.dns_transition_observation(sandbox_id);
             let result =
                 self.verify_enforcement_snapshot(sandbox_id, &unenforced, recovery_failed.as_ref());
@@ -3295,6 +3313,11 @@ impl IncusClient {
                 }
                 (Err(err), true) => return EnforcementVerdict::Inconclusive(err),
                 (outcome, false) => {
+                    // A readiness read deadline spent here is that budget's
+                    // exhaustion (`Timeout`), whatever the snapshot said.
+                    if let Err(err) = self.read_budget() {
+                        return EnforcementVerdict::Inconclusive(err);
+                    }
                     if std::time::Instant::now() >= deadline {
                         return EnforcementVerdict::Inconclusive(RuntimeError::new(
                             SandboxErrorCode::Internal,
@@ -3347,8 +3370,10 @@ impl IncusClient {
         recovery_failed: Option<&RuntimeError>,
     ) -> Result<(), RuntimeError> {
         let (network_name, acl_name) = sandbox_network_names(sandbox_id);
-        let network = self.read_network_config(&network_name)?;
-        let acl = self.read_acl_metadata(&acl_name)?;
+        // Each Incus read draws from the readiness read deadline when one is
+        // set (`read_budget`): no read starts once it is spent.
+        let network = self.read_budget()?.read_network_config(&network_name)?;
+        let acl = self.read_budget()?.read_acl_metadata(&acl_name)?;
         let (Some(network), Some(acl)) = (network, acl) else {
             return Err(unenforced());
         };
@@ -3391,7 +3416,7 @@ impl IncusClient {
         // a refresh is owed — an owed refresh never explains a NIC, device
         // or attachment difference. Only then is the owed refusal surfaced.
         let name = crate::default_incus_instance_name(sandbox_id);
-        self.verify_instance_devices(&name, &plan)?;
+        self.read_budget()?.verify_instance_devices(&name, &plan)?;
         match owed {
             Some(owed) => Err(owed),
             None => Ok(()),
@@ -3427,7 +3452,11 @@ impl IncusClient {
         ready: impl FnOnce() -> Result<T, RuntimeError>,
     ) -> Result<T, RuntimeError> {
         let lock = self.sandbox_lock(sandbox_id);
-        let _guard = self.lock_runtime(&lock)?;
+        // Under a readiness read deadline, a lock wait it cut is `Timeout`
+        // (still inconclusive: never a verdict), see `read_deadline_cut`.
+        let _guard = self
+            .lock_runtime(&lock)
+            .map_err(|err| self.read_deadline_cut(err))?;
         self.verify_bound_enforcement_locked(sandbox_id, running)?;
         ready()
     }

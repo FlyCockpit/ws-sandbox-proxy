@@ -1149,6 +1149,10 @@ fn create_and_cold_reconnect_spawn_counts() {
     fn counts(log: &Path, label: &str, bound: usize) {
         let text = fs::read_to_string(log).unwrap();
         let lines: Vec<_> = text.lines().collect();
+        assert!(
+            !lines.iter().any(|line| line.starts_with("monitor ")),
+            "first probe answered: {label} must not spawn a monitor"
+        );
         let init = lines.iter().position(|l| l.starts_with("init "));
         let start = lines.iter().position(|l| l.starts_with("start ")).unwrap();
         let pre = init.unwrap_or(start);

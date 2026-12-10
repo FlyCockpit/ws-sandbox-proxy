@@ -32,6 +32,8 @@ mod tunnel_ports;
 mod tunnel_ports_tests;
 
 #[cfg(test)]
+mod agent_wait_shim_tests;
+#[cfg(test)]
 mod bootstrap_shim_tests;
 #[cfg(test)]
 mod channel_shim_tests;

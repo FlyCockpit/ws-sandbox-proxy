@@ -276,7 +276,7 @@ pub(super) fn client_for_with_log(mode: &str) -> (IncusClient, PathBuf) {
     client_for_project(mode, "default")
 }
 
-fn client_for_project(mode: &str, project: &str) -> (IncusClient, PathBuf) {
+pub(super) fn client_for_project(mode: &str, project: &str) -> (IncusClient, PathBuf) {
     let (path, log) = write_shim(mode);
     let config = path.parent().unwrap().join("config");
     fs::create_dir_all(&config).unwrap();
@@ -657,9 +657,18 @@ if [ -n "$logfile" ]; then
     escaped=$(printf '%s' "$arg" | awk 'BEGIN{{ORS=""}} NR>1{{printf "\\n"}} {{printf "%s",$0}}')
     logline="$logline $escaped"
   done
+  if [ -f "$statedir/agent-wait-trace" ]; then
+    printf '%s %s\n' "$(date +%s%N)" "$logline" >> "$statedir/agent-wait-trace"
+  fi
   {{ flock -w 120 9 || exit 1; printf '%s\n' "$logline" >> "$logfile"; }} 9>> "$logfile.lock"
 fi
 case "$cmd" in
+  monitor)
+    printf '%s' "$$" > "$statedir/monitor-pid"
+    printf '%s' "$project" > "$statedir/monitor-project"
+    [ -f "$statedir/monitor-script" ] || exit 1
+    exec /bin/sh "$statedir/monitor-script" "$statedir" "$project"
+    ;;
   version)
     if [ "$mode" = "json_cli_error" ]; then
       printf '{{"type":"error","error":"Forbidden","error_code":403}}\n'
@@ -1751,6 +1760,24 @@ PYRM
         exit 1
         ;;
     esac
+    if [ -f "$statedir/agent-wait-state-script" ]; then
+      case "$qpath" in */state*) /bin/sh "$statedir/agent-wait-state-script" "$statedir" ;; esac
+    fi
+    # Agent-wait seam: skip N metadata reads, delay the next, then disarm.
+    if [ -f "$statedir/agent-wait-binding-delay" ]; then
+      case "$qpath" in
+        */state*) ;;
+        /1.0/instances/*)
+          read -r skips delay < "$statedir/agent-wait-binding-delay"
+          if [ "$skips" -gt 0 ]; then
+            printf '%s %s' "$((skips - 1))" "$delay" > "$statedir/agent-wait-binding-delay"
+          else
+            rm -f "$statedir/agent-wait-binding-delay"
+            sleep "$delay"
+          fi
+          ;;
+      esac
+    fi
     # Test injection (C36 r22 F1): a ONE-SHOT barrier on individual
     # network-acl READS. The file content is a SKIP COUNT: that many
     # matching reads pass (the count decrements), then the next read
@@ -2730,6 +2757,9 @@ PYIMAGE
         exit 0
         ;;
       true)
+        if [ -f "$statedir/agent-probe-script" ]; then
+          exec /bin/sh "$statedir/agent-probe-script" "$statedir"
+        fi
         if [ "$mode" = "probe_denied" ]; then
           echo "Error: Permission denied" >&2
           exit 1

@@ -23,7 +23,10 @@ use sandbox_protocol::SandboxErrorCode;
 use crate::error::RuntimeError;
 use crate::r#trait::validate_managed_instance_name;
 
+#[cfg(test)]
+pub(super) mod admission_test_gate;
 mod images;
+mod lifecycle_monitor;
 mod virtualization;
 
 /// Audited x86 fallback for Incus releases before 7.3.
@@ -80,6 +83,10 @@ const DEFAULT_AGENT_TIMEOUT_SECS: u64 = 120;
 /// Process-wait slack past a graceful stop's guest timeout (C55).
 const GRACEFUL_STOP_SLACK_SECS: u64 = 5;
 const READINESS_POLL: Duration = Duration::from_secs(2);
+/// Owner decision 12-09: one agent `exec true` probe never runs (and never
+/// holds the sandbox lock) longer than this, so a stalled probe cannot
+/// postpone the next enforcement fence until the readiness deadline.
+const AGENT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 type AclEditQueues =
     std::sync::Arc<std::sync::Mutex<HashMap<String, VecDeque<std::sync::Arc<()>>>>>;
@@ -143,7 +150,12 @@ impl Drop for AclEditTurn {
 /// then kills its group and reaps it itself (on the next spawn, release or
 /// shutdown), so no zombie or live group is ever left unregistered.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct HostChildren(std::sync::Arc<std::sync::Mutex<HostChildrenState>>);
+pub(crate) struct HostChildren(
+    std::sync::Arc<std::sync::Mutex<HostChildrenState>>,
+    /// `closed`, published without the registry lock: shutdown holds that
+    /// lock while it signals, and a sleeping wait must still see it at once.
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+);
 #[derive(Debug, Default)]
 struct HostChildrenState {
     closed: bool,
@@ -180,9 +192,6 @@ impl HostChildren {
     fn state(&self) -> std::sync::MutexGuard<'_, HostChildrenState> {
         self.0.lock().unwrap_or_else(|err| err.into_inner())
     }
-    pub(super) fn is_closed(&self) -> bool {
-        self.state().closed
-    }
     /// No child is registered or abandoned unreaped.
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
@@ -204,18 +213,48 @@ impl HostChildren {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn publish_closed_for_test(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.closed = true;
+        self.1.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Keep the real registry closed to admission, without publishing shutdown.
+    #[cfg(test)]
+    pub(super) fn with_registry_locked_for_test<T>(&self, run: impl FnOnce() -> T) -> T {
+        let registry = self.0.lock().unwrap();
+        assert!(!registry.closed);
+        let result = run();
+        drop(registry);
+        result
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// Spawn and register under the registry lock. `deadline`: a readiness
+    /// read deadline (`IncusClient::read_deadline`) spent by the time the
+    /// lock is held issues nothing (`Timeout`).
     pub(super) fn spawn(
         &self,
         before: crate::before_issue::BeforeIssue<'_>,
         command: &mut Command,
+        deadline: Option<Instant>,
     ) -> EffectResult<crate::before_issue::Issued<(crate::HostChild, OwnedHostChild)>> {
         self.reap_abandoned();
+        #[cfg(test)]
+        admission_test_gate::before_registry(command, deadline);
         let mut state = self.state();
         if state.closed {
             return Err(crate::before_issue::not_issued(RuntimeError::new(
                 SandboxErrorCode::UnknownOutcome,
                 "host runtime is shutting down",
             )));
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(crate::before_issue::not_issued(read_deadline_spent()));
         }
         pre::spawn(before, command).map(|issued| {
             issued.map(|child| {
@@ -240,6 +279,8 @@ impl HostChildren {
         let handles: Vec<_> = {
             let mut state = self.state();
             state.closed = true;
+            // Published before any signalling (one-way, shared by clones).
+            self.1.store(true, std::sync::atomic::Ordering::Release);
             state.children.values().cloned().collect()
         };
         for handle in handles {
@@ -687,6 +728,10 @@ pub struct IncusClient {
     pub binary: String,
     pub project: String,
     pub agent_timeout: Duration,
+    /// One absolute deadline for a whole fenced readiness observation (the
+    /// agent wait's fence: lock wait, every enforcement read, the coherence
+    /// retries). `None` everywhere else. See [`Self::until`].
+    pub(super) read_deadline: Option<Instant>,
     /// How long readiness tolerates a VM, once seen Running, being out of
     /// Running (a guest-initiated reboot) before it is a stopped VM.
     pub reboot_settle: Duration,
@@ -738,6 +783,19 @@ pub struct IncusClient {
     /// process bound stays real (the clamped remaining budget).
     #[cfg(test)]
     pub readiness_clock: Option<std::sync::Arc<std::sync::Mutex<Instant>>>,
+    /// Refuse the lifecycle monitor's reader thread (as on thread
+    /// exhaustion): the spawned child must be reaped and the wait falls back.
+    #[cfg(test)]
+    pub monitor_reader_refused: bool,
+    /// Refuse custody creation before any optional child exists.
+    #[cfg(test)]
+    pub monitor_custodian_refused: bool,
+    /// Coordinate reader refusal with a live shim before it requests cleanup.
+    #[cfg(test)]
+    pub monitor_reader_barrier: Option<std::sync::Arc<std::sync::Barrier>>,
+    /// Model a delayed signal/termination without exhausting OS resources.
+    #[cfg(test)]
+    pub monitor_kill_hook: Option<fn(u32)>,
     /// When the first readiness pass took its budget (`agent_wait`), so a
     /// test can bound the pass itself, not the provisioning before it.
     #[cfg(test)]
@@ -857,6 +915,8 @@ impl IncusClient {
     /// for one sandbox. Bind the Arc, then lock it for the whole section:
     /// `let lock = client.sandbox_lock(id); let _guard = lock.lock()...;`.
     pub(crate) fn sandbox_lock(&self, sandbox_id: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+        #[cfg(test)]
+        admission_test_gate::before_sandbox_lock(self.read_deadline);
         let mut locks = self
             .sandbox_locks
             .lock()
@@ -1181,6 +1241,51 @@ pub(super) struct AgentWait {
     clock: Option<std::sync::Arc<std::sync::Mutex<Instant>>>,
 }
 
+/// The agent wait's lazily started wake-up hint (see `lifecycle_monitor`).
+#[derive(Default)]
+struct AgentWaitMonitor {
+    started: bool,
+    monitor: Option<lifecycle_monitor::LifecycleMonitor>,
+    /// The wake sequence when the current tick began.
+    tick_seq: u64,
+}
+
+impl AgentWaitMonitor {
+    fn tick(&mut self) {
+        self.tick_seq = self
+            .monitor
+            .as_ref()
+            .map_or(0, lifecycle_monitor::LifecycleMonitor::seq);
+    }
+
+    /// Sleep `pause` (bounded by the caller's budget and settle window); a
+    /// monitor event after the tick began may end it after the wake floor.
+    /// The monitor starts before the first real sleep only: a wait whose
+    /// first probe answers spawns none, and none starts on a spent budget
+    /// or a revoked permit.
+    fn pause(
+        &mut self,
+        client: &IncusClient,
+        instance: &str,
+        pause: Duration,
+    ) -> Result<(), RuntimeError> {
+        // The pause ends at a fixed instant: starting the monitor spends it,
+        // never extends it, and a monitor is never admitted past it.
+        let until = Instant::now() + pause;
+        if !self.started && !pause.is_zero() {
+            client.wait_readiness_poll(Duration::ZERO)?;
+            self.started = true;
+            self.monitor = client.lifecycle_monitor(instance, until);
+        }
+        client.wait_readiness_poll_or_wake(
+            until.saturating_duration_since(Instant::now()),
+            self.monitor
+                .as_ref()
+                .map(|monitor| (monitor, self.tick_seq)),
+        )
+    }
+}
+
 /// What re-observing the guest after a readiness pass established.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PassValidation {
@@ -1267,6 +1372,9 @@ pub(super) fn keeps_readiness_root_helper_error(
 enum ExecTimeout<'a> {
     /// Fixed bound (or `self.host_call_timeout()` when `None`).
     Fixed(Option<Duration>),
+    /// One absolute deadline for the whole call: the binding check before
+    /// the spawn and the exec after it (the agent wait's capped probe).
+    Deadline(Instant),
     /// Readiness-budgeted root helper: preparation (`pre::bound`) and the
     /// post-spawn wait both draw from `wait.remaining()`, and the post-spawn
     /// deadline is clamped to `own_deadline` after preparation so slow
@@ -1439,6 +1547,7 @@ impl IncusClient {
             binary: binary.into(),
             project: project.into(),
             agent_timeout: agent_timeout_from_env(),
+            read_deadline: None,
             reboot_settle: REBOOT_SETTLE,
             command_timeout: Duration::from_secs(120),
             query_body_mode: Default::default(),
@@ -1464,6 +1573,14 @@ impl IncusClient {
             readiness_after_agent_barrier: None,
             #[cfg(test)]
             readiness_clock: None,
+            #[cfg(test)]
+            monitor_reader_refused: false,
+            #[cfg(test)]
+            monitor_custodian_refused: false,
+            #[cfg(test)]
+            monitor_reader_barrier: None,
+            #[cfg(test)]
+            monitor_kill_hook: None,
             #[cfg(test)]
             readiness_started: None,
             #[cfg(test)]
@@ -1667,6 +1784,15 @@ impl IncusClient {
                     .policy_refusals
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                // Under the admission locks, last check before issue: a
+                // readiness deadline (`until`) spent while waiting for them
+                // issues nothing.
+                if self
+                    .read_deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    return Err(crate::before_issue::not_issued(read_deadline_spent()));
+                }
                 if refusals.contains(&bound.sandbox_id) {
                     return Err(crate::before_issue::not_issued(RuntimeError::new(
                         SandboxErrorCode::Internal,
@@ -2144,6 +2270,53 @@ impl IncusClient {
     /// A clone whose every host and guest call (binding refresh, queries,
     /// exec preparation) ends within `limit`: readiness bounds whole calls,
     /// not only their final command.
+    /// [`Self::bounded`] to `deadline`, which also carries over as ONE
+    /// absolute deadline for the enforcement fence's lock wait, reads and
+    /// coherence retries ([`Self::read_budget`]): sequential calls draw from
+    /// it instead of each getting the whole bound again.
+    pub(super) fn until(&self, deadline: Instant) -> IncusClient {
+        let mut until = self.bounded(deadline.saturating_duration_since(Instant::now()));
+        until.read_deadline = Some(
+            self.read_deadline
+                .map_or(deadline, |outer| outer.min(deadline)),
+        );
+        until
+    }
+
+    /// The client for ONE enforcement read under [`Self::read_deadline`]:
+    /// bounded by what is left of it, refused (`Timeout`, nothing issued)
+    /// once it is spent. Without a read deadline, the client itself.
+    pub(super) fn read_budget(&self) -> Result<std::borrow::Cow<'_, IncusClient>, RuntimeError> {
+        let Some(deadline) = self.read_deadline else {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(read_deadline_spent());
+        }
+        Ok(std::borrow::Cow::Owned(
+            self.bounded(left.min(self.agent_timeout)),
+        ))
+    }
+
+    /// A lock wait or read that ended because [`Self::read_deadline`] was
+    /// spent (not a revocation or shutdown) is `Timeout`, so readiness can
+    /// classify it as its own budget's exhaustion.
+    pub(super) fn read_deadline_cut(&self, err: RuntimeError) -> RuntimeError {
+        if self
+            .read_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+            && !self.io_cancelled()
+            && !self
+                .host_permit()
+                .is_some_and(crate::RuntimePermit::is_closed)
+        {
+            read_deadline_spent().enforcement_inconclusive()
+        } else {
+            err
+        }
+    }
+
     pub(super) fn bounded(&self, limit: Duration) -> IncusClient {
         let mut bounded = self.clone();
         bounded.agent_timeout = limit.max(Duration::from_millis(1));
@@ -2239,12 +2412,24 @@ impl IncusClient {
         timeout: Duration,
     ) -> Result<HostInstanceState, RuntimeError> {
         let name = bound.name();
-        // The binding refresh shares the caller's bound (a readiness deadline
-        // or the stopped settle window), never the full client timeout.
-        self.bounded(timeout).refresh_binding(bound)?;
+        // The binding refresh and the state read share ONE deadline (a
+        // readiness deadline or the stopped settle window), never the full
+        // client timeout each: the read never starts on a spent bound.
+        // Both reads run under that absolute deadline (`until`): checked at
+        // every admission and never renewed by a process wait.
+        let deadline = Instant::now() + timeout;
+        let reader = self.until(deadline);
+        reader.refresh_binding(bound)?;
         validate_managed_instance_name(name)?;
         let path = instance_state_query_url(name, &self.project)?;
-        let envelope = self.query_raw_timed(&path, timeout)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(RuntimeError::new(
+                SandboxErrorCode::Timeout,
+                "instance state read budget exhausted",
+            ));
+        }
+        let envelope = reader.query_raw_timed(&path, left)?;
         parse_instance_state_metadata(&envelope, name)
     }
 
@@ -3046,6 +3231,16 @@ impl IncusClient {
             |before| {
                 let pre_client = match &timeout {
                     ExecTimeout::Fixed(_) => None,
+                    ExecTimeout::Deadline(deadline) => {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Err(crate::before_issue::not_issued(RuntimeError::new(
+                                SandboxErrorCode::Timeout,
+                                "exec budget exhausted before its binding check",
+                            )));
+                        }
+                        Some(self.bounded(left))
+                    }
                     ExecTimeout::ReadinessBudget { wait, .. } => {
                         let remaining = wait.remaining();
                         if remaining.is_zero() {
@@ -3074,6 +3269,16 @@ impl IncusClient {
                 }
                 let exec_deadline = match &mut timeout {
                     ExecTimeout::Fixed(limit) => limit.unwrap_or_else(|| self.host_call_timeout()),
+                    ExecTimeout::Deadline(deadline) => {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Err(crate::before_issue::not_issued(RuntimeError::new(
+                                SandboxErrorCode::Timeout,
+                                "exec budget exhausted before spawn",
+                            )));
+                        }
+                        left
+                    }
                     ExecTimeout::ReadinessBudget {
                         own_deadline,
                         wait,
@@ -3137,6 +3342,11 @@ impl IncusClient {
                         |child| {
                             let wait_deadline = match &mut timeout {
                                 ExecTimeout::Fixed(_) => exec_deadline,
+                                // What is left of the one deadline after the
+                                // spawn (zero: the wait kills at once).
+                                ExecTimeout::Deadline(deadline) => {
+                                    deadline.saturating_duration_since(Instant::now())
+                                }
                                 ExecTimeout::ReadinessBudget {
                                     own_deadline,
                                     wait,
@@ -3485,13 +3695,10 @@ impl IncusClient {
         self.wait_for_agent_inner(bound, true, wait)
     }
 
-    fn wait_readiness_poll(&self, duration: Duration) -> Result<(), RuntimeError> {
-        if let Some(permit) = &self.cancelled {
-            permit.wait_for(duration)
-        } else {
-            thread::sleep(duration);
-            Ok(())
-        }
+    /// Sleep `duration` in 10 ms slices; a revoked/closed permit or daemon
+    /// shutdown ends it with an error within one slice.
+    pub(super) fn wait_readiness_poll(&self, duration: Duration) -> Result<(), RuntimeError> {
+        self.wait_readiness_poll_or_wake(duration, None)
     }
 
     /// The guest kernel's boot id, read through the agent as the guest user
@@ -3609,6 +3816,16 @@ impl IncusClient {
         Ok(PassValidation::Stable)
     }
 
+    /// THE budget exit of the agent wait (every `agent_timeout` it returns
+    /// goes through here): a revoked/closed permit or daemon shutdown is
+    /// reported as such, never as the readiness budget's exhaustion.
+    fn agent_budget_spent(&self, timeout: RuntimeError) -> RuntimeError {
+        match self.wait_readiness_poll(Duration::ZERO) {
+            Err(cancelled) => cancelled,
+            Ok(()) => timeout,
+        }
+    }
+
     fn wait_for_agent_inner(
         &self,
         bound: &BoundInstance,
@@ -3621,15 +3838,24 @@ impl IncusClient {
         let mut down_since: Option<Instant> = None;
         // The last host state read (diagnostics of a `vm_not_running`).
         let mut last_state: Option<HostInstanceState> = None;
+        // The last probe hit AGENT_PROBE_TIMEOUT.
+        let mut probe_stalled = false;
+        // Untrusted wake-up hint (see `lifecycle_monitor`), started before
+        // the first sleep: it only ends the two sleeps below early. Every
+        // tick still runs the state query and the fenced probe; `None` is
+        // plain 2 s polling.
+        let mut monitor = AgentWaitMonitor::default();
         loop {
             self.wait_readiness_poll(Duration::ZERO)?;
+            // Only an event after this tick began may shorten its sleep.
+            monitor.tick();
             let remaining = wait.remaining();
             if remaining.is_zero() {
-                return Err(readiness_deadline_error(
+                return Err(self.agent_budget_spent(readiness_deadline_error(
                     name,
                     budget,
                     wait.saw_running_or_starting,
-                ));
+                )));
             }
             // Once the VM went down, every query and poll is also bounded by
             // the settle window: a stalled query never outlives it.
@@ -3660,13 +3886,15 @@ impl IncusClient {
                     }
                     let remaining = wait.remaining();
                     if remaining.is_zero() {
-                        return Err(readiness_deadline_error(
+                        return Err(self.agent_budget_spent(readiness_deadline_error(
                             name,
                             budget,
                             wait.saw_running_or_starting,
-                        ));
+                        )));
                     }
-                    self.wait_readiness_poll(
+                    monitor.pause(
+                        self,
+                        name,
                         remaining
                             .min(READINESS_POLL)
                             .min(down_left.unwrap_or(Duration::MAX)),
@@ -3724,48 +3952,93 @@ impl IncusClient {
                 wait.saw_running = true;
                 let remaining = wait.remaining();
                 if remaining.is_zero() {
-                    return Err(guest_unavailable_timeout(name, budget));
+                    return Err(self.agent_budget_spent(guest_unavailable_timeout(name, budget)));
                 }
                 let probe_timeout = remaining.min(self.host_call_timeout());
-                // cwd `/`: a declared uid that cannot enter HOME must reach
-                // the identity check (`guest_user`), not wait out the budget.
-                let prober = self.bounded(probe_timeout);
+                // One absolute deadline for the fence's lock wait, reads and
+                // coherence retries (W3), not `probe_timeout` per call.
+                let prober = self.until(Instant::now() + probe_timeout);
+                let wait_ref = &*wait;
                 let probe = || {
-                    prober.exec_argv_opts(
-                        bound,
-                        &["true".to_string()],
-                        Some("/"),
-                        Some(probe_timeout),
-                    )
+                    // Sampled AFTER the fence (same lock): the probe's binding
+                    // check and exec share one absolute deadline, never start
+                    // on a spent budget and never run (or hold the lock)
+                    // longer than AGENT_PROBE_TIMEOUT, so a stalled agent
+                    // never postpones the next fence past one probe cap.
+                    let cap = wait_ref
+                        .remaining()
+                        .min(self.host_call_timeout())
+                        .min(AGENT_PROBE_TIMEOUT);
+                    if cap.is_zero() {
+                        return Err(RuntimeError::new(
+                            SandboxErrorCode::Timeout,
+                            "readiness budget exhausted before the agent probe",
+                        ));
+                    }
+                    // cwd `/`: a declared uid that cannot enter HOME must
+                    // reach the identity check (`guest_user`), not wait out
+                    // the budget.
+                    let deadline = Instant::now() + cap;
+                    self.until(deadline)
+                        .exec_argv_effect_with_limit(
+                            bound,
+                            &["true".to_string()],
+                            Some("/"),
+                            ExecTimeout::Deadline(deadline),
+                            None,
+                            false,
+                        )
+                        .map_err(EffectError::into_error)
                 };
                 let result = if fenced {
                     prober.with_verified_enforcement(&bound.sandbox_id, true, probe)
                 } else {
                     probe()
                 };
+                // W3: a fence lock wait, read or probe cut by the spent
+                // readiness budget (`Timeout`, see `read_deadline_cut`) is
+                // `agent_timeout`, never a late `enforcement_inconclusive`.
+                // Confirmed drift, a policy refusal, every other failure and
+                // a revoked/closed permit or shutdown keep their own error.
+                let result = match result {
+                    Err(err)
+                        if err.code == SandboxErrorCode::Timeout && wait.remaining().is_zero() =>
+                    {
+                        return Err(
+                            self.agent_budget_spent(guest_unavailable_timeout(name, budget))
+                        );
+                    }
+                    result => result,
+                };
                 match result {
                     Err(err) if err.is_enforcement_inconclusive() => return Err(err),
                     Ok(out) if out.exit_code == 0 => return Ok(()),
                     Ok(_) => {}
+                    // The probe hit its cap: the agent is stalled, so the
+                    // next fence runs after the wake floor, not a full poll.
+                    Err(err) if err.code == SandboxErrorCode::Timeout => {
+                        probe_stalled = true;
+                    }
                     // The agent went away mid-probe (a restart): the next
                     // state observation decides.
-                    Err(err)
-                        if matches!(
-                            err.code,
-                            SandboxErrorCode::Timeout | SandboxErrorCode::SandboxNotRunning
-                        ) => {}
+                    Err(err) if err.code == SandboxErrorCode::SandboxNotRunning => {}
                     Err(err) => return Err(err),
                 }
             }
             let remaining = wait.remaining();
             if remaining.is_zero() {
-                return Err(guest_unavailable_timeout(name, budget));
+                return Err(self.agent_budget_spent(guest_unavailable_timeout(name, budget)));
             }
             let down_left = down_since.map(|since| wait.settle.saturating_sub(since.elapsed()));
-            self.wait_readiness_poll(
-                remaining
-                    .min(READINESS_POLL)
-                    .min(down_left.unwrap_or(Duration::MAX)),
+            let poll = if std::mem::take(&mut probe_stalled) {
+                lifecycle_monitor::WAKE_FLOOR
+            } else {
+                READINESS_POLL
+            };
+            monitor.pause(
+                self,
+                name,
+                remaining.min(poll).min(down_left.unwrap_or(Duration::MAX)),
             )?;
         }
     }
@@ -3890,6 +4163,10 @@ impl IncusClient {
         lock: &'a std::sync::Mutex<T>,
     ) -> Result<std::sync::MutexGuard<'a, T>, RuntimeError> {
         let deadline = Instant::now() + self.agent_timeout;
+        // Under a readiness read deadline the wait never outlasts it.
+        let deadline = self
+            .read_deadline
+            .map_or(deadline, |read| read.min(deadline));
         loop {
             if self.io_cancelled() || Instant::now() >= deadline {
                 return Err(RuntimeError::new(
@@ -3934,20 +4211,30 @@ impl IncusClient {
         pre::phase(
             |before| {
                 let guard = self.host_permit().map(|p| p.admit()).transpose()?;
-                let child = self.host_children.spawn(before, &mut command);
+                // A readiness read deadline spent while admitting issues
+                // nothing (see `read_budget`).
+                if self
+                    .read_deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    return Err(crate::before_issue::not_issued(read_deadline_spent()));
+                }
+                let child = self
+                    .host_children
+                    .spawn(before, &mut command, self.read_deadline);
                 drop(guard);
                 child
             },
             |(child, owned)| {
-                wait_process_with_limit(
-                    child,
-                    timeout.min(self.agent_timeout),
-                    self.host_permit(),
-                    Some(cap),
-                    Some(owned),
-                )
-                .map(map_output)
-                .map_err(crate::effect::PostIssueError::Unknown)
+                // The absolute read deadline survives admission: the wait
+                // gets only what is left of it, never a fresh bound.
+                let wait = timeout.min(self.agent_timeout);
+                let wait = self.read_deadline.map_or(wait, |deadline| {
+                    wait.min(deadline.saturating_duration_since(Instant::now()))
+                });
+                wait_process_with_limit(child, wait, self.host_permit(), Some(cap), Some(owned))
+                    .map(map_output)
+                    .map_err(crate::effect::PostIssueError::Unknown)
             },
         )
         .map_err(EffectError::into_error)
@@ -4270,6 +4557,13 @@ fn agent_timeout_from_env() -> Duration {
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(DEFAULT_AGENT_TIMEOUT_SECS);
     Duration::from_secs(secs.max(1))
+}
+
+fn read_deadline_spent() -> RuntimeError {
+    RuntimeError::new(
+        SandboxErrorCode::Timeout,
+        "readiness budget exhausted during the enforcement observation",
+    )
 }
 
 fn guest_unavailable_timeout(name: &str, timeout: Duration) -> RuntimeError {
@@ -5188,7 +5482,7 @@ fn run_process_cancellable_with_stdin(
             command.process_group(0);
             let spawned = match children {
                 Some(children) => children
-                    .spawn(before, &mut command)
+                    .spawn(before, &mut command, None)
                     .map(|issued| issued.map(|(child, owned)| (child, Some(owned)))),
                 None => {
                     pre::spawn(before, &mut command).map(|issued| issued.map(|child| (child, None)))
@@ -5441,16 +5735,30 @@ pub(super) mod final_poll_edge {
     pub(in super::super) type Edge = Arc<(Mutex<bool>, Condvar)>;
 
     thread_local! {
-        static ARMED: RefCell<Option<Edge>> = const { RefCell::new(None) };
+        static ARMED: RefCell<Option<(usize, Edge)>> = const { RefCell::new(None) };
     }
 
     /// Arm the calling thread's next process wait.
     pub(in super::super) fn arm() {
-        ARMED.with(|armed| *armed.borrow_mut() = Some(Arc::default()));
+        arm_after(0);
+    }
+
+    pub(in super::super) fn arm_after(skip: usize) {
+        ARMED.with(|armed| *armed.borrow_mut() = Some((skip, Arc::default())));
     }
 
     pub(super) fn armed() -> Option<Edge> {
-        ARMED.with(|armed| armed.borrow_mut().take())
+        ARMED.with(|armed| {
+            let mut armed = armed.borrow_mut();
+            match armed.as_mut() {
+                Some((0, _)) => armed.take().map(|(_, edge)| edge),
+                Some((skip, _)) => {
+                    *skip -= 1;
+                    None
+                }
+                None => None,
+            }
+        })
     }
 
     pub(super) fn announce(edge: Option<&Edge>) {

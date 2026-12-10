@@ -4,6 +4,10 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+### Changed
+
+- Sandbox readiness after a boot is up to about 2 s faster: the host daemon wakes on Incus's `instance-agent-started` lifecycle event instead of waiting for its next 2 s poll (every probe still runs behind the enforcement check), and a hung guest agent probe is cut after 5 s so enforcement is re-checked promptly.
+
 ## 1.5.0 - 2026-12-10
 
 ### Upgrade notes

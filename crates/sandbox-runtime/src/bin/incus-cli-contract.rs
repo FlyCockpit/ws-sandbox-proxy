@@ -7,8 +7,10 @@
 //! [`ImageCli`] form, built by the same builder production uses, against a
 //! real Incus: both capture copy sources, snapshot create/delete, the
 //! capture VM's config edits (a `-cpu …` value included), template strip,
-//! the shrink export, publish with and without an alias, and image
-//! export/import/delete (unified and split). It checks what the capture
+//! the shrink export, publish with and without an alias, image
+//! export/import/delete (unified and split), and the agent wait's
+//! `monitor --type=lifecycle --format=json` (its events parsed by the
+//! production `parse_lifecycle_event`). It checks what the capture
 //! relies on: a capture copy carries no snapshot and no profile and keeps
 //! its root on the source's pool. Exit 0 needs every runnable
 //! [`ImageCliForm`] to have passed at least once.
@@ -52,7 +54,8 @@ fn run() -> i32 {
 #[cfg(target_os = "linux")]
 mod linux {
     use sandbox_runtime::cli_contract::{
-        CaptureSource, ImageCli, ImageCliForm, NESTING_OFF_QEMU, printed_fingerprint,
+        CaptureSource, ImageCli, ImageCliForm, NESTING_OFF_QEMU, parse_lifecycle_event,
+        printed_fingerprint,
     };
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
@@ -84,7 +87,8 @@ mod linux {
             | ImageCliForm::ConfigUnset
             | ImageCliForm::TemplateDelete
             | ImageCliForm::DeleteForce
-            | ImageCliForm::ExportInstance => Contract::Run,
+            | ImageCliForm::ExportInstance
+            | ImageCliForm::LifecycleMonitor => Contract::Run,
             ImageCliForm::Start | ImageCliForm::StopForce | ImageCliForm::GuestExec => {
                 Contract::LiveProven(
                     "needs a booted guest agent: every STOPPED capture and every sandbox create runs it",
@@ -103,6 +107,12 @@ mod linux {
     }
 
     const OWNER_KEY: &str = "user.wssp.contract";
+
+    #[cfg(test)]
+    thread_local! {
+        static REFUSE_MONITOR_READER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static MONITOR_CHILD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
 
     struct Ctx {
         binary: String,
@@ -168,6 +178,135 @@ mod linux {
                 result.as_ref().map(|_| ()).map_err(Clone::clone),
             );
             result
+        }
+
+        /// `monitor --type=lifecycle --format=json` (argv from the
+        /// production builder) must print, for a config edit of `SRC` in
+        /// this project, a line `parse_lifecycle_event` reads as
+        /// `instance-updated` on `SRC` with `project=<this project>`: the
+        /// same parser and source matching the agent wait uses.
+        fn lifecycle_monitor(&mut self) -> Result<(), String> {
+            use std::io::BufRead;
+            use std::os::unix::process::CommandExt;
+            let mut cmd = sandbox_runtime::host_child_command(
+                &self.binary,
+                sandbox_runtime::HostChildEnvironment::Incus,
+            );
+            cmd.env("LC_ALL", "C")
+                .arg("--project")
+                .arg(&self.project)
+                .args(ImageCli::LifecycleMonitor.argv())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .process_group(0);
+            let mut child = cmd.spawn().map_err(|err| format!("spawn monitor: {err}"))?;
+            // Every exit below kills and waits for the monitor.
+            let Some(stdout) = child.stdout.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("monitor stdout unavailable".to_owned());
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            #[cfg(test)]
+            MONITOR_CHILD.set(child.id());
+            #[cfg(test)]
+            let refused = REFUSE_MONITOR_READER.replace(false);
+            #[cfg(not(test))]
+            let refused = false;
+            let reader = if refused {
+                Err(std::io::Error::other("test reader refusal"))
+            } else {
+                std::thread::Builder::new().spawn(move || {
+                    for line in std::io::BufReader::new(stdout).lines() {
+                        let Ok(line) = line else { break };
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                })
+            };
+            if let Err(err) = reader {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("monitor reader thread: {err}"));
+            }
+            // The monitor connects asynchronously: edit until an event
+            // arrives (each edit is a new lifecycle event), at most 20 s.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut seen = Vec::new();
+            let mut result = Err("no instance-updated event for the contract VM".to_owned());
+            'outer: for round in 0.. {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                if let Err(err) = self.raw_ok(
+                    true,
+                    &[
+                        "config",
+                        "set",
+                        "--",
+                        SRC,
+                        "user.wssp.contract-monitor",
+                        &format!("{round}"),
+                    ],
+                ) {
+                    result = Err(err);
+                    break;
+                }
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    let line = match rx
+                        .recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
+                    {
+                        Ok(line) => line,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                        // The monitor exited: fail now with its stderr.
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'outer,
+                    };
+                    if let Some(event) = parse_lifecycle_event(&line)
+                        && event.instance == SRC
+                        && event.action == "instance-updated"
+                    {
+                        result = if event.project.as_deref() == Some(self.project.as_str()) {
+                            Ok(())
+                        } else {
+                            Err(format!("event project {:?}: {line}", event.project))
+                        };
+                        break 'outer;
+                    }
+                    if seen.len() < 4 {
+                        seen.push(line);
+                    }
+                }
+            }
+            // The monitor is one `incus` process (own process group).
+            let _ = child.kill();
+            let status = child.wait();
+            if result.is_err() {
+                let mut stderr = String::new();
+                if let Some(mut err) = child.stderr.take() {
+                    let _ = std::io::Read::read_to_string(&mut err, &mut stderr);
+                }
+                result = result.map_err(|err| {
+                    format!(
+                        "{err}; exit {status:?}; stderr {}; lines {seen:?}",
+                        stderr.trim()
+                    )
+                });
+            }
+            result
+        }
+
+        fn record_form(&mut self, form: ImageCliForm, result: Result<(), String>) {
+            if result.is_ok() {
+                self.passed.insert(form);
+            }
+            let argv = match form {
+                ImageCliForm::LifecycleMonitor => ImageCli::LifecycleMonitor.argv().join(" "),
+                _ => String::new(),
+            };
+            self.record(format!("{} ({argv})", form.name()), result);
         }
 
         fn record(&mut self, name: String, result: Result<(), String>) {
@@ -382,6 +521,11 @@ mod linux {
         )?;
         ctx.raw_ok(true, &["config", "set", "--", SRC, USER_KEY, "contract"])?;
         ctx.raw_ok(true, &["config", "template", "create", "--", SRC, TEMPLATE])?;
+
+        // The agent wait's wake-up hint: the production argv in this
+        // (non-default) project, and the production parser on a real event.
+        let monitor = ctx.lifecycle_monitor();
+        ctx.record_form(ImageCliForm::LifecycleMonitor, monitor);
 
         // READY capture: snapshot, then copy the snapshot.
         ctx.call(ImageCli::SnapshotCreate {
@@ -682,6 +826,36 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::{Contract, ImageCliForm, contract_for, missing_forms};
+
+        #[test]
+        fn monitor_reader_refusal_kills_and_reaps_before_return() {
+            use std::os::unix::fs::PermissionsExt;
+            let scratch =
+                std::env::temp_dir().join(format!("wssp-contract-reader-{}", std::process::id()));
+            std::fs::create_dir_all(&scratch).unwrap();
+            let binary = scratch.join("incus");
+            // exec avoids leaving a descendant when contract kills its child.
+            std::fs::write(&binary, "#!/bin/sh\ntrap '' TERM\nexec sleep 60\n").unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut ctx = super::Ctx {
+                binary: binary.to_str().unwrap().to_owned(),
+                project: "test".into(),
+                run_id: "test".into(),
+                scratch: scratch.clone(),
+                results: Vec::new(),
+                passed: Default::default(),
+            };
+            super::REFUSE_MONITOR_READER.set(true);
+            let start = std::time::Instant::now();
+            let error = ctx.lifecycle_monitor().unwrap_err();
+            assert!(error.contains("monitor reader thread"), "{error}");
+            assert!(start.elapsed() < std::time::Duration::from_secs(1));
+            let pid = super::MONITOR_CHILD.get();
+            assert!(pid > 1);
+            assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+            std::fs::remove_file(binary).unwrap();
+            std::fs::remove_dir(scratch).unwrap();
+        }
 
         #[test]
         fn pool_names_are_plain_identifiers() {

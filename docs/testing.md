@@ -721,7 +721,9 @@ Shim tests pin the argv the runtime sends; they cannot tell whether the real
 `incus` accepts it. Every image-store, template-capture and offload-publish
 CLI call goes through one builder, `sandbox_runtime::cli_contract::ImageCli`
 (`IncusClient::image_run` takes nothing else), and the live contract
-`incus-cli-contract` runs each form against a real Incus:
+`incus-cli-contract` runs each form against a real Incus (including the agent
+wait's `monitor --type=lifecycle --format=json`, whose event for the contract
+VM must parse with the production `parse_lifecycle_event`):
 
 ```sh
 cargo run -p sandbox-runtime --bin incus-cli-contract -- <storage-pool>
