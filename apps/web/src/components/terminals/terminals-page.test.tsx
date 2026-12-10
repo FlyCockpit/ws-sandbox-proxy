@@ -297,10 +297,20 @@ describe("Terminals page", () => {
     expect(onKindChange).toHaveBeenCalledWith("sandbox");
   });
 
-  it("a filter with nothing open says so, distinct from no terminals at all", async () => {
+  it("a filter with nothing open shows a kind-specific empty title and Clear filters action", async () => {
     server.terminals = [hostTerminal()];
-    mount("sandbox");
-    expect(await screen.findByText(page.emptyFiltered)).toBeTruthy();
+    const user = userEvent.setup();
+    const onKindChange = mount("sandbox");
+    expect(await screen.findByText(page.empty.titleByKind.sandbox)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: page.filter.clear }));
+    expect(onKindChange).toHaveBeenCalledWith("all");
+  });
+
+  it("host filter empty state shows the host-specific title", async () => {
+    server.terminals = [sandboxTerminal()];
+    mount("host");
+    expect(await screen.findByText(page.empty.titleByKind.host)).toBeTruthy();
+    expect(screen.getByRole("button", { name: page.filter.clear })).toBeTruthy();
   });
 
   it("End asks first, then ends exactly that terminal and refreshes", async () => {
@@ -330,7 +340,7 @@ describe("Terminals page", () => {
     await user.click(screen.getByRole("button", { name: "End the terminal on dev-box" }));
     await user.click(
       within(await screen.findByRole("alertdialog")).getByRole("button", {
-        name: enCommon.actions.cancel,
+        name: page.end.cancel,
       }),
     );
     expect(server.calls.some((c) => c.procedure === "terminals.end")).toBe(false);
@@ -370,10 +380,12 @@ describe("Terminals page", () => {
       expect(el).toBeTruthy();
       return el!;
     });
-    expect(
-      within(desk).getByText(/Offline · Not connected; start it with wssp host run/),
-    ).toBeTruthy();
-    expect(within(desk).queryByRole("link")).toBeNull();
+    expect(within(desk).getByText(/Offline · Start the daemon with wssp host run/)).toBeTruthy();
+    const viewHost = within(desk).getByRole("link", { name: page.viewHost });
+    expect(viewHost.getAttribute("href")).toBe("/en-US/settings/hosts/host-2");
+    const grid = desk.parentElement!;
+    expect(grid.className).toContain("lg:grid-cols-2");
+    expect(grid.className).not.toContain("md:grid-cols-2");
     const halo = document.querySelector<HTMLElement>('[data-new-terminal-target="host-1"]')!;
     expect(within(halo).getByText(/A terminal is open here/)).toBeTruthy();
     // Already open there: the button says it starts a new one (ending the other).
@@ -420,13 +432,38 @@ describe("Terminals page", () => {
     expect(help.textContent).toBe(page.howToTurnOn);
     expect(help.getAttribute("href")).toBe("/en-US/settings/hosts/host-1#terminal");
     expect(within(halo).queryByRole("link", { name: /Open a terminal/ })).toBeNull();
-    // Offline wins: the person must start the daemon first.
+    // Offline wins: the person must start the daemon first, and can view the host.
     const away = document.querySelector<HTMLElement>('[data-new-terminal-target="host-3"]')!;
-    expect(within(away).getByText(/start it with wssp host run/)).toBeTruthy();
-    expect(within(away).queryByRole("link")).toBeNull();
+    expect(within(away).getByText(/Start the daemon with wssp host run/)).toBeTruthy();
+    expect(within(away).getByRole("link", { name: page.viewHost }).getAttribute("href")).toBe(
+      "/en-US/settings/hosts/host-3",
+    );
     // The filtered empty state names only hosts.
-    expect(screen.queryByText(/Can't tell yet/)).toBeNull();
+    expect(screen.queryByText(new RegExp(page.hostTerminalUnknown))).toBeNull();
     expect(screen.getByText(page.empty.description.host)).toBeTruthy();
+  });
+
+  it("a revoked host card shows re-enroll copy instead of wssp host run and offers View host", async () => {
+    server.hosts = [
+      host({
+        id: "host-revoked",
+        label: "old-box",
+        status: "REVOKED",
+        lastConnectedAt: minutesAgo(600),
+        lastHeartbeatAt: null,
+      }),
+    ];
+    mount("host");
+    const revoked = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-new-terminal-target="host-revoked"]');
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    expect(within(revoked).getByText(new RegExp(page.hostRevoked))).toBeTruthy();
+    expect(revoked.textContent).not.toContain("wssp host run");
+    expect(within(revoked).getByRole("link", { name: page.viewHost }).getAttribute("href")).toBe(
+      "/en-US/settings/hosts/host-revoked",
+    );
   });
 
   it("hosts cached while the filter hid them are never judged stale before the refetch lands", async () => {

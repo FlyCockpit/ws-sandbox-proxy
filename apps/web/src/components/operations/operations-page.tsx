@@ -170,6 +170,17 @@ export function OperationsPage({
             </Button>
           </div>
         ) : null}
+        {filtered ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="touch"
+            data-clear-filters="bar"
+            onClick={() => onSearchChange({})}
+          >
+            {t("operations:filter.clear")}
+          </Button>
+        ) : null}
       </div>
       <QueryBoundary
         query={{
@@ -191,7 +202,17 @@ export function OperationsPage({
               filtered ? "operations:empty.filteredDescription" : "operations:empty.description",
             )}
             action={
-              filtered ? undefined : (
+              filtered ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="touch"
+                  data-clear-filters="empty"
+                  onClick={() => onSearchChange({})}
+                >
+                  {t("operations:filter.clear")}
+                </Button>
+              ) : (
                 <Link
                   to="/$lang/dashboard/sandboxes"
                   params={{ lang }}
@@ -208,7 +229,7 @@ export function OperationsPage({
           <>
             <ul
               aria-label={t("operations:listRegion")}
-              className="min-w-0 divide-y rounded-xl border sm:hidden"
+              className="min-w-0 divide-y rounded-xl border lg:hidden"
             >
               {items.map((item) => (
                 <OperationCard
@@ -220,7 +241,7 @@ export function OperationsPage({
                 />
               ))}
             </ul>
-            <WideContent className="hidden rounded-xl border sm:block">
+            <WideContent className="hidden rounded-xl border lg:block">
               <table
                 aria-label={t("operations:listRegion")}
                 className="w-full min-w-[760px] text-left text-xs"

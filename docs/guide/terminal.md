@@ -19,7 +19,7 @@ command/file tools follow [ADR-006](../design/adr-006-agent-host-access.md).
   **replaces** the first: the old one ends with "replaced" and its shell is
   closed. Input from a replaced attachment reaches nothing.
 - **A new shell every time, except a short reattach.** End session, closing the
-  tab, the shell exiting, or any other end is final; **Attach again** starts a
+  tab, the shell exiting, or any other end is final; **Reattach terminal** starts a
   new shell process. The one exception: when the node daemon supports it
   (`terminalResume`), a sandbox terminal survives
   a relay reconnect or a server restart. The page shows "Reconnecting…", keeps
@@ -27,14 +27,14 @@ command/file tools follow [ADR-006](../design/adr-006-agent-host-access.md).
   (120 s by default, at most 10 minutes; at most 3 attempts, one tab at a
   time). Typed input is never replayed, and if the host had to drop output
   while you were away the page says so. If it cannot reattach in time it shows
-  **Attach again**. Host terminals never reattach. Long-running work still
+  **Reattach terminal**. Host terminals never reattach. Long-running work still
   belongs in a command (`commands.start`) or a terminal multiplexer inside the
   guest.
 - **Terminals page.** **Terminals** in the sidebar (phone: bottom tabs) lists
   your open browser terminals on your sandboxes and hosts: which browser
   opened each, when, its last keystroke or output, and whether it is attached.
   **Open here** goes to its sandbox or host page; attaching there replaces the
-  other tab (a fresh shell). **End** closes it after a confirmation, and the
+  other tab (a fresh shell). **End terminal** closes it after a confirmation, and the
   other tab says it was ended from the Terminals page. It shows only your own
   terminals, for admins too. A terminal ends when its sandbox or host page
   is left or its tab closes, so the page lists live ones only.
@@ -53,7 +53,7 @@ command/file tools follow [ADR-006](../design/adr-006-agent-host-access.md).
 
 - **End session** ends the shell (the CloseIntent above) and always asks
   first in a dialog. There is no "stop viewing" that leaves the shell
-  running: every end is final, and **Attach again** starts a new shell.
+  running: every end is final, and **Reattach terminal** starts a new shell.
 - **Maximize / Restore** lets the terminal fill the screen (inside the
   phone's safe areas, above the phone's bottom navigation, and above the
   on-screen keyboard while it is open) and puts it back; the terminal
@@ -68,11 +68,11 @@ command/file tools follow [ADR-006](../design/adr-006-agent-host-access.md).
     red when the terminal was refused and grey when it ended. The list shows
     this page's terminal and **New terminal…**, which goes to Sandboxes (or
     Hosts), where terminals are attached; leaving the page ends this terminal.
-  - **⋯** has two groups. **Type & view**: Show/Hide keys, Paste…, Photo /
+  - **⋯** has two groups. **Type & view**: Show/Hide keys, Paste & review…, Photo /
     camera…, text size, **Select text**, Copy selection and (on a CLI login)
     Type it for me. **Session**: End session… (red, asks first), or on an
-    ended terminal Attach again and **Close terminal** (clears the ended view).
-  - There is no status line: the reason a terminal ended (with Attach again)
+    ended terminal Reattach terminal and **Close terminal** (clears the ended view).
+  - There is no status line: the reason a terminal ended (with Reattach terminal)
     and warnings appear inside the terminal area, and copy/paste results as
     a toast.
 - **Select text** shows the terminal's text as of now in a box where it can
@@ -95,7 +95,7 @@ phones) opens:
     keyboard (tap twice quickly to lock it); hold for about 0.4 s to open a
     letter grid, slide to a key and lift to send that combination
     (Ctrl+C, Ctrl+R, Alt+B, …). Alt is sent as an ESC prefix.
-- **Paste…**: a box to check text before it is sent, with **Paste from
+- **Paste & review…**: a box to check text before it is sent, with **Paste from
   clipboard** (when the browser allows reading it; otherwise long-press the
   box and choose Paste) and **Press Enter after sending**. It takes the same
   path as the Paste button: bracketed when the program asked for it, markers

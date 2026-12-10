@@ -2,7 +2,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import enCommon from "@wssp/locales/src/en-US/common.json";
 import en from "@wssp/locales/src/en-US/terminal.json";
+import esCommon from "@wssp/locales/src/es-MX/common.json";
 import es from "@wssp/locales/src/es-MX/terminal.json";
 import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
@@ -12,6 +14,7 @@ import { FakeTerminalView, FakeWebSocket, flush } from "@/test/terminal-fakes";
 const mint = vi.hoisted(() => vi.fn());
 const raise = vi.hoisted(() => vi.fn());
 const factor = vi.hoisted(() => ({ enabled: true }));
+const sensitive = vi.hoisted(() => ({ unavailable: false }));
 vi.mock("@/hooks/use-auth-session", () => ({
   useAuthSession: () => ({
     state: { status: "authenticated", session: { user: { twoFactorEnabled: factor.enabled } } },
@@ -19,7 +22,7 @@ vi.mock("@/hooks/use-auth-session", () => ({
 }));
 vi.mock("@wssp/env/web", () => ({ env: { VITE_SERVER_URL: "https://app.example.test" } }));
 vi.mock("@/hooks/use-sensitive-access-unavailable", () => ({
-  useSensitiveAccessUnavailable: () => false,
+  useSensitiveAccessUnavailable: () => sensitive.unavailable,
 }));
 vi.mock("@/hooks/use-two-factor-redirect", () => ({ useTwoFactorRedirect: () => () => false }));
 vi.mock("@tanstack/react-router", () => ({
@@ -46,6 +49,7 @@ import { HostTerminal } from "./host-detail-page";
 
 beforeEach(() => {
   factor.enabled = true;
+  sensitive.unavailable = false;
   mint.mockReset();
   raise.mockReset();
   FakeWebSocket.reset();
@@ -83,7 +87,10 @@ async function mount(
   const i18n = createInstance();
   await i18n.init({
     lng: lang,
-    resources: { "en-US": { terminal: en }, "es-MX": { terminal: es } },
+    resources: {
+      "en-US": { terminal: en, common: enCommon },
+      "es-MX": { terminal: es, common: esCommon },
+    },
   });
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -170,7 +177,10 @@ it("optional mode attaches without a code and online raise stays unconfirmed unt
   await user.click(screen.getByRole("button", { name: en.actions.attach }));
   await waitFor(() => expect(mint).toHaveBeenCalledTimes(1));
   expect(mint.mock.calls[0]?.[0]).not.toHaveProperty("code");
+  expect(screen.getAllByText(en.host.optional)).toHaveLength(1);
   await user.click(screen.getByRole("button", { name: en.host.raise }));
+  const confirmDialog = await screen.findByRole("alertdialog");
+  await user.click(within(confirmDialog).getByRole("button", { name: en.host.raiseConfirmAction }));
   await screen.findByText(en.host.unconfirmed);
   expect(screen.queryByText(en.host.confirmed)).toBeNull();
   await act(async () => acknowledge());
@@ -178,6 +188,24 @@ it("optional mode attaches without a code and online raise stays unconfirmed unt
   view.unmount();
   await mount(false, "en-US", false);
   expect(screen.queryByRole("button", { name: en.host.raise })).toBeNull();
+  expect(screen.queryByLabelText(en.host.code)).toBeNull();
+  expect(screen.getAllByText(en.host.offline)).toHaveLength(1);
+});
+
+it("cancelling the Require authenticator code confirmation dialog sends no mutation", async () => {
+  const user = userEvent.setup();
+  await mount(false);
+  await user.click(screen.getByRole("button", { name: en.host.raise }));
+  const dialog = await screen.findByRole("alertdialog");
+  await user.click(within(dialog).getByRole("button", { name: enCommon.actions.cancel }));
+  expect(raise).not.toHaveBeenCalled();
+});
+
+it("impersonation shows the sensitive-access message instead of 'Host terminal refused'", async () => {
+  sensitive.unavailable = true;
+  await mount();
+  expect(screen.getByText(en.host.sensitiveAccessUnavailable)).toBeTruthy();
+  expect(screen.queryByText(en.host.refused)).toBeNull();
 });
 
 it("a timeout response with confirmed false remains unconfirmed", async () => {
@@ -185,6 +213,8 @@ it("a timeout response with confirmed false remains unconfirmed", async () => {
   const user = userEvent.setup();
   await mount(false);
   await user.click(screen.getByRole("button", { name: en.host.raise }));
+  const dialog = await screen.findByRole("alertdialog");
+  await user.click(within(dialog).getByRole("button", { name: en.host.raiseConfirmAction }));
   await screen.findByText(en.host.unconfirmed);
   expect(screen.queryByText(en.host.confirmed)).toBeNull();
 });
@@ -430,4 +460,48 @@ it("host terminals off at the node: no code form or Attach, just how to turn the
   // Said once, not as both a status line and a panel note.
   expect(screen.queryByText(en.host.disabled)).toBeNull();
   expect(screen.queryByText(en.host.required)).toBeNull();
+});
+
+it("HostTerminal TOTP raise dialog resets stale failure on reopen and closes if policy becomes required", async () => {
+  const user = userEvent.setup();
+  raise.mockRejectedValueOnce(new Error("host offline"));
+  const i18n = createInstance();
+  await i18n.init({
+    lng: "en-US",
+    resources: { "en-US": { terminal: en, common: enCommon } },
+  });
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  const view = render(
+    <QueryClientProvider client={queryClient}>
+      <I18nextProvider i18n={i18n}>
+        <HostTerminal
+          hostId="host-1"
+          lang="en-US"
+          policy={{ hostTerminal: true, requireHostTerminalTotp: false, policyRevision: 1 }}
+        />
+      </I18nextProvider>
+    </QueryClientProvider>,
+  );
+  await user.click(screen.getByRole("button", { name: en.host.raise }));
+  await user.click(await screen.findByRole("button", { name: en.host.raiseConfirmAction }));
+  expect(await screen.findByText(en.host.raiseFailed)).toBeTruthy();
+  // Reopening clears the stale error alert.
+  await user.click(screen.getByRole("button", { name: en.host.raise }));
+  expect(screen.queryByText(en.host.raiseFailed)).toBeNull();
+  expect(await screen.findByRole("alertdialog")).toBeTruthy();
+  // If policy flips to required while dialog is open, the dialog closes.
+  view.rerender(
+    <QueryClientProvider client={queryClient}>
+      <I18nextProvider i18n={i18n}>
+        <HostTerminal
+          hostId="host-1"
+          lang="en-US"
+          policy={{ hostTerminal: true, requireHostTerminalTotp: true, policyRevision: 2 }}
+        />
+      </I18nextProvider>
+    </QueryClientProvider>,
+  );
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
 });

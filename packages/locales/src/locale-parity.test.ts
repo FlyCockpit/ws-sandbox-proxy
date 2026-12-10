@@ -180,7 +180,11 @@ describe("guide UI labels match en-US", () => {
     ],
     ["guide/pools.md", "sandboxes", ["create.latest"]],
     ["guide/sandboxes.md", "sandboxes", ["create.latest", "create.sizeTitle", "fields.allocation"]],
-    ["guide/terminal.md", "terminal", ["actions.attach", "actions.reattach", "actions.copy"]],
+    [
+      "guide/terminal.md",
+      "terminal",
+      ["actions.attach", "actions.reattach", "actions.copy", "utilities.paste", "page.end.action"],
+    ],
   ] as const)("%s uses %s labels", (path, ns, keys) => {
     const guide = readFileSync(join(root, "../../../docs", path), "utf8").replace(/\s+/g, " ");
     for (const key of keys) {

@@ -1,5 +1,9 @@
 import { OUTPUT_HEAD_BYTES, OUTPUT_TAIL_BYTES } from "@wssp/api/sandbox/contracts";
+import { Button } from "@wssp/ui/components/button";
+import { useCopyToClipboard } from "@wssp/ui/hooks/use-copy-to-clipboard";
 import { cn } from "@wssp/ui/lib/utils";
+import { Check, Copy, WrapText } from "lucide-react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -44,7 +48,30 @@ export function CommandOutputView(props: CommandOutputProps) {
         {t("operations:sensitiveAccessUnavailable")}
       </p>
     );
-  return <AuthorizedCommandOutputView {...props} />;
+  return <AuthorizedCommandOutputView key={props.operationId} {...props} />;
+}
+
+type CopyPiece = { type: "text"; text: string } | { type: "gap"; start: number; end: number };
+
+function formatOutputForCopy(
+  pieces: readonly CopyPiece[],
+  formatGap: (piece: { start: number; end: number }) => string,
+): string {
+  let out = "";
+  for (let i = 0; i < pieces.length; i += 1) {
+    const piece = pieces[i];
+    if (!piece) continue;
+    if (piece.type === "text") {
+      out += piece.text;
+      continue;
+    }
+    const marker = formatGap(piece);
+    if (out.length > 0 && !out.endsWith("\n")) out += "\n";
+    out += marker;
+    const next = pieces[i + 1];
+    if (next && (next.type === "gap" || !next.text.startsWith("\n"))) out += "\n";
+  }
+  return out;
 }
 
 function AuthorizedCommandOutputView({
@@ -56,6 +83,8 @@ function AuthorizedCommandOutputView({
   timing,
 }: CommandOutputProps) {
   const { t } = useTranslation(["operations"]);
+  const [wrapLines, setWrapLines] = useState(true);
+  const { copied, copy } = useCopyToClipboard();
   const { snapshot, status, connection } = useCommandOutput({
     operationId,
     enabled: true,
@@ -67,18 +96,35 @@ function AuthorizedCommandOutputView({
   const pieces = snapshot?.pieces ?? [];
   const hasText = pieces.some((piece) => piece.type === "text" && piece.text.length > 0);
   const hasStderr = pieces.some((piece) => piece.type === "text" && piece.stream !== "stdout");
+  const showLogArea =
+    status !== "expired" && status !== "notFound" && status !== "loading" && status !== "signedOut";
+  const showStderrLegend = showLogArea && hasStderr;
 
-  let statusLine: string;
+  let statusLine: string | null;
   if (status === "signedOut") statusLine = t("operations:output.signedOut");
   else if (status === "expired") statusLine = t("operations:output.expired");
   else if (status === "notFound") statusLine = t("operations:output.notFound");
   else if (status === "loading") statusLine = t("operations:output.loading");
   else if (status === "complete")
-    statusLine = t("operations:output.complete", {
-      total: formatBytes(snapshot?.totalBytes ?? snapshot?.receivedBytes ?? 0, locale),
-    });
+    statusLine =
+      !hasText && pieces.length === 0
+        ? null
+        : t("operations:output.complete", {
+            total: formatBytes(snapshot?.totalBytes ?? snapshot?.receivedBytes ?? 0, locale),
+          });
   else if (status === "unsealed") statusLine = t("operations:output.unsealed");
   else statusLine = settled ? t("operations:output.waitingFinal") : t("operations:output.live");
+
+  const copyOutput = () => {
+    const text = formatOutputForCopy(pieces, (piece) =>
+      t("operations:output.gap", {
+        size: formatBytes(piece.end - piece.start, locale),
+        start: piece.start,
+        end: piece.end,
+      }),
+    );
+    void copy(text);
+  };
 
   return (
     <section
@@ -86,17 +132,59 @@ function AuthorizedCommandOutputView({
       data-output-status={status}
       className="flex min-w-0 flex-col gap-3 rounded-xl border bg-card p-4 text-card-foreground"
     >
-      <h2 id="operation-output" className="font-heading text-sm font-semibold">
-        {t("operations:output.title")}
-      </h2>
-      <p role="status" data-output-line="" className="text-sm text-muted-foreground">
-        {statusLine}
-      </p>
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <h2 id="operation-output" className="font-heading text-sm font-semibold">
+          {t("operations:output.title")}
+        </h2>
+        {showLogArea && hasText ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="touch"
+              aria-pressed={wrapLines}
+              data-output-wrap=""
+              onClick={() => setWrapLines((current) => !current)}
+            >
+              <WrapText aria-hidden="true" className="size-4" />
+              {t("operations:output.wrapLines")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="touch"
+              data-output-copy=""
+              onClick={copyOutput}
+            >
+              {copied ? (
+                <Check aria-hidden="true" className="size-4" />
+              ) : (
+                <Copy aria-hidden="true" className="size-4" />
+              )}
+              {t(copied ? "operations:output.copied" : "operations:output.copy")}
+            </Button>
+          </div>
+        ) : null}
+      </div>
+      {statusLine !== null || showStderrLegend ? (
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-1">
+          {statusLine !== null ? (
+            <p role="status" data-output-line="" className="text-sm text-muted-foreground">
+              {statusLine}
+            </p>
+          ) : null}
+          {showStderrLegend ? (
+            <p data-output-stderr-legend="" className="text-xs text-muted-foreground">
+              {t("operations:output.stderrLegend")}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
       {connection !== "ok" ? (
         <p
           role="alert"
           data-output-connection={connection}
-          className="rounded-md border border-amber-600/40 bg-amber-600/10 p-3 text-sm text-amber-800 dark:text-amber-300"
+          className="rounded-md border border-state-warning/40 bg-state-warning-bg p-3 text-sm text-foreground"
         >
           {t(`operations:output.${connection}`)}
         </p>
@@ -114,19 +202,19 @@ function AuthorizedCommandOutputView({
           })}
         </p>
       ) : null}
-      {status !== "expired" &&
-      status !== "notFound" &&
-      status !== "loading" &&
-      status !== "signedOut" ? (
+      {showLogArea ? (
         hasText || pieces.length > 0 ? (
-          // A log region, not a copy field: it is read, not copied as one
-          // value. `aria-live="off"`: appended output is not announced.
+          // Log region (`aria-live="off"` so appended output is not announced).
+          // Copy output preserves omitted-range markers via `formatOutputForCopy`.
           <div
             role="log"
             aria-live="off"
             aria-label={t("operations:output.region")}
             data-output=""
-            className="max-h-[60svh] min-w-0 overflow-x-auto overflow-y-auto overscroll-contain whitespace-pre-wrap break-words rounded-md border bg-muted/30 p-3 font-mono text-xs leading-relaxed"
+            className={cn(
+              "max-h-[60svh] min-w-0 overflow-x-auto overflow-y-auto overscroll-contain rounded-md border bg-muted/30 p-3 font-mono text-xs leading-relaxed",
+              wrapLines ? "whitespace-pre-wrap break-words" : "whitespace-pre",
+            )}
           >
             {pieces.map((piece) =>
               piece.type === "gap" ? (
@@ -159,9 +247,6 @@ function AuthorizedCommandOutputView({
               : t("operations:output.empty")}
           </p>
         )
-      ) : null}
-      {hasStderr && status !== "expired" ? (
-        <p className="text-xs text-muted-foreground">{t("operations:output.stderrLegend")}</p>
       ) : null}
       {snapshot?.expiresAt && status === "complete" ? (
         <p className="text-xs text-muted-foreground">

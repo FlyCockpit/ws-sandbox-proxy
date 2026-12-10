@@ -60,22 +60,31 @@ vi.mock("@tanstack/react-router", () => ({
     className,
     to,
     params,
+    search,
+    hash,
   }: {
     children: ReactNode;
     className?: string;
     to: string;
     params?: Record<string, string>;
-  }) => (
-    <a
-      className={className}
-      href={Object.entries(params ?? {}).reduce(
-        (path, [key, value]) => path.replace(`$${key}`, value),
-        to,
-      )}
-    >
-      {children}
-    </a>
-  ),
+    search?: Record<string, string | undefined>;
+    hash?: string;
+  }) => {
+    let href = Object.entries(params ?? {}).reduce(
+      (path, [key, value]) => path.replace(`$${key}`, value),
+      to,
+    );
+    const qs = new URLSearchParams(
+      Object.entries(search ?? {}).filter((entry): entry is [string, string] => entry[1] != null),
+    ).toString();
+    if (qs) href += `?${qs}`;
+    if (hash) href += `#${hash}`;
+    return (
+      <a className={className} href={href}>
+        {children}
+      </a>
+    );
+  },
 }));
 vi.mock("@/utils/orpc", async () => {
   const { fakeSandboxOrpc } = await import("@/test/sandbox-fake");
@@ -364,6 +373,12 @@ it("names a captured revision slug vN and keeps its exact ID copyable under Adva
   expect(field.textContent).toBe("web v4");
   const advanced = field.parentElement!.querySelector("details[data-advanced-details]")!;
   expect(advanced.hasAttribute("open")).toBe(false);
+  expect(advanced.querySelector("summary")?.textContent).toContain(
+    enOperations.detail.fields.capturedRevisionId,
+  );
+  expect(advanced.querySelector("summary [data-advanced-details-preview]")?.textContent).toBe(
+    "rev-capt…",
+  );
   expect(advanced.textContent).toContain("rev-capt…");
   expect(
     within(advanced as HTMLElement).getByRole("button", {
@@ -795,6 +810,180 @@ describe("S0 sensitive session unavailable", () => {
     const before = calls("getCommandOutput").length;
     await sleep(100);
     expect(calls("getCommandOutput")).toHaveLength(before);
+  });
+});
+
+describe("operation detail UX improvements (Cycle 3)", () => {
+  it("gives the sandbox link a 44px touch target", async () => {
+    server.current.operations = [operationRow({ state: "SUCCEEDED", completedAt: new Date() })];
+    mount();
+    const link = await screen.findByRole("link", { name: "quiet-otter" });
+    expect(link.className).toContain("min-h-11");
+  });
+
+  it("hides the offline banner on settled operations and shows it on UNKNOWN_OUTCOME", async () => {
+    Object.assign(op(), {
+      state: "SUCCEEDED",
+      completedAt: new Date(),
+      sandbox: {
+        id: "sbx-1",
+        state: "READY",
+        generation: 1,
+        host: fakeHost({ status: "DISCONNECTED" }),
+      },
+    });
+    output().complete = true;
+    const view = mount();
+    await waitFor(() => expect(pill()).toBe("SUCCEEDED"));
+    expect(document.querySelector("[data-host-offline]")).toBeNull();
+    view.unmount();
+
+    Object.assign(op(), { state: "UNKNOWN_OUTCOME", completedAt: new Date() });
+    mount();
+    await waitFor(() => expect(pill()).toBe("UNKNOWN_OUTCOME"));
+    expect(document.querySelector("[data-host-offline]")).not.toBeNull();
+  });
+
+  it("says 'Not sent' when a settled operation was never dispatched, and 'Not sent yet' while pending", async () => {
+    Object.assign(op(), { state: "CANCELLED", dispatchedAt: null, completedAt: new Date() });
+    output().complete = true;
+    const view = mount();
+    await waitFor(() => expect(pill()).toBe("CANCELLED"));
+    expect(screen.getByText(enOperations.detail.neverDispatched)).toBeTruthy();
+    expect(screen.queryByText(enOperations.detail.notDispatched)).toBeNull();
+    view.unmount();
+
+    Object.assign(op(), { state: "QUEUED", dispatchedAt: null, completedAt: null });
+    mount();
+    await waitFor(() => expect(pill()).toBe("QUEUED"));
+    expect(screen.getByText(enOperations.detail.notDispatched)).toBeTruthy();
+  });
+
+  it("shows top failure summary with recovery links and respects READY vs DELETED sandboxes", async () => {
+    Object.assign(op(), {
+      state: "FAILED",
+      errorCode: "timeout",
+      completedAt: new Date(),
+      sandbox: { id: "sbx-1", name: "sbx-1", state: "READY", generation: 1, host: fakeHost() },
+    });
+    output().complete = true;
+    const view = mount();
+    const summary = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>("[data-operation-failure-summary]");
+      expect(node).not.toBeNull();
+      return node!;
+    });
+    expect(
+      within(summary)
+        .getByRole("link", { name: enOperations.detail.recovery.openSandbox })
+        .getAttribute("href"),
+    ).toBe("/en-US/dashboard/sandboxes/sbx-1");
+    expect(
+      within(summary)
+        .getByRole("link", { name: enOperations.detail.recovery.openTerminal })
+        .getAttribute("href"),
+    ).toBe("/en-US/dashboard/sandboxes/sbx-1#terminal");
+    expect(
+      within(summary)
+        .getByRole("link", { name: enOperations.detail.recovery.sandboxOperations })
+        .getAttribute("href"),
+    ).toBe("/en-US/dashboard/operations?sandboxId=sbx-1");
+    view.unmount();
+
+    Object.assign(op(), {
+      state: "FAILED",
+      errorCode: "timeout",
+      completedAt: new Date(),
+      sandboxState: "DELETED",
+      sandbox: { id: "sbx-1", name: "sbx-1", state: "DELETED", generation: 2, host: null },
+    });
+    mount();
+    const deletedSummary = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>("[data-operation-failure-summary]");
+      expect(node).not.toBeNull();
+      return node!;
+    });
+    expect(
+      within(deletedSummary).queryByRole("link", {
+        name: enOperations.detail.recovery.openSandbox,
+      }),
+    ).toBeNull();
+    expect(
+      within(deletedSummary).queryByRole("link", {
+        name: enOperations.detail.recovery.openTerminal,
+      }),
+    ).toBeNull();
+    expect(
+      within(deletedSummary).getByRole("link", {
+        name: enOperations.detail.recovery.sandboxOperations,
+      }),
+    ).toBeTruthy();
+  });
+
+  it("CommandOutputView offers Copy output and Wrap lines, puts stderr legend above log, and skips '0 B' line when empty", async () => {
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    appendOutput(output(), "stdout", "line 1\n");
+    appendOutput(output(), "stderr", "err 2\n");
+    output().complete = true;
+    Object.assign(op(), { state: "SUCCEEDED", exitCode: 0, completedAt: new Date() });
+    const view = mount();
+    await waitFor(() => expect(outputText()).toBe("line 1\nerr 2\n"));
+    const wrapBtn = screen.getByRole("button", { name: enOperations.output.wrapLines });
+    expect(wrapBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(pre()?.className).toContain("whitespace-pre-wrap");
+    await user.click(wrapBtn);
+    expect(wrapBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(pre()?.className).toContain("whitespace-pre");
+    expect(pre()?.className).not.toContain("whitespace-pre-wrap");
+
+    await user.click(screen.getByRole("button", { name: enOperations.output.copy }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("line 1\nerr 2\n"));
+
+    const legend = document.querySelector("[data-output-stderr-legend]")!;
+    expect(legend.compareDocumentPosition(pre()!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    view.unmount();
+
+    // Completed with zero bytes: no "Complete: 0 B produced in total." line.
+    server.current.outputs.set("op-1", { attempt: 1, chunks: [], gaps: [], complete: true });
+    mount();
+    expect(await screen.findByText(enOperations.output.emptyComplete)).toBeTruthy();
+    expect(document.querySelector("[data-output-line]")).toBeNull();
+    expect(screen.queryByRole("button", { name: enOperations.output.copy })).toBeNull();
+  });
+
+  it("CommandOutputView Copy output preserves omitted-range gap markers instead of fusing head and tail", async () => {
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const enc = new TextEncoder();
+    server.current.outputs.set("op-1", {
+      attempt: 1,
+      chunks: [
+        { offset: 0, stream: "stdout", bytes: enc.encode("HEAD") },
+        { offset: 1004, stream: "stdout", bytes: enc.encode("TAIL") },
+      ],
+      gaps: [{ start: 4, end: 1004 }],
+      complete: true,
+      truncated: true,
+    });
+    Object.assign(op(), { state: "SUCCEEDED", exitCode: 0, completedAt: new Date() });
+    mount();
+    await waitFor(() => expect(document.querySelector("[data-output-gap]")).not.toBeNull());
+    await user.click(screen.getByRole("button", { name: enOperations.output.copy }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const copied = writeText.mock.calls[0]?.[0] ?? "";
+    expect(copied).toContain("HEAD\n");
+    expect(copied).toContain("\nTAIL");
+    expect(copied).not.toContain("HEADTAIL");
+    expect(copied).toContain("4–1004");
   });
 });
 

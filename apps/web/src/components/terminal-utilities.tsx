@@ -123,7 +123,7 @@ export function UtilityMenuItems({
             data-utility="smaller"
             aria-label={t("terminal:utilities.smaller")}
             disabled={fontSize <= FONT_SIZE_MIN}
-            className="justify-center border px-3"
+            className="min-w-11 justify-center border px-3"
             onClick={() => onFontSize(fontSize - 1)}
           >
             {t("terminal:utilities.smallerShort")}
@@ -145,7 +145,7 @@ export function UtilityMenuItems({
             data-utility="larger"
             aria-label={t("terminal:utilities.larger")}
             disabled={fontSize >= FONT_SIZE_MAX}
-            className="justify-center border px-3"
+            className="min-w-11 justify-center border px-3"
             onClick={() => onFontSize(fontSize + 1)}
           >
             {t("terminal:utilities.largerShort")}
@@ -153,6 +153,7 @@ export function UtilityMenuItems({
           <DropdownMenuItem
             closeOnClick={false}
             data-utility="reset"
+            aria-label={t("terminal:utilities.resetLabel")}
             disabled={fontSizeIsDefault}
             className="justify-center border px-3"
             onClick={() => onFontSize(null)}

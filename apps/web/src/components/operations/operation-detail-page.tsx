@@ -11,7 +11,7 @@ import {
   AlertDialogTitle,
 } from "@wssp/ui/components/alert-dialog";
 import { BidiText } from "@wssp/ui/components/bidi-text";
-import { Button } from "@wssp/ui/components/button";
+import { Button, buttonVariants } from "@wssp/ui/components/button";
 import { ArrowLeft } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -166,6 +166,7 @@ export function OperationDetailPage({
         />
       ) : null}
       <OperationDetail
+        key={query.data.id}
         operation={query.data}
         lang={lang}
         locale={i18n.language}
@@ -220,6 +221,7 @@ function OperationDetail({
   const tone = operationTone(operation.state);
   const sandboxDeleted = operation.sandbox.state === "DELETED";
   const hostOffline = !sandboxDeleted && sandboxHostView(operation.sandbox.host, now) === "offline";
+  const showFailureSummary = operation.state === "FAILED" || operation.state === "UNKNOWN_OUTCOME";
   const took = durationMs(operation.dispatchedAt ?? operation.createdAt, operation.completedAt);
   // Waiting for the host: the read says CANCEL_REQUESTED, or our request was
   // just answered with it and the read has not caught up. Never CANCELLED
@@ -247,6 +249,7 @@ function OperationDetail({
               type="button"
               size="touch"
               variant="outline"
+              className="text-destructive"
               disabled={unavailable || cancel.isPending}
               onClick={() => {
                 if (!unavailable) setConfirming(true);
@@ -258,7 +261,7 @@ function OperationDetail({
         }
       />
       {unavailable && operation.kind !== "RUN_COMMAND" ? (
-        <p role="status" data-sensitive-unavailable="">
+        <p role="status" data-sensitive-unavailable="" className="text-sm text-muted-foreground">
           {t("operations:sensitiveAccessUnavailable")}
         </p>
       ) : null}
@@ -284,6 +287,61 @@ function OperationDetail({
           </p>
         ) : null}
       </div>
+      {showFailureSummary ? (
+        <section
+          aria-labelledby="operation-failure-summary"
+          data-operation-failure-summary=""
+          className="flex min-w-0 flex-col gap-3 rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm"
+        >
+          <h2 id="operation-failure-summary" className="text-sm font-medium text-destructive">
+            {t(
+              operation.state === "UNKNOWN_OUTCOME"
+                ? "operations:detail.failureSummary.unknownTitle"
+                : "operations:detail.failureSummary.title",
+            )}
+          </h2>
+          {operation.errorCode !== null ? (
+            <div className="min-w-0 break-words">
+              <OperationErrorDetails operation={operation} />
+            </div>
+          ) : operation.state === "FAILED" ? (
+            <p className="text-sm text-foreground">
+              {operation.exitCode !== null && operation.exitCode !== 0
+                ? t("operations:detail.failureSummary.exitCode", { code: operation.exitCode })
+                : t("operations:detail.failureSummary.failed")}
+            </p>
+          ) : null}
+          <div className="flex min-w-0 flex-wrap gap-2">
+            {!sandboxDeleted ? (
+              <Link
+                to="/$lang/dashboard/sandboxes/$sandboxId"
+                params={{ lang, sandboxId: operation.sandbox.id }}
+                className={buttonVariants({ variant: "outline", size: "touch" })}
+              >
+                {t("operations:detail.recovery.openSandbox")}
+              </Link>
+            ) : null}
+            {!sandboxDeleted && !unavailable && operation.sandbox.state === "READY" ? (
+              <Link
+                to="/$lang/dashboard/sandboxes/$sandboxId"
+                params={{ lang, sandboxId: operation.sandbox.id }}
+                hash="terminal"
+                className={buttonVariants({ variant: "outline", size: "touch" })}
+              >
+                {t("operations:detail.recovery.openTerminal")}
+              </Link>
+            ) : null}
+            <Link
+              to="/$lang/dashboard/operations"
+              params={{ lang }}
+              search={{ sandboxId: operation.sandbox.id }}
+              className={buttonVariants({ variant: "outline", size: "touch" })}
+            >
+              {t("operations:detail.recovery.sandboxOperations")}
+            </Link>
+          </div>
+        </section>
+      ) : null}
       {sandboxDeleted ? (
         <p
           role="status"
@@ -293,11 +351,13 @@ function OperationDetail({
           {t("operations:detail.sandboxDeleted")}
         </p>
       ) : null}
-      {hostOffline && operation.sandbox.host ? (
+      {(pending || operation.state === "UNKNOWN_OUTCOME") &&
+      hostOffline &&
+      operation.sandbox.host ? (
         <p
           role="status"
           data-host-offline=""
-          className="rounded-md border border-amber-600/40 bg-amber-600/10 p-3 text-sm text-amber-800 dark:text-amber-300"
+          className="rounded-md border border-state-warning/40 bg-state-warning-bg p-3 text-sm text-foreground"
         >
           {translateText(t, "operations:detail.hostOffline", {
             host: operation.sandbox.host.label,
@@ -344,7 +404,7 @@ function OperationDetail({
               <Link
                 to="/$lang/dashboard/sandboxes/$sandboxId"
                 params={{ lang, sandboxId: operation.sandbox.id }}
-                className="break-all font-mono text-xs underline-offset-4 hover:underline"
+                className="inline-flex min-h-11 items-center break-all font-mono text-xs underline-offset-4 hover:underline"
               >
                 <BidiText>{sandboxTitle(operation.sandbox)}</BidiText>
               </Link>
@@ -374,7 +434,11 @@ function OperationDetail({
             {operation.dispatchedAt ? (
               formatDateTime(operation.dispatchedAt, locale, { seconds: true })
             ) : (
-              <span className="text-muted-foreground">{t("operations:detail.notDispatched")}</span>
+              <span className="text-muted-foreground">
+                {t(
+                  pending ? "operations:detail.notDispatched" : "operations:detail.neverDispatched",
+                )}
+              </span>
             )}
           </Field>
           <Field label={t("operations:detail.fields.completed")}>
@@ -413,7 +477,10 @@ function OperationDetail({
                   ? revisionLabel(operation.capturedRevision)
                   : shortId(operation.capturedRevisionId)}
               </span>
-              <AdvancedDetails>
+              <AdvancedDetails
+                summary={t("operations:detail.fields.capturedRevisionId")}
+                preview={shortId(operation.capturedRevisionId)}
+              >
                 <CopyableId
                   value={operation.capturedRevisionId}
                   label={t("operations:detail.fields.capturedRevisionId")}
@@ -428,22 +495,9 @@ function OperationDetail({
               </span>
             </Field>
           ) : null}
-          {operation.errorCode !== null ? (
+          {operation.errorCode !== null && !showFailureSummary ? (
             <Field label={t("operations:detail.fields.error")} wide>
-              <OperationResultText exitCode={null} errorCode={operation.errorCode} />
-              <span className="ml-2 font-mono text-xs text-muted-foreground">
-                {operation.errorCode}
-              </span>
-              <OperationServerMessage message={operation.errorMessage} />
-              <OperationReadinessText
-                readinessReason={operation.readinessReason}
-                readinessCheck={operation.readinessCheck}
-              />
-              {operation.captureDetail ? (
-                <span data-error-detail="" className="mt-1 block text-xs text-muted-foreground">
-                  <StoreDetailText detail={operation.captureDetail} />
-                </span>
-              ) : null}
+              <OperationErrorDetails operation={operation} />
             </Field>
           ) : null}
         </dl>
@@ -466,11 +520,12 @@ function OperationDetail({
             <AlertDialogDescription>{t("operations:cancel.description")}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter className="sm:flex-wrap">
-            <AlertDialogCancel className="min-h-[44px] w-full sm:w-auto">
+            <AlertDialogCancel className="min-h-11 w-full sm:w-auto">
               {t("operations:cancel.keep")}
             </AlertDialogCancel>
             <AlertDialogAction
-              className="min-h-[44px] w-full sm:w-auto"
+              variant="destructive"
+              className="min-h-11 w-full sm:w-auto"
               disabled={unavailable || cancel.isPending}
               onClick={() => {
                 if (!unavailable) cancel.mutate({ operationId: operation.id });
@@ -481,6 +536,33 @@ function OperationDetail({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+    </>
+  );
+}
+
+function OperationErrorDetails({
+  operation,
+}: {
+  operation: Pick<
+    OperationView,
+    "errorCode" | "errorMessage" | "readinessReason" | "readinessCheck" | "captureDetail"
+  >;
+}) {
+  if (operation.errorCode === null) return null;
+  return (
+    <>
+      <OperationResultText exitCode={null} errorCode={operation.errorCode} />
+      <span className="ml-2 font-mono text-xs text-muted-foreground">{operation.errorCode}</span>
+      <OperationServerMessage message={operation.errorMessage} />
+      <OperationReadinessText
+        readinessReason={operation.readinessReason}
+        readinessCheck={operation.readinessCheck}
+      />
+      {operation.captureDetail ? (
+        <span data-error-detail="" className="mt-1 block text-xs text-muted-foreground">
+          <StoreDetailText detail={operation.captureDetail} />
+        </span>
+      ) : null}
     </>
   );
 }

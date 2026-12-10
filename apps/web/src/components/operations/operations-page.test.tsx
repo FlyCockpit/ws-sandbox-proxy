@@ -260,11 +260,20 @@ describe("operations list", () => {
     expect(onSearchChange).toHaveBeenLastCalledWith({ sandboxId: undefined, state: "active" });
   });
 
-  it("an over-narrow filter says nothing matches, without the first-run link", async () => {
+  it("an over-narrow filter says nothing matches, without the first-run link, and offers Clear filters", async () => {
     server.current.operations = [operationRow({ state: "SUCCEEDED" })];
+    const user = userEvent.setup();
     mount({ state: "FAILED" });
     expect(await screen.findByText(enOperations.empty.filteredTitle)).toBeTruthy();
     expect(screen.queryByRole("link", { name: enOperations.empty.action })).toBeNull();
+    const emptyClear = document.querySelector<HTMLButtonElement>('[data-clear-filters="empty"]')!;
+    const barClear = document.querySelector<HTMLButtonElement>('[data-clear-filters="bar"]')!;
+    expect(emptyClear.textContent).toBe(enOperations.filter.clear);
+    expect(barClear.textContent).toBe(enOperations.filter.clear);
+    await user.click(emptyClear);
+    expect(onSearchChange).toHaveBeenLastCalledWith({});
+    await user.click(barClear);
+    expect(onSearchChange).toHaveBeenLastCalledWith({});
   });
 
   it("a failed load shows a retry that recovers", async () => {
@@ -320,10 +329,10 @@ it("shows a failed result and the operation links in the phone card list", async
   await waitFor(() => expect(rows()).toHaveLength(1));
   const list = document.querySelector<HTMLUListElement>("ul[aria-label]")!;
   expect(list.getAttribute("aria-label")).toBe(esOperations.listRegion);
-  expect(list.className).toContain("sm:hidden");
+  expect(list.className).toContain("lg:hidden");
   expect(within(list).getByText(esOperations.error.ssh_identity_incomplete)).toBeTruthy();
   expect(
     within(list).getByRole("link", { name: "Abrir la operación op-failed" }).className,
   ).toContain("h-11");
-  expect(document.querySelector("table")?.parentElement?.className).toContain("sm:block");
+  expect(document.querySelector("table")?.parentElement?.className).toContain("lg:block");
 });

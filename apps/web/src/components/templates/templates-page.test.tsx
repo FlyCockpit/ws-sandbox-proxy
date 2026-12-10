@@ -1373,7 +1373,7 @@ describe("templates header and cards", () => {
     await user.type(tagInput, "-bad");
     await user.click(sheet.getByRole("button", { name: enTemplates.setTag }));
     expect(await sheet.findByText(enTemplates.invalidTag)).toBeTruthy();
-    expect(document.activeElement).toBe(tagInput);
+    await waitFor(() => expect(document.activeElement).toBe(tagInput));
     expect(calls("setTag")).toHaveLength(0);
     const footer = dialog().querySelector('[data-slot="sheet-footer"]') as HTMLElement;
     await user.click(within(footer).getByRole("button", { name: "Close" }));

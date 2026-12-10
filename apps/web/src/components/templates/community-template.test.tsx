@@ -357,7 +357,9 @@ describe("CommunityTemplateControls", () => {
 it("refuses a community template label containing a direction control", async () => {
   const user = userEvent.setup();
   wrap(<CreateCommunityTemplateDialog lang="en-US" onClose={vi.fn()} />);
-  fireEvent.change(await screen.findByLabelText("Label"), { target: { value: "a\u202eb" } });
+  fireEvent.change(await screen.findByLabelText("Template name"), {
+    target: { value: "a\u202eb" },
+  });
   await user.click(screen.getByRole("button", { name: "Create template" }));
   expect(await screen.findByText(/U\+202E/)).toBeTruthy();
   expect(calls("create")).toEqual([]);

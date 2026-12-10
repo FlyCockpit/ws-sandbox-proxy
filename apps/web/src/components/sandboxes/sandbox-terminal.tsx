@@ -21,7 +21,7 @@ export function SandboxTerminal(props: SandboxTerminalProps) {
   const unavailable = useSensitiveAccessUnavailable();
   const { t } = useTranslation("sandboxes");
   return unavailable ? (
-    <p role="status" data-sensitive-unavailable="">
+    <p role="status" data-sensitive-unavailable="" className="text-sm text-muted-foreground">
       {t("sandboxes:sensitiveAccessUnavailable")}
     </p>
   ) : (

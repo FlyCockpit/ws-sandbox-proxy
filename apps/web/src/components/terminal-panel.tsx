@@ -67,7 +67,8 @@ export function TerminalPanel({
   hostId?: string;
   lang: string;
   available: boolean;
-  unavailableMessage?: string;
+  /** Custom unavailability text; pass `null` when the parent or `beforeAttach` explains it. */
+  unavailableMessage?: string | null;
   beforeAttach?: ReactNode;
   attachCode?: () => string | undefined;
   onAttempt?: () => void;
@@ -304,7 +305,11 @@ export function TerminalPanel({
         </p>
       )}
       {!active ? beforeAttach : null}
-      {proofProblem ? <p role="alert">{t(`terminal:host.${proofProblem}`)}</p> : null}
+      {proofProblem ? (
+        <p role="alert" className="text-sm text-destructive">
+          {t(`terminal:host.${proofProblem}`)}
+        </p>
+      ) : null}
       {header ? (
         <TerminalHeaderRow
           name={terminalName}
@@ -464,7 +469,7 @@ export function TerminalPanel({
           terminal.detach();
         }}
       />
-      {!available && !active ? (
+      {!available && !active && unavailableMessage !== null ? (
         <p className="text-sm text-muted-foreground">
           {unavailableMessage ?? t(hostId ? "terminal:host.unavailable" : "terminal:unavailable")}
         </p>

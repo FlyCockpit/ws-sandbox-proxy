@@ -1,9 +1,20 @@
 import { useForm, useStore } from "@tanstack/react-form";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@wssp/ui/components/alert-dialog";
 import { Button } from "@wssp/ui/components/button";
 import { CodeSnippet } from "@wssp/ui/components/code-snippet";
 import { TextField } from "@wssp/ui/components/text-field";
+import { useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { z } from "zod";
 import { InlineRetry } from "@/components/inline-retry";
@@ -16,7 +27,7 @@ import { useHostUpdateOverview } from "@/hooks/use-host-update-overview";
 import { useRerenderAt } from "@/hooks/use-rerender-at";
 import { useSensitiveAccessUnavailable } from "@/hooks/use-sensitive-access-unavailable";
 import { useStatusClock } from "@/hooks/use-status-clock";
-import { useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
 import { formatDateTime } from "@/lib/format-date-time";
 import { nextHostStateChangeAt, nextHostsExpiryObservationChangeAt } from "@/lib/host-status";
 import { formatLeaseDuration, isUnlimitedLeaseEnd } from "@/lib/lease-duration";
@@ -260,10 +271,15 @@ export function HostTerminal({
   const unavailable = useSensitiveAccessUnavailable();
   const { state: auth } = useAuthSession();
   const client = useQueryClient();
+  const redirect = useTwoFactorRedirect(lang);
+  const [confirmingRaise, setConfirmingRaise] = useState(false);
   const raise = useMutation({
     ...orpc.hostTerminals.raiseHostTerminalTotp.mutationOptions(),
     meta: { skipGlobalErrorToast: true },
     onSuccess: () => void client.invalidateQueries({ queryKey: orpc.sandboxHosts.getHost.key() }),
+    onError: (error) => {
+      redirect(error);
+    },
   });
   const form = useForm({
     defaultValues: { code: "" },
@@ -275,7 +291,12 @@ export function HostTerminal({
   const required = policy?.requireHostTerminalTotp !== false;
   const needsEnrollment =
     required && auth.status === "authenticated" && auth.session.user.twoFactorEnabled !== true;
-  if (unavailable) return <p role="status">{t("terminal:host.refused")}</p>;
+  if (unavailable)
+    return (
+      <p role="status" data-sensitive-unavailable="" className="text-sm text-muted-foreground">
+        {t("terminal:host.sensitiveAccessUnavailable")}
+      </p>
+    );
   // Turned off at the node: no code form or Attach that can only fail, just
   // how to turn it on (only at the node; the dashboard can never raise it).
   if (policy && !policy.hostTerminal)
@@ -288,38 +309,82 @@ export function HostTerminal({
         <h3 id={`${hostId}-host-terminal-off`} className="text-sm font-medium">
           {t("terminal:host.title")}
         </h3>
-        <p className="text-sm">{t("terminal:host.offHint")}</p>
+        <p className="text-sm text-muted-foreground">{t("terminal:host.offHint")}</p>
         <CodeSnippet code={HOST_TERMINAL_ON_COMMAND} copyLabel={t("terminal:host.copyOnCommand")} />
       </section>
     );
   return (
     <>
-      <p>
-        {t(
-          policy
-            ? policy.hostTerminal
-              ? "terminal:host.enabled"
-              : "terminal:host.disabled"
-            : "terminal:host.offline",
-        )}
-      </p>
-      <p>{t(required ? "terminal:host.required" : "terminal:host.optional")}</p>
-      {policy && !required ? (
-        <Button
-          size="touch"
-          disabled={raise.isPending}
-          onClick={() => raise.mutate({ id: hostId })}
-        >
-          {t("terminal:host.raise")}
-        </Button>
+      {policy?.hostTerminal ? (
+        <>
+          <p className="text-sm text-muted-foreground">{t("terminal:host.enabled")}</p>
+          <p className="text-sm text-muted-foreground">
+            {t(required ? "terminal:host.required" : "terminal:host.optional")}
+          </p>
+          {!required ? (
+            <div>
+              <Button
+                type="button"
+                variant="outline"
+                size="touch"
+                disabled={raise.isPending}
+                onClick={() => {
+                  raise.reset();
+                  setConfirmingRaise(true);
+                }}
+              >
+                {t("terminal:host.raise")}
+              </Button>
+            </div>
+          ) : null}
+          {raise.isPending ? (
+            <p role="status" className="text-sm text-muted-foreground">
+              {t("terminal:host.unconfirmed")}
+            </p>
+          ) : null}
+          {raise.isSuccess ? (
+            <p role="status" className="text-sm text-muted-foreground">
+              {t(raise.data.confirmed ? "terminal:host.confirmed" : "terminal:host.unconfirmed")}
+            </p>
+          ) : null}
+          {raise.isError ? (
+            <p role="alert" className="text-sm text-destructive">
+              {t("terminal:host.raiseFailed")}
+            </p>
+          ) : null}
+          <AlertDialog
+            open={confirmingRaise && !required}
+            onOpenChange={(open) => {
+              if (!raise.isPending) setConfirmingRaise(open);
+            }}
+          >
+            <AlertDialogContent className="max-w-[calc(100%-2rem)]! sm:max-w-md! data-[size=default]:max-w-[calc(100%-2rem)]! data-[size=default]:sm:max-w-md! data-[size=sm]:max-w-[calc(100%-2rem)]!">
+              <AlertDialogHeader>
+                <AlertDialogTitle>{t("terminal:host.raiseConfirmTitle")}</AlertDialogTitle>
+                <AlertDialogDescription>
+                  {t("terminal:host.raiseConfirmDescription")}
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter className="sm:flex-wrap">
+                <AlertDialogCancel className="min-h-11 w-full sm:w-auto">
+                  {t("common:actions.cancel")}
+                </AlertDialogCancel>
+                <AlertDialogAction
+                  className="min-h-11 w-full sm:w-auto"
+                  disabled={raise.isPending}
+                  onClick={() => {
+                    if (raise.isPending) return;
+                    setConfirmingRaise(false);
+                    raise.mutate({ id: hostId });
+                  }}
+                >
+                  {t("terminal:host.raiseConfirmAction")}
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+        </>
       ) : null}
-      {raise.isPending ? <p role="status">{t("terminal:host.unconfirmed")}</p> : null}
-      {raise.isSuccess ? (
-        <p role="status">
-          {t(raise.data.confirmed ? "terminal:host.confirmed" : "terminal:host.unconfirmed")}
-        </p>
-      ) : null}
-      {raise.isError ? <p role="alert">{t("terminal:host.raiseFailed")}</p> : null}
       <TerminalPanel
         name={name}
         maximizable={maximizable}
@@ -330,13 +395,7 @@ export function HostTerminal({
         available={
           policy?.hostTerminal === true && !needsEnrollment && (!required || /^\d{6}$/.test(code))
         }
-        unavailableMessage={
-          policy === null
-            ? t("terminal:host.offline")
-            : policy.hostTerminal
-              ? t(needsEnrollment ? "terminal:host.enrollment" : "terminal:host.fresh")
-              : t("hosts:terminalOff")
-        }
+        unavailableMessage={policy === null ? t("terminal:host.offline") : null}
         attachCode={() => {
           const value = required ? form.getFieldValue("code") : undefined;
           form.reset();
@@ -344,37 +403,38 @@ export function HostTerminal({
         }}
         onAttempt={() => form.reset()}
         beforeAttach={
-          required ? (
-            <div className="flex flex-col gap-3">
-              <p>{t("terminal:host.fresh")}</p>
-              <form.Field name="code">
-                {(field) => (
-                  <TextField
-                    field={field}
-                    label={t("terminal:host.code")}
-                    autoComplete="one-time-code"
-                    inputMode="numeric"
-                    type="password"
-                    maxLength={6}
-                    inputClassName="min-h-11"
-                  />
-                )}
-              </form.Field>
-              {/* Only someone without an authenticator is sent to set one up. */}
-              {needsEnrollment ? (
+          policy?.hostTerminal && required ? (
+            needsEnrollment ? (
+              <div className="flex flex-col gap-2">
+                <p className="text-sm text-muted-foreground">{t("terminal:host.enrollment")}</p>
                 <Link
                   to="/$lang/settings/security"
                   params={{ lang }}
                   data-host-terminal-enroll=""
-                  className="inline-flex min-h-11 items-center underline"
+                  className="inline-flex min-h-11 items-center text-sm underline"
                 >
                   {t("terminal:host.enroll")}
                 </Link>
-              ) : null}
-            </div>
-          ) : (
-            <p>{t("terminal:host.optional")}</p>
-          )
+              </div>
+            ) : (
+              <div className="flex flex-col gap-3">
+                <p className="text-sm text-muted-foreground">{t("terminal:host.fresh")}</p>
+                <form.Field name="code">
+                  {(field) => (
+                    <TextField
+                      field={field}
+                      label={t("terminal:host.code")}
+                      autoComplete="one-time-code"
+                      inputMode="numeric"
+                      type="password"
+                      maxLength={6}
+                      inputClassName="min-h-11"
+                    />
+                  )}
+                </form.Field>
+              </div>
+            )
+          ) : undefined
         }
       />
     </>

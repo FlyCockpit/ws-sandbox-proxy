@@ -819,15 +819,19 @@ describe("utilities (design D)", () => {
     renderTerminal();
     const { user, view } = await attach();
     await openUtilities(user);
-    await user.click(screen.getByRole("menuitem", { name: enTerminal.utilities.larger }));
+    const larger = screen.getByRole("menuitem", { name: enTerminal.utilities.larger });
+    const smaller = screen.getByRole("menuitem", { name: enTerminal.utilities.smaller });
+    expect(larger.className).toContain("min-w-11");
+    expect(smaller.className).toContain("min-w-11");
+    await user.click(larger);
     await waitFor(() => expect(view.fontSize).toBe(15));
     expect(localStorage.getItem("terminal-preferences")).toContain('"fontSize":15');
     // The menu stays open for further steps.
-    await user.click(screen.getByRole("menuitem", { name: enTerminal.utilities.smaller }));
-    await user.click(screen.getByRole("menuitem", { name: enTerminal.utilities.smaller }));
+    await user.click(smaller);
+    await user.click(smaller);
     await waitFor(() => expect(view.fontSize).toBe(13));
     expect(await screen.findByText("13 px · 100×30")).toBeTruthy();
-    await user.click(screen.getByRole("menuitem", { name: enTerminal.utilities.reset }));
+    await user.click(screen.getByRole("menuitem", { name: enTerminal.utilities.resetLabel }));
     await waitFor(() => expect(view.fontSize).toBe(14));
     expect(localStorage.getItem("terminal-preferences")).toContain('"fontSize":null');
   });

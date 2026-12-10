@@ -173,10 +173,26 @@ export function TerminalsPage({
             <EmptyState
               className="rounded-xl border px-4"
               title={t(
-                all && all.length > 0 ? "terminal:page.emptyFiltered" : "terminal:page.empty.title",
+                kind === "sandbox"
+                  ? "terminal:page.empty.titleByKind.sandbox"
+                  : kind === "host"
+                    ? "terminal:page.empty.titleByKind.host"
+                    : "terminal:page.empty.title",
               )}
               // The picker sits right below: the description points at it.
               description={t(`terminal:page.empty.description.${kind}`)}
+              action={
+                kind !== "all" ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="touch"
+                    onClick={() => onKindChange("all")}
+                  >
+                    {t("terminal:page.filter.clear")}
+                  </Button>
+                ) : undefined
+              }
             />
           }
         >
@@ -346,11 +362,11 @@ function TerminalRow({
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter className="sm:flex-wrap">
-            <AlertDialogCancel className="min-h-[44px] w-full sm:w-auto">
-              {t("common:actions.cancel")}
+            <AlertDialogCancel className="min-h-11 w-full sm:w-auto">
+              {t("terminal:page.end.cancel")}
             </AlertDialogCancel>
             <AlertDialogAction
-              className="min-h-[44px] w-full sm:w-auto"
+              className="min-h-11 w-full sm:w-auto"
               variant="destructive"
               data-terminal-end-confirm=""
               onClick={() => {
@@ -483,17 +499,29 @@ function NewTerminal({
               name: host.label,
               detail: t(`hosts:status.${state}`),
               disabledReason: !connected
-                ? t("terminal:page.hostOffline", { command: "wssp host run" })
+                ? state === "revoked"
+                  ? t("terminal:page.hostRevoked")
+                  : t("terminal:page.hostOffline", { command: "wssp host run" })
                 : host.hostTerminal === false
                   ? t("terminal:page.hostTerminalOff")
                   : host.hostTerminal === null
                     ? // Its live connection is not known here yet: never claim "off".
                       t("terminal:page.hostTerminalUnknown")
                     : null,
-              // Off at the node: the host page explains how to turn it on.
-              help:
-                connected && host.hostTerminal === false
-                  ? targetLink({ kind: "host", id: host.id }, lang)
+              // Off at the node: link to the terminal section; offline/revoked: link to host details.
+              help: !connected
+                ? {
+                    link: {
+                      to: "/$lang/settings/hosts/$hostId",
+                      params: { lang, hostId: host.id },
+                    } as const,
+                    label: t("terminal:page.viewHost"),
+                  }
+                : host.hostTerminal === false
+                  ? {
+                      link: targetLink({ kind: "host", id: host.id }, lang),
+                      label: t("terminal:page.howToTurnOn"),
+                    }
                   : null,
               open: openOn.has(`host:${host.id}`),
               link: targetLink({ kind: "host", id: host.id }, lang),
@@ -528,13 +556,19 @@ function NewTerminal({
   );
 }
 
+type HostDetailLink = {
+  readonly to: "/$lang/settings/hosts/$hostId";
+  readonly params: { readonly lang: string; readonly hostId: string };
+  readonly hash?: "terminal";
+};
+
 type TargetRow = {
   key: string;
   name: string;
   detail: string | null;
   disabledReason: string | null;
-  /** Where to fix what `disabledReason` names (the host page), if anywhere. */
-  help: ReturnType<typeof targetLink> | null;
+  /** Where to inspect or fix what `disabledReason` names (the host page), if anywhere. */
+  help: { link: ReturnType<typeof targetLink> | HostDetailLink; label: string } | null;
   /** A terminal is already open there: opening another ends it. */
   open: boolean;
   link: ReturnType<typeof targetLink>;
@@ -578,7 +612,7 @@ function TargetGroup({
         empty={empty}
       >
         {(list) => (
-          <ul className="grid min-w-0 grid-cols-1 gap-2 md:grid-cols-2 2xl:grid-cols-3">
+          <ul className="grid min-w-0 grid-cols-1 gap-2 lg:grid-cols-2 2xl:grid-cols-3">
             {list.map((row) => (
               <li
                 key={row.key}
@@ -604,10 +638,10 @@ function TargetGroup({
                 {row.disabledReason ? (
                   row.help ? (
                     <Link
-                      {...row.help}
+                      {...row.help.link}
                       className="inline-flex min-h-11 shrink-0 items-center text-sm underline"
                     >
-                      {t("terminal:page.howToTurnOn")}
+                      {row.help.label}
                     </Link>
                   ) : null
                 ) : (
