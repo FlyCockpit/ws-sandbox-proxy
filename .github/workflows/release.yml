@@ -7,6 +7,20 @@
 # formula generation and checks, and native container builds + Trivy scans
 # without publishing anything.
 #
+# Nothing a user sees changes until one commit point (publish-cli-release):
+#   1. build and check everything; images are pushed by digest only (untagged);
+#   2. draft-cli-release: the GitHub Release as a hidden DRAFT with every CLI asset
+#      checked, attested and verified on the draft;
+#   3. stage-containers: each multi-arch index under the commit tag sha-<commit> only,
+#      with attested build provenance;
+#   4. publish-cli-release: undraft (GitHub creates the git tag) — the commit point;
+#   5. publish-containers (vX.Y.Z, X.Y.Z, sha-<commit>, latest on the staged digests) and
+#      publish-homebrew-formula, both idempotent; latest and the tap move only while this is
+#      GitHub's Latest release, so a prerelease or a superseded retry never moves them back.
+# A failure before step 4 leaves only hidden or commit-tagged state; re-running the
+# run (failed jobs or all jobs) is safe. No job downloads an artifact it uploaded
+# itself. See apps/cli/docs/releasing.md "Failed or partial releases".
+#
 # Trigger it from the Actions tab after merging a version bump of
 # apps/cli/Cargo.toml to the default branch. The requested tag must match that
 # Cargo.toml version — container images and CLI artifacts version in lockstep.
@@ -26,7 +40,7 @@ on:
         required: true
         type: string
       publish_latest:
-        description: Also move the GHCR latest tag to these container images.
+        description: Also move the GHCR latest tag to these container images (only while this is GitHub's Latest release; never for a prerelease).
         required: true
         default: true
         type: boolean
@@ -41,8 +55,11 @@ on:
 permissions:
   contents: read
 
+# Real releases serialize across versions (latest, the GitHub Latest release and the tap are
+# shared); dry runs serialize per version and never wait for a real release. GitHub keeps one
+# pending run per group: a newer dispatch replaces a queued (not yet started) one.
 concurrency:
-  group: release-${{ inputs.version }}${{ inputs.dry_run && '-dry-run' || '' }}
+  group: release${{ inputs.dry_run && format('-{0}-dry-run', inputs.version) || '' }}
   cancel-in-progress: false
 
 jobs:
@@ -63,6 +80,7 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
 
@@ -72,8 +90,10 @@ jobs:
           fi
 
           tag="$VERSION"
-          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Release version must be a SemVer tag like v1.0.0."
+          # No SemVer build metadata: an image tag cannot hold "+", and the image tags are
+          # written after the GitHub Release is public, so refuse it before anything runs.
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || [ "${#tag}" -gt 100 ]; then
+            echo "::error::Release version must be a SemVer tag like v1.0.0 or v1.1.0-rc.1, without build metadata, at most 100 characters."
             exit 1
           fi
 
@@ -88,6 +108,24 @@ jobs:
           if [ "$server_version" != "$version" ]; then
             echo "::error::SERVER_VERSION in apps/server/src/version.ts is $server_version, expected $version."
             exit 1
+          fi
+
+          # A tag that already names another commit would bind the release to that commit when
+          # its draft is published: refuse before anything is built or pushed. (The same tag at
+          # this commit is a re-run of a published release; draft-cli-release reuses it.)
+          remote_tag="$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")"
+          tag_commit="$(awk -v ref="refs/tags/$tag^{}" '$2 == ref { print $1 }' <<<"$remote_tag")"
+          if [ -z "$tag_commit" ]; then
+            tag_commit="$(awk -v ref="refs/tags/$tag" '$2 == ref { print $1 }' <<<"$remote_tag")"
+          fi
+          if [ -n "$tag_commit" ] && [ "$tag_commit" != "$GITHUB_SHA" ]; then
+            if [ "$DRY_RUN" = "true" ]; then
+              # A dry run publishes nothing: rehearsing after the version was released is fine.
+              echo "::warning::Tag $tag already exists at $tag_commit; a real release of it from $GITHUB_SHA would be refused."
+            else
+              echo "::error::Tag $tag already exists at $tag_commit, not $GITHUB_SHA. Release a new version."
+              exit 1
+            fi
           fi
 
           # Canonical package: ghcr.io/flycockpit/ws-sandbox-proxy
@@ -225,8 +263,9 @@ jobs:
   # keep building on the deploy platform instead (see the rebrand pattern doc).
   build-containers:
     name: Build ${{ matrix.name }} container (${{ matrix.platform }})
-    # After the CLI archives pass their check: a published image serves /install.sh, which
-    # installs this version's CLI release, so no image ships before that release can.
+    # Pushes each platform image by digest only: no tag, so nothing a user pulls changes. A
+    # published image serves /install.sh for this version's CLI release, so the version tags
+    # move only after that release is public (publish-containers).
     needs:
       - validate
       - node-static-and-unit
@@ -234,7 +273,6 @@ jobs:
       - node-cancel-wire
       - node-relay-chaos
       - release-preflight
-      - build-cli-global-artifacts
     if: >-
       !cancelled()
       && !inputs.dry_run
@@ -244,7 +282,6 @@ jobs:
       && needs.node-cancel-wire.result == 'success'
       && needs.node-relay-chaos.result == 'success'
       && needs.release-preflight.result == 'success'
-      && needs.build-cli-global-artifacts.result == 'success'
     # id-token and attestations sign each platform image's SBOM (keyless, like the CLI archives).
     permissions:
       contents: read
@@ -336,7 +373,7 @@ jobs:
           format: table
 
       # An SBOM describes one platform's filesystem, so it is attested on the platform digest;
-      # build provenance is attested on the index (publish-containers).
+      # build provenance is attested on the index (stage-containers).
       - name: Generate ${{ matrix.name }} ${{ matrix.arch }} SBOM
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -374,7 +411,8 @@ jobs:
           name: container-digest-${{ matrix.name }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
-          retention-days: 1
+          # Kept as long as the CLI artifacts: "Re-run failed jobs" days later still needs them.
+          retention-days: ${{ inputs.dry_run && 7 || 0 }}
 
   # Dry-run mirror of build-containers: same native runners, Dockerfiles, labels,
   # build-args, and Trivy scan, but loaded locally (push: false, load: true) with
@@ -388,7 +426,6 @@ jobs:
       - node-cancel-wire
       - node-relay-chaos
       - release-preflight
-      - build-cli-global-artifacts
     if: >-
       !cancelled()
       && inputs.dry_run
@@ -398,7 +435,6 @@ jobs:
       && needs.node-cancel-wire.result == 'success'
       && needs.node-relay-chaos.result == 'success'
       && needs.release-preflight.result == 'success'
-      && needs.build-cli-global-artifacts.result == 'success'
     permissions:
       contents: read
     runs-on: ${{ matrix.runner }}
@@ -486,16 +522,23 @@ jobs:
       - name: Check the SBOM
         run: jq -e '(.spdxVersion | startswith("SPDX-")) and (.SPDXID | length > 0) and (.packages | length > 0)' "sbom-${{ matrix.name }}-${{ matrix.arch }}.spdx.json" > /dev/null
 
-  publish-containers:
-    name: Publish ${{ matrix.name }} container
+  # Assembles each image's multi-arch index from its two scanned platform digests and attests
+  # the index's build provenance, but pushes it only under the commit tag sha-<commit>: the
+  # version and latest tags move after the GitHub Release is public (publish-containers), and
+  # only after the CLI release is a checked, attested draft. One job for both images, so the
+  # two index digests leave it as distinct outputs (matrix job outputs overwrite each other).
+  stage-containers:
+    name: Stage multi-arch container images
     needs:
       - validate
       - build-containers
+      - draft-cli-release
     if: >-
       !cancelled()
       && !inputs.dry_run
       && needs.validate.result == 'success'
       && needs.build-containers.result == 'success'
+      && needs.draft-cli-release.result == 'success'
     # id-token and attestations sign build provenance for the image indexes (keyless).
     permissions:
       contents: read
@@ -504,21 +547,16 @@ jobs:
       attestations: write
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: app
-            suffix: ""
-          - name: worker
-            suffix: "-worker"
+    outputs:
+      app-digest: ${{ steps.index.outputs.app-digest }}
+      worker-digest: ${{ steps.index.outputs.worker-digest }}
     steps:
-      - name: Download ${{ matrix.name }} image digests
+      # Uploaded by build-containers (another job); one directory per artifact.
+      - name: Download image digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: container-digest-${{ matrix.name }}-*
+          pattern: container-digest-*
           path: ${{ runner.temp }}/digests
-          merge-multiple: true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -527,60 +565,90 @@ jobs:
         shell: bash
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
-      - name: Create and push ${{ matrix.name }} multi-arch tags
-        id: index
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # An image version tag built from another commit (for example left by a failed run of an
+      # older workflow) would never move later: refuse while nothing of this release is public.
+      - name: Refuse image version tags of another commit
         shell: bash
-        working-directory: ${{ runner.temp }}/digests
         env:
-          IMAGE: ${{ needs.validate.outputs.image }}${{ matrix.suffix }}
+          IMAGE: ${{ needs.validate.outputs.image }}
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-          PUBLISH_LATEST: ${{ inputs.publish_latest }}
+        run: |
+          set -euo pipefail
+          bash scripts/release/publish-image-tags.sh check "$IMAGE" "$GITHUB_SHA" "$RELEASE_TAG" "$RELEASE_VERSION"
+          bash scripts/release/publish-image-tags.sh check "$IMAGE-worker" "$GITHUB_SHA" "$RELEASE_TAG" "$RELEASE_VERSION"
+
+      - name: Create multi-arch indexes under the commit tag only
+        id: index
+        shell: bash
+        env:
+          IMAGE: ${{ needs.validate.outputs.image }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
           shopt -s nullglob
+          for name in app worker; do
+            image="$IMAGE"
+            if [ "$name" = worker ]; then image="$IMAGE-worker"; fi
+            sources=()
+            for arch in amd64 arm64; do
+              files=("$RUNNER_TEMP/digests/container-digest-$name-$arch"/*)
+              if [ "${#files[@]}" -ne 1 ]; then
+                echo "::error::Expected one platform digest for $name $arch, found ${#files[@]}."
+                exit 1
+              fi
+              digest="${files[0]##*/}"
+              if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "::error::Unexpected platform digest for $name $arch: '$digest'"
+                exit 1
+              fi
+              sources+=("$image@sha256:$digest")
+            done
 
-          sources=()
-          for digest in *; do
-            sources+=("$IMAGE@sha256:$digest")
+            docker buildx imagetools create --tag "$image:sha-$GITHUB_SHA" \
+              --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --annotation "index:org.opencontainers.image.revision=${GITHUB_SHA}" \
+              --annotation "index:org.opencontainers.image.version=${RELEASE_VERSION}" \
+              --annotation "index:org.opencontainers.image.licenses=MIT" \
+              "${sources[@]}"
+            docker buildx imagetools inspect "$image:sha-$GITHUB_SHA"
+
+            digest="$(docker buildx imagetools inspect "$image:sha-$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Unexpected $name index digest: '$digest'"
+              exit 1
+            fi
+            # Prove, before the commit point, the copy publish-containers relies on: one index
+            # source without annotations is pushed unchanged, keeping the attested digest.
+            docker buildx imagetools create --tag "$image:sha-$GITHUB_SHA" "$image@$digest"
+            copied="$(docker buildx imagetools inspect "$image:sha-$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)"
+            if [ "$copied" != "$digest" ]; then
+              echo "::error::Copying $image@$digest changed its digest to '$copied'."
+              exit 1
+            fi
+            echo "$name-digest=$digest" >> "$GITHUB_OUTPUT"
           done
-          if [ "${#sources[@]}" -ne 2 ]; then
-            echo "::error::Expected 2 platform digests for ${{ matrix.name }}, found ${#sources[@]}."
-            exit 1
-          fi
 
-          tag_args=(
-            --tag "$IMAGE:$RELEASE_TAG"
-            --tag "$IMAGE:$RELEASE_VERSION"
-            --tag "$IMAGE:sha-$GITHUB_SHA"
-          )
-          if [ "$PUBLISH_LATEST" = "true" ]; then
-            tag_args+=(--tag "$IMAGE:latest")
-          fi
-
-          docker buildx imagetools create "${tag_args[@]}" \
-            --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --annotation "index:org.opencontainers.image.revision=${GITHUB_SHA}" \
-            --annotation "index:org.opencontainers.image.version=${RELEASE_VERSION}" \
-            --annotation "index:org.opencontainers.image.licenses=MIT" \
-            "${sources[@]}"
-          docker buildx imagetools inspect "$IMAGE:$RELEASE_TAG"
-
-          digest="$(docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)"
-          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::Unexpected index digest: '$digest'"
-            exit 1
-          fi
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-
-      # Signed SLSA build provenance for the multi-arch index, stored on GitHub and next to the
+      # Signed SLSA build provenance for each multi-arch index, stored on GitHub and next to the
       # image in GHCR. Verify with `gh attestation verify oci://<image>@<digest> --repo
       # FlyCockpit/ws-sandbox-proxy`.
-      - name: Attest ${{ matrix.name }} image build provenance
+      - name: Attest app image build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-name: ${{ needs.validate.outputs.image }}${{ matrix.suffix }}
-          subject-digest: ${{ steps.index.outputs.digest }}
+          subject-name: ${{ needs.validate.outputs.image }}
+          subject-digest: ${{ steps.index.outputs.app-digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest worker image build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.validate.outputs.image }}-worker
+          subject-digest: ${{ steps.index.outputs.worker-digest }}
           push-to-registry: true
           create-storage-record: false
 
@@ -699,12 +767,13 @@ jobs:
           sh scripts/release/install-cargo-dist.sh "$HOME/.cargo/bin"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Fetch local artifacts
+      # Only the plan's manifest, by exact name: a pattern would also match the archives a sibling
+      # matrix leg uploads meanwhile, which may be listed before they can be downloaded.
+      - name: Fetch the plan manifest
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: artifacts-*
+          name: artifacts-plan-dist-manifest
           path: apps/cli/target/distrib/
-          merge-multiple: true
 
       # Replaces cargo-dist's `matrix.packages_install` (`apt-get install musl-tools`
       # without `-y`, which aborts non-interactively): both configured targets are
@@ -882,7 +951,23 @@ jobs:
           chmod +x ~/.cargo/bin/dist
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
+      # Uploaded by the plan and build jobs; this job uploads only after. One bounded retry is
+      # defense in depth against an artifact listed before it can be downloaded.
       - name: Fetch local artifacts
+        id: fetch
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: artifacts-*
+          path: apps/cli/target/distrib/
+          merge-multiple: true
+
+      - name: Wait before retrying the artifact download
+        if: steps.fetch.outcome == 'failure'
+        run: sleep 30
+
+      - name: Fetch local artifacts (retry)
+        if: steps.fetch.outcome == 'failure'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: artifacts-*
@@ -950,15 +1035,16 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ inputs.dry_run && 7 || 0 }}
 
-  publish-cli-release:
-    name: Publish CLI GitHub Release
+  # A hidden DRAFT GitHub Release holding every CLI asset, checked and attested, and verified on
+  # the draft itself. A draft creates no git tag and nobody sees it; a re-run replaces it.
+  draft-cli-release:
+    name: Draft CLI GitHub Release
     needs:
       - validate
       - node-static-and-unit
       - node-pg-checks
       - node-cancel-wire
       - node-relay-chaos
-      - publish-containers
       - plan-cli-release
       - build-cli-local-artifacts
       - build-cli-global-artifacts
@@ -970,12 +1056,11 @@ jobs:
       && needs.node-pg-checks.result == 'success'
       && needs.node-cancel-wire.result == 'success'
       && needs.node-relay-chaos.result == 'success'
-      && needs.publish-containers.result == 'success'
       && needs.plan-cli-release.result == 'success'
-      && (needs.build-cli-global-artifacts.result == 'skipped' || needs.build-cli-global-artifacts.result == 'success')
-      && (needs.build-cli-local-artifacts.result == 'skipped' || needs.build-cli-local-artifacts.result == 'success')
-    # Job-level permissions replace the workflow's: contents to publish the release, id-token
-    # and attestations to sign build provenance for the CLI archives (keyless: the job's OIDC
+      && needs.build-cli-local-artifacts.result == 'success'
+      && needs.build-cli-global-artifacts.result == 'success'
+    # Job-level permissions replace the workflow's: contents to create the draft, id-token and
+    # attestations to sign build provenance for the CLI archives (keyless: the job's OIDC
     # token and Sigstore, no repository secret).
     permissions:
       contents: write
@@ -984,8 +1069,10 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     outputs:
-      val: ${{ steps.host.outputs.manifest }}
+      release-id: ${{ steps.state.outputs.release-id || steps.draft.outputs.release-id }}
+      assets: ${{ steps.draft.outputs.assets }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1009,12 +1096,34 @@ jobs:
           chmod +x ~/.cargo/bin/dist
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
+      # The build jobs' artifacts, downloaded once, before this job uploads anything: an artifact
+      # uploaded seconds earlier may be listed but not yet downloadable. One bounded retry is
+      # defense in depth only.
       - name: Fetch artifacts
+        id: fetch
+        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: artifacts-*
           path: apps/cli/target/distrib/
           merge-multiple: true
+
+      - name: Wait before retrying the artifact download
+        if: steps.fetch.outcome == 'failure'
+        run: sleep 30
+
+      - name: Fetch artifacts (retry)
+        if: steps.fetch.outcome == 'failure'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: artifacts-*
+          path: apps/cli/target/distrib/
+          merge-multiple: true
+
+      # The exact release file set, copied before dist runs; the job's dist-manifest.json is
+      # added from its local file below, never uploaded and downloaded again.
+      - name: Stage CLI release assets
+        run: sh scripts/release/stage-cli-release.sh apps/cli/target/distrib apps/cli/artifacts
 
       - id: host
         shell: bash
@@ -1026,26 +1135,10 @@ jobs:
           cp ../../CHANGELOG.md CHANGELOG.md
           trap 'rm -f CHANGELOG.md' EXIT
           dist host ${{ needs.plan-cli-release.outputs.tag-flag }} --allow-dirty --steps=upload --steps=release --output-format=json > dist-manifest.json
-          echo "artifacts uploaded and released successfully"
+          echo "dist-manifest.json assembled"
           cat dist-manifest.json
           echo "manifest=$(jq -c "." dist-manifest.json)" >> "$GITHUB_OUTPUT"
-
-      - name: Upload dist-manifest.json
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: artifacts-dist-manifest
-          path: apps/cli/dist-manifest.json
-          if-no-files-found: error
-
-      - name: Download GitHub Artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: artifacts-*
-          path: apps/cli/artifacts
-          merge-multiple: true
-
-      - name: Cleanup
-        run: rm -f apps/cli/artifacts/*-dist-manifest.json
+          cp dist-manifest.json artifacts/dist-manifest.json
 
       # The exact files the release publishes: checked again, then attested.
       - name: Check CLI archives and checksums
@@ -1057,31 +1150,131 @@ jobs:
           REQUIRE_RUBY: "1"
         run: sh scripts/release/check-homebrew-formula.sh apps/cli/artifacts/wssp.rb apps/cli/artifacts/sha256.sum "${VERSION#v}"
 
-      # Signed SLSA build provenance for every archive, the checksum file, the PowerShell
-      # installer and the Homebrew formula. Verify with
-      # `gh attestation verify <file> --repo FlyCockpit/ws-sandbox-proxy`.
+      # A re-run after this version's release was published reuses that release untouched: it is
+      # never re-attested, re-uploaded or replaced by this attempt's rebuilt files.
+      - name: Check for a published release of this tag
+        id: state
+        env:
+          TAG: ${{ needs.plan-cli-release.outputs.tag }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: bash scripts/release/github-release.sh check "$TAG" "$RELEASE_COMMIT"
+
+      # Signed SLSA build provenance for every file the release publishes: the archives and their
+      # .sha256 files, sha256.sum, the PowerShell installer, the Homebrew formula and
+      # dist-manifest.json. Verify with `gh attestation verify <file> --repo FlyCockpit/ws-sandbox-proxy`.
       - name: Attest CLI build provenance
+        if: steps.state.outputs.state == 'new'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: |
-            apps/cli/artifacts/wssp-*.tar.xz
-            apps/cli/artifacts/wssp-*.zip
-            apps/cli/artifacts/wssp-installer.ps1
-            apps/cli/artifacts/wssp.rb
-            apps/cli/artifacts/sha256.sum
+          subject-path: apps/cli/artifacts/*
 
-      - name: Create GitHub Release
+      - name: Create the hidden draft release
+        id: draft
+        if: steps.state.outputs.state == 'new'
         env:
-          PRERELEASE_FLAG: "${{ fromJson(steps.host.outputs.manifest).announcement_is_prerelease && '--prerelease' || '' }}"
+          TAG: ${{ needs.plan-cli-release.outputs.tag }}
+          PRERELEASE: "${{ fromJson(steps.host.outputs.manifest).announcement_is_prerelease && 'true' || 'false' }}"
           ANNOUNCEMENT_TITLE: "${{ fromJson(steps.host.outputs.manifest).announcement_title }}"
           ANNOUNCEMENT_BODY: "${{ fromJson(steps.host.outputs.manifest).announcement_github_body }}"
           RELEASE_COMMIT: "${{ github.sha }}"
         run: |
-          echo "$ANNOUNCEMENT_BODY" > "$RUNNER_TEMP/notes.txt"
-          gh release create "${{ needs.plan-cli-release.outputs.tag }}" --target "$RELEASE_COMMIT" $PRERELEASE_FLAG --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" apps/cli/artifacts/*
+          set -euo pipefail
+          printf '%s\n' "$ANNOUNCEMENT_BODY" > "$RUNNER_TEMP/notes.txt"
+          bash scripts/release/github-release.sh draft "$TAG" "$RELEASE_COMMIT" "$ANNOUNCEMENT_TITLE" "$RUNNER_TEMP/notes.txt" "$PRERELEASE" apps/cli/artifacts
 
-  # Dry-run mirror of publish-cli-release: assembles dist-manifest.json with
-  # read-only `dist host --steps=check`, verifies the staged archives and
+  # The commit point of the whole release, after the draft and both staged images exist: one
+  # update makes the draft public and GitHub creates the git tag at this commit. Before it,
+  # nobody sees anything of this version; after it, publish-containers and
+  # publish-homebrew-formula only roll forward and are safe to re-run.
+  publish-cli-release:
+    name: Publish CLI GitHub Release
+    needs:
+      - validate
+      - draft-cli-release
+      - stage-containers
+    if: >-
+      !cancelled()
+      && !inputs.dry_run
+      && needs.validate.result == 'success'
+      && needs.draft-cli-release.result == 'success'
+      && needs.stage-containers.result == 'success'
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Publish the draft release
+        env:
+          RELEASE_ID: ${{ needs.draft-cli-release.outputs.release-id }}
+          ASSETS: ${{ needs.draft-cli-release.outputs.assets }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: bash scripts/release/github-release.sh publish "$RELEASE_ID" "$TAG" "$RELEASE_COMMIT" "$ASSETS"
+
+  # After the commit point: the version tags (and latest) point at the exact index digests
+  # stage-containers built and attested (scripts/release/publish-image-tags.sh: a published
+  # version tag never moves; every tag is re-read). Re-running it converges.
+  publish-containers:
+    name: Publish container tags
+    needs:
+      - validate
+      - stage-containers
+      - publish-cli-release
+    if: >-
+      !cancelled()
+      && !inputs.dry_run
+      && needs.validate.result == 'success'
+      && needs.stage-containers.result == 'success'
+      && needs.publish-cli-release.result == 'success'
+    permissions:
+      contents: read
+      packages: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        shell: bash
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # latest follows GitHub's Latest release: a prerelease, or a retry of a release that a newer
+      # one has since superseded, never moves it back.
+      - name: Check whether this is the Latest release
+        id: latest
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: bash scripts/release/github-release.sh latest "$TAG"
+
+      - name: Tag the staged images with the release version
+        shell: bash
+        env:
+          IMAGE: ${{ needs.validate.outputs.image }}
+          APP_DIGEST: ${{ needs.stage-containers.outputs.app-digest }}
+          WORKER_DIGEST: ${{ needs.stage-containers.outputs.worker-digest }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          MOVE_LATEST: ${{ inputs.publish_latest && steps.latest.outputs.latest == 'true' }}
+        run: |
+          set -euo pipefail
+          bash scripts/release/publish-image-tags.sh publish "$IMAGE" "$GITHUB_SHA" "$APP_DIGEST" "$MOVE_LATEST" "$RELEASE_TAG" "$RELEASE_VERSION"
+          bash scripts/release/publish-image-tags.sh publish "$IMAGE-worker" "$GITHUB_SHA" "$WORKER_DIGEST" "$MOVE_LATEST" "$RELEASE_TAG" "$RELEASE_VERSION"
+
+  # Dry-run mirror of draft-cli-release: the same single download and staging, assembles
+  # dist-manifest.json with read-only `dist host --steps=check`, verifies the staged archives and
   # sha256.sum with check-cli-artifacts.sh, and uploads them as a short-lived
   # workflow artifact for inspection. Never attests, tags, or creates a Release.
   stage-cli-dry-run:
@@ -1134,12 +1327,34 @@ jobs:
           chmod +x ~/.cargo/bin/dist
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
+      # The build jobs' artifacts, downloaded once, before this job uploads anything: an artifact
+      # uploaded seconds earlier may be listed but not yet downloadable. One bounded retry is
+      # defense in depth only.
       - name: Fetch artifacts
+        id: fetch
+        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: artifacts-*
           path: apps/cli/target/distrib/
           merge-multiple: true
+
+      - name: Wait before retrying the artifact download
+        if: steps.fetch.outcome == 'failure'
+        run: sleep 30
+
+      - name: Fetch artifacts (retry)
+        if: steps.fetch.outcome == 'failure'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: artifacts-*
+          path: apps/cli/target/distrib/
+          merge-multiple: true
+
+      # The exact release file set, copied before dist runs; the job's dist-manifest.json is
+      # added from its local file below, never uploaded and downloaded again.
+      - name: Stage CLI release assets
+        run: sh scripts/release/stage-cli-release.sh apps/cli/target/distrib apps/cli/artifacts
 
       - id: host
         name: Assemble dist-manifest.json (dry run)
@@ -1155,16 +1370,7 @@ jobs:
           echo "dist-manifest.json assembled (dry run)"
           cat dist-manifest.json
           jq -e '(.announcement_title | type == "string" and length > 0) and (.announcement_github_body | type == "string" and length > 0)' dist-manifest.json > /dev/null
-
-      - name: Download GitHub Artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: artifacts-*
-          path: apps/cli/artifacts
-          merge-multiple: true
-
-      - name: Cleanup
-        run: rm -f apps/cli/artifacts/*-dist-manifest.json
+          cp dist-manifest.json artifacts/dist-manifest.json
 
       - name: Check CLI archives and checksums
         run: sh scripts/release/check-cli-artifacts.sh apps/cli/artifacts
@@ -1177,9 +1383,6 @@ jobs:
           REQUIRE_RUBY: "1"
         run: sh scripts/release/check-homebrew-formula.sh apps/cli/artifacts/wssp.rb apps/cli/artifacts/sha256.sum "${VERSION#v}"
 
-      - name: Stage dist-manifest.json for inspection
-        run: cp apps/cli/dist-manifest.json apps/cli/artifacts/dist-manifest.json
-
       - name: Upload dry-run CLI artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1189,6 +1392,7 @@ jobs:
             apps/cli/artifacts/wssp-*.zip
             apps/cli/artifacts/wssp-installer.ps1
             apps/cli/artifacts/wssp.rb
+            apps/cli/artifacts/wssp-*.sha256
             apps/cli/artifacts/sha256.sum
             apps/cli/artifacts/dist-manifest.json
           if-no-files-found: error
@@ -1229,7 +1433,17 @@ jobs:
         with:
           persist-credentials: false
 
+      # The tap holds one formula: like the GHCR latest tag it follows GitHub's Latest release, so
+      # a prerelease, or a retry of a release that a newer one has since superseded, leaves it.
+      - name: Check whether this is the Latest release
+        id: latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: bash scripts/release/github-release.sh latest "$TAG"
+
       - name: Download the published formula
+        if: steps.latest.outputs.latest == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.validate.outputs.tag }}
@@ -1239,10 +1453,21 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/release"
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/release" --pattern wssp.rb --pattern sha256.sum
+          # The release was published moments ago: retry a read that does not see it yet.
+          for attempt in 1 2 3 4 5; do
+            if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/release" --clobber --pattern wssp.rb --pattern sha256.sum; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "::error::Could not download wssp.rb and sha256.sum from release $TAG; re-run this job."
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
           sh scripts/release/check-homebrew-formula.sh "$RUNNER_TEMP/release/wssp.rb" "$RUNNER_TEMP/release/sha256.sum" "$VERSION"
 
       - name: Commit the formula to the tap
+        if: steps.latest.outputs.latest == 'true'
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAG: ${{ needs.validate.outputs.tag }}
@@ -1287,8 +1512,10 @@ jobs:
       - validate
       - build-containers-dry-run
       - stage-cli-dry-run
-      - publish-containers
+      - draft-cli-release
+      - stage-containers
       - publish-cli-release
+      - publish-containers
       - publish-homebrew-formula
     if: >-
       !cancelled()
@@ -1297,15 +1524,19 @@ jobs:
         (!inputs.dry_run
           && needs.build-containers-dry-run.result == 'skipped'
           && needs.stage-cli-dry-run.result == 'skipped'
-          && needs.publish-containers.result == 'success'
+          && needs.draft-cli-release.result == 'success'
+          && needs.stage-containers.result == 'success'
           && needs.publish-cli-release.result == 'success'
+          && needs.publish-containers.result == 'success'
           && needs.publish-homebrew-formula.result == 'success')
         ||
         (inputs.dry_run
           && needs.build-containers-dry-run.result == 'success'
           && needs.stage-cli-dry-run.result == 'success'
-          && needs.publish-containers.result == 'skipped'
+          && needs.draft-cli-release.result == 'skipped'
+          && needs.stage-containers.result == 'skipped'
           && needs.publish-cli-release.result == 'skipped'
+          && needs.publish-containers.result == 'skipped'
           && needs.publish-homebrew-formula.result == 'skipped')
       )
     runs-on: ubuntu-latest

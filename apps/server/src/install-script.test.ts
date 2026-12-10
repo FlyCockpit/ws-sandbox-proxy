@@ -119,17 +119,10 @@ describe("install.sh rendering", () => {
     expect(release).toMatch(/uses: actions\/attest@[0-9a-f]{40} # v\d/);
     expect(release).toContain("apps/cli/artifacts/wssp-*.tar.xz");
     expect(release).toContain("apps/cli/artifacts/sha256.sum");
-    // Every published CLI file is attested: archives, checksums, both installers' inputs.
+    // Every published CLI file is attested: the whole staged directory the draft uploads
+    // (archives and their .sha256 files, sha256.sum, both installers' inputs, the manifest).
     const attestCli = release.match(/- name: Attest CLI build provenance\n[\s\S]*?(?=\n\n)/)?.[0];
-    for (const subject of [
-      "apps/cli/artifacts/wssp-*.tar.xz",
-      "apps/cli/artifacts/wssp-*.zip",
-      "apps/cli/artifacts/wssp-installer.ps1",
-      "apps/cli/artifacts/wssp.rb",
-      "apps/cli/artifacts/sha256.sum",
-    ]) {
-      expect(attestCli).toContain(subject);
-    }
+    expect(attestCli).toMatch(/subject-path: apps\/cli\/artifacts\/\*$/m);
     expect(release).toMatch(/id-token: write/);
     expect(release).toMatch(/attestations: write/);
     // The workflow is hand-maintained: dist refuses to plan or build without --allow-dirty.
@@ -145,18 +138,21 @@ describe("install.sh rendering", () => {
     expect(release).toMatch(
       /build-containers:[\s\S]*?push-by-digest=true[^\n]*oci-mediatypes=true/,
     );
-    expect(release).toMatch(/publish-containers:[\s\S]*?docker buildx imagetools create/);
+    expect(release).toMatch(/stage-containers:[\s\S]*?docker buildx imagetools create/);
     // Image attestations: provenance on the multi-arch index, an SBOM on each platform image.
     const step = (name: RegExp) =>
       release.match(new RegExp(`- name: ${name.source}\\n[\\s\\S]*?(?=\\n\\n)`))?.[0] ?? "";
-    const provenance = step(/Attest \S+ matrix\.name \S+ image build provenance/);
+    const provenance = ["app", "worker"].map((name) =>
+      step(new RegExp(`Attest ${name} image build provenance`)),
+    );
     const sbom = step(/Attest \S+ matrix\.name \S+ \S+ matrix\.arch \S+ SBOM/);
-    for (const attest of [provenance, sbom]) {
+    for (const attest of [...provenance, sbom]) {
       expect(attest).toMatch(/uses: actions\/attest@[0-9a-f]{40} # v\d/);
       expect(attest).toContain("push-to-registry: true");
     }
-    expect(provenance).toMatch(/subject-digest: \S+ steps\.index\.outputs\.digest /);
-    expect(provenance).not.toContain("sbom-path");
+    expect(provenance[0]).toMatch(/subject-digest: \S+ steps\.index\.outputs\.app-digest /);
+    expect(provenance[1]).toMatch(/subject-digest: \S+ steps\.index\.outputs\.worker-digest /);
+    for (const attest of provenance) expect(attest).not.toContain("sbom-path");
     expect(sbom).toMatch(/subject-digest: \S+ steps\.build\.outputs\.digest /);
     expect(sbom).toContain("sbom-path: sbom-");
     expect(release).toContain("cp ../../CHANGELOG.md CHANGELOG.md");
@@ -175,7 +171,7 @@ describe("install.sh rendering", () => {
         /^\s*- (?:name: [^\n]+\n\s+)?uses: actions\/upload-artifact@[0-9a-f]{40}[^\n]*\n([\s\S]*?)(?=^\s*- |^ {2}[a-z0-9-]+:|(?![\s\S]))/gm,
       ),
     ];
-    expect(uploadBlocks.length).toBeGreaterThanOrEqual(7);
+    expect(uploadBlocks.length).toBeGreaterThanOrEqual(6);
     for (const [, block] of uploadBlocks) {
       expect(block).toContain("if-no-files-found: error");
     }
@@ -395,7 +391,13 @@ describe("install.sh rendering", () => {
       if (name && body) jobs.set(name, body);
     }
 
-    const publishJobs = ["build-containers", "publish-containers", "publish-cli-release"];
+    const publishJobs = [
+      "build-containers",
+      "stage-containers",
+      "draft-cli-release",
+      "publish-cli-release",
+      "publish-containers",
+    ];
     const writePermissionJobs = [...jobs.entries()]
       .filter(([, body]) => hasWritePermission(parsePermissions(body, 4)))
       .map(([name]) => name)
@@ -454,7 +456,7 @@ describe("install.sh rendering", () => {
       }
     }
 
-    for (const jobName of ["build-containers", "publish-containers"]) {
+    for (const jobName of ["build-containers", "stage-containers"]) {
       expect(parsePermissions(jobs.get(jobName) ?? "", 4), `${jobName} permissions`).toEqual({
         contents: "read",
         packages: "write",
@@ -462,6 +464,19 @@ describe("install.sh rendering", () => {
         attestations: "write",
       });
     }
+    expect(parsePermissions(jobs.get("draft-cli-release") ?? "", 4)).toEqual({
+      contents: "write",
+      "id-token": "write",
+      attestations: "write",
+    });
+    // The commit point and the retag job sign nothing.
+    expect(parsePermissions(jobs.get("publish-cli-release") ?? "", 4)).toEqual({
+      contents: "write",
+    });
+    expect(parsePermissions(jobs.get("publish-containers") ?? "", 4)).toEqual({
+      contents: "read",
+      packages: "write",
+    });
 
     for (const [jobName, body] of jobs) {
       if (gatedJobs.includes(jobName)) continue;
@@ -559,6 +574,8 @@ describe("install.sh rendering", () => {
       validate: "success",
       "build-containers-dry-run": "skipped",
       "stage-cli-dry-run": "skipped",
+      "draft-cli-release": "success",
+      "stage-containers": "success",
       "publish-containers": "success",
       "publish-cli-release": "success",
       "publish-homebrew-formula": "success",
@@ -567,6 +584,8 @@ describe("install.sh rendering", () => {
       validate: "success",
       "build-containers-dry-run": "success",
       "stage-cli-dry-run": "success",
+      "draft-cli-release": "skipped",
+      "stage-containers": "skipped",
       "publish-containers": "skipped",
       "publish-cli-release": "skipped",
       "publish-homebrew-formula": "skipped",

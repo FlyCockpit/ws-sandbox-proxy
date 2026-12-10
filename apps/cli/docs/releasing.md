@@ -30,6 +30,14 @@ ghcr.io/flycockpit/ws-sandbox-proxy:sha-<commit-sha>
 ghcr.io/flycockpit/ws-sandbox-proxy:latest   # only when publish_latest is true
 ```
 
+`sha-<commit-sha>` is written first, while the release is still a hidden draft;
+the version tags and `latest` only after the GitHub Release is public. A
+published version tag never moves to another digest, and a release refuses,
+before anything is public, image version tags built from another commit or
+naming different images. `latest` and the Homebrew tap
+follow GitHub's Latest release: a prerelease never moves them, and neither does
+a retry of a release that a newer one has superseded.
+
 The worker image uses the same tags on
 `ghcr.io/flycockpit/ws-sandbox-proxy-worker`. Both app and worker carry the
 Prisma Migrate runner and committed history; the app image runs one-shot
@@ -60,25 +68,50 @@ archive. `gh attestation verify` remains the manual provenance check below.
 #    branch with: version = v1.0.1
 ```
 
-The workflow validates that it is running from the default branch and that the
-requested `vX.Y.Z` tag matches `apps/cli/Cargo.toml` and `SERVER_VERSION`,
-runs the release preflight gates, builds the CLI archives and checks them
-(`scripts/release/check-cli-artifacts.sh`: every archive present, named on
-exactly one `sha256.sum` line, with the expected binary layout and matching
-checksum), and only then publishes the containers to GHCR, so no image
-serves an `/install.sh` whose release cannot be published. Each platform image
-gets an attested SPDX SBOM and each multi-arch index attested build provenance,
-pushed to GHCR next to the image. It then checks the
-uploaded files again, signs SLSA build provenance for the archives,
-`sha256.sum`, `wssp-installer.ps1` and `wssp.rb` with [`actions/attest`](https://github.com/actions/attest)
-(keyless: the job's OIDC token and Sigstore, no secret), and creates the GitHub
-Release. Watch it in the repo's Actions tab; when it's green, the GitHub
-Release has all the artifacts.
+The workflow validates that it is running from the default branch, that the
+requested `vX.Y.Z` tag (SemVer, prerelease allowed, no `+build` metadata) matches
+`apps/cli/Cargo.toml` and `SERVER_VERSION`, and that no git tag of that name
+points at another commit. It runs the release preflight gates and tests, builds
+the CLI archives and checks them (`scripts/release/check-cli-artifacts.sh`:
+every archive present, named on exactly one `sha256.sum` line, with the
+expected binary layout and matching checksum), and builds, scans and pushes the
+platform images by digest only (untagged). Each platform image gets an attested
+SPDX SBOM.
+
+Nothing of the new version becomes visible until one commit point:
+
+1. `draft-cli-release` downloads the build artifacts once, stages the exact
+   release files (`scripts/release/stage-cli-release.sh`), checks them again,
+   signs SLSA build provenance for every one of them (archives and their
+   `.sha256` files, `sha256.sum`, `wssp-installer.ps1`, `wssp.rb`,
+   `dist-manifest.json`) with [`actions/attest`](https://github.com/actions/attest)
+   (keyless: the job's OIDC token and Sigstore, no secret), and uploads them to
+   a hidden **draft** GitHub Release, then checks the draft holds exactly those
+   files (`scripts/release/github-release.sh draft`). A draft has no git tag and
+   nobody else sees it.
+2. `stage-containers` refuses image version tags built from another commit or
+   naming different images, assembles each multi-arch index, pushes it under `sha-<commit-sha>` only and
+   attests its build provenance.
+3. `publish-cli-release` publishes the draft: the commit point. GitHub creates
+   the git tag at the release commit; the job checks the tag resolves to it.
+4. `publish-containers` points `vX.Y.Z`, `X.Y.Z` and (with `publish_latest`,
+   while this is GitHub's Latest release) `latest` at the staged, attested index
+   digests (`scripts/release/publish-image-tags.sh`), and
+   `publish-homebrew-formula` updates the tap (also only while this is the
+   Latest release). Both only roll forward.
+
+So no image serves an `/install.sh` whose release is not public. Watch the run
+in the repo's Actions tab; when it's green, the GitHub Release has all the
+artifacts and the images their tags. No job downloads an artifact it uploaded
+itself (an artifact can be listed a moment before it can be downloaded), and
+each artifact download is by exact name or happens before the job uploads
+anything.
 
 `scripts/release/homebrew-formula.sh` generates `wssp.rb` from the release's
 archives and `sha256.sum`; `scripts/release/check-homebrew-formula.sh` checks
 Ruby syntax, version and every formula checksum against `sha256.sum`. The
-formula is attested and attached to the GitHub Release. After a real release,
+formula is attested and attached to the GitHub Release. After a real release
+that is GitHub's Latest release,
 `publish-homebrew-formula` checks the published formula again and commits it as
 `Formula/wssp.rb` to `FlyCockpit/homebrew-tap` only if it changed. The commit
 is made by `github-actions[bot]` with message `wssp` followed by the release
@@ -90,6 +123,43 @@ an `/install.sh` whose download fails ("is wssp X published there yet?") and
 names the source build (`cargo install --git … --rev <commit>` when the image
 carries its commit in `BUILD_VERSION`). Point `WSSP_CLI_RELEASE_BASE_URL` at a
 mirror to install before the release exists.
+
+## Failed or partial releases
+
+Re-running a failed release run is safe, with **Re-run failed jobs** or **Re-run
+all jobs**. Real releases run one at a time (one concurrency group for all
+versions).
+
+- **Failed before `publish-cli-release`** (tests, builds, scans, the draft,
+  staging): nothing users see changed. At most a hidden draft release, untagged
+  image digests, the `sha-<commit-sha>` tag and attestations exist. Fix the
+  cause (or wait out a GitHub outage) and re-run; a re-run deletes the earlier
+  draft and creates a new one. To abandon the version instead, delete the draft
+  on the Releases page; nothing else needs cleaning up.
+- **Failed in `publish-cli-release`**: if the release is still a draft, re-run;
+  if it is public but the job failed its checks, re-run: it only verifies a
+  published release. A published release is never hidden again automatically.
+  If the job reports that the public release's tag resolves to another commit
+  (someone pushed that tag by hand meanwhile), resolve it by hand: decide which
+  commit the version is, fix the tag or release a new version.
+- **Failed after the commit point** (`publish-containers`,
+  `publish-homebrew-formula`): the GitHub Release is public. Use **Re-run failed
+  jobs**: it reuses the staged image digests and converges. **Re-run all jobs**
+  also works: `draft-cli-release` reuses the published release untouched (it
+  never re-attests or replaces it), and an image version tag that already
+  exists keeps its digest; only missing tags are added.
+- **Dispatching the workflow again** instead of re-running builds the default
+  branch's current head. If the version's tag already exists at another commit,
+  `validate` refuses before anything is built or pushed (a dry run only warns),
+  and `stage-containers` refuses image version tags built from another commit:
+  release a new version. A re-run uses the workflow file of the run it re-runs,
+  so a run started before this ordering keeps the old order when re-run.
+- **An older release retried after a newer one shipped**: its version tags and
+  GitHub Release are completed; `latest` and the tap stay with the newer one.
+- Only one release run waits at a time: dispatching another while one is queued
+  replaces the queued one.
+- `HOMEBREW_TAP_TOKEN` missing: see below; re-run `publish-homebrew-formula`
+  once the secret exists.
 
 ## One-time setup
 
