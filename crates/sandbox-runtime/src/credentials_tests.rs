@@ -19,12 +19,15 @@ struct Run {
 }
 
 /// Runs the helper as a module with `setup` (Python, `ns` in scope) applied
-/// before `main`, feeding `control` then `payload` on stdin.
+/// before `main`, feeding `control` then `payload` on stdin. The helper runs
+/// on `VIRTUAL_CLOCK_PY`: its mode budget and deadlines never expire because
+/// the host is loaded.
 fn run(setup: &str, mode: &str, control: &serde_json::Value, payload: &[u8]) -> Run {
     let harness = format!(
         "import os, sys\nns = {{'__name__': 'cred_helper'}}\n\
-         exec(compile(sys.argv[1], 'cred', 'exec'), ns)\n{setup}\n\
-         sys.exit(ns['main'](['cred'] + sys.argv[2:]))\n"
+         exec(compile(sys.argv[1], 'cred', 'exec'), ns)\n{clock}{setup}\n\
+         sys.exit(ns['main'](['cred'] + sys.argv[2:]))\n",
+        clock = crate::capture::VIRTUAL_CLOCK_PY,
     );
     let mut child = std::process::Command::new("/usr/bin/python3")
         .args(["-I", "-S", "-B", "-c", &harness, CREDENTIAL_HELPER, mode])
@@ -521,7 +524,10 @@ fn scrub_reports_a_directory_swapped_for_a_link_and_never_follows_it() {
 /// A fake cgroup v2 tree and process table for quiesce (no real cgroup or
 /// process is touched). Guest uid 1000 owns 900005 (user.slice) and 900001
 /// (root cgroup); root owns 900003 (a service) and 900007 (root cgroup).
-/// `TERMABLE` processes exit on SIGTERM; every one dies on SIGKILL.
+/// `TERMABLE` processes exit on SIGTERM; every one dies on SIGKILL. Signals
+/// act synchronously and `run` puts the helper on `VIRTUAL_CLOCK_PY`, so
+/// the quiesce deadlines expire after a fixed number of passes, never
+/// because the host is loaded.
 fn fake_quiesce(root: &Path, termable: &str) -> String {
     format!(
         r#"ROOT = {root:?}

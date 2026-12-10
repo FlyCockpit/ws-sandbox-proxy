@@ -27,8 +27,9 @@ fn helper(home: &Path, mode: &str, setup: &str) -> serde_json::Value {
 
 fn helper_control(mode: &str, setup: &str, control: serde_json::Value) -> serde_json::Value {
     let harness = format!(
-        "import sys\nns = {{'__name__': 'helper'}}\nexec(sys.argv[1], ns)\n{setup}\n\
-         sys.exit(ns['main'](['helper', sys.argv[2]]))"
+        "import sys\nns = {{'__name__': 'helper'}}\nexec(sys.argv[1], ns)\n{clock}{setup}\n\
+         sys.exit(ns['main'](['helper', sys.argv[2]]))",
+        clock = crate::capture::VIRTUAL_CLOCK_PY,
     );
     let mut child = Command::new("/usr/bin/python3")
         .args(["-I", "-S", "-B", "-c", &harness, CREDENTIAL_HELPER, mode])

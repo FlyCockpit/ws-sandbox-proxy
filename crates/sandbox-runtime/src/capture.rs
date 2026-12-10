@@ -652,6 +652,23 @@ if __name__ == "__main__":
 "#
 );
 
+/// Test seam for the Python helpers' loops: replaces `time` in a loaded
+/// helper's namespace (`ns`) with a virtual clock that only the helper's own
+/// `time.sleep` advances, starting at 0 (`started` included). A deadline
+/// then counts loop passes, never host load, so a fixture whose fake tasks
+/// change synchronously gets the same outcome on every run.
+#[cfg(test)]
+pub(crate) const VIRTUAL_CLOCK_PY: &str = r#"class VirtualClock:
+    now = 0.0
+    @staticmethod
+    def monotonic():
+        return VirtualClock.now
+    @staticmethod
+    def sleep(seconds):
+        VirtualClock.now += seconds
+ns.update(time=VirtualClock, started=0.0)
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,7 +836,10 @@ mod tests {
     /// cgroup is frozen when it or an ancestor has `cgroup.freeze` = 1,
     /// except `stuck`, which never freezes. The helper starts in the agent's
     /// `incus-agent.service` cgroup; 900001 sits in the root cgroup, 900002
-    /// is PID 1's `init.scope`, 900004 is the exempt agent.
+    /// is PID 1's `init.scope`, 900004 is the exempt agent. Every change is
+    /// synchronous and the freeze deadline runs on `VIRTUAL_CLOCK_PY`, so it
+    /// expires after a fixed number of passes (only with `stuck`), never
+    /// because the host is loaded.
     fn fake_cgroupfs(root: &std::path::Path, stuck: &str) -> String {
         format!(
             r#"ROOT = {root:?}
@@ -881,8 +901,9 @@ def user_tasks(keep):
 ns.update(CGROUP=ROOT, FREEZE_DEADLINE_S=0.3, network_detached=lambda: True,
           exempt_pids=lambda: {{os.getpid(), AGENT}}, cgroup_of=cgroup_of,
           cg_write=cg_write, is_frozen=is_frozen, user_tasks=user_tasks)
-"#,
+{clock}"#,
             root = root.to_str().unwrap(),
+            clock = VIRTUAL_CLOCK_PY,
         )
     }
 
@@ -1477,13 +1498,15 @@ ns.update(fcntl=fake, CLOUD_DIR={cloud:?}, TRIM_ROOT={root:?})
              mkdir -p '{aws}'; echo secret > '{aws}/credentials'; done",
             aws = aws.display()
         );
-        // PID 1: a service-like cgroup for the writer, the helper as its own
-        // child, then SIGCONT to everything, forever (it never reaps).
+        // PID 1: a service-like cgroup for the writer, a handshake (the
+        // writer has written the credential, so it is running), the helper
+        // as its own child, then SIGCONT to everything, forever (it never
+        // reaps).
         let script = format!(
             "mkdir /sys/fs/cgroup/workload.service || exit 98\n\
              sh -c \"$WRITER\" &\n\
              echo $! > /sys/fs/cgroup/workload.service/cgroup.procs\n\
-             sleep 0.3\n\
+             until [ -f '{aws}/credentials' ]; do :; done\n\
              /usr/bin/python3 -I -B -c \"$HELPER\" freeze 0 '{aws}' &\n\
              while :; do kill -s CONT -- -1 2>/dev/null; done",
             aws = aws.display()
