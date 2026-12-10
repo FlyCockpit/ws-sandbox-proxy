@@ -1261,11 +1261,13 @@ describe("capture into a new private template", () => {
       });
       expect(await hostResult(f, c.operationId, 1402)).toBe(true);
       expect(await finalizeCapture(c.operationId)).toMatchObject({ kind: "finalized" });
-      if (retired)
+      if (retired) {
+        await db.inspect.sandboxTemplateTag.deleteMany({ where: { templateId: c.templateId } });
         await db.inspect.sandboxTemplateRevision.updateMany({
           where: { templateId: c.templateId },
           data: { retiredAt: new Date(), retiredReason: "retention" },
         });
+      }
       const later = await captureSandbox(f.owner, {
         id: f.sandbox.id,
         idempotencyKey: randomUUID(),

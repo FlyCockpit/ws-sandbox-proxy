@@ -154,10 +154,10 @@ enum SandboxPurpose {
 /// Paired Linux host that runs the sandbox daemon (Incus/KVM). Enrollment and
 /// connection semantics mirror {@link CliDevice} in the model-relay reference.
 model SandboxHost {
-  remoteUpdatePolicy HostRemoteUpdatePolicy @default(ALLOWED)
-  daemonUpdate Json?
-  relayUpdateOnly Boolean @default(false)
-  Updates SandboxHostUpdate[]
+  remoteUpdatePolicy          HostRemoteUpdatePolicy         @default(ALLOWED)
+  daemonUpdate                Json?
+  relayUpdateOnly             Boolean                        @default(false)
+  Updates                     SandboxHostUpdate[]
   agentHostCommandsVetoedAt   DateTime?
   hostTerminalVetoedAt        DateTime?
   HostQueuedCommands          HostQueuedCommand[]
@@ -166,23 +166,23 @@ model SandboxHost {
   /// Negotiated protocol fact, private and bound to connectionEpoch.
   relayProtocolVersion        String?
   relayProtocolEpoch          Int?
-  id                          String                        @id @default(cuid(2))
-  createdAt                   DateTime                      @default(now())
-  updatedAt                   DateTime                      @default(now()) @updatedAt
+  id                          String                         @id @default(cuid(2))
+  createdAt                   DateTime                       @default(now())
+  updatedAt                   DateTime                       @default(now()) @updatedAt
   userId                      String
   slug                        String
   label                       String
-  status                      HostConnectionStatus          @default(DISCONNECTED)
+  status                      HostConnectionStatus           @default(DISCONNECTED)
   lastConnectedAt             DateTime?
   lastDisconnectedAt          DateTime?
   lastHeartbeatAt             DateTime?
   deletionRequestedAt         DateTime?
-  connectionCount             Int                           @default(0)
+  connectionCount             Int                            @default(0)
   /// Incremented in the hello-registration transaction. Relay writes CAS this
   /// epoch; the socket is marked current only after the increment commits.
-  connectionEpoch             Int                           @default(0)
+  connectionEpoch             Int                            @default(0)
   /// Count of complete host inventory censuses converged by the server.
-  inventorySeq                Int                           @default(0)
+  inventorySeq                Int                            @default(0)
   inventoryDigest             String?
   /// The exact connection whose complete managed-sandbox census was ACKed.
   inventoryAcknowledgedEpoch  Int?
@@ -197,7 +197,7 @@ model SandboxHost {
   daemonSchedulable           Boolean?
   daemonFeatures              Json?
   availabilityEpoch           Int?
-  availabilityCensusComplete  Boolean                       @default(false)
+  availabilityCensusComplete  Boolean                        @default(false)
   /// Last complete, acknowledged census. Absence is only concluded from one.
   inventoryAcknowledgedAt     DateTime?
   /// Set when a census contradicts server identity records. Blocks new work
@@ -206,23 +206,23 @@ model SandboxHost {
   quarantineReason            String?
   /// Owner-configured concurrent live-VM cap (default 4). Node daemons must not
   /// Exactly-once count of held live resources; never a configurable limit.
-  liveCount                   Int                           @default(0)
+  liveCount                   Int                            @default(0)
   /// Sum of pinned boot memory charges, including host overhead.
-  memoryReservedMiB           Int                           @default(0)
+  memoryReservedMiB           Int                            @default(0)
   /// Last negotiated size advertisement; null means no report.
   daemonMemoryBudgetMiB       Int?
   daemonMaxCpuCount           Int?
   /// Canonical bounded hello tuple; cleared on each new connection.
   capacityReport              Json?
   daemonVcpuBudget            Int?
-  vcpuReserved                Int                           @default(0)
-  rootCount                   Int                           @default(0)
+  vcpuReserved                Int                            @default(0)
+  rootCount                   Int                            @default(0)
   /// Authoritative admission switch; existing guests and relay sessions stay live.
-  draining                    Boolean                       @default(false)
+  draining                    Boolean                        @default(false)
   /// Offload plan §10 C7 (`wssp host drain --offload`): while draining, stopped
   /// sandboxes here are offloaded and their cached copies evicted when an
   /// eligible restore host exists. Cleared by undrain.
-  drainOffload                Boolean                       @default(false)
+  drainOffload                Boolean                        @default(false)
   /// WP7: when the daemon started quiescing for a restart (`host.quiesce` or
   /// a quiescing hello); cleared by a hello without `quiescing`. A template
   /// build step held meanwhile does not spend its deadline (quiesce-hold.ts).
@@ -240,30 +240,30 @@ model SandboxHost {
   /// Advertised in the last registered hello: the host enforces
   /// recorded sandbox egress policies. Admission gate for policy-bearing
   /// creates only; it can never widen an already-recorded policy.
-  egressEnforcement           Boolean                       @default(false)
+  egressEnforcement           Boolean                        @default(false)
   /// Host lease ceiling (ms) from the last hello or `host.lease-policy`
   /// report; null means the machine owner configured unlimited. Only the
   /// daemon can change it. Existing rows and older daemons mean 24 hours.
-  daemonMaxLeaseMs            Int?                          @default(86400000)
+  daemonMaxLeaseMs            Int?                           @default(86400000)
   /// The last registered hello reported `maxLeaseMs` (a lease-policy daemon):
   /// only such a host accepts the system pull-in's `shortenOnly` lease field.
   /// Rewritten on every hello with the connection epoch, so it is always the
   /// current session's capability. Older daemons never receive that renewal:
   /// their pull-in only shortens the server's requested deadline.
-  daemonLeasePolicy           Boolean                       @default(false)
+  daemonLeasePolicy           Boolean                        @default(false)
   /// Node-owner consent from the last `host.egress-state` report on the
   /// current connection: open egress for other users' sandboxes. Reset to
   /// false on every hello until the daemon reports it.
-  daemonOpenEgressForOthers   Boolean                       @default(false)
+  daemonOpenEgressForOthers   Boolean                        @default(false)
   /// Node-owner consent from the last `host.egress-state` report:
   /// allow_guest_sudo_for_others (daemon default true). The resolver also
   /// requires the current admission's `guestSudo` capability, so this column
   /// alone grants nothing.
-  daemonGuestSudoForOthers    Boolean                       @default(true)
+  daemonGuestSudoForOthers    Boolean                        @default(true)
   /// Egress guard health (M11, M18): the last report's `guardOk`, bound to
   /// `daemonEgressGuardEpoch`. Placement and the create gate require it at the
   /// current epoch with an unexpired lease, in both modes.
-  daemonEgressGuardOk         Boolean                       @default(false)
+  daemonEgressGuardOk         Boolean                        @default(false)
   /// Bounded machine code from the last unhealthy report (display only).
   daemonEgressGuardReason     String?
   daemonEgressGuardEpoch      Int?
@@ -285,10 +285,10 @@ model SandboxHost {
   /// Monotonically incremented on every image release claim or eviction so
   /// template admission rejects verifications invalidated by an intervening
   /// release/eviction even after cache rows are deleted.
-  imageReleaseSeq             BigInt                        @default(0)
+  imageReleaseSeq             BigInt                         @default(0)
   ImageCache                  SandboxHostImageCache[]
   ImageReleaseFences          SandboxHostImageReleaseFence[]
-  User                        User                          @relation("SandboxHostOwner", fields: [userId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  User                        User                           @relation("SandboxHostOwner", fields: [userId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   HostTokens                  HostToken[]
   HostDeviceCredentials       HostDeviceCredential[]
   SdkKeyHostAllowlist         SdkKeyHostAllowlist[]
@@ -303,7 +303,7 @@ model SandboxHost {
   DiskCopies                  SandboxDiskCopy[]
   /// The current session's hello reported the disk offload capability;
   /// rewritten on every hello (false until the daemon reports it).
-  daemonDiskOffload           Boolean                       @default(false)
+  daemonDiskOffload           Boolean                        @default(false)
   /// Preview tunnels: the current session's hello capability
   /// `{clientSha256, maxTunnels, allowForOthers}`; null when not advertised.
   /// Rewritten on every hello.
@@ -311,7 +311,7 @@ model SandboxHost {
   /// The current session's hello reported `tunnelPorts` (the daemon compiles
   /// a launch's declared tunnel ports into its network plan); rewritten on
   /// every hello. Launches with declared ports go only to such daemons.
-  daemonTunnelPorts           Boolean                       @default(false)
+  daemonTunnelPorts           Boolean                        @default(false)
 
   // @check sandbox_host_vcpu_budget: "daemonVcpuBudget" IS NULL OR ("daemonVcpuBudget" >= 1 AND "daemonVcpuBudget" <= 8192)
   // @check sandbox_host_vcpu_reserved: "vcpuReserved" >= 0 AND "vcpuReserved" <= 8000
@@ -640,6 +640,9 @@ model SandboxUpstreamImage {
   @@map("sandbox_upstream_image")
 }
 
+/// A tag always names a live, launchable revision of its template: the deferred
+/// constraint triggers `wssp_template_tag_live` / `wssp_template_revision_untagged`
+/// (migration template_tag_liveness) refuse any new write that breaks it.
 model SandboxTemplateTag {
   id         String                  @id @default(cuid(2))
   userId     String
@@ -772,7 +775,7 @@ model SandboxPlacement {
 
 model Sandbox {
   /// Immutable workload requirement, resolved from the request and source revision.
-  nestedVirt                Boolean                   @default(false)
+  nestedVirt                 Boolean                   @default(false)
   /// Storage identity pinned before launch; absent on a hostless sandbox.
   storagePoolId              String?
   storageMarker              String?
@@ -971,6 +974,7 @@ model Sandbox {
   /// Per-owner live workload names (packages/api/src/sandbox/sandbox-names.ts).
   @@unique([userId, name], map: "sandbox_instance_owner_live_name", where: raw("((state <> 'DELETED'::\"SandboxState\") AND (purpose = 'WORKLOAD'::\"SandboxPurpose\"))"))
   @@unique([diskOffloadId, id, userId])
+  @@unique([buildId, buildAttempt])
   /// Owner list (sandbox-list.ts): state filter, then createdAt/id keyset order.
   /// Its [userId, state] prefix serves every owner/state filter, so the old
   /// [userId, state] index is redundant and not kept.
@@ -981,7 +985,6 @@ model Sandbox {
   @@index([leaseExpiresAt])
   /// Preview tunnels: the controller's scan for unacknowledged port changes.
   @@index([sandboxHostId], map: "sandbox_instance_tunnel_idx", where: raw("\"tunnelEnabled\""))
-  @@unique([buildId, buildAttempt])
   /// Cleanup invariant scan (template builds §3.10): live build VMs only.
   @@index([state], map: "sandbox_instance_build_cleanup_idx", where: raw("(\"buildId\" IS NOT NULL)"))
   /// The same scan for verify VMs (community-base T2).
@@ -1864,21 +1867,21 @@ model SandboxImageUploadPart {
 
 /// Daemon-reported managed cache entry for one image owner on one host.
 model SandboxHostImageCache {
-  id              String      @id @default(cuid(2))
-  hostId          String
-  hostOwnerId     String
+  id               String      @id @default(cuid(2))
+  hostId           String
+  hostOwnerId      String
   /// No FK: a cache entry outlives nothing and is history-free.
-  imageOwnerId    String
-  fingerprint     String
-  compressedBytes BigInt
-  unpackedBytes   BigInt?
-  origin          String
-  pinned          Boolean     @default(false)
-  connectionEpoch Int
-  reportedAt      DateTime
+  imageOwnerId     String
+  fingerprint      String
+  compressedBytes  BigInt
+  unpackedBytes    BigInt?
+  origin           String
+  pinned           Boolean     @default(false)
+  connectionEpoch  Int
+  reportedAt       DateTime
   /// Foreign copy whose access was lost (security review P2-5): set once by
   /// the access scan; the copy is released until the host reports it gone.
-  accessLostAt    DateTime?
+  accessLostAt     DateTime?
   /// Last `image.release` attempt; the retry schedule rotates on it.
   releaseSentAt    DateTime?
   /// Last refused access-loss check (e.g. protected by another account's

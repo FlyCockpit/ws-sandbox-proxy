@@ -33,69 +33,69 @@ enum HostUpdateBatchStepState {
 }
 
 model SandboxHostUpdate {
-  id String @id
-  hostId String
-  userId String
-  fromVersion String?
-  toVersion String
-  artifactSha256 String
+  id                String                       @id
+  hostId            String
+  userId            String
+  fromVersion       String?
+  toVersion         String
+  artifactSha256    String
   rollbackAfterSecs Int
-  phase HostUpdatePhase @default(REQUESTED)
-  reason String?
-  detail String?
-  deadlineAt DateTime?
-  endedAt DateTime?
-  batchId String?
-  createdAt DateTime @default(now())
-  updatedAt DateTime @default(now()) @updatedAt
-  Host SandboxHost @relation(fields: [hostId, userId], references: [id, userId], onDelete: Cascade, onUpdate: Restrict)
-  User User @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
-  Batch SandboxHostUpdateBatch? @relation(fields: [batchId], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  BatchSteps SandboxHostUpdateBatchStep[]
+  phase             HostUpdatePhase              @default(REQUESTED)
+  reason            String?
+  detail            String?
+  deadlineAt        DateTime?
+  endedAt           DateTime?
+  batchId           String?
+  createdAt         DateTime                     @default(now())
+  updatedAt         DateTime                     @default(now()) @updatedAt
+  Host              SandboxHost                  @relation(fields: [hostId, userId], references: [id, userId], onDelete: Cascade, onUpdate: Restrict)
+  User              User                         @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  Batch             SandboxHostUpdateBatch?      @relation(fields: [batchId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  BatchSteps        SandboxHostUpdateBatchStep[]
 
+  @@unique([hostId], map: "sandbox_host_update_one_active", where: raw("\"endedAt\" IS NULL"))
   @@index([userId, hostId, createdAt])
   @@index([endedAt, deadlineAt])
   @@index([batchId])
-  @@unique([hostId], map: "sandbox_host_update_one_active", where: raw("\"endedAt\" IS NULL"))
   @@map("sandbox_host_update")
 }
 
 model SandboxHostUpdateBatch {
-  id String @id @default(cuid(2))
-  userId String
-  sessionId String?
-  unavailableSince DateTime?
-  hostIds String[]
-  position Int @default(0)
-  targetVersion String
+  id                 String                       @id @default(cuid(2))
+  userId             String
+  sessionId          String?
+  unavailableSince   DateTime?
+  hostIds            String[]
+  position           Int                          @default(0)
+  targetVersion      String
   targetSha256Digest String
-  state HostUpdateBatchState @default(RUNNING)
-  stopReason String?
-  createdAt DateTime @default(now())
-  updatedAt DateTime @default(now()) @updatedAt
-  endedAt DateTime?
-  User User @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
-  Updates SandboxHostUpdate[]
-  Steps SandboxHostUpdateBatchStep[]
+  state              HostUpdateBatchState         @default(RUNNING)
+  stopReason         String?
+  createdAt          DateTime                     @default(now())
+  updatedAt          DateTime                     @default(now()) @updatedAt
+  endedAt            DateTime?
+  User               User                         @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  Updates            SandboxHostUpdate[]
+  Steps              SandboxHostUpdateBatchStep[]
 
+  @@unique([userId], map: "sandbox_host_update_batch_one_running", where: raw("\"state\" = 'RUNNING'::\"HostUpdateBatchState\""))
   @@index([userId, state])
   @@index([endedAt])
-  @@unique([userId], map: "sandbox_host_update_batch_one_running", where: raw("\"state\" = 'RUNNING'::\"HostUpdateBatchState\""))
   @@map("sandbox_host_update_batch")
 }
 
 model SandboxHostUpdateBatchStep {
-  batchId String
-  position Int
-  hostId String
-  userId String
-  state HostUpdateBatchStepState @default(PENDING)
-  updateId String?
-  createdAt DateTime @default(now())
-  updatedAt DateTime @default(now()) @updatedAt
-  Batch SandboxHostUpdateBatch @relation(fields: [batchId], references: [id], onDelete: Cascade, onUpdate: Cascade)
-  User User @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
-  Update SandboxHostUpdate? @relation(fields: [updateId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  batchId   String
+  position  Int
+  hostId    String
+  userId    String
+  state     HostUpdateBatchStepState @default(PENDING)
+  updateId  String?
+  createdAt DateTime                 @default(now())
+  updatedAt DateTime                 @default(now()) @updatedAt
+  Batch     SandboxHostUpdateBatch   @relation(fields: [batchId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  User      User                     @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  Update    SandboxHostUpdate?       @relation(fields: [updateId], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
   @@id([batchId, position])
   @@unique([batchId, hostId])

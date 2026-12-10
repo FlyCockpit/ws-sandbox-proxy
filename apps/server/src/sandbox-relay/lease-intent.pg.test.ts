@@ -810,6 +810,7 @@ it("3C1 STOPPED connect boots retained disk on original host with a new generati
     written: true,
   });
   // Retirement and cached-image removal are not cold-boot scheduling vetoes.
+  await db.inspect.sandboxTemplateTag.deleteMany({ where: { revisionId: f.template.id } });
   await db.inspect.sandboxTemplateRevision.update({
     where: { id: f.template.id },
     data: { retiredAt: f.clock() },

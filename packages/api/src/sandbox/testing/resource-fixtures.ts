@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Prisma } from "@wssp/db";
+import type { createPrismaClient } from "@wssp/db/client";
 import { vmLiveMemoryChargeMiB, vmRootChargeGiB } from "@wssp/sandbox-contracts";
 import {
   digestContextSnapshot,
@@ -13,6 +14,17 @@ import {
 } from "../idempotency";
 import { outboxOperationIdOf } from "../outbox-operation";
 import { writeRevisionDefaults } from "../revision-config";
+
+/** Write pre-tagretire legacy state using a transaction-local trigger bypass. */
+export async function writeLegacyTagState<T>(
+  db: ReturnType<typeof createPrismaClient>,
+  writes: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  return db.$transaction(async (tx) => {
+    await tx.$executeRaw`SET LOCAL session_replication_role = replica`;
+    return writes(tx);
+  });
+}
 
 /** Explicit revision fixture. IDs returned here name the revision; templateId
  * names its separately created logical template. Never used by application IO. */
@@ -75,9 +87,10 @@ export async function seedTemplateRevision(
     },
   });
   await writeRevisionDefaults(tx, data.userId, revision.id, {});
-  await tx.sandboxTemplateTag.create({
-    data: { userId: data.userId, templateId: logical.id, tag: "latest", revisionId: revision.id },
-  });
+  if (!data.retiredAt)
+    await tx.sandboxTemplateTag.create({
+      data: { userId: data.userId, templateId: logical.id, tag: "latest", revisionId: revision.id },
+    });
   if (data.sandboxHostId) {
     const host = await tx.sandboxHost.findUniqueOrThrow({ where: { id: data.sandboxHostId } });
     await tx.sandboxTemplateAvailability.create({

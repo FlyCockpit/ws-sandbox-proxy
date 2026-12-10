@@ -1001,6 +1001,8 @@ const ENUM_REMOVE_END = "-- end wssp:enum-remove";
 const RECOVER_PREFIX = "-- wssp:recover";
 const RECOVER_END = "-- end wssp:recover";
 const RELAX_PREFIX = "-- wssp:relax";
+const TAG_LIVENESS_PREFIX = "-- wssp:tag-liveness";
+const TAG_LIVENESS_END = "-- end wssp:tag-liveness";
 
 /**
  * @typedef {{ base: string, length?: number, precision?: number, scale?: number, array: boolean }} NormalizedType
@@ -1099,6 +1101,7 @@ export function parseTemplateHeader(line) {
     ["enum-remove", ENUM_REMOVE_PREFIX],
     ["recover", RECOVER_PREFIX],
     ["relax", RELAX_PREFIX],
+    ["tag-liveness", TAG_LIVENESS_PREFIX],
   ];
   const match = kinds.find(([, prefix]) => text === prefix || text.startsWith(`${prefix} `));
   if (!match) return null;
@@ -1107,6 +1110,8 @@ export function parseTemplateHeader(line) {
   const version = typeof tokens?.[0] === "string" && /^v\d+$/.test(tokens[0]) ? tokens[0] : null;
   const malformed = { kind, version, malformed: true };
   if (!tokens || !version) return malformed;
+  // The tag-liveness block takes no parameters: its text is fixed.
+  if (kind === "tag-liveness") return tokens.length === 1 ? { kind, version } : malformed;
   let i = 1;
   const id = () => {
     const token = tokens[i];
@@ -1424,6 +1429,72 @@ function relaxV1({ table, column, sentinel = null }) {
 }
 
 /**
+ * v1 tag-liveness block (tagretire I1): a template tag always names a live,
+ * launchable revision of its template. Two deferred constraint triggers
+ * check every new write at commit: a tag written (inserted, moved, re-keyed)
+ * onto a revision that is retired, an UPSTREAM pin or pending verification,
+ * and a tagged revision that becomes one of those. Rows an older release left
+ * stay repairable. Every relation is schema-qualified, so a session's
+ * temporary namesake never stands in for the real tables. The tag check
+ * WRITES the revision row (a no-op update restricted to a live revision), so
+ * a tag write and a concurrent change of that revision always conflict on a
+ * row version: at READ COMMITTED the second waits and re-checks, at
+ * REPEATABLE READ or SERIALIZABLE it fails with a serialization error; a
+ * lock-only read would let an older snapshot miss the committed tag. Fixed
+ * text, no parameters: the analyzer accepts exactly this block (never a
+ * `-- wssp:reviewed` bypass) and counts it as not rollback-safe (the previous
+ * release can retire a tagged revision, which these triggers refuse).
+ */
+function tagLivenessV1() {
+  return [
+    `${TAG_LIVENESS_PREFIX} v1`,
+    "CREATE OR REPLACE FUNCTION public.wssp_template_tag_live() RETURNS trigger LANGUAGE plpgsql AS $wssp$",
+    "BEGIN",
+    "  -- An update that keeps the row's identity and target is not checked:",
+    "  -- a tag an older release left on a retired revision stays repairable.",
+    '  IF TG_OP = \'UPDATE\' AND NEW.id = OLD.id AND NEW."revisionId" = OLD."revisionId"',
+    '     AND NEW."templateId" = OLD."templateId" AND NEW."userId" = OLD."userId" THEN',
+    "    RETURN NULL;",
+    "  END IF;",
+    "  -- Only the row's final state counts: a later write in the same",
+    "  -- transaction (a move, a new id, a delete) queues its own check.",
+    "  PERFORM 1 FROM public.sandbox_template_tag g",
+    '    WHERE g.id = NEW.id AND g."revisionId" = NEW."revisionId"',
+    '      AND g."templateId" = NEW."templateId" AND g."userId" = NEW."userId";',
+    "  IF NOT FOUND THEN",
+    "    RETURN NULL;",
+    "  END IF;",
+    "  -- A write, not a lock: it conflicts with any concurrent revision change.",
+    '  UPDATE public.sandbox_template_revision r SET "manifestDigest" = r."manifestDigest"',
+    '    WHERE r.id = NEW."revisionId" AND r."userId" = NEW."userId"',
+    '      AND r."templateId" = NEW."templateId" AND r."retiredAt" IS NULL',
+    '      AND r."sourceKind"::text <> \'UPSTREAM\' AND r."pendingVerifyBuildId" IS NULL;',
+    "  IF NOT FOUND THEN",
+    "    RAISE EXCEPTION 'template tag must name a live, launchable revision'",
+    "      USING ERRCODE = '23514', TABLE = 'sandbox_template_tag', CONSTRAINT = 'wssp_template_tag_live';",
+    "  END IF;",
+    "  RETURN NULL;",
+    "END $wssp$;",
+    "CREATE OR REPLACE FUNCTION public.wssp_template_revision_untagged() RETURNS trigger LANGUAGE plpgsql AS $wssp$",
+    "BEGIN",
+    "  -- The revision's final state counts: it may be launchable again by commit.",
+    "  IF EXISTS (SELECT 1 FROM public.sandbox_template_revision r WHERE r.id = NEW.id",
+    '              AND (r."retiredAt" IS NOT NULL OR r."sourceKind"::text = \'UPSTREAM\'',
+    '                   OR r."pendingVerifyBuildId" IS NOT NULL))',
+    "     AND EXISTS (SELECT 1 FROM public.sandbox_template_tag g",
+    '                  WHERE g."templateId" = NEW."templateId" AND g."revisionId" = NEW.id) THEN',
+    "    RAISE EXCEPTION 'a revision a template tag names must stay live and launchable'",
+    "      USING ERRCODE = '23514', TABLE = 'sandbox_template_revision', CONSTRAINT = 'wssp_template_revision_untagged';",
+    "  END IF;",
+    "  RETURN NULL;",
+    "END $wssp$;",
+    "CREATE CONSTRAINT TRIGGER wssp_template_tag_live AFTER INSERT OR UPDATE ON public.sandbox_template_tag DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.wssp_template_tag_live();",
+    'CREATE CONSTRAINT TRIGGER wssp_template_revision_untagged AFTER UPDATE OF "retiredAt", "sourceKind", "pendingVerifyBuildId" ON public.sandbox_template_revision DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (OLD."retiredAt" IS NULL AND OLD."sourceKind"::text <> \'UPSTREAM\' AND OLD."pendingVerifyBuildId" IS NULL AND NOT (NEW."retiredAt" IS NULL AND NEW."sourceKind"::text <> \'UPSTREAM\' AND NEW."pendingVerifyBuildId" IS NULL)) EXECUTE FUNCTION public.wssp_template_revision_untagged();',
+    TAG_LIVENESS_END,
+  ].join("\n");
+}
+
+/**
  * Every released template version. Generators always write
  * LATEST_TEMPLATE_VERSION; recognizers dispatch on the header's token, so a
  * migration generated with v1 stays recognized after a v2 exists. Any change
@@ -1435,6 +1506,7 @@ export const TEMPLATES = Object.freeze({
     enumRemoveContract: enumRemoveContractV1,
     recoverBlock: recoverBlockV1,
     relax: relaxV1,
+    tagLiveness: tagLivenessV1,
   }),
 });
 
@@ -1453,6 +1525,10 @@ export function recoverBlock(header) {
 /** @param {RelaxSpec} spec */
 export function relax(spec) {
   return TEMPLATES[LATEST_TEMPLATE_VERSION].relax(spec);
+}
+/** The tag-liveness constraint block (tagretire I1); fixed text. */
+export function tagLiveness() {
+  return TEMPLATES[LATEST_TEMPLATE_VERSION].tagLiveness();
 }
 
 /**
@@ -1507,7 +1583,17 @@ function recognizeTemplates(sql, parsed, { folder, file }) {
       const at = sql.lastIndexOf(comment, statement.start);
       const candidates = [];
       if (header.kind === "recover") candidates.push(["migration", set.recoverBlock(header)]);
-      else {
+      else if (header.kind === "tag-liveness") {
+        // migration.sql only: a contract never adds enforcement.
+        if (file === "contract") {
+          problems.set(
+            index,
+            "wssp:tag-liveness belongs in migration.sql only, never in contract.sql",
+          );
+          continue;
+        }
+        candidates.push(["migration", set.tagLiveness()]);
+      } else {
         const full = { ...header, folder };
         try {
           if (file !== "contract") candidates.push(["migration", set.enumRemoveExpand(full)]);
@@ -3071,6 +3157,13 @@ export function rollbackSafety(sql, options = {}) {
   const prior = (table) =>
     options.priorTables ? options.priorTables.has(table) : !createdTables.has(table);
   const at = (statement, why) => reasons.push(`line ${statement.line}: ${why}`);
+  // A verified block is skipped below, but this one adds enforcement the
+  // previous release violates (it retires tagged revisions): never safe.
+  for (const template of recognized.templates)
+    if (template.kind === "tag-liveness")
+      reasons.push(
+        `line ${template.line}: tag-liveness triggers refuse writes the previous release makes (retiring a tagged revision)`,
+      );
   const uniqueOn = (statement, table, columns, what) => {
     if (createdTables.has(table)) return;
     for (const column of columns) {

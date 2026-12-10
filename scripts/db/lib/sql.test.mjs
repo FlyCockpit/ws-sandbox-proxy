@@ -38,6 +38,7 @@ import {
   TEMPLATES,
   TRANSACTIONAL_MARKER,
   tableColumns,
+  tagLiveness,
   typeOfFromCatalog,
   unwrapBody,
   wrapTransactional,
@@ -438,6 +439,10 @@ describe("templates (v1)", () => {
       "559f6cdee10b74559480446dcc9ae42edf8d3a3211fce1b4ac8935ea18231608",
     );
     assert.equal(
+      sha256(TEMPLATES.v1.tagLiveness()),
+      "8e480480119b29f2b40b95ac3179a4b3e959de36112d7b1f6ddecaf7eee642de",
+    );
+    assert.equal(
       expandOf().split("\n").slice(0, 2).join("\n"),
       `-- wssp:enum-remove v1 "Status" "OLD"->"NEW" columns "t"."c", "t"."tags"[]\nCREATE FUNCTION "0_wssp_sync_b777ef7e"() RETURNS trigger LANGUAGE plpgsql AS $wssp$`,
     );
@@ -595,6 +600,78 @@ describe("templates (v1)", () => {
     assert.ok(
       analyzeMigration(wrapTransactional(block.replace("IS NULL AND", "IS NULL OR"))).notAnalyzed
         .length,
+    );
+  });
+
+  test("the tag-liveness block is recognized exactly, never through a reviewed bypass, and never rollback-safe", () => {
+    const block = wrapTransactional(tagLiveness());
+    const ok = analyzeMigration(block);
+    assert.deepEqual(ok.notAnalyzed, []);
+    assert.deepEqual(
+      ok.templates.map((t) => t.kind),
+      ["tag-liveness"],
+    );
+    assert.deepEqual(parseTemplateHeader("-- wssp:tag-liveness v1"), {
+      kind: "tag-liveness",
+      version: "v1",
+    });
+    assert.equal(parseTemplateHeader("-- wssp:tag-liveness v1 extra").malformed, true);
+    const safety = rollbackSafety(block);
+    assert.equal(safety.safe, false);
+    assert.ok(safety.reasons.some((r) => /tag-liveness triggers refuse/.test(r)));
+    // One changed character anywhere in the block: refused as edited.
+    for (const [from, to] of [
+      ["'UPSTREAM' AND r.", "'UPSTREAMX' AND r."],
+      [
+        'SET "manifestDigest" = r."manifestDigest"',
+        'SET "manifestDigest" = r."manifestDigest", "retiredAt" = NULL',
+      ],
+      [
+        "FROM public.sandbox_template_tag g\n                  WHERE",
+        "FROM sandbox_template_tag g\n                  WHERE",
+      ],
+      ["DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE", "FOR EACH ROW EXECUTE"],
+      [
+        "RETURN NULL;\n  END IF;\n  -- A write, not a lock",
+        "RETURN NULL;\n  END IF;\n  RETURN NULL;\n  -- A write, not a lock",
+      ],
+    ]) {
+      const tampered = block.replace(from, to);
+      assert.notEqual(tampered, block, from);
+      assert.ok(
+        analyzeMigration(tampered).notAnalyzed.some((n) =>
+          /does not match the generated text/.test(n.reason),
+        ),
+        from,
+      );
+    }
+    // Extra SQL after the end marker is analyzed on its own, not covered.
+    const appended = wrapTransactional(
+      `${tagLiveness()}\nCREATE FUNCTION public.wssp_x() RETURNS trigger LANGUAGE plpgsql AS $x$ BEGIN RETURN NULL; END $x$;`,
+    );
+    assert.ok(analyzeMigration(appended).notAnalyzed.length > 0);
+    // The same statements under `-- wssp:reviewed` stay refused: every one is
+    // reported, none counts as reviewed, and the attestation is ignored.
+    const reviewed = wrapTransactional(
+      tagLiveness()
+        .replace("-- wssp:tag-liveness v1\n", `${REVIEWED_MARKER} trust me\n`)
+        .replaceAll("\nCREATE ", `\n${REVIEWED_MARKER} trust me\nCREATE `),
+    );
+    const refused = analyzeMigration(reviewed).notAnalyzed;
+    assert.equal(refused.length, 4);
+    assert.ok(refused.every((n) => n.reviewed === null && n.reviewIgnored === true));
+    // contract.sql never takes the block.
+    const contract = analyzeContract(wrapTransactional(tagLiveness()));
+    assert.ok(
+      JSON.stringify(contract).includes("migration.sql only"),
+      JSON.stringify(contract).slice(0, 400),
+    );
+    // Unknown version: refused.
+    const v9 = wrapTransactional(
+      tagLiveness().replace("-- wssp:tag-liveness v1", "-- wssp:tag-liveness v9"),
+    );
+    assert.ok(
+      analyzeMigration(v9).notAnalyzed.some((n) => /not known to this image/.test(n.reason)),
     );
   });
 

@@ -359,6 +359,7 @@ it("SDK-key mint refuses archived logical templates exactly like retired revisio
   };
   const beforeKeys = await db.inspect.sdkKey.count({ where: { userId: f.id } });
   const beforeGrants = await db.inspect.sdkKeyRevisionAllowlist.count({ where: { userId: f.id } });
+  await db.inspect.sandboxTemplateTag.deleteMany({ where: { revisionId: f.revision.id } });
   await db.inspect.sandboxTemplateRevision.update({
     where: { id: f.revision.id },
     data: { retiredAt: new Date() },

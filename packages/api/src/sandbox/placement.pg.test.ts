@@ -817,6 +817,7 @@ it("cold connect retains pooled host/member/revision/config after pool deletion 
     where: { revisionId: f.revision.id },
     data: { status: "MISSING" },
   });
+  await db.inspect.sandboxTemplateTag.deleteMany({ where: { revisionId: f.revision.id } });
   await db.inspect.sandboxTemplateRevision.update({
     where: { id: f.revision.id },
     data: { retiredAt: new Date() },

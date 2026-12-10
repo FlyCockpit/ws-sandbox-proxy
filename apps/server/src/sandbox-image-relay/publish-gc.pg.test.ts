@@ -323,6 +323,7 @@ describe("GC and the publish backfill agree on archived templates (churn loop)",
 
   it("a retired revision of a live template is not uploaded either (both lifecycle flags count)", async () => {
     const f = await fixture({ archived: false, state: "DELETED" });
+    await db.inspect.sandboxTemplateTag.deleteMany({ where: { revisionId: f.revision.id } });
     await db.inspect.sandboxTemplateRevision.update({
       where: { id: f.revision.id },
       data: { retiredAt: new Date() },

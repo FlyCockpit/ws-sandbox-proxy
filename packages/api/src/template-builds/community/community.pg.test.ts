@@ -40,6 +40,7 @@ import { retireTemplateRevisionFromApi } from "../../sandbox/services/template-r
 import { retireTemplate, retireTemplateRevision } from "../../sandbox/services/templates";
 import { resolveTemplateRevision } from "../../sandbox/template-resolution";
 import { poolFixture } from "../../sandbox/testing/pool-fixtures";
+import { writeLegacyTagState } from "../../sandbox/testing/resource-fixtures";
 import { buildActionKey } from "../decide";
 import { advanceTemplateBuild, finishVerify, runTemplateBuildCleanup } from "../orchestrator";
 import { requestTemplateBuildCancel } from "../service";
@@ -338,9 +339,12 @@ describe("community latest retirement and legacy repair (R4, tagretire)", () => 
     await f.add(6, { pendingVerifyBuildId: randomUUID() });
     await f.add(8, { sourceKind: "MANUAL", buildId: null, builtWithWsspRecipe: false });
     // Legacy state from before tagretire: latest on a retired revision.
-    await db.inspect.sandboxTemplateRevision.update({
-      where: { id: f.newest.id },
-      data: { retiredAt: new Date(), retiredReason: "manual" },
+    // legacy: written by a release before tagretire
+    await writeLegacyTagState(db.inspect, async (tx) => {
+      await tx.sandboxTemplateRevision.update({
+        where: { id: f.newest.id },
+        data: { retiredAt: new Date(), retiredReason: "manual" },
+      });
     });
     await refreshCommunityTemplate(
       f.session,
@@ -452,9 +456,12 @@ describe("community latest retirement and legacy repair (R4, tagretire)", () => 
     async (hasReplacement) => {
       const f = await latestFixture();
       const retiredAt = new Date("2026-01-01T00:00:00Z");
-      await db.inspect.sandboxTemplateRevision.updateMany({
-        where: { id: { in: hasReplacement ? [f.newest.id] : [f.newest.id, f.older.id] } },
-        data: { retiredAt, retiredReason: "manual" },
+      // legacy: written by a release before tagretire
+      await writeLegacyTagState(db.inspect, async (tx) => {
+        await tx.sandboxTemplateRevision.updateMany({
+          where: { id: { in: hasReplacement ? [f.newest.id] : [f.newest.id, f.older.id] } },
+          data: { retiredAt, retiredReason: "manual" },
+        });
       });
       const result = await refreshCommunityTemplate(
         f.session,
@@ -477,9 +484,12 @@ describe("community latest retirement and legacy repair (R4, tagretire)", () => 
   it("a legacy latest on a retired revision moves only when named, and re-retiring keeps the original reason", async () => {
     const f = await latestFixture();
     const retiredAt = new Date("2026-01-01T00:00:00Z");
-    await db.inspect.sandboxTemplateRevision.update({
-      where: { id: f.newest.id },
-      data: { retiredAt, retiredReason: "auto_prune" },
+    // legacy: written by a release before tagretire
+    await writeLegacyTagState(db.inspect, async (tx) => {
+      await tx.sandboxTemplateRevision.update({
+        where: { id: f.newest.id },
+        data: { retiredAt, retiredReason: "auto_prune" },
+      });
     });
     const other = await f.add(4, { retiredAt, retiredReason: "retention" });
     await retireLatestRevision(f, other.id, "api");

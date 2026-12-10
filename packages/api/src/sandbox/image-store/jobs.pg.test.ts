@@ -921,9 +921,6 @@ describe("origin-pin GC (peer mode: captured copies of retired revisions)", () =
         retiredAt: input.retired ? new Date(Date.now() - 60_000) : null,
       },
     });
-    // The retired revision's tag moved on (retention keeps tagged revisions).
-    if (input.retired)
-      await db.inspect.sandboxTemplateTag.deleteMany({ where: { revisionId: revision.id } });
     const row = await db.inspect.sandboxHostImageCache.upsert({
       where: {
         hostId_fingerprint_imageOwnerId: {
@@ -1011,6 +1008,7 @@ describe("origin-pin GC (peer mode: captured copies of retired revisions)", () =
     });
     expect(rows.every((row) => row.releaseSentAt === null)).toBe(true);
     // Once the live revision retires and nothing else holds it, it is released.
+    await db.inspect.sandboxTemplateTag.deleteMany({ where: { revisionId: live.revision.id } });
     await db.inspect.sandboxTemplateRevision.update({
       where: { id: live.revision.id },
       data: { retiredAt: new Date() },

@@ -282,6 +282,8 @@ it("installs every sharing and webhook function and trigger from committed migra
     "wssp_pool_guard",
     "wssp_sandbox_stopped_at",
     "wssp_share_guard",
+    "wssp_template_revision_untagged",
+    "wssp_template_tag_live",
     "wssp_tunnel_client_stop",
     "wssp_webhook_credential_event",
     "wssp_webhook_operation_event",
@@ -302,6 +304,8 @@ it("installs every sharing and webhook function and trigger from committed migra
       "wssp_pool_guard",
       "wssp_sandbox_stopped_at",
       "wssp_share_guard",
+      "wssp_template_revision_untagged",
+      "wssp_template_tag_live",
       "wssp_tunnel_client_stop",
       "wssp_webhook_credential_event",
       "wssp_webhook_operation_event",
@@ -397,6 +401,352 @@ describe("layered lease policy columns (real PostgreSQL)", () => {
         [value],
       );
       expect(result.rows[0]?.valid, String(value)).toBe(valid);
+    }
+  });
+});
+
+/**
+ * tagretire I1 at the database: a template tag always names a live, launchable
+ * revision. Both deferred constraint triggers check at commit, so a tag moved
+ * and its old revision retired in one transaction is fine, and whichever of a
+ * concurrent tag move and retirement commits second fails.
+ */
+describe("template tag liveness triggers (real PostgreSQL)", () => {
+  async function seedTemplate() {
+    const userId = `tagl-${randomUUID()}`;
+    const templateId = `tpl-${randomUUID()}`;
+    await client.query(
+      `INSERT INTO "user" (id, name, email, "emailVerified") VALUES ($1, 'Owner', $1 || '@example.test', true)`,
+      [userId],
+    );
+    await client.query(
+      `INSERT INTO sandbox_logical_template (id, "userId", slug, label) VALUES ($1, $2, $3, 'Tag liveness')`,
+      [templateId, userId, `tagl-${randomUUID().slice(0, 8)}`],
+    );
+    const revision = async (n: number, extra = "") => {
+      const id = `rev-${randomUUID()}`;
+      await client.query(
+        `INSERT INTO sandbox_template_revision (id, "userId", "templateId", revision, "incusFingerprint", architecture, "manifestDigest"${extra ? `, ${extra.split("=")[0]}` : ""})
+         VALUES ($1, $2, $3, $4, $5, 'x86_64', $6${extra ? `, ${extra.split("=")[1]}` : ""})`,
+        [id, userId, templateId, n, `sha256:${String(n).repeat(64).slice(0, 64)}`, "d".repeat(64)],
+      );
+      return id;
+    };
+    const tag = (name: string, revisionId: string) =>
+      client.query(
+        `INSERT INTO sandbox_template_tag (id, "userId", "templateId", tag, "revisionId") VALUES ($1, $2, $3, $4, $5)`,
+        [`tag-${randomUUID()}`, userId, templateId, name, revisionId],
+      );
+    const holderOf = async (name: string) =>
+      (
+        await client.query<{ revisionId: string }>(
+          `SELECT "revisionId" FROM sandbox_template_tag WHERE "templateId" = $1 AND tag = $2`,
+          [templateId, name],
+        )
+      ).rows[0]?.revisionId ?? null;
+    return { userId, templateId, revision, tag, holderOf };
+  }
+  const retire = (id: string) =>
+    `UPDATE sandbox_template_revision SET "retiredAt" = now(), "retiredReason" = 'manual' WHERE id = '${id}'`;
+
+  it("refuses retiring a tagged revision and tagging a retired or pending one, at commit", async () => {
+    const t = await seedTemplate();
+    const live = await t.revision(1);
+    const other = await t.revision(2);
+    await t.tag("latest", live);
+    const retiring = await failure(retire(live));
+    expect(retiring).toMatchObject({
+      code: "23514",
+      constraint: "wssp_template_revision_untagged",
+    });
+    expect(await t.holderOf("latest")).toBe(live);
+    await client.query(retire(other));
+    const toRetired = await failure(
+      `UPDATE sandbox_template_tag SET "revisionId" = '${other}' WHERE "templateId" = '${t.templateId}' AND tag = 'latest'`,
+    );
+    expect(toRetired).toMatchObject({ code: "23514", constraint: "wssp_template_tag_live" });
+    const pending = await t.revision(3, `"pendingVerifyBuildId"='${`b-${randomUUID()}`}'`);
+    const toPending = await t.tag("stable", pending).then(
+      () => undefined,
+      (error: unknown) => error as PgError,
+    );
+    expect(toPending).toMatchObject({ code: "23514", constraint: "wssp_template_tag_live" });
+    expect(await t.holderOf("stable")).toBeNull();
+  });
+
+  it("judges each transaction by its final state: settle-then-retire, retire-then-revive, double moves, legacy re-retire", async () => {
+    const t = await seedTemplate();
+    const first = await t.revision(1);
+    const second = await t.revision(2);
+    const move = (tag: string, to: string) =>
+      `UPDATE sandbox_template_tag SET "revisionId" = '${to}' WHERE "templateId" = '${t.templateId}' AND tag = '${tag}'`;
+    await t.tag("latest", first);
+    await client.query("BEGIN");
+    await client.query(retire(first));
+    await client.query(move("latest", second));
+    await client.query("COMMIT");
+    expect(await t.holderOf("latest")).toBe(second);
+    // Removing the tag and retiring in one transaction is fine too.
+    await client.query("BEGIN");
+    await client.query(`DELETE FROM sandbox_template_tag WHERE "templateId" = '${t.templateId}'`);
+    await client.query(retire(second));
+    await client.query("COMMIT");
+    // Retired and revived in one transaction with the tag kept: fine.
+    const third = await t.revision(3);
+    const fourth = await t.revision(4);
+    await t.tag("edge", third);
+    await client.query("BEGIN");
+    await client.query(retire(third));
+    await client.query(
+      `UPDATE sandbox_template_revision SET "retiredAt" = NULL, "retiredReason" = NULL WHERE id = '${third}'`,
+    );
+    await client.query("COMMIT");
+    expect(await t.holderOf("edge")).toBe(third);
+    // Two moves in one transaction: the last destination decides.
+    await client.query("BEGIN");
+    await client.query(move("edge", fourth));
+    await client.query(move("edge", second));
+    const endsRetired = await client.query("COMMIT").then(
+      () => undefined,
+      (error: unknown) => error as PgError,
+    );
+    expect(endsRetired).toMatchObject({ code: "23514", constraint: "wssp_template_tag_live" });
+    expect(await t.holderOf("edge")).toBe(third);
+    await client.query("BEGIN");
+    await client.query(move("edge", second));
+    await client.query(move("edge", fourth));
+    await client.query("COMMIT");
+    expect(await t.holderOf("edge")).toBe(fourth);
+    // A legacy row (a tag an older release left on a retired revision, written
+    // here with triggers off) stays repairable, and re-retiring its revision
+    // queues no check.
+    await client.query("BEGIN");
+    await client.query("SET LOCAL session_replication_role = replica");
+    await t.tag("legacy", second);
+    await client.query("COMMIT");
+    await client.query(
+      `UPDATE sandbox_template_revision SET "retiredAt" = now() WHERE id = '${second}'`,
+    );
+    await client.query(
+      `UPDATE sandbox_template_tag SET tag = 'legacy2' WHERE "templateId" = '${t.templateId}' AND tag = 'legacy'`,
+    );
+    await client.query(move("legacy2", fourth));
+    expect(await t.holderOf("legacy2")).toBe(fourth);
+  });
+
+  it("refuses tagging an UPSTREAM pin and re-keying an existing tag onto a retired revision", async () => {
+    const t = await seedTemplate();
+    const live = await t.revision(1);
+    const retired = await t.revision(2);
+    await client.query(retire(retired));
+    const upstream = await t.revision(3, `"sourceKind"='UPSTREAM'`);
+    const pinned = await t.tag("pinned", upstream).then(
+      () => undefined,
+      (error: unknown) => error as PgError,
+    );
+    expect(pinned).toMatchObject({ code: "23514", constraint: "wssp_template_tag_live" });
+    await t.tag("latest", live);
+    await client.query("BEGIN");
+    await client.query(
+      `UPDATE sandbox_template_tag SET "revisionId" = '${retired}' WHERE "templateId" = '${t.templateId}' AND tag = 'latest'`,
+    );
+    await client.query(
+      `UPDATE sandbox_template_tag SET id = 'rk-${t.templateId}' WHERE "templateId" = '${t.templateId}' AND tag = 'latest'`,
+    );
+    const rekeyed = await client.query("COMMIT").then(
+      () => undefined,
+      (error: unknown) => error as PgError,
+    );
+    expect(rekeyed).toMatchObject({ code: "23514", constraint: "wssp_template_tag_live" });
+    expect(await t.holderOf("latest")).toBe(live);
+  });
+
+  it("checks the real tables even when a session shadows them with temporary namesakes", async () => {
+    const t = await seedTemplate();
+    const live = await t.revision(1);
+    const retired = await t.revision(2);
+    await client.query(retire(retired));
+    await t.tag("latest", live);
+    // A dedicated session: its temporary tables end with it.
+    const shadow = new Client({ connectionString: db.url });
+    await shadow.connect();
+    const refused = (sql: string) =>
+      shadow.query(sql).then(
+        () => undefined,
+        (error: unknown) => error as PgError,
+      );
+    try {
+      await shadow.query(
+        `CREATE TEMP TABLE sandbox_template_tag (id text, "userId" text, "templateId" text, tag text, "revisionId" text)`,
+      );
+      await shadow.query(
+        `CREATE TEMP TABLE sandbox_template_revision (id text, "userId" text, "templateId" text, "retiredAt" timestamp, "sourceKind" text, "pendingVerifyBuildId" text, "manifestDigest" text)`,
+      );
+      await shadow.query(
+        `INSERT INTO pg_temp.sandbox_template_revision VALUES ('${retired}', '${t.userId}', '${t.templateId}', NULL, 'MANUAL', NULL, 'x')`,
+      );
+      expect(
+        await refused(
+          `INSERT INTO public.sandbox_template_tag (id, "userId", "templateId", tag, "revisionId") VALUES ('sh-${t.templateId}', '${t.userId}', '${t.templateId}', 'shadow', '${retired}')`,
+        ),
+      ).toMatchObject({ code: "23514", constraint: "wssp_template_tag_live" });
+      expect(
+        await refused(
+          `UPDATE public.sandbox_template_revision SET "retiredAt" = now() WHERE id = '${live}'`,
+        ),
+      ).toMatchObject({ code: "23514", constraint: "wssp_template_revision_untagged" });
+    } finally {
+      await shadow.end();
+    }
+    expect(await t.holderOf("latest")).toBe(live);
+  });
+
+  it("refuses a tag re-keyed onto a retired revision and a tagged revision turned pending or UPSTREAM", async () => {
+    const t = await seedTemplate();
+    const live = await t.revision(1);
+    const retired = await t.revision(2);
+    await client.query(retire(retired));
+    // Inserted onto a retired revision, then given another id in the same
+    // transaction: the final row is still checked (R4-M3).
+    await client.query("BEGIN");
+    await client.query(
+      `INSERT INTO sandbox_template_tag (id, "userId", "templateId", tag, "revisionId") VALUES ('k1-${t.templateId}', $1, $2, 'rekeyed', $3)`,
+      [t.userId, t.templateId, retired],
+    );
+    await client.query(
+      `UPDATE sandbox_template_tag SET id = 'k2-${t.templateId}' WHERE id = 'k1-${t.templateId}'`,
+    );
+    const rekeyed = await client.query("COMMIT").then(
+      () => undefined,
+      (error: unknown) => error as PgError,
+    );
+    expect(rekeyed).toMatchObject({ code: "23514", constraint: "wssp_template_tag_live" });
+    expect(await t.holderOf("rekeyed")).toBeNull();
+    // A valid tag may be re-keyed and renamed freely.
+    await t.tag("latest", live);
+    await client.query(
+      `UPDATE sandbox_template_tag SET id = 'k3-${t.templateId}', tag = 'stable' WHERE "templateId" = '${t.templateId}' AND tag = 'latest'`,
+    );
+    expect(await t.holderOf("stable")).toBe(live);
+    // The tagged revision becomes pending verification or an UPSTREAM pin (R4-M4).
+    const pending = await failure(
+      `UPDATE sandbox_template_revision SET "pendingVerifyBuildId" = 'b-${randomUUID()}' WHERE id = '${live}'`,
+    );
+    expect(pending).toMatchObject({ code: "23514", constraint: "wssp_template_revision_untagged" });
+    const upstream = await failure(
+      `UPDATE sandbox_template_revision SET "sourceKind" = 'UPSTREAM' WHERE id = '${live}'`,
+    );
+    expect(upstream).toMatchObject({
+      code: "23514",
+      constraint: "wssp_template_revision_untagged",
+    });
+    // Not launchable only in the middle of a transaction: fine at commit.
+    await client.query("BEGIN");
+    await client.query(
+      `UPDATE sandbox_template_revision SET "pendingVerifyBuildId" = 'b-${randomUUID()}' WHERE id = '${live}'`,
+    );
+    await client.query(
+      `UPDATE sandbox_template_revision SET "pendingVerifyBuildId" = NULL WHERE id = '${live}'`,
+    );
+    await client.query("COMMIT");
+    expect(await t.holderOf("stable")).toBe(live);
+  });
+
+  it("serializes a concurrent tag move and retirement at any isolation level: the second to commit fails", async () => {
+    const t = await seedTemplate();
+    const first = await t.revision(1);
+    const target = await t.revision(2);
+    const third = await t.revision(3);
+    const fourth = await t.revision(4);
+    await t.tag("latest", first);
+    const other = new Client({ connectionString: db.url });
+    await other.connect();
+    const pidOf = async (c: PgClient) =>
+      (await c.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]!.pid;
+    const otherPid = await pidOf(other);
+    const clientPid = await pidOf(client);
+    // A wait is observed in pg_stat_activity, never assumed from a sleep.
+    const waitsOnLock = async (pid: number) => {
+      for (let i = 0; i < 200; i++) {
+        const row = (
+          await db.inspect.$queryRaw<{ wait: string | null }[]>`
+            SELECT wait_event_type AS wait FROM pg_stat_activity WHERE pid = ${pid}`
+        )[0];
+        if (row?.wait === "Lock") return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error(`backend ${pid} never waited on a lock`);
+    };
+    const settle = (work: Promise<unknown>) =>
+      work.then(
+        () => undefined,
+        (error: unknown) => error as PgError,
+      );
+    const moveLatest = (to: string) =>
+      `UPDATE sandbox_template_tag SET "revisionId" = '${to}' WHERE "templateId" = '${t.templateId}' AND tag = 'latest'`;
+    try {
+      for (const c of [client, other]) await c.query("SET lock_timeout = '10s'");
+      // 1. The tag move checks first (it holds FOR SHARE on the target), the
+      //    retirement waits for it, then sees the tag at its own commit.
+      await client.query("BEGIN");
+      await client.query(moveLatest(target));
+      await client.query("SET CONSTRAINTS wssp_template_tag_live IMMEDIATE");
+      await other.query("BEGIN");
+      const retiring = settle(other.query(retire(target)));
+      await waitsOnLock(otherPid);
+      await client.query("COMMIT");
+      expect(await retiring).toBeUndefined();
+      expect(await settle(other.query("COMMIT"))).toMatchObject({
+        code: "23514",
+        constraint: "wssp_template_revision_untagged",
+      });
+      expect(await t.holderOf("latest")).toBe(target);
+      // 2. The retirement holds the revision row when the move commits: the
+      //    move's check waits, then sees the retirement and fails.
+      await other.query("BEGIN");
+      await other.query(retire(first));
+      await client.query("BEGIN");
+      await client.query(moveLatest(first));
+      const moving = settle(client.query("COMMIT"));
+      await waitsOnLock(clientPid);
+      expect(await settle(other.query("COMMIT"))).toBeUndefined();
+      expect(await moving).toMatchObject({ code: "23514", constraint: "wssp_template_tag_live" });
+      expect(await t.holderOf("latest")).toBe(target);
+      expect(
+        (
+          await client.query<{ retired: boolean }>(
+            `SELECT "retiredAt" IS NOT NULL AS retired FROM sandbox_template_revision WHERE id = $1`,
+            [first],
+          )
+        ).rows[0]?.retired,
+      ).toBe(true);
+      // 3. A REPEATABLE READ retirement whose snapshot predates a committed
+      //    tag move: the move wrote the revision row, so the retirement fails
+      //    with a serialization error instead of missing the tag.
+      await other.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+      await other.query("SELECT 1 FROM public.sandbox_template_revision LIMIT 1");
+      await client.query(moveLatest(third));
+      expect(await settle(other.query(retire(third)))).toMatchObject({ code: "40001" });
+      await other.query("ROLLBACK");
+      expect(await t.holderOf("latest")).toBe(third);
+      // 4. A REPEATABLE READ tag move whose snapshot predates a committed
+      //    retirement of its destination: refused at commit, never stored.
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+      await client.query("SELECT 1 FROM public.sandbox_template_revision LIMIT 1");
+      await other.query(retire(fourth));
+      // The foreign-key check may already see the concurrent update; else the
+      // deferred liveness check does at commit. Either way: 40001.
+      const atMove = await settle(client.query(moveLatest(fourth)));
+      const atCommit = await settle(client.query(atMove ? "ROLLBACK" : "COMMIT"));
+      expect(atMove ?? atCommit).toMatchObject({ code: "40001" });
+      expect(await t.holderOf("latest")).toBe(third);
+    } finally {
+      // The session that may hold a lock first, so the other is never stuck
+      // behind it.
+      await client.query("ROLLBACK").catch(() => {});
+      await other.query("ROLLBACK").catch(() => {});
+      await client.query("RESET lock_timeout").catch(() => {});
+      await other.end();
     }
   });
 });

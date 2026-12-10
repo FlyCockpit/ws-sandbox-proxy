@@ -75,10 +75,13 @@ restricted key, both revisions); removing one needs only `templates:retire`.
 The CLI's `wssp template retire <tpl> <rev> --move-tag latest=<rev>` /
 `--drop-tag latest` and the dashboard's retire sheet (a picker per tag,
 defaulting to the newest live revision) send the same request. Capture
-retention, **Prune now** and auto-prune never retire a tagged revision. A tag
-left on a retired revision by an older server shows in the dashboard with a
-warning; fix it with `wssp template tag set` (or `tag rm`), or retire that
-revision again naming the tag.
+retention, **Prune now** and auto-prune never retire a tagged revision. The
+database enforces the rule as well: two deferred constraint triggers refuse, at
+commit, any write that would leave a tag on a retired, pending or upstream
+revision (`wssp_template_tag_live`, `wssp_template_revision_untagged`). A tag a
+release before 1.6 left on a retired revision is kept (only new writes are
+checked) and shows in the dashboard with a warning; fix it with
+`wssp template tag set` (or `tag rm`), or retire that revision again naming the tag.
 
 Use `template: "my-template"`, `"my-template:tag"`, `"template/<logicalId>"`
 or `"revision/<revisionId>"` with exactly one pool or explicit host. Missing `latest`, retired,

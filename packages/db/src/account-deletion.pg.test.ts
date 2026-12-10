@@ -536,8 +536,18 @@ async function seedEveryReceipt(userId: string) {
   await db.inspect.sdkKeyRevisionAllowlist.create({
     data: { userId, sdkKeyId: key.id, templateRevisionId: template.id },
   });
+  const liveRevision = await db.inspect.sandboxTemplateRevision.create({
+    data: {
+      userId,
+      templateId: template.templateId,
+      revision: 2,
+      incusFingerprint: FP,
+      architecture: "x86_64",
+      manifestDigest: "b".repeat(64),
+    },
+  });
   await db.inspect.sandboxTemplateTag.create({
-    data: { userId, templateId: template.templateId, revisionId: template.id, tag: "latest" },
+    data: { userId, templateId: template.templateId, revisionId: liveRevision.id, tag: "latest" },
   });
   // A community pin's upstream facts: revision metadata, removed with it.
   await db.inspect.sandboxUpstreamImage.create({

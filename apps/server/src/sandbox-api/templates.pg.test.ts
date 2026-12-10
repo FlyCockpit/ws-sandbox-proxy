@@ -566,6 +566,7 @@ it("a registered image requires what wssp ever published with its fingerprint, a
   const g = await owner();
   // Another account's retired capture revision of the same bytes.
   const source = await template(g.id, g.host.id, "src", published);
+  await db.inspect.sandboxTemplateTag.deleteMany({ where: { revisionId: source.id } });
   await db.inspect.sandboxTemplateRevision.update({
     where: { id: source.id },
     data: { requiredCapabilities: ["image.bootIdentity"], retiredAt: new Date() },

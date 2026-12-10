@@ -249,6 +249,7 @@ it("3B createIntent cannot allocate; full create kind mapping and mutation recei
   await expect(
     mutationOperationReceipt(f.k2, input.idempotencyKey, "sandboxes.create"),
   ).rejects.toMatchObject({ data: { code: "sandbox.idempotency_conflict" } });
+  await db.inspect.sandboxTemplateTag.deleteMany({ where: { revisionId: f.revision.id } });
   await db.inspect.sandboxTemplateRevision.update({
     where: { id: f.revision.id },
     data: { retiredAt: new Date() },
@@ -322,6 +323,7 @@ it("session_reads_retained_history_after_host_deletion", async () => {
       diskReservationHeld: false,
     },
   });
+  await db.inspect.sandboxTemplateTag.deleteMany({ where: { revisionId: f.revision.id } });
   await db.inspect.sandboxTemplateRevision.update({
     where: { id: f.revision.id },
     data: { retiredAt: new Date() },
@@ -559,6 +561,7 @@ it("3B same-key replayCreate retains its original allocation after host finaliza
       diskReservationHeld: false,
     },
   });
+  await db.inspect.sandboxTemplateTag.deleteMany({ where: { revisionId: f.revision.id } });
   await db.inspect.sandboxTemplateRevision.update({
     where: { id: f.revision.id },
     data: { retiredAt: new Date() },

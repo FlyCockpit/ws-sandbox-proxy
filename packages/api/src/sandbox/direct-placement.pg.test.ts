@@ -172,16 +172,23 @@ it("3E tag/retirement/availability and admission evidence all refuse before allo
         where: { id: f.host.id },
         data: { lastHeartbeatAt: new Date(0) },
       });
-    if (field === "retired")
+    if (field === "retired") {
+      await db.inspect.sandboxTemplateTag.deleteMany({ where: { revisionId: f.revision.id } });
       await db.inspect.sandboxTemplateRevision.update({
         where: { id: f.revision.id },
         data: { retiredAt: new Date() },
       });
+    }
     if (field === "tag")
       await db.inspect.sandboxTemplateTag.deleteMany({
         where: { templateId: f.revision.templateId },
       });
-    await expect(createSandbox(f.owner, f.input)).rejects.toBeDefined();
+    await expect(
+      createSandbox(
+        f.owner,
+        field === "retired" ? { ...f.input, template: `revision/${f.revision.id}` } : f.input,
+      ),
+    ).rejects.toBeDefined();
     expect(await db.inspect.sandbox.count({ where: { userId: f.id } })).toBe(0);
     expect(
       (await db.inspect.sandboxHost.findUniqueOrThrow({ where: { id: f.host.id } })).liveCount,
@@ -208,6 +215,7 @@ it("3E original-disk cold reconnect ignores missing cached image availability", 
     where: { revisionId: f.revision.id },
     data: { status: "MISSING" },
   });
+  await db.inspect.sandboxTemplateTag.deleteMany({ where: { revisionId: f.revision.id } });
   await db.inspect.sandboxTemplateRevision.update({
     where: { id: f.revision.id },
     data: { retiredAt: new Date() },
