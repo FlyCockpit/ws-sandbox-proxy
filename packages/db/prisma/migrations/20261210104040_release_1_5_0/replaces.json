@@ -1,0 +1,22 @@
+{
+  "format": 1,
+  "release": "20261210104040_release_1_5_0",
+  "tag": "v1.4.1",
+  "replaces": [
+    {
+      "name": "20261209192946_template_delete",
+      "checksum": "6619553fcefde34c3aca9c2102a2f06d0c132bb624b49de4643933843544d3ea",
+      "contractChecksum": null
+    },
+    {
+      "name": "20261209210000_sdk_key_credential_mode",
+      "checksum": "c40bfbab45231cc995abb5a0dc7d06ea30f84d5f98b848f384243ee81f981eb6",
+      "contractChecksum": null
+    },
+    {
+      "name": "20261210060000_capture_created_template",
+      "checksum": "a2917b770b7f16e7ba7675fedce0ccb3eac63736c736558a873cfe5a95574c42",
+      "contractChecksum": null
+    }
+  ]
+}

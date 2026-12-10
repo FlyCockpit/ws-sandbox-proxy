@@ -4,6 +4,20 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+## 1.5.0 - 2026-12-10
+
+### Upgrade notes
+
+- **Upgrade the server first.** If your server follows main, wait for the automatic deployment to become healthy and apply the 1.5.0 migration (permanent template delete and per-login CLI key allowlists). Then upgrade `@wssp/sdk` with the server for `client.templates.delete` and `WsspError.missingScopes`.
+- **Then upgrade every enrolled host (CLI and daemon).** Once the 1.5.0 artifacts are available, on each enrolled Linux host run your server’s `/install.sh` (`curl --proto '=https' --tlsv1.2 -fsSL --max-time 120 https://<your-server>/install.sh | sh`) as the daemon user, then `systemctl --user restart wssp-host`. Check with `wssp --version` and `wssp host status`.
+- **Update every host before building or capturing templates you share across hosts.** Revisions built or captured by a 1.5.0 daemon carry no Incus templates and have cloud-init turned off; the 1.5.0 readiness helper sets the hostname, the `/etc/hosts` line and the SSH host keys instead. A 1.4 or older daemon that creates a sandbox from such a revision does not do this, so the sandbox boots without its own hostname or SSH host keys. A host-capability fence that keeps such revisions off older daemons comes in the next release. Revisions built before 1.5.0 keep working on every daemon.
+- **Host operators: reinstall the root egress guard.** After upgrading `wssp` on each enrolled Linux host, run `sudo wssp host guard install --daemon-user <user>` once. The guard version stays 2, so the host does not report `guard_outdated` and keeps working until you reinstall, but the installed guard is a copy of the older binary and lacks this release's fix for its own helper processes (`nft`, `conntrack`) killed by a real-time signal. NetBird hosts must keep the [`NB_SKIP_NFTABLES_CHECK=true` systemd drop-in](docs/guide/hosts.md#foreign-rules-in-the-guard-table).
+- **Scripts that destroy sandboxes: add `--yes`.** `wssp sandbox destroy` now asks at a terminal. Under `--json` or without a terminal it still destroys, but warns on stderr that it will require `--yes` from wssp 1.6. `wssp credentials definitions archive` already requires `--yes` there.
+
+### Security
+
+- Update `ecdsa` from `0.17.0` to `0.17.1` and `p521` from `0.14.0` to `0.14.1` in the Rust workspace lockfile (both versions were yanked; `RUSTSEC-2026-0662` for `p521`). The issue is a private-key leak when deterministically signing a 66-byte or longer prehash with a P-521 key. `wssp` was not exposed in any earlier release: these crates reach it only through the vendored `russh` behind `wssp ssh`, which signs only with an Ed25519 host key, does not offer P-521 key exchange, and only verifies client ECDSA signatures over SHA-2 digests of at most 64 bytes, which the advisory does not affect. No keys need rotating.
+
 ### Added
 
 - Archived templates can now be permanently deleted from the dashboard (type-to-confirm dialog), `/v1` (`DELETE /v1/templates/{id}` / `client.templates.delete`, scope `templates:retire`; `templates:write` alone never deletes), and MCP (`template_delete`, `templates:write` + `setup:write`, the same authority MCP archives with). Deletion is refused while any sandbox, active operation, open transfer, unfinished capture, or unfinished build references the template; when allowed, it tombstones the template (keeping minimal revision metadata for foreign keys and audit history and keeping the slug reusable), drops tags, availability, and config payloads, deletes unreferenced S3 artifacts without waiting for `IMAGE_GC_GRACE_DAYS`, and releases host copies.
@@ -15,7 +29,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ### Changed
 
-- Sandboxes created from revisions built or captured from now on boot once instead of twice (about 11 s faster per create): published images carry no Incus templates and have cloud-init turned off, and the create's readiness root helper sets the hostname, the `/etc/hosts` line and missing SSH host keys itself. The capture scrub also trims the root's free blocks before publishing. Existing revisions keep working unchanged.
+- Sandboxes created from revisions built or captured from now on boot once instead of twice (measured on a btrfs host: READY in 17.9 s instead of 29.2 s for the same base image): published images carry no Incus templates and have cloud-init turned off, and the create's readiness root helper sets the hostname, the `/etc/hosts` line and missing SSH host keys itself. The capture scrub also trims the root's free blocks before publishing. Existing revisions keep working unchanged.
 - On those images (cloud-init turned off), SSH is now part of READY: a create waits until the three SSH host key pairs are complete and parseable and every sshd unit enabled at boot is active, finishing what the root helper's capped identity step left (missing or broken pairs are regenerated in the guest, a failed sshd is restarted). If that does not happen within the readiness budget, the create fails with `ssh_identity_incomplete` (`guest_unavailable` with that reason) and the VM is destroyed. Images with cloud-init enabled are not checked.
 - Discarding a local sandbox copy whose VM is gone but whose root volume Incus still lists is now refused (`orphan_root`) without running a `storage volume delete`, which Incus always refuses for VM volumes; the copy stays unreleased until an operator repairs the Incus state (`docs/guide/hosts.md`).
 - Archiving a template or retiring a revision now releases every recorded unreferenced managed host copy (`captured`, `fetched`, and `replica`) across all connected hosts (and offline hosts upon reconnect census) with `image.release` (`reason: "released"`), while keeping images that are in use, protected, or shared with another live revision.
@@ -40,10 +54,9 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 - On the `wssp login` approval page, "Only selected tool sign-ins" (or "Only selected pools") with nothing checked now says that nothing can be approved yet and what to do, instead of a blank summary.
 - `--json` usage errors carry the whole clap message on their one line (every missing argument, valid values, tips and the usage), with echoed values escaped and shortened; validator messages no longer repeat the value.
 - Hardened three timing-dependent `ssh_stdio` tests (stderr read before EOF, kex refusal wording, a test fake that closed without the WebSocket closing handshake).
-
-### Fixed
-
 - Capturing a running (`READY`) sandbox works again: the capture copied its frozen snapshot with `incus copy <sandbox>/<snapshot> --instance-only`, which Incus refuses for snapshot sources, so every live capture failed with `capture_failed` within a second. Hosts on Incus before 7.3 also passed the x86 nesting mask (`-cpu host,-svm,-vmx`) without `--`, which the CLI parses as a flag. A new live contract (`incus-cli-contract`, see `docs/testing.md`) runs every image and capture CLI form against a real Incus.
+- The node daemon could signal a recycled pid when stopping its own helpers (command, file, terminal, credential and Incus helpers, preview tunnel clients, host commands and update extraction): a helper already reaped could have its pid or process group reused by another process of the daemon user, which a later stop could kill. Each helper is now reaped and signalled through one owned handle, so a stop never signals a pid or group once its helper has been reaped; a helper killed by any signal, real-time signals included, is recognized as exited and reaped, and one the daemon stops waiting for is still killed and reaped in the background. The root egress guard uses the same exit check for its `nft` and `conntrack` runs.
+- The server's capture sweep visits waiting captures in a total order and stamps visited rows past every row it did not reach, so a capture written during a sweep, or one with the same timestamp as a visited row, is no longer passed over for an extra sweep (which delayed upload, stall and store-deadline checks by about 15 s each time; with clock skew between server instances, longer).
 
 ## 1.4.1 - 2026-12-09
 
