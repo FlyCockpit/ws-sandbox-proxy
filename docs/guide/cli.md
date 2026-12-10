@@ -222,17 +222,11 @@ These commands ask before they act, by the same rule as `logout`: at a
 terminal they ask `[y/N]`; `--yes` (`-y`) skips the question; with `--json` or
 without a terminal (scripts, agents) they send nothing unless `--yes` is given
 (exit 2, naming what they would do): `wssp template archive|retire|delete`,
-`wssp credentials definitions archive` and `wssp logout`.
-
-`wssp sandbox destroy` asks at a terminal too (``destroy sandbox `<id>` and its
-disk? [y/N]``), and `--yes` skips the question. It is on its way to the same
-rule: in this release, with `--json` or without a terminal and without
-`--yes`, it still destroys, then prints one deprecation warning on stderr
-(`warning: …`, or `{"warning":{"code":"deprecated","message":…}}` with
-`--json`; stdout and the exit code are unchanged, and a failed destroy prints
-only its error). **Deprecated:** from wssp 1.6 it will refuse there (exit 2,
-nothing sent), like the commands above. Add `--yes` to scripts and agents that
-destroy sandboxes now.
+`wssp credentials definitions archive`, `wssp sandbox destroy` and
+`wssp logout`. `wssp sandbox destroy` asks ``destroy sandbox `<id>` and its
+disk? [y/N]``; since wssp 1.6 it refuses without `--yes` under `--json` or
+without a terminal (in 1.5 it still destroyed there and printed a deprecation
+warning), so scripts and agents that destroy sandboxes pass `--yes`.
 
 Not covered, because they are undone by another command or act only inside a
 guest: `sandbox stop` (`start`), `sandbox ports close` (`ports expose`),

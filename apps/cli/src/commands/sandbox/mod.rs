@@ -200,7 +200,7 @@ pub struct DestroyArgs {
     #[command(flatten)]
     pub lifecycle: LifecycleArgs,
 
-    /// Destroy without asking. Without it a terminal is asked first; without a terminal or with `--json` destroy still proceeds with a deprecation warning on stderr (wssp 1.6 will refuse)
+    /// Destroy without asking. Required with `--json` or without a terminal (else exit 2, nothing sent); a terminal is asked first
     #[arg(short, long)]
     pub yes: bool,
 }
@@ -857,33 +857,18 @@ enum Lifecycle {
     Destroy,
 }
 
-/// Destroy asks at a terminal; without one (or with `--json`) and without
-/// `--yes` it still acts in 1.5 and warns once it succeeded (owner decision
-/// 12-10: 1.6 refuses there, through `confirm::destructive`).
+/// Destroy follows the rule of every destructive command
+/// (`confirm::destructive`): `--yes`, or a `[y/N]` at a terminal; with
+/// `--json` or without a terminal it refuses with exit 2 before any request.
 fn destroy(args: &DestroyArgs) -> Result<()> {
-    let json = args.lifecycle.json;
-    let warn = crate::commands::confirm::ask_or_deprecate(
+    let shown = output::remote_message(&args.lifecycle.id);
+    crate::commands::confirm::destructive(
         args.yes,
-        json,
-        &format!(
-            "destroy sandbox `{}` and its disk?",
-            output::remote_message(&args.lifecycle.id)
-        ),
+        args.lifecycle.json,
+        &format!("destroy sandbox `{shown}` and its disk?"),
+        &format!("destroy sandbox `{shown}`"),
     )?;
-    let result = lifecycle(&args.lifecycle, Lifecycle::Destroy);
-    // Warn exactly when the command ends with exit 0, a closed stdout
-    // included; a failure keeps its one error line.
-    let succeeded = match &result {
-        Ok(()) => true,
-        Err(error) => crate::exit::is_quiet_success(error),
-    };
-    if warn && succeeded {
-        crate::commands::confirm::warn_deprecated(
-            json,
-            crate::commands::confirm::DESTROY_WITHOUT_YES,
-        );
-    }
-    result
+    lifecycle(&args.lifecycle, Lifecycle::Destroy)
 }
 
 fn lifecycle(args: &LifecycleArgs, action: Lifecycle) -> Result<()> {

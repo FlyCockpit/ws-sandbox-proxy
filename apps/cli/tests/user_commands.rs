@@ -1234,8 +1234,7 @@ fn sandbox_commands_lookup_exact_names_and_keep_the_resolved_id_for_waits() {
         ("get", "GET", "", vec!["--json"]),
         ("stop", "POST", "/stop", vec!["--json"]),
         ("start", "POST", "/reconnect", vec!["--wait", "--json"]),
-        // Destroy still works without `--yes` in scripts until 1.6 (warns).
-        ("destroy", "DELETE", "", vec!["--json"]),
+        ("destroy", "DELETE", "", vec!["--yes", "--json"]),
         (
             "capture",
             "POST",
@@ -1310,8 +1309,8 @@ fn destructive_commands_need_yes_without_a_terminal_and_send_nothing() {
     let server = Server::new(|_, request| panic!("must not send {request:?}"));
     save_login(tmp.path(), &server.url, &sdk_key('S'));
     // Every verb that asks refuses before ANY request (discovery and
-    // capability checks included) when it cannot ask. (`sandbox destroy`
-    // still proceeds there until 1.6, with a warning: see the destroy tests.)
+    // capability checks included) when it cannot ask; since 1.6 that
+    // includes `sandbox destroy` (1.5 still destroyed there and warned).
     for (args, needle) in [
         (
             vec!["template", "archive", "base"],
@@ -1326,6 +1325,10 @@ fn destructive_commands_need_yes_without_a_terminal_and_send_nothing() {
             vec!["credentials", "definitions", "archive", "def-1"],
             "archive login definition `def-1`",
         ),
+        (
+            vec!["sandbox", "destroy", "sbx-1"],
+            "destroy sandbox `sbx-1`",
+        ),
     ] {
         let out = wssp(tmp.path(), &args);
         assert_eq!(
@@ -1335,6 +1338,12 @@ fn destructive_commands_need_yes_without_a_terminal_and_send_nothing() {
             text(&out.stderr)
         );
         assert!(out.stdout.is_empty());
+        assert_eq!(
+            text(&out.stderr).lines().count(),
+            1,
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
         assert!(
             text(&out.stderr).contains(&format!("pass `--yes` to {needle}")),
             "{}",
@@ -1351,6 +1360,12 @@ fn destructive_commands_need_yes_without_a_terminal_and_send_nothing() {
             text(&out.stderr)
         );
         assert!(out.stdout.is_empty());
+        assert_eq!(
+            text(&out.stderr).lines().count(),
+            1,
+            "{json_args:?}: {}",
+            text(&out.stderr)
+        );
         let line: Value = serde_json::from_slice(&out.stderr).unwrap();
         assert_eq!(line["error"]["code"], "usage", "{line}");
         assert!(
@@ -1378,68 +1393,8 @@ fn destroy_server() -> Server {
     })
 }
 
-const DESTROY_DEPRECATION: &str = "destroy ran without confirmation (no terminal, or `--json`); from wssp 1.6, `wssp sandbox destroy` refuses there (exit 2) unless `--yes` is given: add `--yes` to scripts";
-
 #[test]
-fn destroy_without_a_terminal_still_destroys_and_warns_once_on_stderr() {
-    // Text mode: the receipt on stdout, exactly one warning line on stderr.
-    let tmp = tempfile::tempdir().unwrap();
-    let server = destroy_server();
-    save_login(tmp.path(), &server.url, &sdk_key('S'));
-    let out = wssp(tmp.path(), &["sandbox", "destroy", "sbx-1"]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    assert_eq!(
-        text(&out.stdout),
-        "destroy accepted (operation op-1, QUEUED)\n"
-    );
-    assert_eq!(
-        text(&out.stderr),
-        format!("warning: {DESTROY_DEPRECATION}\n")
-    );
-    assert_eq!(server.requests().len(), 1);
-
-    // `--json`: stdout is only the receipt document; the warning is one JSON
-    // line on stderr.
-    let tmp = tempfile::tempdir().unwrap();
-    let server = destroy_server();
-    save_login(tmp.path(), &server.url, &sdk_key('S'));
-    let out = wssp(tmp.path(), &["sandbox", "destroy", "sbx-1", "--json"]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(receipt["operationId"], "op-1");
-    assert_eq!(
-        text(&out.stderr).lines().count(),
-        1,
-        "{}",
-        text(&out.stderr)
-    );
-    let warning: Value = serde_json::from_slice(&out.stderr).unwrap();
-    assert_eq!(
-        warning,
-        json!({"warning":{"code":"deprecated","message":DESTROY_DEPRECATION}})
-    );
-    assert_eq!(server.requests().len(), 1);
-
-    // A closed stdout still ends a destroy with exit 0, so it still warns.
-    for json in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
-        let server = destroy_server();
-        save_login(tmp.path(), &server.url, &sdk_key('S'));
-        let mut args = vec!["sandbox", "destroy", "sbx-1"];
-        if json {
-            args.push("--json");
-        }
-        let out = run_with(command(tmp.path(), &args), true);
-        assert!(out.status.success(), "{json}: {}", text(&out.stderr));
-        let stderr = text(&out.stderr);
-        assert_eq!(stderr.lines().count(), 1, "{json}: {stderr}");
-        assert!(stderr.contains(DESTROY_DEPRECATION), "{json}: {stderr}");
-        assert_eq!(server.requests().len(), 1);
-    }
-}
-
-#[test]
-fn destroy_with_yes_is_silent_and_a_json_failure_stays_one_error_line() {
+fn destroy_with_yes_proceeds_silently_and_a_json_failure_stays_one_error_line() {
     for options in [vec!["--yes"], vec!["-y", "--json"]] {
         let tmp = tempfile::tempdir().unwrap();
         let server = destroy_server();
@@ -1451,8 +1406,8 @@ fn destroy_with_yes_is_silent_and_a_json_failure_stays_one_error_line() {
         assert!(out.stderr.is_empty(), "{options:?}: {}", text(&out.stderr));
         assert_eq!(server.requests().len(), 1);
     }
-    // A failed destroy without `--yes` keeps its exit code and the one-line
-    // `--json` error contract: no warning beside it.
+    // A failed destroy keeps its exit code and the one-line `--json` error
+    // contract.
     let tmp = tempfile::tempdir().unwrap();
     let server = Server::new(|index, request| match index {
         0 => {
@@ -1466,7 +1421,10 @@ fn destroy_with_yes_is_silent_and_a_json_failure_stays_one_error_line() {
         _ => panic!("unexpected request {request:?}"),
     });
     save_login(tmp.path(), &server.url, &sdk_key('S'));
-    let out = wssp(tmp.path(), &["sandbox", "destroy", "sbx-404", "--json"]);
+    let out = wssp(
+        tmp.path(),
+        &["sandbox", "destroy", "sbx-404", "--yes", "--json"],
+    );
     assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
     assert!(out.stdout.is_empty());
     assert_eq!(
@@ -1563,7 +1521,7 @@ fn wssp_at_terminal(root: &Path, args: &[&str], answer: &str, tty: Tty) -> AtTer
 
 #[test]
 fn destroy_at_a_terminal_asks_first() {
-    // Yes: destroyed, no deprecation warning.
+    // Yes: destroyed, nothing else on the terminal.
     let tmp = tempfile::tempdir().unwrap();
     let server = destroy_server();
     save_login(tmp.path(), &server.url, &sdk_key('S'));
@@ -1618,8 +1576,8 @@ fn destroy_at_a_terminal_asks_first() {
 
 #[test]
 fn destroy_asks_only_when_stdin_and_stderr_are_terminals_without_json() {
-    // `--json` at a terminal never asks: it destroys and warns (one JSON
-    // line); a terminal on only one of stdin/stderr cannot ask either.
+    // `--json` at a terminal never asks, and a terminal on only one of
+    // stdin/stderr cannot ask: each refuses with exit 2 and sends nothing.
     for (args, tty) in [
         (vec!["sandbox", "destroy", "sbx-1", "--json"], BOTH),
         (
@@ -1638,15 +1596,19 @@ fn destroy_asks_only_when_stdin_and_stderr_are_terminals_without_json() {
         ),
     ] {
         let tmp = tempfile::tempdir().unwrap();
-        let server = destroy_server();
+        let server = Server::new(|_, request| panic!("must not send {request:?}"));
         save_login(tmp.path(), &server.url, &sdk_key('S'));
-        // A typed-ahead `n` that must never be read.
-        let out = wssp_at_terminal(tmp.path(), &args, "n\n", tty);
+        // A typed-ahead `y` that must never be read.
+        let out = wssp_at_terminal(tmp.path(), &args, "y\n", tty);
         let shown = format!("{}{}", out.screen, out.stderr);
-        assert_eq!(out.code, Some(0), "{args:?}: {shown}");
+        assert_eq!(out.code, Some(2), "{args:?}: {shown}");
+        assert!(out.stdout.is_empty(), "{args:?}: {}", out.stdout);
         assert!(!shown.contains("[y/N]"), "{args:?}: {shown}");
-        assert!(shown.contains(DESTROY_DEPRECATION), "{args:?}: {shown}");
-        assert_eq!(server.requests().len(), 1, "{args:?}");
+        assert!(
+            shown.contains("pass `--yes` to destroy sandbox `sbx-1`"),
+            "{args:?}: {shown}"
+        );
+        assert!(server.requests().is_empty(), "{args:?}");
     }
 }
 

@@ -1,12 +1,9 @@
 //! One confirmation rule for the user commands that delete or archive a
 //! server resource (`template archive|retire|delete`,
-//! `credentials definitions archive`): `--yes` skips the question; otherwise
-//! an interactive terminal is asked `[y/N]`; `--json` or a non-terminal
-//! stdin/stderr refuses with exit 2 before anything is sent. `wssp logout`
+//! `credentials definitions archive`, `sandbox destroy`): `--yes` skips the
+//! question; otherwise an interactive terminal is asked `[y/N]`; `--json` or
+//! a non-terminal stdin/stderr refuses with exit 2 before anything is sent. `wssp logout`
 //! keeps its own wording under the same rule (`user_logout.rs`).
-//!
-//! `sandbox destroy` is on its way to the same rule ([`ask_or_deprecate`]):
-//! until 1.6 it still acts without a terminal and only warns.
 
 use std::io::{BufRead, IsTerminal, Write};
 
@@ -60,45 +57,6 @@ impl Pending {
             Err(anyhow::anyhow!("cancelled; nothing was changed"))
                 .context(CodedError::new(ExitCode::Usage))
         }
-    }
-}
-
-/// What `sandbox destroy` without `--yes` prints when it acts without asking
-/// (one stderr line; under `--json` the `message` of a `warning` line).
-pub(crate) const DESTROY_WITHOUT_YES: &str = "destroy ran without confirmation (no terminal, or `--json`); from wssp 1.6, `wssp sandbox destroy` refuses there (exit 2) unless `--yes` is given: add `--yes` to scripts";
-
-/// The 1.5 deprecation path of a command that used to act without asking:
-/// `--yes` skips the question; a terminal (stdin and stderr, no `--json`) is
-/// asked `[y/N]` like [`destructive`]; otherwise the command still proceeds
-/// and `Ok(true)` tells the caller to [`warn_deprecated`] once it is done.
-pub(crate) fn ask_or_deprecate(yes: bool, json_mode: bool, prompt: &str) -> Result<bool> {
-    crate::output::set_json_errors(json_mode);
-    if yes {
-        return Ok(false);
-    }
-    if json_mode || !interactive() {
-        return Ok(true);
-    }
-    Pending { ask: true }.confirm(prompt)?;
-    Ok(false)
-}
-
-/// Print `message` as the one deprecation line on stderr, after the command
-/// succeeded (so a `--json` failure stays exactly one error line): plain
-/// `warning: …` text, or `{"warning":{"code":"deprecated","message":…}}`
-/// under `--json`. Never stdout, and a stderr write failure never changes the
-/// exit code of the action that already happened.
-pub(crate) fn warn_deprecated(json_mode: bool, message: &str) {
-    let _ = write_deprecation(json_mode, message);
-}
-
-fn write_deprecation(json_mode: bool, message: &str) -> Result<()> {
-    if json_mode {
-        crate::output::diagnostic(crate::output::json_line(&serde_json::json!({
-            "warning": { "code": "deprecated", "message": message }
-        }))?)
-    } else {
-        crate::output::warning(message)
     }
 }
 
@@ -172,17 +130,5 @@ mod tests {
         let bytes = |input: &[u8]| read_yes(Cursor::new(input), ANSWER_LIMIT).unwrap();
         assert!(!bytes(b"y\xff\n"));
         assert!(!bytes(b"\xff\xfe\n"));
-    }
-
-    #[test]
-    fn the_deprecation_path_never_refuses_without_a_terminal() {
-        // `--yes`: no question, no warning; `--json` (never asks): proceed
-        // and warn. (Test stdin is not a terminal; the pty cases are in
-        // `tests/user_commands.rs`.)
-        assert!(!ask_or_deprecate(true, true, "destroy?").unwrap());
-        assert!(!ask_or_deprecate(true, false, "destroy?").unwrap());
-        assert!(ask_or_deprecate(false, true, "destroy?").unwrap());
-        assert!(!DESTROY_WITHOUT_YES.contains('\n'));
-        assert!(DESTROY_WITHOUT_YES.contains("1.6") && DESTROY_WITHOUT_YES.contains("--yes"));
     }
 }
