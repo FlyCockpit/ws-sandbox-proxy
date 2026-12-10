@@ -463,6 +463,34 @@ repository is roughly an order of magnitude faster than `sandbox files write`.
   leave no partial files. A missing guest path exits 3. Read-only logins without
   `sandboxes:connect` exit 8 and point to `wssp sandbox files read` for single
   files.
+- **Symlinks on Windows:** `pull` creates symlinks wherever the OS allows it
+  (Linux, macOS, and Windows with Developer Mode on or from an elevated
+  prompt). A Windows account that may not create symlinks no longer fails the
+  pull: the pull's symlinks are left out (once the OS refuses one, none of
+  them is created, so no created link points through one that was left out),
+  everything else is written, and one warning on stderr lists them
+  (`path -> target`, the first 10 and a count). Pass
+  `--symlinks copy-target` to write instead the content of the file each link
+  resolves to inside the pulled tree; links to directories, to missing files
+  or to files only present in the local destination are still left out and
+  listed, and the copies count toward `--max-size`. With `--json`, stdout
+  carries `symlinks` (created), `copiedSymlinks`, `skippedSymlinkCount` and
+  `skippedSymlinks` (the first 100 as `{path, target, reason}` with reason
+  `not_permitted`, `target_is_directory` or `target_not_in_pulled_tree`);
+  the warning still goes to stderr. Links that leave the pulled directory are
+  refused on every OS and in every mode, as before. `push` from Windows with
+  `--git worktree` or `--git none` sends NTFS symlinks as symlinks with `/`
+  separators (never following them); an absolute link or directory junction
+  fails the push as soon as archiving reaches it, and the sandbox keeps its
+  previous contents (a push is only published once complete), so replace
+  such links with relative ones or leave them out (`.wsspignore`, or
+  `.gitignore` for untracked files). `--git exact`
+  sends the git tree instead, and its links are checked in the guest as
+  before. With git's `core.symlinks=false` (the
+  Windows default without that privilege) git checks tracked links out as
+  small text files holding the target: `--git worktree` pushes those files as
+  they are on disk, while `--git exact` sends the git tree, so the guest
+  checkout gets the symlinks git recorded.
 - **Guest prerequisites:** `wssp sandbox push` requires `python3` in the guest
   (plus `git` in the guest for `--git exact`). `wssp sandbox pull` requires
   `tar` with gzip (`-z`) support in the guest.

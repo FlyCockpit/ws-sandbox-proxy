@@ -13,6 +13,7 @@
 pub mod archive;
 pub mod git;
 pub mod ignore;
+pub mod links;
 mod stream;
 
 use std::fs;
@@ -107,6 +108,10 @@ pub struct PullArgs {
     #[arg(long = "exclude", value_name = "PATTERN")]
     pub exclude: Vec<String>,
 
+    /// What to do with a symlink this OS account may not create (Windows without Developer Mode or admin rights): `skip` (default; listed in one warning) or `copy-target` (write the content of the file it points to inside the pulled tree). Symlinks are created wherever the OS allows; links leaving the pulled directory are always refused.
+    #[arg(long, value_enum, value_name = "MODE", default_value_t = links::SymlinkFallback::Skip)]
+    pub symlinks: links::SymlinkFallback,
+
     /// Emit JSON instead of human-readable text.
     #[arg(long)]
     pub json: bool,
@@ -143,10 +148,90 @@ struct PullReport {
     local_dir: PathBuf,
     files: u64,
     directories: u64,
+    /// Symlinks created on disk.
     symlinks: u64,
+    /// Symlinks written as a copy of their target file (`--symlinks copy-target`).
+    copied_symlinks: u64,
+    /// Symlinks not written because the OS account may not create them.
+    skipped_symlink_count: u64,
+    /// The first skipped symlinks (at most `links::JSON_LIST_CAP`).
+    skipped_symlinks: Vec<links::SkippedSymlink>,
     extracted_bytes: u64,
     compressed_bytes: u64,
     elapsed_ms: u64,
+}
+
+/// What `pull` prints: the JSON report, the human summary and the single
+/// skipped-symlink warning, built from one commit report.
+struct PullOutput {
+    report: PullReport,
+    warning: Option<String>,
+}
+
+impl PullOutput {
+    /// Skipped links are sorted by path; JSON lists the first
+    /// [`links::JSON_LIST_CAP`] with the full count.
+    fn new(
+        sandbox: String,
+        guest_path: String,
+        local_dir: PathBuf,
+        report: archive::ExtractReport,
+        mode: links::SymlinkFallback,
+        elapsed_ms: u64,
+    ) -> Self {
+        let stats = report.stats;
+        let mut skipped = report.skipped_symlinks;
+        skipped.sort_by(|a, b| a.path.cmp(&b.path));
+        let warning = links::skipped_warning(&skipped, mode);
+        Self {
+            report: PullReport {
+                sandbox,
+                guest_path,
+                local_dir,
+                files: stats.files,
+                directories: stats.directories,
+                symlinks: stats.symlinks,
+                copied_symlinks: stats.copied_symlinks,
+                skipped_symlink_count: u64::try_from(skipped.len()).unwrap_or(u64::MAX),
+                skipped_symlinks: skipped.into_iter().take(links::JSON_LIST_CAP).collect(),
+                extracted_bytes: stats.extracted_bytes,
+                compressed_bytes: stats.compressed_bytes,
+                elapsed_ms,
+            },
+            warning,
+        }
+    }
+
+    fn summary_line(&self) -> String {
+        let r = &self.report;
+        let plural =
+            |n: u64, one: &'static str, many: &'static str| if n == 1 { one } else { many };
+        let mut links_note = String::new();
+        if r.copied_symlinks > 0 {
+            links_note.push_str(&format!(
+                ", {} {} copied as {}",
+                r.copied_symlinks,
+                plural(r.copied_symlinks, "symlink target", "symlink targets"),
+                plural(r.copied_symlinks, "a file", "files"),
+            ));
+        }
+        if r.skipped_symlink_count > 0 {
+            links_note.push_str(&format!(
+                ", {} {} skipped",
+                r.skipped_symlink_count,
+                plural(r.skipped_symlink_count, "symlink", "symlinks"),
+            ));
+        }
+        format!(
+            "pulled {} {}{links_note} ({} compressed, {} extracted) from {} to {}",
+            r.files,
+            plural(r.files, "file", "files"),
+            format_bytes(r.compressed_bytes),
+            format_bytes(r.extracted_bytes),
+            r.guest_path,
+            r.local_dir.display()
+        )
+    }
 }
 
 /// Hardened guest unpacker & atomic publisher for `worktree` and `none` pushes.
@@ -1640,38 +1725,36 @@ pub fn pull(args: &PullArgs, quiet: bool) -> Result<()> {
     argv.extend(exclude_args);
 
     let dest_for_thread = local_dir.clone();
+    let symlink_fallback = args.symlinks;
     let mut progress = Progress::new("pulling", quiet, args.json);
     let streamed = run_pull_stream(connection, argv, &mut progress, move |reader| {
-        archive::extract_tar_gz_staged(reader, &dest_for_thread, limits, |_| {})
+        let options = archive::ExtractOptions {
+            fallback: symlink_fallback,
+            ..archive::ExtractOptions::default()
+        };
+        archive::extract_tar_gz_staged_with(reader, &dest_for_thread, limits, options, |_| {})
     })?;
 
     // Commit staged files only after the remote command confirmed exit 0.
-    let stats = streamed.consumed.commit()?;
+    let report = streamed.consumed.commit_report()?;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let resolved_local = fs::canonicalize(&local_dir).unwrap_or(local_dir);
-
+    let out = PullOutput::new(
+        sandbox,
+        guest_path,
+        resolved_local,
+        report,
+        args.symlinks,
+        elapsed_ms,
+    );
+    // One warning per pull, always on stderr (stdout stays the JSON document).
+    if let Some(warning) = &out.warning {
+        output::warning(warning)?;
+    }
     if args.json {
-        output::json(&PullReport {
-            sandbox,
-            guest_path,
-            local_dir: resolved_local,
-            files: stats.files,
-            directories: stats.directories,
-            symlinks: stats.symlinks,
-            extracted_bytes: stats.extracted_bytes,
-            compressed_bytes: stats.compressed_bytes,
-            elapsed_ms,
-        })
+        output::json(&out.report)
     } else {
-        output::line(format!(
-            "pulled {} {} ({} compressed, {} extracted) from {} to {}",
-            stats.files,
-            if stats.files == 1 { "file" } else { "files" },
-            format_bytes(stats.compressed_bytes),
-            format_bytes(stats.extracted_bytes),
-            guest_path,
-            resolved_local.display()
-        ))
+        output::line(out.summary_line())
     }
 }
 
@@ -2208,5 +2291,113 @@ mod tests {
                 "dest `{bad_dest}` must be refused with exit 2"
             );
         }
+    }
+
+    fn skipped(path: &str) -> links::SkippedSymlink {
+        links::SkippedSymlink {
+            path: path.to_owned(),
+            target: "t".to_owned(),
+            reason: links::SkipReason::NotPermitted,
+        }
+    }
+
+    fn output(stats: archive::ExtractStats, skipped: Vec<links::SkippedSymlink>) -> PullOutput {
+        PullOutput::new(
+            "sbx".to_owned(),
+            "/g".to_owned(),
+            PathBuf::from("out"),
+            archive::ExtractReport {
+                stats,
+                skipped_symlinks: skipped,
+            },
+            links::SymlinkFallback::Skip,
+            7,
+        )
+    }
+
+    #[test]
+    fn pull_output_sorts_caps_and_counts_skipped_symlinks() {
+        let many: Vec<_> = (0..150)
+            .rev()
+            .map(|i| skipped(&format!("l{i:03}")))
+            .collect();
+        let stats = archive::ExtractStats {
+            files: 2,
+            symlinks: 1,
+            copied_symlinks: 3,
+            ..Default::default()
+        };
+        let out = output(stats, many);
+        let json = serde_json::to_value(&out.report).unwrap();
+        assert_eq!(json["symlinks"], 1);
+        assert_eq!(json["copiedSymlinks"], 3);
+        assert_eq!(json["skippedSymlinkCount"], 150);
+        let listed = json["skippedSymlinks"].as_array().unwrap();
+        assert_eq!(listed.len(), links::JSON_LIST_CAP);
+        assert_eq!(listed[0]["path"], "l000");
+        assert_eq!(listed[99]["path"], "l099");
+        assert_eq!(listed[0]["reason"], "not_permitted");
+        let warning = out.warning.as_deref().unwrap();
+        assert!(warning.starts_with("skipped 150 symlinks"), "{warning}");
+        assert!(warning.contains("l000 -> t"), "{warning}");
+        assert!(
+            out.summary_line().starts_with(
+                "pulled 2 files, 3 symlink targets copied as files, 150 symlinks skipped ("
+            ),
+            "{}",
+            out.summary_line()
+        );
+
+        // Nothing skipped or copied (every Unix pull): no warning, empty list,
+        // the summary line as before.
+        let quiet = output(
+            archive::ExtractStats {
+                files: 1,
+                symlinks: 4,
+                ..Default::default()
+            },
+            Vec::new(),
+        );
+        assert!(quiet.warning.is_none());
+        let json = serde_json::to_value(&quiet.report).unwrap();
+        assert_eq!(json["skippedSymlinkCount"], 0);
+        assert_eq!(json["skippedSymlinks"].as_array().unwrap().len(), 0);
+        assert!(
+            quiet
+                .summary_line()
+                .starts_with("pulled 1 file (0 B compressed"),
+            "{}",
+            quiet.summary_line()
+        );
+
+        let one = output(
+            archive::ExtractStats {
+                copied_symlinks: 1,
+                ..Default::default()
+            },
+            vec![skipped("a")],
+        );
+        assert!(
+            one.summary_line().starts_with(
+                "pulled 0 files, 1 symlink target copied as a file, 1 symlink skipped ("
+            ),
+            "{}",
+            one.summary_line()
+        );
+    }
+
+    /// `push --git worktree` joins `/`-separated git paths onto the canonical
+    /// (on Windows: verbatim `\\?\`) root; std normalizes them there.
+    #[test]
+    fn slash_paths_join_onto_a_canonical_root() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("a")).unwrap();
+        fs::write(dir.path().join("a").join("b.txt"), b"x").unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        assert!(
+            fs::symlink_metadata(root.join("a/b.txt"))
+                .unwrap()
+                .is_file()
+        );
     }
 }

@@ -463,6 +463,7 @@ wssp sandbox pull [OPTIONS] <SANDBOX> <GUEST-PATH> [LOCAL-DIR]
 | `<LOCAL-DIR>` | Local destination directory (default: current directory) |  |
 | `--max-size <SIZE>` | Maximum extracted byte size (e.g. `100M`, `2GiB`, or bytes; default `1GiB`) |  |
 | `--exclude <PATTERN>` | Exclude paths matching PATTERN while archiving in the guest (repeatable) |  |
+| `--symlinks <MODE>` | What to do with a symlink this OS account may not create (Windows without Developer Mode or admin rights): `skip` (default; listed in one warning) or `copy-target` (write the content of the file it points to inside the pulled tree). Symlinks are created wherever the OS allows; links leaving the pulled directory are always refused | default `skip`; one of `skip`, `copy-target` |
 | `--json` | Emit JSON instead of human-readable text |  |
 
 ### `wssp sandbox ports`

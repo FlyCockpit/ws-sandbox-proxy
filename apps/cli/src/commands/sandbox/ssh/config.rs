@@ -2418,7 +2418,13 @@ Host *.wssp \"!*'*\" \"!*\\*\"
         std::fs::write(&target, "Host work\n").unwrap();
         match std::os::windows::fs::symlink_file(&target, homes.ssh().join("config")) {
             Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            // ERROR_PRIVILEGE_NOT_HELD (1314) is what an account without
+            // Developer Mode or elevation gets; std does not map it to
+            // `PermissionDenied`.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::PermissionDenied
+                    || error.raw_os_error() == Some(1314) =>
+            {
                 eprintln!("skipping symlink test: Windows developer mode is needed ({error})");
                 return;
             }

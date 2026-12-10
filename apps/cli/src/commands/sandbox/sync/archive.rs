@@ -26,6 +26,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use flate2::bufread::GzDecoder;
 
+use super::links::{self, LinkCreator, LinkError, PendingLink, Settled, SymlinkFallback};
 use crate::exit::{CodedError, ExitCode};
 
 const BLOCK_SIZE: usize = 512;
@@ -41,7 +42,7 @@ pub const DEFAULT_PULL_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 /// Default entry count cap to bound metadata/inode exhaustion.
 pub const DEFAULT_PULL_MAX_ENTRIES: u64 = 200_000;
 /// Maximum symlink resolution hops when checking chained symlink escapes.
-const MAX_SYMLINK_HOPS: usize = 40;
+pub(super) const MAX_SYMLINK_HOPS: usize = 40;
 /// Aggregate BFS state budget across symlink-chain verification so ambiguous
 /// case-folded or non-ASCII symlink aliases cannot cause exponential work.
 const MAX_SYMLINK_CHAIN_STATES: usize = 10_000;
@@ -55,7 +56,7 @@ const MAX_TRAILING_AFTER_EOF: u64 = 64 * 1024;
 /// pads compressed output to its 10 KiB blocking factor with NUL bytes).
 const MAX_GZIP_TRAILING_NUL_BYTES: u64 = 64 * 1024;
 
-fn safe_text(raw: &str) -> String {
+pub(super) fn safe_text(raw: &str) -> String {
     crate::output::remote_message(raw)
 }
 
@@ -86,9 +87,36 @@ impl Default for ExtractLimits {
 pub struct ExtractStats {
     pub files: u64,
     pub directories: u64,
+    /// Symlinks created on disk.
     pub symlinks: u64,
+    /// Symlinks written as a copy of their target (`--symlinks copy-target`).
+    pub copied_symlinks: u64,
     pub extracted_bytes: u64,
     pub compressed_bytes: u64,
+}
+
+/// How `pull` creates symlinks; see [`links`].
+#[derive(Debug, Clone, Copy)]
+pub struct ExtractOptions {
+    pub fallback: SymlinkFallback,
+    pub create_link: LinkCreator,
+}
+
+impl Default for ExtractOptions {
+    fn default() -> Self {
+        Self {
+            fallback: SymlinkFallback::Skip,
+            create_link: links::create_os_symlink,
+        }
+    }
+}
+
+/// What a committed pull wrote.
+#[derive(Debug, Default)]
+pub struct ExtractReport {
+    pub stats: ExtractStats,
+    /// Symlinks not written (only where the OS refused to create them).
+    pub skipped_symlinks: Vec<links::SkippedSymlink>,
 }
 
 /// Streaming POSIX USTAR + PAX tar writer.
@@ -270,7 +298,7 @@ fn file_mtime(meta: &fs::Metadata) -> u64 {
 
 /// True if `meta` is a symlink or (on Windows) any NTFS reparse point
 /// (including directory junctions and mount points).
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+pub(super) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -469,10 +497,10 @@ impl SourceRoot {
             cur.push(parts[parts.len() - 1]);
             let target =
                 fs::read_link(&cur).with_context(|| format!("reading symlink `{clean}`"))?;
-            target
+            let raw = target
                 .to_str()
-                .map(str::to_owned)
-                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 symlink target on `{clean}`"))
+                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 symlink target on `{clean}`"))?;
+            links::push_link_target(&clean, raw)
         }
     }
 }
@@ -608,7 +636,15 @@ pub struct StagedExtract {
     staged_entries: BTreeSet<String>,
     staged_dirs: BTreeSet<String>,
     #[cfg(windows)]
-    deferred_symlinks: Vec<(String, PathBuf, String)>,
+    deferred_symlinks: Vec<PendingLink>,
+    /// Links the OS refused to create for lack of privilege, settled by
+    /// `options.fallback` before publishing.
+    refused_symlinks: Vec<PendingLink>,
+    max_bytes: u64,
+    options: ExtractOptions,
+    settled: Settled,
+    /// Links created so far, with the Windows type they were created as.
+    created_links: Vec<(PendingLink, bool)>,
 }
 
 impl StagedExtract {
@@ -628,50 +664,46 @@ impl StagedExtract {
     ///   link-backed transactional merge that preserves the backup directory if
     ///   rollback ever fails.
     pub fn commit(self) -> Result<ExtractStats> {
+        self.commit_report().map(|report| report.stats)
+    }
+
+    /// [`Self::commit`], also returning the symlinks that were not written.
+    pub fn commit_report(self) -> Result<ExtractReport> {
         let mut this = self;
         match this.placement {
             StagePlacement::New => {
-                #[cfg(windows)]
-                create_windows_symlinks(
-                    &this.deferred_symlinks,
-                    &this.staged_symlinks,
-                    &this.staged_dirs,
-                )?;
+                let (links, dirs) = (this.staged_symlinks.clone(), this.staged_dirs.clone());
+                this.materialize_links(&links, &dirs)?;
                 let stage_path = this.stage.keep();
                 if let Err(err) = fs::rename(&stage_path, &this.dest_dir) {
                     let _ = fs::remove_dir_all(&stage_path);
                     return Err(err)
                         .with_context(|| format!("publishing `{}`", this.dest_dir.display()));
                 }
-                return Ok(this.stats);
+                return Ok(ExtractReport {
+                    stats: this.stats,
+                    skipped_symlinks: this.settled.skipped,
+                });
             }
             StagePlacement::SiblingForEmpty => {
-                // Only materialize Windows symlinks before empty-dir swap if
-                // destination is still empty; if swap falls back to merge,
-                // Windows symlinks are typed against the combined namespace below.
-                #[cfg(not(windows))]
-                {
+                // Materialize links against the staged namespace only while
+                // the destination is still empty; otherwise (now, or if the
+                // swap falls back) the merge path below verifies the combined
+                // namespace first and retypes links created here against it.
+                let still_empty = fs::read_dir(&this.dest_dir)
+                    .ok()
+                    .is_some_and(|mut it| it.next().is_none());
+                if still_empty {
+                    let (links, dirs) = (this.staged_symlinks.clone(), this.staged_dirs.clone());
+                    this.materialize_links(&links, &dirs)?;
                     match try_atomic_swap_empty_dest(this.stage, &this.dest_dir)? {
-                        None => return Ok(this.stats),
-                        Some(stage) => this.stage = stage,
-                    }
-                }
-                #[cfg(windows)]
-                {
-                    if fs::read_dir(&this.dest_dir)
-                        .ok()
-                        .is_some_and(|mut it| it.next().is_none())
-                    {
-                        create_windows_symlinks(
-                            &this.deferred_symlinks,
-                            &this.staged_symlinks,
-                            &this.staged_dirs,
-                        )?;
-                        this.deferred_symlinks.clear();
-                        match try_atomic_swap_empty_dest(this.stage, &this.dest_dir)? {
-                            None => return Ok(this.stats),
-                            Some(stage) => this.stage = stage,
+                        None => {
+                            return Ok(ExtractReport {
+                                stats: this.stats,
+                                skipped_symlinks: this.settled.skipped,
+                            });
                         }
+                        Some(stage) => this.stage = stage,
                     }
                 }
                 // Destination became non-empty concurrently: fall through to
@@ -684,26 +716,50 @@ impl StagedExtract {
         // final namespace (retained destination symlinks + staged symlinks),
         // including Unicode case-folded and normalization-safe equivalence.
         let skip_exact = if this.placement == StagePlacement::InsideExisting {
-            this.stage.path().file_name().and_then(|s| s.to_str())
+            this.stage
+                .path()
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
         } else {
             None
         };
-        let retained =
-            collect_retained_namespace(&this.dest_dir, skip_exact, &this.staged_entries)?;
+        let retained = collect_retained_namespace(
+            &this.dest_dir,
+            skip_exact.as_deref(),
+            &this.staged_entries,
+        )?;
         let mut combined_symlinks = retained.symlinks;
         for (k, v) in &this.staged_symlinks {
             combined_symlinks.insert(k.clone(), v.clone());
         }
         verify_symlink_chains(&combined_symlinks)?;
 
+        let mut combined_dirs = retained.dirs;
+        combined_dirs.extend(this.staged_dirs.iter().cloned());
         #[cfg(windows)]
-        if !this.deferred_symlinks.is_empty() {
-            let mut combined_dirs = retained.dirs;
-            combined_dirs.extend(this.staged_dirs.iter().cloned());
-            create_windows_symlinks(&this.deferred_symlinks, &combined_symlinks, &combined_dirs)?;
+        this.retype_created_links(&combined_symlinks, &combined_dirs)?;
+        this.materialize_links(&combined_symlinks, &combined_dirs)?;
+
+        // A skipped link leaves whatever the destination holds at its path,
+        // and a copied one is a file: re-verify the namespace that will
+        // actually exist after publishing.
+        if !this.settled.skipped.is_empty() || !this.settled.copied.is_empty() {
+            let mut entries = this.staged_entries.clone();
+            let mut staged = this.staged_symlinks.clone();
+            for item in &this.settled.skipped {
+                entries.remove(&item.path);
+                staged.remove(&item.path);
+            }
+            for rel in &this.settled.copied {
+                staged.remove(rel);
+            }
+            let retained =
+                collect_retained_namespace(&this.dest_dir, skip_exact.as_deref(), &entries)?;
+            let mut final_symlinks = retained.symlinks;
+            final_symlinks.extend(staged);
+            verify_symlink_chains(&final_symlinks)?;
         }
-        #[cfg(not(windows))]
-        let _ = (&retained.dirs, &this.staged_dirs);
 
         // Perform dirfd-anchored (on Unix), preflighted, descriptor-bounded
         // transactional merge with preserved backup on rollback failure.
@@ -717,27 +773,145 @@ impl StagedExtract {
                 )
             })?;
         publish_staged_tree_transactional(this.stage.path(), &this.dest_dir, backup)?;
-        Ok(this.stats)
+        Ok(this.into_report())
     }
-}
 
-#[cfg(windows)]
-fn create_windows_symlinks(
-    deferred: &[(String, PathBuf, String)],
-    combined_symlinks: &BTreeMap<String, String>,
-    combined_dirs: &BTreeSet<String>,
-) -> Result<()> {
-    for (rel, link_path, link_target) in deferred {
-        let is_dir_target =
-            resolve_symlink_is_dir(rel, link_target, combined_symlinks, combined_dirs);
-        let res = if is_dir_target {
-            std::os::windows::fs::symlink_dir(link_target, link_path)
-        } else {
-            std::os::windows::fs::symlink_file(link_target, link_path)
+    /// Create the deferred (Windows) symlinks, typed file/dir against
+    /// `typing_symlinks`/`typing_dirs`, then settle every link the OS refused
+    /// to create inside the stage. Idempotent: both lists are drained.
+    ///
+    /// Invariant: callers run it only after the staged chain verification
+    /// (`extract_tar_stream`) and before publishing, so a link that would be
+    /// refused never reaches the fallback and a failure publishes nothing.
+    fn materialize_links(
+        &mut self,
+        typing_symlinks: &BTreeMap<String, String>,
+        typing_dirs: &BTreeSet<String>,
+    ) -> Result<()> {
+        #[cfg(windows)]
+        let typing = LinkTyping::new(typing_symlinks, typing_dirs);
+        #[cfg(windows)]
+        for (rel, link_path, link_target) in std::mem::take(&mut self.deferred_symlinks) {
+            if !self.refused_symlinks.is_empty() {
+                self.refused_symlinks.push((rel, link_path, link_target));
+                continue;
+            }
+            let is_dir = typing.is_dir(&rel, &link_target);
+            match (self.options.create_link)(&link_target, &link_path, is_dir) {
+                Ok(()) => self
+                    .created_links
+                    .push(((rel, link_path, link_target), is_dir)),
+                Err(LinkError::NotPermitted(_)) => {
+                    self.refused_symlinks.push((rel, link_path, link_target));
+                }
+                Err(LinkError::Other(err)) => {
+                    return Err(err)
+                        .with_context(|| format!("creating symlink `{}`", safe_text(&rel)));
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (typing_symlinks, typing_dirs);
+
+        self.undo_created_links_if_refused()?;
+        let refused = std::mem::take(&mut self.refused_symlinks);
+        if refused.is_empty() {
+            return Ok(());
+        }
+        let max_bytes = self.max_bytes;
+        let staged = links::StagedNamespace {
+            symlinks: &self.staged_symlinks,
+            entries: &self.staged_entries,
+            dirs: &self.staged_dirs,
         };
-        res.with_context(|| format!("creating symlink `{}`", safe_text(rel)))?;
+        let settled = links::settle(
+            &refused,
+            self.stage.path(),
+            &staged,
+            self.options.fallback,
+            max_bytes.saturating_sub(self.stats.extracted_bytes),
+            || limit_error(size_cap_message(max_bytes)),
+        )?;
+        let not_written = u64::try_from(refused.len()).unwrap_or(u64::MAX);
+        self.stats.symlinks = self.stats.symlinks.saturating_sub(not_written);
+        self.stats.copied_symlinks += u64::try_from(settled.copied.len()).unwrap_or(u64::MAX);
+        self.stats.extracted_bytes += settled.copied_bytes;
+        self.settled.skipped.extend(settled.skipped);
+        self.settled.copied.extend(settled.copied);
+        Ok(())
     }
-    Ok(())
+
+    /// Whether the account may create symlinks is one answer per pull: once
+    /// the OS refuses one for lack of privilege, links this pull already
+    /// created are removed again and every link goes through the fallback.
+    ///
+    /// Invariant: a published pull holds either all of its symlinks as links
+    /// or none, so a created link's target never depends on a link that
+    /// fell back (Windows file/dir typing is then always against the
+    /// namespace that is published).
+    fn undo_created_links_if_refused(&mut self) -> Result<()> {
+        if self.refused_symlinks.is_empty() {
+            return Ok(());
+        }
+        for ((rel, link_path, link_target), is_dir) in std::mem::take(&mut self.created_links) {
+            let removed = if is_dir && cfg!(windows) {
+                fs::remove_dir(&link_path)
+            } else {
+                fs::remove_file(&link_path)
+            };
+            removed.with_context(|| format!("removing symlink `{}`", safe_text(&rel)))?;
+            self.refused_symlinks.push((rel, link_path, link_target));
+        }
+        Ok(())
+    }
+
+    /// Windows links created for an empty-destination swap that fell back to
+    /// a merge were typed against the staged namespace only; recreate any
+    /// whose file/dir type differs in the combined namespace. A recreation
+    /// the OS refuses for lack of privilege makes every link of the pull fall
+    /// back (the next `materialize_links` undoes and settles them); any other
+    /// error fails the pull before publishing.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn retype_created_links(
+        &mut self,
+        combined_symlinks: &BTreeMap<String, String>,
+        combined_dirs: &BTreeSet<String>,
+    ) -> Result<()> {
+        let typing = LinkTyping::new(combined_symlinks, combined_dirs);
+        let mut refused = Vec::new();
+        for idx in links_to_retype(&self.created_links, &typing) {
+            let ((rel, link_path, link_target), was_dir) = &mut self.created_links[idx];
+            let removed = if *was_dir {
+                fs::remove_dir(&*link_path)
+            } else {
+                fs::remove_file(&*link_path)
+            };
+            removed.with_context(|| format!("retyping symlink `{}`", safe_text(rel)))?;
+            match (self.options.create_link)(link_target, link_path, !*was_dir) {
+                Ok(()) => *was_dir = !*was_dir,
+                Err(LinkError::NotPermitted(_)) => {
+                    refused.push(idx);
+                    break;
+                }
+                Err(LinkError::Other(err)) => {
+                    return Err(err)
+                        .with_context(|| format!("creating symlink `{}`", safe_text(rel)));
+                }
+            }
+        }
+        for idx in refused.into_iter().rev() {
+            let (pending, _) = self.created_links.remove(idx);
+            self.refused_symlinks.push(pending);
+        }
+        Ok(())
+    }
+
+    fn into_report(self) -> ExtractReport {
+        ExtractReport {
+            stats: self.stats,
+            skipped_symlinks: self.settled.skipped,
+        }
+    }
 }
 
 fn normalized_parent(dest_dir: &Path) -> &Path {
@@ -939,6 +1113,23 @@ pub fn extract_tar_gz_staged<R: Read, F: FnMut(u64)>(
     limits: ExtractLimits,
     on_compressed_bytes: F,
 ) -> Result<StagedExtract> {
+    extract_tar_gz_staged_with(
+        reader,
+        dest_dir,
+        limits,
+        ExtractOptions::default(),
+        on_compressed_bytes,
+    )
+}
+
+/// [`extract_tar_gz_staged`] with explicit symlink [`ExtractOptions`].
+pub fn extract_tar_gz_staged_with<R: Read, F: FnMut(u64)>(
+    reader: R,
+    dest_dir: &Path,
+    limits: ExtractLimits,
+    options: ExtractOptions,
+    on_compressed_bytes: F,
+) -> Result<StagedExtract> {
     let existed = match fs::symlink_metadata(dest_dir) {
         Ok(meta) => {
             if is_reparse_or_symlink(&meta) || !meta.is_dir() {
@@ -1015,7 +1206,9 @@ pub fn extract_tar_gz_staged<R: Read, F: FnMut(u64)>(
         dirs,
         #[cfg(windows)]
         deferred_symlinks,
-    } = extract_tar_stream(&mut gz, stage.path(), limits)?;
+        refused_symlinks,
+        created_links,
+    } = extract_tar_stream(&mut gz, stage.path(), limits, options.create_link)?;
     drain_tar_zero_trailer(&mut gz)?;
     let mut buf_reader = gz.into_inner();
     drain_gzip_trailing_nuls(&mut buf_reader)?;
@@ -1031,6 +1224,11 @@ pub fn extract_tar_gz_staged<R: Read, F: FnMut(u64)>(
         staged_dirs: dirs,
         #[cfg(windows)]
         deferred_symlinks,
+        refused_symlinks,
+        max_bytes: limits.max_bytes,
+        options,
+        settled: Settled::default(),
+        created_links,
     })
 }
 
@@ -1113,13 +1311,16 @@ struct ExtractedStage {
     entries: BTreeSet<String>,
     dirs: BTreeSet<String>,
     #[cfg(windows)]
-    deferred_symlinks: Vec<(String, PathBuf, String)>,
+    deferred_symlinks: Vec<PendingLink>,
+    refused_symlinks: Vec<PendingLink>,
+    created_links: Vec<(PendingLink, bool)>,
 }
 
 fn extract_tar_stream<R: Read>(
     reader: &mut R,
     stage_root: &Path,
     limits: ExtractLimits,
+    create_link: LinkCreator,
 ) -> Result<ExtractedStage> {
     let mut stats = ExtractStats::default();
     let mut entries_seen: u64 = 0;
@@ -1139,7 +1340,13 @@ fn extract_tar_stream<R: Read>(
     let mut created_stage_dirs: BTreeSet<String> = BTreeSet::new();
     let mut created_dirs: Vec<(PathBuf, u32)> = Vec::new();
     #[cfg(windows)]
-    let mut deferred_symlinks: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut deferred_symlinks: Vec<PendingLink> = Vec::new();
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut refused_symlinks: Vec<PendingLink> = Vec::new();
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut created_links: Vec<(PendingLink, bool)> = Vec::new();
+    #[cfg(windows)]
+    let _ = create_link;
     let mut saw_any_block = false;
     let mut zero_blocks = 0_u8;
     let mut header = [0_u8; BLOCK_SIZE];
@@ -1257,6 +1464,13 @@ fn extract_tar_stream<R: Read>(
                 if new_total > limits.max_bytes {
                     return Err(limit_error(size_cap_message(limits.max_bytes)));
                 }
+                refuse_under_archive_link(&symlinks, &rel)?;
+                if symlinks.contains_key(&rel) {
+                    bail!(
+                        "hostile archive entry `{}` collides with existing directory or symlink",
+                        safe_text(&rel)
+                    );
+                }
                 let target = safe_join_no_symlink(
                     stage_root,
                     &rel,
@@ -1325,6 +1539,13 @@ fn extract_tar_stream<R: Read>(
                 let rel = validate_extract_path(&raw_name, true)?;
                 if !rel.is_empty() {
                     check_path_aliases(&mut folded_components, &rel)?;
+                    refuse_under_archive_link(&symlinks, &rel)?;
+                    if symlinks.contains_key(&rel) {
+                        bail!(
+                            "hostile archive directory `{}` collides with non-directory",
+                            safe_text(&rel)
+                        );
+                    }
                     let target = safe_join_no_symlink(
                         stage_root,
                         &rel,
@@ -1374,6 +1595,13 @@ fn extract_tar_stream<R: Read>(
                     anyhow::anyhow!("symlink `{}` has an empty target", safe_text(&rel))
                 })?;
                 validate_symlink_target(&rel, &link_target)?;
+                refuse_under_archive_link(&symlinks, &rel)?;
+                if symlinks.contains_key(&rel) {
+                    bail!(
+                        "hostile archive symlink `{}` collides with an existing entry",
+                        safe_text(&rel)
+                    );
+                }
                 let target = safe_join_no_symlink(
                     stage_root,
                     &rel,
@@ -1388,9 +1616,31 @@ fn extract_tar_stream<R: Read>(
                         safe_text(&rel)
                     );
                 }
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(&link_target, &target)
-                    .with_context(|| format!("creating symlink `{}`", safe_text(&rel)))?;
+                // Windows types each link file/dir against the complete
+                // namespace, so it is created in `StagedExtract::commit`.
+                // After one refusal no further link of this pull is created
+                // (`StagedExtract::undo_created_links_if_refused`).
+                #[cfg(not(windows))]
+                let outcome = if refused_symlinks.is_empty() {
+                    create_link(&link_target, &target, false)
+                } else {
+                    Err(LinkError::NotPermitted(io::Error::other(
+                        "an earlier symlink of this pull was refused",
+                    )))
+                };
+                #[cfg(not(windows))]
+                match outcome {
+                    Ok(()) => {
+                        created_links.push(((rel.clone(), target, link_target.clone()), false))
+                    }
+                    Err(LinkError::NotPermitted(_)) => {
+                        refused_symlinks.push((rel.clone(), target, link_target.clone()));
+                    }
+                    Err(LinkError::Other(err)) => {
+                        return Err(err)
+                            .with_context(|| format!("creating symlink `{}`", safe_text(&rel)));
+                    }
+                }
                 #[cfg(windows)]
                 deferred_symlinks.push((rel.clone(), target, link_target.clone()));
                 symlinks.insert(rel.clone(), link_target);
@@ -1438,7 +1688,32 @@ fn extract_tar_stream<R: Read>(
         dirs: created_stage_dirs,
         #[cfg(windows)]
         deferred_symlinks,
+        refused_symlinks,
+        created_links,
     })
+}
+
+/// Refuse an entry below an archive symlink from the archive's own namespace.
+///
+/// Invariant: no entry is written at or under a path the archive declared a
+/// symlink, on every OS. Created links make the on-disk checks in
+/// [`safe_join_no_symlink`] refuse it; deferred links (always on Windows, and
+/// links the OS refused to create) are not on disk, so this check (same
+/// wording) does it. Callers refuse an exact match with their arm's message.
+fn refuse_under_archive_link(symlinks: &BTreeMap<String, String>, rel: &str) -> Result<()> {
+    let mut end = 0;
+    while let Some(pos) = rel[end..].find('/') {
+        let prefix = &rel[..end + pos];
+        if symlinks.contains_key(prefix) {
+            bail!(
+                "hostile archive path `{}` traverses symlink `{}`",
+                safe_text(rel),
+                safe_text(prefix)
+            );
+        }
+        end += pos + 1;
+    }
+    Ok(())
 }
 
 /// Check every component prefix of `rel` (including synthesized parent
@@ -1465,59 +1740,57 @@ fn check_path_aliases(folded: &mut BTreeMap<String, String>, rel: &str) -> Resul
     Ok(())
 }
 
-/// Determine whether a validated symlink at `entry_path` -> `target` resolves
-/// to a directory in the complete extracted namespace, independent of symlink
-/// creation order on disk (used for Windows `symlink_dir` vs `symlink_file`).
-#[cfg(any(windows, test))]
+/// File/dir typing of Windows links against one namespace, independent of
+/// link creation order on disk (`symlink_dir` vs `symlink_file`). Built once
+/// per namespace so typing N links is not quadratic.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct LinkTyping<'a> {
+    index: links::LinkIndex<'a>,
+    dirs: &'a BTreeSet<String>,
+    folded_dirs: BTreeSet<String>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<'a> LinkTyping<'a> {
+    fn new(symlinks: &'a BTreeMap<String, String>, dirs: &'a BTreeSet<String>) -> Self {
+        Self {
+            index: links::LinkIndex::folded(symlinks),
+            dirs,
+            folded_dirs: dirs.iter().map(|d| d.to_lowercase()).collect(),
+        }
+    }
+
+    fn is_dir(&self, entry_path: &str, target: &str) -> bool {
+        match links::resolve_link(entry_path, target, &self.index, None) {
+            None => false,
+            Some(resolved) => {
+                resolved.path.is_empty()
+                    || self.dirs.contains(&resolved.path)
+                    || self.folded_dirs.contains(&resolved.path.to_lowercase())
+            }
+        }
+    }
+}
+
+/// Indexes of created links whose type differs under `typing`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn links_to_retype(created: &[(PendingLink, bool)], typing: &LinkTyping<'_>) -> Vec<usize> {
+    created
+        .iter()
+        .enumerate()
+        .filter(|(_, ((rel, _, target), was_dir))| typing.is_dir(rel, target) != *was_dir)
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+#[cfg(test)]
 fn resolve_symlink_is_dir(
     entry_path: &str,
     target: &str,
     symlinks: &BTreeMap<String, String>,
     dirs: &BTreeSet<String>,
 ) -> bool {
-    let folded_syms: BTreeMap<String, &str> = symlinks
-        .iter()
-        .map(|(k, v)| (k.to_lowercase(), v.as_str()))
-        .collect();
-    let folded_dirs: BTreeSet<String> = dirs.iter().map(|d| d.to_lowercase()).collect();
-
-    let mut resolved: Vec<String> = entry_path.split('/').map(str::to_owned).collect();
-    resolved.pop();
-    let mut pending: VecDeque<String> = target.split('/').map(str::to_owned).collect();
-    let mut hops = 0_usize;
-
-    while let Some(seg) = pending.pop_front() {
-        match seg.as_str() {
-            "" | "." => continue,
-            ".." => {
-                if resolved.pop().is_none() {
-                    return false;
-                }
-                continue;
-            }
-            _ => resolved.push(seg),
-        }
-        let current = resolved.join("/");
-        let next = symlinks
-            .get(&current)
-            .map(String::as_str)
-            .or_else(|| folded_syms.get(&current.to_lowercase()).copied());
-        if let Some(next_target) = next {
-            hops += 1;
-            if hops > MAX_SYMLINK_HOPS {
-                return false;
-            }
-            resolved.pop();
-            for part in next_target.split('/').collect::<Vec<_>>().into_iter().rev() {
-                pending.push_front(part.to_owned());
-            }
-        }
-    }
-    if resolved.is_empty() {
-        return true;
-    }
-    let final_path = resolved.join("/");
-    dirs.contains(&final_path) || folded_dirs.contains(&final_path.to_lowercase())
+    LinkTyping::new(symlinks, dirs).is_dir(entry_path, target)
 }
 
 fn size_cap_message(max_bytes: u64) -> String {
@@ -2096,7 +2369,12 @@ fn scan_dest_namespace(
                     safe_text(&rel)
                 )
             })?;
-            out.symlinks.insert(rel, t.to_owned());
+            // Links `pull` created on Windows store `\\` separators.
+            #[cfg(windows)]
+            let t = links::native_relative_target(t).unwrap_or_else(|| t.to_owned());
+            #[cfg(not(windows))]
+            let t = t.to_owned();
+            out.symlinks.insert(rel, t);
         } else if meta.is_dir() {
             out.dirs.insert(rel.clone());
             scan_dest_namespace(&path, &rel, skip_exact_top, staged_entries, visited, out)?;
@@ -2733,6 +3011,10 @@ fn publish_staged_tree_portable(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "archive_link_tests.rs"]
+mod link_tests;
 
 #[cfg(test)]
 mod tests {
