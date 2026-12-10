@@ -179,6 +179,13 @@ pub fn is_broken_pipe(err: &anyhow::Error) -> bool {
     })
 }
 
+/// Whether the process ends this error with exit 0 and no message: a closed
+/// stdout ends a plain listing quietly; commands whose output is the point
+/// (`sandbox exec`, `logs`, `files read`) carry exit 141 instead.
+pub fn is_quiet_success(err: &anyhow::Error) -> bool {
+    process_exit_of(err).is_none() && is_broken_pipe(err) && code_for(err) != ExitCode::OutputClosed
+}
+
 /// Format an error for stderr, excluding exit-code-only markers.
 pub fn message_for(err: &anyhow::Error) -> String {
     err.chain()

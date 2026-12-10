@@ -211,7 +211,7 @@ struct BackupReport {
 
 /// Ask before `~/.ssh/config` changes (stdin and stderr must be terminals).
 fn confirm(path: &std::path::Path, yes: bool, json: bool) -> Result<bool> {
-    use std::io::{BufRead, IsTerminal, Write};
+    use std::io::{IsTerminal, Write};
     if yes {
         return Ok(true);
     }
@@ -233,11 +233,11 @@ fn confirm(path: &std::path::Path, yes: bool, json: bool) -> Result<bool> {
         .context("writing to stderr")?;
         stderr.flush().context("writing to stderr")?;
     }
-    let mut answer = String::new();
-    std::io::Read::take(std::io::stdin().lock(), 64)
-        .read_line(&mut answer)
-        .context("reading the answer")?;
-    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES"))
+    crate::commands::confirm::read_yes(
+        std::io::stdin().lock(),
+        crate::commands::confirm::ANSWER_LIMIT,
+    )
+    .context("reading the answer")
 }
 
 /// `wssp ssh-config`.

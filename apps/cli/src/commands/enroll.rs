@@ -228,19 +228,15 @@ fn node_setup(args: &Args, host_slug: &str) -> Result<()> {
 }
 
 fn ask_open_egress() -> Result<bool> {
-    use std::io::{BufRead, Read, Write};
+    use anyhow::Context;
+    use std::io::Write;
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(OPEN_EGRESS_QUESTION.as_bytes())?;
     stdout.flush()?;
     drop(stdout);
-    // Bounded single-line read: a stray paste cannot grow without limit.
-    let mut line = String::new();
-    std::io::stdin().lock().take(256).read_line(&mut line)?;
-    Ok(parse_yes(&line))
-}
-
-fn parse_yes(answer: &str) -> bool {
-    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    // Bounded single-line read: a stray paste cannot grow without limit, and
+    // an overlong line is a no.
+    crate::commands::confirm::read_yes(std::io::stdin().lock(), 256).context("reading the answer")
 }
 
 #[derive(Debug, Serialize)]
@@ -301,11 +297,17 @@ mod tests {
 
     #[test]
     fn only_an_explicit_yes_consents() {
+        let read = |answer: &str| {
+            crate::commands::confirm::read_yes(std::io::Cursor::new(answer.as_bytes()), 256)
+                .unwrap()
+        };
         for yes in ["y", "Y", "yes", " YES \n"] {
-            assert!(parse_yes(yes), "{yes}");
+            assert!(read(yes), "{yes}");
         }
-        for no in ["", "\n", "n", "no", "yess", "sure"] {
-            assert!(!parse_yes(no), "{no}");
+        let long_no = format!("y{}no\n", " ".repeat(255));
+        let cut = format!("y{}é\n", " ".repeat(254));
+        for no in ["", "\n", "n", "no", "yess", "sure", &long_no, &cut] {
+            assert!(!read(no), "{no}");
         }
     }
 }

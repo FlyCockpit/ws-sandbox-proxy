@@ -86,13 +86,7 @@ fn finish(result: anyhow::Result<()>) -> ! {
     }
     let code = match result {
         Ok(()) => ExitCode::Success,
-        // A closed stdout ends a plain listing quietly; commands whose output
-        // is the point (`sandbox exec`, `logs`, `files read`) carry exit 141.
-        Err(err)
-            if exit::is_broken_pipe(&err) && exit::code_for(&err) != ExitCode::OutputClosed =>
-        {
-            ExitCode::Success
-        }
+        Err(err) if exit::is_quiet_success(&err) => ExitCode::Success,
         Err(err) => commands::report_failure(&err),
     };
 

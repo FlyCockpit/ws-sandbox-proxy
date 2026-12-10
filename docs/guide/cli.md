@@ -222,8 +222,17 @@ These commands ask before they act, by the same rule as `logout`: at a
 terminal they ask `[y/N]`; `--yes` (`-y`) skips the question; with `--json` or
 without a terminal (scripts, agents) they send nothing unless `--yes` is given
 (exit 2, naming what they would do): `wssp template archive|retire|delete`,
-`wssp credentials definitions archive` and `wssp logout`. `wssp sandbox destroy` accepts `--yes` too, but does not
-ask: it destroys at once, in scripts as at a terminal.
+`wssp credentials definitions archive` and `wssp logout`.
+
+`wssp sandbox destroy` asks at a terminal too (``destroy sandbox `<id>` and its
+disk? [y/N]``), and `--yes` skips the question. It is on its way to the same
+rule: in this release, with `--json` or without a terminal and without
+`--yes`, it still destroys, then prints one deprecation warning on stderr
+(`warning: …`, or `{"warning":{"code":"deprecated","message":…}}` with
+`--json`; stdout and the exit code are unchanged, and a failed destroy prints
+only its error). **Deprecated:** from wssp 1.6 it will refuse there (exit 2,
+nothing sent), like the commands above. Add `--yes` to scripts and agents that
+destroy sandboxes now.
 
 Not covered, because they are undone by another command or act only inside a
 guest: `sandbox stop` (`start`), `sandbox ports close` (`ports expose`),
@@ -243,7 +252,7 @@ wssp sandbox get <sandbox-id>
 wssp sandbox stop <sandbox-id> --wait
 wssp sandbox start <sandbox-id> --wait  # cold reconnect with the remembered lease; waits until READY
 wssp sandbox start <sandbox-id> --timeout 4h --wait  # same, with a new lease that later starts reuse
-wssp sandbox destroy <sandbox-id> --wait
+wssp sandbox destroy <sandbox-id> --wait  # asks first at a terminal; --yes in scripts
 ```
 
 `create` needs a template selector (id, slug or name, `slug:tag`, `template/<id>` or

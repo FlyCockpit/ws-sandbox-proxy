@@ -1218,7 +1218,7 @@ fn sandbox_commands_lookup_exact_names_and_keep_the_resolved_id_for_waits() {
         ("get", "GET", "", vec!["--json"]),
         ("stop", "POST", "/stop", vec!["--json"]),
         ("start", "POST", "/reconnect", vec!["--wait", "--json"]),
-        // Destroy does not ask: it works without `--yes` in scripts.
+        // Destroy still works without `--yes` in scripts until 1.6 (warns).
         ("destroy", "DELETE", "", vec!["--json"]),
         (
             "capture",
@@ -1295,7 +1295,7 @@ fn destructive_commands_need_yes_without_a_terminal_and_send_nothing() {
     save_login(tmp.path(), &server.url, &sdk_key('S'));
     // Every verb that asks refuses before ANY request (discovery and
     // capability checks included) when it cannot ask. (`sandbox destroy`
-    // accepts `--yes` but does not ask: see the name lookup test.)
+    // still proceeds there until 1.6, with a warning: see the destroy tests.)
     for (args, needle) in [
         (
             vec!["template", "archive", "base"],
@@ -1346,6 +1346,292 @@ fn destructive_commands_need_yes_without_a_terminal_and_send_nothing() {
         );
     }
     assert!(server.requests().is_empty());
+}
+
+/// A stub that accepts `DELETE /v1/sandboxes/sbx-1` (no `--wait`).
+fn destroy_server() -> Server {
+    Server::new(|index, request| match index {
+        0 => {
+            assert!(request.is("DELETE", "/v1/sandboxes/sbx-1"));
+            reply(
+                202,
+                json!({"operationId":"op-1","state":"QUEUED","location":"/v1/operations/op-1"}),
+            )
+        }
+        _ => panic!("unexpected request {request:?}"),
+    })
+}
+
+const DESTROY_DEPRECATION: &str = "destroy ran without confirmation (no terminal, or `--json`); from wssp 1.6, `wssp sandbox destroy` refuses there (exit 2) unless `--yes` is given: add `--yes` to scripts";
+
+#[test]
+fn destroy_without_a_terminal_still_destroys_and_warns_once_on_stderr() {
+    // Text mode: the receipt on stdout, exactly one warning line on stderr.
+    let tmp = tempfile::tempdir().unwrap();
+    let server = destroy_server();
+    save_login(tmp.path(), &server.url, &sdk_key('S'));
+    let out = wssp(tmp.path(), &["sandbox", "destroy", "sbx-1"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        "destroy accepted (operation op-1, QUEUED)\n"
+    );
+    assert_eq!(
+        text(&out.stderr),
+        format!("warning: {DESTROY_DEPRECATION}\n")
+    );
+    assert_eq!(server.requests().len(), 1);
+
+    // `--json`: stdout is only the receipt document; the warning is one JSON
+    // line on stderr.
+    let tmp = tempfile::tempdir().unwrap();
+    let server = destroy_server();
+    save_login(tmp.path(), &server.url, &sdk_key('S'));
+    let out = wssp(tmp.path(), &["sandbox", "destroy", "sbx-1", "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["operationId"], "op-1");
+    assert_eq!(
+        text(&out.stderr).lines().count(),
+        1,
+        "{}",
+        text(&out.stderr)
+    );
+    let warning: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(
+        warning,
+        json!({"warning":{"code":"deprecated","message":DESTROY_DEPRECATION}})
+    );
+    assert_eq!(server.requests().len(), 1);
+
+    // A closed stdout still ends a destroy with exit 0, so it still warns.
+    for json in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = destroy_server();
+        save_login(tmp.path(), &server.url, &sdk_key('S'));
+        let mut args = vec!["sandbox", "destroy", "sbx-1"];
+        if json {
+            args.push("--json");
+        }
+        let out = run_with(command(tmp.path(), &args), true);
+        assert!(out.status.success(), "{json}: {}", text(&out.stderr));
+        let stderr = text(&out.stderr);
+        assert_eq!(stderr.lines().count(), 1, "{json}: {stderr}");
+        assert!(stderr.contains(DESTROY_DEPRECATION), "{json}: {stderr}");
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[test]
+fn destroy_with_yes_is_silent_and_a_json_failure_stays_one_error_line() {
+    for options in [vec!["--yes"], vec!["-y", "--json"]] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = destroy_server();
+        save_login(tmp.path(), &server.url, &sdk_key('S'));
+        let mut args = vec!["sandbox", "destroy", "sbx-1"];
+        args.extend(options.iter().copied());
+        let out = wssp(tmp.path(), &args);
+        assert!(out.status.success(), "{options:?}: {}", text(&out.stderr));
+        assert!(out.stderr.is_empty(), "{options:?}: {}", text(&out.stderr));
+        assert_eq!(server.requests().len(), 1);
+    }
+    // A failed destroy without `--yes` keeps its exit code and the one-line
+    // `--json` error contract: no warning beside it.
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|index, request| match index {
+        0 => {
+            assert!(request.is("DELETE", "/v1/sandboxes/sbx-404"));
+            api_error(404, "sandbox.not_found", "Sandbox not found.", None)
+        }
+        1 => {
+            assert!(request.is("GET", "/v1/sandboxes"));
+            reply(200, json!({"items":[],"nextCursor":null}))
+        }
+        _ => panic!("unexpected request {request:?}"),
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('S'));
+    let out = wssp(tmp.path(), &["sandbox", "destroy", "sbx-404", "--json"]);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        text(&out.stderr).lines().count(),
+        1,
+        "{}",
+        text(&out.stderr)
+    );
+    let line: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(line["error"]["code"], "sandbox.not_found", "{line}");
+}
+
+/// What `wssp_at_terminal` attaches to the pty.
+#[derive(Clone, Copy)]
+struct Tty {
+    stdin: bool,
+    stderr: bool,
+}
+
+const BOTH: Tty = Tty {
+    stdin: true,
+    stderr: true,
+};
+
+/// What a run at a (partial) terminal left: exit code, stdout, what the pty
+/// showed and the piped stderr (when stderr is not the pty).
+struct AtTerminal {
+    code: Option<i32>,
+    stdout: String,
+    screen: String,
+    stderr: String,
+}
+
+/// Run `wssp` with stdin and/or stderr on a pty that has `answer` typed
+/// ahead; stdout is always a pipe.
+fn wssp_at_terminal(root: &Path, args: &[&str], answer: &str, tty: Tty) -> AtTerminal {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let name = ptsname(&master, Vec::new()).unwrap();
+    let slave = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(name.to_str().unwrap())
+        .unwrap();
+    let mut master = fs::File::from(master);
+    master.write_all(answer.as_bytes()).unwrap();
+    let mut cmd = command(root, args);
+    if tty.stdin {
+        cmd.stdin(slave.try_clone().unwrap());
+    }
+    if tty.stderr {
+        cmd.stderr(slave.try_clone().unwrap());
+    }
+    // The CLI holds the only slave handles from here: the master reads
+    // EOF (macOS) or EIO (Linux) once it exits.
+    drop(slave);
+    let mut child = ManagedChild::spawn(&mut cmd).unwrap();
+    drop(cmd);
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take();
+    let screen = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 1024];
+        while let Ok(read) = master.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        // On panic, dropping `child` kills and reaps its process group.
+        assert!(Instant::now() < deadline, "CLI exceeded test deadline");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut out = AtTerminal {
+        code: child.wait().unwrap().code(),
+        stdout: String::new(),
+        screen: String::new(),
+        stderr: String::new(),
+    };
+    stdout.read_to_string(&mut out.stdout).unwrap();
+    if let Some(stderr) = stderr.as_mut() {
+        stderr.read_to_string(&mut out.stderr).unwrap();
+    }
+    out.screen = screen.join().unwrap();
+    out
+}
+
+#[test]
+fn destroy_at_a_terminal_asks_first() {
+    // Yes: destroyed, no deprecation warning.
+    let tmp = tempfile::tempdir().unwrap();
+    let server = destroy_server();
+    save_login(tmp.path(), &server.url, &sdk_key('S'));
+    let out = wssp_at_terminal(tmp.path(), &["sandbox", "destroy", "sbx-1"], "y\n", BOTH);
+    assert_eq!(out.code, Some(0), "{}", out.screen);
+    assert!(
+        out.screen
+            .contains("destroy sandbox `sbx-1` and its disk? [y/N]"),
+        "{}",
+        out.screen
+    );
+    assert!(!out.screen.contains("warning"), "{}", out.screen);
+    assert_eq!(out.stdout, "destroy accepted (operation op-1, QUEUED)\n");
+    assert_eq!(server.requests().len(), 1);
+
+    // No, just Enter, or a line too long to judge (`y`, spaces, then
+    // `no`): nothing is sent, exit 2.
+    let long = format!("y{}no\n", " ".repeat(63));
+    let cut = format!("n{}é\n", " ".repeat(62));
+    for answer in ["n\n", "\n", long.as_str(), cut.as_str()] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(|_, request| panic!("must not send {request:?}"));
+        save_login(tmp.path(), &server.url, &sdk_key('S'));
+        let out = wssp_at_terminal(tmp.path(), &["sandbox", "destroy", "sbx-1"], answer, BOTH);
+        assert_eq!(out.code, Some(2), "{answer:?}: {}", out.screen);
+        assert!(out.stdout.is_empty(), "{}", out.stdout);
+        assert!(
+            out.screen.contains("[y/N]") && out.screen.contains("cancelled; nothing was changed"),
+            "{}",
+            out.screen
+        );
+        assert!(server.requests().is_empty());
+    }
+
+    // `--yes` at a terminal: no question, no warning.
+    let tmp = tempfile::tempdir().unwrap();
+    let server = destroy_server();
+    save_login(tmp.path(), &server.url, &sdk_key('S'));
+    let out = wssp_at_terminal(
+        tmp.path(),
+        &["sandbox", "destroy", "sbx-1", "--yes"],
+        "",
+        BOTH,
+    );
+    assert_eq!(out.code, Some(0), "{}", out.screen);
+    assert!(
+        !out.screen.contains("[y/N]") && !out.screen.contains("warning"),
+        "{}",
+        out.screen
+    );
+}
+
+#[test]
+fn destroy_asks_only_when_stdin_and_stderr_are_terminals_without_json() {
+    // `--json` at a terminal never asks: it destroys and warns (one JSON
+    // line); a terminal on only one of stdin/stderr cannot ask either.
+    for (args, tty) in [
+        (vec!["sandbox", "destroy", "sbx-1", "--json"], BOTH),
+        (
+            vec!["sandbox", "destroy", "sbx-1"],
+            Tty {
+                stdin: true,
+                stderr: false,
+            },
+        ),
+        (
+            vec!["sandbox", "destroy", "sbx-1"],
+            Tty {
+                stdin: false,
+                stderr: true,
+            },
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = destroy_server();
+        save_login(tmp.path(), &server.url, &sdk_key('S'));
+        // A typed-ahead `n` that must never be read.
+        let out = wssp_at_terminal(tmp.path(), &args, "n\n", tty);
+        let shown = format!("{}{}", out.screen, out.stderr);
+        assert_eq!(out.code, Some(0), "{args:?}: {shown}");
+        assert!(!shown.contains("[y/N]"), "{args:?}: {shown}");
+        assert!(shown.contains(DESTROY_DEPRECATION), "{args:?}: {shown}");
+        assert_eq!(server.requests().len(), 1, "{args:?}");
+    }
 }
 
 #[test]

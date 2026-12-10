@@ -313,7 +313,7 @@ wssp sandbox destroy [OPTIONS] <ID>
 | `<ID>` | Sandbox id or exact name | required |
 | `--wait` | Wait until the operation finishes (and, for `start`, the sandbox is READY) |  |
 | `--json` | Emit JSON instead of human-readable text |  |
-| `-y`, `--yes` | Accepted for scripts that pass it to every destructive command; destroy does not ask for confirmation |  |
+| `-y`, `--yes` | Destroy without asking. Without it a terminal is asked first; without a terminal or with `--json` destroy still proceeds with a deprecation warning on stderr (wssp 1.6 will refuse) |  |
 
 ### `wssp sandbox files`
 
