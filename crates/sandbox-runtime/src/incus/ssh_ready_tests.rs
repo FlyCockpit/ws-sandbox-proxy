@@ -184,13 +184,45 @@ fn unit(t: &Tree, unit: &str, state: &str) {
 /// after that many calls (the budget ends). `<tree>/unavailable-<file>`
 /// makes reading that /etc/ssh file fail (an I/O error).
 /// `<tree>/budget` overrides the budget argument (default 10),
-/// `<tree>/settle` the pair settle time (default 0).
+/// `<tree>/settle` the pair settle time (default 0). The monotonic clock
+/// persists in `<tree>/clock`; only helper/fake sleeps consume its budget.
 const HARNESS: &str = r#"
-import os, sys
+import atexit, os, sys
 src = sys.stdin.read()
 g = {'__name__': 'wssp_test'}
 exec(compile(src, 'ssh-ready-helper', 'exec'), g)
 root = @ROOT@
+# One clock for helper deadlines, attempt history and every fake wait, as in
+# capture::VIRTUAL_CLOCK_PY. A tree is used serially and models one guest boot:
+# preserve its monotonic time across runs, including eval and error exits.
+class VirtualClock:
+    now = float(open(root + '/clock').read()) if os.path.exists(root + '/clock') else 0.0
+    # File mtimes come from the real filesystem, in wall-clock epoch seconds.
+    time = staticmethod(g['time'].time)
+    @staticmethod
+    def monotonic():
+        return VirtualClock.now
+    @staticmethod
+    def sleep(seconds):
+        assert seconds >= 0
+        VirtualClock.now += seconds
+time = g['time'] = VirtualClock
+def save_clock():
+    with open(root + '/clock', 'w') as saved:
+        saved.write(repr(time.monotonic()))
+atexit.register(save_clock)
+# Keep the helper's deadline admission checks, but decouple real ssh-keygen's
+# subprocess timeout from simulated seconds. Do not patch the subprocess/time
+# modules themselves: Python's process supervision must keep its real clock.
+real_subprocess = g['subprocess']
+class Subprocess:
+    def __getattr__(self, name):
+        return getattr(real_subprocess, name)
+    def run(self, *args, **kwargs):
+        assert kwargs['timeout'] > 0
+        kwargs['timeout'] = 120.0
+        return real_subprocess.run(*args, **kwargs)
+g['subprocess'] = Subprocess()
 g['ETC'] = root + '/etc'
 g['SSH_DIR'] = root + '/etc/ssh'
 g['RUN_DIR'] = root + '/run'
@@ -226,7 +258,6 @@ def fake(argv, timeout, capture=False):
         return g['UNAVAILABLE']
     if argv[0] == 'ssh-keygen':
         if os.path.exists(root + '/keygen-down'):
-            import time
             time.sleep(max(0.0, g['remaining']() - g['RESERVE_S']))
             raise g['Late']()
         if os.path.exists(root + '/keygen-missing'):
@@ -251,7 +282,6 @@ def fake(argv, timeout, capture=False):
         if os.path.exists(hangs):
             left = int(open(hangs).read())
             if left <= 0:
-                import time
                 time.sleep(max(0.0, g['remaining']() - g['RESERVE_S']))
                 raise g['Late']()
             open(hangs, 'w').write(str(left - 1))
@@ -305,12 +335,15 @@ fn python(harness: &str) -> std::process::Output {
 /// Run the real helper; returns its state token (asserting exit 0, empty
 /// stdout and exactly one record).
 fn run_helper(t: &Tree) -> String {
+    let before = virtual_now(t);
     let root = t.root.to_str().unwrap();
     let harness = HARNESS
         .replace("@ROOT@", &format!("{root:?}"))
         .replace("@NONCE@", &format!("{NONCE:?}"));
     let output = python(&harness);
     let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "harness: {stderr}");
+    assert!(virtual_now(t) >= before, "clock must never go backwards");
     assert!(output.stdout.is_empty(), "no stdout");
     let code = std::fs::read_to_string(t.root.join("exit"))
         .unwrap_or_else(|_| panic!("harness: {stderr}"));
@@ -326,6 +359,14 @@ fn run_helper(t: &Tree) -> String {
         SshState::Error => "error",
     }
     .to_owned()
+}
+
+fn virtual_now(t: &Tree) -> f64 {
+    match std::fs::read_to_string(t.root.join("clock")) {
+        Ok(now) => now.parse().unwrap(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0.0,
+        Err(e) => panic!("reading virtual clock: {e}"),
+    }
 }
 
 fn ran(t: &Tree) -> Vec<String> {
@@ -715,6 +756,29 @@ fn eval_helper(t: &Tree, expr: &str) -> String {
         .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)))
 }
 
+#[test]
+fn harness_clock_is_shared_persistent_and_tree_local() {
+    let t = tree("clock");
+    assert_eq!(
+        eval_helper(&t, "time is run.__globals__['time']"),
+        "True",
+        "helper and fakes must use the same clock"
+    );
+    assert_eq!(
+        eval_helper(&t, "(time.monotonic(), time.sleep(0.75), time.monotonic())"),
+        "(0.0, None, 0.75)"
+    );
+    assert_eq!(virtual_now(&t), 0.75, "eval exit saves the clock too");
+    assert_eq!(
+        eval_helper(&t, "(time.monotonic(), time.sleep(0.25), time.monotonic())"),
+        "(0.75, None, 1.0)"
+    );
+    assert_eq!(virtual_now(&t), 1.0);
+    let other = tree("other-clock");
+    assert_eq!(eval_helper(&other, "time.monotonic()"), "0.0");
+    assert_eq!(virtual_now(&t), 1.0, "trees must not share time");
+}
+
 /// Set a file's mtime to the epoch (`touch -d @0`), so it is settled.
 fn filetime_back(path: &Path) {
     let status = Command::new("touch")
@@ -895,10 +959,11 @@ fn an_enabled_sshd_that_never_starts_reports_sshd_at_the_budget_end() {
     unit(&t, "ssh.service", "failed");
     write(&t.root.join("stuck-ssh.service"), "");
     write(&t.root.join("budget"), "2");
-    let started = std::time::Instant::now();
+    let started = virtual_now(&t);
     assert_eq!(run_helper(&t), "sshd");
     // Budget 2 s, minus the 0.5 s reserve; starts at most every 0.2 s.
-    assert!(started.elapsed() < Duration::from_secs(4));
+    let elapsed = virtual_now(&t) - started;
+    assert!((1.4..1.6).contains(&elapsed), "virtual elapsed: {elapsed}");
     let starts = systemctl(&t)
         .iter()
         .filter(|c| c.starts_with("systemctl start"))
@@ -1115,12 +1180,26 @@ fn attempts_stay_spaced_across_helper_runs_and_actions() {
     write(&t.root.join("restart"), "30");
     write(&t.root.join("budget"), "1");
     assert_eq!(run_helper(&t), "sshd");
+    let first_end = virtual_now(&t);
     assert_eq!(run_helper(&t), "sshd");
+    assert!(
+        virtual_now(&t) > first_end,
+        "next budget advances from the last"
+    );
     let reloads = systemctl(&t)
         .iter()
         .filter(|c| c.starts_with("systemctl reload-or-restart"))
         .count();
     assert_eq!(reloads, 1, "{:?}", systemctl(&t));
+    // The persisted clock must also allow another attempt once its interval
+    // passes; a reset clock could suppress attempts indefinitely.
+    assert_eq!(eval_helper(&t, "time.sleep(30)"), "None");
+    assert_eq!(run_helper(&t), "sshd");
+    let reloads = systemctl(&t)
+        .iter()
+        .filter(|c| c.starts_with("systemctl reload-or-restart"))
+        .count();
+    assert_eq!(reloads, 2, "{:?}", systemctl(&t));
     // A failed reload that leaves the unit down: no start right after it.
     let t = keyed_tree("attempts-across-actions");
     wants(&t, "multi-user.target.wants", "ssh.service");

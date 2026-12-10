@@ -757,6 +757,10 @@ mod tests {
         // Reconstruct in a fresh repo and verify `git write-tree` and content match.
         let guest = tempfile::tempdir().unwrap();
         git_run(guest.path(), &["init", "-q"]);
+        // This checkout models a Linux guest; host-global autocrlf/eol settings
+        // must not transform its bytes. Host fixtures retain the host settings.
+        git_run(guest.path(), &["config", "core.autocrlf", "false"]);
+        git_run(guest.path(), &["config", "core.eol", "lf"]);
         git_run(
             guest.path(),
             &[

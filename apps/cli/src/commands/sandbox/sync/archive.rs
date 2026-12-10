@@ -2938,7 +2938,28 @@ mod tests {
             |_| {},
         )
         .unwrap_err();
+        // Refusal must be atomic even if Windows cannot create the staged link.
+        #[cfg(unix)]
         assert!(err.to_string().contains("traverses symlink"), "got: {err}");
+        #[cfg(windows)]
+        assert!(
+            err.to_string().contains("traverses symlink")
+                || err.to_string().contains("creating symlink `a/sub`"),
+            "got: {err}"
+        );
+        assert!(!dest.path().join("out5").exists(), "no partial destination");
+        // Inspect without following links: neither a redirected payload nor a
+        // leftover staging payload may survive anywhere under the parent.
+        let mut pending = vec![dest.path().to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                assert_ne!(entry.file_name(), "payload", "leaked: {:?}", entry.path());
+                if entry.file_type().unwrap().is_dir() {
+                    pending.push(entry.path());
+                }
+            }
+        }
     }
 
     #[test]

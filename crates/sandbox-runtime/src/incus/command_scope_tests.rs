@@ -12,6 +12,9 @@ use crate::r#trait::{CommandBirth, GuestIdentity, RetireMode};
 const UNIT: &str = "wssp-cmd-op-1-2-3.scope";
 const NONCE: &str = "0123456789abcdef0123456789abcdef";
 const BOOT: &str = "12345678-1234-4234-8234-123456789abc";
+/// The fixture's CLOCK_MONOTONIC in µs, shared by the fake `systemctl` and
+/// the helper's `monotonic_us()`.
+const NOW_US: u64 = 1_000_000_000_000_000;
 
 struct Scratch(PathBuf);
 impl Scratch {
@@ -115,15 +118,18 @@ impl Guest {
         std::fs::create_dir_all(self.path("run/wssp")).unwrap();
         std::fs::write(self.path("run/wssp/unscoped"), "").unwrap();
     }
-    /// A fake `systemctl show` printing `props` (`{elapsed}` becomes the
-    /// real CLOCK_MONOTONIC µs minus `elapsed_ms`), exiting `code`.
+    /// A fake `systemctl show` printing `props` (`{elapsed}` becomes
+    /// `NOW_US` minus `elapsed_ms`), exiting `code`. The helper's
+    /// `monotonic_us()` returns the same `NOW_US` (see `run`), so the
+    /// deadline gate's arithmetic is exact and never depends on host
+    /// scheduling between two real clock reads.
     fn systemctl(&self, props: &str, elapsed_ms: u64, code: i32) {
         let script = format!(
-            "#!/usr/bin/python3 -I\nimport sys, time\n\
+            "#!/usr/bin/python3 -I\nimport sys\n\
              assert sys.argv[1:4] == ['show', '--no-pager', \
              '--property=ActiveState,ControlGroup,ActiveEnterTimestampMonotonic'], sys.argv\n\
              assert sys.argv[4:] == ['--', '{UNIT}'], sys.argv\n\
-             now = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000\n\
+             now = {NOW_US}\n\
              sys.stdout.write({props:?}.replace('{{elapsed}}', str(now - {elapsed_ms} * 1000)))\n\
              sys.exit({code})\n"
         );
@@ -171,6 +177,7 @@ impl Guest {
              ns.update(CGROUP=BASE + '/cg', MOUNTINFO=BASE + '/mountinfo',\n\
              \x20         RUN_DIR=BASE + '/run/wssp', BOOT_ID=BASE + '/boot_id',\n\
              \x20         SYSTEMCTL=BASE + '/systemctl')\n\
+             ns['monotonic_us'] = lambda: {NOW_US}\n\
              {replace_owner}\
              sys.exit(ns['main'](['-c'] + sys.argv[3:]))\n"
         );
@@ -444,7 +451,7 @@ fn kill_modes_kill_only_a_populated_scope_and_wait_for_it_to_empty() {
 
 #[test]
 fn the_deadline_gate_kills_only_a_due_command() {
-    // Not due: budget 10 s + 20 s slack, active for 5 s → ~25 s left.
+    // Not due: budget 10 s + 20 s slack, active for 5 s → exactly 25 s left.
     let guest = Guest::new();
     guest.active_for(5_000);
     let verdict = guest.verdict("kill-deadline", "1000", "10000");
@@ -453,7 +460,7 @@ fn the_deadline_gate_kills_only_a_due_command() {
         .unwrap_or_else(|| panic!("{verdict}"))
         .parse()
         .unwrap();
-    assert!((24_000..=25_000).contains(&remaining), "{remaining}");
+    assert_eq!(remaining, 25_000);
     assert_eq!(std::fs::read(guest.scope("cgroup.kill")).unwrap(), b"");
     // Due: active for budget + slack.
     guest.active_for(30_500);

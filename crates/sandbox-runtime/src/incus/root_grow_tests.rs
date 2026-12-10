@@ -400,11 +400,13 @@ fn run_helper(tree: &Tree) -> String {
 /// runs, with `-f <tree>` (so it writes `<tree>/etc/ssh` only);
 /// `<tree>/identity-s` overrides the identity step's own cap and
 /// `<tree>/budget` the helper's budget argument (default 30). Returns
-/// (exit code, stderr).
+/// (exit code, stderr). Only simulated sleeps consume the helper's budgets;
+/// host scheduling and the real keygen cannot exhaust a synchronous fixture.
 fn run_helper_as(tree: &Tree, hostname: &str) -> (i32, String) {
     let root = tree.root.to_str().unwrap();
     let harness = format!(
         "import os, sys\nsrc = sys.stdin.read()\ng = {{'__name__': 'wssp_test'}}\nexec(compile(src, 'root-grow-helper', 'exec'), g)\n\
+         ns = g\n{clock}\n\
          g['SYS'] = {sys:?}\ng['DEV'] = {dev:?}\ng['MOUNTINFO'] = {mi:?}\ng['RUN'] = False\ng['SETTLE_S'] = 0.0\n\
          g['ETC'] = {etc:?}\ng['CLOUD_INIT'] = {cloud:?}\ng['KEYGEN'] = ['ssh-keygen', '-A', '-f', {root:?}]\n\
          def kernel(name):\n    open({kernel:?}, 'w').write(name)\n\
@@ -433,6 +435,7 @@ fn run_helper_as(tree: &Tree, hostname: &str) -> (i32, String) {
         kernel = format!("{root}/kernel-hostname"),
         ran = format!("{root}/ran"),
         exit = format!("{root}/exit"),
+        clock = crate::capture::VIRTUAL_CLOCK_PY,
     );
     let mut child = Command::new("python3")
         .args(["-I", "-S", "-B", "-c", &harness])

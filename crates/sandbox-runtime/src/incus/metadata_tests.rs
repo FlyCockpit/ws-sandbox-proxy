@@ -30,7 +30,15 @@ fn helper(
     options: serde_json::Value,
     injection: &str,
 ) -> std::process::Output {
-    let source = HELPER.replace("try:\n    run()", &format!("{injection}\ntry:\n    run()"));
+    // Listing deadlines count simulated waits, never host load. Reset START
+    // with the clock so both ordinary listings and injected expiry use it.
+    let source = HELPER.replace(
+        "try:\n    run()",
+        &format!(
+            "ns = globals()\n{clock}\nSTART = time.monotonic()\n{injection}\ntry:\n    run()",
+            clock = crate::capture::VIRTUAL_CLOCK_PY,
+        ),
+    );
     Command::new("python3")
         .args([
             "-I",
@@ -284,13 +292,11 @@ fn listing_heap_visit_time_and_entry_encoding_bounds_are_enforced() {
         ),
         "fs_listing_limit",
     );
+    // A small budget still admits a listing until a simulated wait consumes it.
+    let budget = serde_json::json!({"depth":1,"limit":100,"generation":7,"budgetMs":1});
+    success(helper("list", &dir.0, budget.clone(), ""));
     failed(
-        helper(
-            "list",
-            &dir.0,
-            serde_json::json!({"depth":1,"limit":100,"generation":7,"budgetMs":1}),
-            "time.sleep(0.01)",
-        ),
+        helper("list", &dir.0, budget, "time.sleep(0.01)"),
         "fs_listing_limit",
     );
     let invalid = dir.0.join(std::ffi::OsString::from_vec(vec![0xff]));
