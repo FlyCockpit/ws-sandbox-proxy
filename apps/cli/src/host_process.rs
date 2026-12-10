@@ -3,7 +3,7 @@
 //! PTY exit statuses from other daemon threads. No command data is logged.
 use std::collections::HashMap;
 use std::io;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{
@@ -104,15 +104,17 @@ fn supervise() -> io::Result<i32> {
     let program = args
         .next()
         .ok_or_else(|| io::Error::other("missing host program"))?;
-    let mut child = sandbox_runtime::host_agent_command(program)
-        .args(args)
-        .process_group(0)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()?;
+    // A `HostChild`: the command's pid and group are signalled only while
+    // it is unreaped (its slot), here and through the tree.
+    let mut child = sandbox_runtime::HostChild::spawn(
+        sandbox_runtime::host_agent_command(program)
+            .args(args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit()),
+    )?;
     let path = Path::new(&report_path);
-    let mut tree = Tree::new(child.id(), true);
+    let mut tree = Tree::new(&child, true);
     let pid = child.id();
     if (Report {
         pid,
@@ -125,8 +127,8 @@ fn supervise() -> io::Result<i32> {
     .is_err()
     {
         tree.kill();
-        let _ = child.wait();
-        tree.root_reaped();
+        child.kill_group();
+        let _ = child.reap();
         let _ = tree.finish();
         return Err(io::Error::other("host report unavailable"));
     }
@@ -137,7 +139,7 @@ fn supervise() -> io::Result<i32> {
         if stopped.load(Ordering::Acquire) {
             tree.signal(rustix::process::Signal::TERM);
         }
-        match child.try_wait() {
+        match child.try_reap() {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(error) => return fail(&mut tree, &mut child, path, Failure::Wait, error),
@@ -149,7 +151,6 @@ fn supervise() -> io::Result<i32> {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    tree.root_reaped = true;
     let clean = tree.finish();
     Report {
         pid,
@@ -167,21 +168,17 @@ fn supervise() -> io::Result<i32> {
 /// when no scan ever succeeded, so a failure never leaves it running.
 fn fail(
     tree: &mut Tree,
-    child: &mut std::process::Child,
+    child: &mut sandbox_runtime::HostChild,
     path: &Path,
     failure: Failure,
     error: io::Error,
 ) -> io::Result<i32> {
+    // The command's group is killed through its slot: a no-op once it is
+    // reaped or lost (`ECHILD` empties the slot), so a recycled pid is never
+    // signalled; the pidfd-pinned tree is killed either way.
     tree.kill();
-    if let Ok(pid) = i32::try_from(child.id()) {
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(pid),
-            nix::sys::signal::Signal::SIGKILL,
-        );
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    tree.root_reaped();
+    child.kill_group();
+    let _ = child.reap();
     let _ = tree.finish();
     let _ = (Report {
         pid: child.id(),
@@ -342,19 +339,30 @@ fn parse_stat(pid: u32, stat: &[u8]) -> Stat {
 pub(crate) struct Tree {
     root: u32,
     root_start: Option<u64>,
-    root_reaped: bool,
+    /// The root's slot: its group is signalled only through it, and it alone
+    /// says whether the root was reaped (or lost), so a recycled root pid is
+    /// never signalled or adopted.
+    root_group: sandbox_runtime::GroupHandle,
     adopt_unknown: bool,
     known: HashMap<u32, Process>,
 }
 impl Tree {
-    pub fn new(root: u32, adopt_unknown: bool) -> Self {
+    pub fn new(root: &sandbox_runtime::HostChild, adopt_unknown: bool) -> Self {
+        let root_group = root.handle();
+        let root = root.id();
         Self {
             root,
-            root_start: crate::sandbox_relay::quiesce::process_start_time(root),
-            root_reaped: false,
+            // Read only while the root is unreaped (its pid is pinned).
+            root_start: (!root_group.is_reaped())
+                .then(|| crate::sandbox_relay::quiesce::process_start_time(root))
+                .flatten(),
+            root_group,
             adopt_unknown,
             known: HashMap::new(),
         }
+    }
+    fn root_reaped(&self) -> bool {
+        self.root_group.is_reaped()
     }
     pub fn refresh(&mut self) -> io::Result<()> {
         self.scan(false)
@@ -378,7 +386,7 @@ impl Tree {
         let all = processes(lenient)?;
         self.known
             .retain(|pid, old| all.get(pid).is_some_and(|p| p.start == old.start));
-        if !self.root_reaped
+        if !self.root_reaped()
             && let Some(root) = all.get(&self.root)
             && Some(root.start) == self.root_start
         {
@@ -406,8 +414,14 @@ impl Tree {
         }
         // Only this command's adopted orphans are reaped. The root's Child
         // remains the sole waiter for its exit status.
+        // Only the per-command supervisor (`adopt_unknown`) is a subreaper with
+        // adopted orphans of its own; the daemon reaps nothing here.
         for p in self.known.values_mut() {
-            if p.pid != self.root && p.parent == std::process::id() && p.zombie {
+            if self.adopt_unknown
+                && p.pid != self.root
+                && p.parent == std::process::id()
+                && p.zombie
+            {
                 let _ = nix::sys::wait::waitpid(
                     nix::unistd::Pid::from_raw(p.pid as i32),
                     Some(nix::sys::wait::WaitPidFlag::WNOHANG),
@@ -418,6 +432,10 @@ impl Tree {
     }
     pub fn signal(&self, signal: rustix::process::Signal) {
         for p in self.known.values() {
+            // A reaped root's pid may be recycled.
+            if p.pid == self.root && self.root_reaped() {
+                continue;
+            }
             let Some(pid) = i32::try_from(p.pid)
                 .ok()
                 .and_then(rustix::process::Pid::from_raw)
@@ -436,14 +454,9 @@ impl Tree {
     pub fn kill(&mut self) {
         self.cleanup_scan();
         self.signal(rustix::process::Signal::KILL);
-        if !self.root_reaped
-            && self.known.contains_key(&self.root)
-            && let Ok(pid) = i32::try_from(self.root)
-        {
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(pid),
-                nix::sys::signal::Signal::SIGKILL,
-            );
+        // The root's own group, through its slot (a no-op once reaped).
+        if self.known.contains_key(&self.root) {
+            self.root_group.kill_group();
         }
     }
     pub fn finish(&mut self) -> bool {
@@ -456,7 +469,7 @@ impl Tree {
             if self
                 .known
                 .values()
-                .all(|p| p.zombie || (p.pid == self.root && self.root_reaped))
+                .all(|p| p.zombie || (p.pid == self.root && self.root_reaped()))
             {
                 // One more refresh removes the orphans just reaped above.
                 proven &= self.cleanup_scan();
@@ -464,7 +477,7 @@ impl Tree {
                     && self
                         .known
                         .values()
-                        .all(|p| p.pid == self.root && self.root_reaped);
+                        .all(|p| p.pid == self.root && self.root_reaped());
             }
             self.kill();
             if Instant::now() >= until {
@@ -472,9 +485,6 @@ impl Tree {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-    }
-    pub fn root_reaped(&mut self) {
-        self.root_reaped = true;
     }
 }
 
@@ -700,14 +710,11 @@ mod tests {
     /// must still kill the command instead of waiting for it to finish.
     #[test]
     fn a_supervisor_failure_kills_the_command_without_a_scan() {
-        use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("report");
-        let mut child = crate::managed_child::ManagedChild::spawn(
-            Command::new("/bin/sleep").arg("300").process_group(0),
-        )
-        .unwrap();
-        let mut tree = Tree::new(child.id(), false);
+        let mut child =
+            sandbox_runtime::HostChild::spawn(Command::new("/bin/sleep").arg("300")).unwrap();
+        let mut tree = Tree::new(&child, false);
         test_faults::fail_scans_for(child.id());
         let began = Instant::now();
         let error = tree.refresh().unwrap_err();
@@ -715,7 +722,7 @@ mod tests {
         test_faults::clear(child.id());
         assert!(began.elapsed() < Duration::from_secs(5));
         assert_eq!(
-            child.try_wait().unwrap().and_then(|s| s.signal()),
+            child.try_reap().unwrap().and_then(|s| s.signal()),
             Some(nix::libc::SIGKILL)
         );
         let report = Report::read(&path).unwrap();
@@ -727,18 +734,14 @@ mod tests {
     /// detached (`setsid`) descendant outside the root's process group.
     #[test]
     fn a_failed_scan_still_kills_detached_descendants() {
-        use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("report");
         let pidfile = dir.path().join("detached.pid");
-        let mut child = crate::managed_child::ManagedChild::spawn(
-            Command::new("/bin/sh")
-            .arg("-c")
-            .arg(format!(
+        let mut child = sandbox_runtime::HostChild::spawn(
+            Command::new("/bin/sh").arg("-c").arg(format!(
                 "setsid /bin/sleep 300 </dev/null >/dev/null 2>&1 & echo $! > {}; exec /bin/sleep 300",
                 pidfile.display()
-            ))
-            .process_group(0),
+            )),
         )
         .unwrap();
         test_faults::fail_scans_for(child.id());
@@ -762,7 +765,7 @@ mod tests {
             assert!(Instant::now() < until, "detached child did not call setsid");
             std::thread::sleep(Duration::from_millis(5));
         }
-        let mut tree = Tree::new(child.id(), false);
+        let mut tree = Tree::new(&child, false);
         let error = tree.refresh().unwrap_err();
         assert!(fail(&mut tree, &mut child, &path, Failure::Scan, error).is_err());
         test_faults::clear(child.id());

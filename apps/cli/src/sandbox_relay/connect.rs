@@ -8760,13 +8760,22 @@ mod tests {
         }
         assert!(ready.exists(), "descendant must hold output pipes");
         let parent_pid = std::fs::read_to_string(&ready).expect("parent pid");
-        let parent_path = std::path::PathBuf::from(format!("/proc/{}", parent_pid.trim()));
-        while parent_path.exists() && Instant::now() < until {
+        // Pid reuse: the exited parent stays UNREAPED (a zombie pinning its
+        // pid and so its group id) while descendants hold the pipes, so the
+        // shutdown's group kill below reaches only its own group.
+        let parent_stat = format!("/proc/{}/stat", parent_pid.trim());
+        let zombie = || {
+            std::fs::read_to_string(&parent_stat).is_ok_and(|stat| {
+                stat.rsplit_once(')')
+                    .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+            })
+        };
+        while !zombie() && Instant::now() < until {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            !parent_path.exists(),
-            "worker must have reaped the exited parent while pipes remain held"
+            zombie(),
+            "the exited parent must stay unreaped while its descendants hold the pipes"
         );
         assert!(!worker.is_finished());
         let workers = RelayWorkers {

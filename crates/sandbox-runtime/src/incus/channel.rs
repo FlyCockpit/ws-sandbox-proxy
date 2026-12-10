@@ -20,7 +20,7 @@
 //! custody side never sees the environment or the frame secret.
 
 use std::io::Read;
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -323,17 +323,16 @@ fn spawn_exec(
         Ok,
     )
     .map_err(crate::EffectError::into_error)?;
-    let pid = child.id();
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let stdin = child.stdin().take();
+    let stdout = child.stdout().take();
+    let stderr = child.stderr().take();
     let mut custody = ExecCustody {
         client: client.clone(),
         bound,
         guest: request.guest.clone(),
         nonce: request.nonce.clone(),
         child: Some(child),
-        pid,
+        terminated: false,
         killer,
         release: None,
         closed: false,
@@ -370,8 +369,12 @@ struct ExecCustody {
     bound: BoundInstance,
     guest: GuestIdentity,
     nonce: String,
-    child: Option<Child>,
-    pid: u32,
+    /// `None` once reaped: from then on nothing signals its pid or group.
+    child: Option<crate::HostChild>,
+    /// `terminate` ran: the client's group was killed, so it may be reaped.
+    /// Before that an exited client stays unreaped (its zombie pins the
+    /// group id) so the later kill still reaches its descendants.
+    terminated: bool,
     killer: ScopeKiller,
     /// Dropped to let stdin close (after a kill: only once the scope is gone).
     release: Option<IoRelease>,
@@ -379,21 +382,27 @@ struct ExecCustody {
 }
 
 impl ExecCustody {
+    /// Reap the client if it has exited.
     fn poll_child(&mut self) {
         if let Some(child) = &mut self.child
-            && let Ok(Some(_)) = child.try_wait()
+            && let Ok(Some(_)) = child.try_reap()
         {
             self.child = None;
         }
     }
 
+    /// The client exited (or is already reaped), observed WITHOUT reaping:
+    /// a later group kill still reaches only its own group.
+    fn exited(&self) -> bool {
+        self.child
+            .as_ref()
+            .is_none_or(|child| child.exited().unwrap_or(false))
+    }
+
+    /// Wait (bounded) for the client to exit; it stays unreaped.
     fn wait_exit(&mut self, bound: Duration) {
         let deadline = Instant::now() + bound;
-        loop {
-            self.poll_child();
-            if self.child.is_none() || Instant::now() >= deadline {
-                return;
-            }
+        while !self.exited() && Instant::now() < deadline {
             thread::sleep(POLL);
         }
     }
@@ -478,18 +487,25 @@ impl ChannelCustody for ExecCustody {
     }
 
     fn terminate(&mut self) -> bool {
-        self.poll_child();
-        if self.child.is_some() {
-            let _ = IncusClient::kill_process_group(self.pid);
+        // Also after the client exited: it is still unreaped, so its group
+        // is still its own, and no descendant may outlive the channel.
+        self.terminated = true;
+        if let Some(child) = &self.child {
+            child.kill_group();
             self.wait_exit(REAP_BOUND);
         }
+        self.poll_child();
         // Stdin closes only now: after a kill, never ahead of it.
         self.release = None;
         self.child.is_none()
     }
 
+    /// While the scope is uncertain the client is never reaped here: the
+    /// group kill of a later `terminate` still needs its pinned group id.
     fn reap_confirmed(&mut self) -> bool {
-        self.poll_child();
+        if self.terminated {
+            self.poll_child();
+        }
         self.child.is_none()
     }
 }
@@ -642,5 +658,73 @@ impl Drop for PtyCustody {
         if !self.closed {
             self.close(ChannelClose::Kill { forget: false });
         }
+    }
+}
+
+#[cfg(test)]
+mod custody_tests {
+    use super::*;
+    use std::io::BufRead;
+
+    fn running(pid: &str) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| !stat.contains(") Z ") && !stat.contains(") X "))
+    }
+
+    /// I2 with an uncertain scope: reconciliation never reaps the exited
+    /// local client (so its zombie keeps pinning the group id); the later
+    /// `terminate` (after the scope proof) still kills the group's leftover
+    /// descendant, and only then reaps.
+    #[test]
+    fn an_uncertain_scope_keeps_the_exited_client_unreaped_until_terminate() {
+        let client = IncusClient::new("/nonexistent/wssp-test-incus", "default");
+        let bound = client.local_test_bound();
+        let mut child = crate::HostChild::spawn(
+            crate::host_child::command("/bin/sh", crate::host_child::Environment::PathOnly)
+                .args(["-c", "sleep 30 & echo $!; exit 0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout().take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let descendant = line.trim().to_string();
+        let pid = child.id();
+        let mut custody = ExecCustody {
+            client: client.clone(),
+            bound,
+            guest: Default::default(),
+            nonce: "n".repeat(32),
+            child: Some(child),
+            terminated: false,
+            killer: ScopeKiller {
+                client,
+                sandbox_id: "sbx-1".into(),
+                template_fingerprint: "f".into(),
+                unit: "u".into(),
+            },
+            release: None,
+            // Drop must not run a scope kill against the missing binary.
+            closed: true,
+        };
+        custody.wait_exit(Duration::from_secs(5));
+        assert!(custody.exited());
+        assert!(
+            !custody.reap_confirmed(),
+            "reaped while the scope is uncertain"
+        );
+        assert!(custody.child.is_some());
+        assert!(running(&descendant));
+        assert!(custody.terminate());
+        assert_eq!(crate::owned_child::seam::signals_to(pid), 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while running(&descendant) {
+            assert!(Instant::now() < deadline, "descendant survived terminate");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(custody.reap_confirmed());
     }
 }

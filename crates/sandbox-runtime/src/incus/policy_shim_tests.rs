@@ -335,7 +335,7 @@ fn guest_spawn_admission_retains_bound_client_identity() {
             .arg(&marker);
         let result = scoped.spawn_guest(&bound, &mut command);
         if mismatch == "healthy" {
-            assert!(result.unwrap().wait().unwrap().success());
+            assert!(result.unwrap().reap().unwrap().success());
             assert_eq!(fs::read(&marker).unwrap(), b"entered");
         } else {
             let err = result.unwrap_err();

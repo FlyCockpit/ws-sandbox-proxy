@@ -967,10 +967,10 @@ fn c51_session_end_kills_descendants_that_hold_the_tty() {
 /// whole group (including a HUP-ignoring grandchild) and nothing else: a
 /// bystander in the daemon's own group and one in an unrelated group both
 /// survive. The host group-kill guard then refuses `-0`, the daemon's pid and
-/// the daemon's own group on the real `kill` path. The body runs in a
+/// the daemon's own group on the real group-kill path. The body runs in a
 /// contained child (`run_contained`), so a guard regression kills only that
 /// child's group and fails this test instead of killing the test runner.
-/// (`-1` is checked by the pure `host_group_kill_arg` test only: a regression
+/// (`-1` is checked by the pure `killable_group` test only: a regression
 /// there would signal every process this user owns, beyond any containment.)
 #[test]
 fn c55_close_kill_scope_is_the_shell_group_only() {
@@ -1051,9 +1051,9 @@ fn c55_close_kill_scope_is_the_shell_group_only() {
     assert!(process_gone(pid), "shell {pid} survived close");
     // The real kill path: none of these may signal anything.
     for target in [0, me, own] {
-        super::client::kill_process_group(target);
-        assert!(
-            IncusClient::kill_process_group(target).is_err(),
+        assert_eq!(
+            crate::owned_child::kill_unreaped_pty_group(target),
+            crate::GroupSignal::Refused,
             "group kill of {target} must be refused"
         );
     }

@@ -8189,18 +8189,13 @@ fn incus_children_scrub_host_credentials() {
     // PTY and admission argv view, including hangup escalation.
     super::pty_shim_tests::scrub_environment_pty_cases();
 
-    // Both kill constructors: tracked signalling, a revoked admission, and
-    // cleanup of timed-out/cancelled local clients via wait_process.
-    let mut child = Command::new("sleep")
-        .arg("30")
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    IncusClient::kill_process_group_cancellable(child.id(), None).unwrap();
-    assert!(!child.wait().unwrap().success());
-    let revoked = crate::RuntimePermit::default();
-    revoked.revoke();
-    assert!(IncusClient::kill_process_group_cancellable(999_999_999, Some(&revoked)).is_err());
+    // Group kills are direct signals through the child's slot (no helper
+    // process, so no helper environment); cleanup of timed-out/cancelled
+    // local clients goes through wait_process.
+    let mut child =
+        crate::HostChild::spawn(Command::new("sleep").arg("30").process_group(0)).unwrap();
+    assert_eq!(child.kill_group(), crate::GroupSignal::Sent);
+    assert!(!child.reap().unwrap().success());
     shim_exec_timeout_does_not_look_like_gone();
     scoped_exec_wait_and_later_helper_spawns_obey_revocation();
 
@@ -8318,10 +8313,9 @@ fn incus_children_scrub_host_credentials() {
             }
         }
     }
-    assert!(
-        kills >= 4,
-        "tracked, PTY, timeout and cancellation kill paths: {kills}"
-    );
+    // Group kills are direct `killpg` calls behind each child's slot
+    // (pid-reuse invariant): no `kill` helper process, so no environment.
+    assert_eq!(kills, 0, "no kill helper process is spawned");
     assert!(
         execs >= 10 && files >= 2 && terminals >= 2 && generic >= 2,
         "missing constructor coverage: exec={execs} file={files} pty={terminals} generic={generic}"

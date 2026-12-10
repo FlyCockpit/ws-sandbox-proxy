@@ -77,7 +77,8 @@ pub(super) const RESUME_RING_BYTES: usize = 256 * 1024;
 /// WP8: how often a detached pump re-checks its sandbox's lease authority.
 const DETACHED_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 /// Retry cadence of an uncertain reap's reconciliation sweep (C55). One
-/// non-blocking reap attempt each (a `/proc` read and a `waitpid(WNOHANG)`).
+/// non-blocking reap attempt each (a non-reaping `waitid(WNOWAIT)` probe, then
+/// a `waitpid(WNOHANG)`).
 pub(super) const REAP_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Something the socket loop must send to the server.

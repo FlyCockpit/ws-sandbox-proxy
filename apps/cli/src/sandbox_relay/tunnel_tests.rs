@@ -509,6 +509,41 @@ fn a_new_daemon_sweeps_an_earlier_daemons_clients_whatever_their_binary() {
     assert!(!base.join("sbx-1").exists() && !base.join("sbx-2").exists());
 }
 
+/// A client that obeys SIGTERM may leave a descendant that ignores it. The
+/// stop observes the leader's exit without reaping, so the SIGKILL to the
+/// group (still pinned by the exited leader) reaches that descendant, and the
+/// leader is reaped only after it.
+#[test]
+fn stopping_a_client_kills_descendants_that_outlive_its_sigterm() {
+    use std::io::BufRead;
+    let mut child = sandbox_runtime::HostChild::spawn(
+        std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "(trap '' TERM; exec sleep 30) & echo $!; trap 'exit 0' TERM; while :; do sleep 0.05; done",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null()),
+    )
+    .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout().take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let descendant: i32 = line.trim().parse().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    stop_children(vec![child]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while process_alive(descendant) {
+        assert!(
+            Instant::now() < deadline,
+            "TERM-ignoring descendant survived the stop"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn only_this_nodes_state_directories_identify_a_client() {
     let key = "0123456789abcdef";

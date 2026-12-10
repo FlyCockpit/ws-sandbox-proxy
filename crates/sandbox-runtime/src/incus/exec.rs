@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 #[cfg(test)]
 use std::process::Command;
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -439,7 +439,9 @@ impl StdinSender {
 
 #[derive(Clone)]
 struct ActiveExec {
-    host_pid: Option<u32>,
+    /// The local transport's group, signalled only while it is unreaped
+    /// (never a raw pid: the worker reaps on another thread).
+    host_group: Option<crate::GroupHandle>,
     generation: u64,
     attempt: u64,
     instance: BoundInstance,
@@ -696,7 +698,7 @@ impl ExecSupervisor {
                 active.insert(
                     request.operation_id.clone(),
                     ActiveExec {
-                        host_pid: None,
+                        host_group: None,
                         generation: request.generation,
                         attempt: request.attempt,
                         instance: bound.clone(),
@@ -773,7 +775,7 @@ impl ExecSupervisor {
                     close_stdin,
                 ) = issued;
                 if let Some(exec) = active.get_mut(&request.operation_id) {
-                    exec.host_pid = Some(child.id());
+                    exec.host_group = Some(child.handle());
                 }
                 let io_failed = Arc::new(AtomicBool::new(false));
                 let (stdin_tx, stdin_pump) = attach_stdin(
@@ -822,16 +824,19 @@ impl ExecSupervisor {
                 // Final receipts repeat the bound identity (4a); read it before
                 // the active entry is forgotten.
                 let birth = self.birth_of(&request.operation_id);
+                // `forget` makes the last group kill; only then is the
+                // transport reaped (a no-op if a stop path already reaped
+                // it), so that kill still reaches only its own group.
+                self.forget(&request.operation_id);
+                let _ = child.try_reap();
                 let out = match result {
                     Ok(out) => out,
                     Err(err) => {
-                        self.forget(&request.operation_id);
                         return Err(crate::effect::PostIssueError::Unknown(
                             err.with_birth(birth),
                         ));
                     }
                 };
-                self.forget(&request.operation_id);
                 match out {
                     WaitOutcome::Cancelled(proof) => Ok(proof),
                     WaitOutcome::TimedOut(proof) => Err(crate::effect::PostIssueError::Completed(
@@ -885,19 +890,21 @@ impl ExecSupervisor {
     }
 
     fn kill_local_groups_for(&self, operation_id: Option<&str>) {
-        let pids: Vec<_> = {
+        let groups: Vec<_> = {
             let mut active = self.active.lock().unwrap_or_else(|err| err.into_inner());
             active
                 .iter_mut()
                 .filter(|(id, _)| operation_id.is_none_or(|target| target == id.as_str()))
                 .filter_map(|(_, exec)| {
                     exec.stdin.take();
-                    exec.host_pid
+                    exec.host_group.clone()
                 })
                 .collect()
         };
-        for pid in pids {
-            let _ = IncusClient::kill_process_group(pid);
+        // Outside the `active` lock; each kill is decided inside the child's
+        // slot, so a transport its worker already reaped is skipped.
+        for group in groups {
+            group.kill_group();
         }
     }
 
@@ -1075,7 +1082,7 @@ impl ExecSupervisor {
         self.active.lock().unwrap().insert(
             request.operation_id.clone(),
             ActiveExec {
-                host_pid: None,
+                host_group: None,
                 generation: request.generation,
                 attempt: request.attempt,
                 instance: instance.clone(),
@@ -1213,7 +1220,7 @@ impl ExecSupervisor {
         &self,
         bound: &BoundInstance,
         request: &RunCommandRequest,
-        child: &mut Child,
+        child: &mut crate::HostChild,
         started: Instant,
         timeout: Option<Duration>,
         io_failed: &Arc<AtomicBool>,
@@ -1224,8 +1231,8 @@ impl ExecSupervisor {
     ) -> Result<WaitOutcome, Observation> {
         let mut timer = CommandTimer::new(started, timeout);
         let completion_seen = Arc::new(AtomicBool::new(false));
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+        let stdout = child.stdout().take();
+        let stderr = child.stderr().take();
         let out_rx = PipeEvidence::default();
         let err_rx = PipeEvidence::default();
         let (out_tx, err_tx) = (out_rx.sink(), err_rx.sink());
@@ -1344,8 +1351,11 @@ impl ExecSupervisor {
                 ));
             }
 
-            match child.try_wait() {
-                Ok(Some(_status)) => {
+            // Exit observed without reaping: the group kill below (pipes
+            // still held by a descendant) and `forget`'s kill reach only this
+            // transport's group; the worker reaps after `forget`.
+            match child.exited() {
+                Ok(true) => {
                     if pumps.0[output_start..]
                         .iter()
                         .any(|pump| !pump.is_finished())
@@ -1399,7 +1409,7 @@ impl ExecSupervisor {
                         stderr: stderr_buf,
                     }));
                 }
-                Ok(None) => {}
+                Ok(false) => {}
                 Err(_err) => {
                     self.kill_local_groups_for(Some(&request.operation_id));
                     reap_child(child);
@@ -1476,7 +1486,7 @@ impl ExecSupervisor {
         stop: Stop,
         bound: &BoundInstance,
         request: &RunCommandRequest,
-        child: &mut Child,
+        child: &mut crate::HostChild,
         nonce: &str,
         out_rx: &PipeEvidence,
         err_rx: &PipeEvidence,
@@ -1519,7 +1529,8 @@ impl ExecSupervisor {
                     let _ = tx.send(client.terminate_guest_group(&instance, pgid, &command_nonce));
                 });
                 let record = loop {
-                    let _ = child.try_wait();
+                    // No reap here: the local group kill that follows must
+                    // still find the transport unreaped.
                     drain_pipe(out_rx, stdout);
                     drain_pipe(err_rx, stderr);
                     observe_natural_hint(natural_hint, stdout, stderr, nonce);
@@ -1979,7 +1990,7 @@ fn observe_natural_hint(natural_hint: &mut bool, stdout: &[u8], stderr: &[u8], n
 
 #[allow(clippy::too_many_arguments)]
 fn drain_after_cancel(
-    child: &mut Child,
+    child: &mut crate::HostChild,
     out_rx: &PipeEvidence,
     err_rx: &PipeEvidence,
     stdout: &mut Vec<u8>,
@@ -1992,7 +2003,7 @@ fn drain_after_cancel(
     let mut reaped = false;
     let mut clean = true;
     loop {
-        reaped |= child.try_wait().is_ok_and(|status| status.is_some());
+        reaped |= child.try_reap().is_ok_and(|status| status.is_some());
         drain_pipe(out_rx, stdout);
         drain_pipe(err_rx, stderr);
         let mut i = 0;
@@ -2357,7 +2368,7 @@ impl IncusClient {
         argv: &[String],
         cwd: Option<&str>,
         pipe_stdin: bool,
-    ) -> EffectResult<Child> {
+    ) -> EffectResult<crate::HostChild> {
         pre::phase(
             |before| {
                 crate::validate_managed_instance_name(name.name())?;
@@ -2478,22 +2489,22 @@ impl Drop for PipePumps {
         // Any remaining pump detaches; caller already killed the process group.
     }
 }
-fn reap_child(child: &mut Child) {
+fn reap_child(child: &mut crate::HostChild) {
     let deadline = Instant::now() + Duration::from_secs(1);
-    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+    while matches!(child.try_reap(), Ok(None)) && Instant::now() < deadline {
         thread::sleep(POLL);
     }
 }
 
 fn attach_stdin(
-    child: &mut Child,
+    child: &mut crate::HostChild,
     frame: Option<Vec<u8>>,
     initial: Vec<StdinMsg>,
     close: bool,
     failed: Arc<AtomicBool>,
     #[cfg(test)] error_barrier: Option<Arc<std::sync::Barrier>>,
 ) -> (Option<StdinSender>, Option<thread::JoinHandle<()>>) {
-    let Some(stdin) = child.stdin.take() else {
+    let Some(stdin) = child.stdin().take() else {
         return (None, None);
     };
     let (tx, rx) = mpsc::channel();
@@ -3144,13 +3155,14 @@ exec(source)
                 };
                 let supervisor =
                     ExecSupervisor::new(crate::incus::shim_tests::client_for("running"));
-                let mut child = Command::new("/bin/sh")
-                    .args(["-c", "exit 0"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .unwrap();
+                let mut child = crate::HostChild::spawn(
+                    Command::new("/bin/sh")
+                        .args(["-c", "exit 0"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null()),
+                )
+                .unwrap();
                 let initial = format!("WSSP_PID n 4242\n\n{kind} n 0\n");
                 let tail = if reframed {
                     b"late-stderr\nWSSP_EXIT n 7\n".to_vec()
@@ -3839,7 +3851,7 @@ exec(source)
             supervisor.active.lock().unwrap().insert(
                 request.operation_id.clone(),
                 ActiveExec {
-                    host_pid: None,
+                    host_group: None,
                     generation: request.generation,
                     attempt: request.attempt,
                     instance: instance.clone(),
@@ -3933,7 +3945,7 @@ esac
             fn drop(&mut self) {
                 let active = self.supervisor.active.lock().expect("active");
                 assert!(
-                    active.get("cmd").expect("placeholder").host_pid.is_some(),
+                    active.get("cmd").expect("placeholder").host_group.is_some(),
                     "guard released before child publication"
                 );
             }
@@ -4126,5 +4138,57 @@ exit 0
         }
         drop(guest_ops);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Pid reuse: the `active` map holds the transport's group handle, not
+    /// its pid. A cancel/shutdown kill (other threads) or `forget`'s kill
+    /// after the worker reaped the transport sends nothing; before the reap
+    /// it reaches the transport's own group.
+    #[test]
+    fn local_group_kills_reach_only_an_unreaped_transport() {
+        use std::os::unix::process::CommandExt;
+        let client = IncusClient::new("/nonexistent/wssp-test-incus", "default");
+        let instance = client.local_test_bound();
+        let supervisor = ExecSupervisor::new(client);
+        let request = crate::incus::shim_tests::run_req("pid-reuse");
+        let mut child = crate::HostChild::spawn(
+            std::process::Command::new("/bin/sh")
+                .args(["-c", "sleep 30"])
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
+        let pid = child.id();
+        supervisor.active.lock().unwrap().insert(
+            request.operation_id.clone(),
+            ActiveExec {
+                host_group: Some(child.handle()),
+                generation: request.generation,
+                attempt: request.attempt,
+                instance,
+                guest_pid: None,
+                birth: None,
+                nonce: "n".repeat(32),
+                description: None,
+                guest: request.guest.clone(),
+                argv: request.argv.clone(),
+                cancelled: false,
+                stdin: None,
+                budget_ms: 0,
+                start_uid: Some(1000),
+            },
+        );
+        supervisor.kill_local_groups();
+        assert_eq!(crate::owned_child::seam::signals_to(pid), 1);
+        assert!(
+            child.reap().unwrap().code().is_none(),
+            "killed by the group kill"
+        );
+        // Reaped, still listed: the pid may be recycled now.
+        supervisor.kill_local_groups();
+        supervisor.forget(&request.operation_id);
+        assert_eq!(crate::owned_child::seam::signals_to(pid), 1);
     }
 }

@@ -24,9 +24,8 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -99,7 +98,8 @@ struct Entry {
     token: zeroize::Zeroizing<String>,
     ports: Vec<u16>,
     target: std::net::Ipv4Addr,
-    child: Option<Child>,
+    /// Signalled only through its own slot while unreaped (pid reuse).
+    child: Option<sandbox_runtime::HostChild>,
     restarts: u32,
     restart_at: Option<Instant>,
     /// Last state reported for this generation.
@@ -804,21 +804,21 @@ impl TunnelManager {
         // The audited constructor clears the environment and inherits only
         // PATH, which is then pinned to a fixed value: the client sees
         // exactly the variables set here.
-        let child = host_child_command(&self.settings.client, HostChildEnvironment::PathOnly)
-            .arg("--state-dir")
-            .arg(&state_dir)
-            .arg("daemon")
-            .env("PATH", "/usr/bin:/bin")
-            .env("TUNNEL_TOKEN", entry.token.as_str())
-            .env("TUNNEL_SERVER", &entry.server)
-            .env("TUNNEL_TARGET_HOST", entry.target.to_string())
-            .env("RUST_LOG", "info")
-            .current_dir(&dir)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log)
-            .process_group(0)
-            .spawn()?;
+        let child = sandbox_runtime::HostChild::spawn(
+            host_child_command(&self.settings.client, HostChildEnvironment::PathOnly)
+                .arg("--state-dir")
+                .arg(&state_dir)
+                .arg("daemon")
+                .env("PATH", "/usr/bin:/bin")
+                .env("TUNNEL_TOKEN", entry.token.as_str())
+                .env("TUNNEL_SERVER", &entry.server)
+                .env("TUNNEL_TARGET_HOST", entry.target.to_string())
+                .env("RUST_LOG", "info")
+                .current_dir(&dir)
+                .stdin(Stdio::null())
+                .stdout(log.try_clone()?)
+                .stderr(log),
+        )?;
         // Owned at once; a crashed daemon's successor finds it by its argv.
         entry.child = Some(child);
         Ok(())
@@ -854,10 +854,19 @@ impl TunnelManager {
                     self.report(&sandbox_id, entry, TunnelStateV11::Stopped, None, None);
                     continue;
                 }
-                let exited = match entry.child.as_mut().map(Child::try_wait) {
-                    Some(Ok(Some(status))) => Some(status.code()),
-                    Some(Ok(None)) => None,
-                    Some(Err(_)) => Some(None),
+                // A crashed client's leftovers die with it: its group is
+                // killed while the exited leader still pins it, then reaped.
+                let exited = match entry.child.as_mut().map(|child| child.exited()) {
+                    Some(Ok(true)) => entry
+                        .child
+                        .as_mut()
+                        .map(|child| child.finish().ok().and_then(|status| status.code())),
+                    Some(Ok(false)) => None,
+                    // Unobservable: end it like a stop (kill, then reap).
+                    Some(Err(_)) => entry.child.as_mut().map(|child| {
+                        child.kill_group();
+                        child.reap().ok().and_then(|status| status.code())
+                    }),
                     None => None,
                 };
                 if let Some(code) = exited {
@@ -1097,6 +1106,11 @@ fn sweep_leftovers_of(key: &str, base: Option<&Path>) -> anyhow::Result<()> {
             }
             let cmdline = std::fs::read(proc_entry.path().join("cmdline")).unwrap_or_default();
             if runs_client_of(&cmdline, key) {
+                // Known residual (pre-existing; not a child of this daemon,
+                // so no reap pins its pid): these numeric signals follow a
+                // `/proc` identity read, so a client that exits in between
+                // leaves a window for a recycled pid. A pidfd-based redesign
+                // is tracked as a separate follow-up.
                 // Its own process group (spawned as a group leader) too.
                 let target = nix::unistd::Pid::from_raw(pid);
                 let _ = nix::sys::signal::killpg(target, nix::sys::signal::Signal::SIGKILL);
@@ -1205,36 +1219,32 @@ fn lists_ports(status: &serde_json::Value, ports: &[u16]) -> bool {
 }
 
 /// SIGTERM, a short grace, then SIGKILL; always reaped before returning.
-fn stop_child(child: &mut Option<Child>) {
+fn stop_child(child: &mut Option<sandbox_runtime::HostChild>) {
     stop_children(child.take().into_iter().collect());
 }
 
 /// Stop clients together: SIGTERM to each client's process group (it was
 /// spawned as the group leader, so anything it forked goes too), one shared
 /// grace, then SIGKILL to the groups; every client is reaped before
-/// returning.
-fn stop_children(mut children: Vec<Child>) {
-    let signal_all = |children: &[Child], signal: nix::sys::signal::Signal| {
-        for child in children {
-            if let Ok(pid) = i32::try_from(child.id()) {
-                let pid = nix::unistd::Pid::from_raw(pid);
-                let _ = nix::sys::signal::killpg(pid, signal);
-                let _ = nix::sys::signal::kill(pid, signal);
-            }
-        }
-    };
-    signal_all(&children, nix::sys::signal::Signal::SIGTERM);
+/// returning. Exits are observed without reaping, so the SIGKILL still
+/// reaches the descendants of a leader that obeyed SIGTERM, and no signal
+/// reaches a reaped (possibly recycled) pid.
+fn stop_children(mut children: Vec<sandbox_runtime::HostChild>) {
+    use nix::sys::signal::Signal;
+    for child in &children {
+        child.signal_group(Signal::SIGTERM);
+    }
     let deadline = Instant::now() + STOP_GRACE;
-    while Instant::now() < deadline {
-        children.retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_))));
-        if children.is_empty() {
-            return;
-        }
+    while Instant::now() < deadline
+        && children
+            .iter()
+            .any(|child| matches!(child.exited(), Ok(false)))
+    {
         std::thread::sleep(Duration::from_millis(50));
     }
-    signal_all(&children, nix::sys::signal::Signal::SIGKILL);
     for child in &mut children {
-        let _ = child.wait();
+        child.kill_group();
+        let _ = child.reap();
     }
 }
 

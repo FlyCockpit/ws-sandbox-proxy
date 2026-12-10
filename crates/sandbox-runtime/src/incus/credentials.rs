@@ -163,9 +163,8 @@ impl IncusClient {
         let mut child = self
             .spawn_guest(&bound, &mut command)
             .map_err(crate::EffectError::into_error)?;
-        let mut stdin = child.stdin.take().ok_or_else(cred::helper_malformed)?;
-        let stdout = child.stdout.take().ok_or_else(cred::helper_malformed)?;
-        let pid = child.id();
+        let mut stdin = child.stdin().take().ok_or_else(cred::helper_malformed)?;
+        let stdout = child.stdout().take().ok_or_else(cred::helper_malformed)?;
         let deadline = Instant::now() + budget;
         std::thread::scope(|scope| {
             scope.spawn(move || {
@@ -180,7 +179,10 @@ impl IncusClient {
             });
             let reader = scope.spawn(move || read_output(stdout, body_cap));
             let mut interrupted: Option<RuntimeError> = None;
-            let exit = loop {
+            // The leader's exit is observed without reaping it, so the
+            // reader-grace kill below still reaches only its own group (the
+            // zombie pins the pid); it is reaped last.
+            loop {
                 if self.cancelled.as_ref().is_some_and(|p| p.is_cancelled()) {
                     interrupted = Some(RuntimeError::new(
                         SandboxErrorCode::Cancelled,
@@ -193,28 +195,26 @@ impl IncusClient {
                     ));
                 }
                 if interrupted.is_some() {
-                    let _ = IncusClient::kill_process_group(pid);
-                    let _ = child.wait();
-                    break None;
+                    child.kill_group();
+                    break;
                 }
-                match child.try_wait() {
-                    Ok(Some(status)) => break Some(status.code()),
-                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                match child.exited() {
+                    Ok(true) => break,
+                    Ok(false) => std::thread::sleep(Duration::from_millis(10)),
                     Err(_) => {
-                        let _ = IncusClient::kill_process_group(pid);
-                        let _ = child.wait();
+                        child.kill_group();
                         interrupted = Some(RuntimeError::new(
                             SandboxErrorCode::Internal,
                             format!("credential {mode} wait failed"),
                         ));
-                        break None;
+                        break;
                     }
                 }
-            };
+            }
             let grace = Instant::now() + READER_GRACE;
             while !reader.is_finished() {
                 if Instant::now() >= grace {
-                    let _ = IncusClient::kill_process_group(pid);
+                    child.kill_group();
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -222,10 +222,14 @@ impl IncusClient {
             let output = reader
                 .join()
                 .unwrap_or_else(|_| Err(cred::helper_malformed()));
+            // The leader exited or was killed above and stays unreaped until
+            // here: on every outcome the final group kill comes before the
+            // reap, so no descendant keeps the stdin pipe (the scope joins its
+            // writer) or outlives the helper.
+            let exit = child.finish().ok().and_then(|status| status.code());
             if let Some(error) = interrupted {
                 return Err(error);
             }
-            let exit = exit.flatten();
             Ok(match output {
                 Ok((report, body)) => HelperRun {
                     exit,

@@ -110,8 +110,14 @@ impl IncusClient {
         let mut child = self
             .spawn_guest(bound, &mut command)
             .map_err(crate::EffectError::into_error)?;
-        let stdout = child.stdout.take().ok_or_else(|| error("missing stdout"))?;
-        let stderr = child.stderr.take().ok_or_else(|| error("missing stderr"))?;
+        let stdout = child
+            .stdout()
+            .take()
+            .ok_or_else(|| error("missing stdout"))?;
+        let stderr = child
+            .stderr()
+            .take()
+            .ok_or_else(|| error("missing stderr"))?;
         let reader = std::thread::spawn(move || read_metadata(stdout));
         let diagnostics = std::thread::spawn(move || {
             let mut bytes = Vec::with_capacity(16 * 1024 + 1);
@@ -128,25 +134,27 @@ impl IncusClient {
             {
                 break Err(error("metadata capture interrupted"));
             }
-            match child.try_wait() {
-                Ok(Some(status)) if reader.is_finished() && diagnostics.is_finished() => {
-                    break Ok(status);
+            // Exit observed without reaping: the kill below reaches only
+            // this helper's group, never a recycled pid; the reap is last.
+            match child.exited() {
+                Ok(true) if reader.is_finished() && diagnostics.is_finished() => {
+                    break Ok(());
                 }
                 Ok(_) => std::thread::sleep(Duration::from_millis(10)),
                 Err(_) => break Err(error("metadata capture failed")),
             }
         };
-        if outcome.is_err() {
-            super::client::kill_process_group(child.id());
-        }
-        let _ = child.wait();
+        // Always (the leader is unreaped, so the group is still its own): a
+        // descendant holding a pipe must not strand a reader or writer.
+        child.kill_group();
+        let reaped = child.reap();
         // Join both readers on every outcome; inherited pipes are bounded by
         // the local process-group teardown and fixed observation deadline.
         let bytes = reader.join().map_err(|_| error("metadata reader failed"));
         let stderr = diagnostics
             .join()
             .map_err(|_| error("metadata diagnostics failed"));
-        let status = outcome?;
+        let status = outcome.and_then(|()| reaped.map_err(error))?;
         Ok((
             bytes??,
             IncusCommandOutput {
@@ -346,7 +354,7 @@ impl IncusClient {
             .spawn_guest(bound, &mut command)
             .map_err(crate::EffectError::into_error)?;
         let input_worker = input.map(|content| {
-            let stdin = child.stdin.take();
+            let stdin = child.stdin().take();
             std::thread::spawn(move || match stdin {
                 Some(mut stdin) => std::io::copy(&mut content.reader(), &mut stdin)
                     .map(|_| ())
@@ -354,8 +362,14 @@ impl IncusClient {
                 None => Err(error("missing stdin")),
             })
         });
-        let stdout = child.stdout.take().ok_or_else(|| error("missing stdout"))?;
-        let stderr = child.stderr.take().ok_or_else(|| error("missing stderr"))?;
+        let stdout = child
+            .stdout()
+            .take()
+            .ok_or_else(|| error("missing stdout"))?;
+        let stderr = child
+            .stderr()
+            .take()
+            .ok_or_else(|| error("missing stderr"))?;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let reader = std::thread::spawn(move || {
             let result = if let Some(mut capture) = capture {
@@ -384,21 +398,21 @@ impl IncusClient {
             {
                 break Err(error("cancelled or timed out"));
             }
-            match child.try_wait() {
-                Ok(Some(status)) if reader.is_finished() && diagnostics.is_finished() => {
-                    break Ok(status);
+            // Exit observed without reaping (see `metadata_io`).
+            match child.exited() {
+                Ok(true) if reader.is_finished() && diagnostics.is_finished() => {
+                    break Ok(());
                 }
-                Ok(Some(_)) => std::thread::sleep(Duration::from_millis(10)),
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Ok(_) => std::thread::sleep(Duration::from_millis(10)),
                 Err(e) => break Err(error(e)),
             }
         };
         // Kill the local process group also on leader exit; inherited pipes cannot
-        // strand a reader. No runtime/authority lock is held across these waits.
-        if outcome.is_err() {
-            super::client::kill_process_group(child.id());
-        }
-        let _ = child.wait();
+        // strand a reader or the input writer. No runtime/authority lock is held
+        // across these waits. The leader is still unreaped here, so the group id
+        // is still its own.
+        child.kill_group();
+        let reaped = child.reap();
         let _ = reader.join();
         if let Some(worker) = input_worker {
             worker.join().map_err(|_| error("input reader failed"))??;
@@ -406,7 +420,7 @@ impl IncusClient {
         let stderr = diagnostics
             .join()
             .map_err(|_| error("stderr reader failed"))?;
-        let status = outcome?;
+        let status = outcome.and_then(|()| reaped.map_err(error))?;
         let bytes = rx.recv().map_err(error)??;
         Ok((
             bytes,
@@ -454,8 +468,14 @@ impl IncusClient {
         // Command owns the parent copy of the guest socket endpoint. Close it
         // now, so terminating the child also wakes a blocked payload writer.
         drop(command);
-        let stdout = child.stdout.take().ok_or_else(|| error("missing stdout"))?;
-        let stderr = child.stderr.take().ok_or_else(|| error("missing stderr"))?;
+        let stdout = child
+            .stdout()
+            .take()
+            .ok_or_else(|| error("missing stdout"))?;
+        let stderr = child
+            .stderr()
+            .take()
+            .ok_or_else(|| error("missing stderr"))?;
         // The payload writer hands stdin back so only this owner can answer
         // the fence, and only after every payload byte was written. With no
         // payload the owner holds stdin from the start: no handoff can race
@@ -545,9 +565,10 @@ impl IncusClient {
                 interrupted = true;
                 break None;
             }
-            match child.try_wait() {
-                Ok(Some(status)) if output.is_finished() && diagnostics.is_finished() => {
-                    break Some(status);
+            // Exit observed without reaping (see `metadata_io`).
+            match child.exited() {
+                Ok(true) if output.is_finished() && diagnostics.is_finished() => {
+                    break Some(());
                 }
                 Ok(_) => std::thread::sleep(Duration::from_millis(10)),
                 Err(_) => {
@@ -557,10 +578,11 @@ impl IncusClient {
             }
         };
         drop(writer.take());
-        if interrupted {
-            super::client::kill_process_group(child.id());
-        }
-        let _ = child.wait();
+        // Also on a natural exit: the leader is unreaped, so the group is
+        // still its own, and no descendant may keep the payload socket.
+        child.kill_group();
+        let reaped = child.reap().ok();
+        let status = status.and(reaped);
         if let Some(input) = input {
             let _ = input.join();
         }
@@ -1365,6 +1387,47 @@ mod metadata_boundary_tests {
             .unwrap();
         assert_eq!(output.exit_code, 0);
         assert_eq!(body, b"{}");
+    }
+    /// Pid reuse: the leader exits while a descendant keeps its stdout. The
+    /// deadline kill reaches that descendant through the leader's group,
+    /// because the exited leader stays unreaped (pinning pid and group)
+    /// until after the kill; only then is it reaped.
+    #[test]
+    fn metadata_capture_kills_a_descendant_holding_stdout_after_the_leader_exits() {
+        let mut client = IncusClient::new("unused", "default");
+        client.agent_timeout = Duration::from_millis(300);
+        let marker = std::env::temp_dir().join(format!(
+            "wssp-files-holder-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "sleep 30 & echo \"$$ $!\" > \"$1\"; exit 0",
+                "wssp-test",
+            ])
+            .arg(&marker)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        assert!(
+            client
+                .metadata_io(&client.local_test_bound(), command)
+                .is_err()
+        );
+        let pids = std::fs::read_to_string(&marker).unwrap();
+        let _ = std::fs::remove_file(&marker);
+        let (leader, holder) = pids.trim().split_once(' ').unwrap();
+        let leader: u32 = leader.parse().unwrap();
+        assert_eq!(crate::owned_child::seam::signals_to(leader), 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::fs::read_to_string(format!("/proc/{holder}/stat"))
+            .is_ok_and(|stat| !stat.contains(") Z "))
+        {
+            assert!(Instant::now() < deadline, "pipe holder {holder} survived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     #[test]
     fn metadata_errors_never_retain_guest_diagnostics_and_need_exact_status() {

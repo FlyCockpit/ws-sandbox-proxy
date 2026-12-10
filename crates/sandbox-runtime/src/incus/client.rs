@@ -130,16 +130,24 @@ impl Drop for AclEditTurn {
 /// Service-owned control-plane children, including permit-independent expiry
 /// work. A relay reconnect leaves them alone; final daemon shutdown closes
 /// spawn admission and kills/reaps the exact owned process groups.
+///
+/// The registry holds each child's [`crate::GroupHandle`], never a raw pid:
+/// its owner reaps outside this lock, and a handle refuses to signal once
+/// its child is reaped (pid-reuse invariant, see `owned_child`). The registry
+/// lock is never held while a slot is taken.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HostChildren(std::sync::Arc<std::sync::Mutex<HostChildrenState>>);
 #[derive(Debug, Default)]
 struct HostChildrenState {
     closed: bool,
-    pids: std::collections::HashSet<u32>,
+    next: u64,
+    /// Keyed by registration, not pid: a recycled pid never aliases an
+    /// entry whose owner has not unregistered yet.
+    children: HashMap<u64, crate::GroupHandle>,
 }
-struct OwnedHostChild {
+pub(crate) struct OwnedHostChild {
     children: HostChildren,
-    pid: u32,
+    key: u64,
 }
 impl Drop for OwnedHostChild {
     fn drop(&mut self) {
@@ -147,19 +155,19 @@ impl Drop for OwnedHostChild {
             .0
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .pids
-            .remove(&self.pid);
+            .children
+            .remove(&self.key);
     }
 }
 impl HostChildren {
     pub(super) fn is_closed(&self) -> bool {
         self.0.lock().unwrap_or_else(|err| err.into_inner()).closed
     }
-    fn spawn(
+    pub(super) fn spawn(
         &self,
         before: crate::before_issue::BeforeIssue<'_>,
         command: &mut Command,
-    ) -> EffectResult<crate::before_issue::Issued<(std::process::Child, OwnedHostChild)>> {
+    ) -> EffectResult<crate::before_issue::Issued<(crate::HostChild, OwnedHostChild)>> {
         let mut state = self.0.lock().unwrap_or_else(|err| err.into_inner());
         if state.closed {
             return Err(crate::before_issue::not_issued(RuntimeError::new(
@@ -169,48 +177,38 @@ impl HostChildren {
         }
         pre::spawn(before, command).map(|issued| {
             issued.map(|child| {
-                let pid = child.id();
-                state.pids.insert(pid);
+                let key = state.next;
+                state.next += 1;
+                state.children.insert(key, child.handle());
                 (
                     child,
                     OwnedHostChild {
                         children: self.clone(),
-                        pid,
+                        key,
                     },
                 )
             })
         })
     }
     fn shutdown(&self) -> Result<(), RuntimeError> {
-        {
-            // Close spawn admission before signalling, serialized with child
-            // registration and removal from this service-owned registry.
+        // Close spawn admission first, serialized with registration: every
+        // child registered before this point is in the snapshot. Each kill is
+        // decided inside its child's slot, so a child its owner reaped
+        // meanwhile is skipped, never its recycled pid.
+        let handles: Vec<_> = {
             let mut state = self.0.lock().unwrap_or_else(|err| err.into_inner());
             state.closed = true;
-            let groups: Vec<_> = state
-                .pids
-                .iter()
-                .filter_map(|pid| host_group_kill_arg(*pid, own_process_group()))
-                .collect();
-            if !groups.is_empty() {
-                let mut command =
-                    crate::host_child::command("kill", crate::host_child::Environment::PathOnly);
-                command
-                    .args(["-KILL", "--"])
-                    .args(groups)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                // One bounded signal helper for all owned groups.
-                run_process_cancellable(command, Duration::from_secs(5), None)
-                    .map_err(EffectError::into_error)?;
-            }
+            state.children.values().cloned().collect()
+        };
+        for handle in handles {
+            handle.kill_group();
         }
         let deadline = Instant::now() + Duration::from_secs(2);
         while !self
             .0
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .pids
+            .children
             .is_empty()
         {
             if Instant::now() >= deadline {
@@ -1533,7 +1531,7 @@ impl IncusClient {
         &self,
         bound: &BoundInstance,
         command: &mut Command,
-    ) -> EffectResult<std::process::Child> {
+    ) -> EffectResult<crate::HostChild> {
         self.admit_guest_spawn(bound, command, |before, command| {
             command.process_group(0);
             pre::spawn(before, command)
@@ -3071,6 +3069,7 @@ impl IncusClient {
                                 wait_deadline,
                                 self.host_permit(),
                                 output_limit,
+                                None,
                             )
                             .map(map_output)
                             .map_err(crate::effect::PostIssueError::Unknown)
@@ -3080,40 +3079,6 @@ impl IncusClient {
             },
             Ok,
         )
-    }
-
-    pub fn kill_process_group(pid: u32) -> Result<(), RuntimeError> {
-        Self::kill_process_group_cancellable(pid, None)
-    }
-
-    pub(super) fn kill_process_group_cancellable(
-        pid: u32,
-        permit: Option<&crate::RuntimePermit>,
-    ) -> Result<(), RuntimeError> {
-        let Some(group) = host_group_kill_arg(pid, own_process_group()) else {
-            return Err(RuntimeError::new(
-                SandboxErrorCode::Internal,
-                format!("refusing to signal process group {pid}"),
-            ));
-        };
-        let mut command =
-            crate::host_child::command("kill", crate::host_child::Environment::PathOnly);
-        command
-            .args(["-KILL", "--", &group])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // Ordinary tracked signals use their caller's permit; cleanup of an
-        // already-owned local child uses None. Never hold a permit while waiting.
-        let status = run_process_cancellable(command, Duration::from_secs(5), permit)
-            .map_err(EffectError::into_error)?
-            .status;
-        if !status.success() && status.code() != Some(1) {
-            return Err(RuntimeError::new(
-                SandboxErrorCode::Internal,
-                format!("kill -KILL {pid} failed with {status}"),
-            ));
-        }
-        Ok(())
     }
 
     pub(super) fn verify_guest(
@@ -3876,12 +3841,13 @@ impl IncusClient {
                 drop(guard);
                 child
             },
-            |(child, _owned)| {
+            |(child, owned)| {
                 wait_process_with_limit(
                     child,
                     timeout.min(self.agent_timeout),
                     self.host_permit(),
                     Some(cap),
+                    Some(owned),
                 )
                 .map(map_output)
                 .map_err(crate::effect::PostIssueError::Unknown)
@@ -5085,6 +5051,7 @@ fn unique_temp_path(prefix: &str) -> std::path::PathBuf {
 fn run_process(command: Command, timeout: Duration) -> Result<Output, RuntimeError> {
     run_process_cancellable(command, timeout, None).map_err(EffectError::into_error)
 }
+#[cfg(test)]
 fn run_process_cancellable(
     mut command: Command,
     timeout: Duration,
@@ -5133,9 +5100,9 @@ fn run_process_cancellable_with_stdin(
             drop(spawn_guard);
             spawned
         },
-        |(mut child, _owned)| {
+        |(mut child, owned)| {
             let writer = stdin_data.map(|data| {
-                let mut stdin = child.stdin.take();
+                let mut stdin = child.stdin().take();
                 let data = data.to_vec();
                 let (written_tx, written_rx) = mpsc::channel();
                 thread::spawn(move || {
@@ -5160,8 +5127,14 @@ fn run_process_cancellable_with_stdin(
             } else {
                 timeout
             };
-            let output = wait_process(child, timeout, if settle { None } else { cancelled })
-                .map_err(crate::effect::PostIssueError::Unknown);
+            let output = wait_process_with_limit(
+                child,
+                timeout,
+                if settle { None } else { cancelled },
+                None,
+                owned,
+            )
+            .map_err(crate::effect::PostIssueError::Unknown);
             if let Some(writer) = writer {
                 match writer.recv_timeout(Duration::from_secs(1)) {
                     Ok(Ok(())) => {}
@@ -5191,26 +5164,46 @@ fn run_process_cancellable_with_stdin(
     )
 }
 
-/// Fixed-verdict helpers never collect unbounded guest pipes. Each reader
-/// stops at the first excess byte, then the owner kills and reaps transport.
-fn bounded_output(
-    mut child: std::process::Child,
-    cap: usize,
+/// Collect a host child's output, then reap it. Fixed-verdict helpers
+/// (`cap`) never collect unbounded guest pipes: each reader stops at the
+/// first excess byte and reports it, and the owner kills the group.
+///
+/// The leader is reaped only after both pipes closed and after a final group
+/// kill: a descendant that still holds a pipe (stdout/stderr, or only the
+/// stdin a body writer is blocked on) keeps the leader's pid and group
+/// pinned (zombie) until a group kill releases it (pid-reuse invariant,
+/// `owned_child`). `registration` leaves the service registry only after the
+/// reap.
+fn collect_output(
+    mut child: crate::HostChild,
+    cap: Option<usize>,
     overflow: mpsc::Sender<()>,
+    registration: Option<OwnedHostChild>,
 ) -> std::io::Result<Output> {
     use std::io::Read;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    thread::scope(|scope| {
+    drop(child.stdin().take());
+    let stdout = child.stdout().take();
+    let stderr = child.stderr().take();
+    let (stdout, stderr) = thread::scope(|scope| {
         let read = move |pipe: Option<Box<dyn Read + Send>>,
                          overflow: mpsc::Sender<()>|
               -> std::io::Result<Vec<u8>> {
-            let mut bytes = Vec::with_capacity(cap + 1);
-            if let Some(pipe) = pipe {
-                pipe.take((cap + 1) as u64).read_to_end(&mut bytes)?;
-            }
-            if bytes.len() > cap {
-                let _ = overflow.send(());
+            let mut bytes = Vec::new();
+            let Some(pipe) = pipe else {
+                return Ok(bytes);
+            };
+            match cap {
+                Some(cap) => {
+                    bytes.reserve(cap + 1);
+                    pipe.take((cap + 1) as u64).read_to_end(&mut bytes)?;
+                    if bytes.len() > cap {
+                        let _ = overflow.send(());
+                    }
+                }
+                None => {
+                    let mut pipe = pipe;
+                    pipe.read_to_end(&mut bytes)?;
+                }
             }
             Ok(bytes)
         };
@@ -5227,33 +5220,42 @@ fn bounded_output(
                 overflow,
             )
         });
-        let status = child.wait()?;
-        Ok(Output {
-            status,
-            stdout: out
-                .join()
-                .map_err(|_| std::io::Error::other("stdout reader failed"))??,
-            stderr: err
-                .join()
-                .map_err(|_| std::io::Error::other("stderr reader failed"))??,
-        })
+        (
+            out.join()
+                .map_err(|_| std::io::Error::other("stdout reader failed"))
+                .and_then(|read| read),
+            err.join()
+                .map_err(|_| std::io::Error::other("stderr reader failed"))
+                .and_then(|read| read),
+        )
+    });
+    let status = child.finish();
+    drop(registration);
+    Ok(Output {
+        status: status?,
+        stdout: stdout?,
+        stderr: stderr?,
     })
 }
 
+#[cfg(test)]
 fn wait_process(
-    child: std::process::Child,
+    child: crate::HostChild,
     timeout: Duration,
     cancelled: Option<&crate::RuntimePermit>,
 ) -> Result<Output, crate::effect::Observation> {
-    wait_process_with_limit(child, timeout, cancelled, None)
+    wait_process_with_limit(child, timeout, cancelled, None, None)
 }
 fn wait_process_with_limit(
-    child: std::process::Child,
+    child: crate::HostChild,
     timeout: Duration,
     cancelled: Option<&crate::RuntimePermit>,
     cap: Option<usize>,
+    registration: Option<OwnedHostChild>,
 ) -> Result<Output, crate::effect::Observation> {
-    let pid = child.id();
+    // Kills go through the handle: decided inside the child's slot, so they
+    // never reach the pid once the waiter below has reaped it.
+    let group = child.handle();
     let (tx, rx) = mpsc::channel();
     let (overflow_tx, overflow_rx) = mpsc::channel();
     #[cfg(test)]
@@ -5261,10 +5263,7 @@ fn wait_process_with_limit(
     #[cfg(test)]
     let sent = final_poll.clone();
     thread::spawn(move || {
-        let result = match cap {
-            Some(cap) => bounded_output(child, cap, overflow_tx),
-            None => child.wait_with_output(),
-        };
+        let result = collect_output(child, cap, overflow_tx, registration);
         let _ = tx.send(result);
         #[cfg(test)]
         final_poll_edge::announce(sent.as_ref());
@@ -5272,7 +5271,7 @@ fn wait_process_with_limit(
     let deadline = Instant::now() + timeout;
     loop {
         if overflow_rx.try_recv().is_ok() {
-            kill_process_group(pid);
+            group.kill_group();
             // This child is ours and has been killed; reap before returning,
             // bounded like the deadline path so a failed kill cannot hang a worker.
             let _ = rx.recv_timeout(Duration::from_secs(1));
@@ -5296,7 +5295,7 @@ fn wait_process_with_limit(
                     ))
                 });
             }
-            kill_process_group(pid);
+            group.kill_group();
             let _ = rx.recv_timeout(Duration::from_secs(1));
             return Err(RuntimeError::new(
                 if preempted {
@@ -5377,35 +5376,6 @@ pub(super) mod final_poll_edge {
     }
 }
 
-pub(super) fn kill_process_group(pid: u32) {
-    let Some(group) = host_group_kill_arg(pid, own_process_group()) else {
-        return;
-    };
-    // Its own process group with no terminal stdio, like every other host
-    // helper (C55-TB-1): a Ctrl-C to the daemon's foreground group never
-    // interrupts it, and as a background group it never touches the TTY.
-    let _ = crate::host_child::command("kill", crate::host_child::Environment::PathOnly)
-        .args(["-KILL", "--", &group])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .status();
-}
-
-/// The `kill` argument for a HOST process-group kill of a child this daemon
-/// spawned as a group leader (C55 kill scoping). Refused (`None`) for pid 0
-/// (`-0` is the caller's own group), pid 1 (`-1` signals every process the
-/// daemon may signal), the daemon itself, and the daemon's own process group:
-/// closing a terminal or cancelling a command may only ever take down the
-/// supervised child's group, never the daemon, the VM or unrelated processes.
-pub(crate) fn host_group_kill_arg(pid: u32, own_group: Option<u32>) -> Option<String> {
-    if pid <= 1 || pid == std::process::id() || own_group == Some(pid) {
-        return None;
-    }
-    Some(format!("-{pid}"))
-}
-
 /// The process group of `pid` from `/proc/<pid>/stat` (field 5), read without
 /// touching the process. `None` when unreadable.
 pub(crate) fn process_group_of(pid: &str) -> Option<u32> {
@@ -5421,6 +5391,7 @@ pub(crate) fn stat_process_group(stat: &str) -> Option<u32> {
     rest.split_whitespace().nth(2)?.parse().ok()
 }
 
+#[cfg(test)]
 fn own_process_group() -> Option<u32> {
     process_group_of("self")
 }
@@ -5487,16 +5458,24 @@ mod tests {
         let own = own_process_group();
         assert!(own.is_some(), "the test process has a readable group");
         for pid in [0, 1, me] {
-            assert_eq!(host_group_kill_arg(pid, own), None, "pid {pid}");
+            assert_eq!(
+                crate::owned_child::killable_group(pid, own),
+                None,
+                "pid {pid}"
+            );
         }
         if let Some(group) = own {
-            assert_eq!(host_group_kill_arg(group, own), None, "own group");
+            assert_eq!(
+                crate::owned_child::killable_group(group, own),
+                None,
+                "own group"
+            );
         }
         // A child's own group (pgid == pid of the setsid leader) is allowed.
         let child = me.wrapping_add(7919).max(2);
         assert_eq!(
-            host_group_kill_arg(child, Some(child + 1)),
-            Some(format!("-{child}"))
+            crate::owned_child::killable_group(child, Some(child + 1)),
+            i32::try_from(child).ok()
         );
         assert_eq!(
             stat_process_group("42 (a) b) c) S 7 42 42 0 -1"),
@@ -5956,6 +5935,206 @@ mod tests {
                 !started.exists(),
                 "a clone cannot spawn after final shutdown"
             );
+        }
+    }
+
+    /// Pid reuse: a final shutdown that races the owner's reap of a
+    /// registered child waits for the reap inside the child's slot and then
+    /// sends nothing (the pid may already be recycled); it still returns
+    /// once the owner unregistered the child after its reap.
+    #[test]
+    fn final_shutdown_racing_a_reap_never_signals_the_reaped_pid() {
+        let (mut client, log) = crate::incus::shim_tests::client_for_with_log("running");
+        let dir = log.parent().unwrap().to_path_buf();
+        let started = dir.join("reap-race-child");
+        let go = dir.join("reap-race-go");
+        crate::incus::shim_tests::install_executable(
+            Path::new(&client.binary),
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.01; done\nexit 0\n",
+                started.display(),
+                go.display()
+            ),
+            0o700,
+        );
+        client.cancelled = None;
+        let worker_client = client.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _ = tx.send(worker_client.run(&["version"], false));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read_to_string(&started).map_or(true, |pid| pid.is_empty()) {
+            assert!(Instant::now() < deadline, "shim did not start");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let pid: u32 = fs::read_to_string(&started).unwrap().parse().unwrap();
+        let (shutdown_tx, shutdown_rx) = mpsc::channel();
+        let shutdown_client = client.clone();
+        crate::owned_child::seam::on(
+            pid,
+            crate::owned_child::seam::Point::ReapedInsideSlot,
+            move || {
+                // Reaped, slot still held (after the collector's own
+                // pre-reap group kill): shutdown starts now and must reach
+                // the slot before the reap leaves it.
+                let (signal_tx, signal_rx) = mpsc::channel();
+                crate::owned_child::seam::on(
+                    pid,
+                    crate::owned_child::seam::Point::BeforeSignal,
+                    move || {
+                        let _ = signal_tx.send(());
+                    },
+                );
+                let shutdown_client = shutdown_client.clone();
+                let shutdown_tx = shutdown_tx.clone();
+                thread::spawn(move || {
+                    let _ = shutdown_tx.send(shutdown_client.shutdown_local_children());
+                });
+                signal_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("shutdown reached the child's slot");
+                thread::sleep(Duration::from_millis(20));
+            },
+        );
+        fs::write(&go, b"").unwrap();
+        shutdown_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("shutdown returned")
+            .expect("shutdown saw the child unregistered after its reap");
+        // Only the collector's own group kill while the exited leader was
+        // still unreaped; shutdown, which reached the slot during the reap,
+        // sent nothing.
+        assert_eq!(crate::owned_child::seam::signals_to(pid), 1);
+        let out = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(out.exit_code, 0);
+        worker.join().unwrap();
+    }
+
+    /// Pid reuse: a deadline kill that races the waiter's reap waits for it
+    /// inside the slot and sends nothing.
+    #[test]
+    fn an_expired_wait_racing_the_reap_never_signals_the_reaped_pid() {
+        let child = crate::HostChild::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
+        let pid = child.id();
+        crate::owned_child::seam::on(
+            pid,
+            crate::owned_child::seam::Point::ReapedInsideSlot,
+            move || {
+                // The deadline expires while the reap holds the slot (after
+                // the collector's own pre-reap group kill).
+                let (signal_tx, signal_rx) = mpsc::channel();
+                crate::owned_child::seam::on(
+                    pid,
+                    crate::owned_child::seam::Point::BeforeSignal,
+                    move || {
+                        let _ = signal_tx.send(());
+                    },
+                );
+                signal_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the deadline kill reached the slot");
+                thread::sleep(Duration::from_millis(20));
+            },
+        );
+        let err = wait_process(child, Duration::from_millis(50), None).unwrap_err();
+        assert_eq!(EffectError::Unknown(err).code, SandboxErrorCode::Timeout);
+        // Only the collector's pre-reap kill; the deadline kill sent nothing.
+        assert_eq!(crate::owned_child::seam::signals_to(pid), 1);
+    }
+
+    /// The leader exits but a descendant keeps its pipe open: the deadline
+    /// kill still reaches that group, because the leader stays unreaped
+    /// (pinning pid and group) until the pipes close.
+    #[test]
+    fn an_expired_wait_kills_descendants_holding_the_pipes_after_the_leader_exits() {
+        let marker = std::env::temp_dir().join(format!(
+            "wssp-pipe-holder-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let child = crate::HostChild::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", "sleep 30 & echo $! > \"$1\"; exit 0", "wssp-test"])
+                .arg(&marker)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
+        let pid = child.id();
+        let err = wait_process(child, Duration::from_millis(300), None).unwrap_err();
+        assert_eq!(EffectError::Unknown(err).code, SandboxErrorCode::Timeout);
+        // The deadline kill (leader exited, unreaped) and the collector's
+        // final pre-reap kill: both while the zombie pinned the group.
+        assert_eq!(crate::owned_child::seam::signals_to(pid), 2);
+        let holder = fs::read_to_string(&marker).unwrap();
+        let _ = fs::remove_file(&marker);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read_to_string(format!("/proc/{}/stat", holder.trim()))
+            .is_ok_and(|stat| !stat.contains(") Z "))
+        {
+            assert!(Instant::now() < deadline, "pipe holder survived");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// I2 at natural completion: the leader exits and both output pipes
+    /// close, but a descendant keeps only stdin while a large request body is
+    /// still being written. The collector kills the group (pinned by the
+    /// exited, unreaped leader) before it reaps, so the writer and the
+    /// descendant are released and the call ends long before its deadline.
+    #[test]
+    fn a_descendant_holding_only_stdin_is_killed_before_the_natural_reap() {
+        let marker = std::env::temp_dir().join(format!(
+            "wssp-stdin-holder-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                // A non-interactive shell gives `&` jobs /dev/null as stdin
+                // unless redirected explicitly: hand the request pipe (saved
+                // as fd 3) to the descendant.
+                "exec 3<&0 >/dev/null 2>&1; sleep 30 <&3 3<&- & echo $! > \"$1\"; exit 0",
+                "wssp-test",
+            ])
+            .arg(&marker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let body = vec![b'x'; 4 << 20];
+        let started = Instant::now();
+        let output = run_process_cancellable_with_stdin(
+            command,
+            Some(&body),
+            Duration::from_secs(20),
+            None,
+            false,
+            None,
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the stdin holder stranded the call"
+        );
+        assert_eq!(output.expect("exit 0").status.code(), Some(0));
+        let holder = fs::read_to_string(&marker).unwrap();
+        let _ = fs::remove_file(&marker);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read_to_string(format!("/proc/{}/stat", holder.trim()))
+            .is_ok_and(|stat| !stat.contains(") Z "))
+        {
+            assert!(Instant::now() < deadline, "stdin holder survived");
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -6707,10 +6886,12 @@ mod bounded_signal_output_tests {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
+            let child = crate::HostChild::adopt(child);
             let pid = child.id();
             let started = Instant::now();
-            let err = wait_process_with_limit(child, Duration::from_secs(10), None, Some(512))
-                .unwrap_err();
+            let err =
+                wait_process_with_limit(child, Duration::from_secs(10), None, Some(512), None)
+                    .unwrap_err();
             assert_eq!(
                 EffectError::Unknown(err).code,
                 SandboxErrorCode::UnknownOutcome
@@ -6736,7 +6917,14 @@ mod bounded_signal_output_tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let out = wait_process_with_limit(child, Duration::from_secs(2), None, Some(512)).unwrap();
+        let out = wait_process_with_limit(
+            crate::HostChild::adopt(child),
+            Duration::from_secs(2),
+            None,
+            Some(512),
+            None,
+        )
+        .unwrap();
         assert_eq!(out.stderr.len(), 512);
     }
 }

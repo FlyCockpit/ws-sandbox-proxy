@@ -56,7 +56,7 @@ fn asynchronous_cli_children_use_the_shared_guard() {
             // Bounded-output shell fixtures (streaming excess and exact cap), never wssp.
             "crates/sandbox-runtime/src/incus/client.rs" => 2,
             // Disposable shell/setsid fixtures exercising guest wrappers.
-            "crates/sandbox-runtime/src/incus/exec.rs" => 3,
+            "crates/sandbox-runtime/src/incus/exec.rs" => 2,
             // Python fixture processes for FIFO/file lifetime tests.
             "crates/sandbox-runtime/src/incus/files.rs" => 2,
             // The channel wrapper run directly against a held-full frame pipe, never wssp.
@@ -69,8 +69,8 @@ fn asynchronous_cli_children_use_the_shared_guard() {
             "crates/sandbox-runtime/src/image_validate_tests.rs" => 1,
             // sleep bystanders in process-group isolation tests.
             "crates/sandbox-runtime/src/incus/pty_shim_tests.rs" => 2,
-            // Contained libtest subprocess and sleep bystander, never wssp.
-            "crates/sandbox-runtime/src/incus/shim_tests.rs" => 2,
+            // Contained libtest subprocess, never wssp.
+            "crates/sandbox-runtime/src/incus/shim_tests.rs" => 1,
             // The guest sudo helper run locally against a temp tree, never wssp.
             "crates/sandbox-runtime/src/incus/guest_sudo_tests.rs" => 1,
             // The root-grow helper run locally against a temp tree, never wssp.

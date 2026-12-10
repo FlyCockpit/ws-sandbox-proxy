@@ -83,7 +83,7 @@ pub(crate) mod incus {
     use super::*;
     use crate::incus::client::{refuse_root, validate_config_pair, validate_guest_path};
     use crate::incus::{BoundInstance, IncusClient};
-    use std::process::{Child, Command};
+    use std::process::Command;
 
     pub fn supervised_admission<G>(
         _before: &BeforeIssue<'_>,
@@ -126,9 +126,14 @@ pub(crate) mod incus {
                 .map_err(NotIssuedProof::failed)
         }
     }
-    pub fn spawn(before: BeforeIssue<'_>, command: &mut Command) -> EffectResult<Issued<Child>> {
+    /// Every incus-runtime host child is a [`crate::HostChild`]: its pid and
+    /// group are signalled only while it is known unreaped.
+    pub fn spawn(
+        before: BeforeIssue<'_>,
+        command: &mut Command,
+    ) -> EffectResult<Issued<crate::HostChild>> {
         before.issue(|| {
-            command.spawn().map_err(|e| {
+            crate::HostChild::spawn(command).map_err(|e| {
                 NotIssuedProof::failed(RuntimeError::new(
                     SandboxErrorCode::HostEffectNotIssued,
                     format!("incus spawn failed before issue: {e}"),

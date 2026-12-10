@@ -24,7 +24,10 @@ thiserror.workspace = true
 # open-flag constants for the PTY input-queue drain
 # (`O_NOCTTY | O_NONBLOCK` differ per architecture). Constants only: no FFI.
 libc = "0.2.191"
-nix.workspace = true
+# `process` + `signal`: non-reaping exit observation (`waitid(WNOWAIT)`) and
+# the group kill of `owned_child`. apps/cli already enables both features of
+# this same nix, so nothing new is compiled.
+nix = { workspace = true, features = ["process", "signal"] }
 portable-pty.workspace = true
 # The DNS stub's source check reads UDP socket owners from the kernel's
 # `sock_diag` netlink dump without `unsafe`. rustix is already in Cargo.lock

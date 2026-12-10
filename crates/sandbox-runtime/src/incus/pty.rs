@@ -269,28 +269,24 @@ pub(super) struct IncusPtyChild {
     group_killed: bool,
 }
 
-/// What `/proc` says about an unreaped leader, WITHOUT reaping it.
+/// The leader's state, observed WITHOUT reaping it (`waitid(WNOWAIT)`, not
+/// `/proc`: a pid that portable-pty's own `kill` already reaped may name a
+/// recycled process there).
 enum Leader {
     Running,
     /// Exited (zombie): its PID, and so its process-group id, stay pinned
     /// until we reap it.
     Exited,
-    /// `/proc` unreadable: no pre-reap evidence either way.
+    /// Already reaped (portable-pty's `kill` waits internally) or not
+    /// observable: never signalled again; `try_wait` reports the status.
     Unknown,
 }
 
 fn leader_state(pid: u32) -> Leader {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return Leader::Unknown;
-    };
-    // `pid (comm) S ...`: comm may contain ')', so split at the LAST one.
-    match stat
-        .rsplit_once(')')
-        .and_then(|(_, rest)| rest.trim_start().chars().next())
-    {
-        Some('Z' | 'X') => Leader::Exited,
-        Some(_) => Leader::Running,
-        None => Leader::Unknown,
+    match crate::owned_child::exit_state(pid, false) {
+        Ok(crate::owned_child::ExitState::Running) => Leader::Running,
+        Ok(crate::owned_child::ExitState::Exited) => Leader::Exited,
+        Ok(crate::owned_child::ExitState::Gone) | Err(_) => Leader::Unknown,
     }
 }
 
@@ -330,23 +326,38 @@ impl IncusPtyChild {
     /// to this session: descendants that ignored SIGHUP and still hold the
     /// tty die with it instead of keeping the reader and master alive.
     fn kill_group(&mut self) {
-        if self.group_killed || self.reaped.is_some() {
+        if self.group_killed || !self.unreaped() {
             return;
         }
         self.group_killed = true;
         // Scoping (C55): only a group this child leads. A leader whose
         // `/proc` stat names another group (it never became a setsid leader)
         // gets the leader-only kill below, never a kill of someone else's
-        // group; `kill_process_group` also refuses the daemon's own group.
+        // group; the group kill also refuses the daemon's own group.
         let killed = self.child.process_id().is_some_and(|pid| {
             leads_own_group(pid, super::client::process_group_of(&pid.to_string()))
-                && IncusClient::kill_process_group(pid).is_ok()
+                && crate::owned_child::kill_unreaped_pty_group(pid) == crate::GroupSignal::Sent
         });
         if !killed {
             // No group kill available: at least kill the leader (SIGHUP,
-            // grace, SIGKILL on the pid; portable-pty semantics).
+            // grace, SIGKILL on the pid; portable-pty semantics). That kill
+            // may reap the child internally: record it at once, so no later
+            // path observes (or signals) its possibly recycled pid.
             let _ = self.child.kill();
+            if let Ok(Some(status)) = self.child.try_wait() {
+                self.reaped = Some(exit_code(&status));
+            }
         }
+    }
+
+    /// Provably still our unreaped child (running or a zombie), so its pid
+    /// and group id are pinned. Every signal checks this first.
+    fn unreaped(&self) -> bool {
+        self.reaped.is_none()
+            && self
+                .child
+                .process_id()
+                .is_some_and(|pid| matches!(leader_state(pid), Leader::Running | Leader::Exited))
     }
 }
 
@@ -383,9 +394,16 @@ impl PtyChild for IncusPtyChild {
         }
         // SIGHUP the leader only (no reap: the killer handle just signals),
         // a short grace, then SIGKILL the whole process group. The leader is
-        // unreaped throughout, so neither its PID nor its group id can have
-        // been reused.
-        let _ = self.child.clone_killer().kill();
+        // unreaped throughout (checked before each signal), so neither its
+        // PID nor its group id can have been reused.
+        if self
+            .child
+            .process_id()
+            .is_some_and(|pid| matches!(leader_state(pid), Leader::Running))
+            && self.reaped.is_none()
+        {
+            let _ = self.child.clone_killer().kill();
+        }
         if let Some(pid) = self.child.process_id() {
             let grace = Instant::now() + HANGUP_GRACE;
             while matches!(leader_state(pid), Leader::Running) && Instant::now() < grace {

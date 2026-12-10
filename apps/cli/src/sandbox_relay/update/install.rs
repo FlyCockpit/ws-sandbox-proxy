@@ -349,26 +349,29 @@ fn extract_until(
     // can inherit our writable fd until exec, making the version probe fail
     // with ETXTBSY even after this thread has closed its copy.
     use std::os::unix::process::CommandExt;
-    let mut child = sandbox_runtime::host_child_command(
-        "/bin/sh",
-        sandbox_runtime::HostChildEnvironment::PathOnly,
-    )
-    .process_group(0)
-    .args([
-        "-c",
-        "umask 077; set -C; exec /usr/bin/tar -xOf \"$1\" -- \"$2\" > \"$3\"",
-        "wssp-update-extract",
-        archive,
-        &member,
-    ])
-    .arg(into)
-    .env_clear()
-    .env("PATH", "/usr/bin:/bin")
-    .env("LC_ALL", "C")
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null())
-    .spawn()?;
+    // A `HostChild`: its group is signalled only while it is unreaped, so
+    // the cleanup kill below never reaches a recycled pid.
+    let mut child = sandbox_runtime::HostChild::spawn(
+        sandbox_runtime::host_child_command(
+            "/bin/sh",
+            sandbox_runtime::HostChildEnvironment::PathOnly,
+        )
+        .process_group(0)
+        .args([
+            "-c",
+            "umask 077; set -C; exec /usr/bin/tar -xOf \"$1\" -- \"$2\" > \"$3\"",
+            "wssp-update-extract",
+            archive,
+            &member,
+        ])
+        .arg(into)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null()),
+    )?;
     let deadline = deadline.min(Instant::now() + Duration::from_secs(120));
     let result = (|| -> Result<()> {
         started();
@@ -381,22 +384,19 @@ fn extract_until(
                 } && Instant::now() < deadline,
                 "extracted binary exceeds bounds"
             );
-            if let Some(status) = child.try_wait()? {
-                anyhow::ensure!(status.success(), "tar extraction failed");
+            // Observed without reaping; `finish` kills what is left of the
+            // group while the exited leader still pins it, then reaps.
+            if child.exited()? {
+                anyhow::ensure!(child.finish()?.success(), "tar extraction failed");
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(10));
         }
     })();
     if result.is_err() {
-        if let Ok(pid) = i32::try_from(child.id()) {
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(pid),
-                nix::sys::signal::Signal::SIGKILL,
-            );
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+        // A no-op once `finish` above reaped it (failed extraction).
+        child.kill_group();
+        let _ = child.reap();
     }
     result?;
     let file = File::open(into)?;

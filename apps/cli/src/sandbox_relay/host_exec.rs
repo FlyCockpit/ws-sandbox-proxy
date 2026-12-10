@@ -5,7 +5,7 @@ use sandbox_protocol::*;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -452,45 +452,43 @@ fn reader<R: Read + Send + std::os::fd::AsFd + 'static>(
             complete
         })
 }
+/// Stop a supervisor that never started properly. Every signal to it goes
+/// through its slot (`HostChild`), so a reaped or lost supervisor's pid is
+/// never signalled, and the tree never adopts or signals it either.
 #[cfg(target_os = "linux")]
-fn terminate(pid: u32, signal: nix::sys::signal::Signal) {
-    if let Ok(pid) = i32::try_from(pid) {
-        let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), signal);
-    }
-}
-#[cfg(target_os = "linux")]
-fn abort_child(child: &mut Child) {
-    let mut tree = crate::host_process::Tree::new(child.id(), false);
+fn abort_child(child: &mut sandbox_runtime::HostChild) {
+    let mut tree = crate::host_process::Tree::new(child, false);
     let _ = tree.refresh();
-    if child.try_wait().ok().flatten().is_some() {
-        tree.root_reaped();
+    if child.exited().unwrap_or(true) {
+        let _ = child.try_reap();
         let _ = tree.finish();
         return;
     }
-    terminate(child.id(), nix::sys::signal::Signal::SIGTERM);
+    child.signal_group(nix::sys::signal::Signal::SIGTERM);
     let until = Instant::now() + Duration::from_secs(1);
     loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            _ if Instant::now() >= until => {
+        match child.try_reap() {
+            // Reaped, or lost (`ECHILD` empties the slot): never signalled again.
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) if Instant::now() >= until => {
                 tree.kill();
-                let _ = child.wait();
+                child.kill_group();
+                let _ = child.reap();
                 break;
             }
-            _ => {
+            Ok(None) => {
                 let _ = tree.refresh();
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
     }
-    tree.root_reaped();
     let _ = tree.finish();
 }
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn run_child(
     id: &str,
-    child: &mut Child,
+    child: &mut sandbox_runtime::HostChild,
     stdin: &mut Option<std::process::ChildStdin>,
     rx: mpsc::Receiver<(Vec<u8>, bool)>,
     open: &AtomicBool,
@@ -500,7 +498,7 @@ fn run_child(
 ) -> Ended {
     use nix::sys::signal::Signal::SIGTERM;
     use std::os::unix::process::ExitStatusExt;
-    let mut tree = crate::host_process::Tree::new(child.id(), false);
+    let mut tree = crate::host_process::Tree::new(child, false);
     let began = Instant::now();
     let mut stopping = None;
     let mut reason: Stop = None;
@@ -534,22 +532,21 @@ fn run_child(
         if reason.is_some() && stopping.is_none() {
             // The supervisor kills its own tree on SIGTERM, even when this
             // side cannot scan, and is escalated below if it does not exit.
-            terminate(child.id(), SIGTERM);
+            child.signal_group(SIGTERM);
             stopping = Some(Instant::now());
             *stdin = None;
             open.store(false, Ordering::Release);
         }
         if stopping.is_some_and(|at: Instant| at.elapsed() >= Duration::from_secs(2)) {
             tree.kill();
-            // Unreaped, so the pid cannot have been reused; this also covers
-            // a supervisor the scan never found.
-            let _ = child.kill();
+            // Through its slot (a no-op once reaped); this also covers a
+            // supervisor the scan never found.
+            child.kill_group();
         }
-        match child.try_wait() {
+        match child.try_reap() {
             Ok(Some(status)) => {
                 // A clean supervisor result proves all descendants, including
                 // adopted setsid/double-fork orphans, are dead and reaped.
-                tree.root_reaped();
                 let cleanup = tree.finish();
                 let supervisor = crate::host_process::Report::read(report);
                 let actual = crate::host_process::exit_status(report);
@@ -602,9 +599,11 @@ fn run_child(
                     error = %error,
                     "waiting for a host command failed; stopping the command"
                 );
+                // `ECHILD` already emptied the supervisor's slot: its pid is
+                // never signalled again; only pidfd-pinned descendants are.
                 tree.kill();
-                let _ = child.wait();
-                tree.root_reaped();
+                child.kill_group();
+                let _ = child.reap();
                 let _ = tree.finish();
                 return Ended {
                     state: HostExecState::Interrupted,
@@ -666,7 +665,7 @@ struct Launched {
 }
 #[cfg(target_os = "linux")]
 struct Process {
-    child: Child,
+    child: sandbox_runtime::HostChild,
     report: tempfile::NamedTempFile,
 }
 #[cfg(target_os = "linux")]
@@ -691,22 +690,25 @@ fn launch(req: &HostExecStartV11, cwd: PathBuf) -> anyhow::Result<Launched> {
         } else {
             Stdio::null()
         });
-    let mut child = command.spawn()?;
+    let mut child = sandbox_runtime::HostChild::spawn(&mut command)?;
     let ready_until = Instant::now() + Duration::from_secs(2);
     loop {
         if crate::host_process::Report::read(report.path()).is_some() {
             break;
         }
-        if child.try_wait().ok().flatten().is_some() || Instant::now() >= ready_until {
+        // Observed without reaping: `abort_child` reads the supervisor's
+        // `/proc` entry and may signal its group, which a reap here would
+        // hand to a recycled pid.
+        if child.exited().unwrap_or(true) || Instant::now() >= ready_until {
             abort_child(&mut child);
             anyhow::bail!("host command supervisor unavailable");
         }
         std::thread::sleep(Duration::from_millis(2));
     }
     Ok(Launched {
-        out: child.stdout.take(),
-        err: child.stderr.take(),
-        stdin: child.stdin.take(),
+        out: child.stdout().take(),
+        err: child.stderr().take(),
+        stdin: child.stdin().take(),
         process: Process { child, report },
     })
 }
@@ -942,7 +944,7 @@ mod tests {
         )
         .unwrap();
         let joined = task.join();
-        terminate(child.id(), nix::sys::signal::Signal::SIGKILL);
+        let _ = child.kill();
         let _ = child.wait();
         assert!(joined.is_ok());
         assert_eq!(

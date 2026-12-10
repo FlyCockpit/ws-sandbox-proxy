@@ -60,11 +60,16 @@ pub use sandbox_protocol::results::EntryInfo;
 pub mod guard;
 mod host_child;
 mod host_pty;
+/// Host children signalled only while known unreaped (pid-reuse safety).
+#[cfg(target_os = "linux")]
+mod owned_child;
 pub use host_child::{
     Environment as HostChildEnvironment, agent_command as host_agent_command,
     command as host_child_command,
 };
 pub use host_pty::{HostPtyOpener, LocalHostPtyOpener};
+#[cfg(target_os = "linux")]
+pub use owned_child::{GroupHandle, GroupSignal, HostChild};
 mod image;
 mod image_validate;
 pub use image_validate::{
