@@ -36,7 +36,7 @@ vi.mock("@wssp/api/sandbox/sharing-access", async (original) => ({
 }));
 
 const db = await pgTestDatabase();
-const { commitHostHello } = await import("./host-hello.js");
+const { commitHostHello, commitUpdateOnlyHello } = await import("./host-hello.js");
 const { reserveLiveResources } = await import("@wssp/api/sandbox/host-admission");
 
 afterAll(() => db.close());
@@ -534,5 +534,152 @@ describe("disk offload capability on hello (real PostgreSQL)", () => {
     const second = await row();
     expect(second.daemonDiskOffload).toBe(false);
     expect(second.connectionEpoch).toBe(first.connectionEpoch + 1);
+  });
+});
+
+describe("image.bootIdentity from the hello (advertised, or a released 1.5.0+ daemon)", () => {
+  it.each([
+    ["1.4.1", undefined, false],
+    ["1.4.1", 1, true],
+    ["1.5.0", undefined, true],
+    ["1.5.1", undefined, true],
+    ["1.6.0-dev", 1, true],
+    ["1.6.0-dev", undefined, false],
+    ["1.5.0-rc.1", undefined, false],
+    [undefined, undefined, false],
+  ] as const)(
+    "daemon %s advertising %s: admitted %s, through hello and admission (real PostgreSQL)",
+    async (version, bootIdentity, capable) => {
+      const { recordHostAdmission } = await import("./inventory-reconcile.js");
+      const { hostCapabilitiesSql, missingHostCapability } = await import(
+        "@wssp/api/sandbox/host-capabilities"
+      );
+      const f = await seed(1, 0);
+      const identity = { hostId: f.hostId, userId: f.ownerId };
+      const message = helloFixture(f.hostId, false);
+      message.daemon.capabilities.runtimeKind = "incus_kvm";
+      message.daemon.version = version;
+      if (bootIdentity) message.daemon.capabilities.bootIdentity = bootIdentity;
+      const now = new Date();
+      const connectionEpoch = await commitHostHello({ identity, message, now });
+      const need = ["image.bootIdentity"];
+      const passes = async (pending: boolean) =>
+        (
+          await db.prisma.$queryRaw<{ ok: boolean }[]>`
+            SELECT ${hostCapabilitiesSql(need, { pending })} AS ok
+            FROM sandbox_host h WHERE h.id = ${f.hostId}`
+        )[0]?.ok;
+      // Between hello and admission only the pending (waitable) form counts it.
+      expect(await passes(true)).toBe(capable);
+      expect(await passes(false)).toBe(false);
+      expect(
+        await recordHostAdmission(
+          { ...identity, connectionEpoch },
+          {
+            ...capacityFixture(f.hostId),
+            type: "host.admission",
+            connectionEpoch,
+            journalId: "b".repeat(32),
+            runtimeKind: "incus_kvm",
+            schedulable: true,
+            egressPolicy: true,
+            terminal: false,
+          },
+          now,
+          {},
+        ),
+      ).toBe(true);
+      const row = await db.inspect.sandboxHost.findUniqueOrThrow({ where: { id: f.hostId } });
+      expect(missingHostCapability(row.daemonFeatures, need)).toBe(
+        capable ? null : "image.bootIdentity",
+      );
+      expect(await passes(false)).toBe(capable);
+    },
+  );
+
+  it("an update-only reconnect drops the previous epoch's evidence; a full hello restores it", async () => {
+    const { recordHostAdmission } = await import("./inventory-reconcile.js");
+    const { hostCapabilitiesSql, targetHasCapabilities } = await import(
+      "@wssp/api/sandbox/host-capabilities"
+    );
+    const f = await seed(1, 0);
+    const identity = { hostId: f.hostId, userId: f.ownerId };
+    const need = ["image.bootIdentity"];
+    const passes = async (pending: boolean) =>
+      (
+        await db.prisma.$queryRaw<{ ok: boolean }[]>`
+          SELECT ${hostCapabilitiesSql(need, { pending })} AS ok
+          FROM sandbox_host h WHERE h.id = ${f.hostId}`
+      )[0]?.ok;
+    const full = async (version: string, admit: boolean) => {
+      const message = helloFixture(f.hostId, false);
+      message.daemon.capabilities.runtimeKind = "incus_kvm";
+      message.daemon.version = version;
+      message.daemon.incusVersion = `${INCUS_TESTED_SERIES[0]}.1`;
+      const connectionEpoch = await commitHostHello({ identity, message, now: new Date() });
+      if (admit)
+        expect(
+          await recordHostAdmission(
+            { ...identity, connectionEpoch },
+            {
+              ...capacityFixture(f.hostId),
+              type: "host.admission",
+              connectionEpoch,
+              journalId: "c".repeat(32),
+              runtimeKind: "incus_kvm",
+              schedulable: true,
+              egressPolicy: true,
+              terminal: false,
+            },
+            new Date(),
+            {},
+          ),
+        ).toBe(true);
+    };
+    const updateOnly = () =>
+      commitUpdateOnlyHello({
+        identity,
+        message: {
+          type: "hello",
+          id: "hello",
+          protocolVersion: "1.0",
+          daemon: { hostId: f.hostId, version: "1.4.1" },
+          update: {
+            channel: 1,
+            remote: "allowed",
+            method: "self-replace",
+            underService: true,
+            target: "x86_64-unknown-linux-musl",
+            guardVersion: 1,
+            pendingAction: null,
+          },
+        },
+      });
+    const features = async () =>
+      (await db.inspect.sandboxHost.findUniqueOrThrow({ where: { id: f.hostId } }))
+        .daemonFeatures as Record<string, unknown>;
+    const direct = () =>
+      db.prisma.$transaction((tx) =>
+        targetHasCapabilities(tx, f.ownerId, { poolId: null, requestedHostId: f.hostId }, need),
+      );
+    // Admitted, then an update-only reconnect.
+    await full("1.5.0", true);
+    expect(await passes(false)).toBe(true);
+    await updateOnly();
+    expect(await passes(false)).toBe(false);
+    expect(await passes(true)).toBe(false);
+    expect(await features()).not.toHaveProperty("bootIdentity");
+    // Other evidence is untouched (the frozen channel only drops capabilities).
+    expect(await features()).toHaveProperty("incusVersion");
+    // Pending (hello, no admission), then an update-only reconnect.
+    await full("1.5.0", false);
+    expect(await passes(true)).toBe(true);
+    await updateOnly();
+    expect(await passes(true)).toBe(false);
+    expect(await features()).not.toHaveProperty("helloBootIdentity");
+    // A full 1.5.0 hello and admission restore it.
+    await full("1.5.0", true);
+    expect(await passes(false)).toBe(true);
+    expect(await direct()).toBe(true);
   });
 });

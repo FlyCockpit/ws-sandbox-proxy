@@ -2,10 +2,12 @@ import { HOST_CAPABILITIES, templateRevisionSchema } from "@wssp/sandbox-contrac
 import { describe, expect, it } from "vitest";
 import {
   admittedHostCapabilities,
+  helloHasBootIdentity,
   hostCapabilitiesSql,
   knownHostCapabilities,
   missingHostCapability,
   publishedImageCapabilities,
+  withoutHostCapabilityEvidence,
 } from "./host-capabilities";
 
 describe("missingHostCapability (imgcap I2/I3)", () => {
@@ -41,6 +43,62 @@ describe("missingHostCapability (imgcap I2/I3)", () => {
   it("lists the capabilities a host view shows", () => {
     expect(admittedHostCapabilities({ bootIdentity: 1 })).toEqual(["image.bootIdentity"]);
     expect(admittedHostCapabilities({ helloBootIdentity: 1 })).toEqual([]);
+  });
+});
+
+describe("helloHasBootIdentity (released 1.5.0+ daemons or the advertisement)", () => {
+  const hello = (version: string | null | undefined, bootIdentity?: number) =>
+    helloHasBootIdentity({ version, capabilities: { bootIdentity } });
+
+  it("admits final releases from 1.5.0 without the advertisement", () => {
+    for (const version of ["1.5.0", "1.5.1", "1.6.0", "1.10.0", "2.0.0", "10.0.0"])
+      expect(hello(version), version).toBe(true);
+  });
+
+  it("refuses releases before 1.5.0 and every pre-release or non-release string", () => {
+    for (const version of [
+      "1.4.1",
+      "1.4.99",
+      "1.0.0",
+      "0.9.9",
+      "1.5.0-dev",
+      "1.5.0-rc.1",
+      "1.6.0-dev",
+      "1.5.0+abc",
+      "v1.5.0",
+      " 1.5.0",
+      "1.5.0\n",
+      "1.5",
+      "1.05.0",
+      "01.5.0",
+      "1.5.0.0",
+      "99999999999.0.0",
+      "",
+      null,
+      undefined,
+    ])
+      expect(hello(version), String(version)).toBe(false);
+  });
+
+  it("admits any version that advertises the capability, and only version 1", () => {
+    for (const version of ["1.6.0-dev", "1.4.1", null]) expect(hello(version, 1)).toBe(true);
+    expect(hello("1.4.1", 2)).toBe(false);
+    expect(hello("1.4.1", 0)).toBe(false);
+  });
+});
+
+describe("withoutHostCapabilityEvidence (one epoch's evidence)", () => {
+  it("drops every capability's admitted and hello keys and keeps the rest", () => {
+    expect(
+      withoutHostCapabilityEvidence({
+        bootIdentity: 1,
+        helloBootIdentity: 1,
+        incusVersion: "6.0.1",
+        guestSudo: true,
+      }),
+    ).toEqual({ incusVersion: "6.0.1", guestSudo: true });
+    for (const features of [null, undefined, [], "x"])
+      expect(withoutHostCapabilityEvidence(features)).toEqual({});
   });
 });
 

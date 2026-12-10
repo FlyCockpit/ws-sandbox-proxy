@@ -1,4 +1,8 @@
 import { bindHostStaticCapacity } from "@wssp/api/sandbox/host-admission";
+import {
+  helloHasBootIdentity,
+  withoutHostCapabilityEvidence,
+} from "@wssp/api/sandbox/host-capabilities";
 import { requestDigestMetadata } from "@wssp/api/sandbox/idempotency";
 import { sandboxOutboxTransaction } from "@wssp/api/sandbox/outbox";
 import { hostDatabaseNow, lockHostForHello } from "@wssp/api/sandbox/relay-fence";
@@ -93,8 +97,9 @@ export async function commitHostHello(input: {
           ...(message.daemon.capabilities.nestedVirtReason
             ? { helloNestedVirtReason: message.daemon.capabilities.nestedVirtReason }
             : {}),
-          // `image.bootIdentity`, admitted as `bootIdentity` for this epoch.
-          ...(message.daemon.capabilities.bootIdentity === 1 ? { helloBootIdentity: 1 } : {}),
+          // `image.bootIdentity` (advertised, or a 1.5.0+ release), admitted
+          // as `bootIdentity` for this epoch.
+          ...(helloHasBootIdentity(message.daemon) ? { helloBootIdentity: 1 } : {}),
           // CLI logins: folded into `credentials` at admission (placement §8).
           ...(message.daemon.capabilities.credentials
             ? { helloCredentials: message.daemon.capabilities.credentials }
@@ -194,11 +199,20 @@ export async function commitUpdateOnlyHello(input: {
     await lockOwnerForAdmission(tx, identity.userId);
     await lockHostForHello(tx, identity.hostId, identity.userId);
     const now = await hostDatabaseNow(tx);
+    // Under the host lock: the previous epoch's capability evidence (e.g.
+    // `image.bootIdentity`) must not outlive it (host-capabilities.ts).
+    const previous = await tx.sandboxHost.findFirst({
+      where: { id: identity.hostId, userId: identity.userId },
+      select: { daemonFeatures: true },
+    });
     const host = await tx.sandboxHost.update({
       where: { id: identity.hostId, userId: identity.userId, deletionRequestedAt: null },
       data: {
         status: "CONNECTED",
         relayUpdateOnly: true,
+        ...(previous?.daemonFeatures != null
+          ? { daemonFeatures: withoutHostCapabilityEvidence(previous.daemonFeatures) }
+          : {}),
         daemonTunnel: Prisma.DbNull,
         daemonTunnelPorts: false,
         daemonVersion: message.daemon.version ?? null,

@@ -1571,12 +1571,19 @@ vCPU or the chosen storage pool's committed GiB, whichever is fullest); see
 
 ### Host updates and template images
 
-Revisions captured or built on this release require the host capability
-`image.bootIdentity`: their images have no Incus templates and boot with
-cloud-init turned off, so the daemon's readiness gives each new sandbox its own
-hostname and SSH host keys. Hosts that do not report this capability (daemons
-older than this release, including 1.5.x) are skipped when a sandbox, build VM
-or verify VM is created from such a revision. If no eligible host is left, the
+Newly captured or built revisions require the host capability
+`image.bootIdentity` (daemons since 1.5.0 publish them in this format): their
+images have no Incus templates and boot with cloud-init turned off, so the
+daemon's readiness gives each new sandbox its own hostname, `/etc/hosts` entry
+and SSH host keys. A host has the capability when its current connection's hello
+either advertises it (daemons built after the 1.5.0 release) or reports a final
+release version of 1.5.0 or later: 1.5.0 was the first release with boot
+identity and predates the advertisement. Only an exact `MAJOR.MINOR.PATCH`
+version counts; a pre-release or development version such as `1.5.0-rc.1` or
+`1.6.0-dev` counts only when it advertises the capability, because development
+builds of the new image format still reported 1.4.1. Hosts without the
+capability (1.4.x and older) are skipped when a sandbox, build VM or verify VM
+is created from such a revision. If no eligible host is left, the
 create fails with `sandbox.host_capability_missing` (`capability:
 "image.bootIdentity"`) instead of waiting; template builds end with
 `build_placement_failed` or `build_verify_failed` and detail

@@ -12,6 +12,7 @@ import {
   buildCommandRunOperationDispatchMessage,
   commandRunDispatchBuildInputFromOutboxPayload,
 } from "@wssp/api/sandbox/dispatch-control-envelope";
+import { helloHasBootIdentity } from "@wssp/api/sandbox/host-capabilities";
 import type { LiveHostExpiryObservation } from "@wssp/api/sandbox/host-expiry-observation";
 import {
   HostImageMissing,
@@ -4322,8 +4323,7 @@ export class SandboxRelaySessionManager {
     session.nestedVirtForOthers =
       session.nestedVirt && full.daemon.capabilities.nestedVirtForOthers === true;
     session.hostCapabilities =
-      full.daemon.capabilities.runtimeKind !== "unsupported" &&
-      full.daemon.capabilities.bootIdentity === 1
+      full.daemon.capabilities.runtimeKind !== "unsupported" && helloHasBootIdentity(full.daemon)
         ? ["image.bootIdentity"]
         : [];
     session.diskOffload = full.daemon.capabilities.diskOffload === true;

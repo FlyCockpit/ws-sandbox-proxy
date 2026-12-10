@@ -3543,6 +3543,29 @@ function allocationFixture() {
   };
 }
 
+it.each([
+  ["1.5.0", undefined, ["image.bootIdentity"]],
+  ["1.6.0-dev", 1, ["image.bootIdentity"]],
+  ["1.4.1", undefined, []],
+  ["1.5.0-rc.1", undefined, []],
+] as const)(
+  "the relay create backstop admits image.bootIdentity from hello %s (advertised %s)",
+  async (version, bootIdentity, expected) => {
+    const host = socket();
+    const hello = JSON.parse(helloFrame("host-1"));
+    hello.daemon.version = version;
+    if (bootIdentity) hello.daemon.capabilities.bootIdentity = bootIdentity;
+    manager.handleTextFrame(host, JSON.stringify(hello));
+    await manager.drain(host);
+    expect(host.closes).toEqual([]);
+    const sessions = Reflect.get(manager, "sessionsBySocket") as Map<
+      FakeSocket,
+      { hostCapabilities?: readonly string[] }
+    >;
+    expect(sessions.get(host)?.hostCapabilities).toEqual(expected);
+  },
+);
+
 it("T2 host repair PTY frames do not depend on guest census reconciliation", async () => {
   const host = socket();
   const hello = JSON.parse(helloFrame("host-1"));

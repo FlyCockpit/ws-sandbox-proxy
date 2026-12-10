@@ -27,6 +27,43 @@ const FEATURES: Record<HostCapability, { admitted: string; hello: string; versio
   "image.bootIdentity": { admitted: "bootIdentity", hello: "helloBootIdentity", version: 1 },
 };
 
+/**
+ * The first release whose daemon implements `image.bootIdentity` (1.5.0:
+ * published images carry no Incus templates and readiness sets the
+ * hostname, /etc/hosts and SSH host keys) but predates the hello
+ * advertisement. Development builds between the format change and the 1.5.0
+ * version bump reported 1.4.1, so the version alone stays fail-closed for them.
+ */
+const BOOT_IDENTITY_FIRST_RELEASE = [1, 5, 0] as const;
+
+/**
+ * Whether a daemon's hello proves `image.bootIdentity`: it advertises the
+ * capability (daemons built after the 1.5.0 release), or it reports a final
+ * release version (`MAJOR.MINOR.PATCH`, no pre-release or build suffix) at or
+ * above 1.5.0. Anything else, including a missing, malformed or pre-release
+ * version, is not capable (fail closed).
+ * Stricter than `compareHostVersions` (host-update-rules.ts), which orders
+ * pre-releases: here a pre-release never counts.
+ * The one hello-side rule: the hello stash (`helloBootIdentity`, admitted as
+ * `bootIdentity`) and the relay session's launch backstop both read it; the
+ * runtime check stays with them. Every gate downstream reads the admitted
+ * feature (`missingHostCapability` / `hostCapabilitiesSql`).
+ */
+export function helloHasBootIdentity(daemon: {
+  version?: string | null;
+  capabilities: { bootIdentity?: number };
+}): boolean {
+  if (daemon.capabilities.bootIdentity === 1) return true;
+  const match = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/.exec(daemon.version ?? "");
+  if (!match) return false;
+  for (let i = 0; i < 3; i++) {
+    const part = Number(match[i + 1]);
+    const floor = BOOT_IDENTITY_FIRST_RELEASE[i] ?? 0;
+    if (part !== floor) return part > floor;
+  }
+  return true;
+}
+
 function known(capability: string): capability is HostCapability {
   return (HOST_CAPABILITIES as readonly string[]).includes(capability);
 }
@@ -126,6 +163,22 @@ export async function targetHasCapabilities(
   return rows.length > 0;
 }
 
+/**
+ * The daemon features with every capability's admitted and hello keys
+ * removed. Capability evidence belongs to one connection epoch: a writer that
+ * advances the epoch without a full hello (the frozen update channel) drops it,
+ * so no reader sees the previous daemon's capability on the new connection.
+ */
+export function withoutHostCapabilityEvidence(
+  features: Prisma.JsonValue | null | undefined,
+): Prisma.JsonObject {
+  if (features == null || typeof features !== "object" || Array.isArray(features)) return {};
+  const keys = new Set(
+    Object.values(FEATURES).flatMap((feature) => [feature.admitted, feature.hello]),
+  );
+  return Object.fromEntries(Object.entries(features).filter(([key]) => !keys.has(key)));
+}
+
 /** The capabilities these admitted daemon features satisfy (host views). */
 export function admittedHostCapabilities(
   features: Prisma.JsonValue | null | undefined,
@@ -140,11 +193,12 @@ export function knownHostCapabilities(required: readonly string[]): HostCapabili
 
 /**
  * What every revision wssp publishes from a guest (capture or build)
- * requires (imgcap I1). Fail closed: since 1.5 every daemon publishes images
- * without Incus templates and with cloud-init off, and no hello or version a
- * daemon reports can tell those builds from older ones (main kept the 1.4.1
- * version after the format changed). Over-requiring only keeps such a
- * revision off hosts that have not been updated.
+ * requires (imgcap I1). Fail closed on the publishing side: since 1.5 every
+ * daemon publishes images without Incus templates and with cloud-init off,
+ * and a 1.4.1-versioned development build of that format cannot be told from
+ * a real 1.4.1, so every published revision requires it. Over-requiring only
+ * keeps such a revision off hosts older than 1.5.0
+ * (`helloHasBootIdentity`).
  */
 export function publishedImageCapabilities(): HostCapability[] {
   return ["image.bootIdentity"];
