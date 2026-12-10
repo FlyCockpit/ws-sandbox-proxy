@@ -176,6 +176,7 @@ it("uses skipToken before an explicit max-limit refresh, replaces pages and rend
   expect(calls("listProcesses")[0]?.input).toMatchObject({ limit: FS_PROCESS_LIMITS.listMaxLimit });
   expect(document.querySelector("script, img, svg[onload]")).toBeNull();
   expect(screen.getAllByText(argvText(hostile, info.args))).toHaveLength(25);
+  expect(screen.queryByRole("button", { name: enSandboxes.observations.sendSignal })).toBeNull();
   for (const signal of ["Send TERM", "Send INT", "Send HUP"])
     expect(screen.queryByRole("button", { name: signal })).toBeNull();
   expect(screen.getAllByRole("button", { name: "Kill command" })).toHaveLength(25);
@@ -220,19 +221,44 @@ it.each([true, false])(
   },
 );
 
-it("derives enabled controls from supportedSignals and preserves stale-client typed refusal without cancel", async () => {
+it("groups non-SIGKILL signals in Send signal menu while keeping View output and Kill command visible", async () => {
   fake.current.supportedSignals = ["SIGTERM", "SIGINT", "SIGHUP", "SIGKILL"];
   fake.current.observationResults = [processPage()];
   fake.current.errors.signalProcess = [coded("signal_unsupported_on_guest")];
   await mount();
   await refresh();
-  for (const name of ["Send TERM", "Send INT", "Send HUP", "Kill command"])
-    expect(await screen.findByRole("button", { name })).toBeTruthy();
-  await userEvent.click(screen.getByRole("button", { name: "Send TERM" }));
+  expect(await screen.findByRole("button", { name: "View output" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Kill command" })).toBeTruthy();
+  const sendSignal = screen.getByRole("button", { name: enSandboxes.observations.sendSignal });
+  for (const name of ["Send TERM", "Send INT", "Send HUP"])
+    expect(screen.queryByRole("button", { name })).toBeNull();
+  await userEvent.click(sendSignal);
+  for (const name of ["Send TERM", "Send INT", "Send HUP"])
+    expect(await screen.findByRole("menuitem", { name })).toBeTruthy();
+  await userEvent.click(screen.getByRole("menuitem", { name: "Send TERM" }));
   await screen.findByText(enSandboxes.observations.signalUnsupported);
   expect(calls("signalProcess")).toHaveLength(1);
+  expect(calls("signalProcess")[0]?.input).toMatchObject({ signal: "SIGTERM" });
   expect(calls("killProcess")).toHaveLength(0);
   expect(calls("cancelOperation")).toHaveLength(0);
+  await userEvent.click(screen.getByRole("button", { name: enSandboxes.observations.sendSignal }));
+  await userEvent.click(await screen.findByRole("menuitem", { name: "Send INT" }));
+  await waitFor(() => expect(calls("signalProcess")).toHaveLength(2));
+  expect(calls("signalProcess")[1]?.input).toMatchObject({ signal: "SIGINT" });
+  await userEvent.click(screen.getByRole("button", { name: enSandboxes.observations.sendSignal }));
+  await userEvent.click(await screen.findByRole("menuitem", { name: "Send HUP" }));
+  await waitFor(() => expect(calls("signalProcess")).toHaveLength(3));
+  expect(calls("signalProcess")[2]?.input).toMatchObject({ signal: "SIGHUP" });
+});
+
+it("hides Send signal menu while keeping View output and Kill command when only SIGKILL is supported", async () => {
+  fake.current.supportedSignals = ["SIGKILL"];
+  fake.current.observationResults = [processPage()];
+  await mount();
+  await refresh();
+  expect(await screen.findByRole("button", { name: "View output" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Kill command" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: enSandboxes.observations.sendSignal })).toBeNull();
 });
 
 it("requires typing before kill and shows ACCEPTED and UNKNOWN without inferring killed or retry", async () => {
@@ -461,7 +487,10 @@ it.each([
   fake.current.observationResults = [processPage()];
   await mount();
   await refresh();
-  await userEvent.click(await screen.findByRole("button", { name: "Send TERM" }));
+  await userEvent.click(
+    await screen.findByRole("button", { name: enSandboxes.observations.sendSignal }),
+  );
+  await userEvent.click(await screen.findByRole("menuitem", { name: "Send TERM" }));
   await waitFor(() => expect(calls("signalProcess")).toHaveLength(1));
   Object.assign(fake.current.operations[1]!, { state: "FAILED", errorCode });
   await act(async () => {
@@ -577,7 +606,10 @@ it.each(["en-US", "es-MX"])(
       await userEvent.click(
         await screen.findByRole("button", { name: copy.observations.refreshProcesses }),
       );
-      await userEvent.click(await screen.findByRole("button", { name: copy.signals.SIGTERM }));
+      await userEvent.click(
+        await screen.findByRole("button", { name: copy.observations.sendSignal }),
+      );
+      await userEvent.click(await screen.findByRole("menuitem", { name: copy.signals.SIGTERM }));
       expect(await screen.findByText(copy.observations[state])).toBeTruthy();
       expect(screen.queryByText(copy.observations.failed)).toBeNull();
       expect(calls("killProcess")).toHaveLength(0);
@@ -616,7 +648,10 @@ it("an earlier signal refusal cannot hide a later explicitly confirmed kill", as
   fake.current.errors.signalProcess = [coded("signal_unsupported_on_guest")];
   await mount();
   await refresh();
-  await userEvent.click(await screen.findByRole("button", { name: "Send TERM" }));
+  await userEvent.click(
+    await screen.findByRole("button", { name: enSandboxes.observations.sendSignal }),
+  );
+  await userEvent.click(await screen.findByRole("menuitem", { name: "Send TERM" }));
   await screen.findByText(enSandboxes.observations.signalUnsupported);
   expect(calls("killProcess")).toHaveLength(0);
   await userEvent.click(screen.getByRole("button", { name: "Kill command" }));

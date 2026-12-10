@@ -104,12 +104,12 @@
     "selectorHint": "Usa su etiqueta latest o fija una revisión exacta. El servidor verifica la compatibilidad al asignar el host; cambiar la ubicación conserva tu selección.",
     "logicalOption": "{{label}} ({{slug}})",
     "revision": "Revisión",
-    "latest": "Versión más reciente (se elige al crear)",
+    "latest": "Revisión más reciente (se elige al crear)",
     "revisionOption": "Revisión {{revision}} · {{architecture}} · {{cpuCount}} vCPU · {{memoryGiB}} GiB · {{defaultDiskGiB}} GiB (mín. {{minDiskGiB}})",
     "revisionDiskHint": "Predeterminado {{defaultDiskGiB}} GiB; al menos {{minDiskGiB}} GiB (la raíz de la imagen). Un disco más grande amplía el sistema de archivos raíz en el primer arranque.",
     "revisionsFailed": "No se pudieron cargar las revisiones.",
     "moreRevisions": "Cargar más revisiones",
-    "latestSizeHint": "El tamaño de la versión más reciente solo se conoce al crear. Fija una versión en Versión de la plantilla para ver su tamaño aquí.",
+    "latestSizeHint": "El tamaño de la revisión más reciente solo se conoce al crear. Fija una revisión en Revisión de la plantilla para ver su tamaño aquí.",
     "capacityWaitHint": "Esperar conserva tu lugar en la fila; la duración empieza cuando el sandbox se coloca. Destrúyelo para dejar de esperar.",
     "wait": {
       "none": "Fallar de inmediato",
@@ -128,7 +128,7 @@
     "pageDescription": "Elige una plantilla y dónde se ejecuta. Todo lo demás tiene un valor predeterminado seguro que puedes cambiar en Avanzado.",
     "back": "Volver a sandboxes",
     "sectionTemplate": "Plantilla",
-    "sectionTemplateHint": "La imagen con la que arranca la VM. Se usa su versión más reciente salvo que fijes una en Avanzado.",
+    "sectionTemplateHint": "La imagen con la que arranca la VM. Se usa su revisión más reciente salvo que fijes una en Avanzado.",
     "sectionPlacement": "Dónde se ejecuta",
     "sectionPlacementHint": "Un grupo elige por ti su host menos cargado; un host lo ejecuta exactamente ahí.",
     "sectionBasics": "Nombre y duración",
@@ -186,7 +186,7 @@
     "networkTitle": "Red",
     "accessTitle": "Acceso",
     "loginsTitle": "Inicios de sesión de herramientas",
-    "versionTitle": "Versión de la plantilla",
+    "versionTitle": "Revisión de la plantilla",
     "chooseTemplateFirst": "Primero elige una plantilla.",
     "lifetimeHint": "Se cuenta cuando el servidor acepta tu solicitud. Una hora de forma predeterminada; el host o el grupo pueden permitir menos.",
     "summary": {
@@ -226,7 +226,7 @@
       "unlimited": "sin límite de tiempo"
     },
     "noTemplatesLink": "Crear una plantilla",
-    "noVersions": "{{label}} · Aún sin versiones",
+    "noVersions": "{{label}} · Aún sin revisiones",
     "templateOffHost": {
       "elsewhere": "{{template}} no está en {{host}}. Elige {{hosts}} u otra plantilla.",
       "nowhere": "{{template}} no está en {{host}}. Elige otro host u otra plantilla.",
@@ -237,9 +237,9 @@
     "previewPorts": "Puertos de vista previa",
     "previewPortsHint": "Puertos del invitado que podrás compartir después como enlace de vista previa, por ejemplo 3000, 8080. Déjalo vacío si no necesitas enlaces; un reenvío de puerto siempre funciona.",
     "showProblem": "Ir al campo",
-    "sizeNotSet": "Sin definir: se usa el tamaño de la versión más reciente.",
+    "sizeNotSet": "Sin definir: se usa el tamaño de la revisión más reciente.",
     "sizeUseTemplateDefault": "Usar el predeterminado de la plantilla",
-    "sizeDefaultSource": "versión {{revision}}",
+    "sizeDefaultSource": "revisión {{revision}}",
     "labelKeyInvalid": "{{key}} no puede ser un nombre de etiqueta: sin espacios, comillas ni =."
   },
   "credentials": {
@@ -353,7 +353,7 @@
     "guestIdentity": "UID {{uid}}, GID {{gid}}, {{home}}, {{shell}}",
     "operations": "Operaciones de este sandbox",
     "revisionId": "ID de revisión",
-    "templateVersion": "Versión de la plantilla",
+    "templateVersion": "Revisión de la plantilla",
     "placement": "Ubicación",
     "placementPool": "Grupo: {{label}}",
     "placementHost": "Host elegido: {{label}}",
@@ -726,7 +726,8 @@
     "refreshCapabilities": "Actualizar capacidades",
     "pidLabel": "PID del proceso envolvente en el huésped",
     "identityLabel": "Identidad",
-    "startedAtLabel": "Inicio"
+    "startedAtLabel": "Inicio",
+    "sendSignal": "Enviar señal"
   },
   "onboarding": {
     "title": "Pon en marcha tu primer sandbox",

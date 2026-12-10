@@ -57,6 +57,8 @@ const server = vi.hoisted(() => ({
   hostsError: null as unknown,
   createError: null as unknown,
   retireError: null as unknown,
+  retireRevisionError: null as unknown,
+  pruneError: null as unknown,
   deleteError: null as unknown,
   /** When set, createTemplate waits for this promise before answering. */
   createGate: null as Promise<void> | null,
@@ -317,11 +319,33 @@ vi.mock("@/utils/orpc", () => {
           ),
         },
         listRevisionChoices: { key: () => ["listRevisionChoices"] },
-        getImageSettings: { key: () => ["getImageSettings"] },
+        getImageSettings: {
+          key: () => ["getImageSettings"],
+          queryOptions: () => ({
+            queryKey: ["getImageSettings"],
+            queryFn: async () => ({
+              imagePlacement: "INHERIT" as const,
+              captureKeep: 5,
+              pruneAfterDays: null,
+              captureScrubPaths: [],
+            }),
+          }),
+        },
+        updateImageSettings: {
+          mutationOptions: () => ({
+            mutationFn: async (input: Record<string, unknown>) => {
+              record("updateImageSettings", input);
+              return { ok: true };
+            },
+          }),
+        },
         pruneNow: {
           mutationOptions: () => ({
             mutationFn: async (input: Record<string, unknown>) => {
               record("pruneNow", input);
+              const error = server.pruneError;
+              server.pruneError = null;
+              if (error) throw error;
               return { retired: 0 };
             },
           }),
@@ -354,6 +378,9 @@ vi.mock("@/utils/orpc", () => {
           mutationOptions: () => ({
             mutationFn: async (input: Record<string, unknown>) => {
               record("retireRevision", input);
+              const error = server.retireRevisionError;
+              server.retireRevisionError = null;
+              if (error) throw error;
               return { ok: true };
             },
           }),
@@ -518,6 +545,8 @@ beforeEach(() => {
   server.hostsError = null;
   server.createError = null;
   server.retireError = null;
+  server.retireRevisionError = null;
+  server.pruneError = null;
   server.createGate = null;
   server.hostsGate = null;
   server.seq = 0;
@@ -597,17 +626,17 @@ describe("templates list", () => {
     expect(screen.getByRole("button", { name: esCommon.actions.tryAgain })).toBeTruthy();
   });
 
-  it("shows logical identity and the separately pinned revision", async () => {
+  it("shows logical identity and the separately pinned revision without nested Layer 3 details", async () => {
     server.templates = [templateRow({ guestVersion: "2026-09" })];
     await mount();
     const row = await expand("tpl-a");
-    // `slug vN` leads; the revision cuid and fingerprint sit, short, under Advanced.
+    // `slug vN` leads; the revision cuid and fingerprint sit directly in a compact metadata row.
     await waitFor(() =>
       expect(row.querySelector("[data-revision-label]")?.textContent).toMatch(/^ubuntu v1/),
     );
-    const advanced = row.querySelector<HTMLElement>("[data-advanced-details]")!;
-    expect(advanced.hasAttribute("open")).toBe(false);
-    expect(within(advanced).getByText("sha256:abababababab…")).toBeTruthy();
+    expect(row.querySelector("[data-advanced-details]")).toBeNull();
+    const fingerprint = row.querySelector<HTMLElement>("[data-fingerprint]")!;
+    expect(within(fingerprint).getByText("sha256:abababababab…")).toBeTruthy();
     expect(row.textContent).not.toContain(FP);
     expect(row.getAttribute("data-usability")).toBe("active");
     expect(
@@ -1127,7 +1156,7 @@ it("links a version's defaults to a new version on the register page", async () 
   ];
   await mount();
   await expand("tpl-a");
-  expect(await screen.findByText("Defaults: 2 vCPU · 2048 MiB · 48 GiB disk")).toBeTruthy();
+  expect(await screen.findByText("Defaults: 2 vCPU · 2 GiB · 48 GiB disk")).toBeTruthy();
   const link = screen.getByText(enTemplates.appendWithSize).closest("a")!;
   expect(link.getAttribute("data-to")).toBe("/$lang/dashboard/templates/new/register");
   expect(link.getAttribute("data-search")).toBe(
@@ -1142,13 +1171,15 @@ describe("templates header and cards", () => {
     const header = document.querySelector<HTMLElement>("[data-page-actions]")!;
     expect(within(header).getAllByRole("button")).toHaveLength(1);
     expect(within(header).getByRole("button", { name: enTemplates.chooser.action })).toBeTruthy();
-    expect(within(header).getByText(enTemplates.builds.viewAll).getAttribute("data-to")).toBe(
-      "/$lang/dashboard/templates/builds",
-    );
+    const allBuilds = within(header).getByText(enTemplates.builds.viewAll);
+    expect(allBuilds.getAttribute("data-to")).toBe("/$lang/dashboard/templates/builds");
+    expect(allBuilds.className).toContain("border-input");
+    expect(allBuilds.className).not.toContain("border-transparent");
     expect(screen.getByText(enTemplates.subtitle)).toBeTruthy();
-    // The old jargon sits behind the About disclosure, collapsed.
+    // The old jargon sits behind the About disclosure, collapsed with a summary.
     const about = document.querySelector<HTMLDetailsElement>("[data-templates-about]")!;
     expect(about.open).toBe(false);
+    expect(within(about).getByText(enTemplates.requirements.summary)).toBeTruthy();
     expect(within(about).getByText(enTemplates.description)).toBeTruthy();
   });
 
@@ -1200,7 +1231,7 @@ describe("templates header and cards", () => {
       enTemplates.status.ready,
     );
     expect(ready.querySelector("[data-template-summary]")?.textContent).toContain(
-      "2 versions · latest v3",
+      "2 revisions · latest #3",
     );
     const empty = await findCard("tpl-empty");
     expect(empty.querySelector("[data-template-status]")?.textContent).toBe(
@@ -1269,12 +1300,137 @@ describe("templates header and cards", () => {
         name: enTemplates.card.more.replace("{{label}}", "Ubuntu"),
       }),
     );
-    const items = (await screen.findAllByRole("menuitem")).map((item) => item.textContent);
-    expect(items).toEqual([
+    const items = await screen.findAllByRole("menuitem");
+    expect(items.map((item) => item.textContent)).toEqual([
       enTemplates.card.registerVersion,
       enTemplates.images.settings.action,
       enTemplates.images.prune.action,
       enTemplates.archive.action,
     ]);
+    expect(items[2]?.getAttribute("data-variant")).toBe("destructive");
+    expect(items[3]?.getAttribute("data-variant")).toBe("destructive");
+  });
+
+  it("empty archived templates view offers Show active templates to reset the filter", async () => {
+    const user = userEvent.setup();
+    server.templates = [templateRow()];
+    await mount();
+    await findCard("tpl-a");
+    await user.click(screen.getByRole("button", { name: enTemplates.filter.retired }));
+    expect(await screen.findByText(enTemplates.empty.retiredTitle)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: enTemplates.empty.showActive }));
+    expect(await findCard("tpl-a")).toBeTruthy();
+  });
+
+  it("renders touch-safe inline warning helper text below revision badges and Host-local only", async () => {
+    server.templates = [templateRow()];
+    server.revisions = [
+      {
+        ...templateRow(),
+        id: "revision-warn",
+        templateId: "tpl-a",
+        revision: 1,
+        capturedWithGuestRoot: true,
+        requiredCapabilities: ["image.bootIdentity"],
+        pendingVerifyBuildId: "build-v",
+        sourceKind: "UPSTREAM",
+        image: null,
+      },
+    ];
+    await mount();
+    await expand("tpl-a");
+    await screen.findByText("ubuntu v1");
+    expect(document.querySelector('[data-image-state="NONE"]')?.textContent).toBe(
+      enTemplates.images.state.NONE,
+    );
+    expect(document.querySelector('[data-revision-hint="guestRoot"]')?.textContent).toBe(
+      enTemplates.builds.revisionBadge.guestRootHint,
+    );
+    expect(document.querySelector('[data-revision-hint="bootIdentity"]')?.textContent).toBe(
+      enTemplates.builds.revisionBadge.bootIdentityHint,
+    );
+    expect(document.querySelector('[data-revision-hint="verifying"]')?.textContent).toBe(
+      enTemplates.builds.revisionBadge.verifyingHint,
+    );
+    expect(document.querySelector('[data-revision-hint="upstream"]')?.textContent).toBe(
+      enTemplates.builds.revisionBadge.upstreamHint,
+    );
+  });
+
+  it("Manage revision shows inline tag validation, success toasts, and keeps retire errors inside the confirm modal", async () => {
+    const user = userEvent.setup();
+    server.templates = [templateRow()];
+    await mount();
+    await expand("tpl-a");
+    await user.click(await screen.findByRole("button", { name: enTemplates.manageRevision }));
+    const sheet = within(dialog());
+    // Close X + pinned SheetFooter exist.
+    expect(dialog().querySelector('[data-slot="sheet-footer"]')).toBeTruthy();
+    expect(dialog().querySelector('[data-slot="sheet-close"]')).toBeTruthy();
+    // Invalid tag shows inline error, focuses the field, and resets when closed and reopened.
+    const tagInput = sheet.getByLabelText(enTemplates.tagLabel);
+    await user.clear(tagInput);
+    await user.type(tagInput, "-bad");
+    await user.click(sheet.getByRole("button", { name: enTemplates.setTag }));
+    expect(await sheet.findByText(enTemplates.invalidTag)).toBeTruthy();
+    expect(document.activeElement).toBe(tagInput);
+    expect(calls("setTag")).toHaveLength(0);
+    const footer = dialog().querySelector('[data-slot="sheet-footer"]') as HTMLElement;
+    await user.click(within(footer).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await user.click(screen.getByRole("button", { name: enTemplates.manageRevision }));
+    const reopened = within(dialog());
+    expect((reopened.getByLabelText(enTemplates.tagLabel) as HTMLInputElement).value).toBe(
+      "latest",
+    );
+    expect(reopened.queryByText(enTemplates.invalidTag)).toBeNull();
+    // Retire refusal renders inside the open ConfirmDeleteDialog.
+    server.retireRevisionError = Object.assign(new Error("in use"), {
+      code: "CONFLICT",
+      data: { code: "sandbox.template_in_use" },
+    });
+    await user.click(reopened.getByRole("button", { name: enTemplates.retireRevision }));
+    const confirm = await screen.findByRole("alertdialog");
+    await user.type(within(confirm).getByLabelText(enTemplates.retirePrompt), "tpl-a-revision");
+    await user.click(within(confirm).getByRole("button", { name: enTemplates.retireRevision }));
+    expect((await within(confirm).findByRole("alert")).textContent).toBe(enTemplates.problem.inUse);
+    expect(screen.getByRole("alertdialog")).toBe(confirm);
+  });
+
+  it("Prune now keeps confirm dialog open on error and Image settings uses pinned SheetFooter with Save changes", async () => {
+    const user = userEvent.setup();
+    server.imageMode = "s3";
+    server.templates = [templateRow()];
+    await mount();
+    await findCard("tpl-a");
+    // Image settings sheet has pinned footer with Cancel + Save changes.
+    await overflow(user, "Ubuntu", enTemplates.images.settings.action);
+    const settingsSheet = await screen.findByRole("dialog");
+    const footer = settingsSheet.querySelector<HTMLElement>('[data-slot="sheet-footer"]')!;
+    expect(footer).toBeTruthy();
+    await waitFor(() =>
+      expect(
+        within(footer).getByRole("button", { name: enCommon.actions.saveChanges }),
+      ).toBeTruthy(),
+    );
+    await user.click(within(footer).getByRole("button", { name: enCommon.actions.cancel }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // Prune now keeps dialog open with inline error on failure.
+    server.pruneError = new Error("failed");
+    await overflow(user, "Ubuntu", enTemplates.images.prune.action);
+    const confirm = await screen.findByRole("alertdialog");
+    await user.type(
+      within(confirm).getByLabelText(
+        enTemplates.images.prune.typePrompt.replace("{{slug}}", "ubuntu"),
+      ),
+      "ubuntu",
+    );
+    await user.click(
+      within(confirm).getByRole("button", { name: enTemplates.images.prune.confirm }),
+    );
+    expect((await within(confirm).findByRole("alert")).textContent).toBe(
+      enTemplates.images.prune.failed,
+    );
+    expect(screen.getByRole("alertdialog")).toBe(confirm);
   });
 });

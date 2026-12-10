@@ -27,13 +27,29 @@ const server = vi.hoisted(() => ({
   members: [] as Record<string, unknown>[],
   host: null as Record<string, unknown> | null,
   hostPolicy: null as Record<string, unknown> | null,
+  cancelError: null as unknown,
 }));
 
 vi.mock("@wssp/ui/components/sileo", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => vi.fn(),
-  Link: ({ children, className }: { children: ReactNode; className?: string }) => (
-    <a className={className} href="#link">
+  Link: ({
+    children,
+    className,
+    to,
+    search,
+  }: {
+    children: ReactNode;
+    className?: string;
+    to?: string;
+    search?: unknown;
+  }) => (
+    <a
+      className={className}
+      href="#link"
+      data-to={to}
+      data-search={search ? JSON.stringify(search) : undefined}
+    >
       {children}
     </a>
   ),
@@ -106,6 +122,9 @@ vi.mock("@/utils/orpc", () => {
           mutationOptions: () => ({
             mutationFn: async (input: { id: string }) => {
               record("cancel", input);
+              const error = server.cancelError;
+              server.cancelError = null;
+              if (error) throw error;
               const next = { ...server.build, state: "CANCELLING" };
               server.build = next;
               return structuredClone(next);
@@ -131,6 +150,7 @@ function build(overrides: Record<string, unknown> = {}) {
   return {
     id: "build_1",
     templateId: "tpl_1",
+    templateCanBuild: true,
     tag: "latest",
     acceptedBy: "session",
     state: "RUNNING",
@@ -193,6 +213,7 @@ beforeEach(() => {
   server.pool = { id: "pool_1", label: "Pool A", slug: "pool-a", memberCount: 1 };
   server.members = [];
   server.host = null;
+  server.cancelError = null;
 });
 afterEach(() => cleanup());
 
@@ -236,6 +257,10 @@ describe("TemplateBuildDetailPage", () => {
     const buildLabel = await screen.findByText("Build digest");
     const advanced = buildLabel.closest("details")!;
     expect(advanced.hasAttribute("open")).toBe(false);
+    expect(advanced.querySelector("summary")?.textContent).toContain(
+      enTemplates.builds.detail.idsAndDigests,
+    );
+    expect(advanced.querySelector("summary")?.textContent).toContain("build_1");
     expect(advanced.textContent).toContain(`${"b".repeat(12)}…`);
     expect(advanced.textContent).toContain(`${"a".repeat(12)}…`);
     expect(screen.getByText("Recipe digest")).toBeTruthy();
@@ -702,5 +727,70 @@ describe("TemplateBuildDetailPage", () => {
     expect(screen.getByText(/Halo 0 — not enough free memory/)).toBeTruthy();
     expect(screen.getByText(/Halo 1 — egress guard unavailable/)).toBeTruthy();
     expect(screen.getAllByText("Open Hosts")).toHaveLength(2);
+  });
+
+  it.each(["FAILED", "CANCELLED"] as const)(
+    "terminal %s build with 0 steps shows accurate minutes, steps copy, and Build again CTA",
+    async (state) => {
+      server.build = build({
+        state,
+        phase: null,
+        steps: [],
+        chargedMinutes: null,
+        reservedMinutes: 30,
+        timeoutMinutes: 30,
+        cleanupState: "DONE",
+        completedAt: "2026-11-03T10:02:00.000Z",
+      });
+      renderPage();
+      expect(await screen.findByText("No steps were recorded for this build.")).toBeTruthy();
+      expect(screen.getByText("0 charged (limit 30)")).toBeTruthy();
+      expect(screen.queryByText("30 reserved (limit 30)")).toBeNull();
+      const buildAgain = screen.getByRole("link", { name: enTemplates.card.buildAgain });
+      expect(buildAgain.getAttribute("data-to")).toBe("/$lang/dashboard/templates/new/build");
+      expect(buildAgain.getAttribute("data-search")).toBe(JSON.stringify({ template: "tpl_1" }));
+    },
+  );
+
+  it.each(["FAILED", "CANCELLED"] as const)(
+    "hides Build again on %s builds when template is community-managed or archived",
+    async (state) => {
+      server.build = build({
+        state,
+        phase: null,
+        templateCanBuild: false,
+        steps: [],
+        chargedMinutes: 0,
+        cleanupState: "DONE",
+        completedAt: "2026-11-03T10:02:00.000Z",
+      });
+      renderPage();
+      expect(await screen.findByText("No steps were recorded for this build.")).toBeTruthy();
+      expect(screen.queryByRole("link", { name: enTemplates.card.buildAgain })).toBeNull();
+    },
+  );
+
+  it("keeps Cancel build dialog open with inline error on refusal and clears on reopen", async () => {
+    const user = userEvent.setup();
+    server.cancelError = Object.assign(new Error("already finished"), {
+      code: "CONFLICT",
+      data: { code: "template.build_not_cancellable" },
+    });
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Cancel build" }));
+    const dialog = await screen.findByRole("alertdialog");
+    await user.type(screen.getByLabelText("Type the build ID to confirm"), "build_1");
+    const confirm = Array.from(dialog.querySelectorAll("button")).find(
+      (button) => button.textContent === "Cancel build",
+    ) as HTMLButtonElement;
+    await user.click(confirm);
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      enTemplates.builds.problem.notCancellable,
+    );
+    expect(screen.getByRole("alertdialog")).toBe(dialog);
+    await user.click(screen.getByRole("button", { name: enCommon.actions.cancel }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    await user.click(screen.getByRole("button", { name: "Cancel build" }));
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

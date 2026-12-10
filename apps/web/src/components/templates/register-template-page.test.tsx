@@ -46,6 +46,7 @@ const server = vi.hoisted(() => ({
   template: null as Record<string, unknown> | null,
   revision: null as Record<string, unknown> | null,
   templateError: null as unknown,
+  revisionError: null as unknown,
 }));
 
 const navigate = vi.hoisted(() => vi.fn());
@@ -83,6 +84,7 @@ vi.mock("@/utils/orpc", () => {
       queryFn: async () => {
         record(procedure, input);
         if (procedure === "getTemplate" && server.templateError) throw server.templateError;
+        if (procedure === "getTemplateRevision" && server.revisionError) throw server.revisionError;
         const value = row();
         if (!value) throw Object.assign(new Error("not found"), { code: "NOT_FOUND" });
         return structuredClone(value);
@@ -202,6 +204,7 @@ beforeEach(() => {
   server.template = null;
   server.revision = null;
   server.templateError = null;
+  server.revisionError = null;
   navigate.mockReset();
   toast.success.mockReset();
 });
@@ -217,8 +220,12 @@ async function fillValid(user: ReturnType<typeof userEvent.setup>) {
   await user.type(page().getByLabelText(enTemplates.form.imageRef), "local:ubuntu-dev");
 }
 
-const submit = (user: ReturnType<typeof userEvent.setup>) =>
-  user.click(page().getByRole("button", { name: enTemplates.register.submit }));
+const submit = (user: ReturnType<typeof userEvent.setup>, version = false) =>
+  user.click(
+    page().getByRole("button", {
+      name: version ? enTemplates.register.submitVersion : enTemplates.register.submit,
+    }),
+  );
 
 /** Environment rows through the KeyValueEditor's .env text mode. */
 function typeEnv(label: string, text: string, textMode = enCommon.forms.keyValue.textMode) {
@@ -241,7 +248,7 @@ describe("register an existing image", () => {
     const summary = (name: string) =>
       document.querySelector(`[data-advanced="${name}"] [data-slot="advanced-section-summary"]`)
         ?.textContent;
-    expect(summary("size")).toBe("1 vCPU · 1024 MiB · 32 GiB disk");
+    expect(summary("size")).toBe("1 vCPU · 1 GiB · 32 GiB disk");
     expect(summary("env")).toBe(enTemplates.registerPage.summary.envNone);
     expect(summary("guest")).toBe("uid 1000 · gid 1000 · /home/user · /bin/bash");
     expect(screen.queryByText(/JSON/)).toBeNull();
@@ -542,7 +549,7 @@ describe("register an existing image", () => {
     };
     const user = userEvent.setup();
     await mount({ templateId: "tpl-a", fromRevisionId: "rev-1" });
-    expect(screen.getByRole("heading", { name: "Add a version to Ubuntu" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Add a revision to Ubuntu" })).toBeTruthy();
     expect(page().queryByLabelText(enTemplates.form.label)).toBeNull();
     expect(page().queryByLabelText(enTemplates.form.slug)).toBeNull();
     const cpu = page().getByLabelText(enTemplates.form.cpuCount) as HTMLInputElement;
@@ -561,7 +568,7 @@ describe("register an existing image", () => {
     await waitFor(() => expect(page().getByLabelText(enTemplates.form.host)).toBeTruthy());
     await selectOption(user, page().getByLabelText(enTemplates.form.host), /^Alpha \(alpha\)/);
     await user.type(page().getByLabelText(enTemplates.form.imageRef), "local:ubuntu-dev");
-    await submit(user);
+    await submit(user, true);
     await waitFor(() => expect(calls("appendRevision")).toHaveLength(1));
     expect(calls("appendRevision")[0]?.input).toMatchObject({
       templateId: "tpl-a",
@@ -625,5 +632,42 @@ describe("register an existing image", () => {
     await client.refetchQueries({ queryKey: ["getTemplate"] });
     expect(await screen.findByText(enTemplates.registerPage.templateFailed)).toBeTruthy();
     expect(screen.queryByRole("form")).toBeNull();
+  });
+
+  it("shows pool-specific checking status, empty hosts link, and fromRevisionId error retry", async () => {
+    let release!: () => void;
+    server.createGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const user = userEvent.setup();
+    server.hosts = [];
+    await mount();
+    expect(await screen.findByText(enTemplates.form.noHosts)).toBeTruthy();
+    expect(
+      screen.getByRole("link", { name: enTemplates.preflight.openHosts }).getAttribute("data-to"),
+    ).toBe("/$lang/settings/hosts");
+    await user.click(page().getByRole("button", { name: enTemplates.registerPage.wherePool }));
+    await selectOption(user, page().getByLabelText(enHosts.sharing.choosePool), /Shared pool/);
+    await selectOption(
+      user,
+      page().getByLabelText(enHosts.sharing.chooseMember),
+      enHosts.sharing.memberOption.replace("{{n}}", "1"),
+    );
+    await user.type(page().getByLabelText(enTemplates.form.label), "Pool img");
+    await user.type(page().getByLabelText(enTemplates.form.poolImageRef), FP);
+    await submit(user);
+    const pending = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>('[data-image-check="pending"]');
+      expect(node).not.toBeNull();
+      return node!;
+    });
+    expect(pending.textContent).toBe(enTemplates.register.checkingPool);
+    release();
+    await screen.findByRole("region", { name: enTemplates.register.resultLabel });
+    cleanup();
+    server.template = { id: "tpl-a", slug: "ubuntu", label: "Ubuntu", archivedAt: null };
+    server.revisionError = new Error("source revision failed");
+    await mount({ templateId: "tpl-a", fromRevisionId: "rev-missing" });
+    expect(await screen.findByText(enTemplates.registerPage.fromRevisionFailed)).toBeTruthy();
   });
 });

@@ -34,6 +34,7 @@ import { displayTextError } from "@/lib/display-text";
 import { hostConnectionState } from "@/lib/host-status";
 import { entriesToRecord, PROTOTYPE_NAMES, stateField } from "@/lib/key-value-entries";
 import { isQueryAccessError } from "@/lib/query-access-error";
+import { formatMemoryGiB } from "@/lib/sandbox-size";
 import {
   DEFAULT_TEMPLATE_DRAFT,
   envRowsToDraft,
@@ -137,20 +138,31 @@ export function RegisterTemplatePage({
           minDiskGiB: from.data.minDiskGiB,
         }
       : undefined;
-  return (
-    <RegisterTemplateForm
-      lang={lang}
-      logical={template.data ? template.data : undefined}
-      initialSize={size}
-      notice={
-        template.isError ? (
+  const notices =
+    template.isError || (fromRevisionId !== undefined && from.isError) ? (
+      <div className="flex min-w-0 flex-col gap-2">
+        {template.isError ? (
           <InlineRetry
             variant="destructive"
             message={t("templates:registerPage.templateFailed")}
             onRetry={() => void template.refetch()}
           />
-        ) : null
-      }
+        ) : null}
+        {fromRevisionId !== undefined && from.isError ? (
+          <InlineRetry
+            variant="destructive"
+            message={t("templates:registerPage.fromRevisionFailed")}
+            onRetry={() => void from.refetch()}
+          />
+        ) : null}
+      </div>
+    ) : null;
+  return (
+    <RegisterTemplateForm
+      lang={lang}
+      logical={template.data ? template.data : undefined}
+      initialSize={size}
+      notice={notices}
     />
   );
 }
@@ -188,7 +200,7 @@ function RegisterTemplateForm({
   /** Shown above the sections (a failed template refetch's retry). */
   notice?: ReactNode;
 }) {
-  const { t } = useTranslation(["templates", "hosts", "common"]);
+  const { t, i18n } = useTranslation(["templates", "hosts", "common"]);
   const editorLabels = useKeyValueEditorLabels();
   const kvLabels = useMemo(
     () => ({ ...editorLabels, add: t("templates:registerPage.addVariable") }),
@@ -360,7 +372,7 @@ function RegisterTemplateForm({
             {t("templates:register.resultTitle", { label: registered.label })}
           </h1>
           <p data-registered-revision="" className="text-sm">
-            {registered.revision}
+            <BidiText>{registered.revision}</BidiText>
           </p>
           <p className="text-sm text-muted-foreground">{t("templates:register.resultHint")}</p>
           <div className="flex flex-wrap gap-2">
@@ -389,9 +401,14 @@ function RegisterTemplateForm({
     home: values.guestHome,
     shell: values.guestShell,
   });
+  const memoryNum = Number(values.memoryMiB);
+  const memoryDisplay =
+    values.memoryMiB.trim() !== "" && Number.isFinite(memoryNum) && memoryNum > 0
+      ? formatMemoryGiB(memoryNum, i18n.language)
+      : values.memoryMiB || "—";
   const sizeSummary = t("templates:registerPage.summary.size", {
     cpu: values.cpuCount,
-    memory: values.memoryMiB,
+    memory: memoryDisplay,
     disk: values.defaultDiskGiB,
   });
   const detailsSummary = t("templates:registerPage.summary.details", {
@@ -423,7 +440,11 @@ function RegisterTemplateForm({
           <FormPageStatus>
             {register.isPending ? (
               <span role="status" data-image-check="pending">
-                {t("templates:register.checking", { host: selectedHost?.label ?? values.hostId })}
+                {poolTarget
+                  ? t("templates:register.checkingPool")
+                  : t("templates:register.checking", {
+                      host: selectedHost?.label ?? values.hostId,
+                    })}
               </span>
             ) : problem ? (
               <span role="alert" data-image-check="failed" className="text-destructive">
@@ -447,7 +468,9 @@ function RegisterTemplateForm({
             {t("common:actions.cancel")}
           </Button>
           <Button type="submit" size="touch" disabled={register.isPending}>
-            {register.isPending ? t("templates:register.pending") : t("templates:register.submit")}
+            {register.isPending
+              ? t("templates:register.pending")
+              : t(logical ? "templates:register.submitVersion" : "templates:register.submit")}
           </Button>
         </>
       }
@@ -494,7 +517,16 @@ function RegisterTemplateForm({
               ) : hostsQuery.isPending ? (
                 <SkeletonList count={1} className="rounded-xl border" />
               ) : hosts.length === 0 ? (
-                <p className="text-sm text-muted-foreground">{t("templates:form.noHosts")}</p>
+                <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+                  <span>{t("templates:form.noHosts")}</span>
+                  <Link
+                    to="/$lang/settings/hosts"
+                    params={{ lang }}
+                    className="inline-flex min-h-11 items-center font-medium text-foreground underline underline-offset-4"
+                  >
+                    {t("templates:preflight.openHosts")}
+                  </Link>
+                </div>
               ) : (
                 <FormSelect
                   id={hostSelectId}

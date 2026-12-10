@@ -1,8 +1,10 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
+import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button, buttonVariants } from "@wssp/ui/components/button";
 import { Label } from "@wssp/ui/components/label";
 import { SelectItem } from "@wssp/ui/components/select";
+import { cn } from "@wssp/ui/lib/utils";
 import { Hammer } from "lucide-react";
 import { useId } from "react";
 import { useTranslation } from "react-i18next";
@@ -14,6 +16,7 @@ import { PageHeader } from "@/components/page-shell";
 import { QueryBoundary } from "@/components/query-boundary";
 import { SkeletonList } from "@/components/skeleton-list";
 import { useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { isolateDisplayText } from "@/i18n/interpolation";
 import {
   BUILD_LIST_REFETCH_MS,
   type BuildState,
@@ -61,6 +64,7 @@ export function TemplateBuildsPage({
   const builds = query.data?.pages.flatMap((page) => page.items);
   // The filtered template's name, from any listed build of it (else its id).
   const filterName = builds?.find((build) => build.templateId === search.templateId)?.templateName;
+  const hasFilters = Boolean(search.state || search.templateId);
   const now = Date.now();
 
   return (
@@ -104,7 +108,11 @@ export function TemplateBuildsPage({
         {search.templateId ? (
           <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
             <span className="break-all" data-build-template-filter={search.templateId}>
-              {t("templates:builds.filter.template", { id: filterName ?? search.templateId })}
+              <BidiText>
+                {t("templates:builds.filter.template", {
+                  id: isolateDisplayText(filterName ?? search.templateId),
+                })}
+              </BidiText>
             </span>
             <Button
               type="button"
@@ -132,8 +140,36 @@ export function TemplateBuildsPage({
         empty={
           <EmptyState
             className="rounded-xl border px-4"
-            title={t("templates:builds.empty.title")}
-            description={t("templates:builds.empty.description")}
+            title={t(
+              hasFilters ? "templates:builds.empty.filteredTitle" : "templates:builds.empty.title",
+            )}
+            description={t(
+              hasFilters
+                ? "templates:builds.empty.filteredDescription"
+                : "templates:builds.empty.description",
+            )}
+            action={
+              hasFilters ? (
+                <Button
+                  type="button"
+                  size="touch"
+                  variant="outline"
+                  className="mt-2"
+                  onClick={() => onSearchChange({})}
+                >
+                  {t("templates:builds.empty.clearFilters")}
+                </Button>
+              ) : (
+                <Link
+                  to="/$lang/dashboard/templates/new/build"
+                  params={{ lang }}
+                  className={cn(buttonVariants({ size: "touch" }), "mt-2")}
+                >
+                  <Hammer aria-hidden="true" />
+                  {t("templates:builds.newAction")}
+                </Link>
+              )
+            }
           />
         }
       >

@@ -452,7 +452,7 @@ describe("sdk key list", () => {
     // M7-S11: the allowlist names each host and template, not just counts.
     expect(key.querySelector("[data-allowlist=hosts]")?.textContent).toBe("Hosts: Desk (desk-01)");
     expect(key.querySelector("[data-allowlist=templates]")?.textContent).toBe(
-      "Template versions: ubuntu-24.04 · tpl-a and debian-13 · tpl-b",
+      "Template revisions: ubuntu-24.04 · tpl-a and debian-13 · tpl-b",
     );
     expect(key.querySelector("[data-last-used]")?.textContent).toBe("2 hours ago");
     expect(key.querySelector("[data-expiry]")?.textContent).toBe(enCredentials.dates.expired);

@@ -23,17 +23,18 @@ import {
   SheetBody,
   SheetContent,
   SheetDescription,
+  SheetFooter,
   SheetHeader,
   SheetTitle,
 } from "@wssp/ui/components/sheet";
 import { toast } from "@wssp/ui/components/sileo";
 import { TextField } from "@wssp/ui/components/text-field";
+import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
 import { cn } from "@wssp/ui/lib/utils";
 import { Archive, ChevronDown, Hammer, HardDrive, Plus, Trash2 } from "lucide-react";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
-import { AdvancedDetails } from "@/components/advanced-details";
 import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
 import { CopyableId } from "@/components/copyable-id";
 import { DASHBOARD_PAGE_LIMIT } from "@/components/dashboard/resource-list";
@@ -54,6 +55,7 @@ import { docsUrl } from "@/lib/docs-links";
 import { dateTimeTitle } from "@/lib/format-date-time";
 import { toMs } from "@/lib/host-status";
 import { createIdleBackoff } from "@/lib/poll-backoff";
+import { formatMemoryGiB } from "@/lib/sandbox-size";
 import { isLaunchableRevision } from "@/lib/template-build-rules";
 import {
   registrableHosts,
@@ -201,7 +203,17 @@ export function TemplatesPage({
                 : "templates:empty.description",
             )}
             action={
-              status === "retired" ? null : (
+              status === "retired" ? (
+                <Button
+                  type="button"
+                  size="touch"
+                  variant="outline"
+                  className="mt-2"
+                  onClick={() => setStatus("active")}
+                >
+                  {t("templates:empty.showActive")}
+                </Button>
+              ) : (
                 <Button
                   type="button"
                   size="touch"
@@ -263,6 +275,7 @@ function AboutTemplates() {
   return (
     <AdvancedSection
       title={t("templates:requirements.about")}
+      summary={t("templates:requirements.summary")}
       data-templates-about=""
       // A boxed disclosure on the list page, not a form section.
       className="rounded-lg border bg-card px-3 text-card-foreground"
@@ -555,7 +568,7 @@ function TemplateCard({
 
 function TemplateRevisionList({ template, lang }: { template: TemplateItem; lang: string }) {
   const templateId = template.id;
-  const { t } = useTranslation("templates");
+  const { t, i18n } = useTranslation("templates");
   const revisions = useInfiniteQuery({
     ...orpc.sandboxTemplates.listRevisions.infiniteOptions({
       ...cursorPages,
@@ -578,66 +591,76 @@ function TemplateRevisionList({ template, lang }: { template: TemplateItem; lang
       {revisions.data?.pages
         .flatMap((page) => page.items)
         .map((revision) => (
-          <div key={revision.id} data-revision={revision.id} className="min-w-0 rounded border p-3">
-            <p data-revision-label="" className="text-sm font-medium">
-              {revisionLabel({ slug: template.slug, revision: revision.revision })}
-              <span className="text-xs font-normal text-muted-foreground">
-                {" · "}
-                <BidiText>{revision.architecture}</BidiText>
-              </span>
-            </p>
-            <p data-revision-size="" className="text-xs tabular-nums">
-              {t("revisionSize", {
-                cpuCount: revision.cpuCount,
-                memoryMiB: revision.memoryMiB,
-                defaultDiskGiB: revision.defaultDiskGiB,
-              })}
-            </p>
-            <p data-revision-min-disk="" className="text-xs tabular-nums text-muted-foreground">
-              {t("revisionMinDisk", { minDiskGiB: revision.minDiskGiB })}
-            </p>
+          <div
+            key={revision.id}
+            data-revision={revision.id}
+            className="flex min-w-0 flex-col gap-2.5 rounded-lg border p-3"
+          >
+            <div className="flex min-w-0 flex-col gap-1">
+              <p data-revision-label="" className="text-sm font-medium">
+                <BidiText>
+                  {revisionLabel({ slug: template.slug, revision: revision.revision })}
+                </BidiText>
+                <span className="text-xs font-normal text-muted-foreground">
+                  {" · "}
+                  <BidiText>{revision.architecture}</BidiText>
+                </span>
+              </p>
+              <p data-revision-size="" className="text-xs tabular-nums">
+                {t("revisionSize", {
+                  cpuCount: revision.cpuCount,
+                  memoryGiB: formatMemoryGiB(revision.memoryMiB, i18n.language),
+                  defaultDiskGiB: revision.defaultDiskGiB,
+                })}
+              </p>
+              <p data-revision-min-disk="" className="text-xs tabular-nums text-muted-foreground">
+                {t("revisionMinDisk", { minDiskGiB: revision.minDiskGiB })}
+              </p>
+            </div>
             <RevisionImageBadges revision={revision} lang={lang} />
-            {template.archivedAt === null ? (
-              <PublishRevisionButton revision={revision} lang={lang} />
-            ) : null}
-            {template.archivedAt === null && !template.communitySource ? (
-              <Link
-                to="/$lang/dashboard/templates/new/register"
-                params={{ lang }}
-                search={{ template: template.id, from: revision.id }}
-                className={cn(buttonVariants({ variant: "secondary", size: "touch" }), "mt-2")}
-              >
-                {t("appendWithSize")}
-              </Link>
-            ) : null}
             <RevisionAvailability
               templateId={templateId}
               revisionId={revision.id}
               upstream={revision.sourceKind === "UPSTREAM"}
               lang={lang}
             />
-            <AdvancedDetails>
-              <div className="flex min-w-0 flex-col gap-1">
+            <div className="flex min-w-0 flex-wrap gap-x-6 gap-y-2 border-t pt-2.5">
+              <div className="flex min-w-0 flex-col gap-0.5">
                 <span className="text-xs text-muted-foreground">{t("revisionId")}</span>
                 <CopyableId value={revision.id} label={t("revisionId")} />
               </div>
-              <div data-fingerprint="" className="flex min-w-0 flex-col gap-1">
+              <div data-fingerprint="" className="flex min-w-0 flex-col gap-0.5">
                 <span className="text-xs text-muted-foreground">{t("fingerprint")}</span>
                 <CopyableId value={revision.incusFingerprint} label={t("fingerprint")} />
               </div>
-            </AdvancedDetails>
-            {revision.retiredAt === null ? (
-              <RevisionActions
-                templateId={templateId}
-                revisionId={revision.id}
-                title={revisionLabel({ slug: template.slug, revision: revision.revision })}
-                lang={lang}
-                launchable={isLaunchableRevision(revision)}
-                taggable={!template.communitySource}
-              />
-            ) : (
-              <p className="text-xs">{t("usability.archived")}</p>
-            )}
+            </div>
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              {template.archivedAt === null ? (
+                <PublishRevisionButton revision={revision} lang={lang} />
+              ) : null}
+              {template.archivedAt === null && !template.communitySource ? (
+                <Link
+                  to="/$lang/dashboard/templates/new/register"
+                  params={{ lang }}
+                  search={{ template: template.id, from: revision.id }}
+                  className={buttonVariants({ variant: "secondary", size: "touch" })}
+                >
+                  {t("appendWithSize")}
+                </Link>
+              ) : null}
+              {revision.retiredAt === null ? (
+                <RevisionActions
+                  templateId={templateId}
+                  revisionId={revision.id}
+                  title={revisionLabel({ slug: template.slug, revision: revision.revision })}
+                  lang={lang}
+                  launchable={isLaunchableRevision(revision)}
+                  taggable={!template.communitySource}
+                />
+              ) : (
+                <p className="text-xs text-muted-foreground">{t("usability.archived")}</p>
+              )}
+            </div>
           </div>
         ))}
       {revisions.isPending ? <SkeletonList count={1} className="rounded-xl border" /> : null}
@@ -743,6 +766,7 @@ function RevisionActions({
   const [open, setOpen] = useState(false);
   const [retiring, setRetiring] = useState(false);
   const [problem, setProblem] = useState<TemplateProblem | null>(null);
+  const [retireProblem, setRetireProblem] = useState<TemplateProblem | null>(null);
   const hostId = useId();
   const [poolTarget, setPoolTarget] = useState({ poolId: "", memberId: "" });
   const redirect = useTwoFactorRedirect(lang);
@@ -754,10 +778,15 @@ function RevisionActions({
     });
     setOpen(false);
     setRetiring(false);
+    setRetireProblem(null);
   };
   const tag = useMutation({
     ...orpc.sandboxTemplates.setTag.mutationOptions(),
-    onSuccess: refresh,
+    onMutate: () => setProblem(null),
+    onSuccess: () => {
+      toast.success(t("templates:tagUpdated"));
+      refresh();
+    },
     onError: (error) => {
       if (!redirect(error)) setProblem(templateProblem(error));
     },
@@ -765,7 +794,11 @@ function RevisionActions({
   });
   const associate = useMutation({
     ...orpc.sandboxTemplates.associateAvailability.mutationOptions(),
-    onSuccess: refresh,
+    onMutate: () => setProblem(null),
+    onSuccess: () => {
+      toast.success(t("templates:availabilityVerified"));
+      refresh();
+    },
     onError: (error) => {
       if (!redirect(error)) setProblem(templateProblem(error));
     },
@@ -773,12 +806,18 @@ function RevisionActions({
   });
   const retire = useMutation({
     ...orpc.sandboxTemplates.retireRevision.mutationOptions(),
-    onSuccess: refresh,
+    onMutate: () => setRetireProblem(null),
+    onSuccess: () => {
+      toast.success(t("templates:revisionRetired"));
+      refresh();
+    },
     onError: (error) => {
-      if (!redirect(error)) setProblem(templateProblem(error));
+      if (redirect(error)) setRetiring(false);
+      else setRetireProblem(templateProblem(error));
     },
     meta: { skipGlobalErrorToast: true },
   });
+  const tagFormRef = useRef<HTMLFormElement>(null);
   const form = useForm({
     defaultValues: { tag: "latest", hostId: "" },
     validators: {
@@ -787,6 +826,7 @@ function RevisionActions({
         hostId: z.string(),
       }),
     },
+    onSubmitInvalid: () => focusFirstInvalidField(tagFormRef.current),
     onSubmit: ({ value }) => tag.mutate({ templateId, revisionId, tag: value.tag }),
   });
   const value = useStore(form.store, (state) => state.values);
@@ -801,75 +841,88 @@ function RevisionActions({
   });
   useTwoFactorRedirectOnError(lang, [hosts.error]);
   const busy = tag.isPending || associate.isPending || retire.isPending;
+  const handleOpenChange = (next: boolean) => {
+    if (!next && busy) return;
+    setOpen(next);
+    setProblem(null);
+    setRetireProblem(null);
+    form.reset();
+    setPoolTarget({ poolId: "", memberId: "" });
+  };
   return (
     <>
-      <Button
-        type="button"
-        size="touch"
-        variant="secondary"
-        onClick={() => {
-          setProblem(null);
-          setOpen(true);
-        }}
-      >
+      <Button type="button" size="touch" variant="secondary" onClick={() => handleOpenChange(true)}>
         {t("templates:manageRevision")}
       </Button>
-      <Sheet open={open} onOpenChange={setOpen}>
-        <SheetContent showCloseButton={false}>
+      <Sheet open={open} onOpenChange={handleOpenChange}>
+        <SheetContent closeLabel={t("common:actions.close")}>
           <SheetHeader>
             <SheetTitle>{t("templates:manageRevisionTitle", { revision: title })}</SheetTitle>
             <SheetDescription>{t("templates:manageRevisionDescription")}</SheetDescription>
           </SheetHeader>
-          <SheetBody className="flex min-w-0 flex-col gap-4">
-            <form
-              className="flex min-w-0 flex-col gap-4 pb-4"
-              onSubmit={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                void form.handleSubmit();
-              }}
-            >
-              {launchable && taggable ? (
-                <>
-                  <form.Field name="tag">
-                    {(field) => (
-                      <TextField
-                        inputClassName="min-h-11"
-                        field={field}
-                        autoComplete="off"
-                        inputMode="text"
-                        maxLength={64}
-                        label={t("templates:tagLabel")}
-                      />
-                    )}
-                  </form.Field>
-                  <Button
-                    type="submit"
-                    size="touch"
-                    disabled={busy || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(value.tag)}
-                  >
-                    {t("templates:setTag")}
-                  </Button>
-                </>
-              ) : null}
-              {launchable ? (
-                <>
-                  <PoolImageTarget {...poolTarget} onChange={setPoolTarget} />
-                  <Button
-                    type="button"
-                    size="touch"
-                    disabled={busy || !poolTarget.poolId || !poolTarget.memberId}
-                    onClick={() => associate.mutate({ templateId, revisionId, ...poolTarget })}
-                  >
-                    {t("hosts:sharing.verifyImage")}
-                  </Button>
+          <SheetBody className="flex min-w-0 flex-col gap-5">
+            {problem ? (
+              <p role="alert" className="text-sm text-destructive">
+                {t(`templates:problem.${problem}`)}
+              </p>
+            ) : null}
+            {launchable && taggable ? (
+              <form
+                ref={tagFormRef}
+                noValidate
+                className="flex min-w-0 flex-col gap-3"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  void form.handleSubmit();
+                }}
+              >
+                <h3 className="text-sm font-medium">{t("templates:manageRevisionSections.tag")}</h3>
+                <form.Field name="tag">
+                  {(field) => (
+                    <TextField
+                      inputClassName="min-h-11"
+                      field={field}
+                      autoComplete="off"
+                      inputMode="text"
+                      maxLength={64}
+                      label={t("templates:tagLabel")}
+                      description={t("templates:tagHint")}
+                    />
+                  )}
+                </form.Field>
+                <Button type="submit" size="touch" disabled={busy}>
+                  {t("templates:setTag")}
+                </Button>
+              </form>
+            ) : null}
+            {launchable ? (
+              <section
+                className={cn(
+                  "flex min-w-0 flex-col gap-3",
+                  taggable && "border-t border-border pt-5",
+                )}
+              >
+                <h3 className="text-sm font-medium">
+                  {t("templates:manageRevisionSections.verify")}
+                </h3>
+                <PoolImageTarget {...poolTarget} onChange={setPoolTarget} />
+                <Button
+                  type="button"
+                  size="touch"
+                  disabled={busy || !poolTarget.poolId || !poolTarget.memberId}
+                  onClick={() => associate.mutate({ templateId, revisionId, ...poolTarget })}
+                >
+                  {t("hosts:sharing.verifyImage")}
+                </Button>
+                <div className="flex min-w-0 flex-col gap-2 pt-2">
                   <Label htmlFor={hostId}>{t("templates:form.host")}</Label>
                   <FormSelect
                     id={hostId}
                     optionsSettled={hosts.isSuccess && !hosts.isFetching && !hosts.hasNextPage}
                     autoComplete="off"
                     value={value.hostId}
-                    onValueChange={(value) => form.setFieldValue("hostId", value)}
+                    onValueChange={(next) => form.setFieldValue("hostId", next)}
                     disabled={busy}
                   >
                     <SelectItem value="">{t("templates:form.chooseHost")}</SelectItem>
@@ -910,39 +963,61 @@ function RevisionActions({
                   >
                     {t("templates:verifyAvailability")}
                   </Button>
-                </>
-              ) : null}
+                </div>
+              </section>
+            ) : null}
+            <section
+              className={cn(
+                "flex min-w-0 flex-col gap-3",
+                launchable && "border-t border-border pt-5",
+              )}
+            >
+              <h3 className="text-sm font-medium text-destructive">
+                {t("templates:manageRevisionSections.retire")}
+              </h3>
+              <p className="text-xs text-muted-foreground">{t("templates:retireRevisionHint")}</p>
               <Button
                 type="button"
                 size="touch"
-                variant="outline"
+                variant="destructive"
                 disabled={busy}
-                onClick={() => setRetiring(true)}
+                onClick={() => {
+                  setRetireProblem(null);
+                  setRetiring(true);
+                }}
               >
                 {t("templates:retireRevision")}
               </Button>
-              {problem ? (
-                <p role="alert" className="text-sm text-destructive">
-                  {t(`templates:problem.${problem}`)}
-                </p>
-              ) : null}
-              <Button type="button" size="touch" variant="outline" onClick={() => setOpen(false)}>
-                {t("common:actions.close")}
-              </Button>
-            </form>
+            </section>
           </SheetBody>
+          <SheetFooter>
+            <Button
+              type="button"
+              size="touch"
+              variant="outline"
+              disabled={busy}
+              onClick={() => handleOpenChange(false)}
+            >
+              {t("common:actions.close")}
+            </Button>
+          </SheetFooter>
         </SheetContent>
       </Sheet>
       <ConfirmDeleteDialog
         open={retiring}
-        onOpenChange={setRetiring}
+        onOpenChange={(next) => {
+          setRetiring(next);
+          setRetireProblem(null);
+        }}
+        error={retireProblem ? t(`templates:problem.${retireProblem}`) : null}
         title={t("templates:retireRevision")}
         description={t("templates:retireRevisionHint")}
         confirmToken={revisionId}
         typePrompt={t("templates:retirePrompt")}
         copyAriaLabel={t("templates:copyRevision")}
-        isPending={busy}
+        isPending={retire.isPending}
         confirmLabel={t("templates:retireRevision")}
+        pendingLabel={t("templates:retiringRevision")}
         onConfirm={() => retire.mutate({ id: revisionId })}
       />
     </>

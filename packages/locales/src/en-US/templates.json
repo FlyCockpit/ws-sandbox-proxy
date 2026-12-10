@@ -6,7 +6,8 @@
     "title": "No templates yet",
     "description": "The quickest first template: New template, then From a community image. It's a tested Ubuntu image, prepared for you on one of your hosts or pools.",
     "retiredTitle": "No archived templates",
-    "retiredDescription": "Templates you archive stay listed here, and on the sandboxes that used them."
+    "retiredDescription": "Templates you archive stay listed here, and on the sandboxes that used them.",
+    "showActive": "Show active templates"
   },
   "filter": {
     "label": "Show templates",
@@ -23,7 +24,8 @@
     "tools": "sh, setsid, stat, find, mkdir, mv, rm, kill, sync and python3 are installed.",
     "readiness": "Registration checks only the image on the host; the guest agent, user and tools are checked when each sandbox starts, and a sandbox that fails them is not reported ready.",
     "docsLink": "How to qualify an image",
-    "about": "About templates and image requirements"
+    "about": "About templates and image requirements",
+    "summary": "Pinned fingerprints, Incus guest agent, and required tools"
   },
   "usability": {
     "usable": "Available",
@@ -59,16 +61,16 @@
   "sandboxCount_one": "{{count}} sandbox (not deleted)",
   "sandboxCount_other": "{{count}} sandboxes (not deleted)",
   "archive": {
-    "action": "Archive",
+    "action": "Archive template",
     "title": "Archive {{label}}?",
-    "description": "New sandboxes can't start from {{label}} after this. Sandboxes already using it keep running, unreferenced host copies are released, and its versions stay listed under Archived. Archiving can't be undone: to use the image again, create a new template from it.",
+    "description": "New sandboxes can't start from {{label}} after this. Sandboxes already using it keep running, unreferenced host copies are released, and its revisions stay listed under Archived. Archiving can't be undone: to use the image again, create a new template from it.",
     "confirm": "Archive template",
     "pending": "Archiving…",
     "done": "{{label}} archived",
-    "blockedInUse": "Delete the sandboxes that use this template first (stopped ones count)."
+    "blockedInUse": "Destroy the sandboxes that use this template first (stopped ones count)."
   },
   "delete": {
-    "action": "Delete",
+    "action": "Delete template",
     "title": "Delete {{label}}?",
     "description": "Permanently deletes {{label}}, drops its tags, host availability and default environment settings, removes unreferenced stored images without grace, and releases host copies. This can't be undone; deletion is refused while any sandbox, operation, transfer, capture or build still references it.",
     "typePrompt": "Type {{slug}} to delete this template",
@@ -80,9 +82,11 @@
   "register": {
     "title": "Register a template",
     "description": "The host looks the image up in its local Incus store and reports its fingerprint and architecture. Nothing is downloaded or built.",
-    "submit": "Check and register",
+    "submit": "Check and register template",
+    "submitVersion": "Check and register revision",
     "pending": "Checking…",
     "checking": "Checking the image on {{host}}…",
+    "checkingPool": "Checking the image on the pool member…",
     "done": "{{label}} registered",
     "resultLabel": "Registered template",
     "resultTitle": "{{label}} is registered.",
@@ -166,7 +170,7 @@
     "envs": "Enter a valid bounded environment map.",
     "imageMissing": "The image is missing from this host. Restore it in the host's local image store, then try again."
   },
-  "revisions": "Versions",
+  "revisions": "Revisions",
   "revisionsFailed": "Could not load revisions.",
   "revisionNumber": "Revision {{revision}}",
   "moreRevisions": "Load more revisions",
@@ -184,7 +188,17 @@
     "none": "None of your hosts lists this upstream image yet. The host that prepares a revision from it downloads it from the community index."
   },
   "manageRevision": "Manage revision",
+  "manageRevisionSections": {
+    "tag": "Tag",
+    "verify": "Verify on a host or pool",
+    "retire": "Retire revision"
+  },
   "tagLabel": "Tag",
+  "tagHint": "Moves this tag (for example, latest) to this revision. New sandboxes using this tag will start from here.",
+  "tagUpdated": "Tag updated",
+  "availabilityVerified": "Revision verified on host",
+  "revisionRetired": "Revision retired",
+  "retiringRevision": "Retiring…",
   "setTag": "Point tag to this revision",
   "verifyAvailability": "Verify this revision on the host",
   "retireRevision": "Retire revision",
@@ -193,17 +207,17 @@
   "noAvailability": "No host associations yet. Verify this revision on a host to launch it.",
   "retirePrompt": "Type the revision ID to confirm",
   "copyRevision": "Copy revision ID",
-  "revisionSize": "Defaults: {{cpuCount}} vCPU · {{memoryMiB}} MiB · {{defaultDiskGiB}} GiB disk",
+  "revisionSize": "Defaults: {{cpuCount}} vCPU · {{memoryGiB}} GiB · {{defaultDiskGiB}} GiB disk",
   "revisionMinDisk": "Minimum disk: {{minDiskGiB}} GiB (the image's root; smaller sandboxes are refused)",
-  "appendWithSize": "New version with these defaults",
+  "appendWithSize": "Register revision with these defaults",
   "images": {
     "source": {
       "manual": "Manual",
-      "capture": "Snapshot · {{tag}}"
+      "capture": "Captured · {{tag}}"
     },
     "state": {
-      "NONE": "Not stored",
-      "LOCAL": "Not stored",
+      "NONE": "Host-local only",
+      "LOCAL": "Host-local only",
       "UPLOADING": "Uploading",
       "VERIFYING": "Verifying",
       "STORED": "Stored",
@@ -231,19 +245,19 @@
     "settings": {
       "action": "Image settings",
       "title": "Image settings for {{label}}",
-      "description": "Placement of image copies, how many snapshots to keep, and extra paths scrubbed on capture.",
+      "description": "Placement of image copies, how many captured revisions to keep, and extra paths scrubbed on capture.",
       "loadFailed": "Couldn't load the image settings.",
       "placement": "Image placement",
       "inherit": "Use account default",
       "anyNode": "Any host (including shared pools)",
       "ownedOnly": "Owned hosts only",
       "placementHint": "Hosts in shared pools belong to other people; \"Owned hosts only\" keeps copies of this image off them.",
-      "keep": "Snapshots kept per tag",
-      "keepHint": "Older snapshots under the same tag retire automatically (1–50).",
+      "keep": "Captured revisions kept per tag",
+      "keepHint": "Older captured revisions under the same tag retire automatically (1–50).",
       "prune": "Auto-prune after (days)",
       "pruneHint": "Untagged revisions older than this retire daily. Leave empty to never auto-prune.",
       "scrubPaths": "Extra paths scrubbed on capture",
-      "scrubPathsHint": "One absolute path per line; * matches within the last segment. Never bake secrets into a template.",
+      "scrubPathsHint": "One absolute path per line; * matches within the last segment. Never include secrets in a template.",
       "invalidKeep": "Enter a whole number from 1 to 50.",
       "invalidPrune": "Enter a whole number from 1 to 3650, or leave it empty.",
       "invalidPaths": "Enter up to 64 absolute paths, one per line.",
@@ -253,17 +267,17 @@
     "prune": {
       "action": "Prune now",
       "title": "Prune {{label}}?",
-      "description": "Retires untagged revisions outside the newest snapshots kept per tag. Revisions a sandbox uses are kept. Retired revisions can't start new sandboxes.",
-      "typePrompt": "Type the template slug to confirm",
+      "description": "Retires untagged revisions outside the newest captured revisions kept per tag. Revisions a sandbox uses are kept. Retired revisions can't start new sandboxes.",
+      "typePrompt": "Type {{slug}} to prune revisions",
       "copy": "Copy the template slug",
-      "confirm": "Prune",
+      "confirm": "Prune revisions",
       "pending": "Pruning…",
       "done": "Revisions retired: {{count}}",
       "failed": "Couldn't prune this template"
     }
   },
   "builds": {
-    "action": "Build new version",
+    "action": "Build new revision",
     "newAction": "Build a template",
     "title": "Template builds",
     "description": "A build runs a recipe or Dockerfile in a build VM and captures the result as a new revision of the template.",
@@ -273,7 +287,10 @@
     "loadFailed": "Couldn't load builds.",
     "empty": {
       "title": "No builds yet",
-      "description": "Start one with Build on a template, or Build a template above."
+      "description": "Start a build from a Dockerfile or JSON recipe, or use Build new revision on any template.",
+      "filteredTitle": "No builds match these filters",
+      "filteredDescription": "Try a different state or clear the current filters to see all builds.",
+      "clearFilters": "Clear filters"
     },
     "emptyForTemplate": "No builds for this template yet.",
     "filter": {
@@ -457,13 +474,13 @@
       "generic": "Something went wrong. Try again.",
       "communityKeyScope": "Community templates need access to every template and revision.",
       "communityManaged": "WS Sandbox Proxy manages this community template. Use Refresh now or Try again to prepare revisions; use a private template to capture, build or tag.",
-      "baseNotFound": "FROM didn't match a ready version of one of your templates."
+      "baseNotFound": "FROM didn't match a ready revision of one of your templates."
     },
     "revisionBadge": {
       "build": "Build",
       "root": "Built with root steps",
-      "guestRoot": "Captured with guest root",
-      "guestRootHint": "Sandboxes from this revision may reach root, even with root (sudo) turned off.",
+      "guestRoot": "Captured with guest sudo",
+      "guestRootHint": "Sandboxes from this revision may reach root, even with guest root (sudo) turned off.",
       "bootIdentity": "Needs an updated host",
       "bootIdentityHint": "Sandboxes from this revision start only on hosts whose daemon gives each sandbox its own hostname and SSH host keys. Hosts that need an update are skipped; update them with wssp host update.",
       "wsspRecipe": "Built by WS Sandbox Proxy's base recipe",
@@ -493,6 +510,7 @@
       "recipe": "Recipe (JSON)",
       "source": "Build steps",
       "sourceHint": "FROM a template you can use, then RUN, ENV, ARG, WORKDIR, USER root|user and COPY. ADD, CMD, ENTRYPOINT and multi-stage builds are refused.",
+      "recipeHint": "JSON object with a base template slug (from) and ordered steps (run, env, copy, workdir, user).",
       "tag": "Tag",
       "tagHint": "The tag this build moves when it succeeds.",
       "tagInvalid": "Use letters, digits, dots, dashes and underscores.",
@@ -503,6 +521,7 @@
       "choosePool": "Choose a pool",
       "noHosts": "You have no hosts.",
       "noPools": "You can't use any pools.",
+      "poolsFailed": "Could not load usable pools.",
       "targetRequired": "Choose where the build runs.",
       "args": "Build args",
       "argsHint": "Each name must be declared with an ARG line in the Dockerfile.",
@@ -562,7 +581,9 @@
       "buildDigest": "Build digest",
       "recipeDigest": "Recipe digest",
       "steps": "Steps",
-      "noSteps": "Steps appear once the build is accepted.",
+      "noSteps": "Steps will appear here once a builder host accepts the build.",
+      "noStepsRecorded": "No steps were recorded for this build.",
+      "idsAndDigests": "Build IDs and digests",
       "stepTitle": "{{n}}. {{kind}} (recipe step {{index}})",
       "exitCode": "exit {{code}}",
       "noOutput": "No output yet.",
@@ -602,8 +623,8 @@
     },
     "base": {
       "fromUnknown": "FROM {{from}} isn't one of your templates. FROM must name one of your templates, not a registry image.",
-      "fromNoVersion": "FROM {{from}} names a template with no ready version yet. Build or prepare a version of it first, or name another template.",
-      "fromNotFound": "FROM {{from}} didn't match a ready version of one of your templates. FROM must name one of your templates (slug, or slug:tag).",
+      "fromNoVersion": "FROM {{from}} names a template with no ready revision yet. Build or prepare a revision of it first, or name another template.",
+      "fromNotFound": "FROM {{from}} didn't match a ready revision of one of your templates. FROM must name one of your templates (slug, or slug:tag).",
       "example": "For example: {{examples}}.",
       "none": "You have no ready template yet: create one from a community image first."
     },
@@ -631,15 +652,17 @@
       "title": "Create from community image",
       "description": "WS Sandbox Proxy prepares a template from a tested community image: it imports the image, applies the base recipe and verifies the result in a fresh VM.",
       "image": "Image",
+      "imageHint": "Tested base image prepared with the WS Sandbox Proxy guest recipe.",
       "chooseImage": "Choose an image",
       "imageOption": "{{label}} · {{architecture}}",
       "imageRequired": "Choose an image.",
       "noImages": "No tested community images are available.",
       "imagesFailed": "The community images couldn't be loaded.",
-      "label": "Label",
+      "label": "Template name",
       "labelHint": "Optional. Defaults to the image's name.",
       "labelInvalid": "Use at most 160 characters.",
       "target": "Build on",
+      "targetHint": "Runs the one-time preparation build. A pool picks an available host.",
       "submit": "Create template",
       "pending": "Creating…",
       "started": "Preparation started.",
@@ -692,40 +715,41 @@
   },
   "status": {
     "ready": "Ready",
-    "noVersions": "No versions yet",
+    "noVersions": "No revisions yet",
     "archived": "Archived"
   },
   "card": {
-    "registerVersion": "Register a version",
+    "registerVersion": "Register a revision",
     "more": "More actions for {{label}}",
-    "versions_one": "{{count}} version · latest v{{latest}}",
-    "versions_other": "{{count}} versions · latest v{{latest}}",
-    "noVersions": "No versions yet",
-    "noVersionsHint": "No versions yet. Build one or register an image to make this template usable.",
+    "versions_one": "{{count}} revision · latest #{{latest}}",
+    "versions_other": "{{count}} revisions · latest #{{latest}}",
+    "noVersions": "No revisions yet",
+    "noVersionsHint": "No revisions yet. Build one or register an image to make this template usable.",
     "created": "created {{when}}",
     "archived": "archived {{when}}",
-    "showDetails": "Show versions and builds",
-    "hideDetails": "Hide versions and builds",
-    "noVersionsBuilding": "Its first version is building now.",
-    "noVersionsLastBuild": "Its last build failed, so it has no version yet.",
+    "showDetails": "Show revisions and builds",
+    "hideDetails": "Hide revisions and builds",
+    "noVersionsBuilding": "Its first revision is building now.",
+    "noVersionsLastBuild": "Its last build failed, so it has no revision yet.",
     "viewBuild": "View the build",
     "watchBuild": "Watch the build",
     "buildAgain": "Build again",
-    "noVersionsCancelled": "Its last build was cancelled, so it has no version yet."
+    "noVersionsCancelled": "Its last build was cancelled, so it has no revision yet."
   },
   "registerPage": {
     "back": "Templates",
     "titleNew": "Register an existing image",
-    "titleVersion": "Add a version to {{label}}",
+    "titleVersion": "Add a revision to {{label}}",
     "description": "Use a VM image that is already in a host's local Incus store. The host checks it when you register; nothing is downloaded or built.",
     "templateFailed": "This template couldn't be loaded. It may have been archived.",
+    "fromRevisionFailed": "Could not load the source revision's default size. Default values are shown instead.",
     "where": "Where the image is",
     "whereHint": "The host (or pool member) that holds the image checks it and reports its fingerprint and architecture.",
     "whereHost": "One of my hosts",
     "wherePool": "A pool member",
     "name": "Template name",
     "nameHint": "Shown in lists and pickers. The short name the CLI and API use is made from it; change it under Name and image details.",
-    "versionOf": "Adds a new version to {{label}} ({{slug}}). Sandboxes already using an older version keep it.",
+    "versionOf": "Adds a new revision to {{label}} ({{slug}}). Sandboxes already using an older revision keep it.",
     "advanced": "More options",
     "advancedHint": "Safe defaults are filled in. Open a section to change it.",
     "sections": {
@@ -735,7 +759,7 @@
       "details": "Name and image details"
     },
     "summary": {
-      "size": "{{cpu}} vCPU · {{memory}} MiB · {{disk}} GiB disk",
+      "size": "{{cpu}} vCPU · {{memory}} GiB · {{disk}} GiB disk",
       "envNone": "No variables",
       "env_one": "{{count}} variable",
       "env_other": "{{count}} variables",
@@ -743,7 +767,7 @@
       "details": "{{architecture}} · {{slug}}"
     },
     "envLabel": "Default environment variables",
-    "envHint": "Private defaults for commands and terminals in sandboxes started from this version; sandbox and command values override them. Values stay private on the server and host. HOME, SHELL and TERM are reserved.",
+    "envHint": "Private defaults for commands and terminals in sandboxes started from this revision; sandbox and command values override them. Values stay private on the server and host. HOME, SHELL and TERM are reserved.",
     "addVariable": "Add variable",
     "status": "The host checks the image when you register. Nothing is downloaded or built.",
     "statusHost": "{{host}} checks the image when you register. Nothing is downloaded or built.",
@@ -757,7 +781,7 @@
     "targetHint": "A build VM runs there. A pool picks one of its hosts with room.",
     "advancedHint": "Most builds keep these as they are.",
     "sections": {
-      "tag": "Version tag",
+      "tag": "Revision tag",
       "args": "Build arguments",
       "network": "Network",
       "resources": "Build resources",
@@ -775,7 +799,8 @@
     },
     "plan": "Builds on {{target}} · reserves up to {{minutes}} build minutes ({{used}} of {{limit}} used this month)",
     "planNoTarget": "Reserves up to {{minutes}} build minutes. Choose where to build.",
-    "argsRefused": "Build args: at most 64, each value up to 4096 characters."
+    "argsRefused": "Build args: at most 64, each value up to 4096 characters.",
+    "readyBases": "Ready base templates: {{examples}}"
   },
   "preflight": {
     "emptyPool": "{{label}} has no hosts, so nothing can run this build. Add a host to the pool, or choose another pool.",
@@ -819,7 +844,7 @@
       "image_unknown": "base image is unavailable",
       "offline": "host is offline or draining",
       "egress_guard": "egress guard unavailable",
-      "credential": "required login is unsupported",
+      "credential": "required tool sign-in is unsupported",
       "image_not_current": "base image needs verification",
       "lease": "build lease exceeds host policy",
       "too_small": "build VM is too large for this host",

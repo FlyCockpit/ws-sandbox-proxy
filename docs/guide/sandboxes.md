@@ -44,8 +44,8 @@ either field or both).
 ## Dashboard VM size
 
 **Sandboxes → Create sandbox** opens a page (`/{lang}/dashboard/sandboxes/new`).
-Choose a template and where it runs (a pool or one of your hosts); the version
-defaults to **Latest version (chosen when you create)**, which resolves at
+Choose a template and where it runs (a pool or one of your hosts); the revision
+defaults to **Latest revision (chosen when you create)**, which resolves at
 server acceptance, so a picker reading is advisory. Pin an exact revision under
 Advanced to see its defaults.
 

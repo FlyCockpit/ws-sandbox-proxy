@@ -29,6 +29,7 @@ async function named<
   return out as T & {
     templateName: string | null;
     templateSlug: string | null;
+    templateCanBuild: boolean;
     revisionNumber: number | null;
   };
 }

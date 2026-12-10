@@ -30,6 +30,10 @@ const server = vi.hoisted(() => ({
   members: [] as Record<string, unknown>[],
   hostPolicy: null as Record<string, unknown> | null,
   host: {} as Record<string, unknown>,
+  hosts: null as Record<string, unknown>[] | null,
+  pools: null as Record<string, unknown>[] | null,
+  hostsError: null as unknown,
+  poolsError: null as unknown,
   templates: [] as { id: string; slug: string; versions: { count: number } }[],
   createError: null as unknown,
   templateError: null as unknown,
@@ -44,8 +48,8 @@ vi.mock("@wssp/ui/components/sileo", () => ({ toast: { success: vi.fn(), error: 
 vi.mock("@wssp/env/web", () => ({ env: { VITE_SERVER_URL: "https://app.example.test" } }));
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => navigate,
-  Link: ({ children, className }: { children: ReactNode; className?: string }) => (
-    <a className={className} href="#link">
+  Link: ({ children, className, to }: { children: ReactNode; className?: string; to?: string }) => (
+    <a className={className} href="#link" data-to={to}>
       {children}
     </a>
   ),
@@ -87,21 +91,27 @@ vi.mock("@/utils/orpc", () => {
         listTemplates: query("templates", () => ({ items: server.templates, nextCursor: null })),
       },
       sandboxHosts: {
-        listHosts: query("hosts", () => ({
-          items: [
-            {
-              id: "host_a",
-              label: "Host A",
-              slug: "host-a",
-              deletionRequestedAt: null,
-              ...server.host,
-            },
-          ],
-          nextCursor: null,
-        })),
+        listHosts: query("hosts", () => {
+          if (server.hostsError) throw server.hostsError;
+          return {
+            items: server.hosts ?? [
+              {
+                id: "host_a",
+                label: "Host A",
+                slug: "host-a",
+                deletionRequestedAt: null,
+                ...server.host,
+              },
+            ],
+            nextCursor: null,
+          };
+        }),
       },
       sandboxPools: {
-        listUsable: query("pools", () => ({ items: [server.pool], nextCursor: null })),
+        listUsable: query("pools", () => {
+          if (server.poolsError) throw server.poolsError;
+          return { items: server.pools ?? [server.pool], nextCursor: null };
+        }),
         getUsable: query("pool", () => server.pool),
         hostPolicy: query("hostPolicy", () => server.hostPolicy),
         listUsableMembers: query("members", () => ({ items: server.members, nextCursor: null })),
@@ -136,6 +146,10 @@ beforeEach(() => {
   server.members = [];
   server.hostPolicy = null;
   server.host = {};
+  server.hosts = null;
+  server.pools = null;
+  server.hostsError = null;
+  server.poolsError = null;
   server.templates = [
     { id: "tpl_base", slug: "base", versions: { count: 1 } },
     { id: "tpl_empty", slug: "empty", versions: { count: 0 } },
@@ -171,6 +185,7 @@ function renderPage() {
       </I18nextProvider>
     </QueryClientProvider>,
   );
+  return client;
 }
 
 let lastClient: QueryClient | null = null;
@@ -421,7 +436,7 @@ describe("BuildTemplateForm FROM and ARG errors", () => {
     renderPage();
     fireEvent.change(source(), { target: { value: "FROM empty\nRUN true\n" } });
     expect(
-      await screen.findByText(/^FROM empty names a template with no ready version yet/),
+      await screen.findByText(/^FROM empty names a template with no ready revision yet/),
     ).toBeTruthy();
   });
 
@@ -438,7 +453,7 @@ describe("BuildTemplateForm FROM and ARG errors", () => {
     await user.click(screen.getByRole("button", { name: "Start build" }));
     expect(
       await screen.findByText(
-        /^FROM base:v9 didn't match a ready version of one of your templates/,
+        /^FROM base:v9 didn't match a ready revision of one of your templates/,
       ),
     ).toBeTruthy();
     expect(document.querySelector("[data-build-problem]")).toBeNull();
@@ -569,5 +584,76 @@ describe("BuildTemplatePage (new version)", () => {
     await client.refetchQueries({ queryKey: ["template"] });
     expect(await screen.findByText(failed)).toBeTruthy();
     expect(screen.queryByLabelText("Dockerfile")).toBeNull();
+  });
+});
+
+describe("BuildTemplateForm recovery, auto-pool, and helper copy", () => {
+  it("auto-selects A pool when user has 0 hosts and >=1 pool, and keeps pool choice after hosts refetch", async () => {
+    const user = userEvent.setup();
+    server.hosts = [];
+    server.members = [{ id: "m1", enabled: true, Host: { status: "CONNECTED" } }];
+    const client = renderPage();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "A pool" }).getAttribute("aria-pressed")).toBe(
+        "true",
+      ),
+    );
+    fireEvent.change(source(), { target: { value: "FROM base\nRUN true\n" } });
+    await selectOption(user, screen.getByRole("combobox", { name: "Build on" }), /Pool A/);
+    // A background hosts refetch returning a host must not flip the user's chosen pool back to A host.
+    server.hosts = [{ id: "host_1", label: "Host 1", slug: "host-1", status: "CONNECTED" }];
+    await client.invalidateQueries();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "A pool" }).getAttribute("aria-pressed")).toBe(
+        "true",
+      ),
+    );
+    await user.click(screen.getByRole("button", { name: "Start build" }));
+    await waitFor(() => expect(creates()).toHaveLength(1));
+    expect(creates()[0]?.input).toMatchObject({ poolId: "pool_a" });
+  });
+
+  it("shows InlineRetry for host/pool errors and links in empty states", async () => {
+    const user = userEvent.setup();
+    server.hostsError = new Error("hosts down");
+    server.poolsError = new Error("pools down");
+    renderPage();
+    expect(await screen.findByText(enTemplates.form.hostsFailed)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "A pool" }));
+    expect(await screen.findByText(enTemplates.builds.dialog.poolsFailed)).toBeTruthy();
+    cleanup();
+    server.hostsError = null;
+    server.poolsError = null;
+    server.hosts = [];
+    server.pools = [];
+    renderPage();
+    expect(await screen.findByText(enTemplates.builds.dialog.noHosts)).toBeTruthy();
+    expect(
+      screen.getByRole("link", { name: enTemplates.preflight.openHosts }).getAttribute("data-to"),
+    ).toBe("/$lang/settings/hosts");
+    await user.click(screen.getByRole("button", { name: "A pool" }));
+    expect(await screen.findByText(enTemplates.builds.dialog.noPools)).toBeTruthy();
+    expect(
+      screen.getByRole("link", { name: enTemplates.preflight.openPools }).getAttribute("data-to"),
+    ).toBe("/$lang/settings/pools");
+  });
+
+  it("shows Open internet without 0 allowed, ready base templates, and format-conditional recipe hint", async () => {
+    const user = userEvent.setup();
+    server.usage = { ...server.usage, openEgress: true };
+    renderPage();
+    expect(await screen.findByText("Ready base templates: base")).toBeTruthy();
+    expect(screen.getByText(enTemplates.builds.dialog.sourceHint)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Recipe (JSON)" }));
+    expect(screen.getByText(enTemplates.builds.dialog.recipeHint)).toBeTruthy();
+    await selectOption(
+      user,
+      screen.getByRole("combobox", { name: "Network egress" }),
+      "Open internet",
+    );
+    expect(
+      document.querySelector('[data-advanced="network"] [data-slot="advanced-section-summary"]')
+        ?.textContent,
+    ).toBe("Open internet");
   });
 });

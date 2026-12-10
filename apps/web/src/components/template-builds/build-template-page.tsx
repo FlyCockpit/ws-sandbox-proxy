@@ -218,6 +218,7 @@ export function BuildTemplateForm({
   // The source the last refusal was about (a FROM refusal clears on edit).
   const [problemSource, setProblemSource] = useState<string | null>(null);
   const [attempted, setAttempted] = useState(false);
+  const [kindChosen, setKindChosen] = useState(false);
   const [argRows, setArgRows] = useState<KeyValueEntry[]>([]);
   const controller = useRef<AbortController | null>(null);
   // Leaving the page mid-hash aborts it; a hash that still resolves sends nothing.
@@ -353,18 +354,24 @@ export function BuildTemplateForm({
     ...(values.format === "dockerfile" ? dockerfileEnvNames(values.source) : []),
   ]);
   const hasCopy = check?.hasCopy ?? false;
-  const target = values.targetKind === "host" ? values.hostId : values.poolId;
+  // Someone with no hosts of their own builds on a pool: until they pick,
+  // "Build on" starts at A pool instead of "You have no hosts."
+  const targetKind: Draft["targetKind"] =
+    !kindChosen && hosts.isSuccess && hostItems.length === 0 && poolItems.length > 0
+      ? "pool"
+      : values.targetKind;
+  const target = targetKind === "host" ? values.hostId : values.poolId;
   const grantsDomains = values.presets.length > 0 || egressDomains(values.domains).length > 0;
   const foreignWarning =
     limits?.allowForeignBuilds === true && values.egressMode !== "asWritten" && !grantsDomains;
   const disabled = limits !== undefined && !limits.enabled;
-  const poolPreflight = usePoolBuildCheck(values.targetKind === "pool" ? values.poolId : "");
+  const poolPreflight = usePoolBuildCheck(targetKind === "pool" ? values.poolId : "");
   const chosenHost = hostItems.find((host) => host.id === values.hostId);
   const hostPreflight = useHostBuildCheck(
-    values.targetKind === "host" ? chosenHost : undefined,
+    targetKind === "host" ? chosenHost : undefined,
     hosts.dataUpdatedAt,
   );
-  const targetCheck = values.targetKind === "pool" ? poolPreflight.check : hostPreflight;
+  const targetCheck = targetKind === "pool" ? poolPreflight.check : hostPreflight;
   const targetBlocked = blocksBuild(targetCheck);
   const contextMissing = hasCopy && file === null;
   const ready =
@@ -497,22 +504,26 @@ export function BuildTemplateForm({
               })
             : null;
   const targetLabel =
-    values.targetKind === "host"
+    targetKind === "host"
       ? chosenHost?.label
       : poolItems.find((pool) => pool.id === values.poolId)?.label;
+  const readyBaseSlugs = baseExamples(templates.data?.items ?? []);
   const timeout =
     intOrUndefined(values.timeoutMinutes) ?? Math.min(DEFAULT_TIMEOUT_MINUTES, maxMinutes);
+  const egressCount = values.presets.length + egressDomains(values.domains).length;
   const egressSummary =
     values.egressMode === "asWritten"
       ? t("templates:builds.dialog.egressAsWritten")
-      : t("templates:buildPage.summary.egress", {
-          mode: t(
-            values.egressMode === "open"
-              ? "templates:builds.dialog.egressOpen"
-              : "templates:builds.dialog.egressAllowlist",
-          ),
-          count: values.presets.length + egressDomains(values.domains).length,
-        });
+      : values.egressMode === "open" && egressCount === 0
+        ? t("templates:builds.dialog.egressOpen")
+        : t("templates:buildPage.summary.egress", {
+            mode: t(
+              values.egressMode === "open"
+                ? "templates:builds.dialog.egressOpen"
+                : "templates:builds.dialog.egressAllowlist",
+            ),
+            count: egressCount,
+          });
   const sizeSet = [values.cpuCount, values.memoryMiB, values.diskGiB, values.defaultDiskGiB].some(
     (value) => value.trim() !== "",
   );
@@ -545,7 +556,7 @@ export function BuildTemplateForm({
           return;
         }
         submit.mutate({
-          value: form.state.values,
+          value: { ...form.state.values, targetKind },
           body: composed.body,
           buildArgs: parsedArgs.args,
           context: hasCopy ? file : null,
@@ -604,7 +615,11 @@ export function BuildTemplateForm({
       ) : null}
       <FormSection
         title={t("templates:buildPage.recipe")}
-        description={t("templates:builds.dialog.sourceHint")}
+        description={t(
+          values.format === "dockerfile"
+            ? "templates:builds.dialog.sourceHint"
+            : "templates:builds.dialog.recipeHint",
+        )}
         gridClassName="lg:grid-cols-1"
       >
         {template ? null : (
@@ -652,6 +667,17 @@ export function BuildTemplateForm({
             />
           )}
         </form.Field>
+        {readyBaseSlugs.length > 0 ? (
+          <p data-base-templates-hint="" className="text-xs text-muted-foreground">
+            {t("templates:buildPage.readyBases", {
+              examples: isolateDisplayList(readyBaseSlugs, ", "),
+            })}
+          </p>
+        ) : templates.isSuccess ? (
+          <p data-base-templates-hint="" className="text-xs text-muted-foreground">
+            {t("templates:builds.base.none")}
+          </p>
+        ) : null}
       </FormSection>
       <FormSection
         title={t("templates:builds.dialog.target")}
@@ -659,8 +685,11 @@ export function BuildTemplateForm({
         gridClassName="lg:grid-cols-1"
       >
         <SegmentedControl
-          value={values.targetKind}
-          onChange={(next) => form.setFieldValue("targetKind", next)}
+          value={targetKind}
+          onChange={(next) => {
+            setKindChosen(true);
+            form.setFieldValue("targetKind", next);
+          }}
           ariaLabel={t("templates:buildPage.targetKind")}
           items={[
             { value: "host", label: t("templates:builds.dialog.targetHost") },
@@ -669,11 +698,24 @@ export function BuildTemplateForm({
         />
         <div className="flex min-w-0 flex-col gap-2">
           <Label htmlFor={targetId}>{t("templates:builds.dialog.target")}</Label>
-          {values.targetKind === "host" ? (
-            hosts.isSuccess && hostItems.length === 0 ? (
-              <p className="text-sm text-muted-foreground">
-                {t("templates:builds.dialog.noHosts")}
-              </p>
+          {targetKind === "host" ? (
+            hosts.isError ? (
+              <InlineRetry
+                variant="destructive"
+                message={t("templates:form.hostsFailed")}
+                onRetry={() => void hosts.refetch()}
+              />
+            ) : hosts.isSuccess && hostItems.length === 0 ? (
+              <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+                <span>{t("templates:builds.dialog.noHosts")}</span>
+                <Link
+                  to="/$lang/settings/hosts"
+                  params={{ lang }}
+                  className="inline-flex min-h-11 items-center font-medium text-foreground underline underline-offset-4"
+                >
+                  {t("templates:preflight.openHosts")}
+                </Link>
+              </div>
             ) : (
               <FormSelect
                 id={targetId}
@@ -692,8 +734,23 @@ export function BuildTemplateForm({
                 ))}
               </FormSelect>
             )
+          ) : pools.isError ? (
+            <InlineRetry
+              variant="destructive"
+              message={t("templates:builds.dialog.poolsFailed")}
+              onRetry={() => void pools.refetch()}
+            />
           ) : pools.isSuccess && poolItems.length === 0 ? (
-            <p className="text-sm text-muted-foreground">{t("templates:builds.dialog.noPools")}</p>
+            <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+              <span>{t("templates:builds.dialog.noPools")}</span>
+              <Link
+                to="/$lang/settings/pools"
+                params={{ lang }}
+                className="inline-flex min-h-11 items-center font-medium text-foreground underline underline-offset-4"
+              >
+                {t("templates:preflight.openPools")}
+              </Link>
+            </div>
           ) : (
             <FormSelect
               id={targetId}
@@ -702,7 +759,13 @@ export function BuildTemplateForm({
               value={values.poolId}
               aria-invalid={(attempted && target === "") || targetBlocked ? true : undefined}
               aria-describedby={attempted && target === "" ? targetErrorId : undefined}
-              onValueChange={(next) => form.setFieldValue("poolId", next)}
+              onValueChange={(next) => {
+                if (next !== "") {
+                  setKindChosen(true);
+                  form.setFieldValue("targetKind", "pool");
+                }
+                form.setFieldValue("poolId", next);
+              }}
             >
               <SelectItem value="">{t("templates:builds.dialog.choosePool")}</SelectItem>
               {poolItems.map((pool) => (

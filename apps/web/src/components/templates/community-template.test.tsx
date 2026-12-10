@@ -29,6 +29,9 @@ const server = vi.hoisted(() => ({
   refreshOutcome: { kind: "skipped", reason: "unchanged" } as Record<string, unknown>,
   pool: { id: "pool_a", label: "Pool A", slug: "pool-a", memberCount: 1 },
   hosts: [] as unknown[],
+  hostsError: null as unknown,
+  poolsError: null as unknown,
+  pools: null as unknown[] | null,
 }));
 const navigate = vi.hoisted(() => vi.fn());
 const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), message: vi.fn() }));
@@ -36,8 +39,8 @@ const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), message: vi.
 vi.mock("@wssp/ui/components/sileo", () => ({ toast }));
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => navigate,
-  Link: ({ children, className }: { children: ReactNode; className?: string }) => (
-    <a className={className} href="#link">
+  Link: ({ children, className, to }: { children: ReactNode; className?: string; to?: string }) => (
+    <a className={className} href="#link" data-to={to}>
       {children}
     </a>
   ),
@@ -83,13 +86,16 @@ vi.mock("@/utils/orpc", () => {
       },
       settings: { imagePolicy: query("imagePolicy", () => ({ mode: server.mode })) },
       sandboxHosts: {
-        listHosts: query("hosts", () => ({
-          items: server.hosts,
-          nextCursor: null,
-        })),
+        listHosts: query("hosts", () => {
+          if (server.hostsError) throw server.hostsError;
+          return { items: server.hosts, nextCursor: null };
+        }),
       },
       sandboxPools: {
-        listUsable: query("pools", () => ({ items: [server.pool], nextCursor: null })),
+        listUsable: query("pools", () => {
+          if (server.poolsError) throw server.poolsError;
+          return { items: server.pools ?? [server.pool], nextCursor: null };
+        }),
         getUsable: query("pool", () => server.pool),
         hostPolicy: query("hostPolicy", () => ({
           viewer: "member",
@@ -142,6 +148,9 @@ beforeEach(() => {
   server.refreshOutcome = { kind: "skipped", reason: "unchanged" };
   server.pool = { id: "pool_a", label: "Pool A", slug: "pool-a", memberCount: 1 };
   server.hosts = [{ id: "host_a", label: "Host A", slug: "host-a", deletionRequestedAt: null }];
+  server.hostsError = null;
+  server.poolsError = null;
+  server.pools = null;
   navigate.mockReset();
   for (const fn of Object.values(toast)) fn.mockReset();
 });
@@ -171,7 +180,7 @@ describe("CreateCommunityTemplateDialog", () => {
     );
     await selectOption(user, image, "Ubuntu 26.04 LTS · x86_64");
     await selectOption(user, screen.getByRole("combobox", { name: "Build on" }), /Host A/);
-    await user.type(screen.getByLabelText("Label"), "Base");
+    await user.type(screen.getByLabelText("Template name"), "Base");
     await user.click(screen.getByRole("button", { name: "Create template" }));
     await waitFor(() => expect(calls("create")).toHaveLength(1));
     expect(calls("create")[0]?.input).toMatchObject({
@@ -189,14 +198,45 @@ describe("CreateCommunityTemplateDialog", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
-  it("needs an image and a target before sending anything", async () => {
+  it("needs an image and a target before sending anything and focuses the first invalid control", async () => {
     const user = userEvent.setup();
     wrap(<CreateCommunityTemplateDialog lang="en-US" onClose={vi.fn()} />);
-    await screen.findByRole("combobox", { name: "Image" });
+    const image = await screen.findByRole("combobox", { name: "Image" });
+    expect(document.querySelector('[data-slot="dialog-close"]')).toBeTruthy();
+    expect(document.querySelector('[data-slot="dialog-footer"]')).toBeTruthy();
+    expect(screen.getByText(enTemplates.community.dialog.imageHint)).toBeTruthy();
+    expect(screen.getByText(enTemplates.community.dialog.targetHint)).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Create template" }));
     expect((await screen.findAllByText("Choose an image.")).length).toBeGreaterThan(0);
     expect(screen.getByText("Choose where the build runs.")).toBeTruthy();
+    expect(image.getAttribute("aria-invalid")).toBe("true");
+    await waitFor(() => expect(document.activeElement).toBe(image));
     expect(calls("create")).toEqual([]);
+  });
+
+  it("shows InlineRetry on host/pool errors and links to Hosts/Pools when empty", async () => {
+    const user = userEvent.setup();
+    server.hostsError = new Error("hosts down");
+    server.poolsError = new Error("pools down");
+    wrap(<CreateCommunityTemplateDialog lang="en-US" onClose={vi.fn()} />);
+    expect(await screen.findByText(enTemplates.form.hostsFailed)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "A pool" }));
+    expect(await screen.findByText(enTemplates.builds.dialog.poolsFailed)).toBeTruthy();
+    cleanup();
+    server.hostsError = null;
+    server.poolsError = null;
+    server.hosts = [];
+    server.pools = [];
+    wrap(<CreateCommunityTemplateDialog lang="en-US" onClose={vi.fn()} />);
+    expect(await screen.findByText(enTemplates.builds.dialog.noHosts)).toBeTruthy();
+    expect(
+      screen.getByRole("link", { name: enTemplates.preflight.openHosts }).getAttribute("data-to"),
+    ).toBe("/$lang/settings/hosts");
+    await user.click(screen.getByRole("button", { name: "A pool" }));
+    expect(await screen.findByText(enTemplates.builds.dialog.noPools)).toBeTruthy();
+    expect(
+      screen.getByRole("link", { name: enTemplates.preflight.openPools }).getAttribute("data-to"),
+    ).toBe("/$lang/settings/pools");
   });
 
   it("refuses a pool with no hosts before sending anything", async () => {

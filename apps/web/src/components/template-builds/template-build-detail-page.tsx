@@ -1,15 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { BidiText } from "@wssp/ui/components/bidi-text";
-import { Button } from "@wssp/ui/components/button";
+import { Button, buttonVariants } from "@wssp/ui/components/button";
 import { CodeSnippet } from "@wssp/ui/components/code-snippet";
 import { toast } from "@wssp/ui/components/sileo";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, Hammer } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AdvancedDetails } from "@/components/advanced-details";
 import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
-import { CopyableId } from "@/components/copyable-id";
+import { CopyableId, shortId } from "@/components/copyable-id";
 import { EmptyState } from "@/components/empty-state";
 import { InlineRetry } from "@/components/inline-retry";
 import { CommandOutputView } from "@/components/operations/command-output-view";
@@ -161,13 +161,14 @@ function BuildDetail({
   const redirect = useTwoFactorRedirect(lang);
   const problemText = useBuildProblemText();
   const [confirming, setConfirming] = useState(false);
-  const [problem, setProblem] = useState<BuildProblem | null>(null);
+  const [cancelProblem, setCancelProblem] = useState<BuildProblem | null>(null);
   const cancel = useMutation({
     ...orpc.templateBuilds.cancel.mutationOptions(),
     meta: { skipGlobalErrorToast: true },
-    onMutate: () => setProblem(null),
+    onMutate: () => setCancelProblem(null),
     onSuccess: (updated) => {
       setConfirming(false);
+      setCancelProblem(null);
       // Cancel answers without the browser-only target; keep the loaded one.
       queryClient.setQueryData(
         orpc.templateBuilds.get.queryKey({ input: { id: build.id } }),
@@ -176,12 +177,13 @@ function BuildDetail({
       toast.success(t("templates:builds.detail.cancel.done"));
     },
     onError: (error) => {
-      setConfirming(false);
-      if (!redirect(error)) setProblem(buildProblem(error));
+      if (redirect(error)) setConfirming(false);
+      else setCancelProblem(buildProblem(error));
     },
     onSettled: () => void queryClient.invalidateQueries({ queryKey: orpc.templateBuilds.key() }),
   });
   const failed = build.state === "FAILED";
+  const active = isBuildActive(build.state);
   const tail = useQuery({
     ...orpc.templateBuilds.failureTail.queryOptions({ input: { id: build.id } }),
     enabled: failed,
@@ -194,10 +196,15 @@ function BuildDetail({
           charged: build.chargedMinutes,
           limit: build.timeoutMinutes,
         })
-      : t("templates:builds.detail.minutesReserved", {
-          reserved: build.reservedMinutes,
-          limit: build.timeoutMinutes,
-        });
+      : !active
+        ? t("templates:builds.detail.minutesCharged", {
+            charged: 0,
+            limit: build.timeoutMinutes,
+          })
+        : t("templates:builds.detail.minutesReserved", {
+            reserved: build.reservedMinutes,
+            limit: build.timeoutMinutes,
+          });
   const failureStep = build.failureStepIndex;
 
   return (
@@ -211,10 +218,24 @@ function BuildDetail({
               size="touch"
               variant="destructive"
               disabled={cancel.isPending}
-              onClick={() => setConfirming(true)}
+              onClick={() => {
+                setCancelProblem(null);
+                setConfirming(true);
+              }}
             >
               {t("templates:builds.detail.cancel.action")}
             </Button>
+          ) : build.templateCanBuild &&
+            (build.state === "FAILED" || build.state === "CANCELLED") ? (
+            <Link
+              to="/$lang/dashboard/templates/new/build"
+              params={{ lang }}
+              search={{ template: build.templateId }}
+              className={buttonVariants({ variant: "secondary", size: "touch" })}
+            >
+              <Hammer aria-hidden="true" />
+              {t("templates:card.buildAgain")}
+            </Link>
           ) : null
         }
       />
@@ -241,11 +262,6 @@ function BuildDetail({
       {build.egressModeReason ? (
         <p role="status" data-build-egress-reason={build.egressModeReason} className="text-sm">
           {t(`templates:builds.detail.egressDowngraded.${build.egressModeReason}`)}
-        </p>
-      ) : null}
-      {problem ? (
-        <p role="alert" data-build-problem={problem.kind} className="text-sm text-destructive">
-          {problemText(problem)}
         </p>
       ) : null}
       <dl className="grid min-w-0 gap-3 text-sm sm:grid-cols-2">
@@ -281,7 +297,10 @@ function BuildDetail({
             : t("templates:builds.detail.noContext")}
         </Field>
       </dl>
-      <AdvancedDetails>
+      <AdvancedDetails
+        summary={t("templates:builds.detail.idsAndDigests")}
+        preview={shortId(build.id)}
+      >
         <IdRow label={t("templates:builds.detail.buildId")} value={build.id} />
         <IdRow label={t("templates:builds.detail.buildDigest")} value={build.buildDigest} />
         <IdRow label={t("templates:builds.detail.recipeDigest")} value={build.recipeDigest} />
@@ -363,7 +382,11 @@ function BuildDetail({
       <BuildSteps build={build} locale={locale} outputTiming={outputTiming} />
       <ConfirmDeleteDialog
         open={confirming}
-        onOpenChange={setConfirming}
+        onOpenChange={(open) => {
+          setConfirming(open);
+          setCancelProblem(null);
+        }}
+        error={cancelProblem ? problemText(cancelProblem) : null}
         title={t("templates:builds.detail.cancel.title", { name: buildName(build) })}
         description={t("templates:builds.detail.cancel.description")}
         confirmToken={build.id}
@@ -402,7 +425,13 @@ function BuildSteps({
     <section className="flex min-w-0 flex-col gap-3">
       <h2 className="text-sm font-medium">{t("templates:builds.detail.steps")}</h2>
       {build.steps.length === 0 ? (
-        <p className="text-sm text-muted-foreground">{t("templates:builds.detail.noSteps")}</p>
+        <p className="text-sm text-muted-foreground">
+          {t(
+            isBuildActive(build.state)
+              ? "templates:builds.detail.noSteps"
+              : "templates:builds.detail.noStepsRecorded",
+          )}
+        </p>
       ) : null}
       <ol className="flex min-w-0 flex-col gap-3">
         {build.steps.map((step) => {

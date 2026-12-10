@@ -328,7 +328,7 @@
     "guestIdentity": "UID {{uid}}, GID {{gid}}, {{home}}, {{shell}}",
     "operations": "Operations for this sandbox",
     "revisionId": "Revision ID",
-    "templateVersion": "Template version",
+    "templateVersion": "Template revision",
     "placement": "Placement",
     "placementPool": "Pool: {{label}}",
     "placementSharedPool": "A shared pool",
@@ -379,12 +379,12 @@
     "selectorHint": "Use its latest tag or pin an exact revision. The server checks compatibility at placement; changing placement keeps your selection.",
     "logicalOption": "{{label}} ({{slug}})",
     "revision": "Revision",
-    "latest": "Latest version (chosen when you create)",
+    "latest": "Latest revision (chosen when you create)",
     "revisionOption": "Revision {{revision}} · {{architecture}} · {{cpuCount}} vCPU · {{memoryGiB}} GiB · {{defaultDiskGiB}} GiB (min {{minDiskGiB}})",
     "revisionDiskHint": "Default {{defaultDiskGiB}} GiB; at least {{minDiskGiB}} GiB (the image's own root). A larger disk grows the root filesystem on first boot.",
     "revisionsFailed": "Couldn't load revisions.",
     "moreRevisions": "Load more revisions",
-    "latestSizeHint": "The latest version's size is known only when you create. Pin a version under Template version to see its size here.",
+    "latestSizeHint": "The latest revision's size is known only when you create. Pin a revision under Template revision to see its size here.",
     "capacityWait": "If the pool is full",
     "capacityWaitHint": "Waiting keeps your place in line; the lifetime starts when the sandbox is placed. Destroy it to stop waiting.",
     "wait": {
@@ -403,7 +403,7 @@
     "pageDescription": "Pick a template and where it runs. Everything else has a safe default you can change under Advanced.",
     "back": "Back to sandboxes",
     "sectionTemplate": "Template",
-    "sectionTemplateHint": "The image the VM boots. Its latest version is used unless you pin one under Advanced.",
+    "sectionTemplateHint": "The image the VM boots. Its latest revision is used unless you pin one under Advanced.",
     "sectionPlacement": "Where it runs",
     "sectionPlacementHint": "A pool picks its least-loaded host for you; a host runs it exactly there.",
     "sectionBasics": "Name and lifetime",
@@ -461,7 +461,7 @@
     "networkTitle": "Network",
     "accessTitle": "Access",
     "loginsTitle": "Tool sign-ins",
-    "versionTitle": "Template version",
+    "versionTitle": "Template revision",
     "chooseTemplateFirst": "Choose a template first.",
     "lifetimeHint": "Counted when the server accepts your request. One hour by default; the host or pool may allow less.",
     "summary": {
@@ -501,7 +501,7 @@
       "unlimited": "no time limit"
     },
     "noTemplatesLink": "Create a template",
-    "noVersions": "{{label}} · No versions yet",
+    "noVersions": "{{label}} · No revisions yet",
     "templateOffHost": {
       "elsewhere": "{{template}} isn't on {{host}}. Choose {{hosts}} or another template.",
       "nowhere": "{{template}} isn't on {{host}}. Choose another host or template.",
@@ -512,9 +512,9 @@
     "previewPorts": "Preview ports",
     "previewPortsHint": "Guest ports you may share later as a preview link, for example 3000, 8080. Leave blank if you don't need links; a port forward always works.",
     "showProblem": "Jump to field",
-    "sizeNotSet": "Not set: the latest version's own size is used.",
+    "sizeNotSet": "Not set: the latest revision's own size is used.",
     "sizeUseTemplateDefault": "Use template default",
-    "sizeDefaultSource": "version {{revision}}",
+    "sizeDefaultSource": "revision {{revision}}",
     "labelKeyInvalid": "{{key}} can't be a label name: no spaces, quotes or =."
   },
   "draft": {
@@ -632,7 +632,8 @@
     "refreshCapabilities": "Refresh capabilities",
     "pidLabel": "Guest wrapper PID",
     "identityLabel": "Identity",
-    "startedAtLabel": "Started"
+    "startedAtLabel": "Started",
+    "sendSignal": "Send signal"
   },
   "entry": {
     "name": "Name",

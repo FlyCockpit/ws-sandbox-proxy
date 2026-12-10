@@ -105,16 +105,18 @@ describe("templateBuildsRouter session-only reads", () => {
 });
 
 describe("templateBuildsRouter template names", () => {
-  it("lists builds with their template's name, owner-scoped (E1-A P3)", async () => {
+  it("lists builds with their template's name and build eligibility, owner-scoped (E1-A P3)", async () => {
     vi.mocked(prisma.sandboxTemplate.findMany).mockResolvedValue([
-      { id: "tpl_1", slug: "my-app", label: "My app" },
+      { id: "tpl_1", slug: "my-app", label: "My app", archivedAt: null, communitySource: null },
     ] as never);
     vi.mocked(prisma.sandboxTemplateRevision.findMany).mockResolvedValue([] as never);
     const client = createRouterClient(templateBuildsRouter, { context: context() });
     const page = await client.list({});
-    expect(page.items.map((build) => [build.id, build.templateName])).toEqual([
-      ["b1", "My app"],
-      ["b2", null],
+    expect(
+      page.items.map((build) => [build.id, build.templateName, build.templateCanBuild]),
+    ).toEqual([
+      ["b1", "My app", true],
+      ["b2", null, false],
     ]);
     expect(prisma.sandboxTemplate.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -124,9 +126,35 @@ describe("templateBuildsRouter template names", () => {
     );
   });
 
+  it("marks archived and community-managed templates as not manually buildable", async () => {
+    vi.mocked(prisma.sandboxTemplate.findMany).mockResolvedValue([
+      {
+        id: "tpl_1",
+        slug: "community-ubuntu",
+        label: "Ubuntu",
+        archivedAt: null,
+        communitySource: "ubuntu-24.04",
+      },
+      {
+        id: "tpl_gone",
+        slug: "old-app",
+        label: "Old app",
+        archivedAt: new Date("2026-01-01T00:00:00Z"),
+        communitySource: null,
+      },
+    ] as never);
+    vi.mocked(prisma.sandboxTemplateRevision.findMany).mockResolvedValue([] as never);
+    const client = createRouterClient(templateBuildsRouter, { context: context() });
+    const page = await client.list({});
+    expect(page.items.map((build) => [build.id, build.templateCanBuild])).toEqual([
+      ["b1", false],
+      ["b2", false],
+    ]);
+  });
+
   it("adds the template slug and the result revision's number, owner-scoped", async () => {
     vi.mocked(prisma.sandboxTemplate.findMany).mockResolvedValue([
-      { id: "tpl_1", slug: "my-app", label: "My app" },
+      { id: "tpl_1", slug: "my-app", label: "My app", archivedAt: null, communitySource: null },
     ] as never);
     vi.mocked(prisma.sandboxTemplateRevision.findMany).mockResolvedValue([
       { id: "rev_1", revision: 3 },

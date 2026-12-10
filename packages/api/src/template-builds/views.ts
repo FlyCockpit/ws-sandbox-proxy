@@ -156,6 +156,7 @@ export async function withTemplateNames<
   (T & {
     templateName: string | null;
     templateSlug: string | null;
+    templateCanBuild: boolean;
     revisionNumber: number | null;
   })[]
 > {
@@ -169,7 +170,13 @@ export async function withTemplateNames<
     ids.length
       ? prisma.sandboxTemplate.findMany({
           where: { userId: ownerId, id: { in: ids } },
-          select: { id: true, slug: true, label: true } satisfies Prisma.SandboxTemplateSelect,
+          select: {
+            id: true,
+            slug: true,
+            label: true,
+            archivedAt: true,
+            communitySource: true,
+          } satisfies Prisma.SandboxTemplateSelect,
           take: ids.length,
         })
       : [],
@@ -189,6 +196,9 @@ export async function withTemplateNames<
       ...build,
       templateName: template ? template.label || template.slug : null,
       templateSlug: template?.slug ?? null,
+      templateCanBuild: Boolean(
+        template && template.archivedAt === null && template.communitySource === null,
+      ),
       revisionNumber: numbers.get(resultOf(build) ?? "") ?? null,
     };
   });

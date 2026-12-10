@@ -89,8 +89,8 @@ recipe, enter 2 and 2048. Registration verifies the image without starting a
 VM or reserving memory; the defaults may exceed the verification host's cap.
 
 Each paged revision card shows its saved CPU/RAM/root defaults and its minimum
-root disk. **Register a version** (in a template's **More actions** menu)
-starts a new registration page with explicit 1/1024/32 values. **New version with these
+root disk. **Register a revision** (in a template's **More actions** menu)
+starts a new registration page with explicit 1/1024/32 values. **Register revision with these
 defaults** copies only that revision's CPU/RAM/root into the new form; choose a
 verification host and image alias again. You can edit the copied values before
 submitting. Both actions append an immutable revision and move `latest`; they
@@ -497,7 +497,7 @@ more (`originImageReferenced`) with `reason: "released"` — connected hosts
 evict right away (unless the image is in use or protected by a live instance
 or alias) and offline hosts release on their reconnect census. Exact
 revisions remain readable by `sandboxTemplates.getTemplateRevision`. In the
-dashboard, **Archive** sits in the template's **More actions** menu and is
+dashboard, **Archive template** sits in the template's **More actions** menu and is
 confirmed first. An MCP agent holding `templates:write` and `setup:write` can
 archive with `template_retire` ([MCP setup tools](../mcp.md#setting-up-pools-and-templates)).
 Use `wssp template list --archived` or `GET /v1/templates?status=retired` with
@@ -509,7 +509,7 @@ IDs. Use IDs for references that must survive archiving; a slug or `slug:tag`
 selects the active template and may point to its replacement after reuse.
 To use an archived template's image again, register or build a new template from it.
 
-An archived template can be permanently deleted (**Delete** on the archived
+An archived template can be permanently deleted (**Delete template** on the archived
 template card with slug confirmation in the dashboard, `DELETE /v1/templates/{id}`
 / `client.templates.delete(id)` with `templates:retire`, or MCP `template_delete`
 with `templates:write`, `setup:write`, and `confirm: "DELETE"`). Deletion is
@@ -837,7 +837,7 @@ sandbox into a new revision of its template (or another template you own).
   0.25) in `POST /v1/sandboxes/{id}/capture` or the MCP `sandbox_capture` tool.
   The CLI uses `--cpu` and `--memory` (GiB in the capture command). In the
   dashboard use **Save as template → Options** and expand the template's
-  revisions to see the saved defaults. **New version with these defaults**
+  revisions to see the saved defaults. **Register revision with these defaults**
   prefills the registration form. Choose a verification host and image alias,
   then edit the defaults and save a new revision. A sandbox create inherits
   omitted fields independently. An explicit disk below the minimum is refused,
@@ -860,8 +860,8 @@ sandbox into a new revision of its template (or another template you own).
   memory plus overhead and the root size twice on the sandbox's pool; one
   capture per host and per sandbox at a time. If `sandbox.capture_busy`
   reports that a capture is still running or cleaning up, retry shortly.
-- **Dashboard.** Each revision shows its source (Manual, or Snapshot with
-  its tag), its image-store state (Not stored, Uploading, Verifying, Stored,
+- **Dashboard.** Each revision shows its source (Manual, or Captured with
+  its tag), its image-store state (Host-local only, Uploading, Verifying, Stored,
   Corrupt) and size. **Image settings** (a Sheet on each template) sets
   placement, `captureKeep`, `pruneAfterDays` and extra scrub paths. **Prune
   now** (type the template slug to confirm) runs the retention rule at once

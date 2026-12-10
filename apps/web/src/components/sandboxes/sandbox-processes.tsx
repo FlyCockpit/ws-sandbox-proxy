@@ -6,7 +6,14 @@ import {
   type ProcessRef,
 } from "@wssp/api/sandbox/contracts";
 import { Button } from "@wssp/ui/components/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@wssp/ui/components/dropdown-menu";
 import { ResponsiveDialog } from "@wssp/ui/components/responsive-dialog";
+import { ChevronDown } from "lucide-react";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
@@ -163,6 +170,10 @@ function AuthorizedProcesses({ sandboxId }: { sandboxId: string }) {
     !capabilities.isError &&
     capabilities.data?.unavailableReason === null &&
     capabilities.data.features.includes("processes.list");
+  const supportedSignals = capabilities.data?.guestApi.supportedSignals ?? [];
+  const canKill = supportedSignals.includes("SIGKILL");
+  const nonKillSignals = supportedSignals.filter((name) => name !== "SIGKILL");
+  const signalBusy = terminate.isPending || signal.isPending;
   const submit = (cursor?: string) =>
     list.mutate({
       id: sandboxId,
@@ -325,40 +336,48 @@ function AuthorizedProcesses({ sandboxId }: { sandboxId: string }) {
                         >
                           {t("sandboxes:observations.output")}
                         </Button>
-                        {capabilities.data?.guestApi.supportedSignals.map((name) =>
-                          name === "SIGKILL" ? (
-                            <Button
-                              key={name}
-                              type="button"
-                              size="touch"
-                              variant="destructive"
-                              disabled={terminate.isPending || signal.isPending}
-                              onClick={() => {
-                                terminate.reset();
-                                setKill(item);
-                              }}
+                        {nonKillSignals.length > 0 ? (
+                          <DropdownMenu>
+                            <DropdownMenuTrigger
+                              disabled={signalBusy}
+                              render={<Button type="button" size="touch" variant="outline" />}
                             >
-                              {t("sandboxes:observations.kill")}
-                            </Button>
-                          ) : (
-                            <Button
-                              key={name}
-                              type="button"
-                              size="touch"
-                              variant="outline"
-                              disabled={terminate.isPending || signal.isPending}
-                              onClick={() =>
-                                signal.mutate({
-                                  process: item.process,
-                                  signal: name,
-                                  idempotencyKey: crypto.randomUUID(),
-                                })
-                              }
-                            >
-                              {t(`sandboxes:signals.${name}`)}
-                            </Button>
-                          ),
-                        )}
+                              {t("sandboxes:observations.sendSignal")}
+                              <ChevronDown aria-hidden="true" />
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="start">
+                              {nonKillSignals.map((name) => (
+                                <DropdownMenuItem
+                                  key={name}
+                                  disabled={signalBusy}
+                                  onClick={() =>
+                                    signal.mutate({
+                                      process: item.process,
+                                      signal: name,
+                                      idempotencyKey: crypto.randomUUID(),
+                                    })
+                                  }
+                                >
+                                  {t(`sandboxes:signals.${name}`)}
+                                </DropdownMenuItem>
+                              ))}
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        ) : null}
+                        {canKill ? (
+                          <Button
+                            type="button"
+                            size="touch"
+                            variant="destructive"
+                            disabled={signalBusy}
+                            onClick={() => {
+                              terminate.reset();
+                              setKill(item);
+                            }}
+                          >
+                            {t("sandboxes:observations.kill")}
+                          </Button>
+                        ) : null}
                       </div>
                     </li>
                   ))}

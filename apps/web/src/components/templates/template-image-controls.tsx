@@ -9,6 +9,7 @@ import {
   SheetBody,
   SheetContent,
   SheetDescription,
+  SheetFooter,
   SheetHeader,
   SheetTitle,
 } from "@wssp/ui/components/sheet";
@@ -83,75 +84,106 @@ export function RevisionImageBadges({ revision, lang }: { revision: Revision; la
   const { t } = useTranslation("templates");
   const capture = revision.sourceKind === "CAPTURE";
   const image = revision.image;
+  const needsBootIdentity = (revision.requiredCapabilities ?? []).includes("image.bootIdentity");
+  const isUpstream = revision.sourceKind === "UPSTREAM";
+  const hasHints =
+    revision.capturedWithGuestRoot ||
+    needsBootIdentity ||
+    Boolean(revision.pendingVerifyBuildId) ||
+    isUpstream;
   return (
-    <div className="flex min-w-0 flex-wrap gap-1.5" data-revision-badges="">
-      <Badge
-        data-revision-source={revision.sourceKind}
-        {...(revision.sourceKind === "UPSTREAM"
-          ? { title: t("builds.revisionBadge.upstreamHint") }
-          : {})}
-      >
-        {capture
-          ? t("images.source.capture", { tag: revision.captureTag ?? "latest" })
-          : revision.sourceKind === "BUILD"
-            ? t("builds.revisionBadge.build")
-            : revision.sourceKind === "UPSTREAM"
-              ? t("builds.revisionBadge.upstream")
-              : t("images.source.manual")}
-      </Badge>
-      {revision.pendingVerifyBuildId ? (
+    <div className="flex min-w-0 flex-col gap-1.5">
+      <div className="flex min-w-0 flex-wrap gap-1.5" data-revision-badges="">
         <Badge
-          data-revision-verifying=""
-          tone="border-sky-600/40 bg-sky-600/10 text-sky-700 dark:text-sky-400"
-          title={t("builds.revisionBadge.verifyingHint")}
+          data-revision-source={revision.sourceKind}
+          {...(isUpstream ? { title: t("builds.revisionBadge.upstreamHint") } : {})}
         >
-          {t("builds.revisionBadge.verifying")}
+          {capture
+            ? t("images.source.capture", { tag: revision.captureTag ?? "latest" })
+            : revision.sourceKind === "BUILD"
+              ? t("builds.revisionBadge.build")
+              : isUpstream
+                ? t("builds.revisionBadge.upstream")
+                : t("images.source.manual")}
         </Badge>
-      ) : null}
-      {revision.builtWithRoot ? (
+        {revision.pendingVerifyBuildId ? (
+          <Badge
+            data-revision-verifying=""
+            tone="border-sky-600/40 bg-sky-600/10 text-sky-700 dark:text-sky-400"
+            title={t("builds.revisionBadge.verifyingHint")}
+          >
+            {t("builds.revisionBadge.verifying")}
+          </Badge>
+        ) : null}
+        {revision.builtWithRoot ? (
+          <Badge
+            data-revision-root=""
+            tone="border-amber-600/40 bg-amber-600/10 text-amber-700 dark:text-amber-400"
+          >
+            {t("builds.revisionBadge.root")}
+          </Badge>
+        ) : null}
+        {revision.capturedWithGuestRoot ? (
+          <Badge
+            data-revision-guest-root=""
+            tone="border-amber-600/40 bg-amber-600/10 text-amber-700 dark:text-amber-400"
+            title={t("builds.revisionBadge.guestRootHint")}
+          >
+            {t("builds.revisionBadge.guestRoot")}
+          </Badge>
+        ) : null}
+        {needsBootIdentity ? (
+          <Badge data-revision-boot-identity="" title={t("builds.revisionBadge.bootIdentityHint")}>
+            {t("builds.revisionBadge.bootIdentity")}
+          </Badge>
+        ) : null}
+        {revision.builtWithWsspRecipe ? (
+          <Badge data-revision-wssp-recipe="" title={t("builds.revisionBadge.wsspRecipeHint")}>
+            {t("builds.revisionBadge.wsspRecipe")}
+          </Badge>
+        ) : null}
         <Badge
-          data-revision-root=""
-          tone="border-amber-600/40 bg-amber-600/10 text-amber-700 dark:text-amber-400"
+          data-image-state={image?.state ?? "NONE"}
+          tone={
+            image?.state === "CORRUPT" || image?.state === "FAILED"
+              ? "border-destructive/40 bg-destructive/10 text-destructive"
+              : undefined
+          }
         >
-          {t("builds.revisionBadge.root")}
+          {t(`images.state.${image?.state ?? "NONE"}`)}
         </Badge>
-      ) : null}
-      {revision.capturedWithGuestRoot ? (
-        <Badge
-          data-revision-guest-root=""
-          tone="border-amber-600/40 bg-amber-600/10 text-amber-700 dark:text-amber-400"
-          title={t("builds.revisionBadge.guestRootHint")}
-        >
-          {t("builds.revisionBadge.guestRoot")}
-        </Badge>
-      ) : null}
-      {(revision.requiredCapabilities ?? []).includes("image.bootIdentity") ? (
-        <Badge data-revision-boot-identity="" title={t("builds.revisionBadge.bootIdentityHint")}>
-          {t("builds.revisionBadge.bootIdentity")}
-        </Badge>
-      ) : null}
-      {revision.builtWithWsspRecipe ? (
-        <Badge data-revision-wssp-recipe="" title={t("builds.revisionBadge.wsspRecipeHint")}>
-          {t("builds.revisionBadge.wsspRecipe")}
-        </Badge>
-      ) : null}
-      <Badge
-        data-image-state={image?.state ?? "NONE"}
-        tone={
-          image?.state === "CORRUPT" || image?.state === "FAILED"
-            ? "border-destructive/40 bg-destructive/10 text-destructive"
-            : undefined
-        }
-      >
-        {t(`images.state.${image?.state ?? "NONE"}`)}
-      </Badge>
-      {image ? (
-        <Badge data-image-size="">{formatBytes(Number(image.sizeBytes), lang)}</Badge>
-      ) : null}
-      {revision.retiredReason ? (
-        <Badge data-retired-reason={revision.retiredReason}>
-          {t(`images.retired.${revision.retiredReason}`)}
-        </Badge>
+        {image ? (
+          <Badge data-image-size="">{formatBytes(Number(image.sizeBytes), lang)}</Badge>
+        ) : null}
+        {revision.retiredReason ? (
+          <Badge data-retired-reason={revision.retiredReason}>
+            {t(`images.retired.${revision.retiredReason}`)}
+          </Badge>
+        ) : null}
+      </div>
+      {hasHints ? (
+        <div className="flex min-w-0 flex-col gap-1">
+          {revision.capturedWithGuestRoot ? (
+            <p data-revision-hint="guestRoot" className="text-xs text-state-warning">
+              {t("builds.revisionBadge.guestRootHint")}
+            </p>
+          ) : null}
+          {needsBootIdentity ? (
+            <p data-revision-hint="bootIdentity" className="text-xs text-state-warning">
+              {t("builds.revisionBadge.bootIdentityHint")}
+            </p>
+          ) : null}
+          {revision.pendingVerifyBuildId ? (
+            <p data-revision-hint="verifying" className="text-xs text-muted-foreground">
+              {t("builds.revisionBadge.verifyingHint")}
+            </p>
+          ) : null}
+          {isUpstream ? (
+            <p data-revision-hint="upstream" className="text-xs text-muted-foreground">
+              {t("builds.revisionBadge.upstreamHint")}
+            </p>
+          ) : null}
+        </div>
       ) : null}
     </div>
   );
@@ -178,7 +210,6 @@ export function PublishRevisionButton({ revision, lang }: { revision: Revision; 
       type="button"
       size="touch"
       variant="secondary"
-      className="mt-2"
       disabled={publish.isPending}
       onClick={() => publish.mutate({ revisionId: revision.id })}
     >
@@ -201,16 +232,19 @@ export function useTemplateImageActions(
   const redirect = useTwoFactorRedirect(lang);
   const [editing, setEditing] = useState(false);
   const [pruning, setPruning] = useState(false);
+  const [pruneError, setPruneError] = useState(false);
   const prune = useMutation({
     ...orpc.sandboxTemplates.pruneNow.mutationOptions(),
     meta: { skipGlobalErrorToast: true },
+    onMutate: () => setPruneError(false),
     onSuccess: (result) => {
       setPruning(false);
+      setPruneError(false);
       toast.success(t("templates:images.prune.done", { count: result.retired }));
     },
     onError: (error) => {
-      setPruning(false);
-      if (!redirect(error)) toast.error(t("templates:images.prune.failed"));
+      if (redirect(error)) setPruning(false);
+      else setPruneError(true);
     },
     onSettled: () => invalidateTemplateImages(queryClient),
   });
@@ -227,7 +261,12 @@ export function useTemplateImageActions(
         id: "prune",
         label: t("templates:images.prune.action"),
         icon: Scissors,
-        onSelect: () => setPruning(true),
+        destructive: true,
+        disabled: prune.isPending,
+        onSelect: () => {
+          setPruneError(false);
+          setPruning(true);
+        },
       },
     ],
     dialogs: (
@@ -241,11 +280,16 @@ export function useTemplateImageActions(
         ) : null}
         <ConfirmDeleteDialog
           open={pruning}
-          onOpenChange={setPruning}
+          onOpenChange={(open) => {
+            setPruning(open);
+            setPruneError(false);
+          }}
+          error={pruneError ? t("templates:images.prune.failed") : null}
           title={t("templates:images.prune.title", { label: template.label })}
           description={t("templates:images.prune.description")}
           confirmToken={template.slug}
-          typePrompt={t("templates:images.prune.typePrompt")}
+          inputMode="url"
+          typePrompt={t("templates:images.prune.typePrompt", { slug: template.slug })}
           copyAriaLabel={t("templates:images.prune.copy")}
           confirmLabel={t("templates:images.prune.confirm")}
           pendingLabel={t("templates:images.prune.pending")}
@@ -280,23 +324,31 @@ function TemplateImageSettingsSheet({
           <SheetTitle>{t("templates:images.settings.title", { label: template.label })}</SheetTitle>
           <SheetDescription>{t("templates:images.settings.description")}</SheetDescription>
         </SheetHeader>
-        <SheetBody className="flex min-w-0 flex-col gap-4">
-          {settings.isPending ? <Skeleton className="h-64" /> : null}
-          {settings.isError ? (
-            <InlineRetry
-              message={t("templates:images.settings.loadFailed")}
-              onRetry={() => void settings.refetch()}
-            />
-          ) : null}
-          {settings.data ? (
-            <ImageSettingsForm
-              templateId={template.id}
-              initial={settings.data}
-              lang={lang}
-              onClose={onClose}
-            />
-          ) : null}
-        </SheetBody>
+        {settings.data ? (
+          <ImageSettingsForm
+            templateId={template.id}
+            initial={settings.data}
+            lang={lang}
+            onClose={onClose}
+          />
+        ) : (
+          <>
+            <SheetBody className="flex min-w-0 flex-col gap-4">
+              {settings.isPending ? <Skeleton className="h-64" /> : null}
+              {settings.isError ? (
+                <InlineRetry
+                  message={t("templates:images.settings.loadFailed")}
+                  onRetry={() => void settings.refetch()}
+                />
+              ) : null}
+            </SheetBody>
+            <SheetFooter>
+              <Button type="button" size="touch" variant="outline" onClick={onClose}>
+                {t("common:actions.close")}
+              </Button>
+            </SheetFooter>
+          </>
+        )}
       </SheetContent>
     </Sheet>
   );
@@ -377,88 +429,92 @@ function ImageSettingsForm({
   });
   return (
     <form
-      className="flex min-w-0 flex-col gap-4 pb-4"
+      className="flex min-h-0 flex-1 flex-col"
       onSubmit={(event) => {
         event.preventDefault();
         void form.handleSubmit();
       }}
     >
-      <form.Field name="imagePlacement">
-        {(field) => (
-          <div className="flex min-w-0 flex-col gap-2">
-            <Label htmlFor={placementId}>{t("templates:images.settings.placement")}</Label>
-            <FormSelect
-              id={placementId}
+      <SheetBody className="flex min-w-0 flex-col gap-4">
+        <form.Field name="imagePlacement">
+          {(field) => (
+            <div className="flex min-w-0 flex-col gap-2">
+              <Label htmlFor={placementId}>{t("templates:images.settings.placement")}</Label>
+              <FormSelect
+                id={placementId}
+                autoComplete="off"
+                value={field.state.value}
+                onValueChange={(next) => field.handleChange(next as Placement)}
+              >
+                <SelectItem value="INHERIT">{t("templates:images.settings.inherit")}</SelectItem>
+                <SelectItem value="ANY_NODE">{t("templates:images.settings.anyNode")}</SelectItem>
+                <SelectItem value="OWNED_NODES_ONLY">
+                  {t("templates:images.settings.ownedOnly")}
+                </SelectItem>
+              </FormSelect>
+              <p className="text-xs text-muted-foreground">
+                {t("templates:images.settings.placementHint")}
+              </p>
+            </div>
+          )}
+        </form.Field>
+        <form.Field name="captureKeep">
+          {(field) => (
+            <TextField
+              field={field}
+              label={t("templates:images.settings.keep")}
+              description={t("templates:images.settings.keepHint")}
+              type="number"
+              min={1}
+              max={50}
+              inputMode="numeric"
               autoComplete="off"
-              value={field.state.value}
-              onValueChange={(next) => field.handleChange(next as Placement)}
-            >
-              <SelectItem value="INHERIT">{t("templates:images.settings.inherit")}</SelectItem>
-              <SelectItem value="ANY_NODE">{t("templates:images.settings.anyNode")}</SelectItem>
-              <SelectItem value="OWNED_NODES_ONLY">
-                {t("templates:images.settings.ownedOnly")}
-              </SelectItem>
-            </FormSelect>
-            <p className="text-xs text-muted-foreground">
-              {t("templates:images.settings.placementHint")}
-            </p>
-          </div>
-        )}
-      </form.Field>
-      <form.Field name="captureKeep">
-        {(field) => (
-          <TextField
-            field={field}
-            label={t("templates:images.settings.keep")}
-            description={t("templates:images.settings.keepHint")}
-            type="number"
-            min={1}
-            max={50}
-            inputMode="numeric"
-            autoComplete="off"
-            inputClassName="min-h-11"
-          />
-        )}
-      </form.Field>
-      <form.Field name="pruneAfterDays">
-        {(field) => (
-          <TextField
-            field={field}
-            label={t("templates:images.settings.prune")}
-            description={t("templates:images.settings.pruneHint")}
-            type="number"
-            min={1}
-            max={3650}
-            inputMode="numeric"
-            autoComplete="off"
-            inputClassName="min-h-11"
-          />
-        )}
-      </form.Field>
-      <form.Field name="captureScrubPaths">
-        {(field) => (
-          <TextareaField
-            field={field}
-            label={t("templates:images.settings.scrubPaths")}
-            description={t("templates:images.settings.scrubPathsHint")}
-            autoComplete="off"
-            rows={4}
-            maxLength={65_536}
-            inputClassName="font-mono"
-          />
-        )}
-      </form.Field>
-      {failed ? (
-        <p role="alert" className="text-sm text-destructive">
-          {t("templates:images.settings.failed")}
-        </p>
-      ) : null}
-      <Button type="submit" size="touch" disabled={update.isPending}>
-        {update.isPending ? t("common:actions.saving") : t("common:actions.save")}
-      </Button>
-      <Button type="button" size="touch" variant="outline" onClick={onClose}>
-        {t("common:actions.cancel")}
-      </Button>
+              inputClassName="min-h-11"
+            />
+          )}
+        </form.Field>
+        <form.Field name="pruneAfterDays">
+          {(field) => (
+            <TextField
+              field={field}
+              label={t("templates:images.settings.prune")}
+              description={t("templates:images.settings.pruneHint")}
+              type="number"
+              min={1}
+              max={3650}
+              inputMode="numeric"
+              autoComplete="off"
+              inputClassName="min-h-11"
+            />
+          )}
+        </form.Field>
+        <form.Field name="captureScrubPaths">
+          {(field) => (
+            <TextareaField
+              field={field}
+              label={t("templates:images.settings.scrubPaths")}
+              description={t("templates:images.settings.scrubPathsHint")}
+              autoComplete="off"
+              rows={4}
+              maxLength={65_536}
+              inputClassName="font-mono"
+            />
+          )}
+        </form.Field>
+        {failed ? (
+          <p role="alert" className="text-sm text-destructive">
+            {t("templates:images.settings.failed")}
+          </p>
+        ) : null}
+      </SheetBody>
+      <SheetFooter>
+        <Button type="button" size="touch" variant="outline" onClick={onClose}>
+          {t("common:actions.cancel")}
+        </Button>
+        <Button type="submit" size="touch" disabled={update.isPending}>
+          {update.isPending ? t("common:actions.saving") : t("common:actions.saveChanges")}
+        </Button>
+      </SheetFooter>
     </form>
   );
 }

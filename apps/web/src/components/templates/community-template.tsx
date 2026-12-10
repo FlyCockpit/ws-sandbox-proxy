@@ -1,11 +1,12 @@
 import { useForm, useStore } from "@tanstack/react-form";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { Button } from "@wssp/ui/components/button";
 import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@wssp/ui/components/dialog";
@@ -14,7 +15,9 @@ import { SelectItem } from "@wssp/ui/components/select";
 import { toast } from "@wssp/ui/components/sileo";
 import { Switch } from "@wssp/ui/components/switch";
 import { TextField } from "@wssp/ui/components/text-field";
-import { useId, useState } from "react";
+import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
+import { useId, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { FormSelect } from "@/components/form-select";
@@ -101,7 +104,10 @@ export function CreateCommunityTemplateDialog({
   const redirect = useTwoFactorRedirect(lang);
   const problemText = useBuildProblemText();
   const imageId = useId();
+  const imageErrorId = useId();
   const targetId = useId();
+  const targetErrorId = useId();
+  const formRef = useRef<HTMLFormElement>(null);
   const [attempted, setAttempted] = useState(false);
   const [problem, setProblem] = useState<BuildProblem | null>(null);
   const [intentKey] = useState(() => newIntentKey("community-template"));
@@ -194,7 +200,7 @@ export function CreateCommunityTemplateDialog({
 
   return (
     <Dialog open onOpenChange={(open) => (open ? undefined : onClose())}>
-      <DialogContent showCloseButton={false} className="sm:max-w-lg">
+      <DialogContent closeLabel={t("common:actions.close")} className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{t("templates:community.dialog.title")}</DialogTitle>
           <DialogDescription>{t("templates:community.dialog.description")}</DialogDescription>
@@ -206,14 +212,18 @@ export function CreateCommunityTemplateDialog({
         ) : null}
         <CommunityPeerWarning />
         <form
+          ref={formRef}
           noValidate
           className="flex min-w-0 flex-col gap-4"
           onSubmit={async (event) => {
             event.preventDefault();
             event.stopPropagation();
-            setAttempted(true);
+            flushSync(() => setAttempted(true));
             await form.handleSubmit();
-            if (!form.state.isValid || target === "" || disabled || targetBlocked) return;
+            if (!form.state.isValid || target === "" || disabled || targetBlocked) {
+              focusFirstInvalidField(formRef.current);
+              return;
+            }
             const value = form.state.values;
             const label = value.label.trim();
             create.mutate({
@@ -246,6 +256,10 @@ export function CreateCommunityTemplateDialog({
                       autoComplete="off"
                       optionsSettled={images.isSuccess && !images.isFetching}
                       value={field.state.value}
+                      aria-invalid={attempted && values.source === "" ? true : undefined}
+                      aria-describedby={
+                        attempted && values.source === "" ? imageErrorId : undefined
+                      }
                       onValueChange={(next) => field.handleChange(next)}
                     >
                       <SelectItem value="">
@@ -263,8 +277,11 @@ export function CreateCommunityTemplateDialog({
                   )}
                 </form.Field>
               )}
+              <p className="text-xs text-muted-foreground">
+                {t("templates:community.dialog.imageHint")}
+              </p>
               {attempted && values.source === "" ? (
-                <p role="alert" className="text-sm text-destructive">
+                <p id={imageErrorId} role="alert" className="text-sm text-destructive">
                   {t("templates:community.dialog.imageRequired")}
                 </p>
               ) : null}
@@ -297,16 +314,31 @@ export function CreateCommunityTemplateDialog({
                 ]}
               />
               {targetKind === "host" ? (
-                hosts.isSuccess && hostItems.length === 0 ? (
-                  <p className="text-sm text-muted-foreground">
-                    {t("templates:builds.dialog.noHosts")}
-                  </p>
+                hosts.isError ? (
+                  <InlineRetry
+                    variant="destructive"
+                    message={t("templates:form.hostsFailed")}
+                    onRetry={() => void hosts.refetch()}
+                  />
+                ) : hosts.isSuccess && hostItems.length === 0 ? (
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+                    <span>{t("templates:builds.dialog.noHosts")}</span>
+                    <Link
+                      to="/$lang/settings/hosts"
+                      params={{ lang }}
+                      className="inline-flex min-h-11 items-center font-medium text-foreground underline underline-offset-4"
+                    >
+                      {t("templates:preflight.openHosts")}
+                    </Link>
+                  </div>
                 ) : (
                   <FormSelect
                     id={targetId}
                     autoComplete="off"
                     optionsSettled={hosts.isSuccess && !hosts.isFetching}
                     value={values.hostId}
+                    aria-invalid={(attempted && target === "") || targetBlocked ? true : undefined}
+                    aria-describedby={attempted && target === "" ? targetErrorId : undefined}
                     onValueChange={(next) => form.setFieldValue("hostId", next)}
                   >
                     <SelectItem value="">{t("templates:builds.dialog.chooseHost")}</SelectItem>
@@ -317,17 +349,38 @@ export function CreateCommunityTemplateDialog({
                     ))}
                   </FormSelect>
                 )
+              ) : pools.isError ? (
+                <InlineRetry
+                  variant="destructive"
+                  message={t("templates:builds.dialog.poolsFailed")}
+                  onRetry={() => void pools.refetch()}
+                />
               ) : pools.isSuccess && poolItems.length === 0 ? (
-                <p className="text-sm text-muted-foreground">
-                  {t("templates:builds.dialog.noPools")}
-                </p>
+                <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+                  <span>{t("templates:builds.dialog.noPools")}</span>
+                  <Link
+                    to="/$lang/settings/pools"
+                    params={{ lang }}
+                    className="inline-flex min-h-11 items-center font-medium text-foreground underline underline-offset-4"
+                  >
+                    {t("templates:preflight.openPools")}
+                  </Link>
+                </div>
               ) : (
                 <FormSelect
                   id={targetId}
                   autoComplete="off"
                   optionsSettled={pools.isSuccess && !pools.isFetching}
                   value={values.poolId}
-                  onValueChange={(next) => form.setFieldValue("poolId", next)}
+                  aria-invalid={(attempted && target === "") || targetBlocked ? true : undefined}
+                  aria-describedby={attempted && target === "" ? targetErrorId : undefined}
+                  onValueChange={(next) => {
+                    if (next !== "") {
+                      setKindChosen(true);
+                      form.setFieldValue("targetKind", "pool");
+                    }
+                    form.setFieldValue("poolId", next);
+                  }}
                 >
                   <SelectItem value="">{t("templates:builds.dialog.choosePool")}</SelectItem>
                   {poolItems.map((pool) => (
@@ -337,8 +390,11 @@ export function CreateCommunityTemplateDialog({
                   ))}
                 </FormSelect>
               )}
+              <p className="text-xs text-muted-foreground">
+                {t("templates:community.dialog.targetHint")}
+              </p>
               {attempted && target === "" ? (
-                <p role="alert" className="text-sm text-destructive">
+                <p id={targetErrorId} role="alert" className="text-sm text-destructive">
                   {t("templates:builds.dialog.targetRequired")}
                 </p>
               ) : null}
@@ -354,7 +410,7 @@ export function CreateCommunityTemplateDialog({
               {problemText(problem)}
             </p>
           ) : null}
-          <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          <DialogFooter>
             <Button type="button" size="touch" variant="outline" onClick={onClose}>
               {t("common:actions.cancel")}
             </Button>
@@ -367,7 +423,7 @@ export function CreateCommunityTemplateDialog({
                 ? t("templates:community.dialog.pending")
                 : t("templates:community.dialog.submit")}
             </Button>
-          </div>
+          </DialogFooter>
         </form>
       </DialogContent>
     </Dialog>

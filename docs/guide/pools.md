@@ -292,7 +292,7 @@ reservation until evidence resolves them. See the
    distribution on, a member without the image can still be chosen and fetches
    it at create time; a fetched copy then shows as a cached copy.
 3. On **Sandboxes → Create sandbox**, choose the logical template independently
-   of placement. Keep **Latest version (chosen when you create)** to resolve `latest` once at acceptance, or
+   of placement. Keep **Latest revision (chosen when you create)** to resolve `latest` once at acceptance, or
    choose an exact revision ID. Then select **Pool** or **Explicit host**.
    Changing placement preserves the template choice. Revision choices are
    paged, and retirement/compatibility/admission are rechecked by the server.
