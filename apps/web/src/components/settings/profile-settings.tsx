@@ -16,16 +16,16 @@ import { Skeleton } from "@wssp/ui/components/skeleton";
 import { useTranslation } from "react-i18next";
 import z from "zod";
 import { QueryBoundary } from "@/components/query-boundary";
-
 import { authClient } from "@/lib/auth-client";
+import { displayTextCheck } from "@/lib/display-text";
 import { friendly } from "@/utils/friendly-error";
 import { orpc } from "@/utils/orpc";
 
 type ProfileUser = { name?: string | null; email: string; role?: string | null };
 
-function buildProfileSchema() {
+function buildProfileSchema(t: ReturnType<typeof useTranslation>["t"]) {
   return z.object({
-    name: z.string().min(2),
+    name: z.string().superRefine(displayTextCheck(t)).min(2).max(100),
   });
 }
 
@@ -74,7 +74,7 @@ export function ProfileSettings({ user }: { user: ProfileUser }) {
       toast.success(t("settings:profile.saved"));
     },
     validators: {
-      onSubmit: buildProfileSchema(),
+      onSubmit: buildProfileSchema(t),
     },
   });
 

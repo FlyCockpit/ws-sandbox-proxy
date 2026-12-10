@@ -471,3 +471,100 @@ it("returns a retryable authority-change envelope without internal-error logging
   });
   expect(log).not.toHaveBeenCalled();
 });
+
+it("names the field and the refused code point for a name with a line break or bidi control, never the value", async () => {
+  const { captureBodySchema, createCredentialBodySchema } = await import("@wssp/sandbox-contracts");
+  const { SdkRequestValidationError } = await import("./errors.js");
+  for (const [schema, body, path, codePoint] of [
+    [
+      createCredentialBodySchema,
+      { name: "private\nvalue", definitionId: "def_1" },
+      ["name"],
+      "U+000A",
+    ],
+    // Nested schema-declared keys survive: the CLI can say `newTemplate.label`.
+    [
+      captureBodySchema,
+      { newTemplate: { slug: "base", label: "private\u202evalue" } },
+      ["newTemplate", "label"],
+      "U+202E",
+    ],
+  ] as const) {
+    const app = new Hono<{ Variables: { requestId: string } }>();
+    app.use("*", async (c, next) => {
+      c.set("requestId", "generated-id");
+      await next();
+    });
+    app.onError((e, c) => sdkErrorResponse(c, e));
+    app.post("/", () => {
+      const parsed = (schema as typeof createCredentialBodySchema).safeParse(body);
+      if (parsed.success) throw new Error("expected a validation failure");
+      throw new SdkRequestValidationError(schema, parsed.error);
+    });
+    const response = await app.request("/", { method: "POST" });
+    expect(response.status).toBe(400);
+    const text = await response.text();
+    expect(JSON.parse(text).error).toMatchObject({
+      code: "BAD_REQUEST",
+      issues: [
+        {
+          path: [...path],
+          message: `Line breaks, control characters and text-direction controls are not allowed (found ${codePoint}).`,
+        },
+      ],
+    });
+    expect(text).not.toContain("private");
+  }
+});
+
+it("never echoes an input-derived record key in a validation path", async () => {
+  const { createSandboxBodySchema } = await import("@wssp/sandbox-contracts");
+  const { SdkRequestValidationError } = await import("./errors.js");
+  const parsed = createSandboxBodySchema.safeParse({
+    template: "base",
+    envs: { PRIVATE_KEY_NAME: ["not a string"] },
+  });
+  expect(parsed.success).toBe(false);
+  if (parsed.success) return;
+  const error = new SdkRequestValidationError(createSandboxBodySchema, parsed.error);
+  expect(JSON.stringify(error.issues)).not.toContain("PRIVATE_KEY_NAME");
+  expect(error.issues.some((issue) => issue.path[0] === "envs" && issue.path.length === 1)).toBe(
+    true,
+  );
+});
+
+it("passes a service name refusal through as BAD_REQUEST issues, rebuilt from the code point only", async () => {
+  const app = new Hono<{ Variables: { requestId: string } }>();
+  app.use("*", async (c, next) => {
+    c.set("requestId", "generated-id");
+    await next();
+  });
+  app.onError((e, c) => sdkErrorResponse(c, e));
+  app.post("/", () => {
+    throw new ORPCError("BAD_REQUEST", {
+      message: "private service text",
+      data: {
+        issues: [
+          { path: ["displayName"], displayTextCodePoint: "U+202E" },
+          { path: ["private value"], displayTextCodePoint: "U+000A" },
+          { path: ["displayName"], displayTextCodePoint: "not a code point" },
+        ],
+      },
+    });
+  });
+  const response = await app.request("/", { method: "POST" });
+  expect(response.status).toBe(400);
+  const text = await response.text();
+  expect(JSON.parse(text).error).toMatchObject({
+    code: "BAD_REQUEST",
+    issues: [
+      {
+        path: ["displayName"],
+        message:
+          "Line breaks, control characters and text-direction controls are not allowed (found U+202E).",
+      },
+    ],
+  });
+  expect(JSON.parse(text).error.issues).toHaveLength(1);
+  expect(text).not.toContain("private");
+});

@@ -6405,6 +6405,40 @@ fn credentials_cli_definitions_list_get_add_archive_and_local_validation() {
     assert_eq!(bad.status.code(), Some(2), "{}", text(&bad.stderr));
     assert!(text(&bad.stderr).contains("definition.schema_version_unsupported"));
 
+    // A display name with a line break, DEL or a bidi override fails locally too,
+    // naming the field and the character (never the value), plain and --json.
+    for (display_name, code_point) in [
+        ("Tool\nSECRET", "U+000A"),
+        ("Tool\u{7f}SECRET", "U+007F"),
+        ("Tool\u{202e}SECRET", "U+202E"),
+    ] {
+        let named = tmp.path().join("named.json");
+        let document = serde_json::json!({
+            "schemaVersion": 1,
+            "id": "demo-tool",
+            "displayName": display_name,
+            "login": { "command": "demo login", "method": "device-code" },
+            "credentials": { "env": [{ "name": "DEMO_TOKEN", "required": true }] }
+        });
+        fs::write(&named, serde_json::to_string(&document).unwrap()).unwrap();
+        for json in [false, true] {
+            let mut args = vec!["credentials", "definitions", "add", named.to_str().unwrap()];
+            if json {
+                args.push("--json");
+            }
+            let refused = wssp(tmp.path(), &args);
+            let stderr = text(&refused.stderr);
+            assert_eq!(refused.status.code(), Some(2), "{stderr}");
+            assert!(
+                stderr.contains(&format!(
+                    "`displayName`: Line breaks, control characters and text-direction controls are not allowed (found {code_point})."
+                )),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("SECRET"), "{stderr}");
+        }
+    }
+
     // Valid definition passes local login-definition validation and uploads to POST /v1/credential-definitions.
     let valid_def = serde_json::json!({
         "schemaVersion": 1,

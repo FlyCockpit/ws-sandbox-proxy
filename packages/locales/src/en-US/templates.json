@@ -638,7 +638,7 @@
       "imagesFailed": "The community images couldn't be loaded.",
       "label": "Label",
       "labelHint": "Optional. Defaults to the image's name.",
-      "labelInvalid": "Use at most 100 characters.",
+      "labelInvalid": "Use at most 160 characters.",
       "target": "Build on",
       "submit": "Create template",
       "pending": "Creating…",

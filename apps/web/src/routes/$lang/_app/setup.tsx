@@ -10,13 +10,13 @@ import { Terminal } from "lucide-react";
 import { type ReactNode, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import z from "zod";
-
 import { AuthConfigGate } from "@/components/auth/auth-config-gate";
 import { AuthCard } from "@/components/auth/auth-screen";
 import { InlineInputField } from "@/components/auth/inline-input-field";
 import { TwoFactorSetupDetails } from "@/components/two-factor-setup-details";
 import { useAuthSession } from "@/hooks/use-auth-session";
 import { authClient } from "@/lib/auth-client";
+import { displayTextCheck } from "@/lib/display-text";
 import {
   announceDocumentIdentity,
   clearAnonymousOnlyRoute,
@@ -341,7 +341,7 @@ function BootstrapAccountForm({
       onSubmit: z
         .object({
           token: z.string().trim().min(1).max(256),
-          name: z.string().trim().min(2).max(100),
+          name: z.string().superRefine(displayTextCheck(t)).trim().min(2).max(100),
           email: z.string().trim().max(254).pipe(z.email()),
           password: newPasswordSchema(),
           confirmPassword: z.string().min(1),

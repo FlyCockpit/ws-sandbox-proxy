@@ -63,9 +63,9 @@ export function ProblemText({
   );
 }
 
-/** Parser issues: a field path and the shared parser's technical message. */
+/** Parser issues: a field path and the shared parser's technical message (the name rule's, translated). */
 export function DefinitionIssues({ issues }: { issues: readonly DefinitionIssue[] }) {
-  const { t } = useTranslation(["logins"]);
+  const { t } = useTranslation(["logins", "validation"]);
   return (
     <ul aria-label={t("logins:definitions.issues")} className="flex min-w-0 flex-col gap-1">
       {issues.map((issue, index) => (
@@ -75,7 +75,11 @@ export function DefinitionIssues({ issues }: { issues: readonly DefinitionIssue[
               <BidiText>{issue.path}</BidiText>:{" "}
             </>
           ) : null}
-          <BidiText>{issue.message}</BidiText>
+          {issue.codePoint ? (
+            t("validation:displayText", { codePoint: issue.codePoint })
+          ) : (
+            <BidiText>{issue.message}</BidiText>
+          )}
         </li>
       ))}
     </ul>

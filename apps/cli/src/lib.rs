@@ -20,6 +20,7 @@ pub mod cli;
 pub mod commands;
 pub mod config;
 pub mod connect_client;
+pub mod display_text;
 pub mod exit;
 #[cfg(target_os = "linux")]
 pub mod guard_report;

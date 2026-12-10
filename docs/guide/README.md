@@ -46,6 +46,37 @@ tools can reach every sandbox on that node; **Own sandboxes only** does not limi
 them. See [node settings](./hosts.md#node-settings-for-agents-and-terminals) and
 [ADR-006](../design/adr-006-agent-host-access.md).
 
+## Names and labels
+
+Every name, label or title you choose (your user name, host and pool labels,
+template labels, login, account and instance names, SDK key, agent token,
+host token and `wssp login` key names, webhook descriptions, a template's
+guest version) is one line of visible text. Line breaks, tabs and other
+control characters (C0, DEL, C1), the line and paragraph separators U+2028 and
+U+2029, the text-direction embeddings, overrides and isolates
+(U+202A–U+202E, U+2066–U+2069) and the invisible ZERO WIDTH SPACE, WORD
+JOINER, invisible operators and BOM (U+200B, U+2060–U+2064, U+FEFF) are
+refused with a message naming the character and the field, in the dashboard,
+over `/v1` and MCP, in the SDK and in the CLI. Zero-width (non-)joiners
+(U+200C, U+200D), the direction marks right-to-left keyboards type (U+061C,
+U+200E, U+200F), emoji, right-to-left scripts and combining marks are fine.
+Every such name can therefore be typed into a confirmation field and shows on
+one line. Login definition display names follow the same rule when a
+definition is added. MCP application names (registered by the application,
+not by you) are cleaned the same way instead of refused.
+
+The database enforces the same rule. Upgrading to the release with this rule
+rewrites stored names that break it once, while it briefly holds writes to
+the affected tables: each run of refused characters becomes one space and the
+ends are trimmed; a name left empty falls back to the slug (hosts, pools,
+templates), the address before `@` (users), the row id (logins, keys, tokens)
+or no name (accounts, instances, MCP applications); a login, account or
+instance name that would then clash with another one in the same place gets
+` (<id>)` appended (shortened to stay within the 80-character limit). Each
+rewritten row is listed, without its text, in the `display_text_repair` table
+(`tableName`, `columnName`, `rowId`, `repairedAt`). Names without such
+characters are never changed.
+
 ## What is not supported
 
 These are deliberate, current limits, not hidden features:

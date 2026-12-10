@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import enAuth from "@wssp/locales/src/en-US/auth.json";
 import enCommon from "@wssp/locales/src/en-US/common.json";
 import enSettings from "@wssp/locales/src/en-US/settings.json";
+import enValidation from "@wssp/locales/src/en-US/validation.json";
 import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
@@ -33,6 +34,7 @@ vi.mock("@/utils/orpc", () => ({
 }));
 vi.mock("@wssp/ui/components/sileo", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
+import { authClient } from "@/lib/auth-client";
 import { ProfileSettings } from "./profile-settings";
 
 const i18n = createInstance();
@@ -40,7 +42,9 @@ beforeAll(async () => {
   await i18n.init({
     lng: "en-US",
     fallbackLng: false,
-    resources: { "en-US": { common: enCommon, settings: enSettings, auth: enAuth } },
+    resources: {
+      "en-US": { common: enCommon, settings: enSettings, auth: enAuth, validation: enValidation },
+    },
     react: { useSuspense: false },
   });
 });
@@ -92,4 +96,12 @@ it.each([401, 403, 404])("hides the saved preference after access loss (%s)", (s
   fixture.query.error = { status };
   view.rerender(tree());
   expect(screen.queryByRole("checkbox")).toBeNull();
+});
+
+it("refuses a profile name containing a direction control", async () => {
+  render(tree());
+  fireEvent.change(screen.getByLabelText(enAuth.fields.name), { target: { value: "a\u202eb" } });
+  fireEvent.submit(screen.getByLabelText(enAuth.fields.name).closest("form")!);
+  expect(await screen.findByText(/U\+202E/)).toBeTruthy();
+  await waitFor(() => expect(authClient.updateUser).not.toHaveBeenCalled());
 });

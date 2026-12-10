@@ -14,3 +14,18 @@ datasource db {
   // docker-compose.yml, and Dokploy, and committed `0_init` creates it before the indexes.
   extensions = [pg_trgm]
 }
+
+/// One row per stored name or label the display-text migration rewrote
+/// (`20261210180000_display_text_names`): the row it changed, never the old or new text. Names never
+/// contain line breaks, control characters or text-direction controls
+/// (`@wssp/config/display-text`); rows that already met the rule were not
+/// touched and have no entry.
+model DisplayTextRepair {
+  tableName  String
+  columnName String
+  rowId      String
+  repairedAt DateTime @default(now())
+
+  @@id([tableName, columnName, rowId])
+  @@map("display_text_repair")
+}

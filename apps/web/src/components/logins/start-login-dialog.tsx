@@ -26,6 +26,7 @@ import { WideSheet } from "@/components/wide-sheet";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
 import { translateText } from "@/i18n/translate-text";
 import { credentialErrorCode } from "@/lib/credential-errors";
+import { displayTextCheck } from "@/lib/display-text";
 import { friendly } from "@/utils/friendly-error";
 import { orpc } from "@/utils/orpc";
 
@@ -77,7 +78,11 @@ function parseEgressDomains(text: string): string[] {
 function draftSchema(t: TFunction) {
   return z
     .object({
-      name: z.string().trim().max(80, t("logins:form.nameTooLong")),
+      name: z
+        .string()
+        .superRefine(displayTextCheck(t))
+        .trim()
+        .max(80, t("logins:form.nameTooLong")),
       placement: z.enum(["host", "pool"]),
       hostId: z.string(),
       poolId: z.string(),

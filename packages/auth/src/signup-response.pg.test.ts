@@ -129,6 +129,23 @@ describe("sign-up answers the same for a free and a registered address", () => {
     ).toBe(3);
   });
 
+  it("a name with a line break or bidi control: the same 400 for a free and a registered address, nothing stored", async () => {
+    const verified = await registered(true);
+    await setSignup(true);
+    const free = address();
+    for (const name of ["Line\nbreak", "Spoof\u202eed"]) {
+      const [a, b] = [
+        await observed(await signUp({ email: free, name })),
+        await observed(await signUp({ email: verified, name })),
+      ];
+      expect(a.status).toBe(400);
+      expect(JSON.parse(a.body)).toMatchObject({ code: "INVALID_NAME" });
+      expect(JSON.parse(a.body).message).toMatch(/\(found U\+(000A|202E)\)\.$/);
+      expect(b).toEqual(a);
+    }
+    expect(await db.inspect.user.count({ where: { email: free } })).toBe(0);
+  });
+
   it("closed sign-up: the same 422 for free, registered-verified and registered-unverified, with the same work", async () => {
     const verified = await registered(true);
     const unverified = await registered(false);

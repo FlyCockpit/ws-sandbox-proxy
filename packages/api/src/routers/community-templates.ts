@@ -1,3 +1,4 @@
+import { DISPLAY_NAME_MAX, displayText } from "@wssp/config/display-text";
 import { z } from "zod";
 import { protectedProcedure } from "../index";
 import { sessionPrincipal } from "../sandbox";
@@ -42,7 +43,7 @@ export const communityTemplatesRouter = {
         source: z.string().min(1).max(64),
         idempotencyKey,
         target: targetInput,
-        label: z.string().trim().min(1).max(100).optional(),
+        label: displayText(DISPLAY_NAME_MAX.templateLabel).optional(),
       }),
     )
     .handler(async ({ input, context }) =>

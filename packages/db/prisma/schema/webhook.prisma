@@ -37,6 +37,7 @@ model WebhookEndpoint {
   User                     User              @relation("WebhookEndpointOwner", fields: [userId], references: [id], onDelete: Cascade, onUpdate: Restrict)
   Deliveries               WebhookDelivery[]
 
+  // @check webhook_endpoint_description_text: "description" !~ '[\u0001-\u001f\u007f-\u009f\u200b\u2028-\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]'
   @@unique([id, userId])
   @@index([userId, createdAt])
   @@index([userId, disabledAt])

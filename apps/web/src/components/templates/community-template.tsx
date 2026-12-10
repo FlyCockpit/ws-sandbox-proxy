@@ -33,6 +33,7 @@ import {
 } from "@/components/template-builds/build-target-check";
 import { useTwoFactorRedirect } from "@/hooks/use-two-factor-redirect";
 import { isolateDisplayList } from "@/i18n/interpolation";
+import { displayTextCheck } from "@/lib/display-text";
 import { HOST_STATUS_REFETCH_MS } from "@/lib/host-status";
 import { newIntentKey } from "@/lib/sandbox-rules";
 import {
@@ -56,7 +57,7 @@ import { useImageMode } from "./template-image-controls";
  */
 
 const PICKER_LIMIT = 100;
-const LABEL_MAX = 100;
+const LABEL_MAX = 160;
 
 type Draft = {
   source: string;
@@ -137,7 +138,10 @@ export function CreateCommunityTemplateDialog({
     validators: {
       onSubmit: z.object({
         source: z.string().min(1, t("templates:community.dialog.imageRequired")),
-        label: z.string().max(LABEL_MAX, t("templates:community.dialog.labelInvalid")),
+        label: z
+          .string()
+          .superRefine(displayTextCheck(t))
+          .max(LABEL_MAX, t("templates:community.dialog.labelInvalid")),
         targetKind: z.enum(["host", "pool"]),
         hostId: z.string(),
         poolId: z.string(),

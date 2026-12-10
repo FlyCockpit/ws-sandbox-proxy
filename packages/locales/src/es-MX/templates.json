@@ -388,7 +388,7 @@
       "imagesFailed": "No se pudieron cargar las imágenes de la comunidad.",
       "label": "Etiqueta",
       "labelHint": "Opcional. De forma predeterminada, el nombre de la imagen.",
-      "labelInvalid": "Usa como máximo 100 caracteres.",
+      "labelInvalid": "Usa como máximo 160 caracteres.",
       "target": "Compilar en",
       "submit": "Crear plantilla",
       "pending": "Creando…",

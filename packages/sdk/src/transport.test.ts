@@ -355,6 +355,58 @@ describe("requests", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it("names the field and the refused character of a name with a line break or bidi control, not the value", async () => {
+    const { transport, fetch } = transportWith();
+    for (const [name, codePoint] of [
+      ["secret\ncanary", "U+000A"],
+      ["secret\u202ecanary", "U+202E"],
+    ] as const) {
+      const error = await failure(
+        transport.request("createCredential", {
+          body: { name, definitionId: "def_1" },
+        } as never),
+      );
+      expect(error.kind).toBe("invalid_request");
+      expect(error.message).toContain(
+        `name: Line breaks, control characters and text-direction controls are not allowed (found ${codePoint}).`,
+      );
+      expect(error.message).not.toContain("secret");
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("shows a server-side name refusal (definition displayName) with its field and character, nothing else", async () => {
+    const message =
+      "Line breaks, control characters and text-direction controls are not allowed (found U+202E).";
+    const { transport } = transportWith(
+      envelope("BAD_REQUEST", {
+        issues: [
+          { path: ["displayName"], message },
+          // Any other server text is not copied into the message.
+          { path: ["document"], message: "private server detail" },
+        ],
+      }),
+    );
+    const error = await failure(
+      transport.request("createCredentialDefinition", {
+        body: { document: { displayName: "Tool" } },
+      } as never),
+    );
+    expect(error).toMatchObject({ kind: "invalid_request", code: "BAD_REQUEST", status: 400 });
+    expect(error.message).toMatch(
+      /\(BAD_REQUEST, HTTP 400\): displayName: Line breaks, .* \(found U\+202E\)\.$/,
+    );
+    expect(error.message).not.toContain("private");
+    // A plain BAD_REQUEST keeps the catalog message alone.
+    const { transport: plain } = transportWith(envelope("BAD_REQUEST"));
+    const generic = await failure(
+      plain.request("createCredentialDefinition", {
+        body: { document: { displayName: "Tool" } },
+      } as never),
+    );
+    expect(generic.message).toMatch(/\(BAD_REQUEST, HTTP 400\)$/);
+  });
+
   it.each([0, 1.5, -10, Number.MAX_SAFE_INTEGER])(
     "rejects a per-request timeoutMs of %s as a typed invalid_request error",
     async (timeoutMs) => {

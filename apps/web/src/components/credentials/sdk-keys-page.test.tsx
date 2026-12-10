@@ -1,3 +1,4 @@
+import enValidation from "@wssp/locales/src/en-US/validation.json";
 import { selectOption } from "@/test/select-option";
 
 vi.mock("@wssp/api/sandbox/budgets", () => ({
@@ -8,7 +9,16 @@ vi.mock("@wssp/api/sandbox/budgets", () => ({
 // @vitest-environment jsdom
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, configure, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  configure,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import enCommon from "@wssp/locales/src/en-US/common.json";
 import enCredentials from "@wssp/locales/src/en-US/credentials.json";
@@ -276,6 +286,7 @@ beforeAll(async () => {
       },
       "en-US": {
         common: enCommon,
+        validation: enValidation,
         dashboard: enDashboard,
         sdkKeys: enSdkKeys,
         agents: enAgents,
@@ -1768,4 +1779,16 @@ describe("use this key (design-review2 #5)", () => {
     await waitFor(() => expect(row("key-1")).toBeTruthy());
     expect(document.querySelector("[data-use-sdk-key]")).toBeNull();
   });
+});
+
+it("refuses a key name containing a direction control", async () => {
+  const user = userEvent.setup();
+  mount();
+  await openMint(user, "ci", false);
+  fireEvent.change(within(dialog()).getByLabelText(enCredentials.form.name), {
+    target: { value: "a\u202eb" },
+  });
+  await submit(user);
+  expect(await within(dialog()).findByText(/U\+202E/)).toBeTruthy();
+  expect(calls("create")).toHaveLength(0);
 });

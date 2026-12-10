@@ -1231,6 +1231,24 @@ mod tests {
     }
 
     #[test]
+    fn display_text_validation_names_the_field_and_code_point() {
+        // The /v1 shape of the server's display-text rule
+        // (`@wssp/config/display-text`): top-level `issues`, no `data`.
+        let message = "Line breaks, control characters and text-direction controls are not allowed (found U+202E).";
+        let body = serde_json::json!({"error": {
+            "code": "BAD_REQUEST",
+            "issues": [{"path": ["newTemplate", "label"], "message": message}]
+        }})
+        .to_string();
+        let error = parse_error(400, &body, None);
+        assert_eq!(
+            error.to_string(),
+            format!("`BAD_REQUEST`: the server answered HTTP 400 `newTemplate.label`: {message}")
+        );
+        assert_eq!(error.exit_code(), ExitCode::Usage);
+    }
+
+    #[test]
     fn authority_changed_preserves_replay_advice_and_uses_transient_retry() {
         let message = "This key's authority changed while the request ran; it may have completed. Retry with the same Idempotency-Key.";
         let body = serde_json::json!({"error": {

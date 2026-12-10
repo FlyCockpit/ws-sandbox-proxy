@@ -77,6 +77,46 @@ async function setupLogin() {
 }
 
 describe("credential services (pg)", () => {
+  it("refuses a definition, login, account or instance name with a line break or bidi control, naming the field", async () => {
+    const { owner, actor, v1, login, account } = await setupLogin();
+    for (const [displayName, codePoint] of [
+      ["Tool\u202e", "U+202E"],
+      ["Tool\u0085x", "U+0085"],
+      // C0: the name rule answers before the parser's own control check.
+      ["Tool\u0007", "U+0007"],
+    ] as const) {
+      for (const body of [
+        { document: { ...definition("9"), displayName } },
+        { text: JSON.stringify({ ...definition("9"), displayName }) },
+      ])
+        await expect(service.createDefinition(actor, body)).rejects.toMatchObject({
+          code: "BAD_REQUEST",
+          message: `Line breaks, control characters and text-direction controls are not allowed (found ${codePoint}).`,
+          data: { issues: [{ path: ["displayName"], displayTextCodePoint: codePoint }] },
+        });
+    }
+    await expect(
+      service.createLogin(actor, { name: "two\nlines", definitionId: v1.id }),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(
+      service.updateAccount(actor, {
+        credentialId: login.id,
+        accountId: account.id,
+        name: "a\u2066b",
+      }),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(
+      service.createInstance(actor, { credentialId: login.id, accountId: account.id, name: "x\r" }),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    // Nothing was stored, and the stored names stayed as they were.
+    expect(
+      await db.inspect.credential.count({ where: { userId: owner, name: { contains: "\n" } } }),
+    ).toBe(0);
+    expect(
+      (await db.inspect.credentialAccount.findUniqueOrThrow({ where: { id: account.id } })).name,
+    ).toBe("work");
+  });
+
   it("end to end: create, upload (metadata-only response), list, re-pin re-encrypts under the new policy", async () => {
     const { actor, v2, login, account, instance } = await setupLogin();
     // Responses never carry a value.

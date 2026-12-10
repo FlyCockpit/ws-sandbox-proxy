@@ -2,6 +2,8 @@ import {
   actionReceiptSchema,
   BUILD_CONTEXT_ROUTES,
   DOWNLOAD_ROUTES,
+  displayTextIssueCodePoint,
+  displayTextMessage,
   idempotencyKeySchema,
   isSdkErrorCode,
   isTemplateBuildErrorExtrasCode,
@@ -263,13 +265,37 @@ function isLoopback(hostname: string): boolean {
 const MAX_DESCRIBED_ISSUES = 5;
 
 /**
+ * A server `BAD_REQUEST` refusing a name for the shared display-text rule
+ * (e.g. a login definition's `displayName`, checked only by the server):
+ * `: displayName: Line breaks, … (found U+202E).`. Only issues whose message
+ * is exactly the rule's message for a valid code point, on an
+ * identifier-shaped path, are shown, so no other server text is copied.
+ */
+function nameIssues(error: ErrorBody): string {
+  if (error.code !== "BAD_REQUEST" || !("issues" in error) || !error.issues) return "";
+  const shown = error.issues.flatMap((issue) => {
+    const codePoint = /\(found (U\+[0-9A-F]{4,6})\)\.$/.exec(issue.message)?.[1];
+    if (!codePoint || issue.message !== displayTextMessage(codePoint)) return [];
+    const path = issue.path
+      .map((part) => (typeof part === "number" ? `[${part}]` : `.${part}`))
+      .join("");
+    if (!/^(?:\.[A-Za-z][A-Za-z0-9_]{0,63}|\[\d+\])+$/.test(path)) return [];
+    return [`${path.replace(/^\./, "")}: ${issue.message}`];
+  });
+  return shown.length > 0 ? `: ${shown.slice(0, MAX_DESCRIBED_ISSUES).join("; ")}` : "";
+}
+
+/**
  * Where a local body check failed (E-23): each issue's field path and zod
  * issue code, e.g. `envs: custom`. Never the input value or the zod
  * message, which can quote it (an env value may be a secret). Request bodies
  * are strict objects, so string path segments are schema-declared keys; any
- * segment that is not identifier-shaped is still masked.
+ * segment that is not identifier-shaped is still masked. A name refused by the
+ * shared display-text rule says which character (`U+XXXX`), never the value.
  */
-function describeIssues(issues: readonly { path: readonly PropertyKey[]; code: string }[]): string {
+function describeIssues(
+  issues: readonly { path: readonly PropertyKey[]; code: string; params?: unknown }[],
+): string {
   const described = issues.slice(0, MAX_DESCRIBED_ISSUES).map((issue) => {
     const path = issue.path
       .map((segment) =>
@@ -281,7 +307,8 @@ function describeIssues(issues: readonly { path: readonly PropertyKey[]; code: s
       )
       .join("")
       .replace(/^\./, "");
-    return `${path || "body"}: ${issue.code}`;
+    const codePoint = displayTextIssueCodePoint(issue);
+    return `${path || "body"}: ${codePoint ? displayTextMessage(codePoint) : issue.code}`;
   });
   if (issues.length > MAX_DESCRIBED_ISSUES)
     described.push(`${issues.length - MAX_DESCRIBED_ISSUES} more`);
@@ -659,40 +686,44 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
             build: build.success ? build.data : null,
           });
         }
-        return exchange.fail(kind, `${catalogMessage} (${code}, HTTP ${status})`, {
-          code,
-          status,
-          requestId: bodyRequestId,
-          // A permanent refusal carries no backoff, even if a proxy adds a header.
-          retryAfterSeconds:
-            "retryable" in error && error.retryable === false
-              ? null
-              : (retryAfterSeconds ?? info.retryAfter),
-          resource: "resource" in error ? error.resource : null,
-          maxTimeoutMs: "maxTimeoutMs" in error ? error.maxTimeoutMs : null,
-          skipped: "skipped" in error ? (error.skipped ?? null) : null,
-          maxWaitMs: "maxWaitMs" in error ? error.maxWaitMs : null,
-          scope: "scope" in error ? error.scope : null,
-          retryable: "retryable" in error ? error.retryable : null,
-          hint: "hint" in error ? (error.hint ?? null) : null,
-          keyLimit: error.code === "sandbox.key_limit_reached" ? error.data : null,
-          missingScopes: error.code === "FORBIDDEN" ? (error.data?.missingScopes ?? null) : null,
-          // A detail this SDK cannot read is dropped, never the refusal.
-          hostCapability:
-            error.code === "sandbox.host_capability_missing" && error.capability
-              ? { capability: error.capability, fix: "upgrade_host" }
-              : null,
-          valueInvalid:
-            error.code === "credential.value_invalid"
-              ? { entry: error.entry ?? null, path: error.path ?? null }
-              : null,
-          reason:
-            ("reason" in error ? error.reason : undefined) ??
-            (error.code === "host.file_error" ? error.data.reason : undefined) ??
-            // Image quota scope doubles as the reason (stored | downloads).
-            (error.code === "sandbox.image_quota_exceeded" ? error.scope : undefined) ??
-            (kind === "unknown" && status >= 500 ? "server_error" : null),
-        });
+        return exchange.fail(
+          kind,
+          `${catalogMessage} (${code}, HTTP ${status})${nameIssues(error)}`,
+          {
+            code,
+            status,
+            requestId: bodyRequestId,
+            // A permanent refusal carries no backoff, even if a proxy adds a header.
+            retryAfterSeconds:
+              "retryable" in error && error.retryable === false
+                ? null
+                : (retryAfterSeconds ?? info.retryAfter),
+            resource: "resource" in error ? error.resource : null,
+            maxTimeoutMs: "maxTimeoutMs" in error ? error.maxTimeoutMs : null,
+            skipped: "skipped" in error ? (error.skipped ?? null) : null,
+            maxWaitMs: "maxWaitMs" in error ? error.maxWaitMs : null,
+            scope: "scope" in error ? error.scope : null,
+            retryable: "retryable" in error ? error.retryable : null,
+            hint: "hint" in error ? (error.hint ?? null) : null,
+            keyLimit: error.code === "sandbox.key_limit_reached" ? error.data : null,
+            missingScopes: error.code === "FORBIDDEN" ? (error.data?.missingScopes ?? null) : null,
+            // A detail this SDK cannot read is dropped, never the refusal.
+            hostCapability:
+              error.code === "sandbox.host_capability_missing" && error.capability
+                ? { capability: error.capability, fix: "upgrade_host" }
+                : null,
+            valueInvalid:
+              error.code === "credential.value_invalid"
+                ? { entry: error.entry ?? null, path: error.path ?? null }
+                : null,
+            reason:
+              ("reason" in error ? error.reason : undefined) ??
+              (error.code === "host.file_error" ? error.data.reason : undefined) ??
+              // Image quota scope doubles as the reason (stored | downloads).
+              (error.code === "sandbox.image_quota_exceeded" ? error.scope : undefined) ??
+              (kind === "unknown" && status >= 500 ? "server_error" : null),
+          },
+        );
       }
     }
     return exchange.fail(

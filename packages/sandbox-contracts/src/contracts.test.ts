@@ -49,7 +49,7 @@ describe("mutation route params typing", () => {
 });
 
 describe("package boundary", () => {
-  it("imports only zod and relative modules from source files", () => {
+  it("imports only zod, relative modules and the shared config display-text rule from source files", () => {
     const sources = readdirSync(srcDir).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"));
     expect(sources.length).toBeGreaterThanOrEqual(4);
     for (const file of sources) {
@@ -57,12 +57,14 @@ describe("package boundary", () => {
       const specifiers = [...text.matchAll(/(?:from|import)\s*\(?\s*"([^"]+)"/g)].map((m) => m[1]);
       for (const specifier of specifiers) {
         expect(`${file}:${specifier}`).toMatch(
-          /:(?:zod|\.\/[a-z-]+|\.\/(?:env|vm-size|lease)-limits\.json|\.\/incus-versions\.json|\.\.\/\.\.\/config\/src\/(?:sandbox-result|sandbox-channel|sandbox-terminal|credential-protocol)-limits\.json)$/,
+          /:(?:zod|\.\/[a-z-]+|\.\/(?:env|vm-size|lease)-limits\.json|\.\/incus-versions\.json|\.\.\/\.\.\/config\/src\/(?:sandbox-result|sandbox-channel|sandbox-terminal|credential-protocol)-limits\.json)$|^[a-z-]+\.ts:@wssp\/config\/display-text$/,
         );
       }
     }
     const manifest = JSON.parse(readFileSync(new URL("../package.json", srcDir), "utf8"));
-    expect(Object.keys(manifest.dependencies)).toEqual(["zod"]);
+    // The shared name rule is the one workspace module contracts use (the SDK
+    // inlines every @wssp/* import when it is built).
+    expect(Object.keys(manifest.dependencies)).toEqual(["@wssp/config", "zod"]);
   });
 });
 

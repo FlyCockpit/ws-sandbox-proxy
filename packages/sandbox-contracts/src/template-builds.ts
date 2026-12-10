@@ -1,3 +1,4 @@
+import { DISPLAY_NAME_MAX, displayText } from "@wssp/config/display-text";
 import { z } from "zod";
 import { capacityWaitRequestSchema } from "./capacity-wait";
 import {
@@ -345,7 +346,7 @@ export const communityTemplateCreateBodySchema = z
     poolId: resourceIdSchema.optional(),
     sandboxHostId: resourceIdSchema.optional(),
     /** Display label; defaults to the catalog label. */
-    label: z.string().trim().min(1).max(100).optional(),
+    label: displayText(DISPLAY_NAME_MAX.templateLabel).optional(),
   })
   .strict()
   .refine(

@@ -5,6 +5,7 @@ import {
   ADMIN_INVITE_VERIFICATION_TTL_SECONDS,
   adminInviteAcceptUrl,
 } from "@wssp/auth/admin-invite-verification";
+import { DISPLAY_NAME_MAX, displayText } from "@wssp/config/display-text";
 import { SUPPORTED_LOCALES } from "@wssp/config/locales";
 import prisma, { type Prisma } from "@wssp/db";
 import {
@@ -67,7 +68,7 @@ const consumeInviteBudget = createProcedureBudget({
 
 const inviteInput = z.object({
   email: adminString.max(254).email().toLowerCase(),
-  name: adminString.trim().min(1).max(100),
+  name: displayText(DISPLAY_NAME_MAX.userName),
   role: assignableRoleSchema.default("user"),
   // The invitee's language, picked by the admin (the form defaults it to the
   // admin's own). Saved as `User.locale` in the same insert, so the invite

@@ -48,6 +48,7 @@ import { QueryBoundary } from "@/components/query-boundary";
 import { SkeletonList } from "@/components/skeleton-list";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
 import { isolateDisplayText } from "@/i18n/interpolation";
+import { displayTextCheck } from "@/lib/display-text";
 import { dateTimeTitle } from "@/lib/format-date-time";
 import {
   definitionFiles,
@@ -70,7 +71,7 @@ import { formatRelativeTime } from "@/utils/relative-time";
 
 function nameSchema(t: TFunction) {
   return z.object({
-    name: z.string().trim().max(80, t("logins:form.nameTooLong")),
+    name: z.string().superRefine(displayTextCheck(t)).trim().max(80, t("logins:form.nameTooLong")),
   });
 }
 
@@ -82,7 +83,7 @@ function maxConcurrentProblem(value: string): boolean {
 
 function instanceSchema(t: TFunction) {
   return z.object({
-    name: z.string().trim().max(80, t("logins:form.nameTooLong")),
+    name: z.string().superRefine(displayTextCheck(t)).trim().max(80, t("logins:form.nameTooLong")),
     maxConcurrent: z
       .string()
       .refine((value) => !maxConcurrentProblem(value), t("logins:form.maxConcurrentRange")),

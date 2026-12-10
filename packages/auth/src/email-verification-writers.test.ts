@@ -42,8 +42,9 @@ const reviewed: Record<string, string> = {
   // Reviewed 11-26 (tpl-e2e5-fups lane C): invite "Email language" select and the archive Undo toast; the emailVerified read is unchanged, read only.
   // Reviewed 11-26 (e2e5-fups): the invite's temporary password uses the masked secret panel; the emailVerified read is unchanged, read only.
   // Reviewed 12-10 (bidiweb-wssp-1210): name, email and ban reason render as bidi isolates (BidiText); the emailVerified read is unchanged, read only.
+  // Reviewed 12-10 (names-wssp-1210): the invite name field uses the shared display-text check (translated message); the emailVerified read is unchanged, read only.
   "apps/web/src/components/admin/admin-users-page.tsx":
-    "e72a19c145acc37f26c54a9705c2419467bf5315cf676f98281ee31b39ac7314",
+    "7ad930c8e7454245cd46fbcf6d3004421877ff1ec2d244428fd3162ee9b5c180",
   "apps/worker/src/operational-alerts.ts":
     "c60c93d8c519bfb0a69f84a088a27b57799a4f7e368070a872d7673cc9497d59",
   // Reviewed 11-24: comment only (sign-up answers are address-independent).
@@ -69,7 +70,8 @@ const reviewed: Record<string, string> = {
   // Reviewed 12-06 (rel11-wssp): wires resolveAuthCookieConfig for __Host- cookies; mailbox proof configuration and writers unchanged.
   // Reviewed 12-06 (rel11-wssp): updates pinned Better Auth version comment to 1.7.29; mailbox proof unchanged.
   // Reviewed 12-07 (issuer-wssp-1207): passes resolveTwoFactorIssuer(resolveAppName()) to twoFactor({ issuer, totpOptions }), enforces it on /two-factor/enable, and attaches the deployment logo `image` parameter via withTwoFactorTotpImage in hooks.after; mailbox proof unchanged.
-  "packages/auth/src/index.ts": "af37db1c2f922214570e1bef6ca2eb51c5781f95bd53fa5b575a4cb6a2ac84b2",
+  // Reviewed 12-10 (names-wssp-1210): refuses names with control/direction characters (sign-up and update-user before-hook, user create/update database hooks) and cleans OAuth client names in the Prisma extension; mailbox proof configuration and writers unchanged.
+  "packages/auth/src/index.ts": "6affd1e0b74564757c76a64472231dadd0bf9e7db216c1301f264a2c31b8dd8e",
   // Refusals only: no Better Auth create with emailVerified=true, no update carrying email,
   // no emailVerified write outside /verify-email. Writes nothing.
   // Activation: only mediates BA verify-email proof writes under PW -> owner,
@@ -87,8 +89,9 @@ const reviewed: Record<string, string> = {
   // The new row is created with mustChangePassword, not emailVerified.
   // Reviewed 11-26 (tpl-e2e5-fups lane C): the invite input takes the invitee's locale, written in the same insert, plus the mail's expiry days; still no proof write.
   // Reset-race: only invite budget key/ceiling changed (30/hour); proof handling unchanged.
+  // Reviewed 12-10 (names-wssp-1210): the invite name uses the shared display-text rule (displayText(100)); still no proof write.
   "packages/api/src/routers/users.ts":
-    "c2c0c72ba73d3e715106e8974c5bd791193d378eacaba3795d42721bba066b19",
+    "8e92bfa62d748d74f373642a8bdec6a898aae9a926df7efa1ed5dca4d774a2dc",
   // App shell: reads the session's emailVerified to show admins their 2FA deadline (read only).
   // Reviewed 11-26 (wssp-fix): pending/error frames added; the emailVerified read is unchanged.
   // Reviewed 11-26 (wssp-fix phase B): pendingFrame staticData and the route content skeleton; the emailVerified read is unchanged, read only.

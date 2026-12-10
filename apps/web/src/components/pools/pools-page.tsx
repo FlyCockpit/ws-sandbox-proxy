@@ -47,6 +47,7 @@ import { WideSheet } from "@/components/wide-sheet";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
 import { isolateDisplayList } from "@/i18n/interpolation";
 import { type CredentialProblem, credentialProblem } from "@/lib/credential-rules";
+import { displayTextCheck } from "@/lib/display-text";
 import { formatLeaseDuration, leaseLimitText, parseLeaseLimit } from "@/lib/lease-duration";
 import { orpc } from "@/utils/orpc";
 import { PoolCapacityDialog } from "./pool-capacity";
@@ -201,12 +202,15 @@ export function PoolsPage({
 }
 
 /** An empty label just asks for one; the full rule is for a label that breaks it. */
-const labelSchema = (t: (key: string) => string) =>
-  z.string().superRefine((value, ctx) => {
-    if (!value.trim()) ctx.addIssue({ code: "custom", message: t("hosts:pools.labelRequired") });
-    else if (!createPoolInput.shape.label.safeParse(value).success)
-      ctx.addIssue({ code: "custom", message: t("hosts:pools.invalidLabel") });
-  });
+const labelSchema = (t: ReturnType<typeof useTranslation>["t"]) =>
+  z
+    .string()
+    .superRefine(displayTextCheck(t))
+    .superRefine((value, ctx) => {
+      if (!value.trim()) ctx.addIssue({ code: "custom", message: t("hosts:pools.labelRequired") });
+      else if (!createPoolInput.shape.label.safeParse(value).success)
+        ctx.addIssue({ code: "custom", message: t("hosts:pools.invalidLabel") });
+    });
 const slugSchema = (t: (key: string) => string) =>
   z
     .string()

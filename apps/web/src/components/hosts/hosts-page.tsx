@@ -58,6 +58,7 @@ import { SkeletonList } from "@/components/skeleton-list";
 import { useHostUpdateOverview } from "@/hooks/use-host-update-overview";
 import { useRerenderAt } from "@/hooks/use-rerender-at";
 import { useStatusClock } from "@/hooks/use-status-clock";
+import { displayTextCheck } from "@/lib/display-text";
 import { docsUrl } from "@/lib/docs-links";
 import { formatBytes } from "@/lib/format-bytes";
 import { dateTimeTitle } from "@/lib/format-date-time";
@@ -1059,9 +1060,14 @@ function StorageCard({ pool, now, locale }: { pool: StorageSummary; now: number;
   );
 }
 
-function editSchema(t: (key: string) => string) {
+function editSchema(t: ReturnType<typeof useTranslation>["t"]) {
   return z.object({
-    label: z.string().trim().min(1, t("hosts:edit.labelRequired")).max(160),
+    label: z
+      .string()
+      .superRefine(displayTextCheck(t))
+      .trim()
+      .min(1, t("hosts:edit.labelRequired"))
+      .max(160),
   });
 }
 

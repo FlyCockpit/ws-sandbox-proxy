@@ -33,6 +33,31 @@ describe("checkDefinitionText", () => {
     const future = checkDefinitionText(JSON.stringify({ ...minimal, schemaVersion: 2 }));
     expect(future.state === "invalid" && future.code).toBe("definition.schema_version_unsupported");
   });
+
+  it("refuses a display name with a line break, C1 or bidi control first, naming the character", () => {
+    for (const [displayName, codePoint] of [
+      ["Tool\n", "U+000A"],
+      ["Tool\u0085", "U+0085"],
+      ["Tool\u202e", "U+202E"],
+    ] as const) {
+      const check = checkDefinitionText(JSON.stringify({ ...minimal, displayName, surprise: 1 }));
+      expect(check).toEqual({
+        state: "invalid",
+        code: "definition.invalid",
+        issues: [
+          {
+            path: "displayName",
+            message: `Line breaks, control characters and text-direction controls are not allowed (found ${codePoint}).`,
+            codePoint,
+          },
+        ],
+      });
+    }
+    // ZWJ stays allowed.
+    expect(
+      checkDefinitionText(JSON.stringify({ ...minimal, displayName: "Tool\u200dKit" })).state,
+    ).toBe("valid");
+  });
 });
 
 describe("definition helpers", () => {

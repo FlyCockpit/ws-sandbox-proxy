@@ -1,3 +1,4 @@
+import { DISPLAY_NAME_MAX, displayText } from "@wssp/config/display-text";
 import { z } from "zod";
 
 /** Opaque entity primary key (cuid2-ish). */
@@ -12,15 +13,9 @@ export const entityId = z.string().min(1).max(64);
  * check itself. Fields that are genuinely optional should say so with
  * `.optional()` rather than by allowing an empty string.
  */
-// Validate before trimming so leading/trailing C0 characters also fail.
-// biome-ignore lint/suspicious/noControlCharactersInRegex: reject all C0 and DEL in one-line text.
-const SHORT_TEXT_CONTROL = /[\u0000-\u001f\u007f]/;
-export const shortText = z
-  .string()
-  .refine((value) => !SHORT_TEXT_CONTROL.test(value), "Control characters are not permitted.")
-  .trim()
-  .min(1)
-  .max(200);
+// The shared display-text rule (no C0/C1/DEL, line separators or bidi
+// controls), checked before trimming so a leading/trailing control also fails.
+export const shortText = displayText(DISPLAY_NAME_MAX.shortText);
 
 /** Owner-chosen resource slug (hosts, templates): lowercase words joined by hyphens. */
 export const resourceSlugSchema = z

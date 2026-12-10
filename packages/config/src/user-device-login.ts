@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DISPLAY_NAME_MAX, displayText } from "./display-text";
 
 /**
  * `wssp login` (user login) device authorization scope: the `user-login` token,
@@ -305,7 +306,7 @@ export const userLoginGrantSchema = z
     ownSandboxesOnly: z.boolean(),
     maxLiveSandboxes: z.number().int().min(1).max(USER_LOGIN_MAX_LIVE_SANDBOXES).nullable(),
     expiresInDays: z.union([z.literal(1), z.literal(7), z.literal(30), z.literal(90)]),
-    name: z.string().trim().min(1).max(120),
+    name: displayText(DISPLAY_NAME_MAX.keyName),
   })
   .strict()
   .superRefine((grant, ctx) => {

@@ -547,7 +547,7 @@ it("queued commands and audit rows name the credential: the OAuth client's regis
   await db.inspect.oauthClient.create({
     data: {
       clientId,
-      name: `<b>Claude Code</b>\u202E${"x".repeat(300)}`,
+      name: `<b>Claude Code</b>\u200F${"x".repeat(300)}`, // RLM: allowed by the name CHECK, still cleaned for display
       redirectUris: ["http://127.0.0.1/cb"],
       scopes: [],
       contacts: [],

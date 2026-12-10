@@ -14,6 +14,7 @@ import { FormAlert } from "@/components/auth/form-alert";
 import { SignupCreatedCard } from "@/components/auth/signup-created-card";
 import { useAuthSessionSettled } from "@/hooks/use-auth-session-settled";
 import { authClient } from "@/lib/auth-client";
+import { displayTextCheck } from "@/lib/display-text";
 import { markAnonymousOnlyRoute } from "@/lib/document-identity";
 import { newPasswordSchema, PASSWORD_MIN_LENGTH } from "@/lib/password-policy";
 import { clearPoolInviteToken, poolInviteToken } from "@/lib/pool-invite";
@@ -276,7 +277,7 @@ function SignUpForm({
       // in `@/i18n/zod`. Don't pass inline strings here — that would override
       // the global map and leak hardcoded English copy into es-MX UIs.
       onSubmit: z.object({
-        name: z.string().min(2),
+        name: z.string().superRefine(displayTextCheck(t)).min(2).max(100),
         email: z.email(),
         password: newPasswordSchema(),
       }),

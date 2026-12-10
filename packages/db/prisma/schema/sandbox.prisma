@@ -322,6 +322,7 @@ model SandboxHost {
   // @check sandbox_host_max_lease: "daemonMaxLeaseMs" IS NULL OR "daemonMaxLeaseMs" BETWEEN 300000 AND 2073600000
   // @check sandbox_host_egress_guard_reason: "daemonEgressGuardReason" IS NULL OR length("daemonEgressGuardReason") <= 64
   // @check sandbox_host_image_cache: ("imageCacheCapBytes" IS NULL OR "imageCacheCapBytes" >= 0) AND ("imageCacheUsedBytes" IS NULL OR "imageCacheUsedBytes" >= 0) AND ("imageCacheForeignBytes" IS NULL OR "imageCacheForeignBytes" >= 0)
+  // @check sandbox_host_label_text: "label" !~ '[\u0001-\u001f\u007f-\u009f\u200b\u2028-\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]'
   @@unique([userId, slug])
   @@unique([id, userId])
   @@index([userId, status])
@@ -345,6 +346,7 @@ model HostToken {
   User          User         @relation("HostTokenOwner", fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
   SandboxHost   SandboxHost? @relation(fields: [sandboxHostId], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
+  // @check host_token_name_text: "name" !~ '[\u0001-\u001f\u007f-\u009f\u200b\u2028-\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]'
   @@unique([lookupPrefix])
   @@unique([secretDigest])
   @@index([userId, revokedAt])
@@ -433,6 +435,7 @@ model SdkKey {
   // @check sdk_key_kind_secret: ("kind" = 'OAUTH_GRANT' AND "lookupPrefix" IS NULL AND "secretDigest" IS NULL) OR ("kind" <> 'OAUTH_GRANT' AND "lookupPrefix" IS NOT NULL AND "secretDigest" IS NOT NULL)
   // @check sdk_key_max_live_sandboxes: "maxLiveSandboxes" IS NULL OR "maxLiveSandboxes" BETWEEN 1 AND 1000
   // @check sdk_key_credential_mode: ("resourceMode"::text <> 'ALLOWLIST' OR "credentialMode" IS NULL OR "credentialMode"::text = 'SELECTED') AND COALESCE("resourceMode"::text = 'ALL_OWNED' AND "credentialMode"::text = 'SELECTED', false) = COALESCE('credentials:selected-fence' = ANY("scopes"), false)
+  // @check sdk_key_name_text: "name" !~ '[\u0001-\u001f\u007f-\u009f\u200b\u2028-\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]'
   @@unique([lookupPrefix])
   @@unique([secretDigest])
   @@unique([id, userId])
@@ -501,6 +504,7 @@ model SandboxTemplate {
   // @check sandbox_template_community: "communitySource" IS NULL OR "communitySource" IN ('ubuntu-26.04')
   // @check sandbox_template_capture_keep: "captureKeep" BETWEEN 1 AND 50 AND ("pruneAfterDays" IS NULL OR "pruneAfterDays" BETWEEN 1 AND 3650) AND cardinality("captureScrubPaths") <= 64
   // @check sandbox_template_deleted_archived: "deletedAt" IS NULL OR "archivedAt" IS NOT NULL
+  // @check sandbox_template_label_text: "label" !~ '[\u0001-\u001f\u007f-\u009f\u200b\u2028-\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]'
 
   /// Archived templates keep their original slug and immutable revision IDs.
   @@unique([userId, slug], map: "sandbox_logical_template_active_slug", where: raw("\"archivedAt\" IS NULL"))
@@ -594,6 +598,7 @@ model SandboxTemplateRevision {
   // @check sandbox_revision_upstream: "sourceKind"::text <> 'UPSTREAM' OR ("parentRevisionId" IS NULL AND "buildId" IS NULL AND "pendingVerifyBuildId" IS NULL AND "captureTag" IS NULL)
   // @check sandbox_revision_capabilities: "requiredCapabilities" IS NOT NULL AND "requiredCapabilities" <@ ARRAY['image.bootIdentity']::text[]
   // @check sandbox_revision_wssp_recipe: NOT "builtWithWsspRecipe" OR ("sourceKind"::text = 'BUILD' AND "builtWithRoot" AND NOT "capturedWithGuestRoot" AND NOT "builtOnForeignHost")
+  // @check sandbox_revision_guest_version_text: "guestVersion" !~ '[\u0001-\u001f\u007f-\u009f\u200b\u2028-\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]'
   @@index([templateId, captureTag, revision])
   /// Registration inherits `requiredCapabilities` by fingerprint (imgcap I1).
   @@index([incusFingerprint])
@@ -1430,6 +1435,7 @@ model SandboxPool {
   // @check sandbox_pool_max_lease: "maxLeaseMs" IS NULL OR "maxLeaseMs" BETWEEN 300000 AND 2073600000
   // @check sandbox_pool_capacity_wait: ("capacityWaitMaxMs" IS NULL OR "capacityWaitMaxMs" BETWEEN 0 AND 2073600000) AND ("capacityQueuePerKeyMax" IS NULL OR "capacityQueuePerKeyMax" BETWEEN 0 AND 100000) AND ("capacityQueuePerOwnerMax" IS NULL OR "capacityQueuePerOwnerMax" BETWEEN 0 AND 100000)
   // @check sandbox_pool_image_cache: "memberImageCacheMaxGiB" IS NULL OR "memberImageCacheMaxGiB" BETWEEN 0 AND 1048576
+  // @check sandbox_pool_label_text: "label" !~ '[\u0001-\u001f\u007f-\u009f\u200b\u2028-\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]'
   Members                  SandboxPoolMember[]
   Grants                   SdkKeyPoolAllowlist[]
 

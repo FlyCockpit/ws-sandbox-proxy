@@ -3,6 +3,7 @@ import {
   agentTokenBlockedByPolicy,
   agentTokenExpiryRejection,
 } from "@wssp/config/agent-token-limits";
+import { DISPLAY_NAME_MAX } from "@wssp/config/display-text";
 import prisma, { type Prisma } from "@wssp/db";
 import { generateProductCredentialSecret } from "@wssp/db/credential-security";
 import { env } from "@wssp/env/server";
@@ -61,7 +62,7 @@ export type ListSdkKeysInput = z.infer<typeof listSdkKeysInput>;
 
 export const createSdkKeyInput = z
   .object({
-    name: shortText.max(120),
+    name: shortText.max(DISPLAY_NAME_MAX.keyName),
     scopes: scopeSchema,
     resourceMode: z.enum(["ALL_OWNED", "ALLOWLIST"]),
     poolMode: z.enum(["ALL_USABLE", "SELECTED"]).optional(),

@@ -1061,6 +1061,9 @@ importers:
 
   packages/sandbox-contracts:
     dependencies:
+      '@wssp/config':
+        specifier: workspace:*
+        version: link:../config
       zod:
         specifier: 'catalog:'
         version: 4.6.7
@@ -1068,9 +1071,6 @@ importers:
       '@types/node':
         specifier: 'catalog:'
         version: 26.6.11
-      '@wssp/config':
-        specifier: workspace:*
-        version: link:../config
       tsx:
         specifier: 'catalog:'
         version: 4.23.15

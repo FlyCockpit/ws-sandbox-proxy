@@ -15,11 +15,11 @@
     "openapi:write": "tsx scripts/write-openapi.ts"
   },
   "dependencies": {
+    "@wssp/config": "workspace:*",
     "zod": "catalog:"
   },
   "devDependencies": {
     "@types/node": "catalog:",
-    "@wssp/config": "workspace:*",
     "tsx": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"

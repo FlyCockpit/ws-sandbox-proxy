@@ -1,3 +1,4 @@
+import { DISPLAY_NAME_MAX, refineDisplayText } from "@wssp/config/display-text";
 import {
   defaultEnvSchema,
   revisionSizeOverridesSchema,
@@ -17,7 +18,7 @@ import { isIncusImageRef } from "./incus-image";
  */
 
 export const TEMPLATE_LABEL_MAX = 160;
-export const TEMPLATE_GUEST_VERSION_MAX = 64;
+export const TEMPLATE_GUEST_VERSION_MAX = DISPLAY_NAME_MAX.guestVersion;
 
 /**
  * Architectures the dashboard offers (Incus `uname -m` names). The server
@@ -43,7 +44,12 @@ const templateDefinitionInput = z
         "imageRef must be an Incus alias or exact fingerprint.",
       ),
     architecture: z.string().trim().min(1).max(32).default("x86_64"),
-    guestVersion: z.string().trim().max(TEMPLATE_GUEST_VERSION_MAX).optional(),
+    guestVersion: z
+      .string()
+      .superRefine(refineDisplayText)
+      .trim()
+      .max(TEMPLATE_GUEST_VERSION_MAX)
+      .optional(),
   })
   .merge(guestIdentityInput)
   .strict();

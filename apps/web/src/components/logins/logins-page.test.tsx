@@ -1,3 +1,4 @@
+import enValidation from "@wssp/locales/src/en-US/validation.json";
 // @vitest-environment jsdom
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -92,7 +93,14 @@ function renderPage() {
   const i18n = createInstance();
   void i18n.init({
     lng: "en-US",
-    resources: { "en-US": { logins: enLogins, common: enCommon, dashboard: enDashboard } },
+    resources: {
+      "en-US": {
+        logins: enLogins,
+        common: enCommon,
+        dashboard: enDashboard,
+        validation: enValidation,
+      },
+    },
     interpolation: { escapeValue: false },
   });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -226,6 +234,16 @@ describe("LoginsPage", () => {
       const trigger = within(dialog).getByRole("combobox", { name: enLogins.form.definition });
       return { user, dialog, trigger };
     }
+
+    it("rejects direction controls in the login name", async () => {
+      const { user, dialog } = await openCreate();
+      fireEvent.change(within(dialog).getByLabelText(enLogins.form.name), {
+        target: { value: "a\u202eb" },
+      });
+      await user.click(within(dialog).getByRole("button", { name: enLogins.create.submit }));
+      expect(await within(dialog).findByText(/U\+202E/)).toBeTruthy();
+      expect(server.loginCreates).toEqual([]);
+    });
 
     it("shows a placeholder, not an unavailable option, before a definition is chosen", async () => {
       server.definitions = [definitionRow("def_api", 1, "API")];

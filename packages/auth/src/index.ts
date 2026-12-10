@@ -28,6 +28,7 @@ import {
 } from "./host-device-login-scope.js";
 import { refuseUnprovedUserUpdate, refuseVerifiedUserCreation } from "./mailbox-proof-policy.js";
 import { resolveMcpPlugins } from "./mcp-plugins";
+import { withCleanClientName } from "./oauth-client-name.js";
 import { createPasswordChangeGuard } from "./password-change-guard.js";
 import { createPasswordPepper } from "./password-pepper.js";
 import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from "./password-policy.js";
@@ -66,6 +67,7 @@ import {
   getUserCreationBlockReason,
   runWithAllowedUserCreation,
 } from "./user-creation-policy.js";
+import { refuseInvalidUserName } from "./user-name-policy.js";
 import { withVerificationCallback } from "./verification-callback.js";
 
 const terminalHooks = createTerminalAuthHooks(async (headers, disableCache) =>
@@ -148,6 +150,25 @@ export const auth = betterAuth({
             }
             return withAuthorityChange({ ownerId: args.where.id }, change);
           },
+        },
+        // Third-party client names are cleaned, never refused (oauth-client-name.ts).
+        oauthClient: {
+          create: ({ args, query }) => query({ ...args, data: withCleanClientName(args.data) }),
+          update: ({ args, query }) => query({ ...args, data: withCleanClientName(args.data) }),
+          updateMany: ({ args, query }) => query({ ...args, data: withCleanClientName(args.data) }),
+          upsert: ({ args, query }) =>
+            query({
+              ...args,
+              create: withCleanClientName(args.create),
+              update: withCleanClientName(args.update),
+            }),
+          createMany: ({ args, query }) =>
+            query({
+              ...args,
+              data: Array.isArray(args.data)
+                ? args.data.map((row) => withCleanClientName(row))
+                : withCleanClientName(args.data),
+            }),
         },
         // C53: sign-out, revocation and ban delete session rows. Long-lived
         // browser sockets of the rows' OWNERS re-read their session on this
@@ -395,6 +416,16 @@ export const auth = betterAuth({
           });
         }
       }
+      if (
+        (ctx.path === SIGN_UP_EMAIL_PATH || ctx.path === "/update-user") &&
+        ctx.body &&
+        typeof ctx.body === "object"
+      ) {
+        // Refuse a name with controls before any lookup, so sign-up answers a
+        // bad name the same way for a free and a registered address (the
+        // database hooks below stay the backstop for every other writer).
+        refuseInvalidUserName(ctx.body as { name?: unknown });
+      }
       if (ctx.path === "/reset-password") {
         // Mirror the pinned endpoint's token lookup and strict expiry comparison.
         const token = ctx.body?.token || ctx.query?.token;
@@ -563,11 +594,13 @@ export const auth = betterAuth({
       update: {
         before: async (data, context) => {
           refuseUnprovedUserUpdate(data, context);
+          refuseInvalidUserName(data);
         },
       },
       create: {
         before: async (user, context) => {
           refuseVerifiedUserCreation(user);
+          refuseInvalidUserName(user);
           const email = user.email?.toLowerCase();
           const creationMode = getAllowedUserCreationMode();
           // Runs after Better Auth validation/password hashing on HTTP and direct API.

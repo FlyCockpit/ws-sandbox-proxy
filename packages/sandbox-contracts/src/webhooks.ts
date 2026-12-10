@@ -1,3 +1,4 @@
+import { optionalDisplayText } from "@wssp/config/display-text";
 import { z } from "zod";
 import {
   cursorSchema,
@@ -119,6 +120,8 @@ const eventsSchema = z
 
 const urlSchema = z.string().min(1).max(WEBHOOK_URL_MAX_LENGTH);
 const descriptionSchema = z.string().max(WEBHOOK_DESCRIPTION_MAX_LENGTH);
+/** Written descriptions are one-line display text (may be empty). */
+const descriptionInputSchema = optionalDisplayText(WEBHOOK_DESCRIPTION_MAX_LENGTH);
 
 export const webhookEndpointSchema = z
   .object({
@@ -166,7 +169,7 @@ export const webhookEndpointWithSecretSchema = z
 export const createWebhookEndpointBodySchema = z
   .object({
     url: urlSchema,
-    description: descriptionSchema.optional(),
+    description: descriptionInputSchema.optional(),
     events: eventsSchema,
     operationKinds: operationKindsFilterSchema.optional(),
   })
@@ -177,7 +180,7 @@ export type CreateWebhookEndpointBody = z.infer<typeof createWebhookEndpointBody
 export const updateWebhookEndpointBodySchema = z
   .object({
     url: urlSchema,
-    description: descriptionSchema.nullable(),
+    description: descriptionInputSchema.nullable(),
     events: eventsSchema,
     operationKinds: operationKindsFilterSchema,
     enabled: z.boolean(),

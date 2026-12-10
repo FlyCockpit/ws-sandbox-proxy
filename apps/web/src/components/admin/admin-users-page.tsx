@@ -49,7 +49,6 @@ import {
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
-
 import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
 import { OneTimeSecretPanel } from "@/components/credentials/credential-parts";
 import { EmptyState } from "@/components/empty-state";
@@ -62,6 +61,7 @@ import { announceArchivedWithUndo } from "@/hooks/archive-undo";
 import { isSupportedLocale, type Locale, SUPPORTED_LOCALES } from "@/i18n/config";
 import { LOCALE_LABELS } from "@/i18n/labels";
 import { type AdminProblem, adminProblem, adminProblemKey } from "@/lib/admin-errors";
+import { displayTextCheck } from "@/lib/display-text";
 import { orpc } from "@/utils/orpc";
 
 import { AdminConfirmDialog } from "./admin-confirm-dialog";
@@ -87,10 +87,10 @@ type UserRow = {
 /** A change that waits for the admin's confirmation before it is sent. */
 type PendingChange = { kind: "promote" | "demote" | "archive"; user: UserRow };
 
-function buildInviteSchema() {
+function buildInviteSchema(t: ReturnType<typeof useTranslation>["t"]) {
   return z.object({
     email: z.email(),
-    name: z.string().trim().min(1).max(100),
+    name: z.string().superRefine(displayTextCheck(t)).trim().min(1).max(100),
     role: z.enum(["user", "admin"]),
     locale: z.enum(SUPPORTED_LOCALES),
   });
@@ -617,7 +617,7 @@ function InviteUserDialog({
       role: "user" as "user" | "admin",
       locale: adminLocale,
     },
-    validators: { onChange: buildInviteSchema() },
+    validators: { onChange: buildInviteSchema(t) },
     onSubmit: async ({ value }) => {
       try {
         const result = await invite.mutateAsync(value);

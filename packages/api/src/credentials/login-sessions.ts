@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { ORPCError } from "@orpc/server";
 import prisma, { type Prisma } from "@wssp/db";
-import { EGRESS_POLICY_MAX_DOMAINS, templateSelectorSchema } from "@wssp/sandbox-contracts";
+import {
+  credentialNameSchema,
+  EGRESS_POLICY_MAX_DOMAINS,
+  templateSelectorSchema,
+} from "@wssp/sandbox-contracts";
 import { z } from "zod";
 import { cursorPage, cursorPageInput, pageTake, withCursor } from "../lib/pagination";
 import { entityId } from "../lib/schemas";
@@ -62,7 +66,7 @@ type Tx = Prisma.TransactionClient;
 export const LOGIN_SANDBOX_DEFAULT_MS = 30 * 60_000;
 export const LOGIN_SANDBOX_MAX_MS = 2 * 60 * 60_000;
 
-const nameSchema = z.string().trim().min(1).max(80);
+const nameSchema = credentialNameSchema;
 
 export const startLoginInput = z
   .object({

@@ -103,6 +103,41 @@ it("submits only the selected requested scopes, with host scopes off and own-onl
     ),
   );
 });
+it("allows an app whose registered name has a bidi or line-break character (the name rule covers typed names only)", async () => {
+  fake.publicClient.mockResolvedValue({
+    data: { client_name: "Helpful\u202e Agent\n", client_id: "client" },
+  });
+  const i18n = createInstance();
+  await i18n.init({
+    lng: "en-US",
+    resources: { "en-US": { agents: enAgents, sdkKeys: enSdkKeys, credentials: enCredentials } },
+    interpolation: { escapeValue: false },
+  });
+  render(
+    <QueryClientProvider
+      client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+    >
+      <I18nextProvider i18n={i18n}>
+        <McpConsentPage
+          lang="en-US"
+          search={{
+            client_id: "client",
+            sig: "signed",
+            scope: "sandboxes:read",
+            redirect_uri: "https://agent.example/cb",
+          }}
+        />
+      </I18nextProvider>
+    </QueryClientProvider>,
+  );
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: enAgents.consent.allow }));
+  await waitFor(() =>
+    expect(fake.consent).toHaveBeenCalledWith(
+      expect.objectContaining({ accept: true, scope: "sandboxes:read" }),
+    ),
+  );
+});
 it("denies with only the decision, without minting a credential", async () => {
   await mount();
   await userEvent.setup().click(screen.getByRole("button", { name: enAgents.consent.deny }));

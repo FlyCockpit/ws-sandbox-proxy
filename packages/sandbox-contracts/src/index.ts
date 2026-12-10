@@ -1,3 +1,5 @@
+// The shared name rule, for the inlined SDK (value-free validation messages).
+export { displayTextIssueCodePoint, displayTextMessage } from "@wssp/config/display-text";
 export * from "./build-wire";
 export * from "./capacity-wait";
 export * from "./connect-wire";

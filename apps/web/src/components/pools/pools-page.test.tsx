@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import common from "@wssp/locales/src/en-US/common.json";
 import en from "@wssp/locales/src/en-US/hosts.json";
+import enValidation from "@wssp/locales/src/en-US/validation.json";
 import esCommon from "@wssp/locales/src/es-MX/common.json";
 import es from "@wssp/locales/src/es-MX/hosts.json";
 import { createInstance } from "i18next";
@@ -215,7 +216,7 @@ async function mount(lang = "en-US", initialTab: "owned" | "shared" | "auto" = "
     lng: lang,
     fallbackLng: "en-US",
     resources: {
-      "en-US": { hosts: en, common },
+      "en-US": { hosts: en, common, validation: enValidation },
       "es-MX": { hosts: es, common: esCommon },
     },
   });
@@ -817,4 +818,15 @@ it("edit shows the lifetime sandboxes actually get next to the pool's own limit,
     `${en.pools.edit.queue}${Array(3).fill(en.pools.edit.operatorLimit).join(" · ")}`,
   ]);
   expect(poolSlugFromLabel("Équipe Lab #2")).toBe("equipe-lab-2");
+});
+
+it("refuses a pool label containing a direction control", async () => {
+  const user = userEvent.setup();
+  await mount();
+  await user.click(screen.getByRole("button", { name: en.pools.create }));
+  const form = within(await screen.findByRole("dialog"));
+  fireEvent.change(form.getByLabelText(en.pools.label), { target: { value: "a\u202eb" } });
+  await user.click(form.getByRole("button", { name: en.pools.create }));
+  expect(await form.findByText(/U\+202E/)).toBeTruthy();
+  expect(state.calls.filter((call) => call.kind === "create")).toEqual([]);
 });

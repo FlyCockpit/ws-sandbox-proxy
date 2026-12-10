@@ -17,6 +17,7 @@ import { QueryBoundary } from "@/components/query-boundary";
 import { SettingsBackLink } from "@/components/settings/settings-back-link";
 import { SkeletonList } from "@/components/skeleton-list";
 import { useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { displayTextError } from "@/lib/display-text";
 import {
   WEBHOOK_EVENT_TYPES,
   type WebhookDraft,
@@ -328,7 +329,7 @@ export function kindsSummaryKey(kinds: WebhookDraft["kinds"]) {
  * The draft rules as a form schema, so each problem shows next to its own
  * field (URL, events, description) instead of in a list at the bottom.
  */
-export function webhookDraftSchema(t: (key: string) => string) {
+export function webhookDraftSchema(t: ReturnType<typeof useTranslation>["t"]) {
   const field: Record<WebhookDraftProblem, "url" | "events" | "description"> = {
     urlRequired: "url",
     urlTooLong: "url",
@@ -337,6 +338,8 @@ export function webhookDraftSchema(t: (key: string) => string) {
     descriptionTooLong: "description",
   };
   return z.custom<WebhookDraft>().superRefine((draft, ctx) => {
+    const display = displayTextError(t, draft.description);
+    if (display) ctx.addIssue({ code: "custom", path: ["description"], message: display });
     for (const problem of webhookDraftProblems(draft))
       ctx.addIssue({
         code: "custom",

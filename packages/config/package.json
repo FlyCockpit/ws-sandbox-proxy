@@ -11,6 +11,9 @@
     "./agent-token-limits": {
       "default": "./src/agent-token-limits.ts"
     },
+    "./display-text": {
+      "default": "./src/display-text.ts"
+    },
     "./locales": {
       "default": "./src/locales.ts"
     },

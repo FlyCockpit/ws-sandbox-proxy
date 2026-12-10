@@ -53,6 +53,7 @@ import { QueryBoundary } from "@/components/query-boundary";
 import { SkeletonList } from "@/components/skeleton-list";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
 import { confirmedToken } from "@/lib/confirm-token";
+import { displayTextCheck } from "@/lib/display-text";
 import {
   type LoginProblem,
   loginProblem,
@@ -353,9 +354,14 @@ function LoginSettings({
   );
 }
 
-function editLoginSchema(t: (key: string) => string) {
+function editLoginSchema(t: ReturnType<typeof useTranslation>["t"]) {
   return z.object({
-    name: z.string().trim().min(1, t("logins:form.nameRequired")).max(80),
+    name: z
+      .string()
+      .superRefine(displayTextCheck(t))
+      .trim()
+      .min(1, t("logins:form.nameRequired"))
+      .max(80),
     checkpoint: z
       .string()
       .trim()

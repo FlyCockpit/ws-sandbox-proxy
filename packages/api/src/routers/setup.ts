@@ -1,4 +1,5 @@
 import { ORPCError, type } from "@orpc/server";
+import { DISPLAY_NAME_MAX, displayText } from "@wssp/config/display-text";
 import { ADMIN_EMAILS, env } from "@wssp/env/server";
 import { z } from "zod";
 
@@ -94,7 +95,7 @@ const claimInput = z.object({
 
 const bootstrapInput = z.object({
   token: z.string().trim().min(1).max(BOOTSTRAP_TOKEN_MAX_LENGTH),
-  name: z.string().trim().min(2).max(100),
+  name: displayText(DISPLAY_NAME_MAX.userName).min(2),
   email: z.string().trim().toLowerCase().max(254).pipe(z.email()),
   password: z.string().max(1024),
   locale: z.string().max(32).optional(),

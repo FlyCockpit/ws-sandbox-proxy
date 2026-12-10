@@ -1,3 +1,4 @@
+import { DISPLAY_NAME_MAX, displayText } from "@wssp/config/display-text";
 import { z } from "zod";
 import { cursorSchema, isoDateTimeSchema, PAGE_SIZE_MAX, resourceIdSchema } from "./dto";
 
@@ -13,7 +14,7 @@ import { cursorSchema, isoDateTimeSchema, PAGE_SIZE_MAX, resourceIdSchema } from
 export const CREDENTIAL_MODES = ["EXCLUSIVE", "SHAREABLE"] as const;
 export const CREDENTIAL_DELIVERIES = ["GUEST", "PROXY"] as const;
 export const CREDENTIAL_INSTANCE_STATES = ["EMPTY", "READY", "NEEDS_LOGIN"] as const;
-export const CREDENTIAL_NAME_MAX_LENGTH = 80;
+export const CREDENTIAL_NAME_MAX_LENGTH = DISPLAY_NAME_MAX.credentialName;
 /** Upper bound on a pasted definition (UTF-8 bytes); the definition parser enforces the exact bound. */
 export const CREDENTIAL_DEFINITION_TEXT_MAX_BYTES = 1_048_576;
 export const CREDENTIAL_CHECKPOINT_MIN = 5;
@@ -22,7 +23,9 @@ export const CREDENTIAL_MAX_CONCURRENT_MAX = 100_000;
 export const CREDENTIAL_VALUE_FILES_MAX = 4096;
 export const CREDENTIAL_VALUE_ENV_MAX = 16;
 
-const nameSchema = z.string().trim().min(1).max(CREDENTIAL_NAME_MAX_LENGTH);
+/** Login, account and instance names: display text (no controls), trimmed, 1-80. */
+export const credentialNameSchema = displayText(CREDENTIAL_NAME_MAX_LENGTH);
+const nameSchema = credentialNameSchema;
 const pageInput = {
   limit: z.number().int().min(1).max(PAGE_SIZE_MAX).optional(),
   cursor: cursorSchema.optional(),

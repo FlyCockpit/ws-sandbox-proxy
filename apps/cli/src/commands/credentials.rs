@@ -282,6 +282,22 @@ fn read_bounded_definition_file(path: &std::path::Path) -> Result<String> {
 }
 
 fn validate_definition_locally(text: &str) -> Result<login_definition::ParsedDefinition> {
+    // The server's create order: the shared name rule first (with the refused
+    // character), then the definition parser, whose accepted set stays put for
+    // stored, digest-pinned definitions.
+    if let Some(code_point) = serde_json::from_str::<Value>(text)
+        .ok()
+        .as_ref()
+        .and_then(|document| document.get("displayName"))
+        .and_then(Value::as_str)
+        .and_then(crate::display_text::display_text_problem)
+    {
+        return Err(anyhow::anyhow!(
+            "invalid login definition (`definition.invalid`): `displayName`: {}",
+            crate::display_text::display_text_message(&code_point)
+        ))
+        .context(CodedError::new(ExitCode::Usage));
+    }
     login_definition::parse_definition_str(text)
         .map(|(_, parsed)| parsed)
         .map_err(|err| {

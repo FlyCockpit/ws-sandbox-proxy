@@ -1,9 +1,11 @@
 import {
-  type DefinitionIssue,
+  definitionNameProblem,
   type LoginDefinition,
+  type DefinitionIssue as ParserIssue,
   parseLoginDefinition,
   parseLoginDefinitionText,
 } from "@wssp/api/credentials/definition-rules";
+import { displayTextMessage } from "@wssp/config/display-text";
 
 /**
  * Pure rules for the Logins pages. The browser parses definitions with the
@@ -11,7 +13,9 @@ import {
  * create and is the authority. Values are write-only: nothing here reads one
  * back, and uploads leave the browser only as the write request body.
  */
-export type { DefinitionIssue, LoginDefinition };
+export type { LoginDefinition };
+/** A parser issue, or the shared name rule's (`codePoint` set; shown translated). */
+export type DefinitionIssue = ParserIssue & { codePoint?: string };
 
 export type DefinitionCheck =
   | { state: "empty" }
@@ -21,6 +25,14 @@ export type DefinitionCheck =
 /** Live check of pasted definition text, with the server's parser. */
 export function checkDefinitionText(text: string): DefinitionCheck {
   if (!text.trim()) return { state: "empty" };
+  // The server's create order: the shared name rule first, then the parser.
+  const codePoint = definitionNameProblem({ text });
+  if (codePoint)
+    return {
+      state: "invalid",
+      code: "definition.invalid",
+      issues: [{ path: "displayName", message: displayTextMessage(codePoint), codePoint }],
+    };
   const result = parseLoginDefinitionText(text);
   if (result.success)
     return { state: "valid", definition: result.definition, warnings: [...result.warnings] };

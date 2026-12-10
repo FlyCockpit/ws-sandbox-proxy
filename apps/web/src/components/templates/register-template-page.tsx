@@ -30,6 +30,7 @@ import { useKeyValueEditorLabels } from "@/hooks/use-form-field-labels";
 import { useSubmissionFence } from "@/hooks/use-submission-fence";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
 import { translateText } from "@/i18n/translate-text";
+import { displayTextError } from "@/lib/display-text";
 import { hostConnectionState } from "@/lib/host-status";
 import { entriesToRecord, PROTOTYPE_NAMES, stateField } from "@/lib/key-value-entries";
 import { isQueryAccessError } from "@/lib/query-access-error";
@@ -290,6 +291,7 @@ function RegisterTemplateForm({
     onSettled: () => invalidateTemplates(queryClient),
   });
 
+  const displayError = (value: string) => displayTextError(t, value);
   const problems = attempted ? templateDraftProblems(values, hosts, Date.now()) : [];
   const problemText = (item: TemplateDraftProblem) =>
     t(
@@ -333,7 +335,12 @@ function RegisterTemplateForm({
       if (!stillCurrent()) return;
       current = registrableHosts(fresh.data?.pages.flatMap((page) => page.items) ?? []);
     }
-    if (templateDraftProblems(value, current, Date.now()).length > 0 || envInvalid) {
+    if (
+      (!logical && displayError(value.label)) ||
+      displayError(value.guestVersion) ||
+      templateDraftProblems(value, current, Date.now()).length > 0 ||
+      envInvalid
+    ) {
       focusFirstInvalidField(formRef.current);
       return;
     }
@@ -572,7 +579,11 @@ function RegisterTemplateForm({
             <form.Field name="label">
               {(field) => (
                 <TextField
-                  field={withFieldError(field, errorFor("label"), setLabel)}
+                  field={withFieldError(
+                    field,
+                    (attempted ? displayError(values.label) : null) ?? errorFor("label"),
+                    setLabel,
+                  )}
                   label={t("templates:form.label")}
                   autoComplete="off"
                   inputMode="text"
@@ -784,7 +795,11 @@ function RegisterTemplateForm({
               <form.Field name="guestVersion">
                 {(field) => (
                   <TextField
-                    field={withFieldError(field, errorFor("guestVersion"))}
+                    field={withFieldError(
+                      field,
+                      (attempted ? displayError(values.guestVersion) : null) ??
+                        errorFor("guestVersion"),
+                    )}
                     label={t("templates:form.guestVersion")}
                     description={t("templates:form.guestVersionHint")}
                     autoComplete="off"

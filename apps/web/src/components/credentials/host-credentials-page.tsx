@@ -54,6 +54,7 @@ import {
   hostTokenMintInput,
   selectableHosts,
 } from "@/lib/credential-rules";
+import { displayTextError } from "@/lib/display-text";
 import { hostCommands } from "@/lib/host-status";
 import { createIdleBackoff } from "@/lib/poll-backoff";
 import { orpc } from "@/utils/orpc";
@@ -462,7 +463,8 @@ function MintHostTokenDialog({
   const form = useForm({
     defaultValues: { name: "", hostId: "", expiry: "never" } as HostTokenDraft,
     onSubmit: async ({ value }) => {
-      if (hostTokenDraftProblems(value, hosts).length > 0) return;
+      if (displayTextError(t, value.name) || hostTokenDraftProblems(value, hosts).length > 0)
+        return;
       setProblem(null);
       try {
         const outcome = await oneTime.run(
@@ -494,9 +496,13 @@ function MintHostTokenDialog({
   const values = useStore(form.store, (state) => state.values);
   const problems = attempted ? hostTokenDraftProblems(values, hosts) : [];
   const NAME_PROBLEMS: readonly HostTokenDraftProblem[] = ["nameRequired", "nameTooLong"];
-  const nameErrors = problems
-    .filter((item) => NAME_PROBLEMS.includes(item))
-    .map((item) => t(`credentials:draft.${item}`));
+  const nameDisplayError = attempted ? displayTextError(t, values.name) : null;
+  const nameErrors = [
+    ...(nameDisplayError ? [nameDisplayError] : []),
+    ...problems
+      .filter((item) => NAME_PROBLEMS.includes(item))
+      .map((item) => t(`credentials:draft.${item}`)),
+  ];
   const hostErrors = problems
     .filter((item) => !NAME_PROBLEMS.includes(item))
     .map((item) => t(`credentials:draft.${item}`));

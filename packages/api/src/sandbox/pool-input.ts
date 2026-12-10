@@ -1,3 +1,4 @@
+import { DISPLAY_NAME_MAX } from "@wssp/config/display-text";
 import {
   CAPACITY_WAIT_MAX_MS,
   LEASE_FINITE_MAX_MS,
@@ -33,7 +34,7 @@ export const listPoolsInput = cursorPageInput.extend({}).strict();
 export const createPoolInput = z
   .object({
     slug: resourceSlugSchema,
-    label: shortText.max(120),
+    label: shortText.max(DISPLAY_NAME_MAX.poolLabel),
     maxLeaseMs: leaseMaxInput.optional(),
     unlimitedLeaseForShares: z.boolean().optional(),
   })

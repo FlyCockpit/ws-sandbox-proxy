@@ -1,3 +1,4 @@
+import { DISPLAY_NAME_MAX } from "@wssp/config/display-text";
 import type { SandboxOperationKind } from "@wssp/db";
 import {
   capacityWaitRequestSchema,
@@ -545,7 +546,7 @@ export type CancelOperationInput = OperationIdInput;
 
 export const createHostInput = z.object({
   slug: resourceSlugSchema,
-  label: shortText.max(160),
+  label: shortText.max(DISPLAY_NAME_MAX.hostLabel),
 });
 export type CreateHostInput = z.infer<typeof createHostInput>;
 
@@ -565,7 +566,7 @@ export const setHostDrainingInput = hostIdInput
 export type SetHostDrainingInput = z.infer<typeof setHostDrainingInput>;
 
 export const updateHostInput = hostIdInput.extend({
-  label: shortText.max(160).optional(),
+  label: shortText.max(DISPLAY_NAME_MAX.hostLabel).optional(),
 });
 export type UpdateHostInput = z.infer<typeof updateHostInput>;
 
@@ -583,7 +584,7 @@ export type RevokeDeviceCredentialInput = z.infer<typeof revokeDeviceCredentialI
 
 export const createHostTokenInput = z.object({
   hostId: entityId,
-  name: shortText.max(120),
+  name: shortText.max(DISPLAY_NAME_MAX.hostTokenName),
   expiresAt: z.coerce.date().nullable().optional(),
 });
 export type CreateHostTokenInput = z.infer<typeof createHostTokenInput>;

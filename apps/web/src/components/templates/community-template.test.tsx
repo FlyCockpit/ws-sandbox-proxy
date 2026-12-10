@@ -1,7 +1,8 @@
+import enValidation from "@wssp/locales/src/en-US/validation.json";
 // @vitest-environment jsdom
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, configure, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, configure, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import enCommon from "@wssp/locales/src/en-US/common.json";
 import enTemplates from "@wssp/locales/src/en-US/templates.json";
@@ -119,7 +120,7 @@ beforeAll(async () => {
     fallbackLng: false,
     ns: ["common", "templates"],
     defaultNS: "common",
-    resources: { "en-US": { common: enCommon, templates: enTemplates } },
+    resources: { "en-US": { common: enCommon, templates: enTemplates, validation: enValidation } },
     interpolation: { escapeValue: false },
     react: { useSuspense: false },
   });
@@ -311,4 +312,13 @@ describe("CommunityTemplateControls", () => {
     );
     expect(container.querySelector("[data-community-controls]")).toBeNull();
   });
+});
+
+it("refuses a community template label containing a direction control", async () => {
+  const user = userEvent.setup();
+  wrap(<CreateCommunityTemplateDialog lang="en-US" onClose={vi.fn()} />);
+  fireEvent.change(await screen.findByLabelText("Label"), { target: { value: "a\u202eb" } });
+  await user.click(screen.getByRole("button", { name: "Create template" }));
+  expect(await screen.findByText(/U\+202E/)).toBeTruthy();
+  expect(calls("create")).toEqual([]);
 });

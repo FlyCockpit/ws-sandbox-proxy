@@ -27,6 +27,7 @@ import { InlineRetry } from "@/components/inline-retry";
 import { LoadMore } from "@/components/load-more";
 import { ResourceIdentity } from "@/components/resource-identity";
 import { isolateDisplayList, isolateDisplayText } from "@/i18n/interpolation";
+import { displayTextCheck } from "@/lib/display-text";
 import {
   draftFromRequest,
   draftMaxLiveSandboxes,
@@ -55,6 +56,7 @@ function draftSchema(t: TFunction<"auth">) {
     .object({
       name: z
         .string()
+        .superRefine(displayTextCheck(t))
         .trim()
         .min(1, t("device.user.nameRequired"))
         .max(120, t("device.user.nameTooLong")),

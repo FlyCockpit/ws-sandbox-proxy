@@ -46,6 +46,7 @@ import { QueryBoundary } from "@/components/query-boundary";
 import { SettingsBackLink } from "@/components/settings/settings-back-link";
 import { SkeletonList } from "@/components/skeleton-list";
 import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { displayTextCheck } from "@/lib/display-text";
 import {
   checkDefinitionText,
   type DefinitionIssue,
@@ -549,9 +550,14 @@ function ArchiveDefinitionDialog({
   );
 }
 
-function createLoginSchema(t: (key: string) => string) {
+function createLoginSchema(t: ReturnType<typeof useTranslation>["t"]) {
   return z.object({
-    name: z.string().trim().min(1, t("logins:form.nameRequired")).max(80),
+    name: z
+      .string()
+      .superRefine(displayTextCheck(t))
+      .trim()
+      .min(1, t("logins:form.nameRequired"))
+      .max(80),
     definitionId: z.string().min(1, t("logins:form.definitionRequired")),
     // null: the definition's default (proxied whenever it supports it).
     delivery: z.enum(["GUEST", "PROXY"]).nullable(),

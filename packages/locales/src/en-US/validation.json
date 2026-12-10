@@ -45,5 +45,6 @@
   "unrecognizedKeys": "Unrecognized field: {{keys}}.",
   "custom": "Invalid value.",
   "notMultipleOf": "Must be a multiple of {{multipleOf}}.",
-  "passwordsMustMatch": "Passwords don't match."
+  "passwordsMustMatch": "Passwords don't match.",
+  "displayText": "Line breaks, control characters and text-direction controls are not allowed (found {{codePoint}})."
 }

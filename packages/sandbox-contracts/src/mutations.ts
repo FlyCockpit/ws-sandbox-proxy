@@ -1,3 +1,4 @@
+import { DISPLAY_NAME_MAX, displayText, optionalDisplayText } from "@wssp/config/display-text";
 import { z } from "zod";
 import { capacityWaitRequestSchema } from "./capacity-wait";
 import { commandTimeoutZeroEnabled } from "./command-timeout-policy";
@@ -248,8 +249,6 @@ export const sandboxCredentialParamsSchema = z
 export const renewBodySchema = z.object({ timeoutMs: sandboxTimeoutSchema }).strict();
 /** Most extra scrub paths one capture (or template recipe) may name. */
 export const CAPTURE_EXTRA_SCRUB_PATHS_MAX = 16;
-// biome-ignore lint/suspicious/noControlCharactersInRegex: one-line template labels reject C0 and DEL.
-const TEMPLATE_LABEL_CONTROL = /[\u0000-\u001f\u007f]/;
 
 /** Logical template identity, shared with template registration and capture. */
 export const templateIdentitySchema = z
@@ -260,15 +259,7 @@ export const templateIdentitySchema = z
       .min(1)
       .max(63)
       .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
-    label: z
-      .string()
-      .refine(
-        (value) => !TEMPLATE_LABEL_CONTROL.test(value),
-        "Control characters are not permitted.",
-      )
-      .trim()
-      .min(1)
-      .max(160),
+    label: displayText(DISPLAY_NAME_MAX.templateLabel),
   })
   .strict();
 
@@ -406,7 +397,7 @@ const templateDefinitionBodySchema = z
     guestGid: z.number().int().min(1).max(65534).optional(),
     guestHome: path.optional(),
     guestShell: path.optional(),
-    guestVersion: z.string().max(64).optional(),
+    guestVersion: optionalDisplayText(DISPLAY_NAME_MAX.guestVersion).optional(),
   })
   .strict();
 function validImageTarget(input: { hostId?: string; poolId?: string; memberId?: string }) {

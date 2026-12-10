@@ -72,6 +72,7 @@ import {
   selectableTemplates,
   unusableScopes,
 } from "@/lib/credential-rules";
+import { displayTextError } from "@/lib/display-text";
 import { toMs } from "@/lib/host-status";
 import { isQueryAccessError } from "@/lib/query-access-error";
 import { orpc } from "@/utils/orpc";
@@ -665,7 +666,14 @@ function GrantEditor({
   const form = useForm({
     defaultValues: initialDraft,
     onSubmit: async ({ value }) => {
-      if (sdkKeyDraftProblems(value, options).length > 0 || agentExpiryInvalid()) return;
+      if (
+        // Consent fills the hidden name from the third-party app (the
+        // server names the grant itself), so only typed names are checked.
+        (mode !== "consent" && displayTextError(t, value.name)) ||
+        sdkKeyDraftProblems(value, options).length > 0 ||
+        agentExpiryInvalid()
+      )
+        return;
       setProblem(null);
       try {
         if (mode === "consent" && onConsent) {
@@ -747,8 +755,10 @@ function GrantEditor({
     problems
       .filter((item) => draftProblemField(item) === field)
       .map((item) => t(`credentials:draft.${item}`));
+  const nameDisplayError =
+    attempted && mode !== "consent" ? displayTextError(t, values.name) : null;
   const errors = {
-    name: messagesFor("name"),
+    name: [...(nameDisplayError ? [nameDisplayError] : []), ...messagesFor("name")],
     scopes: messagesFor("scopes"),
     resources: messagesFor("resources"),
     pools: messagesFor("pools"),

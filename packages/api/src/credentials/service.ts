@@ -1,4 +1,5 @@
 import { ORPCError } from "@orpc/server";
+import { displayTextMessage } from "@wssp/config/display-text";
 import prisma, { type Prisma } from "@wssp/db";
 import {
   canonicalDigestHex,
@@ -39,6 +40,7 @@ import {
   consumeCredentialValueWrite,
   consumeCredentialWrite,
 } from "./budgets";
+import { definitionNameProblem } from "./definition-rules";
 import { credentialError } from "./errors";
 import { requireDisjointAttachmentSet } from "./launch";
 import { assertOwnerCredentialCapacity, lockOwnerCredentialCounts } from "./limits";
@@ -441,6 +443,14 @@ export const createDefinition = serviceProcedure(
   async (principal: Principal, input: z.input<typeof createDefinitionInput>) => {
     requireCredentials("write");
     const body = parse(createDefinitionInput, input);
+    // The shared name rule, before the parser (definition-rules.ts): a
+    // value-free BAD_REQUEST naming `displayName` and the refused character.
+    const nameProblem = definitionNameProblem(body);
+    if (nameProblem)
+      throw new ORPCError("BAD_REQUEST", {
+        message: displayTextMessage(nameProblem),
+        data: { issues: [{ path: ["displayName"], displayTextCodePoint: nameProblem }] },
+      });
     let parsed: ReturnType<typeof parseLoginDefinition>;
     let document: Record<string, unknown>;
     if ("text" in body) {
