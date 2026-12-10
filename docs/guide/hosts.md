@@ -1635,7 +1635,7 @@ that started it. Hosts already on the release without an active or unresolved
 timed-out update are skipped, and transient host, release, or busy-retry
 outages wait up to 10 minutes. See [Update-all batch step state
 machine](../design/host-update-channel.md#update-all-batch-step-state-machine).
-**Stop** prevents later hosts from starting; the current update or rollback
+**Stop batch** prevents later hosts from starting; the current update or rollback
 finishes.
 
 The host gate defaults to allowed. Set it locally with

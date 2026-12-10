@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import en from "@wssp/locales/src/en-US/hosts.json";
 import { createInstance } from "i18next";
@@ -81,6 +81,22 @@ it("shows accepting account and forwarding semantics before explicit mode-bound 
   ).toBeTruthy();
   expect(preview).toHaveBeenCalledWith({ token });
   expect(screen.getByText(en.sharing.forwarding)).toBeTruthy();
+  // Addressed to this account: the method is a closed disclosure that names
+  // the default, and each method still explains itself inside it.
+  const method = await waitFor(() => {
+    const node = document.querySelector<HTMLDetailsElement>("[data-accept-mode-details]");
+    expect(node).not.toBeNull();
+    return node!;
+  });
+  expect(method.open).toBe(false);
+  // The summary and the legend inside it are different names.
+  expect(method.querySelector("summary")?.textContent).toBe(
+    `${en.sharing.acceptModeChange}${en.sharing.emailMode}`,
+  );
+  expect(within(method).getByRole("group", { name: en.sharing.acceptMode })).toBeTruthy();
+  expect(en.sharing.acceptModeChange).not.toBe(en.sharing.acceptMode);
+  expect(within(method).getByText(en.sharing.emailModeHint)).toBeTruthy();
+  expect(within(method).getByText(en.sharing.bearerHint)).toBeTruthy();
   await user.click(screen.getByRole("radio", { name: en.sharing.bearer }));
   await user.click(screen.getByRole("button", { name: en.sharing.accept }));
   await waitFor(() => expect(accept).toHaveBeenCalledWith({ token, mode: "bearer" }));
@@ -118,7 +134,9 @@ it.each([
       </I18nextProvider>
     </QueryClientProvider>,
   );
-  await userEvent.setup().click(screen.getByRole("button", { name: en.sharing.accept }));
+  const button = screen.getByRole("button", { name: en.sharing.accept }) as HTMLButtonElement;
+  await waitFor(() => expect(button.disabled).toBe(false));
+  await userEvent.setup().click(button);
   expect((await screen.findByRole("alert")).textContent).toBe(message);
 });
 
@@ -132,13 +150,16 @@ it("without the link's secret, says to open the invitation link and cannot accep
       </I18nextProvider>
     </QueryClientProvider>,
   );
-  expect(screen.getByRole("status").textContent).toBe(en.sharing.reopen);
+  // No dead form: one message saying what to do, and a way onward.
+  const missing = document.querySelector<HTMLElement>("[data-pool-invite-missing]")!;
+  expect(within(missing).getByText(en.sharing.reopenTitle)).toBeTruthy();
+  expect(within(missing).getByText(en.sharing.reopen)).toBeTruthy();
   expect(
-    (screen.getByRole("button", { name: en.sharing.accept }) as HTMLButtonElement).disabled,
-  ).toBe(true);
-  // Each acceptance method explains itself.
-  expect(screen.getByText(en.sharing.emailModeHint)).toBeTruthy();
-  expect(screen.getByText(en.sharing.bearerHint)).toBeTruthy();
+    within(missing).getByRole("link", { name: en.sharing.openShared }).getAttribute("href"),
+  ).toBe("/$lang/settings/pools?tab=shared");
+  expect(screen.queryByRole("button", { name: en.sharing.accept })).toBeNull();
+  expect(screen.queryByRole("radio")).toBeNull();
+  expect(preview).not.toHaveBeenCalled();
 });
 
 it("an invitation sent to another address defaults to bearer acceptance and says why", async () => {
@@ -161,10 +182,71 @@ it("an invitation sent to another address defaults to bearer acceptance and says
   expect((screen.getByRole("radio", { name: en.sharing.bearer }) as HTMLInputElement).checked).toBe(
     true,
   );
+  // The choice matters here, so it is not folded away.
+  expect(document.querySelector("[data-accept-mode-details]")).toBeNull();
+  expect(screen.getByRole("radio", { name: en.sharing.bearer }).closest("details")).toBeNull();
   await userEvent.setup().click(screen.getByRole("button", { name: en.sharing.accept }));
   await waitFor(() => expect(accept).toHaveBeenCalledWith({ token, mode: "bearer" }));
   expect(JSON.stringify(client.getQueryCache().getAll())).not.toContain(token);
 });
+
+it.each([
+  ["addressed to this account", true],
+  ["addressed to another email", false],
+] as const)(
+  "mounts the method radios once, after the preview settles (%s)",
+  async (_name, addressedToYou) => {
+    window.history.replaceState(
+      null,
+      "",
+      `/en-US/settings/pools/invite#wssp_inv_${"m".repeat(43)}`,
+    );
+    capturePoolInviteFragment();
+    let settle: (value: typeof invitation) => void = () => {};
+    preview.mockReturnValue(
+      new Promise<typeof invitation>((resolve) => {
+        settle = resolve;
+      }),
+    );
+    const i18n = createInstance();
+    await i18n.init({ lng: "en-US", resources: { "en-US": { hosts: en } } });
+    // Every radio that ever enters the document, to catch a remount.
+    const seen = new Set<Node>();
+    const observer = new MutationObserver((records) => {
+      for (const record of records)
+        for (const node of record.addedNodes)
+          if (node instanceof HTMLElement)
+            for (const radio of node.querySelectorAll('input[type="radio"]')) seen.add(radio);
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <I18nextProvider i18n={i18n}>
+          <AcceptPoolInvite lang="en-US" />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+    // While the preview loads: a placeholder, no radios, and nothing to accept yet.
+    expect(document.querySelector("[data-accept-mode-pending]")).not.toBeNull();
+    expect(screen.queryAllByRole("radio")).toHaveLength(0);
+    expect(
+      (screen.getByRole("button", { name: en.sharing.accept }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    settle({ ...invitation, addressedToYou });
+    const radios = await screen.findAllByRole("radio");
+    expect(radios).toHaveLength(2);
+    expect(document.querySelector("[data-accept-mode-pending]")).toBeNull();
+    expect(radios[0]!.closest("details") !== null).toBe(addressedToYou);
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("button", { name: en.sharing.accept }) as HTMLButtonElement).disabled,
+      ).toBe(false),
+    );
+    observer.disconnect();
+    expect(seen.size).toBe(2);
+    for (const radio of radios) expect(seen.has(radio)).toBe(true);
+  },
+);
 
 it("an invitation that cannot be previewed says so, without server details", async () => {
   window.history.replaceState(null, "", `/en-US/settings/pools/invite#wssp_inv_${"x".repeat(43)}`);
@@ -181,6 +263,12 @@ it("an invitation that cannot be previewed says so, without server details", asy
   );
   expect(await screen.findByText(en.sharing.previewUnavailable)).toBeTruthy();
   expect(document.body.textContent).not.toContain("private server detail");
+  // A failed preview still settles: the method shows in the open and accepting is possible.
+  expect(screen.getAllByRole("radio")).toHaveLength(2);
+  expect(document.querySelector("[data-accept-mode-details]")).toBeNull();
+  expect(
+    (screen.getByRole("button", { name: en.sharing.accept }) as HTMLButtonElement).disabled,
+  ).toBe(false);
 });
 
 it("a newly captured invitation replaces the preview and is the one accepted", async () => {

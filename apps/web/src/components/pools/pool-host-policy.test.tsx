@@ -2,10 +2,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import en from "@wssp/locales/src/en-US/hosts.json";
+import es from "@wssp/locales/src/es-MX/hosts.json";
 import { createInstance } from "i18next";
 import type { ReactNode } from "react";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, expect, it, vi } from "vitest";
+import { distinctCopyButtonNames } from "@/test/host-update";
 
 vi.mock("@tanstack/react-router", () => ({
   Link: ({ children, to }: { children: ReactNode; to: string }) => <a href={to}>{children}</a>,
@@ -53,9 +55,13 @@ const base: PoolHostPolicy = vi.hoisted(() => ({
   allowForeignBuilds: true,
 })) as PoolHostPolicy;
 
-async function show(policy: Partial<PoolHostPolicy>) {
+async function show(policy: Partial<PoolHostPolicy>, lng: "en-US" | "es-MX" = "en-US") {
   const i18n = createInstance();
-  await i18n.init({ lng: "en-US", resources: { "en-US": { hosts: en } } });
+  await i18n.init({
+    lng,
+    resources: { "en-US": { hosts: en }, "es-MX": { hosts: es } },
+    interpolation: { escapeValue: false },
+  });
   return render(
     <I18nextProvider i18n={i18n}>
       <PoolHostPolicyView policy={{ ...base, ...policy }} lang="en-US" ownerName="Ana" />
@@ -124,6 +130,58 @@ it("the owner sees every refused setting with its host command", async () => {
   expect(container.textContent).toContain("wssp host config set-allow-guest-sudo-for-others on");
   // Neither image nor build settings changed, so no restart is asked for.
   expect(screen.queryByText(en.hostPolicy.restartStep)).toBeNull();
+});
+
+// A notice that says work is refused keeps the reader's next step in the
+// open; only the commands fold, under a label true for that viewer.
+it.each(
+  (["owner", "member"] as const).flatMap((viewer) =>
+    (["blocked", "partly restricted"] as const).flatMap((state) =>
+      (
+        [
+          ["en-US", en],
+          ["es-MX", es],
+        ] as const
+      ).map(([lng, bundle]) => [viewer, state, lng, bundle] as const),
+    ),
+  ),
+)("%s, %s (%s): next step on Layer 1, commands folded", async (viewer, state, lng, bundle) => {
+  const { container } = await show(
+    {
+      viewer,
+      allowForeignBuilds: viewer === "owner" ? null : true,
+      ...(state === "blocked"
+        ? { images: "none", builds: "none", openEgress: "none", guestSudo: "none" }
+        : { images: "some", builds: "some", openEgress: "some", guestSudo: "some" }),
+    },
+    lng,
+  );
+  const next = container.querySelector<HTMLElement>("[data-host-policy-next]")!;
+  expect(next.textContent).toBe(
+    viewer === "owner"
+      ? bundle.hostPolicy.nextOwner
+      : bundle.hostPolicy.nextMember.replace("{{owner}}", "Ana"),
+  );
+  expect(next.closest("details")).toBeNull();
+  // The refusals themselves stay visible too.
+  for (const item of container.querySelectorAll("[data-host-policy]"))
+    expect(item.closest("details")).toBeNull();
+  const steps = container.querySelector<HTMLElement>("[data-host-policy-steps]")!;
+  const details = steps.closest("details")!;
+  expect(details.open).toBe(false);
+  expect(steps.textContent).toContain("wssp host config set-accept-foreign-builds on");
+  expect(steps.textContent).toContain(bundle.hostPolicy.restartStep);
+  expect(steps.textContent).not.toContain(next.textContent);
+  const summary = details.querySelector("summary")?.textContent ?? "";
+  expect(summary).toBe(
+    viewer === "owner" ? bundle.hostPolicy.howToEnable : bundle.hostPolicy.howToEnableMember,
+  );
+  // A member's summary never calls the owner's hosts "your hosts".
+  if (viewer === "member") expect(summary).not.toMatch(/your hosts|tus hosts/i);
+  // A member is told only what blocks its own work (one command); the owner all three.
+  expect(distinctCopyButtonNames(steps, lng === "en-US" ? "Copy" : "Copiar")).toHaveLength(
+    viewer === "owner" ? 3 : 1,
+  );
 });
 
 it("a failed background refetch keeps the policy already shown, with a retry (Codex r2)", async () => {

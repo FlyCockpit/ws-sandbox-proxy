@@ -54,6 +54,7 @@
   "images": {
     "title": "Template images",
     "description": "Where copies of your template images may be placed, and your image store usage.",
+    "descriptionPlacementOnly": "Choose where copies of your template images may be placed.",
     "loadFailed": "Couldn't load your image settings.",
     "off": "Image distribution is turned off on this deployment.",
     "placement": "Default image placement",
@@ -67,19 +68,19 @@
     "downloadsUnlimited": "{{count}}",
     "downloadsOf": "{{count}} of {{max}}",
     "saved": "Image placement saved",
-    "saveError": "Couldn't save image placement"
+    "saveError": "Couldn't save default image placement. Check your connection and try again."
   },
   "builds": {
     "title": "Template builds",
     "description": "Your build quotas and usage, and whether your builds may run on other people's builder hosts.",
     "loadFailed": "Couldn't load your build settings.",
     "foreign": "Run my builds on other people's builder hosts",
-    "foreignHint": "Off: builds run only on your own hosts. On: a shared builder host may run your recipe, as root, in a VM on someone else's machine. Needs the S3 image store and templates that may be placed on any host.",
+    "foreignHint": "Off: builds run only on your own hosts. On: a shared builder host may run your recipe as root inside a build VM on someone else's machine. Requires the S3 image store and templates set to \"Any host\".",
     "confirmTitle": "Allow builds on other people's hosts?",
     "confirmDescription": "The host's owner can see your recipe, build args, environment and build context while the build runs. Never put secrets in a build.",
-    "confirm": "Allow foreign builds",
+    "confirm": "Allow builds on other hosts",
     "saved": "Build settings saved",
-    "saveError": "Couldn't save build settings"
+    "saveError": "Couldn't save build settings. Check your connection and try again."
   },
   "navImages": "Images & builds",
   "account": {
@@ -145,6 +146,8 @@
     "intro": "Use the wssp command line on your computer: install it, log it in, and revoke logins you no longer use.",
     "install": "1. Install",
     "login": "2. Log in",
+    "copyInstall": "Copy install command",
+    "copyLogin": "Copy login command",
     "guidance": "Need read only? Use --access read. You can also limit pools (--pools), sandboxes (--own-only, --limit) and expiry (--expires). The approval page shows exactly what the CLI asks for.",
     "sessions": "3. Your wssp CLI sessions",
     "empty": "No wssp CLI sessions yet. Run the command above to log in.",

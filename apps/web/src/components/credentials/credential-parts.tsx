@@ -43,6 +43,11 @@ import { formatRelativeTime } from "@/utils/relative-time";
 
 const MASK = "•".repeat(24);
 
+/** A stable ref callback: runs once, when the element enters the document. */
+function focusWhenMounted(node: HTMLElement | null) {
+  node?.focus();
+}
+
 export function OneTimeSecretPanel({
   secret,
   label,
@@ -50,11 +55,17 @@ export function OneTimeSecretPanel({
   warning,
   doneLabel,
   copyLabel,
+  focusOnMount = false,
   children,
 }: {
   secret: string;
   label: string;
   onDone: () => void;
+  /**
+   * Move focus to the panel's heading when it appears. For a panel that
+   * replaces the form that held focus (otherwise focus falls to `<body>`).
+   */
+  focusOnMount?: boolean;
   /** Replaces the default "shown once, revoke if lost" line (a secret that is not revoked). */
   warning?: string;
   /** Replaces the default "I've saved it". */
@@ -74,7 +85,13 @@ export function OneTimeSecretPanel({
       data-one-time-secret=""
       className="flex min-w-0 flex-col gap-3 rounded-md border bg-muted/40 p-3"
     >
-      <p className="text-sm font-medium">{label}</p>
+      <p
+        className="text-sm font-medium"
+        tabIndex={focusOnMount ? -1 : undefined}
+        ref={focusOnMount ? focusWhenMounted : undefined}
+      >
+        {label}
+      </p>
       <p role="status" className="text-sm text-muted-foreground">
         {warning ?? t("credentials:reveal.onceWarning")}
       </p>
@@ -203,6 +220,7 @@ export function RevokeCredentialDialog({
   onOpenChange,
   title,
   description,
+  confirmLabel,
   isPending,
   onConfirm,
 }: {
@@ -210,6 +228,8 @@ export function RevokeCredentialDialog({
   onOpenChange: (open: boolean) => void;
   title: string;
   description: ReactNode;
+  /** Defaults to `credentials:revoke.confirm`. */
+  confirmLabel?: string;
   isPending: boolean;
   onConfirm: () => void;
 }) {
@@ -231,7 +251,9 @@ export function RevokeCredentialDialog({
             disabled={isPending}
             onClick={onConfirm}
           >
-            {isPending ? t("credentials:revoke.pending") : t("credentials:revoke.confirm")}
+            {isPending
+              ? t("credentials:revoke.pending")
+              : (confirmLabel ?? t("credentials:revoke.confirm"))}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

@@ -4,6 +4,7 @@ import type { AppRouterClient } from "@wssp/api/routers/index";
 import { env } from "@wssp/env/web";
 import { CodeSnippet } from "@wssp/ui/components/code-snippet";
 import { useTranslation } from "react-i18next";
+import { AdvancedDetails } from "@/components/advanced-details";
 import { QueryBoundary } from "@/components/query-boundary";
 import { docsUrl } from "@/lib/docs-links";
 import { createIdleBackoff } from "@/lib/poll-backoff";
@@ -156,7 +157,24 @@ export function PoolHostPolicyView({
             <ReadyStep owner={owner} />
           ) : null}
           {policy.hosts > 0 && steps.length > 0 ? (
-            <HostSteps steps={steps} owner={owner} ownerName={ownerName} />
+            <>
+              {/* Invariant: a notice that says work is refused keeps the
+                  reader's next step in the open; only the commands fold, under
+                  a label that is true for this viewer (a member's hosts are
+                  not "your hosts"). */}
+              <p data-host-policy-next="">
+                {t(owner ? "hosts:hostPolicy.nextOwner" : "hosts:hostPolicy.nextMember", {
+                  owner: ownerName,
+                })}
+              </p>
+              <AdvancedDetails
+                summary={t(
+                  owner ? "hosts:hostPolicy.howToEnable" : "hosts:hostPolicy.howToEnableMember",
+                )}
+              >
+                <HostSteps steps={steps} />
+              </AdvancedDetails>
+            </>
           ) : null}
           {!owner &&
           policy.allowForeignBuilds === false &&
@@ -191,24 +209,12 @@ export function PoolHostPolicyView({
   );
 }
 
-function HostSteps({
-  steps,
-  owner,
-  ownerName,
-}: {
-  steps: Capability[];
-  owner: boolean;
-  ownerName: string;
-}) {
+/** The host-side commands only; the sentence that says who runs them stays outside. */
+function HostSteps({ steps }: { steps: Capability[] }) {
   const { t } = useTranslation("hosts");
   const restart = steps.includes("images") || steps.includes("builds");
   return (
     <div data-host-policy-steps="" className="flex min-w-0 flex-col gap-2">
-      <p>
-        {t(owner ? "hosts:hostPolicy.nextOwner" : "hosts:hostPolicy.nextMember", {
-          owner: ownerName,
-        })}
-      </p>
       {steps.map((step) =>
         step === "images" ? (
           <p key={step} data-host-policy-step={step}>
@@ -219,7 +225,8 @@ function HostSteps({
             <p>{t(`hosts:hostPolicy.${step}Step`)}</p>
             <CodeSnippet
               code={STEP_COMMANDS[step]}
-              copyLabel={t("hosts:hostPolicy.copyCommand")}
+              // Sibling copy buttons are told apart by what their command does.
+              copyLabel={t(`hosts:hostPolicy.copyCommands.${step}`)}
               wrap
             />
           </div>

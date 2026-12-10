@@ -49,7 +49,10 @@ export function AccountBuildsCard() {
       setConfirming(false);
       toast.success(t("settings:builds.saved"));
     },
-    onError: () => toast.error(t("settings:builds.saveError")),
+    // With the confirmation open the error is shown inside it, not as a toast.
+    onError: () => {
+      if (!confirming) toast.error(t("settings:builds.saveError"));
+    },
     onSettled: imagePolicySaved,
   });
   const data = usage.data;
@@ -106,27 +109,38 @@ export function AccountBuildsCard() {
                 </dd>
               </div>
             </dl>
-            <div className="flex min-w-0 items-start gap-3">
-              <div className="flex min-h-11 min-w-11 items-center justify-center">
+            <div className="flex min-h-11 min-w-0 items-start justify-between gap-4">
+              <div className="flex min-w-0 flex-col gap-1">
+                <Label htmlFor={switchId}>{t("settings:builds.foreign")}</Label>
+                <p id={`${switchId}-hint`} className="text-xs text-muted-foreground">
+                  {t("settings:builds.foreignHint")}
+                </p>
+              </div>
+              <div className="flex min-h-11 min-w-11 shrink-0 items-center justify-center">
                 <Switch
                   id={switchId}
+                  aria-describedby={`${switchId}-hint`}
                   checked={data.allowForeignBuilds}
                   disabled={save.isPending}
                   onCheckedChange={(next) => {
+                    save.reset();
                     if (next) setConfirming(true);
                     else save.mutate({ allowForeignBuilds: false });
                   }}
                 />
               </div>
-              <div className="flex min-w-0 flex-col gap-1">
-                <Label htmlFor={switchId}>{t("settings:builds.foreign")}</Label>
-                <p className="text-xs text-muted-foreground">{t("settings:builds.foreignHint")}</p>
-              </div>
             </div>
           </>
         ) : null}
       </CardContent>
-      <AlertDialog open={confirming} onOpenChange={setConfirming}>
+      <AlertDialog
+        open={confirming}
+        onOpenChange={(open) => {
+          if (save.isPending) return;
+          setConfirming(open);
+          if (!open) save.reset();
+        }}
+      >
         <AlertDialogContent className="max-w-[calc(100%-2rem)]! sm:max-w-md!">
           <AlertDialogHeader>
             <AlertDialogTitle>{t("settings:builds.confirmTitle")}</AlertDialogTitle>
@@ -134,16 +148,23 @@ export function AccountBuildsCard() {
               {t("settings:builds.confirmDescription")}
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {save.isError ? (
+            <p role="alert" className="text-sm text-destructive">
+              {t("settings:builds.saveError")}
+            </p>
+          ) : null}
           <AlertDialogFooter className="sm:flex-wrap">
-            <AlertDialogCancel className="min-h-[44px] w-full sm:w-auto">
+            <AlertDialogCancel disabled={save.isPending} className="min-h-[44px] w-full sm:w-auto">
               {t("common:actions.cancel")}
             </AlertDialogCancel>
             <AlertDialogAction
               className="min-h-[44px] w-full sm:w-auto"
               disabled={save.isPending}
-              onClick={() =>
-                save.mutate({ allowForeignBuilds: true, acknowledgeForeignBuilds: true })
-              }
+              onClick={(event) => {
+                event.preventDefault();
+                if (!save.isPending)
+                  save.mutate({ allowForeignBuilds: true, acknowledgeForeignBuilds: true });
+              }}
             >
               {t("settings:builds.confirm")}
             </AlertDialogAction>

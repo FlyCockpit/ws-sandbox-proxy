@@ -9,12 +9,12 @@
     "description": "Tus cuotas y uso de compilación, y si tus compilaciones pueden ejecutarse en hosts de compilación de otras personas.",
     "loadFailed": "No se pudieron cargar tus configuraciones de compilación.",
     "foreign": "Ejecutar mis compilaciones en hosts de compilación de otras personas",
-    "foreignHint": "Desactivado: las compilaciones solo se ejecutan en tus propios hosts. Activado: un host de compilación compartido puede ejecutar tu receta, como root, en una VM en la máquina de otra persona. Requiere el almacén de imágenes S3 y plantillas que puedan ubicarse en cualquier host.",
+    "foreignHint": "Desactivado: las compilaciones solo se ejecutan en tus propios hosts. Activado: un host de compilación compartido puede ejecutar tu receta como root dentro de una VM de compilación en la máquina de otra persona. Requiere el almacén de imágenes S3 y plantillas configuradas en \"Cualquier host\".",
     "confirmTitle": "¿Permitir compilaciones en hosts de otras personas?",
     "confirmDescription": "El dueño del host puede ver tu receta, tus argumentos de compilación, el entorno y el contexto de compilación mientras se ejecuta. Nunca pongas secretos en una compilación.",
-    "confirm": "Permitir compilaciones externas",
+    "confirm": "Permitir compilaciones en otros hosts",
     "saved": "Configuraciones de compilación guardadas",
-    "saveError": "No se pudieron guardar las configuraciones de compilación"
+    "saveError": "No se pudieron guardar las configuraciones de compilación. Revisa tu conexión e inténtalo de nuevo."
   },
   "hub": {
     "title": "Configuración",
@@ -72,6 +72,7 @@
   "images": {
     "title": "Imágenes de plantilla",
     "description": "Dónde se pueden colocar copias de tus imágenes de plantilla y el uso de tu almacén de imágenes.",
+    "descriptionPlacementOnly": "Elige dónde se pueden colocar copias de tus imágenes de plantilla.",
     "loadFailed": "No se pudieron cargar tus configuraciones de imagen.",
     "off": "La distribución de imágenes está desactivada en esta implementación.",
     "placement": "Ubicación predeterminada de imágenes",
@@ -84,7 +85,7 @@
     "downloadsUnlimited": "{{count}}",
     "downloadsOf": "{{count}} de {{max}}",
     "saved": "Ubicación de imagen guardada",
-    "saveError": "No se pudo guardar la ubicación de imagen",
+    "saveError": "No se pudo guardar la ubicación predeterminada de imágenes. Revisa tu conexión e inténtalo de nuevo.",
     "anyNode": "Cualquier host (incluyendo grupos compartidos)"
   },
   "navImages": "Imágenes y compilaciones",
@@ -145,6 +146,8 @@
     "intro": "Usa la línea de comandos de wssp en tu computadora: instálala, inicia sesión y revoca las sesiones que ya no uses.",
     "install": "1. Instala",
     "login": "2. Inicia sesión",
+    "copyInstall": "Copiar comando de instalación",
+    "copyLogin": "Copiar comando de inicio de sesión",
     "guidance": "¿Solo necesitas lectura? Usa --access read. También puedes limitar grupos (--pools), sandboxes (--own-only, --limit) y vigencia (--expires). La página de aprobación muestra exactamente lo que pide la CLI.",
     "sessions": "3. Tus sesiones de la CLI de wssp",
     "empty": "Aún no hay sesiones de la CLI de wssp. Ejecuta el comando anterior para iniciar sesión.",

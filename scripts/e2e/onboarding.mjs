@@ -841,7 +841,7 @@ try {
       `(() => { const label = [...document.querySelectorAll('[role="dialog"] label')].find((l) => l.textContent.includes("e2e-node")); const input = label?.querySelector("input") ?? (label?.htmlFor && document.getElementById(label.htmlFor)); if (!input) return false; input.click(); return true; })()`,
       "choose host",
     );
-    await clickText(owner, '[role="dialog"] button', "Contribute a host");
+    await clickText(owner, '[role="dialog"] button', "Contribute host");
     await waitFor(
       owner,
       `[...document.querySelectorAll("[data-contributed-host]")].some((e) => e.textContent.includes("(e2e-node)"))`,

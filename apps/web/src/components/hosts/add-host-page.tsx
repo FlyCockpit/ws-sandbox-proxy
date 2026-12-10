@@ -49,7 +49,13 @@ export function AddHostPage({ lang }: { lang: string }) {
  * sandboxes), then start the daemon. Beside the steps a live row says when
  * the new host shows up and connects, and what to do next.
  */
-export function EnrollHost({ lang }: { lang: string }) {
+export function EnrollHost({
+  lang,
+  headingLevel = "h2",
+}: {
+  lang: string;
+  headingLevel?: "h2" | "h3";
+}) {
   const { t } = useTranslation("hosts");
   const nameId = useId();
   const [name, setName] = useState("");
@@ -62,12 +68,17 @@ export function EnrollHost({ lang }: { lang: string }) {
     >
       <div className="flex min-w-0 flex-col gap-6">
         <ol className="flex min-w-0 flex-col gap-6 text-sm">
-          <Step n={1} id="install" title={t("enroll.stepTitles.install")}>
+          <Step
+            n={1}
+            id="install"
+            title={t("enroll.stepTitles.install")}
+            headingLevel={headingLevel}
+          >
             <p className="text-muted-foreground">{t("enroll.steps.install")}</p>
-            <Command value={commands.install} />
+            <Command value={commands.install} copyLabel={t("enroll.copyCommands.install")} />
             <GuideLink page="hostsQuickStart" label={t("enroll.guideLink")} />
           </Step>
-          <Step n={2} id="enroll" title={t("enroll.stepTitles.enroll")}>
+          <Step n={2} id="enroll" title={t("enroll.stepTitles.enroll")} headingLevel={headingLevel}>
             <div className="flex min-w-0 flex-col gap-2">
               <Label htmlFor={nameId}>{t("enroll.nameLabel")}</Label>
               <Input
@@ -87,15 +98,15 @@ export function EnrollHost({ lang }: { lang: string }) {
               </p>
             </div>
             <p className="text-muted-foreground">{t("enroll.steps.enroll")}</p>
-            <Command value={commands.deviceLogin} />
+            <Command value={commands.deviceLogin} copyLabel={t("enroll.copyCommands.enroll")} />
           </Step>
-          <Step n={3} id="guard" title={t("enroll.stepTitles.guard")}>
+          <Step n={3} id="guard" title={t("enroll.stepTitles.guard")} headingLevel={headingLevel}>
             <p className="text-muted-foreground">{t("enroll.steps.guard")}</p>
-            <Command value={GUARD_INSTALL_COMMAND} />
+            <Command value={GUARD_INSTALL_COMMAND} copyLabel={t("enroll.copyCommands.guard")} />
           </Step>
-          <Step n={4} id="run" title={t("enroll.stepTitles.run")}>
+          <Step n={4} id="run" title={t("enroll.stepTitles.run")} headingLevel={headingLevel}>
             <p className="text-muted-foreground">{t("enroll.steps.run")}</p>
-            <Command value={commands.connect} />
+            <Command value={commands.connect} copyLabel={t("enroll.copyCommands.run")} />
             <GuideLink page="hostsService" label={t("enroll.serviceLink")} />
           </Step>
         </ol>
@@ -117,7 +128,7 @@ export function EnrollHost({ lang }: { lang: string }) {
           </p>
         </AdvancedDetails>
       </div>
-      <EnrolmentStatus lang={lang} />
+      <EnrolmentStatus lang={lang} headingLevel={headingLevel} />
     </div>
   );
 }
@@ -126,13 +137,16 @@ function Step({
   n,
   id,
   title,
+  headingLevel,
   children,
 }: {
   n: number;
   id: string;
   title: string;
+  headingLevel: "h2" | "h3";
   children: ReactNode;
 }) {
+  const Heading = headingLevel;
   return (
     <li data-enroll-step={id} className="flex min-w-0 gap-3">
       <span
@@ -142,18 +156,20 @@ function Step({
         {n}
       </span>
       <div className="flex min-w-0 flex-1 flex-col gap-2">
-        <h2 className="pt-1 text-sm font-medium">{title}</h2>
+        <Heading className="pt-1 text-sm font-medium">{title}</Heading>
         {children}
       </div>
     </li>
   );
 }
 
-export function Command({ value }: { value: string }) {
-  const { t } = useTranslation("hosts");
-  return (
-    <CodeSnippet data-enroll-command="" code={value} copyLabel={t("enroll.copyCommand")} wrap />
-  );
+/**
+ * A copyable command. `copyLabel` is required and names the command's purpose
+ * ("Copy install command"): two commands on one screen must never both be
+ * "Copy command" to a screen reader.
+ */
+export function Command({ value, copyLabel }: { value: string; copyLabel: string }) {
+  return <CodeSnippet data-enroll-command="" code={value} copyLabel={copyLabel} wrap />;
 }
 
 /** A link into the host guide. */
@@ -173,7 +189,14 @@ function GuideLink({ page, label }: { page: DocPage; label: string }) {
 }
 
 /** The live "Waiting for your host… → Connected" row, with the next step after it connects. */
-function EnrolmentStatus({ lang }: { lang: string }) {
+function EnrolmentStatus({
+  lang,
+  headingLevel = "h2",
+}: {
+  lang: string;
+  headingLevel?: "h2" | "h3";
+}) {
+  const Heading = headingLevel;
   const { t } = useTranslation("hosts");
   const watch = useHostEnrolmentWatch();
   const connected = watch.phase === "connected";
@@ -189,9 +212,9 @@ function EnrolmentStatus({ lang }: { lang: string }) {
         connected ? "border-emerald-600/40 bg-emerald-600/5" : "bg-card",
       )}
     >
-      <h2 id="enroll-status-title" className="text-sm font-medium">
+      <Heading id="enroll-status-title" className="text-sm font-medium">
         {t("enroll.status.title")}
-      </h2>
+      </Heading>
       <div role="status" aria-live="polite" className="flex min-w-0 items-start gap-2 text-sm">
         {connected ? (
           <CheckCircle2

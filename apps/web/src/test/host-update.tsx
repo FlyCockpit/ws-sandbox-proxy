@@ -9,6 +9,21 @@ import { I18nextProvider } from "react-i18next";
 import { vi } from "vitest";
 import type { HostUpdateAttempt, HostUpdateOverview, HostUpdateView } from "@/lib/host-update";
 
+/**
+ * Sibling copy buttons must be told apart by name: every button in `region`
+ * whose accessible name starts with the locale's "Copy" verb has a name no
+ * other one shares. Returns the names, so a caller can also pin the count.
+ */
+export function distinctCopyButtonNames(region: ParentNode, verb: "Copy" | "Copiar"): string[] {
+  const names = [...region.querySelectorAll<HTMLElement>("button[aria-label]")]
+    .map((button) => button.getAttribute("aria-label") ?? "")
+    .filter((name) => name.startsWith(verb));
+  const repeated = names.filter((name, index) => names.indexOf(name) !== index);
+  if (repeated.length > 0)
+    throw new Error(`Copy buttons share an accessible name: ${[...new Set(repeated)].join(", ")}`);
+  return names;
+}
+
 export function updateAttempt(overrides: Partial<HostUpdateAttempt> = {}): HostUpdateAttempt {
   return {
     id: "update-1",

@@ -211,7 +211,7 @@ import {
   GUARD_INSTALL_COMMAND,
   HOST_HEARTBEAT_STALE_AFTER_MS,
 } from "@/lib/host-status";
-import { resetUpdateServer, updateServer } from "@/test/host-update";
+import { distinctCopyButtonNames, resetUpdateServer, updateServer } from "@/test/host-update";
 import { orpc } from "@/utils/orpc";
 import { HostCard, HostsPage } from "./hosts-page";
 
@@ -361,6 +361,8 @@ describe("hosts page query states", () => {
     mountPage();
     expect(document.querySelector('[data-slot="skeleton"]')).not.toBeNull();
     expect(screen.queryByText(enHosts.empty.title)).toBeNull();
+    // The header action is there from the first frame, in every list state.
+    expect(screen.getByRole("link", { name: enHosts.enroll.action })).toBeTruthy();
   });
 
   it("a failed first load shows a retry, not an empty list", async () => {
@@ -404,6 +406,34 @@ describe("hosts page query states", () => {
     // The live status row waits for the new host.
     expect(enroll.querySelector("[data-enroll-status]")).not.toBeNull();
     expect(screen.queryByRole("list", { name: enHosts.listRegion })).toBeNull();
+    // The header "Add host" link is always there (it is rendered while the
+    // list loads, so it is never removed under the pointer); no update card
+    // for hosts that do not exist.
+    expect(screen.getByRole("link", { name: enHosts.enroll.action }).getAttribute("href")).toBe(
+      "/en-US/settings/hosts/add",
+    );
+    expect(screen.queryByText(enHosts.update.allTitle)).toBeNull();
+    // Each command's copy button names its command; the steps sit under the
+    // section's h2 as h3s.
+    expect(
+      within(enroll)
+        .getAllByRole("button", { name: /^Copy / })
+        .map((button) => button.getAttribute("aria-label") ?? button.textContent),
+    ).toEqual([
+      enHosts.enroll.copyCommands.install,
+      enHosts.enroll.copyCommands.enroll,
+      enHosts.enroll.copyCommands.guard,
+      enHosts.enroll.copyCommands.run,
+    ]);
+    expect(
+      [...enroll.querySelectorAll("[data-enroll-step] h3")].map((node) => node.textContent),
+    ).toEqual([
+      enHosts.enroll.stepTitles.install,
+      enHosts.enroll.stepTitles.enroll,
+      enHosts.enroll.stepTitles.guard,
+      enHosts.enroll.stepTitles.run,
+    ]);
+    expect(enroll.querySelector("[data-enroll-step] h2")).toBeNull();
   });
 
   it("renders each connection state distinctly; only a fresh heartbeat is ready", async () => {
@@ -488,7 +518,9 @@ describe("hosts page query states", () => {
     server.hosts = [fakeHost({ liveSandboxCount: 3 })];
     mount();
     await screen.findByRole("list", { name: enHosts.listRegion });
-    expect(card("host-1").querySelector("[data-host-capacity]")?.textContent).toBe("3 live");
+    expect(card("host-1").querySelector("[data-host-capacity]")?.textContent).toBe(
+      "3 live sandboxes",
+    );
     expect(card("host-1").querySelector("[data-host-capacity-limits]")).toBeNull();
   });
 
@@ -502,7 +534,9 @@ describe("hosts page query states", () => {
     ];
     mount();
     await screen.findByRole("list", { name: enHosts.listRegion });
-    expect(card("busy").querySelector("[data-host-capacity]")?.textContent).toBe("4 live");
+    expect(card("busy").querySelector("[data-host-capacity]")?.textContent).toBe(
+      "4 live sandboxes",
+    );
     expect(card("draining").querySelector("[data-host-drain]")?.textContent).toBe("Draining");
     expect(
       within(card("draining")).getByText("No new work is admitted. 2 live sandboxes remain."),
@@ -655,6 +689,16 @@ describe("network guard and open-egress consent (default-open egress)", () => {
     expect(network.querySelector("[data-host-guard-hint]")).toBeNull();
     expect(network.querySelector("[data-host-open-warning]")).toBeNull();
     expect(card("ok").querySelector("[data-host-guard-badge]")).toBeNull();
+    expect(card("ok").querySelector("[data-host-guard-overview-hint]")).toBeNull();
+    // One "Network" region (the section), not a second one nested inside it.
+    expect(within(card("ok")).getAllByRole("region", { name: enHosts.egress.title })).toHaveLength(
+      1,
+    );
+    // A connected host keeps its reconnect commands folded.
+    const connect = card("ok").querySelector<HTMLDetailsElement>("[data-host-connect]")!;
+    expect(connect.matches("[data-advanced-details]")).toBe(true);
+    expect(connect.open).toBe(false);
+    expect(connect.querySelector("summary")?.textContent).toContain(enHosts.connect.reconnectTitle);
   });
 
   it.each([
@@ -678,10 +722,24 @@ describe("network guard and open-egress consent (default-open egress)", () => {
       expect(host.querySelector(`[data-host-guard="${state}"]`)?.textContent).toBe(
         enHosts.egress.guard.state[state],
       );
+      // The overview says why new sandboxes can't start and jumps to the fix.
+      const overviewHint = host.querySelector<HTMLElement>(
+        `[data-host-guard-overview-hint="${state}"]`,
+      )!;
+      expect(overviewHint.textContent).toContain(enHosts.egress.guard.reason[state]);
+      const fix = within(overviewHint).getByRole("link", { name: enHosts.egress.guard.viewFix });
+      expect(fix.getAttribute("href")).toBe("#host-network");
+      expect(fix.className).toContain("min-h-11");
+      expect(host.querySelector("#host-network")).not.toBeNull();
       const hint = host.querySelector(`[data-host-guard-hint="${state}"]`) as HTMLElement;
       expect(hint.textContent).toContain(enHosts.egress.guard.reason[state]);
       expect(hint.textContent).toContain(enHosts.egress.guard.blocked);
       expect(hint.querySelector("code")?.textContent).toBe(GUARD_INSTALL_COMMAND);
+      // Named for its command, and unlike every other copy button on the card.
+      expect(distinctCopyButtonNames(hint, "Copy")).toEqual([
+        enHosts.connect.copyCommands.guardInstall,
+      ]);
+      distinctCopyButtonNames(host, "Copy");
       expect(GUARD_INSTALL_COMMAND).toMatch(
         /^\S+ "\$\(command -v wssp\)" host guard install --daemon-user "\$USER"$/,
       );
@@ -726,6 +784,10 @@ describe("network guard and open-egress consent (default-open egress)", () => {
     expect(hint.textContent).toContain(enHosts.egress.guard.reason.host_firewall_blocks_sandboxes);
     expect(hint.textContent).toContain(enHosts.egress.guard.firewall);
     expect(hint.querySelector("code")?.textContent).toBe(GUARD_FIREWALL_COMMAND);
+    expect(distinctCopyButtonNames(hint, "Copy")).toEqual([
+      enHosts.connect.copyCommands.guardFirewall,
+    ]);
+    distinctCopyButtonNames(host, "Copy");
     expect(GUARD_FIREWALL_COMMAND).toMatch(/guard install --daemon-user "\$USER" --configure-ufw$/);
   });
 
@@ -742,6 +804,21 @@ describe("network guard and open-egress consent (default-open egress)", () => {
     expect(card("off").querySelector('[data-host-guard="offline"]')).not.toBeNull();
     expect(card("off").querySelector("[data-host-guard-hint]")).toBeNull();
     expect(card("off").querySelector("[data-host-guard-badge]")).toBeNull();
+    expect(card("off").querySelector("[data-host-guard-overview-hint]")).toBeNull();
+  });
+
+  it("an offline host opens with its reconnect commands showing", async () => {
+    const long = new Date(Date.now() - 3_600_000);
+    server.hosts = [
+      fakeHost({ id: "off", status: "DISCONNECTED", lastConnectedAt: long, lastHeartbeatAt: long }),
+    ];
+    mount();
+    await screen.findByRole("list", { name: enHosts.listRegion });
+    expect(statusOf("off")).toBe("offline");
+    const connect = card("off").querySelector<HTMLDetailsElement>("[data-host-connect]")!;
+    expect(connect.open).toBe(true);
+    expect(connect.querySelector("summary")?.textContent).toContain(enHosts.connect.title);
+    expect(within(connect).getAllByText("wssp host run").length).toBeGreaterThan(0);
   });
 
   it("consent on warns about traffic from the node; no open capability says so", async () => {
@@ -943,7 +1020,7 @@ describe("mutations", () => {
     mount();
     await chooseAction(user, enHosts.delete.action);
     const dialog = await screen.findByRole("alertdialog");
-    const confirm = within(dialog).getByRole("button", { name: enCommon.actions.delete });
+    const confirm = within(dialog).getByRole("button", { name: enHosts.delete.action });
     expect((confirm as HTMLButtonElement).disabled).toBe(true);
     await user.type(within(dialog).getByRole("textbox"), "desk-01");
     await user.click(confirm);
@@ -967,7 +1044,7 @@ describe("mutations", () => {
       data: { code: "sandbox.host_delete_conflict" },
     });
     const before = listCalls();
-    await user.click(within(dialog).getByRole("button", { name: enCommon.actions.delete }));
+    await user.click(within(dialog).getByRole("button", { name: enHosts.delete.action }));
     expect(await within(card("host-1")).findByText(enHosts.problem.pendingDeletion)).toBeTruthy();
     await waitFor(() => expect(listCalls()).toBeGreaterThan(before));
   });
@@ -1027,12 +1104,47 @@ describe("commands and layout", () => {
       );
       expect(vcpu.getAttribute("title")).toContain("2 × the host's CPU threads");
     }
+    // A healthy connected host carries no problem pills; its count is spelled out.
+    expect(rows[0]!.querySelector("[data-host-egress]")).toBeNull();
+    expect(rows[0]!.querySelector("[data-host-guard-badge]")).toBeNull();
+    expect(rows[0]!.querySelector("[data-host-capacity]")?.textContent).toBe("0 live sandboxes");
     expect(document.querySelector("[data-host-enroll]")).toBeNull();
     // Add host is its own page (deep-linkable, back works), not a narrow dialog.
     const add = screen.getByRole("link", { name: enHosts.enroll.action });
     expect(add.getAttribute("href")).toBe("/en-US/settings/hosts/add");
     expect(add.className).toContain("h-11");
     void user;
+  });
+
+  it("list rows flag a down guard or blocked egress, and say Never seen / 1 live sandbox", async () => {
+    server.hosts = [
+      fakeHost({
+        id: "guard-down",
+        slug: "guard-down",
+        liveSandboxCount: 1,
+        egressGuard: { ok: false, reason: "guard_unreachable", leaseActive: false },
+      }),
+      fakeHost({
+        id: "new",
+        slug: "new",
+        status: "DISCONNECTED",
+        lastConnectedAt: null,
+        lastHeartbeatAt: null,
+        connectionCount: 0,
+      }),
+    ];
+    mountPage();
+    const list = await screen.findByRole("list", { name: enHosts.listRegion });
+    const [down, fresh] = within(list).getAllByRole("listitem");
+    expect(down!.querySelector("[data-host-guard-badge]")?.textContent).toBe(
+      enHosts.egress.guard.badge,
+    );
+    expect(down!.querySelector("[data-host-capacity]")?.textContent).toBe("1 live sandbox");
+    expect(within(fresh!).getByText(enHosts.row.heartbeatNever)).toBeTruthy();
+    expect(enHosts.row.heartbeatNever).toBe("Never seen");
+    expect(fresh!.textContent).not.toContain(enHosts.heartbeat.never);
+    // An offline host does not claim a guard failure.
+    expect(fresh!.querySelector("[data-host-guard-badge]")).toBeNull();
   });
 
   it("per-host connect commands are copyable, nonsecret and link to Host credentials", async () => {
@@ -1048,10 +1160,18 @@ describe("commands and layout", () => {
       "wssp host run",
       "wssp host run --server https://api.example.test --host-id host-1 --host-token-env WSSP_HOST_TOKEN",
     ]);
-    for (const field of host.querySelectorAll('[data-slot="copy-field"]'))
-      expect(
-        within(field as HTMLElement).getByRole("button", { name: enHosts.connect.copyCommand }),
-      ).toBeTruthy();
+    // Each command's copy button says which command it copies.
+    expect(
+      [...host.querySelectorAll('[data-slot="copy-field"] button')].map((button) =>
+        button.getAttribute("aria-label"),
+      ),
+    ).toEqual([
+      enHosts.connect.copyCommands.deviceLogin,
+      enHosts.connect.copyCommands.connect,
+      enHosts.connect.copyCommands.tokenConnect,
+    ]);
+    // No two copy buttons anywhere on the card share a name.
+    distinctCopyButtonNames(host, "Copy");
     expect(document.body.innerHTML).not.toMatch(/wssp_(host|device|sdk)_/);
     expect(
       within(host).getByRole("link", { name: enHosts.enroll.tokenLink }).getAttribute("href"),
@@ -1227,7 +1347,13 @@ it.each(["en-US", "es-MX"])(
     const storage = card.closest<HTMLElement>("[data-storage-state]")!;
     const details = storage.closest("details")!;
     expect(details.hasAttribute("open")).toBe(false);
-    expect(details.querySelector("summary")?.textContent).toBe(copy.vmCapacity.details);
+    // Closed, its summary previews the budgets so the numbers need no click.
+    expect(details.querySelector("summary")?.textContent).toBe(
+      `${copy.vmCapacity.details}${copy.vmCapacity.detailsPreviewWithDisk_one
+        .replace("{{memory}}", "4")
+        .replace("{{vcpu}}", "8")
+        .replace("{{count}}", "1")}`,
+    );
     // The raw disk figure is labelled as the whole disk, in IEC units.
     if (lang === "en-US")
       expect(
@@ -1236,9 +1362,11 @@ it.each(["en-US", "es-MX"])(
         ),
       ).toBeTruthy();
     expect(document.body.textContent).not.toContain(String(190 * 2 ** 30));
-    const advanced = storage.querySelector("details[data-advanced-details]")!;
-    expect(advanced.hasAttribute("open")).toBe(false);
-    expect(advanced.textContent).toContain("original…");
+    // Disclosure depth stays at two: the storage identity and the limit
+    // derivation are plain content of that section, not a nested disclosure.
+    expect(storage.querySelector("details")).toBeNull();
+    expect(storage.textContent).toContain("original…");
+    expect(within(storage).getByText(copy.storage.identityLabel)).toBeTruthy();
     server.hosts[0]!.storagePools[0] = {
       ...pool,
       reportedAt: new Date(Date.now() - 16000).toISOString(),

@@ -24,6 +24,37 @@ export function HostUpdateAllCard({
   const { t } = useTranslation("hosts");
   const ownOverview = useHostUpdateOverview({ enabled: providedOverview === undefined });
   const overview = providedOverview ?? ownOverview;
+  // Every host already runs this release: one line instead of a card with a
+  // disabled button. A host that is merely blocked (offline, opted out, …) is
+  // not "up to date", so anything else keeps the full card and its reasons.
+  // The server returns the account's latest batch for ever, so "no batch" is
+  // not the test: a batch that finished for this very release has nothing
+  // left to say. A RUNNING or STOPPED batch (its stop reason is the
+  // explanation) or one for an older release keeps the full card.
+  const batch = overview.data?.batch;
+  const batchSaysNothing =
+    batch == null ||
+    (batch.state === "DONE" && batch.targetVersion === overview.data?.release.version);
+  const upToDate =
+    overview.data != null &&
+    !overview.isError &&
+    overview.data.release.available &&
+    batchSaysNothing &&
+    overview.data.hosts.length > 0 &&
+    overview.data.hosts.every(
+      (host) => host.blockedReason === "already_current" && host.active == null,
+    );
+  if (upToDate && overview.data) {
+    return (
+      <section
+        aria-label={t("update.allTitle")}
+        data-host-updates-compact=""
+        className="min-w-0 rounded-xl border bg-card px-4 py-3 text-sm text-card-foreground"
+      >
+        <p>{t("update.allUpToDate", { version: overview.data.release.version })}</p>
+      </section>
+    );
+  }
   return (
     <section
       aria-labelledby="host-update-all-title"

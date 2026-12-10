@@ -8,27 +8,23 @@ import {
   updatePoolShareInput,
 } from "@wssp/api/sandbox/sharing-input";
 import { BidiText } from "@wssp/ui/components/bidi-text";
-import { Button } from "@wssp/ui/components/button";
+import { Button, buttonVariants } from "@wssp/ui/components/button";
 import { Checkbox } from "@wssp/ui/components/checkbox";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@wssp/ui/components/dialog";
 import { AdvancedSection, FormSection } from "@wssp/ui/components/form-page";
 import {
   Sheet,
+  SheetBody,
   SheetContent,
   SheetDescription,
+  SheetFooter,
   SheetHeader,
   SheetTitle,
 } from "@wssp/ui/components/sheet";
 import { toast } from "@wssp/ui/components/sileo";
 import { TextField } from "@wssp/ui/components/text-field";
 import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
-import { useState } from "react";
+import { cn } from "@wssp/ui/lib/utils";
+import { useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
@@ -41,6 +37,7 @@ import { EmptyState } from "@/components/empty-state";
 import { InlineRetry } from "@/components/inline-retry";
 import { LoadMore } from "@/components/load-more";
 import { PageActions } from "@/components/page-actions";
+import { SkeletonList } from "@/components/skeleton-list";
 import { WideSheet } from "@/components/wide-sheet";
 import { useTwoFactorRedirect } from "@/hooks/use-two-factor-redirect";
 import { isolateDisplayList, isolateDisplayText } from "@/i18n/interpolation";
@@ -214,7 +211,7 @@ export function SharedPools({ lang }: { lang: string }) {
           </Link>
         </div>
       ) : null}
-      {pools.isPending ? <p role="status">{t("hosts:sharing.loading")}</p> : null}
+      {pools.isPending ? <SkeletonList count={2} /> : null}
       <ul className="flex flex-col gap-4">
         {pools.data?.pages
           .flatMap((p) => p.items)
@@ -418,12 +415,16 @@ function SharedPoolRow({ pool, lang }: { pool: SharedPool; lang: string }) {
         isPending={action.pending}
         onConfirm={() =>
           void action.run(async () => {
-            if (withdraw)
+            if (withdraw) {
               await withdrawHost.mutateAsync({
                 poolId: pool.id,
                 sandboxHostId: withdraw.hostId,
               });
-            else await leave.mutateAsync({ poolId: pool.id });
+              toast.success(t("hosts:sharing.withdrawnToast"));
+            } else {
+              await leave.mutateAsync({ poolId: pool.id });
+              toast.success(t("hosts:sharing.leftToast"));
+            }
             setWithdraw(null);
             setLeaving(false);
           })
@@ -432,24 +433,27 @@ function SharedPoolRow({ pool, lang }: { pool: SharedPool; lang: string }) {
     </li>
   );
 }
-const nullableNumber = (max: number) =>
+const nullableNumber = (max: number, message: string) =>
   z
     .string()
-    .transform((value) => (value.trim() ? Number(value) : null))
-    .pipe(z.number().int().min(1).max(max).nullable());
+    .refine((value) => {
+      const trimmed = value.trim();
+      if (!trimmed) return true;
+      const n = Number(trimmed);
+      return Number.isInteger(n) && n >= 1 && n <= max;
+    }, message)
+    .transform((value) => (value.trim() ? Number(value.trim()) : null));
 /** Share settings; `email` checks the recipient address when inviting (unused when editing). */
-const settingsSchema = (email: z.ZodType<string, string>) =>
-  z
-    .object({
-      canUse: z.boolean(),
-      canContribute: z.boolean(),
-      maxMemoryMiB: nullableNumber(16777216),
-      maxVcpu: nullableNumber(8192),
-      maxDiskGiB: nullableNumber(268435456),
-      email,
-      signupAllowed: z.boolean(),
-    })
-    .refine((v) => v.canUse || v.canContribute);
+const settingsSchema = (email: z.ZodType<string, string>, invalidCap: string) =>
+  z.object({
+    canUse: z.boolean(),
+    canContribute: z.boolean(),
+    maxMemoryMiB: nullableNumber(16777216, invalidCap),
+    maxVcpu: nullableNumber(8192, invalidCap),
+    maxDiskGiB: nullableNumber(268435456, invalidCap),
+    email,
+    signupAllowed: z.boolean(),
+  });
 export function ShareForm({
   poolId,
   share,
@@ -480,12 +484,17 @@ export function ShareForm({
             (value) => grantPoolShareInput.shape.email.safeParse(value).success,
             t("hosts:sharing.invalidEmail"),
           ),
+    t("hosts:sharing.invalidCap"),
   );
   const update = useMutation({
     ...orpc.sandboxPools.updateShare.mutationOptions(),
     meta: { skipGlobalErrorToast: true },
   });
   const [secret, setSecret] = useState<{ link: string; sent: boolean } | null>(null);
+  // "At least one permission" is checked here, not in the schema: a schema
+  // error pinned to one checkbox stays until that same checkbox changes, which
+  // would keep the form locked after the person ticks the other one.
+  const [permissionAsked, setPermissionAsked] = useState(false);
   const form = useForm({
     defaultValues: {
       email: "",
@@ -497,10 +506,19 @@ export function ShareForm({
       signupAllowed: false,
     },
     validators: { onSubmit: schema },
-    onSubmitInvalid: () =>
-      focusFirstInvalidField(document.querySelector<HTMLElement>("[data-share-form]")),
-    onSubmit: async ({ value }) =>
-      action.run(async () => {
+    onSubmitInvalid: () => {
+      setPermissionAsked(true);
+      focusFirstInvalidField(document.querySelector<HTMLElement>("[data-share-form]"));
+    },
+    onSubmit: async ({ value }) => {
+      if (!value.canUse && !value.canContribute) {
+        setPermissionAsked(true);
+        document
+          .querySelector<HTMLElement>("[data-share-form] [data-share-permission='canUse']")
+          ?.focus();
+        return;
+      }
+      return action.run(async () => {
         const settings = schema.parse(value);
         if (share) {
           await update.mutateAsync(
@@ -514,33 +532,59 @@ export function ShareForm({
               maxDiskGiB: settings.maxDiskGiB,
             }),
           );
+          toast.success(t("hosts:sharing.savedToast"));
           onClose();
         } else {
           const result = await orpc.sandboxPools.grantShare.call(
             grantPoolShareInput.parse({ ...settings, poolId }),
           );
-          toast.success(t("hosts:sharing.sharedToast"));
-          if (result.kind === "invite")
+          // Invariant: a success toast claims only what the server confirmed.
+          // An address with no account gets an invitation, not a share.
+          if (result.kind === "invite") {
+            toast.success(t("hosts:sharing.invitedToast"));
             setSecret({
               link: `${window.location.origin}/${lang}/settings/pools/invite#${result.token}`,
               sent: result.sent,
             });
-          else onClose();
+          } else {
+            toast.success(t("hosts:sharing.sharedToast"));
+            onClose();
+          }
         }
-      }),
+      });
+    },
   });
   const values = useStore(form.store, (state) => state.values);
-  const unlimited = t("hosts:sharing.unlimited");
-  const capsSummary = [
-    values.maxMemoryMiB.trim() ? `${values.maxMemoryMiB.trim()} MiB` : unlimited,
-    values.maxVcpu.trim() ? `${values.maxVcpu.trim()} vCPU` : unlimited,
-    values.maxDiskGiB.trim() ? `${values.maxDiskGiB.trim()} GiB` : unlimited,
-  ].join(" · ");
+  const permissionMissing = permissionAsked && !values.canUse && !values.canContribute;
+  const permissionErrorId = useId();
+  // The closed summary says which cap each value is; three bare "Unlimited"s
+  // said nothing, so no cap at all reads "No caps".
+  const unlimited = t("hosts:sharing.unlimitedValue");
+  const [memoryCap, vcpuCap, diskCap] = [
+    values.maxMemoryMiB.trim(),
+    values.maxVcpu.trim(),
+    values.maxDiskGiB.trim(),
+  ];
+  const capsSummary =
+    !memoryCap && !vcpuCap && !diskCap
+      ? t("hosts:sharing.noCaps")
+      : t("hosts:sharing.capsSummary", {
+          memory: memoryCap ? `${memoryCap} MiB` : unlimited,
+          vcpu: vcpuCap || unlimited,
+          disk: diskCap ? `${diskCap} GiB` : unlimited,
+        });
   return (
     <WideSheet
       data-share-form=""
       title={t(share ? "hosts:sharing.edit" : "hosts:sharing.add")}
-      description={t(share ? "hosts:sharing.nullCaps" : "hosts:sharing.forwardingInviter")}
+      description={
+        // The caps hint lives once, inside Limits; an edit names whose share it is.
+        share
+          ? t("hosts:sharing.editDescription", {
+              name: share.Grantee?.name || share.Grantee?.email || t("hosts:sharing.thisPerson"),
+            })
+          : t("hosts:sharing.forwardingInviter")
+      }
       closeLabel={t("common:actions.close")}
       busy={action.pending}
       onClose={onClose}
@@ -551,22 +595,20 @@ export function ShareForm({
             <Button size="touch" variant="outline" type="button" onClick={onClose}>
               {t("common:actions.cancel")}
             </Button>
-            <form.Subscribe selector={(state) => state.isValid}>
-              {(valid) => (
-                <Button size="touch" type="submit" disabled={action.pending || !valid}>
-                  {t(share ? "common:actions.save" : "hosts:sharing.invite")}
-                </Button>
-              )}
-            </form.Subscribe>
+            <Button size="touch" type="submit" disabled={action.pending}>
+              {t(share ? "common:actions.saveChanges" : "hosts:sharing.invite")}
+            </Button>
           </>
         )
       }
     >
       {secret ? (
         <>
+          {/* The form it replaces held focus: move it to the link's heading. */}
           <OneTimeSecretPanel
             secret={secret.link}
             label={t("hosts:sharing.copyLink")}
+            focusOnMount
             onDone={onClose}
           />
           <p role="status">{t(secret.sent ? "hosts:sharing.sent" : "hosts:sharing.unsent")}</p>
@@ -592,12 +634,27 @@ export function ShareForm({
               <form.Field key={name} name={name}>
                 {(field) => (
                   <label className="flex min-h-11 items-center gap-3 text-sm">
-                    <Checkbox checked={field.state.value} onCheckedChange={field.handleChange} />
+                    <Checkbox
+                      checked={field.state.value}
+                      data-share-permission={name}
+                      aria-invalid={permissionMissing ? true : undefined}
+                      aria-describedby={permissionMissing ? permissionErrorId : undefined}
+                      onCheckedChange={field.handleChange}
+                    />
                     {t(`hosts:sharing.${name}`)}
                   </label>
                 )}
               </form.Field>
             ))}
+            {permissionMissing ? (
+              <p
+                id={permissionErrorId}
+                role="alert"
+                className="col-span-full text-sm text-destructive"
+              >
+                {t("hosts:sharing.permissionRequired")}
+              </p>
+            ) : null}
             {/* A refusal shows here, next to what it is about, not below the fold. */}
             {action.error}
           </FormSection>
@@ -699,12 +756,16 @@ export function PoolSharing({
   const confirmRevoke = () =>
     void action.run(async () => {
       if (!revoking) return;
-      if (revoking.grantee)
+      if (revoking.grantee) {
         await revokeShare.mutateAsync({
           poolId,
           granteeUserId: revoking.grantee,
         });
-      else await revokeInvite.mutateAsync({ poolId, inviteId: revoking.id });
+        toast.success(t("hosts:sharing.revokedToast"));
+      } else {
+        await revokeInvite.mutateAsync({ poolId, inviteId: revoking.id });
+        toast.success(t("hosts:sharing.inviteRevokedToast"));
+      }
       setRevoking(null);
     });
   return (
@@ -740,6 +801,7 @@ export function PoolSharing({
         </div>
       ) : null}
       <PoolHostPolicyNotice poolId={poolId} lang={lang} />
+      {shares.isPending || invites.isPending ? <SkeletonList count={2} /> : null}
       {noPeople ? (
         <p className="text-sm text-muted-foreground">{t("hosts:sharing.noPeople")}</p>
       ) : null}
@@ -842,6 +904,15 @@ export function PoolSharing({
                             poolId,
                             inviteId: invite.id,
                           });
+                          // The link is always rotated; "resent" only if the
+                          // server confirmed the email went out.
+                          toast.success(
+                            t(
+                              result.sent
+                                ? "hosts:sharing.resentToast"
+                                : "hosts:sharing.rotatedToast",
+                            ),
+                          );
                           setSecret({
                             link: `${window.location.origin}/${lang}/settings/pools/invite#${result.token}`,
                             sent: result.sent,
@@ -861,7 +932,7 @@ export function PoolSharing({
                     variant="destructive"
                     onClick={() => setRevoking({ id: invite.id, name: invite.email, hosts: 0 })}
                   >
-                    {t("hosts:sharing.revoke")}
+                    {t("hosts:sharing.revokeInvite")}
                   </Button>
                 </div>
               ) : null}
@@ -909,11 +980,19 @@ export function PoolSharing({
         onOpenChange={(open) => {
           if (!open) setRevoking(null);
         }}
-        title={t("hosts:sharing.revokeTitle", { name: revoking?.name ?? "", pool: poolLabel })}
+        // The title asks about the same verb and object the button names.
+        title={t(
+          revoking?.grantee ? "hosts:sharing.revokeTitle" : "hosts:sharing.revokeInviteTitle",
+          {
+            name: revoking?.name ?? "",
+            pool: poolLabel,
+          },
+        )}
         description={t(
           revoking?.grantee ? "hosts:sharing.revokePlain" : "hosts:sharing.revokeInvitePlain",
           { name: revoking?.name ?? "", pool: poolLabel },
         )}
+        confirmLabel={t(revoking?.grantee ? "hosts:sharing.revoke" : "hosts:sharing.revokeInvite")}
         isPending={action.pending}
         onConfirm={confirmRevoke}
       />
@@ -932,6 +1011,8 @@ function ContributionForm({
   member?: Contribution;
 }) {
   const { t } = useTranslation(["hosts", "common"]);
+  const formRef = useRef<HTMLFormElement>(null);
+  const hostErrorId = useId();
   const action = useSharingAction(lang);
   const contribute = useMutation({
     ...orpc.sandboxPools.contributeHost.mutationOptions(),
@@ -942,8 +1023,25 @@ function ContributionForm({
       ...paging,
       input: (cursor: string | undefined) => ({ cursor, limit: 100, excludePoolId: poolId }),
     }),
+    enabled: !member,
     meta: { skipGlobalErrorToast: true },
   });
+  const availableHosts =
+    hosts.data?.pages.flatMap((p) => p.items).filter((h) => !h.deletionRequestedAt) ?? [];
+  // Nothing to offer has two different causes with two different next steps:
+  // every host is already in the pool (nothing to do), or the person has no
+  // host at all (add one). Only asked when the first list came back empty.
+  const nothingToOffer =
+    !member && hosts.isSuccess && !hosts.hasNextPage && availableHosts.length === 0;
+  const anyHost = useInfiniteQuery({
+    ...orpc.sandboxHosts.listHosts.infiniteOptions({
+      ...paging,
+      input: (cursor: string | undefined) => ({ cursor, limit: 1 }),
+    }),
+    enabled: nothingToOffer,
+    meta: { skipGlobalErrorToast: true },
+  });
+  const noOwnHosts = nothingToOffer && anyHost.data?.pages[0]?.items.length === 0;
   const form = useForm({
     defaultValues: {
       sandboxHostId: member?.sandboxHostId ?? "",
@@ -953,14 +1051,15 @@ function ContributionForm({
     },
     validators: {
       onSubmit: z.object({
-        sandboxHostId: z.string().min(1),
-        memoryCapPercent: nullableNumber(100),
-        vcpuCapPercent: nullableNumber(100),
+        sandboxHostId: z.string().min(1, t("hosts:sharing.chooseHost")),
+        memoryCapPercent: nullableNumber(100, t("hosts:sharing.invalidPercent")),
+        vcpuCapPercent: nullableNumber(100, t("hosts:sharing.invalidPercent")),
         maxLease: z
           .string()
           .refine((v) => parseLeaseLimit(v) !== undefined, t("hosts:lease.invalid")),
       }),
     },
+    onSubmitInvalid: () => focusFirstInvalidField(formRef.current),
     onSubmit: async ({ value }) =>
       action.run(async () => {
         if (
@@ -980,117 +1079,166 @@ function ContributionForm({
             maxLeaseMs: parseLeaseLimit(value.maxLease) ?? null,
           }),
         );
+        toast.success(t(member ? "hosts:sharing.savedToast" : "hosts:sharing.contributedToast"));
         onClose();
       }),
   });
-  const content = (
-    <>
-      {member ? (
-        <SheetHeader>
-          <SheetTitle>{t("hosts:sharing.editPercentages")}</SheetTitle>
-          <SheetDescription>{t("hosts:sharing.editPercentagesDescription")}</SheetDescription>
-        </SheetHeader>
-      ) : (
-        <DialogHeader>
-          <DialogTitle>{t("hosts:sharing.contribute")}</DialogTitle>
-          <DialogDescription>{t("hosts:sharing.contributeDescription")}</DialogDescription>
-        </DialogHeader>
-      )}
-      <form
-        className="flex flex-col gap-3"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void form.handleSubmit();
-        }}
+  const fields = noOwnHosts ? (
+    // No host at all: the only useful thing here is the way to add one.
+    <div data-contribute-no-hosts="" className="flex min-w-0 flex-col items-start gap-3">
+      <p className="text-sm">{t("hosts:sharing.noOwnHosts")}</p>
+      <Link
+        to="/$lang/settings/hosts/add"
+        params={{ lang }}
+        className={cn(buttonVariants({ size: "touch" }))}
       >
-        <SharingNotice contribution />
-        {!member ? (
-          <form.Field name="sandboxHostId">
-            {(field) => (
-              <fieldset>
-                <legend>{t("hosts:pools.host")}</legend>
-                {hosts.data?.pages
-                  .flatMap((p) => p.items)
-                  .filter((h) => !h.deletionRequestedAt)
-                  .map((h) => (
-                    <label key={h.id} className="flex min-h-11 items-center gap-3">
-                      <input
-                        type="radio"
-                        name="host"
-                        autoComplete="off"
-                        checked={field.state.value === h.id}
-                        onChange={() => field.handleChange(h.id)}
-                      />
-                      {`${isolateDisplayText(h.label)} (${isolateDisplayText(h.slug)})`}
-                    </label>
-                  ))}
-              </fieldset>
-            )}
-          </form.Field>
-        ) : (
-          <p>
-            <OwnHostName hostId={member.sandboxHostId} />
-          </p>
-        )}
-        {!member ? <More query={hosts} /> : null}
-        {(["memoryCapPercent", "vcpuCapPercent"] as const).map((name) => (
-          <form.Field key={name} name={name}>
-            {(field) => (
-              <TextField
-                field={field}
-                label={t(`hosts:sharing.${name}`)}
-                type="number"
-                min={1}
-                max={100}
-                autoComplete="off"
-                inputClassName="min-h-11"
-              />
-            )}
-          </form.Field>
-        ))}
-        <form.Field name="maxLease">
+        {t("hosts:enroll.pageTitle")}
+      </Link>
+    </div>
+  ) : (
+    <>
+      <SharingNotice contribution />
+      {!member ? (
+        <form.Field name="sandboxHostId">
+          {(field) => (
+            <fieldset className="flex min-w-0 flex-col gap-2">
+              <legend className="mb-1 text-sm font-medium">{t("hosts:pools.host")}</legend>
+              {hosts.isPending || (nothingToOffer && anyHost.isPending) ? (
+                <SkeletonList count={1} />
+              ) : null}
+              {nothingToOffer && anyHost.isError ? (
+                <InlineRetry
+                  message={t("hosts:pools.failed")}
+                  onRetry={() => void anyHost.refetch()}
+                />
+              ) : null}
+              {(nothingToOffer && anyHost.isSuccess) ||
+              (!hosts.isPending &&
+                !hosts.isError &&
+                hosts.hasNextPage &&
+                availableHosts.length === 0) ? (
+                <p data-contribute-none-left="" className="text-sm text-muted-foreground">
+                  {t(hosts.hasNextPage ? "hosts:pools.noHostsOnPage" : "hosts:pools.noHostsToAdd")}
+                </p>
+              ) : null}
+              {availableHosts.map((h, index) => (
+                <label key={h.id} className="flex min-h-11 items-center gap-3 text-sm">
+                  <input
+                    type="radio"
+                    name="host"
+                    autoComplete="off"
+                    aria-invalid={
+                      index === 0 && field.state.meta.errors.length > 0 ? true : undefined
+                    }
+                    aria-describedby={
+                      index === 0 && field.state.meta.errors.length > 0 ? hostErrorId : undefined
+                    }
+                    checked={field.state.value === h.id}
+                    onChange={() => field.handleChange(h.id)}
+                  />
+                  {`${isolateDisplayText(h.label)} (${isolateDisplayText(h.slug)})`}
+                </label>
+              ))}
+              {field.state.meta.errors.length > 0 ? (
+                <p id={hostErrorId} role="alert" className="text-sm text-destructive">
+                  {t("hosts:sharing.chooseHost")}
+                </p>
+              ) : null}
+            </fieldset>
+          )}
+        </form.Field>
+      ) : (
+        <p className="text-sm font-medium">
+          <OwnHostName hostId={member.sandboxHostId} />
+        </p>
+      )}
+      {!member ? <More query={hosts} /> : null}
+      {(["memoryCapPercent", "vcpuCapPercent"] as const).map((name) => (
+        <form.Field key={name} name={name}>
           {(field) => (
             <TextField
               field={field}
-              label={t("hosts:lease.memberField")}
-              description={t("hosts:lease.fieldHint")}
+              label={t(`hosts:sharing.${name}`)}
+              type="number"
+              min={1}
+              max={100}
               autoComplete="off"
-              inputMode="text"
-              maxLength={12}
               inputClassName="min-h-11"
             />
           )}
         </form.Field>
-        <p className="text-sm text-muted-foreground">{t("hosts:lease.lowerWarning")}</p>
-        {action.error}
-        <Button size="touch" type="submit" disabled={action.pending}>
-          {t("hosts:sharing.contribute")}
-        </Button>
-        <Button size="touch" type="button" variant="outline" onClick={onClose}>
-          {t("common:actions.cancel")}
-        </Button>
-      </form>
+      ))}
+      <form.Field name="maxLease">
+        {(field) => (
+          <TextField
+            field={field}
+            label={t("hosts:lease.memberField")}
+            description={t("hosts:lease.fieldHint")}
+            autoComplete="off"
+            inputMode="text"
+            maxLength={12}
+            inputClassName="min-h-11"
+          />
+        )}
+      </form.Field>
+      <p className="text-sm text-muted-foreground">{t("hosts:lease.lowerWarning")}</p>
+      {action.error}
     </>
   );
-  return member ? (
+  // Contributing and editing share one surface: a sheet whose body is the one
+  // scroller and whose footer is pinned outside it. With its notices this form
+  // is taller than a 390×844 dialog, where a sticky footer covered the last lines.
+  return (
     <Sheet
       open
       onOpenChange={(open) => {
         if (!open) onClose();
       }}
     >
-      <SheetContent showCloseButton={false} className="overflow-x-hidden overflow-y-auto">
-        {content}
+      <SheetContent
+        closeLabel={t("common:actions.close")}
+        data-contribution-form={member ? "edit" : "create"}
+      >
+        <SheetHeader>
+          <SheetTitle>
+            {t(member ? "hosts:sharing.editPercentages" : "hosts:sharing.contribute")}
+          </SheetTitle>
+          <SheetDescription>
+            {t(
+              member
+                ? "hosts:sharing.editPercentagesDescription"
+                : "hosts:sharing.contributeDescription",
+            )}
+          </SheetDescription>
+        </SheetHeader>
+        <form
+          ref={formRef}
+          noValidate
+          className="flex min-h-0 min-w-0 flex-1 flex-col"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!noOwnHosts) void form.handleSubmit();
+          }}
+        >
+          <SheetBody className="flex min-w-0 flex-col gap-3">{fields}</SheetBody>
+          <SheetFooter>
+            <Button size="touch" type="button" variant="outline" onClick={onClose}>
+              {t(noOwnHosts ? "common:actions.close" : "common:actions.cancel")}
+            </Button>
+            {noOwnHosts ? null : (
+              <Button
+                size="touch"
+                type="submit"
+                disabled={
+                  action.pending || (!member && !hosts.isPending && availableHosts.length === 0)
+                }
+              >
+                {t(member ? "common:actions.saveChanges" : "hosts:sharing.contributeSubmit")}
+              </Button>
+            )}
+          </SheetFooter>
+        </form>
       </SheetContent>
     </Sheet>
-  ) : (
-    <Dialog
-      open
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
-    >
-      <DialogContent showCloseButton={false}>{content}</DialogContent>
-    </Dialog>
   );
 }

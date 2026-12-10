@@ -192,6 +192,8 @@ export function HostsPage({ lang }: { lang: string }) {
         title={t("hosts:title")}
         description={t("hosts:description")}
         actions={
+          // Always rendered (as Create pool is): a header action that is
+          // there while the list loads is never removed under the pointer.
           <Link
             to="/$lang/settings/hosts/add"
             params={{ lang }}
@@ -204,7 +206,7 @@ export function HostsPage({ lang }: { lang: string }) {
         }
       />
       <HostsTabs lang={lang} />
-      <HostUpdateAllCard lang={lang} overview={updates} />
+      {hosts && hosts.length > 0 ? <HostUpdateAllCard lang={lang} overview={updates} /> : null}
       <QueryBoundary
         query={{
           data: hosts,
@@ -231,7 +233,7 @@ export function HostsPage({ lang }: { lang: string }) {
               <h2 id="hosts-enroll-title" className="text-sm font-medium">
                 {t("hosts:enroll.pageTitle")}
               </h2>
-              <EnrollHost lang={lang} />
+              <EnrollHost lang={lang} headingLevel="h3" />
             </section>
           </div>
         }
@@ -496,7 +498,7 @@ export function HostCard({
           <div className="min-w-0">
             <dt className="text-xs text-muted-foreground">{t("hosts:capacity.label")}</dt>
             <dd data-host-capacity="">
-              {t("hosts:capacity.value", { live: host.liveSandboxCount })}
+              {t("hosts:capacity.value", { count: host.liveSandboxCount })}
             </dd>
           </div>
           <div className="min-w-0">
@@ -542,6 +544,24 @@ export function HostCard({
               components={{ code: <code className="whitespace-nowrap" /> }}
             />
           </p>
+        ) : null}
+        {state === "ready" && !egressBlocker && guard !== "running" ? (
+          <div
+            className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm text-destructive"
+            data-host-guard-overview-hint={guard}
+          >
+            <p>
+              {t(`hosts:egress.guard.reason.${guard}`)}{" "}
+              <span>{t("hosts:egress.guard.blocked")}</span>
+            </p>
+            <a
+              href="#host-network"
+              data-host-guard-fix-link=""
+              className="inline-flex min-h-11 items-center font-medium underline underline-offset-4"
+            >
+              {t("hosts:egress.guard.viewFix")}
+            </a>
+          </div>
         ) : null}
         {drainBadge ? (
           <p className="text-sm text-muted-foreground">
@@ -635,7 +655,23 @@ export function HostCard({
             />
           ))}
         </div>
-        <AdvancedDetails summary={t("hosts:vmCapacity.details")}>
+        <AdvancedDetails
+          summary={t("hosts:vmCapacity.details")}
+          preview={
+            host.capacity.memoryBudgetMiB != null && host.capacity.vcpuBudget != null
+              ? host.storagePools.length > 0
+                ? t("hosts:vmCapacity.detailsPreviewWithDisk", {
+                    memory: formatGiB(host.capacity.memoryBudgetMiB, locale),
+                    vcpu: host.capacity.vcpuBudget,
+                    count: host.storagePools.length,
+                  })
+                : t("hosts:vmCapacity.detailsPreview", {
+                    memory: formatGiB(host.capacity.memoryBudgetMiB, locale),
+                    vcpu: host.capacity.vcpuBudget,
+                  })
+              : undefined
+          }
+        >
           <dl className="grid min-w-0 gap-3 text-sm tabular-nums sm:grid-cols-3">
             {(
               [
@@ -717,45 +753,52 @@ export function HostCard({
         </section>
       )}
       {locked ? null : (
-        <details data-host-connect="" className="min-w-0 rounded-xl border px-4 text-sm">
-          <summary className="flex min-h-11 cursor-pointer items-center font-medium">
-            {t(state === "ready" ? "hosts:connect.reconnectTitle" : "hosts:connect.title")}
-          </summary>
-          <div className="flex min-w-0 flex-col gap-2 pb-4">
-            <p className="text-muted-foreground">{t("hosts:connect.device")}</p>
-            <CopyField value={commands.deviceLogin} copyLabel={t("hosts:connect.copyCommand")} />
-            <CopyField value={commands.connect} copyLabel={t("hosts:connect.copyCommand")} />
-            <p className="text-muted-foreground">
-              <Trans
-                t={t}
-                i18nKey="hosts:connect.caHint"
-                shouldUnescape
-                components={{ code: <code className="whitespace-nowrap" /> }}
-              />
-            </p>
-            <p className="text-muted-foreground">
-              <Trans
-                t={t}
-                i18nKey="hosts:connect.vmCapacityHint"
-                components={{ code: <code className="whitespace-nowrap" /> }}
-              />
-            </p>
-            {/* A long-lived token only works for a host that exists, so it is offered here. */}
-            <p className="text-muted-foreground">
-              {t("hosts:connect.token")}{" "}
-              <Link
-                to="/$lang/settings/host-credentials"
-                params={{ lang }}
-                className="inline-flex min-h-11 items-center font-medium underline underline-offset-4"
-              >
-                {t("hosts:enroll.tokenLink")}
-              </Link>
-            </p>
-            {commands.tokenConnect ? (
-              <CopyField value={commands.tokenConnect} copyLabel={t("hosts:connect.copyCommand")} />
-            ) : null}
-          </div>
-        </details>
+        <AdvancedDetails
+          data-host-connect=""
+          defaultOpen={state === "offline" || state === "never" || state === "revoked"}
+          summary={t(state === "ready" ? "hosts:connect.reconnectTitle" : "hosts:connect.title")}
+          className="rounded-xl border px-4"
+        >
+          <p className="text-muted-foreground">{t("hosts:connect.device")}</p>
+          {/* Each copy button on this card names its own command. */}
+          <CopyField
+            value={commands.deviceLogin}
+            copyLabel={t("hosts:connect.copyCommands.deviceLogin")}
+          />
+          <CopyField value={commands.connect} copyLabel={t("hosts:connect.copyCommands.connect")} />
+          <p className="text-muted-foreground">
+            <Trans
+              t={t}
+              i18nKey="hosts:connect.caHint"
+              shouldUnescape
+              components={{ code: <code className="whitespace-nowrap" /> }}
+            />
+          </p>
+          <p className="text-muted-foreground">
+            <Trans
+              t={t}
+              i18nKey="hosts:connect.vmCapacityHint"
+              components={{ code: <code className="whitespace-nowrap" /> }}
+            />
+          </p>
+          {/* A long-lived token only works for a host that exists, so it is offered here. */}
+          <p className="text-muted-foreground">
+            {t("hosts:connect.token")}{" "}
+            <Link
+              to="/$lang/settings/host-credentials"
+              params={{ lang }}
+              className="inline-flex min-h-11 items-center font-medium underline underline-offset-4"
+            >
+              {t("hosts:enroll.tokenLink")}
+            </Link>
+          </p>
+          {commands.tokenConnect ? (
+            <CopyField
+              value={commands.tokenConnect}
+              copyLabel={t("hosts:connect.copyCommands.tokenConnect")}
+            />
+          ) : null}
+        </AdvancedDetails>
       )}
       {editing ? <EditHostSheet host={host} onClose={() => setEditing(false)} /> : null}
       <AlertDialog open={confirmingDrain} onOpenChange={setConfirmingDrain}>
@@ -803,6 +846,7 @@ export function HostCard({
         confirmToken={host.slug}
         typePrompt={t("hosts:delete.typePrompt")}
         copyAriaLabel={t("hosts:delete.copySlug")}
+        confirmLabel={t("hosts:delete.action")}
         inputMode="url"
         isPending={remove.isPending}
         onConfirm={() => remove.mutate({ id: host.id })}
@@ -836,9 +880,8 @@ function HostNetwork({ host, connected }: { host: HostItem; connected: boolean }
   const guard = hostGuardState(host);
   const unhealthy = connected && guard !== "running";
   return (
-    <section
+    <div
       data-host-network=""
-      aria-label={t("hosts:egress.title")}
       className="flex min-w-0 flex-col gap-2 rounded-lg border bg-muted/30 p-3"
     >
       <dl className="grid min-w-0 gap-3 text-sm sm:grid-cols-2">
@@ -905,13 +948,16 @@ function HostNetwork({ host, connected }: { host: HostItem; connected: boolean }
               <p className="text-xs text-muted-foreground">{t("hosts:egress.guard.firewall")}</p>
               <CopyField
                 value={GUARD_FIREWALL_COMMAND}
-                copyLabel={t("hosts:connect.copyCommand")}
+                copyLabel={t("hosts:connect.copyCommands.guardFirewall")}
               />
             </>
           ) : (
             <>
               <p className="text-xs text-muted-foreground">{t("hosts:egress.guard.install")}</p>
-              <CopyField value={GUARD_INSTALL_COMMAND} copyLabel={t("hosts:connect.copyCommand")} />
+              <CopyField
+                value={GUARD_INSTALL_COMMAND}
+                copyLabel={t("hosts:connect.copyCommands.guardInstall")}
+              />
             </>
           )}
         </div>
@@ -932,7 +978,7 @@ function HostNetwork({ host, connected }: { host: HostItem; connected: boolean }
       <p data-host-guest-sudo-hint="" className="text-xs text-muted-foreground">
         {t("hosts:egress.guestSudoForOthersHint", { command: GUEST_SUDO_FOR_OTHERS_COMMAND })}
       </p>
-    </section>
+    </div>
   );
 }
 
@@ -1008,10 +1054,9 @@ function StorageCard({ pool, now, locale }: { pool: StorageSummary; now: number;
               ceiling: pool.implicitCeilingGiB,
             })}
           </p>
-          <details>
-            <summary className="flex min-h-11 cursor-pointer items-center">
-              {t("storage.derivation")}
-            </summary>
+          <div className="flex min-w-0 flex-col gap-2 border-t pt-2">
+            <h5 className="font-medium">{t("storage.derivation")}</h5>
+            <p className="text-xs text-muted-foreground">{t("storage.derivationHint")}</p>
             <dl className="grid gap-2 sm:grid-cols-2">
               {(
                 [
@@ -1023,7 +1068,7 @@ function StorageCard({ pool, now, locale }: { pool: StorageSummary; now: number;
                 ] as const
               ).map((field) => (
                 <div key={field}>
-                  <dt>{t(`storage.${field}`)}</dt>
+                  <dt className="text-xs text-muted-foreground">{t(`storage.${field}`)}</dt>
                   <dd>
                     {pool[field] === null
                       ? t("daemon.notReported")
@@ -1032,7 +1077,7 @@ function StorageCard({ pool, now, locale }: { pool: StorageSummary; now: number;
                 </div>
               ))}
             </dl>
-          </details>
+          </div>
         </>
       ) : null}
       <p>
@@ -1050,12 +1095,10 @@ function StorageCard({ pool, now, locale }: { pool: StorageSummary; now: number;
         })}
       </p>
       <p className="text-xs text-muted-foreground">{t("storage.hint")}</p>
-      <AdvancedDetails>
-        <div className="flex min-w-0 flex-col gap-1">
-          <span className="text-xs text-muted-foreground">{t("storage.identityLabel")}</span>
-          <CopyableId value={pool.marker} label={t("storage.identityLabel")} />
-        </div>
-      </AdvancedDetails>
+      <div className="flex min-w-0 flex-col gap-1">
+        <span className="text-xs text-muted-foreground">{t("storage.identityLabel")}</span>
+        <CopyableId value={pool.marker} label={t("storage.identityLabel")} />
+      </div>
     </div>
   );
 }

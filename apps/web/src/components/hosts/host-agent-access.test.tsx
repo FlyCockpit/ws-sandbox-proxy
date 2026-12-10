@@ -9,6 +9,7 @@ import hostsEs from "@wssp/locales/src/es-MX/hosts.json";
 import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { distinctCopyButtonNames } from "@/test/host-update";
 
 const fake = vi.hoisted(() => ({
   lowerCommands: vi.fn(),
@@ -396,9 +397,68 @@ it("an Off setting offers Keep off, never Turn off, and its confirmation says wh
   expect(within(dialog).getByText(en.host.keepTitle)).toBeTruthy();
   await user.click(within(dialog).getByRole("button", { name: en.host.keepOff }));
   await waitFor(() => expect(fake.lowerCommands).toHaveBeenCalledWith({ id: "h1" }));
-  // How to turn it on at the node is shown only while it is off.
-  expect(within(commands).getByText("wssp host config set-agent-host-commands on")).toBeTruthy();
+  // How to turn it on at the host is a copyable command inside the closed
+  // "Configure host access on the machine" disclosure, shown only while it is off.
+  const cli = document.querySelector<HTMLDetailsElement>("[data-host-access-cli]")!;
+  expect(cli.open).toBe(false);
+  expect(cli.querySelector("summary")?.textContent).toContain(en.host.configureSummary);
+  expect(within(commands).queryByText("wssp host config set-agent-host-commands on")).toBeNull();
+  expect(within(cli).getByText("wssp host config set-agent-host-commands on")).toBeTruthy();
+  expect(within(cli).getByText("wssp host config set-host-terminal on")).toBeTruthy();
+  expect(within(cli).getByText(en.host.rootsCommand)).toBeTruthy();
+  // Every command has its own copy button, each with its own name; nothing
+  // in the disclosure raises a setting.
+  expect(distinctCopyButtonNames(cli, "Copy")).toEqual([
+    en.host.copyCommands.commands,
+    en.host.copyCommands.terminal,
+    en.host.copyCommands.roots,
+    en.host.copyCommands.maxTime,
+  ]);
+  expect(within(cli).queryByRole("switch")).toBeNull();
 });
+
+it("names every host-access copy button apart in Spanish too", async () => {
+  await mount(
+    <HostAgentAccess
+      host={{
+        ...host,
+        agentPolicy: { ...host.agentPolicy, hostCommands: false },
+        terminalPolicy: { ...policy, hostTerminal: false },
+      }}
+      lang="es-MX"
+    />,
+    "es-MX",
+  );
+  const cli = document.querySelector<HTMLElement>("[data-host-access-cli]")!;
+  expect(distinctCopyButtonNames(cli, "Copiar")).toHaveLength(4);
+  expect(cli.querySelectorAll("button")).toHaveLength(4);
+});
+
+// The click on a queued command IS the decision: it records the approval at
+// once (the request becomes "Handed off" and can no longer be dismissed), and
+// only then opens the review. The label must say so; "Review" would promise a
+// step before the commitment. Change the wiring or the label alone and this fails.
+it.each([
+  ["en-US", en],
+  ["es-MX", es],
+] as const)(
+  "the approve button records the decision at click, with no dialog first (%s)",
+  async (lng, bundle) => {
+    const dialogsAtCall: number[] = [];
+    fake.run.mockImplementation(async () => {
+      dialogsAtCall.push(document.querySelectorAll('[role="dialog"], [role="alertdialog"]').length);
+      return { typedCommand: wrap("echo hello"), hostTerminalAvailable: true };
+    });
+    await mount(<QueuedHostCommands hostId="h1" lang={lng} policy={policy} />, lng);
+    expect(bundle.queue.run).not.toMatch(/review|revis/i);
+    // The hint above the list names the same button.
+    expect(screen.getByText(bundle.queue.hint).textContent).toContain(bundle.queue.run);
+    await userEvent.setup().click(await screen.findByRole("button", { name: bundle.queue.run }));
+    await waitFor(() => expect(fake.run).toHaveBeenCalledTimes(1));
+    expect(fake.run.mock.calls[0]?.[0]).toEqual({ id: "q1" });
+    expect(dialogsAtCall).toEqual([0]);
+  },
+);
 
 it.each([
   ["en-US", en],

@@ -52,13 +52,19 @@ export function CliPage({ lang }: { lang: string }) {
       <section className="flex min-w-0 flex-col gap-3">
         <h2 className="font-heading text-lg font-semibold">{t("settings:cli.install")}</h2>
         <WideContent>
-          <Command value={hostCommands(env.VITE_SERVER_URL).install} />
+          <Command
+            value={hostCommands(env.VITE_SERVER_URL).install}
+            copyLabel={t("settings:cli.copyInstall")}
+          />
         </WideContent>
       </section>
       <section className="flex min-w-0 flex-col gap-3">
         <h2 className="font-heading text-lg font-semibold">{t("settings:cli.login")}</h2>
         <WideContent>
-          <Command value={`wssp login --server ${shellWord(env.VITE_SERVER_URL)} --access write`} />
+          <Command
+            value={`wssp login --server ${shellWord(env.VITE_SERVER_URL)} --access write`}
+            copyLabel={t("settings:cli.copyLogin")}
+          />
         </WideContent>
         <p>{t("settings:cli.guidance")}</p>
       </section>

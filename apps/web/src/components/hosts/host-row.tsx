@@ -12,7 +12,9 @@ import {
   type HostConnectionState,
   hostConnectionState,
   hostDrainBadge,
+  hostEgressBlocker,
   hostExpiryObservationDisplayState,
+  hostGuardState,
   toMs,
 } from "@/lib/host-status";
 import type { HostUpdateView } from "@/lib/host-update";
@@ -78,6 +80,8 @@ export function HostRow({
   const { t } = useTranslation("hosts");
   const state = hostConnectionState(host, now);
   const drainBadge = hostDrainBadge(host);
+  const egressBlocker = state === "deleting" ? null : hostEgressBlocker(host);
+  const guard = hostGuardState(host);
   const expiryObservation = hostExpiryObservationDisplayState(
     host.expiryObservation,
     observationNow,
@@ -113,6 +117,22 @@ export function HostRow({
                 {t(`drain.${drainBadge}`)}
               </Pill>
             ) : null}
+            {egressBlocker ? (
+              <Pill
+                tone="border-destructive/40 bg-destructive/10 text-destructive"
+                data-host-egress=""
+              >
+                {t("egress.badge")}
+              </Pill>
+            ) : null}
+            {state === "ready" && !egressBlocker && guard !== "running" ? (
+              <Pill
+                tone="border-destructive/40 bg-destructive/10 text-destructive"
+                data-host-guard-badge=""
+              >
+                {t("egress.guard.badge")}
+              </Pill>
+            ) : null}
             {expiryObservation ? (
               <Pill
                 tone={
@@ -128,12 +148,12 @@ export function HostRow({
           </div>
           <p className="flex min-w-0 flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
             <span title={dateTimeTitle(beat, locale)}>
-              {t("row.heartbeat", {
-                age: beat == null ? t("heartbeat.never") : formatAge(beat, locale, now),
-              })}
+              {beat == null
+                ? t("row.heartbeatNever")
+                : t("row.heartbeat", { age: formatAge(beat, locale, now) })}
             </span>
             <span data-host-capacity="">
-              {t("capacity.value", { live: host.liveSandboxCount })}
+              {t("capacity.value", { count: host.liveSandboxCount })}
             </span>
           </p>
           <div className="grid min-w-0 gap-2 sm:grid-cols-2">

@@ -239,7 +239,10 @@ it.each(["en-US", "es-MX"])(
     const text = lang === "en-US" ? en : es;
     expect(await screen.findByText(text.pools.empty)).toBeTruthy();
     expect(screen.getByText(text.pools.emptyDescription)).toBeTruthy();
-    expect(screen.getByRole("button", { name: text.pools.create })).toBeTruthy();
+    // One create action (the header's), and the empty state points at the
+    // step that comes first: adding a host.
+    expect(screen.getAllByRole("button", { name: text.pools.create })).toHaveLength(1);
+    expect(screen.getByText(text.enroll.pageTitle).closest("a")).not.toBeNull();
   },
 );
 it("creates a pool, edits in a sheet, and adds/enables/removes a host with confirmation", async () => {
@@ -259,8 +262,9 @@ it("creates a pool, edits in a sheet, and adds/enables/removes a host with confi
   dialog = within(screen.getByRole("dialog"));
   await user.clear(dialog.getByLabelText(en.pools.label));
   await user.type(dialog.getByLabelText(en.pools.label), "Updated");
-  await user.click(dialog.getByRole("button", { name: common.actions.save }));
+  await user.click(dialog.getByRole("button", { name: common.actions.saveChanges }));
   await screen.findByRole("heading", { name: "Updated" });
+  expect(toastSuccess).toHaveBeenCalledWith(en.pools.savedToast);
   await user.click(screen.getByRole("button", { name: en.pools.actions.hosts }));
   await user.click(screen.getByRole("button", { name: en.pools.add }));
   const dialogs = await screen.findAllByRole("dialog");
@@ -268,8 +272,10 @@ it("creates a pool, edits in a sheet, and adds/enables/removes a host with confi
   await selectOption(user, dialog.getByLabelText(en.pools.host), "Host (lab)");
   await user.click(dialog.getByRole("button", { name: en.pools.addSubmit }));
   const disable = await screen.findByRole("button", { name: en.pools.disable });
+  expect(toastSuccess).toHaveBeenCalledWith(en.pools.memberAddedToast);
   await user.click(disable);
   await screen.findByRole("button", { name: en.pools.enable });
+  expect(toastSuccess).toHaveBeenCalledWith(en.pools.memberDisabledToast);
   await user.click(screen.getByRole("button", { name: en.pools.remove }));
   const confirm = within(await screen.findByRole("alertdialog"));
   // The confirmation names the host and the pool.
@@ -278,10 +284,16 @@ it("creates a pool, edits in a sheet, and adds/enables/removes a host with confi
       en.pools.removeTitle.replace("{{host}}", "Host").replace("{{pool}}", "Updated"),
     ),
   ).toBeTruthy();
-  const action = confirm.getByRole("button", { name: common.actions.delete });
+  // It says what removing a host does (not the pool-deletion text), and the
+  // action names it.
+  expect(confirm.getByText(en.pools.removeHint)).toBeTruthy();
+  expect(confirm.queryByText(en.pools.deleteHint)).toBeNull();
+  expect(confirm.queryByRole("button", { name: common.actions.delete })).toBeNull();
+  const action = confirm.getByRole("button", { name: en.pools.remove });
   expect(action.hasAttribute("disabled")).toBe(true);
   await user.type(confirm.getByLabelText(en.pools.confirm), "lab");
   await user.click(action);
+  await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith(en.pools.memberRemovedToast));
   expect(state.calls.map((call) => call.kind)).toEqual([
     "create",
     "update",
@@ -549,12 +561,12 @@ it.each(["en-US", "es-MX"])(
     await mount(lang);
     await choosePoolAction(user, "Pool", copy.pools.edit.action, copy);
     const popup = within(await screen.findByRole("dialog"));
-    await user.click(popup.getByRole("button", { name: actions.actions.save }));
+    await user.click(popup.getByRole("button", { name: actions.actions.saveChanges }));
     expect(await popup.findByRole("alert")).toHaveProperty(
       "textContent",
       copy.pools.problem.notFound,
     );
-    await user.click(popup.getByRole("button", { name: actions.actions.save }));
+    await user.click(popup.getByRole("button", { name: actions.actions.saveChanges }));
     await popup.findByText(copy.pools.problem.forbidden);
     expect(document.body.textContent).not.toContain("private-server-detail");
   },
@@ -635,7 +647,7 @@ it.each(["en-US", "es-MX"])(
     await user.click(screen.getByRole("button", { name: text.pools.remove }));
     const confirm = within(await screen.findByRole("alertdialog"));
     await user.type(confirm.getByLabelText(text.pools.confirm), "lab");
-    await user.click(confirm.getByRole("button", { name: actions.actions.delete }));
+    await user.click(confirm.getByRole("button", { name: text.pools.remove }));
     await screen.findByText(text.pools.noMembers);
     await user.click(screen.getByRole("button", { name: text.pools.add }));
     popup = within((await screen.findAllByRole("dialog")).at(-1)!);
@@ -666,8 +678,15 @@ it("pool lifetime: lowering shows the preview before saving; blank means no limi
   await choosePoolAction(user, "Lab", en.pools.edit.action);
   const sheet = within(await screen.findByRole("dialog"));
   await user.type(sheet.getByLabelText(en.lease.poolField), "6h");
-  await user.click(sheet.getByRole("button", { name: common.actions.save }));
-  expect(await sheet.findByText(en.lease.preview_other.replace("{{count}}", "3"))).toBeTruthy();
+  await user.click(sheet.getByRole("button", { name: common.actions.saveChanges }));
+  const warning = await sheet.findByText(en.lease.preview_other.replace("{{count}}", "3"));
+  // The reason the button changed is reachable: it is part of the field's
+  // description, and the blocked submit put focus on that field.
+  expect(warning.getAttribute("role")).toBe("alert");
+  const field = sheet.getByLabelText(en.lease.poolField);
+  const described = (field.getAttribute("aria-describedby") ?? "").split(" ");
+  expect(described.some((id) => document.getElementById(id)?.contains(warning))).toBe(true);
+  expect(document.activeElement).toBe(field);
   expect(state.calls.map((call) => call.kind)).toEqual(["preview"]);
   expect(state.calls[0]?.input).toEqual({
     scope: "pool",
@@ -706,7 +725,7 @@ it("pool lifetime: an invalid value is refused locally", async () => {
   expect((field as HTMLInputElement).value).toBe("6h");
   await user.clear(field);
   await user.type(field, "forever");
-  await user.click(sheet.getByRole("button", { name: common.actions.save }));
+  await user.click(sheet.getByRole("button", { name: common.actions.saveChanges }));
   expect(await sheet.findByText(en.lease.invalid)).toBeTruthy();
   expect(state.calls).toEqual([]);
 });
@@ -781,8 +800,14 @@ it("the pool card summarizes hosts, people, capacity and the longest lifetime, w
   const confirm = within(await screen.findByRole("alertdialog"));
   expect(confirm.getByText(en.pools.deleteTitle.replace("{{label}}", "Lab"))).toBeTruthy();
   await user.type(confirm.getByLabelText(en.pools.confirm), "lab");
-  await user.click(confirm.getByRole("button", { name: common.actions.delete }));
+  expect(confirm.getByText(en.pools.deleteHint)).toBeTruthy();
+  await user.click(confirm.getByRole("button", { name: en.pools.delete }));
   await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith(en.pools.deletedToast));
+  // The card that held focus is gone: focus lands on Create pool, not <body>.
+  await waitFor(() => expect(document.querySelector("[data-pool-id]")).toBeNull());
+  await waitFor(() =>
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: en.pools.create })),
+  );
   // The page says what a pool is, once.
   expect(screen.getByText(en.pools.description)).toBeTruthy();
 });
@@ -813,10 +838,23 @@ it("edit shows the lifetime sandboxes actually get next to the pool's own limit,
   expect(sections.map((section) => section.open)).toEqual([false, false, false, false]);
   expect(sections.map((section) => section.querySelector("summary")?.textContent)).toEqual([
     `${en.pools.edit.lifetime}${en.lease.unlimitedOwner}`,
-    `${en.pools.edit.placement}${en.pools.edit.preferOwn}`,
+    // Placement says how long disks are kept, in words, not seconds.
+    `${en.pools.edit.placement}${en.pools.edit.preferOwn} · ${en.pools.edit.graceSummary.replace("{{duration}}", "3 days")}`,
     `${en.pools.edit.images}${en.pools.edit.noPoolLimit}`,
-    `${en.pools.edit.queue}${Array(3).fill(en.pools.edit.operatorLimit).join(" · ")}`,
+    // No queue override reads as one phrase, not "operator limit" three times.
+    `${en.pools.edit.queue}${en.pools.edit.operatorDefaults}`,
   ]);
+  expect(
+    within(sheet).getByText(en.sharing.graceSecondsLive.replace("{{duration}}", "3 days"), {
+      exact: false,
+    }),
+  ).toBeTruthy();
+  // A queue override is labelled in the summary.
+  await user.click(within(sheet).getByText(en.pools.edit.queue));
+  await user.type(within(sheet).getByLabelText(en.poolCapacity.waitField), "15");
+  expect(sections[3]?.querySelector("summary")?.textContent).toBe(
+    `${en.pools.edit.queue}${en.pools.edit.queueWaitSummary.replace("{{value}}", "15")}`,
+  );
   expect(poolSlugFromLabel("Équipe Lab #2")).toBe("equipe-lab-2");
 });
 
@@ -829,4 +867,21 @@ it("refuses a pool label containing a direction control", async () => {
   await user.click(form.getByRole("button", { name: en.pools.create }));
   expect(await form.findByText(/U\+202E/)).toBeTruthy();
   expect(state.calls.filter((call) => call.kind === "create")).toEqual([]);
+});
+
+it("a pool card that unmounts for any other reason leaves focus alone", async () => {
+  const user = userEvent.setup();
+  const now = new Date();
+  state.pools = [{ id: "pool-1", slug: "lab", label: "Lab", createdAt: now, updatedAt: now }];
+  await mount();
+  const card = await waitFor(() => {
+    const node = document.querySelector<HTMLElement>('[data-pool-id="pool-1"]');
+    expect(node).not.toBeNull();
+    return node!;
+  });
+  within(card).getByRole("button", { name: en.pools.actions.hosts }).focus();
+  // Leaving the Owned tab unmounts the card without a delete.
+  await user.click(screen.getByRole("tab", { name: en.sharing.shared }));
+  await waitFor(() => expect(document.querySelector("[data-pool-id]")).toBeNull());
+  expect(document.activeElement).not.toBe(screen.getByRole("button", { name: en.pools.create }));
 });

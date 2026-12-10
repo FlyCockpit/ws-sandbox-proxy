@@ -1,6 +1,6 @@
 import { cn } from "@wssp/ui/lib/utils";
 import { ChevronRightIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ComponentProps, type ReactNode, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 /**
@@ -12,19 +12,38 @@ export function AdvancedDetails({
   children,
   summary,
   preview,
+  defaultOpen,
   className,
+  onToggle,
+  ...props
 }: {
   children: ReactNode;
   /** Defaults to "Advanced". */
   summary?: string;
   /** Short value preview shown while closed. */
   preview?: ReactNode;
+  /**
+   * Start expanded (e.g. reconnect instructions for an offline host). Read
+   * once, at mount: a later change of this prop never opens or closes it.
+   */
+  defaultOpen?: boolean;
   className?: string;
-}) {
+} & Omit<ComponentProps<"details">, "open" | "children">) {
   const { t } = useTranslation("common");
+  // Invariant: once rendered, the open state belongs to the reader. It is
+  // seeded from `defaultOpen` at mount and afterwards changes only through the
+  // element's own toggle (a click, or code setting `details.open`), so a data
+  // refresh that flips `defaultOpen` cannot move the page under the pointer.
+  const [open, setOpen] = useState(defaultOpen ?? false);
   return (
     <details
       data-advanced-details=""
+      {...props}
+      open={open}
+      onToggle={(event) => {
+        setOpen(event.currentTarget.open);
+        onToggle?.(event);
+      }}
       className={cn(
         "min-w-0 text-sm [&[open]>summary>[data-advanced-details-chevron]]:rotate-90 [&[open]>summary_[data-advanced-details-preview]]:hidden",
         className,

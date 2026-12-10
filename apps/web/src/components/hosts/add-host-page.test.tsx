@@ -8,6 +8,7 @@ import { createInstance, type i18n as I18n } from "i18next";
 import type { ReactNode } from "react";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { distinctCopyButtonNames } from "@/test/host-update";
 
 /**
  * Add host: wrapped commands, copyable guide paths, and the live
@@ -142,6 +143,20 @@ it("numbers the steps, wraps every command and names the guide by a copyable pat
     "https://github.com/FlyCockpit/ws-sandbox-proxy/blob/main/docs/guide/hosts.md#run-as-a-service",
   ]);
   expect(screen.queryByText(/Prefer a long-lived token/)).toBeNull();
+  // Four commands, four distinct copy labels (a screen reader hears which one).
+  expect(
+    steps.map((step) =>
+      step.querySelector("[data-enroll-command] button")?.getAttribute("aria-label"),
+    ),
+  ).toEqual([
+    enHosts.enroll.copyCommands.install,
+    enHosts.enroll.copyCommands.enroll,
+    enHosts.enroll.copyCommands.guard,
+    enHosts.enroll.copyCommands.run,
+  ]);
+  expect(distinctCopyButtonNames(document.body, "Copy")).toHaveLength(4);
+  // On its own page the steps are h2s under the page's h1.
+  expect(steps.every((step) => step.querySelector("h2") !== null)).toBe(true);
   // The back link is at the top.
   expect(screen.getByRole("link", { name: enHosts.title }).getAttribute("href")).toBe(
     "/en-US/settings/hosts",

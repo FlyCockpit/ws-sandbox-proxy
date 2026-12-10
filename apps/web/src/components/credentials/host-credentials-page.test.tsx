@@ -390,6 +390,13 @@ describe("host credentials lists", () => {
     for (const retry of retries) await user.click(retry);
     expect(await screen.findByText(enHostCredentials.empty.title)).toBeTruthy();
     expect(screen.getByText(enHostCredentials.devices.emptyTitle)).toBeTruthy();
+    // No device credential yet: the next step is adding a host, one click away.
+    expect(enHostCredentials.mint.hostsLink).toBe("Add a host");
+    expect(
+      screen.getByRole("link", { name: enHostCredentials.mint.hostsLink }).getAttribute("href"),
+    ).toContain("/settings/hosts/add");
+    // One "Create token" action (the section's), not a second in the empty state.
+    expect(screen.getAllByRole("button", { name: enHostCredentials.mint.action })).toHaveLength(1);
     expect(navigate).not.toHaveBeenCalled();
   });
 
@@ -923,7 +930,9 @@ describe("revoking", () => {
     await user.click(within(row("token-a")).getByRole("button", { name: "Revoke rack token" }));
     const confirm = await screen.findByRole("alertdialog");
     const listsBefore = calls("listDeviceCredentials").length;
-    await user.click(within(confirm).getByRole("button", { name: enCredentials.revoke.confirm }));
+    await user.click(
+      within(confirm).getByRole("button", { name: enHostCredentials.revoke.tokenAction }),
+    );
     await waitFor(() =>
       expect(calls("revokeHostToken")).toEqual([
         { procedure: "revokeHostToken", input: { id: "token-a" } },
@@ -965,7 +974,9 @@ describe("revoking", () => {
     );
     const confirm = await screen.findByRole("alertdialog");
     expect(within(confirm).getByText("Revoke the device credential for desk-01?")).toBeTruthy();
-    await user.click(within(confirm).getByRole("button", { name: enCredentials.revoke.confirm }));
+    await user.click(
+      within(confirm).getByRole("button", { name: enHostCredentials.revoke.deviceAction }),
+    );
     await waitFor(() =>
       expect(calls("revokeDeviceCredential")).toEqual([
         { procedure: "revokeDeviceCredential", input: { id: "device-a" } },
@@ -984,7 +995,7 @@ describe("revoking", () => {
     await user.click(within(row("token-a")).getByRole("button", { name: "Revoke rack token" }));
     await user.click(
       within(await screen.findByRole("alertdialog")).getByRole("button", {
-        name: enCredentials.revoke.confirm,
+        name: enHostCredentials.revoke.tokenAction,
       }),
     );
     expect((await within(row("token-a")).findByRole("alert")).textContent).toBe(

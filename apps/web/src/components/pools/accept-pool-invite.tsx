@@ -5,6 +5,8 @@ import { Skeleton } from "@wssp/ui/components/skeleton";
 import { cn } from "@wssp/ui/lib/utils";
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { AdvancedDetails } from "@/components/advanced-details";
+import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-shell";
 import { SettingsBackLink } from "@/components/settings/settings-back-link";
 import { useAuthSession } from "@/hooks/use-auth-session";
@@ -44,8 +46,46 @@ function AcceptPoolInviteForm({ lang, generation }: { lang: string; generation: 
     gcTime: 0,
     retry: false,
   });
+  // Success or failure, never back to pending: the query neither retries nor refetches.
+  const previewSettled = preview.isSuccess || preview.isError;
   // An invitation addressed to another email can only be accepted as a bearer.
   const mode = chosenMode ?? (preview.data?.addressedToYou === false ? "bearer" : "email");
+  const acceptModeFieldset = (
+    <fieldset className="flex min-w-0 flex-col gap-1">
+      <legend className="mb-1 text-sm font-medium">{t("hosts:sharing.acceptMode")}</legend>
+      {(["email", "bearer"] as const).map((value) => {
+        const key = value === "email" ? "emailMode" : "bearer";
+        const hintKey = value === "email" ? "emailModeHint" : "bearerHint";
+        return (
+          <div key={value} className="flex items-start gap-3">
+            <input
+              id={`${formId}-${value}`}
+              type="radio"
+              name="acceptMode"
+              autoComplete="off"
+              className="mt-3"
+              aria-labelledby={`${formId}-${value}-label`}
+              aria-describedby={`${formId}-${value}-hint`}
+              checked={mode === value}
+              onChange={() => setMode(value)}
+            />
+            {/* The whole row (title and hint) is the tap target. */}
+            <label
+              htmlFor={`${formId}-${value}`}
+              className="flex min-h-11 min-w-0 flex-1 flex-col justify-center py-1"
+            >
+              <span id={`${formId}-${value}-label`} className="text-sm">
+                {t(`hosts:sharing.${key}`)}
+              </span>
+              <span id={`${formId}-${value}-hint`} className="text-xs text-muted-foreground">
+                {t(`hosts:sharing.${hintKey}`)}
+              </span>
+            </label>
+          </div>
+        );
+      })}
+    </fieldset>
+  );
   return (
     <div data-pool-invite-page="" className="flex min-w-0 flex-col gap-6">
       <PageHeader
@@ -111,53 +151,51 @@ function AcceptPoolInviteForm({ lang, generation }: { lang: string; generation: 
             </Link>
           </div>
         </section>
+      ) : !token ? (
+        <div data-pool-invite-missing="">
+          <EmptyState
+            className="border"
+            title={t("hosts:sharing.reopenTitle")}
+            description={t("hosts:sharing.reopen")}
+            action={
+              <Link
+                to="/$lang/settings/pools"
+                params={{ lang }}
+                search={{ tab: "shared" }}
+                className={cn(buttonVariants({ variant: "outline", size: "touch" }), "mt-2")}
+              >
+                {t("hosts:sharing.openShared")}
+              </Link>
+            }
+          />
+        </div>
       ) : (
         <section className="flex min-w-0 flex-col gap-4 rounded-xl border bg-card p-4 text-card-foreground">
-          {!token ? (
-            <p role="status" data-pool-invite-missing="" className="text-sm">
-              {t("hosts:sharing.reopen")}
-            </p>
-          ) : null}
-          <fieldset className="flex min-w-0 flex-col gap-1">
-            <legend className="mb-1 text-sm font-medium">{t("hosts:sharing.acceptMode")}</legend>
-            {(["email", "bearer"] as const).map((value) => {
-              const key = value === "email" ? "emailMode" : "bearer";
-              const hintKey = value === "email" ? "emailModeHint" : "bearerHint";
-              return (
-                <div key={value} className="flex items-start gap-3">
-                  <input
-                    id={`${formId}-${value}`}
-                    type="radio"
-                    name="acceptMode"
-                    autoComplete="off"
-                    className="mt-3"
-                    aria-labelledby={`${formId}-${value}-label`}
-                    aria-describedby={`${formId}-${value}-hint`}
-                    checked={mode === value}
-                    onChange={() => setMode(value)}
-                  />
-                  {/* The whole row (title and hint) is the tap target. */}
-                  <label
-                    htmlFor={`${formId}-${value}`}
-                    className="flex min-h-11 min-w-0 flex-1 flex-col justify-center py-1"
-                  >
-                    <span id={`${formId}-${value}-label`} className="text-sm">
-                      {t(`hosts:sharing.${key}`)}
-                    </span>
-                    <span id={`${formId}-${value}-hint`} className="text-xs text-muted-foreground">
-                      {t(`hosts:sharing.${hintKey}`)}
-                    </span>
-                  </label>
-                </div>
-              );
-            })}
-          </fieldset>
+          {/* Invariant: the method block mounts once, in its final place.
+              Until the preview settles only a skeleton holds its space, so the
+              radios are never remounted (losing focus) when the answer lands. */}
+          {!previewSettled ? (
+            <div data-accept-mode-pending="" className="flex min-w-0 flex-col gap-2">
+              <Skeleton className="h-5 w-40" />
+              <Skeleton className="h-11 w-full" />
+            </div>
+          ) : preview.data?.addressedToYou === true ? (
+            <AdvancedDetails
+              data-accept-mode-details=""
+              summary={t("hosts:sharing.acceptModeChange")}
+              preview={t(mode === "email" ? "hosts:sharing.emailMode" : "hosts:sharing.bearer")}
+            >
+              {acceptModeFieldset}
+            </AdvancedDetails>
+          ) : (
+            acceptModeFieldset
+          )}
           <Button
             size="touch"
             className="self-start"
-            disabled={!token || !identity || status === "pending"}
+            // The method is part of what is accepted: no accepting before it shows.
+            disabled={!identity || !previewSettled || status === "pending"}
             onClick={async () => {
-              if (!token) return;
               setStatus("pending");
               try {
                 await orpc.sandboxPools.acceptInvite.call({ token, mode });

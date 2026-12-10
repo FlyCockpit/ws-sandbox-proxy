@@ -43,7 +43,13 @@ export function AccountImagePolicyCard({ lang }: { lang: string }) {
     <Card>
       <CardHeader>
         <CardTitle>{t("settings:images.title")}</CardTitle>
-        <CardDescription>{t("settings:images.description")}</CardDescription>
+        <CardDescription>
+          {t(
+            data && data.mode !== "s3"
+              ? "settings:images.descriptionPlacementOnly"
+              : "settings:images.description",
+          )}
+        </CardDescription>
       </CardHeader>
       <CardContent className="flex min-w-0 flex-col gap-4">
         {policy.isPending ? <Skeleton className="h-24 w-full" /> : null}
@@ -62,6 +68,7 @@ export function AccountImagePolicyCard({ lang }: { lang: string }) {
               <Label htmlFor={placementId}>{t("settings:images.placement")}</Label>
               <FormSelect
                 id={placementId}
+                aria-describedby={`${placementId}-hint`}
                 autoComplete="off"
                 value={data.imagePlacement}
                 disabled={save.isPending}
@@ -72,7 +79,9 @@ export function AccountImagePolicyCard({ lang }: { lang: string }) {
                 <SelectItem value="ANY_NODE">{t("settings:images.anyNode")}</SelectItem>
                 <SelectItem value="OWNED_NODES_ONLY">{t("settings:images.ownedOnly")}</SelectItem>
               </FormSelect>
-              <p className="text-xs text-muted-foreground">{t("settings:images.placementHint")}</p>
+              <p id={`${placementId}-hint`} className="text-xs text-muted-foreground">
+                {t("settings:images.placementHint")}
+              </p>
             </div>
             {data.mode === "s3" ? (
               <dl className="grid min-w-0 gap-3 text-sm sm:grid-cols-2">

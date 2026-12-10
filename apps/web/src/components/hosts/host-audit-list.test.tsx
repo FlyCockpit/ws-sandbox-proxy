@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import en from "@wssp/locales/src/en-US/agents.json";
 import es from "@wssp/locales/src/es-MX/agents.json";
 import { createInstance } from "i18next";
@@ -126,5 +126,63 @@ it.each([
     expect(result.textContent).toContain(` · ${bundle.audit.actor.HOST} · `);
     expect(result.textContent).not.toContain(bundle.audit.deletedCredential);
     expect(screen.getByText((text) => text.includes(bundle.audit.kinds.COMMAND))).toBeTruthy();
+  },
+);
+
+it.each([
+  ["en-US", en],
+  ["es-MX", es],
+] as const)(
+  "keeps the newest five rows on the page and folds only older ones (%s)",
+  async (lng, bundle) => {
+    const i18n = createInstance();
+    await i18n.init({
+      lng,
+      resources: { [lng]: { agents: bundle } },
+      interpolation: { escapeValue: false },
+    });
+    const entry = (id: string) => ({
+      id,
+      createdAt: new Date("2026-03-04T05:06:07Z"),
+      actor: "AGENT",
+      kind: "COMMAND",
+      program: `prog-${id}`,
+    });
+    const tree = (ids: string[]) => (
+      <I18nextProvider i18n={i18n}>
+        <HostAuditList lang={lng} onRetry={() => {}} entries={ids.map(entry)} />
+      </I18nextProvider>
+    );
+    const visible = () =>
+      [...document.querySelectorAll("li")]
+        .filter((li) => li.closest("details") === null)
+        .map((li) => /prog-(\w+)/.exec(li.textContent ?? "")?.[1]);
+    const view = render(tree(["a", "b", "c", "d", "e"]));
+    // Five or fewer stay in the open.
+    expect(document.querySelector("details")).toBeNull();
+    expect(visible()).toEqual(["a", "b", "c", "d", "e"]);
+    // A sixth event arrives (newest first) while the reader is on the list:
+    // five rows stay visible; only the oldest folds.
+    view.rerender(tree(["f", "a", "b", "c", "d", "e"]));
+    expect(visible()).toEqual(["f", "a", "b", "c", "d"]);
+    const details = document.querySelector<HTMLDetailsElement>("[data-host-audit-disclosure]")!;
+    expect(details.open).toBe(false);
+    expect(details.querySelector("summary")?.textContent).toContain(
+      bundle.audit.olderSummary_one.replace("{{count}}", "1"),
+    );
+    expect(details.querySelectorAll("li")).toHaveLength(1);
+    // The reader opens it; later refreshes grow the tail without closing it.
+    await act(async () => {
+      details.open = true;
+      fireEvent(details, new Event("toggle"));
+    });
+    view.rerender(tree(["h", "g", "f", "a", "b", "c", "d", "e"]));
+    expect(visible()).toEqual(["h", "g", "f", "a", "b"]);
+    const after = document.querySelector<HTMLDetailsElement>("[data-host-audit-disclosure]")!;
+    expect(after).toBe(details);
+    expect(after.open).toBe(true);
+    expect(after.querySelector("summary")?.textContent).toContain(
+      bundle.audit.olderSummary_other.replace("{{count}}", "3"),
+    );
   },
 );

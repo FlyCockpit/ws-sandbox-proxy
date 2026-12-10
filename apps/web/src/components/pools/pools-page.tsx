@@ -1,10 +1,11 @@
 import { useForm, useStore } from "@tanstack/react-form";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import type { AppRouterClient } from "@wssp/api/routers/index";
 import { createPoolInput } from "@wssp/api/sandbox/pool-input";
 import { Badge } from "@wssp/ui/components/badge";
 import { BidiText } from "@wssp/ui/components/bidi-text";
-import { Button } from "@wssp/ui/components/button";
+import { Button, buttonVariants } from "@wssp/ui/components/button";
 import { Checkbox } from "@wssp/ui/components/checkbox";
 import {
   Dialog,
@@ -22,14 +23,16 @@ import {
   SheetBody,
   SheetContent,
   SheetDescription,
+  SheetFooter,
   SheetHeader,
   SheetTitle,
 } from "@wssp/ui/components/sheet";
 import { toast } from "@wssp/ui/components/sileo";
 import { TextField } from "@wssp/ui/components/text-field";
 import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
+import { cn } from "@wssp/ui/lib/utils";
 import { Plus } from "lucide-react";
-import { useId, useRef, useState } from "react";
+import { useCallback, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
@@ -48,6 +51,7 @@ import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-t
 import { isolateDisplayList } from "@/i18n/interpolation";
 import { type CredentialProblem, credentialProblem } from "@/lib/credential-rules";
 import { displayTextCheck } from "@/lib/display-text";
+import { formatGraceDuration } from "@/lib/format-duration";
 import { formatLeaseDuration, leaseLimitText, parseLeaseLimit } from "@/lib/lease-duration";
 import { orpc } from "@/utils/orpc";
 import { PoolCapacityDialog } from "./pool-capacity";
@@ -69,6 +73,32 @@ function scaled(value: number | null | undefined, unit: number): number | null {
 }
 function limitText(value: number | null | undefined, unit = 1): string {
   return value === null || value === undefined ? "" : String(Math.floor(value / unit));
+}
+/**
+ * Ref callback for a lease-shortening warning. It mounts on the first blocked
+ * submit, when the footer button turns into "Save anyway": bring the reason on
+ * screen and put focus on the field it describes (the warning sits in that
+ * field's description, so it is read with it).
+ */
+function revealLeaseWarning(node: HTMLElement | null) {
+  if (!node) return;
+  node.closest("[data-lease-field]")?.querySelector("input")?.focus({ preventScroll: true });
+  node.scrollIntoView?.({ block: "center", inline: "nearest" });
+}
+function LeaseWarning({ warning }: { warning: { affected: number; more: boolean } }) {
+  const { t } = useTranslation("hosts");
+  return (
+    <span
+      ref={revealLeaseWarning}
+      role="alert"
+      data-lease-warning=""
+      className="block text-sm text-destructive"
+    >
+      {t(warning.more ? "hosts:lease.previewMore" : "hosts:lease.preview", {
+        count: warning.affected,
+      })}
+    </span>
+  );
 }
 /** A pool slug from its label, the way the API accepts one. */
 export function poolSlugFromLabel(label: string): string {
@@ -110,6 +140,9 @@ export function PoolsPage({
 }) {
   const { t } = useTranslation(["hosts", "common"]);
   const [creating, setCreating] = useState(false);
+  // Where focus goes when the pool that held it is deleted (see PoolRow).
+  const createButton = useRef<HTMLButtonElement>(null);
+  const focusCreate = useCallback(() => createButton.current?.focus(), []);
   const pools = useInfiniteQuery({
     ...orpc.sandboxPools.list.infiniteOptions({
       ...paging,
@@ -143,7 +176,12 @@ export function PoolsPage({
         title={t("hosts:pools.title")}
         description={t("hosts:pools.description")}
         actions={
-          <Button size="touch" className="self-start" onClick={() => setCreating(true)}>
+          <Button
+            ref={createButton}
+            size="touch"
+            className="self-start"
+            onClick={() => setCreating(true)}
+          >
             <Plus aria-hidden="true" />
             {t("hosts:pools.create")}
           </Button>
@@ -178,7 +216,7 @@ export function PoolsPage({
               {pools.data?.pages
                 .flatMap((p) => p.items)
                 .map((pool) => (
-                  <PoolRow key={pool.id} pool={pool} lang={lang} />
+                  <PoolRow key={pool.id} pool={pool} lang={lang} onDeleted={focusCreate} />
                 ))}
             </ul>
           )}
@@ -187,6 +225,15 @@ export function PoolsPage({
               className="border"
               title={t("hosts:pools.empty")}
               description={t("hosts:pools.emptyDescription")}
+              action={
+                <Link
+                  to="/$lang/settings/hosts/add"
+                  params={{ lang }}
+                  className={cn(buttonVariants({ variant: "outline", size: "touch" }), "mt-2")}
+                >
+                  {t("hosts:enroll.pageTitle")}
+                </Link>
+              }
             />
           ) : null}
           <LoadMore
@@ -442,6 +489,7 @@ function EditPoolSheet({ pool, lang, onClose }: { pool: Pool; lang: string; onCl
           capacityQueuePerOwnerMax: parseLimit(value.capacityQueuePerOwner, 100_000) ?? null,
           id: pool.id,
         });
+        toast.success(t("hosts:pools.savedToast"));
         await queryClient.invalidateQueries({ queryKey: orpc.sandboxPools.key() });
         onClose();
       } catch (error) {
@@ -451,8 +499,33 @@ function EditPoolSheet({ pool, lang, onClose }: { pool: Pool; lang: string; onCl
   });
   const values = useStore(form.store, (state) => state.values);
   const pending = update.isPending || preview.isPending;
-  const operatorLimit = t("hosts:pools.edit.operatorLimit");
   const effective = longest(pool.summary);
+  const parsedGrace = Number(values.disconnectGraceSeconds);
+  const validGrace =
+    values.disconnectGraceSeconds.trim() !== "" &&
+    Number.isInteger(parsedGrace) &&
+    parsedGrace >= 0 &&
+    parsedGrace <= 2592000;
+  const graceSummary = validGrace
+    ? parsedGrace === 0
+      ? t("hosts:pools.edit.graceNoneSummary")
+      : t("hosts:pools.edit.graceSummary", {
+          duration: formatGraceDuration(parsedGrace, lang),
+        })
+    : null;
+  const queueOverrides = [
+    values.capacityWaitMinutes.trim()
+      ? t("hosts:pools.edit.queueWaitSummary", { value: values.capacityWaitMinutes.trim() })
+      : null,
+    values.capacityQueuePerKey.trim()
+      ? t("hosts:pools.edit.queuePerKeySummary", { value: values.capacityQueuePerKey.trim() })
+      : null,
+    values.capacityQueuePerOwner.trim()
+      ? t("hosts:pools.edit.queuePerOwnerSummary", {
+          value: values.capacityQueuePerOwner.trim(),
+        })
+      : null,
+  ].filter((item): item is string => item !== null);
   return (
     <WideSheet
       title={t("hosts:pools.edit.title", { label: pool.label })}
@@ -467,7 +540,7 @@ function EditPoolSheet({ pool, lang, onClose }: { pool: Pool; lang: string; onCl
             {t("common:actions.cancel")}
           </Button>
           <Button type="submit" size="touch" disabled={pending}>
-            {t(warning ? "hosts:lease.saveAnyway" : "common:actions.save")}
+            {t(warning ? "hosts:lease.saveAnyway" : "common:actions.saveChanges")}
           </Button>
         </>
       }
@@ -499,29 +572,32 @@ function EditPoolSheet({ pool, lang, onClose }: { pool: Pool; lang: string; onCl
               />
             )}
           </form.Field>
-          <form.Field name="maxLease">
-            {(field) => (
-              <TextField
-                field={field}
-                label={t("hosts:lease.poolField")}
-                description={
-                  <>
-                    {t("hosts:lease.fieldHint")}
-                    {effective ? (
-                      <span data-pool-effective-lease="" className="block">
-                        {t("hosts:pools.edit.effectiveLease", { value: effective })}
-                      </span>
-                    ) : null}
-                  </>
-                }
-                autoComplete="off"
-                inputMode="text"
-                maxLength={12}
-                inputClassName="min-h-11"
-                onChange={() => setWarning(null)}
-              />
-            )}
-          </form.Field>
+          <div data-lease-field="" className="min-w-0">
+            <form.Field name="maxLease">
+              {(field) => (
+                <TextField
+                  field={field}
+                  label={t("hosts:lease.poolField")}
+                  description={
+                    <>
+                      {t("hosts:lease.fieldHint")}
+                      {effective ? (
+                        <span data-pool-effective-lease="" className="block">
+                          {t("hosts:pools.edit.effectiveLease", { value: effective })}
+                        </span>
+                      ) : null}
+                      {warning ? <LeaseWarning warning={warning} /> : null}
+                    </>
+                  }
+                  autoComplete="off"
+                  inputMode="text"
+                  maxLength={12}
+                  inputClassName="min-h-11"
+                  onChange={() => setWarning(null)}
+                />
+              )}
+            </form.Field>
+          </div>
         </FormSection>
         <AdvancedSection
           gridClassName="lg:grid-cols-1"
@@ -560,6 +636,7 @@ function EditPoolSheet({ pool, lang, onClose }: { pool: Pool; lang: string; onCl
           summary={[
             t(values.preferOwnHosts ? "hosts:pools.edit.preferOwn" : "hosts:pools.edit.anyHost"),
             values.ownHostsOnly ? t("hosts:pools.edit.ownOnly") : null,
+            graceSummary,
           ]
             .filter(Boolean)
             .join(" · ")}
@@ -585,6 +662,20 @@ function EditPoolSheet({ pool, lang, onClose }: { pool: Pool; lang: string; onCl
               <TextField
                 field={field}
                 label={t("hosts:sharing.graceSeconds")}
+                description={
+                  <>
+                    {validGrace ? (
+                      <span className="block">
+                        {parsedGrace === 0
+                          ? t("hosts:sharing.graceSecondsLiveZero")
+                          : t("hosts:sharing.graceSecondsLive", {
+                              duration: formatGraceDuration(parsedGrace, lang),
+                            })}
+                      </span>
+                    ) : null}
+                    {t("hosts:sharing.graceSecondsHint")}
+                  </>
+                }
                 type="number"
                 min={0}
                 max={2592000}
@@ -622,14 +713,11 @@ function EditPoolSheet({ pool, lang, onClose }: { pool: Pool; lang: string; onCl
         <AdvancedSection
           gridClassName="lg:grid-cols-1"
           title={t("hosts:pools.edit.queue")}
-          summary={isolateDisplayList(
-            [
-              values.capacityWaitMinutes.trim() || operatorLimit,
-              values.capacityQueuePerKey.trim() || operatorLimit,
-              values.capacityQueuePerOwner.trim() || operatorLimit,
-            ],
-            " · ",
-          )}
+          summary={
+            queueOverrides.length === 0
+              ? t("hosts:pools.edit.operatorDefaults")
+              : isolateDisplayList(queueOverrides, " · ")
+          }
         >
           <p className="text-sm text-muted-foreground">
             {t("hosts:poolCapacity.operatorLimits", {
@@ -663,13 +751,6 @@ function EditPoolSheet({ pool, lang, onClose }: { pool: Pool; lang: string; onCl
             </form.Field>
           ))}
         </AdvancedSection>
-        {warning ? (
-          <p role="alert" data-lease-warning="" className="text-sm text-destructive">
-            {t(warning.more ? "hosts:lease.previewMore" : "hosts:lease.preview", {
-              count: warning.affected,
-            })}
-          </p>
-        ) : null}
         <SharingNotice contribution />
         {problem ? (
           <p role="alert" className="text-sm text-destructive">
@@ -682,7 +763,16 @@ function EditPoolSheet({ pool, lang, onClose }: { pool: Pool; lang: string; onCl
 }
 
 /** One owned pool: what it is made of, one primary action and the rest in a menu. */
-function PoolRow({ pool, lang }: { pool: Pool; lang: string }) {
+function PoolRow({
+  pool,
+  lang,
+  onDeleted,
+}: {
+  pool: Pool;
+  lang: string;
+  /** Called as this row leaves the page because its pool was deleted. Must be stable. */
+  onDeleted: () => void;
+}) {
   const { t, i18n } = useTranslation(["hosts", "common"]);
   const [editing, setEditing] = useState(false);
   const [members, setMembers] = useState(false);
@@ -693,10 +783,23 @@ function PoolRow({ pool, lang }: { pool: Pool; lang: string }) {
   const queryClient = useQueryClient();
   const redirect = useTwoFactorRedirect(lang);
   const longest = useLongestLifetime(lang);
+  // A deleted pool's card disappears with the focus inside it (the confirm
+  // dialog returns focus to this row's menu). The row hands focus on at the
+  // moment it leaves the document, never earlier (the dialog's own focus
+  // return would undo it) and never for any other unmount. The callback is
+  // stable, so React runs its cleanup only on a real unmount.
+  const wasDeleted = useRef(false);
+  const handFocusOn = useCallback(
+    (_node: HTMLLIElement | null) => () => {
+      if (wasDeleted.current) onDeleted();
+    },
+    [onDeleted],
+  );
   const remove = useMutation({
     ...orpc.sandboxPools.delete.mutationOptions(),
     meta: { skipGlobalErrorToast: true },
     onSuccess: () => {
+      wasDeleted.current = true;
       toast.success(t("hosts:pools.deletedToast"));
       setDeleting(false);
       void queryClient.invalidateQueries({ queryKey: orpc.sandboxPools.key() });
@@ -708,6 +811,7 @@ function PoolRow({ pool, lang }: { pool: Pool; lang: string }) {
   const summary = pool.summary;
   return (
     <li
+      ref={handFocusOn}
       data-pool-id={pool.id}
       className="flex min-w-0 flex-col gap-3 rounded-xl border bg-card p-4 text-card-foreground"
     >
@@ -814,6 +918,7 @@ function PoolRow({ pool, lang }: { pool: Pool; lang: string }) {
         confirmToken={pool.slug}
         typePrompt={t("hosts:pools.confirm")}
         copyAriaLabel={t("hosts:pools.copy")}
+        confirmLabel={t("hosts:pools.delete")}
         isPending={remove.isPending}
         onConfirm={() => remove.mutate({ id: pool.id })}
       />
@@ -904,6 +1009,7 @@ function AddMember({
     ...orpc.sandboxPools.addMember.mutationOptions(),
     meta: { skipGlobalErrorToast: true },
     onSuccess: () => {
+      toast.success(t("hosts:pools.memberAddedToast"));
       void queryClient.invalidateQueries({ queryKey: orpc.sandboxPools.key() });
       void queryClient.invalidateQueries({ queryKey: orpc.sandboxHosts.listHosts.key() });
       onClose();
@@ -1033,13 +1139,21 @@ function MemberRow({ member, pool, lang }: { member: Member; pool: Pool; lang: s
   const update = useMutation({
     ...orpc.sandboxPools.updateMember.mutationOptions(),
     meta: { skipGlobalErrorToast: true },
-    onSuccess,
+    onSuccess: (_result, variables) => {
+      toast.success(
+        t(variables.enabled ? "hosts:pools.memberEnabledToast" : "hosts:pools.memberDisabledToast"),
+      );
+      onSuccess();
+    },
     onError,
   });
   const remove = useMutation({
     ...orpc.sandboxPools.removeMember.mutationOptions(),
     meta: { skipGlobalErrorToast: true },
-    onSuccess,
+    onSuccess: () => {
+      toast.success(t("hosts:pools.memberRemovedToast"));
+      onSuccess();
+    },
     onError,
   });
   return (
@@ -1127,10 +1241,11 @@ function MemberRow({ member, pool, lang }: { member: Member; pool: Pool; lang: s
         open={removing}
         onOpenChange={setRemoving}
         title={t("hosts:pools.removeTitle", { host: member.Host.label, pool: pool.label })}
-        description={t("hosts:pools.deleteHint")}
+        description={t("hosts:pools.removeHint")}
         confirmToken={member.Host.slug}
         typePrompt={t("hosts:pools.confirm")}
         copyAriaLabel={t("hosts:pools.copy")}
+        confirmLabel={t("hosts:pools.remove")}
         isPending={remove.isPending}
         onConfirm={() => remove.mutate(input)}
       />
@@ -1151,6 +1266,7 @@ function MemberLeaseSheet({
   const { t } = useTranslation(["hosts", "common"]);
   const queryClient = useQueryClient();
   const redirect = useTwoFactorRedirect(lang);
+  const root = useRef<HTMLFormElement>(null);
   const [problem, setProblem] = useState<CredentialProblem | null>(null);
   const [warning, setWarning] = useState<{ affected: number; more: boolean } | null>(null);
   const update = useMutation({
@@ -1170,6 +1286,7 @@ function MemberLeaseSheet({
           .refine((v) => parseLeaseLimit(v) !== undefined, t("hosts:lease.invalid")),
       }),
     },
+    onSubmitInvalid: () => focusFirstInvalidField(root.current),
     onSubmit: async ({ value }) => {
       setProblem(null);
       try {
@@ -1195,6 +1312,7 @@ function MemberLeaseSheet({
           sandboxHostId: member.sandboxHostId,
           maxLeaseMs,
         });
+        toast.success(t("hosts:pools.savedToast"));
         await queryClient.invalidateQueries({ queryKey: orpc.sandboxPools.key() });
         onClose();
       } catch (error) {
@@ -1209,55 +1327,57 @@ function MemberLeaseSheet({
         if (!open) onClose();
       }}
     >
-      <SheetContent showCloseButton={false}>
+      <SheetContent closeLabel={t("common:actions.close")}>
         <SheetHeader>
           <SheetTitle>{t("hosts:lease.editMember")}</SheetTitle>
           <SheetDescription>{t("hosts:lease.memberDescription")}</SheetDescription>
         </SheetHeader>
-        <SheetBody className="flex min-w-0 flex-col gap-4">
-          <form
-            className="flex min-w-0 flex-col gap-4 pb-4"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void form.handleSubmit();
-            }}
-          >
-            <form.Field name="maxLease">
-              {(field) => (
-                <TextField
-                  field={field}
-                  label={t("hosts:lease.memberField")}
-                  description={t("hosts:lease.fieldHint")}
-                  autoComplete="off"
-                  inputMode="text"
-                  maxLength={12}
-                  inputClassName="min-h-11"
-                  onChange={() => setWarning(null)}
-                />
-              )}
-            </form.Field>
-            {warning ? (
-              <p role="alert" data-lease-warning="">
-                {t(warning.more ? "hosts:lease.previewMore" : "hosts:lease.preview", {
-                  count: warning.affected,
-                })}
-              </p>
-            ) : null}
+        <form
+          ref={root}
+          noValidate
+          className="flex min-h-0 min-w-0 flex-1 flex-col"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void form.handleSubmit();
+          }}
+        >
+          <SheetBody className="flex min-w-0 flex-col gap-4">
+            <div data-lease-field="" className="min-w-0">
+              <form.Field name="maxLease">
+                {(field) => (
+                  <TextField
+                    field={field}
+                    label={t("hosts:lease.memberField")}
+                    description={
+                      <>
+                        {t("hosts:lease.fieldHint")}
+                        {warning ? <LeaseWarning warning={warning} /> : null}
+                      </>
+                    }
+                    autoComplete="off"
+                    inputMode="text"
+                    maxLength={12}
+                    inputClassName="min-h-11"
+                    onChange={() => setWarning(null)}
+                  />
+                )}
+              </form.Field>
+            </div>
             {problem ? (
               <p role="alert" className="text-sm text-destructive">
                 {t(`hosts:pools.problem.${problem}`)}
               </p>
             ) : null}
-            <div className="flex flex-wrap justify-end gap-2">
-              <Button type="button" size="touch" variant="outline" onClick={onClose}>
-                {t("common:actions.cancel")}
-              </Button>
-              <Button type="submit" size="touch" disabled={update.isPending || preview.isPending}>
-                {t(warning ? "hosts:lease.saveAnyway" : "common:actions.save")}
-              </Button>
-            </div>
-          </form>
-        </SheetBody>
+          </SheetBody>
+          <SheetFooter>
+            <Button type="button" size="touch" variant="outline" onClick={onClose}>
+              {t("common:actions.cancel")}
+            </Button>
+            <Button type="submit" size="touch" disabled={update.isPending || preview.isPending}>
+              {t(warning ? "hosts:lease.saveAnyway" : "common:actions.saveChanges")}
+            </Button>
+          </SheetFooter>
+        </form>
       </SheetContent>
     </Sheet>
   );

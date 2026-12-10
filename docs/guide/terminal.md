@@ -282,9 +282,10 @@ review its command text, reason, credential and expiry. The credential is the
 agent token's name or, for an app connected over OAuth, the name its client
 registered (shown as plain text, at most 64 characters; "MCP application"
 when it registered none, "Unnamed credential" for a token whose name has no
-visible text). **Dismiss** declines
-it. **Run** records your decision and prepares a wrapper in your host terminal;
-it does not execute it. You still attach explicitly, with a fresh TOTP code
+visible text). **Dismiss request** declines
+it. **Approve request** records your decision at once (the request becomes
+"Handed off" and can no longer be dismissed), then opens the review and prepares
+a wrapper in your host terminal; it does not execute it. You still attach explicitly, with a fresh TOTP code
 when required. **Pressing Enter is your decision.**
 
 The review shows the whole wrapper first, wrapped and scrollable, with its line

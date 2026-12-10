@@ -23,6 +23,7 @@ import {
 } from "@wssp/ui/components/dialog";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { AdvancedDetails } from "@/components/advanced-details";
 import { LoadMore } from "@/components/load-more";
 import { QueryBoundary } from "@/components/query-boundary";
 import { SkeletonList } from "@/components/skeleton-list";
@@ -176,12 +177,6 @@ export function HostAgentAccess({
                 ) : null}
               </>
             ) : null}
-            {row.on ? null : (
-              <>
-                <p className="text-sm text-muted-foreground">{t("host.enableAtNode")}</p>
-                <code className="font-mono text-sm [overflow-wrap:anywhere]">{row.command}</code>
-              </>
-            )}
           </div>
         );
       })}
@@ -196,13 +191,49 @@ export function HostAgentAccess({
           ),
         })}
       </p>
-      <code className="font-mono text-sm [overflow-wrap:anywhere]">{t("host.rootsCommand")}</code>
-      <code className="font-mono text-sm [overflow-wrap:anywhere]">
-        wssp host config set-host-command-max-time 600
-      </code>
       {host.agentPolicy?.hostCommandMaxMs !== undefined ? (
-        <p>{t("host.maxTime", { seconds: host.agentPolicy.hostCommandMaxMs / 1000 })}</p>
+        <p className="text-sm">
+          {t("host.maxTime", { seconds: host.agentPolicy.hostCommandMaxMs / 1000 })}
+        </p>
       ) : null}
+      <AdvancedDetails
+        data-host-access-cli=""
+        summary={t("host.configureSummary")}
+        className="rounded-lg border px-3"
+      >
+        <p className="text-sm text-muted-foreground">{t("host.enableAtNode")}</p>
+        {rows.map((row) =>
+          row.on ? null : (
+            <div key={row.id} className="flex min-w-0 flex-col gap-1">
+              <p className="text-xs text-muted-foreground">
+                {t(row.id === "commands" ? "host.commandsEnableHint" : "host.terminalEnableHint")}
+              </p>
+              <CodeSnippet
+                code={row.command}
+                // Each sibling copy button is named for what its command does.
+                copyLabel={t(`host.copyCommands.${row.id}`)}
+                wrap
+              />
+            </div>
+          ),
+        )}
+        <div className="flex min-w-0 flex-col gap-1">
+          <p className="text-xs text-muted-foreground">{t("host.rootsHint")}</p>
+          <CodeSnippet
+            code={t("host.rootsCommand")}
+            copyLabel={t("host.copyCommands.roots")}
+            wrap
+          />
+        </div>
+        <div className="flex min-w-0 flex-col gap-1">
+          <p className="text-xs text-muted-foreground">{t("host.maxTimeHint")}</p>
+          <CodeSnippet
+            code="wssp host config set-host-command-max-time 600"
+            copyLabel={t("host.copyCommands.maxTime")}
+            wrap
+          />
+        </div>
+      </AdvancedDetails>
       <AlertDialog
         open={target !== null}
         onOpenChange={(open) => {

@@ -4,7 +4,7 @@ import { Link } from "@tanstack/react-router";
 import type { AppRouterClient } from "@wssp/api/routers/index";
 import { env } from "@wssp/env/web";
 import { BidiText } from "@wssp/ui/components/bidi-text";
-import { Button } from "@wssp/ui/components/button";
+import { Button, buttonVariants } from "@wssp/ui/components/button";
 import { CopyField } from "@wssp/ui/components/copy-field";
 import {
   Dialog,
@@ -17,6 +17,7 @@ import { Label } from "@wssp/ui/components/label";
 import { SelectItem } from "@wssp/ui/components/select";
 import { TextField } from "@wssp/ui/components/text-field";
 import { FIRST_INVALID_SELECTOR, focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
+import { cn } from "@wssp/ui/lib/utils";
 import { Plus } from "lucide-react";
 import { useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
@@ -256,6 +257,15 @@ export function HostCredentialsPage({ lang }: { lang: string }) {
               className="rounded-xl border px-4"
               title={t("hostCredentials:devices.emptyTitle")}
               description={t("hostCredentials:devices.emptyDescription")}
+              action={
+                <Link
+                  to="/$lang/settings/hosts/add"
+                  params={{ lang }}
+                  className={cn(buttonVariants({ variant: "outline", size: "touch" }), "mt-2")}
+                >
+                  {t("hostCredentials:mint.hostsLink")}
+                </Link>
+              }
             />
           }
         >
@@ -331,7 +341,7 @@ function HostTokenRow({
           disabled={revoke.mutation.isPending}
           onClick={() => revoke.setConfirming(true)}
         >
-          {t("credentials:revoke.action")}
+          {t("hostCredentials:revoke.tokenAction")}
         </Button>
       </div>
       <CredentialHostLine host={token.host} now={now} />
@@ -352,6 +362,7 @@ function HostTokenRow({
         onOpenChange={revoke.setConfirming}
         title={t("hostCredentials:revoke.tokenTitle", { name: token.name })}
         description={t("hostCredentials:revoke.tokenDescription")}
+        confirmLabel={t("hostCredentials:revoke.tokenAction")}
         isPending={revoke.mutation.isPending}
         onConfirm={() => revoke.mutation.mutate(token.id)}
       />
@@ -401,7 +412,7 @@ function DeviceCredentialRow({
           disabled={revoke.mutation.isPending}
           onClick={() => revoke.setConfirming(true)}
         >
-          {t("credentials:revoke.action")}
+          {t("hostCredentials:revoke.deviceAction")}
         </Button>
       </div>
       <CredentialHostLine host={device.host} now={now} />
@@ -421,6 +432,7 @@ function DeviceCredentialRow({
         onOpenChange={revoke.setConfirming}
         title={t("hostCredentials:revoke.deviceTitle", { slug: device.host.slug })}
         description={t("hostCredentials:revoke.deviceDescription")}
+        confirmLabel={t("hostCredentials:revoke.deviceAction")}
         isPending={revoke.mutation.isPending}
         onConfirm={() => revoke.mutation.mutate(device.id)}
       />
@@ -562,7 +574,7 @@ function MintHostTokenDialog({
             <p className="text-sm text-muted-foreground">
               {t("hostCredentials:mint.noHosts")}{" "}
               <Link
-                to="/$lang/settings/hosts"
+                to="/$lang/settings/hosts/add"
                 params={{ lang }}
                 className="inline-flex min-h-11 items-center font-medium underline underline-offset-4"
               >

@@ -208,9 +208,9 @@ function HostLease({
   const { t } = useTranslation(["hosts"]);
   return (
     <section aria-labelledby="host-lease" className="flex min-w-0 flex-col gap-2">
-      <h2 id="host-lease" className="text-base font-semibold">
+      <h3 id="host-lease" className="text-base font-semibold">
         {t("hosts:lease.title")}
-      </h2>
+      </h3>
       <p data-host-lease-ceiling="">
         <Trans
           t={t}
@@ -482,7 +482,10 @@ function HostGuests({ hostId, lang }: { hostId: string; lang: string }) {
           ))}
       </ul>
       {guests.isError ? (
-        <InlineRetry message={t("hosts:loadFailed")} onRetry={() => void guests.refetch()} />
+        <InlineRetry
+          message={t("hosts:sharing.foreignGuestsLoadFailed")}
+          onRetry={() => void guests.refetch()}
+        />
       ) : null}
       <LoadMore
         hasNextPage={guests.hasNextPage}
