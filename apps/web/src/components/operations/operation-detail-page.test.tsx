@@ -226,15 +226,58 @@ describe("reading an operation", () => {
       }),
     ];
     mount();
-    expect(await screen.findByText(enOperations.error.path_refused)).toBeTruthy();
+    const translated = await screen.findByText(enOperations.error.path_refused);
     expect(pill()).toBe("FAILED");
     const message = document.querySelector("[data-error-message]")!;
     expect(message.textContent).toBe("<b>refused</b> /etc/shadow");
+    const disclosure = message.closest("details")!;
+    expect(disclosure.open).toBe(false);
+    expect(disclosure.querySelector("summary")?.textContent).toBe(enOperations.serverMessage);
+    expect(translated.closest("details")).toBeNull();
+    expect(translated.parentElement?.textContent).toContain("path_refused");
+    await userEvent.click(disclosure.querySelector("summary")!);
+    expect(disclosure.open).toBe(true);
     expect(message.querySelector("b")).toBeNull();
     expect(document.querySelector("[data-output-status]")).toBeNull();
     await sleep(60);
     expect(calls("getCommandOutput")).toEqual([]);
   });
+});
+
+it("names missing python3 outside the server-message disclosure", async () => {
+  server.current.operations = [
+    operationRow({
+      kind: "RUN_COMMAND",
+      state: "FAILED",
+      completedAt: new Date(),
+      errorCode: "guest_unavailable",
+      readinessReason: "guest_tooling",
+      readinessCheck: "python3_missing",
+    }),
+  ];
+  mount();
+  const hint = await screen.findByText(enOperations.readiness.python3Missing);
+  expect(hint.closest("details")).toBeNull();
+});
+
+it("shows the readiness check and translated reason beside a promoted code", async () => {
+  server.current.operations = [
+    operationRow({
+      kind: "CREATE_SANDBOX",
+      state: "FAILED",
+      completedAt: new Date(),
+      errorCode: "ssh_identity_incomplete",
+      errorMessage: "fixed check: sshd_inactive",
+      readinessReason: "ssh_identity_incomplete",
+      readinessCheck: "sshd_inactive",
+    }),
+  ];
+  mount();
+  await screen.findByText(enOperations.readiness.reason.ssh_identity_incomplete);
+  const check = document.querySelector("[data-readiness-check]")!;
+  expect(check.textContent).toBe("sshd_inactive");
+  expect(check.closest("details")).toBeNull();
+  expect(document.querySelector("[data-error-message]")?.closest("details")?.open).toBe(false);
 });
 
 describe("capture storage cause", () => {
@@ -253,6 +296,8 @@ describe("capture storage cause", () => {
     const detail = document.querySelector("[data-error-detail] [data-store-detail]")!;
     expect(detail.getAttribute("data-store-detail")).toBe("upload_timeout");
     expect(detail.textContent).toBe(enTemplates.builds.storeDetail.upload_timeout);
+    expect(detail.closest("details")).toBeNull();
+    expect(document.querySelector("[data-error-message]")).toBeNull();
   });
 });
 

@@ -188,7 +188,15 @@ async function dispatchedRestore() {
 async function report(
   operationId: string,
   state: "succeeded" | "failed" | "unknown_outcome",
-  extra: { error?: { code: string; message: string; reason?: string }; result?: object } = {},
+  extra: {
+    error?: {
+      code: string;
+      message: string;
+      reason?: string;
+      check?: import("@wssp/sandbox-contracts").ReadinessCheck;
+    };
+    result?: object;
+  } = {},
 ) {
   const op = await db.inspect.sandboxOperation.findUniqueOrThrow({ where: { id: operationId } });
   return applyOperationResult(
@@ -400,16 +408,25 @@ describe("restore exits end OFFLOADED (§8.7)", () => {
   it("readiness failure → restore_boot_failed, kill, OFFLOADED", async () => {
     const placed = await dispatchedRestore();
     await report(placed.operationId, "failed", {
-      error: { code: "guest_unavailable", message: "boot", reason: "agent" },
+      error: {
+        code: "guest_unavailable",
+        message: "boot",
+        reason: "ssh_identity_incomplete",
+        check: "sshd_inactive",
+      },
     });
     const kill = await detachKillOf(placed);
     await report(kill.id, "succeeded", { result: { state: "deleted" } });
     const sandbox = await expectOffloaded(placed);
     expect(sandbox.lastErrorCode).toBe("restore_boot_failed");
     expect(
-      (await db.inspect.sandboxOperation.findUniqueOrThrow({ where: { id: placed.operationId } }))
-        .state,
-    ).toBe("FAILED");
+      await db.inspect.sandboxOperation.findUniqueOrThrow({ where: { id: placed.operationId } }),
+    ).toMatchObject({
+      state: "FAILED",
+      errorCode: "restore_boot_failed",
+      failure: { readinessReason: "ssh_identity_incomplete", readinessCheck: "sshd_inactive" },
+      errorDetail: expect.stringContaining("check: sshd_inactive"),
+    });
   });
 
   it("expiry past the deadline with leaseExpireAction DESTROY → SYSTEM_DETACH, never DELETED (T3)", async () => {

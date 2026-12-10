@@ -743,6 +743,9 @@ pub struct OperationError {
     pub state: String,
     pub error_code: Option<String>,
     pub reason: Option<&'static str>,
+    pub readiness_reason: Option<sandbox_protocol::ReadinessFailureReason>,
+    pub readiness_check: Option<sandbox_protocol::ReadinessCheck>,
+    pub guest_tooling_hint: bool,
 }
 
 impl std::fmt::Display for OperationError {
@@ -757,6 +760,29 @@ impl std::fmt::Display for OperationError {
                 write!(f, "operation `{}` {outcome}: `{code}`", self.operation_id)?;
                 if let Some(reason) = self.reason {
                     write!(f, " (`{reason}`)")?;
+                }
+                if let Some(reason) = self.readiness_reason {
+                    write!(f, " (readiness: {}", reason.as_str())?;
+                    if let Some(check) = self.readiness_check {
+                        write!(f, "; check: {}", check.as_str())?;
+                    }
+                    write!(f, ")")?;
+                    if reason == sandbox_protocol::ReadinessFailureReason::GuestTooling {
+                        if self.readiness_check
+                            == Some(sandbox_protocol::ReadinessCheck::Python3Missing)
+                        {
+                            write!(
+                                f,
+                                "; {}",
+                                sandbox_runtime::RuntimeError::guest_python3_missing().message
+                            )?;
+                        } else if self.guest_tooling_hint {
+                            write!(
+                                f,
+                                "; a required guest tool (python3) is missing; install python3 in the image"
+                            )?;
+                        }
+                    }
                 }
                 Ok(())
             }

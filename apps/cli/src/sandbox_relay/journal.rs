@@ -177,6 +177,8 @@ pub struct HostReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readiness_reason: Option<sandbox_protocol::ReadinessFailureReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness_check: Option<sandbox_protocol::ReadinessCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allocation: Option<sandbox_protocol::capacity_v11::PinnedAllocationV11>,
     /// Immutable launch allocation, durable before any runtime Effect.
     pub vm_size: sandbox_protocol::VmSize,
@@ -1264,6 +1266,30 @@ impl HostJournal {
         .context("result precondition")
     }
 
+    pub fn record_reconciled_error(
+        &self,
+        operation_id: &str,
+        state: OperationState,
+        result: Option<serde_json::Value>,
+        error: Option<super::supervisor::DispatchError>,
+    ) -> Result<HostReceipt> {
+        self.record_result_ext(
+            operation_id,
+            state,
+            result,
+            (
+                error.as_ref().map(|error| error.code.clone()),
+                error.as_ref().map(|error| error.message.clone()),
+                error.as_ref().and_then(|error| error.reason),
+                error.and_then(|error| error.check),
+            ),
+            true,
+            ResultFence::None,
+            &[],
+        )?
+        .context("result precondition")
+    }
+
     pub fn record_result_with_reason(
         &self,
         operation_id: &str,
@@ -1330,6 +1356,30 @@ impl HostJournal {
         ),
         ext: &[(&str, serde_json::Value)],
     ) -> Result<Option<HostReceipt>> {
+        self.record_attempt_result_checked_ext(
+            operation_id,
+            (generation, attempt),
+            state,
+            result,
+            (failure.0, failure.1, failure.2, None),
+            ext,
+        )
+    }
+
+    pub fn record_attempt_result_checked_ext(
+        &self,
+        operation_id: &str,
+        (generation, attempt): (u64, u64),
+        state: OperationState,
+        result: Option<serde_json::Value>,
+        failure: (
+            Option<sandbox_protocol::WireErrorCode>,
+            Option<String>,
+            Option<sandbox_protocol::ProtocolErrorReason>,
+            Option<sandbox_protocol::ReadinessCheck>,
+        ),
+        ext: &[(&str, serde_json::Value)],
+    ) -> Result<Option<HostReceipt>> {
         self.record_result_ext(
             operation_id,
             state,
@@ -1388,7 +1438,15 @@ impl HostJournal {
         reconcile: bool,
         fence: ResultFence,
     ) -> Result<Option<HostReceipt>> {
-        self.record_result_ext(operation_id, state, result, failure, reconcile, fence, &[])
+        self.record_result_ext(
+            operation_id,
+            state,
+            result,
+            (failure.0, failure.1, failure.2, None),
+            reconcile,
+            fence,
+            &[],
+        )
     }
 
     /// [`Self::record_result_inner`] that also adds `ext` keys (only absent
@@ -1403,16 +1461,24 @@ impl HostJournal {
             Option<sandbox_protocol::WireErrorCode>,
             Option<String>,
             Option<sandbox_protocol::ProtocolErrorReason>,
+            Option<sandbox_protocol::ReadinessCheck>,
         ),
         reconcile: bool,
         fence: ResultFence,
         ext: &[(&str, serde_json::Value)],
     ) -> Result<Option<HostReceipt>> {
-        let (error_code, error_message, reason) = failure;
+        let (error_code, error_message, reason, check) = failure;
+        // Persist only the code/reason/check pairing that reload accepts;
+        // callers cannot poison restart by supplying an unrelated check.
         let reason = reason.filter(|reason| {
             error_code
                 .as_ref()
                 .is_some_and(|code| reason.fits_wire(code))
+        });
+        let check = check.and_then(|check| {
+            reason
+                .and_then(sandbox_protocol::ProtocolErrorReason::readiness)
+                .and_then(|reason| check.for_reason(reason))
         });
         self.maybe_crash(CrashPoint::BeforeResult)?;
         let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
@@ -1498,6 +1564,7 @@ impl HostJournal {
                 reason.and_then(sandbox_protocol::ProtocolErrorReason::nested_virt);
             existing.readiness_reason =
                 reason.and_then(sandbox_protocol::ProtocolErrorReason::readiness);
+            existing.readiness_check = check;
             existing.error_message = error_message.map(|value| bounded_error(&value));
         }
         existing.written_at_unix_ms = now_ms();
@@ -1884,6 +1951,25 @@ impl HostReceipt {
                 .map(sandbox_protocol::ProtocolErrorReason::from))
     }
 
+    /// Every receipt delivery uses this conversion so recovery, duplicates and
+    /// fresh completions retain the same sanitized reason/check pair.
+    /// Replay preserves the stored message; producer sanitization belongs at
+    /// finish_bound / persist_finished, before runtime text can be journaled.
+    pub fn to_dispatch_error(&self) -> Option<super::supervisor::DispatchError> {
+        let code = self.error_code.clone()?;
+        let reason = self.error_reason().filter(|reason| reason.fits_wire(&code));
+        Some(super::supervisor::DispatchError {
+            check: self.readiness_check.and_then(|check| {
+                reason
+                    .and_then(sandbox_protocol::ProtocolErrorReason::readiness)
+                    .and_then(|reason| check.for_reason(reason))
+            }),
+            reason,
+            message: self.error_message.clone().unwrap_or_default(),
+            code,
+        })
+    }
+
     pub fn workload_binding(&self) -> Option<sandbox_protocol::WorkloadBindingV11> {
         let binding = sandbox_protocol::WorkloadBindingV11 {
             server: self.server.clone(),
@@ -1998,6 +2084,7 @@ fn build_intent(
         egress_refusal: None,
         nested_virt_refusal: None,
         readiness_reason: None,
+        readiness_check: None,
         allocation: dispatch.allocation.clone(),
         // Launch ingress has already validated the pair. Nonlaunch receipts
         // carry the explicit nonlaunch default size.
@@ -2569,6 +2656,12 @@ pub fn validate_receipt(receipt: &HostReceipt) -> Result<()> {
                 .is_some_and(|code| code.is(SandboxErrorCode::GuestUnavailable)),
         "invalid readiness reason binding"
     );
+    anyhow::ensure!(
+        receipt.readiness_check.is_none_or(|check| receipt
+            .readiness_reason
+            .is_some_and(|reason| check.fits(reason))),
+        "invalid readiness check binding"
+    );
     if let Some(a) = &receipt.allocation {
         let _: sandbox_protocol::capacity_v11::PinnedAllocationV11 =
             serde_json::from_value(serde_json::to_value(a)?)?;
@@ -2835,6 +2928,7 @@ mod tests {
             egress_refusal: None,
             nested_virt_refusal: None,
             readiness_reason: None,
+            readiness_check: None,
             allocation: None,
             vm_size: default_vm_size(),
             lease: None,
@@ -6143,6 +6237,251 @@ mod unsupported_tests {
 #[cfg(test)]
 mod capacity_reason_tests {
     use super::*;
+    #[test]
+    fn receipt_error_conversion_preserves_stored_message_and_check() {
+        use sandbox_protocol::{ReadinessCheck as C, ReadinessFailureReason as R};
+        let dir = tempfile::tempdir().unwrap();
+        let binding = TransportBindingV11 {
+            server: "wss://message.test/ws/sandbox-host".into(),
+            host_owner_id: "owner".into(),
+            host_id: "host".into(),
+        };
+        let journal =
+            crate::sandbox_relay::test_support::open_journal(dir.path(), &binding).unwrap();
+        let dispatch: OperationDispatch = serde_json::from_value(serde_json::json!({
+            "sandboxOwnerId":"owner", "operationId":"message", "sandboxId":"sbx", "kind":"command.run",
+            "generation":1, "attempt":1, "idempotencyKey":"message", "bodyHash":"a".repeat(64), "argv":["true"]
+        })).unwrap();
+        journal
+            .record_intent(&intent_from_dispatch(&journal, &binding, &dispatch))
+            .unwrap();
+        journal
+            .record_reconciled_error(
+                "message",
+                OperationState::Failed,
+                None,
+                Some(super::super::supervisor::DispatchError {
+                    code: SandboxErrorCode::GuestUnavailable.into(),
+                    message: "recorded readiness diagnosis".into(),
+                    reason: Some(R::GuestTooling.into()),
+                    check: Some(C::Python3Missing),
+                }),
+            )
+            .unwrap();
+        drop(journal);
+        let journal =
+            crate::sandbox_relay::test_support::open_journal(dir.path(), &binding).unwrap();
+        let mut receipt = journal.lookup("message").unwrap();
+        let error = receipt.to_dispatch_error().unwrap();
+        assert_eq!(error.message, "recorded readiness diagnosis");
+        let wire = error.to_protocol_error();
+        assert_eq!(wire.message, "recorded readiness diagnosis");
+        assert!(wire.code.is(SandboxErrorCode::GuestUnavailable));
+        assert_eq!(wire.reason, Some(R::GuestTooling.into()));
+        assert_eq!(wire.check, Some(C::Python3Missing));
+
+        // Legacy receipts without a check keep their message, and an absent
+        // message keeps the historical empty default rather than the code.
+        receipt.readiness_check = None;
+        let error = receipt.to_dispatch_error().unwrap().to_protocol_error();
+        assert_eq!(error.message, "recorded readiness diagnosis");
+        assert_eq!(error.check, None);
+        receipt.error_message = None;
+        assert_eq!(receipt.to_dispatch_error().unwrap().message, "");
+        receipt.error_code = Some(sandbox_protocol::WireErrorCode::Other("future_code".into()));
+        receipt.error_message = Some("recorded future diagnosis".into());
+        let error = receipt.to_dispatch_error().unwrap().to_protocol_error();
+        assert_eq!(error.code.as_str(), "future_code");
+        assert_eq!(error.message, "recorded future diagnosis");
+        assert_eq!(error.reason, None);
+        assert_eq!(error.check, None);
+        receipt.error_code = None;
+        assert!(receipt.to_dispatch_error().is_none());
+    }
+
+    #[test]
+    fn readiness_write_filters_invalid_pairs_and_reopens_every_contextual_check() {
+        use sandbox_protocol::{ReadinessCheck as C, ReadinessFailureReason as R, ReadinessRecord};
+        let dir = tempfile::tempdir().unwrap();
+        let binding = TransportBindingV11 {
+            server: "wss://check.test/ws/sandbox-host".into(),
+            host_owner_id: "owner".into(),
+            host_id: "host".into(),
+        };
+        let journal =
+            crate::sandbox_relay::test_support::open_journal(dir.path(), &binding).unwrap();
+        let mut checks = C::ALL.to_vec();
+        checks.extend([
+            C::NoRecord(ReadinessRecord::Ssh),
+            C::NoRecord(ReadinessRecord::Root),
+            C::NoRecord(ReadinessRecord::Sudo),
+            C::UnsafeDir { root_granted: true },
+        ]);
+        // (code, supplied reason/check, persisted reason/check).
+        let mut cases: Vec<_> = checks
+            .into_iter()
+            .map(|check| {
+                (
+                    SandboxErrorCode::GuestUnavailable,
+                    Some(check.reason()),
+                    Some(check),
+                    Some(check.reason()),
+                    Some(check),
+                )
+            })
+            .collect();
+        cases.extend([
+            (
+                SandboxErrorCode::Internal,
+                Some(R::GuestTooling),
+                Some(C::Python3Missing),
+                None,
+                None,
+            ),
+            (
+                SandboxErrorCode::GuestUnavailable,
+                None,
+                Some(C::Python3Missing),
+                None,
+                None,
+            ),
+            (
+                SandboxErrorCode::GuestUnavailable,
+                Some(R::SshIdentityIncomplete),
+                Some(C::Python3Missing),
+                Some(R::SshIdentityIncomplete),
+                None,
+            ),
+            (
+                SandboxErrorCode::GuestUnavailable,
+                Some(R::SshIdentityIncomplete),
+                Some(C::NoRecord(ReadinessRecord::Guest)),
+                Some(R::SshIdentityIncomplete),
+                Some(C::NoRecord(ReadinessRecord::Ssh)),
+            ),
+            (
+                SandboxErrorCode::GuestUnavailable,
+                Some(R::GuestRootGranted),
+                Some(C::UnsafeDir {
+                    root_granted: false,
+                }),
+                Some(R::GuestRootGranted),
+                Some(C::UnsafeDir { root_granted: true }),
+            ),
+        ]);
+        for (index, (code, reason, check, expected_reason, expected_check)) in
+            cases.iter().enumerate()
+        {
+            let id = format!("write-check-{index}");
+            let dispatch: OperationDispatch = serde_json::from_value(serde_json::json!({
+                "sandboxOwnerId":"owner", "operationId":id, "sandboxId":"sbx", "kind":"command.run",
+                "generation":1, "attempt":1, "idempotencyKey":id, "bodyHash":"a".repeat(64), "argv":["true"]
+            })).unwrap();
+            journal
+                .record_intent(&intent_from_dispatch(&journal, &binding, &dispatch))
+                .unwrap();
+            let receipt = journal
+                .record_reconciled_error(
+                    &id,
+                    OperationState::Failed,
+                    None,
+                    Some(super::super::supervisor::DispatchError {
+                        code: (*code).into(),
+                        message: "fixed error".into(),
+                        reason: reason.map(Into::into),
+                        check: *check,
+                    }),
+                )
+                .unwrap();
+            assert_eq!(receipt.readiness_reason, *expected_reason);
+            assert_eq!(receipt.readiness_check, *expected_check);
+            validate_receipt(&receipt).unwrap();
+        }
+        drop(journal);
+        let journal =
+            crate::sandbox_relay::test_support::open_journal(dir.path(), &binding).unwrap();
+        for (index, (_, _, _, reason, check)) in cases.iter().enumerate() {
+            let receipt = journal.lookup(&format!("write-check-{index}")).unwrap();
+            assert_eq!(receipt.readiness_reason, *reason);
+            // Shared labels deserialize canonically; delivery restores their
+            // typed context from the separately persisted reason.
+            assert_eq!(receipt.readiness_check.map(C::as_str), check.map(C::as_str));
+            let error = receipt.to_dispatch_error().unwrap();
+            assert_eq!(error.message, "fixed error");
+            assert_eq!(error.check, *check);
+            let wire = error.to_protocol_error();
+            assert_eq!(wire.message, "fixed error");
+            assert_eq!(wire.check, *check);
+            validate_receipt(&receipt).unwrap();
+        }
+    }
+
+    #[test]
+    fn readiness_check_survives_restart_recovery_replay_and_error_replacement() {
+        use sandbox_protocol::{ReadinessCheck as C, ReadinessFailureReason as R};
+        let dir = tempfile::tempdir().unwrap();
+        let binding = TransportBindingV11 {
+            server: "wss://check.test/ws/sandbox-host".into(),
+            host_owner_id: "owner".into(),
+            host_id: "host".into(),
+        };
+        let journal =
+            crate::sandbox_relay::test_support::open_journal(dir.path(), &binding).unwrap();
+        let dispatch: OperationDispatch = serde_json::from_value(serde_json::json!({
+            "sandboxOwnerId":"owner", "operationId":"check", "sandboxId":"sbx", "kind":"command.run",
+            "generation":1, "attempt":1, "idempotencyKey":"check", "bodyHash":"a".repeat(64), "argv":["true"]
+        })).unwrap();
+        journal
+            .record_intent(&intent_from_dispatch(&journal, &binding, &dispatch))
+            .unwrap();
+        journal
+            .record_reconciled_error(
+                "check",
+                OperationState::UnknownOutcome,
+                None,
+                Some(super::super::supervisor::DispatchError {
+                    code: SandboxErrorCode::GuestUnavailable.into(),
+                    message: "guest_unavailable".into(),
+                    reason: Some(R::SshIdentityIncomplete.into()),
+                    check: Some(C::SshdInactive),
+                }),
+            )
+            .unwrap();
+        drop(journal);
+        let journal =
+            crate::sandbox_relay::test_support::open_journal(dir.path(), &binding).unwrap();
+        let receipt = journal.lookup("check").unwrap();
+        assert_eq!(receipt.readiness_check, Some(C::SshdInactive));
+        let error = receipt.to_dispatch_error().unwrap();
+        assert_eq!(error.reason, Some(R::SshIdentityIncomplete.into()));
+        assert_eq!(error.check, Some(C::SshdInactive));
+        assert_eq!(error.to_protocol_error().check, Some(C::SshdInactive));
+        validate_receipt(&receipt).unwrap();
+        let mut old = serde_json::to_value(&receipt).unwrap();
+        old.as_object_mut().unwrap().remove("readinessCheck");
+        let old: HostReceipt = serde_json::from_value(old).unwrap();
+        validate_receipt(&old).unwrap();
+        assert_eq!(old.to_dispatch_error().unwrap().check, None);
+        let mut invalid = receipt.clone();
+        invalid.readiness_check = Some(C::Python3Missing);
+        assert!(validate_receipt(&invalid).is_err());
+        invalid.readiness_check = Some(C::SshdInactive);
+        invalid.readiness_reason = None;
+        assert!(validate_receipt(&invalid).is_err());
+        journal
+            .record_reconciled_result(
+                "check",
+                OperationState::Failed,
+                None,
+                Some(SandboxErrorCode::Timeout.into()),
+                Some("timeout".into()),
+            )
+            .unwrap();
+        let replaced = journal.lookup("check").unwrap();
+        assert_eq!(replaced.readiness_reason, None);
+        assert_eq!(replaced.readiness_check, None);
+    }
+
     #[test]
     fn capacity_reason_survives_receipt_reopen() {
         let dir = tempfile::tempdir().unwrap();

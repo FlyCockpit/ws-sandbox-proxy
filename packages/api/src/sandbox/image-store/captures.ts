@@ -20,14 +20,14 @@ import {
   encodeCredentialSpec,
   writeOperationSpec,
 } from "../../credentials/specs";
-import { isPrismaUniqueViolation } from "../../lib/prisma-errors";
+import { isPrismaUniqueViolation, isUniqueConstraintViolation } from "../../lib/prisma-errors";
 import { entityId } from "../../lib/schemas";
 import { serviceProcedure } from "../../lib/sdk-key-access";
 import { buildAuthorityLost, buildStepAllowed } from "../../template-builds/build-authority";
 import { VERIFY_WINDOW_MINUTES } from "../../template-builds/community/catalog";
 import { refuseCommunityWrite } from "../../template-builds/community/managed";
 import { builtWithWsspRecipe } from "../../template-builds/community/wssp-recipe";
-import { chargedMinutes } from "../../template-builds/decide";
+import { ACTIVE_BUILD_STATES, chargedMinutes } from "../../template-builds/decide";
 import { loadBuildExecPlan } from "../../template-builds/exec-plan";
 import {
   notifyTemplateBuildProgress,
@@ -81,6 +81,7 @@ import {
   type UploadCancel,
   type UploadEnd,
 } from "./store-failure";
+import { rethrowSlugCollision, throwIfSlugCollision } from "./template-slug";
 
 export { recordCaptureResult } from "./capture-result";
 
@@ -258,17 +259,12 @@ export const captureSandbox = serviceProcedure(
         if (located.state === "OFFLOADED") throw diskOffloaded();
         let templateId = build?.templateId ?? input.templateId ?? located.templateId;
         if (newTemplate) {
-          const existing = await tx.sandboxTemplate.findFirst({
-            where: { userId: owner.ownerId, slug: newTemplate.slug, archivedAt: null },
-            select: { id: true } satisfies Prisma.SandboxTemplateSelect,
-          });
-          if (existing) throw templateRevisionExists();
+          await throwIfSlugCollision(tx, owner, newTemplate.slug);
           // Owner admission and placement are held, and no template/H/S/O lock
           // has been taken: inserting our own new row before its FOR UPDATE
           // preserves the lock order and serializes competing owner slugs.
-          // Use registration's private, non-community Prisma defaults. If the
-          // capture fails after acceptance, this template has no revisions; the
-          // caller can capture into its id again or retire it.
+          // Use registration's private, non-community defaults. The finalizer
+          // archives this capture-owned template on failure if still unused.
           try {
             const created = await tx.sandboxTemplate.create({
               data: { userId: owner.ownerId, ...newTemplate },
@@ -276,8 +272,12 @@ export const captureSandbox = serviceProcedure(
             });
             templateId = created.id;
           } catch (error) {
-            // Throw out of the transaction; never query an aborted insert.
-            if (isPrismaUniqueViolation(error)) throw templateRevisionExists();
+            if (
+              isPrismaUniqueViolation(error) &&
+              !isUniqueConstraintViolation(error, "sandbox_logical_template_active_slug")
+            )
+              throw templateRevisionExists();
+            // Slug races are disclosed only after rollback, below.
             throw error;
           }
         }
@@ -453,6 +453,7 @@ export const captureSandbox = serviceProcedure(
             userId: owner.ownerId,
             sandboxId: sandbox.id,
             templateId,
+            createdTemplate: newTemplate !== undefined,
             tag,
             hostId: sandbox.sandboxHostId,
             hostOwnerId: sandbox.hostOwnerId,
@@ -507,7 +508,10 @@ export const captureSandbox = serviceProcedure(
         return { operationId: operation.id, state: operation.state };
       },
       async (_tx, prior) => ({ operationId: prior.id, state: prior.state }),
-    );
+    ).catch(async (error: unknown) => {
+      if (newTemplate) await rethrowSlugCollision(error, owner, newTemplate.slug);
+      throw error;
+    });
   },
 );
 
@@ -546,21 +550,47 @@ async function failCapture(
   operationId: string,
   code: "capture_failed" | "capture_store_failed",
   errorDetail?: string,
+  now = new Date(),
 ) {
+  // Sole capture-failure/rollback boundary, called ONLY by finalizeCapture
+  // holding owner admission → placement → template → build → H → S → O.
+  // Never acquire placement/template locks here from a relay H→S→O path.
   await releaseCaptureHold(tx, operationId);
   // Known evidence is never replaced (I4): the detail is coalesced at the
   // row, so a cause another transaction committed after this finalizer read
   // the capture (`upload_invalid`, `store_complete_failed`) wins over the
   // generic one chosen here. The build reads the stored detail.
-  const now = new Date();
   await tx.$executeRaw`UPDATE sandbox_template_capture SET
     state = 'FAILED'::"TemplateCaptureState", "errorCode" = ${code}, "finalizedAt" = ${now},
     "updatedAt" = ${now}, "errorDetail" = COALESCE("errorDetail", ${errorDetail ?? null})
     WHERE "operationId" = ${operationId}`;
   await tx.sandboxOperation.updateMany({
-    where: { id: operationId, state: { notIn: ["SUCCEEDED", "FAILED", "CANCELLED"] } },
-    data: { state: "FAILED", errorCode: code, completedAt: new Date(), progressPhase: null },
+    where: {
+      id: operationId,
+      state: { notIn: ["SUCCEEDED", "FAILED", "CANCELLED", "UNKNOWN_OUTCOME"] },
+    },
+    data: { state: "FAILED", errorCode: code, completedAt: now, progressPhase: null },
   });
+  const capture = await tx.sandboxTemplateCapture.findUniqueOrThrow({ where: { operationId } });
+  if (capture.createdTemplate) {
+    // A failed newTemplate leaves no empty template, unless another writer
+    // has adopted it. Placement/template locks serialize every adopting path.
+    await tx.sandboxTemplate.updateMany({
+      where: {
+        id: capture.templateId,
+        userId: capture.userId,
+        archivedAt: null,
+        deletedAt: null,
+        Revisions: { none: {} },
+        Tags: { none: {} },
+        Captures: {
+          none: { operationId: { not: operationId }, state: { in: [...ACTIVE_CAPTURE_STATES] } },
+        },
+        Builds: { none: { state: { in: [...ACTIVE_BUILD_STATES] } } },
+      },
+      data: { archivedAt: now },
+    });
+  }
 }
 
 /** Retire captures of `tag` beyond the newest `keep`, skipping revisions another tag points to. */
@@ -762,17 +792,14 @@ export async function finalizeCapture(
       const cancels = ends.flatMap((end) => end.cancels);
       return cancels.length > 0 ? { cancels } : {};
     };
-    // A host that failed or lost the capture: release the hold, nothing else.
+    // A host that failed or lost the capture: settle it and roll back an
+    // unused capture-owned template, preserving UNKNOWN_OUTCOME on the op.
     // A storage cause the host already reported (an export failure that
     // drained before its result) stays on the row for the build.
     if (capture.state === "PENDING") {
       if (["FAILED", "CANCELLED", "UNKNOWN_OUTCOME"].includes(op.state)) {
         await endUploads("operation_ended");
-        await releaseCaptureHold(tx, operationId);
-        await tx.sandboxTemplateCapture.update({
-          where: { operationId },
-          data: { state: "FAILED", errorCode: "capture_failed", finalizedAt: now },
-        });
+        await failCapture(tx, operationId, "capture_failed", undefined, now);
         return {
           kind: "failed",
           fingerprint: null,
@@ -798,7 +825,7 @@ export async function finalizeCapture(
       !capture.architecture
     ) {
       await endUploads("operation_ended");
-      await failCapture(tx, operationId, "capture_failed");
+      await failCapture(tx, operationId, "capture_failed", undefined, now);
       return {
         kind: "failed",
         fingerprint,
@@ -827,7 +854,7 @@ export async function finalizeCapture(
         capture.buildAttempt !== build.captureAttempt)
     ) {
       await endUploads("operation_ended");
-      await failCapture(tx, operationId, "capture_failed");
+      await failCapture(tx, operationId, "capture_failed", undefined, now);
       return {
         kind: "failed",
         fingerprint,
@@ -868,7 +895,7 @@ export async function finalizeCapture(
           : true;
         if (failure && stalledEnded) {
           await endUploads(failure.detail);
-          await failCapture(tx, operationId, "capture_store_failed", failure.detail);
+          await failCapture(tx, operationId, "capture_store_failed", failure.detail, now);
           return {
             kind: "failed",
             fingerprint,

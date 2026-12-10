@@ -738,6 +738,52 @@ it("a FAILED guest_unavailable names the failed readiness check", async () => {
   expect(error.message).toContain("readiness check guest_user failed");
 });
 
+it("missing python3 failures name the tool in the SDK formatter", async () => {
+  const { client } = harness(
+    json(202, receipt()),
+    json(
+      200,
+      operation("FAILED", {
+        errorCode: "guest_unavailable",
+        readinessReason: "guest_tooling",
+        readinessCheck: "python3_missing",
+        failure: { resource: "command", effect: "none" },
+      }),
+    ),
+  );
+  const error = await fails(
+    client.sandboxes.create({ template: "revision/tpl_1", sandboxHostId: "host_1" }),
+  );
+  expect(error.message).toContain("guest_python3_missing: the guest has no python3 on PATH");
+  expect(error.message).not.toContain("unknown outcome");
+});
+
+it("dedicated readiness and restore failures retain the check in the SDK formatter", async () => {
+  for (const errorCode of [
+    "guest_unavailable",
+    "ssh_identity_incomplete",
+    "restore_boot_failed",
+  ] as const) {
+    const { client } = harness(
+      json(202, receipt()),
+      json(
+        200,
+        operation("FAILED", {
+          errorCode,
+          readinessReason: "ssh_identity_incomplete",
+          readinessCheck: "sshd_inactive",
+        }),
+      ),
+    );
+    const error = await fails(
+      client.sandboxes.create({ template: "revision/tpl_1", sandboxHostId: "host_1" }),
+    );
+    expect(error.message).toContain(
+      `${errorCode}: readiness check ssh_identity_incomplete failed; check: sshd_inactive`,
+    );
+  }
+});
+
 it("unknown future operation codes produce a generic typed failure without retrying", async () => {
   const { client, calls } = harness(
     json(202, receipt()),
@@ -2030,8 +2076,8 @@ it("a capture forwards the new revision's resource defaults", async () => {
   });
 });
 
-it("a capture forwards newTemplate", async () => {
-  const { client, calls } = harness(envelope("sandbox.template_revision_exists"));
+it("a capture forwards newTemplate and preserves the slug conflict", async () => {
+  const { client, calls } = harness(envelope("sandbox.template_slug_exists"));
   await expect(
     client.sandboxes.captureTemplate(
       "sbx_1",
@@ -2040,7 +2086,7 @@ it("a capture forwards newTemplate", async () => {
       },
       { idempotencyKey: "capture-new" },
     ),
-  ).rejects.toMatchObject({ code: "sandbox.template_revision_exists" });
+  ).rejects.toMatchObject({ code: "sandbox.template_slug_exists", kind: "conflict" });
   expect(JSON.parse(String(calls[0]!.init.body))).toEqual({
     newTemplate: { slug: "my-capture", label: "My capture" },
   });

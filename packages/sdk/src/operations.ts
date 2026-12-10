@@ -194,11 +194,9 @@ export function ensureSucceeded(operation: OperationRead, context: PollContext):
             : operation.errorCode === "host_disconnect_expired"
               ? // The host proved it stopped the work at its `max_carry` cap.
                 `${context.label}: the operation failed (host_disconnect_expired): the node stayed disconnected from the server past its carry limit, so it stopped the work. Nothing is retried; submit it again with a new idempotency key.`
-              : operation.errorCode === "guest_unavailable" &&
-                  "readinessReason" in operation &&
-                  operation.readinessReason
+              : "readinessReason" in operation && operation.readinessReason
                 ? // The guest readiness check that failed (a fixed label).
-                  `${context.label}: the operation failed (guest_unavailable: readiness check ${operation.readinessReason} failed).`
+                  `${context.label}: the operation failed (${operation.errorCode}: readiness check ${operation.readinessReason} failed${"readinessCheck" in operation && operation.readinessCheck ? `; check: ${operation.readinessCheck}` : ""}).${operation.readinessReason === "guest_tooling" && operation.readinessCheck === "python3_missing" ? " guest_python3_missing: the guest has no python3 on PATH; wssp's guest helpers need it. Install python3 in the image." : operation.readinessReason === "guest_tooling" && !operation.readinessCheck ? " A required guest tool (python3) is missing; install python3 in the image." : ""}`
                 : `${context.label}: the operation failed (${operation.errorCode ?? "internal"}).`,
       failure: "failure" in operation ? operation.failure : null,
       ...base,

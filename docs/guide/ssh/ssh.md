@@ -118,3 +118,7 @@ block (`wssp ssh-config --install`), since they start ssh themselves.
 The messages and their fixes are in the
 [VS Code troubleshooting table](./vscode.md#troubleshooting); every refusal and
 session end is in the [reference](../connect.md#exit-status).
+
+`guest_python3_missing: the guest has no python3 on PATH` means wssp could
+not start its guest helper. Install python3 in the image; SSH, file copying,
+push/pull and forwarded channels all need it.

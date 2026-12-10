@@ -2689,6 +2689,15 @@ PYIMAGE
       printf 'WSSP_BOOT %s %s\n' "$5" "$boot" >&2
       exit 0
     fi
+    # Model the shared launcher before stripping guest-root identity setup.
+    if [ "${{1:-}}" = /bin/sh ] && [ "${{4:-}}" = wssp-python3 ]; then
+      if [ -f "$statedir/no-python3" ]; then
+        printf 'WSSP_PYTHON3_MISSING %s\n' "$5" >&2
+        exit 127
+      fi
+      shift 5
+      set -- python3 "$@"
+    fi
     # The real helper drops root after initgroups; the shim never runs it
     # against host accounts. Preserve the inner fixture command exactly.
     if [ "${{2:-}}" = -I ] && [ "${{3:-}}" = -S ] && [ "${{4:-}}" = -c ]; then shift 8; fi
@@ -5465,7 +5474,11 @@ fn empty_argv_is_not_issued_by_either_exec_adapter() {
     let (client, log) = client_for_with_log("running");
     for err in [
         bound_call!(client, exec_argv_effect(&[], None, None)).expect_err("direct exec"),
-        bound_call!(client, spawn_exec("scope", &[], None, false)).expect_err("supervised exec"),
+        bound_call!(
+            client,
+            spawn_exec("scope", "0123456789abcdef", &[], None, false)
+        )
+        .expect_err("supervised exec"),
     ] {
         assert!(matches!(err, crate::EffectError::NotIssued(_)), "{err:?}");
         assert_eq!(err.code, SandboxErrorCode::ProtocolError);
@@ -6501,8 +6514,18 @@ fn c14_all_guest_adapters_apply_identity_and_owned_upload_mode() {
         execs.iter().any(|line| line.contains("wssp-signal")),
         "signal adapter missing: {log}"
     );
+    let mut file_helpers = 0;
     for line in execs {
-        let identity = if line.contains("-- python3 -I -S -c") {
+        let python = line.split_once(" wssp-python3 ").map(|(_, launch)| {
+            assert!(line.contains("-- /bin/sh -c nonce=$1; shift; command -v python3"));
+            let (_, helper) = launch.split_once(' ').expect("launcher nonce");
+            // Inspect the actual Python arguments after the shell launcher,
+            // including every file adapter, rather than text inside its script.
+            assert!(helper.starts_with("-I "), "{line}");
+            file_helpers += usize::from(helper.starts_with("-I -c "));
+            helper
+        });
+        let identity = if python.is_some_and(|helper| helper.starts_with("-I -S -c ")) {
             assert!(line.contains("1234 2345 setsid -w"), "{line}");
             "--user 0 --group 0"
         } else {
@@ -6518,7 +6541,10 @@ fn c14_all_guest_adapters_apply_identity_and_owned_upload_mode() {
     }
     // Isolated mode keeps guest-writable module shadows (`hashlib.py` in the
     // guest home) out of every helper invocation.
-    assert!(log.contains("-- python3 -I -c"), "{log}");
+    assert!(
+        file_helpers >= 7,
+        "every file adapter uses isolated Python: {log}"
+    );
     assert!(!log.contains("-- python3 -c"), "{log}");
     assert!(log.contains("/home/declared/.wssp/ops"));
 }
@@ -7056,7 +7082,7 @@ fn readiness_script_checks_optional_repo_and_tooling() {
         let label = match case {
             "optional_no_repo" => None,
             "required_no_repo" | "invalid_repo" => Some("repo"),
-            "missing_tooling" => Some("tooling"),
+            "missing_tooling" => Some("tool_missing"),
             _ => unreachable!("unknown real-shell case: {case}"),
         };
         match label {
@@ -9708,7 +9734,12 @@ fn readiness_always_runs_guest_python_helper_between_identity_checks() {
         "{text}"
     );
     assert!(
-        checks[1].contains("python3 -I ") && checks[1].contains(" ensure-dir "),
+        checks[1].contains("-- /bin/sh -c nonce=$1; shift; command -v python3")
+            && checks[1]
+                .split_once(" wssp-python3 ")
+                .and_then(|(_, launch)| launch.split_once(' '))
+                .is_some_and(|(_, helper)| helper.starts_with("-I -c "))
+            && checks[1].contains(" ensure-dir "),
         "{text}"
     );
     assert!(
@@ -9742,7 +9773,9 @@ fn dedup_readiness_keeps_every_script_failure_reason() {
         ("shell", Reason::GuestShell),
         ("arch", Reason::Architecture),
         ("repo", Reason::GuestRepo),
-        ("tooling", Reason::GuestTooling),
+        ("python3_missing", Reason::GuestTooling),
+        ("tool_missing", Reason::GuestTooling),
+        ("tooling", Reason::GuestCheck),
         ("unrecognized", Reason::GuestCheck),
     ] {
         let (client, log) = client_for_with_log("running");
@@ -9750,6 +9783,12 @@ fn dedup_readiness_keeps_every_script_failure_reason() {
         let error = bound_call!(client, verify_guest_identity(Some("x86_64"), false)).unwrap_err();
         assert_eq!(error.code, SandboxErrorCode::GuestUnavailable, "{label}");
         assert_eq!(error.readiness_reason(), Some(reason), "{label}");
+        if matches!(label, "python3_missing" | "tool_missing") {
+            assert_eq!(error.readiness_check().unwrap().as_str(), label);
+            assert_eq!(error.diagnostic(), Some(label));
+        } else {
+            assert_eq!(error.readiness_check(), None);
+        }
     }
 }
 

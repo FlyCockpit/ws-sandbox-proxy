@@ -23,7 +23,7 @@ import {
   TEMPLATE_SLUG_PATTERN,
   TEMPLATE_TAG_PATTERN,
 } from "@wssp/template-recipe";
-import { isPrismaUniqueViolation } from "../lib/prisma-errors";
+import { isPrismaUniqueViolation, isUniqueConstraintViolation } from "../lib/prisma-errors";
 import { authorizeServiceIntent, serviceResourceFilter } from "../lib/sdk-key-access";
 import type { Principal } from "../sandbox/contracts";
 import { lockOwnerPlacement } from "../sandbox/direct-placement";
@@ -33,6 +33,7 @@ import {
   templateNotFound,
   templateRevisionExists,
 } from "../sandbox/errors";
+import { rethrowSlugCollision } from "../sandbox/image-store/template-slug";
 import { requireBuildTarget } from "../sandbox/pool-placement";
 import { buildIdOf, grantOf, isBrowserSession, recordedKeyIdOf } from "../sandbox/principal-kinds";
 import { loadRevisionDefaults } from "../sandbox/revision-config";
@@ -218,7 +219,11 @@ async function resolveTargetTemplate(
     });
     return created.id;
   } catch (error) {
-    if (isPrismaUniqueViolation(error)) throw templateRevisionExists();
+    if (
+      isPrismaUniqueViolation(error) &&
+      !isUniqueConstraintViolation(error, "sandbox_logical_template_active_slug")
+    )
+      throw templateRevisionExists();
     throw error;
   }
 }
@@ -429,202 +434,213 @@ export async function acceptTemplateBuild(
     }),
   );
 
-  const outcome = await prisma.$transaction(async (tx): Promise<AcceptedTemplateBuild> => {
-    await lockOwnerForAdmission(tx, principal.ownerId);
-    // Mutation authority serializes with revocation: the key is locked and
-    // revalidated inside this transaction and stays locked through commit,
-    // so a revocation either commits first (refused here) or waits for this
-    // build. Entry authorization alone cannot roll back a committed tag move.
-    await authorizeServiceIntent(principal, "templates.build", tx);
-    await lockOwnerPlacement(tx, principal.ownerId);
-    const prior = await tx.sandboxTemplateBuild.findUnique({
-      where: {
-        userId_idempotencyKey: { userId: principal.ownerId, idempotencyKey: input.idempotencyKey },
-      },
-      select: { ...buildViewSelect, requestBodyHash: true, principalKey: true },
-    });
-    if (prior) {
-      if (
-        prior.requestBodyHash !== requestBodyHash ||
-        prior.principalKey !== accepting.principalKey
-      )
-        throw new ORPCError("CONFLICT", { data: { code: "sandbox.idempotency_conflict" } });
-      const { requestBodyHash: _hash, principalKey: _key, ...build } = prior;
-      // The accepting request's replay gets the upload handle again (§3.6).
-      return {
-        build,
-        joined: false,
-        cacheHit: build.cacheHitRevisionId !== null,
-        needsContext: build.state === "AWAITING_CONTEXT",
-      };
-    }
-    // The base, under the requester's revision allowlist.
-    const base = await resolveTemplateRevision(
-      tx,
-      principal,
-      recipeFromSelector(parsed.recipe.from),
-    );
-    const baseEnvs = Object.fromEntries(await loadRevisionDefaults(tx, base.id, principal.ownerId));
-    let exec: ReturnType<typeof buildExecPlan>;
-    try {
-      exec = buildExecPlan({
-        recipe: parsed.recipe,
-        buildArgs: input.buildArgs ?? {},
-        baseEnvs,
-        guest: { uid: base.guestUid, gid: base.guestGid },
+  const outcome = await prisma
+    .$transaction(async (tx): Promise<AcceptedTemplateBuild> => {
+      await lockOwnerForAdmission(tx, principal.ownerId);
+      // Mutation authority serializes with revocation: the key is locked and
+      // revalidated inside this transaction and stays locked through commit,
+      // so a revocation either commits first (refused here) or waits for this
+      // build. Entry authorization alone cannot roll back a committed tag move.
+      await authorizeServiceIntent(principal, "templates.build", tx);
+      await lockOwnerPlacement(tx, principal.ownerId);
+      const prior = await tx.sandboxTemplateBuild.findUnique({
+        where: {
+          userId_idempotencyKey: {
+            userId: principal.ownerId,
+            idempotencyKey: input.idempotencyKey,
+          },
+        },
+        select: { ...buildViewSelect, requestBodyHash: true, principalKey: true },
       });
-    } catch (error) {
-      if (error instanceof RecipeError) throw recipeInvalid(error.code, error);
-      throw error;
-    }
-    const templateId = await resolveTargetTemplate(tx, principal, input.template);
-    const [template] = await tx.$queryRaw<{ archivedAt: Date | null }[]>`
+      if (prior) {
+        if (
+          prior.requestBodyHash !== requestBodyHash ||
+          prior.principalKey !== accepting.principalKey
+        )
+          throw new ORPCError("CONFLICT", { data: { code: "sandbox.idempotency_conflict" } });
+        const { requestBodyHash: _hash, principalKey: _key, ...build } = prior;
+        // The accepting request's replay gets the upload handle again (§3.6).
+        return {
+          build,
+          joined: false,
+          cacheHit: build.cacheHitRevisionId !== null,
+          needsContext: build.state === "AWAITING_CONTEXT",
+        };
+      }
+      // The base, under the requester's revision allowlist.
+      const base = await resolveTemplateRevision(
+        tx,
+        principal,
+        recipeFromSelector(parsed.recipe.from),
+      );
+      const baseEnvs = Object.fromEntries(
+        await loadRevisionDefaults(tx, base.id, principal.ownerId),
+      );
+      let exec: ReturnType<typeof buildExecPlan>;
+      try {
+        exec = buildExecPlan({
+          recipe: parsed.recipe,
+          buildArgs: input.buildArgs ?? {},
+          baseEnvs,
+          guest: { uid: base.guestUid, gid: base.guestGid },
+        });
+      } catch (error) {
+        if (error instanceof RecipeError) throw recipeInvalid(error.code, error);
+        throw error;
+      }
+      const templateId = await resolveTargetTemplate(tx, principal, input.template);
+      const [template] = await tx.$queryRaw<{ archivedAt: Date | null }[]>`
       SELECT "archivedAt" FROM sandbox_logical_template
       WHERE id = ${templateId} AND "userId" = ${principal.ownerId} FOR UPDATE`;
-    if (!template || template.archivedAt) throw templateNotFound();
-    // A community template is built only by its own community paths (D-G).
-    await refuseCommunityWrite(tx, principal.ownerId, templateId);
-    if (input.sandboxHostId !== undefined) {
-      // A direct target is always an own host (as for any create).
-      const host = await tx.sandboxHost.findFirst({
-        where: {
-          AND: [
-            serviceResourceFilter(principal, "host"),
-            { id: input.sandboxHostId, userId: principal.ownerId },
-          ],
-        },
-        select: { id: true },
-      });
-      if (!host) throw hostNotFound();
-    } else await requirePoolUse(tx, principal, input.poolId as string);
-    let size: { cpuCount: number; memoryMiB: number; diskGiB: number };
-    try {
-      size = resolveVmSize(
-        {
-          cpuCount: base.cpuCount,
-          memoryMiB: base.memoryMiB,
-          // Unsized builds stay small: the build disk is the published
-          // revision's floor, and every descendant's.
-          diskGiB: Math.min(base.minDiskGiB + BUILD_DISK_HEADROOM_GIB, VM_SIZE_LIMITS.diskGiBMax),
-        },
-        { ...(parsed.recipe.resources ?? {}), ...(input.resources ?? {}) },
-      );
-    } catch {
-      throw recipeInvalid("recipe_resources_invalid");
-    }
-    // The build VM's root holds the base image: it needs at least the base's
-    // floor (the same refusal as a sandbox create).
-    assertDiskFitsImage(base, size.diskGiB);
-    const defaultDiskGiB = input.defaultDiskGiB ?? Math.max(base.defaultDiskGiB, size.diskGiB);
-    if (defaultDiskGiB < size.diskGiB) throw diskBelowImage();
-    const digest = await buildDigest({
-      recipeDigest,
-      baseRevisionId: base.id,
-      baseFingerprint: base.incusFingerprint,
-      args: exec.plan.args,
-      contextSha256: hasCopy ? (input.contextSha256 ?? null) : null,
-      egressRequest: parsed.egress?.request ?? null,
-      // The resolved size, not the raw overrides: the same effective VM
-      // reached through recipe or request values is the same result.
-      resources: { ...size, defaultDiskGiB },
-    });
-    const targetKey = input.poolId ?? (input.sandboxHostId as string);
-    const common = {
-      userId: principal.ownerId,
-      templateId,
-      tag,
-      ...accepting,
-      idempotencyKey: input.idempotencyKey,
-      requestBodyHash,
-      recipe: parsed.recipe as unknown as Prisma.InputJsonValue,
-      recipeDigest,
-      buildDigest: digest,
-      sourceFormat,
-      dockerfileText: sourceFormat === "DOCKERFILE" ? (input.dockerfile ?? null) : null,
-      baseRevisionId: base.id,
-      baseFingerprint: base.incusFingerprint,
-      buildArgs: (input.buildArgs ?? {}) as Prisma.InputJsonValue,
-      contextSha256: hasCopy ? (input.contextSha256 ?? null) : null,
-      contextBytes: hasCopy ? BigInt(input.contextBytes ?? 0) : null,
-      poolId: input.poolId ?? null,
-      requestedHostId: input.sandboxHostId ?? null,
-      targetKey,
-      ...size,
-      defaultDiskGiB,
-      egressRequest: parsed.egress
-        ? (parsed.egress.request as unknown as Prisma.InputJsonValue)
-        : undefined,
-      egressPresets: parsed.egress?.presets ?? [],
-      timeoutMinutes,
-      waitForCapacityMs,
-      chargeMonth: chargeMonthOf(now),
-      noCache: input.noCache === true,
-    };
-    if (input.noCache !== true) {
-      const hit = await findCacheHit(tx, principal, templateId, digest);
-      if (hit) {
-        // No VM, no minutes; the tag moves in this transaction (§3.2).
-        await tx.sandboxTemplateTag.upsert({
-          where: { templateId_tag: { templateId, tag } },
-          create: { userId: principal.ownerId, templateId, revisionId: hit, tag },
-          update: { revisionId: hit },
+      if (!template || template.archivedAt) throw templateNotFound();
+      // A community template is built only by its own community paths (D-G).
+      await refuseCommunityWrite(tx, principal.ownerId, templateId);
+      if (input.sandboxHostId !== undefined) {
+        // A direct target is always an own host (as for any create).
+        const host = await tx.sandboxHost.findFirst({
+          where: {
+            AND: [
+              serviceResourceFilter(principal, "host"),
+              { id: input.sandboxHostId, userId: principal.ownerId },
+            ],
+          },
+          select: { id: true },
         });
-        const build = await tx.sandboxTemplateBuild.create({
-          data: {
-            ...common,
-            state: "SUCCEEDED",
-            cacheHitRevisionId: hit,
-            reservedMinutes: 0,
-            chargedMinutes: 0,
-            minutesSettled: true,
-            steps: [],
-            completedAt: now,
-            cleanupState: "DONE",
-            cleanupDoneAt: now,
+        if (!host) throw hostNotFound();
+      } else await requirePoolUse(tx, principal, input.poolId as string);
+      let size: { cpuCount: number; memoryMiB: number; diskGiB: number };
+      try {
+        size = resolveVmSize(
+          {
+            cpuCount: base.cpuCount,
+            memoryMiB: base.memoryMiB,
+            // Unsized builds stay small: the build disk is the published
+            // revision's floor, and every descendant's.
+            diskGiB: Math.min(base.minDiskGiB + BUILD_DISK_HEADROOM_GIB, VM_SIZE_LIMITS.diskGiBMax),
+          },
+          { ...(parsed.recipe.resources ?? {}), ...(input.resources ?? {}) },
+        );
+      } catch {
+        throw recipeInvalid("recipe_resources_invalid");
+      }
+      // The build VM's root holds the base image: it needs at least the base's
+      // floor (the same refusal as a sandbox create).
+      assertDiskFitsImage(base, size.diskGiB);
+      const defaultDiskGiB = input.defaultDiskGiB ?? Math.max(base.defaultDiskGiB, size.diskGiB);
+      if (defaultDiskGiB < size.diskGiB) throw diskBelowImage();
+      const digest = await buildDigest({
+        recipeDigest,
+        baseRevisionId: base.id,
+        baseFingerprint: base.incusFingerprint,
+        args: exec.plan.args,
+        contextSha256: hasCopy ? (input.contextSha256 ?? null) : null,
+        egressRequest: parsed.egress?.request ?? null,
+        // The resolved size, not the raw overrides: the same effective VM
+        // reached through recipe or request values is the same result.
+        resources: { ...size, defaultDiskGiB },
+      });
+      const targetKey = input.poolId ?? (input.sandboxHostId as string);
+      const common = {
+        userId: principal.ownerId,
+        templateId,
+        tag,
+        ...accepting,
+        idempotencyKey: input.idempotencyKey,
+        requestBodyHash,
+        recipe: parsed.recipe as unknown as Prisma.InputJsonValue,
+        recipeDigest,
+        buildDigest: digest,
+        sourceFormat,
+        dockerfileText: sourceFormat === "DOCKERFILE" ? (input.dockerfile ?? null) : null,
+        baseRevisionId: base.id,
+        baseFingerprint: base.incusFingerprint,
+        buildArgs: (input.buildArgs ?? {}) as Prisma.InputJsonValue,
+        contextSha256: hasCopy ? (input.contextSha256 ?? null) : null,
+        contextBytes: hasCopy ? BigInt(input.contextBytes ?? 0) : null,
+        poolId: input.poolId ?? null,
+        requestedHostId: input.sandboxHostId ?? null,
+        targetKey,
+        ...size,
+        defaultDiskGiB,
+        egressRequest: parsed.egress
+          ? (parsed.egress.request as unknown as Prisma.InputJsonValue)
+          : undefined,
+        egressPresets: parsed.egress?.presets ?? [],
+        timeoutMinutes,
+        waitForCapacityMs,
+        chargeMonth: chargeMonthOf(now),
+        noCache: input.noCache === true,
+      };
+      if (input.noCache !== true) {
+        const hit = await findCacheHit(tx, principal, templateId, digest);
+        if (hit) {
+          // No VM, no minutes; the tag moves in this transaction (§3.2).
+          await tx.sandboxTemplateTag.upsert({
+            where: { templateId_tag: { templateId, tag } },
+            create: { userId: principal.ownerId, templateId, revisionId: hit, tag },
+            update: { revisionId: hit },
+          });
+          const build = await tx.sandboxTemplateBuild.create({
+            data: {
+              ...common,
+              state: "SUCCEEDED",
+              cacheHitRevisionId: hit,
+              reservedMinutes: 0,
+              chargedMinutes: 0,
+              minutesSettled: true,
+              steps: [],
+              completedAt: now,
+              cleanupState: "DONE",
+              cleanupDoneAt: now,
+            },
+            select: buildViewSelect,
+          });
+          return { build, joined: false, cacheHit: true, needsContext: false };
+        }
+        // Join an identical active build of the same target and principal.
+        const active = await tx.sandboxTemplateBuild.findFirst({
+          where: {
+            userId: principal.ownerId,
+            templateId,
+            tag,
+            buildDigest: digest,
+            targetKey,
+            principalKey: accepting.principalKey,
+            state: {
+              in: ["AWAITING_CONTEXT", "QUEUED", "PLACING", "RUNNING", "STOPPING", "CAPTURING"],
+            },
+            noCache: false,
           },
           select: buildViewSelect,
         });
-        return { build, joined: false, cacheHit: true, needsContext: false };
+        if (active) return { build: active, joined: true, cacheHit: false, needsContext: false };
       }
-      // Join an identical active build of the same target and principal.
-      const active = await tx.sandboxTemplateBuild.findFirst({
-        where: {
-          userId: principal.ownerId,
+      // A build no builder could ever take is refused now, never accepted to
+      // fail at placement (a cache hit or a join above needs no builder).
+      await requireBuildTarget(
+        tx,
+        principal,
+        { poolId: input.poolId ?? null, requestedHostId: input.sandboxHostId ?? null },
+        {
           templateId,
-          tag,
-          buildDigest: digest,
-          targetKey,
-          principalKey: accepting.principalKey,
-          state: {
-            in: ["AWAITING_CONTEXT", "QUEUED", "PLACING", "RUNNING", "STOPPING", "CAPTURING"],
-          },
-          noCache: false,
+          baseRevisionId: base.id,
+          size,
+          timeoutMs: templateBuildLeaseMs(timeoutMinutes, config.captureWindowMinutes),
         },
-        select: buildViewSelect,
+      );
+      const build = await insertBuildLocked(tx, common, {
+        hasContext: hasCopy,
+        steps: initialStepRecords(exec.steps),
+        now,
+        config,
       });
-      if (active) return { build: active, joined: true, cacheHit: false, needsContext: false };
-    }
-    // A build no builder could ever take is refused now, never accepted to
-    // fail at placement (a cache hit or a join above needs no builder).
-    await requireBuildTarget(
-      tx,
-      principal,
-      { poolId: input.poolId ?? null, requestedHostId: input.sandboxHostId ?? null },
-      {
-        templateId,
-        baseRevisionId: base.id,
-        size,
-        timeoutMs: templateBuildLeaseMs(timeoutMinutes, config.captureWindowMinutes),
-      },
-    );
-    const build = await insertBuildLocked(tx, common, {
-      hasContext: hasCopy,
-      steps: initialStepRecords(exec.steps),
-      now,
-      config,
+      return { build, joined: false, cacheHit: false, needsContext: hasCopy };
+    })
+    .catch(async (error: unknown) => {
+      if ("slug" in input.template)
+        await rethrowSlugCollision(error, principal, input.template.slug);
+      throw error;
     });
-    return { build, joined: false, cacheHit: false, needsContext: hasCopy };
-  });
   if (outcome.build.state === "QUEUED") notifyTemplateBuildsChanged();
   return outcome;
 }

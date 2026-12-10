@@ -13,6 +13,10 @@ vi.mock("@wssp/queue", () => ({
   imageStoreMaintenanceQueue: {},
   ensureRunnableJob: vi.fn(),
 }));
+vi.mock("../budgets", () => ({
+  consumeCreateConnectBudget: async () => {},
+  consumeSandboxWriteBudget: async () => {},
+}));
 vi.mock("@wssp/db", async () => ({
   default: (await (await import("@wssp/db/testing/pg")).pgTestDatabase()).prisma,
 }));
@@ -20,8 +24,12 @@ vi.mock("@wssp/db", async () => ({
 import { randomUUID } from "node:crypto";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { UBUNTU_CLOUD_PREP_V1_DIGEST } from "../../template-builds/community/catalog";
+import { sessionPrincipal } from "../contracts";
+import { retireTemplateRevision } from "../services/templates";
 import {
   seedLaunchHost,
+  seedMintSession,
   seedSandboxInstance,
   seedTemplateRevision,
 } from "../testing/resource-fixtures";
@@ -656,6 +664,239 @@ describe("image store maintenance against real PostgreSQL", () => {
         where: { userId: ownerId, revision: 2, retiredAt: null },
       }),
     ).toBe(201);
+  });
+
+  it.each(["retire", "prune"] as const)(
+    "R4: auto-prune evaluates tag guards under the template lock (%s first)",
+    async (first) => {
+      const userId = randomUUID();
+      await db.inspect.user.create({
+        data: {
+          id: userId,
+          name: "Owner",
+          email: `${userId}@example.test`,
+          twoFactorEnabled: true,
+          emailVerified: true,
+        },
+      });
+      const session = await seedMintSession(db.inspect, sessionPrincipal(userId));
+      const template = await db.inspect.sandboxTemplate.create({
+        data: {
+          id: `000-r4-${first}`,
+          userId,
+          slug: "community",
+          label: "Community",
+          communitySource: "ubuntu-26.04",
+          pruneAfterDays: 1,
+          captureKeep: 1,
+        },
+      });
+      const olderBuildId = randomUUID();
+      const newestBuildId = randomUUID();
+      const older = await db.inspect.sandboxTemplateRevision.create({
+        data: {
+          userId,
+          templateId: template.id,
+          revision: 2,
+          incusFingerprint: fp(),
+          architecture: "x86_64",
+          manifestDigest: "d".repeat(64),
+          sourceKind: "BUILD",
+          buildId: olderBuildId,
+          recipeDigest: "d".repeat(64),
+          builtWithRoot: true,
+          builtWithWsspRecipe: true,
+          captureTag: "latest",
+          createdAt: new Date(Date.now() - 10 * 86_400_000),
+        },
+      });
+      const newest = await db.inspect.sandboxTemplateRevision.create({
+        data: {
+          userId,
+          templateId: template.id,
+          revision: 5,
+          incusFingerprint: fp(),
+          architecture: "x86_64",
+          manifestDigest: "d".repeat(64),
+          sourceKind: "BUILD",
+          buildId: newestBuildId,
+          recipeDigest: "d".repeat(64),
+          builtWithRoot: true,
+          builtWithWsspRecipe: true,
+          captureTag: "latest",
+        },
+      });
+      // Pending outputs count in the existing keep window but cannot be
+      // promoted. This makes the untagged older revision pruneable even
+      // after manual retirement, unless the freshly moved tag protects it.
+      await db.inspect.sandboxTemplateRevision.create({
+        data: {
+          userId,
+          templateId: template.id,
+          revision: 6,
+          incusFingerprint: fp(),
+          architecture: "x86_64",
+          manifestDigest: "d".repeat(64),
+          sourceKind: "BUILD",
+          buildId: randomUUID(),
+          recipeDigest: "d".repeat(64),
+          builtWithRoot: true,
+          builtWithWsspRecipe: true,
+          captureTag: "latest",
+          pendingVerifyBuildId: randomUUID(),
+        },
+      });
+      const hostId = randomUUID();
+      await db.inspect.sandboxTemplateBuild.createMany({
+        data: [
+          { id: olderBuildId, revisionId: older.id },
+          { id: newestBuildId, revisionId: newest.id },
+        ].map((build) => ({
+          ...build,
+          userId,
+          templateId: template.id,
+          tag: "latest",
+          principalKind: "session" as const,
+          idempotencyKey: randomUUID(),
+          requestBodyHash: "hash",
+          recipe: { v: 1 },
+          recipeDigest: UBUNTU_CLOUD_PREP_V1_DIGEST,
+          buildDigest: "b".repeat(64),
+          sourceFormat: "RECIPE" as const,
+          baseRevisionId: older.id,
+          baseFingerprint: fp(),
+          requestedHostId: hostId,
+          targetKey: hostId,
+          principalKey: "s",
+          cpuCount: 1,
+          memoryMiB: 1024,
+          diskGiB: 8,
+          defaultDiskGiB: 8,
+          timeoutMinutes: 60,
+          reservedMinutes: 60,
+          chargedMinutes: 0,
+          minutesSettled: true,
+          chargeMonth: new Date("2026-12-01T00:00:00Z"),
+          state: "SUCCEEDED" as const,
+          completedAt: new Date(),
+          origin: "COMMUNITY_PREP" as const,
+          verifyRequired: true,
+          noCache: true,
+          cleanupState: "DONE" as const,
+          cleanupDoneAt: new Date(),
+        })),
+      });
+      await db.inspect.sandboxTemplateTag.create({
+        data: { userId, templateId: template.id, tag: "latest", revisionId: newest.id },
+      });
+      // Start the bounded rotating scan at this template, independent of
+      // fixtures from earlier tests in this file.
+      await db.inspect.appSetting.upsert({
+        where: { key: "image-store.prune.cursor" },
+        create: { key: "image-store.prune.cursor", value: "" },
+        update: { value: "" },
+      });
+      const actions = {
+        retire: () => retireTemplateRevision(session, { id: newest.id }),
+        prune: () => pruneTemplateRevisions(),
+      };
+      const second = first === "retire" ? "prune" : "retire";
+      // Match this template's lock rather than any earlier scan row.
+      const gate = db.pauseAt(first, { after: /FROM sandbox_logical_template.*FOR UPDATE/ });
+      const a = db.run(first, actions[first]);
+      let b: Promise<unknown> | undefined;
+      try {
+        await gate.waitReached();
+        b = db.run(second, actions[second]);
+        await db.waitUntilBlocked(second, { by: first });
+      } finally {
+        gate.release();
+        await Promise.all([a, b]);
+      }
+      const latest = await db.inspect.sandboxTemplateTag.findUnique({
+        where: { templateId_tag: { templateId: template.id, tag: "latest" } },
+        include: { Revision: true },
+      });
+      if (first === "retire") {
+        expect(latest).toMatchObject({
+          revisionId: older.id,
+          Revision: {
+            retiredAt: null,
+            sourceKind: "BUILD",
+            builtWithWsspRecipe: true,
+            pendingVerifyBuildId: null,
+          },
+        });
+      } else {
+        expect(latest).toBeNull();
+        expect(
+          await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({ where: { id: older.id } }),
+        ).toMatchObject({ retiredAt: expect.any(Date), retiredReason: "auto_prune" });
+      }
+    },
+  );
+
+  it("R4: auto-prune rechecks disabled policy and skips an owner pending deletion", async () => {
+    const revisions: string[] = [];
+    const templates: string[] = [];
+    for (const inactive of [false, true]) {
+      const userId = randomUUID();
+      await db.inspect.user.create({
+        data: {
+          id: userId,
+          name: "Owner",
+          email: `${userId}@example.test`,
+          deletionRequestedAt: inactive ? new Date() : null,
+        },
+      });
+      const template = await db.inspect.sandboxTemplate.create({
+        data: {
+          id: `000-r4-policy-${inactive}`,
+          userId,
+          slug: "prune-policy",
+          label: "Prune policy",
+          pruneAfterDays: 1,
+          captureKeep: 1,
+        },
+      });
+      templates.push(template.id);
+      for (const revision of [1, 2]) {
+        const row = await db.inspect.sandboxTemplateRevision.create({
+          data: {
+            userId,
+            templateId: template.id,
+            revision,
+            incusFingerprint: fp(),
+            architecture: "x86_64",
+            manifestDigest: "d".repeat(64),
+            createdAt: new Date(Date.now() - 10 * 86_400_000),
+          },
+        });
+        revisions.push(row.id);
+      }
+    }
+    await db.inspect.appSetting.upsert({
+      where: { key: "image-store.prune.cursor" },
+      create: { key: "image-store.prune.cursor", value: "" },
+      update: { value: "" },
+    });
+    const scan = db.pauseAt("prune-policy", { after: "sandboxTemplate.findMany" });
+    const pruning = db.run("prune-policy", () => pruneTemplateRevisions());
+    try {
+      await scan.waitReached();
+      await db.inspect.sandboxTemplate.update({
+        where: { id: templates[0]! },
+        data: { pruneAfterDays: null },
+      });
+    } finally {
+      scan.release();
+      await pruning;
+    }
+    expect(
+      await db.inspect.sandboxTemplateRevision.count({
+        where: { id: { in: revisions }, retiredAt: null },
+      }),
+    ).toBe(4);
   });
 });
 

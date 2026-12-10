@@ -1120,6 +1120,22 @@ fn exec_without_an_exit_code_or_with_a_refusal_exits_125() {
 }
 
 #[test]
+fn exec_missing_python3_names_the_tool_without_claiming_unknown_outcome() {
+    let failed = json!({"id":"op-1","sandboxId":"sbx-1","kind":"RUN_COMMAND","state":"FAILED","outcome":"failed","generation":1,"leaseIntent":null,"failure":{"resource":"command","effect":"none"},"errorCode":"guest_unavailable","readinessReason":"guest_tooling","readinessCheck":"python3_missing","createdAt":"2026-11-18T00:00:00.000Z","updatedAt":"2026-11-18T00:00:00.000Z","dispatchedAt":null,"completedAt":null});
+    let mut last = output_page(&[], None, true);
+    last["state"] = json!("FAILED");
+    let (_server, tmp) = exec_server(last, Some(failed));
+    let out = wssp(
+        tmp.path(),
+        &["sandbox", "exec", "sbx-1", "--", "sh", "-c", "echo hello"],
+    );
+    assert_eq!(out.status.code(), Some(125), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("guest_python3_missing: the guest has no python3 on PATH"));
+    assert!(!text(&out.stderr).contains("unknown outcome"));
+    assert!(!text(&out.stderr).contains("WSSP_PYTHON3_MISSING"));
+}
+
+#[test]
 fn exec_reports_server_validation_paths_and_reasons_in_text_and_json() {
     let issues = json!([
         {"path": ["argv", 2], "message": "must contain at most 512 characters"},
@@ -5025,6 +5041,39 @@ fn capture_resolves_template_or_creates_private_template_and_waits_for_revision(
                     assert!(text(&out.stdout).contains("GET /v1/operations/op-1"));
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn capture_slug_conflict_hint_preserves_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, request| {
+        if let Some(answer) = mutation_resolution(request) {
+            return answer;
+        }
+        api_error(
+            409,
+            "sandbox.template_slug_exists",
+            "slug already exists",
+            None,
+        )
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('B'));
+    for json in [false, true] {
+        let mut args = vec!["sandbox", "capture", "sbx-1", "--new-template", "my-image"];
+        if json {
+            args.push("--json");
+        }
+        let out = wssp(tmp.path(), &args);
+        assert_eq!(out.status.code(), Some(10));
+        assert!(
+            text(&out.stderr)
+                .contains("use --template <slug> to capture into the existing template")
+        );
+        if json {
+            let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(error["error"]["code"], "sandbox.template_slug_exists");
         }
     }
 }

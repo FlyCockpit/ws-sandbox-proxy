@@ -1,8 +1,10 @@
 import prisma from "@wssp/db";
+import { AccountDeletionConflictError, lockOwnerForAdmission } from "@wssp/db/account-deletion";
 import { readImageStoreEnv } from "@wssp/env/image-store-config";
 import { ensureRunnableJob, imageStoreMaintenanceQueue } from "@wssp/queue";
 import type { DiskJob } from "../disk-offload/jobs";
 import { keptDiskObjectKeys } from "../disk-offload/store";
+import { lockOwnerPlacement } from "../placement-lock";
 import { readCursor, writeCursor } from "./maintenance-cursor";
 import { digestImageObject } from "./object-digest";
 import { ACTIVE_OPERATION_STATES, artifactReferenced } from "./references";
@@ -538,7 +540,7 @@ export async function pruneTemplateRevisions(now = new Date()): Promise<number> 
       deletedAt: null,
       ...(cursor ? { id: { gt: cursor } } : {}),
     },
-    select: { id: true, userId: true, pruneAfterDays: true, captureKeep: true },
+    select: { id: true, userId: true },
     orderBy: { id: "asc" },
     take: PAGE,
   });
@@ -546,26 +548,48 @@ export async function pruneTemplateRevisions(now = new Date()): Promise<number> 
   await writeCursor(CURSOR.prune, templates.length < PAGE ? undefined : templates.at(-1)?.id);
   let retired = 0;
   for (const template of templates) {
-    const cutoff = new Date(now.getTime() - (template.pruneAfterDays ?? 0) * DAY_MS);
-    const rows = await prisma.$executeRaw`
-      UPDATE sandbox_template_revision r SET "retiredAt" = ${now}, "retiredReason" = 'auto_prune'
-      WHERE r.id IN (
-        SELECT c.id FROM sandbox_template_revision c
-        WHERE c."templateId" = ${template.id} AND c."userId" = ${template.userId}
-          AND c."retiredAt" IS NULL AND c."createdAt" < ${cutoff}
-          -- Never a revision pending its verify VM, nor an active build's base (community-base I1).
-          AND c."pendingVerifyBuildId" IS NULL
-          AND NOT EXISTS (SELECT 1 FROM sandbox_template_build b
-            WHERE b."baseRevisionId" = c.id AND b."userId" = c."userId"
-              AND b.state::text IN ('AWAITING_CONTEXT', 'QUEUED', 'PLACING', 'RUNNING', 'STOPPING', 'CAPTURING', 'CANCELLING'))
-          AND NOT EXISTS (SELECT 1 FROM sandbox_template_tag g WHERE g."revisionId" = c.id)
-          AND NOT EXISTS (SELECT 1 FROM sandbox_instance s
-            WHERE s."templateRevisionId" = c.id AND s.state <> 'DELETED')
-          AND c.id NOT IN (SELECT k.id FROM sandbox_template_revision k
-            WHERE k."templateId" = c."templateId" AND k."retiredAt" IS NULL
-              AND k."captureTag" IS NOT DISTINCT FROM c."captureTag"
-            ORDER BY k.revision DESC LIMIT ${template.captureKeep})
-        ORDER BY c.revision ASC LIMIT 100)`;
+    const rows = await prisma.$transaction(async (tx) => {
+      try {
+        await lockOwnerForAdmission(tx, template.userId);
+      } catch (error) {
+        if (error instanceof AccountDeletionConflictError) return 0;
+        throw error;
+      }
+      await lockOwnerPlacement(tx, template.userId);
+      await tx.$queryRaw`SELECT id FROM sandbox_logical_template WHERE id = ${template.id} AND "userId" = ${template.userId} FOR UPDATE`;
+      const current = await tx.sandboxTemplate.findFirst({
+        where: {
+          id: template.id,
+          userId: template.userId,
+          archivedAt: null,
+          deletedAt: null,
+        },
+        select: { pruneAfterDays: true, captureKeep: true },
+      });
+      if (!current || current.pruneAfterDays === null) return 0;
+      const cutoff = new Date(now.getTime() - current.pruneAfterDays * DAY_MS);
+      // The tag guard must be evaluated AFTER the template lock: retirement
+      // may have just promoted an otherwise pruneable community revision.
+      return tx.$executeRaw`
+        UPDATE sandbox_template_revision r SET "retiredAt" = ${now}, "retiredReason" = 'auto_prune'
+        WHERE r.id IN (
+          SELECT c.id FROM sandbox_template_revision c
+          WHERE c."templateId" = ${template.id} AND c."userId" = ${template.userId}
+            AND c."retiredAt" IS NULL AND c."createdAt" < ${cutoff}
+            -- Never a revision pending its verify VM, nor an active build's base (community-base I1).
+            AND c."pendingVerifyBuildId" IS NULL
+            AND NOT EXISTS (SELECT 1 FROM sandbox_template_build b
+              WHERE b."baseRevisionId" = c.id AND b."userId" = c."userId"
+                AND b.state::text IN ('AWAITING_CONTEXT', 'QUEUED', 'PLACING', 'RUNNING', 'STOPPING', 'CAPTURING', 'CANCELLING'))
+            AND NOT EXISTS (SELECT 1 FROM sandbox_template_tag g WHERE g."revisionId" = c.id)
+            AND NOT EXISTS (SELECT 1 FROM sandbox_instance s
+              WHERE s."templateRevisionId" = c.id AND s.state <> 'DELETED')
+            AND c.id NOT IN (SELECT k.id FROM sandbox_template_revision k
+              WHERE k."templateId" = c."templateId" AND k."retiredAt" IS NULL
+                AND k."captureTag" IS NOT DISTINCT FROM c."captureTag"
+              ORDER BY k.revision DESC LIMIT ${current.captureKeep})
+          ORDER BY c.revision ASC LIMIT 100)`;
+    });
     retired += rows;
   }
   return retired;

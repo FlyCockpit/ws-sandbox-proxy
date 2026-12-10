@@ -190,6 +190,79 @@ describe("getOperationView", () => {
     ...overrides,
   });
 
+  it("projects the closed readiness reason/check and fixed detail for promoted and restore failures", async () => {
+    for (const code of ["guest_unavailable", "ssh_identity_incomplete", "restore_boot_failed"]) {
+      db.sandboxOperation.findFirst.mockResolvedValueOnce(
+        detail({
+          kind: "CREATE_SANDBOX",
+          state: "FAILED",
+          errorCode: code,
+          failure: { readinessReason: "ssh_identity_incomplete", readinessCheck: "sshd_inactive" },
+        }),
+      );
+      const view = await getOperationView(owner, { operationId: "op-1" });
+      expect(view).toMatchObject({
+        errorCode: code,
+        readinessReason: "ssh_identity_incomplete",
+        readinessCheck: "sshd_inactive",
+        failure: null,
+      });
+      expect(view.errorMessage).toContain("check: sshd_inactive");
+      expect(view.errorMessage).not.toContain("PRIVATE-LEGACY");
+    }
+    db.sandboxOperation.findFirst.mockResolvedValueOnce(
+      detail({
+        kind: "CREATE_SANDBOX",
+        state: "FAILED",
+        errorCode: "ssh_identity_incomplete",
+        failure: { readinessReason: "ssh_identity_incomplete", readinessCheck: "unknown_check" },
+      }),
+    );
+    const view = await getOperationView(owner, { operationId: "op-1" });
+    expect(view).not.toHaveProperty("readinessCheck");
+    expect(view.errorMessage).toBe(safeOperationError("ssh_identity_incomplete").message);
+  });
+
+  it("non-lifecycle python3 failures retain effect and name the tool without claiming cleanup", async () => {
+    // RUN_COMMAND performs a second, owner-scoped read for its exit code.
+    db.sandboxOperation.findMany.mockResolvedValue([]);
+    for (const kind of [
+      "RUN_COMMAND",
+      "PUT_FILE",
+      "GET_FILE",
+      "STAT_PATH",
+      "LIST_DIR",
+      "MKDIR",
+      "REMOVE_PATH",
+      "MOVE_PATH",
+    ]) {
+      const resource = kind === "RUN_COMMAND" ? "command" : "filesystem";
+      db.sandboxOperation.findFirst.mockResolvedValueOnce(
+        detail({
+          kind,
+          state: "FAILED",
+          errorCode: "guest_unavailable",
+          failure: {
+            resource,
+            effect: "none",
+            readinessReason: "guest_tooling",
+            readinessCheck: "python3_missing",
+          },
+        }),
+      );
+      const view = await getOperationView(owner, { operationId: "op-1" });
+      expect(view).toMatchObject({
+        readinessReason: "guest_tooling",
+        readinessCheck: "python3_missing",
+        failure: { resource, effect: "none" },
+      });
+      expect(view.errorMessage).toContain(
+        "guest_python3_missing: the guest has no python3 on PATH",
+      );
+      expect(view.errorMessage).not.toContain("cleanup queued");
+    }
+  });
+
   it.each(OPERATION_KINDS)(
     "%s error code and message share one catalog entry for all public and legacy codes",
     async (kind) => {

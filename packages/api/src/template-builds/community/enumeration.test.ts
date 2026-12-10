@@ -80,7 +80,7 @@ const REVIEWED_LOADERS: Record<string, { count: number; reason: string }> = {
     reason: "prune keep-window subquery (the outer row is guarded); image label read (slug)",
   },
   "packages/api/src/sandbox/services/template-retire.ts": {
-    count: 4,
+    count: 5,
     reason:
       "retire (archive/retire revision): owner-scoped receipt replay and locked re-reads of the revision being retired; never a launch",
   },
@@ -109,7 +109,7 @@ const REVIEWED_LOADERS: Record<string, { count: number; reason: string }> = {
     reason: "foreign-copy access rule scoped to live revisions (metadata)",
   },
   "packages/api/src/sandbox/services/templates.ts": {
-    count: 13,
+    count: 10,
     reason:
       "owner metadata views (DTO shows source and pendingVerify), registration numbering, associate in-tx re-read, retire and delete (D-L)",
   },
@@ -151,12 +151,18 @@ describe("tag writers (§8.6, I1t)", () => {
     const writers: string[] = [];
     for (const { path, lines } of sources())
       lines.forEach((line) => {
-        if (/sandboxTemplateTag\.upsert\(/.test(line)) writers.push(path);
+        if (/sandboxTemplateTag\.(upsert|update|create|delete|deleteMany)\(/.test(line))
+          writers.push(path);
       });
     expect(writers.sort()).toEqual(
       [
         // Registration: a MANUAL revision it just created (never used for UPSTREAM, M1).
         "packages/api/src/sandbox/services/templates.ts",
+        // Template deletion: drops tags only after archiving and reference checks.
+        "packages/api/src/sandbox/services/templates.ts",
+        // Community reconciliation: repair invalid latest to prepared, or remove it.
+        "packages/api/src/template-builds/community/latest.ts",
+        "packages/api/src/template-builds/community/latest.ts",
         // setTag: `launchableRevisionWhere` on the target revision.
         "packages/api/src/sandbox/services/templates.ts",
         // Cache hit: a SUCCEEDED build's revision (never pending).
@@ -176,10 +182,28 @@ describe("tag writers (§8.6, I1t)", () => {
     );
     const orchestrator = read("packages/api/src/template-builds/orchestrator.ts");
     expect(orchestrator).toMatch(
-      /data: \{ pendingVerifyBuildId: null \},[\s\S]{0,400}sandboxTemplateTag\.upsert/,
+      /data: \{ pendingVerifyBuildId: null \},[\s\S]*await findCommunityLatestEligibleRevision\(tx,[\s\S]*sandboxTemplateTag\.upsert/,
     );
     const service = read("packages/api/src/template-builds/community/service.ts");
-    expect(service).not.toMatch(/sandboxTemplateTag\.(upsert|create)/);
+    expect(service).not.toMatch(/sandboxTemplateTag\.(upsert|update|create|delete|deleteMany)/);
+    const latest = read("packages/api/src/template-builds/community/latest.ts");
+    expect(latest).toMatch(/retiredAt: null,[\s\S]*launchableRevisionWhere\(\)/);
+    expect(latest).toMatch(/sourceKind: "BUILD",[\s\S]*buildId: \{ not: null \}/);
+    expect(latest).toContain('origin: "COMMUNITY_PREP"');
+    expect(latest).not.toContain("builtWithWsspRecipe:");
+    expect(latest.match(/await findCommunityLatestEligibleRevision\(tx,/g)).toHaveLength(2);
+    expect(latest).toContain('orderBy: { revision: "desc" }');
+  });
+
+  it("both manual retirement entries use the shared retirement and reconciliation boundary", () => {
+    const read = (path: string) => readFileSync(new URL(path, ROOT), "utf8");
+    const browser = read("packages/api/src/sandbox/services/templates.ts");
+    const native = read("packages/api/src/sandbox/services/template-retire.ts");
+    expect(browser).toContain('await retireRevisionLocked(tx, owner, input.id, "manual")');
+    expect(native).toContain('await retireRevisionLocked(tx, owner, input.revisionId, "manual",');
+    expect(native).toContain("await reconcileCommunityLatestLocked(tx,");
+    const refresh = read("packages/api/src/template-builds/community/service.ts");
+    expect(refresh).toContain("await reconcileCommunityLatestLocked(tx,");
   });
 });
 
@@ -190,7 +214,19 @@ describe("COMMUNITY_PREP writers (guest-sudo-plan review4 U3)", () => {
       lines.forEach((line) => {
         if (/origin:\s*"COMMUNITY_PREP"/.test(line)) writes.push(path);
       });
-    expect([...new Set(writes)]).toEqual(["packages/api/src/template-builds/community/service.ts"]);
+    expect([...new Set(writes)].sort()).toEqual([
+      "packages/api/src/template-builds/community/latest.ts",
+      "packages/api/src/template-builds/community/service.ts",
+    ]);
+    // The shared eligibility lookup reads origin; only the service inserts it.
+    const latest = readFileSync(
+      new URL("packages/api/src/template-builds/community/latest.ts", ROOT),
+      "utf8",
+    );
+    expect(latest).toMatch(
+      /sandboxTemplateBuild\.findFirst\(\{\s+where: \{[\s\S]*origin: "COMMUNITY_PREP"/,
+    );
+    expect(latest).not.toMatch(/sandboxTemplateBuild\.(create|update|upsert)/);
     const service = readFileSync(
       new URL("packages/api/src/template-builds/community/service.ts", ROOT),
       "utf8",

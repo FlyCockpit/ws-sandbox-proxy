@@ -3,6 +3,7 @@ import { isSdkErrorCode, publicOperationErrorCode, SDK_ERRORS } from "@wssp/sand
 import type { Principal } from "./contracts";
 import { recordedKeyIdOf } from "./principal-kinds";
 import { operationPublicSelect, toOperationDto } from "./public-dto";
+import { GUEST_PYTHON3_MISSING } from "./readiness-detail";
 
 /** The catalog message of a public error code; operation-only codes have none. */
 export function publicErrorMessage(code: string | null | undefined): string | undefined {
@@ -31,11 +32,15 @@ export async function receiptFailure(owner: Principal, id: string) {
       ...operation,
       errorCode: publicOperationErrorCode(operation.errorCode),
     });
-    const errorMessage = publicErrorMessage(dto.errorCode);
+    const errorMessage =
+      dto.readinessReason === "guest_tooling" && dto.readinessCheck === "python3_missing"
+        ? GUEST_PYTHON3_MISSING
+        : publicErrorMessage(dto.errorCode);
     return {
       errorCode: dto.errorCode,
       ...(errorMessage ? { errorMessage } : {}),
       ...(dto.readinessReason ? { readinessReason: dto.readinessReason } : {}),
+      ...(dto.readinessCheck ? { readinessCheck: dto.readinessCheck } : {}),
       ...(dto.reason ? { reason: dto.reason } : {}),
       ...(dto.captureDetail ? { captureDetail: dto.captureDetail } : {}),
       ...(dto.failure?.reason ? { failureReason: dto.failure.reason } : {}),

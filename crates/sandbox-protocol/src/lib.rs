@@ -107,10 +107,10 @@ pub use control::{
     AdoptPhase, AllocationVerdict, DISPATCH_AUDIT_PAGE_MAX, DaemonControlMessage,
     DispatchAuditEntry, DispatchAuditVerdict, HostTerminalPolicyControlV11,
     NestedVirtRefusalReason, OperationDispatch, PENDING_RECEIPTS_MAX, ProtocolErrorDetail,
-    ProtocolErrorReason, ReadinessFailureReason, ServerControlMessage, dispatch_vm_size,
-    encode_server_control, encode_server_control_for_version, parse_daemon_control,
-    parse_daemon_control_for_version, parse_server_control, parse_server_control_for_version,
-    valid_pending_receipts,
+    ProtocolErrorReason, ReadinessCheck, ReadinessFailureReason, ReadinessRecord,
+    ServerControlMessage, dispatch_vm_size, encode_server_control,
+    encode_server_control_for_version, parse_daemon_control, parse_daemon_control_for_version,
+    parse_server_control, parse_server_control_for_version, valid_pending_receipts,
 };
 pub use dispatch::{
     ALLOWED_HOST_DISPATCH_KINDS, DispatchKindClass, KEY_FREE_CLEANUP_KINDS,

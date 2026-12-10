@@ -312,9 +312,13 @@ pub(crate) fn parse_slug(value: &str) -> Result<String, String> {
 }
 
 /// Keep the original API error (and JSON code), adding advice only for a
-/// missing write/build scope on these template routes.
+/// missing write/build scope or a colliding slug on these template routes.
 pub(crate) fn write_error(error: anyhow::Error) -> anyhow::Error {
-    if crate::api::api_error_of(&error).is_some_and(|api| {
+    if crate::api::api_error_of(&error)
+        .is_some_and(|api| api.code == "sandbox.template_slug_exists")
+    {
+        error.context("use --template <slug> to capture into the existing template")
+    } else if crate::api::api_error_of(&error).is_some_and(|api| {
         api.status == 403
             && (api.code.eq_ignore_ascii_case("forbidden")
                 || api.code.to_ascii_lowercase().contains("insufficient_scope"))

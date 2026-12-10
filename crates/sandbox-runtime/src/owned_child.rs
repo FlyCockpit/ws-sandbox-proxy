@@ -176,6 +176,23 @@ pub enum ExitState {
 /// the child: callers keep custody of it (only `Gone` ends custody without
 /// a reap).
 pub fn exit_state(pid: u32, block: bool) -> io::Result<ExitState> {
+    Ok(match observe(pid, block)? {
+        Observation::Running => ExitState::Running,
+        Observation::Terminated(_) => ExitState::Exited,
+        Observation::Gone => ExitState::Gone,
+    })
+}
+
+/// One non-reaping observation: running, terminated (with the exit code when
+/// it exited normally, `None` when a signal killed it), or gone (`ECHILD`).
+enum Observation {
+    Running,
+    Terminated(Option<i32>),
+    Gone,
+}
+
+/// The single `waitid` behind [`exit_state`] and [`HostChild::exited_code`].
+fn observe(pid: u32, block: bool) -> io::Result<Observation> {
     let raw = i32::try_from(pid).map_err(|_| io::Error::from(Errno::EINVAL))?;
     let pid = RawPid::from_raw(raw).ok_or_else(|| io::Error::from(Errno::EINVAL))?;
     #[cfg(test)]
@@ -190,11 +207,11 @@ pub fn exit_state(pid: u32, block: bool) -> io::Result<ExitState> {
             return Err(err);
         }
         match waitid(WaitId::Pid(pid), options) {
-            Ok(None) => return Ok(ExitState::Running),
-            Ok(Some(status)) => return terminal_state(&status),
+            Ok(None) => return Ok(Observation::Running),
+            Ok(Some(status)) => return terminal_code(&status).map(Observation::Terminated),
             // A signal handler (quiesce, shutdown) interrupted the wait.
             Err(rustix::io::Errno::INTR) => continue,
-            Err(rustix::io::Errno::CHILD) => return Ok(ExitState::Gone),
+            Err(rustix::io::Errno::CHILD) => return Ok(Observation::Gone),
             Err(err) => return Err(err.into()),
         }
     }
@@ -203,9 +220,13 @@ pub fn exit_state(pid: u32, block: bool) -> io::Result<ExitState> {
 /// `WEXITED` reports only terminations: a normal exit (`CLD_EXITED`) or a
 /// death by any signal number (`CLD_KILLED` / `CLD_DUMPED`). Anything else
 /// is not proof of exit.
-fn terminal_state(status: &WaitIdStatus) -> io::Result<ExitState> {
-    if status.exited() || status.killed() || status.dumped() {
-        Ok(ExitState::Exited)
+/// The exit code is read from the same raw status (`si_status` of
+/// `CLD_EXITED`); a signal death has none.
+fn terminal_code(status: &WaitIdStatus) -> io::Result<Option<i32>> {
+    if status.exited() {
+        Ok(status.exit_status())
+    } else if status.killed() || status.dumped() {
+        Ok(None)
     } else {
         Err(io::Error::other(format!(
             "waitid reported a non-terminal state (si_code {})",
@@ -304,6 +325,26 @@ impl HostChild {
             ExitState::Gone => {
                 self.forget_lost();
                 Ok(true)
+            }
+        }
+    }
+
+    /// The leader's exit code once it has exited, WITHOUT reaping it (the
+    /// same `WNOWAIT` peek as [`Self::exited`]): `None` while it runs, `-1`
+    /// when a signal ended it or the kernel no longer knows it.
+    pub fn exited_code(&self) -> io::Result<Option<i32>> {
+        if let Some(status) = self.status {
+            return Ok(Some(status.code().unwrap_or(-1)));
+        }
+        if self.lost() {
+            return Ok(Some(-1));
+        }
+        match observe(self.id(), false)? {
+            Observation::Running => Ok(None),
+            Observation::Terminated(code) => Ok(Some(code.unwrap_or(-1))),
+            Observation::Gone => {
+                self.forget_lost();
+                Ok(Some(-1))
             }
         }
     }

@@ -34,6 +34,9 @@ vi.mock("@wssp/db", async () => ({
 import { randomUUID } from "node:crypto";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { isUniqueConstraintViolation } from "../../lib/prisma-errors";
+import type { ServicePrincipal } from "../../lib/sdk-key-access";
+import { ACTIVE_BUILD_STATES } from "../../template-builds/decide";
 import { lockOwnerPlacement } from "../direct-placement";
 import * as outbox from "../outbox";
 import { toOperationDto } from "../sdk-reads";
@@ -54,6 +57,7 @@ import {
   uploadLostAfterMs,
 } from "./captures";
 import { endTemplateUpload } from "./store-failure";
+import { rethrowSlugCollision, throwIfSlugCollision } from "./template-slug";
 
 const db = await pgTestDatabase();
 afterAll(() => db.close());
@@ -1022,6 +1026,376 @@ describe("the storage wait ends every capture with a cause (I1)", () => {
 });
 
 describe("capture into a new private template", () => {
+  afterEach(() => {
+    store.s3 = false;
+  });
+
+  async function newCapture(f: Awaited<ReturnType<typeof fixture>>, slug = "rollback-owned") {
+    const accepted = await captureSandbox(f.owner, {
+      id: f.sandbox.id,
+      idempotencyKey: randomUUID(),
+      newTemplate: { slug, label: slug },
+    });
+    const row = await db.inspect.sandboxTemplateCapture.findUniqueOrThrow({
+      where: { operationId: accepted.operationId },
+    });
+    expect(row.createdTemplate).toBe(true);
+    return row;
+  }
+
+  async function failPending(operationId: string) {
+    await db.inspect.sandboxOperation.update({
+      where: { id: operationId },
+      data: { state: "FAILED", errorCode: "capture_failed" },
+    });
+  }
+
+  async function alternateSandbox(f: Awaited<ReturnType<typeof fixture>>) {
+    // Capture admission is host-exclusive: a second in-flight capture needs
+    // another host, while both templates and admission locks remain owner-scoped.
+    const host = await seedLaunchHost(db.inspect, {
+      data: {
+        userId: f.ownerId,
+        slug: "other",
+        label: "Other",
+        status: "CONNECTED",
+        egressEnforcement: true,
+        daemonFeatures: FEATURES,
+        imageCacheEpoch: 1,
+      },
+    });
+    return seedSandboxInstance(db.inspect, {
+      data: {
+        userId: f.ownerId,
+        templateId: f.revision.id,
+        sandboxHostId: host.id,
+        originHostId: host.id,
+        state: "STOPPED",
+        diskGiB: 16,
+      },
+    });
+  }
+
+  it("store refusal archives the unused new template and the same slug can be retried", async () => {
+    const f = await fixture();
+    const before = await f.counters();
+    const c = await newCapture(f);
+    store.s3 = true;
+    await db.inspect.sandboxOperation.update({
+      where: { id: c.operationId },
+      data: { state: "ACCEPTED" },
+    });
+    expect(await hostResult(f, c.operationId, 1401)).toBe(true);
+    await db.inspect.sandboxTemplateCapture.update({
+      where: { operationId: c.operationId },
+      data: { errorDetail: "upload_refused.image_quota_exceeded" },
+    });
+    expect(await finalizeCapture(c.operationId)).toMatchObject({ kind: "failed" });
+    expect(
+      await db.inspect.sandboxTemplate.findUniqueOrThrow({ where: { id: c.templateId } }),
+    ).toMatchObject({ archivedAt: expect.any(Date) });
+    expect(
+      await db.inspect.sandboxTemplateRevision.count({ where: { templateId: c.templateId } }),
+    ).toBe(0);
+    expect(await f.counters()).toEqual(before);
+    const retry = await newCapture(f);
+    expect(retry.templateId).not.toBe(c.templateId);
+    expect(
+      await db.inspect.sandboxTemplate.findUniqueOrThrow({ where: { id: retry.templateId } }),
+    ).toMatchObject({ archivedAt: null });
+  });
+
+  it.each(["FAILED", "CANCELLED", "UNKNOWN_OUTCOME"] as const)(
+    "PENDING %s archives the unused template without rewriting the operation outcome",
+    async (state) => {
+      const f = await fixture();
+      const before = await f.counters();
+      const c = await newCapture(f);
+      await db.inspect.sandboxOperation.update({ where: { id: c.operationId }, data: { state } });
+      const now = new Date();
+      expect(await finalizeCapture(c.operationId, now)).toMatchObject({ kind: "failed" });
+      expect(
+        await db.inspect.sandboxTemplate.findUniqueOrThrow({ where: { id: c.templateId } }),
+      ).toMatchObject({ archivedAt: now });
+      expect(
+        await db.inspect.sandboxOperation.findUniqueOrThrow({ where: { id: c.operationId } }),
+      ).toMatchObject({ state });
+      expect(await finalizeCapture(c.operationId)).toEqual({ kind: "skipped" });
+      expect(await f.counters()).toEqual(before);
+    },
+  );
+
+  it("another accepted capture adopts the template before its creating capture fails", async () => {
+    const f = await fixture();
+    const c = await newCapture(f);
+    const sandbox = await alternateSandbox(f);
+    const second = await captureSandbox(f.owner, {
+      id: sandbox.id,
+      idempotencyKey: randomUUID(),
+      templateId: c.templateId,
+    });
+    await failPending(c.operationId);
+    expect(await finalizeCapture(c.operationId)).toMatchObject({ kind: "failed" });
+    expect(
+      await db.inspect.sandboxTemplate.findUniqueOrThrow({ where: { id: c.templateId } }),
+    ).toMatchObject({ archivedAt: null });
+    expect(
+      await db.inspect.sandboxTemplateCapture.findUniqueOrThrow({
+        where: { operationId: second.operationId },
+      }),
+    ).toMatchObject({ state: "PENDING", createdTemplate: false });
+  });
+
+  it.each([false, true])(
+    "a finalized template survives a later failed capture (retired=%s)",
+    async (retired) => {
+      const f = await fixture();
+      const c = await newCapture(f);
+      await db.inspect.sandboxOperation.update({
+        where: { id: c.operationId },
+        data: { state: "ACCEPTED" },
+      });
+      expect(await hostResult(f, c.operationId, 1402)).toBe(true);
+      expect(await finalizeCapture(c.operationId)).toMatchObject({ kind: "finalized" });
+      if (retired)
+        await db.inspect.sandboxTemplateRevision.updateMany({
+          where: { templateId: c.templateId },
+          data: { retiredAt: new Date(), retiredReason: "retention" },
+        });
+      const later = await captureSandbox(f.owner, {
+        id: f.sandbox.id,
+        idempotencyKey: randomUUID(),
+        templateId: c.templateId,
+      });
+      await failPending(later.operationId);
+      expect(await finalizeCapture(later.operationId)).toMatchObject({ kind: "failed" });
+      expect(
+        await db.inspect.sandboxTemplate.findUniqueOrThrow({ where: { id: c.templateId } }),
+      ).toMatchObject({ archivedAt: null });
+    },
+  );
+
+  it("a failed capture never archives a preexisting empty registration/build target", async () => {
+    const f = await fixture();
+    const template = await db.inspect.sandboxTemplate.create({
+      data: { userId: f.ownerId, slug: "preexisting", label: "Preexisting" },
+    });
+    const c = await captureSandbox(f.owner, {
+      id: f.sandbox.id,
+      idempotencyKey: randomUUID(),
+      templateId: template.id,
+    });
+    expect(
+      await db.inspect.sandboxTemplateCapture.findUniqueOrThrow({
+        where: { operationId: c.operationId },
+      }),
+    ).toMatchObject({ createdTemplate: false });
+    await failPending(c.operationId);
+    expect(await finalizeCapture(c.operationId)).toMatchObject({ kind: "failed" });
+    expect(
+      await db.inspect.sandboxTemplate.findUniqueOrThrow({ where: { id: template.id } }),
+    ).toMatchObject({ archivedAt: null });
+  });
+
+  it.each([false, true])(
+    "any adopted revision protects a creating capture's template (retired=%s)",
+    async (retired) => {
+      const f = await fixture();
+      const c = await newCapture(f);
+      await db.inspect.sandboxTemplateRevision.create({
+        data: {
+          userId: f.ownerId,
+          templateId: c.templateId,
+          revision: 1,
+          incusFingerprint: fp(1403),
+          architecture: "x86_64",
+          manifestDigest: "a".repeat(64),
+          sourceKind: "MANUAL",
+          retiredAt: retired ? new Date() : null,
+          retiredReason: retired ? "retention" : null,
+        },
+      });
+      // No tag is created: the revision predicate alone must protect it.
+      await failPending(c.operationId);
+      expect(await finalizeCapture(c.operationId)).toMatchObject({ kind: "failed" });
+      expect(
+        await db.inspect.sandboxTemplate.findUniqueOrThrow({ where: { id: c.templateId } }),
+      ).toMatchObject({ archivedAt: null });
+    },
+  );
+
+  it.each([false, true])(
+    "rollback preserves existing archive/delete timestamps (deleted=%s)",
+    async (deleted) => {
+      const f = await fixture();
+      const c = await newCapture(f);
+      const archivedAt = new Date("2026-12-01T00:00:00Z");
+      const deletedAt = deleted ? archivedAt : null;
+      await db.inspect.sandboxTemplate.update({
+        where: { id: c.templateId },
+        data: { archivedAt, deletedAt },
+      });
+      await failPending(c.operationId);
+      expect(await finalizeCapture(c.operationId)).toMatchObject({ kind: "failed" });
+      expect(
+        await db.inspect.sandboxTemplate.findUniqueOrThrow({ where: { id: c.templateId } }),
+      ).toMatchObject({ archivedAt, deletedAt });
+    },
+  );
+
+  it.each(["precheck", "race"])(
+    "restricted-key slug visibility matches registration (%s)",
+    async (path) => {
+      const f = await fixture();
+      await newCapture(f, "hidden");
+      const principal: ServicePrincipal = {
+        kind: "sdkKey",
+        credentialKind: "API",
+        ownSandboxesOnly: false,
+        expiresAt: null,
+        ownerId: f.ownerId,
+        keyId: "restricted-r2",
+        resourceMode: "ALLOWLIST",
+        scopes: new Set(["templates:write"]),
+        allowedHostIds: new Set([f.host.id]),
+        allowedRevisionIds: new Set([f.revision.id]),
+        allowedPoolIds: new Set(),
+      };
+      const check = (slug: string) =>
+        path === "precheck"
+          ? throwIfSlugCollision(db.prisma, principal, slug)
+          : rethrowSlugCollision(
+              { code: "P2002", meta: { target: "sandbox_logical_template_active_slug" } },
+              principal,
+              slug,
+            );
+      await expect(check("hidden")).rejects.toMatchObject({
+        data: { code: "sandbox.template_not_found" },
+      });
+      await expect(check("base")).rejects.toMatchObject({
+        data: { code: "sandbox.template_slug_exists" },
+      });
+    },
+  );
+
+  it.each(ACTIVE_BUILD_STATES)(
+    "an adopting %s build keeps the capture-owned template",
+    async (state) => {
+      const f = await fixture();
+      const c = await newCapture(f);
+      await db.inspect.sandboxTemplateBuild.create({
+        data: {
+          userId: f.ownerId,
+          templateId: c.templateId,
+          tag: "latest",
+          principalKind: "session",
+          idempotencyKey: randomUUID(),
+          requestBodyHash: "hash",
+          recipe: { v: 1 },
+          recipeDigest: "a".repeat(64),
+          buildDigest: "b".repeat(64),
+          sourceFormat: "RECIPE",
+          baseRevisionId: f.revision.id,
+          baseFingerprint: fp(1),
+          requestedHostId: f.host.id,
+          targetKey: f.host.id,
+          principalKey: "s",
+          cpuCount: 1,
+          memoryMiB: 1024,
+          diskGiB: 8,
+          defaultDiskGiB: 8,
+          timeoutMinutes: 60,
+          reservedMinutes: 60,
+          chargeMonth: new Date("2026-12-01T00:00:00Z"),
+          state,
+          ...(state === "CANCELLING" ? { cancelRequestedAt: new Date() } : {}),
+        },
+      });
+      await failPending(c.operationId);
+      expect(await finalizeCapture(c.operationId)).toMatchObject({ kind: "failed" });
+      expect(
+        await db.inspect.sandboxTemplate.findUniqueOrThrow({ where: { id: c.templateId } }),
+      ).toMatchObject({ archivedAt: null });
+    },
+  );
+
+  it.each(["acceptance", "failure"] as const)(
+    "template adoption racing rollback: %s commits first",
+    async (first) => {
+      const f = await fixture();
+      const c = await newCapture(f);
+      const sandbox = await alternateSandbox(f);
+      await failPending(c.operationId);
+      const accept = () =>
+        captureSandbox(f.owner, {
+          id: sandbox.id,
+          idempotencyKey: randomUUID(),
+          templateId: c.templateId,
+        });
+      const gate = db.pauseAt(first, { before: "$transaction.commit" });
+      const leading = db.run(first, async () => {
+        if (first === "acceptance") return accept();
+        return finalizeCapture(c.operationId);
+      });
+      try {
+        await gate.waitReached();
+        const other = first === "acceptance" ? "failure" : "acceptance";
+        // Attach rejection handling immediately: refusal is an expected outcome.
+        const following = db
+          .run(other, async () => {
+            if (first === "acceptance") return finalizeCapture(c.operationId);
+            return accept();
+          })
+          .then(
+            (value) => ({ value }),
+            (error: unknown) => ({ error }),
+          );
+        await db.waitUntilBlocked(other, { by: first });
+        gate.release();
+        await leading;
+        const result = await following;
+        const template = await db.inspect.sandboxTemplate.findUniqueOrThrow({
+          where: { id: c.templateId },
+        });
+        if (first === "acceptance") {
+          expect(result).toMatchObject({ value: { kind: "failed" } });
+          expect(template.archivedAt).toBeNull();
+          expect(
+            await db.inspect.sandboxTemplateCapture.count({
+              where: { templateId: c.templateId, state: "PENDING" },
+            }),
+          ).toBe(1);
+        } else {
+          expect(result).toMatchObject({ error: { data: { code: "sandbox.template_not_found" } } });
+          expect(template.archivedAt).not.toBeNull();
+          expect(
+            await db.inspect.sandboxTemplateCapture.count({
+              where: { templateId: c.templateId, state: "PENDING" },
+            }),
+          ).toBe(0);
+        }
+      } finally {
+        gate.release();
+        await leading;
+      }
+    },
+  );
+
+  it("recognizes the active-slug index from the real PostgreSQL adapter", async () => {
+    const f = await fixture();
+    try {
+      await db.inspect.sandboxTemplate.create({
+        data: { userId: f.ownerId, slug: "base", label: "Duplicate" },
+      });
+      throw new Error("Expected a slug violation");
+    } catch (error) {
+      expect(isUniqueConstraintViolation(error, "sandbox_logical_template_active_slug")).toBe(true);
+      expect(isUniqueConstraintViolation(error, "sandbox_template_tag_templateId_tag_key")).toBe(
+        false,
+      );
+    }
+  });
+
   it("commits the template and acceptance together, rolls both back on refusal, and replays one operation", async () => {
     const f = await fixture();
     const input = {
@@ -1159,7 +1533,7 @@ describe("capture into a new private template", () => {
     const failures = results.filter((result) => result.status === "rejected");
     expect(failures).toHaveLength(1);
     expect(failures[0]?.reason).toMatchObject({
-      data: { code: "sandbox.template_revision_exists" },
+      data: { code: "sandbox.template_slug_exists" },
     });
     expect(
       await db.inspect.sandboxTemplate.count({ where: { userId: f.ownerId, slug: "same-slug" } }),

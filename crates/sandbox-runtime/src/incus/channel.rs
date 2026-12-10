@@ -2,8 +2,9 @@
 //!
 //! Every channel is ONE `incus exec` client:
 //! `incus --project <p> exec --user 0 --group 0 --cwd <cwd> --env HOME=.. --env SHELL=..
-//! [--env TERM=<term>] (-t|-T) <wssp-sbx-<id>> -- python3 -I -S -c <channel-helper> launch
-//! <scope> <nonce> <uid> <gid> -- python3 -I -S -c <channel-helper> wrap WSSP_PID <nonce> …`.
+//! [--env TERM=<term>] (-t|-T) <wssp-sbx-<id>> -- /bin/sh -c <python-launcher>
+//! wssp-python3 <nonce> -I -S -c <channel-helper> launch <scope> <nonce> <uid> <gid>
+//! -- <resolved-python> -I -S -c <channel-helper> wrap WSSP_PID <nonce> …`.
 //!
 //! A relay channel (`tcp`/`unix`) is the same client with `-T` and the
 //! wrapper in its relay mode (`wrap WSSP_PID <nonce> tcp 0 … -- <port>`, or
@@ -96,7 +97,11 @@ fn launcher_args(
         }
     }
     args.extend([name.to_string(), "--".into()]);
-    args.extend(["python3", "-I", "-S", "-c", CHANNEL_HELPER].map(String::from));
+    args.extend(super::python_launch::wrap_python3_launch(
+        &request.nonce,
+        super::python_launch::Record::Channel,
+        ["-I", "-S", "-c", CHANNEL_HELPER].map(String::from),
+    )?);
     args.extend([
         "launch".to_string(),
         scope.to_string(),
@@ -110,7 +115,7 @@ fn launcher_args(
 
 /// The wrapper argv: mode, login, the preamble budget and the env limits the
 /// wrapper enforces on the preamble, then the workload argv.
-fn wrap_args(request: &SpawnChannelRequest) -> Vec<String> {
+fn wrap_args(request: &SpawnChannelRequest) -> Result<Vec<String>, RuntimeError> {
     let mode = match request.mode {
         ChannelMode::Pty { .. } => "pty",
         ChannelMode::Exec => "exec",
@@ -118,17 +123,9 @@ fn wrap_args(request: &SpawnChannelRequest) -> Vec<String> {
         ChannelMode::Unix { .. } => "unix",
     };
     let limits = sandbox_protocol::env_limits();
-    let mut args: Vec<String> = [
-        "python3",
-        "-I",
-        "-S",
-        "-c",
-        CHANNEL_HELPER,
-        "wrap",
-        "WSSP_PID",
-    ]
-    .map(String::from)
-    .to_vec();
+    let mut args: Vec<String> = ["-I", "-S", "-c", CHANNEL_HELPER, "wrap", "WSSP_PID"]
+        .map(String::from)
+        .to_vec();
     args.extend([
         request.nonce.clone(),
         mode.to_string(),
@@ -148,7 +145,11 @@ fn wrap_args(request: &SpawnChannelRequest) -> Vec<String> {
             args.extend(request.argv.iter().flatten().cloned());
         }
     }
-    args
+    super::python_launch::wrap_python3_launch(
+        &request.nonce,
+        super::python_launch::Record::Channel,
+        args,
+    )
 }
 
 fn channel_args(
@@ -158,7 +159,7 @@ fn channel_args(
     scope: &str,
 ) -> Result<Vec<String>, RuntimeError> {
     let mut args = launcher_args(client, bound, request, scope)?;
-    args.extend(wrap_args(request));
+    args.extend(wrap_args(request)?);
     Ok(args)
 }
 

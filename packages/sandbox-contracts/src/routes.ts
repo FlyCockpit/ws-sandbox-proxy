@@ -827,6 +827,7 @@ const buildErrors = [
   "template.build_context_busy",
   "template.build_egress_mode_unavailable",
   "sandbox.template_not_found",
+  "sandbox.template_slug_exists",
   "sandbox.host_not_found",
   "sandbox.pool_not_found",
   "sandbox.idempotency_conflict",
@@ -1570,6 +1571,7 @@ export const JSON_ROUTES = {
     errors: [
       "sandbox.capture_invalid",
       "sandbox.template_revision_exists",
+      "sandbox.template_slug_exists",
       "template.community_managed",
     ],
   },
@@ -1679,13 +1681,10 @@ export const JSON_ROUTES = {
     associateTemplateAvailabilityBodySchema,
     "sandbox.template_not_found",
   ),
-  registerTemplate: mutation(
-    "/v1/templates",
-    "templates.write",
-    ["templates:write"],
-    templateBodySchema,
-    null,
-  ),
+  registerTemplate: {
+    ...mutation("/v1/templates", "templates.write", ["templates:write"], templateBodySchema, null),
+    errors: ["sandbox.template_slug_exists", "sandbox.template_revision_exists"],
+  },
   deleteTemplate: {
     method: "delete",
     path: "/v1/templates/{id}",

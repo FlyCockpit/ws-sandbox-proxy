@@ -268,10 +268,13 @@ impl std::fmt::Display for EffectError {
 }
 impl std::error::Error for EffectError {}
 
-/// Post-issue code cannot return a NotIssued variant. Even a nested adapter's
-/// pre-issue proof becomes an observation about the already-issued parent.
+/// Post-issue code cannot accept arbitrary NotIssued errors. The sole exception
+/// is the closed parser proof that the outer Python launcher never exec'd the
+/// helper; nested adapters' pre-issue errors still become parent uncertainty.
 #[derive(Debug)]
 pub(crate) enum PostIssueError {
+    #[cfg(target_os = "linux")]
+    PythonLaunchRefused(crate::incus::python_launch::PythonLaunchRefused),
     #[cfg(target_os = "linux")]
     Completed(CompletionFailure),
     Unknown(Observation),
@@ -344,6 +347,10 @@ impl PostIssueError {
 impl From<PostIssueError> for EffectError {
     fn from(error: PostIssueError) -> Self {
         match error {
+            #[cfg(target_os = "linux")]
+            PostIssueError::PythonLaunchRefused(proof) => {
+                crate::before_issue::not_issued(proof.into_error())
+            }
             #[cfg(target_os = "linux")]
             PostIssueError::Completed(proof) => Self::Completed(proof),
             PostIssueError::Unknown(observation) => Self::Unknown(observation),

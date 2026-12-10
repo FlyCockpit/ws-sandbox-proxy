@@ -118,6 +118,7 @@ fn env_frame_refusal_is_not_issued() {
             &out.stdout,
             &out.stderr,
             "nonce",
+            out.status.code().unwrap_or(-1),
         )
         .unwrap_err()
         .into();
@@ -160,6 +161,84 @@ fn output(response: &crate::RunCommandResponse) -> Vec<u8> {
         .flat_map(|c| c.bytes.clone())
         .collect()
 }
+
+#[test]
+fn missing_python3_command_with_and_without_env_is_not_issued() {
+    for (env, stdin) in [
+        (vec![], None),
+        (vec![], Some(vec![b'x'; 256 * 1024])),
+        (vec![("APP".into(), "value".into())], None),
+    ] {
+        let client = client_for("passthrough");
+        let root = Path::new(&client.binary).parent().unwrap();
+        fs::write(root.join("no-python3"), "").unwrap();
+        let source = fs::read_to_string(&client.binary).unwrap();
+        // Run the real preflight script with an interpreter-free PATH. The
+        // launcher path is independently exercised by python_launch_tests.
+        let source = source.replace("helper=${4:-}", "helper=${4:-}\nif [ \"$helper\" = wssp-env-tools ]; then PATH=/no-python-here; export PATH; exec \"$@\"; fi");
+        install_executable(Path::new(&client.binary), &source, 0o755);
+        let supervisor = ExecSupervisor::new(client);
+        let mut req = run_req("missing-python3");
+        req.env = env;
+        req.stdin = stdin;
+        let error = supervisor
+            .run(&supervisor.bind(&req).unwrap(), &req)
+            .unwrap_err();
+        assert!(matches!(error, EffectError::NotIssued(_)));
+        assert_eq!(error.state(), OperationState::Failed);
+        assert_eq!(
+            error.failure().unwrap().effect,
+            sandbox_protocol::results::FailureEffect::None
+        );
+        assert_eq!(
+            error.readiness_check(),
+            Some(sandbox_protocol::ReadinessCheck::Python3Missing)
+        );
+    }
+}
+#[test]
+fn env_preflight_errors_other_than_python3_keep_their_previous_classification() {
+    use super::exec::env_wrapper_failure;
+    use crate::RuntimeError;
+
+    for code in [
+        SandboxErrorCode::UnknownOutcome,
+        SandboxErrorCode::Timeout,
+        SandboxErrorCode::Cancelled,
+        SandboxErrorCode::GuestUnavailable,
+    ] {
+        let error = env_wrapper_failure(RuntimeError::new(code, "other environment setup error"));
+        assert!(matches!(error, EffectError::Unknown(_)));
+        assert_eq!(error.code, code);
+        assert_eq!(error.state(), OperationState::UnknownOutcome);
+        assert!(error.failure().is_none());
+        assert!(error.readiness_check().is_none());
+    }
+
+    let mut client = client_for("passthrough");
+    let req = run_req("env-zero-budget");
+    let supervisor = ExecSupervisor::new(client.clone());
+    let bound = supervisor.bind(&req).unwrap();
+    let error = client
+        .env_wrapper(&bound, &[], "nonce", Duration::ZERO)
+        .unwrap_err();
+    let error = env_wrapper_failure(error);
+    assert!(matches!(error, EffectError::Unknown(_)));
+    assert_eq!(error.code, SandboxErrorCode::UnknownOutcome);
+    assert_eq!(error.state(), OperationState::UnknownOutcome);
+    assert!(error.failure().is_none());
+
+    client.cancelled = Some(Arc::new(crate::RuntimePermit::with_timeout(Duration::ZERO)));
+    let error = client
+        .env_wrapper(&bound, &[], "nonce", Duration::from_secs(5))
+        .unwrap_err();
+    let error = env_wrapper_failure(error);
+    assert!(matches!(error, EffectError::Unknown(_)));
+    assert_eq!(error.code, SandboxErrorCode::UnknownOutcome);
+    assert_eq!(error.state(), OperationState::UnknownOutcome);
+    assert!(error.failure().is_none());
+}
+
 fn write(supervisor: &ExecSupervisor, req: &RunCommandRequest, bytes: Vec<u8>, eof: bool) {
     supervisor
         .write_stdin(&WriteStdinRequest {
@@ -577,7 +656,10 @@ fn empty_and_identity_only_env_keep_spawn_and_stdin_parity() {
             "no env helper on the empty path"
         );
         let log = fs::read_to_string(root.join("incus.log")).unwrap();
-        assert!(log.contains("-- python3 -I -S -c"));
+        assert!(log.contains("-- /bin/sh -c nonce=$1; shift; command -v python3"));
+        let (_, launch) = log.split_once(" wssp-python3 ").expect("shared launcher");
+        let (_, helper) = launch.split_once(' ').expect("launcher nonce");
+        assert!(helper.starts_with("-I -S -c "), "{log}");
         assert!(log.contains("1000 1000 setsid -w /bin/sh -c"));
         assert!(!log.contains("wssp-env-tools"));
         assert!(!log.contains("WSSPENV"));

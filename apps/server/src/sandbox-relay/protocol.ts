@@ -54,6 +54,8 @@ import {
   RESULT_LIMITS,
   type RelayProtocolVersion,
   type RunAsV11,
+  readinessCheckFits,
+  readinessCheckSchema,
   readinessFailureReasonSchema,
   resourceIdSchema,
   resultBodySchema,
@@ -311,6 +313,7 @@ const wireErrorCodeSchema = z
 const protocolErrorDetailSchema = z
   .object({
     code: wireErrorCodeSchema,
+    check: readinessCheckSchema.optional(),
     /** A capacity reason with `host_capacity`; an egress refusal reason
      * (default-open egress §1.5) with `unsupported_capability`; the failed
      * readiness check with `guest_unavailable`. */
@@ -336,7 +339,16 @@ const protocolErrorDetailSchema = z
           egressRefusalReasonSchema.safeParse(error.reason).success)) ||
       (error.code === "guest_unavailable" &&
         readinessFailureReasonSchema.safeParse(error.reason).success),
-  );
+  )
+  .refine((error) => {
+    if (error.check === undefined) return true;
+    const reason = readinessFailureReasonSchema.safeParse(error.reason).data;
+    return (
+      error.code === "guest_unavailable" &&
+      reason !== undefined &&
+      readinessCheckFits(reason, error.check)
+    );
+  });
 
 const INVENTORY_PAGE_MAX_ENTRIES = 64;
 const INVENTORY_MAX_PAGES = 1024;

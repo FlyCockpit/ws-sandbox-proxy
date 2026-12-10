@@ -19,7 +19,9 @@
 //!   tokens only, never guest text.
 use std::time::Duration;
 
-use sandbox_protocol::{ReadinessFailureReason, SandboxErrorCode};
+#[cfg(test)]
+use sandbox_protocol::ReadinessFailureReason;
+use sandbox_protocol::{ReadinessCheck, ReadinessRecord, SandboxErrorCode};
 
 use super::client::{
     AgentWait, BoundInstance, ExecBound, IncusClient, IncusCommandOutput,
@@ -97,24 +99,26 @@ pub(super) fn parse_ssh_record(nonce: &str, out: &IncusCommandOutput) -> Option<
 }
 
 /// Ok, or the constant diagnostic label of the failed check.
-pub(super) fn decide_ssh(record: Option<SshState>) -> Result<(), &'static str> {
+pub(super) fn decide_ssh(record: Option<SshState>) -> Result<(), ReadinessCheck> {
     match record {
         Some(SshState::Skip | SshState::NoSshd | SshState::Ok) => Ok(()),
-        Some(SshState::Keys) => Err("host_keys"),
-        Some(SshState::Sshd) => Err("sshd_inactive"),
-        Some(SshState::Late) => Err("no_observation"),
-        Some(SshState::Error) => Err("check_failed"),
-        None => Err("no_record"),
+        Some(SshState::Keys) => Err(ReadinessCheck::HostKeys),
+        Some(SshState::Sshd) => Err(ReadinessCheck::SshdInactive),
+        Some(SshState::Late) => Err(ReadinessCheck::NoObservation),
+        Some(SshState::Error) => Err(ReadinessCheck::CheckFailed),
+        None => Err(ReadinessCheck::NoRecord(ReadinessRecord::Ssh)),
     }
 }
 
-fn incomplete(label: &'static str) -> RuntimeError {
+fn incomplete(check: ReadinessCheck) -> RuntimeError {
     RuntimeError::new(
         SandboxErrorCode::GuestUnavailable,
-        format!("guest SSH host keys or sshd were not ready ({label})"),
+        format!(
+            "guest SSH host keys or sshd were not ready ({})",
+            check.as_str()
+        ),
     )
-    .with_readiness_reason(ReadinessFailureReason::SshIdentityIncomplete)
-    .with_diagnostic(label)
+    .with_readiness_check(check)
 }
 
 impl IncusClient {

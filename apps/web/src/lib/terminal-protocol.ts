@@ -101,7 +101,15 @@ const serverFrameSchema = z.discriminatedUnion("type", [
       .enum(["pool_access_removed", "host_terminals_disabled", "ended_elsewhere"])
       .optional(),
     exitCode: z.number().optional(),
-    error: z.object({ code: z.string() }).passthrough().optional(),
+    error: z
+      .object({
+        code: z.string(),
+        // Bad optional diagnostics must not erase the close or change its legacy notice.
+        reason: z.string().catch("").optional(),
+        check: z.string().catch("").optional(),
+      })
+      .passthrough()
+      .optional(),
     requestId: z.string().optional(),
   }),
 ]);
@@ -185,6 +193,7 @@ type TerminalNoticeKind =
   | "noTerminalIdentity"
   | "hostCapacity"
   | "hostRefused"
+  | "python3Missing"
   | "ended"
   // Transport, as the browser sees it.
   | "connectionLost"
@@ -273,6 +282,15 @@ export function classifyClose(frame: CloseFrame | null, code: number): TerminalN
     // inactive (C52-R2-1): the owner's own sign-in is not the problem.
     if (frame.intent === "host_disconnected" && frame.error?.code === "access_denied")
       return { kind: "hostRevoked" };
+    // Read/setup failures close the PTY with `client`; explicit authority intents still win.
+    // Only this closed diagnostic triple selects the Python notice, never host message text.
+    if (
+      (frame.intent === undefined || frame.intent === "client") &&
+      frame.error?.code === "guest_unavailable" &&
+      frame.error.reason === "guest_tooling" &&
+      frame.error.check === "python3_missing"
+    )
+      return { kind: "python3Missing" };
     const byIntent = frame.intent ? lookup(INTENT_KINDS, frame.intent) : undefined;
     if (byIntent) return { kind: byIntent };
     const errorCode = frame.error?.code;

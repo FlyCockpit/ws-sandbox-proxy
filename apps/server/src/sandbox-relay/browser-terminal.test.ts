@@ -12,8 +12,9 @@ import {
   type BrowserSocket,
   BrowserTerminalService,
 } from "./browser-terminal.js";
-import { parseTerminalDataFrame, type TerminalFence } from "./protocol.js";
+import { parseDaemonControlFrame, parseTerminalDataFrame, type TerminalFence } from "./protocol.js";
 import {
+  browserTerminalError,
   HOST_CREDENTIAL_INACTIVE_ERROR,
   SandboxTerminalManager,
   type TerminalHostLink,
@@ -146,6 +147,81 @@ async function attached() {
   const fence = readyHost();
   return { ...opened, fence };
 }
+
+describe("typed interactive diagnostics", () => {
+  it.each(
+    [false, true].flatMap((alreadyReady) =>
+      [false, true].map((reaped) => ({ alreadyReady, reaped })),
+    ),
+  )(
+    "forwards the validated python3 pair (alreadyReady=$alreadyReady, reaped=$reaped)",
+    async ({ alreadyReady, reaped }) => {
+      const { browser } = await attach();
+      const open = host.frames("terminal.open").at(-1);
+      if (alreadyReady) readyHost();
+      const frame = parseDaemonControlFrame(
+        JSON.stringify({
+          type: "terminal.exit",
+          fence: open.fence,
+          requestId: open.requestId,
+          reaped,
+          ...(alreadyReady ? { intent: "client" } : {}),
+          error: {
+            code: "guest_unavailable",
+            reason: "guest_tooling",
+            check: "python3_missing",
+            message: "guest_python3_missing: install python3 in the image",
+            sandboxId: "sbx-1",
+          },
+        }),
+        "1.0",
+      );
+      if (frame.type !== "terminal.exit") throw new Error("expected terminal exit");
+      manager.handleHostControl(host, frame);
+      expect(browser.frames("close")).toEqual([
+        expect.objectContaining({
+          error: {
+            code: "guest_unavailable",
+            reason: "guest_tooling",
+            check: "python3_missing",
+            message: "guest_python3_missing: install python3 in the image",
+            sandboxId: "sbx-1",
+          },
+        }),
+      ]);
+      expect(browser.closes).toHaveLength(1);
+      expect(manager.resources().sessions).toBe(reaped ? 0 : 1);
+      if (!reaped) hostExit(open.fence as TerminalFence, undefined, true);
+      expect(manager.resources().sessions).toBe(0);
+      expect(browser.frames("close")).toHaveLength(1);
+    },
+  );
+
+  it("strips mismatched or unrelated diagnostics while retaining legacy errors", () => {
+    expect(
+      browserTerminalError({
+        code: "guest_unavailable",
+        message: "legacy",
+      }),
+    ).toEqual({ code: "guest_unavailable", message: "legacy" });
+    expect(
+      browserTerminalError({
+        code: "internal",
+        message: "python3 missing",
+        reason: "guest_tooling",
+        check: "python3_missing",
+      }),
+    ).toEqual({ code: "internal", message: "python3 missing" });
+    expect(
+      browserTerminalError({
+        code: "guest_unavailable",
+        message: "scope failed",
+        reason: "guest_tooling",
+        check: "sshd_inactive",
+      }),
+    ).toEqual({ code: "guest_unavailable", message: "scope failed", reason: "guest_tooling" });
+  });
+});
 
 describe("post-upgrade re-read before any PTY", () => {
   it("opens the PTY only from the server-side binding after the re-read passes", async () => {

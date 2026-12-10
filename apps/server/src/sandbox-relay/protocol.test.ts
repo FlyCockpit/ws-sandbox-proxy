@@ -6,6 +6,9 @@ import { CANCELLABLE_OPERATION_KINDS } from "@wssp/api/sandbox/state-transitions
 import {
   hostHelloV11Schema,
   parseCredentialSpec,
+  READINESS_CHECK_LABELS,
+  READINESS_CHECKS,
+  READINESS_FAILURE_REASONS,
   redactCredentialFrame,
   validCredentialPath,
 } from "@wssp/sandbox-contracts";
@@ -20,6 +23,7 @@ import {
   encodeChannelDataFrame,
   encodeServerControlMessage,
   encodeTerminalDataFrame,
+  hostOperationResultSchema,
   isDeterministicDispatchError,
   negotiatedCapabilities,
   parseBinaryFrame,
@@ -1372,6 +1376,115 @@ it("binds a bounded wire capacity reason to the capacity code", () => {
     expect(() => parseDaemonControlFrame(JSON.stringify({ ...frame, error }), "1.0")).toThrow();
   }
 });
+
+it("mirrors the Rust readiness check relation and replays the shared readiness receipt", () => {
+  const relation: unknown = JSON.parse(
+    readFileSync(join(protocolFixtures, "readiness_checks.json"), "utf8"),
+  );
+  expect(relation).toEqual(READINESS_CHECKS);
+  expect(Object.keys(READINESS_CHECKS).sort()).toEqual([...READINESS_FAILURE_REASONS].sort());
+  expect(new Set(Object.values(READINESS_CHECKS).flat())).toEqual(new Set(READINESS_CHECK_LABELS));
+  expect(new Set(READINESS_CHECK_LABELS).size).toBe(READINESS_CHECK_LABELS.length);
+  const frame = readFileSync(join(protocolFixtures, "control_readiness_receipt.json"), "utf8");
+  expect(parseDaemonControlFrame(frame, "1.0")).toMatchObject({
+    error: { code: "guest_unavailable", reason: "ssh_identity_incomplete", check: "sshd_inactive" },
+  });
+});
+
+it("accepts only closed fitting readiness check pairs on error details", () => {
+  const base = JSON.parse(
+    readFileSync(join(protocolFixtures, "control_readiness_receipt.json"), "utf8"),
+  ) as Record<string, unknown>;
+  for (const [reason, checks] of Object.entries(READINESS_CHECKS)) {
+    for (const check of checks) {
+      expect(
+        parseDaemonControlFrame(
+          JSON.stringify({
+            ...base,
+            error: {
+              code: "guest_unavailable",
+              message: "guest_unavailable",
+              reason,
+              check,
+            },
+          }),
+          "1.0",
+        ),
+      ).toMatchObject({ error: { reason, check } });
+    }
+  }
+  for (const error of [
+    { code: "guest_unavailable", reason: "guest_home", check: "sshd_inactive" },
+    { code: "guest_unavailable", reason: "ssh_identity_incomplete", check: "unknown_check" },
+    { code: "guest_unavailable", check: "sshd_inactive" },
+    { code: "internal", reason: "ssh_identity_incomplete", check: "sshd_inactive" },
+    { code: "internal", check: "sshd_inactive" },
+  ])
+    expect(() =>
+      parseDaemonControlFrame(
+        JSON.stringify({ ...base, error: { ...error, message: "x" } }),
+        "1.0",
+      ),
+    ).toThrow();
+});
+
+it.each(["command", "filesystem"] as const)(
+  "requires explicit null birth on a not-issued v1 %s result",
+  (resource) => {
+    const result = {
+      version: 1,
+      observedAt: "2026-12-10T12:00:00.000Z",
+      payload: null,
+      continuation: null,
+      birth: null,
+      failure: { resource, effect: "none" },
+    };
+    expect(hostOperationResultSchema.safeParse(result).success).toBe(true);
+    expect(hostOperationResultSchema.safeParse({ ...result, birth: undefined }).success).toBe(
+      false,
+    );
+  },
+);
+
+it.each(["terminal.exit", "channel.exit"] as const)(
+  "%s validates readiness pairs on the interactive exit frame",
+  (type) => {
+    const target = { kind: "sandbox", sandboxId: "sbx", generation: 1 };
+    const frame =
+      type === "terminal.exit"
+        ? {
+            type,
+            fence: { sessionId: "term", operationId: "op", hostId: "host", epoch: 1, target },
+            reaped: false,
+          }
+        : {
+            type,
+            fence: { channelId: "chan", connectionId: "conn", hostId: "host", epoch: 1, target },
+            reaped: false,
+            frames: { stdout: 0, stderr: 0 },
+          };
+    const valid = {
+      code: "guest_unavailable",
+      message: "fixed",
+      reason: "guest_tooling",
+      check: "python3_missing",
+    };
+    const parse = (error: Record<string, unknown>) =>
+      parseDaemonControlFrame(JSON.stringify({ ...frame, error }), "1.0");
+    expect(parse(valid)).toMatchObject({ error: valid });
+    expect(parse({ code: "guest_unavailable", message: "legacy" })).toMatchObject({
+      error: { code: "guest_unavailable", message: "legacy" },
+    });
+    for (const error of [
+      { ...valid, code: "internal" },
+      { ...valid, reason: "guest_home" },
+      { ...valid, check: "sshd_inactive" },
+      { ...valid, check: "future_check" },
+      { ...valid, reason: undefined },
+    ])
+      expect(() => parse(error)).toThrow();
+  },
+);
 
 it("binds a readiness failure reason to guest_unavailable only", () => {
   const frame = {

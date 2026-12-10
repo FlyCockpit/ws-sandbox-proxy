@@ -199,7 +199,7 @@ it("reuses an archived slug without changing a pinned sandbox or revision link",
   expect(replacement.id).not.toBe(revision.templateId);
   expect(replacement.firstRevisionId).not.toBe(revision.id);
   await expect(f.templates.createTemplate(replacementInput)).rejects.toMatchObject({
-    data: { code: "sandbox.template_revision_exists" },
+    data: { code: "sandbox.template_slug_exists" },
   });
   await expect(f.templates.getTemplate({ id: revision.templateId })).resolves.toMatchObject({
     id: revision.templateId,

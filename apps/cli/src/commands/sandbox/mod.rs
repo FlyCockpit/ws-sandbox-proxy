@@ -346,7 +346,46 @@ pub(crate) fn await_operation(client: &Client, operation_id: &str) -> Result<Val
 }
 
 pub(crate) fn operation_failure(operation_id: &str, operation: &Value) -> anyhow::Error {
+    let readiness_reason = operation
+        .get("readinessReason")
+        .and_then(|reason| {
+            serde_json::from_value::<sandbox_protocol::ReadinessFailureReason>(reason.clone()).ok()
+        })
+        .filter(|reason| {
+            let code = operation.get("errorCode").and_then(Value::as_str);
+            code == Some("guest_unavailable")
+                || code == Some("restore_boot_failed")
+                || (matches!(
+                    reason,
+                    sandbox_protocol::ReadinessFailureReason::GuestSudoUnavailable
+                        | sandbox_protocol::ReadinessFailureReason::GuestRootGranted
+                        | sandbox_protocol::ReadinessFailureReason::RootDiskNotGrown
+                        | sandbox_protocol::ReadinessFailureReason::SshIdentityIncomplete
+                ) && code == Some(reason.as_str()))
+        });
+    let readiness_check = operation
+        .get("readinessCheck")
+        .and_then(|check| {
+            serde_json::from_value::<sandbox_protocol::ReadinessCheck>(check.clone()).ok()
+        })
+        .filter(|check| readiness_reason.is_some_and(|reason| check.fits(reason)));
     let error = OperationError {
+        guest_tooling_hint: readiness_check.is_none()
+            && matches!(
+                operation.get("kind").and_then(Value::as_str),
+                Some(
+                    "RUN_COMMAND"
+                        | "GET_FILE"
+                        | "PUT_FILE"
+                        | "STAT_PATH"
+                        | "LIST_DIR"
+                        | "MKDIR"
+                        | "REMOVE_PATH"
+                        | "MOVE_PATH"
+                )
+            ),
+        readiness_reason,
+        readiness_check,
         operation_id: operation_id.to_owned(),
         outcome: str_field(operation, "outcome").to_owned(),
         state: str_field(operation, "state").to_owned(),
@@ -899,6 +938,62 @@ fn lifecycle(args: &LifecycleArgs, action: Lifecycle) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operation_failure_names_python3_for_commands_and_all_file_operations() {
+        for kind in [
+            "RUN_COMMAND",
+            "GET_FILE",
+            "PUT_FILE",
+            "STAT_PATH",
+            "LIST_DIR",
+            "MKDIR",
+            "REMOVE_PATH",
+            "MOVE_PATH",
+        ] {
+            let operation = json!({"kind":kind,"outcome":"failed","state":"FAILED","errorCode":"guest_unavailable","readinessReason":"guest_tooling","readinessCheck":"python3_missing"});
+            let text = format!("{:#}", operation_failure("op", &operation));
+            assert!(
+                text.contains("guest_python3_missing: the guest has no python3 on PATH"),
+                "{kind}: {text}"
+            );
+            assert!(!text.contains("unknown outcome"));
+        }
+        let legacy = json!({"kind":"RUN_COMMAND","outcome":"failed","state":"FAILED","errorCode":"guest_unavailable","readinessReason":"guest_tooling"});
+        assert!(
+            format!("{:#}", operation_failure("op", &legacy))
+                .contains("a required guest tool (python3) is missing")
+        );
+    }
+
+    #[test]
+    fn operation_failure_formats_only_fitting_readiness_checks_including_promoted_codes() {
+        for code in [
+            "guest_unavailable",
+            "ssh_identity_incomplete",
+            "restore_boot_failed",
+        ] {
+            let error = operation_failure(
+                "op",
+                &json!({
+                    "outcome":"failed", "state":"FAILED", "errorCode":code,
+                    "readinessReason":"ssh_identity_incomplete", "readinessCheck":"sshd_inactive"
+                }),
+            );
+            let text = format!("{error:#}");
+            assert!(
+                text.contains("readiness: ssh_identity_incomplete; check: sshd_inactive"),
+                "{text}"
+            );
+        }
+        for operation in [
+            json!({"outcome":"failed", "state":"FAILED", "errorCode":"guest_unavailable", "readinessReason":"guest_home", "readinessCheck":"sshd_inactive"}),
+            json!({"outcome":"failed", "state":"FAILED", "errorCode":"internal", "readinessReason":"ssh_identity_incomplete", "readinessCheck":"sshd_inactive"}),
+            json!({"outcome":"failed", "state":"FAILED", "errorCode":"guest_unavailable", "readinessCheck":"sshd_inactive"}),
+        ] {
+            assert!(!format!("{:#}", operation_failure("op", &operation)).contains("check:"));
+        }
+    }
 
     #[test]
     fn parses_durations() {

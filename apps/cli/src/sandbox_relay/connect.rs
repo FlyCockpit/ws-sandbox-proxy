@@ -4707,7 +4707,7 @@ fn handle_image_verify(
                 architecture: None,
                 size_bytes: None,
                 format: None,
-                error: Some(ProtocolErrorDetail { reason: None,
+                error: Some(ProtocolErrorDetail { check: None, reason: None,
                     code: err.code.into(),
                     message: err.message,
                     operation_id: None,
@@ -4725,6 +4725,7 @@ fn handle_image_verify(
             size_bytes: None,
             format: None,
             error: Some(ProtocolErrorDetail {
+                check: None,
                 reason: None,
                 code: SandboxErrorCode::HostCapacity.into(),
                 message: "host image observation queue full".into(),
@@ -4832,6 +4833,7 @@ fn handle_dispatch(
                 dispatch.generation,
                 dispatch.attempt,
                 Err(DispatchError {
+                    check: None,
                     reason: None,
                     code: code.into(),
                     message: digest_refusal_message(code).into(),
@@ -4852,6 +4854,7 @@ fn handle_dispatch(
             dispatch.generation,
             dispatch.attempt,
             Err(DispatchError {
+                check: None,
                 reason: None,
                 code: if sandbox_protocol::classify_dispatch_kind(&dispatch.kind)
                     == sandbox_protocol::DispatchKindClass::UnsupportedCapability
@@ -4904,6 +4907,7 @@ fn handle_dispatch(
             journal.first_unadmitted_allocation(&receipt),
             false,
             DispatchError {
+                check: None,
                 reason: None,
                 code: SandboxErrorCode::VmSizeMismatch.into(),
                 message: "pinned allocation differs from retained root".into(),
@@ -4923,6 +4927,7 @@ fn handle_dispatch(
         // session, and every reconnect's dispatch audit redelivered it.
         Err(err) => match err.downcast_ref::<super::journal::IntentRefused>() {
             Some(refused) => Err(DispatchError {
+                check: None,
                 reason: None,
                 code: refused.code.into(),
                 message: refused.message().into(),
@@ -4988,6 +4993,7 @@ fn handle_dispatch(
                 .then_some(sandbox_protocol::capacity_v11::CapacityReason::SandboxReceipts.into()),
             code: code.into(),
             message: "host refused dispatch admission".into(),
+            check: None,
         };
         if matches!(
             dispatch.kind.as_str(),
@@ -5042,6 +5048,7 @@ fn handle_dispatch(
                         first_claim,
                         true,
                         DispatchError {
+                            check: None,
                             reason: None,
                             code: err.refusal_code(&dispatch.kind, first_claim).into(),
                             message: err.message,
@@ -5069,6 +5076,7 @@ fn handle_dispatch(
                 dispatch.generation,
                 dispatch.attempt,
                 Err(DispatchError {
+                    check: None,
                     reason: None,
                     code: err.code.into(),
                     message: err.message,
@@ -5129,6 +5137,7 @@ fn handle_dispatch(
             relay.refuse_before_runtime(
                 dispatch,
                 DispatchError {
+                    check: None,
                     reason: (code == SandboxErrorCode::HostCapacity)
                         .then(|| live_admission.capacity_reason(dispatch).into()),
                     code: code.into(),
@@ -5252,6 +5261,7 @@ fn handle_dispatch(
             relay.refuse_before_runtime(
                 dispatch,
                 DispatchError {
+                    check: None,
                     reason: None,
                     code: code.into(),
                     message,
@@ -5290,11 +5300,7 @@ fn deliver_receipt(
         return deliver_unknown(socket, wire, authority, dispatch, existing);
     }
     authority.complete(&dispatch.operation_id);
-    let err = existing.error_code.map(|code| DispatchError {
-        reason: None,
-        code,
-        message: existing.error_message.unwrap_or_default(),
-    });
+    let err = existing.to_dispatch_error();
     send_finished(
         socket,
         wire,
@@ -5348,6 +5354,7 @@ fn refuse_invalid_dispatch(
         dispatch.generation,
         dispatch.attempt,
         Err(DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::ProtocolError.into(),
             message: message.into(),
@@ -5386,6 +5393,7 @@ fn deliver_unknown(
             payload: None,
             download: None,
             error: Some(DispatchError {
+                check: None,
                 reason: None,
                 code: if pruned {
                     SandboxErrorCode::ReceiptDigestPruned.into()
@@ -5820,6 +5828,7 @@ pub(super) fn apply_stdin(
                 authority,
                 metadata,
                 DispatchError {
+                    check: None,
                     reason: None,
                     code: err.code.into(),
                     message: err.message,
@@ -5955,6 +5964,7 @@ fn refuse_stdin_overflow(
         metadata.generation,
         metadata.attempt,
         Err(DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::HostCapacity.into(),
             message: "host stdin control queue full".into(),
@@ -6123,7 +6133,7 @@ fn settle_transfers(
             Some("upload expired before all chunks arrived; nothing was written".into()),
         )?;
         authority.complete(&id);
-        let reason = receipt.error_reason();
+        let error = receipt.to_dispatch_error();
         deliver.push(FinishedOp {
             operation_id: id,
             sandbox_id: d.sandbox_id.clone(),
@@ -6131,11 +6141,7 @@ fn settle_transfers(
             attempt: d.attempt,
             state: receipt.state,
             payload: receipt.result,
-            error: receipt.error_code.map(|code| DispatchError {
-                reason,
-                code,
-                message: receipt.error_message.unwrap_or_default(),
-            }),
+            error,
             download: None,
             interim: false,
             readiness_detail: None,
@@ -6167,6 +6173,7 @@ fn settle_transfers(
             item.state = OperationState::Failed;
             item.payload = None;
             item.error = Some(DispatchError {
+                check: None,
                 reason: None,
                 code: if cancelled {
                     SandboxErrorCode::Cancelled.into()
@@ -6262,6 +6269,7 @@ fn spawn_supervised_run_after(
                 payload: Some(command_result_json(&response)),
                 error: (response.command.state == OperationState::Cancelled).then(|| {
                     DispatchError {
+                        check: None,
                         reason: None,
                         code: SandboxErrorCode::Cancelled.into(),
                         message: "command was cancelled".to_string(),
@@ -6369,12 +6377,11 @@ fn send_finished(
     kind: Option<&str>,
     finished: FinishedOp,
 ) -> Result<()> {
-    let error = finished.error.map(|err| ProtocolErrorDetail {
-        reason: err.reason,
-        code: err.code,
-        message: err.message,
-        operation_id: Some(finished.operation_id.clone()),
-        sandbox_id: Some(finished.sandbox_id.clone()),
+    let error = finished.error.map(|err| {
+        let mut error = err.to_protocol_error();
+        error.operation_id = Some(finished.operation_id.clone());
+        error.sandbox_id = Some(finished.sandbox_id.clone());
+        error
     });
     let frame = DaemonControlMessage::OperationResult {
         id: format!("result-{}", finished.operation_id),
@@ -11833,7 +11840,12 @@ case "$1" in
      case "${9:-}" in --unit=wssp-cmd-*.scope) ;; *) exit 1 ;; esac
      shift 11
    fi
-   # The launcher: python3 -I -S -c <helper> <unit> <uid> <gid> <command...>.
+   # Unwrap the shared pre-exec launcher before modelling guest identity.
+   if [ "${1:-}" = /bin/sh ] && [ "${4:-}" = wssp-python3 ]; then
+     shift 5
+     set -- python3 "$@"
+   fi
+   # Identity helper: python3 -I -S -c <helper> <unit> <uid> <gid> <command...>.
    if [ "${2:-}" = -I ] && [ "${3:-}" = -S ] && [ "${4:-}" = -c ]; then shift 8; fi
    wrapper=$5
    rest=${wrapper#*WSSP_EXIT }
@@ -12568,6 +12580,7 @@ exit 1
                 DaemonControlMessage::OperationResult {
                     state: OperationState::Failed,
                     error: Some(ProtocolErrorDetail {
+                        check: None,
                         reason: None,
                         code: sandbox_protocol::WireErrorCode::Known(
                             SandboxErrorCode::ProtocolError
@@ -12625,6 +12638,7 @@ exit 1
             DaemonControlMessage::OperationResult {
                 state: OperationState::UnknownOutcome,
                 error: Some(ProtocolErrorDetail {
+                    check: None,
                     reason: None,
                     code: sandbox_protocol::WireErrorCode::Known(SandboxErrorCode::HostCapacity),
                     ..
@@ -12837,6 +12851,14 @@ mod transfer_settlement_tests {
         let receipt = journal.lookup("put-expired").unwrap();
         assert!(receipt.is_terminal());
         assert_eq!(receipt.state, OperationState::Failed);
+        assert_eq!(
+            delivered[2].error.as_ref().unwrap().message,
+            "upload expired before all chunks arrived; nothing was written"
+        );
+        assert_eq!(
+            delivered[2].error.as_ref().unwrap().message,
+            receipt.error_message.unwrap()
+        );
         for id in ["put-expired", "get-expired", "get-drained"] {
             assert!(authority.pending(id).is_none(), "{id} authority completed");
         }

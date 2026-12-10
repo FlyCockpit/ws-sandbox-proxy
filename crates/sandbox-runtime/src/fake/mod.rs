@@ -1323,6 +1323,7 @@ struct FakeChannels {
     present: HashSet<String>,
     /// The next spawns' launchers fail before the prompt (`true`: refused).
     fail_setup: Option<bool>,
+    python3_missing: bool,
     /// The next spawns fail before anything starts.
     fail_spawn: Option<SandboxErrorCode>,
     /// The next relay channels fail to connect this way.
@@ -2004,6 +2005,13 @@ impl FakeRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .fail_setup = refused;
+    }
+
+    pub fn fail_channel_python3_setup(&self, missing: bool) {
+        self.channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .python3_missing = missing;
     }
 
     /// The next relay channels (`tcp`/`unix`) fail to connect this way.
@@ -2907,6 +2915,9 @@ impl SandboxRuntime for FakeRuntime {
             fail_setup: channels.fail_setup,
             refuse: channels.refuse_connect,
         });
+        if channels.python3_missing {
+            control.fail_python3_setup();
+        }
         channels.controls.insert(
             (
                 request.sandbox_id.clone(),

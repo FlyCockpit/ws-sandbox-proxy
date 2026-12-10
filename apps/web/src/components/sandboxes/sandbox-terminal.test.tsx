@@ -14,6 +14,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, configure, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import enTerminal from "@wssp/locales/src/en-US/terminal.json";
+import esTerminal from "@wssp/locales/src/es-MX/terminal.json";
 import { createInstance, type i18n as I18n } from "i18next";
 import { type ReactNode, StrictMode } from "react";
 import { I18nextProvider } from "react-i18next";
@@ -387,6 +388,59 @@ describe("detach and re-attach", () => {
       enTerminal.notice.noTerminalIdentity,
     );
   });
+
+  it.each([false, true])(
+    "renders the shared panel's python3 notice in es-MX (alreadyReady=%s)",
+    async (alreadyReady) => {
+      const spanish = createInstance();
+      await spanish.init({
+        lng: "es-MX",
+        fallbackLng: "es-MX",
+        ns: ["terminal"],
+        resources: { "es-MX": { terminal: esTerminal } },
+        interpolation: { escapeValue: false },
+      });
+      render(
+        wrap(
+          <I18nextProvider i18n={spanish}>
+            <SandboxTerminal sandboxId="sbx_1" lang="es-MX" available />
+          </I18nextProvider>,
+        ),
+      );
+      const user = userEvent.setup();
+      await user.click(screen.getByRole("button", { name: esTerminal.actions.attach }));
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+      const socket = FakeWebSocket.last();
+      act(() => {
+        socket.serverOpen();
+        if (alreadyReady) socket.serverText({ type: "ready", rows: 30, cols: 100 });
+        socket.serverCloseIntent({
+          ...(alreadyReady ? { intent: "client" } : {}),
+          error: {
+            code: "guest_unavailable",
+            reason: "guest_tooling",
+            check: "python3_missing",
+            message: "PRIVATE GUEST TEXT",
+          },
+        });
+      });
+      expect((await screen.findByRole("alert")).textContent).toBe(esTerminal.notice.python3Missing);
+      expect(document.querySelector('[data-terminal-notice="python3Missing"]')).toBeTruthy();
+      expect(document.body.textContent).not.toContain("PRIVATE GUEST TEXT");
+      expect(document.body.textContent).not.toContain(enTerminal.notice.python3Missing);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      await user.click(screen.getByRole("button", { name: esTerminal.actions.reattach }));
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+      act(() => {
+        FakeWebSocket.last().serverOpen();
+        FakeWebSocket.last().serverText({ type: "ready", rows: 30, cols: 100 });
+      });
+      await waitFor(() =>
+        expect(document.querySelector('[data-terminal-status="attached"]')).toBeTruthy(),
+      );
+      expect(document.querySelector('[data-terminal-notice="python3Missing"]')).toBeNull();
+    },
+  );
 
   it("a backpressure detach shows its reason and offers an explicit re-attach", async () => {
     renderTerminal();

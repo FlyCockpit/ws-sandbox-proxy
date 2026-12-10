@@ -209,7 +209,7 @@
       "invalid": "Algunos campos son inválidos.",
       "generic": "Algo salió mal. Inténtalo de nuevo.",
       "communityKeyScope": "Las plantillas de la comunidad necesitan acceso a todas las plantillas y revisiones.",
-      "communityManaged": "WS Sandbox Proxy administra esta plantilla de la comunidad. Solo cambia con Actualizar ahora y Reintentar.",
+      "communityManaged": "WS Sandbox Proxy administra esta plantilla de la comunidad. Usa Actualizar ahora o Reintentar para preparar revisiones; usa una plantilla privada para capturar, compilar o etiquetar.",
       "baseNotFound": "FROM no coincidió con una versión lista de tus plantillas."
     },
     "revisionBadge": {
@@ -601,6 +601,7 @@
     "hostDraining": "El host está en drenado y no acepta plantillas nuevas. No se registró nada.",
     "hostDeleting": "El host se está eliminando. No se registró nada.",
     "revisionExists": "Ya registraste este slug con esta misma huella de imagen.",
+    "slugExists": "Ya existe una plantilla con este slug. Selecciónala como destino de la captura o compilación, o elige otro slug.",
     "notArchived": "Archiva esta plantilla antes de eliminarla. La lista se actualizó.",
     "inUse": "Esta plantilla sigue siendo referenciada por sandboxes, operaciones, transferencias, capturas o compilaciones. La lista se actualizó.",
     "notFound": "Ya no existe. La lista se actualizó.",

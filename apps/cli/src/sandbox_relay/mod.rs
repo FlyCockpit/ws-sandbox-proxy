@@ -8,6 +8,7 @@ mod command_retire;
 pub mod connect;
 pub mod credentials;
 pub mod images;
+mod interactive_error;
 pub mod journal;
 mod journal_key;
 pub mod live_admission;

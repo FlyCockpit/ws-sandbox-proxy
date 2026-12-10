@@ -1,6 +1,7 @@
 //! C52 host terminal tests: real `TerminalHost` + pump threads + journal +
 //! authority over the FakeRuntime PTY adapter (no Incus, no socket).
 use super::*;
+
 use crate::sandbox_relay::journal::{HostJournal, TransportBindingV11, intent_from_dispatch};
 use crate::sandbox_relay::test_support::FixtureRuntime;
 use sandbox_protocol::parse_terminal_frame;
@@ -688,6 +689,7 @@ fn c52_session_caps_and_open_rate_hold_under_concurrent_opens() {
         exit(&out),
         Some(DaemonControlMessage::TerminalExit {
             error: Some(ProtocolErrorDetail {
+                check: None,
                 reason: None,
                 code: sandbox_protocol::WireErrorCode::Known(SandboxErrorCode::HostCapacity),
                 ..
@@ -833,6 +835,7 @@ fn c52_runtime_open_failure_is_reported_and_unknown_outcome_is_not_issued() {
 #[derive(Clone, Copy)]
 enum OpenFault {
     Error(SandboxErrorCode),
+    Python3Missing { cleanup: bool },
     Panic,
     Pending,
     Cleanup,
@@ -946,6 +949,21 @@ impl SandboxRuntime for FaultyOpen {
         match self.fault {
             OpenFault::Error(code) => {
                 Err(sandbox_runtime::RuntimeError::new(code, "injected open failure").into())
+            }
+            OpenFault::Python3Missing { cleanup } => {
+                assert!(!_request.env.is_empty(), "exercise the env-open path");
+                let cleanup = cleanup.then(|| {
+                    let mut session = self.fake.open_pty(_request).unwrap();
+                    self.fake
+                        .pty_control(&_request.sandbox_id, &_request.session_id)
+                        .unwrap()
+                        .make_unreapable();
+                    session.close(PtyCloseIntent::Client);
+                    session
+                });
+                let mut error = sandbox_runtime::RuntimeError::guest_python3_missing();
+                error.message = "PRIVATE GUEST TEXT".into();
+                Err(sandbox_runtime::PtyOpenFailure { error, cleanup })
             }
             OpenFault::Panic => panic!("injected open_pty panic"),
             OpenFault::Pending if _request.session_id == "first" => {
@@ -1090,6 +1108,60 @@ fn faulty(fault: OpenFault) -> Rig {
     })
 }
 
+#[test]
+fn terminal_missing_python3_env_open_exit_carries_diagnostic_without_releasing_uncertain_custody() {
+    for cleanup in [false, true] {
+        let mut rig = faulty(OpenFault::Python3Missing { cleanup });
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = crate::sandbox_relay::credentials::service::CredentialService::start(
+            dir.path(),
+            "host-1",
+        )
+        .unwrap();
+        credentials.install_test_env("sbx-1", "lease-python3", "LANG", b"C.UTF-8");
+        rig.host.set_credentials(Some(credentials));
+        open(&mut rig, &fence("python3-env"));
+        let out = drive(&mut rig, |out| exit(out).is_some());
+        assert!(!ready(&out));
+        let frame = exit(&out).unwrap();
+        // The daemon frame encoder is crate-private; its error detail is the
+        // same serde value the wire carries.
+        let DaemonControlMessage::TerminalExit {
+            error: Some(error),
+            reaped,
+            ..
+        } = &frame
+        else {
+            panic!("terminal exit without an error: {frame:?}");
+        };
+        let wire = serde_json::json!({ "error": serde_json::to_value(error).unwrap() });
+        assert_eq!(wire["error"]["code"], "guest_unavailable");
+        assert_eq!(wire["error"]["reason"], "guest_tooling");
+        assert_eq!(wire["error"]["check"], "python3_missing");
+        assert_eq!(
+            wire["error"]["message"],
+            sandbox_runtime::RuntimeError::guest_python3_missing().message
+        );
+        assert_eq!(*reaped, !cleanup);
+        assert!(!wire.to_string().contains("PRIVATE GUEST TEXT"));
+        assert_eq!(rig.slots.live(), usize::from(cleanup));
+        assert_eq!(rig.slots.uncertain(), usize::from(cleanup));
+        if cleanup {
+            rig.fake
+                .pty_control("sbx-1", "python3-env")
+                .unwrap()
+                .complete_stuck_reap();
+            drive(&mut rig, |out| {
+                matches!(
+                    exit(out),
+                    Some(DaemonControlMessage::TerminalExit { reaped: true, .. })
+                )
+            });
+        }
+        assert!(rig.slots.wait_idle(Duration::from_secs(5)));
+    }
+}
+
 /// C52-CO-4(a): the runtime itself answers UNKNOWN_OUTCOME; the wire says
 /// not-issued (retryable), and the slot is free again.
 #[test]
@@ -1218,6 +1290,7 @@ fn c52_open_pty_panic_sends_exit_and_keeps_the_uncertain_slot() {
         Some(DaemonControlMessage::TerminalExit {
             reaped: false,
             error: Some(ProtocolErrorDetail {
+                check: None,
                 reason: None,
                 code: sandbox_protocol::WireErrorCode::Known(SandboxErrorCode::Internal),
                 ..
@@ -1547,6 +1620,7 @@ fn pty_env_open_failure_retains_uncertain_cleanup_and_charge_until_proof() {
         Some(DaemonControlMessage::TerminalExit {
             reaped: false,
             error: Some(ProtocolErrorDetail {
+                check: None,
                 reason: None,
                 code: sandbox_protocol::WireErrorCode::Known(SandboxErrorCode::UnknownOutcome),
                 ..

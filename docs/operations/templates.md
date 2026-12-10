@@ -39,7 +39,7 @@ up in its **local** Incus image store (the host's configured project; a
 - On success the template stores that fingerprint. Launches always use the
   fingerprint, so moving the alias later never changes an existing template.
   Append a revision to pick up a new image or change private defaults. Creating
-  an existing logical slug is `sandbox.template_revision_exists`; registration
+  an existing logical slug is `sandbox.template_slug_exists`; registration
   never silently appends. Every successful append explicitly moves `latest`.
 
 ## Revisions, tags and access
@@ -113,6 +113,16 @@ sandbox that fails it is never reported ready:
 - These tools are on `PATH`: `setsid`, `sh`, `stat`, `find`, `mkdir`, `mv`,
   `rm`, `kill`, `sync`, `python3`. `setsid` must accept `-w` (util-linux).
 
+  If python3 disappears after readiness, commands, file operations, connect
+  channels (SSH, push/pull and forwarding), and terminals with environment
+  variables report the typed `guest_unavailable` / `guest_tooling` /
+  `python3_missing` diagnostic. CLI channels name python3 in their fixed error
+  message; browser terminals show a translated notice to install python3 in
+  the image. Command and file launches proven to stop before the helper runs
+  fail with no effect; they do
+  not report an unknown outcome or retry an upload automatically. Recovery of
+  an earlier interrupted upload still needs evidence of that earlier write.
+
 Readiness tolerates a guest that reboots itself during boot. Every new
 instance of an `images:ubuntu/26.04/cloud` base reboots once, about a second
 after its agent starts. The whole readiness check, the agent wait and every
@@ -129,16 +139,23 @@ a few seconds longer.
 
 A failed check is recorded on the create or reconnect operation. The `/v1`
 operation read (`wssp.operations.get` in the SDK) returns it as
-`readinessReason` with `errorCode: "guest_unavailable"`, and the SDK's error
-message names it. The operation's stored error detail carries fixed text, for
-example `Sandbox guest readiness failed (guest_home: …); cleanup queued.`; the
+`readinessReason` and, when available, `readinessCheck`. The error code is
+`guest_unavailable`, a dedicated readiness code (`ssh_identity_incomplete`,
+`root_disk_not_grown`, `guest_sudo_unavailable`, `guest_root_granted`), or
+`restore_boot_failed`; the SDK's error message names the reason and check.
+The operation's stored error detail carries fixed text, for example
+`Sandbox guest readiness failed (ssh_identity_incomplete: …; check: sshd_inactive); cleanup queued.`; the
 sandbox's own last error is cleared once the failed VM is deleted. The daemon
 logs it in its `sandbox lifecycle operation …` line as
-`readiness=<reason>`, and logs `readiness restart tolerated n=<count>` when a
+`readiness=<reason> detail=<check>` (host facts may follow in `detail`), and
+logs `readiness restart tolerated n=<count>` when a
 sandbox became ready across guest restarts. The reasons are `agent_timeout`,
 `vm_not_running`, `guest_restarts`, `architecture`, `guest_user`,
 `guest_home`, `guest_shell`, `guest_repo`, `guest_tooling` and
-`guest_check`. They are fixed labels; guest output is never recorded.
+`guest_check`, plus the dedicated readiness reasons above. They and their
+checks are fixed labels; guest output is never recorded. A missing required
+Python interpreter reports `guest_tooling` / `python3_missing`; other missing
+tools report `guest_tooling` / `tool_missing`.
 Readiness runs its guest commands with `/` as the working directory, so a
 declared uid or gid that cannot enter HOME fails quickly as `guest_user` or
 `guest_home` rather than waiting out the budget.
@@ -347,13 +364,23 @@ For a tested browser workload, see the [agent-browser template recipe](../guide/
 
 **New template → From a community image** (Templates page) or
 `POST /v1/templates/community` (SDK `templates.createFromCommunity`; scopes
-`templates:write` and `templates:build`, not an allowlist key) makes a base
-template for you from a tested community image, without a prep VM. The
+`templates:write` and `templates:build`, not an allowlist key) starts preparing a
+base template for you from a tested community image. The
 picker shows tested images only; today that is Ubuntu 26.04 LTS (x86_64).
 A community template is managed by WS Sandbox Proxy: user builds, captures, appended
 revisions and tag moves into it are refused (`template.community_managed`).
 You may still archive it or retire its revisions. Build your own images _from_
 it (`fromTemplate("ubuntu-26-04")`) like any other base.
+
+Retiring the community `latest` revision moves `latest` to the newest remaining
+prepared revision (by revision number), including verified community builds on
+foreign hosts. Eligibility requires a live, launchable output of a COMMUNITY_PREP
+build; the root-taint recipe badge is independent. Pending verification outputs
+and upstream pins are never selected. If none remains, `latest` is removed; **Refresh now** or
+**Try again** starts a new preparation, even if the upstream pin is unchanged.
+Refresh also repairs a legacy tag that still points at a retired revision before
+checking for upstream changes. Private templates keep their tags when a revision
+is retired; their owner can move the tag with `setTag`.
 
 - **The pin.** The server reads the simplestreams index of
   `images.linuxcontainers.org` over HTTPS and pins the newest VM build of the
@@ -399,7 +426,7 @@ it (`fromTemplate("ubuntu-26-04")`) like any other base.
   next refresh replaces it. A pin that has gone from the index fails its
   build with `build_upstream_unavailable`; **Refresh now** pins a newer one.
 - **Recovery.** When the latest preparation failed or was cancelled, the
-  template offers **Try again**. It runs the same recipe on the same pin and
+  template offers **Try again**. It runs the same recipe on the newest pin and
   target (or a target you pass through the API). The template header shows
   the latest preparation's state and error.
 - **Storage.** Use the S3 image store. Peer storage works, but a community
@@ -650,8 +677,16 @@ sandbox into a new revision of its template (or another template you own).
   capture is accepted, in the same transaction. A slug used by an active
   template is refused with the same error as any other
   template create, and an idempotent retry of the request creates nothing
-  more. If the capture fails later, the template stays, with no revisions:
-  capture into it again (`templateId`) or retire it. `templateId` and
+  more. If the capture fails later, the finalizer archives its newly created
+  template when it has no revisions (including retired revisions), tags,
+  other active captures, or active builds. A new request can then reuse the
+  slug. A template adopted by another writer stays available: capture or build
+  into it with `templateId` (CLI: `--template <slug>`), or choose another slug.
+  Host failures wake finalization immediately; a retry in the small async
+  window before that transaction commits can still get `sandbox.template_slug_exists`.
+  Restricted credentials receive the same visibility-filtered not-found answer
+  as registration for an invisible colliding template (a free slug can be created).
+  `templateId` and
   `newTemplate` cannot be combined, and a template build's own capture never
   takes either.
 - **Community bases.** A community template (`community` set) only takes
@@ -741,7 +776,11 @@ sandbox into a new revision of its template (or another template you own).
   link at the marker is replaced, never followed; a scrub path that removes
   `/etc/cloud` or the marker does not undo it), and after powering off the daemon removes every Incus template
   (`templates` in the image metadata and the template files) from the capture
-  copy before it is exported or published. Without templates the Incus agent
+  copy before it is exported or published. A shrunk capture's image has no
+  `templates/` directory at all; a published one (template builds, and
+  captures that were not shrunk) may keep an empty `templates/` directory
+  entry, because Incus deletes template files but not their directory. It
+  holds no files and Incus renders nothing from it. Without templates the Incus agent
   has nothing to apply, so a new sandbox's first boot no longer reboots to
   rerun cloud-init. Instead, at every create the readiness root helper (the
   same exec that grows the root, after the growth, best effort, capped at
@@ -759,6 +798,10 @@ sandbox into a new revision of its template (or another template you own).
   every sshd unit enabled at boot is active, finishing what the capped step
   left, else it fails with `ssh_identity_incomplete`
   (see [SSH identity](../guide/sandboxes.md#root-disk-minimum-and-default)).
+  The daemon logs the constant check in `detail=` (such as `sshd_inactive`
+  or `host_keys`); the operation detail keeps the same `readinessCheck`
+  beside `readinessReason`, including after promotion to a dedicated error
+  code. Root growth and guest sudo checks use the same diagnostic contract.
   `/etc/machine-id` stays truncated, so systemd generates a new one on each
   sandbox's first boot. Revisions published before this change keep their
   templates and still reboot once on first boot; for them cloud-init stays

@@ -80,6 +80,7 @@ mod tests {
         if let DaemonControlMessage::OperationReceipt { state, error, .. } = &mut message {
             *state = crate::OperationState::Failed;
             *error = Some(crate::ProtocolErrorDetail {
+                check: None,
                 reason,
                 code,
                 message: "newer".into(),

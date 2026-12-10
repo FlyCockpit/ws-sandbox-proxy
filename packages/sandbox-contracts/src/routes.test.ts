@@ -105,5 +105,9 @@ it("documents alternative scopes for build metadata only", async () => {
   for (const id of ["createTemplateBuild", "cancelTemplateBuild", "getTemplateBuildLogs"] as const)
     expect(SDK_ROUTES[id].scopes).toEqual(["templates:build"]);
   expect(SDK_ROUTES.captureSandbox.errors).toContain("sandbox.template_revision_exists");
+  for (const id of ["captureSandbox", "registerTemplate", "createTemplateBuild"] as const) {
+    expect(SDK_ROUTES[id].errors).toContain("sandbox.template_slug_exists");
+    expect(sdkRouteErrorStatuses(SDK_ROUTES[id])).toContain(409);
+  }
   expect(SDK_ROUTES.captureSandbox.errors).toContain("template.community_managed");
 });

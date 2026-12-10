@@ -16,7 +16,7 @@
 //! Commands, files and terminals always run as the guest user.
 use std::time::Duration;
 
-use sandbox_protocol::{ReadinessFailureReason, SandboxErrorCode};
+use sandbox_protocol::{ReadinessCheck, ReadinessFailureReason, ReadinessRecord, SandboxErrorCode};
 
 #[cfg(test)]
 pub(super) use super::client::bound_exec_deadline;
@@ -203,13 +203,12 @@ pub(super) fn parse_sudo_record(
     })
 }
 
-fn unavailable(reason: ReadinessFailureReason, label: &'static str) -> RuntimeError {
+fn unavailable(check: ReadinessCheck) -> RuntimeError {
     RuntimeError::new(
         SandboxErrorCode::GuestUnavailable,
-        format!("guest sudo step failed ({label})"),
+        format!("guest sudo step failed ({})", check.as_str()),
     )
-    .with_readiness_reason(reason)
-    .with_diagnostic(label)
+    .with_readiness_check(check)
 }
 
 /// Errors that propagate out of [`IncusClient::guest_sudo_step_readiness`]
@@ -232,17 +231,16 @@ pub(super) fn decide(step: GuestSudoStep, record: Option<SudoRecord>) -> Result<
     match (step, record.map(|r| r.verdict)) {
         (GuestSudoStep::Grant, Some(V::Granted)) => Ok(()),
         (GuestSudoStep::Grant, verdict) => {
-            let label = match verdict {
-                Some(V::SudoMissing) => "sudo_missing",
-                Some(V::UnsafeDir) => "unsafe_dir",
-                Some(V::Invalid) => "invalid",
-                Some(_) => "not_effective",
-                None => "no_record",
+            let check = match verdict {
+                Some(V::SudoMissing) => ReadinessCheck::SudoMissing,
+                Some(V::UnsafeDir) => ReadinessCheck::UnsafeDir {
+                    root_granted: false,
+                },
+                Some(V::Invalid) => ReadinessCheck::Invalid,
+                Some(_) => ReadinessCheck::NotEffective,
+                None => ReadinessCheck::NoRecord(ReadinessRecord::Sudo),
             };
-            Err(unavailable(
-                ReadinessFailureReason::GuestSudoUnavailable,
-                label,
-            ))
+            Err(unavailable(check))
         }
         // Hygiene only (DG-4, U7): an audit the image's sudo could not
         // answer is not a refusal.
@@ -251,9 +249,15 @@ pub(super) fn decide(step: GuestSudoStep, record: Option<SudoRecord>) -> Result<
         // guest-root sandbox may hold one by design: never fail the boot.
         (GuestSudoStep::Revoke { strict: false }, _) => Ok(()),
         (_, Some(V::RootGranted(form))) => {
-            Err(unavailable(ReadinessFailureReason::GuestRootGranted, form))
+            let check = ReadinessCheck::try_from(form.to_owned())
+                .ok()
+                .and_then(|check| check.for_reason(ReadinessFailureReason::GuestRootGranted))
+                .unwrap_or(ReadinessCheck::NoRecord(ReadinessRecord::Guest));
+            Err(unavailable(check))
         }
-        (_, _) => Err(unavailable(ReadinessFailureReason::GuestCheck, "no_record")),
+        (_, _) => Err(unavailable(ReadinessCheck::NoRecord(
+            ReadinessRecord::Guest,
+        ))),
     }
 }
 

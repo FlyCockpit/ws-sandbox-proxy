@@ -83,12 +83,13 @@ import { onAuthSessionsRevoked } from "@wssp/db/session-revocation";
 import { z } from "zod";
 import { type SandboxErrorCode, TERMINAL_LIMITS } from "./protocol.js";
 import { sandboxRelaySessionManager } from "./session-manager.js";
-import type {
-  SandboxTerminalManager,
-  TerminalAttachment,
-  TerminalCloseNotice,
-  TerminalResumeInfo,
-  TerminalSessionHandle,
+import {
+  browserTerminalError,
+  type SandboxTerminalManager,
+  type TerminalAttachment,
+  type TerminalCloseNotice,
+  type TerminalResumeInfo,
+  type TerminalSessionHandle,
 } from "./terminal-manager.js";
 
 /** Session and sandbox re-read cadence while a terminal is attached. */
@@ -351,7 +352,7 @@ export class BrowserTerminal implements TerminalAttachment {
       ...(notice.intent ? { intent: notice.intent } : {}),
       ...(notice.reason ? { reason: notice.reason } : {}),
       ...(notice.exitCode !== undefined ? { exitCode: notice.exitCode } : {}),
-      ...(notice.error ? { error: notice.error } : {}),
+      ...(notice.error ? { error: browserTerminalError(notice.error) } : {}),
       // The client's close request, else the upgrade's own requestId.
       ...(this.closeRequestId || this.requestId
         ? { requestId: this.closeRequestId ?? this.requestId }

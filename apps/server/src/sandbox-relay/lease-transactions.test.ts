@@ -1733,6 +1733,42 @@ it.each(["CREATE_SANDBOX", "RECONNECT_SANDBOX"])(
   },
 );
 
+it.each([
+  ["ssh_identity_incomplete", "sshd_inactive"],
+  ["root_disk_not_grown", "fs_not_grown"],
+  ["guest_sudo_unavailable", "sudo_missing"],
+  ["guest_root_granted", "group_docker"],
+] as const)(
+  "R1 stores %s readiness checks despite public-code promotion",
+  async (reason, check) => {
+    setup();
+    const { op } = await create("readiness-check", "stop", 60_000);
+    await processSandboxOutboxBatch();
+    const current = operation(op.id);
+    const applied = await applyOperationResult(
+      {
+        sender: { userId: "user-1", hostId: "host-1", connectionEpoch: 1 },
+        operationId: current.id,
+        sandboxId: current.sandboxId,
+        generation: current.generation,
+        attempt: current.dispatchAttempt,
+        state: "unknown_outcome",
+        error: { code: "guest_unavailable", message: "PRIVATE-RUNTIME-MESSAGE", reason, check },
+      },
+      clock,
+    );
+    expect(applied.written).toBe(true);
+    expect(operation(current.id)).toMatchObject({
+      state: "FAILED",
+      errorCode: reason,
+      failure: { readinessReason: reason, readinessCheck: check },
+    });
+    expect(operation(current.id).errorDetail).toContain(`; check: ${check}); cleanup queued.`);
+    expect(operation(current.id).errorDetail).not.toContain("PRIVATE-RUNTIME-MESSAGE");
+    expect(operations("KILL_SANDBOX")).toHaveLength(1);
+  },
+);
+
 it("E1-A-01 a create whose guest got no network fails typed and is destroyed, never READY", async () => {
   setup();
   const { op } = await create("no-network", "stop", 60_000);

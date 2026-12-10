@@ -194,7 +194,7 @@ fn model_chan(
         preamble: Some(b"PREAMBLE".to_vec()),
         size: (kind == ChannelKind::Pty).then(|| PtySize::new(24, 80).unwrap()),
         prompted: false,
-        refused: false,
+        refused: None,
         birth: None,
         exit: None,
         out: [OutStream::default(), OutStream::default()],
@@ -302,8 +302,10 @@ impl Model {
         if !c.spawned && !c.open_failed && c.end.is_none() && rng.one_in(3) {
             if rng.one_in(12) {
                 c.open_failed = true;
-                c.queue
-                    .push_back(Evt::OpenFailed(SandboxErrorCode::GuestUnavailable));
+                c.queue.push_back(Evt::OpenFailed(interactive_error(
+                    SandboxErrorCode::GuestUnavailable,
+                    "channel setup failed",
+                )));
                 c.end = Some(NOTHING_SPAWNED);
                 c.queue.push_back(Evt::Ended {
                     end: NOTHING_SPAWNED,

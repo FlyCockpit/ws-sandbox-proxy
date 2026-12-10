@@ -8,7 +8,7 @@ import type {
 } from "@wssp/db";
 import prisma from "@wssp/db";
 import { lockOwnerForAdmission } from "@wssp/db/account-deletion";
-import type { ReadinessFailureReason } from "@wssp/sandbox-contracts";
+import type { ReadinessCheck, ReadinessFailureReason } from "@wssp/sandbox-contracts";
 import {
   hasOpenCredentialLeases,
   settleCredentialTeardown,
@@ -379,6 +379,7 @@ export async function finalizeExpiredSandboxLifecycleOperation(
   /** `true`, or the failed check the daemon reported, for a readiness failure. */
   readinessFailure: boolean | ReadinessFailureReason = false,
   provisioningFailureCode?: string,
+  readinessCheck?: ReadinessCheck,
 ): Promise<boolean> {
   const failedProvisioning = readinessFailure !== false || provisioningFailureCode !== undefined;
   if (
@@ -410,12 +411,12 @@ export async function finalizeExpiredSandboxLifecycleOperation(
     ? "Sandbox booted without an IPv4 network address (no DHCP lease); cleanup queued. The host firewall may drop sandbox bridge traffic: run `wssp host guard status` on the host."
     : startupFailure
       ? "Sandbox template start command did not become ready; cleanup queued."
-      : provisioningFailureCode === "unknown_outcome"
-        ? "The node daemon could not confirm the create's outcome (it restarted or lost its connection mid-create); cleanup queued."
-        : provisioningFailureCode
-          ? "Sandbox provisioning outcome unconfirmed; cleanup queued."
-          : readinessFailure
-            ? readinessFailureDetail(readinessFailure)
+      : readinessFailure
+        ? readinessFailureDetail(readinessFailure, readinessCheck)
+        : provisioningFailureCode === "unknown_outcome"
+          ? "The node daemon could not confirm the create's outcome (it restarted or lost its connection mid-create); cleanup queued."
+          : provisioningFailureCode
+            ? "Sandbox provisioning outcome unconfirmed; cleanup queued."
             : "Sandbox lease expired before provisioning could complete.";
   // M4: a restore placement never dispatched is reverted server-side, like
   // a never-dispatched create (nothing was ever sent to its target).
@@ -448,8 +449,8 @@ export async function finalizeExpiredSandboxLifecycleOperation(
   requireRelayFence(recorded.count === 1);
   // The failed readiness check, structured (the `/v1` `readinessReason`).
   const readinessRecord =
-    errorCode === "guest_unavailable" && typeof readinessFailure === "string"
-      ? { failure: readinessFailureRecord(readinessFailure) }
+    typeof readinessFailure === "string"
+      ? { failure: readinessFailureRecord(readinessFailure, readinessCheck) }
       : {};
   const finished = await tx.sandboxOperation.updateMany({
     where: {

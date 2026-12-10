@@ -1,0 +1,19 @@
+{
+  "type": "operation.receipt",
+  "operationId": "op-fixture-1",
+  "sandboxId": "sbx-fixture-1",
+  "generation": 3,
+  "attempt": 2,
+  "bodyHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "idempotencyKey": "key-fixture-1",
+  "kind": "sandbox.create",
+  "state": "unknown_outcome",
+  "result": null,
+  "error": {
+    "reason": "ssh_identity_incomplete",
+    "check": "sshd_inactive",
+    "code": "guest_unavailable",
+    "message": "guest_unavailable"
+  },
+  "sandboxOwnerId": "user-1"
+}

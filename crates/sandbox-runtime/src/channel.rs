@@ -481,7 +481,7 @@ pub enum GuestFrame {
     /// The wrapper waits for its preamble (public nonce).
     Prompt,
     /// The launcher refused (no usable scope; public nonce).
-    Refused,
+    Refused(ChannelRefusal),
     /// The workload started (secret).
     Ready(ChannelBirth),
     /// The workload ended (secret).
@@ -489,6 +489,13 @@ pub enum GuestFrame {
     /// A relay channel's helper could not connect to its target (secret,
     /// before READY). The helper exits on its own after it.
     Failed(RelayFailure),
+}
+
+/// A pre-ready launcher refusal; unknown labels keep the legacy scope refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelRefusal {
+    Scope,
+    Python3,
 }
 
 /// Why a relay helper could not connect (constant labels, never guest data).
@@ -607,7 +614,15 @@ impl FrameFilter {
                 self.prompted = true;
                 Some(GuestFrame::Prompt)
             }
-            ["REFUSED", _] if public && !self.ready => Some(GuestFrame::Refused),
+            ["REFUSED", label]
+                if public && !self.ready && (*label != "python3" || !self.prompted) =>
+            {
+                Some(GuestFrame::Refused(if *label == "python3" {
+                    ChannelRefusal::Python3
+                } else {
+                    ChannelRefusal::Scope
+                }))
+            }
             ["READY", pid, boot, ticks, uid] if secret && !self.ready => {
                 let birth = ChannelBirth {
                     pid: pid.parse().ok().filter(|pid| *pid > 1)?,
@@ -1200,7 +1215,7 @@ mod tests {
         let (_, frames) = filter.feed(&guest_frame_bytes(SECRET, "EXIT signal 15"));
         assert!(frames.is_empty(), "EXIT before READY is ignored");
         let (_, frames) = filter.feed(&guest_frame_bytes(PUBLIC, "REFUSED scope"));
-        assert_eq!(frames, vec![GuestFrame::Refused]);
+        assert_eq!(frames, vec![GuestFrame::Refused(ChannelRefusal::Scope)]);
         let _ = filter.feed(&ready());
         let (data, frames) = filter.feed(&guest_frame_bytes(PUBLIC, "REFUSED scope"));
         assert!(frames.is_empty());
@@ -1210,6 +1225,19 @@ mod tests {
             frames,
             vec![GuestFrame::Exit(ChannelExitStatus::Signal(15))]
         );
+    }
+
+    #[test]
+    fn python3_refusal_is_only_a_pre_prompt_launcher_record() {
+        let mut filter = FrameFilter::new(PUBLIC, SECRET);
+        let (_, frames) = filter.feed(&guest_frame_bytes(PUBLIC, "REFUSED python3"));
+        assert_eq!(frames, vec![GuestFrame::Refused(ChannelRefusal::Python3)]);
+        let mut filter = FrameFilter::new(PUBLIC, SECRET);
+        let _ = filter.feed(&guest_frame_bytes(PUBLIC, "PROMPT"));
+        let (_, frames) = filter.feed(&guest_frame_bytes(PUBLIC, "REFUSED python3"));
+        assert!(frames.is_empty());
+        let (_, frames) = filter.feed(&guest_frame_bytes(PUBLIC, "REFUSED unknown"));
+        assert_eq!(frames, vec![GuestFrame::Refused(ChannelRefusal::Scope)]);
     }
 
     #[test]

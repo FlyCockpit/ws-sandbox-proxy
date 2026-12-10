@@ -613,6 +613,19 @@ impl LiveStderr {
         }
         self.pending.extend_from_slice(bytes);
         if self.prefix {
+            let missing = format!("WSSP_PYTHON3_MISSING {}\n", self.nonce);
+            if self.pending.starts_with(missing.as_bytes()) {
+                self.pending.drain(..missing.len());
+                self.prefix = false;
+            } else if missing.as_bytes().starts_with(&self.pending) {
+                if !end {
+                    return Vec::new();
+                }
+                self.pending.clear();
+                self.prefix = false;
+            }
+        }
+        if self.prefix {
             let prefix = format!("WSSP_PID {} ", self.nonce);
             if let Some((pid, length)) = parse_pid_frame(&self.pending, &self.nonce) {
                 self.pending.drain(..length);
@@ -682,6 +695,24 @@ impl LiveStderr {
 mod live_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+    #[test]
+    fn missing_python3_launcher_record_never_streams_at_any_split() {
+        let raw = b"WSSP_PYTHON3_MISSING nonce\n";
+        for split in 0..=raw.len() {
+            let mut filter = LiveStderr::new("nonce");
+            let seen = AtomicBool::new(false);
+            assert!(filter.feed(&raw[..split], false, &seen).is_empty());
+            assert!(filter.feed(&raw[split..], true, &seen).is_empty());
+            assert!(!seen.load(Ordering::Acquire));
+            let mut truncated = LiveStderr::new("nonce");
+            assert!(truncated.feed(&raw[..split], true, &seen).is_empty());
+        }
+        let mut filter = LiveStderr::new("nonce");
+        assert_eq!(
+            filter.feed(b"ordinary stderr\n", true, &AtomicBool::new(false)),
+            b"ordinary stderr\n"
+        );
+    }
     #[test]
     fn live_stderr_handles_every_split_zero_output_and_latches_evicted_completion() {
         for body in [b"".as_slice(), b"err\xe2\x82\xac", b"\nWSSP_EXIT wrong 0\n"] {

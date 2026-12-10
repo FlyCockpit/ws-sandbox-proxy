@@ -2,6 +2,10 @@
 // dispatch-equivalent gates, exactly-one-winner races against kill, sharing
 // stop, lease expiry and the inactive-key attempt+1 claim, control and stdin
 // re-arming, allocation lineage, and the session-level frame rules.
+
+import { receiptFailure } from "@wssp/api/sandbox/receipt-failure";
+import { sdkGetOperation, toOperationDto } from "@wssp/api/sandbox/sdk-reads";
+import { getOperationView } from "../../../../packages/api/src/sandbox/services/operation-views";
 import {
   seedAcceptedOperation,
   seedDispatchEvent,
@@ -23,6 +27,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import type { OperationState, SandboxOperationKind, SandboxState } from "@wssp/db";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { bindRelayCaptures } from "../sandbox-transfers/captures.js";
 import { capacityFixture, helloFixture } from "./capacity-fixtures";
 
 vi.mock("@wssp/db", async () => ({
@@ -37,7 +42,8 @@ vi.mock("@wssp/env/server", () => ({
 }));
 vi.mock("@wssp/env/shared", () => ({ env: {} }));
 vi.mock("@wssp/queue", () => ({ redisConnection: {} }));
-vi.mock("@wssp/api/lib/host-token-access", () => ({
+vi.mock("@wssp/api/lib/host-token-access", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@wssp/api/lib/host-token-access")>()),
   revalidateSandboxHostIdentity: vi
     .fn()
     .mockResolvedValue({ status: "active", hostDeletionRequested: false }),
@@ -79,7 +85,7 @@ type SeedOptions = {
   nextStdinSequence?: number;
   leaseExpiresAt?: Date | null;
   lineageJournal?: string | null;
-  resultVersion?: number;
+  resultVersion?: number | null;
   /** RENEW_SANDBOX_LEASE only: the shorten-only flag on the stored lease. */
   shortenOnly?: boolean;
   /** The host negotiated lease policy (hello reported maxLeaseMs). */
@@ -91,6 +97,12 @@ const WIRE: Partial<Record<SandboxOperationKind, string>> = {
   STOP_SANDBOX: "sandbox.stop",
   RENEW_SANDBOX_LEASE: "sandbox.lease.renew",
   PUT_FILE: "file.put",
+  GET_FILE: "file.get",
+  STAT_PATH: "file.stat",
+  LIST_DIR: "file.list",
+  MKDIR: "file.mkdir",
+  REMOVE_PATH: "file.remove",
+  MOVE_PATH: "file.move",
 };
 const DEFAULT_STATE: Partial<Record<SandboxOperationKind, SandboxState>> = {
   RUN_COMMAND: "READY",
@@ -98,6 +110,12 @@ const DEFAULT_STATE: Partial<Record<SandboxOperationKind, SandboxState>> = {
   STOP_SANDBOX: "STOPPING",
   RENEW_SANDBOX_LEASE: "READY",
   PUT_FILE: "READY",
+  GET_FILE: "READY",
+  STAT_PATH: "READY",
+  LIST_DIR: "READY",
+  MKDIR: "READY",
+  REMOVE_PATH: "READY",
+  MOVE_PATH: "READY",
 };
 
 /** A host that dropped at epoch OLD and is now registered at epoch NOW (not
@@ -178,6 +196,7 @@ async function seed(options: SeedOptions = {}) {
       ...(kind === "RUN_COMMAND"
         ? { resultVersion: options.resultVersion ?? 1, processId: `proc-${randomUUID()}` }
         : {}),
+      ...(options.resultVersion === undefined ? {} : { resultVersion: options.resultVersion }),
     },
   });
   const launch = kind === "CREATE_SANDBOX";
@@ -202,6 +221,7 @@ async function seed(options: SeedOptions = {}) {
         authorizingPrincipal: { kind: leasePolicy ? "system" : "session" },
         ...(kind === "RUN_COMMAND" ? { argv: ["true"] } : {}),
         ...(kind === "PUT_FILE" ? { path: "/tmp/upload", transferId: `tr-${operation.id}` } : {}),
+        ...(kind === "GET_FILE" ? { path: "/tmp/download" } : {}),
         ...(leasePolicy
           ? {
               lease: {
@@ -2106,6 +2126,21 @@ describe("dead uncertain receipts (live finding B-5)", () => {
 
 describe("WP6: file.put proven not issued is requeued while its source is retained", () => {
   const SHA = "c".repeat(64);
+  let unbindCaptures: (() => void) | undefined;
+  beforeEach(() => {
+    // Refusals before Python starts cannot produce download bytes. Keep the
+    // real database path, and refuse any unexpected file-content IO here.
+    unbindCaptures = bindRelayCaptures({
+      admitCapture: async () => {
+        throw new Error("unexpected capture IO");
+      },
+      completedCapture: async () => {
+        throw new Error("unexpected capture IO");
+      },
+      discardCapture: async () => {},
+    });
+  });
+  afterEach(() => unbindCaptures?.());
   /** The committed upload's durable source, bound to the PUT_FILE operation. */
   async function upload(
     patch: { attempt?: number; transfer?: Record<string, unknown>; epoch?: number } = {},
@@ -2155,6 +2190,160 @@ describe("WP6: file.put proven not issued is requeued while its source is retain
     return { ...s, notIssued };
   }
 
+  async function expectPythonFailureViews(
+    s: Awaited<ReturnType<typeof seed>>,
+    failure: { resource: "command" | "filesystem"; effect: "none" } | null,
+  ) {
+    const owner = { kind: "session" as const, ownerId: s.userId };
+    const readiness = { readinessReason: "guest_tooling", readinessCheck: "python3_missing" };
+    const row = await s.row();
+    expect(row.failure).toEqual({ ...failure, ...readiness });
+    expect(toOperationDto(row)).toMatchObject({ ...readiness, failure });
+    expect(await sdkGetOperation(owner, row.id)).toMatchObject({ ...readiness, failure });
+    const view = await getOperationView(owner, { operationId: row.id });
+    expect(view).toMatchObject({ ...readiness, failure });
+    expect(view.errorMessage).toContain("guest_python3_missing");
+    expect(view.errorMessage).not.toContain("cleanup queued");
+    expect(await receiptFailure(owner, row.id)).toMatchObject({
+      ...readiness,
+      errorMessage: expect.stringContaining("guest_python3_missing"),
+    });
+    expect(row.errorDetail).not.toContain("PRIVATE INCUS TEXT");
+  }
+
+  it.each(["PUT_FILE", "GET_FILE"] as const)(
+    "missing python3 preserves unversioned %s readiness without requeue or lifecycle cleanup",
+    async (kind) => {
+      const s = kind === "PUT_FILE" ? await upload() : await seed({ kind, state: "RUNNING" });
+      expect((await s.row()).resultVersion).toBeNull();
+      const outcome = await applyOperationResult({
+        sender: s.sender,
+        operationId: s.operation.id,
+        sandboxId: s.sandbox.id,
+        generation: 1,
+        attempt: 1,
+        state: "failed",
+        receipt: { bodyHash: HASH, idempotencyKey: s.idempotencyKey, kind: s.wire },
+        error: {
+          code: "guest_unavailable",
+          message: "PRIVATE INCUS TEXT",
+          reason: "guest_tooling",
+          check: "python3_missing",
+        },
+      });
+      expect(outcome.written).toBe(true);
+      expect(outcome.requeued).toBeUndefined();
+      expect(await s.row()).toMatchObject({
+        state: "FAILED",
+        errorCode: "guest_unavailable",
+        dispatchAttempt: 1,
+        failure: {
+          readinessReason: "guest_tooling",
+          readinessCheck: "python3_missing",
+        },
+      });
+      await expectPythonFailureViews(s, null);
+      expect(
+        await db.inspect.sandbox.findUniqueOrThrow({ where: { id: s.sandbox.id } }),
+      ).toMatchObject({ state: "READY", generation: 1, liveResourcesHeld: true });
+      expect(
+        await db.inspect.sandboxOperation.count({
+          where: { sandboxId: s.sandbox.id, kind: "KILL_SANDBOX" },
+        }),
+      ).toBe(0);
+    },
+  );
+
+  it.each(
+    (
+      ["RUN_COMMAND", "STAT_PATH", "LIST_DIR", "MKDIR", "REMOVE_PATH", "MOVE_PATH"] as const
+    ).flatMap((kind) => [1, null].map((resultVersion) => ({ kind, resultVersion }))),
+  )(
+    "missing python3 preserves $kind failure and readiness (resultVersion=$resultVersion) without lifecycle cleanup",
+    async ({ kind, resultVersion }) => {
+      const s = await seed({ kind, state: "RUNNING", resultVersion });
+      expect(await s.adopt()).toBe(true);
+      const failure =
+        resultVersion === 1
+          ? {
+              resource: kind === "RUN_COMMAND" ? ("command" as const) : ("filesystem" as const),
+              effect: "none" as const,
+            }
+          : null;
+      expect(
+        await applyOperationResult({
+          sender: s.sender,
+          operationId: s.operation.id,
+          sandboxId: s.sandbox.id,
+          generation: 1,
+          attempt: 1,
+          state: "failed",
+          error: {
+            code: "guest_unavailable",
+            message: "PRIVATE INCUS TEXT",
+            reason: "guest_tooling",
+            check: "python3_missing",
+          },
+          ...(resultVersion === 1
+            ? {
+                result: {
+                  version: 1,
+                  observedAt: new Date().toISOString(),
+                  payload: null,
+                  continuation: null,
+                  // wrap_typed_result emits an explicit null birth when no process was issued.
+                  birth: null,
+                  failure,
+                },
+              }
+            : {}),
+        }),
+      ).toMatchObject({ written: true });
+      const row = await s.row();
+      expect(row).toMatchObject({
+        state: "FAILED",
+        errorCode: "guest_unavailable",
+      });
+      await expectPythonFailureViews(s, failure);
+      expect(
+        await db.inspect.sandbox.findUniqueOrThrow({ where: { id: s.sandbox.id } }),
+      ).toMatchObject({ state: "READY", generation: 1, liveResourcesHeld: true });
+      expect(
+        await db.inspect.sandboxOperation.count({
+          where: { sandboxId: s.sandbox.id, kind: "KILL_SANDBOX" },
+        }),
+      ).toBe(0);
+    },
+  );
+
+  it.each(["PUT_FILE", "GET_FILE"] as const)(
+    "%s ignores readiness fields attached to an unrelated error code",
+    async (kind) => {
+      const s = kind === "PUT_FILE" ? await upload() : await seed({ kind, state: "RUNNING" });
+      expect(
+        await applyOperationResult({
+          sender: s.sender,
+          operationId: s.operation.id,
+          sandboxId: s.sandbox.id,
+          generation: 1,
+          attempt: 1,
+          state: "failed",
+          receipt: { bodyHash: HASH, idempotencyKey: s.idempotencyKey, kind: s.wire },
+          error: {
+            code: "internal",
+            message: "PRIVATE INCUS TEXT",
+            reason: "guest_tooling",
+            check: "python3_missing",
+          },
+        }),
+      ).toMatchObject({ written: true });
+      const operation = await s.row();
+      expect(operation.failure).toBeNull();
+      expect(toOperationDto(operation)).not.toHaveProperty("readinessReason");
+      expect(toOperationDto(operation)).not.toHaveProperty("readinessCheck");
+    },
+  );
+
   it("requeues the receipt's attempt, confirms it in the same transaction and reopens the intent", async () => {
     const s = await upload();
     const input = s.notIssued();
@@ -2179,6 +2368,7 @@ describe("WP6: file.put proven not issued is requeued while its source is retain
       dispatchedConnectionEpoch: NOW,
       errorCode: null,
       completedAt: null,
+      failure: null,
     });
     expect(await s.event(s.dispatch.id)).toMatchObject({
       processedAt: null,

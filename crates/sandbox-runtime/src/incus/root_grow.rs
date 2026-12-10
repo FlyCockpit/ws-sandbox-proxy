@@ -21,7 +21,9 @@
 //!   (docs/operations/templates.md#capture).
 use std::time::Duration;
 
-use sandbox_protocol::{ReadinessFailureReason, SandboxErrorCode};
+#[cfg(test)]
+use sandbox_protocol::ReadinessFailureReason;
+use sandbox_protocol::{ReadinessCheck, ReadinessRecord, SandboxErrorCode};
 
 #[cfg(test)]
 pub(super) use super::client::bound_exec_deadline;
@@ -161,9 +163,9 @@ pub(super) fn parse_root_record(nonce: &str, out: &IncusCommandOutput) -> Option
 
 /// Whether the root filled the sandbox's disk (`expected` bytes). Ok, or the
 /// constant diagnostic label of the failed check.
-pub(super) fn decide_root(expected: u64, record: Option<RootRecord>) -> Result<(), &'static str> {
+pub(super) fn decide_root(expected: u64, record: Option<RootRecord>) -> Result<(), ReadinessCheck> {
     let Some(r) = record else {
-        return Err("no_record");
+        return Err(ReadinessCheck::NoRecord(ReadinessRecord::Root));
     };
     // Nothing wssp can grow or measure exactly (for device mapper the
     // helper's sizes are the logical device's, not the disk's): accept a
@@ -174,19 +176,19 @@ pub(super) fn decide_root(expected: u64, record: Option<RootRecord>) -> Result<(
         return if r.statvfs_bytes.saturating_mul(10) >= expected.saturating_mul(9) {
             Ok(())
         } else {
-            Err("layout_unsupported")
+            Err(ReadinessCheck::LayoutUnsupported)
         };
     }
     // The guest sees a disk smaller than the one wssp configured. Never `==`:
     // a storage driver may round a volume up.
     if r.disk_bytes < expected {
-        return Err("disk_small");
+        return Err(ReadinessCheck::DiskSmall);
     }
     if r.part_end_bytes > r.disk_bytes || r.part_bytes > r.part_end_bytes {
-        return Err("record_invalid");
+        return Err(ReadinessCheck::RecordInvalid);
     }
     if r.layout == RootLayout::Partition && r.disk_bytes - r.part_end_bytes > PARTITION_TAIL_MAX {
-        return Err("partition_not_grown");
+        return Err(ReadinessCheck::PartitionNotGrown);
     }
     let tail = if r.fstype == RootFsType::Btrfs {
         BTRFS_TAIL_MAX
@@ -194,18 +196,20 @@ pub(super) fn decide_root(expected: u64, record: Option<RootRecord>) -> Result<(
         FS_TAIL_MAX
     };
     if r.fs_bytes == 0 || r.fs_bytes.saturating_add(tail) < r.part_bytes {
-        return Err("fs_not_grown");
+        return Err(ReadinessCheck::FsNotGrown);
     }
     Ok(())
 }
 
-fn not_grown(label: &'static str) -> RuntimeError {
+fn not_grown(check: ReadinessCheck) -> RuntimeError {
     RuntimeError::new(
         SandboxErrorCode::GuestUnavailable,
-        format!("guest root did not grow to the sandbox disk ({label})"),
+        format!(
+            "guest root did not grow to the sandbox disk ({})",
+            check.as_str()
+        ),
     )
-    .with_readiness_reason(ReadinessFailureReason::RootDiskNotGrown)
-    .with_diagnostic(label)
+    .with_readiness_check(check)
 }
 
 /// Errors that propagate out of [`IncusClient::guest_root_grow_step_readiness`]

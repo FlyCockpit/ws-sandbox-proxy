@@ -24,6 +24,10 @@ import { useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { FormSelect } from "@/components/form-select";
+import {
+  OperationResultText,
+  OperationServerMessage,
+} from "@/components/operations/operation-parts";
 import { useTwoFactorRedirect } from "@/hooks/use-two-factor-redirect";
 import { formatBytes } from "@/lib/format-bytes";
 import { IntentKeys } from "@/lib/sandbox-rules";
@@ -51,6 +55,8 @@ function captureProblem(error: unknown): string {
   const data = (error as { data?: { code?: unknown } } | null)?.data;
   const code = typeof data?.code === "string" ? data.code : "";
   switch (code) {
+    case "sandbox.template_slug_exists":
+      return "slugExists";
     case "sandbox.capture_busy":
       return "busy";
     case "credential.capture_in_progress":
@@ -376,9 +382,14 @@ function CaptureProgress({
           </Link>
         </div>
       ) : settled ? (
-        <p role="alert" data-capture-state="failed" className="text-sm text-destructive">
-          {data?.errorMessage ?? t("sandboxes:capture.failed")}
-        </p>
+        <div role="alert" data-capture-state="failed" className="min-w-0 text-sm">
+          {data?.errorCode ? (
+            <OperationResultText exitCode={null} errorCode={data.errorCode} />
+          ) : (
+            <p className="text-destructive">{t("sandboxes:capture.failed")}</p>
+          )}
+          <OperationServerMessage message={data?.errorMessage} />
+        </div>
       ) : (
         <p role="status" data-capture-phase={progress?.phase ?? "queued"} className="text-sm">
           {t(`sandboxes:capture.phase.${progress?.phase ?? "queued"}`, {

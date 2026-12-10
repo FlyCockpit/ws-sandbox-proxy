@@ -9,9 +9,7 @@ use super::relay_stream::RelaySocket;
 #[cfg(test)]
 use crate::sandbox_relay::test_support::FixtureRuntime;
 use anyhow::{Context, Result, bail};
-use sandbox_protocol::{
-    DaemonControlMessage, OperationState, ProtocolErrorDetail, SandboxErrorCode,
-};
+use sandbox_protocol::{DaemonControlMessage, OperationState, SandboxErrorCode};
 
 /// What the reconnect's adoption step needs from the process-scoped owners
 /// of work carried across a relay transport drop.
@@ -461,6 +459,8 @@ pub(super) fn reportable_receipt(
         receipt.state = OperationState::UnknownOutcome;
         receipt.result = None;
         receipt.error_code = Some(SandboxErrorCode::UnknownOutcome.into());
+        receipt.readiness_reason = None;
+        receipt.readiness_check = None;
         receipt.error_message = Some("download bytes no longer retained".into());
     }
     receipt
@@ -1562,7 +1562,9 @@ pub(super) fn send_receipt(
         .server_request_hash()
         .ok_or_else(|| anyhow::anyhow!("receipt digest unavailable"))?
         .to_owned();
-    let reason = receipt.error_reason();
+    let error = receipt
+        .to_dispatch_error()
+        .map(|error| error.to_protocol_error());
     socket.send(tungstenite::Message::Text(
         super::spell(
             wire,
@@ -1577,13 +1579,7 @@ pub(super) fn send_receipt(
                 kind: receipt.kind,
                 state: receipt.state,
                 result: receipt.result,
-                error: receipt.error_code.map(|code| ProtocolErrorDetail {
-                    reason,
-                    code,
-                    message: receipt.error_message.unwrap_or_default(),
-                    operation_id: None,
-                    sandbox_id: None,
-                }),
+                error,
                 // The journaled launch mode.
                 launch_mode: receipt.launch_mode,
             },
@@ -1807,12 +1803,11 @@ pub fn resolve_receipt(
             })
         }),
     );
-    journal.record_reconciled_result(
+    journal.record_reconciled_error(
         &receipt.operation_id,
         finished.state,
         finished.payload,
-        finished.error.as_ref().map(|error| error.code.clone()),
-        finished.error.map(|error| error.message),
+        finished.error,
     )
 }
 

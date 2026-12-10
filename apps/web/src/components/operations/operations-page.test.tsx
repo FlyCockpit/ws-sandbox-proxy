@@ -8,7 +8,7 @@ vi.mock("@wssp/api/sandbox/budgets", () => ({
 // @vitest-environment jsdom
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, configure, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, configure, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import enCommon from "@wssp/locales/src/en-US/common.json";
 import enDashboard from "@wssp/locales/src/en-US/dashboard.json";
@@ -141,6 +141,28 @@ describe("operations list", () => {
     expect(await screen.findByText(esOperations.empty.title)).toBeTruthy();
   });
 
+  it.each(["en-US", "es-MX"] as const)(
+    "missing python3 is named in %s operation rows",
+    async (lang) => {
+      server.current.operations = [
+        operationRow({
+          id: "op-python3",
+          kind: "PUT_FILE",
+          state: "FAILED",
+          errorCode: "guest_unavailable",
+          readinessReason: "guest_tooling",
+          readinessCheck: "python3_missing",
+        }),
+      ];
+      mount({}, lang);
+      await waitFor(() => expect(rows()).toHaveLength(1));
+      const copy = lang === "en-US" ? enOperations : esOperations;
+      expect(
+        within(rows()[0] as HTMLElement).getByText(copy.readiness.python3Missing),
+      ).toBeTruthy();
+    },
+  );
+
   it("rows show type, status, sandbox, exit code or typed error, and link to the operation", async () => {
     server.current.operations = [
       operationRow({ id: "op-a", state: "SUCCEEDED", exitCode: 7, completedAt: new Date() }),
@@ -167,11 +189,11 @@ describe("operations list", () => {
     expect(b!.textContent).toContain(enOperations.error.not_found);
     expect(b!.querySelector("[data-sandbox-deleted]")).not.toBeNull();
     expect(c!.textContent).toContain(enOperations.state.UNKNOWN_OUTCOME);
-    expect(screen.getByRole("link", { name: "Open operation op-a" }).getAttribute("href")).toBe(
+    expect(within(a!).getByRole("link", { name: "Open operation op-a" }).getAttribute("href")).toBe(
       "/en-US/dashboard/operations/op-a",
     );
     // The sandbox is linked by its name; the link still targets its id.
-    expect(screen.getByRole("link", { name: "gone-otter" }).getAttribute("href")).toBe(
+    expect(within(b!).getByRole("link", { name: "gone-otter" }).getAttribute("href")).toBe(
       "/en-US/dashboard/sandboxes/sbx-gone",
     );
     // M7-S7: text cells and the 44 px link cells share one vertical alignment.
@@ -193,7 +215,7 @@ describe("operations list", () => {
       await waitFor(() => expect(rows()).toHaveLength(2));
       const title = (id: string) =>
         document
-          .querySelector(`tr[data-operation-id="${id}"] td`)
+          .querySelector(`tr[data-operation-id="${id}"] td span`)
           ?.getAttribute("title")
           ?.replace(/[\u202f\u00a0]/g, " ");
       expect(title("op-winter")).toBe("Jan 15, 2026, 3:28:04 AM CST");
@@ -284,5 +306,24 @@ it.each(["en-US", "es-MX"])("%s explains canonical missing-image operations", as
   ];
   mount({}, lang);
   const copy = lang === "en-US" ? enOperations : esOperations;
-  expect(await screen.findByText(copy.error["sandbox.template_image_missing"])).toBeTruthy();
+  await waitFor(() => expect(rows()).toHaveLength(1));
+  expect(
+    within(rows()[0] as HTMLElement).getByText(copy.error["sandbox.template_image_missing"]),
+  ).toBeTruthy();
+});
+
+it("shows a failed result and the operation links in the phone card list", async () => {
+  server.current.operations = [
+    operationRow({ id: "op-failed", state: "FAILED", errorCode: "ssh_identity_incomplete" }),
+  ];
+  mount({}, "es-MX");
+  await waitFor(() => expect(rows()).toHaveLength(1));
+  const list = document.querySelector<HTMLUListElement>("ul[aria-label]")!;
+  expect(list.getAttribute("aria-label")).toBe(esOperations.listRegion);
+  expect(list.className).toContain("sm:hidden");
+  expect(within(list).getByText(esOperations.error.ssh_identity_incomplete)).toBeTruthy();
+  expect(
+    within(list).getByRole("link", { name: "Abrir la operación op-failed" }).className,
+  ).toContain("h-11");
+  expect(document.querySelector("table")?.parentElement?.className).toContain("sm:block");
 });

@@ -2047,12 +2047,16 @@ fn check_readiness(
             let reason = err
                 .readiness_reason()
                 .unwrap_or(ReadinessFailureReason::GuestCheck);
-            RuntimeError::new(
+            let error = RuntimeError::new(
                 SandboxErrorCode::GuestUnavailable,
                 format!("readiness failed ({}): {}", reason.as_str(), err.message),
             )
             .with_readiness_reason(reason)
-            .with_not_running_detail(err.not_running_detail().cloned())
+            .with_not_running_detail(err.not_running_detail().cloned());
+            match err.readiness_check() {
+                Some(check) => error.with_readiness_check(check),
+                None => error,
+            }
         }
     })
 }

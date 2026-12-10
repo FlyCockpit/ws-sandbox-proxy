@@ -65,6 +65,7 @@
     "noTerminalIdentity": "Este sandbox no puede abrir una terminal. Su host no tiene un usuario invitado registrado para él: reconecta el sandbox, o detenlo e inícialo, y vuelve a conectar la terminal. Si eso no funciona, quizá haya que actualizar el daemon del host.",
     "hostCapacity": "El host tiene demasiadas terminales abiertas en este momento. Inténtalo de nuevo en un momento.",
     "hostRefused": "El host rechazó la terminal ({{code}}).",
+    "python3Missing": "Al sandbox le falta python3. Instala python3 en la imagen e inténtalo de nuevo.",
     "ended": "La sesión de terminal terminó.",
     "connectionLost": "Se perdió la conexión con la terminal y la sesión terminó.",
     "couldNotConnect": "No se pudo conectar con la terminal. Revisa tu conexión e inténtalo de nuevo.",

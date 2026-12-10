@@ -59,6 +59,7 @@ use sandbox_runtime::{
 };
 
 use super::authority::HostAuthority;
+use super::interactive_error::{error as interactive_error, from_runtime as runtime_error};
 use super::journal::{HostJournal, TransportBindingV11};
 
 /// Pending control items per session: the input window, output credits for
@@ -580,7 +581,7 @@ enum Event {
         exit_code: Option<i32>,
         intent: Option<TerminalCloseIntent>,
         reaped: bool,
-        error: Option<(SandboxErrorCode, String)>,
+        error: Option<ProtocolErrorDetail>,
     },
     /// The reconciliation sweep confirmed an uncertain reap (C55); the slot
     /// is already released. Follows an `Exit { reaped: false }`.
@@ -591,7 +592,7 @@ enum Event {
 struct StopRequest {
     intent: TerminalCloseIntent,
     request_id: Option<String>,
-    error: Option<(SandboxErrorCode, String)>,
+    error: Option<ProtocolErrorDetail>,
 }
 
 #[derive(Default)]
@@ -663,7 +664,7 @@ struct Ended {
     exit_code: Option<i32>,
     intent: Option<TerminalCloseIntent>,
     reaped: bool,
-    error: Option<(SandboxErrorCode, String)>,
+    error: Option<ProtocolErrorDetail>,
     /// Whether the reconciliation sweep can still confirm an uncertain reap.
     sweep: bool,
 }
@@ -748,9 +749,9 @@ impl Ended {
             exit_code: None,
             intent: None,
             reaped: false,
-            error: Some((
+            error: Some(interactive_error(
                 SandboxErrorCode::Internal,
-                "terminal pump ended without an exit".into(),
+                "terminal pump ended without an exit",
             )),
             sweep: false,
         }
@@ -838,9 +839,9 @@ impl Drop for PumpGuard {
             exit_code: None,
             intent: None,
             reaped,
-            error: Some((
+            error: Some(interactive_error(
                 SandboxErrorCode::Internal,
-                "terminal pump failed".to_string(),
+                "terminal pump failed",
             )),
         });
     }
@@ -877,19 +878,16 @@ fn pump(
                     None
                 }
             });
+            let mut error = runtime_error(&failure.error, "terminal setup failed");
+            if !uncertain {
+                error.code = open_error_code(failure.error.code).into();
+            }
             let _ = events.send(Event::Exit {
                 request_id: Some(open_request_id),
                 exit_code: None,
                 intent: None,
                 reaped: !uncertain,
-                error: Some((
-                    if uncertain {
-                        failure.error.code
-                    } else {
-                        open_error_code(failure.error.code)
-                    },
-                    "terminal setup failed".into(),
-                )),
+                error: Some(error),
             });
             if let (Some(slot), Some(session)) = (slot, guard.session.as_mut()) {
                 reconcile_reap(session, slot, &events);
@@ -1090,7 +1088,7 @@ fn pump(
                 requested.get_or_insert(StopRequest {
                     intent: TerminalCloseIntent::Client,
                     request_id: None,
-                    error: Some((error.code, "terminal setup failed".into())),
+                    error: Some(runtime_error(&error, "terminal setup failed")),
                 });
                 break session.close(PtyCloseIntent::Client);
             }
@@ -1371,14 +1369,11 @@ impl TerminalHost {
             intent: None,
             reaped: true,
             error: Some(ProtocolErrorDetail {
-                reason: None,
-                code: code.into(),
-                message: message.to_string(),
-                operation_id: None,
                 sandbox_id: match &fence.target {
                     TerminalTargetV11::Sandbox { sandbox_id, .. } => Some(sandbox_id.clone()),
                     _ => None,
                 },
+                ..interactive_error(code, message)
             }),
         }))
     }
@@ -1422,9 +1417,9 @@ impl TerminalHost {
                 live.stop.request(StopRequest {
                     intent: TerminalCloseIntent::ProtocolViolation,
                     request_id: None,
-                    error: Some((
+                    error: Some(interactive_error(
                         SandboxErrorCode::ProtocolError,
-                        "repeated terminal protocol violations".into(),
+                        "repeated terminal protocol violations",
                     )),
                 });
             }
@@ -1552,9 +1547,9 @@ impl TerminalHost {
             live.stop.request(StopRequest {
                 intent: TerminalCloseIntent::ProtocolViolation,
                 request_id: None,
-                error: Some((
+                error: Some(interactive_error(
                     SandboxErrorCode::ProtocolError,
-                    "terminal input sequence gap".into(),
+                    "terminal input sequence gap",
                 )),
             });
             false
@@ -2059,7 +2054,10 @@ impl TerminalHost {
             live.stop.request(StopRequest {
                 intent: TerminalCloseIntent::Client,
                 request_id: Some(request_id),
-                error: Some((SandboxErrorCode::Internal, "terminal resume failed".into())),
+                error: Some(interactive_error(
+                    SandboxErrorCode::Internal,
+                    "terminal resume failed",
+                )),
             });
         }
         self.sessions.insert(live.fence.session_id.clone(), live);
@@ -2348,9 +2346,9 @@ impl TerminalHost {
                 live.stop.request(StopRequest {
                     intent: TerminalCloseIntent::Client,
                     request_id: None,
-                    error: Some((
+                    error: Some(interactive_error(
                         SandboxErrorCode::Internal,
-                        "terminal output ring overrun".into(),
+                        "terminal output ring overrun",
                     )),
                 });
             }
@@ -2370,17 +2368,15 @@ impl TerminalHost {
                         exit_code: end.exit_code,
                         intent: end.intent,
                         reaped: end.reaped,
-                        error: end.error.map(|(code, message)| ProtocolErrorDetail {
-                            reason: None,
-                            code: code.into(),
-                            message: bounded(message),
-                            operation_id: None,
+                        error: end.error.map(|error| ProtocolErrorDetail {
+                            message: bounded(error.message.clone()),
                             sandbox_id: match &fence.target {
                                 TerminalTargetV11::Sandbox { sandbox_id, .. } => {
                                     Some(sandbox_id.clone())
                                 }
                                 _ => None,
                             },
+                            ..error
                         }),
                     },
                 )));

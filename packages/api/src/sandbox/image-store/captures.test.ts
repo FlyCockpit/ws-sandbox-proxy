@@ -1,3 +1,4 @@
+import { readdirSync, readFileSync } from "node:fs";
 import type { Prisma } from "@wssp/db";
 import { beforeEach, expect, it, vi } from "vitest";
 
@@ -135,7 +136,11 @@ it("creates a private logical template and targets the capture at it", async () 
   });
   expect(db.sandboxTemplateCapture.create).toHaveBeenCalledWith(
     expect.objectContaining({
-      data: expect.objectContaining({ templateId: "created-template", tag: "latest" }),
+      data: expect.objectContaining({
+        templateId: "created-template",
+        createdTemplate: true,
+        tag: "latest",
+      }),
     }),
   );
 });
@@ -149,17 +154,89 @@ it("rejects both template selectors before creating a template", async () => {
 });
 
 it.each(["existing", "unique-index"])(
-  "maps a slug conflict (%s) to the existing template conflict",
+  "maps a visible slug conflict (%s) to the slug-specific conflict",
   async (kind) => {
     if (kind === "existing")
       db.sandboxTemplate.findFirst.mockResolvedValue({ id: "active-template" } as never);
-    else db.sandboxTemplate.create.mockRejectedValueOnce({ code: "P2002" });
+    else {
+      db.sandboxTemplate.create.mockRejectedValueOnce({
+        code: "P2002",
+        meta: {
+          driverAdapterError: {
+            cause: { constraint: { index: "sandbox_logical_template_active_slug" } },
+          },
+        },
+      });
+      db.sandboxTemplate.findFirst
+        .mockResolvedValueOnce(null)
+        .mockResolvedValue({ id: "active-template" } as never);
+    }
     await expect(captureSandbox(owner, input)).rejects.toMatchObject({
-      data: { code: "sandbox.template_revision_exists" },
+      data: { code: "sandbox.template_slug_exists" },
     });
     expect(db.sandboxTemplateCapture.create).not.toHaveBeenCalled();
   },
 );
+
+it.each(["existing", "unique-index"])("hides an invisible slug conflict (%s)", async (kind) => {
+  // visibleLogicalTemplate sees no row under its grant-filtered predicate.
+  // This is also registration's baseline for an ALLOWLIST key.
+  if (kind === "existing")
+    db.sandboxTemplate.findFirst.mockResolvedValueOnce({ id: "hidden" } as never);
+  else {
+    db.sandboxTemplate.create.mockRejectedValueOnce({
+      code: "P2002",
+      meta: { target: "sandbox_logical_template_active_slug" },
+    });
+    db.sandboxTemplate.findFirst
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ id: "hidden" } as never);
+  }
+  await expect(captureSandbox(owner, input)).rejects.toMatchObject({
+    data: { code: "sandbox.template_not_found" },
+  });
+  expect(db.sandboxTemplateCapture.create).not.toHaveBeenCalled();
+});
+
+it("does not relabel an unrelated unique violation as a slug collision", async () => {
+  db.sandboxTemplate.create.mockRejectedValueOnce({
+    code: "P2002",
+    meta: { target: "sandbox_template_revision_templateId_revision_key" },
+  });
+  await expect(captureSandbox(owner, input)).rejects.toMatchObject({
+    data: { code: "sandbox.template_revision_exists" },
+  });
+});
+
+it("capture FAILED has one writer and relay paths never call the rollback boundary", () => {
+  const writers: string[] = [];
+  const walk = (dir: URL) => {
+    for (const file of readdirSync(dir, { withFileTypes: true })) {
+      const url = new URL(file.name + (file.isDirectory() ? "/" : ""), dir);
+      if (file.isDirectory()) walk(url);
+      else if (file.name.endsWith(".ts") && !file.name.endsWith(".test.ts")) {
+        const source = readFileSync(url, "utf8");
+        const updates = [
+          ...source.matchAll(/sandboxTemplateCapture\.update(?:Many)?\(\{([\s\S]*?)\n\s*\}\);/g),
+        ];
+        if (
+          /UPDATE sandbox_template_capture SET\s+state = 'FAILED'/.test(source) ||
+          updates.some((update) => /data:\s*\{\s*state: "FAILED"/.test(update[1] ?? ""))
+        )
+          writers.push(file.name);
+      }
+    }
+  };
+  walk(new URL("../../", import.meta.url));
+  walk(new URL("../../../../../apps/server/src/", import.meta.url));
+  expect(writers).toEqual(["captures.ts"]);
+  for (const path of [
+    "../relay-fence.ts",
+    "../../../../../apps/server/src/sandbox-relay/operation-handlers.ts",
+    "../../../../../apps/server/src/sandbox-relay/outbox-processor.ts",
+  ])
+    expect(readFileSync(new URL(path, import.meta.url), "utf8")).not.toMatch(/\bfailCapture\(/);
+});
 
 it("rejects newTemplate for a build's capture", async () => {
   db.sandboxTemplateBuild.findFirst.mockResolvedValue({

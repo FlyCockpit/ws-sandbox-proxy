@@ -88,6 +88,9 @@
     "./sandbox/result-finalization": {
       "default": "./src/sandbox/result-finalization.ts"
     },
+    "./sandbox/readiness-detail": {
+      "default": "./src/sandbox/readiness-detail.ts"
+    },
     "./sandbox/host-protocol": {
       "default": "./src/sandbox/host-protocol.ts"
     },

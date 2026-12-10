@@ -155,6 +155,7 @@
     "hostDraining": "The host is draining and accepts no new templates. Nothing was registered.",
     "hostDeleting": "The host is being removed. Nothing was registered.",
     "revisionExists": "You already registered this slug with this exact image fingerprint.",
+    "slugExists": "A template with this slug already exists. Select it as the capture or build target, or choose another slug.",
     "notArchived": "Archive this template before deleting it. The list has been refreshed.",
     "inUse": "This template is still referenced by sandboxes, operations, transfers, captures, or builds. The list has been refreshed.",
     "notFound": "It no longer exists. The list has been refreshed.",
@@ -454,7 +455,7 @@
       "invalid": "Some fields are invalid.",
       "generic": "Something went wrong. Try again.",
       "communityKeyScope": "Community templates need access to every template and revision.",
-      "communityManaged": "This community template is managed by WS Sandbox Proxy. It changes only through Refresh now and Try again.",
+      "communityManaged": "WS Sandbox Proxy manages this community template. Use Refresh now or Try again to prepare revisions; use a private template to capture, build or tag.",
       "baseNotFound": "FROM didn't match a ready version of one of your templates."
     },
     "revisionBadge": {

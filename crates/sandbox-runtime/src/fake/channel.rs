@@ -402,6 +402,15 @@ impl FakeChannelControl {
         }
         state.closed = [true, true];
     }
+
+    pub fn fail_python3_setup(&self) {
+        let mut state = self.lock();
+        let stream = state.frame_stream();
+        let nonce = state.nonce.clone();
+        state.streams[stream].clear();
+        state.push(stream, &guest_frame_bytes(&nonce, "REFUSED python3"));
+        state.closed = [true, true];
+    }
 }
 
 pub(super) struct FakeChannelIo {

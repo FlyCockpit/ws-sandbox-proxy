@@ -205,7 +205,21 @@ export function OperationsPage({
       >
         {(items) => (
           <>
-            <WideContent className="rounded-xl border">
+            <ul
+              aria-label={t("operations:listRegion")}
+              className="min-w-0 divide-y rounded-xl border sm:hidden"
+            >
+              {items.map((item) => (
+                <OperationCard
+                  key={item.id}
+                  item={item}
+                  lang={lang}
+                  locale={i18n.language}
+                  now={now}
+                />
+              ))}
+            </ul>
+            <WideContent className="hidden rounded-xl border sm:block">
               <table
                 aria-label={t("operations:listRegion")}
                 className="w-full min-w-[760px] text-left text-xs"
@@ -254,36 +268,32 @@ export function OperationsPage({
   );
 }
 
-function OperationRow({
-  item,
-  lang,
-  locale,
-  now,
-}: {
+type OperationRowProps = {
   item: OperationListItem;
   lang: string;
   locale: string;
   now: number;
-}) {
+};
+
+// Both layouts use the same values and links so their outcomes cannot diverge.
+function useOperationCells({ item, lang, locale, now }: OperationRowProps) {
   const { t } = useTranslation(["operations"]);
   const created = new Date(item.createdAt).getTime();
   const took = durationMs(item.dispatchedAt ?? item.createdAt, item.completedAt);
-  return (
-    // Every cell is vertically centred: the sandbox and Open links are 44 px
-    // touch targets, so top-aligned text cells sat higher than them (M7-S7).
-    <tr data-operation-id={item.id} data-operation-state={item.state}>
-      <td className="p-3 align-middle tabular-nums" title={dateTimeTitle(item.createdAt, locale)}>
+  return {
+    created: (
+      <span title={dateTimeTitle(item.createdAt, locale)}>
         {formatRelativeTime(created, locale, now)}
-      </td>
-      <td className="p-3 align-middle font-medium">{t(`operations:kind.${item.kind}`)}</td>
-      <td className="p-3 align-middle">
-        <OperationStatePill state={item.state} />
-      </td>
-      <td className="p-3 align-middle">
+      </span>
+    ),
+    kind: t(`operations:kind.${item.kind}`),
+    state: <OperationStatePill state={item.state} />,
+    sandbox: (
+      <>
         <Link
           to="/$lang/dashboard/sandboxes/$sandboxId"
           params={{ lang, sandboxId: item.sandboxId }}
-          className="inline-flex min-h-11 items-center font-mono underline-offset-4 hover:underline"
+          className="inline-flex min-h-11 max-w-full items-center break-all font-mono underline-offset-4 hover:underline"
         >
           {item.sandboxName}
         </Link>
@@ -292,23 +302,60 @@ function OperationRow({
             {t("operations:sandboxDeleted")}
           </span>
         ) : null}
-      </td>
-      <td className="p-3 align-middle">
-        <OperationResultText exitCode={item.exitCode} errorCode={item.errorCode} />
-      </td>
-      <td className="p-3 align-middle tabular-nums">
-        {took === null ? "—" : formatDuration(took, locale)}
-      </td>
-      <td className="p-3 text-right align-middle">
-        <Link
-          to="/$lang/dashboard/operations/$operationId"
-          params={{ lang, operationId: item.id }}
-          aria-label={t("operations:openLabel", { id: item.id })}
-          className={buttonVariants({ variant: "outline", size: "touch" })}
-        >
-          {t("operations:open")}
-        </Link>
-      </td>
+      </>
+    ),
+    result: (
+      <OperationResultText
+        exitCode={item.exitCode}
+        errorCode={item.errorCode}
+        readinessReason={item.readinessReason}
+        readinessCheck={item.readinessCheck}
+      />
+    ),
+    duration: took === null ? "—" : formatDuration(took, locale),
+    open: (
+      <Link
+        to="/$lang/dashboard/operations/$operationId"
+        params={{ lang, operationId: item.id }}
+        aria-label={t("operations:openLabel", { id: item.id })}
+        className={buttonVariants({ variant: "outline", size: "touch" })}
+      >
+        {t("operations:open")}
+      </Link>
+    ),
+  };
+}
+
+function OperationRow(props: OperationRowProps) {
+  const cells = useOperationCells(props);
+  return (
+    <tr data-operation-id={props.item.id} data-operation-state={props.item.state}>
+      <td className="p-3 align-middle tabular-nums">{cells.created}</td>
+      <td className="p-3 align-middle font-medium">{cells.kind}</td>
+      <td className="p-3 align-middle">{cells.state}</td>
+      <td className="p-3 align-middle">{cells.sandbox}</td>
+      <td className="p-3 align-middle">{cells.result}</td>
+      <td className="p-3 align-middle tabular-nums">{cells.duration}</td>
+      <td className="p-3 text-right align-middle">{cells.open}</td>
     </tr>
+  );
+}
+
+function OperationCard(props: OperationRowProps) {
+  const { t } = useTranslation("operations");
+  const cells = useOperationCells(props);
+  const fields = ["created", "kind", "state", "sandbox", "result", "duration"] as const;
+  return (
+    <li className="min-w-0 p-4 text-sm">
+      <dl className="flex min-w-0 flex-col gap-2">
+        {fields.map((field) => (
+          <div key={field} className="min-w-0 break-words">
+            <dt className="text-xs text-muted-foreground">{t(`columns.${field}`)}</dt>
+            <dd className="min-w-0 break-words">{cells[field]}</dd>
+          </div>
+        ))}
+      </dl>
+      <div className="mt-3">{cells.open}</div>
+    </li>
   );
 }

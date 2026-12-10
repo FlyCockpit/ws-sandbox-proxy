@@ -108,7 +108,8 @@ it("admission inventory routes every new guest and template through the drain ch
   // its UPSTREAM pin has no availability and boots only as its build VM.
   // A capture into a new template (`newTemplate`) likewise creates an empty
   // logical template; the capture VM is admitted by the existing capture path
-  // and the revision appears only when that capture is finalized.
+  // and the revision appears only when that capture is finalized. A failed
+  // creating capture archives the still-unused template under placement/template locks.
   expect(writers.sort()).toEqual([
     "capacity-queue.ts:sandbox",
     "captures.ts:sandboxTemplate",

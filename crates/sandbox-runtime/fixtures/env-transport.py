@@ -2,8 +2,10 @@ import json, os, pathlib, subprocess, sys, time
 root = pathlib.Path(__file__).parent
 args = sys.argv[1:]
 # Never run guest-root identity setup against host accounts in a transport shim.
-# The launcher argv: python3 -I -S -c <helper> <unit> <uid> <gid> <command...>.
-if args[:4] == ['python3', '-I', '-S', '-c']:
+# Strip only the fixed shared launcher before modelling identity setup.
+if args[:2] == ['/bin/sh', '-c'] and args[3] == 'wssp-python3':
+    args = [sys.executable, *args[5:]]
+if args[1:4] == ['-I', '-S', '-c']:
     assert args[5].startswith('wssp-cmd-') and args[5].endswith('.scope'), args[5]
     args = args[8:]
 (root / 'actual-argv').write_text(json.dumps(args, ensure_ascii=False))

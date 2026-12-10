@@ -140,7 +140,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "crates/sandbox-runtime/src/owned_child.rs",
         "waitid(",
         1,
-        "WNOWAIT exit observation, never a reap; raw si_code decoding so a real-time signal death is terminal",
+        "WNOWAIT exit observation (exit_state and HostChild::exited_code), never a reap; raw si_code decoding so a real-time signal death is terminal",
     ),
     (
         "crates/sandbox-runtime/src/owned_child.rs",

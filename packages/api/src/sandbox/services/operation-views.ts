@@ -1,6 +1,5 @@
 import prisma, { type OperationState, type Prisma } from "@wssp/db";
 import {
-  failureSchema,
   OPERATION_STATES,
   OUTPUT_RETENTION_MS,
   publicOperationErrorCode,
@@ -10,6 +9,12 @@ import { cursorPage, pageTake, withCursor } from "../../lib/pagination";
 import { serviceProcedure } from "../../lib/sdk-key-access";
 import type { ListOperationsInput, OperationIdInput, Principal } from "../contracts";
 import { captureErrorDetail } from "../public-dto";
+import {
+  guestOperationFailureDetail,
+  operationFailureOf,
+  operationReadiness,
+  readinessFailureDetail,
+} from "../readiness-detail";
 import { safeOperationError } from "../sensitive-errors";
 import { ACTIVE_OPERATION_STATES } from "../state-transitions";
 
@@ -100,7 +105,8 @@ function toOperationRow(
   return {
     ...row,
     ...progressFields({ progressPhase, progressBytesDone, progressBytesTotal, Capture }),
-    failure: failureSchema.safeParse(row.failure).data ?? null,
+    ...operationReadiness(errorCode, row.failure),
+    failure: operationFailureOf(row.failure) ?? null,
     errorCode: publicOperationErrorCode(errorCode),
     captureDetail: captureErrorDetail({ kind: row.kind, errorCode, Capture }),
     exitCode,
@@ -226,15 +232,21 @@ export const getOperationView = serviceProcedure(
       errorCode == null && row.state !== "FAILED" && row.state !== "UNKNOWN_OUTCOME"
         ? null
         : safeOperationError(publicOperationErrorCode(errorCode));
+    const readiness = operationReadiness(errorCode, row.failure);
     return {
       ...row,
       ...progressFields({ progressPhase, progressBytesDone, progressBytesTotal, Capture }),
       capturedRevision: captured
         ? { slug: captured.Template.slug, revision: captured.revision }
         : null,
-      failure: failureSchema.safeParse(row.failure).data ?? null,
+      failure: operationFailureOf(row.failure) ?? null,
+      ...readiness,
       errorCode: error?.code ?? null,
-      errorMessage: error?.message ?? null,
+      errorMessage: readiness.readinessReason
+        ? row.kind === "CREATE_SANDBOX" || row.kind === "RECONNECT_SANDBOX"
+          ? readinessFailureDetail(readiness.readinessReason, readiness.readinessCheck)
+          : guestOperationFailureDetail(readiness.readinessReason, readiness.readinessCheck)
+        : (error?.message ?? null),
       captureDetail: captureErrorDetail({ kind: row.kind, errorCode, Capture }),
       exitCode,
       sandboxState: sandbox.state,

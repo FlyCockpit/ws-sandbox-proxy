@@ -4,7 +4,13 @@ import { CAPACITY_WAIT_MAX_MS } from "./capacity-wait";
 import { commandTimeoutZeroEnabled } from "./command-timeout-policy";
 import { EGRESS_MODES, normalizedEgressPolicySchema } from "./egress";
 import { assertUniqueMetadataKeys } from "./env-json";
-import { capacityReasonSchema, readinessFailureReasonSchema } from "./errors";
+import {
+  capacityReasonSchema,
+  readinessCheckFits,
+  readinessCheckSchema,
+  readinessErrorCodeFits,
+  readinessFailureReasonSchema,
+} from "./errors";
 import { LEASE_FINITE_MAX_MS, LEASE_LIMIT_MIN_MS } from "./lease-limits";
 import { METADATA_MAX_BYTES, metadataSchema } from "./metadata";
 import { sandboxNameSchema } from "./sandbox-name";
@@ -922,8 +928,9 @@ export const operationSchema = z
     errorCode: z.enum(OPERATION_ERROR_CODES).nullable(),
     /** A launch refused because the host no longer allows nested virtualization. */
     reason: z.literal("nested_virt").optional(),
-    /** `guest_unavailable` only: which guest readiness check failed (a fixed label). */
+    /** Fixed readiness metadata, including dedicated readiness codes and restore_boot_failed. */
     readinessReason: readinessFailureReasonSchema.optional(),
+    readinessCheck: readinessCheckSchema.optional(),
     /**
      * `capture_store_failed` of a CAPTURE_TEMPLATE only: the capture's
      * storage cause, the same code a template build shows as its
@@ -959,8 +966,16 @@ export const operationSchema = z
   )
   .refine(
     (operation) =>
-      operation.readinessReason === undefined || operation.errorCode === "guest_unavailable",
-    { message: "Readiness reasons require guest_unavailable", path: ["readinessReason"] },
+      operation.readinessReason === undefined ||
+      readinessErrorCodeFits(operation.errorCode, operation.readinessReason),
+    { message: "Readiness reasons require a readiness failure code", path: ["readinessReason"] },
+  )
+  .refine(
+    (operation) =>
+      operation.readinessCheck === undefined ||
+      (operation.readinessReason !== undefined &&
+        readinessCheckFits(operation.readinessReason, operation.readinessCheck)),
+    { message: "Readiness checks require a fitting readiness reason", path: ["readinessCheck"] },
   )
   .refine(
     (operation) =>

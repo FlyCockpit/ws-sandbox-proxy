@@ -16,6 +16,8 @@ use crate::terminal::{TerminalCloseIntent, TerminalFence, valid_terminal_size};
 pub struct ProtocolErrorDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<ProtocolErrorReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<ReadinessCheck>,
     /// Open code: a newer peer's code is carried verbatim as `Other`.
     pub code: WireErrorCode,
     pub message: String,
@@ -87,6 +89,297 @@ impl ReadinessFailureReason {
             Self::GuestRootGranted => "guest_root_granted",
             Self::RootDiskNotGrown => "root_disk_not_grown",
             Self::SshIdentityIncomplete => "ssh_identity_incomplete",
+        }
+    }
+}
+
+/// Context for labels shared by several checks. The wire carries the context
+/// separately as `reason`; runtime constructors retain it in the typed value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadinessRecord {
+    Ssh,
+    Root,
+    Sudo,
+    Guest,
+}
+
+/// Closed diagnostic labels: never guest/host text. Shared labels deserialize
+/// with canonical context and are validated against the accompanying reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub enum ReadinessCheck {
+    HostKeys,
+    SshdInactive,
+    NoObservation,
+    CheckFailed,
+    NoRecord(ReadinessRecord),
+    LayoutUnsupported,
+    DiskSmall,
+    RecordInvalid,
+    PartitionNotGrown,
+    FsNotGrown,
+    SudoMissing,
+    UnsafeDir { root_granted: bool },
+    Invalid,
+    NotEffective,
+    SudoersDir,
+    SudoersTmpDir,
+    RevokeFailed,
+    Uid0Alias,
+    Gid0,
+    SudoRule,
+    GroupSudo,
+    GroupWheel,
+    GroupAdmin,
+    GroupRoot,
+    GroupDocker,
+    GroupLxd,
+    GroupIncus,
+    GroupIncusAdmin,
+    GroupLibvirt,
+    GroupDisk,
+    GroupStaff,
+    Doas,
+    RootPasswordEmpty,
+    GuestPassword,
+    Python3Missing,
+    ToolMissing,
+}
+
+impl ReadinessCheck {
+    pub const ALL: [Self; 36] = [
+        Self::HostKeys,
+        Self::SshdInactive,
+        Self::NoObservation,
+        Self::CheckFailed,
+        Self::NoRecord(ReadinessRecord::Guest),
+        Self::LayoutUnsupported,
+        Self::DiskSmall,
+        Self::RecordInvalid,
+        Self::PartitionNotGrown,
+        Self::FsNotGrown,
+        Self::SudoMissing,
+        Self::UnsafeDir {
+            root_granted: false,
+        },
+        Self::Invalid,
+        Self::NotEffective,
+        Self::SudoersDir,
+        Self::SudoersTmpDir,
+        Self::RevokeFailed,
+        Self::Uid0Alias,
+        Self::Gid0,
+        Self::SudoRule,
+        Self::GroupSudo,
+        Self::GroupWheel,
+        Self::GroupAdmin,
+        Self::GroupRoot,
+        Self::GroupDocker,
+        Self::GroupLxd,
+        Self::GroupIncus,
+        Self::GroupIncusAdmin,
+        Self::GroupLibvirt,
+        Self::GroupDisk,
+        Self::GroupStaff,
+        Self::Doas,
+        Self::RootPasswordEmpty,
+        Self::GuestPassword,
+        Self::Python3Missing,
+        Self::ToolMissing,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HostKeys => "host_keys",
+            Self::SshdInactive => "sshd_inactive",
+            Self::NoObservation => "no_observation",
+            Self::CheckFailed => "check_failed",
+            Self::NoRecord(_) => "no_record",
+            Self::LayoutUnsupported => "layout_unsupported",
+            Self::DiskSmall => "disk_small",
+            Self::RecordInvalid => "record_invalid",
+            Self::PartitionNotGrown => "partition_not_grown",
+            Self::FsNotGrown => "fs_not_grown",
+            Self::SudoMissing => "sudo_missing",
+            Self::UnsafeDir { .. } => "unsafe_dir",
+            Self::Invalid => "invalid",
+            Self::NotEffective => "not_effective",
+            Self::SudoersDir => "sudoers_dir",
+            Self::SudoersTmpDir => "sudoers_tmp_dir",
+            Self::RevokeFailed => "revoke_failed",
+            Self::Uid0Alias => "uid0_alias",
+            Self::Gid0 => "gid0",
+            Self::SudoRule => "sudo_rule",
+            Self::GroupSudo => "group_sudo",
+            Self::GroupWheel => "group_wheel",
+            Self::GroupAdmin => "group_admin",
+            Self::GroupRoot => "group_root",
+            Self::GroupDocker => "group_docker",
+            Self::GroupLxd => "group_lxd",
+            Self::GroupIncus => "group_incus",
+            Self::GroupIncusAdmin => "group_incus_admin",
+            Self::GroupLibvirt => "group_libvirt",
+            Self::GroupDisk => "group_disk",
+            Self::GroupStaff => "group_staff",
+            Self::Doas => "doas",
+            Self::RootPasswordEmpty => "root_password_empty",
+            Self::GuestPassword => "guest_password",
+            Self::Python3Missing => "python3_missing",
+            Self::ToolMissing => "tool_missing",
+        }
+    }
+
+    pub fn reason(self) -> ReadinessFailureReason {
+        use ReadinessFailureReason as R;
+        match self {
+            Self::HostKeys
+            | Self::SshdInactive
+            | Self::NoObservation
+            | Self::CheckFailed
+            | Self::NoRecord(ReadinessRecord::Ssh) => R::SshIdentityIncomplete,
+            Self::LayoutUnsupported
+            | Self::DiskSmall
+            | Self::RecordInvalid
+            | Self::PartitionNotGrown
+            | Self::FsNotGrown
+            | Self::NoRecord(ReadinessRecord::Root) => R::RootDiskNotGrown,
+            Self::SudoMissing
+            | Self::UnsafeDir {
+                root_granted: false,
+            }
+            | Self::Invalid
+            | Self::NotEffective
+            | Self::NoRecord(ReadinessRecord::Sudo) => R::GuestSudoUnavailable,
+            Self::NoRecord(ReadinessRecord::Guest) => R::GuestCheck,
+            Self::Python3Missing | Self::ToolMissing => R::GuestTooling,
+            Self::UnsafeDir { root_granted: true }
+            | Self::SudoersDir
+            | Self::SudoersTmpDir
+            | Self::RevokeFailed
+            | Self::Uid0Alias
+            | Self::Gid0
+            | Self::SudoRule
+            | Self::GroupSudo
+            | Self::GroupWheel
+            | Self::GroupAdmin
+            | Self::GroupRoot
+            | Self::GroupDocker
+            | Self::GroupLxd
+            | Self::GroupIncus
+            | Self::GroupIncusAdmin
+            | Self::GroupLibvirt
+            | Self::GroupDisk
+            | Self::GroupStaff
+            | Self::Doas
+            | Self::RootPasswordEmpty
+            | Self::GuestPassword => R::GuestRootGranted,
+        }
+    }
+
+    /// Restore the typed context of a shared wire label, refusing every
+    /// pairing outside the closed relation.
+    pub fn for_reason(self, reason: ReadinessFailureReason) -> Option<Self> {
+        use ReadinessFailureReason as R;
+        match (self, reason) {
+            (Self::NoRecord(_), R::SshIdentityIncomplete) => {
+                Some(Self::NoRecord(ReadinessRecord::Ssh))
+            }
+            (Self::NoRecord(_), R::RootDiskNotGrown) => Some(Self::NoRecord(ReadinessRecord::Root)),
+            (Self::NoRecord(_), R::GuestSudoUnavailable) => {
+                Some(Self::NoRecord(ReadinessRecord::Sudo))
+            }
+            (Self::NoRecord(_), R::GuestCheck) => Some(Self::NoRecord(ReadinessRecord::Guest)),
+            (Self::UnsafeDir { .. }, R::GuestSudoUnavailable) => Some(Self::UnsafeDir {
+                root_granted: false,
+            }),
+            (Self::UnsafeDir { .. }, R::GuestRootGranted) => {
+                Some(Self::UnsafeDir { root_granted: true })
+            }
+            _ if self.reason() == reason => Some(self),
+            _ => None,
+        }
+    }
+
+    pub fn fits(self, reason: ReadinessFailureReason) -> bool {
+        self.for_reason(reason).is_some()
+    }
+}
+
+impl From<ReadinessCheck> for String {
+    fn from(check: ReadinessCheck) -> Self {
+        check.as_str().to_owned()
+    }
+}
+
+impl TryFrom<String> for ReadinessCheck {
+    type Error = &'static str;
+    fn try_from(label: String) -> Result<Self, Self::Error> {
+        Self::ALL
+            .into_iter()
+            .find(|check| check.as_str() == label)
+            .ok_or("unknown readiness check")
+    }
+}
+
+#[cfg(test)]
+mod readiness_check_tests {
+    use super::*;
+
+    #[test]
+    fn readiness_checks_match_the_shared_closed_relation() {
+        let cases: std::collections::BTreeMap<String, Vec<ReadinessCheck>> =
+            serde_json::from_str(include_str!("../fixtures/readiness_checks.json")).unwrap();
+        assert_eq!(cases.len(), 14);
+        let mut labels = std::collections::BTreeSet::new();
+        for check in ReadinessCheck::ALL {
+            let label = check.as_str();
+            assert!(labels.insert(label));
+            assert!(
+                label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            );
+            assert_eq!(serde_json::to_value(check).unwrap(), label);
+            let decoded: ReadinessCheck = serde_json::from_value(serde_json::json!(label)).unwrap();
+            assert_eq!(decoded.as_str(), label);
+            for (reason, expected) in &cases {
+                let reason: ReadinessFailureReason =
+                    serde_json::from_value(serde_json::json!(reason)).unwrap();
+                assert_eq!(
+                    check.fits(reason),
+                    expected.contains(&decoded),
+                    "{label}: {reason:?}"
+                );
+                if let Some(contextual) = decoded.for_reason(reason) {
+                    assert_eq!(contextual.reason(), reason);
+                    assert_eq!(contextual.as_str(), label);
+                }
+            }
+        }
+        assert_eq!(labels.len(), 36);
+    }
+
+    #[test]
+    fn readiness_check_receipt_round_trip_and_old_receipt_compatibility() {
+        let frame =
+            parse_daemon_control(include_str!("../fixtures/control_readiness_receipt.json"))
+                .unwrap();
+        let encoded = encode_daemon_control(&frame).unwrap();
+        assert_eq!(
+            encode_daemon_control(&parse_daemon_control(&encoded).unwrap()).unwrap(),
+            encoded
+        );
+        let mut value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        value["error"].as_object_mut().unwrap().remove("check");
+        assert!(parse_daemon_control(&value.to_string()).is_ok());
+        for patch in [
+            serde_json::json!({"code":"guest_unavailable","reason":"guest_home","check":"sshd_inactive","message":"x"}),
+            serde_json::json!({"code":"guest_unavailable","check":"sshd_inactive","message":"x"}),
+            serde_json::json!({"code":"internal","reason":"ssh_identity_incomplete","check":"sshd_inactive","message":"x"}),
+            serde_json::json!({"code":"guest_unavailable","reason":"ssh_identity_incomplete","check":"guest output","message":"x"}),
+        ] {
+            value["error"] = patch;
+            assert!(parse_daemon_control(&value.to_string()).is_err());
         }
     }
 }
@@ -2044,7 +2337,14 @@ fn validate_daemon_receipt(message: &DaemonControlMessage) -> Result<(), Control
         _ => None,
     };
     if detail.is_some_and(|e| {
-        !e.code.is_canonical() || e.reason.is_some_and(|reason| !reason.fits_wire(&e.code))
+        !e.code.is_canonical()
+            || e.reason.is_some_and(|reason| !reason.fits_wire(&e.code))
+            || e.check.is_some_and(|check| {
+                !e.reason
+                    .filter(|reason| reason.fits_wire(&e.code))
+                    .and_then(ProtocolErrorReason::readiness)
+                    .is_some_and(|reason| check.fits(reason))
+            })
     }) {
         return Err(ControlError::InvalidReceipt);
     }

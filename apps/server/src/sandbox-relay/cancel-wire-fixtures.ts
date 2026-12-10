@@ -1078,7 +1078,7 @@ def metadata_mkdir(argv):
     # Model only the readiness directory in the VM. Never execute this helper
     # against the host's /home/user path. The real helper is tested in Rust
     # temp-dir suites; this transport double must speak the same READY/result.
-    if len(argv) != 9 or argv[0] != "python3" or argv[1:3] != ["-I", "-c"] or argv[4] != "ensure-dir":
+    if len(argv) != 9 or argv[1:3] != ["-I", "-c"] or argv[4] != "ensure-dir":
         return False
     assert argv[5] == "/home/user/repo", argv[5]
     token = argv[6]
@@ -1095,7 +1095,7 @@ def metadata_stat(argv):
     # B2-K-1: run the REAL metadata helper for a read-only stat, confined to
     # this temporary directory, so its precise missing-path record reaches
     # the real host binary unchanged.
-    if len(argv) != 9 or argv[0] != "python3" or argv[1:3] != ["-I", "-c"] or argv[4] != "stat":
+    if len(argv) != 9 or argv[1:3] != ["-I", "-c"] or argv[4] != "stat":
         return False
     assert argv[5].startswith(str(root) + "/"), argv[5]
     os.execvp("python3", argv)
@@ -1394,6 +1394,8 @@ if mode.startswith("readiness-"):
         # it with a successful create BEFORE the marker is armed — until
         # then the guest answers the readiness protocol like a healthy VM.
         argv_exec = args[args.index("--")+1:]
+        if argv_exec[:2] == ["/bin/sh", "-c"] and argv_exec[3] == "wssp-python3":
+            argv_exec = [sys.executable, *argv_exec[5:]]
         # The guest kernel boot id (readiness compares it across each pass):
         # the host's own, which is also every fixture command's birth boot.
         if len(argv_exec) > 4 and argv_exec[3] == "wssp-boot":
@@ -1601,7 +1603,9 @@ if argv[:1] == ["/usr/bin/systemd-run"]:
     assert re.fullmatch("--unit=" + UNIT_RE, argv[len(scope)]), argv
     assert argv[len(scope) + 1:len(scope) + 3] == ["--slice=wssp.slice", "--"], argv
     argv = argv[len(scope) + 3:]
-identity_setup = argv[:4] == ["python3", "-I", "-S", "-c"]
+if argv[:2] == ["/bin/sh", "-c"] and argv[3] == "wssp-python3":
+    argv = [sys.executable, *argv[5:]]
+identity_setup = argv[1:4] == ["-I", "-S", "-c"]
 expected_id = "0" if identity_setup else "1000"
 assert options[options.index("--user") + 1] == expected_id, options
 assert options[options.index("--group") + 1] == expected_id, options

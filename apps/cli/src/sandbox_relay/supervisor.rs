@@ -67,11 +67,13 @@ const SIGNAL_QUEUED_PER_SANDBOX: usize = 4;
 const SIGNAL_QUEUE_CAP: usize = 8;
 // Resumes have their own two-slot bound; all sixteen wire positions stay available.
 const RESUME_CAP: usize = 2;
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DispatchError {
     /// Typed wire reason: a capacity reason with `host_capacity`, an egress
     /// refusal reason with `unsupported_capability`.
     pub reason: Option<sandbox_protocol::ProtocolErrorReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<sandbox_protocol::ReadinessCheck>,
     /// Open code: a journaled `Other` from a newer daemon replays verbatim.
     pub code: sandbox_protocol::WireErrorCode,
     pub message: String,
@@ -82,7 +84,33 @@ impl DispatchError {
     /// `internal`.
     pub fn into_runtime(self) -> sandbox_runtime::RuntimeError {
         let code = self.code.known().unwrap_or(SandboxErrorCode::Internal);
-        sandbox_runtime::RuntimeError::new(code, self.message)
+        let error = sandbox_runtime::RuntimeError::new(code, self.message);
+        match self.check.and_then(|check| {
+            self.reason?
+                .readiness()
+                .and_then(|reason| check.for_reason(reason))
+        }) {
+            Some(check) if code == SandboxErrorCode::GuestUnavailable => {
+                error.with_readiness_check(check)
+            }
+            _ => error,
+        }
+    }
+
+    pub fn to_protocol_error(&self) -> sandbox_protocol::ProtocolErrorDetail {
+        let reason = self.reason.filter(|reason| reason.fits_wire(&self.code));
+        sandbox_protocol::ProtocolErrorDetail {
+            reason,
+            check: self.check.filter(|check| {
+                reason
+                    .and_then(sandbox_protocol::ProtocolErrorReason::readiness)
+                    .is_some_and(|reason| check.fits(reason))
+            }),
+            code: self.code.clone(),
+            message: self.message.clone(),
+            operation_id: None,
+            sandbox_id: None,
+        }
     }
 }
 #[derive(Debug)]
@@ -147,6 +175,7 @@ impl From<DispatchError> for DispatchFailure {
 impl From<AuthorityReject> for DispatchFailure {
     fn from(error: AuthorityReject) -> Self {
         let detail = DispatchError {
+            check: None,
             reason: None,
             code: error.code.into(),
             message: error.message,
@@ -1291,7 +1320,7 @@ impl RelaySupervisor {
                         Err(error) => Err(error.clone()),
                         Ok(build) if d.kind == "command.run" => journal
                             .execution_env(&d.sandbox_id, d.generation, d.private_config.as_ref())
-                            .map_err(|_| DispatchError { reason: None,
+                            .map_err(|_| DispatchError { check: None, reason: None,
                                 code: SandboxErrorCode::ProtocolError.into(),
                                 message: "private command configuration refused".into(),
                             })
@@ -1312,7 +1341,7 @@ impl RelaySupervisor {
                         Ok(_) if d.startup.is_some()
                             && matches!(d.kind.as_str(), "sandbox.create" | "sandbox.reconnect") => journal
                             .execution_env(&d.sandbox_id, d.generation, d.private_config.as_ref())
-                            .map_err(|_| DispatchError { reason: None,
+                            .map_err(|_| DispatchError { check: None, reason: None,
                                 code: SandboxErrorCode::ProtocolError.into(),
                                 message: "private startup configuration refused".into(),
                             }),
@@ -1346,6 +1375,7 @@ impl RelaySupervisor {
                             Err(error) => (
                                 None,
                                 Err(DispatchError {
+                                    check: None,
                                     reason: None,
                                     code: error.code.into(),
                                     message: error.message.into(),
@@ -1373,11 +1403,13 @@ impl RelaySupervisor {
                                     && authority.owned(&d.operation_id, d.generation, d.attempt)
                             })
                             .map_err(|error| DispatchError {
+                                check: None,
                                 reason: error.reason,
                                 code: error.code.into(),
                                 message: error.message.into(),
                             }),
                         ("sandbox.create", None) if d.image.is_some() => Err(DispatchError {
+                            check: None,
                             reason: None,
                             code: SandboxErrorCode::UnsupportedCapability.into(),
                             message: "image cache disabled".into(),
@@ -1439,13 +1471,13 @@ impl RelaySupervisor {
                         if error.session_closed {
                             Err(DispatchFailure::from(error))
                         } else {
-                            Err(DispatchFailure::Rejected(DispatchError { reason: None,
+                            Err(DispatchFailure::Rejected(DispatchError { check: None, reason: None,
                                 code: SandboxErrorCode::Cancelled.into(),
                                 message: "cancelled before effect".into(),
                             }))
                         }
                     } else if journal.cancel_blocks(&d.operation_id, d.generation) {
-                        Err(DispatchFailure::Rejected(DispatchError { reason: None,
+                        Err(DispatchFailure::Rejected(DispatchError { check: None, reason: None,
                             code: SandboxErrorCode::Cancelled.into(),
                             message: "cancelled before effect".into(),
                         }))
@@ -1488,12 +1520,12 @@ impl RelaySupervisor {
                             // Before any effect: the host's local ceiling
                             // refused this lease. A typed policy refusal, not
                             // a state conflict.
-                            Err(DispatchFailure::Rejected(DispatchError { reason: None,
+                            Err(DispatchFailure::Rejected(DispatchError { check: None, reason: None,
                                 code: SandboxErrorCode::LeaseExceedsPolicy.into(),
                                 message: "lease exceeds the host lease ceiling".into(),
                             }))
                         } else {
-                            Err(DispatchFailure::Rejected(DispatchError { reason: None,
+                            Err(DispatchFailure::Rejected(DispatchError { check: None, reason: None,
                                 code: SandboxErrorCode::StateConflict.into(),
                                 message: "lease was not durably accepted".into(),
                             }))
@@ -2699,6 +2731,7 @@ fn run_capture(
     let d = &job.dispatch;
     let Some(images) = images else {
         return Err(DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::UnsupportedCapability.into(),
             message: "image cache disabled".into(),
@@ -2706,6 +2739,7 @@ fn run_capture(
         .into());
     };
     let capture = d.capture.as_ref().ok_or_else(|| DispatchError {
+        check: None,
         reason: None,
         code: SandboxErrorCode::ProtocolError.into(),
         message: "capture body missing".into(),
@@ -2724,6 +2758,7 @@ fn run_capture(
             "host refused stopped capture"
         );
         return Err(DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::CaptureFailed.into(),
             message: "sandbox is not stopped".into(),
@@ -2772,6 +2807,7 @@ fn run_capture(
                 "captured image was not cached"
             );
             DispatchError {
+                check: None,
                 reason: None,
                 code: if error.code == SandboxErrorCode::ImageCacheFull {
                     SandboxErrorCode::ImageCacheFull.into()
@@ -2807,6 +2843,7 @@ fn capture_failure(d: &OperationDispatch, error: &sandbox_runtime::RuntimeError)
         "template capture failed"
     );
     DispatchError {
+        check: None,
         reason: None,
         code: if error.message.starts_with("capture_freeze_failed") {
             SandboxErrorCode::CaptureFreezeFailed.into()
@@ -2995,6 +3032,7 @@ pub(super) fn command_request(
         (None, None, _) => None,
         (_, _, None) => {
             return Err(DispatchError {
+                check: None,
                 reason: None,
                 code: SandboxErrorCode::ProtocolError.into(),
                 message: "root steps run only in build sandboxes".into(),
@@ -3006,6 +3044,7 @@ pub(super) fn command_request(
         (None, Some(copy), Some(_)) => Some(sandbox_runtime::BuildStep::Copy(copy.clone())),
         (Some(_), Some(_), Some(_)) => {
             return Err(DispatchError {
+                check: None,
                 reason: None,
                 code: SandboxErrorCode::ProtocolError.into(),
                 message: "build copy implies root".into(),
@@ -3021,6 +3060,7 @@ pub(super) fn command_request(
             || !copy.is_valid()
         {
             return Err(DispatchError {
+                check: None,
                 reason: None,
                 code: SandboxErrorCode::ProtocolError.into(),
                 message: "invalid build copy".into(),
@@ -3031,12 +3071,14 @@ pub(super) fn command_request(
             .as_deref()
             .filter(|value| sandbox_runtime::is_incus_fingerprint(value))
             .ok_or_else(|| DispatchError {
+                check: None,
                 reason: None,
                 code: SandboxErrorCode::ProtocolError.into(),
                 message: "command.run requires a canonical template fingerprint".into(),
             })?;
         sandbox_protocol::validate_command_timeout(dispatch.timeout_ms).map_err(
             |(code, message)| DispatchError {
+                check: None,
                 reason: None,
                 code: code.into(),
                 message,
@@ -3065,6 +3107,7 @@ pub(super) fn command_request(
         .as_deref()
         .filter(|value| sandbox_runtime::is_incus_fingerprint(value))
         .ok_or_else(|| DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::ProtocolError.into(),
             message: "command.run requires a canonical template fingerprint".into(),
@@ -3075,6 +3118,7 @@ pub(super) fn command_request(
     sandbox_protocol::validate_env(defaults)
         .and_then(|()| sandbox_protocol::validate_env(dispatch.env.as_deref().unwrap_or_default()))
         .map_err(|(code, _)| DispatchError {
+            check: None,
             reason: None,
             code: code.into(),
             message: "invalid command environment".into(),
@@ -3090,6 +3134,7 @@ pub(super) fn command_request(
     };
     sandbox_protocol::validate_command_timeout(dispatch.timeout_ms).map_err(
         |(code, message)| DispatchError {
+            check: None,
             reason: None,
             code: code.into(),
             message,
@@ -3097,6 +3142,7 @@ pub(super) fn command_request(
     )?;
     sandbox_protocol::validate_command_run_spec(&spec).map_err(|(code, message)| {
         DispatchError {
+            check: None,
             reason: None,
             code: code.into(),
             message,
@@ -3138,6 +3184,7 @@ pub(super) fn restore_intent(
 ) -> Result<(), DispatchError> {
     let (Some(images), Some(offload)) = (images, offload) else {
         return Err(DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::UnsupportedCapability.into(),
             message: "disk offload disabled".into(),
@@ -3147,6 +3194,7 @@ pub(super) fn restore_intent(
         return expect_disk_holds(runtime, offload, &d.sandbox_id, instance_name, expect)
             .then_some(())
             .ok_or_else(|| DispatchError {
+                check: None,
                 reason: None,
                 code: DISK_STALE_CODE.into(),
                 message: DISK_STALE.into(),
@@ -3161,6 +3209,7 @@ pub(super) fn restore_intent(
     images
         .ensure_restore_image(d, &pace, still_wanted)
         .map_err(|error| DispatchError {
+            check: None,
             reason: error.reason,
             code: error.code.into(),
             message: error.message.into(),
@@ -3263,6 +3312,7 @@ fn fetch_credential_spec(
     }
     let Some(service) = credentials else {
         return Err(DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::UnsupportedCapability.into(),
             message: "credentials disabled".into(),
@@ -3271,6 +3321,7 @@ fn fetch_credential_spec(
     let spec = service
         .fetch_spec(&d.operation_id, reference, still_wanted)
         .map_err(|failure| DispatchError {
+            check: None,
             reason: None,
             code: if failure == super::credentials::service::LaunchFailure::Cancelled {
                 SandboxErrorCode::Cancelled.into()
@@ -3281,6 +3332,7 @@ fn fetch_credential_spec(
         })?;
     if d.kind == "sandbox.capture" && (spec.sandbox_id != d.sandbox_id || !spec.leases.is_empty()) {
         return Err(DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::CredentialSpecInvalid.into(),
             message: super::credentials::service::LaunchFailure::SpecInvalid
@@ -3302,6 +3354,7 @@ fn capture_credential_refusal(
 ) -> Option<DispatchError> {
     (d.kind == "sandbox.capture" && credentials.is_some_and(|s| s.capture_refused(&d.sandbox_id)))
         .then(|| DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::StateConflict.into(),
             message: "credential work in flight".into(),
@@ -3333,6 +3386,7 @@ fn credential_launch_failure(
         });
         if stopped.is_ok() {
             return DispatchFailure::Rejected(DispatchError {
+                check: None,
                 reason: None,
                 code: code.into(),
                 message: failure.as_str().into(),
@@ -3429,6 +3483,7 @@ fn run_credential_live(
     use super::credentials::service::{FreeFailure, LaunchFailure, LaunchTarget};
     let Some(service) = credentials else {
         return Err(DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::UnsupportedCapability.into(),
             message: "credentials disabled".into(),
@@ -3437,6 +3492,7 @@ fn run_credential_live(
     };
     let Some(spec) = spec else {
         return Err(DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::CredentialSpecInvalid.into(),
             message: "credential spec missing".into(),
@@ -3457,6 +3513,7 @@ fn run_credential_live(
         let installed = service
             .attach(runtime, &target, spec, still_wanted)
             .map_err(|failure| DispatchError {
+                check: None,
                 reason: None,
                 code: match failure {
                     LaunchFailure::Cancelled => SandboxErrorCode::Cancelled.into(),
@@ -3482,6 +3539,7 @@ fn run_credential_live(
             still_wanted,
         )
         .map_err(|failure| DispatchError {
+            check: None,
             reason: None,
             code: match failure {
                 FreeFailure::Busy => SandboxErrorCode::StateConflict.into(),
@@ -3505,11 +3563,13 @@ fn teardown_refusal(
     match verdict {
         V::NoCredentials | V::Proceed(_) => None,
         V::Refused(_) => Some(DispatchFailure::Rejected(DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::CredentialCaptureFailed.into(),
             message: "credential capture failed".into(),
         })),
         V::Cancelled => Some(DispatchFailure::Rejected(DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::Cancelled.into(),
             message: "credential teardown cancelled".into(),
@@ -3539,6 +3599,7 @@ fn credential_command_env(
     let extra = service
         .env_for(sandbox_id, super::credentials::service::ENV_WAIT)
         .map_err(|_| DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::CredentialEnvPending.into(),
             message: "credential env pending".into(),
@@ -3583,6 +3644,7 @@ pub(super) fn runtime_launch_size(
             || dispatch.memory_mi_b.is_some_and(|v| v != a.memory_mi_b)
         {
             return Err(DispatchError {
+                check: None,
                 reason: None,
                 code: SandboxErrorCode::VmSizeMismatch.into(),
                 message: "VM allocation differs".into(),
@@ -3590,6 +3652,7 @@ pub(super) fn runtime_launch_size(
         }
         return sandbox_protocol::VmSize::new(a.cpu_count, a.memory_mi_b).map_err(|_| {
             DispatchError {
+                check: None,
                 reason: None,
                 code: SandboxErrorCode::ProtocolError.into(),
                 message: "invalid VM size".into(),
@@ -3600,6 +3663,7 @@ pub(super) fn runtime_launch_size(
         .ok()
         .flatten()
         .ok_or_else(|| DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::ProtocolError.into(),
             message: "invalid VM size".into(),
@@ -3608,11 +3672,13 @@ pub(super) fn runtime_launch_size(
 
 fn required_lease(d: &OperationDispatch) -> Result<sandbox_protocol::HostLease, DispatchError> {
     let lease = d.lease.clone().ok_or_else(|| DispatchError {
+        check: None,
         reason: None,
         code: SandboxErrorCode::StateConflict.into(),
         message: "missing lease".into(),
     })?;
     lease.validate_now().map_err(|message| DispatchError {
+        check: None,
         reason: None,
         code: SandboxErrorCode::StateConflict.into(),
         message: message.into(),
@@ -3700,6 +3766,7 @@ fn guest_sudo_admission(
         return Ok(());
     }
     Err(DispatchError {
+        check: None,
         reason: Some(sandbox_protocol::EgressRefusalReason::GuestSudoNotPermitted.into()),
         code: SandboxErrorCode::UnsupportedCapability.into(),
         message: "this node's owner does not allow guest sudo for other users' sandboxes".into(),
@@ -3750,6 +3817,7 @@ fn nested_virt_admission_with(
 
 fn nested_virt_refusal() -> DispatchError {
     DispatchError {
+        check: None,
         reason: Some(sandbox_protocol::NestedVirtRefusalReason::NestedVirt.into()),
         code: SandboxErrorCode::UnsupportedCapability.into(),
         message: "nested virtualization is not permitted or available on this node".into(),
@@ -3779,6 +3847,7 @@ fn create_egress_settings(
     match egress {
         Some(egress) => egress.create_settings().map_err(|err| {
             DispatchFailure::from(DispatchError {
+                check: None,
                 reason: err.wire_reason(),
                 code: err.code.into(),
                 message: err.message,
@@ -3879,6 +3948,7 @@ fn execute_dispatch(
                             && Some(image.architecture.as_str()) == request.architecture => {}
                     Ok(_) => {
                         return Err(DispatchError {
+                            check: None,
                             reason: None,
                             code: SandboxErrorCode::StateConflict.into(),
                             message: "exact image architecture mismatch".into(),
@@ -3893,6 +3963,7 @@ fn execute_dispatch(
                     }
                     Err(error) => {
                         return Err(DispatchError {
+                            check: None,
                             reason: None,
                             code: error.code.into(),
                             message: "exact image verification failed".into(),
@@ -3939,6 +4010,7 @@ fn execute_dispatch(
                 )
             } else {
                 return Err(DispatchError {
+                    check: None,
                     reason: None,
                     code: SandboxErrorCode::ProtocolError.into(),
                     message: "missing pinned allocation".into(),
@@ -3963,6 +4035,7 @@ fn execute_dispatch(
                     .kill_sandbox_on_storage(&request, &super::journal::storage::allocation_root(a))
             } else {
                 return Err(DispatchError {
+                    check: None,
                     reason: None,
                     code: SandboxErrorCode::ProtocolError.into(),
                     message: "missing pinned allocation".into(),
@@ -4014,6 +4087,7 @@ fn execute_dispatch(
             };
             let Some(a) = &job.dispatch.allocation else {
                 return Err(DispatchError {
+                    check: None,
                     reason: None,
                     code: SandboxErrorCode::ProtocolError.into(),
                     message: "missing pinned allocation".into(),
@@ -4041,6 +4115,7 @@ fn execute_dispatch(
             let lease = match effective_lease {
                 Some(lease) => {
                     lease.validate_now().map_err(|message| DispatchError {
+                        check: None,
                         reason: None,
                         code: SandboxErrorCode::StateConflict.into(),
                         message: message.into(),
@@ -4073,6 +4148,7 @@ fn execute_dispatch(
                 )
             } else {
                 return Err(DispatchError {
+                    check: None,
                     reason: None,
                     code: SandboxErrorCode::ProtocolError.into(),
                     message: "missing pinned allocation".into(),
@@ -4117,6 +4193,7 @@ fn execute_dispatch(
                     guest: request.guest.clone(),
                 })
                 .map_err(|err| DispatchError {
+                    check: None,
                     reason: None,
                     code: err.code.into(),
                     message: err.message,
@@ -4137,6 +4214,7 @@ fn execute_dispatch(
             let response = runtime.run_command_stream(
                 &command,
                 job.output.as_ref().ok_or_else(|| DispatchError {
+                    check: None,
                     reason: None,
                     code: SandboxErrorCode::Internal.into(),
                     message: "missing output sink".into(),
@@ -4152,6 +4230,7 @@ fn execute_dispatch(
         }
         "file.get" => {
             let path = request.path.ok_or_else(|| DispatchError {
+                check: None,
                 reason: None,
                 code: SandboxErrorCode::ProtocolError.into(),
                 message: "file.get requires path".to_string(),
@@ -4220,6 +4299,7 @@ fn execute_dispatch(
                         continuation: response.continuation,
                     })
                     .map_err(|_| DispatchError {
+                        check: None,
                         reason: None,
                         code: SandboxErrorCode::ProtocolError.into(),
                         message: "invalid list response".into(),
@@ -4246,6 +4326,7 @@ fn execute_dispatch(
                 Some(
                     serde_json::to_value(ResultBody::Stat { entry: response }).map_err(|_| {
                         DispatchError {
+                            check: None,
                             reason: None,
                             code: SandboxErrorCode::ProtocolError.into(),
                             message: "invalid stat response".into(),
@@ -4294,6 +4375,7 @@ fn execute_dispatch(
         "file.move" => {
             let from = require_path(&request, "file.move")?;
             let to = request.dest_path.ok_or_else(|| DispatchError {
+                check: None,
                 reason: None,
                 code: SandboxErrorCode::ProtocolError.into(),
                 message: "file.move requires destPath".to_string(),
@@ -4321,6 +4403,7 @@ fn execute_dispatch(
         }
         "process.signal" => {
             let pid = request.pid.ok_or_else(|| DispatchError {
+                check: None,
                 reason: None,
                 code: SandboxErrorCode::ProtocolError.into(),
                 message: "process.signal requires pid".to_string(),
@@ -4332,6 +4415,7 @@ fn execute_dispatch(
                 (&job.dispatch.process, &job.dispatch.target_operation_id)
             else {
                 return Err(DispatchError {
+                    check: None,
                     reason: None,
                     code: SandboxErrorCode::UnsupportedCapability.into(),
                     message: "process signal requires a full tracked target".to_string(),
@@ -4367,6 +4451,7 @@ fn execute_dispatch(
         }
 
         other => Err(DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::ProtocolError.into(),
             message: format!("unsupported dispatch kind {other}"),
@@ -4414,12 +4499,14 @@ pub fn reject_unsupported_dispatch(kind: &str) -> Option<DispatchError> {
         DispatchKindClass::UnsupportedCapability => {
             let (code, message) = unsupported_dispatch_error(kind);
             Some(DispatchError {
+                check: None,
                 reason: None,
                 code: code.into(),
                 message,
             })
         }
         DispatchKindClass::Unknown => Some(DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::ProtocolError.into(),
             message: format!("unsupported dispatch kind {kind}"),
@@ -4430,6 +4517,7 @@ pub fn reject_unsupported_dispatch(kind: &str) -> Option<DispatchError> {
 
 fn require_path<'a>(request: &DispatchRequest<'a>, kind: &str) -> Result<&'a str, DispatchError> {
     request.path.ok_or_else(|| DispatchError {
+        check: None,
         reason: None,
         code: SandboxErrorCode::ProtocolError.into(),
         message: format!("{kind} requires path"),
@@ -4438,6 +4526,7 @@ fn require_path<'a>(request: &DispatchRequest<'a>, kind: &str) -> Result<&'a str
 
 fn tracked_process_page(job: &DispatchJob) -> Result<serde_json::Value, DispatchError> {
     let invalid = || DispatchError {
+        check: None,
         reason: None,
         code: SandboxErrorCode::ProtocolError.into(),
         message: "invalid process page".into(),
@@ -4546,6 +4635,7 @@ fn tracked_process_page(job: &DispatchJob) -> Result<serde_json::Value, Dispatch
     }
     if more && items.is_empty() {
         return Err(DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::RequestTooLarge.into(),
             message: "process entry too large".into(),
@@ -4731,6 +4821,7 @@ fn wrap_typed_result(
 
 pub fn runtime_err(err: sandbox_runtime::RuntimeError) -> DispatchError {
     DispatchError {
+        check: err.readiness_check(),
         reason: err.wire_reason(),
         code: err.code.into(),
         message: err.code.as_str().to_owned(),
@@ -4787,6 +4878,7 @@ fn finish_dispatch(
     {
         finished.state = OperationState::UnknownOutcome;
         finished.error = Some(DispatchError {
+            check: None,
             reason: None,
             code: SandboxErrorCode::UnknownOutcome.into(),
             message: SandboxErrorCode::UnknownOutcome.as_str().to_owned(),
@@ -4940,21 +5032,36 @@ fn log_operation_finished(
             attempt = finished.attempt,
             outcome,
             code = %error.code,
+            readiness,
+            detail = %detail,
             duration_ms,
             "host operation did not succeed"
         ),
     }
 }
 
-/// The `detail` of a lifecycle failure line: the typed host facts of a
-/// `vm_not_running` readiness failure (path, Incus status, time since last
-/// seen Running), never message or guest text. Empty otherwise.
+/// Readiness labels and optional typed host facts, never error-message text.
 fn readiness_log_detail(finished: &FinishedOp) -> String {
-    finished
-        .readiness_detail
+    let check = finished
+        .error
         .as_ref()
-        .map(ToString::to_string)
-        .unwrap_or_default()
+        .and_then(|error| {
+            error.check.filter(|check| {
+                error
+                    .reason
+                    .filter(|reason| reason.fits_wire(&error.code))
+                    .and_then(sandbox_protocol::ProtocolErrorReason::readiness)
+                    .is_some_and(|reason| check.fits(reason))
+            })
+        })
+        .map(|check| check.as_str());
+    let host = finished.readiness_detail.as_ref().map(ToString::to_string);
+    match (check, host) {
+        (Some(check), Some(host)) => format!("{check}; {host}"),
+        (Some(check), None) => check.to_owned(),
+        (None, Some(host)) => host,
+        (None, None) => String::new(),
+    }
 }
 
 pub(super) fn finish_effect(
@@ -5004,6 +5111,7 @@ fn finish_bound(
             Some(payload),
             None,
             Some(DispatchError {
+                check: None,
                 reason: None,
                 code: SandboxErrorCode::NotFound.into(),
                 message: "exact image missing".into(),
@@ -5029,6 +5137,13 @@ fn finish_bound(
     // Runtime/validation diagnostics can contain env, stdin, stderr or nested
     // parser sources. Strip them before journal receipt creation AND logging.
     let error = error.map(|error| DispatchError {
+        check: error.check.filter(|check| {
+            error
+                .reason
+                .filter(|reason| reason.fits_wire(&error.code))
+                .and_then(sandbox_protocol::ProtocolErrorReason::readiness)
+                .is_some_and(|reason| check.fits(reason))
+        }),
         reason: error.reason.filter(|reason| reason.fits_wire(&error.code)),
         message: error.code.as_str().to_owned(),
         code: error.code,
@@ -5065,6 +5180,7 @@ fn run_supervised(
             job.dispatch.attempt,
         )
         .map_err(|err| DispatchError {
+            check: None,
             reason: None,
             code: err.code.into(),
             message: err.message,
@@ -5077,6 +5193,7 @@ fn run_supervised(
     };
     let request = command_request(&job.dispatch, job.instance_name.clone(), defaults, build)?;
     let bound = supervisor.bind(&request).map_err(|err| DispatchError {
+        check: None,
         reason: None,
         code: err.code.into(),
         message: err.message,
@@ -5101,6 +5218,7 @@ fn run_supervised(
                 state: OperationState::UnknownOutcome,
                 payload: command_observation_for(&job.dispatch, &response),
                 error: Some(DispatchError {
+                    check: None,
                     reason: None,
                     code: SandboxErrorCode::UnknownOutcome.into(),
                     message: "termination not yet proven".into(),
@@ -5310,6 +5428,7 @@ mod tests {
         ] {
             let d = dispatch("egress", "sandbox.create", 1);
             let refused = DispatchFailure::Rejected(DispatchError {
+                check: None,
                 reason: Some(reason.into()),
                 code: SandboxErrorCode::UnsupportedCapability.into(),
                 message: "private diagnostic".into(),
@@ -5326,6 +5445,7 @@ mod tests {
             1,
             1,
             Err(DispatchFailure::Rejected(DispatchError {
+                check: None,
                 reason: Some(EgressRefusalReason::EgressGuardUnavailable.into()),
                 code: SandboxErrorCode::HostCapacity.into(),
                 message: "private".into(),
@@ -5347,6 +5467,7 @@ mod tests {
             for uncertain in [false, true] {
                 let d = dispatch("capacity", "sandbox.create", 1);
                 let refused = DispatchFailure::Rejected(DispatchError {
+                    check: None,
                     reason: Some(reason.into()),
                     code: SandboxErrorCode::HostCapacity.into(),
                     message: "private diagnostic".into(),
@@ -5376,6 +5497,7 @@ mod tests {
             1,
             1,
             Err(DispatchFailure::Rejected(DispatchError {
+                check: None,
                 reason: Some(CapacityReason::Disk.into()),
                 code: SandboxErrorCode::Timeout.into(),
                 message: "private".into(),
@@ -5444,6 +5566,7 @@ mod tests {
                     true,
                     persist,
                     DispatchError {
+                        check: None,
                         reason: None,
                         code: SandboxErrorCode::HostCapacity.into(),
                         message: "refused".into(),
@@ -5471,6 +5594,7 @@ mod tests {
                     .try_send(finish_dispatch(
                         &d,
                         Err(DispatchFailure::Rejected(DispatchError {
+                            check: None,
                             reason: None,
                             code: SandboxErrorCode::HostCapacity.into(),
                             message: "full".into(),
@@ -5486,6 +5610,7 @@ mod tests {
             relay.refuse_before_runtime(
                 &d,
                 DispatchError {
+                    check: None,
                     reason: None,
                     code: SandboxErrorCode::HostCapacity.into(),
                     message: "refused".into(),
@@ -5590,6 +5715,7 @@ mod tests {
                         _ => SandboxErrorCode::Cancelled,
                     };
                     let error = DispatchError {
+                        check: None,
                         reason: None,
                         code: code.into(),
                         message: refusal.into(),
@@ -5662,6 +5788,7 @@ mod tests {
         relay.refuse_before_runtime(
             &d,
             DispatchError {
+                check: None,
                 reason: None,
                 code: SandboxErrorCode::StateConflict.into(),
                 message: "live capacity full".into(),
@@ -5727,6 +5854,7 @@ mod tests {
                     let mut d = dispatch("reconnect", "sandbox.reconnect", 3);
                     d.attempt = if history == "retry" { 2 } else { 1 };
                     let error = DispatchError {
+                        check: None,
                         reason: None,
                         code: if refusal == "lease" {
                             SandboxErrorCode::StateConflict.into()
@@ -5806,6 +5934,7 @@ mod tests {
                     relay.refuse_before_runtime(
                         &d,
                         DispatchError {
+                            check: None,
                             reason: None,
                             code: SandboxErrorCode::StateConflict.into(),
                             message: "capacity full".into(),
@@ -6016,8 +6145,9 @@ case "$1" in
  query) echo '{"type":"sync","metadata":{"status":"Running","status_code":103,"type":"virtual-machine","config":{"user.flycockpit.sandbox_id":"sbx","user.flycockpit.template_digest":"sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789","volatile.base_image":"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"}}}'; exit 0 ;;
  exec)
    while [ "$1" != "--" ]; do shift; done; shift
-   case "$1" in
-     /bin/sh) exec "$@" ;;
+   case "${1:-}:${4:-}" in
+     /bin/sh:wssp-python3) exec /usr/bin/python3 "$root/transport.py" "$@" ;;
+     /bin/sh:*) exec "$@" ;;
      *) exec /usr/bin/python3 "$root/transport.py" "$@" ;;
    esac ;;
 esac
@@ -7032,6 +7162,7 @@ exit 1
                 .try_send(finish_dispatch(
                     &d,
                     Err(DispatchFailure::Rejected(DispatchError {
+                        check: None,
                         reason: None,
                         code: SandboxErrorCode::HostCapacity.into(),
                         message: "full".into(),
@@ -7108,6 +7239,7 @@ exit 1
             1,
             1,
             Err(DispatchError {
+                check: None,
                 reason: None,
                 code: SandboxErrorCode::HostCapacity.into(),
                 message: "host stdin control queue full".into(),
@@ -8416,7 +8548,12 @@ case "$1" in
      case "${9:-}" in --unit=wssp-cmd-*.scope) ;; *) exit 1 ;; esac
      shift 11
    fi
-   # The launcher: python3 -I -S -c <helper> <unit> <uid> <gid> <command...>.
+   # Unwrap the shared pre-exec launcher before modelling guest identity.
+   if [ "${1:-}" = /bin/sh ] && [ "${4:-}" = wssp-python3 ]; then
+     shift 5
+     set -- python3 "$@"
+   fi
+   # Identity helper: python3 -I -S -c <helper> <unit> <uid> <gid> <command...>.
    if [ "${2:-}" = -I ] && [ "${3:-}" = -S ] && [ "${4:-}" = -c ]; then shift 8; fi
    script=$5
    rest=${script#*WSSP_EXIT }
@@ -8547,8 +8684,9 @@ case "$1" in
  exec)
    while [ "$1" != "--" ]; do shift; done
    shift
-   case "$1" in
-     /bin/sh) exec "$@" ;;
+   case "${1:-}:${4:-}" in
+     /bin/sh:wssp-python3) exec /usr/bin/python3 "$root/transport.py" "$@" ;;
+     /bin/sh:*) exec "$@" ;;
      *) exec /usr/bin/python3 "$root/transport.py" "$@" ;;
    esac ;;
 esac
@@ -8798,6 +8936,7 @@ exit 1
             state: OperationState::Failed,
             payload: None,
             error: Some(DispatchError {
+                check: None,
                 reason: None,
                 code,
                 message: "host is at its live sandbox limit".into(),
@@ -8847,6 +8986,7 @@ exit 1
         for rejected in [true, false] {
             let result = if rejected {
                 Err(DispatchFailure::Rejected(DispatchError {
+                    check: None,
                     reason: None,
                     code: SandboxErrorCode::GuestOperationFailed.into(),
                     message: detail.clone(),
@@ -8887,6 +9027,7 @@ exit 1
             state: OperationState::Failed,
             payload: None,
             error: Some(DispatchError {
+                check: None,
                 reason: None,
                 code: SandboxErrorCode::GuestOperationFailed.into(),
                 message: detail.clone(),
@@ -8922,10 +9063,152 @@ exit 1
         }
     }
 
-    /// A `vm_not_running` readiness failure keeps its typed host facts (path,
-    /// Incus status, time since last seen Running) through `finish_bound` to
-    /// the lifecycle log line, while the message stays reduced to its code
-    /// and nothing of it reaches the line.
+    #[test]
+    fn readiness_check_persists_before_delivery_and_legacy_dispatch_errors_replay() {
+        use sandbox_protocol::ReadinessCheck;
+        let old: DispatchError = serde_json::from_value(serde_json::json!({
+            "code":"guest_unavailable", "reason":"ssh_identity_incomplete", "message":"guest_unavailable"
+        })).unwrap();
+        assert_eq!(old.check, None);
+        let dir = tempfile::tempdir().unwrap();
+        let binding = TransportBindingV11 {
+            server: "wss://check.test/ws/sandbox-host".into(),
+            host_owner_id: "owner".into(),
+            host_id: "host".into(),
+        };
+        let journal =
+            crate::sandbox_relay::test_support::open_journal(dir.path(), &binding).unwrap();
+        let d = dispatch("op-check", "command.run", 1);
+        journal
+            .record_fixture_intent(&intent_from_dispatch(&journal, &binding, &d))
+            .unwrap();
+        let finished = finish_bound(
+            "op-check",
+            "sbx",
+            1,
+            1,
+            Err(DispatchFailure::Effect(EffectError::from(
+                RuntimeError::new(SandboxErrorCode::GuestUnavailable, "private")
+                    .with_readiness_check(ReadinessCheck::SshdInactive),
+            ))),
+        );
+        let finished = persist_finished(&journal, finished);
+        let error = finished.error.as_ref().unwrap();
+        assert_eq!(error.check, Some(ReadinessCheck::SshdInactive));
+        assert_eq!(error.message, "guest_unavailable");
+        assert_eq!(
+            journal.lookup("op-check").unwrap().readiness_check,
+            Some(ReadinessCheck::SshdInactive)
+        );
+
+        // Arbitration may return an older terminal receipt with a stored
+        // diagnosis. Fresh completion publication still uses only its code.
+        journal
+            .record_reconciled_error(
+                "op-check",
+                OperationState::Failed,
+                None,
+                Some(DispatchError {
+                    code: SandboxErrorCode::GuestUnavailable.into(),
+                    message: "recorded readiness diagnosis".into(),
+                    reason: error.reason,
+                    check: error.check,
+                }),
+            )
+            .unwrap();
+        let finished = persist_finished(&journal, finished);
+        assert_eq!(finished.state, OperationState::Failed);
+        let error = finished.error.unwrap();
+        assert_eq!(error.message, "guest_unavailable");
+        assert_eq!(error.check, Some(ReadinessCheck::SshdInactive));
+        assert_eq!(
+            journal.lookup("op-check").unwrap().error_message.as_deref(),
+            Some("recorded readiness diagnosis")
+        );
+    }
+
+    #[test]
+    fn readiness_checks_survive_finish_and_both_log_branches_without_message_text() {
+        use sandbox_protocol::{ReadinessCheck as C, ReadinessFailureReason as R};
+        for check in C::ALL {
+            let finished = finish_bound(
+                "op-check",
+                "sbx",
+                1,
+                1,
+                Err(DispatchFailure::Effect(EffectError::from(
+                    RuntimeError::new(
+                        SandboxErrorCode::GuestUnavailable,
+                        "PRIVATE-RUNTIME-MESSAGE",
+                    )
+                    .with_readiness_check(check),
+                ))),
+            );
+            let error = finished.error.as_ref().unwrap();
+            assert_eq!(error.message, "guest_unavailable");
+            assert_eq!(error.check, Some(check));
+            assert_eq!(error.reason, Some(check.reason().into()));
+            assert_eq!(readiness_log_detail(&finished), check.as_str());
+            for kind in ["sandbox.create", "command.run", "file.put"] {
+                let (_, captured) = crate::logging::with_subscriber(
+                    crate::logging::LogFormat::Json,
+                    tracing_subscriber::EnvFilter::new("trace"),
+                    || log_operation_finished(kind, &finished, false, Duration::from_millis(1)),
+                );
+                let text = String::from_utf8_lossy(&captured);
+                assert!(text.contains(check.as_str()), "{text}");
+                assert!(text.contains(check.reason().as_str()), "{text}");
+                assert!(!text.contains("PRIVATE-RUNTIME-MESSAGE"), "{text}");
+            }
+        }
+        for (code, reason, check) in [
+            (
+                SandboxErrorCode::GuestUnavailable,
+                Some(R::GuestHome.into()),
+                Some(C::SshdInactive),
+            ),
+            (
+                SandboxErrorCode::GuestUnavailable,
+                None,
+                Some(C::SshdInactive),
+            ),
+            (
+                SandboxErrorCode::Internal,
+                Some(R::SshIdentityIncomplete.into()),
+                Some(C::SshdInactive),
+            ),
+        ] {
+            let finished = finish_bound(
+                "op-invalid",
+                "sbx",
+                1,
+                1,
+                Err(DispatchFailure::Rejected(DispatchError {
+                    code: code.into(),
+                    reason,
+                    check,
+                    message: "PRIVATE-RUNTIME-MESSAGE".into(),
+                })),
+            );
+            assert_eq!(finished.error.as_ref().unwrap().check, None);
+            assert_eq!(readiness_log_detail(&finished), "");
+        }
+        let mut finished = finish_bound(
+            "op-both",
+            "sbx",
+            1,
+            1,
+            Err(DispatchFailure::Effect(EffectError::from(
+                RuntimeError::new(SandboxErrorCode::GuestUnavailable, "private")
+                    .with_readiness_check(C::SshdInactive),
+            ))),
+        );
+        let host = sandbox_runtime::NotRunningDetail::new("validate_pass", None, None);
+        let expected = format!("sshd_inactive; {host}");
+        finished.readiness_detail = Some(host);
+        assert_eq!(readiness_log_detail(&finished), expected);
+    }
+
     #[test]
     fn a_vm_not_running_failure_logs_its_host_facts_and_never_its_message() {
         const SENTINEL: &str = "synthetic-readiness-message-u2604";
@@ -9037,6 +9320,7 @@ fn settle_carry_expired(
     }
     finished.state = OperationState::Failed;
     finished.error = Some(DispatchError {
+        check: None,
         reason: None,
         code: SandboxErrorCode::HostDisconnectExpired.into(),
         message: SandboxErrorCode::HostDisconnectExpired.as_str().into(),
@@ -9123,7 +9407,7 @@ pub fn persist_finished(journal: &HostJournal, mut finished: FinishedOp) -> Fini
     } else {
         Vec::new()
     };
-    match journal.record_attempt_result_ext(
+    match journal.record_attempt_result_checked_ext(
         &finished.operation_id,
         (finished.generation, finished.attempt),
         finished.state,
@@ -9132,6 +9416,7 @@ pub fn persist_finished(journal: &HostJournal, mut finished: FinishedOp) -> Fini
             finished.error.as_ref().map(|e| e.code.clone()),
             finished.error.as_ref().map(|e| e.message.clone()),
             finished.error.as_ref().and_then(|e| e.reason),
+            finished.error.as_ref().and_then(|e| e.check),
         ),
         &ext,
     ) {
@@ -9159,19 +9444,20 @@ pub fn persist_finished(journal: &HostJournal, mut finished: FinishedOp) -> Fini
             {
                 journal.rearm_parked(&receipt.sandbox_id);
             }
-            let reason = receipt.error_reason();
+            finished.error = receipt.to_dispatch_error();
+            // Fresh producer completions historically publish only the code,
+            // even if arbitration selected an already stored receipt.
+            if let Some(error) = &mut finished.error {
+                error.message = error.code.as_str().to_owned();
+            }
             finished.state = receipt.state;
             finished.payload = receipt.result;
-            finished.error = receipt.error_code.map(|code| DispatchError {
-                reason,
-                message: code.as_str().to_owned(),
-                code,
-            });
         }
         Err(_) => {
             finished.state = OperationState::UnknownOutcome;
             finished.payload = None;
             finished.error = Some(DispatchError {
+                check: None,
                 reason: None,
                 code: SandboxErrorCode::UnknownOutcome.into(),
                 message: "result persistence failed".into(),
@@ -9959,6 +10245,7 @@ mod restore_dispatch_tests {
         let disk = format!("sha256:{}", "d".repeat(64));
         let refused = || {
             Err(DispatchFailure::Rejected(DispatchError {
+                check: None,
                 reason: None,
                 code: SandboxErrorCode::ImageUnavailable.into(),
                 message: "image fetch refused".into(),

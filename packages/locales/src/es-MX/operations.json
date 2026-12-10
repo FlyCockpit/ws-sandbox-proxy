@@ -1,4 +1,24 @@
 {
+  "readiness": {
+    "python3Missing": "guest_python3_missing: el huésped no tiene python3 en PATH; las herramientas de wssp lo necesitan. Instala python3 en la imagen.",
+    "check": "Comprobación de disponibilidad",
+    "reason": {
+      "agent_timeout": "El agente del huésped no respondió a tiempo.",
+      "vm_not_running": "La VM se detuvo o entró en un estado de error durante la comprobación.",
+      "guest_restarts": "El huésped siguió reiniciándose durante la comprobación.",
+      "architecture": "La arquitectura de la VM difiere de la plantilla.",
+      "guest_user": "El usuario del huésped o su identidad numérica difiere de la plantilla.",
+      "guest_home": "El directorio personal del huésped no existe, no permite escritura o tiene un propietario incorrecto.",
+      "guest_shell": "El shell de inicio del huésped no existe o difiere de la plantilla.",
+      "guest_repo": "El directorio del repositorio no existe, no permite escritura o tiene un propietario incorrecto.",
+      "guest_tooling": "Falta una herramienta requerida (python3, setsid o coreutils) en la imagen del huésped.",
+      "guest_check": "Falló una comprobación de disponibilidad del huésped.",
+      "guest_sudo_unavailable": "El permiso guestSudo solicitado para el huésped no está disponible o no surtió efecto.",
+      "guest_root_granted": "Sudo está desactivado para el huésped, pero la imagen le concede acceso root.",
+      "root_disk_not_grown": "La partición raíz o su sistema de archivos no creció hasta el tamaño del disco del sandbox.",
+      "ssh_identity_incomplete": "Las claves de host SSH o el sshd habilitado al arranque no estuvieron listos a tiempo."
+    }
+  },
   "cancel": {
     "action": "Cancelar",
     "title": "¿Cancelar esta operación?",
@@ -208,6 +228,7 @@
     "CREDENTIAL_FREE": "Liberar inicio de sesión"
   },
   "listRegion": "Tus operaciones",
+  "serverMessage": "Mensaje del servidor",
   "open": "Abrir",
   "openLabel": "Abrir la operación {{id}}",
   "output": {

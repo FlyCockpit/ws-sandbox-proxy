@@ -2511,12 +2511,19 @@ it("root growth wire: a create whose root did not grow fails root_disk_not_grown
     frames.find((frame) => frame.type === "operation.result" && frame.operationId === "op-1"),
   ).toMatchObject({
     state: "unknown_outcome",
-    error: { code: "guest_unavailable", reason: "root_disk_not_grown" },
+    error: {
+      code: "guest_unavailable",
+      reason: "root_disk_not_grown",
+      check: "partition_not_grown",
+    },
   });
   // The helper measured against the create's own root disk.
   const disks = (await readFile(join(dir, "root-execs"), "utf8")).trim().split("\n");
   expect(disks.length).toBeGreaterThan(0);
-  expect(store.operations.get("op-1")).toMatchObject({ errorCode: "root_disk_not_grown" });
+  expect(store.operations.get("op-1")).toMatchObject({
+    errorCode: "root_disk_not_grown",
+    failure: { readinessReason: "root_disk_not_grown", readinessCheck: "partition_not_grown" },
+  });
   expect(store.sandboxes.get("sbx-1")).toMatchObject({ state: "STOPPING", generation: 2 });
   expect([...store.operations.values()].filter((op) => op.kind === "KILL_SANDBOX")).toHaveLength(1);
 });
@@ -2533,14 +2540,34 @@ it("ssh identity wire: a create whose sshd never came up fails ssh_identity_inco
     frames.find((frame) => frame.type === "operation.result" && frame.operationId === "op-1"),
   ).toMatchObject({
     state: "unknown_outcome",
-    error: { code: "guest_unavailable", reason: "ssh_identity_incomplete" },
+    error: { code: "guest_unavailable", reason: "ssh_identity_incomplete", check: "sshd_inactive" },
   });
   // The check ran after the root growth, as guest root.
   expect((await readFile(join(dir, "root-execs"), "utf8")).trim()).not.toBe("");
   expect((await readFile(join(dir, "ssh-execs"), "utf8")).trim().split("\n")).toContain("check");
-  expect(store.operations.get("op-1")).toMatchObject({ errorCode: "ssh_identity_incomplete" });
+  expect(store.operations.get("op-1")).toMatchObject({
+    errorCode: "ssh_identity_incomplete",
+    failure: { readinessReason: "ssh_identity_incomplete", readinessCheck: "sshd_inactive" },
+    errorDetail: expect.stringContaining("check: sshd_inactive"),
+  });
+  expect(await receipt()).toMatchObject({
+    errorCode: "guest_unavailable",
+    readinessReason: "ssh_identity_incomplete",
+    readinessCheck: "sshd_inactive",
+  });
   expect(store.sandboxes.get("sbx-1")).toMatchObject({ state: "STOPPING", generation: 2 });
   expect([...store.operations.values()].filter((op) => op.kind === "KILL_SANDBOX")).toHaveLength(1);
+  await crashHost();
+  frames.length = 0;
+  await startHost();
+  await until(
+    () => frames.some((frame) => frame.type === "operation.receipt"),
+    "readiness check receipt replay",
+    SESSION_TIMEOUT_MS,
+  );
+  expect(frames.find((frame) => frame.type === "operation.receipt")).toMatchObject({
+    error: { code: "guest_unavailable", reason: "ssh_identity_incomplete", check: "sshd_inactive" },
+  });
 });
 
 it("guestSudo wire: a create whose image grants root statically fails guest_root_granted and is destroyed", async () => {
@@ -2555,13 +2582,16 @@ it("guestSudo wire: a create whose image grants root statically fails guest_root
     frames.find((frame) => frame.type === "operation.result" && frame.operationId === "op-1"),
   ).toMatchObject({
     state: "unknown_outcome",
-    error: { code: "guest_unavailable", reason: "guest_root_granted" },
+    error: { code: "guest_unavailable", reason: "guest_root_granted", check: "group_docker" },
   });
   // The audit ran (guestSudo off, no guest root): never a grant.
   expect((await readFile(join(dir, "sudo-execs"), "utf8")).trim().split("\n")).toContain(
     "revoke-audit",
   );
-  expect(store.operations.get("op-1")).toMatchObject({ errorCode: "guest_root_granted" });
+  expect(store.operations.get("op-1")).toMatchObject({
+    errorCode: "guest_root_granted",
+    failure: { readinessReason: "guest_root_granted", readinessCheck: "group_docker" },
+  });
   // Cleanup is unchanged: a create is destroyed.
   expect(store.sandboxes.get("sbx-1")).toMatchObject({ state: "STOPPING", generation: 2 });
   expect([...store.operations.values()].filter((op) => op.kind === "KILL_SANDBOX")).toHaveLength(1);

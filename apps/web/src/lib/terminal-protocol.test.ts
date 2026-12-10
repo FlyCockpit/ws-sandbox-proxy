@@ -238,6 +238,76 @@ describe("classifyCreateError", () => {
   });
 });
 
+describe("typed interactive readiness notices", () => {
+  it.each([undefined, "client"])(
+    "names python3 only from the exact triple (intent=%s)",
+    (intent) => {
+      const frame = parseServerFrame(
+        JSON.stringify({
+          type: "close",
+          code: 4401,
+          intent,
+          error: {
+            code: "guest_unavailable",
+            reason: "guest_tooling",
+            check: "python3_missing",
+            message: "PRIVATE GUEST TEXT",
+          },
+        }),
+      );
+      expect(frame?.type).toBe("close");
+      if (frame?.type !== "close") throw new Error("expected close frame");
+      expect(frame.error).toMatchObject({ reason: "guest_tooling", check: "python3_missing" });
+      expect(classifyClose(frame, 4401)).toEqual({ kind: "python3Missing" });
+    },
+  );
+
+  it.each([
+    { code: "guest_unavailable" },
+    { code: "guest_unavailable", reason: "guest_tooling" },
+    { code: "guest_unavailable", check: "python3_missing" },
+    { code: "guest_unavailable", reason: "guest_home", check: "python3_missing" },
+    { code: "guest_unavailable", reason: "guest_tooling", check: "sshd_inactive" },
+    { code: "guest_unavailable", reason: "guest_tooling", check: "future_check" },
+    { code: "guest_unavailable", reason: "guest_tooling", check: 42 },
+    { code: "internal", reason: "guest_tooling", check: "python3_missing" },
+    { code: "unsupported_capability", reason: "guest_tooling", check: "python3_missing" },
+    { code: "transport", reason: "guest_tooling", check: "python3_missing" },
+  ])("keeps the legacy notice for %j, regardless of message text", (error) => {
+    const frame = parseServerFrame(
+      JSON.stringify({
+        type: "close",
+        code: 4401,
+        error: { ...error, message: "guest_python3_missing: install python3" },
+      }),
+    );
+    if (frame?.type !== "close") throw new Error("diagnostics must not erase the close");
+    const kind =
+      error.code === "unsupported_capability"
+        ? "noTerminalIdentity"
+        : error.code === "transport"
+          ? "hostDisconnected"
+          : "hostRefused";
+    expect(classifyClose(frame, 4401)).toEqual({ kind, code: error.code });
+  });
+
+  it.each(["revoked", "replaced", "expired", "shutdown", "host_disconnected", "backpressure"])(
+    "preserves the %s close intent over diagnostics",
+    (intent) => {
+      const base = { type: "close" as const, code: 4401, intent };
+      expect(
+        classifyClose(
+          {
+            ...base,
+            error: { code: "guest_unavailable", reason: "guest_tooling", check: "python3_missing" },
+          },
+          4401,
+        ),
+      ).toEqual(classifyClose(base, 4401));
+    },
+  );
+});
+
 describe("G7 reviewer probes", () => {
   it("the worst-case server CloseIntent fits the cap; a browser-plane revoke is never relabelled", () => {
     const control = "\u0001";

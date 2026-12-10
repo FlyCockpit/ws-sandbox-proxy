@@ -111,6 +111,9 @@ fn each_verdict_maps_to_its_readiness_reason() {
             err.readiness_reason(),
             Some(ReadinessFailureReason::GuestSudoUnavailable)
         );
+        let check = err.readiness_check().unwrap();
+        assert!(check.fits(ReadinessFailureReason::GuestSudoUnavailable));
+        assert_eq!(err.diagnostic(), Some(check.as_str()));
     }
     assert_eq!(
         decide(GuestSudoStep::Grant, None)
@@ -138,6 +141,39 @@ fn each_verdict_maps_to_its_readiness_reason() {
     let lax = GuestSudoStep::Revoke { strict: false };
     assert!(decide(lax, rec(V::RootGranted("sudoers_dir"))).is_ok());
     assert!(decide(lax, None).is_ok());
+}
+
+#[test]
+fn every_root_form_and_missing_record_has_a_typed_check() {
+    for form in ROOT_FORMS {
+        let error = decide(
+            GuestSudoStep::RevokeAudit,
+            Some(SudoRecord {
+                verdict: SudoVerdict::RootGranted(form),
+                implementation: "sudo_ws",
+            }),
+        )
+        .unwrap_err();
+        let check = error.readiness_check().unwrap();
+        assert_eq!(check.as_str(), *form);
+        assert_eq!(check.reason(), ReadinessFailureReason::GuestRootGranted);
+        assert_eq!(error.diagnostic(), Some(*form));
+    }
+    for (step, reason) in [
+        (
+            GuestSudoStep::Grant,
+            ReadinessFailureReason::GuestSudoUnavailable,
+        ),
+        (
+            GuestSudoStep::RevokeAudit,
+            ReadinessFailureReason::GuestCheck,
+        ),
+    ] {
+        let error = decide(step, None).unwrap_err();
+        assert_eq!(error.readiness_reason(), Some(reason));
+        assert!(error.readiness_check().unwrap().fits(reason));
+        assert_eq!(error.diagnostic(), Some("no_record"));
+    }
 }
 
 #[test]

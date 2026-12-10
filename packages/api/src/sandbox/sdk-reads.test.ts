@@ -353,3 +353,46 @@ it("projects only the fixed readiness label of a guest_unavailable operation", a
   ).not.toHaveProperty("readinessReason");
   expect(() => operationSchema.parse({ ...projected, errorCode: "internal" })).toThrow();
 });
+
+it("projects readiness checks for every promoted code and restore with strict pair validation", async () => {
+  const { toOperationDto } = await import("./sdk-reads");
+  const { operationSchema } = await import("@wssp/sandbox-contracts");
+  for (const [reason, check] of [
+    ["ssh_identity_incomplete", "sshd_inactive"],
+    ["root_disk_not_grown", "partition_not_grown"],
+    ["guest_sudo_unavailable", "sudo_missing"],
+    ["guest_root_granted", "sudo_rule"],
+  ] as const)
+    for (const code of ["guest_unavailable", reason, "restore_boot_failed"]) {
+      const row = {
+        id: "op",
+        sandboxId: "sandbox",
+        kind: "CREATE_SANDBOX" as const,
+        state: "FAILED" as const,
+        generation: 1,
+        errorCode: code,
+        failure: { readinessReason: reason, readinessCheck: check },
+        createdAt: T,
+        updatedAt: T,
+        dispatchedAt: T,
+        completedAt: T,
+      };
+      const projected = toOperationDto(row);
+      expect(projected).toMatchObject({
+        errorCode: code,
+        readinessReason: reason,
+        readinessCheck: check,
+        failure: null,
+      });
+      expect(operationSchema.parse(projected)).toEqual(projected);
+      expect(
+        operationSchema.safeParse({ ...projected, readinessCheck: "python3_missing" }).success,
+      ).toBe(false);
+      expect(operationSchema.safeParse({ ...projected, readinessReason: undefined }).success).toBe(
+        false,
+      );
+      expect(toOperationDto({ ...row, errorCode: "internal" })).not.toHaveProperty(
+        "readinessCheck",
+      );
+    }
+});

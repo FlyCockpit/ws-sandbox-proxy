@@ -1088,6 +1088,9 @@ root = pathlib.Path(__file__).parent
 args = sys.argv[1:]
 if '-t' not in args:
     marker = args[-1]
+    if (root/'mode').read_text() == 'env-python3-missing':
+        os.write(2, ('WSSP_PYTHON3_MISSING '+marker+'\n').encode())
+        sys.exit(127)
     print('WSSP_ENV_TOOLS '+marker+'\n/usr/bin/python3\n/usr/bin/setsid')
     sys.exit(0)
 mode = (root/'mode').read_text()
@@ -1211,6 +1214,18 @@ fn env_shim(mode: &str) -> (Shim, OpenPtyRequest) {
     req.guest.guest_shell = shim.dir.join("target-shell").to_string_lossy().into_owned();
     req.env = vec![("APP".into(), "synthetic-pty-private\n\r\u{3}é".into())];
     (shim, req)
+}
+
+#[test]
+fn pty_env_missing_python3_preserves_the_tool_error_before_spawning_a_terminal() {
+    let _serial = PTY_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let (shim, req) = env_shim("env-python3-missing");
+    patient_limits();
+    let failure = shim.runtime.open_pty(&req).unwrap_err();
+    assert_eq!(failure.error, crate::RuntimeError::guest_python3_missing());
+    assert!(failure.cleanup.is_none());
+    assert!(!shim.dir.join("starting").exists());
+    assert!(!shim.dir.join("child.pid").exists());
 }
 /// Overall setup deadline for the tests whose guest must start (and, for
 /// `env-no-done`, print READY) before that deadline fires. The deadline runs

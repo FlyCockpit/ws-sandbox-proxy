@@ -184,6 +184,7 @@ describe("server refusals", () => {
     ["sandbox.host_draining", "CONFLICT", "hostDraining"],
     ["sandbox.host_delete_conflict", "CONFLICT", "hostDeleting"],
     ["sandbox.template_revision_exists", "CONFLICT", "revisionExists"],
+    ["sandbox.template_slug_exists", "CONFLICT", "slugExists"],
     ["sandbox.template_not_archived", "CONFLICT", "notArchived"],
     ["sandbox.template_in_use", "CONFLICT", "inUse"],
     ["sandbox.template_not_found", "NOT_FOUND", "notFound"],

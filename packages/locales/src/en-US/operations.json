@@ -3,6 +3,27 @@
   "title": "Activity",
   "description": "Commands, file transfers and lifecycle actions run in your sandboxes. Rows show status only; open one to see its output.",
   "listRegion": "Your operations",
+  "serverMessage": "Server message",
+  "readiness": {
+    "python3Missing": "guest_python3_missing: the guest has no python3 on PATH; wssp's guest helpers need it. Install python3 in the image.",
+    "check": "Readiness check",
+    "reason": {
+      "agent_timeout": "The guest agent did not answer in time.",
+      "vm_not_running": "The VM stopped or entered an error state during readiness.",
+      "guest_restarts": "The guest kept restarting during readiness.",
+      "architecture": "The VM architecture differs from the template.",
+      "guest_user": "The guest user or its numeric identity differs from the template.",
+      "guest_home": "The guest home directory is missing, not writable or wrongly owned.",
+      "guest_shell": "The guest login shell is missing or differs from the template.",
+      "guest_repo": "The guest repository directory is missing, not writable or wrongly owned.",
+      "guest_tooling": "A required guest tool (python3, setsid or coreutils) is missing from the image.",
+      "guest_check": "A guest readiness check failed.",
+      "guest_sudo_unavailable": "The requested guestSudo grant is unavailable or did not take effect.",
+      "guest_root_granted": "GuestSudo is off, but the image grants the guest user root.",
+      "root_disk_not_grown": "The guest root partition or filesystem did not grow to the sandbox disk.",
+      "ssh_identity_incomplete": "The image's SSH host keys or boot-enabled sshd were not ready in time."
+    }
+  },
   "filter": {
     "label": "Filter operations",
     "state": "Status",

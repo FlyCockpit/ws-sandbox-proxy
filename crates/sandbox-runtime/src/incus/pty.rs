@@ -232,9 +232,13 @@ pub(super) fn open_with_env(
     })();
     let (bound, args) = match args {
         Ok(args) => args,
-        Err(_) => {
+        Err(error) => {
             drop(slave);
-            return Err(pending.abort());
+            let mut failure = pending.abort();
+            if error.readiness_check() == Some(sandbox_protocol::ReadinessCheck::Python3Missing) {
+                failure.error = error;
+            }
+            return Err(failure);
         }
     };
     let child = spawn_admitted(&scoped, &bound, slave, &args);

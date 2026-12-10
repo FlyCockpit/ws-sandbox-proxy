@@ -20,7 +20,9 @@ import { EmptyState } from "@/components/empty-state";
 import { InlineRetry } from "@/components/inline-retry";
 import { CommandOutputView } from "@/components/operations/command-output-view";
 import {
+  OperationReadinessText,
   OperationResultText,
+  OperationServerMessage,
   OperationStatePill,
   type OperationView,
 } from "@/components/operations/operation-parts";
@@ -429,14 +431,11 @@ function OperationDetail({
               <span className="ml-2 font-mono text-xs text-muted-foreground">
                 {operation.errorCode}
               </span>
-              {operation.errorMessage ? (
-                <span
-                  data-error-message=""
-                  className="mt-1 block whitespace-pre-wrap break-words font-mono text-xs"
-                >
-                  {operation.errorMessage}
-                </span>
-              ) : null}
+              <OperationServerMessage message={operation.errorMessage} />
+              <OperationReadinessText
+                readinessReason={operation.readinessReason}
+                readinessCheck={operation.readinessCheck}
+              />
               {operation.captureDetail ? (
                 <span data-error-detail="" className="mt-1 block text-xs text-muted-foreground">
                   <StoreDetailText detail={operation.captureDetail} />

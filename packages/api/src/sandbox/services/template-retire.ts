@@ -10,6 +10,7 @@ import {
   serviceAdmissionError,
   serviceProcedure,
 } from "../../lib/sdk-key-access";
+import { reconcileCommunityLatestLocked } from "../../template-builds/community/latest";
 import { consumeSandboxWriteBudget } from "../budgets";
 import type { Principal } from "../contracts";
 import {
@@ -47,6 +48,54 @@ const RETIRE_TRANSPORT: DigestTransport = {
   hostOwnerId: "",
 };
 
+/** Caller holds owner admission → owner placement; both manual entry points
+ * retire and settle community tags atomically, under template → revision → tags.
+ */
+export async function retireRevisionLocked(
+  tx: Prisma.TransactionClient,
+  owner: Principal,
+  revisionId: string,
+  reason: "manual",
+  options: { templateId?: string; beforeWrite?: () => Promise<void> } = {},
+) {
+  const revision = await tx.sandboxTemplateRevision.findFirst({
+    where: {
+      id: revisionId,
+      userId: owner.ownerId,
+      ...(options.templateId ? { templateId: options.templateId } : {}),
+      Template: { deletedAt: null },
+    },
+    select: { templateId: true },
+  });
+  if (!revision) throw templateNotFound();
+  await tx.$queryRaw`SELECT id FROM sandbox_logical_template WHERE id = ${revision.templateId} AND "userId" = ${owner.ownerId} FOR UPDATE`;
+  await tx.$queryRaw`SELECT id FROM sandbox_template_revision WHERE id = ${revisionId} AND "userId" = ${owner.ownerId} FOR UPDATE`;
+  const existing = await tx.sandboxTemplateRevision.findFirst({
+    where: {
+      id: revisionId,
+      templateId: revision.templateId,
+      userId: owner.ownerId,
+      Template: { deletedAt: null },
+    },
+    select: { retiredAt: true, retiredReason: true },
+  });
+  if (!existing) throw templateNotFound();
+  await options.beforeWrite?.();
+  const updated = await tx.sandboxTemplateRevision.update({
+    where: { id: revisionId, userId: owner.ownerId },
+    data: {
+      retiredAt: existing.retiredAt ?? new Date(),
+      retiredReason: existing.retiredReason ?? reason,
+    },
+    select: revisionPublicSelect,
+  });
+  await reconcileCommunityLatestLocked(tx, {
+    ownerId: owner.ownerId,
+    templateId: revision.templateId,
+  });
+  return updated;
+}
+
 type RetireTemplateApiInput = {
   id: string;
   idempotencyKey: string;
@@ -82,7 +131,8 @@ function retireBodyHash(
  *
  * Lock order: policy(shared) → owner → idempotency key advisory lock (0) →
  * credential key (FOR SHARE, revalidated) → placement(31) → logical template
- * (FOR UPDATE) → revision (FOR UPDATE, when retiring one revision).
+ * (FOR UPDATE) → revision (FOR UPDATE, when retiring one revision) → tag rows
+ * (ORDER BY id FOR UPDATE, for community latest reconciliation).
  * The action receipt commits in the exact same transaction as the state change.
  */
 async function withRetireReceipt<T>(
@@ -300,30 +350,13 @@ export const retireTemplateRevisionFromApi = serviceProcedure(
         };
         await authorizeServiceAction(owner, "templates.retireRevision", target, tx);
         await lockOwnerPlacement(tx, owner.ownerId);
-        await tx.$queryRaw`SELECT id FROM sandbox_logical_template WHERE id = ${input.templateId} AND "userId" = ${owner.ownerId} FOR UPDATE`;
-        await tx.$queryRaw`SELECT id FROM sandbox_template_revision WHERE id = ${input.revisionId} AND "userId" = ${owner.ownerId} FOR UPDATE`;
-        await authorizeServiceAction(owner, "templates.retireRevision", target, tx);
-        const existing = await tx.sandboxTemplateRevision.findFirst({
-          // A deleted (tombstoned) template keeps revision rows only for
-          // history: its revisions are not found here.
-          where: {
-            id: input.revisionId,
-            templateId: input.templateId,
-            userId: owner.ownerId,
-            Template: { deletedAt: null },
+        const updated = await retireRevisionLocked(tx, owner, input.revisionId, "manual", {
+          templateId: input.templateId,
+          beforeWrite: async () => {
+            await authorizeServiceAction(owner, "templates.retireRevision", target, tx);
+            const stillValid = await credentialValidityCheck(owner, tx);
+            stillValid();
           },
-          select: { id: true, retiredAt: true, retiredReason: true },
-        });
-        if (!existing) throw templateNotFound();
-        const stillValid = await credentialValidityCheck(owner, tx);
-        stillValid();
-        const updated = await tx.sandboxTemplateRevision.update({
-          where: { id: input.revisionId, userId: owner.ownerId },
-          data: {
-            retiredAt: existing.retiredAt ?? new Date(),
-            retiredReason: existing.retiredReason ?? "manual",
-          },
-          select: revisionPublicSelect,
         });
         return {
           result: updated,

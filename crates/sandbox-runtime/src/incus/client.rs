@@ -435,8 +435,12 @@ if [ "$5" = required ] || [ -e "$HOME/repo" ]; then
   { [ -d "$HOME/repo" ] && [ -w "$HOME/repo" ] && [ -x "$HOME/repo" ]; } || fail repo
   [ "$(stat -c %u:%g -- "$HOME/repo")" = "$uid:$gid" ] || fail repo
 fi
-for tool in setsid sh stat find mkdir mv rm kill sync python3; do command -v "$tool" >/dev/null || fail tooling; done
-setsid -w true || fail tooling
+for tool in setsid sh stat find mkdir mv rm kill sync python3; do
+  if ! command -v "$tool" >/dev/null; then
+    if [ "$tool" = python3 ]; then fail python3_missing; else fail tool_missing; fi
+  fi
+done
+setsid -w true || fail tool_missing
 printf 'WSSP_READY %s\n' "$nonce"
 "#;
 
@@ -497,8 +501,55 @@ fn readiness_script_reason(stdout: &str, nonce: &str) -> ReadinessFailureReason 
         Some("shell") => ReadinessFailureReason::GuestShell,
         Some("arch") => ReadinessFailureReason::Architecture,
         Some("repo") => ReadinessFailureReason::GuestRepo,
-        Some("tooling") => ReadinessFailureReason::GuestTooling,
+        Some("python3_missing" | "tool_missing") => ReadinessFailureReason::GuestTooling,
         _ => ReadinessFailureReason::GuestCheck,
+    }
+}
+
+fn readiness_script_check(stdout: &str, nonce: &str) -> Option<sandbox_protocol::ReadinessCheck> {
+    // Exact nonce-bound records only; never retain arbitrary guest output.
+    match stdout
+        .strip_prefix(&format!("WSSP_NOT_READY {nonce} "))?
+        .strip_suffix('\n')?
+    {
+        "python3_missing" => Some(sandbox_protocol::ReadinessCheck::Python3Missing),
+        "tool_missing" => Some(sandbox_protocol::ReadinessCheck::ToolMissing),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod readiness_script_check_tests {
+    use super::*;
+
+    #[test]
+    fn tooling_checks_require_an_exact_nonce_bound_closed_record() {
+        for label in ["python3_missing", "tool_missing"] {
+            let record = format!("WSSP_NOT_READY nonce {label}\n");
+            assert_eq!(
+                readiness_script_reason(&record, "nonce"),
+                ReadinessFailureReason::GuestTooling
+            );
+            assert_eq!(
+                readiness_script_check(&record, "nonce").unwrap().as_str(),
+                label
+            );
+        }
+        for record in [
+            "WSSP_NOT_READY wrong python3_missing\n",
+            "WSSP_NOT_READY nonce python3_missing",
+            "WSSP_NOT_READY nonce python3_missing\n\n",
+            "WSSP_NOT_READY nonce python3_missing guest text\n",
+            "WSSP_NOT_READY nonce tooling\n",
+            "WSSP_NOT_READY nonce unknown\n",
+            "guest output\nWSSP_NOT_READY nonce tool_missing\n",
+        ] {
+            assert_eq!(readiness_script_check(record, "nonce"), None);
+            assert_eq!(
+                readiness_script_reason(record, "nonce"),
+                ReadinessFailureReason::GuestCheck
+            );
+        }
     }
 }
 
@@ -3278,11 +3329,15 @@ impl IncusClient {
             Some(self.agent_timeout),
         )?;
         if out.exit_code != 0 || out.stdout != format!("WSSP_READY {nonce}\n") {
-            return Err(RuntimeError::new(
+            let error = RuntimeError::new(
                 SandboxErrorCode::GuestUnavailable,
                 "declared guest user, HOME, shell, architecture or tooling unavailable",
             )
-            .with_readiness_reason(readiness_script_reason(&out.stdout, &nonce)));
+            .with_readiness_reason(readiness_script_reason(&out.stdout, &nonce));
+            return Err(match readiness_script_check(&out.stdout, &nonce) {
+                Some(check) => error.with_readiness_check(check),
+                None => error,
+            });
         }
         Ok(())
     }

@@ -20,6 +20,7 @@ mod guest_sudo;
 mod kvm;
 pub(crate) mod network;
 pub(crate) mod pty;
+pub(crate) mod python_launch;
 mod root_grow;
 mod server_lease;
 mod ssh_ready;

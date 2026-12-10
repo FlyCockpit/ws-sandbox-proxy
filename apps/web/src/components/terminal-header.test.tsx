@@ -37,6 +37,7 @@ describe("terminalIndicator", () => {
       "couldNotConnect",
       "createFailed",
       "hostRefused",
+      "python3Missing",
       "noTerminalIdentity",
     ] as const)
       expect(terminalIndicator("ended", { kind })).toEqual({ mode: "typing", tone: "refused" });

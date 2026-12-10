@@ -14,8 +14,8 @@ use super::client::IncusClient;
 use super::kvm::IncusKvmRuntime;
 use crate::{
     ChannelBirth, ChannelClose, ChannelExitStatus, ChannelMode, ChannelOutput, ChannelRead,
-    ChannelScope, ChannelScopeRef, ChannelSignalOutcome, FrameFilter, GuestFrame, GuestIdentity,
-    KillScopesRequest, ProcessSignal, PtySize, RelayDecoder, RelayEnd, RelayFailure,
+    ChannelRefusal, ChannelScope, ChannelScopeRef, ChannelSignalOutcome, FrameFilter, GuestFrame,
+    GuestIdentity, KillScopesRequest, ProcessSignal, PtySize, RelayDecoder, RelayEnd, RelayFailure,
     SandboxRuntime, ScopeKill, SpawnChannelRequest, SpawnedChannel, channel_nonce,
     channel_preamble, guest_frame_bytes, relay_data_frame, relay_end_frame,
 };
@@ -45,7 +45,13 @@ if cmd != "exec":
     sys.stderr.write("Error: unexpected %s\n" % cmd)
     sys.exit(1)
 tail = rest[rest.index("--") + 1:]
-helper = tail[:4] == ["python3", "-I", "-S", "-c"] and len(tail) > 5
+# Model the shared pre-exec launcher without guest-root work on the host.
+if tail[:2] == ["/bin/sh", "-c"] and tail[3] == "wssp-python3":
+    if os.path.exists(os.path.join(d, "no-python3")):
+        os.write(1 if os.isatty(1) else 2, ("\x1eWSSP_CHAN %s REFUSED python3\x1f" % tail[4]).encode())
+        sys.exit(127)
+    tail = [sys.executable, *tail[5:]]
+helper = tail[1:4] == ["-I", "-S", "-c"] and len(tail) > 5
 if helper and tail[5] == "launch":
     # Guest-root launcher stand-in: the scope and the cancel fence need guest
     # root; the wrapper chain after them runs for real.
@@ -54,6 +60,8 @@ if helper and tail[5] == "launch":
         os.write(1 if os.isatty(1) else 2, ("\x1eWSSP_CHAN %s REFUSED scope\x1f" % nonce).encode())
         sys.exit(120)
     inner = tail[tail.index("--", 6) + 1:]
+    if inner[:2] == ["/bin/sh", "-c"] and inner[3] == "wssp-python3":
+        inner = [sys.executable, *inner[5:]]
     if "-t" in rest[: rest.index("--")]:
         os.execvp(inner[0], inner)
     # Like `incus exec -T`: this client relays the guest process's pipes, so
@@ -229,7 +237,7 @@ struct Driver {
     stderr: Vec<u8>,
     eof: [bool; 2],
     status: Option<ChannelExitStatus>,
-    refused: bool,
+    refused: Option<ChannelRefusal>,
     failed: Option<RelayFailure>,
     /// A relay channel: stdout is framed.
     relay: Option<RelayDecoder>,
@@ -256,7 +264,7 @@ impl Driver {
             stderr: Vec::new(),
             eof: [false, false],
             status: None,
-            refused: false,
+            refused: None,
             failed: None,
             relay: request.mode.is_relay().then(RelayDecoder::new),
             relay_end: None,
@@ -344,7 +352,7 @@ impl Driver {
                         for frame in frames {
                             match frame {
                                 GuestFrame::Prompt => self.prompted = true,
-                                GuestFrame::Refused => self.refused = true,
+                                GuestFrame::Refused(reason) => self.refused = Some(reason),
                                 GuestFrame::Ready(birth) => self.birth = Some(birth),
                                 GuestFrame::Exit(status) => self.status = Some(status),
                                 GuestFrame::Failed(failure) => self.failed = Some(failure),
@@ -433,11 +441,13 @@ fn exec_channel_runs_the_launcher_as_guest_root_and_round_trips_stdin() {
     assert_eq!(&exec[4..8], ["--user", "0", "--group", "0"]);
     assert_eq!(exec[tail - 2], "-T");
     assert_eq!(exec[tail - 1], "wssp-sbx-sbx-1");
-    assert_eq!(&exec[tail + 1..tail + 5], ["python3", "-I", "-S", "-c"]);
-    assert_eq!(exec[tail + 6], "launch");
-    assert_eq!(exec[tail + 7], req.scope_unit().unwrap());
-    assert_eq!(exec[tail + 8], req.nonce);
-    assert_eq!(&exec[tail + 9..tail + 11], ["1000", "1000"]);
+    assert_eq!(&exec[tail + 1..tail + 3], ["/bin/sh", "-c"]);
+    assert_eq!(exec[tail + 5], req.nonce);
+    assert_eq!(&exec[tail + 6..tail + 9], ["-I", "-S", "-c"]);
+    assert_eq!(exec[tail + 10], "launch");
+    assert_eq!(exec[tail + 11], req.scope_unit().unwrap());
+    assert_eq!(exec[tail + 12], req.nonce);
+    assert_eq!(&exec[tail + 13..tail + 15], ["1000", "1000"]);
     let wrap = exec.iter().position(|a| a == "wrap").unwrap();
     assert_eq!(
         &exec[wrap + 1..wrap + 5],
@@ -658,13 +668,44 @@ fn a_refused_launcher_ends_the_frame_stream_with_a_refusal_and_no_ready() {
     let req = request(ChannelMode::Exec, &["true"]);
     let mut driver = Driver::spawn(&shim, &req, &[]);
     driver.run_until(Duration::from_secs(10), |d| d.eof[1]);
-    assert!(driver.refused);
+    assert_eq!(driver.refused, Some(ChannelRefusal::Scope));
     assert!(driver.birth.is_none() && !driver.prompted);
     let end = driver
         .spawned
         .custody
         .close(ChannelClose::Kill { forget: false });
     assert!(end.reaped);
+}
+
+#[test]
+fn missing_python3_channels_refuse_on_the_frame_stream_before_prompt() {
+    for mode in [
+        pty(),
+        ChannelMode::Exec,
+        ChannelMode::Tcp { port: 1234 },
+        ChannelMode::Unix {
+            path: "/tmp/socket".into(),
+        },
+    ] {
+        let shim = Shim::new();
+        fs::write(shim.dir.join("no-python3"), "").unwrap();
+        let argv: &[&str] = if mode.is_relay() { &[] } else { &["true"] };
+        let req = request(mode, argv);
+        let mut driver = Driver::spawn(&shim, &req, &[]);
+        driver.run_until(Duration::from_secs(10), |d| {
+            d.eof[if d.pty { 0 } else { 1 }]
+        });
+        assert_eq!(driver.refused, Some(ChannelRefusal::Python3));
+        assert!(driver.birth.is_none() && !driver.prompted);
+        assert!(driver.stdout.is_empty() && driver.stderr.is_empty());
+        assert!(
+            driver
+                .spawned
+                .custody
+                .close(ChannelClose::Kill { forget: false })
+                .reaped
+        );
+    }
 }
 
 #[test]
@@ -1034,7 +1075,15 @@ fn a_tcp_relay_runs_the_real_helper_as_the_guest_user_and_round_trips() {
     let tail = exec.iter().position(|a| a == "--").unwrap();
     assert_eq!(&exec[4..8], ["--user", "0", "--group", "0"]);
     assert_eq!(exec[tail - 2], "-T");
-    assert_eq!(exec[tail + 6], "launch");
+    let launcher = super::python_launch::wrap_python3_launch(
+        &req.nonce,
+        super::python_launch::Record::Channel,
+        ["-I", "-S", "-c", super::channel::CHANNEL_HELPER].map(String::from),
+    )
+    .unwrap();
+    let launch = tail + 1 + launcher.len();
+    assert_eq!(&exec[tail + 1..launch], launcher.as_slice());
+    assert_eq!(exec[launch], "launch");
     let wrap = exec.iter().position(|a| a == "wrap").unwrap();
     assert_eq!(
         &exec[wrap + 1..wrap + 5],

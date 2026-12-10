@@ -415,8 +415,15 @@ a new revision from the current upstream image (see
 ## Community base builds
 
 A [community base](../operations/templates.md#community-bases) is prepared by
-a template build that WS Sandbox Proxy composes; you never write its recipe. It differs
-from a user build in four ways.
+a template build that WS Sandbox Proxy composes; you never write its recipe.
+
+If you retire the revision tagged `latest`, WS Sandbox Proxy moves the tag to
+the newest remaining prepared revision. If none remains, it removes `latest`;
+**Refresh now** or **Try again** starts another preparation. Pending verification
+outputs and upstream pins never become the replacement. Private templates retain
+their tags on retirement; you can move those tags yourself.
+
+It differs from a user build in four ways:
 
 - **Bootstrap.** The build VM boots the pinned upstream image itself, which
   still has the cloud image's `ubuntu` user and no WS Sandbox Proxy guest user. Readiness

@@ -94,6 +94,7 @@ macro_rules! require {
 /// Shared switches of the fake.
 #[derive(Default)]
 struct Knobs {
+    missing_python3: AtomicBool,
     /// Hold stdin: neither write it to the process nor acknowledge it.
     hold_stdin: AtomicBool,
     /// Hold only the stdin of `tcp` channels to this guest port (0: none).
@@ -313,6 +314,23 @@ impl Session {
         else {
             return;
         };
+        if self.knobs.missing_python3.load(Ordering::SeqCst) {
+            self.send(&ServerControl::Exit {
+                channel,
+                exit_code: None,
+                signal: None,
+                intent: None,
+                error: Some(WireError {
+                    code: "guest_unavailable".into(),
+                    message: sandbox_runtime::RuntimeError::guest_python3_missing().message,
+                }),
+                frames: ExitFrames {
+                    stdout: 0,
+                    stderr: 0,
+                },
+            });
+            return;
+        }
         let events = self.events.clone();
         let mut chan = GuestChan {
             kind,
@@ -1474,6 +1492,27 @@ fn a_terminal_session_carries_term_and_the_exit_status() {
     assert_eq!(*kind, Kind::Pty);
     assert_eq!(pty.as_ref().unwrap().term, "xterm-test");
     assert_eq!((*login, argv.is_none()), (Some(true), true));
+}
+
+#[test]
+fn ssh_missing_python3_names_the_guest_tool() {
+    require!("ssh");
+    let world = World::new();
+    world
+        .fake
+        .knobs
+        .missing_python3
+        .store(true, Ordering::SeqCst);
+    let mut ssh = world.ssh();
+    ssh.args(["sbx_1.wssp", "true"]);
+    let output = run(ssh, None, LIMIT);
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("guest_python3_missing: the guest has no python3 on PATH"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(!text(&output.stderr).contains("channel setup failed"));
 }
 
 #[test]

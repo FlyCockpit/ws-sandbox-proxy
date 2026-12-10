@@ -3,7 +3,7 @@ vi.mock("@wssp/api/sandbox/budgets", () => ({
   consumeSandboxWriteBudget: async () => {},
 }));
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@wssp/env/server", () => ({
   env: {
@@ -13,6 +13,10 @@ vi.mock("@wssp/env/server", () => ({
 }));
 
 const droppedCapture = vi.hoisted(() => ({ release: vi.fn() }));
+const captureResult = vi.hoisted(() => ({ record: vi.fn() }));
+vi.mock("@wssp/api/sandbox/image-store/capture-result", () => ({
+  recordCaptureResult: captureResult.record,
+}));
 vi.mock("@wssp/api/sandbox/image-store/host-release", () => ({
   droppedCaptureImageToRelease: droppedCapture.release,
 }));
@@ -39,6 +43,7 @@ const {
   acceptFencedBinaryChunk,
   readyResultGroupSignals,
   wouldAuthorSandboxState,
+  bindCaptureResultListener,
 } = await import("./operation-handlers.js");
 const captures = bindMemoryCaptures();
 const sender = { userId: "user-1", hostId: "host-1", connectionEpoch: 1 };
@@ -57,6 +62,7 @@ const binary = () =>
     body: new Uint8Array([65, 66]),
   });
 let store = relayStore();
+afterEach(() => bindCaptureResultListener(null));
 beforeEach(async () => {
   vi.clearAllMocks();
   store = relayStore();
@@ -65,6 +71,98 @@ beforeEach(async () => {
 });
 
 describe("unit (fenced harness; no real-DB test yet) — one inbound fence", () => {
+  it.each(["succeeded", "failed", "cancelled", "unknown_outcome"] as const)(
+    "capture %s wakes only after commit",
+    async (state) => {
+      store.operations.get("op-1")!.kind = "CAPTURE_TEMPLATE";
+      captureResult.record.mockResolvedValue(true);
+      const events: string[] = [];
+      const wake = vi.fn(() => events.push("wake"));
+      bindCaptureResultListener(wake);
+      store.barriers.beforeCommit = async () => {
+        await Promise.resolve();
+        expect(wake).not.toHaveBeenCalled();
+        events.push("before commit");
+      };
+      store.barriers.afterCommit = async () => {
+        events.push("committed");
+        expect(wake).not.toHaveBeenCalled();
+      };
+      expect(
+        await applyOperationResult({
+          ...fence,
+          state,
+          ...(state === "succeeded"
+            ? {
+                result: {
+                  fingerprint: `sha256:${"a".repeat(64)}`,
+                  sizeBytes: 1,
+                  architecture: "x86_64",
+                },
+              }
+            : { error: { code: "internal" as const, message: "capture failed" } }),
+        }),
+      ).toMatchObject({ written: true });
+      await Promise.resolve();
+      expect(events).toEqual(["before commit", "committed", "wake"]);
+      expect(wake).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["succeeded", "failed", "cancelled", "unknown_outcome"] as const)(
+    "capture %s never wakes on rollback or fence refusal",
+    async (state) => {
+      store.operations.get("op-1")!.kind = "CAPTURE_TEMPLATE";
+      captureResult.record.mockResolvedValue(true);
+      const wake = vi.fn();
+      bindCaptureResultListener(wake);
+      const input = {
+        ...fence,
+        state,
+        ...(state === "succeeded"
+          ? {
+              result: {
+                fingerprint: `sha256:${"a".repeat(64)}`,
+                sizeBytes: 1,
+                architecture: "x86_64",
+              },
+            }
+          : { error: { code: "internal" as const, message: "capture failed" } }),
+      };
+      store.barriers.beforeCommit = async () => {
+        throw new Error("commit failed");
+      };
+      await expect(applyOperationResult(input)).rejects.toThrow("An internal error occurred.");
+      await Promise.resolve();
+      expect(wake).not.toHaveBeenCalled();
+      store.barriers.beforeCommit = undefined;
+      expect(await applyOperationResult({ ...input, generation: 2 })).toMatchObject({
+        written: false,
+      });
+      await Promise.resolve();
+      expect(wake).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["succeeded", "failed"] as const)(
+    "ordinary %s results do not wake the capture finalizer",
+    async (state) => {
+      const wake = vi.fn();
+      bindCaptureResultListener(wake);
+      expect(
+        await applyOperationResult({
+          ...fence,
+          state,
+          ...(state === "succeeded"
+            ? { result: commandResultFixture(store) }
+            : { error: { code: "internal" as const, message: "command failed" } }),
+        }),
+      ).toMatchObject({ written: true });
+      await Promise.resolve();
+      expect(wake).not.toHaveBeenCalled();
+    },
+  );
+
   it("accepts current progress under the shared lock order", async () => {
     store.operations.get("op-1")!.state = "DISPATCHED";
     expect(await applyOperationProgress({ ...fence, state: "accepted" })).toEqual({

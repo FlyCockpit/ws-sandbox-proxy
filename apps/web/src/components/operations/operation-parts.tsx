@@ -2,6 +2,7 @@ import type { AppRouterClient } from "@wssp/api/routers/index";
 import { Badge } from "@wssp/ui/components/badge";
 import { cn } from "@wssp/ui/lib/utils";
 import { useTranslation } from "react-i18next";
+import { AdvancedDetails } from "@/components/advanced-details";
 
 import { type OperationState, type OperationTone, operationTone } from "@/lib/operation-rules";
 
@@ -11,6 +12,47 @@ export type OperationListItem = Awaited<
   ReturnType<AppRouterClient["sandboxes"]["listOperations"]>
 >["items"][number];
 export type OperationView = Awaited<ReturnType<AppRouterClient["sandboxes"]["getOperationView"]>>;
+
+/** Keep untranslated server diagnostics behind an explicit disclosure. */
+export function OperationServerMessage({ message }: { message: string | null | undefined }) {
+  const { t } = useTranslation("operations");
+  if (!message) return null;
+  return (
+    <AdvancedDetails summary={t("serverMessage")}>
+      <span data-error-message="" className="whitespace-pre-wrap break-words font-mono text-xs">
+        {message}
+      </span>
+    </AdvancedDetails>
+  );
+}
+
+/** Only closed readiness metadata crosses the operation-view boundary. */
+export function OperationReadinessText({
+  readinessReason,
+  readinessCheck,
+}: Pick<OperationView, "readinessReason" | "readinessCheck">) {
+  const { t } = useTranslation("operations");
+  if (!readinessReason) return null;
+  return (
+    <span
+      data-readiness-reason={readinessReason}
+      className="mt-1 block text-xs text-muted-foreground"
+    >
+      {readinessCheck ? (
+        <code
+          data-readiness-check={readinessCheck}
+          aria-label={t("readiness.check")}
+          className="mr-2 font-mono"
+        >
+          {readinessCheck}
+        </code>
+      ) : null}
+      {readinessReason === "guest_tooling" && readinessCheck === "python3_missing"
+        ? t("readiness.python3Missing")
+        : t(`readiness.reason.${readinessReason}`)}
+    </span>
+  );
+}
 
 const TONE_CLASS: Record<OperationTone, string> = {
   pending: "border-sky-600/40 bg-sky-600/10 text-sky-700 dark:text-sky-400",
@@ -40,9 +82,13 @@ export function OperationStatePill({ state }: { state: OperationState }) {
 export function OperationResultText({
   exitCode,
   errorCode,
+  readinessReason,
+  readinessCheck,
 }: {
   exitCode: number | null;
   errorCode: OperationListItem["errorCode"];
+  readinessReason?: OperationView["readinessReason"];
+  readinessCheck?: OperationView["readinessCheck"];
 }) {
   const { t } = useTranslation(["operations"]);
   if (exitCode !== null)
@@ -54,7 +100,9 @@ export function OperationResultText({
   if (errorCode !== null)
     return (
       <span data-error-code={errorCode} className="text-destructive">
-        {t(`operations:error.${errorCode}`)}
+        {readinessReason === "guest_tooling" && readinessCheck === "python3_missing"
+          ? t("operations:readiness.python3Missing")
+          : t(`operations:error.${errorCode}`)}
       </span>
     );
   return <span className="text-muted-foreground">—</span>;

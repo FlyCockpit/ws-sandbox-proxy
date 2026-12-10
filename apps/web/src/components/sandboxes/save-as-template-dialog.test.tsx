@@ -3,9 +3,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import commonEn from "@wssp/locales/src/en-US/common.json";
+import operationsEn from "@wssp/locales/src/en-US/operations.json";
 import en from "@wssp/locales/src/en-US/sandboxes.json";
 import templatesEn from "@wssp/locales/src/en-US/templates.json";
 import commonEs from "@wssp/locales/src/es-MX/common.json";
+import operationsEs from "@wssp/locales/src/es-MX/operations.json";
 import es from "@wssp/locales/src/es-MX/sandboxes.json";
 import templatesEs from "@wssp/locales/src/es-MX/templates.json";
 import { createInstance } from "i18next";
@@ -18,6 +20,7 @@ const server = vi.hoisted(() => ({
   captureError: null as unknown,
   views: 0,
   shrinkWarning: false,
+  failed: false,
 }));
 vi.mock("@tanstack/react-router", () => ({
   Link: ({ children, className, to }: { children: ReactNode; className?: string; to?: string }) => (
@@ -53,12 +56,19 @@ vi.mock("@/utils/orpc", () => ({
                   progress: { phase: "scrubbing", bytesDone: null, bytesTotal: null },
                   errorMessage: null,
                 }
-              : {
-                  state: "SUCCEEDED",
-                  progress: null,
-                  errorMessage: null,
-                  ...(server.shrinkWarning ? { shrinkWarning: "published_unshrunk" } : {}),
-                };
+              : server.failed
+                ? {
+                    state: "FAILED",
+                    progress: null,
+                    errorCode: "capture_failed",
+                    errorMessage: "Server diagnostic",
+                  }
+                : {
+                    state: "SUCCEEDED",
+                    progress: null,
+                    errorMessage: null,
+                    ...(server.shrinkWarning ? { shrinkWarning: "published_unshrunk" } : {}),
+                  };
           },
         }),
       },
@@ -84,6 +94,7 @@ beforeEach(() => {
   server.captureError = null;
   server.views = 0;
   server.shrinkWarning = false;
+  server.failed = false;
 });
 afterEach(() => {
   cleanup();
@@ -95,8 +106,18 @@ async function mount(lang: string) {
   await i18n.init({
     lng: lang,
     resources: {
-      "en-US": { sandboxes: en, common: commonEn, templates: templatesEn },
-      "es-MX": { sandboxes: es, common: commonEs, templates: templatesEs },
+      "en-US": {
+        sandboxes: en,
+        common: commonEn,
+        templates: templatesEn,
+        operations: operationsEn,
+      },
+      "es-MX": {
+        sandboxes: es,
+        common: commonEs,
+        templates: templatesEs,
+        operations: operationsEs,
+      },
     },
   });
   const client = new QueryClient({
@@ -116,6 +137,24 @@ async function mount(lang: string) {
   );
   return { onClose };
 }
+
+it("shows a translated capture failure and keeps the server message collapsed", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  server.failed = true;
+  await mount("es-MX");
+  await userEvent.click(screen.getByRole("button", { name: es.capture.submit }));
+  expect(await screen.findByText(es.capture.phase.scrubbing)).toBeTruthy();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(PROGRESS_REFETCH_MS);
+  });
+  const translated = await screen.findByText(operationsEs.error.capture_failed);
+  const message = document.querySelector("[data-error-message]")!;
+  const disclosure = message.closest("details")!;
+  expect(disclosure.open).toBe(false);
+  expect(disclosure.querySelector("summary")?.textContent).toBe(operationsEs.serverMessage);
+  expect(message.textContent).toBe("Server diagnostic");
+  expect(translated.closest("details")).toBeNull();
+});
 
 it("translates the enabled close button for the real Spanish capture dialog", async () => {
   await mount("es-MX");

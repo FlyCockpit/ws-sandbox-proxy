@@ -9,21 +9,19 @@ import type {
 } from "@wssp/db";
 import {
   type CapacityWaitView,
-  failureSchema,
   nestedVirtRefusalReasonSchema,
   OPERATION_PROGRESS_PHASES,
   type OperationDto,
   operationErrorDetailSchema,
   operationOutcome,
   publicOperationErrorCode,
-  readinessFailureReasonSchema,
   type SandboxDto,
 } from "@wssp/sandbox-contracts";
 import { z } from "zod";
 import { type SandboxDiskFacts, sandboxDiskDto } from "./disk-offload/disk-view";
 import { recordedEgressPolicy, recordedEgressRequest } from "./egress-policy";
 import { guestSudoReasonDto } from "./guest-sudo-policy";
-import { readinessReasonOfFailure } from "./readiness-detail";
+import { operationFailureOf, operationReadiness } from "./readiness-detail";
 import { storedMetadata } from "./stored-metadata";
 
 /**
@@ -204,6 +202,7 @@ export type OperationRow = {
   reason?: "nested_virt";
   /** Already derived from the stored failure record (`getOperation`). */
   readinessReason?: string;
+  readinessCheck?: string;
   createdAt: Date;
   updatedAt: Date;
   failure?: unknown;
@@ -246,13 +245,19 @@ export function captureErrorDetail(row: {
 
 const PROGRESS_PHASES: ReadonlySet<string> = new Set(OPERATION_PROGRESS_PHASES);
 
-/** The fixed readiness reason of a `guest_unavailable` operation, if recorded. */
-function readinessReasonOf(row: OperationRow): Pick<OperationDto, "readinessReason"> {
-  if (row.errorCode !== "guest_unavailable") return {};
-  const reason =
-    readinessFailureReasonSchema.safeParse(row.readinessReason).data ??
-    readinessReasonOfFailure(row.failure);
-  return reason ? { readinessReason: reason } : {};
+/** Validated readiness metadata, including promoted public and restore codes. */
+function readinessReasonOf(
+  row: OperationRow,
+): Pick<OperationDto, "readinessReason" | "readinessCheck"> {
+  return operationReadiness(
+    row.errorCode,
+    row.readinessReason === undefined
+      ? row.failure
+      : {
+          readinessReason: row.readinessReason,
+          readinessCheck: row.readinessCheck,
+        },
+  );
 }
 
 const launchCapabilityFailureSchema = z.strictObject({
@@ -297,7 +302,7 @@ export const operationPublicSelect = {
 } satisfies Prisma.SandboxOperationSelect;
 
 export function toOperationDto(row: OperationRow, includeScrubReport = false): OperationDto {
-  const failure = failureSchema.safeParse(row.failure).data;
+  const failure = operationFailureOf(row.failure);
   const captureDetail = captureErrorDetail(row);
   const reason =
     row.errorCode === "unsupported_capability"

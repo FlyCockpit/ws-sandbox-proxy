@@ -6,7 +6,6 @@ import {
   type BuildCopyV11,
   buildCopyV11Schema,
   buildIdOfContextPath,
-  failureSchema,
   metadataSchema,
   normalizeTunnelPorts,
   publicOperationErrorCode,
@@ -204,7 +203,7 @@ import {
   operationPublicSelect,
   redactSandbox,
 } from "../public-dto";
-import { readinessReasonOfFailure } from "../readiness-detail";
+import { operationFailureOf, operationReadiness } from "../readiness-detail";
 import { RelayFenceRejected, requireRelayFence, retireSupersededOperations } from "../relay-fence";
 import { sandboxListPage, sandboxListReadQuery } from "../sandbox-list";
 import { assertSandboxNameFree, isSandboxNameViolation } from "../sandbox-names";
@@ -1130,17 +1129,13 @@ export const getOperation = serviceProcedure(
   async (owner: Principal, input: OperationIdInput) => {
     const result = await ownedOperation(input.operationId, owner.ownerId, operationPublicSelect);
     await authorizeServiceAction(owner, "operations.get", { operationId: input.operationId });
-    // The fixed readiness label recorded with a `guest_unavailable` failure.
-    const readinessReason =
-      result.errorCode === "guest_unavailable"
-        ? readinessReasonOfFailure(result.failure)
-        : undefined;
+    const readiness = operationReadiness(result.errorCode, result.failure);
     const reason = launchCapabilityReasonOfFailure(result.errorCode, result.failure);
     return {
       ...result,
       ...(reason ? { reason } : {}),
-      ...(readinessReason ? { readinessReason } : {}),
-      failure: failureSchema.safeParse(result.failure).data ?? null,
+      ...readiness,
+      failure: operationFailureOf(result.failure) ?? null,
       errorCode: publicOperationErrorCode(result.errorCode),
     };
   },

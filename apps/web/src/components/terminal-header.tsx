@@ -84,6 +84,7 @@ const REFUSED: ReadonlySet<string> = new Set([
   "noTerminalIdentity",
   "hostCapacity",
   "hostRefused",
+  "python3Missing",
   "openTimedOut",
   "hostTerminalsDisabled",
 ]);

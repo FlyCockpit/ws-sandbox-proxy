@@ -44,7 +44,7 @@ import {
   communityIndexClient,
   type UpstreamPin,
 } from "./index-client";
-import { communityManaged } from "./managed";
+import { reconcileCommunityLatestLocked } from "./latest";
 import { communityPrepBuildDigest } from "./wssp-recipe";
 
 /**
@@ -524,7 +524,7 @@ async function lockCommunityTemplate(
     WHERE id = ${templateId} AND "userId" = ${principal.ownerId} FOR UPDATE`;
   if (!row || row.archivedAt) throw templateNotFound();
   const entry = row.communitySource ? communityImage(row.communitySource) : null;
-  if (!entry) throw communityManaged();
+  if (!entry) throw templateNotFound();
   return { template: { id: row.id, slug: row.slug, label: row.label }, entry };
 }
 
@@ -560,7 +560,7 @@ export async function retryCommunityTemplate(
   });
   const entry = probe?.communitySource ? communityImage(probe.communitySource) : null;
   if (!probe) throw templateNotFound();
-  if (!entry) throw communityManaged();
+  if (!entry) throw templateNotFound();
   const { config, timeoutMinutes } = preflight(principal, entry);
   const accepting = acceptingOf(principal);
   const requestBodyHash = await communityRequestHash({
@@ -670,6 +670,10 @@ async function refreshCommunityTemplateLocked(
     WHERE id = ${input.templateId} AND "userId" = ${input.ownerId} FOR UPDATE`;
   const entry = row?.communitySource ? communityImage(row.communitySource) : null;
   if (!row || !entry || row.archivedAt) return { kind: "skipped", reason: "archived" };
+  await reconcileCommunityLatestLocked(tx, {
+    ownerId: input.ownerId,
+    templateId: input.templateId,
+  });
   if (!input.bypassAge && !row.communityRefresh) return { kind: "skipped", reason: "refresh_off" };
   const owner = await tx.user.findUnique({
     where: { id: input.ownerId },
@@ -794,7 +798,7 @@ export async function refreshCommunityTemplate(
   });
   if (!probe) throw templateNotFound();
   const entry = probe.communitySource ? communityImage(probe.communitySource) : null;
-  if (!entry) throw communityManaged();
+  if (!entry) throw templateNotFound();
   if (probe.Tags.length === 0) return retryCommunityTemplate(principal, input, now, index);
   preflight(principal, entry);
   const pin = await readPin(entry, index);
@@ -811,6 +815,10 @@ export async function refreshCommunityTemplate(
       now,
     });
   });
+  // Repair can remove a legacy retired holder (or a concurrent retirement
+  // can remove the last live one). One explicit Refresh must still rebuild.
+  if (outcome.kind === "skipped" && outcome.reason === "no_latest")
+    return retryCommunityTemplate(principal, input, now, index);
   if (outcome.kind === "started") notifyTemplateBuildsChanged();
   return outcome;
 }

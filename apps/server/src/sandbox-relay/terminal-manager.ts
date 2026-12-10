@@ -45,8 +45,16 @@
  * none of them (its socket's sessions are removed).
  */
 import { randomUUID } from "node:crypto";
+import {
+  type ReadinessCheck,
+  type ReadinessFailureReason,
+  readinessCheckFits,
+  readinessCheckSchema,
+  readinessFailureReasonSchema,
+} from "@wssp/sandbox-contracts";
 
 import {
+  type DaemonControlMessage,
   encodeServerControlMessage,
   encodeTerminalDataFrame,
   type SandboxErrorCode,
@@ -84,6 +92,42 @@ export const HOST_CREDENTIAL_INACTIVE_ERROR = {
   message: "the sandbox host's credential is no longer active",
 } as const satisfies { code: SandboxErrorCode; message: string };
 
+type TerminalCloseError = {
+  code: SandboxErrorCode;
+  message: string;
+  operationId?: string;
+  sandboxId?: string;
+  reason?: ReadinessFailureReason;
+  check?: ReadinessCheck;
+};
+
+/** Browser diagnostics carry only fitting readiness pairs, never cleanup authority. */
+export function browserTerminalError(error: {
+  code: SandboxErrorCode;
+  message: string;
+  operationId?: string;
+  sandboxId?: string;
+  reason?: unknown;
+  check?: unknown;
+}): TerminalCloseError {
+  const reason = readinessFailureReasonSchema.safeParse(error.reason);
+  const check = readinessCheckSchema.safeParse(error.check);
+  return {
+    code: error.code,
+    message: error.message,
+    ...(error.operationId !== undefined ? { operationId: error.operationId } : {}),
+    ...(error.sandboxId !== undefined ? { sandboxId: error.sandboxId } : {}),
+    ...(error.code === "guest_unavailable" && reason.success
+      ? {
+          reason: reason.data,
+          ...(check.success && readinessCheckFits(reason.data, check.data)
+            ? { check: check.data }
+            : {}),
+        }
+      : {}),
+  };
+}
+
 /** Final notice delivered to a browser attachment, exactly once. */
 export type TerminalCloseNotice = {
   code: typeof TERMINAL_LIMITS.closeCode;
@@ -92,7 +136,7 @@ export type TerminalCloseNotice = {
   /** `ended_elsewhere`: the owner ended it from the Terminals page (intent `client`). */
   reason?: "pool_access_removed" | "host_terminals_disabled" | "ended_elsewhere";
   exitCode?: number;
-  error?: { code: SandboxErrorCode; message: string };
+  error?: TerminalCloseError;
   /**
    * WP8: the PTY may still be detached on the node for `graceMs`; a v2
    * attachment may resume it. Only ever set for a resumable session.
@@ -350,26 +394,10 @@ const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 /** Terminal ids this server mints (`mintId("t")`); a resume names only those. */
 const TERMINAL_ID = /^t[0-9a-f]{32}$/;
 
-export type HostTerminalControl =
-  | {
-      type: "terminal.ready";
-      requestId: string;
-      fence: TerminalFence;
-      rows: number;
-      cols: number;
-      /** WP8: only on the answer to `terminal.resume`. */
-      outputSeq?: number;
-    }
-  | { type: "terminal.ack"; fence: TerminalFence; sequence: number }
-  | {
-      type: "terminal.exit";
-      requestId?: string;
-      fence: TerminalFence;
-      exitCode?: number;
-      intent?: TerminalCloseIntent;
-      reaped: boolean;
-      error?: { code: SandboxErrorCode; message: string };
-    };
+export type HostTerminalControl = Extract<
+  DaemonControlMessage,
+  { type: "terminal.ready" | "terminal.ack" | "terminal.exit" }
+>;
 
 export class SandboxTerminalManager {
   private sessions = new Map<string, TerminalSession>();
@@ -751,7 +779,7 @@ export class SandboxTerminalManager {
           code: TERMINAL_LIMITS.closeCode,
           ...(message.intent ? { intent: message.intent } : {}),
           ...(message.exitCode !== undefined ? { exitCode: message.exitCode } : {}),
-          ...(error ? { error } : {}),
+          ...(error ? { error: browserTerminalError(error) } : {}),
         };
         if (message.reaped) {
           this.release(session, notice);

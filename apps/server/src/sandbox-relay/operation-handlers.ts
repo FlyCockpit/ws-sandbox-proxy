@@ -53,6 +53,7 @@ import {
 } from "@wssp/api/sandbox/operation-results";
 import { notifySandboxDispatchPending } from "@wssp/api/sandbox/outbox";
 import { outboxOperationSql, outboxOperationWhere } from "@wssp/api/sandbox/outbox-operation";
+import { operationReadiness } from "@wssp/api/sandbox/readiness-detail";
 import {
   casActiveOperation,
   casSandboxGeneration,
@@ -86,6 +87,8 @@ import {
   isResultKind,
   OUTPUT_RETENTION_MS,
   operationResultSchema,
+  readinessCheckFits,
+  readinessCheckSchema,
   readinessFailureReasonSchema,
 } from "@wssp/sandbox-contracts";
 import { CaptureRefused, relayCaptures } from "../sandbox-transfers/captures.js";
@@ -872,6 +875,7 @@ type ResultInput = FencedRelayInput & {
   state: string;
   error?: {
     code: SandboxErrorCode;
+    check?: import("@wssp/sandbox-contracts").ReadinessCheck;
     message: string;
     reason?:
       | import("@wssp/sandbox-contracts").CapacityReason
@@ -1003,12 +1007,18 @@ async function applyResultOnce(
         ? input.error.reason
         : undefined;
     const reason = safe.reason ?? readiness ?? nestedVirtReason;
+    const parsedCheck = readinessCheckSchema.safeParse(input.error.check).data;
+    const check =
+      readiness && parsedCheck && readinessCheckFits(readiness, parsedCheck)
+        ? parsedCheck
+        : undefined;
     input = {
       ...input,
       error: {
         code: safe.code as SandboxErrorCode,
         message: safe.message,
         ...(reason ? { reason } : {}),
+        ...(check ? { check } : {}),
       },
     };
   }
@@ -1171,8 +1181,7 @@ async function applyResultOnce(
           }),
         );
         requireRelayFence(input.sender.isCurrent?.() !== false);
-        notifyCaptureResult();
-        return { written: true, downloaded: undefined, capture: false };
+        return { written: true, downloaded: undefined, capture: false, wakeCapture: true };
       }
       if (
         opState === "SUCCEEDED" &&
@@ -1246,6 +1255,7 @@ async function applyResultOnce(
                             input.error?.code === "credential_install_failed")))
                     ? (input.error?.code ?? "unknown_outcome")
                     : undefined,
+            input.error?.check,
           )
         ) {
           requireRelayFence(input.sender.isCurrent?.() !== false);
@@ -1477,6 +1487,12 @@ async function applyResultOnce(
         launch &&
         resultError?.code === "unsupported_capability" &&
         input.error?.reason === "nested_virt";
+      // All non-lifecycle result shapes share the strict readiness parser.
+      // Transfers are unversioned; metadata never fabricates a typed effect.
+      const readinessRecord = operationReadiness(input.error?.code ?? null, {
+        readinessReason: input.error?.reason,
+        ...(input.error?.check ? { readinessCheck: input.error.check } : {}),
+      });
       await casInboundOperation(tx, input, {
         state: opState,
         // First completion owns the output-retention deadline (C26): replayed
@@ -1490,11 +1506,14 @@ async function applyResultOnce(
               failure: typed.failure
                 ? {
                     ...typed.failure,
+                    ...readinessRecord,
                     ...(resultError?.code === "host_capacity" && resultError.reason
                       ? { reason: resultError.reason }
                       : {}),
                   }
-                : PrismaValue.DbNull,
+                : readinessRecord.readinessReason
+                  ? readinessRecord
+                  : PrismaValue.DbNull,
               ...(operation.kind === "RUN_COMMAND"
                 ? {
                     processDescriptionExpiresAt: new Date(
@@ -1513,7 +1532,9 @@ async function applyResultOnce(
               }
             : nestedVirtRefused
               ? { failure: { capabilityReason: "nested_virt" } }
-              : {}),
+              : readinessRecord.readinessReason
+                ? { failure: readinessRecord }
+                : {}),
         result: {
           ...(typed
             ? typed.payload?.type === "command"
@@ -1876,6 +1897,7 @@ async function applyResultOnce(
         written: true,
         downloaded,
         capture: operation.kind === "GET_FILE",
+        wakeCapture: operation.kind === "CAPTURE_TEMPLATE",
         allocationUnknown:
           opState === "UNKNOWN_OUTCOME" &&
           (operation.kind === "CREATE_SANDBOX" || operation.kind === "RECONNECT_SANDBOX"),
@@ -1886,6 +1908,9 @@ async function applyResultOnce(
       refused = error instanceof RelayFencePending ? "pending" : "fence";
     },
   );
+  // Wakes observe committed capture state, including the success early return.
+  // A rollback or rejected fence must never publish a finalizer notification.
+  if (outcome.written && outcome.wakeCapture) notifyCaptureResult();
   // Only a successful download keeps its capture (until transfer expiry).
   if (outcome.written && outcome.capture && !outcome.downloaded) {
     await relayCaptures().discardCapture(input.operationId, input.attempt);

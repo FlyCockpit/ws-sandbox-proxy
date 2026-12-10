@@ -334,6 +334,10 @@ export const LAUNCH_BRANCH_INVENTORY: Readonly<
     '"RECONNECT_SANDBOX",': "kind-agnostic",
     "where: { kind: { in: [...LIFECYCLE_OPERATION_KINDS] } },": "kind-agnostic",
   },
+  "packages/api/src/sandbox/services/operation-views.ts": {
+    // Both launch kinds use lifecycle diagnostics, including restore attempts.
+    '? row.kind === "CREATE_SANDBOX" || row.kind === "RECONNECT_SANDBOX"': "kind-agnostic",
+  },
   "packages/api/src/sandbox/services/sandboxes.ts": {
     "kind: { in: kinds },": "kind-agnostic",
     'kind: Exclude<DispatchableOperationKind, "CREATE_SANDBOX" | "KILL_SANDBOX" | "SIGNAL_PROCESS">;':

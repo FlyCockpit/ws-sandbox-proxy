@@ -16,6 +16,7 @@ pub struct RuntimeError {
     launch_reason: Option<sandbox_protocol::ProtocolErrorReason>,
     /// A constant diagnostic label (never guest or host text), safe to log.
     diagnostic: Option<&'static str>,
+    readiness_check: Option<sandbox_protocol::ReadinessCheck>,
     /// Host facts of a `vm_not_running` readiness failure, safe to log.
     not_running: Option<Box<NotRunningDetail>>,
 }
@@ -82,6 +83,24 @@ enum RuntimeEvidence {
 }
 
 impl RuntimeError {
+    pub fn guest_python3_missing() -> Self {
+        Self::new(
+            SandboxErrorCode::GuestUnavailable,
+            "guest_python3_missing: the guest has no python3 on PATH; wssp's guest helpers need it. Install python3 in the image.",
+        )
+        .with_readiness_check(sandbox_protocol::ReadinessCheck::Python3Missing)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn command(mut self, effect: sandbox_protocol::results::FailureEffect) -> Self {
+        self.failure = Some(sandbox_protocol::results::Failure {
+            reason: None,
+            resource: sandbox_protocol::results::FailureResource::Command,
+            effect,
+        });
+        self
+    }
+
     pub fn new(code: SandboxErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -92,6 +111,7 @@ impl RuntimeError {
             egress_refusal: None,
             launch_reason: None,
             diagnostic: None,
+            readiness_check: None,
             not_running: None,
         }
     }
@@ -129,10 +149,31 @@ impl RuntimeError {
         self.launch_reason
             .and_then(sandbox_protocol::ProtocolErrorReason::readiness)
     }
+    /// A readiness label, its reason and its diagnostic have one typed source.
+    pub fn with_readiness_check(mut self, check: sandbox_protocol::ReadinessCheck) -> Self {
+        self.launch_reason = Some(check.reason().into());
+        self.diagnostic = Some(check.as_str());
+        self.readiness_check = Some(check);
+        self
+    }
+    pub fn readiness_check(&self) -> Option<sandbox_protocol::ReadinessCheck> {
+        self.readiness_check.filter(|check| {
+            self.code == SandboxErrorCode::GuestUnavailable
+                && self
+                    .readiness_reason()
+                    .is_some_and(|reason| check.fits(reason))
+        })
+    }
     pub(crate) fn with_readiness_reason(
         mut self,
         reason: sandbox_protocol::ReadinessFailureReason,
     ) -> Self {
+        if let Some(check) = self.readiness_check {
+            self.readiness_check = check.for_reason(reason);
+            if self.readiness_check.is_none() {
+                self.diagnostic = None;
+            }
+        }
         self.launch_reason = Some(reason.into());
         self
     }
@@ -262,6 +303,33 @@ impl EgressRefusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_checks_derive_reason_and_diagnostic_and_clear_on_reclassification() {
+        use sandbox_protocol::{ReadinessCheck as C, ReadinessFailureReason as R};
+        for check in C::ALL {
+            let error = RuntimeError::new(SandboxErrorCode::GuestUnavailable, "private")
+                .with_readiness_check(check);
+            assert_eq!(error.readiness_reason(), Some(check.reason()));
+            assert_eq!(error.readiness_check(), Some(check));
+            assert_eq!(error.diagnostic(), Some(check.as_str()));
+            let error = error.with_readiness_reason(R::AgentTimeout);
+            assert_eq!(error.readiness_check(), None);
+            assert_eq!(error.diagnostic(), None);
+        }
+        assert_eq!(
+            RuntimeError::new(SandboxErrorCode::Internal, "private")
+                .with_readiness_check(C::SshdInactive)
+                .readiness_check(),
+            None
+        );
+        assert_eq!(
+            RuntimeError::new(SandboxErrorCode::GuestUnavailable, "private")
+                .with_diagnostic("retirement_verdict")
+                .readiness_check(),
+            None
+        );
+    }
 
     #[test]
     fn inconclusive_evidence_never_carries_cleanup_authority() {

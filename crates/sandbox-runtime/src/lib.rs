@@ -97,7 +97,7 @@ pub use channel::{
     CHANNEL_FRAME_MAX_BYTES, CHANNEL_ID_MAX_BYTES, CHANNEL_PREAMBLE_BUDGET, CHANNEL_PTY_READ_BYTES,
     CHANNEL_READ_AHEAD_CHUNKS, CHANNEL_TERM_MAX_BYTES, CHANNEL_UNIX_PATH_MAX_BYTES, ChannelBirth,
     ChannelClose, ChannelCustody, ChannelEnd, ChannelExitStatus, ChannelIo, ChannelMode,
-    ChannelOpenFailure, ChannelOutput, ChannelRead, ChannelScope, ChannelScopeRef,
+    ChannelOpenFailure, ChannelOutput, ChannelRead, ChannelRefusal, ChannelScope, ChannelScopeRef,
     ChannelSignalOutcome, FrameFilter, GuestFrame, KillScopesRequest, RELAY_DATA_MAX_BYTES,
     RelayDecoder, RelayEnd, RelayFailure, ScopeKill, SpawnChannelRequest, SpawnedChannel,
     WriteRefused, channel_nonce, channel_preamble, channel_scope_unit, guest_frame_bytes,

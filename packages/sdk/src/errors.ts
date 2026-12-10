@@ -164,6 +164,7 @@ const KIND_BY_CODE = {
   "key.self_revoke_forbidden": "authorization",
   "sandbox.template_image_rejected": "invalid_request",
   "sandbox.template_revision_exists": "conflict",
+  "sandbox.template_slug_exists": "conflict",
   "sandbox.template_image_unavailable": "unavailable",
   "sandbox.template_store_unavailable": "unavailable",
   "sandbox.capture_unsupported": "unsupported",

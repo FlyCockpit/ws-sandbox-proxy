@@ -41,6 +41,19 @@ use super::client::{self, BoundInstance, IncusClient, IncusCommandOutput, random
 use super::frames::{GuestPid, has_completion_frame, parse_supervised_frames};
 
 const POLL: Duration = Duration::from_millis(20);
+
+pub(super) fn env_wrapper_failure(error: RuntimeError) -> EffectError {
+    // Only the nonce-bound Python preflight refusal proves this no-effect
+    // outcome. Other setup errors retain their existing uncertainty/code.
+    if error.readiness_check() == Some(sandbox_protocol::ReadinessCheck::Python3Missing) {
+        crate::before_issue::not_issued(
+            error.command(sandbox_protocol::results::FailureEffect::None),
+        )
+    } else {
+        error.into()
+    }
+}
+
 /// Approved Q2/A helper. Finite per-item deadline for the termination pool.
 pub(super) const SIGNAL_HELPER_LAUNCH: &str = r#"
 if ! command -v python3 >/dev/null 2>&1; then
@@ -111,7 +124,7 @@ if scope_usable():
             '--no-ask-password', '--description=wssp-command',
             '--property=OOMPolicy=continue', '--expand-environment=no',
             '--unit=' + sys.argv[1], '--slice=wssp.slice', '--',
-            'python3', '-I', '-S', '-c', DIRECT_HELPER, *sys.argv[1:],
+            sys.executable, '-I', '-S', '-c', DIRECT_HELPER, *sys.argv[1:],
         ])
     except OSError:
         os._exit(1)
@@ -654,12 +667,10 @@ impl ExecSupervisor {
                     effective_command_timeout(request.timeout_ms, self.client.command_timeout)?;
                 let env_frame = super::env_frame::encode(&request.env)?;
                 if env_frame.is_some() {
-                    argv = self.client.env_wrapper(
-                        bound,
-                        &argv,
-                        &exit_nonce,
-                        super::env_frame::SETUP_BUDGET,
-                    )?;
+                    argv = self
+                        .client
+                        .env_wrapper(bound, &argv, &exit_nonce, super::env_frame::SETUP_BUDGET)
+                        .map_err(env_wrapper_failure)?;
                 }
                 // Admission owns the authority guard through placeholder → local spawn → publication.
                 // No child waits, pipe reads or Incus response waits in this critical section.
@@ -734,6 +745,7 @@ impl ExecSupervisor {
                     self.client.spawn_exec(
                         bound,
                         &unit,
+                        &exit_nonce,
                         &argv,
                         request.cwd.as_deref(),
                         pipe_stdin || has_env_frame,
@@ -848,6 +860,7 @@ impl ExecSupervisor {
                         &out.stdout,
                         &out.stderr,
                         &exit_nonce,
+                        out.exit_code,
                     )
                     .map(|done| {
                         done.map(|mut response| {
@@ -1238,8 +1251,12 @@ impl ExecSupervisor {
         let (out_tx, err_tx) = (out_rx.sink(), err_rx.sink());
         // Stdin finishes after its sender is dropped; output pumps must complete before success.
         let output_start = pumps.0.len();
+        // A launch refusal closes stdin before consuming it. Distinguish that
+        // expected EPIPE from lost output evidence; only complete stdout/stderr
+        // plus the natural exit status may prove the helper never ran.
+        let output_failed = Arc::new(AtomicBool::new(false));
         if let Some(stdout) = stdout {
-            let failed = io_failed.clone();
+            let failed = output_failed.clone();
             let output = self.output.clone();
             let seen = completion_seen.clone();
             pumps.0.push(thread::spawn(move || {
@@ -1247,7 +1264,7 @@ impl ExecSupervisor {
             }));
         }
         if let Some(stderr) = stderr {
-            let failed = io_failed.clone();
+            let failed = output_failed.clone();
             let output = self.output.clone();
             let seen = completion_seen.clone();
             let nonce = pid_nonce.to_string();
@@ -1265,6 +1282,7 @@ impl ExecSupervisor {
         let max_head = format!("WSSP_PID {pid_nonce} ").len() + 11;
         let mut start_decided = false;
         let max_start_head = max_head + super::frames::READY_HEAD_MAX + pid_nonce.len();
+        let missing_record = format!("WSSP_PYTHON3_MISSING {pid_nonce}\n");
 
         loop {
             if self
@@ -1337,7 +1355,13 @@ impl ExecSupervisor {
                     &completion_seen,
                 );
             }
-            if io_failed.load(Ordering::Acquire) {
+            if output_failed.load(Ordering::Acquire) {
+                io_failed.store(true, Ordering::Release);
+            }
+            let awaiting_launch_refusal = !output_failed.load(Ordering::Acquire)
+                && stdout_buf.is_empty()
+                && missing_record.as_bytes().starts_with(&stderr_buf);
+            if io_failed.load(Ordering::Acquire) && !awaiting_launch_refusal {
                 self.kill_local_groups_for(Some(&request.operation_id));
                 reap_child(child);
                 return Err(unknown_wait(
@@ -1354,8 +1378,10 @@ impl ExecSupervisor {
             // Exit observed without reaping: the group kill below (pipes
             // still held by a descendant) and `forget`'s kill reach only this
             // transport's group; the worker reaps after `forget`.
-            match child.exited() {
-                Ok(true) => {
+            // The exit code is read without reaping too (`WNOWAIT`): the
+            // launcher's missing-python3 proof needs it (exit 127).
+            match child.exited_code() {
+                Ok(Some(exit_code)) => {
                     if pumps.0[output_start..]
                         .iter()
                         .any(|pump| !pump.is_finished())
@@ -1379,10 +1405,23 @@ impl ExecSupervisor {
                     }
                     for pump in pumps.0.drain(output_start..) {
                         if pump.join().is_err() {
+                            output_failed.store(true, Ordering::Release);
                             io_failed.store(true, Ordering::Release);
                         }
                     }
-                    if io_failed.load(Ordering::Acquire) {
+                    drain_pipe(&out_rx, &mut stdout_buf);
+                    drain_pipe(&err_rx, &mut stderr_buf);
+                    if output_failed.load(Ordering::Acquire) {
+                        io_failed.store(true, Ordering::Release);
+                    }
+                    let launch_refused = !output_failed.load(Ordering::Acquire)
+                        && super::python_launch::missing(
+                            pid_nonce,
+                            stdout_buf.is_empty(),
+                            &stderr_buf,
+                            exit_code,
+                        );
+                    if io_failed.load(Ordering::Acquire) && !launch_refused {
                         return Err(unknown_wait(
                             request,
                             &out_rx,
@@ -1393,8 +1432,6 @@ impl ExecSupervisor {
                             output_start,
                         ));
                     }
-                    drain_pipe(&out_rx, &mut stdout_buf);
-                    drain_pipe(&err_rx, &mut stderr_buf);
                     if let Some(pid) =
                         parse_supervised_frames(&[], &stderr_buf, pid_nonce).pid_frame
                     {
@@ -1407,9 +1444,10 @@ impl ExecSupervisor {
                     return Ok(WaitOutcome::Natural(SupervisedOutput {
                         stdout: stdout_buf,
                         stderr: stderr_buf,
+                        exit_code,
                     }));
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(_err) => {
                     self.kill_local_groups_for(Some(&request.operation_id));
                     reap_child(child);
@@ -1588,6 +1626,7 @@ impl ExecSupervisor {
                             return Ok(WaitOutcome::Natural(SupervisedOutput {
                                 stdout: std::mem::take(stdout),
                                 stderr: std::mem::take(stderr),
+                                exit_code: -1,
                             }));
                         }
                         _ => {}
@@ -1643,6 +1682,7 @@ impl ExecSupervisor {
                     return Ok(WaitOutcome::Natural(SupervisedOutput {
                         stdout: std::mem::take(stdout),
                         stderr: std::mem::take(stderr),
+                        exit_code: -1,
                     }));
                 }
                 return Err(EffectError::unknown_command(command_observation(
@@ -2253,6 +2293,7 @@ impl CommandTimedOut {
 struct SupervisedOutput {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    exit_code: i32,
 }
 
 /// Bounded frame evidence for one pipe, kept by its pump: the first 8 KiB and
@@ -2365,6 +2406,7 @@ impl IncusClient {
         &self,
         name: &BoundInstance,
         unit: &str,
+        nonce: &str,
         argv: &[String],
         cwd: Option<&str>,
         pipe_stdin: bool,
@@ -2387,7 +2429,7 @@ impl IncusClient {
                     crate::host_child::command(&self.binary, crate::host_child::Environment::Incus);
                 command.arg("--project").arg(&self.project);
                 command.arg("exec").arg(name.name()).arg("-T");
-                command.args(self.exec_spawn_args(cwd, unit, argv)?);
+                command.args(self.exec_spawn_args(cwd, unit, nonce, argv)?);
                 command.stdout(Stdio::piped());
                 command.stderr(Stdio::piped());
                 command.stdin(if pipe_stdin {
@@ -2411,6 +2453,7 @@ impl IncusClient {
         &self,
         cwd: Option<&str>,
         unit: &str,
+        nonce: &str,
         argv: &[String],
     ) -> Result<Vec<String>, RuntimeError> {
         validate_command_scope_unit(unit)?;
@@ -2425,7 +2468,11 @@ impl IncusClient {
             (IDENTITY_HELPER, self.guest.guest_uid, self.guest.guest_gid)
         };
         args.push("--".into());
-        args.extend(["python3", "-I", "-S", "-c", helper].map(String::from));
+        args.extend(super::python_launch::wrap_python3_launch(
+            nonce,
+            super::python_launch::Record::Line,
+            ["-I", "-S", "-c", helper].map(String::from),
+        )?);
         args.push(unit.to_string());
         args.push(uid.to_string());
         args.push(gid.to_string());
@@ -2776,7 +2823,10 @@ exec(source)
         let client = IncusClient::new("/nonexistent/wssp-test-incus", "default")
             .with_guest(&GuestIdentity::default());
         let argv = vec!["/bin/true".to_string()];
-        let guest = client.exec_spawn_args(None, TEST_UNIT, &argv).unwrap();
+        let nonce = "0123456789abcdef";
+        let guest = client
+            .exec_spawn_args(None, TEST_UNIT, nonce, &argv)
+            .unwrap();
         assert_eq!(
             guest[..10],
             [
@@ -2792,14 +2842,19 @@ exec(source)
                 "SHELL=/bin/bash"
             ]
         );
-        assert_eq!(guest[10..15], ["--", "python3", "-I", "-S", "-c"]);
-        assert_eq!(guest[15], IDENTITY_HELPER);
-        assert_eq!(guest[16..], [TEST_UNIT, "1000", "1000", "/bin/true"]);
+        assert_eq!(guest[10..13], ["--", "/bin/sh", "-c"]);
+        assert_eq!(guest[15..19], [nonce, "-I", "-S", "-c"]);
+        assert_eq!(guest[19], IDENTITY_HELPER);
+        assert_eq!(guest[20..], [TEST_UNIT, "1000", "1000", "/bin/true"]);
         // A unit outside the grammar never reaches a guest argv.
-        assert!(client.exec_spawn_args(None, "bad.scope", &argv).is_err());
+        assert!(
+            client
+                .exec_spawn_args(None, "bad.scope", nonce, &argv)
+                .is_err()
+        );
 
         let root = client.with_root_exec(true);
-        let argv_root = root.exec_spawn_args(None, TEST_UNIT, &argv).unwrap();
+        let argv_root = root.exec_spawn_args(None, TEST_UNIT, nonce, &argv).unwrap();
         assert_eq!(
             argv_root[..10],
             [
@@ -2815,14 +2870,14 @@ exec(source)
                 "SHELL=/bin/sh"
             ]
         );
-        assert_eq!(argv_root[15], ROOT_IDENTITY_HELPER);
-        assert_eq!(argv_root[16..], [TEST_UNIT, "0", "0", "/bin/true"]);
+        assert_eq!(argv_root[19], ROOT_IDENTITY_HELPER);
+        assert_eq!(argv_root[20..], [TEST_UNIT, "0", "0", "/bin/true"]);
         let cwd = root
-            .exec_spawn_args(Some("/srv/app"), TEST_UNIT, &argv)
+            .exec_spawn_args(Some("/srv/app"), TEST_UNIT, nonce, &argv)
             .unwrap();
         assert_eq!(cwd[5], "/srv/app");
         assert!(
-            root.exec_spawn_args(Some("relative"), TEST_UNIT, &argv)
+            root.exec_spawn_args(Some("relative"), TEST_UNIT, nonce, &argv)
                 .is_err()
         );
         // A root exec still requires the sandbox's valid declared identity.
@@ -2832,7 +2887,11 @@ exec(source)
                 ..GuestIdentity::default()
             })
             .with_root_exec(true);
-        assert!(invalid.exec_spawn_args(None, TEST_UNIT, &argv).is_err());
+        assert!(
+            invalid
+                .exec_spawn_args(None, TEST_UNIT, nonce, &argv)
+                .is_err()
+        );
         // Root pid files stay off the guest user's HOME.
         let _ops = set_test_guest_ops_dir(None);
         let (wrapped, _) = wrap_build_root_command("op-root", &argv).unwrap();
@@ -2966,7 +3025,7 @@ def scope(program, argv):
         '--no-ask-password', '--description=wssp-command',
         '--property=OOMPolicy=continue', '--expand-environment=no',
         '--unit=' + unit, '--slice=wssp.slice', '--',
-        'python3', '-I', '-S', '-c']
+        sys.executable, '-I', '-S', '-c']
     # The unit is forwarded unchanged; the identity body pops it.
     assert argv[16:] == sys.argv[1:] and argv[16] == unit
     os.write(1, b'scope\n')
@@ -3210,10 +3269,14 @@ exec(source)
                     &AtomicBool::new(false),
                 );
                 let result = match output {
-                    Ok(WaitOutcome::Natural(out)) => {
-                        effect_completion::command_outcome(&request, &out.stdout, &out.stderr, "n")
-                            .map_err(EffectError::from)
-                    }
+                    Ok(WaitOutcome::Natural(out)) => effect_completion::command_outcome(
+                        &request,
+                        &out.stdout,
+                        &out.stderr,
+                        "n",
+                        out.exit_code,
+                    )
+                    .map_err(EffectError::from),
                     Ok(WaitOutcome::Cancelled(_) | WaitOutcome::TimedOut(_)) => {
                         panic!("natural observation lost arbitration")
                     }
@@ -3460,17 +3523,43 @@ exec(source)
         };
         let (_, nonce) =
             wrap_user_command("op-c10", &["true".into()], &Default::default()).expect("wrap");
+        let missing = format!("WSSP_PYTHON3_MISSING {nonce}\n");
+        let error =
+            effect_completion::command_outcome(&request, &[], missing.as_bytes(), &nonce, 127)
+                .map_err(EffectError::from)
+                .unwrap_err();
+        assert!(matches!(error, EffectError::NotIssued(_)));
+        assert_eq!(
+            error.failure().unwrap().effect,
+            sandbox_protocol::results::FailureEffect::None
+        );
+        assert_eq!(
+            error.readiness_check(),
+            Some(sandbox_protocol::ReadinessCheck::Python3Missing)
+        );
+        for status in [0, 1, -1] {
+            let error = effect_completion::command_outcome(
+                &request,
+                &[],
+                missing.as_bytes(),
+                &nonce,
+                status,
+            )
+            .map_err(EffectError::from)
+            .unwrap_err();
+            assert_eq!(error.state(), OperationState::UnknownOutcome);
+        }
         let stderr = format!("WSSP_PID {nonce} 4242\n\nWSSP_EXIT {nonce} 0\n");
         assert!(
-            effect_completion::command_outcome(&request, &[], b"", &nonce).is_err(),
+            effect_completion::command_outcome(&request, &[], b"", &nonce, 0).is_err(),
             "cancelled without pid frame is uncertain"
         );
-        let ok = effect_completion::command_outcome(&request, &[], stderr.as_bytes(), &nonce)
+        let ok = effect_completion::command_outcome(&request, &[], stderr.as_bytes(), &nonce, 0)
             .expect("cancelled with pid and exit evidence");
         assert_eq!(ok.command.state, OperationState::Succeeded);
         let pid_only = format!("WSSP_PID {nonce} 4242\n");
         assert_eq!(
-            effect_completion::command_outcome(&request, &[], pid_only.as_bytes(), &nonce)
+            effect_completion::command_outcome(&request, &[], pid_only.as_bytes(), &nonce, 0)
                 .map_err(EffectError::from)
                 .unwrap_err()
                 .state(),
@@ -4011,7 +4100,15 @@ base=$(dirname "$0")
 if [ "$1" = "query" ]; then echo '{"type":"sync","metadata":{"status":"Running","status_code":103,"type":"virtual-machine","config":{"user.flycockpit.sandbox_id":"sbx","user.flycockpit.template_digest":"sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789","volatile.base_image":"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"}}}'; exit 0; fi
 while [ "$1" != "--" ]; do shift; done
 shift
-if [ "${2:-}" = -I ] && [ "${3:-}" = -S ] && [ "${4:-}" = -c ]; then shift 8; fi
+if [ "${1:-}" = /bin/sh ] && [ "${4:-}" = wssp-python3 ]; then
+    shift 5
+    set -- python3 "$@"
+fi
+# Like the original fixture, model only guest-root identity setup: execute
+# the real inner shell wrapper without touching the host's systemd/accounts.
+[ "${1:-}" = python3 ] && [ "${2:-}" = -I ] && [ "${3:-}" = -S ] && [ "${4:-}" = -c ] || exit 2
+shift 8
+[ "${1:-}" = setsid ] && [ "${2:-}" = -w ] && [ "${3:-}" = /bin/sh ] && [ "${4:-}" = -c ] || exit 2
 script=$5
 rest=${script#*WSSP_EXIT }
 WSSP_TEST_NONCE=${rest%% *}

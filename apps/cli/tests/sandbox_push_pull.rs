@@ -725,6 +725,81 @@ fn push_worktree_and_atomic_replace_and_pull_round_trip() {
 }
 
 #[test]
+fn push_and_pull_missing_python3_name_the_guest_tool() {
+    let fake = Fake::new(move |_| {
+        Action::Accept(Box::new(move |peer| {
+            peer.ws
+                .get_mut()
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            peer.send(&ServerControl::Hello {
+                connection_id: "c-test".into(),
+                sandbox_id: "sbx_1".into(),
+                limits: limits(),
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let channel = loop {
+                assert!(Instant::now() < deadline, "channel did not open");
+                match peer.recv_nonblocking() {
+                    Frame::Control(ClientControl::Open { channel, .. }) => break channel,
+                    Frame::WouldBlock => {}
+                    _ => panic!("expected open"),
+                }
+            };
+            peer.send(&ServerControl::Exit {
+                channel,
+                exit_code: None,
+                signal: None,
+                intent: None,
+                error: Some(wire::WireError {
+                    code: "guest_unavailable".into(),
+                    message: sandbox_runtime::RuntimeError::guest_python3_missing().message,
+                }),
+                frames: ExitFrames {
+                    stdout: 0,
+                    stderr: 0,
+                },
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if matches!(peer.recv_nonblocking(), Frame::Closed) {
+                    break;
+                }
+            }
+        }))
+    });
+    let repo = tempfile::tempdir().unwrap();
+    init_test_git_repo(repo.path());
+    let dest = tempfile::tempdir().unwrap();
+    for args in [
+        vec![
+            "sandbox",
+            "push",
+            "sbx_1",
+            repo.path().to_str().unwrap(),
+            "--to",
+            "~/work",
+        ],
+        vec![
+            "sandbox",
+            "pull",
+            "sbx_1",
+            "~/work",
+            dest.path().to_str().unwrap(),
+        ],
+    ] {
+        let out = run_wssp(&fake.url, &args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(125), "{stderr}");
+        assert!(
+            stderr.contains("guest_python3_missing: the guest has no python3 on PATH"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("channel setup failed"));
+    }
+}
+
+#[test]
 fn push_git_exact_verifies_tree_id_and_creates_real_checkout() {
     let guest_home = tempfile::tempdir().unwrap();
     let gh = Arc::new(guest_home.path().to_path_buf());

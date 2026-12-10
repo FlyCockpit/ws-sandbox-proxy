@@ -41,6 +41,7 @@ import {
 } from "../host-image-verifier";
 import { wakeImageScheduler } from "../image-store/config";
 import { artifactReferenced, templateReferenced } from "../image-store/references";
+import { rethrowSlugCollision, throwIfSlugCollision } from "../image-store/template-slug";
 import { isIncusImageRef, normalizeIncusFingerprint } from "../incus-image";
 import { lockPoolGraph } from "../pool-locks";
 import { isApiRetireActor, setupActorOf } from "../principal-kinds";
@@ -67,7 +68,7 @@ import {
 } from "../template-resolution";
 import { revisionVmSize } from "../vm-size-input";
 
-import { templateSelect } from "./template-retire";
+import { retireRevisionLocked, templateSelect } from "./template-retire";
 
 export const listTemplates = serviceProcedure(
   { action: "templates.list" },
@@ -332,14 +333,7 @@ export const createTemplate = serviceProcedure(
   ) => {
     revisionVmSize(input);
     executionEnvPairs(input.envs ?? {});
-    const collision = await prisma.sandboxTemplate.findFirst({
-      where: { userId: owner.ownerId, slug: input.slug, archivedAt: null },
-      select: { id: true },
-    });
-    if (collision) {
-      await visibleLogicalTemplate(prisma, owner, collision.id);
-      throw templateRevisionExists();
-    }
+    await throwIfSlugCollision(prisma, owner, input.slug);
     const target = await resolveTemplateImageTarget(prisma, owner, input);
     if (target.poolId && !/^sha256:[a-f0-9]{64}$/.test(input.imageRef))
       throw templateImageRejected("Pool verification requires an exact fingerprint.");
@@ -375,14 +369,7 @@ export const createTemplate = serviceProcedure(
           hostId: target.hostId,
           fingerprint: verified.fingerprint,
         });
-        const existing = await tx.sandboxTemplate.findFirst({
-          where: { userId: owner.ownerId, slug: input.slug, archivedAt: null },
-          select: { id: true },
-        });
-        if (existing) {
-          await visibleLogicalTemplate(tx, owner, existing.id);
-          throw templateRevisionExists();
-        }
+        await throwIfSlugCollision(tx, owner, input.slug);
         const logical = await tx.sandboxTemplate.create({
           data: { userId: owner.ownerId, slug: input.slug, label: input.label },
           select: templateSelect,
@@ -391,6 +378,7 @@ export const createTemplate = serviceProcedure(
         return { ...logical, firstRevisionId: revision.id };
       });
     } catch (error) {
+      await rethrowSlugCollision(error, owner, input.slug);
       if (isPrismaUniqueViolation(error)) throw templateRevisionExists();
       throw serviceAdmissionError(error);
     }
@@ -1049,17 +1037,7 @@ export const retireTemplateRevision = serviceProcedure(
       await lockOwnerForAdmission(tx, owner.ownerId);
       await authorizeServiceAction(owner, "templates.list", {}, tx);
       await lockOwnerPlacement(tx, owner.ownerId);
-      const revision = await tx.sandboxTemplateRevision.findFirst({
-        where: { id: input.id, userId: owner.ownerId, Template: { deletedAt: null } },
-        select: { templateId: true },
-      });
-      if (!revision) throw templateNotFound();
-      await tx.$queryRaw`SELECT id FROM sandbox_logical_template WHERE id = ${revision.templateId} AND "userId" = ${owner.ownerId} FOR UPDATE`;
-      await tx.$queryRaw`SELECT id FROM sandbox_template_revision WHERE id = ${input.id} AND "userId" = ${owner.ownerId} FOR UPDATE`;
-      await tx.sandboxTemplateRevision.update({
-        where: { id: input.id, userId: owner.ownerId },
-        data: { retiredAt: new Date() },
-      });
+      await retireRevisionLocked(tx, owner, input.id, "manual");
       return { ok: true as const };
     });
     // Release every unreferenced host copy for this retired revision promptly.

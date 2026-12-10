@@ -75,6 +75,7 @@ use sandbox_runtime::{
 };
 
 use super::authority::HostAuthority;
+use super::interactive_error::{error as interactive_error, from_runtime as runtime_error};
 use super::journal::{HostJournal, TransportBindingV11};
 use super::terminal::Outgoing;
 
@@ -153,7 +154,7 @@ fn frame_bytes(kind: ChannelKind) -> usize {
 }
 
 /// The channel error of a relay whose connect failed (constant messages).
-fn relay_error(failure: RelayFailure) -> (SandboxErrorCode, String) {
+fn relay_error(failure: RelayFailure) -> ProtocolErrorDetail {
     let (code, message) = match failure {
         RelayFailure::Refused => (
             SandboxErrorCode::ConnectionRefused,
@@ -168,7 +169,7 @@ fn relay_error(failure: RelayFailure) -> (SandboxErrorCode, String) {
             "connecting inside the sandbox failed",
         ),
     };
-    (code, message.to_string())
+    interactive_error(code, message)
 }
 
 // ------------------------------------------------------------ capacity ----
@@ -511,7 +512,7 @@ enum Order {
 enum Evt {
     Spawned(Box<dyn ChannelIo>),
     /// The spawn failed; an `Ended` follows.
-    OpenFailed(SandboxErrorCode),
+    OpenFailed(ProtocolErrorDetail),
     Signal(ChannelSignalOutcome),
     /// The current end; `answers` marks the one reply to a close order
     /// (otherwise an update: a deadline kill, a settled reap or retry).
@@ -643,7 +644,10 @@ impl Custodian {
             Err(mpsc::TryRecvError::Empty) => None,
         };
         if !recorded {
-            self.send(Evt::OpenFailed(SandboxErrorCode::Internal));
+            self.send(Evt::OpenFailed(interactive_error(
+                SandboxErrorCode::Internal,
+                "channel setup failed",
+            )));
             self.end = Some(NOTHING_SPAWNED);
             self.send(Evt::Ended {
                 end: NOTHING_SPAWNED,
@@ -673,7 +677,13 @@ impl Custodian {
                     self.send(Evt::Spawned(spawned.io));
                 }
                 Err(failure) => {
-                    self.send(Evt::OpenFailed(failure.error.code));
+                    let fallback = if failure.error.code == SandboxErrorCode::UnsupportedCapability
+                    {
+                        "Unsupported capability: channels"
+                    } else {
+                        "channel setup failed"
+                    };
+                    self.send(Evt::OpenFailed(runtime_error(&failure.error, fallback)));
                     let end = match failure.custody {
                         Some(mut custody) => {
                             let end = custody.close(ChannelClose::Kill { forget: false });
@@ -890,7 +900,7 @@ struct Chan {
     /// A pty's current size.
     size: Option<PtySize>,
     prompted: bool,
-    refused: bool,
+    refused: Option<sandbox_runtime::ChannelRefusal>,
     birth: Option<ChannelBirth>,
     exit: Option<ChannelExitStatus>,
     out: [OutStream; 2],
@@ -920,7 +930,7 @@ struct Chan {
     deadline: Instant,
     setup_deadline: Instant,
     intent: Option<ChannelCloseIntent>,
-    error: Option<(SandboxErrorCode, String)>,
+    error: Option<ProtocolErrorDetail>,
     decided: bool,
     kill_ordered: bool,
     /// Close orders without their `Ended` answer yet.
@@ -1054,7 +1064,7 @@ impl Chan {
     fn decide(
         &mut self,
         intent: Option<ChannelCloseIntent>,
-        error: Option<(SandboxErrorCode, String)>,
+        error: Option<ProtocolErrorDetail>,
         kill: bool,
     ) {
         match self.phase {
@@ -1121,7 +1131,7 @@ impl Chan {
     fn violation(&mut self, message: &str) {
         self.decide(
             Some(ChannelCloseIntent::ProtocolViolation),
-            Some((SandboxErrorCode::ProtocolError, message.to_string())),
+            Some(interactive_error(SandboxErrorCode::ProtocolError, message)),
             true,
         );
     }
@@ -1166,10 +1176,10 @@ impl Chan {
                 }
                 _ => status,
             };
-            let error = self
-                .error
-                .as_ref()
-                .map(|(code, message)| error_detail(&self.fence, *code, message));
+            let error = self.error.as_ref().map(|error| ProtocolErrorDetail {
+                sandbox_id: Some(target(&self.fence).0.to_string()),
+                ..error.clone()
+            });
             let status = (error.is_none() || self.birth.is_some()).then_some(status);
             outbox.push(exit_frame(
                 &self.fence,
@@ -1209,7 +1219,10 @@ impl Chan {
         if matches!(self.phase, Phase::Opening | Phase::Starting) && now >= self.setup_deadline {
             self.decide(
                 None,
-                Some((SandboxErrorCode::Timeout, "channel setup timed out".into())),
+                Some(interactive_error(
+                    SandboxErrorCode::Timeout,
+                    "channel setup timed out",
+                )),
                 true,
             );
         }
@@ -1226,14 +1239,9 @@ impl Chan {
                     }
                     // Decided while opening: the IO is dropped at once.
                 }
-                Evt::OpenFailed(code) => {
+                Evt::OpenFailed(error) => {
                     if !self.decided {
-                        let message = if code == SandboxErrorCode::UnsupportedCapability {
-                            "Unsupported capability: channels"
-                        } else {
-                            "channel setup failed"
-                        };
-                        self.error = Some((code, message.to_string()));
+                        self.error = Some(error);
                         self.decided = true;
                     }
                     self.io = None;
@@ -1285,8 +1293,10 @@ impl Chan {
                     scope: ChannelScope::Uncertain,
                 });
                 if self.error.is_none() {
-                    self.error =
-                        Some((SandboxErrorCode::Internal, "channel process failed".into()));
+                    self.error = Some(interactive_error(
+                        SandboxErrorCode::Internal,
+                        "channel process failed",
+                    ));
                 }
                 self.finish(outbox);
             }
@@ -1300,15 +1310,18 @@ impl Chan {
     }
 
     fn setup_failed(&mut self) {
-        let (code, message) = if self.refused {
-            (
+        let error = match self.refused {
+            Some(sandbox_runtime::ChannelRefusal::Scope) => interactive_error(
                 SandboxErrorCode::UnsupportedCapability,
                 "guest_scope_unavailable: the guest has no usable systemd scope",
-            )
-        } else {
-            (SandboxErrorCode::GuestUnavailable, "channel setup failed")
+            ),
+            Some(sandbox_runtime::ChannelRefusal::Python3) => {
+                let error = sandbox_runtime::RuntimeError::guest_python3_missing();
+                runtime_error(&error, "channel setup failed")
+            }
+            None => interactive_error(SandboxErrorCode::GuestUnavailable, "channel setup failed"),
         };
-        self.decide(None, Some((code, message.to_string())), true);
+        self.decide(None, Some(error), true);
     }
 
     /// Stdin: hand admitted frames over in order; ack each one handed over.
@@ -1498,7 +1511,10 @@ impl Chan {
         if end == RelayEnd::Corrupt {
             self.decide(
                 None,
-                Some((SandboxErrorCode::Internal, "channel relay failed".into())),
+                Some(interactive_error(
+                    SandboxErrorCode::Internal,
+                    "channel relay failed",
+                )),
                 true,
             );
             return;
@@ -1523,7 +1539,7 @@ impl Chan {
     fn on_frame(&mut self, frame: GuestFrame, now: Instant, outbox: Outbox<'_>) {
         match frame {
             GuestFrame::Prompt => self.prompted = true,
-            GuestFrame::Refused => self.refused = true,
+            GuestFrame::Refused(reason) => self.refused = Some(reason),
             GuestFrame::Ready(birth) => {
                 // The secret is only in the preamble: READY implies it went.
                 if self.phase == Phase::Starting && self.preamble.is_none() {
@@ -1688,11 +1704,8 @@ fn error_detail(
     message: &str,
 ) -> ProtocolErrorDetail {
     ProtocolErrorDetail {
-        reason: None,
-        code: code.into(),
-        message: message.to_string(),
-        operation_id: None,
         sandbox_id: Some(target(fence).0.to_string()),
+        ..interactive_error(code, message)
     }
 }
 
@@ -2380,7 +2393,7 @@ impl ChannelHost {
                 preamble: Some(preamble),
                 size,
                 prompted: false,
-                refused: false,
+                refused: None,
                 birth: None,
                 exit: None,
                 out: [OutStream::default(), OutStream::default()],

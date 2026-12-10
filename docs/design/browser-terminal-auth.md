@@ -217,6 +217,14 @@ anything else:
 Each frame is
 `{"type":"close","code":4401,"intent"?,"error"?,"requestId":"<upgrade X-Request-Id>"}`.
 
+Host `terminal.exit` errors retain optional validated readiness `reason` and
+`check` in the browser close error. Only `guest_unavailable` with
+`guest_tooling` / `python3_missing` selects the translated notice to install
+python3 in the image, including an env-setup failure closed with `client`.
+Authority close intents retain their existing notices; no-check legacy errors
+retain generic refusals. Message text never selects a notice. These fields do
+not prove reap or release a held terminal slot.
+
 ### Rule for the web client
 
 Host pre-upgrade refusal always ends the attempt. The browser must use manual retry with a

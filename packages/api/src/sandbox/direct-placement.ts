@@ -34,13 +34,12 @@ import { requireHostJournalKeyAck } from "./idempotency";
 import { directFetchDecision, type ImageFetchPlan } from "./image-placement";
 import { foreignCopyUsableSql } from "./image-store/access";
 import { hostAdmitsNestedVirt, resolveNestedVirt } from "./nested-virt";
+import { lockOwnerPlacement } from "./placement-lock";
 import { requirePlacementPrincipals, requirePoolUse } from "./sharing-authority";
 import { resolveTemplateRevision } from "./template-resolution";
 import { assertDiskFitsImage } from "./vm-size-input";
 
-export async function lockOwnerPlacement(tx: Prisma.TransactionClient, ownerId: string) {
-  await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended(${ownerId}, 31))`;
-}
+export { lockOwnerPlacement };
 
 /** K is held by the replay-first boundary. H precedes every revision/S write.
  * Availability is exact and current-epoch; cached image state is irrelevant to

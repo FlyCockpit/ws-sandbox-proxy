@@ -1,4 +1,12 @@
-import { type ReadinessFailureReason, readinessFailureReasonSchema } from "@wssp/sandbox-contracts";
+import {
+  failureSchema,
+  type ReadinessCheck,
+  type ReadinessFailureReason,
+  readinessCheckFits,
+  readinessCheckSchema,
+  readinessErrorCodeFits,
+  readinessFailureReasonSchema,
+} from "@wssp/sandbox-contracts";
 import { z } from "zod";
 
 /**
@@ -28,27 +36,92 @@ const READINESS_FAILURE_DETAIL: Record<ReadinessFailureReason, string> = {
 
 const DETAIL_PREFIX = "Sandbox guest readiness failed (";
 
+export const GUEST_PYTHON3_MISSING =
+  "guest_python3_missing: the guest has no python3 on PATH; wssp's guest helpers need it. Install python3 in the image.";
+
+/** Non-lifecycle diagnostics never claim that sandbox cleanup was queued. */
+export function guestOperationFailureDetail(
+  reason: ReadinessFailureReason,
+  check?: ReadinessCheck,
+): string {
+  if (reason === "guest_tooling" && check === "python3_missing") return GUEST_PYTHON3_MISSING;
+  return `${reason}: ${READINESS_FAILURE_DETAIL[reason]}${check && readinessCheckFits(reason, check) ? `; check: ${check}` : ""}`;
+}
+
 /** The stored error detail of a readiness failure (`true`: no reason reported). */
-export function readinessFailureDetail(reason: true | ReadinessFailureReason): string {
+export function readinessFailureDetail(
+  reason: true | ReadinessFailureReason,
+  check?: ReadinessCheck,
+): string {
   return reason === true
     ? "Sandbox guest readiness failed; cleanup queued."
-    : `${DETAIL_PREFIX}${reason}: ${READINESS_FAILURE_DETAIL[reason]}); cleanup queued.`;
+    : `${DETAIL_PREFIX}${reason}: ${READINESS_FAILURE_DETAIL[reason]}${check && readinessCheckFits(reason, check) ? `; check: ${check}` : ""}); cleanup queued.`;
 }
 
 /**
  * The operation `failure` record of a readiness failure: only the fixed
  * label, never the detail text. It is not a public `failure` (that schema is
- * strict), so the `/v1` operation exposes it as `readinessReason` alone.
+ * strict), so public consumers expose its validated reason/check separately.
  */
-export function readinessFailureRecord(reason: ReadinessFailureReason) {
-  return { readinessReason: reason };
+export function readinessFailureRecord(reason: ReadinessFailureReason, check?: ReadinessCheck) {
+  return {
+    readinessReason: reason,
+    ...(check && readinessCheckFits(reason, check) ? { readinessCheck: check } : {}),
+  };
 }
 
+const readinessFields = {
+  readinessReason: readinessFailureReasonSchema,
+  readinessCheck: readinessCheckSchema.optional(),
+};
 const readinessFailureRecordSchema = z
-  .object({ readinessReason: readinessFailureReasonSchema })
-  .strict();
+  .union([
+    z.object(readinessFields).strict(),
+    // The same parser owns command/file failure records: keep the
+    // existing strict resource/effect contract and add validated readiness fields.
+    failureSchema.extend({
+      ...readinessFields,
+      readinessReason: readinessFailureReasonSchema.optional(),
+    }),
+  ])
+  .refine(
+    (record) =>
+      record.readinessCheck === undefined ||
+      (record.readinessReason !== undefined &&
+        readinessCheckFits(record.readinessReason, record.readinessCheck)),
+  );
+
+/** Single strict parse point for lifecycle and resource/effect failure records. */
+export function readinessOfFailure(failure: unknown) {
+  const record = readinessFailureRecordSchema.safeParse(failure).data;
+  return record?.readinessReason
+    ? readinessFailureRecord(record.readinessReason, record.readinessCheck)
+    : undefined;
+}
+
+/** Retain resource/effect when the stored record also carries readiness. */
+export function operationFailureOf(failure: unknown) {
+  const record = readinessFailureRecordSchema.safeParse(failure).data;
+  if (!record || !("resource" in record)) return undefined;
+  return {
+    resource: record.resource,
+    effect: record.effect,
+    ...(record.reason ? { reason: record.reason } : {}),
+  };
+}
+
+export function operationReadiness(
+  errorCode: string | null,
+  failure: unknown,
+): {
+  readinessReason?: ReadinessFailureReason;
+  readinessCheck?: ReadinessCheck;
+} {
+  const readiness = readinessOfFailure(failure);
+  return readiness && readinessErrorCodeFits(errorCode, readiness.readinessReason) ? readiness : {};
+}
 
 /** The label of a stored readiness failure record, if it is exactly one. */
 export function readinessReasonOfFailure(failure: unknown): ReadinessFailureReason | undefined {
-  return readinessFailureRecordSchema.safeParse(failure).data?.readinessReason;
+  return readinessOfFailure(failure)?.readinessReason;
 }

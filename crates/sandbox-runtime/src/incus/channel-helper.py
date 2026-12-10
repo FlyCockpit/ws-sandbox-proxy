@@ -135,6 +135,18 @@ def launch(argv):
     refuse(nonce, "scope")
 
 
+def wrapper_interpreter(tail):
+    # Called AFTER dropping uid/gid: a root-only interpreter may be outside
+    # the guest's searchable directories. Reuse the running interpreter when
+    # accessible; otherwise retain the shared, nonce-bound shell launcher so
+    # the guest's PATH lookup also names missing Python before any wrapper runs.
+    if (len(tail) > 5 and tail[:2] == ["/bin/sh", "-c"]
+            and tail[3] == "wssp-python3" and os.path.isabs(sys.executable)
+            and os.access(sys.executable, os.R_OK | os.X_OK)):
+        return [sys.executable, *tail[5:]]
+    return tail
+
+
 def inner(argv):
     scope, nonce, uid, gid, tail = parse_fence_args(argv)
     try:
@@ -177,7 +189,8 @@ def inner(argv):
         if os.getuid() != uid or os.geteuid() != uid:
             raise ValueError()
         os.environ.update(USER=account.pw_name, LOGNAME=account.pw_name, HOME=account.pw_dir)
-        os.execvp(tail[0], tail)
+        tail = wrapper_interpreter(tail)
+        os.execv(tail[0], tail)
     except Exception:
         pass
     os._exit(1)

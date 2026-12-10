@@ -95,6 +95,10 @@ export const SDK_ERRORS = {
   ],
   "sandbox.template_image_rejected": [400, "The host rejected the template image."],
   "sandbox.template_revision_exists": [409, "This template revision already exists."],
+  "sandbox.template_slug_exists": [
+    409,
+    "A template with this slug already exists. Capture or build into it with its templateId (CLI: --template <slug>), or choose another slug.",
+  ],
   "sandbox.template_image_unavailable": [
     409,
     "No eligible host has or can fetch this template image.",
@@ -197,7 +201,7 @@ export const SDK_ERRORS = {
   "template.community_unavailable": [409, "No tested community image is available right now."],
   "template.community_managed": [
     409,
-    "This community template is managed by wssp. To capture a sandbox, pass newTemplate or an owned private templateId.",
+    "This community template is managed by wssp: only Refresh now and Try again change its revisions and tags. Use a private template to capture, build or tag (for a capture, pass newTemplate or an owned private templateId).",
   ],
   "credential.not_found": [404, "Login not found."],
   "credential.account_not_found": [404, "Login account not found."],
@@ -379,6 +383,120 @@ export const READINESS_FAILURE_REASONS = [
 ] as const;
 export const readinessFailureReasonSchema = z.enum(READINESS_FAILURE_REASONS);
 export type ReadinessFailureReason = z.infer<typeof readinessFailureReasonSchema>;
+
+/** Closed wire/log checks. Shared labels have an explicit reason relation. */
+export const READINESS_CHECK_LABELS = [
+  "host_keys",
+  "sshd_inactive",
+  "no_observation",
+  "check_failed",
+  "no_record",
+  "layout_unsupported",
+  "disk_small",
+  "record_invalid",
+  "partition_not_grown",
+  "fs_not_grown",
+  "sudo_missing",
+  "unsafe_dir",
+  "invalid",
+  "not_effective",
+  "sudoers_dir",
+  "sudoers_tmp_dir",
+  "revoke_failed",
+  "uid0_alias",
+  "gid0",
+  "sudo_rule",
+  "group_sudo",
+  "group_wheel",
+  "group_admin",
+  "group_root",
+  "group_docker",
+  "group_lxd",
+  "group_incus",
+  "group_incus_admin",
+  "group_libvirt",
+  "group_disk",
+  "group_staff",
+  "doas",
+  "root_password_empty",
+  "guest_password",
+  "python3_missing",
+  "tool_missing",
+] as const;
+export const readinessCheckSchema = z.enum(READINESS_CHECK_LABELS);
+export type ReadinessCheck = z.infer<typeof readinessCheckSchema>;
+
+export const READINESS_CHECKS: Record<ReadinessFailureReason, readonly ReadinessCheck[]> = {
+  agent_timeout: [],
+  vm_not_running: [],
+  guest_restarts: [],
+  architecture: [],
+  guest_user: [],
+  guest_home: [],
+  guest_shell: [],
+  guest_repo: [],
+  guest_tooling: ["python3_missing", "tool_missing"],
+  guest_check: ["no_record"],
+  guest_sudo_unavailable: ["sudo_missing", "unsafe_dir", "invalid", "not_effective", "no_record"],
+  guest_root_granted: [
+    "unsafe_dir",
+    "sudoers_dir",
+    "sudoers_tmp_dir",
+    "revoke_failed",
+    "uid0_alias",
+    "gid0",
+    "sudo_rule",
+    "group_sudo",
+    "group_wheel",
+    "group_admin",
+    "group_root",
+    "group_docker",
+    "group_lxd",
+    "group_incus",
+    "group_incus_admin",
+    "group_libvirt",
+    "group_disk",
+    "group_staff",
+    "doas",
+    "root_password_empty",
+    "guest_password",
+  ],
+  root_disk_not_grown: [
+    "no_record",
+    "layout_unsupported",
+    "disk_small",
+    "record_invalid",
+    "partition_not_grown",
+    "fs_not_grown",
+  ],
+  ssh_identity_incomplete: [
+    "host_keys",
+    "sshd_inactive",
+    "no_observation",
+    "check_failed",
+    "no_record",
+  ],
+};
+
+export function readinessCheckFits(reason: ReadinessFailureReason, check: ReadinessCheck): boolean {
+  return READINESS_CHECKS[reason].includes(check);
+}
+
+/** Readiness metadata survives promotion to a dedicated code and restore cleanup. */
+export function readinessErrorCodeFits(
+  code: string | null,
+  reason: ReadinessFailureReason,
+): boolean {
+  return (
+    code === "guest_unavailable" ||
+    code === "restore_boot_failed" ||
+    ((reason === "guest_sudo_unavailable" ||
+      reason === "guest_root_granted" ||
+      reason === "root_disk_not_grown" ||
+      reason === "ssh_identity_incomplete") &&
+      code === reason)
+  );
+}
 
 /** Finite allowed maximum carried by `lease_exceeds_policy`. */
 export const leaseMaxTimeoutMsSchema = z

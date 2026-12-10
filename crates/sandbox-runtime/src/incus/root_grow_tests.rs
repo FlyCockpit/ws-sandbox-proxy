@@ -121,7 +121,10 @@ fn a_root_grown_to_its_disk_passes() {
 #[test]
 fn a_root_that_did_not_grow_fails_with_its_label() {
     let disk = 48 * GIB;
-    assert_eq!(decide_root(disk, None), Err("no_record"));
+    assert_eq!(
+        decide_root(disk, None),
+        Err(ReadinessCheck::NoRecord(ReadinessRecord::Root))
+    );
     // The 32 GiB image root on a 48 GiB disk: nothing grew.
     let image = grown(32 * GIB);
     assert_eq!(
@@ -132,7 +135,7 @@ fn a_root_that_did_not_grow_fails_with_its_label() {
                 ..image
             })
         ),
-        Err("partition_not_grown")
+        Err(ReadinessCheck::PartitionNotGrown)
     );
     // The partition grew, the filesystem did not (even by 1 GiB).
     let partition = grown(disk);
@@ -144,7 +147,7 @@ fn a_root_that_did_not_grow_fails_with_its_label() {
                 ..partition
             })
         ),
-        Err("fs_not_grown")
+        Err(ReadinessCheck::FsNotGrown)
     );
     assert_eq!(
         decide_root(
@@ -154,10 +157,13 @@ fn a_root_that_did_not_grow_fails_with_its_label() {
                 ..partition
             })
         ),
-        Err("fs_not_grown")
+        Err(ReadinessCheck::FsNotGrown)
     );
     // The guest sees less disk than wssp configured.
-    assert_eq!(decide_root(disk, Some(grown(32 * GIB))), Err("disk_small"));
+    assert_eq!(
+        decide_root(disk, Some(grown(32 * GIB))),
+        Err(ReadinessCheck::DiskSmall)
+    );
     // Inconsistent geometry is never a pass.
     assert_eq!(
         decide_root(
@@ -167,7 +173,7 @@ fn a_root_that_did_not_grow_fails_with_its_label() {
                 ..partition
             })
         ),
-        Err("record_invalid")
+        Err(ReadinessCheck::RecordInvalid)
     );
 }
 
@@ -198,14 +204,17 @@ fn an_unsupported_layout_passes_only_when_it_already_fills_the_disk() {
                 ..lvm
             })
         ),
-        Err("layout_unsupported")
+        Err(ReadinessCheck::LayoutUnsupported)
     );
     let other = RootRecord {
         fstype: RootFsType::Other,
         statvfs_bytes: 8 * GIB,
         ..grown(disk)
     };
-    assert_eq!(decide_root(disk, Some(other)), Err("layout_unsupported"));
+    assert_eq!(
+        decide_root(disk, Some(other)),
+        Err(ReadinessCheck::LayoutUnsupported)
+    );
     // An LVM root: the helper reports the 31 GiB logical volume, not the
     // 32 GiB disk. Judged against the configured disk, never `disk_small`.
     let lv = RootRecord {
@@ -222,12 +231,22 @@ fn an_unsupported_layout_passes_only_when_it_already_fills_the_disk() {
 
 #[test]
 fn failures_are_typed_root_disk_not_grown_with_a_constant_label() {
-    let error = not_grown("fs_not_grown");
-    assert_eq!(error.code, SandboxErrorCode::GuestUnavailable);
-    assert_eq!(
-        error.readiness_reason(),
-        Some(ReadinessFailureReason::RootDiskNotGrown)
-    );
+    for check in ReadinessCheck::ALL
+        .into_iter()
+        .filter(|check| check.fits(ReadinessFailureReason::RootDiskNotGrown))
+    {
+        let check = check
+            .for_reason(ReadinessFailureReason::RootDiskNotGrown)
+            .unwrap();
+        let error = not_grown(check);
+        assert_eq!(error.code, SandboxErrorCode::GuestUnavailable);
+        assert_eq!(
+            error.readiness_reason(),
+            Some(ReadinessFailureReason::RootDiskNotGrown)
+        );
+        assert_eq!(error.readiness_check(), Some(check));
+        assert_eq!(error.diagnostic(), Some(check.as_str()));
+    }
     assert_eq!(
         ReadinessFailureReason::RootDiskNotGrown.as_str(),
         "root_disk_not_grown"
@@ -466,7 +485,10 @@ fn helper_reports_an_ungrown_root_without_guest_text() {
     assert!(stderr.starts_with(&format!("WSSP_ROOT {NONCE} ")));
     assert_eq!(stderr.lines().count(), 1);
     let r = parse_root_record(NONCE, &out(&stderr)).unwrap();
-    assert_eq!(decide_root(48 * GIB, Some(r)), Err("partition_not_grown"));
+    assert_eq!(
+        decide_root(48 * GIB, Some(r)),
+        Err(ReadinessCheck::PartitionNotGrown)
+    );
 }
 
 #[test]
@@ -480,7 +502,7 @@ fn helper_reports_error_when_nothing_is_mounted_at_root() {
     assert_eq!(stderr, format!("WSSP_ROOT {NONCE} error\n"));
     assert_eq!(
         decide_root(48 * GIB, parse_root_record(NONCE, &out(&stderr))),
-        Err("no_record")
+        Err(ReadinessCheck::NoRecord(ReadinessRecord::Root))
     );
 }
 

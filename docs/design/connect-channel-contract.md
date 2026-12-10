@@ -8,6 +8,12 @@ user: a workload (`pty` or `exec`), or the channel helper relaying one connectio
 
 The browser terminal family (`terminal.*`, `docs/design/terminal-relay-contract.md`) is separate.
 
+Host `channel.exit` errors carry optional fitting readiness `reason` / `check`
+diagnostics, including `guest_unavailable` / `guest_tooling` / `python3_missing`
+for all four channel kinds. The public `wssp.connect.v1` projection remains
+strictly `{code, message}` for existing clients; its fixed missing-interpreter
+message names python3. Diagnostic fields never change custody or reap decisions.
+
 Rules that bind clients: clients acknowledge output promptly and the stall rule is per frame age; each sandbox
 owner gets at most half of the host's bulk-frame cap; the scope unit is `wssp-chan-<connectionId>.<channelId>.scope`.
 

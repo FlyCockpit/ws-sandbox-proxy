@@ -92,9 +92,17 @@ impl IncusClient {
         let marker = random_nonce()?;
         let output = self.exec_argv_opts(bound, &[
             "/bin/sh".into(), "-c".into(),
-            "set -eu; python=$(command -v python3); setsid=$(command -v setsid); case $python in /*) ;; *) exit 1;; esac; case $setsid in /*) ;; *) exit 1;; esac; [ -x \"$python\" ]; [ -x \"$setsid\" ]; printf 'WSSP_ENV_TOOLS %s\\n%s\\n%s\\n' \"$1\" \"$python\" \"$setsid\"".into(),
+            "set -eu; python=$(command -v python3) || { printf 'WSSP_PYTHON3_MISSING %s\\n' \"$1\" >&2; exit 127; }; setsid=$(command -v setsid); case $python in /*) ;; *) exit 1;; esac; case $setsid in /*) ;; *) exit 1;; esac; [ -x \"$python\" ]; [ -x \"$setsid\" ]; printf 'WSSP_ENV_TOOLS %s\\n%s\\n%s\\n' \"$1\" \"$python\" \"$setsid\"".into(),
             "wssp-env-tools".into(), marker.clone(),
         ], None, Some(budget.min(setup_budget())))?;
+        if super::python_launch::missing(
+            &marker,
+            output.stdout.is_empty(),
+            output.stderr.as_bytes(),
+            output.exit_code,
+        ) {
+            return Err(RuntimeError::guest_python3_missing());
+        }
         let invalid = || {
             RuntimeError::new(
                 SandboxErrorCode::GuestUnavailable,

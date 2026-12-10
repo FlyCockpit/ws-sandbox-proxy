@@ -31,7 +31,7 @@ fn guest_spawn_race(adapter: &'static str) {
             let barrier = barrier.clone();
             let admitted = admitted.clone();
             move |command, inside| {
-                let is_file = command.get_args().any(|arg| arg == "python3");
+                let is_file = command.get_args().any(|arg| arg == "wssp-python3");
                 // Park transfer spawns after FileStaging::new has returned.
                 // Metadata uses its independent bounded capture and the same
                 // bound admission path.

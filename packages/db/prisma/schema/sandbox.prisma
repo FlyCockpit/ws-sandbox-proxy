@@ -1982,6 +1982,8 @@ model SandboxTemplateCapture {
   userId           String
   sandboxId        String
   templateId       String
+  /// This capture created the logical template; finalization rolls it back on failure if unused.
+  createdTemplate  Boolean              @default(false)
   tag              String
   hostId           String
   hostOwnerId      String

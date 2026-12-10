@@ -71,8 +71,52 @@ it("an operation answers the /v1 public code, with the same redaction", async ()
   expect(db.sandboxActionReceipt.findFirst).not.toHaveBeenCalled();
 });
 
+it("MCP missing python3 names the tool and preserves the combined failure record", async () => {
+  vi.mocked(db.sandboxOperation.findFirst).mockResolvedValue(
+    operation({
+      errorCode: "guest_unavailable",
+      failure: {
+        resource: "command",
+        effect: "none",
+        readinessReason: "guest_tooling",
+        readinessCheck: "python3_missing",
+      },
+    }),
+  );
+  expect(await receiptFailure(owner, "op")).toMatchObject({
+    errorCode: "guest_unavailable",
+    readinessReason: "guest_tooling",
+    readinessCheck: "python3_missing",
+    errorMessage:
+      "guest_python3_missing: the guest has no python3 on PATH; wssp's guest helpers need it. Install python3 in the image.",
+  });
+});
+
 it("has catalog messages only for catalog codes", () => {
   expect(publicErrorMessage("sandbox.host_draining")).toEqual(expect.any(String));
   expect(publicErrorMessage("guest_unavailable")).toBeUndefined();
   expect(publicErrorMessage(null)).toBeUndefined();
+});
+
+it("MCP receipt failures preserve fitting readiness checks for dedicated and restore codes", async () => {
+  for (const errorCode of ["guest_unavailable", "ssh_identity_incomplete", "restore_boot_failed"]) {
+    vi.mocked(db.sandboxOperation.findFirst).mockResolvedValue(
+      operation({
+        errorCode,
+        failure: { readinessReason: "ssh_identity_incomplete", readinessCheck: "sshd_inactive" },
+      }),
+    );
+    expect(await receiptFailure(owner, "op")).toMatchObject({
+      errorCode,
+      readinessReason: "ssh_identity_incomplete",
+      readinessCheck: "sshd_inactive",
+    });
+  }
+  vi.mocked(db.sandboxOperation.findFirst).mockResolvedValue(
+    operation({
+      errorCode: "ssh_identity_incomplete",
+      failure: { readinessReason: "ssh_identity_incomplete", readinessCheck: "python3_missing" },
+    }),
+  );
+  expect(await receiptFailure(owner, "op")).not.toHaveProperty("readinessCheck");
 });

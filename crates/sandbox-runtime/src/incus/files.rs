@@ -82,18 +82,22 @@ impl IncusClient {
         // Isolated mode: the guest home is the writable cwd, and `-c` would
         // otherwise search it for imports. A guest-writable `hashlib.py` must
         // never turn a files-only grant into code execution.
-        command.args([
-            "--",
-            "python3",
-            "-I",
-            "-c",
-            HELPER,
-            mode,
-            path,
+        command.arg("--");
+        command.args(super::python_launch::wrap_python3_launch(
             token,
-            &size.to_string(),
-            digest,
-        ]);
+            super::python_launch::Record::Line,
+            [
+                "-I",
+                "-c",
+                HELPER,
+                mode,
+                path,
+                token,
+                &size.to_string(),
+                digest,
+            ]
+            .map(String::from),
+        )?);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -175,6 +179,15 @@ impl IncusClient {
         let token = format!("{token}{token}");
         let command = self.file_command(bound, mode, path, &token, 0, &options.to_string())?;
         let (bytes, out) = self.metadata_io(bound, command).map_err(read_only)?;
+        if super::python_launch::missing(
+            &token,
+            bytes.is_empty(),
+            out.stderr.as_bytes(),
+            out.exit_code,
+        ) {
+            return Err(RuntimeError::guest_python3_missing()
+                .filesystem(sandbox_protocol::results::FailureEffect::None));
+        }
         if out.stderr != format!("WSSP_STATUS {token} ok\n") || out.exit_code != 0 {
             return Err(read_only(
                 metadata_failure(&token, &out)
@@ -388,8 +401,11 @@ impl IncusClient {
         });
         let diagnostics = std::thread::spawn(move || {
             let mut bytes = Vec::new();
-            let _ = stderr.take(16 * 1024).read_to_end(&mut bytes);
-            bytes
+            stderr
+                .take(16 * 1024)
+                .read_to_end(&mut bytes)
+                .map_err(error)?;
+            Ok::<_, RuntimeError>(bytes)
         });
         let deadline = Instant::now() + self.agent_timeout;
         let outcome = loop {
@@ -419,7 +435,7 @@ impl IncusClient {
         }
         let stderr = diagnostics
             .join()
-            .map_err(|_| error("stderr reader failed"))?;
+            .map_err(|_| error("stderr reader failed"))??;
         let status = outcome.and_then(|()| reaped.map_err(error))?;
         let bytes = rx.recv().map_err(error)??;
         Ok((
@@ -500,18 +516,19 @@ impl IncusClient {
         let output = std::thread::spawn(move || {
             let mut reader = std::io::BufReader::new(stdout);
             let mut line = Vec::new();
-            let _ = (&mut reader).take(256).read_until(b'\n', &mut line);
+            let head_ok = (&mut reader).take(256).read_until(b'\n', &mut line).is_ok();
             let _ = ready_tx.send(line == expected.as_bytes());
             let mut rest = Vec::new();
-            let _ = reader
+            let body_ok = reader
                 .take(crate::metadata::HOST_RESULT_MAX_BYTES as u64 + 1)
-                .read_to_end(&mut rest);
-            rest
+                .read_to_end(&mut rest)
+                .is_ok();
+            (line, rest, head_ok && body_ok)
         });
         let diagnostics = std::thread::spawn(move || {
             let mut bytes = Vec::new();
-            let _ = stderr.take(16 * 1024).read_to_end(&mut bytes);
-            bytes
+            let complete = stderr.take(16 * 1024).read_to_end(&mut bytes).is_ok();
+            (bytes, complete)
         });
         let deadline = Instant::now() + self.agent_timeout;
         let mut ready = false;
@@ -586,13 +603,16 @@ impl IncusClient {
         if let Some(input) = input {
             let _ = input.join();
         }
-        let rest = output.join().unwrap_or_default();
-        let stderr = diagnostics.join().unwrap_or_default();
+        let (head, rest, stdout_complete) = output.join().unwrap_or_default();
+        let (stderr, stderr_complete) = diagnostics.join().unwrap_or_default();
+        interrupted |= !stdout_complete || !stderr_complete;
         Ok(PutRun {
             fence,
             interrupted,
             output: IncusCommandOutput {
-                stdout: String::new(),
+                // Retain the first line too: a discarded commit prompt or
+                // arbitrary stdout cannot prove the helper never ran.
+                stdout: String::from_utf8_lossy(&head).into_owned(),
                 stderr: String::from_utf8_lossy(&stderr).into_owned(),
                 exit_code: status.and_then(|s| s.code()).unwrap_or(-1),
             },
@@ -657,6 +677,15 @@ impl IncusClient {
         let (bytes, out) = self
             .file_io(bound, command, FILE_MAX_BYTES, None, creator)
             .map_err(read_only)?;
+        if super::python_launch::missing(
+            &token,
+            bytes.as_ref().is_none_or(FileContent::is_empty),
+            out.stderr.as_bytes(),
+            out.exit_code,
+        ) {
+            return Err(RuntimeError::guest_python3_missing()
+                .filesystem(sandbox_protocol::results::FailureEffect::None));
+        }
         if out.stderr != format!("WSSP_STATUS {token} ok\n") || out.exit_code != 0 {
             return Err(read_only(
                 metadata_failure(&token, &out)
@@ -677,6 +706,8 @@ impl IncusClient {
         let out = self.exec_argv(
             bound,
             &[
+                // Recovery cannot prove the earlier put had no effect; it
+                // deliberately retains the host-proof/unknown contract.
                 "python3".into(),
                 // Isolated mode, as in `file_command`: never import from the
                 // writable guest home during recovery either.
@@ -790,6 +821,23 @@ pub(super) fn host_refusal(token: &str, run: &PutRun) -> Option<crate::EffectErr
 /// A helper failure record is authored only before rename. Every interrupted
 /// run after the fence, or without a record, is unknown — never success.
 pub(super) fn put_outcome(token: &str, path: &str, run: &PutRun) -> EffectOutcome<()> {
+    // Before any commit prompt/fence, the launcher's exact record proves
+    // neither helper nor filesystem mutation ran. Recovery never enters here.
+    if run.fence == Fence::Pending
+        && !run.interrupted
+        && run.body.is_empty()
+        && super::python_launch::missing(
+            token,
+            run.output.stdout.is_empty(),
+            run.output.stderr.as_bytes(),
+            run.output.exit_code,
+        )
+    {
+        return Err(crate::before_issue::not_issued(
+            RuntimeError::guest_python3_missing()
+                .filesystem(sandbox_protocol::results::FailureEffect::None),
+        ));
+    }
     if run.interrupted && matches!(run.fence, Fence::Issued | Fence::PossiblyIssued) {
         return Err(error("interrupted after the commit fence was issued").into());
     }
@@ -1175,6 +1223,104 @@ mod fence_tests {
     use super::*;
     use std::fs;
     use std::sync::Arc;
+    #[test]
+    fn missing_python3_put_is_not_issued_only_before_any_fence_or_output() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let run = |fence, interrupted, body| PutRun {
+            fence,
+            interrupted,
+            body,
+            output: IncusCommandOutput {
+                stdout: String::new(),
+                stderr: format!("WSSP_PYTHON3_MISSING {token}\n"),
+                exit_code: 127,
+            },
+        };
+        let error =
+            put_outcome(token, "/tmp/file", &run(Fence::Pending, false, vec![])).unwrap_err();
+        assert!(matches!(error, crate::EffectError::NotIssued(_)));
+        assert_eq!(
+            error.failure().unwrap().effect,
+            sandbox_protocol::results::FailureEffect::None
+        );
+        assert_eq!(
+            error.readiness_check(),
+            Some(sandbox_protocol::ReadinessCheck::Python3Missing)
+        );
+        for run in [
+            run(Fence::Issued, false, vec![]),
+            run(Fence::Pending, true, vec![]),
+            run(Fence::Pending, false, vec![1]),
+        ] {
+            assert_eq!(
+                put_outcome(token, "/tmp/file", &run).unwrap_err().state(),
+                sandbox_protocol::OperationState::UnknownOutcome
+            );
+        }
+        let mut with_head = run(Fence::Pending, false, vec![]);
+        with_head.output.stdout = format!("WSSP_COMMIT_READY {token}\n");
+        assert_eq!(
+            put_outcome(token, "/tmp/file", &with_head)
+                .unwrap_err()
+                .state(),
+            sandbox_protocol::OperationState::UnknownOutcome
+        );
+    }
+
+    #[test]
+    fn mutation_capture_keeps_the_first_stdout_line_for_missing_python3_proof() {
+        let client = IncusClient::new("unused", "default");
+        let token = "0123456789abcdef0123456789abcdef";
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf 'unexpected\\n'; printf 'WSSP_PYTHON3_MISSING %s\\n' \"$1\" >&2; exit 127",
+            "wssp-test",
+            token,
+        ]);
+        let run = client
+            .mutation_io(&client.local_test_bound(), command, None, token)
+            .unwrap();
+        assert_eq!(run.output.stdout, "unexpected\n");
+        assert_eq!(
+            put_outcome(token, "/tmp/file", &run).unwrap_err().state(),
+            sandbox_protocol::OperationState::UnknownOutcome
+        );
+    }
+
+    #[test]
+    fn missing_python3_read_metadata_and_put_keep_the_same_typed_failure() {
+        let client = super::super::shim_tests::client_for("passthrough");
+        let root = std::path::Path::new(&client.binary).parent().unwrap();
+        fs::write(root.join("no-python3"), "").unwrap();
+        let bound = client.local_test_bound();
+        let errors = [
+            client
+                .file_pull_for_creator(&bound, "/tmp/file", "owner")
+                .unwrap_err(),
+            client.guest_stat(&bound, "/tmp/file").unwrap_err(),
+            client
+                .file_push(
+                    &bound,
+                    "/tmp/file",
+                    &FileContent::from_bytes(b"data").unwrap(),
+                )
+                .unwrap_err()
+                .into_error(),
+        ];
+        for error in errors {
+            assert_eq!(error.code, SandboxErrorCode::GuestUnavailable);
+            assert_eq!(
+                error.readiness_check(),
+                Some(sandbox_protocol::ReadinessCheck::Python3Missing)
+            );
+            assert_eq!(
+                error.failure().unwrap().effect,
+                sandbox_protocol::results::FailureEffect::None
+            );
+            assert!(error.message.starts_with("guest_python3_missing:"));
+        }
+    }
     fn wait_for(path: &std::path::Path, contents: Option<&[u8]>) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {

@@ -218,7 +218,13 @@ pub(super) fn command_outcome(
     stdout: &[u8],
     stderr: &[u8],
     nonce: &str,
+    exit_code: i32,
 ) -> PostIssueOutcome<crate::RunCommandResponse> {
+    if let Some(proof) =
+        super::python_launch::PythonLaunchRefused::parse(nonce, stdout, stderr, exit_code)
+    {
+        return Err(PostIssueError::PythonLaunchRefused(proof));
+    }
     use super::frames::{GuestPid, parse_supervised_frames};
     use crate::{
         CommandRecord, CommandStream, CommandStreamChunk, EffectError, RunCommandResponse,

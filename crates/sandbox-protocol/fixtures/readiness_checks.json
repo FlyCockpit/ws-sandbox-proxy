@@ -1,0 +1,51 @@
+{
+  "agent_timeout": [],
+  "vm_not_running": [],
+  "guest_restarts": [],
+  "architecture": [],
+  "guest_user": [],
+  "guest_home": [],
+  "guest_shell": [],
+  "guest_repo": [],
+  "guest_tooling": ["python3_missing", "tool_missing"],
+  "guest_check": ["no_record"],
+  "guest_sudo_unavailable": ["sudo_missing", "unsafe_dir", "invalid", "not_effective", "no_record"],
+  "guest_root_granted": [
+    "unsafe_dir",
+    "sudoers_dir",
+    "sudoers_tmp_dir",
+    "revoke_failed",
+    "uid0_alias",
+    "gid0",
+    "sudo_rule",
+    "group_sudo",
+    "group_wheel",
+    "group_admin",
+    "group_root",
+    "group_docker",
+    "group_lxd",
+    "group_incus",
+    "group_incus_admin",
+    "group_libvirt",
+    "group_disk",
+    "group_staff",
+    "doas",
+    "root_password_empty",
+    "guest_password"
+  ],
+  "root_disk_not_grown": [
+    "no_record",
+    "layout_unsupported",
+    "disk_small",
+    "record_invalid",
+    "partition_not_grown",
+    "fs_not_grown"
+  ],
+  "ssh_identity_incomplete": [
+    "host_keys",
+    "sshd_inactive",
+    "no_observation",
+    "check_failed",
+    "no_record"
+  ]
+}

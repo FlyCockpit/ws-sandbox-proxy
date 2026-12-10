@@ -79,14 +79,17 @@ fn failures_are_typed_ssh_identity_incomplete_with_a_constant_label() {
         (Some(SshState::Error), "check_failed"),
         (None, "no_record"),
     ] {
-        assert_eq!(decide_ssh(record), Err(label));
-        let err = incomplete(label);
+        let check = decide_ssh(record).unwrap_err();
+        assert_eq!(check.as_str(), label);
+        let err = incomplete(check);
         assert_eq!(err.code, SandboxErrorCode::GuestUnavailable);
         assert_eq!(
             err.readiness_reason(),
             Some(ReadinessFailureReason::SshIdentityIncomplete)
         );
         assert!(err.message.contains(label), "{err}");
+        assert_eq!(err.readiness_check(), Some(check));
+        assert_eq!(err.diagnostic(), Some(label));
     }
 }
 

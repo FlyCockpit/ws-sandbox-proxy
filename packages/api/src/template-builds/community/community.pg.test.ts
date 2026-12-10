@@ -27,6 +27,7 @@ vi.mock("../../sandbox/image-store/config", async (original) => ({
  * CAPTURING (its own role, cleanup rule and key namespace), publish on pass,
  * retire on failure, cancel and manual retire, and UPSTREAM containment.
  */
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { Prisma } from "@wssp/db/client";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
@@ -35,15 +36,22 @@ import { checkAcceptedDispatchAuthority } from "../../lib/sdk-key-access";
 import { recordCaptureResult } from "../../sandbox/image-store/capture-result";
 import { finalizeCapture } from "../../sandbox/image-store/captures";
 import { createSandbox } from "../../sandbox/services/sandboxes";
+import { retireTemplateRevisionFromApi } from "../../sandbox/services/template-retire";
 import { retireTemplate, retireTemplateRevision } from "../../sandbox/services/templates";
 import { resolveTemplateRevision } from "../../sandbox/template-resolution";
 import { poolFixture } from "../../sandbox/testing/pool-fixtures";
 import { buildActionKey } from "../decide";
-import { advanceTemplateBuild, runTemplateBuildCleanup } from "../orchestrator";
+import { advanceTemplateBuild, finishVerify, runTemplateBuildCleanup } from "../orchestrator";
 import { requestTemplateBuildCancel } from "../service";
 import { buildOwnerFixture, currentOperation, fakeDaemon } from "../testing/build-fixtures";
 import { CommunityIndexClient } from "./index-client";
-import { createCommunityTemplate, retryCommunityTemplate } from "./service";
+import {
+  createCommunityTemplate,
+  refreshCommunityTemplate,
+  retryCommunityTemplate,
+  runCommunityRefreshScan,
+  setCommunityRefresh,
+} from "./service";
 
 const db = await pgTestDatabase();
 afterAll(() => db.close());
@@ -126,6 +134,449 @@ async function verifyVmReady(buildId: string) {
   await db.inspect.sandbox.update({ where: { id: vvm.id }, data: { state: "READY" } });
   return vvm;
 }
+
+/** Durable history only: preparation records without driving extra fake VMs. */
+async function latestFixture() {
+  const f = await owner();
+  const created = await createCommunityTemplate(
+    f.session,
+    {
+      source: "ubuntu-26.04",
+      idempotencyKey: randomUUID(),
+      target: { sandboxHostId: f.host.id },
+    },
+    new Date(),
+    index(),
+  );
+  const add = async (
+    revision: number,
+    patch: Partial<Prisma.SandboxTemplateRevisionUncheckedCreateInput> = {},
+  ) => {
+    const id = randomUUID();
+    const buildId = patch.buildId === undefined ? randomUUID() : patch.buildId;
+    if ((patch.sourceKind ?? "BUILD") === "BUILD" && buildId && buildId !== created.build!.id) {
+      const build = await row(created.build!.id);
+      await db.inspect.sandboxTemplateBuild.create({
+        data: {
+          ...build,
+          id: buildId,
+          idempotencyKey: randomUUID(),
+          recipe: build.recipe as Prisma.InputJsonObject,
+          buildArgs: build.buildArgs as Prisma.InputJsonObject,
+          steps: build.steps as Prisma.InputJsonArray,
+          egressHints: build.egressHints as Prisma.InputJsonArray,
+          placementFailures: build.placementFailures as Prisma.InputJsonArray,
+          egressRequest: build.egressRequest ?? Prisma.DbNull,
+          pendingAction: Prisma.DbNull,
+          state: "SUCCEEDED",
+          revisionId: id,
+          completedAt: new Date(),
+          minutesSettled: true,
+          chargedMinutes: 0,
+          cleanupState: "DONE",
+          cleanupDoneAt: new Date(),
+        },
+      });
+    }
+    return db.inspect.sandboxTemplateRevision.create({
+      data: {
+        id,
+        userId: f.id,
+        templateId: created.template.id,
+        revision,
+        architecture: "x86_64",
+        incusFingerprint: BUILT_FP,
+        manifestDigest: "d".repeat(64),
+        sourceKind: "BUILD",
+        buildId,
+        recipeDigest: "d".repeat(64),
+        builtWithRoot: true,
+        builtWithWsspRecipe: true,
+        captureTag: "latest",
+        ...patch,
+      },
+    });
+  };
+  const older = await add(2, { buildId: created.build!.id });
+  const newest = await add(5);
+  await db.inspect.sandboxTemplateBuild.update({
+    where: { id: created.build!.id },
+    data: {
+      state: "SUCCEEDED",
+      revisionId: older.id,
+      completedAt: new Date(),
+      minutesSettled: true,
+      chargedMinutes: 0,
+      cleanupState: "DONE",
+      cleanupDoneAt: new Date(),
+    },
+  });
+  await db.inspect.sandboxTemplateTag.create({
+    data: {
+      userId: f.id,
+      templateId: created.template.id,
+      tag: "latest",
+      revisionId: newest.id,
+    },
+  });
+  const latest = () =>
+    db.inspect.sandboxTemplateTag.findUnique({
+      where: { templateId_tag: { templateId: created.template.id, tag: "latest" } },
+    });
+  const resolve = () =>
+    db.prisma.$transaction((tx) => resolveTemplateRevision(tx, f.session, created.template.slug));
+  return { ...f, created, older, newest, add, latest, resolve };
+}
+
+type LatestFixture = Awaited<ReturnType<typeof latestFixture>>;
+const retireLatestRevision = (
+  f: LatestFixture,
+  revisionId: string,
+  via: "browser" | "api",
+  idempotencyKey = randomUUID(),
+) =>
+  via === "browser"
+    ? retireTemplateRevision(f.session, { id: revisionId })
+    : retireTemplateRevisionFromApi(f.session, {
+        templateId: f.created.template.id,
+        revisionId,
+        idempotencyKey,
+      });
+
+describe("community latest retirement and legacy repair (R4)", () => {
+  it.each(["browser", "api"] as const)(
+    "%s retirement promotes the remaining prepared revision, is idempotent, and refresh rebuilds the last",
+    async (via) => {
+      const f = await latestFixture();
+      await retireLatestRevision(f, f.newest.id, via);
+      expect(await f.latest()).toMatchObject({ revisionId: f.older.id });
+      expect(await f.resolve()).toMatchObject({ id: f.older.id });
+      const first = await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({
+        where: { id: f.newest.id },
+      });
+      expect(first).toMatchObject({ retiredAt: expect.any(Date), retiredReason: "manual" });
+      await retireLatestRevision(f, f.newest.id, via);
+      expect(
+        await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({ where: { id: first.id } }),
+      ).toMatchObject({ retiredAt: first.retiredAt, retiredReason: first.retiredReason });
+      await retireLatestRevision(f, f.older.id, via);
+      expect(await f.latest()).toBeNull();
+      await expect(f.resolve()).rejects.toMatchObject({
+        data: { code: "sandbox.template_not_found" },
+      });
+      const refreshed = await refreshCommunityTemplate(
+        f.session,
+        { templateId: f.created.template.id, idempotencyKey: randomUUID() },
+        new Date(),
+        index(),
+      );
+      expect(refreshed).toMatchObject({ existing: false, build: { state: "QUEUED" } });
+      // Retry does not expose a revision before its verification passes.
+      expect(await f.latest()).toBeNull();
+    },
+  );
+
+  it("chooses revision number order and excludes pending, upstream, manual, capture and USER build outputs", async () => {
+    const f = await latestFixture();
+    await db.inspect.sandboxTemplateRevision.update({
+      where: { id: f.older.id },
+      data: { createdAt: new Date("2040-01-01T00:00:00Z") },
+    });
+    const replacement = await f.add(3, { createdAt: new Date("2000-01-01T00:00:00Z") });
+    await f.add(6, { pendingVerifyBuildId: randomUUID() });
+    await f.add(7, {
+      sourceKind: "UPSTREAM",
+      buildId: null,
+      builtWithRoot: false,
+      builtWithWsspRecipe: false,
+      recipeDigest: null,
+      captureTag: null,
+    });
+    await f.add(8, { sourceKind: "MANUAL", buildId: null, builtWithWsspRecipe: false });
+    await f.add(9, { sourceKind: "CAPTURE", buildId: null, builtWithWsspRecipe: false });
+    const userOutput = await f.add(10, { builtWithWsspRecipe: false });
+    await db.inspect.sandboxTemplateBuild.update({
+      where: { id: userOutput.buildId! },
+      data: { origin: "USER" },
+    });
+    const orphan = await f.add(11, { builtWithWsspRecipe: false });
+    await db.inspect.sandboxTemplateBuild.delete({ where: { id: orphan.buildId! } });
+    await retireLatestRevision(f, f.newest.id, "browser");
+    expect(await f.latest()).toMatchObject({ revisionId: replacement.id });
+    expect(await f.resolve()).toMatchObject({ id: replacement.id });
+    await retireLatestRevision(f, replacement.id, "browser");
+    await retireLatestRevision(f, f.older.id, "browser");
+    expect(await f.latest()).toBeNull();
+  });
+
+  it.each(["refresh", "scan", "browser", "api"] as const)(
+    "%s preserves a healthy foreign-host latest without recipe provenance",
+    async (via) => {
+      const f = await latestFixture();
+      await db.inspect.sandboxTemplateRevision.update({
+        where: { id: f.newest.id },
+        data: { builtWithWsspRecipe: false, builtOnForeignHost: true },
+      });
+      // A newer eligible preparation must not displace the healthy holder.
+      await f.add(10);
+      if (via === "refresh")
+        await refreshCommunityTemplate(
+          f.session,
+          { templateId: f.created.template.id, idempotencyKey: randomUUID() },
+          new Date(),
+          index(),
+        );
+      else if (via === "scan") await runCommunityRefreshScan(new Date(), index());
+      else await retireLatestRevision(f, f.older.id, via);
+      expect(await f.latest()).toMatchObject({ revisionId: f.newest.id });
+      expect(await f.resolve()).toMatchObject({ id: f.newest.id });
+    },
+  );
+
+  it("selects a verified foreign-host COMMUNITY_PREP replacement without recipe provenance", async () => {
+    const f = await latestFixture();
+    const foreign = await f.add(4, { builtWithWsspRecipe: false, builtOnForeignHost: true });
+    await retireLatestRevision(f, f.newest.id, "api");
+    expect(await f.latest()).toMatchObject({ revisionId: foreign.id });
+    expect(await f.resolve()).toMatchObject({ id: foreign.id });
+  });
+
+  it("verification publishes a foreign-host community output and later refresh keeps it", async () => {
+    const f = await owner();
+    const { created, buildId, revisionId } = await toVerify(f);
+    await db.inspect.sandboxTemplateRevision.update({
+      where: { id: revisionId },
+      data: { builtWithWsspRecipe: false, builtOnForeignHost: true },
+    });
+    await finishVerify({ id: buildId, userId: f.id }, { pass: true, revisionId }, new Date());
+    const latest = () =>
+      db.inspect.sandboxTemplateTag.findUnique({
+        where: { templateId_tag: { templateId: created.template.id, tag: "latest" } },
+      });
+    expect(await latest()).toMatchObject({ revisionId });
+    await refreshCommunityTemplate(
+      f.session,
+      { templateId: created.template.id, idempotencyKey: randomUUID() },
+      new Date(),
+      index(),
+    );
+    expect(await latest()).toMatchObject({ revisionId });
+    expect(await row(buildId)).toMatchObject({ state: "SUCCEEDED" });
+  });
+
+  it("verification refuses an output whose history is not a COMMUNITY_PREP build and rolls back publication", async () => {
+    const f = await owner();
+    const { created, buildId, revisionId } = await toVerify(f);
+    await db.inspect.sandboxTemplateBuild.update({
+      where: { id: buildId },
+      data: { origin: "USER" },
+    });
+    await expect(
+      finishVerify({ id: buildId, userId: f.id }, { pass: true, revisionId }, new Date()),
+    ).rejects.toThrow("Community verify output is not eligible for latest");
+    expect(
+      await db.inspect.sandboxTemplateTag.findUnique({
+        where: { templateId_tag: { templateId: created.template.id, tag: "latest" } },
+      }),
+    ).toBeNull();
+    expect(
+      await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({ where: { id: revisionId } }),
+    ).toMatchObject({ pendingVerifyBuildId: buildId });
+    expect(await row(buildId)).toMatchObject({ state: "CAPTURING" });
+  });
+
+  it.each(["older", "pending", "upstream"] as const)(
+    "retiring a non-latest %s revision preserves healthy latest",
+    async (kind) => {
+      const f = await latestFixture();
+      // A newer live preparation alone must not displace a healthy tag.
+      await f.add(10);
+      const target =
+        kind === "older"
+          ? f.older
+          : kind === "pending"
+            ? await f.add(6, { pendingVerifyBuildId: randomUUID() })
+            : await db.inspect.sandboxTemplateRevision.findFirstOrThrow({
+                where: { templateId: f.created.template.id, sourceKind: "UPSTREAM" },
+              });
+      await retireLatestRevision(f, target.id, "browser");
+      expect(await f.latest()).toMatchObject({ revisionId: f.newest.id });
+      expect(await f.resolve()).toMatchObject({ id: f.newest.id });
+    },
+  );
+
+  it.each([true, false])(
+    "refresh repairs legacy retired latest; replacement=%s",
+    async (hasReplacement) => {
+      const f = await latestFixture();
+      const retiredAt = new Date("2026-01-01T00:00:00Z");
+      await db.inspect.sandboxTemplateRevision.updateMany({
+        where: { id: { in: hasReplacement ? [f.newest.id] : [f.newest.id, f.older.id] } },
+        data: { retiredAt, retiredReason: "manual" },
+      });
+      const result = await refreshCommunityTemplate(
+        f.session,
+        { templateId: f.created.template.id, idempotencyKey: randomUUID() },
+        new Date(),
+        index(),
+      );
+      if (hasReplacement) {
+        expect(await f.latest()).toMatchObject({ revisionId: f.older.id });
+        expect(await f.resolve()).toMatchObject({ id: f.older.id });
+        // Same upstream is unchanged only AFTER choosing the live holder.
+        expect(result).toEqual({ kind: "skipped", reason: "unchanged" });
+      } else {
+        expect(await f.latest()).toBeNull();
+        expect(result).toMatchObject({ existing: false, build: { state: "QUEUED" } });
+      }
+    },
+  );
+
+  it("re-retiring a different revision repairs any invalid latest and preserves its original retirement reason", async () => {
+    const f = await latestFixture();
+    const retiredAt = new Date("2026-01-01T00:00:00Z");
+    await db.inspect.sandboxTemplateRevision.update({
+      where: { id: f.newest.id },
+      data: { retiredAt, retiredReason: "auto_prune" },
+    });
+    const other = await f.add(4, { retiredAt, retiredReason: "retention" });
+    await retireLatestRevision(f, other.id, "api");
+    expect(await f.latest()).toMatchObject({ revisionId: f.older.id });
+    expect(
+      await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({ where: { id: other.id } }),
+    ).toMatchObject({ retiredAt, retiredReason: "retention" });
+  });
+
+  it("rolls back retirement and tag repair together on write failure, then permits retry", async () => {
+    const f = await latestFixture();
+    const gate = db.pauseAt("retire-failure", { before: "sandboxTemplateTag.update" });
+    const failure = new Error("injected tag write failure");
+    const retiring = db.run("retire-failure", () =>
+      retireLatestRevision(f, f.newest.id, "browser"),
+    );
+    // The browser procedure masks internal causes; the rollback below is the assertion.
+    const rejected = expect(retiring).rejects.toThrow();
+    try {
+      await gate.waitReached();
+    } finally {
+      gate.fail(failure);
+    }
+    await rejected;
+    expect(await f.latest()).toMatchObject({ revisionId: f.newest.id });
+    expect(
+      await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({ where: { id: f.newest.id } }),
+    ).toMatchObject({ retiredAt: null, retiredReason: null });
+    await retireLatestRevision(f, f.newest.id, "browser");
+    expect(await f.resolve()).toMatchObject({ id: f.older.id });
+  });
+
+  it("community-only retry, refresh and settings return not_found for a private template", async () => {
+    const f = await owner();
+    const input = { templateId: f.base.templateId, idempotencyKey: randomUUID() };
+    await expect(
+      retryCommunityTemplate(f.session, input, new Date(), index()),
+    ).rejects.toMatchObject({
+      data: { code: "sandbox.template_not_found" },
+    });
+    await expect(
+      refreshCommunityTemplate(f.session, input, new Date(), index()),
+    ).rejects.toMatchObject({
+      data: { code: "sandbox.template_not_found" },
+    });
+    await expect(
+      setCommunityRefresh(f.session, { templateId: f.base.templateId, refresh: false }),
+    ).rejects.toMatchObject({ data: { code: "sandbox.template_not_found" } });
+  });
+
+  it.each(["browser", "api"] as const)(
+    "%s private retirement preserves the owner's tag",
+    async (via) => {
+      const f = await latestFixture();
+      if (via === "browser") await retireTemplateRevision(f.session, { id: f.base.id });
+      else
+        await retireTemplateRevisionFromApi(f.session, {
+          templateId: f.base.templateId,
+          revisionId: f.base.id,
+          idempotencyKey: randomUUID(),
+        });
+      expect(
+        await db.inspect.sandboxTemplateTag.findUnique({
+          where: { templateId_tag: { templateId: f.base.templateId, tag: "latest" } },
+        }),
+      ).toMatchObject({ revisionId: f.base.id });
+      await expect(
+        db.prisma.$transaction((tx) => resolveTemplateRevision(tx, f.session, f.base.slug)),
+      ).rejects.toMatchObject({ data: { code: "sandbox.template_not_found" } });
+    },
+  );
+
+  it.each(["retire", "verify"] as const)(
+    "serializes %s first against verify publishing latest",
+    async (first) => {
+      const f = await owner();
+      const { created, buildId, revisionId } = await toVerify(f);
+      const older = await db.inspect.sandboxTemplateRevision.create({
+        data: {
+          userId: f.id,
+          templateId: created.template.id,
+          revision: 3,
+          architecture: "x86_64",
+          incusFingerprint: BUILT_FP,
+          manifestDigest: "d".repeat(64),
+          sourceKind: "BUILD",
+          buildId: randomUUID(),
+          recipeDigest: "d".repeat(64),
+          builtWithRoot: true,
+          builtWithWsspRecipe: true,
+          captureTag: "latest",
+        },
+      });
+      await db.inspect.sandboxTemplateTag.create({
+        data: {
+          userId: f.id,
+          templateId: created.template.id,
+          tag: "latest",
+          revisionId: older.id,
+        },
+      });
+      const actions = {
+        retire: () => retireTemplateRevision(f.session, { id: older.id }),
+        verify: () =>
+          finishVerify({ id: buildId, userId: f.id }, { pass: true, revisionId }, new Date()),
+      };
+      const second = first === "retire" ? "verify" : "retire";
+      const commit = db.pauseAt(first, { before: "$transaction.commit" });
+      const a = db.run(first, actions[first]);
+      let b: Promise<unknown> | undefined;
+      try {
+        await commit.waitReached();
+        b = db.run(second, actions[second]);
+        await db.waitUntilBlocked(second, { by: first });
+      } finally {
+        commit.release();
+        await Promise.all([a, b]);
+      }
+      const latest = await db.inspect.sandboxTemplateTag.findUniqueOrThrow({
+        where: { templateId_tag: { templateId: created.template.id, tag: "latest" } },
+        include: { Revision: true },
+      });
+      expect(latest).toMatchObject({
+        revisionId,
+        Revision: {
+          retiredAt: null,
+          pendingVerifyBuildId: null,
+          sourceKind: "BUILD",
+          builtWithWsspRecipe: true,
+        },
+      });
+      expect(
+        await db.prisma.$transaction((tx) =>
+          resolveTemplateRevision(tx, f.session, created.template.slug),
+        ),
+      ).toMatchObject({ id: revisionId });
+    },
+  );
+});
 
 describe("community create (S8, criterion 1)", () => {
   it.each([

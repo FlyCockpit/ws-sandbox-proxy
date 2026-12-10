@@ -198,8 +198,8 @@ fn open_message(fence: &ChannelFence, kind: ChannelKind) -> ServerControlMessage
             cols: 80,
             term: "xterm-256color".into(),
         }),
-        port: None,
-        path: None,
+        port: (kind == ChannelKind::Tcp).then_some(8080),
+        path: (kind == ChannelKind::Unix).then(|| "/tmp/test.sock".into()),
     }
 }
 
@@ -1291,12 +1291,10 @@ fn a_setup_failure_exits_with_an_error_and_forgets_the_channel() {
     assert!(data(&out).is_empty());
     assert_eq!(refusal(&out), code(SandboxErrorCode::UnsupportedCapability));
     let exit = exit(&out).unwrap();
-    assert!(
-        exit.error
-            .unwrap()
-            .message
-            .starts_with("guest_scope_unavailable"),
-    );
+    let error = exit.error.unwrap();
+    assert!(error.message.starts_with("guest_scope_unavailable"));
+    assert!(error.reason.is_none());
+    assert!(error.check.is_none());
     assert_eq!(exit.frames, (0, 0));
     // The scope is kill-closed; the registry entry and slot are released.
     assert_eq!(closes(&control(&rig, "ch-1")), vec!["kill"]);
@@ -1309,6 +1307,52 @@ fn a_setup_failure_exits_with_an_error_and_forgets_the_channel() {
 }
 
 // ------------------------------------------------------------- capacity ----
+
+#[test]
+fn missing_python3_channel_refusal_names_the_tool_and_releases_custody() {
+    for kind in [
+        ChannelKind::Pty,
+        ChannelKind::Exec,
+        ChannelKind::Tcp,
+        ChannelKind::Unix,
+    ] {
+        let mut rig = rig();
+        rig.fake.fail_channel_python3_setup(true);
+        let fence = fence("ch-python3");
+        assert!(open(&mut rig, &fence, kind).is_empty());
+        let out = drive(&mut rig, has_exit);
+        assert!(ready(&out).is_none());
+        assert!(data(&out).is_empty());
+        assert_eq!(refusal(&out), code(SandboxErrorCode::GuestUnavailable));
+        let frame = out
+            .iter()
+            .find_map(|out| match out {
+                Out::Text(frame @ DaemonControlMessage::ChannelExit { .. }) => Some(frame),
+                _ => None,
+            })
+            .unwrap();
+        // The daemon frame encoder is crate-private; its error detail is the
+        // same serde value the wire carries.
+        let DaemonControlMessage::ChannelExit {
+            error: Some(error), ..
+        } = frame
+        else {
+            panic!("channel exit without an error: {frame:?}");
+        };
+        let wire = serde_json::json!({ "error": serde_json::to_value(error).unwrap() });
+        assert_eq!(wire["error"]["code"], "guest_unavailable");
+        assert_eq!(wire["error"]["reason"], "guest_tooling");
+        assert_eq!(wire["error"]["check"], "python3_missing");
+        assert_eq!(
+            wire["error"]["message"],
+            sandbox_runtime::RuntimeError::guest_python3_missing().message
+        );
+        assert_eq!(rig.host.live_channels(), 0);
+        assert!(rig.slots.wait_idle(Duration::from_secs(2)));
+        rig.fake.fail_channel_python3_setup(false);
+        opened(&mut rig, "ch-next", kind);
+    }
+}
 
 #[test]
 fn slots_cap_pty_channels_per_host() {

@@ -38,6 +38,7 @@ const SandboxErrorCode = {
   imageQuotaExceeded: "sandbox.image_quota_exceeded",
   templateUnavailable: "sandbox.template_unavailable",
   templateRevisionExists: "sandbox.template_revision_exists",
+  templateSlugExists: "sandbox.template_slug_exists",
   hostNotFound: "sandbox.host_not_found",
   poolNotFound: "sandbox.pool_not_found",
   poolNoCompatibleHost: "sandbox.pool_no_compatible_host",
@@ -261,6 +262,14 @@ export function templateRevisionExists() {
   return sandboxOrpcError(
     SandboxErrorCode.templateRevisionExists,
     "This template revision already exists.",
+    "CONFLICT",
+  );
+}
+
+export function templateSlugExists() {
+  return sandboxOrpcError(
+    SandboxErrorCode.templateSlugExists,
+    "A template with this slug already exists. Capture or build into it with its templateId (CLI: --template <slug>), or choose another slug.",
     "CONFLICT",
   );
 }

@@ -58,6 +58,7 @@ impl From<Option<BuildBinding>> for GateProof {
 
 fn refused(code: SandboxErrorCode, message: &str) -> DispatchError {
     DispatchError {
+        check: None,
         reason: None,
         code: code.into(),
         message: message.into(),
@@ -111,6 +112,7 @@ fn root_gate(
     let root_step = d.run_as.is_some() || d.build_copy.is_some();
     match d.kind.as_str() {
         "sandbox.create" if d.build.is_some() && d.nested_virt.is_some() => Err(DispatchError {
+            check: None,
             reason: Some(sandbox_protocol::NestedVirtRefusalReason::NestedVirt.into()),
             code: SandboxErrorCode::UnsupportedCapability.into(),
             message: "build sandboxes never carry nested virtualization".into(),

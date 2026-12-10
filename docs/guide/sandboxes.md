@@ -961,6 +961,14 @@ readiness budget (at most 90 s for this step) ends, the create fails with
 `ssh_identity_incomplete` (`guest_unavailable` with that `details.reason`)
 and the VM is destroyed; if the budget ended before anything could be
 checked it is `agent_timeout`. An image without sshd needs nothing.
+
+The daemon's lifecycle WARN/ERROR line identifies the failed check in
+`detail=` (for example `detail=sshd_inactive` or `detail=host_keys`). The
+operation detail retains that constant check alongside its readiness reason;
+the API exposes them as `readinessCheck` and `readinessReason`, including when
+the error is promoted to `ssh_identity_incomplete`, `root_disk_not_grown`,
+`guest_sudo_unavailable`, `guest_root_granted`, or `restore_boot_failed`.
+These fields contain fixed labels, never guest output or host command text.
 Images without that marker (cloud-init enabled, upstream images, revisions
 published before it) are not checked. Like root growth this runs at create
 only (and when the daemon recovers an interrupted create), and it is

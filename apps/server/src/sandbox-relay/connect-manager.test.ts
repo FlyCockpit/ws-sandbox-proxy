@@ -277,6 +277,28 @@ afterEach(() => {
 });
 
 describe("connect manager: connection, open and identity", () => {
+  it("projects typed host diagnostics to the strict wssp.connect.v1 code/message error", () => {
+    const { connection, client } = connect();
+    const fence = openExec(connection);
+    const message = "guest_python3_missing: install python3 in the image";
+    exit(fence, {
+      error: {
+        code: "guest_unavailable",
+        message,
+        reason: "guest_tooling",
+        check: "python3_missing",
+      },
+    });
+    expect(client.frames("exit")).toEqual([
+      {
+        type: "exit",
+        channel: 1,
+        frames: { stdout: 0, stderr: 0 },
+        error: { code: "guest_unavailable", message },
+      },
+    ]);
+  });
+
   it("sends hello first, then opens a channel under a server-minted fence", () => {
     const { connection, client } = connect();
     expect(client.text[0]).toEqual({

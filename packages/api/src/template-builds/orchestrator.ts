@@ -23,6 +23,7 @@ import {
   UBUNTU_CLOUD_SMOKE_V1,
   VERIFY_WINDOW_MINUTES,
 } from "./community/catalog";
+import { findCommunityLatestEligibleRevision } from "./community/latest";
 import { startCommunityRefreshSchedule } from "./community/refresh-schedule";
 import {
   TEMPLATE_BUILD_CONTEXT_SEALED_MAX_MS,
@@ -1281,8 +1282,10 @@ export async function finishVerify(
       select: { templateId: true },
     });
     if (!head) return;
-    const [template] = await tx.$queryRaw<{ archivedAt: Date | null }[]>`
-      SELECT "archivedAt" FROM sandbox_logical_template
+    const [template] = await tx.$queryRaw<
+      { archivedAt: Date | null; communitySource: string | null }[]
+    >`
+      SELECT "archivedAt", "communitySource" FROM sandbox_logical_template
       WHERE id = ${head.templateId} AND "userId" = ${candidate.userId} FOR UPDATE`;
     await tx.$queryRaw`SELECT id FROM sandbox_template_build WHERE id = ${candidate.id} AND "userId" = ${candidate.userId} FOR UPDATE`;
     await tx.$queryRaw`SELECT id FROM sandbox_template_revision WHERE id = ${outcome.revisionId} AND "userId" = ${candidate.userId} FOR UPDATE`;
@@ -1329,6 +1332,16 @@ export async function finishVerify(
       where: { id: outcome.revisionId },
       data: { pendingVerifyBuildId: null },
     });
+    // The same eligibility boundary owns publication and later tag repair.
+    if (
+      template?.communitySource &&
+      !(await findCommunityLatestEligibleRevision(tx, {
+        ownerId: build.userId,
+        templateId: build.templateId,
+        revisionId: outcome.revisionId,
+      }))
+    )
+      throw new Error("Community verify output is not eligible for latest");
     await tx.$queryRaw`SELECT id FROM sandbox_template_tag WHERE "templateId" = ${build.templateId} AND "userId" = ${build.userId} ORDER BY id FOR UPDATE`;
     await tx.sandboxTemplateTag.upsert({
       where: { templateId_tag: { templateId: build.templateId, tag: build.tag } },
