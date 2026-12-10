@@ -1717,6 +1717,77 @@ fn a_kill_close_of_the_channel_exits_125_and_a_lost_socket_too() {
     );
 }
 
+/// An `exit` (with the output it counts) followed at once by a dropped
+/// connection (no `end`, no closing handshake, as a proxy or edge restart
+/// does) still decides the result: the output is written and the CLI exits
+/// with the guest's code, not 125 `connect.lost`. The frames and the drop
+/// leave in one write, so the CLI reads them in the same poll.
+#[test]
+fn an_exit_followed_by_a_dropped_connection_still_decides_the_result() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = Fake::new(|_| {
+        Action::Accept(Box::new(|peer: &mut Peer| {
+            peer.hello("sbx_1");
+            peer.open();
+            peer.ready_exec();
+            let mut frames = vec![
+                Message::binary(
+                    wire::encode_data(&DataMetadata::new(1, DataStream::Stdout, 0), b"hi\n")
+                        .unwrap(),
+                ),
+                Message::binary(
+                    wire::encode_data(&DataMetadata::new(1, DataStream::Stderr, 0), b"oops\n")
+                        .unwrap(),
+                ),
+            ];
+            for frame in [
+                ServerControl::Eof {
+                    channel: 1,
+                    stream: wire::OutputStream::Stdout,
+                    frames: 1,
+                },
+                ServerControl::Eof {
+                    channel: 1,
+                    stream: wire::OutputStream::Stderr,
+                    frames: 1,
+                },
+                ServerControl::Exit {
+                    channel: 1,
+                    exit_code: Some(7),
+                    signal: None,
+                    intent: None,
+                    error: None,
+                    frames: ExitFrames {
+                        stdout: 1,
+                        stderr: 1,
+                    },
+                },
+            ] {
+                frames.push(Message::text(wire::encode_control(&frame).unwrap()));
+            }
+            for frame in frames {
+                peer.ws.write(frame).unwrap();
+            }
+            peer.ws.flush().unwrap();
+            peer.ws
+                .get_mut()
+                .shutdown(std::net::Shutdown::Both)
+                .unwrap();
+        }))
+    });
+    let output = run(
+        command(
+            root.path(),
+            &fake.url,
+            &["sandbox", "shell", "sbx_1", "--", "sh", "-c", "exit 7"],
+        ),
+        None,
+    );
+    assert_eq!(output.status.code(), Some(7), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "hi\n");
+    assert_eq!(text(&output.stderr), "oops\n");
+}
+
 #[test]
 fn a_protocol_violation_by_the_server_ends_the_session() {
     let root = tempfile::tempdir().unwrap();

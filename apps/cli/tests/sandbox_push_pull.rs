@@ -28,8 +28,8 @@ use serde_json::{Value, json};
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::{Message, WebSocket};
 use wssp::connect_client::wire::{
-    self, ClientControl, DataMetadata, DataStream, ExitFrames, Limits, OutputStream, PerKind,
-    ServerControl, StdinStream,
+    self, ClientControl, DataMetadata, DataStream, ExitFrames, Intent, Limits, OutputStream,
+    PerKind, ServerControl, StdinStream,
 };
 
 const SECRET: &str = "wssp_sdk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -147,6 +147,7 @@ impl Fake {
                         let ws = tungstenite::accept_hdr(stream, accept_subprotocol).unwrap();
                         let mut peer = Peer { ws };
                         session(&mut peer);
+                        peer.finish_close();
                     }
                 }
             }
@@ -181,6 +182,45 @@ enum ChildPipeEvent {
 }
 
 impl Peer {
+    /// End the session as the real relay does, never by dropping the socket
+    /// with the client's bytes unread: read (and drop) what the client still
+    /// sends until its Close frame (answered by tungstenite) or the end of
+    /// the stream. A drop could reset the connection, and the reset can
+    /// discard the frames the client had not read yet (a pull's `exit`).
+    fn finish_close(&mut self) {
+        let _ = self
+            .ws
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_millis(100)));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match self.ws.read() {
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                // `ConnectionClosed` once the handshake is done, or any failure.
+                Err(_) => return,
+            }
+            let _ = self.ws.flush();
+        }
+    }
+
+    /// The relay's answer to a client `close` (sshd semantics): the node
+    /// hangs the channel up and its `exit{intent: client}` follows.
+    fn exit_closed(&mut self, channel: u32, stdout: u64, stderr: u64) {
+        self.send(&ServerControl::Exit {
+            channel,
+            exit_code: None,
+            signal: None,
+            intent: Some(Intent::Client),
+            error: None,
+            frames: ExitFrames { stdout, stderr },
+        });
+    }
+
     fn send(&mut self, frame: &ServerControl) {
         let _ = self
             .ws
@@ -347,7 +387,9 @@ impl Peer {
         let mut err_seq = 0_u64;
         let mut err_acked = 0_u64;
 
-        let mut client_closed = false;
+        // The client closed the channel (`close`) or the whole socket.
+        let mut channel_closed = false;
+        let mut socket_gone = false;
 
         loop {
             // Drain ready child stdout/stderr chunks without blocking.
@@ -432,13 +474,13 @@ impl Peer {
                 Frame::Control(ClientControl::Close { channel: ch }) if ch == channel => {
                     stdin_tx.take();
                     let _ = child.kill();
-                    client_closed = true;
+                    channel_closed = true;
                     break;
                 }
                 Frame::Closed => {
                     stdin_tx.take();
                     let _ = child.kill();
-                    client_closed = true;
+                    socket_gone = true;
                     break;
                 }
                 Frame::WouldBlock | Frame::Control(_) | Frame::Data(_, _) => {}
@@ -451,7 +493,11 @@ impl Peer {
         let _ = out_reader.join();
         let _ = err_reader.join();
 
-        if client_closed {
+        if socket_gone {
+            return;
+        }
+        if channel_closed {
+            self.exit_closed(channel, out_seq, err_seq);
             return;
         }
 
@@ -478,6 +524,18 @@ impl Peer {
     /// Stream prebuilt raw bytes on stdout for hostile-tarball pull tests,
     /// respecting the client's credit window for multi-frame payloads.
     fn serve_raw_pull(&mut self, sandbox: &str, payload: &[u8], exit_code: i32) {
+        self.serve_raw_pull_then(sandbox, payload, exit_code, false);
+    }
+
+    /// [`Peer::serve_raw_pull`]; with `drop_after_exit` the connection is
+    /// shut down right after the `exit` (no `end`, no closing handshake).
+    fn serve_raw_pull_then(
+        &mut self,
+        sandbox: &str,
+        payload: &[u8],
+        exit_code: i32,
+        drop_after_exit: bool,
+    ) {
         let lim = limits();
         let window = lim.window_frames.exec;
         self.send(&ServerControl::Hello {
@@ -503,7 +561,11 @@ impl Peer {
                         seq: ack_seq,
                         ..
                     }) => acked = acked.max(ack_seq + 1),
-                    Frame::Control(ClientControl::Close { .. }) | Frame::Closed => return,
+                    Frame::Control(ClientControl::Close { .. }) => {
+                        self.exit_closed(channel, seq, 0);
+                        return;
+                    }
+                    Frame::Closed => return,
                     _ => {}
                 }
             }
@@ -526,6 +588,10 @@ impl Peer {
                 stderr: 0,
             },
         });
+        if drop_after_exit {
+            let _ = self.ws.get_mut().shutdown(std::net::Shutdown::Both);
+            return;
+        }
         let _ = self
             .ws
             .get_mut()
@@ -1068,6 +1134,167 @@ fn pull_rejects_hostile_tarballs_and_size_caps_over_wire() {
     }
 }
 
+/// A pull of a missing guest path served the way the relay can order it:
+/// the empty stdout ends first, and the guest's stderr and `exit 3` follow
+/// `gap` later; with `reset` the server then drops the TCP connection with
+/// no closing handshake. Returns whether the client sent `close`.
+fn serve_missing_path(peer: &mut Peer, gap: Duration, reset: bool, message: &str) -> bool {
+    peer.send(&ServerControl::Hello {
+        connection_id: "c-gone".into(),
+        sandbox_id: "sbx_gone".into(),
+        limits: limits(),
+    });
+    let channel = match peer.recv() {
+        Frame::Control(ClientControl::Open { channel, .. }) => channel,
+        _ => panic!("expected open"),
+    };
+    peer.send(&ServerControl::Ready { channel, pty: None });
+    peer.send(&ServerControl::Eof {
+        channel,
+        stream: OutputStream::Stdout,
+        frames: 0,
+    });
+    let _ = peer
+        .ws
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_millis(20)));
+    let mut closed = false;
+    let until = Instant::now() + gap;
+    while Instant::now() < until {
+        if let Frame::Control(ClientControl::Close { .. }) = peer.recv_nonblocking() {
+            closed = true;
+        }
+    }
+    peer.send_data(channel, DataStream::Stderr, 0, message.as_bytes());
+    peer.send(&ServerControl::Eof {
+        channel,
+        stream: OutputStream::Stderr,
+        frames: 1,
+    });
+    peer.send(&ServerControl::Exit {
+        channel,
+        exit_code: Some(3),
+        signal: None,
+        intent: None,
+        error: None,
+        frames: ExitFrames {
+            stdout: 0,
+            stderr: 1,
+        },
+    });
+    if reset {
+        let _ = peer.ws.get_mut().shutdown(std::net::Shutdown::Both);
+    }
+    closed
+}
+
+/// The v1.5.0 release race: a missing guest path ends stdout empty before
+/// its stderr and exit arrive, and the extractor's empty-archive failure
+/// must not close the channel (that discarded the guest's stderr) nor
+/// replace the guest's `exit 3`; a connection reset right after the exit
+/// must not either.
+#[test]
+fn pull_missing_guest_path_keeps_the_guest_error_over_races_and_resets() {
+    let message = "wssp: guest path not found: ~/gone";
+    for (gap, reset) in [
+        (Duration::from_millis(400), false),
+        (Duration::ZERO, true),
+        (Duration::from_millis(400), true),
+    ] {
+        let closed = Arc::new(AtomicBool::new(false));
+        let seen = closed.clone();
+        let fake = Fake::new(move |_| {
+            let seen = seen.clone();
+            Action::Accept(Box::new(move |peer| {
+                if serve_missing_path(peer, gap, reset, message) {
+                    seen.store(true, Ordering::SeqCst);
+                }
+            }))
+        });
+        let dest = tempfile::tempdir().unwrap();
+        let out = run_wssp(
+            &fake.url,
+            &[
+                "sandbox",
+                "pull",
+                "sbx_gone",
+                "~/gone",
+                dest.path().join("out").to_str().unwrap(),
+            ],
+        );
+        drop(fake);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "gap={gap:?} reset={reset}: stderr={stderr}"
+        );
+        assert!(
+            stderr.contains(message),
+            "gap={gap:?} reset={reset}: {stderr}"
+        );
+        assert!(
+            !closed.load(Ordering::SeqCst),
+            "gap={gap:?} reset={reset}: the client closed the channel"
+        );
+    }
+}
+
+/// A pull whose local extractor fails before any archive byte (it cannot
+/// create its staging directory) closes the channel; the relay's answer,
+/// `exit{intent: client}`, must not replace the local error.
+#[test]
+fn pull_reports_a_local_staging_failure_not_the_exit_of_its_own_close() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = tempfile::tempdir().unwrap();
+    fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::write(parent.path().join("probe"), b"x").is_ok() {
+        // Running as root: permissions do not stop the staging directory.
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let fake = Fake::new(move |_| {
+        Action::Accept(Box::new(move |peer| {
+            peer.send(&ServerControl::Hello {
+                connection_id: "c-local".into(),
+                sandbox_id: "sbx_local".into(),
+                limits: limits(),
+            });
+            let channel = match peer.recv() {
+                Frame::Control(ClientControl::Open { channel, .. }) => channel,
+                _ => panic!("expected open"),
+            };
+            peer.send(&ServerControl::Ready { channel, pty: None });
+            loop {
+                match peer.recv() {
+                    Frame::Control(ClientControl::Close { .. }) => {
+                        peer.exit_closed(channel, 0, 0);
+                        return;
+                    }
+                    Frame::Closed => return,
+                    _ => {}
+                }
+            }
+        }))
+    });
+    let out = run_wssp(
+        &fake.url,
+        &[
+            "sandbox",
+            "pull",
+            "sbx_local",
+            "~/data",
+            parent.path().join("out").to_str().unwrap(),
+        ],
+    );
+    drop(fake);
+    fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{stderr}");
+    assert_ne!(out.status.code(), Some(125), "{stderr}");
+    assert!(stderr.contains("creating staging directory"), "{stderr}");
+}
+
 #[test]
 fn pull_missing_guest_path_exits_3_and_missing_scope_exits_8() {
     // Missing guest path -> exit 3
@@ -1560,6 +1787,43 @@ fn pull_handles_trailing_nul_padding_crossing_frame_boundary() {
     assert_eq!(
         fs::read_to_string(out_dir.join("ok.txt")).unwrap(),
         "padded\n"
+    );
+}
+
+/// A pull whose archive and `exit 0` are followed at once by a dropped
+/// connection still succeeds: the exit waits for the extractor thread to
+/// deliver the archive frames, and the loss must not overtake it.
+#[test]
+fn pull_succeeds_when_the_connection_drops_right_after_the_exit() {
+    let mut payload = build_hostile_tar_gz("ok.txt", b'0', b"kept\n", None);
+    payload.resize(payload.len() + 40 * 1024, 0);
+    let bytes = Arc::new(payload);
+    let fake = Fake::new(move |_| {
+        let p = bytes.clone();
+        Action::Accept(Box::new(move |peer| {
+            peer.serve_raw_pull_then("sbx_drop", &p, 0, true);
+        }))
+    });
+    let dest = tempfile::tempdir().unwrap();
+    let out_dir = dest.path().join("out");
+    let out = run_wssp(
+        &fake.url,
+        &[
+            "sandbox",
+            "pull",
+            "sbx_drop",
+            "~/art",
+            out_dir.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "pull failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(out_dir.join("ok.txt")).unwrap(),
+        "kept\n"
     );
 }
 

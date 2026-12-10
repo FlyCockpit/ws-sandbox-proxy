@@ -112,6 +112,9 @@ struct Knobs {
     /// Report a process's exit this much after it exited (ms), so its eofs
     /// reach the client first.
     exit_delay_ms: std::sync::atomic::AtomicU64,
+    /// Drop the connection (a TCP shutdown: no `end`, no closing handshake)
+    /// right after a command's `exit`, as a proxy or edge restart can.
+    drop_after_exit: AtomicBool,
 }
 
 impl Knobs {
@@ -620,6 +623,7 @@ impl Session {
     fn flush_output(&mut self) {
         let mut frames = Vec::new();
         let mut full = 0;
+        let mut command_exited = false;
         for (&channel, chan) in self.channels.iter_mut() {
             if chan.done {
                 continue;
@@ -670,6 +674,7 @@ impl Session {
                 };
             if finished {
                 chan.done = true;
+                command_exited |= matches!(chan.kind, Kind::Pty | Kind::Exec);
                 let (code, signal) = chan.exited.unwrap_or((Some(0), None));
                 frames.push(Message::text(
                     wire::encode_control(&ServerControl::Exit {
@@ -690,6 +695,9 @@ impl Session {
         self.knobs.out_full.store(full, Ordering::SeqCst);
         for frame in frames {
             let _ = self.ws.send(frame);
+        }
+        if command_exited && self.knobs.drop_after_exit.load(Ordering::SeqCst) {
+            let _ = self.ws.get_mut().shutdown(std::net::Shutdown::Both);
         }
     }
 
@@ -4025,6 +4033,39 @@ fn a_commands_exit_status_comes_before_its_eof() {
             }
         }
         assert_eq!(order, ["data", "status", "eof", "close"]);
+    });
+}
+
+/// A command's exit status still reaches the client when the wssp
+/// connection drops right after the exit (no `end`, no closing handshake):
+/// the exit read before the loss is delivered, and the session ends only
+/// after the channel's writer sent the status.
+#[test]
+fn a_commands_exit_status_survives_a_drop_right_after_the_exit() {
+    let world = World::new();
+    world
+        .fake
+        .knobs
+        .drop_after_exit
+        .store(true, Ordering::SeqCst);
+    let direct = direct::connect(&world, &[]);
+    let handle = &direct.handle;
+    direct.runtime.block_on(async {
+        let mut channel = handle.channel_open_session().await.unwrap();
+        channel.exec(true, "echo out; exit 4").await.unwrap();
+        channel.eof().await.unwrap();
+        let mut data = Vec::new();
+        let status = loop {
+            match tokio::time::timeout(Duration::from_secs(30), channel.wait()).await {
+                Ok(Some(russh::ChannelMsg::Data { data: bytes })) => data.extend_from_slice(&bytes),
+                Ok(Some(russh::ChannelMsg::ExitStatus { exit_status })) => break Some(exit_status),
+                Ok(Some(_)) => {}
+                Ok(None) => break None,
+                Err(_) => panic!("no message within 30 s"),
+            }
+        };
+        assert_eq!(status, Some(4), "output so far: {data:?}");
+        assert_eq!(data, b"out\n");
     });
 }
 

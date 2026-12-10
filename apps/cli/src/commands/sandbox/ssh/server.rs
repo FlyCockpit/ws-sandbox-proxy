@@ -33,6 +33,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
@@ -60,6 +61,11 @@ const FINAL_WRITE: Duration = Duration::from_secs(2);
 /// From the start of the end: how long russh may keep reading (the client's
 /// disconnect, the rest of its input) before the session is cut.
 const DISCONNECT_DRAIN: Duration = Duration::from_secs(2);
+/// From the start of a wssp end: how long the exits that arrived before it
+/// may take to reach stdout ([`route`]). Below [`DISCONNECT_DRAIN`], which
+/// would cut the session as an ssh-side end.
+const EXIT_DRAIN: Duration = Duration::from_millis(1500);
+const _: () = assert!(EXIT_DRAIN.as_millis() < DISCONNECT_DRAIN.as_millis());
 /// From the start of the end: until when the connection thread may close
 /// the channels.
 const BRIDGE_DEADLINE: Duration = Duration::from_secs(4);
@@ -1097,10 +1103,47 @@ where
 
 /// Route the connection thread's events to the channel writers; returns
 /// why the connection ended.
-async fn route(mut up: tokio_mpsc::UnboundedReceiver<Up>, routes: Routes) -> anyhow::Error {
+///
+/// An exit that arrived before the connection ended (a reset right after
+/// it, say) still reaches the ssh client: the end starts at once (one
+/// absolute deadline, [`Ending`]), and the session ends only once the
+/// writers of the channels whose exit was routed finished (queued the exit
+/// status, the eof and the close, as sshd sends them) and russh's output
+/// reached stdout ([`Output::drained`]), or [`EXIT_DRAIN`] after the end
+/// started.
+async fn route(
+    mut up: tokio_mpsc::UnboundedReceiver<Up>,
+    routes: Routes,
+    ending: Arc<Ending>,
+    output: Arc<Output>,
+) -> anyhow::Error {
+    // Channels whose exit was routed and whose writer may still run.
+    let mut exiting: Vec<u64> = Vec::new();
+    let writing = |exiting: &[u64]| {
+        let routes = lock(&routes);
+        exiting.iter().any(|local| routes.contains_key(local))
+    };
     while let Some(event) = up.recv().await {
         match event {
-            Up::Ended(error) => return error,
+            Up::Ended(error) => {
+                if exiting.is_empty() {
+                    return error;
+                }
+                let deadline = tokio::time::Instant::from_std(ending.started() + EXIT_DRAIN);
+                while writing(&exiting) && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                // What the writers queued, russh turns into output on its
+                // own turn: drained on two checks in a row, each after the
+                // other tasks had a turn.
+                let mut quiet = 0;
+                while quiet < 2 && tokio::time::Instant::now() < deadline {
+                    tokio::task::yield_now().await;
+                    quiet = if output.drained() { quiet + 1 } else { 0 };
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                return error;
+            }
             // An abort overtakes the channel's queued events.
             Up::Abort { local, abort } => {
                 if let Some(route) = lock(&routes).get(&local) {
@@ -1109,6 +1152,11 @@ async fn route(mut up: tokio_mpsc::UnboundedReceiver<Up>, routes: Routes) -> any
             }
             event => {
                 if let Some(local) = event.local() {
+                    if matches!(event, Up::Exit { .. }) {
+                        let routes = lock(&routes);
+                        exiting.retain(|local| routes.contains_key(local));
+                        exiting.push(local);
+                    }
                     let sender = lock(&routes).get(&local).map(|route| route.events.clone());
                     if let Some(sender) = sender {
                         let _ = sender.send(event);
@@ -1177,11 +1225,28 @@ impl Ending {
     }
 }
 
+/// russh's output in bytes: what russh wrote into the transport, and what
+/// the stdout pump settled (wrote and flushed to stdout, or dropped once
+/// stdout failed).
+#[derive(Debug, Default)]
+struct Output {
+    produced: AtomicU64,
+    settled: AtomicU64,
+}
+
+impl Output {
+    /// Everything russh wrote so far reached stdout (or never will).
+    fn drained(&self) -> bool {
+        self.settled.load(Ordering::SeqCst) >= self.produced.load(Ordering::SeqCst)
+    }
+}
+
 /// The transport as russh sees it (one end of the in-memory duplex): its
 /// shutdown (after the client's disconnect, or at the end) starts the end.
 struct Watched<S> {
     inner: S,
     ending: Arc<Ending>,
+    output: Arc<Output>,
     /// The last write found the transport full (for the test notes).
     full: bool,
 }
@@ -1203,6 +1268,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let polled = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &polled {
+            self.output.produced.fetch_add(*n as u64, Ordering::SeqCst);
+        }
         let full = polled.is_pending();
         if full != self.full {
             self.full = full;
@@ -1336,8 +1404,12 @@ fn writer_gone(fd: &impl std::os::fd::AsFd) -> bool {
 /// russh's output → ssh. A failed write (ssh is gone) starts the end; the
 /// rest of russh's output is then read and dropped, so russh never waits on
 /// it.
-async fn stdout_pump<R, W>(mut from_russh: R, mut output: W, ending: Arc<Ending>)
-where
+async fn stdout_pump<R, W>(
+    mut from_russh: R,
+    mut output: W,
+    ending: Arc<Ending>,
+    settled: Arc<Output>,
+) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
@@ -1355,6 +1427,7 @@ where
                 ending.begin();
             }
         }
+        settled.settled.fetch_add(n as u64, Ordering::SeqCst);
     }
     if writable {
         let _ = output.flush().await;
@@ -1388,13 +1461,20 @@ async fn session(
         stdin_hung_up(),
         ending.clone(),
     ));
-    tokio::spawn(stdout_pump(from_russh, tokio::io::stdout(), ending.clone()));
+    let output = Arc::new(Output::default());
+    tokio::spawn(stdout_pump(
+        from_russh,
+        tokio::io::stdout(),
+        ending.clone(),
+        output.clone(),
+    ));
     let stream = Watched {
         inner: russh_side,
         ending: ending.clone(),
+        output: output.clone(),
         full: false,
     };
-    let router = route(up, routes);
+    let router = route(up, routes, ending.clone(), output);
     tokio::pin!(router);
     // Once the end started, russh gets a fixed time (from that start) to
     // finish reading the client's side, whatever the healthy-session timers

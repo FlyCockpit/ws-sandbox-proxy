@@ -263,6 +263,17 @@ impl Mux {
         self.channels.get(&channel).map(|chan| chan.kind)
     }
 
+    /// Whether some channel's natural exit arrived together with every
+    /// output frame it counts, and waits only for the caller to deliver
+    /// them ([`Mux::delivered`] releases it).
+    pub fn holds_exit(&self) -> bool {
+        self.channels.values().any(|chan| {
+            chan.exit.as_ref().is_some_and(|(frames, _)| {
+                chan.received[0] >= frames.stdout && chan.received[1] >= frames.stderr
+            })
+        })
+    }
+
     /// Whether the channel's exit was released (or it is unknown).
     pub fn is_done(&self, channel: u32) -> bool {
         self.channels

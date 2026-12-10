@@ -501,6 +501,11 @@ where
     let mut exit_outcome: Option<Outcome> = None;
     let mut consumer_done: Option<Result<T>> = None;
     let mut abort_deadline: Option<Instant> = None;
+    // The guest's stdout ended and the extractor saw all of it.
+    let mut stdout_ended = false;
+    // This client closed the channel (its extractor failed): the exit that
+    // follows is the answer to that close, not the guest's result.
+    let mut local_abort = false;
 
     let loop_result: Result<()> = (|| {
         while exit_outcome.is_none() {
@@ -531,6 +536,7 @@ where
                                     channel: ch,
                                     stream: OutputStream::Stdout,
                                 } if ch == channel => {
+                                    stdout_ended = true;
                                     chunk_tx = None;
                                 }
                                 Event::Exit {
@@ -547,7 +553,16 @@ where
                         let failed = res.is_err();
                         consumer_done = Some(res);
                         chunk_tx = None;
-                        if failed && exit_outcome.is_none() {
+                        if failed && exit_outcome.is_none() && stdout_ended && wire_bytes == 0 {
+                            // Nothing is left to stop: the guest closed its
+                            // stdout (a missing path sends no archive at
+                            // all) and its exit is coming, with the stderr
+                            // that says why. Wait for it (bounded) instead
+                            // of closing the channel, which would discard
+                            // that stderr.
+                            abort_deadline = Some(Instant::now() + ABORT_WAIT);
+                        } else if failed && exit_outcome.is_none() {
+                            local_abort = true;
                             let released = connection.abort_channel(channel)?;
                             need_flush = true;
                             abort_deadline = Some(Instant::now() + ABORT_WAIT);
@@ -634,6 +649,7 @@ where
                         channel: ch,
                         stream: OutputStream::Stdout,
                     } if ch == channel => {
+                        stdout_ended = true;
                         chunk_tx = None;
                     }
                     Event::Exit {
@@ -681,6 +697,7 @@ where
     if let Some(ref outcome) = exit_outcome
         && *outcome != Outcome::Code(0)
         && wire_bytes == 0
+        && !local_abort
     {
         return Err(remote_pull_error(outcome.clone(), &stderr_str));
     }

@@ -55,6 +55,9 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_STALL: Duration = Duration::from_secs(30);
 /// Bound of the closing handshake's writes once the session is over.
 const CLOSE_WRITE: Duration = Duration::from_secs(2);
+/// How long a lost connection still waits for the caller to deliver the
+/// output of an `exit` that arrived before the loss ([`Connection::lost`]).
+const LOST_GRACE: Duration = Duration::from_secs(2);
 /// How long one [`Connection::poll`] waits for a frame at most.
 pub const POLL_SLICE: Duration = Duration::from_millis(10);
 /// The wait of [`Connection::poll`] while the caller has work coming that
@@ -149,6 +152,17 @@ pub fn session_ended_of(err: &anyhow::Error) -> Option<&SessionEnded> {
 
 type Socket = WebSocket<MaybeTlsStream<Transport>>;
 
+/// How a session ended after `hello` ([`Connection::end_session`]).
+#[derive(Debug, Clone)]
+struct Lost {
+    ended: SessionEnded,
+    at: Instant,
+    /// A transport loss: an `exit` that arrived before it may still be
+    /// delivered ([`LOST_GRACE`]). Not after an `end` or a protocol
+    /// violation, which end everything at once.
+    hold: bool,
+}
+
 /// One live `wssp.connect.v1` connection.
 pub struct Connection {
     socket: Socket,
@@ -164,6 +178,15 @@ pub struct Connection {
     broken: bool,
     /// The closing handshake was attempted already.
     closed: bool,
+    /// The connection was lost (and when): a write failed, or a read failed
+    /// after frames arrived that the caller had not acted on yet (the poll
+    /// returned them). Later polls report the loss once no `exit` that
+    /// arrived before it waits for its output to be delivered
+    /// ([`mux::Mux::holds_exit`]), or after [`LOST_GRACE`]. Writes are dropped meanwhile (nothing gets through
+    /// any more), so the caller still acts on what arrived before the loss
+    /// (an `exit`, the output before it) instead of failing on the acks it
+    /// owes for it.
+    lost: Option<Lost>,
     /// The read timeout of [`Connection::poll`] now.
     poll_wait: Duration,
     /// When the caller last reported activity ([`Connection::set_busy`]).
@@ -655,6 +678,7 @@ impl Connection {
             last_heard: Instant::now(),
             broken: false,
             closed: false,
+            lost: None,
             poll_wait: POLL_SLICE,
             last_active: None,
             nonblocking: false,
@@ -675,15 +699,48 @@ impl Connection {
     }
 
     fn write(&mut self, message: Message) -> Result<()> {
+        if self.lost.is_some() {
+            return Ok(());
+        }
         match self.socket.write(message) {
             // The frame is queued; the next flush writes it.
             Ok(()) => Ok(()),
             Err(error) if is_interrupted(&error) => Ok(()),
-            Err(error) => Err(self.transport_error(error)),
+            Err(error) => {
+                self.write_lost(error);
+                Ok(())
+            }
         }
     }
 
-    fn transport_error(&mut self, error: tungstenite::Error) -> anyhow::Error {
+    /// A write failed: the connection is lost like a failed read, and the
+    /// next poll reports it ([`Connection::lost`]). A write never reports
+    /// it itself: the frames read before it (an `exit` whose acks were being
+    /// sent) come first.
+    fn write_lost(&mut self, error: tungstenite::Error) {
+        let ended = self.transport_lost(error);
+        self.end_session(ended, true);
+    }
+
+    /// The one transition to an ended session: the first end wins (its
+    /// reason and time; a later failure is its consequence), every later
+    /// poll reports it, and nothing is written any more ([`Connection::write`],
+    /// [`Connection::flush`]). Returns the end that holds.
+    fn end_session(&mut self, ended: SessionEnded, hold: bool) -> SessionEnded {
+        match &self.lost {
+            Some(lost) => lost.ended.clone(),
+            None => {
+                self.lost = Some(Lost {
+                    ended: ended.clone(),
+                    at: Instant::now(),
+                    hold,
+                });
+                ended
+            }
+        }
+    }
+
+    fn transport_lost(&mut self, error: tungstenite::Error) -> SessionEnded {
         self.broken = true;
         let detail = match &error {
             tungstenite::Error::Io(io) if is_timeout(io) => {
@@ -691,7 +748,37 @@ impl Connection {
             }
             other => other.to_string(),
         };
-        SessionEnded::lost(detail).into_error()
+        SessionEnded::lost(detail)
+    }
+
+    /// The connection was lost (`ended`) after this poll decoded `events`.
+    /// Those frames arrived before the loss, so they are returned and the
+    /// loss is reported by the next poll ([`Connection::lost`]): an `exit`
+    /// or an error output followed by a reset (a proxy or edge dropping the
+    /// socket) still reaches the caller.
+    fn end_batch(&mut self, events: Vec<Event>, ended: SessionEnded) -> Result<Vec<Event>> {
+        // Recorded in every case: later polls report the same loss, and
+        // writes (a closing handshake's owed acks too) are dropped.
+        let ended = self.end_session(ended, true);
+        if events.is_empty() && !self.mux.holds_exit() {
+            return Err(ended.into_error());
+        }
+        Ok(events)
+    }
+
+    /// A poll after the loss: nothing more arrives. While an `exit` that
+    /// arrived before the loss waits for the caller to deliver its output
+    /// (the caller delivers after the poll, often on another thread), the
+    /// poll idles like an empty read; then it reports the loss.
+    fn poll_lost(&mut self) -> Result<Vec<Event>> {
+        let Some(lost) = &self.lost else {
+            return Ok(Vec::new());
+        };
+        if lost.hold && self.mux.holds_exit() && lost.at.elapsed() < LOST_GRACE {
+            std::thread::sleep(self.poll_wait);
+            return Ok(Vec::new());
+        }
+        Err(lost.ended.clone().into_error())
     }
 
     fn control(&mut self, frame: &ClientControl) -> Result<()> {
@@ -741,6 +828,10 @@ impl Connection {
     /// then [`POLL_SLICE`] again, so an idle connection wakes as rarely as
     /// before.
     pub fn set_busy(&mut self, active: bool) -> Result<()> {
+        if self.lost.is_some() {
+            // The socket is gone; its timeouts no longer matter.
+            return Ok(());
+        }
         let now = Instant::now();
         if active {
             self.last_active = Some(now);
@@ -765,13 +856,19 @@ impl Connection {
     /// that woke it are handled (a wait after them delayed every ack by a
     /// whole slice).
     pub fn poll(&mut self) -> Result<Vec<Event>> {
+        if self.lost.is_some() {
+            return self.poll_lost();
+        }
         let result = self.poll_batch();
         let restored = self.set_blocking();
         let events = result?;
-        restored.map_err(|error| {
+        if let Err(error) = restored
+            && self.lost.is_none()
+        {
             self.broken = true;
-            anyhow::Error::new(error).context("configuring the socket")
-        })?;
+            let ended = SessionEnded::lost(format!("configuring the socket: {error}"));
+            return self.end_batch(events, ended);
+        }
         Ok(events)
     }
 
@@ -790,7 +887,8 @@ impl Connection {
             if turn == 1 && !self.nonblocking {
                 if let Err(error) = self.control.set_nonblocking(true) {
                     self.broken = true;
-                    return Err(anyhow::Error::new(error).context("configuring the socket"));
+                    let ended = SessionEnded::lost(format!("configuring the socket: {error}"));
+                    return self.end_batch(events, ended);
                 }
                 self.nonblocking = true;
             }
@@ -801,28 +899,35 @@ impl Connection {
                     // this thread was busy count before this check.
                     if self.last_heard.elapsed() >= self.silence_limit {
                         self.broken = true;
-                        return Err(SessionEnded::lost(format!(
+                        let ended = SessionEnded::lost(format!(
                             "the server sent nothing for {} s",
                             self.silence_limit.as_secs_f64().ceil()
-                        ))
-                        .into_error());
+                        ));
+                        return self.end_batch(events, ended);
                     }
                     break;
                 }
                 Err(error) if is_interrupted(&error) => break,
-                Err(error) => return Err(self.transport_error(error)),
+                Err(error) => {
+                    let ended = self.transport_lost(error);
+                    return self.end_batch(events, ended);
+                }
             };
             self.last_heard = Instant::now();
             let handled = match message {
                 Message::Text(text) => match wire::parse_server_control(text.as_str()) {
                     Some(ServerControl::End { intent, error }) => {
-                        self.close_socket();
-                        return Err(SessionEnded {
+                        // Nothing is forwarded after `end`, this batch
+                        // included. Recorded before the closing handshake,
+                        // whose failure must not replace it.
+                        let ended = SessionEnded {
                             intent: Some(intent),
                             error,
                             detail: None,
-                        }
-                        .into_error());
+                        };
+                        let ended = self.end_session(ended, false);
+                        self.close_socket();
+                        return Err(ended.into_error());
                     }
                     Some(frame) => self.mux.on_control(frame),
                     None => Err(Violation("an invalid control frame")),
@@ -838,8 +943,9 @@ impl Connection {
                     None => Err(Violation("an invalid data frame")),
                 },
                 Message::Close(_) => {
-                    return Err(
-                        SessionEnded::lost("the server closed without an end frame").into_error()
+                    return self.end_batch(
+                        events,
+                        SessionEnded::lost("the server closed without an end frame"),
                     );
                 }
                 Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Ok(Vec::new()),
@@ -847,8 +953,9 @@ impl Connection {
             match handled {
                 Ok(more) => events.extend(more),
                 Err(violation) => {
+                    let ended = self.end_session(SessionEnded::lost(violation.to_string()), false);
                     self.close_socket();
-                    return Err(SessionEnded::lost(violation.to_string()).into_error());
+                    return Err(ended.into_error());
                 }
             }
         }
@@ -862,7 +969,8 @@ impl Connection {
     }
 
     pub fn stdin_credit(&self, channel: u32) -> bool {
-        self.mux.stdin_credit(channel)
+        // Nothing gets through a lost connection: read no more input.
+        self.lost.is_none() && self.mux.stdin_credit(channel)
     }
 
     /// Send one stdin frame (only with [`Connection::stdin_credit`]); `body`
@@ -930,12 +1038,22 @@ impl Connection {
 
     /// Send owed acks and everything written so far.
     pub fn flush(&mut self) -> Result<()> {
+        if self.lost.is_some() {
+            return Ok(());
+        }
         self.queue_acks()?;
+        // Queueing the acks may have found the connection lost.
+        if self.lost.is_some() {
+            return Ok(());
+        }
         loop {
             match self.socket.flush() {
                 Ok(()) => return Ok(()),
                 Err(error) if is_interrupted(&error) => {}
-                Err(error) => return Err(self.transport_error(error)),
+                Err(error) => {
+                    self.write_lost(error);
+                    return Ok(());
+                }
             }
         }
     }
@@ -956,7 +1074,8 @@ impl Connection {
             return;
         }
         let deadline = Instant::now() + CLOSE_WRITE;
-        if self.queue_acks().is_err() {
+        if self.queue_acks().is_err() || self.broken {
+            // Queueing the acks found the transport failed.
             return;
         }
         // `close` queues the close frame and flushes everything queued.
@@ -1209,6 +1328,311 @@ mod tests {
         assert_eq!(clamp_size(0, 0), (1, 1));
         assert_eq!(clamp_size(24, 80), (24, 80));
         assert_eq!(clamp_size(9999, 9999), (512, 1024));
+    }
+
+    /// How the loopback server below drops the connection after its frames.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Loss {
+        /// TCP shutdown, no closing handshake (a proxy or edge reset).
+        Reset,
+        /// A WebSocket close frame without an `end` frame first.
+        CloseWithoutEnd,
+        /// A TCP shutdown only once the client read the frames (`go`): the
+        /// client learns of it from a failed write, not a read.
+        ResetAfterRead,
+    }
+
+    /// A loopback server for a pull of a missing guest path: hello, then
+    /// for the client's open: ready, the guest's stderr, both eofs and
+    /// `exit 3`, then the `loss`. `sent` fires once the loss happened.
+    fn missing_path_server(
+        loss: Loss,
+        sent: std::sync::mpsc::Sender<()>,
+        go: std::sync::mpsc::Receiver<()>,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut ws = tungstenite::accept_hdr(tcp, accept_subprotocol).unwrap();
+            let send = |ws: &mut WebSocket<TcpStream>, frame: ServerControl| {
+                ws.write(Message::text(wire::encode_control(&frame).unwrap()))
+                    .unwrap();
+            };
+            send(
+                &mut ws,
+                ServerControl::Hello {
+                    connection_id: "c1".into(),
+                    sandbox_id: "sbx_1".into(),
+                    limits: test_limits(),
+                },
+            );
+            ws.flush().unwrap();
+            let channel = loop {
+                if let Message::Text(text) = ws.read().unwrap()
+                    && let Some(ClientControl::Open { channel, .. }) =
+                        wire::parse_client_control(text.as_str())
+                {
+                    break channel;
+                }
+            };
+            send(&mut ws, ServerControl::Ready { channel, pty: None });
+            let body = b"no such path";
+            ws.write(Message::binary(
+                wire::encode_data(&DataMetadata::new(channel, DataStream::Stderr, 0), body)
+                    .unwrap(),
+            ))
+            .unwrap();
+            for (stream, frames) in [
+                (wire::OutputStream::Stdout, 0),
+                (wire::OutputStream::Stderr, 1),
+            ] {
+                send(
+                    &mut ws,
+                    ServerControl::Eof {
+                        channel,
+                        stream,
+                        frames,
+                    },
+                );
+            }
+            send(
+                &mut ws,
+                ServerControl::Exit {
+                    channel,
+                    exit_code: Some(3),
+                    signal: None,
+                    intent: None,
+                    error: None,
+                    frames: wire::ExitFrames {
+                        stdout: 0,
+                        stderr: 1,
+                    },
+                },
+            );
+            ws.flush().unwrap();
+            match loss {
+                Loss::Reset => ws.get_mut().shutdown(std::net::Shutdown::Both).unwrap(),
+                Loss::CloseWithoutEnd => {
+                    ws.close(None).unwrap();
+                    let _ = ws.flush();
+                }
+                Loss::ResetAfterRead => {
+                    go.recv_timeout(Duration::from_secs(10)).unwrap();
+                    ws.get_mut().shutdown(std::net::Shutdown::Both).unwrap();
+                }
+            }
+            sent.send(()).unwrap();
+            // Keep the socket (and its unread close reply) until the
+            // client is done.
+            let _ = ws.read();
+        });
+        (address, server)
+    }
+
+    fn connect_to(address: std::net::SocketAddr) -> Connection {
+        let credential = UserCredential {
+            origin: format!("http://{address}/"),
+            secret: "wssp_sdk_test".into(),
+            source: crate::user_state::CredentialSource::Env,
+            login: None,
+            ca_file: None,
+        };
+        Connection::connect(&credential, "sbx_1").unwrap()
+    }
+
+    fn open_exec(connection: &mut Connection) -> u32 {
+        connection
+            .open(
+                Kind::Exec,
+                Some(vec!["true".into()]),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+    }
+
+    fn assert_lost(error: &anyhow::Error, loss: Loss) {
+        let ended = session_ended_of(error).expect("a session end");
+        assert_eq!(ended.intent, None, "{loss:?}");
+        assert_eq!(ended.code(), "connect.lost", "{loss:?}");
+    }
+
+    /// The pull of a missing guest path whose frames are followed at once
+    /// by a lost connection: the frames that arrived before the loss (the
+    /// stderr, the eofs, the exit) reach the caller in the poll that read
+    /// them; while the exit waits for that stderr to be delivered, polls
+    /// (the shell polls before it handles deliveries) idle instead of
+    /// failing, and the loss is reported once the exit was released, or
+    /// after [`LOST_GRACE`] when the caller never delivers. The server
+    /// finishes before the client's first poll, so the frames and the loss
+    /// are read in the same batch every time.
+    #[test]
+    fn frames_read_before_a_lost_connection_are_delivered_first() {
+        for (loss, deliver) in [
+            (Loss::Reset, true),
+            (Loss::CloseWithoutEnd, true),
+            (Loss::Reset, false),
+        ] {
+            let (sent, all_sent) = std::sync::mpsc::channel();
+            let (_go, go) = std::sync::mpsc::channel();
+            let (address, server) = missing_path_server(loss, sent, go);
+            let mut connection = connect_to(address);
+            let channel = open_exec(&mut connection);
+            all_sent
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the server sent its frames");
+            // Everything (frames and the loss) is in the socket buffer now.
+            std::thread::sleep(Duration::from_millis(200));
+
+            let events = connection
+                .poll()
+                .unwrap_or_else(|error| panic!("{loss:?}: frames were dropped: {error:#}"));
+            assert_missing_path_frames(&events, channel, loss);
+            // Not delivered yet: the held exit keeps the loss back.
+            assert_eq!(connection.poll().unwrap(), Vec::new(), "{loss:?}");
+            if !deliver {
+                let started = Instant::now();
+                let error = loop {
+                    match connection.poll() {
+                        Ok(events) => assert!(events.is_empty(), "{loss:?}: {events:?}"),
+                        Err(error) => break error,
+                    }
+                    assert!(started.elapsed() < LOST_GRACE * 2, "the loss never came");
+                };
+                assert_lost(&error, loss);
+                connection.finish();
+                server.join().unwrap();
+                continue;
+            }
+            release_exit_then_lose(&mut connection, channel, loss);
+            connection.finish();
+            server.join().unwrap();
+        }
+    }
+
+    /// The frames arrive and are read with the connection still up; it is
+    /// lost only then, and the client learns of it from a failed write (the
+    /// acks it owes for those frames): the write does not fail the caller,
+    /// and the exit read before it still comes first.
+    #[test]
+    fn a_failed_write_does_not_overtake_frames_read_before_it() {
+        let loss = Loss::ResetAfterRead;
+        let (sent, all_sent) = std::sync::mpsc::channel();
+        let (go_tx, go) = std::sync::mpsc::channel();
+        let (address, server) = missing_path_server(loss, sent, go);
+        let mut connection = connect_to(address);
+        let channel = open_exec(&mut connection);
+        let started = Instant::now();
+        let mut events = Vec::new();
+        // Until the exit arrived (held for its stderr's delivery).
+        while !connection.mux.holds_exit() {
+            assert!(started.elapsed() < Duration::from_secs(10), "{events:?}");
+            events.extend(connection.poll().unwrap());
+        }
+        assert_missing_path_frames(&events, channel, loss);
+        assert!(connection.lost.is_none());
+        go_tx.send(()).unwrap();
+        all_sent.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Writes into the dropped connection until one fails; none returns
+        // an error.
+        let started = Instant::now();
+        while connection.lost.is_none() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "no write failed"
+            );
+            connection.close_channel(channel).unwrap();
+            connection.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The first loss holds (its reason and time): later writes are
+        // not attempted and cannot replace it.
+        let first = connection
+            .lost
+            .as_ref()
+            .map(|lost| (lost.ended.clone(), lost.at));
+        connection.close_channel(channel).unwrap();
+        connection.flush().unwrap();
+        assert_eq!(
+            connection
+                .lost
+                .as_ref()
+                .map(|lost| (lost.ended.clone(), lost.at)),
+            first
+        );
+        assert_eq!(connection.poll().unwrap(), Vec::new());
+        release_exit_then_lose(&mut connection, channel, loss);
+        connection.finish();
+        server.join().unwrap();
+    }
+
+    fn assert_missing_path_frames(events: &[Event], channel: u32, loss: Loss) {
+        assert!(
+            events.contains(&Event::Ready { channel, pty: None }),
+            "{loss:?}: {events:?}"
+        );
+        assert!(
+            events.contains(&Event::Output {
+                channel,
+                stream: wire::OutputStream::Stderr,
+                seq: 0,
+                body: b"no such path".to_vec(),
+            }),
+            "{loss:?}: {events:?}"
+        );
+    }
+
+    /// Deliver the stderr: the exit is released; the acks owed for it are
+    /// dropped (not a failure), and every later poll reports the loss.
+    fn release_exit_then_lose(connection: &mut Connection, channel: u32, loss: Loss) {
+        let released = connection.delivered(channel, wire::OutputStream::Stderr, 0);
+        assert!(
+            released.contains(&Event::Exit {
+                channel,
+                outcome: mux::Outcome::Code(3),
+            }),
+            "{loss:?}: {released:?}"
+        );
+        connection.flush().unwrap();
+        for _ in 0..2 {
+            assert_lost(&connection.poll().unwrap_err(), loss);
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn accept_subprotocol(
+        _: &tungstenite::handshake::server::Request,
+        mut response: tungstenite::handshake::server::Response,
+    ) -> Result<
+        tungstenite::handshake::server::Response,
+        tungstenite::handshake::server::ErrorResponse,
+    > {
+        response
+            .headers_mut()
+            .insert("Sec-WebSocket-Protocol", wire::SUBPROTOCOL.parse().unwrap());
+        Ok(response)
+    }
+
+    fn test_limits() -> Limits {
+        Limits {
+            max_channels: 32,
+            max_pty_channels: 8,
+            opens_per_minute: 120,
+            window_frames: wire::PerKind { pty: 8, exec: 32 },
+            data_max_bytes: wire::PerKind {
+                pty: 16384,
+                exec: 32768,
+            },
+            ack_stall_ms: 60_000,
+            ping_interval_ms: 20_000,
+            idle_timeout_ms: 60_000,
+            open_timeout_ms: 30_000,
+            unacked_input_bytes: 4 * 1024 * 1024,
+        }
     }
 
     #[test]
