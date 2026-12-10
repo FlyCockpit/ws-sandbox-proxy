@@ -98,17 +98,17 @@ catalog:
   "@modelcontextprotocol/client": 2.4.0
   "@better-auth/utils": 0.5.1
   pg: ^8.23.1
-  "@babel/parser": 8.1.0
+  "@babel/parser": 8.1.5
   dotenv: ^18.0.10
   zod: ^4.6.7
   "@types/node": ^26.6.6
   "@types/ws": ^8.18.2
   hono: ^4.13.17
-  "@orpc/server": ^1.16.2
-  "@orpc/openapi": ^1.16.2
-  "@orpc/zod": ^1.16.2
+  "@orpc/server": ^1.17.3
+  "@orpc/openapi": ^1.17.3
+  "@orpc/zod": ^1.17.3
   better-auth: 1.7.29
-  lucide-react: ^1.70.0
+  lucide-react: ^1.87.0
   next-themes: ^0.4.6
   react: ^19.3.1
   react-dom: ^19.3.1
@@ -116,14 +116,14 @@ catalog:
   "@prisma/client": ^7.10.1
   # Keep the Prisma CLI and client on the same stable release.
   prisma: ^7.10.1
-  "@orpc/client": ^1.16.2
-  "@orpc/tanstack-query": ^1.16.2
+  "@orpc/client": ^1.17.3
+  "@orpc/tanstack-query": ^1.17.3
   "@types/react": ^19.3.0
   "@types/react-dom": ^19.3.0
   tailwindcss: ^4.3.5
   typescript: ^7.0.2
-  vite: 8.3.7
-  "@vitejs/plugin-react": ^6.3.0
+  vite: 8.4.1
+  "@vitejs/plugin-react": ^6.3.1
   postcss: ^8.5.32
   "@tanstack/react-form": ^1.33.5
   "@tanstack/react-query": ^5.107.1
@@ -131,30 +131,30 @@ catalog:
   "@tanstack/react-router": 1.170.46
   "@tanstack/react-router-devtools": ^1.167.3
   "@tanstack/react-router-ssr-query": ^1.167.3
-  "@tanstack/react-start": 1.169.5
+  "@tanstack/react-start": 1.170.0
   tsx: ^4.23.15
   vitest: ^5.1.0
   ws: ^8.23.0
   vitest-mock-extended: ^6.0.0
   "@testing-library/react": 16.3.3
-  "@testing-library/user-event": 14.6.8
-  jsdom: 31.0.0
+  "@testing-library/user-event": 14.6.14
+  jsdom: 31.0.1
   rate-limiter-flexible: ^11.4.0
-  nodemailer: ^10.4.0
+  nodemailer: ^10.6.3
   "@types/nodemailer": ^8.0.2
-  bullmq: ^6.7.2
-  ioredis: ^6.0.0
-  tsdown: ^0.23.7
-  "@aws-sdk/client-s3": ^3.1164.0
-  "@aws-sdk/s3-request-presigner": ~3.1164.0
+  bullmq: ^6.7.12
+  ioredis: ^6.1.1
+  tsdown: ^0.23.8
+  "@aws-sdk/client-s3": ^3.1184.0
+  "@aws-sdk/s3-request-presigner": ~3.1184.0
   i18next: ^27.0.1
   react-i18next: ^18.0.1
   i18next-browser-languagedetector: ^8.3.0
-  openai: ^7.53.0
-  "@anthropic-ai/sdk": ^1.6.0
+  openai: ^7.69.0
+  "@anthropic-ai/sdk": ^1.17.0
   qrcode.react: ^4.2.0
   "@fontsource-variable/inter": ^5.3.0
-  tailwind-merge: ^3.7.0
+  tailwind-merge: ^3.7.3
   # Browser terminal: lazy-loaded on explicit attach only.
   "@xterm/xterm": 6.0.0
   "@xterm/addon-fit": 0.11.0
