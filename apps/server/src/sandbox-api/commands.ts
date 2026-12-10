@@ -3,11 +3,15 @@ import { cancelAction, writeStdinAction } from "@wssp/api/sandbox/process-contro
 import { signalProcessAction } from "@wssp/api/sandbox/process-signals";
 import { cancelOperationReceipt, writeStdinReceipt } from "@wssp/api/sandbox/sdk-mutations";
 import { listProcesses, runCommand } from "@wssp/api/sandbox/services/sandboxes";
+import { requestInput } from "./errors.js";
 import type { RouteHandlers } from "./reads.js";
 
 export const commandMutationHandlers = {
   listProcesses: (owner, { params, body, idempotencyKey }) =>
-    listProcesses(owner, listProcessesInput.parse({ ...body, id: params.id, idempotencyKey })),
+    listProcesses(
+      owner,
+      requestInput(listProcessesInput, { ...body, id: params.id, idempotencyKey }),
+    ),
   signalProcess: (owner, { params, body, idempotencyKey }) => {
     const { signal, ...qualifiers } = body;
     return signalProcessAction(owner, {
@@ -31,10 +35,10 @@ export const commandMutationHandlers = {
     });
   },
   startCommand: (owner, { params, body, idempotencyKey }) =>
-    runCommand(owner, runCommandInput.parse({ ...body, id: params.id, idempotencyKey })),
+    runCommand(owner, requestInput(runCommandInput, { ...body, id: params.id, idempotencyKey })),
   writeStdin: (owner, { params, body, idempotencyKey }) =>
     writeStdinReceipt(owner, {
-      ...writeStdinInput.parse({ ...body, operationId: params.id }),
+      ...requestInput(writeStdinInput, { ...body, operationId: params.id }),
       idempotencyKey,
     }),
   cancelOperation: (owner, { params, idempotencyKey }) =>

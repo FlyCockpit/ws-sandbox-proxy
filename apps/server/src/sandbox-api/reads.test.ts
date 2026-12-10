@@ -644,6 +644,60 @@ describe("route and schema coverage", () => {
     });
   });
 
+  it("answers a service-level input refusal as 400 with field issues, never 500 (F1)", async () => {
+    const { sdkReadHandlers } = await import("./reads.js");
+    const { TEMPLATE_IMAGE_TARGET_MESSAGE } = await import("@wssp/api/sandbox/template-input");
+    const isolated = new Hono<{ Variables: { requestId: string; principal: never } }>();
+    isolated.use("*", async (c, next) => {
+      c.set("requestId", "rid");
+      c.set("principal", {} as never);
+      await next();
+    });
+    const { sdkErrorResponse } = await import("./errors.js");
+    isolated.onError((error, c) => sdkErrorResponse(c, error));
+    // The real handlers: the contract accepts these bodies, the service schema refuses them.
+    registerSdkReadRoutes(isolated as never, ["registerTemplate", "appendTemplateRevision"], {
+      ...sdkReadHandlers(SDK_ROUTE_IDS),
+    });
+    const fingerprint = `sha256:${"a".repeat(64)}`;
+    const cases: [string, Record<string, unknown>][] = [
+      ["/templates", { hostId: "host1", slug: "base", label: "Base", imageRef: fingerprint }],
+      [
+        "/templates",
+        { poolId: "pool1", memberId: "m1", slug: "base", label: "Base", imageRef: "local:x" },
+      ],
+      ["/templates/t1/revisions", { hostId: "host1", imageRef: fingerprint }],
+    ];
+    for (const [path, body] of cases) {
+      const response = await isolated.request(path, {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": "f1-repro" },
+        body: JSON.stringify(body),
+      });
+      expect(response.status).toBe(400);
+      const json = (await response.json()) as {
+        error: { code: string; issues: { path: unknown[]; message: string }[] };
+      };
+      expect(json.error.code).toBe("BAD_REQUEST");
+      expect(json.error.issues).toContainEqual({
+        path: ["imageRef"],
+        message: TEMPLATE_IMAGE_TARGET_MESSAGE,
+      });
+      expect(JSON.stringify(json)).not.toContain(fingerprint);
+    }
+    // A fixed-rule refusal of the contract itself names the rule (allowlisted constant).
+    const noTarget = await isolated.request("/templates", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "f1-repro" },
+      body: JSON.stringify({ slug: "base", label: "Base", imageRef: "local:x" }),
+    });
+    expect(noTarget.status).toBe(400);
+    expect(
+      ((await noTarget.json()) as { error: { issues: unknown[] } }).error.issues,
+    ).toContainEqual({ path: [], message: "Choose one image verification target." });
+    expect(db.sandboxTemplate.create).not.toHaveBeenCalled();
+  });
+
   it("publishes the static spec anonymously, IP-budgeted, without authenticating", async () => {
     const response = await get("/v1/openapi.json", {});
     expect(response.status).toBe(200);

@@ -466,3 +466,51 @@ it("points a refused list entry at the position the caller sent", async () => {
   });
   expect(dispatch).not.toHaveBeenCalled();
 });
+
+it("refuses a host template with a fingerprint at tool input, naming imageRef (F1 plane parity)", async () => {
+  const { TEMPLATE_IMAGE_TARGET_MESSAGE } = await import("@wssp/api/sandbox/template-input");
+  const fingerprint = `sha256:${"a".repeat(64)}`;
+  const result = await callMcpTool(
+    setup,
+    "template_create",
+    { hostId: "host1", slug: "base", label: "Base", imageRef: fingerprint },
+    { setupQuota: async () => {} },
+  );
+  expect(result).toMatchObject({
+    isError: true,
+    structuredContent: {
+      error: {
+        code: "BAD_REQUEST",
+        issues: expect.arrayContaining([
+          { path: ["imageRef"], message: TEMPLATE_IMAGE_TARGET_MESSAGE },
+        ]),
+      },
+    },
+  });
+  expect(dispatch).not.toHaveBeenCalled();
+});
+
+it("answers a dispatch-level input refusal as BAD_REQUEST with issues, never an internal error", async () => {
+  const { requestInput } = await import("../sandbox-api/errors.js");
+  const { createTemplateInput } = await import("@wssp/api/sandbox/contracts");
+  const { TEMPLATE_IMAGE_TARGET_MESSAGE } = await import("@wssp/api/sandbox/template-input");
+  dispatch.mockImplementation(async () =>
+    requestInput(createTemplateInput, {
+      hostId: "host1",
+      slug: "base",
+      label: "Base",
+      imageRef: `sha256:${"b".repeat(64)}`,
+    }),
+  );
+  const result = await callMcpTool(p, "host_command_run", { hostId: "host", script: "true" });
+  expect(result).toMatchObject({
+    isError: true,
+    structuredContent: {
+      error: {
+        code: "BAD_REQUEST",
+        issues: [{ path: ["imageRef"], message: TEMPLATE_IMAGE_TARGET_MESSAGE }],
+      },
+    },
+  });
+  expect(JSON.stringify(result)).not.toContain("b".repeat(64));
+});

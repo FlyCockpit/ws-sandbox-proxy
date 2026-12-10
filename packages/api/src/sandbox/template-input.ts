@@ -26,6 +26,12 @@ export const TEMPLATE_GUEST_VERSION_MAX = DISPLAY_NAME_MAX.guestVersion;
  */
 export const TEMPLATE_ARCHITECTURES = ["x86_64", "aarch64"] as const;
 
+/** Public refusal hints (`/v1` and MCP echo these constant messages). */
+export const TEMPLATE_IMAGE_REF_MESSAGE = "imageRef must be an Incus alias or exact fingerprint.";
+export const TEMPLATE_IMAGE_TARGET_MESSAGE =
+  "Use an owned host alias or a pool member exact fingerprint.";
+export const TEMPLATE_VERIFICATION_TARGET_MESSAGE = "Choose one image verification target.";
+
 const templateDefinitionInput = z
   .object({
     hostId: entityId.optional(),
@@ -41,7 +47,7 @@ const templateDefinitionInput = z
       .max(128)
       .refine(
         (value) => isIncusImageRef(value) || /^sha256:[a-f0-9]{64}$/.test(value),
-        "imageRef must be an Incus alias or exact fingerprint.",
+        TEMPLATE_IMAGE_REF_MESSAGE,
       ),
     architecture: z.string().trim().min(1).max(32).default("x86_64"),
     guestVersion: z
@@ -64,12 +70,12 @@ function validTargetImage(input: { imageRef: string; poolId?: string }) {
 }
 const imageValidationOptions = {
   path: ["imageRef"],
-  message: "Use an owned host alias or a pool member exact fingerprint.",
+  message: TEMPLATE_IMAGE_TARGET_MESSAGE,
   // Other draft errors must not suppress this independent field's verdict.
   when: (payload: { value: unknown }) => imageValidationShape.safeParse(payload.value).success,
 };
 export const createTemplateInput = templateDefinitionInput
-  .refine(validVerificationTarget, "Choose one image verification target.")
+  .refine(validVerificationTarget, TEMPLATE_VERIFICATION_TARGET_MESSAGE)
   .refine(validTargetImage, imageValidationOptions);
 export type CreateTemplateInput = z.infer<typeof createTemplateInput>;
 
@@ -90,7 +96,7 @@ export type TemplateIdInput = z.infer<typeof templateIdInput>;
 export const appendRevisionInput = templateDefinitionInput
   .omit({ slug: true, label: true })
   .extend({ templateId: entityId })
-  .refine(validVerificationTarget, "Choose one image verification target.")
+  .refine(validVerificationTarget, TEMPLATE_VERIFICATION_TARGET_MESSAGE)
   .refine(validTargetImage, imageValidationOptions);
 export type AppendRevisionInput = z.infer<typeof appendRevisionInput>;
 export const listRevisionsInput = cursorPageInput.extend({ templateId: entityId });
@@ -107,7 +113,7 @@ export const associateAvailabilityInput = z
     memberId: entityId.optional(),
   })
   .strict()
-  .refine(validVerificationTarget, "Choose one image verification target.");
+  .refine(validVerificationTarget, TEMPLATE_VERIFICATION_TARGET_MESSAGE);
 export const setTemplateTagInput = z
   .object({
     templateId: entityId,

@@ -4,6 +4,7 @@ import { isBrowserSession } from "@wssp/api/sandbox/principal-kinds";
 import { DOWNLOAD_ROUTES, type SdkRoute, TRANSFER_CHUNK_BYTES } from "@wssp/sandbox-contracts";
 import type { Context, Hono } from "hono";
 import type { SandboxApiEnv } from "../sandbox-api/auth.js";
+import { requestInput } from "../sandbox-api/errors.js";
 import { acquireTransferSlot } from "./http-admission.js";
 import { transferError } from "./limits.js";
 import { transferStore } from "./runtime.js";
@@ -199,9 +200,8 @@ async function handle(
 ): Promise<Response> {
   const owner = await authorize();
   if (new URL(c.req.url).search) throw new ORPCError("BAD_REQUEST");
-  const params = route.params?.safeParse(c.req.param());
-  if (!params?.success) throw new ORPCError("BAD_REQUEST");
-  const operationId = (params.data as { id: string }).id;
+  if (!route.params) throw new ORPCError("BAD_REQUEST");
+  const operationId = (requestInput(route.params, c.req.param()) as { id: string }).id;
   const release = acquireTransferSlot(owner);
   const recheck = async () => {
     if (isBrowserSession(owner)) await checkNow();

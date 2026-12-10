@@ -8,21 +8,22 @@ import {
 } from "@wssp/api/sandbox/sdk-mutations";
 import { deleteTemplate } from "@wssp/api/sandbox/services/templates";
 import { appendRevisionInput, associateAvailabilityInput } from "@wssp/api/sandbox/template-input";
+import { requestInput } from "./errors.js";
 import type { RouteHandlers } from "./reads.js";
 
 export const templateMutationHandlers = {
   appendTemplateRevision: (owner, { params, body, idempotencyKey }) =>
     appendRevisionReceipt(owner, {
-      ...appendRevisionInput.parse({ ...body, templateId: params.id }),
+      ...requestInput(appendRevisionInput, { ...body, templateId: params.id }),
       idempotencyKey,
     }),
   associateTemplateAvailability: (owner, { params, body, idempotencyKey }) =>
     associateAvailabilityReceipt(owner, {
-      ...associateAvailabilityInput.parse({ ...body, templateId: params.id }),
+      ...requestInput(associateAvailabilityInput, { ...body, templateId: params.id }),
       idempotencyKey,
     }),
   registerTemplate: (owner, { body, idempotencyKey }) =>
-    registerTemplateReceipt(owner, { ...createTemplateInput.parse(body), idempotencyKey }),
+    registerTemplateReceipt(owner, { ...requestInput(createTemplateInput, body), idempotencyKey }),
   deleteTemplate: (owner, { params }) => deleteTemplate(owner, { id: params.id }),
   retireTemplate: (owner, { params, idempotencyKey }) =>
     sdkRetireTemplate(owner, { id: params.id, idempotencyKey }),

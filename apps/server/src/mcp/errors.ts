@@ -14,6 +14,7 @@ import {
   poolFullReasonSchema,
   SDK_ERRORS,
 } from "@wssp/sandbox-contracts";
+import { SdkRequestValidationError } from "../sandbox-api/errors.js";
 
 const MAX_ISSUES = 20;
 const MAX_ISSUE_MESSAGE = 300;
@@ -40,7 +41,14 @@ export function mcpError(error: unknown, idempotencyKey?: string) {
   let code = "INTERNAL_SERVER_ERROR",
     message = "Internal server error";
   const extras: Record<string, unknown> = {};
-  if (error instanceof ORPCError) {
+  // A dispatch-level re-parse refused the arguments (`requestInput`): a 400
+  // with the same sanitized field issues /v1 answers, never an internal error.
+  if (error instanceof SdkRequestValidationError) {
+    code = "BAD_REQUEST";
+    message = SDK_ERRORS.BAD_REQUEST[1];
+    const issues = badRequestIssues(error.issues);
+    if (issues.length) extras.issues = issues;
+  } else if (error instanceof ORPCError) {
     const data =
       error.data && typeof error.data === "object" ? (error.data as Record<string, unknown>) : {};
     code = isSdkErrorCode(data.code) ? data.code : isSdkErrorCode(error.code) ? error.code : code;

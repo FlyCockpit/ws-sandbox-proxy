@@ -1,5 +1,10 @@
 import { ORPCError } from "@orpc/server";
 import { isTransientDatabaseOverload } from "@wssp/api/sandbox/sensitive-errors";
+import {
+  TEMPLATE_IMAGE_REF_MESSAGE,
+  TEMPLATE_IMAGE_TARGET_MESSAGE,
+  TEMPLATE_VERIFICATION_TARGET_MESSAGE,
+} from "@wssp/api/sandbox/template-input";
 import { displayTextIssueCodePoint, displayTextMessage } from "@wssp/config/display-text";
 import { env } from "@wssp/env/server";
 import {
@@ -100,6 +105,35 @@ export class SdkRequestValidationError extends Error {
   }
 }
 
+/**
+ * THE handler-level request-input chokepoint (I1). A /v1 handler or MCP tool
+ * dispatch that re-parses request input with a service input schema (stricter
+ * than the public contract, e.g. cross-field rules) goes through here, so a
+ * refusal is a sanitized 400 BAD_REQUEST with field issues. A bare `.parse()`
+ * there would throw a ZodError, which the /v1 route treats as an internal
+ * parse failure (500). `errors.request-input.test.ts` keeps those files free of it.
+ */
+export function requestInput<S extends z.ZodType>(schema: S, value: unknown): z.output<S> {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) throw new SdkRequestValidationError(schema, parsed.error);
+  return parsed.data as z.output<S>;
+}
+
+/**
+ * Constant, value-free messages of service input refinements that tell a
+ * caller how to fix the request; any other custom message stays generic.
+ */
+const PUBLIC_REFINE_MESSAGES: ReadonlySet<string> = new Set([
+  TEMPLATE_IMAGE_TARGET_MESSAGE,
+  TEMPLATE_IMAGE_REF_MESSAGE,
+  TEMPLATE_VERIFICATION_TARGET_MESSAGE,
+  "Choose exactly one placement target.",
+  "Choose at most one restore target.",
+  "Each login may be named once.",
+  "Empty stdin requires EOF.",
+  "Set name, offload or both.",
+]);
+
 /** The schema-declared prefix of a zod issue path (at most SDK_VALIDATION_PATH_LIMIT segments). */
 function declaredPath(schema: z.ZodType, issuePath: readonly PropertyKey[]): (string | number)[] {
   const path: (string | number)[] = [];
@@ -199,6 +233,7 @@ function validationReason(issue: z.core.$ZodIssue): string {
         return `command payload exceeds ${COMMAND_PAYLOAD_MAX_BYTES} bytes`;
       if (issue.message === "Provide exactly one of argv or script.")
         return "provide exactly one of argv or script";
+      if (PUBLIC_REFINE_MESSAGES.has(issue.message)) return issue.message;
       // Names and labels: the refused character's code point, never the value.
       const codePoint = displayTextIssueCodePoint(issue);
       if (codePoint) return displayTextMessage(codePoint);

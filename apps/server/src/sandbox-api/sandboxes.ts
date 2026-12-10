@@ -23,11 +23,12 @@ import {
   revokeSandboxTunnelLink,
   updateSandboxTunnelPorts,
 } from "@wssp/api/sandbox/tunnels/service";
+import { requestInput } from "./errors.js";
 import type { RouteHandlers } from "./reads.js";
 
 export const sandboxMutationHandlers = {
   createSandbox: async (owner, { body, idempotencyKey }) => {
-    await createSandbox(owner, createSandboxInput.parse({ ...body, idempotencyKey }));
+    await createSandbox(owner, requestInput(createSandboxInput, { ...body, idempotencyKey }));
     return mutationOperationReceipt(owner, idempotencyKey, "sandboxes.create");
   },
   /** Rename: returns the fresh Sandbox (not an operation, no idempotency key). */
@@ -35,23 +36,26 @@ export const sandboxMutationHandlers = {
   destroySandbox: async (owner, { params, body, idempotencyKey }) => {
     await killSandbox(
       owner,
-      killSandboxInput.parse({ ...(body ?? {}), id: params.id, idempotencyKey }),
+      requestInput(killSandboxInput, { ...(body ?? {}), id: params.id, idempotencyKey }),
     );
     return mutationOperationReceipt(owner, idempotencyKey, "sandboxes.kill", {
       sandboxId: params.id,
     });
   },
   stopSandbox: (owner, { params, body, idempotencyKey }) =>
-    stopSandbox(owner, stopSandboxInput.parse({ ...(body ?? {}), id: params.id, idempotencyKey })),
+    stopSandbox(
+      owner,
+      requestInput(stopSandboxInput, { ...(body ?? {}), id: params.id, idempotencyKey }),
+    ),
   reconnectSandbox: (owner, { params, body, idempotencyKey }) =>
     reconnectSandbox(
       owner,
-      reconnectSandboxInput.parse({ ...body, id: params.id, idempotencyKey }),
+      requestInput(reconnectSandboxInput, { ...body, id: params.id, idempotencyKey }),
     ),
   renewSandboxLease: async (owner, { params, body, idempotencyKey }) => {
     await setSandboxTimeout(
       owner,
-      setSandboxTimeoutInput.parse({ ...body, id: params.id, idempotencyKey }),
+      requestInput(setSandboxTimeoutInput, { ...body, id: params.id, idempotencyKey }),
     );
     return mutationOperationReceipt(owner, idempotencyKey, "sandboxes.setTimeout", {
       sandboxId: params.id,

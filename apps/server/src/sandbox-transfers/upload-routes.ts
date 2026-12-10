@@ -10,6 +10,7 @@ import {
 } from "@wssp/sandbox-contracts";
 import { type Context, Hono } from "hono";
 import type { SandboxApiEnv } from "../sandbox-api/auth.js";
+import { requestInput } from "../sandbox-api/errors.js";
 import { admitted } from "./http-admission.js";
 import { checkChunk } from "./limits.js";
 import { transferStore } from "./runtime.js";
@@ -98,8 +99,7 @@ async function handle(
     let result: unknown;
     try {
       if (new URL(c.req.url).search) throw new ORPCError("BAD_REQUEST");
-      const params = route.params?.safeParse(c.req.param());
-      if (params && !params.success) throw new ORPCError("BAD_REQUEST");
+      if (route.params) requestInput(route.params, c.req.param());
       const transferId = c.req.param("id") ?? "";
       const store = transferStore();
       // Authorize the resource before consuming bytes; the store rechecks after IO.
@@ -132,9 +132,7 @@ async function handle(
         } catch {
           throw new ORPCError("BAD_REQUEST");
         }
-        const parsed = route.body.safeParse(body);
-        if (!parsed.success) throw new ORPCError("BAD_REQUEST");
-        body = parsed.data;
+        body = requestInput(route.body, body);
       } else if (!route.binary && bytes.length) throw new ORPCError("BAD_REQUEST");
       let key = "";
       if (route.body && route.idempotency !== false) {
@@ -147,7 +145,7 @@ async function handle(
       switch (id) {
         case "createUpload":
           result = await store.create(owner, {
-            ...UPLOAD_ROUTES.createUpload.body.parse(body),
+            ...requestInput(UPLOAD_ROUTES.createUpload.body, body),
             direction: "UPLOAD",
             idempotencyKey: key,
           });
@@ -165,7 +163,7 @@ async function handle(
             owner,
             transferId,
             key,
-            UPLOAD_ROUTES.commitUpload.body.parse(body).sha256,
+            requestInput(UPLOAD_ROUTES.commitUpload.body, body).sha256,
           );
           result = { ...receipt, location: `/v1/operations/${receipt.operationId}` };
           break;

@@ -1568,20 +1568,25 @@ export const poolCapacityQuerySchema = z
       .transform((value) => value === "true")
       .optional(),
     template: z.string().min(1).max(200).optional(),
+    // The create's VM size limits, so the capacity read refuses what a create
+    // would (400 with field issues) instead of failing inside the service.
     cpuCount: z
       .string()
       .regex(/^[1-9][0-9]{0,1}$/)
       .transform(Number)
+      .pipe(vmCpuCountSchema)
       .optional(),
     memoryMiB: z
       .string()
       .regex(/^[1-9][0-9]{2,5}$/)
       .transform(Number)
+      .pipe(vmMemoryMiBSchema)
       .optional(),
     diskGiB: z
       .string()
       .regex(/^[1-9][0-9]{0,3}$/)
       .transform(Number)
+      .pipe(vmDiskGiBSchema)
       .optional(),
   })
   .strict();

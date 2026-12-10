@@ -421,8 +421,9 @@ export function registerSdkReadRoutes(
           };
         }
       } catch (error) {
-        // Request parsing above is the only source of validation 400s. A
-        // service/read parse failure is internal; never expose its issues.
+        // Validation 400s come from the request parsing above and from the
+        // handlers' `requestInput` (SdkRequestValidationError). Any other
+        // ZodError is a service/read parse failure: internal, never exposed.
         if (error instanceof ZodError) throw new ORPCError("INTERNAL_SERVER_ERROR");
         throw routeError(route, error);
       }

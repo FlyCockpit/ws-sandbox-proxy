@@ -3,6 +3,9 @@ import {
   CAPACITY_WAIT_MAX_MS,
   LEASE_FINITE_MAX_MS,
   LEASE_LIMIT_MIN_MS,
+  vmCpuCountSchema,
+  vmDiskGiBSchema,
+  vmMemoryMiBSchema,
 } from "@wssp/sandbox-contracts";
 import { z } from "zod";
 import { cursorPageInput } from "../lib/pagination";
@@ -15,9 +18,11 @@ export const poolCapacityInput = z
     id: entityId,
     template: z.string().min(1).max(200).optional(),
     nestedVirt: z.boolean().optional(),
-    cpuCount: z.number().int().min(1).max(32).optional(),
-    memoryMiB: z.number().int().min(512).max(65536).optional(),
-    diskGiB: z.number().int().min(1).max(2048).optional(),
+    // The create's VM size limits: an out-of-range size is a 400, never a
+    // ZodError inside the capacity service (`resolveVmSize`).
+    cpuCount: vmCpuCountSchema.optional(),
+    memoryMiB: vmMemoryMiBSchema.optional(),
+    diskGiB: vmDiskGiBSchema.optional(),
   })
   .strict();
 /**
