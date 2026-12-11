@@ -78,7 +78,7 @@ const SIGNAL_HELPER_DEADLINE: Duration = Duration::from_secs(10);
 /// retire helper (`retire-helper.py`) reads that marker: a missing scope
 /// proves the attempt gone only in a boot without an unscoped launch.
 macro_rules! scoped_identity_helper {
-    ($direct:literal) => {
+    ($($direct:expr),+ $(,)?) => {
         concat!(
             r#"
 import os, re, subprocess, sys
@@ -88,7 +88,7 @@ UNIT_RE = r'"#,
             r#"'
 DIRECT_HELPER = r""""#,
             scope_gate!(),
-            $direct,
+            $($direct,)+
             r#""""
 
 def scope_usable():
@@ -242,6 +242,7 @@ pub(super) fn validate_command_scope_unit(unit: &str) -> Result<(), RuntimeError
 // Guest user: initialize supplementary groups, then drop root and exec the
 // fixed environment/bootstrap wrapper. uid/gid 0 is refused here.
 const IDENTITY_HELPER: &str = scoped_identity_helper!(
+    include_str!("guest-env.py"),
     r#"
 import os, pwd, sys
 uid, gid = int(sys.argv[1]), int(sys.argv[2])
@@ -252,7 +253,7 @@ try:
     os.initgroups(account.pw_name, gid)
     os.setgid(gid)
     os.setuid(uid)
-    os.environ.update(USER=account.pw_name, LOGNAME=account.pw_name, HOME=account.pw_dir)
+    set_guest_environment(account, uid)
     os.execvp(sys.argv[3], sys.argv[3:])
 except Exception:
     os._exit(1)
@@ -2719,21 +2720,28 @@ builtins.open = _in_scope_open
     }
 
     #[test]
-    fn guest_identity_initializes_groups_before_dropping_root_and_execing() {
+    fn guest_identity_sets_groups_and_passwd_environment_before_exec() {
         let harness = format!(
             r#"
 import os, pwd, sys, types
 {IN_SCOPE}
 calls = []
 os.access = lambda path, mode: False
-pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_name='guest', pw_gid=2345, pw_dir='/srv/guest')
+pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_name='guest', pw_gid=2345, pw_dir='/srv/guest', pw_shell='/bin/bash')
 os.initgroups = lambda name, gid: calls.append(('groups', name, gid))
 os.setgid = lambda gid: calls.append(('gid', gid))
 os.setuid = lambda uid: calls.append(('uid', uid))
+runtime_dir = sys.argv[2] == 'present'
+def isdir(path):
+    assert calls[-1] == ('uid', 1234)
+    assert path == '/run/user/1234'
+    return runtime_dir
+os.path.isdir = isdir
 def execute(program, argv):
     assert calls == [('groups', 'guest', 2345), ('gid', 2345), ('uid', 1234)]
     assert program == '/bin/true' and argv == ['/bin/true']
-    assert [os.environ[key] for key in ('USER', 'LOGNAME', 'HOME')] == ['guest', 'guest', '/srv/guest']
+    assert [os.environ[key] for key in ('USER', 'LOGNAME', 'HOME', 'SHELL')] == ['guest', 'guest', '/srv/guest', '/bin/bash']
+    assert os.environ.get('XDG_RUNTIME_DIR') == ('/run/user/1234' if runtime_dir else None)
     print('groups-before-exec')
 os.execvp = execute
 source = sys.argv[1]
@@ -2741,24 +2749,32 @@ sys.argv = ['helper', '{TEST_UNIT}', '1234', '2345', '/bin/true']
 exec(source)
 "#
         );
-        let out = std::process::Command::new("python3")
-            .args(["-I", "-S", "-c", &harness, IDENTITY_HELPER])
-            .envs([("USER", "root"), ("LOGNAME", "root"), ("HOME", "/root")])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(out.stdout, b"groups-before-exec\n");
+        for runtime_dir in ["present", "absent"] {
+            let out = std::process::Command::new("python3")
+                .args(["-I", "-S", "-c", &harness, IDENTITY_HELPER, runtime_dir])
+                .envs([
+                    ("USER", "root"),
+                    ("LOGNAME", "root"),
+                    ("HOME", "/root"),
+                    ("SHELL", "/bin/sh"),
+                    ("XDG_RUNTIME_DIR", "/run/user/0"),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{runtime_dir}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.stdout, b"groups-before-exec\n");
+        }
         // Group lookup/setup failure cannot execute a workload as root.
         let denied = harness.replace(
             "os.initgroups = lambda name, gid: calls.append(('groups', name, gid))",
             "os.initgroups = lambda name, gid: (_ for _ in ()).throw(PermissionError())",
         );
         let out = std::process::Command::new("python3")
-            .args(["-I", "-S", "-c", &denied, IDENTITY_HELPER])
+            .args(["-I", "-S", "-c", &denied, IDENTITY_HELPER, "absent"])
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(1));
@@ -3003,7 +3019,7 @@ def version(argv, **kwargs):
                 b'systemd 254 (254.1)\n' if m('minimum-version') else
                 b'garbage' if m('bad-version') else b'systemd 255 (255.4)\n'))
 subprocess.run = version
-pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_name='guest', pw_gid=2345, pw_dir='/srv/guest')
+pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_name='guest', pw_gid=2345, pw_dir='/srv/guest', pw_shell='/bin/bash')
 def groups(name, gid):
     # Also observe attempted retries whose identity-order assertion would fail.
     os.write(1, b'identity\n')

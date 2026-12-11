@@ -42,7 +42,11 @@ use crate::{GuestIdentity, ProcessSignal};
 use super::client::{BoundInstance, IncusClient, random_nonce};
 use super::pty::IncusPtyChild;
 
-pub(super) const CHANNEL_HELPER: &str = include_str!("channel-helper.py");
+pub(super) const CHANNEL_HELPER: &str = concat!(
+    include_str!("guest-env.py"),
+    "\n",
+    include_str!("channel-helper.py"),
+);
 /// Bound of one kill-helper run (tombstone, kill, ≤ 5 s proof poll).
 const KILL_HELPER_DEADLINE: Duration = Duration::from_secs(12);
 /// Scopes per kill-helper run (its output stays below the capture cap).

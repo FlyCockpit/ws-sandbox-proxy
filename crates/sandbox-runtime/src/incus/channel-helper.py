@@ -188,7 +188,7 @@ def inner(argv):
         os.setuid(uid)
         if os.getuid() != uid or os.geteuid() != uid:
             raise ValueError()
-        os.environ.update(USER=account.pw_name, LOGNAME=account.pw_name, HOME=account.pw_dir)
+        set_guest_environment(account, uid)
         tail = wrapper_interpreter(tail)
         os.execv(tail[0], tail)
     except Exception:
@@ -235,7 +235,7 @@ def start_workload(login, argv, announce):
                 os._exit(1)
             os.close(go_r)
             if not argv:
-                shell = os.environ.get("SHELL", "/bin/sh")
+                shell = os.environ.get("SHELL") or "/bin/sh"
                 name = os.path.basename(shell)
                 os.execv(shell, [("-" + name) if login else name])
             os.execvp(argv[0], argv)

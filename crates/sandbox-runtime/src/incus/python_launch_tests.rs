@@ -142,6 +142,83 @@ assert tail[0] == '/bin/sh'
 }
 
 #[test]
+fn channel_inner_sets_the_guest_environment_before_execing_the_wrapper() {
+    let script = r#"
+import io, os, pwd, sys, types
+namespace = {}
+exec(sys.argv[1].rsplit('\nmain()', 1)[0], namespace)
+scope = 'wssp-chan-conn.channel.scope'
+namespace['open'] = lambda path, mode: io.BytesIO(b'0::/wssp.slice/' + scope.encode() + b'\n')
+os.lstat = lambda path: (_ for _ in ()).throw(FileNotFoundError())
+os.isatty = lambda fd: False
+pwd.getpwuid = lambda uid: types.SimpleNamespace(
+    pw_name='guest', pw_gid=2345, pw_dir='/srv/guest', pw_shell='/bin/bash')
+uid = 0
+def setuid(value):
+    global uid
+    uid = value
+os.initgroups = lambda name, gid: None
+os.setgid = lambda gid: None
+os.setuid = setuid
+os.getuid = os.geteuid = lambda: uid
+def isdir(path):
+    assert uid == 1234 and path == '/run/user/1234'
+    return True
+os.path.isdir = isdir
+def execute(program, argv):
+    assert program == '/bin/true' and argv == ['/bin/true']
+    assert [os.environ[key] for key in ('USER', 'LOGNAME', 'HOME', 'SHELL', 'XDG_RUNTIME_DIR')] == [
+        'guest', 'guest', '/srv/guest', '/bin/bash', '/run/user/1234']
+    sys.exit(0)
+os.execv = execute
+namespace['inner']([scope, sys.argv[2], '1234', '2345', '--', '/bin/true'])
+"#;
+    let output = Command::new("python3")
+        .args([
+            "-I",
+            "-S",
+            "-c",
+            script,
+            super::super::channel::CHANNEL_HELPER,
+            NONCE,
+        ])
+        .envs([
+            ("USER", "root"),
+            ("LOGNAME", "root"),
+            ("HOME", "/root"),
+            ("SHELL", "/bin/sh"),
+            ("XDG_RUNTIME_DIR", "/run/user/0"),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn channel_uses_sh_when_the_passwd_shell_is_empty() {
+    let script = r#"
+import sys
+namespace = {}
+exec(sys.argv[1].rsplit('\nmain()', 1)[0], namespace)
+namespace['wrap_exec'](sys.argv[2], False, [])
+"#;
+    let output = Command::new("python3")
+        .args([
+            "-I",
+            "-S",
+            "-c",
+            script,
+            super::super::channel::CHANNEL_HELPER,
+            NONCE,
+        ])
+        .env("SHELL", "")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.ends_with(b" EXIT code 0\x1f"), "{output:?}");
+}
+
+#[test]
 fn all_incus_python_argv_sites_have_an_explicit_evidence_contract() {
     // Exact counts prevent another argv literal from inheriting a file-wide
     // exception. Tests run local interpreters and are outside the guest surface.
