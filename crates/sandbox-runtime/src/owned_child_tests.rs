@@ -62,12 +62,11 @@ fn leader_with_descendant() -> (HostChild, u32) {
 fn a_reaped_child_is_never_signalled() {
     let mut child = spawn("exit 3");
     let handle = child.handle();
-    let pid = child.id();
     assert_eq!(child.reap().expect("reap").code(), Some(3));
     assert_eq!(handle.kill_group(), GroupSignal::Reaped);
     assert_eq!(child.kill_group(), GroupSignal::Reaped);
     assert!(handle.is_reaped());
-    assert_eq!(seam::signals_to(pid), 0);
+    assert_eq!(handle.0.group_signals.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -93,16 +92,17 @@ fn a_signal_in_the_window_before_the_reap_hits_only_the_pinned_group() {
     let (mut child, descendant) = leader_with_descendant();
     let pid = child.id();
     let handle = child.handle();
+    let signaller = handle.clone();
     let (tx, rx) = mpsc::channel();
     seam::on(pid, seam::Point::BeforeReap, move || {
-        let _ = tx.send(handle.kill_group());
+        let _ = tx.send(signaller.kill_group());
     });
     child.reap().expect("reap");
     assert_eq!(rx.recv().expect("hook ran"), GroupSignal::Sent);
-    assert_eq!(seam::signals_to(pid), 1);
+    assert_eq!(handle.0.group_signals.load(Ordering::Relaxed), 1);
     assert!(gone_within(descendant, Duration::from_secs(5)));
     assert_eq!(child.kill_group(), GroupSignal::Reaped);
-    assert_eq!(seam::signals_to(pid), 1);
+    assert_eq!(handle.0.group_signals.load(Ordering::Relaxed), 1);
 }
 
 /// A signaller racing the reap waits for it and then sees the reap:
@@ -114,6 +114,7 @@ fn a_signal_racing_the_reap_waits_for_it_and_sends_nothing() {
     let mut child = spawn("exit 0");
     let pid = child.id();
     let handle = child.handle();
+    let signaller = handle.clone();
     let (result_tx, result_rx) = mpsc::channel();
     let result_rx = std::sync::Arc::new(std::sync::Mutex::new(result_rx));
     let held = result_rx.clone();
@@ -123,7 +124,7 @@ fn a_signal_racing_the_reap_waits_for_it_and_sends_nothing() {
         let _ = at_slot_tx.send(());
     });
     seam::on(pid, seam::Point::ReapedInsideSlot, move || {
-        let handle = handle.clone();
+        let handle = signaller.clone();
         let result_tx = result_tx.clone();
         thread::spawn(move || {
             let _ = result_tx.send(handle.kill_group());
@@ -150,7 +151,7 @@ fn a_signal_racing_the_reap_waits_for_it_and_sends_nothing() {
             .expect("signaller"),
         GroupSignal::Reaped
     );
-    assert_eq!(seam::signals_to(pid), 0);
+    assert_eq!(handle.0.group_signals.load(Ordering::Relaxed), 0);
 }
 
 /// A lost child (`ECHILD`: reaped behind its owner's back) empties the slot
@@ -177,7 +178,8 @@ fn a_lost_child_is_never_signalled_or_waited_for_again() {
     assert!(child.exited().expect("exited"), "lost counts as exited");
     assert!(handle.is_reaped(), "the slot is emptied");
     // From here on the pid may be recycled: nothing names it again.
-    let observed = seam::observations_of(pid);
+    let observed = handle.0.observations.load(Ordering::Relaxed);
+    assert!(observed > 0, "the ECHILD observation was recorded");
     assert_eq!(handle.kill_group(), GroupSignal::Reaped);
     assert!(child.exited().expect("exited"));
     assert!(child.try_reap().is_err());
@@ -186,11 +188,11 @@ fn a_lost_child_is_never_signalled_or_waited_for_again() {
     assert!(child.finish().is_err());
     drop(child);
     assert_eq!(
-        seam::observations_of(pid),
+        handle.0.observations.load(Ordering::Relaxed),
         observed,
         "waitid named a lost pid"
     );
-    assert_eq!(seam::signals_to(pid), 0);
+    assert_eq!(handle.0.group_signals.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -359,7 +361,7 @@ fn the_abandoned_child_fallback_kills_the_group_then_reaps() {
         thread::sleep(Duration::from_millis(5));
     }
     seam::fail_observations(pid, None);
-    let sent = seam::signals_to(pid);
+    let sent = handle.0.group_signals.load(Ordering::Relaxed);
     assert!(sent >= 1, "reaped without the group kill");
     assert_reaped("abandoned", pid, &handle);
     assert!(
@@ -370,7 +372,11 @@ fn the_abandoned_child_fallback_kills_the_group_then_reaps() {
         handle.kill_and_reap_abandoned(),
         "an empty slot stays released"
     );
-    assert_eq!(seam::signals_to(pid), sent, "a signal after the reap");
+    assert_eq!(
+        handle.0.group_signals.load(Ordering::Relaxed),
+        sent,
+        "a signal after the reap"
+    );
     // The owner learns the child was reaped elsewhere; nothing is adopted.
     assert!(child.try_reap().is_err());
     drop(child);

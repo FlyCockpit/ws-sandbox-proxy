@@ -24,6 +24,8 @@
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nix::errno::Errno;
@@ -37,6 +39,11 @@ struct Slot {
     /// The unreaped child; `None` once reaped. Only the reap empties it, and
     /// every signal holds this lock.
     child: Mutex<Option<Child>>,
+    // Keep counts with the slot so they survive a reap without following a recycled pid.
+    #[cfg(test)]
+    group_signals: AtomicUsize,
+    #[cfg(test)]
+    observations: AtomicUsize,
 }
 
 fn lock(slot: &Slot) -> MutexGuard<'_, Option<Child>> {
@@ -80,7 +87,12 @@ impl GroupHandle {
         if child.is_none() {
             return GroupSignal::Reaped;
         }
-        let sent = signal_group_of(self.0.pid, signal);
+        let sent = signal_group_of(
+            self.0.pid,
+            signal,
+            #[cfg(test)]
+            Some(&self.0),
+        );
         drop(child);
         sent
     }
@@ -123,7 +135,12 @@ impl GroupHandle {
         let Some(child) = slot.as_mut() else {
             return true;
         };
-        signal_group_of(self.0.pid, Signal::SIGKILL);
+        signal_group_of(
+            self.0.pid,
+            Signal::SIGKILL,
+            #[cfg(test)]
+            Some(&self.0),
+        );
         #[cfg(test)]
         if seam::reap_deferred(self.0.pid) {
             return false;
@@ -140,12 +157,17 @@ impl GroupHandle {
     }
 }
 
-fn signal_group_of(pid: u32, signal: Signal) -> GroupSignal {
+fn signal_group_of(pid: u32, signal: Signal, #[cfg(test)] slot: Option<&Slot>) -> GroupSignal {
     let Some(group) = killable_group(pid, own_process_group()) else {
         return GroupSignal::Refused;
     };
     #[cfg(test)]
-    seam::record(pid, signal);
+    {
+        seam::record(pid, signal);
+        if let Some(slot) = slot {
+            slot.group_signals.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     match killpg(Pid::from_raw(group), signal) {
         Ok(()) => GroupSignal::Sent,
         Err(_) => GroupSignal::Failed,
@@ -159,7 +181,12 @@ fn signal_group_of(pid: u32, signal: Signal) -> GroupSignal {
 /// on the same thread. The only raw group kill left in the runtime (pinned by
 /// the pid-reuse policy test).
 pub(crate) fn kill_unreaped_pty_group(pid: u32) -> GroupSignal {
-    signal_group_of(pid, Signal::SIGKILL)
+    signal_group_of(
+        pid,
+        Signal::SIGKILL,
+        #[cfg(test)]
+        None,
+    )
 }
 
 /// The group id for a HOST process-group signal to a child this daemon
@@ -199,7 +226,13 @@ pub enum ExitState {
 /// the child: callers keep custody of it (only `Gone` ends custody without
 /// a reap).
 pub fn exit_state(pid: u32, block: bool) -> io::Result<ExitState> {
-    Ok(match observe(pid, block)? {
+    let observed = observe(
+        pid,
+        block,
+        #[cfg(test)]
+        None,
+    )?;
+    Ok(match observed {
         Observation::Running => ExitState::Running,
         Observation::Terminated(_) => ExitState::Exited,
         Observation::Gone => ExitState::Gone,
@@ -215,11 +248,9 @@ enum Observation {
 }
 
 /// The single `waitid` behind [`exit_state`] and [`HostChild::exited_code`].
-fn observe(pid: u32, block: bool) -> io::Result<Observation> {
+fn observe(pid: u32, block: bool, #[cfg(test)] slot: Option<&Slot>) -> io::Result<Observation> {
     let raw = i32::try_from(pid).map_err(|_| io::Error::from(Errno::EINVAL))?;
     let pid = RawPid::from_raw(raw).ok_or_else(|| io::Error::from(Errno::EINVAL))?;
-    #[cfg(test)]
-    seam::observed(u32::try_from(raw).unwrap_or_default());
     let mut options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
     if !block {
         options |= WaitIdOptions::NOHANG;
@@ -228,6 +259,10 @@ fn observe(pid: u32, block: bool) -> io::Result<Observation> {
         #[cfg(test)]
         if let Some(err) = seam::observation_error(u32::try_from(raw).unwrap_or_default()) {
             return Err(err);
+        }
+        #[cfg(test)]
+        if let Some(slot) = slot {
+            slot.observations.fetch_add(1, Ordering::Relaxed);
         }
         match waitid(WaitId::Pid(pid), options) {
             Ok(None) => return Ok(Observation::Running),
@@ -295,6 +330,10 @@ impl HostChild {
             handle: GroupHandle(Arc::new(Slot {
                 pid: child.id(),
                 child: Mutex::new(Some(child)),
+                #[cfg(test)]
+                group_signals: AtomicUsize::new(0),
+                #[cfg(test)]
+                observations: AtomicUsize::new(0),
             })),
             stdin,
             stdout,
@@ -347,16 +386,25 @@ impl HostChild {
         self.status.is_none() && self.handle.is_reaped()
     }
 
+    fn observe(&self, block: bool) -> io::Result<Observation> {
+        observe(
+            self.id(),
+            block,
+            #[cfg(test)]
+            Some(&self.handle.0),
+        )
+    }
+
     /// Whether the leader has exited, WITHOUT reaping it: the pid and group
     /// stay pinned until [`Self::try_reap`] / [`Self::reap`].
     pub fn exited(&self) -> io::Result<bool> {
         if self.status.is_some() || self.lost() {
             return Ok(true);
         }
-        match exit_state(self.id(), false)? {
-            ExitState::Running => Ok(false),
-            ExitState::Exited => Ok(true),
-            ExitState::Gone => {
+        match self.observe(false)? {
+            Observation::Running => Ok(false),
+            Observation::Terminated(_) => Ok(true),
+            Observation::Gone => {
                 self.forget_lost();
                 Ok(true)
             }
@@ -373,7 +421,7 @@ impl HostChild {
         if self.lost() {
             return Ok(Some(-1));
         }
-        match observe(self.id(), false)? {
+        match self.observe(false)? {
             Observation::Running => Ok(None),
             Observation::Terminated(status) => Ok(Some(status.code().unwrap_or(-1))),
             Observation::Gone => {
@@ -394,7 +442,7 @@ impl HostChild {
         if self.lost() {
             return Err(Errno::ECHILD.into());
         }
-        match observe(self.id(), false)? {
+        match self.observe(false)? {
             Observation::Running => Ok(None),
             Observation::Terminated(status) => Ok(Some(status)),
             Observation::Gone => {
@@ -417,10 +465,10 @@ impl HostChild {
         if self.lost() {
             return Err(Errno::ECHILD.into());
         }
-        match exit_state(self.id(), false)? {
-            ExitState::Running => Ok(None),
-            ExitState::Exited => self.reap_exited().map(Some),
-            ExitState::Gone => {
+        match self.observe(false)? {
+            Observation::Running => Ok(None),
+            Observation::Terminated(_) => self.reap_exited().map(Some),
+            Observation::Gone => {
                 self.forget_lost();
                 Err(Errno::ECHILD.into())
             }
@@ -432,7 +480,7 @@ impl HostChild {
         if self.status.is_some() || self.lost() {
             return Ok(());
         }
-        if exit_state(self.id(), true)? == ExitState::Gone {
+        if matches!(self.observe(true)?, Observation::Gone) {
             self.forget_lost();
         }
         Ok(())
@@ -684,19 +732,6 @@ pub(crate) mod seam {
             .push((pid, signal));
     }
 
-    fn observations() -> &'static Mutex<HashMap<u32, usize>> {
-        static OBSERVED: OnceLock<Mutex<HashMap<u32, usize>>> = OnceLock::new();
-        OBSERVED.get_or_init(Default::default)
-    }
-
-    pub(crate) fn observed(pid: u32) {
-        *observations()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(pid)
-            .or_insert(0) += 1;
-    }
-
     /// Per pid: (errno, observations still allowed to succeed first).
     fn failing() -> &'static Mutex<HashMap<u32, (i32, usize)>> {
         static FAILING: OnceLock<Mutex<HashMap<u32, (i32, usize)>>> = OnceLock::new();
@@ -760,16 +795,6 @@ pub(crate) mod seam {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&pid)
-    }
-
-    /// `waitid` observations of `pid` so far.
-    pub(crate) fn observations_of(pid: u32) -> usize {
-        observations()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&pid)
-            .copied()
-            .unwrap_or(0)
     }
 
     /// Group signals issued to `pid` so far.
