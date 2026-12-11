@@ -134,6 +134,7 @@ wssp sandbox create [OPTIONS] --template <SEL>
 | `--cpu <N>` | vCPUs (default: the template revision's) |  |
 | `--memory <MiB>` | Guest memory in MiB (default: the template revision's) |  |
 | `--disk <GiB>` | Root disk in GiB (default: the template revision's) |  |
+| `--port <N>` | Declare a preview-tunnel port at create (repeatable, up to 8) |  |
 | `--nested-virt <NESTED_VIRT>` | Expose nested KVM (requires an opted-in host); omitted uses the API default | one of `true`, `false` |
 | `--no-nested-virt` | Explicitly disable nested virtualization |  |
 | `--metadata <K=V>` | Metadata label `key=value` (repeatable) |  |
@@ -518,7 +519,7 @@ wssp sandbox ports expose [OPTIONS] <ID> [PORT]...
 
 ### `wssp sandbox ports set`
 
-Change the declared ports of a tunnel sandbox.
+Declare or remove preview ports. Adding the first port enables tunnels on a running sandbox.
 
 ```text
 wssp sandbox ports set [OPTIONS] <--add <PORT>|--remove <PORT>> <ID>
