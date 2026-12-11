@@ -39,20 +39,30 @@ const context = { session: { user: { id: "admin" }, session: { id: "session" } }
 const client = createRouterClient(adminTunnelRouter, { context });
 
 const sha = (value: string) => createHash("sha256").update(value).digest("hex");
-const OLD = { apiUrl: "https://tunnel.example.com" };
+const OLD = { apiUrl: "https://tunnel.example.com", serverKey: "original-server" };
+
+function governanceAcquisitions() {
+  return db.$queryRaw.mock.calls.flatMap(([query], index) =>
+    Array.isArray(query) && query.join("").includes("pg_advisory_xact_lock(490049")
+      ? [db.$queryRaw.mock.invocationCallOrder[index]!]
+      : [],
+  );
+}
 
 beforeEach(() => {
   vi.clearAllMocks();
   t.keys.mockReturnValue({ current: { rootKeyId: "k1" }, all: [] });
   t.fence.mockResolvedValue({ rootKeyId: "k1" });
   t.check.mockResolvedValue(undefined);
+  db.tunnelServerConfig.findUnique.mockResolvedValue({ serverKey: OLD.serverKey } as never);
   db.$queryRaw.mockResolvedValue([
-    { disabledAt: null, apiUrl: OLD.apiUrl, credentialSha256: sha(CREDENTIAL) },
+    { ...OLD, disabledAt: null, credentialSha256: sha(CREDENTIAL) },
   ] as never);
   db.sandboxTunnel.count.mockResolvedValue(0);
 });
 
 it("is hidden (404) for non-admins and never calls the tunnel server", async () => {
+  db.tunnelServerConfig.findUnique.mockResolvedValue(null);
   for (const call of [
     () => client.get(),
     () => client.set({ apiUrl: "https://other.example.com", credential: CREDENTIAL }),
@@ -96,7 +106,7 @@ it("a configuration never changes its server or credential: turn tunnels off fir
     });
   // While turning off nothing changes, not even with the same credential
   // (no re-entry: a lost key is what remove-now is for).
-  const locked = { apiUrl: OLD.apiUrl, credentialSha256: sha(CREDENTIAL) };
+  const locked = { ...OLD, credentialSha256: sha(CREDENTIAL) };
   db.$queryRaw.mockResolvedValue([{ ...locked, disabledAt: new Date() }] as never);
   await expect(client.set({ apiUrl: OLD.apiUrl, credential: CREDENTIAL })).rejects.toMatchObject({
     data: { reason: "turning_off" },
@@ -191,6 +201,7 @@ it("checks a deferred URL refusal before reporting a missing key", async () => {
 });
 
 it("a first configure checks the credential and mints a new identity each time", async () => {
+  db.tunnelServerConfig.findUnique.mockResolvedValue(null);
   db.$queryRaw.mockResolvedValue([] as never);
   await expect(client.set({ apiUrl: OLD.apiUrl })).rejects.toMatchObject({
     data: { reason: "credential_required" },
@@ -205,9 +216,7 @@ it("a first configure checks the credential and mints a new identity each time",
     expect(t.check).toHaveBeenNthCalledWith(call, { apiUrl: OLD.apiUrl, credential: CREDENTIAL });
     expect(t.seal).toHaveBeenNthCalledWith(call, CREDENTIAL, OLD.apiUrl, { rootKeyId: "k1" });
   }
-  expect(t.check.mock.invocationCallOrder[0]).toBeLessThan(
-    db.tunnelServerConfig.create.mock.invocationCallOrder[0]!,
-  );
+  expect(t.check.mock.invocationCallOrder[0]).toBeLessThan(governanceAcquisitions()[1]!);
   expect(JSON.stringify(result)).not.toContain("tnsvc_");
   expect(db.sandboxTunnelEvent.create).toHaveBeenCalledTimes(2);
   expect(db.sandboxTunnelEvent.create).toHaveBeenLastCalledWith({
@@ -226,6 +235,52 @@ it("a first configure checks the credential and mints a new identity each time",
   });
   expect(new Set(keys).size).toBe(2);
   expect(db.tunnelServerConfig.upsert).not.toHaveBeenCalled();
+});
+
+it("reauthorizes the admin after verification and before writing", async () => {
+  db.tunnelServerConfig.findUnique.mockResolvedValue(null);
+  db.$queryRaw.mockResolvedValue([] as never);
+  t.check.mockImplementationOnce(async () => {
+    expect(governanceAcquisitions()).toEqual([]);
+    db.user.findUnique.mockResolvedValueOnce({ id: "admin", role: "user" } as never);
+  });
+  await expect(client.set({ apiUrl: OLD.apiUrl, credential: CREDENTIAL })).rejects.toMatchObject({
+    code: "NOT_FOUND",
+  });
+  expect(t.check).toHaveBeenCalledOnce();
+  expect(governanceAcquisitions()).toHaveLength(1);
+  expect(db.tunnelServerConfig.create).not.toHaveBeenCalled();
+});
+
+it.each([
+  { state: "gone", rows: [] },
+  {
+    state: "replaced",
+    rows: [
+      { ...OLD, serverKey: "new-server", disabledAt: null, credentialSha256: sha(CREDENTIAL) },
+    ],
+  },
+])("rejects edits when the observed setting is $state", async ({ rows }) => {
+  db.$queryRaw.mockResolvedValue(rows as never);
+  await expect(client.set({ apiUrl: OLD.apiUrl, credential: CREDENTIAL })).rejects.toMatchObject({
+    data: { reason: "configuration_changed" },
+  });
+  expect(t.check).not.toHaveBeenCalled();
+  expect(db.tunnelServerConfig.create).not.toHaveBeenCalled();
+  expect(db.tunnelServerConfig.update).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["https://other.example.com", "turn_off_first"],
+  [OLD.apiUrl, "configuration_changed"],
+])("preserves a competing config after verifying %s", async (apiUrl, reason) => {
+  db.tunnelServerConfig.findUnique.mockResolvedValue(null);
+  await expect(
+    client.set({ apiUrl, credential: CREDENTIAL, maxTunnelsPerOwner: null }),
+  ).rejects.toMatchObject({ data: { reason } });
+  expect(t.check).toHaveBeenCalledOnce();
+  expect(db.tunnelServerConfig.create).not.toHaveBeenCalled();
+  expect(db.tunnelServerConfig.update).not.toHaveBeenCalled();
 });
 
 it("refuses wrong kinds and URL mismatches before dialing or writing", async () => {
@@ -254,6 +309,7 @@ it("refuses wrong kinds and URL mismatches before dialing or writing", async () 
 });
 
 it("accepts a connection string longer than a bare credential", async () => {
+  db.tunnelServerConfig.findUnique.mockResolvedValue(null);
   db.$queryRaw.mockResolvedValue([] as never);
   const host = ["a".repeat(60), "b".repeat(60), "c".repeat(60), "example.com"].join(".");
   const credential = `${CREDENTIAL}@${host}`;
@@ -263,6 +319,7 @@ it("accepts a connection string longer than a bare credential", async () => {
 });
 
 it("refuses a failed credential check without echoing the credentials", async () => {
+  db.tunnelServerConfig.findUnique.mockResolvedValue(null);
   db.$queryRaw.mockResolvedValue([] as never);
   const credential = `${CREDENTIAL}@tunnel.example.com`;
   t.check.mockRejectedValueOnce(new Error(credential));
@@ -271,6 +328,7 @@ it("refuses a failed credential check without echoing the credentials", async ()
   expect(String(error)).not.toContain(CREDENTIAL);
   expect(JSON.stringify(error)).not.toContain(CREDENTIAL);
   expect(t.seal).not.toHaveBeenCalled();
+  expect(governanceAcquisitions()).toEqual([]);
   expect(db.tunnelServerConfig.create).not.toHaveBeenCalled();
 });
 

@@ -4,6 +4,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+- Initial tunnel server setup verifies the service credential before opening the admin write transaction.
 - Container releases retry SBOM and provenance attestation up to twice after a signing service failure.
 - Added regression coverage for releasing every unreferenced host copy when a template is archived or its revision is retired.
 - The relay reconnects a host to audit an unacknowledged dispatch. An operation retries only after the host proves the exact attempt was never delivered. `wssp sandbox operation` shows unconfirmed delivery.

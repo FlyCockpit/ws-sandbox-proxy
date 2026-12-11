@@ -200,7 +200,7 @@ function adminWriteMiddleware(authority: AdminWriteAuthority) {
     return result;
   });
 }
-const requireAdminWrite = adminWriteMiddleware("global");
+export const requireAdminWrite = adminWriteMiddleware("global");
 /** The same locked admin reauthorization for writes that only create accounts.
  * Exported for chains that must do non-transactional work (budgets, hashing) before it. */
 export const requireAdminAccountCreate = adminWriteMiddleware("none");

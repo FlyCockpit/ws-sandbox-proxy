@@ -49,6 +49,7 @@ export const TUNNEL_CONFIG_REFUSALS = [
   "server_unreachable",
   "turning_off",
   "turn_off_first",
+  "configuration_changed",
 ] as const;
 export type TunnelConfigRefusal = (typeof TUNNEL_CONFIG_REFUSALS)[number];
 

@@ -478,7 +478,8 @@
         "credential_rejected": "The tunnel server rejected this credential.",
         "server_unreachable": "The tunnel server could not be reached over HTTPS.",
         "turning_off": "Tunnels are turning off. Wait until the setting disappears, then configure again.",
-        "turn_off_first": "The server and credential cannot change while configured. Turn tunnels off, wait until the setting is gone, then configure the new server or credential."
+        "turn_off_first": "The server and credential cannot change while configured. Turn tunnels off, wait until the setting is gone, then configure the new server or credential.",
+        "configuration_changed": "The tunnel server setting changed while you were saving. Refresh the page and try again."
       },
       "statusTurningOff": "Turning off: deleting {{total}} tunnels. The setting disappears when they are gone.",
       "turningOff": "Turning off preview tunnels: every tunnel is being deleted.",

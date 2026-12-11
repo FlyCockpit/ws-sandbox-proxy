@@ -1,8 +1,8 @@
-import { ORPCError } from "@orpc/server";
+import { ORPCError, os } from "@orpc/server";
 import prisma from "@wssp/db";
 import { z } from "zod";
 import { DataKeyStaleWriter, fenceWriteKey, staleWriterError } from "../crypto/data-key-epoch";
-import { adminOr404Procedure, adminWriteProcedure } from "../index";
+import { adminOr404Procedure, adminWriteProcedure, requireAdminWrite } from "../index";
 import { ADMIN_ERROR_CODES, type TunnelConfigRefusal } from "../lib/admin-error-codes";
 import { parseTunnelServerInput } from "../lib/tunnel-config-input";
 import { wakeTunnelController } from "../sandbox/tunnels/bridge";
@@ -41,6 +41,44 @@ function refuse(reason: TunnelConfigRefusal): never {
   });
 }
 
+const setInput = z
+  .object({
+    apiUrl: z.string().max(300).optional(),
+    /** Write-only; omitted keeps the stored one (same server only). */
+    credential: z.string().max(400).optional(),
+    maxTunnelsPerOwner: z.number().int().min(1).max(1000).nullable().optional(),
+  })
+  .strict();
+
+const verifyTunnelSetup = os.middleware(async ({ next }, input: z.output<typeof setInput>) => {
+  const parsed = parseTunnelServerInput(input.apiUrl, input.credential);
+  if ("reason" in parsed && (parsed.reason !== "url_invalid" || input.credential?.trim()))
+    refuse(parsed.reason);
+  let verified = false;
+  let existingServerKey: string | null = null;
+  if (!("reason" in parsed) && parsed.credential !== null) {
+    const existing = await prisma.tunnelServerConfig.findUnique({
+      where: { id: TUNNEL_CONFIG_ID },
+      select: { serverKey: true },
+    });
+    existingServerKey = existing?.serverKey ?? null;
+    if (!existing) {
+      if (!tunnelKeys()) refuse("key_missing");
+      try {
+        await checkCredential({ apiUrl: parsed.apiUrl, credential: parsed.credential });
+        verified = true;
+      } catch (error) {
+        refuse(
+          error instanceof TunServerError && error.unauthorized
+            ? "credential_rejected"
+            : "server_unreachable",
+        );
+      }
+    }
+  }
+  return next({ context: { tunnelSetup: { parsed, verified, existingServerKey } } });
+});
+
 export const adminTunnelRouter = {
   get: adminOr404Procedure.handler(async () => {
     const row = await prisma.tunnelServerConfig.findUnique({
@@ -65,27 +103,21 @@ export const adminTunnelRouter = {
     };
   }),
 
-  set: adminWriteProcedure
-    .input(
-      z
-        .object({
-          apiUrl: z.string().max(300).optional(),
-          /** Write-only; omitted keeps the stored one (same server only). */
-          credential: z.string().max(400).optional(),
-          maxTunnelsPerOwner: z.number().int().min(1).max(1000).nullable().optional(),
-        })
-        .strict(),
-    )
+  // access:audited verifyTunnelSetup — verifies the first credential outside the transaction; requireAdminWrite reauthorizes and locks the write
+  set: adminOr404Procedure
+    .input(setInput)
+    .use(verifyTunnelSetup)
+    .use(requireAdminWrite)
     .handler(async ({ input, context }) => {
-      const parsed = parseTunnelServerInput(input.apiUrl, input.credential);
-      if ("reason" in parsed && (parsed.reason !== "url_invalid" || input.credential?.trim()))
-        refuse(parsed.reason);
+      const { parsed, verified, existingServerKey } = context.tunnelSetup;
       const { maxTunnelsPerOwner } = input;
       // Serialized with the controller (FOR SHARE) and other admins.
       const [locked] = await context.adminTx.$queryRaw<
-        { disabledAt: Date | null; apiUrl: string; credentialSha256: string }[]
-      >`SELECT "disabledAt", "apiUrl", "credentialSha256" FROM tunnel_server_config
+        { disabledAt: Date | null; apiUrl: string; credentialSha256: string; serverKey: string }[]
+      >`SELECT "disabledAt", "apiUrl", "credentialSha256", "serverKey" FROM tunnel_server_config
         WHERE id = ${TUNNEL_CONFIG_ID} FOR UPDATE`;
+      if (existingServerKey !== null && existingServerKey !== locked?.serverKey)
+        refuse("configuration_changed");
       // A quota-only write can keep an exact stored origin from before the
       // stricter setup grammar. This path can never dial or create a server.
       if ("reason" in parsed && (!locked || input.apiUrl?.trim() !== locked.apiUrl))
@@ -106,6 +138,9 @@ export const adminTunnelRouter = {
           (credential !== null && credentialSha256(credential) !== locked.credentialSha256)
         )
           refuse("turn_off_first");
+        // Verification was for creating a new configuration. A concurrent
+        // create never turns that request into a quota edit.
+        if (verified) refuse("configuration_changed");
         if (maxTunnelsPerOwner !== undefined)
           await context.adminTx.tunnelServerConfig.update({
             where: { id: TUNNEL_CONFIG_ID },
@@ -121,15 +156,8 @@ export const adminTunnelRouter = {
       if ("reason" in parsed) refuse(parsed.reason);
       const { apiUrl, credential } = parsed;
       if (credential === null) refuse("credential_required");
-      try {
-        await checkCredential({ apiUrl, credential });
-      } catch (error) {
-        refuse(
-          error instanceof TunServerError && error.unauthorized
-            ? "credential_rejected"
-            : "server_unreachable",
-        );
-      }
+      // An existing setting can disappear between the preflight read and lock.
+      if (!verified) refuse("configuration_changed");
       try {
         const key = await fenceWriteKey(context.adminTx, keys.all);
         const sealed = sealCredential(credential, apiUrl, key);

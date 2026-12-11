@@ -544,7 +544,8 @@
         "credential_rejected": "El servidor de túneles rechazó esta credencial.",
         "server_unreachable": "No se pudo contactar al servidor de túneles por HTTPS.",
         "turning_off": "Los túneles se están desactivando. Espera a que desaparezca la configuración y vuelve a configurar.",
-        "turn_off_first": "El servidor y la credencial no pueden cambiar mientras están configurados. Desactiva los túneles, espera a que desaparezca la configuración y luego configura el nuevo servidor o credencial."
+        "turn_off_first": "El servidor y la credencial no pueden cambiar mientras están configurados. Desactiva los túneles, espera a que desaparezca la configuración y luego configura el nuevo servidor o credencial.",
+        "configuration_changed": "La configuración del servidor de túneles cambió mientras guardabas. Actualiza la página e inténtalo de nuevo."
       },
       "statusTurningOff": "Desactivando: eliminando {{total}} túneles. La configuración desaparece cuando ya no queden.",
       "turningOff": "Desactivando los túneles de vista previa: se están eliminando todos los túneles.",
