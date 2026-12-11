@@ -1,0 +1,56 @@
+name: Attest container with retry
+description: Attest a container digest with bounded retries for signing service failures
+inputs:
+  subject-name:
+    description: Container image name
+    required: true
+  subject-digest:
+    description: Platform or index digest
+    required: true
+  sbom-path:
+    description: SBOM file, if attesting an SBOM
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Attest container
+      id: first
+      continue-on-error: true
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      with:
+        subject-name: ${{ inputs.subject-name }}
+        subject-digest: ${{ inputs.subject-digest }}
+        sbom-path: ${{ inputs.sbom-path }}
+        push-to-registry: true
+        create-storage-record: false
+
+    - if: steps.first.outcome == 'failure'
+      shell: bash
+      run: sleep 5
+
+    - name: Retry container attestation
+      if: steps.first.outcome == 'failure'
+      id: second
+      continue-on-error: true
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      with:
+        subject-name: ${{ inputs.subject-name }}
+        subject-digest: ${{ inputs.subject-digest }}
+        sbom-path: ${{ inputs.sbom-path }}
+        push-to-registry: true
+        create-storage-record: false
+
+    - if: steps.second.outcome == 'failure'
+      shell: bash
+      run: sleep 10
+
+    - name: Retry container attestation one last time
+      if: steps.second.outcome == 'failure'
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      with:
+        subject-name: ${{ inputs.subject-name }}
+        subject-digest: ${{ inputs.subject-digest }}
+        sbom-path: ${{ inputs.sbom-path }}
+        push-to-registry: true
+        create-storage-record: false

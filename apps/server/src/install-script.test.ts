@@ -146,10 +146,26 @@ describe("install.sh rendering", () => {
       step(new RegExp(`Attest ${name} image build provenance`)),
     );
     const sbom = step(/Attest \S+ matrix\.name \S+ \S+ matrix\.arch \S+ SBOM/);
-    for (const attest of [...provenance, sbom]) {
+    for (const attest of [...provenance, sbom])
+      expect(attest).toContain("uses: ./.github/actions/attest-container");
+    const containerAction = readFileSync(
+      join(repoRoot, ".github/actions/attest-container/action.yml"),
+      "utf8",
+    );
+    const attempts = containerAction.match(/^ {4}- name: [\s\S]*?(?=\n {4}- |(?![\s\S]))/gm) ?? [];
+    expect(attempts).toHaveLength(3);
+    for (const attest of attempts) {
       expect(attest).toMatch(/uses: actions\/attest@[0-9a-f]{40} # v\d/);
       expect(attest).toContain("push-to-registry: true");
+      expect(attest).toContain("create-storage-record: false");
     }
+    expect(attempts[0]).toContain("continue-on-error: true");
+    expect(attempts[1]).toContain("continue-on-error: true");
+    expect(attempts[1]).toContain("if: steps.first.outcome == 'failure'");
+    expect(attempts[2]).toContain("if: steps.second.outcome == 'failure'");
+    expect(attempts[2]).not.toContain("continue-on-error");
+    expect(containerAction).toContain("run: sleep 5");
+    expect(containerAction).toContain("run: sleep 10");
     expect(provenance[0]).toMatch(/subject-digest: \S+ steps\.index\.outputs\.app-digest /);
     expect(provenance[1]).toMatch(/subject-digest: \S+ steps\.index\.outputs\.worker-digest /);
     for (const attest of provenance) expect(attest).not.toContain("sbom-path");

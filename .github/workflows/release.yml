@@ -419,13 +419,11 @@ jobs:
           exit-code: "0"
 
       - name: Attest ${{ matrix.name }} ${{ matrix.arch }} SBOM
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        uses: ./.github/actions/attest-container
         with:
           subject-name: ${{ needs.validate.outputs.image }}${{ matrix.suffix }}
           subject-digest: ${{ steps.build.outputs.digest }}
           sbom-path: sbom-${{ matrix.name }}-${{ matrix.arch }}.spdx.json
-          push-to-registry: true
-          create-storage-record: false
 
       - name: Record image digest
         shell: bash
@@ -674,20 +672,16 @@ jobs:
       # image in GHCR. Verify with `gh attestation verify oci://<image>@<digest> --repo
       # FlyCockpit/ws-sandbox-proxy`.
       - name: Attest app image build provenance
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        uses: ./.github/actions/attest-container
         with:
           subject-name: ${{ needs.validate.outputs.image }}
           subject-digest: ${{ steps.index.outputs.app-digest }}
-          push-to-registry: true
-          create-storage-record: false
 
       - name: Attest worker image build provenance
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        uses: ./.github/actions/attest-container
         with:
           subject-name: ${{ needs.validate.outputs.image }}-worker
           subject-digest: ${{ steps.index.outputs.worker-digest }}
-          push-to-registry: true
-          create-storage-record: false
 
   # ── CLI artifacts (cargo-dist) ───────────────────────────────────────────────
   # These jobs run dist from apps/cli. The workflow is dispatched from a branch,
