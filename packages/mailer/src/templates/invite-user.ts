@@ -16,7 +16,6 @@ interface InviteUserBundle {
   heading: string;
   body: string; // contains {{name}} placeholder
   emailLabel: string;
-  tempPasswordLabel: string;
   cta: string;
   expiryNote: string; // contains {{days}} placeholder
   ignoreFooter: string;
@@ -47,11 +46,8 @@ export interface RenderInviteUserArgs {
   name: string;
   /** Email address. HTML-escaped before insertion into the body. */
   email: string;
-  /** Generated password. HTML-escaped before insertion. */
-  tempPassword: string;
   /**
-   * Absolute URL the recipient opens to accept the invitation: it verifies
-   * the invited address, then leads on to sign-in.
+   * Absolute URL where the recipient accepts the invitation and chooses a password.
    */
   acceptUrl: string;
   /** How long the accept link works, in whole days (the mail states it). */
@@ -74,14 +70,12 @@ export function renderInviteUser(args: RenderInviteUserArgs): RenderInviteUserRe
   const heading = fallbackString(bundle.heading, en.heading);
   const bodyTemplate = fallbackString(bundle.body, en.body);
   const emailLabel = fallbackString(bundle.emailLabel, en.emailLabel);
-  const tempPasswordLabel = fallbackString(bundle.tempPasswordLabel, en.tempPasswordLabel);
   const cta = fallbackString(bundle.cta, en.cta);
   const expiryNoteTemplate = fallbackString(bundle.expiryNote, en.expiryNote);
   const ignoreFooter = fallbackString(bundle.ignoreFooter, en.ignoreFooter);
 
   const safeName = escapeHtml(args.name);
   const safeEmail = escapeHtml(args.email);
-  const safePassword = escapeHtml(args.tempPassword);
   const href = safeHref(args.acceptUrl);
   const greeting = interpolate(bodyTemplate, { name: safeName });
   const expiryNote = interpolate(expiryNoteTemplate, {
@@ -102,8 +96,6 @@ export function renderInviteUser(args: RenderInviteUserArgs): RenderInviteUserRe
           </p>
           <p style="margin:0 0 8px;font-size:13px;color:#71717a">${emailLabel}</p>
           <p style="margin:0 0 16px;font-size:15px;color:#18181b;font-family:ui-monospace,Menlo,Monaco,monospace">${safeEmail}</p>
-          <p style="margin:0 0 8px;font-size:13px;color:#71717a">${tempPasswordLabel}</p>
-          <p style="margin:0 0 24px;font-size:15px;color:#18181b;font-family:ui-monospace,Menlo,Monaco,monospace;word-break:break-all">${safePassword}</p>
           <p style="margin:0 0 24px;text-align:center">
             <a href="${href}" style="display:inline-block;padding:12px 32px;background:#18181b;color:#ffffff;font-size:15px;font-weight:600;text-decoration:none;border-radius:6px">
               ${cta}

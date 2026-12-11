@@ -1,16 +1,17 @@
-import { randomBytes } from "node:crypto";
 import { ORPCError, os } from "@orpc/server";
-import { auth } from "@wssp/auth";
 import {
-  ADMIN_INVITE_VERIFICATION_TTL_SECONDS,
-  adminInviteAcceptUrl,
+  ADMIN_INVITE_EXPIRY_DAYS,
+  adminInviteDetails,
+  issueAdminInvite,
 } from "@wssp/auth/admin-invite-verification";
 import { DISPLAY_NAME_MAX, displayText } from "@wssp/config/display-text";
 import { SUPPORTED_LOCALES } from "@wssp/config/locales";
 import prisma, { type Prisma } from "@wssp/db";
 import {
   AccountDeletionConflictError,
+  ADMIN_INVITE_PREFIX,
   deleteAccountInTransaction,
+  revokeAdminInviteForEmail,
 } from "@wssp/db/account-deletion";
 import { assertAdminRemains } from "@wssp/db/admin-governance";
 import { env } from "@wssp/env/server";
@@ -21,7 +22,6 @@ import type { Context } from "../context";
 import { adminOr404Procedure, adminUserWriteProcedure, requireAdminAccountCreate } from "../index";
 import { ADMIN_ERROR_CODES } from "../lib/admin-error-codes";
 import { cursorPage, cursorPageInput, pageTake, withCursor } from "../lib/pagination";
-import { isPrismaUniqueViolation } from "../lib/prisma-errors";
 import { createProcedureBudget } from "../lib/procedure-budget";
 
 // Roles surfaced in the admin UI. Better-auth itself stores `role` as a free-
@@ -43,18 +43,7 @@ const userNotFound = () =>
 
 const userStatusFilter = z.enum(["all", "active", "archived"]);
 
-function generateTempPassword(): string {
-  // 24 url-safe bytes → ~32 chars. Long enough to satisfy any reasonable
-  // strength check; short enough to read from an email.
-  return randomBytes(24).toString("base64url");
-}
-
-/**
- * One invitation is one point: a password hash, two rows and an email. 30 per
- * actor per hour covers onboarding a team in one sitting, while the `/rpc`
- * limiter alone (100 batched requests of 10 procedures a minute) would allow
- * ~1,000 an admin per minute. Fail-closed: this budget meters mail and writes.
- */
+// One point per invitation or resend. Charge before the governance transaction.
 const consumeInviteBudget = createProcedureBudget({
   keyPrefix: "rl:users-invite-mail",
   points: 30,
@@ -76,16 +65,100 @@ const inviteInput = z.object({
   locale: z.enum(SUPPORTED_LOCALES),
 });
 
-// Runs after the admin entry gate and before the write transaction, so the
-// budget's Redis IO and the slow password hash never hold the governance lock.
-const prepareInvite = os
+const meterInvite = os
   .$context<Context & { session: NonNullable<Context["session"]> }>()
   .middleware(async ({ context, next }) => {
     await consumeInviteBudget(`user:${context.session.user.id}`);
-    const tempPassword = generateTempPassword();
-    const passwordHash = await (await auth.$context).password.hash(tempPassword);
-    return next({ context: { invite: { tempPassword, passwordHash } } });
+    return next();
   });
+
+const inviteIdInput = z.object({ inviteId: adminUserId });
+const inviteUnavailable = () =>
+  new ORPCError("NOT_FOUND", {
+    message: "The invitation is no longer pending.",
+    data: { code: ADMIN_ERROR_CODES.inviteRefused },
+  });
+
+const INVITE_SELECT = {
+  id: true,
+  identifier: true,
+  value: true,
+  createdAt: true,
+  expiresAt: true,
+} satisfies Prisma.VerificationSelect;
+
+async function issueAndDeliver(
+  context: {
+    adminTx: Prisma.TransactionClient;
+    afterCommit: (effect: () => Promise<void>) => void;
+    beforeAdminReturn: (check: (tx: Prisma.TransactionClient) => Promise<void>) => void;
+  },
+  invite: z.output<typeof inviteInput>,
+) {
+  const { email, name, locale } = invite;
+  if (await context.adminTx.user.findUnique({ where: { email }, select: { id: true } })) {
+    throw new ORPCError("CONFLICT", {
+      message: "A user with that email already exists.",
+      data: { code: ADMIN_ERROR_CODES.emailTaken },
+    });
+  }
+  const { inviteId, acceptUrl } = await issueAdminInvite(
+    context.adminTx,
+    invite,
+    env.CORS_ORIGIN ?? env.BETTER_AUTH_URL,
+  );
+  const result: { inviteId: string; inviteUrl: string | null } = { inviteId, inviteUrl: null };
+  let generationCheckFailed = false;
+  context.beforeAdminReturn(async (tx) => {
+    // Hold the current generation through the same transaction that rechecks
+    // the acting administrator. SMTP I/O takes place after the issuing commit.
+    const rows = await tx.$queryRaw<{ id: string }[]>`
+      SELECT id FROM verification WHERE id = ${inviteId}
+        AND "expiresAt" > (clock_timestamp() AT TIME ZONE 'UTC') FOR SHARE`;
+    if (!rows.length) throw inviteUnavailable();
+    if (generationCheckFailed) {
+      throw new ORPCError("SERVICE_UNAVAILABLE", {
+        message: "Invitation delivery is temporarily unavailable. Please try again.",
+      });
+    }
+  });
+  context.afterCommit(async () => {
+    try {
+      const { subject, html } = renderInviteUser({
+        name,
+        email,
+        acceptUrl,
+        expiresInDays: ADMIN_INVITE_EXPIRY_DAYS,
+        locale,
+      });
+      await sendEmail({
+        to: email,
+        subject,
+        html,
+        beforeAttempt: async () => {
+          try {
+            const row = await prisma.verification.findUnique({
+              where: { id: inviteId, expiresAt: { gt: new Date() } },
+              select: { id: true },
+            });
+            if (!row) throw inviteUnavailable();
+          } catch (error) {
+            generationCheckFailed = true;
+            throw error;
+          }
+        },
+      });
+    } catch {
+      // An inconclusive generation check neither authorizes SMTP nor falls
+      // back to manual delivery. Report it only after admin reauthorization.
+      if (!generationCheckFailed) {
+        console.warn("[users.invite] failed to send invite email");
+        result.inviteUrl = acceptUrl;
+      }
+    }
+  });
+  return result;
+}
 
 const USER_SELECT = {
   id: true,
@@ -198,90 +271,53 @@ export const usersRouter = {
       };
     }),
 
-  // access:audited prepareInvite — per-actor spend budget and password hashing before the admin write transaction; requireAdminAccountCreate is the gate
+  pendingInvites: adminOr404Procedure.input(cursorPageInput).handler(async ({ input }) => {
+    const { limit, cursor } = input;
+    const rows = await prisma.verification.findMany({
+      where: withCursor(
+        { identifier: { startsWith: ADMIN_INVITE_PREFIX }, expiresAt: { gt: new Date() } },
+        "createdAt",
+        cursor,
+        "desc",
+      ),
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: pageTake(limit),
+      select: INVITE_SELECT,
+    });
+    const page = cursorPage(rows, limit, "createdAt");
+    return { invites: page.items.map(adminInviteDetails), nextCursor: page.nextCursor };
+  }),
+
+  // access:audited meterInvite — per-actor spend budget before the registered write gate
   invite: adminOr404Procedure
     .input(inviteInput)
-    .use(prepareInvite)
+    .use(meterInvite)
+    .use(requireAdminAccountCreate)
+    .handler(({ input, context }) => issueAndDeliver(context, input)),
+
+  // access:audited meterInvite — resends use the same budget as initial delivery
+  resendInvite: adminOr404Procedure
+    .input(inviteIdInput)
+    .use(meterInvite)
     .use(requireAdminAccountCreate)
     .handler(async ({ input, context }) => {
-      const tx = context.adminTx;
-      const { tempPassword, passwordHash } = context.invite;
-      const conflict = () =>
-        new ORPCError("CONFLICT", {
-          message: "A user with that email already exists.",
-          data: { code: ADMIN_ERROR_CODES.emailTaken },
-        });
-      if (await tx.user.findUnique({ where: { email: input.email }, select: { id: true } }))
-        throw conflict();
-      // Written in the governance transaction (not via `auth.api.createUser`,
-      // which commits on its own connection) so the actor's reauthorization
-      // and the new account commit atomically. Mirrors Better Auth's admin
-      // createUser: an unverified user plus a `credential` account.
-      let created: { id: string };
-      try {
-        created = await tx.user.create({
-          // The temporary password is known to the admin: the invitee must
-          // replace it before anything else (`mustChangePassword` gate).
-          data: {
-            email: input.email,
-            name: input.name,
-            role: input.role,
-            locale: input.locale,
-            mustChangePassword: true,
-          },
-          select: { id: true },
-        });
-      } catch (error) {
-        if (isPrismaUniqueViolation(error)) throw conflict();
-        throw error;
-      }
-      await tx.account.create({
-        data: {
-          userId: created.id,
-          accountId: created.id,
-          providerId: "credential",
-          password: passwordHash,
-        },
-        select: { id: true },
+      const row = await context.adminTx.verification.findFirst({
+        where: { id: input.inviteId, identifier: { startsWith: ADMIN_INVITE_PREFIX } },
+        select: INVITE_SELECT,
       });
+      if (!row) throw inviteUnavailable();
+      return issueAndDeliver(context, adminInviteDetails(row));
+    }),
 
-      const result = { userId: created.id, tempPassword, emailSent: false };
-      // Email send is best-effort: if SMTP is not configured (or fails) the
-      // admin still gets the temp password to share out of band. It runs
-      // only after commit, so a refused or rolled-back invite never mails.
-      context.afterCommit(async () => {
-        try {
-          const { subject, html } = renderInviteUser({
-            name: input.name,
-            email: input.email,
-            tempPassword,
-            // Accepting (opening the mailed link) verifies the invited
-            // address through Better Auth's own verify-email endpoint, then
-            // lands on the web verify-email page under the invitee's locale
-            // (the web origin, CORS_ORIGIN on split deployments). This is the
-            // invitee's only mail: the insert above is not a Better Auth
-            // sign-up, so no "verify your email" mail goes out. Only a sign-in
-            // before accepting (or after the link expired) gets Better Auth's
-            // resend (`sendOnSignIn`), which is the way back in.
-            acceptUrl: await adminInviteAcceptUrl({
-              secret: env.BETTER_AUTH_SECRET,
-              authBaseUrl: env.BETTER_AUTH_URL,
-              appOrigin: env.CORS_ORIGIN,
-              userId: created.id,
-              email: input.email,
-              locale: input.locale,
-            }),
-            expiresInDays: ADMIN_INVITE_VERIFICATION_TTL_SECONDS / (24 * 60 * 60),
-            locale: input.locale,
-          });
-          await sendEmail({ to: input.email, subject, html });
-          // The middleware returns this same object after its effects run.
-          result.emailSent = true;
-        } catch {
-          console.warn("[users.invite] failed to send invite email");
-        }
+  revokeInvite: adminOr404Procedure
+    .input(inviteIdInput)
+    .use(requireAdminAccountCreate)
+    .handler(async ({ input, context }) => {
+      const revoked = await context.adminTx.verification.deleteMany({
+        where: { id: input.inviteId, identifier: { startsWith: ADMIN_INVITE_PREFIX } },
       });
-      return result;
+      if (revoked.count !== 1) throw inviteUnavailable();
+      return { success: true };
     }),
 
   setRole: adminUserWriteProcedure
@@ -407,7 +443,7 @@ export const usersRouter = {
       }
       const target = await context.adminTx.user.findUnique({
         where: { id: input.userId },
-        select: { id: true },
+        select: { id: true, email: true },
       });
       if (!target) throw userNotFound();
 
@@ -420,6 +456,7 @@ export const usersRouter = {
         data: { banned: true, banReason: input.reason ?? null, banExpires: null },
         select: { id: true },
       });
+      await revokeAdminInviteForEmail(context.adminTx, target.email);
       await context.adminTx.session.deleteMany({ where: { userId: input.userId } });
       return { success: true };
     }),

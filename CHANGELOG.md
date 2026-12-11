@@ -12,6 +12,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 - The relay reconnects a host to audit an unacknowledged dispatch. An operation retries only after the host proves the exact attempt was never delivered. `wssp sandbox operation` shows unconfirmed delivery.
 - The dashboard and CLI show relay reconciliation alongside recorded status. Sandbox detail and `wssp sandbox get` show the host-confirmed expiry and flag renewals still awaiting host confirmation.
 - The CLI retries HTTP 502 on same-key submissions and read polls. A failed accepted-operation wait prints its ID and an inspection command. See the [Host outage runbook](docs/guide/hosts.md#host-outage).
+- Admin invitations use a one-time, seven-day link. Invitees verify their email and choose their password when accepting. Admins can resend or revoke pending invitations and copy a masked link if email delivery fails. **Rollback:** revoke pending links before restoring a version without this feature.
 
 ## 1.6.0 - 2026-12-11
 

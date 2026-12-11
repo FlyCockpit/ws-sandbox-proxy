@@ -31,10 +31,14 @@ type FakeUser = {
   cliLogins: { logins: number; instances: number };
 };
 
+const INVITE_URL = "https://app.example.test/en-US/reset-password?invite=1&token=test-invite";
+
 const server = vi.hoisted(() => ({
   users: [] as FakeUser[],
+  invites: [] as { id: string; email: string; name: string }[],
   calls: [] as { procedure: string; input: unknown }[],
   nextError: null as unknown,
+  inviteAfterError: null as { id: string; name: string; email: string } | null,
   emailSent: true,
 }));
 
@@ -57,11 +61,17 @@ vi.mock("@/hooks/use-leave-guard", () => ({
 
 vi.mock("@/utils/orpc", () => {
   const record = (procedure: string, input: unknown) => server.calls.push({ procedure, input });
-  const mutation = (procedure: string, apply: (input: { userId: string }) => unknown) => ({
+  const mutation = (
+    procedure: string,
+    apply: (input: { userId: string; inviteId: string }) => unknown,
+  ) => ({
     mutationOptions: () => ({
-      mutationFn: async (input: { userId: string }) => {
+      mutationFn: async (input: { userId: string; inviteId: string }) => {
         record(procedure, input);
         if (server.nextError) {
+          if (procedure === "invite" && server.inviteAfterError) {
+            server.invites.push(server.inviteAfterError);
+          }
           const error = server.nextError;
           server.nextError = null;
           throw error;
@@ -118,11 +128,25 @@ vi.mock("@/utils/orpc", () => {
           server.users = server.users.filter((user) => user.id !== input.userId);
           return { success: true };
         }),
+        pendingInvites: {
+          infiniteOptions: (options: { initialPageParam: unknown; getNextPageParam: unknown }) => ({
+            ...options,
+            queryKey: ["users", "pendingInvites"],
+            queryFn: async () => ({ invites: server.invites.slice(), nextCursor: null }),
+          }),
+        },
         invite: mutation("invite", () => ({
-          userId: "new",
-          tempPassword: "Qx7-temp-pass",
-          emailSent: server.emailSent,
+          inviteId: "new",
+          inviteUrl: server.emailSent ? null : INVITE_URL,
         })),
+        resendInvite: mutation("resendInvite", () => ({
+          inviteId: "renewed",
+          inviteUrl: server.emailSent ? null : INVITE_URL,
+        })),
+        revokeInvite: mutation("revokeInvite", ({ inviteId }) => {
+          server.invites = server.invites.filter((invite) => invite.id !== inviteId);
+          return { success: true };
+        }),
       },
     },
   };
@@ -204,6 +228,8 @@ beforeEach(() => {
   server.calls = [];
   server.nextError = null;
   server.emailSent = true;
+  server.invites = [];
+  server.inviteAfterError = null;
   leaveGuard.active = [];
   leaveGuard.blocked = false;
   toast.success.mockReset();
@@ -435,44 +461,7 @@ describe("admin users mutations", () => {
     }
   });
 
-  it("shows the invited user's temporary password masked, with Show and Copy", async () => {
-    const u = userEvent.setup();
-    mount();
-    await screen.findByText("One");
-    await u.click(screen.getByRole("button", { name: enAdmin.users.invite }));
-    const form = await screen.findByRole("dialog");
-    await u.type(within(form).getByLabelText(enAdmin.users.nameLabel), "New");
-    await u.type(within(form).getByLabelText(enAdmin.users.emailLabel), "new@example.com");
-    await u.click(within(form).getByRole("button", { name: enAdmin.users.sendInvite }));
-    const reveal = await screen.findByRole("dialog", { name: enAdmin.users.revealTitle });
-    expect(reveal.textContent).toContain("open the invitation email to verify their address");
-    const value = () => reveal.querySelector("[data-secret-value]")!;
-    // Masked by default: the password is not in the dialog's text.
-    expect(value().textContent).not.toContain("Qx7-temp-pass");
-    expect(reveal.textContent).not.toContain("Qx7-temp-pass");
-    expect(within(reveal).getByText(enAdmin.users.tempPasswordHint)).toBeTruthy();
-    expect(
-      within(reveal).getByRole("button", { name: enAdmin.users.copyTempPasswordAriaLabel }),
-    ).toBeTruthy();
-    const show = within(reveal).getByRole("button", { name: enCredentials.reveal.show });
-    expect(show.getAttribute("aria-pressed")).toBe("false");
-    await u.click(show);
-    expect(value().textContent).toBe("Qx7-temp-pass");
-    await u.click(within(reveal).getByRole("button", { name: enCredentials.reveal.hide }));
-    expect(value().textContent).not.toContain("Qx7-temp-pass");
-    // Leaving the page is guarded while the password is on screen, and
-    // Escape does not throw it away.
-    expect(leaveGuard.active.at(-1)).toBe(true);
-    await u.keyboard("{Escape}");
-    expect(screen.getByRole("dialog", { name: enAdmin.users.revealTitle })).toBeTruthy();
-    await u.click(within(reveal).getByRole("button", { name: enAdmin.users.savedPassword }));
-    await waitFor(() =>
-      expect(screen.queryByRole("dialog", { name: enAdmin.users.revealTitle })).toBeNull(),
-    );
-    expect(leaveGuard.active.at(-1)).toBe(false);
-  });
-
-  it("does not say the invite was sent when the email could not be", async () => {
+  it("shows the manual invitation link masked, with Show and Copy", async () => {
     server.emailSent = false;
     const u = userEvent.setup();
     mount();
@@ -482,82 +471,82 @@ describe("admin users mutations", () => {
     await u.type(within(form).getByLabelText(enAdmin.users.nameLabel), "New");
     await u.type(within(form).getByLabelText(enAdmin.users.emailLabel), "new@example.com");
     await u.click(within(form).getByRole("button", { name: enAdmin.users.sendInvite }));
-    const reveal = await screen.findByRole("dialog", {
-      name: enAdmin.users.revealNotEmailedTitle,
-    });
-    expect(reveal.textContent).toContain("the email could not be sent");
-    expect(screen.queryByText(enAdmin.users.revealTitle)).toBeNull();
+    const reveal = await screen.findByRole("dialog", { name: enAdmin.users.revealNotEmailedTitle });
+    expect(reveal.textContent).toContain("new@example.com");
+    const value = () => reveal.querySelector("[data-secret-value]")!;
+    // Masked by default: the link is not in the dialog's text.
+    expect(value().textContent).not.toContain(INVITE_URL);
+    expect(reveal.textContent).not.toContain(INVITE_URL);
+    expect(within(reveal).getByText(enAdmin.users.inviteLinkHint)).toBeTruthy();
+    await u.click(within(reveal).getByRole("button", { name: enAdmin.users.copyInviteLink }));
+    expect(await navigator.clipboard.readText()).toBe(INVITE_URL);
+    expect(value().textContent).not.toContain(INVITE_URL);
+    const show = within(reveal).getByRole("button", { name: enCredentials.reveal.show });
+    expect(show.getAttribute("aria-pressed")).toBe("false");
+    await u.click(show);
+    expect(value().textContent).toBe(INVITE_URL);
+    await u.click(within(reveal).getByRole("button", { name: enCredentials.reveal.hide }));
+    expect(value().textContent).not.toContain(INVITE_URL);
+    // Leaving the page is guarded while the link is on screen, and
+    // Escape does not throw it away.
+    expect(leaveGuard.active.at(-1)).toBe(true);
+    await u.keyboard("{Escape}");
+    expect(screen.getByRole("dialog", { name: enAdmin.users.revealNotEmailedTitle })).toBeTruthy();
+    await u.click(within(reveal).getByRole("button", { name: enAdmin.users.savedInviteLink }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: enAdmin.users.revealNotEmailedTitle }),
+      ).toBeNull(),
+    );
+    expect(leaveGuard.active.at(-1)).toBe(false);
   });
 
-  // Every sentence beside the one-time password is true for the invite's
-  // outcome: with no email sent there is no invitation email to point at, and
-  // with one sent the person is not locked out by the admin leaving.
-  it.each([
-    {
-      emailSent: true,
-      title: enAdmin.users.revealTitle,
-      description: enAdmin.users.revealEmailedDescription,
-      hint: enAdmin.users.tempPasswordHint,
-      leave: enAdmin.users.leaveReveal.descriptionEmailed,
-    },
-    {
-      emailSent: false,
-      title: enAdmin.users.revealNotEmailedTitle,
-      description: enAdmin.users.revealNotEmailedDescription,
-      hint: enAdmin.users.tempPasswordHintNotEmailed,
-      leave: enAdmin.users.leaveReveal.description,
-    },
-  ])(
-    "reveal copy is true when emailSent is $emailSent",
-    async ({ emailSent, title, description, hint, leave }) => {
-      server.emailSent = emailSent;
-      leaveGuard.blocked = true;
-      const u = userEvent.setup();
-      mount();
-      await screen.findByText("One");
-      await u.click(screen.getByRole("button", { name: enAdmin.users.invite }));
-      const form = await screen.findByRole("dialog");
-      await u.type(within(form).getByLabelText(enAdmin.users.nameLabel), "New");
-      await u.type(within(form).getByLabelText(enAdmin.users.emailLabel), "new@example.com");
-      await u.click(within(form).getByRole("button", { name: enAdmin.users.sendInvite }));
-      // The leave guard's question (held navigation) sits over the reveal.
-      // (Whichever of the two stacked dialogs is on top hides the other from
-      // the accessibility tree, so both are read from the DOM.)
-      const guard = await waitFor(() => {
-        const found = document.querySelector<HTMLElement>('[role="alertdialog"]');
-        if (!found) throw new Error("no leave guard");
-        return found;
-      });
-      expect(guard.textContent).toContain(enAdmin.users.leaveReveal.title);
-      const reveal = await waitFor(() => {
-        const found = [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].find(
-          (dialog) => dialog.textContent?.includes(title),
-        );
-        if (!found) throw new Error("no reveal dialog");
-        return found;
-      });
-      expect(reveal.textContent).toContain(title);
-      expect(reveal.textContent).toContain(description.replace("{{email}}", "new@example.com"));
-      expect(reveal.textContent).toContain(hint);
-      expect(guard.textContent).toContain(leave);
-      const other = emailSent ? "not emailed" : "invitation email";
-      if (emailSent) {
-        // Emailed: the person has the password, so no "has to reset" claim.
-        expect(guard.textContent).not.toMatch(/reset their password/);
-        expect(reveal.textContent).toContain("invitation email");
-      } else {
-        // Not emailed: nothing on screen points at an email that does not exist.
-        expect(reveal.textContent).not.toContain(other);
-        expect(guard.textContent).not.toContain(other);
-      }
-      for (const text of [
-        enAdmin.users.tempPasswordHint,
-        enAdmin.users.tempPasswordHintNotEmailed,
-      ]) {
-        expect(reveal.textContent?.includes(text)).toBe(text === hint);
-      }
-    },
-  );
+  it("announces successful email delivery without a reveal dialog", async () => {
+    const u = userEvent.setup();
+    mount();
+    await screen.findByText("One");
+    await u.click(screen.getByRole("button", { name: enAdmin.users.invite }));
+    const form = await screen.findByRole("dialog");
+    await u.type(within(form).getByLabelText(enAdmin.users.nameLabel), "New");
+    await u.type(within(form).getByLabelText(enAdmin.users.emailLabel), "new@example.com");
+    await u.click(within(form).getByRole("button", { name: enAdmin.users.sendInvite }));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(enAdmin.users.revealTitle));
+    expect(screen.queryByRole("dialog", { name: enAdmin.users.revealNotEmailedTitle })).toBeNull();
+    expect(leaveGuard.active.at(-1)).toBe(false);
+  });
+
+  it("refreshes the pending list after a committed issue returns a delivery error", async () => {
+    server.nextError = { code: "SERVICE_UNAVAILABLE", status: 503 };
+    server.inviteAfterError = { id: "pending", name: "New", email: "new@example.com" };
+    const u = userEvent.setup();
+    mount();
+    await screen.findByText("One");
+    await u.click(screen.getByRole("button", { name: enAdmin.users.invite }));
+    const form = await screen.findByRole("dialog");
+    await u.type(within(form).getByLabelText(enAdmin.users.nameLabel), "New");
+    await u.type(within(form).getByLabelText(enAdmin.users.emailLabel), "new@example.com");
+    await u.click(within(form).getByRole("button", { name: enAdmin.users.sendInvite }));
+    expect(await within(form).findByRole("alert")).toBeTruthy();
+    expect(screen.queryByRole("dialog", { name: enAdmin.users.revealNotEmailedTitle })).toBeNull();
+    await u.click(within(form).getByRole("button", { name: enCommon.actions.close }));
+    expect(await screen.findByText("new@example.com")).toBeTruthy();
+    expect(screen.getByRole("button", { name: enAdmin.users.resendInvite })).toBeTruthy();
+    expect(screen.getByRole("button", { name: enAdmin.users.revokeInvite })).toBeTruthy();
+  });
+
+  it("resends a pending invitation and confirms before revoking it", async () => {
+    server.invites = [{ id: "pending", name: "Jane", email: "jane@example.test" }];
+    const u = userEvent.setup();
+    mount();
+    await u.click(await screen.findByRole("button", { name: enAdmin.users.resendInvite }));
+    await waitFor(() => expect(calls("resendInvite")[0]?.input).toEqual({ inviteId: "pending" }));
+    await u.click(screen.getByRole("button", { name: enAdmin.users.revokeInvite }));
+    expect(calls("revokeInvite")).toHaveLength(0);
+    const confirm = await screen.findByRole("alertdialog");
+    await u.click(within(confirm).getByRole("button", { name: enAdmin.users.revokeInvite }));
+    await waitFor(() => expect(screen.queryByText("jane@example.test")).toBeNull());
+    expect(calls("revokeInvite")[0]?.input).toEqual({ inviteId: "pending" });
+  });
 
   it("tells the admin what the admin role grants before the invite is sent", async () => {
     const u = userEvent.setup();

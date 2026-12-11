@@ -115,11 +115,7 @@ export function AdminUsersPage({ currentUserId }: { currentUserId: string }) {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [search, setSearch] = useState("");
   const [inviteOpen, setInviteOpen] = useState(false);
-  const [reveal, setReveal] = useState<{
-    email: string;
-    tempPassword: string;
-    emailSent: boolean;
-  } | null>(null);
+  const [reveal, setReveal] = useState<InviteReveal | null>(null);
   const [pendingChange, setPendingChange] = useState<PendingChange | null>(null);
   const [changeProblem, setChangeProblem] = useState<AdminProblem | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<UserRow | null>(null);
@@ -145,6 +141,11 @@ export function AdminUsersPage({ currentUserId }: { currentUserId: string }) {
     }),
   );
   const refreshUsers = () => void queryClient.invalidateQueries({ queryKey: orpc.users.key() });
+  const onInviteDelivered = ({ email, inviteId, inviteUrl }: InviteDelivery) => {
+    if (inviteUrl) setReveal({ email, inviteId, inviteUrl });
+    else toast.success(t("admin:users.revealTitle"));
+    refreshUsers();
+  };
 
   const closeChange = () => {
     setPendingChange(null);
@@ -231,6 +232,8 @@ export function AdminUsersPage({ currentUserId }: { currentUserId: string }) {
           </Button>
         }
       />
+
+      <PendingInvites onDelivered={onInviteDelivered} />
 
       {/* The tabs never shrink: when the row is too narrow for both, the search
           box wraps under them instead of clipping the last tab. */}
@@ -386,10 +389,10 @@ export function AdminUsersPage({ currentUserId }: { currentUserId: string }) {
       <InviteUserDialog
         open={inviteOpen}
         onOpenChange={setInviteOpen}
+        onDeliveryError={refreshUsers}
         onInvited={(payload) => {
           setInviteOpen(false);
-          setReveal(payload);
-          refreshUsers();
+          onInviteDelivered(payload);
         }}
       />
 
@@ -665,11 +668,13 @@ function UnverifiedPill() {
 function InviteUserDialog({
   open,
   onOpenChange,
+  onDeliveryError,
   onInvited,
 }: {
   open: boolean;
   onOpenChange: (next: boolean) => void;
-  onInvited: (reveal: { email: string; tempPassword: string; emailSent: boolean }) => void;
+  onDeliveryError: () => void;
+  onInvited: (result: InviteDelivery) => void;
 }) {
   const { t, i18n } = useTranslation(["admin", "common"]);
   // The invitee's email language defaults to the admin's own; the admin
@@ -679,9 +684,13 @@ function InviteUserDialog({
   const formRef = useRef<HTMLFormElement>(null);
   const invite = useMutation({
     ...orpc.users.invite.mutationOptions(),
+    gcTime: 0,
     meta: { skipGlobalErrorToast: true },
     onMutate: () => setProblem(null),
-    onError: (error: Error) => setProblem(adminProblem(error)),
+    onError: (error: Error) => {
+      setProblem(adminProblem(error));
+      onDeliveryError();
+    },
   });
 
   const form = useForm({
@@ -698,11 +707,8 @@ function InviteUserDialog({
     onSubmit: async ({ value }) => {
       try {
         const result = await invite.mutateAsync(value);
-        onInvited({
-          email: value.email,
-          tempPassword: result.tempPassword,
-          emailSent: result.emailSent,
-        });
+        onInvited({ email: value.email, ...result });
+        invite.reset();
         form.reset();
       } catch {
         // Explained inline from the typed error (see `problem`).
@@ -882,32 +888,133 @@ function InviteUserDialog({
   );
 }
 
-type InviteReveal = { email: string; tempPassword: string; emailSent: boolean };
+type InviteDelivery = { email: string; inviteId: string; inviteUrl: string | null };
+type InviteReveal = InviteDelivery & { inviteUrl: string };
 
-/**
- * Invariant: every sentence beside the one-time password is true for the
- * invite's outcome. The invitation email is the only mail the person gets and
- * it carries the password and the confirmation link; when it could not be
- * sent neither exists. All four strings are picked here, from `emailSent`
- * alone, so the title, description, hint and leave guard cannot disagree.
- * The closing frame (`reveal === null`) keeps the emailed strings.
- */
-function useRevealCopy(reveal: InviteReveal | null) {
+function PendingInvites({ onDelivered }: { onDelivered: (result: InviteDelivery) => void }) {
   const { t } = useTranslation("admin");
-  const email = reveal?.email ?? "";
-  return reveal?.emailSent === false
-    ? {
-        title: t("users.revealNotEmailedTitle"),
-        description: t("users.revealNotEmailedDescription", { email }),
-        hint: t("users.tempPasswordHintNotEmailed"),
-        leaveDescription: t("users.leaveReveal.description"),
-      }
-    : {
-        title: t("users.revealTitle"),
-        description: t("users.revealEmailedDescription", { email }),
-        hint: t("users.tempPasswordHint"),
-        leaveDescription: t("users.leaveReveal.descriptionEmailed"),
-      };
+  const queryClient = useQueryClient();
+  const [target, setTarget] = useState<{ id: string; email: string } | null>(null);
+  const refresh = () => void queryClient.invalidateQueries({ queryKey: orpc.users.key() });
+  const list = useInfiniteQuery(
+    orpc.users.pendingInvites.infiniteOptions({
+      input: (cursor: string | undefined) => ({ cursor }),
+      initialPageParam: undefined as string | undefined,
+      getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+    }),
+  );
+  const resend = useMutation({
+    ...orpc.users.resendInvite.mutationOptions(),
+    meta: { skipGlobalErrorToast: true },
+    gcTime: 0,
+    onError: (error: Error) => {
+      toast.error(t(adminProblemKey(adminProblem(error))));
+      refresh();
+    },
+  });
+  const revoke = useMutation({
+    ...orpc.users.revokeInvite.mutationOptions(),
+    meta: { skipGlobalErrorToast: true },
+    onSuccess: () => {
+      setTarget(null);
+      toast.success(t("users.inviteRevoked"));
+      refresh();
+    },
+  });
+  const close = () => {
+    setTarget(null);
+    revoke.reset();
+  };
+
+  return (
+    <>
+      <QueryBoundary
+        query={list}
+        skeleton={<SkeletonList count={1} />}
+        errorMessage={t("users.loadInvitesFailed")}
+        isEmpty={(data) => data.pages.every((page) => page.invites.length === 0)}
+      >
+        {(data) => (
+          <Card>
+            <CardHeader>
+              <CardTitle>{t("users.pendingInvites")}</CardTitle>
+              <CardDescription>{t("users.pendingInvitesDescription")}</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <ul className="divide-y divide-border">
+                {data.pages
+                  .flatMap((page) => page.invites)
+                  .map((invite) => (
+                    <li
+                      key={invite.id}
+                      className="flex min-w-0 flex-wrap items-center justify-between gap-2 py-2"
+                    >
+                      <div className="min-w-0 [overflow-wrap:anywhere]">
+                        <BidiText>{invite.name}</BidiText>
+                        <p className="text-sm text-muted-foreground">
+                          <BidiText>{invite.email}</BidiText>
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        <Button
+                          variant="outline"
+                          className="min-h-[44px]"
+                          disabled={resend.isPending || revoke.isPending}
+                          onClick={async () => {
+                            try {
+                              const result = await resend.mutateAsync({ inviteId: invite.id });
+                              onDelivered({ email: invite.email, ...result });
+                              resend.reset();
+                            } catch {
+                              // The mutation shows the error and refreshes the pending list.
+                            }
+                          }}
+                        >
+                          {t("users.resendInvite")}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          className="min-h-[44px]"
+                          disabled={resend.isPending || revoke.isPending}
+                          onClick={() => setTarget(invite)}
+                        >
+                          {t("users.revokeInvite")}
+                        </Button>
+                      </div>
+                    </li>
+                  ))}
+              </ul>
+              <LoadMore
+                hasNextPage={list.hasNextPage}
+                isFetchingNextPage={list.isFetchingNextPage}
+                onLoadMore={() => void list.fetchNextPage()}
+              />
+            </CardContent>
+          </Card>
+        )}
+      </QueryBoundary>
+      {target ? (
+        <AdminConfirmDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) close();
+          }}
+          title={t("users.confirm.revokeInviteTitle")}
+          description={
+            <>
+              {t("users.confirm.revokeInviteDescription")} <BidiText>{target.email}</BidiText>
+            </>
+          }
+          confirmLabel={t("users.revokeInvite")}
+          pendingLabel={t("users.confirm.working")}
+          destructive
+          isPending={revoke.isPending}
+          problem={revoke.error ? t(adminProblemKey(adminProblem(revoke.error))) : null}
+          onConfirm={() => revoke.mutate({ inviteId: target.id })}
+        />
+      ) : null}
+    </>
+  );
 }
 
 function RevealInviteDialog({
@@ -918,23 +1025,18 @@ function RevealInviteDialog({
   onClose: () => void;
 }) {
   const { t } = useTranslation(["admin", "common", "errors"]);
-  const copy = useRevealCopy(reveal);
   return (
     <>
-      {/* The password is not shown here again: leaving the page asks first,
-          whether or not the person also has it by email. */}
       <LeaveGuardDialog
         active={!!reveal}
         title={t("admin:users.leaveReveal.title")}
-        description={copy.leaveDescription}
+        description={t("admin:users.leaveReveal.description")}
         stayLabel={t("admin:users.leaveReveal.stay")}
         leaveLabel={t("admin:users.leaveReveal.leave")}
       />
       <Dialog
         open={!!reveal}
-        // A stray click outside or Escape must not put the password out of
-        // the admin's reach: the dialog closes on "I've saved the password"
-        // or its Close button.
+        // Keep the handoff open until the administrator explicitly closes it.
         disablePointerDismissal
         onOpenChange={(next, details) => {
           if (!next && details.reason !== "escape-key") onClose();
@@ -942,17 +1044,20 @@ function RevealInviteDialog({
       >
         <DialogContent closeLabel={t("common:actions.close")}>
           <DialogHeader>
-            <DialogTitle>{copy.title}</DialogTitle>
-            <DialogDescription>{copy.description}</DialogDescription>
+            <DialogTitle>{t("admin:users.revealNotEmailedTitle")}</DialogTitle>
+            <DialogDescription>
+              {t("admin:users.revealNotEmailedDescription", { email: reveal?.email ?? "" })}
+            </DialogDescription>
           </DialogHeader>
 
           {/* Masked by default with Show and Copy, like every other secret. */}
           <OneTimeSecretPanel
-            secret={reveal?.tempPassword ?? ""}
-            label={t("admin:users.tempPasswordLabel")}
-            warning={copy.hint}
-            doneLabel={t("admin:users.savedPassword")}
-            copyLabel={t("admin:users.copyTempPasswordAriaLabel")}
+            key={reveal?.inviteId}
+            secret={reveal?.inviteUrl ?? ""}
+            label={t("admin:users.inviteLinkLabel")}
+            warning={t("admin:users.inviteLinkHint")}
+            doneLabel={t("admin:users.savedInviteLink")}
+            copyLabel={t("admin:users.copyInviteLink")}
             onDone={onClose}
           />
         </DialogContent>

@@ -3,6 +3,13 @@ import { assertAdminRemains, lockAdminGovernance } from "./admin-governance";
 import { withAuthorityChange } from "./authority";
 import prisma from "./index";
 
+export const ADMIN_INVITE_PREFIX = "admin-invite:";
+
+/** Admin account lifecycle and invitation rotation share the governance lock. */
+export function revokeAdminInviteForEmail(tx: Prisma.TransactionClient, email: string) {
+  return tx.verification.deleteMany({ where: { identifier: ADMIN_INVITE_PREFIX + email } });
+}
+
 function isPrismaForeignKeyViolation(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "P2003";
 }
@@ -568,7 +575,7 @@ async function finalizeDeletableAccount(tx: Tx, ownerId: string): Promise<void> 
 
   const owner = await tx.user.findUnique({
     where: { id: ownerId },
-    select: { deletionRequestedAt: true },
+    select: { deletionRequestedAt: true, email: true },
   });
   if (!owner) return;
   if (!owner.deletionRequestedAt) {
@@ -580,6 +587,9 @@ async function finalizeDeletableAccount(tx: Tx, ownerId: string): Promise<void> 
 
   for (const entry of ACCOUNT_DELETION_CLASSIFICATION)
     if ("finalize" in entry) await entry.finalize(tx, ownerId);
+  // An ordinary signup may have used an invited address. Deleting that
+  // account must not make an old invitation usable again.
+  await revokeAdminInviteForEmail(tx, owner.email);
   const deleted = await tx.user.deleteMany({
     where: { id: ownerId, deletionRequestedAt: { not: null } },
   });

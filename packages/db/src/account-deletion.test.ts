@@ -10,6 +10,7 @@ import {
 const db = vi.hoisted(() => ({
   user: { update: vi.fn(), deleteMany: vi.fn(), findUnique: vi.fn(), findFirst: vi.fn() },
   session: { deleteMany: vi.fn() },
+  verification: { deleteMany: vi.fn() },
   sandboxHost: { count: vi.fn(), deleteMany: vi.fn() },
   sandboxTemplate: { count: vi.fn(), deleteMany: vi.fn() },
   sandbox: { count: vi.fn(), deleteMany: vi.fn(), updateMany: vi.fn() },
@@ -39,7 +40,11 @@ beforeEach(() => {
   db.$queryRaw.mockResolvedValue([]);
   db.$executeRaw.mockResolvedValue(0);
   db.sandboxCapacityWait.deleteMany.mockResolvedValue({ count: 0 });
-  db.user.findUnique.mockResolvedValue({ id: "owner", deletionRequestedAt: null });
+  db.user.findUnique.mockResolvedValue({
+    id: "owner",
+    deletionRequestedAt: null,
+    email: "owner@example.test",
+  });
   db.user.findFirst.mockResolvedValue({ id: "owner", deletionRequestedAt: new Date() });
   for (const relation of [
     db.sandboxHost,
@@ -111,6 +116,9 @@ describe("account deletion — unit (mocked Prisma; real-DB races: account-delet
     expect(await requestAccountDeletion("owner")).toBe(true);
     expect(db.user.update).toHaveBeenCalled();
     expect(db.sandbox.deleteMany).toHaveBeenCalled();
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: "admin-invite:owner@example.test" },
+    });
     expect(db.user.deleteMany).toHaveBeenCalled();
     expect(db.user.update.mock.invocationCallOrder[0]).toBeLessThan(
       db.user.deleteMany.mock.invocationCallOrder[0]!,

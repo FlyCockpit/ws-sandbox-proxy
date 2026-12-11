@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   ADMIN_INVITE_VERIFICATION_TTL_SECONDS,
   adminInviteAcceptUrl,
-} from "./admin-invite-verification";
+} from "./test/legacy-admin-invite";
 
 const secret = "admin-invite-test-secret-long-enough-for-hs256";
 const decodeJwt = (token: string): Record<string, unknown> & { exp?: number } =>
@@ -81,7 +81,7 @@ describe("an accepted admin invitation sends no verification mail", () => {
       emailVerification: { sendVerificationEmail, sendOnSignUp: true, sendOnSignIn: true },
     });
     const context = await auth.$context;
-    // What users.invite writes (rows inserted directly, not a Better Auth
+    // What older servers wrote (rows inserted directly, not a Better Auth
     // sign-up): an unverified user and a credential account.
     async function invite(email: string) {
       const now = new Date();

@@ -218,6 +218,19 @@ vi.mock("@/utils/orpc", () => {
             queryFn: async () => data.users,
           }),
         },
+        pendingInvites: {
+          infiniteOptions: () => ({
+            queryKey: ["users", "pendingInvites"],
+            initialPageParam: undefined,
+            getNextPageParam: () => undefined,
+            queryFn: async () => ({
+              invites: [{ id: "pending", name: "Invitee", email: "invitee@example.test" }],
+              nextCursor: null,
+            }),
+          }),
+        },
+        resendInvite: query("x"),
+        revokeInvite: query("x"),
         setRole: query("x"),
         archive: query("x"),
         unarchive: query("x"),

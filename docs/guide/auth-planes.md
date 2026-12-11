@@ -30,18 +30,15 @@ sandbox, operation and transfer belongs to exactly one user account.
   administrator; for scripted/headless setups, a one-time `SETUP_KEY` link
   creates it instead
   ([deployment](../operations/deployment.md#first-admin-without-email)).
-- An administrator can invite a person from `/{lang}/admin/users`. The
-  invitation mail's **Accept invitation** link confirms the invited address
-  (it is Better Auth's own verification link, valid for seven days); signing
-  in with the temporary password alone does not, because the administrator
-  knows it. The first sign-in then asks for a new password before anything
-  else: until it is replaced, every owner, admin, device-approval and OAuth
-  consent surface refuses the account (`auth.password_change_required`), as
-  do Better Auth's own endpoints other than signing in or out, sessions and
-  password recovery. The new password must differ from the temporary one, and
-  changing it signs out the account's other sessions whatever the client asks.
-  A reset by email also replaces it; before changing the password or consuming
-  the recovery link, every reset signs all of the account's sessions out and,
+- An administrator can invite a person from `/{lang}/admin/users`. The link
+  opens a form where the recipient confirms their address by choosing a
+  password. The account is created when the form succeeds. Links work once
+  and expire after seven days. Resending or revoking an invitation invalidates
+  the previous link. If email delivery fails, the admin can copy the link and
+  send it privately. Invitations issued before this change keep their original
+  verification and mandatory password replacement steps.
+- Before changing a password or consuming a recovery link, every reset
+  signs all of the account's sessions out and,
   in the same locked transaction, revokes its SDK/API keys, device-flow CLI logins,
   personal/MCP access tokens, OAuth grants/tokens issued to clients, and claimed
   pending or approved CLI device codes. Recovery also revokes dashboard host
@@ -150,19 +147,9 @@ sandbox, operation and transfer belongs to exactly one user account.
   Recovery and late-write quarantine revoke machine authentication; an ordinary
   signed-in password change retains it. No admin reset-password dialog or
   procedure is exposed: Better Auth's admin HTTP namespace remains disabled.
-  The invitation is the invitee's only mail: no separate "verify your email"
-  mail is sent. A sign-in before accepting (or after the link expired) is
-  refused and Better Auth mails one fresh verification link, which the
-  invitation mail names as the next step. The administrator picks the
-  invitee's **Email language** on the invite form (default: their own UI
-  language); it is saved as the account's locale in the same insert, so the
-  invitation and every later mail use it.
-- An address is verified only by opening a link mailed to it (Better Auth's
-  `/verify-email`). A password reset or the temporary password never verifies
-  one, Better Auth never creates a user already verified, no Better Auth write
-  sets `emailVerified` outside `/verify-email`, and account addresses never
-  change (every Better Auth user update carrying an `email` field is refused;
-  the admin plugin's HTTP routes are off).
+- An address is verified through Better Auth's email verification or by
+  redeeming an administrator's invitation. An ordinary password reset does not
+  verify an address. Auth updates cannot change an account's email address.
   See `packages/auth/src/mailbox-proof-policy.ts`. The two first-administrator
   exceptions are the boot-log `[bootstrap]` token (`/{lang}/setup`) and the
   `SETUP_KEY` claim: on the word of the operator who holds the container stdout

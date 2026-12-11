@@ -31,6 +31,7 @@ export const Route = createFileRoute("/$lang/_app/reset-password")({
     // its token is spent by `setup.claimFirstAdmin`, not by Better-Auth. The
     // search parser may hand `1` back as a number.
     setup: search.setup === 1 || search.setup === "1" ? (1 as const) : undefined,
+    invite: search.invite === 1 || search.invite === "1" ? (1 as const) : undefined,
   }),
   beforeLoad: async ({ params }) => {
     const decision = decideAnonymousOnlyRouteAccess(await resolveRouteSession());
@@ -45,8 +46,8 @@ export const Route = createFileRoute("/$lang/_app/reset-password")({
 function ResetPasswordPage() {
   markAnonymousOnlyRoute();
   const { lang } = Route.useParams();
-  const { token, error, setup } = Route.useSearch();
-  const isSetup = setup === 1;
+  const { token, error, setup, invite } = Route.useSearch();
+  const mode = invite === 1 ? "invite" : setup === 1 ? "setup" : "reset";
   const {
     data: configData,
     isPending: configPending,
@@ -59,9 +60,9 @@ function ResetPasswordPage() {
   const canRequestLink = configData?.emailEnabled === true;
   // Better-Auth redirects here with `?error=INVALID_TOKEN` for a bad token; a
   // token that validates on request but is rejected at reset time flips this.
-  const [tokenRejected, setTokenRejected] = useState(false);
+  const [rejectedToken, setRejectedToken] = useState<string>();
 
-  const isInvalid = !token || !!error || tokenRejected;
+  const isInvalid = !token || !!error || token === rejectedToken;
 
   return (
     <AuthConfigGate
@@ -71,11 +72,10 @@ function ResetPasswordPage() {
       fields={2}
     >
       {isInvalid ? (
-        isSetup ? (
-          // A setup link is re-issued from the deployment, not by email.
+        mode !== "reset" ? (
           <AuthCard
-            title={t("auth:resetPassword.setup.invalidTitle")}
-            description={t("auth:resetPassword.setup.invalidDescription")}
+            title={t(`auth:resetPassword.${mode}.invalidTitle`)}
+            description={t(`auth:resetPassword.${mode}.invalidDescription`)}
           >
             <Link
               to="/$lang/login"
@@ -120,14 +120,16 @@ function ResetPasswordPage() {
         )
       ) : (
         <AuthCard
-          title={isSetup ? t("auth:resetPassword.setup.title") : t("auth:resetPassword.title")}
-          description={
-            isSetup
-              ? t("auth:resetPassword.setup.description")
-              : t("auth:resetPassword.description")
-          }
+          title={t(
+            mode === "reset" ? "auth:resetPassword.title" : `auth:resetPassword.${mode}.title`,
+          )}
+          description={t(
+            mode === "reset"
+              ? "auth:resetPassword.description"
+              : `auth:resetPassword.${mode}.description`,
+          )}
         >
-          {isSetup ? null : (
+          {mode === "reset" ? (
             // What a reset costs, said where it cannot be missed: every
             // session ends and every host has to be reconnected.
             <div
@@ -141,12 +143,13 @@ function ResetPasswordPage() {
               />
               <p className="min-w-0">{t("auth:resetPassword.disconnectWarning")}</p>
             </div>
-          )}
+          ) : null}
           <ResetPasswordForm
             lang={lang}
             token={token}
-            isSetup={isSetup}
-            onTokenRejected={() => setTokenRejected(true)}
+            key={token}
+            mode={mode}
+            onTokenRejected={() => setRejectedToken(token)}
           />
         </AuthCard>
       )}
@@ -157,12 +160,12 @@ function ResetPasswordPage() {
 function ResetPasswordForm({
   lang,
   token,
-  isSetup,
+  mode,
   onTokenRejected,
 }: {
   lang: string;
   token: string;
-  isSetup: boolean;
+  mode: "reset" | "setup" | "invite";
   onTokenRejected: () => void;
 }) {
   const navigate = useNavigate();
@@ -197,7 +200,7 @@ function ResetPasswordForm({
     onSubmitInvalid: () => focusFirstInvalidField(formRef.current),
     onSubmit: async ({ value }) => {
       setRetryableError(null);
-      if (isSetup) {
+      if (mode === "setup") {
         if (!(await claimFirstAdmin(value.newPassword))) return;
         // Sign-up is closed from here on: the header and the sign-in page drop their setup links.
         void queryClient.invalidateQueries({ queryKey: orpc.appConfig.key() });
@@ -207,10 +210,14 @@ function ResetPasswordForm({
       }
       let result: Awaited<ReturnType<typeof authClient.resetPassword>>;
       try {
-        result = await authClient.resetPassword({
-          newPassword: value.newPassword,
-          token,
-        });
+        const body = { newPassword: value.newPassword, token };
+        result =
+          mode === "invite"
+            ? await authClient.$fetch<{ status: boolean }>("/accept-admin-invite", {
+                method: "POST",
+                body,
+              })
+            : await authClient.resetPassword(body);
       } catch (err) {
         // Without an answer, keep both values for another attempt.
         setRetryableError(friendly(err));
@@ -232,7 +239,9 @@ function ResetPasswordForm({
         );
         return;
       }
-      toast.success(t("auth:resetPassword.success"));
+      toast.success(
+        t(mode === "invite" ? "auth:resetPassword.invite.success" : "auth:resetPassword.success"),
+      );
       navigate({ to: "/$lang/login", params: { lang }, search: { redirectTo: undefined } });
     },
     validators: {
@@ -300,11 +309,11 @@ function ResetPasswordForm({
           >
             {isSubmitting
               ? t("auth:resetPassword.resetting")
-              : isSetup
-                ? t("auth:resetPassword.setup.submit")
-                : retryableError
-                  ? t("auth:resetPassword.retry")
-                  : t("auth:resetPassword.submit")}
+              : retryableError
+                ? t("auth:resetPassword.retry")
+                : mode === "reset"
+                  ? t("auth:resetPassword.submit")
+                  : t(`auth:resetPassword.${mode}.submit`)}
           </Button>
         )}
       </form.Subscribe>

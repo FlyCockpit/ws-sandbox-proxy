@@ -4,7 +4,7 @@ import {
   TWO_FACTOR_REQUIRED_ERROR_CODE,
 } from "@wssp/auth/two-factor-policy";
 
-import prisma from "@wssp/db";
+import prisma, { type Prisma } from "@wssp/db";
 import { accountDeletionConflictAfterForeignKeyRace } from "@wssp/db/account-deletion";
 import { LastAdminError, lockAdminGovernance } from "@wssp/db/admin-governance";
 import { withAuthorityChange, withGlobalAuthorityChange } from "@wssp/db/authority";
@@ -122,9 +122,17 @@ const requireAdminOr404 = o.middleware(async ({ context, next }) => {
   const notFound = () => new ORPCError("NOT_FOUND", { message: "Not found" });
   const session = context.session;
   if (!session || !(await isAdminSessionAuthorized(session))) throw notFound();
-  const result = await next({ context: { session } });
+  let returnCheck: ((tx: Prisma.TransactionClient) => Promise<void>) | undefined;
+  const result = await next({
+    context: {
+      session,
+      beforeAdminReturn: (check: (tx: Prisma.TransactionClient) => Promise<void>) => {
+        returnCheck = check;
+      },
+    },
+  });
   // Cross-owner metadata must still be authorized when it leaves the handler.
-  if (!(await isAdminSessionAuthorized(session))) throw notFound();
+  if (!(await isAdminSessionAuthorized(session, { onAuthorized: returnCheck }))) throw notFound();
   return result;
 });
 

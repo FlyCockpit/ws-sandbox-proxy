@@ -6,8 +6,7 @@ describe("renderInviteUser", () => {
   const baseArgs = {
     name: "Jane Doe",
     email: "jane@example.com",
-    tempPassword: "hunter2hunter2",
-    acceptUrl: "https://example.com/login",
+    acceptUrl: "https://example.com/en-US/reset-password?invite=1&token=fixture-token",
     expiresInDays: 7,
   };
 
@@ -19,15 +18,16 @@ describe("renderInviteUser", () => {
     expect(html).toContain("You've been invited");
     expect(html).toContain("Jane Doe");
     expect(html).toContain("jane@example.com");
-    expect(html).toContain("hunter2hunter2");
-    expect(html).toContain("https://example.com/login");
+    expect(html).toContain(
+      "https://example.com/en-US/reset-password?invite=1&amp;token=fixture-token",
+    );
     expect(html).toContain("Email"); // label
-    expect(html).toContain("Temporary password"); // label
+    expect(html).not.toMatch(/temporary password/i);
     expect(html).toContain("Accept invitation"); // CTA
     // What the link does, how long it works, and the next step once it expired.
-    expect(html).toContain("it confirms this email address");
+    expect(html).toContain("confirm this email address and choose your password");
     expect(html).toContain("works for 7 days");
-    expect(html).toContain("sign in with the temporary password anyway");
+    expect(html).toContain("ask the administrator who invited you for a new link");
   });
 
   it("returns the Spanish bundle for locale='es-MX'", () => {
@@ -38,13 +38,22 @@ describe("renderInviteUser", () => {
     // The user-supplied data passes through the body regardless of locale.
     expect(html).toContain("Jane Doe");
     expect(html).toContain("jane@example.com");
-    expect(html).toContain("hunter2hunter2");
-    expect(html).toContain("https://example.com/login");
+    expect(html).toContain(
+      "https://example.com/en-US/reset-password?invite=1&amp;token=fixture-token",
+    );
     // The en-US CTA literal should not survive (would indicate fallback to
     // en-US per-key, i.e. unpopulated bundle).
     expect(html).not.toContain("Accept invitation");
     expect(html).toContain("durante 7 días");
-    expect(html).toContain("con la contraseña temporal");
+    expect(html).toContain("y elegir tu contraseña");
+    expect(html).not.toMatch(/contraseña temporal/i);
+  });
+
+  it.each(["en-US", "es-MX"])("matches the %s invitation email snapshot", async (locale) => {
+    const args = { ...baseArgs, locale, acceptUrl: baseArgs.acceptUrl.replace("en-US", locale) };
+    await expect(renderInviteUser(args).html).toMatchFileSnapshot(
+      `./__snapshots__/invite-user.${locale}.html`,
+    );
   });
 
   it("falls back to en-US for an unsupported locale", () => {
@@ -60,14 +69,12 @@ describe("renderInviteUser", () => {
       ...baseArgs,
       name: '<script>alert("xss")</script>',
       email: 'evil"@example.com',
-      tempPassword: "</p><script>x</script>",
       locale: "en-US",
     });
 
     expect(html).not.toContain('<script>alert("xss")</script>');
     expect(html).toContain("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;");
     expect(html).toContain("evil&quot;@example.com");
-    expect(html).toContain("&lt;/p&gt;&lt;script&gt;x&lt;/script&gt;");
   });
 
   it("escapes sign-in href attribute values", () => {

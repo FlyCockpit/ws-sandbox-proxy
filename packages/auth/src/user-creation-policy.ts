@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { Prisma } from "@wssp/db";
 
 type UserCreationMode = "admin-bootstrap" | "admin-invite" | "pool-invite";
 
@@ -21,6 +22,16 @@ export const SETUP_TOKEN_PREFIX = "setup-admin:";
  * verified Better-Auth admin creation/activation).
  */
 export const BOOTSTRAP_TOKEN_IDENTIFIER = "bootstrap-admin:active";
+
+/** Call under admin governance when activation supersedes first-admin setup. */
+export async function deleteBootstrapSetupTokens(tx: {
+  verification: {
+    deleteMany(args: { where: Prisma.VerificationWhereInput }): Promise<Prisma.BatchPayload>;
+  };
+}): Promise<void> {
+  await tx.verification.deleteMany({ where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER } });
+  await tx.verification.deleteMany({ where: { identifier: { startsWith: SETUP_TOKEN_PREFIX } } });
+}
 
 const bootstrapTokenInvalidationListeners = new Set<() => void>();
 

@@ -16,9 +16,8 @@ import {
 } from "./password-write-lock.js";
 import { isAdminRole } from "./roles.js";
 import {
-  BOOTSTRAP_TOKEN_IDENTIFIER,
+  deleteBootstrapSetupTokens,
   notifyBootstrapTokensInvalidated,
-  SETUP_TOKEN_PREFIX,
 } from "./user-creation-policy.js";
 
 type Adapter = ReturnType<ReturnType<typeof prismaAdapter>>;
@@ -44,15 +43,6 @@ async function lockOwner(
 function deleteResetTokens(tx: CredentialTransactionClient, userId: string) {
   return tx.verification.deleteMany({
     where: { value: userId, identifier: { startsWith: RESET_PREFIX } },
-  });
-}
-
-async function deleteBootstrapSetupTokens(tx: CredentialTransactionClient) {
-  await tx.verification.deleteMany({
-    where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
-  });
-  await tx.verification.deleteMany({
-    where: { identifier: { startsWith: SETUP_TOKEN_PREFIX } },
   });
 }
 

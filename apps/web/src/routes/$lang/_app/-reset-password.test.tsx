@@ -7,11 +7,13 @@ import es from "../../../../../../packages/locales/src/es-MX/auth.json";
 
 const fx = vi.hoisted(() => ({
   reset: vi.fn(),
+  accept: vi.fn(),
   navigate: vi.fn(),
   claim: vi.fn(),
   invalidate: vi.fn(),
   toastError: vi.fn(),
   setup: false,
+  invite: false,
   token: "valid-link" as string | undefined,
   error: undefined as string | undefined,
   emailEnabled: true,
@@ -24,7 +26,12 @@ vi.mock("@tanstack/react-router", async (importOriginal) => ({
   createFileRoute: () => (options: Record<string, unknown>) => ({
     options,
     useParams: () => ({ lang: fx.lang }),
-    useSearch: () => ({ token: fx.token, error: fx.error, ...(fx.setup ? { setup: 1 } : {}) }),
+    useSearch: () => ({
+      token: fx.token,
+      error: fx.error,
+      ...(fx.setup ? { setup: 1 } : {}),
+      ...(fx.invite ? { invite: 1 } : {}),
+    }),
   }),
   Link: ({ children, to, className }: { children: ReactNode; to: string; className?: string }) => (
     <a data-to={to} className={className}>
@@ -49,7 +56,9 @@ vi.mock("@/utils/orpc", () => ({
     setup: { claimFirstAdmin: { mutationOptions: () => ({}) } },
   },
 }));
-vi.mock("@/lib/auth-client", () => ({ authClient: { resetPassword: fx.reset } }));
+vi.mock("@/lib/auth-client", () => ({
+  authClient: { resetPassword: fx.reset, $fetch: fx.accept },
+}));
 vi.mock("@/lib/route-session", () => ({ resolveRouteSession: vi.fn() }));
 vi.mock("@wssp/ui/components/sileo", () => ({ toast: { success: vi.fn(), error: fx.toastError } }));
 vi.mock("@/utils/friendly-error", () => ({ friendly: () => "Retry", isRateLimit: () => false }));
@@ -71,6 +80,8 @@ beforeEach(() => {
   fx.reset.mockReset();
   fx.claim.mockReset();
   fx.setup = false;
+  fx.invite = false;
+  fx.accept.mockReset();
   fx.token = "valid-link";
   fx.error = undefined;
   fx.emailEnabled = true;
@@ -95,6 +106,37 @@ describe.each([
     fx.lang = lang;
     fx.messages = messages;
   });
+  it("accepts an invitation on the dedicated endpoint and goes to sign-in", async () => {
+    fx.invite = true;
+    fx.emailEnabled = false;
+    fx.accept.mockResolvedValue({ data: { status: true }, error: null });
+    render(<Page />);
+    expect(screen.queryByText(messages.resetPassword.disconnectWarning)).toBeNull();
+    submit(messages, messages.resetPassword.invite.submit);
+    await waitFor(() =>
+      expect(fx.navigate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: "/$lang/login",
+          params: { lang },
+        }),
+      ),
+    );
+    expect(fx.accept).toHaveBeenCalledWith("/accept-admin-invite", {
+      method: "POST",
+      body: { token: "valid-link", newPassword: "replacement-password" },
+    });
+    expect(fx.reset).not.toHaveBeenCalled();
+  });
+
+  it("sends someone with a dead invitation back to their administrator", async () => {
+    fx.invite = true;
+    fx.accept.mockResolvedValue({ data: null, error: { status: 400, code: "INVALID_TOKEN" } });
+    render(<Page />);
+    submit(messages, messages.resetPassword.invite.submit);
+    expect(await screen.findByText(messages.resetPassword.invite.invalidDescription)).toBeTruthy();
+    expect(screen.queryByText(messages.resetPassword.requestNewLink)).toBeNull();
+  });
+
   it("keeps both passwords on a pre-sweep 503 and retries the same link", async () => {
     fx.reset
       .mockResolvedValueOnce({ error: { status: 503, code: "SERVICE_UNAVAILABLE" } })

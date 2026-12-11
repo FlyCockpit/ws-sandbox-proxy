@@ -6,6 +6,7 @@ interface SendEmailOptions {
   to: string;
   subject: string;
   html: string;
+  beforeAttempt?: () => Promise<void>;
 }
 
 let transporter: Transporter | null = null;
@@ -37,7 +38,12 @@ function getTransporter(): Transporter {
  * The nodemailer transport is created lazily on the first call so the
  * application boots cleanly even when SMTP is not configured.
  */
-export async function sendEmail({ to, subject, html }: SendEmailOptions): Promise<void> {
+export async function sendEmail({
+  to,
+  subject,
+  html,
+  beforeAttempt,
+}: SendEmailOptions): Promise<void> {
   const transport = getTransporter();
   const from = env.SMTP_FROM;
   if (!from) {
@@ -49,6 +55,7 @@ export async function sendEmail({ to, subject, html }: SendEmailOptions): Promis
 
   let lastError: unknown;
   for (let attempt = 1; attempt <= 3; attempt++) {
+    await beforeAttempt?.();
     try {
       await transport.sendMail({ from, to, subject, html });
       return;

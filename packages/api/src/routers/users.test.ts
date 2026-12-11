@@ -19,7 +19,7 @@ vi.mock("@wssp/db", async () => {
 });
 
 const deleteAccountInTransaction = vi.hoisted(() => vi.fn());
-vi.mock("@wssp/db/account-deletion", async () => {
+vi.mock("@wssp/db/account-deletion", async (importOriginal) => {
   class AccountDeletionConflictError extends Error {
     kinds: string[];
     constructor(kinds: string[]) {
@@ -27,7 +27,11 @@ vi.mock("@wssp/db/account-deletion", async () => {
       this.kinds = kinds;
     }
   }
-  return { AccountDeletionConflictError, deleteAccountInTransaction };
+  return {
+    ...(await importOriginal<typeof import("@wssp/db/account-deletion")>()),
+    AccountDeletionConflictError,
+    deleteAccountInTransaction,
+  };
 });
 
 const envMock = vi.hoisted(() => ({
@@ -40,12 +44,7 @@ vi.mock("@wssp/env/server", () => ({
   ADMIN_EMAILS: new Set<string>(),
 }));
 
-// Mock @wssp/auth so the invite's password hash hits a stub instead of pulling
-// in the real better-auth (which needs an env, prisma, etc).
-const hashPassword = vi.hoisted(() => vi.fn(async (password: string) => `hashed:${password}`));
-vi.mock("@wssp/auth", () => ({
-  auth: { $context: Promise.resolve({ password: { hash: hashPassword } }) },
-}));
+vi.mock("@wssp/auth", () => ({ auth: { api: {} } }));
 
 const { inviteBudget, budgetOptions } = vi.hoisted(() => ({
   inviteBudget: vi.fn(async (_key: string) => undefined),
@@ -99,6 +98,7 @@ const db = prisma as unknown as {
     deleteMany: MockInstance;
   };
   account: { create: MockInstance };
+  verification: { create: MockInstance; findFirst: MockInstance; findUnique: MockInstance };
   session: { deleteMany: MockInstance };
   $transaction: MockInstance;
 };
@@ -351,93 +351,61 @@ describe("usersRouter", () => {
       db.user.findUnique.mockImplementation(async (args: { where: { email?: string } }) =>
         args.where.email ? null : { ...defaultSensitiveSessionGateUser },
       );
-      db.user.create.mockResolvedValue({ id: "new-user-id" });
+      db.verification.create.mockResolvedValue({ id: "new-invite-id" });
+      db.verification.findUnique.mockResolvedValue({ id: "new-invite-id" });
     }
 
-    it("creates the user and credential in the admin transaction, then emails after commit", async () => {
+    it("stores only a digest in the admin transaction, then sends the localized link", async () => {
       const client = createRouterClient(usersRouter, { context: buildContext() });
       wireInvite();
       sendEmailMock.mockResolvedValue(undefined);
-      const res = await client.invite({
-        email: "NEW@example.com",
-        name: "New User",
-        role: "user",
-        locale: "es-MX",
-      });
-
-      expect(res.userId).toBe("new-user-id");
-      expect(res.tempPassword).toEqual(expect.any(String));
-      expect(res.tempPassword.length).toBeGreaterThan(8);
-      expect(res.emailSent).toBe(true);
-      expect(inviteBudget).toHaveBeenCalledWith("user:admin-user-id");
-      expect(hashPassword).toHaveBeenCalledWith(res.tempPassword);
-      // Email should be lowercased by the input zod schema.
-      expect(db.user.create).toHaveBeenCalledWith({
-        data: {
-          email: "new@example.com",
+      envMock.CORS_ORIGIN = "https://app.example.test";
+      try {
+        const res = await client.invite({
+          email: "NEW@example.com",
           name: "New User",
-          role: "user",
-          // The admin's pick is the invitee's locale from the first insert.
+          role: "admin",
           locale: "es-MX",
-          mustChangePassword: true,
-        },
-        select: { id: true },
-      });
-      expect(db.account.create).toHaveBeenCalledWith({
-        data: {
-          userId: "new-user-id",
-          accountId: "new-user-id",
-          providerId: "credential",
-          password: `hashed:${res.tempPassword}`,
-        },
-        select: { id: true },
-      });
-      expect(sendEmailMock).toHaveBeenCalledWith(
-        expect.objectContaining({ to: "new@example.com" }),
-      );
-      // One mail, in the invitee's language.
-      expect(sendEmailMock).toHaveBeenCalledOnce();
-      expect(renderInviteUserMock).toHaveBeenCalledWith(
-        expect.objectContaining({ locale: "es-MX", expiresInDays: 7 }),
-      );
-      // The budget and the hash run before the governance transaction opens;
-      // mail runs only after it resolves.
-      const [lock] = governanceLockCalls();
-      const txOrder = lock!.order;
-      expect(inviteBudget.mock.invocationCallOrder[0]).toBeLessThan(txOrder);
-      expect(hashPassword.mock.invocationCallOrder[0]).toBeLessThan(txOrder);
-      expect(sendEmailMock.mock.invocationCallOrder[0]).toBeGreaterThan(
-        db.account.create.mock.invocationCallOrder[0]!,
-      );
+        });
+        expect(res).toEqual({ inviteId: "new-invite-id", inviteUrl: null });
+        const [rendered] = renderInviteUserMock.mock.calls.at(-1) as [{ acceptUrl: string }];
+        const url = new URL(rendered.acceptUrl);
+        expect(url.origin + url.pathname).toBe("https://app.example.test/es-MX/reset-password");
+        expect(url.searchParams.get("invite")).toBe("1");
+        const token = url.searchParams.get("token")!;
+        expect(token).toMatch(/^new-invite-id\.[A-Za-z0-9_-]{43}$/);
+        const [write] = db.verification.create.mock.calls[0]!;
+        expect(write.data.identifier).toBe("admin-invite:new@example.com");
+        expect(write.data.value).not.toContain(token.split(".")[1]);
+        expect(JSON.parse(write.data.value)).toMatchObject({
+          name: "New User",
+          role: "admin",
+          locale: "es-MX",
+          digest: expect.stringMatching(/^[a-f0-9]{64}$/),
+        });
+        expect(db.user.create).not.toHaveBeenCalled();
+        expect(db.account.create).not.toHaveBeenCalled();
+        expect(renderInviteUserMock).toHaveBeenCalledWith({
+          name: "New User",
+          email: "new@example.com",
+          locale: "es-MX",
+          expiresInDays: 7,
+          acceptUrl: url.toString(),
+        });
+        expect(sendEmailMock).toHaveBeenCalledWith(
+          expect.objectContaining({ to: "new@example.com" }),
+        );
+        expect(sendEmailMock).toHaveBeenCalledOnce();
+        const [lock] = governanceLockCalls();
+        expect(inviteBudget).toHaveBeenCalledWith("user:admin-user-id");
+        expect(inviteBudget.mock.invocationCallOrder[0]).toBeLessThan(lock!.order);
+        expect(sendEmailMock.mock.invocationCallOrder[0]).toBeGreaterThan(
+          db.verification.create.mock.invocationCallOrder[0]!,
+        );
+      } finally {
+        envMock.CORS_ORIGIN = undefined;
+      }
     });
-
-    it.each([
-      ["es-MX", undefined, "/es-MX/verify-email?ok=1"],
-      ["en-US", "https://app.example.test", "https://app.example.test/en-US/verify-email?ok=1"],
-    ] as const)(
-      "the accept link verifies the invited address and lands on the web verify-email page (%s, %s)",
-      async (locale, corsOrigin, callbackURL) => {
-        const client = createRouterClient(usersRouter, { context: buildContext() });
-        wireInvite();
-        envMock.CORS_ORIGIN = corsOrigin;
-        sendEmailMock.mockResolvedValue(undefined);
-        try {
-          await client.invite({ email: "new@example.com", name: "New User", locale });
-          const [args] = renderInviteUserMock.mock.calls.at(-1) as [{ acceptUrl: string }];
-          const url = new URL(args.acceptUrl);
-          expect(`${url.origin}${url.pathname}`).toBe(
-            "http://localhost:3000/api/auth/verify-email",
-          );
-          expect(url.searchParams.get("callbackURL")).toBe(callbackURL);
-          const claims = JSON.parse(
-            Buffer.from(url.searchParams.get("token")!.split(".")[1]!, "base64url").toString(),
-          );
-          expect(claims).toMatchObject({ email: "new@example.com", userId: "new-user-id" });
-        } finally {
-          envMock.CORS_ORIGIN = undefined;
-        }
-      },
-    );
 
     it("refuses an invite without a supported email language before any budget or write", async () => {
       const client = createRouterClient(usersRouter, { context: buildContext() });
@@ -452,11 +420,11 @@ describe("usersRouter", () => {
         ).rejects.toMatchObject({ code: "BAD_REQUEST" });
       }
       expect(inviteBudget).not.toHaveBeenCalled();
-      expect(db.user.create).not.toHaveBeenCalled();
+      expect(db.verification.create).not.toHaveBeenCalled();
       expect(sendEmailMock).not.toHaveBeenCalled();
     });
 
-    it("returns emailSent=false when SMTP throws but the user was still created", async () => {
+    it("returns the same invite link after a mail failure", async () => {
       const client = createRouterClient(usersRouter, { context: buildContext() });
       wireInvite();
       sendEmailMock.mockRejectedValue(new Error("SMTP not configured"));
@@ -466,26 +434,54 @@ describe("usersRouter", () => {
         locale: "en-US",
       });
 
-      expect(res.emailSent).toBe(false);
-      expect(res.userId).toBe("new-user-id");
+      expect(res.inviteId).toBe("new-invite-id");
+      expect(res.inviteUrl).toMatch(
+        /^http:\/\/localhost:3000\/en-US\/reset-password\?invite=1&token=/,
+      );
     });
 
-    it("translates an existing or racing email into a CONFLICT without mailing", async () => {
+    it.each(["invite", "resendInvite"] as const)(
+      "fails closed without manual handoff if %s cannot check the SMTP generation",
+      async (action) => {
+        const client = createRouterClient(usersRouter, { context: buildContext() });
+        wireInvite();
+        db.verification.findFirst.mockResolvedValue({
+          id: "old-invite-id",
+          identifier: "admin-invite:new@example.com",
+          value: JSON.stringify({
+            name: "New User",
+            role: "user",
+            locale: "en-US",
+            digest: "0".repeat(64),
+          }),
+          createdAt: new Date(),
+          expiresAt: new Date(Date.now() + 60_000),
+        });
+        const transport = vi.fn();
+        sendEmailMock.mockImplementationOnce(
+          async (options: { beforeAttempt: () => Promise<void> }) => {
+            await options.beforeAttempt();
+            transport();
+          },
+        );
+        db.verification.findUnique.mockRejectedValueOnce(new Error("transient read failure"));
+        const response =
+          action === "invite"
+            ? client.invite({ email: "new@example.com", name: "New User", locale: "en-US" })
+            : client.resendInvite({ inviteId: "old-invite-id" });
+
+        await expect(response).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+        expect(transport).not.toHaveBeenCalled();
+      },
+    );
+
+    it("refuses to invite an existing account", async () => {
       const client = createRouterClient(usersRouter, { context: buildContext() });
       db.user.findUnique.mockResolvedValue({ ...defaultSensitiveSessionGateUser, id: "taken" });
       await expect(
         client.invite({ email: "dup@example.com", name: "Dup", locale: "en-US" }),
-      ).rejects.toMatchObject({
-        code: "CONFLICT",
-      });
-      wireInvite();
-      db.user.create.mockRejectedValue(Object.assign(new Error("unique"), { code: "P2002" }));
-      await expect(
-        client.invite({ email: "dup@example.com", name: "Dup", locale: "en-US" }),
-      ).rejects.toMatchObject({
-        code: "CONFLICT",
-      });
-      expect(db.account.create).not.toHaveBeenCalled();
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(db.verification.create).not.toHaveBeenCalled();
       expect(sendEmailMock).not.toHaveBeenCalled();
     });
 
@@ -498,9 +494,8 @@ describe("usersRouter", () => {
       ).rejects.toMatchObject({
         code: "TOO_MANY_REQUESTS",
       });
-      expect(hashPassword).not.toHaveBeenCalled();
       expect(governanceLockCalls()).toHaveLength(0);
-      expect(db.user.create).not.toHaveBeenCalled();
+      expect(db.verification.create).not.toHaveBeenCalled();
       expect(sendEmailMock).not.toHaveBeenCalled();
     });
 
@@ -518,7 +513,7 @@ describe("usersRouter", () => {
         await expect(
           client.invite({ email: "new@example.com", name: "New", locale: "en-US" }),
         ).rejects.toThrow();
-        expect(db.account.create).toHaveBeenCalled();
+        expect(db.verification.create).toHaveBeenCalled();
         expect(sendEmailMock).not.toHaveBeenCalled();
       } finally {
         db.$transaction.mockImplementation(async (work: unknown) =>
@@ -539,7 +534,7 @@ describe("usersRouter", () => {
       ).rejects.toMatchObject({
         code: "NOT_FOUND",
       });
-      expect(db.user.create).not.toHaveBeenCalled();
+      expect(db.verification.create).not.toHaveBeenCalled();
       expect(sendEmailMock).not.toHaveBeenCalled();
     });
   });
@@ -636,7 +631,7 @@ describe("usersRouter", () => {
 
   describe("archive", () => {
     it("bans the user and revokes their sessions in a transaction", async () => {
-      db.user.findUnique.mockResolvedValue({ id: "other-user-id" });
+      db.user.findUnique.mockResolvedValue({ id: "other-user-id", email: "other@example.test" });
 
       const client = createRouterClient(usersRouter, { context: buildContext() });
       const res = await client.archive({

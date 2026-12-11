@@ -14,6 +14,7 @@ import { betterAuth } from "better-auth";
 import { APIError, createAuthMiddleware, getSession, isAPIError } from "better-auth/api";
 import { deleteSessionCookie } from "better-auth/cookies";
 import { admin, deviceAuthorization, twoFactor } from "better-auth/plugins";
+import { adminInvitePlugin } from "./admin-invite-verification";
 import { resolveAuthCookieConfig } from "./cookie-config.js";
 import {
   afterCredentialCommit,
@@ -496,6 +497,7 @@ export const auth = betterAuth({
   },
   disabledPaths: [...DISABLED_BETTER_AUTH_PATHS],
   plugins: [
+    adminInvitePlugin,
     ...resolveMcpPlugins({ enabled: env.MCP_ENABLED ?? true, baseUrl: env.BETTER_AUTH_URL }),
     admin({
       defaultRole: "user",
@@ -657,6 +659,7 @@ function isAnonymousAuthPath(path: string): boolean {
     [
       "/sign-out",
       "/reset-password",
+      "/accept-admin-invite",
       "/request-password-reset",
       "/device/code",
       "/device/token",

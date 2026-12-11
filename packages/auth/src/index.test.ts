@@ -312,7 +312,7 @@ describe("password recovery", () => {
       return securedCall("/sign-in/email", input, () => rawAuth.api.signInEmail(input));
     };
     await expect(signInChosen()).rejects.toMatchObject({ body: { code: "EMAIL_NOT_VERIFIED" } });
-    const { adminInviteAcceptUrl } = await import("./admin-invite-verification");
+    const { adminInviteAcceptUrl } = await import("./test/legacy-admin-invite");
     const accept = await adminInviteAcceptUrl({
       secret: "password-reset-unit-test-secret-at-least-32-chars",
       authBaseUrl: "http://localhost:3000",

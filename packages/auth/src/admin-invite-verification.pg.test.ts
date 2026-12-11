@@ -2,14 +2,6 @@ import { randomUUID } from "node:crypto";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
-/**
- * An admin invitation end to end against the REAL Better Auth instance and the
- * disposable PostgreSQL schema: the mailed accept link verifies the invited
- * address through Better Auth's own endpoint (no session, no other writer),
- * the temporary password then signs in, and the invitee's own password change
- * ends the temporary password (password-change-guard.ts's after hook).
- */
-
 const BASE_URL = "http://localhost:3000";
 
 vi.mock("../../api/src/sandbox/terminal-budgets", () => ({
@@ -43,7 +35,8 @@ vi.mock("@wssp/mailer", () => ({
 const db = await pgTestDatabase();
 const { auth } = await import("./index");
 const { handlePasswordAuthRequest } = await import("./password-auth-handler");
-const { adminInviteAcceptUrl } = await import("./admin-invite-verification");
+const { adminInviteAcceptUrl } = await import("./test/legacy-admin-invite");
+const { issueAdminInvite } = await import("./admin-invite-verification");
 const { sendEmail } = await import("@wssp/mailer");
 /** Mails Better Auth sent to one address (verification resends, resets). */
 const mailsTo = (email: string) =>
@@ -111,7 +104,148 @@ const flags = (userId: string) =>
     select: { emailVerified: true, mustChangePassword: true },
   });
 
-describe("admin invitation acceptance against the real Better Auth", () => {
+async function pendingInvite(role: "user" | "admin" = "user") {
+  const email = `${randomUUID()}@example.test`;
+  const issued = await db.inspect.$transaction((tx) =>
+    issueAdminInvite(tx, { email, role, locale: "es-MX", name: "Invitee" }, BASE_URL),
+  );
+  return { ...issued, email, token: new URL(issued.acceptUrl).searchParams.get("token")! };
+}
+
+const redeem = (token: string, newPassword = CHOSEN) =>
+  post("/accept-admin-invite", { token, newPassword });
+
+describe("link-only admin invitation acceptance against Better Auth", () => {
+  it("creates one verified account and credential, and neither opening the link nor ordinary recovery activates it", async () => {
+    const invite = await pendingInvite();
+    const get = await auth.handler(new Request(`${BASE_URL}/api/auth/accept-admin-invite`));
+    expect([404, 405]).toContain(get.status);
+    expect(
+      await db.inspect.verification.findUnique({ where: { id: invite.inviteId } }),
+    ).not.toBeNull();
+    expect((await post("/request-password-reset", { email: invite.email })).status).toBe(200);
+    expect(await db.inspect.user.count({ where: { email: invite.email } })).toBe(0);
+    expect(mailsTo(invite.email)).toBe(0);
+    const [first, second] = await Promise.all([redeem(invite.token), redeem(invite.token)]);
+    expect([first.status, second.status].sort()).toEqual([200, 400]);
+    expect(first.headers.getSetCookie()).toEqual([]);
+    expect(second.headers.getSetCookie()).toEqual([]);
+    const user = await db.inspect.user.findUniqueOrThrow({
+      where: { email: invite.email },
+      include: { accounts: true },
+    });
+    expect(user).toMatchObject({ emailVerified: true, mustChangePassword: false, locale: "es-MX" });
+    expect(user.accounts).toHaveLength(1);
+    expect(await db.inspect.verification.findUnique({ where: { id: invite.inviteId } })).toBeNull();
+    expect((await post("/sign-in/email", { email: invite.email, password: CHOSEN })).status).toBe(
+      200,
+    );
+    expect(mailsTo(invite.email)).toBe(0);
+  });
+
+  it("rejects an expired, replaced, revoked or altered link", async () => {
+    const invite = await pendingInvite();
+    await db.inspect.verification.update({
+      where: { id: invite.inviteId },
+      data: { expiresAt: new Date(0) },
+    });
+    expect((await redeem(invite.token)).status).toBe(400);
+    const args = { email: invite.email, name: "Invitee", role: "user", locale: "es-MX" } as const;
+    const second = await db.inspect.$transaction((tx) => issueAdminInvite(tx, args, BASE_URL));
+    const token = new URL(second.acceptUrl).searchParams.get("token")!;
+    const changed = token.slice(0, -2) + (token.at(-2) === "x" ? "y" : "x") + token.at(-1);
+    expect((await redeem(changed)).status).toBe(400);
+    expect((await redeem(token, "too short")).status).toBe(400);
+    const third = await db.inspect.$transaction((tx) => issueAdminInvite(tx, args, BASE_URL));
+    expect((await redeem(token)).status).toBe(400);
+    await db.inspect.verification.delete({ where: { id: third.inviteId } });
+    const revoked = new URL(third.acceptUrl).searchParams.get("token")!;
+    expect((await redeem(revoked)).status).toBe(400);
+    expect(await db.inspect.user.count({ where: { email: invite.email } })).toBe(0);
+  });
+
+  it("cannot change or promote an account that registered before redemption", async () => {
+    const invite = await pendingInvite("admin");
+    const existing = await db.inspect.user.create({
+      data: { email: invite.email, name: "Registered separately" },
+    });
+    expect((await redeem(invite.token)).status).toBe(400);
+    expect(await db.inspect.user.findUnique({ where: { id: existing.id } })).toEqual(existing);
+    expect(
+      await db.inspect.verification.findUnique({ where: { id: invite.inviteId } }),
+    ).not.toBeNull();
+    expect(await db.inspect.account.count({ where: { userId: existing.id } })).toBe(0);
+  });
+
+  it("deleting an independently registered account cannot resurrect an outstanding invitation", async () => {
+    const invite = await pendingInvite("admin");
+    const existing = await db.inspect.user.create({
+      data: { email: invite.email, name: "Registered separately" },
+    });
+    const { requestAccountDeletion } = await import("@wssp/db/account-deletion");
+    const failure = db.pauseAt("delete", { before: "user.deleteMany" });
+    const failed = db.run("delete", () => requestAccountDeletion(existing.id));
+    const refused = expect(failed).rejects.toThrow("injected deletion failure");
+    await failure.waitReached();
+    failure.fail(new Error("injected deletion failure"));
+    await refused;
+    expect(
+      await db.inspect.verification.findUnique({ where: { id: invite.inviteId } }),
+    ).not.toBeNull();
+
+    const beforeGovernance = db.pauseAt("retry-invite", { before: /pg_advisory_xact_lock/ });
+    const delayed = db.run("retry-invite", () => redeem(invite.token));
+    await beforeGovernance.waitReached();
+    try {
+      await requestAccountDeletion(existing.id);
+      expect(
+        await db.inspect.verification.findUnique({ where: { id: invite.inviteId } }),
+      ).toBeNull();
+    } finally {
+      beforeGovernance.release();
+    }
+    expect((await delayed).status).toBe(400);
+    expect(await db.inspect.user.count({ where: { email: invite.email } })).toBe(0);
+    const fresh = await db.inspect.$transaction((tx) =>
+      issueAdminInvite(
+        tx,
+        { email: invite.email, role: "user", locale: "en-US", name: "Fresh" },
+        BASE_URL,
+      ),
+    );
+    const token = new URL(fresh.acceptUrl).searchParams.get("token")!;
+    expect((await redeem(token)).status).toBe(200);
+  });
+
+  it("rolls back proof and token use on a credential write failure and invalidates setup when an admin accepts", async () => {
+    const invite = await pendingInvite("admin");
+    const bootstrap = ["bootstrap-admin:active", "setup-admin:invite-test"];
+    for (const identifier of bootstrap) {
+      await db.inspect.verification.create({
+        data: { identifier, value: "test", expiresAt: new Date(Date.now() + 600_000) },
+      });
+    }
+    const failure = db.pauseAt("accept-invite", { before: "account.create" });
+    const first = db.run("accept-invite", () => redeem(invite.token));
+    await failure.waitReached();
+    failure.fail(new Error("injected credential write failure"));
+    expect((await first).status).toBe(500);
+    expect(await db.inspect.user.count({ where: { email: invite.email } })).toBe(0);
+    expect(await db.inspect.verification.count({ where: { identifier: { in: bootstrap } } })).toBe(
+      2,
+    );
+    expect((await redeem(invite.token)).status).toBe(200);
+    expect(await db.inspect.verification.count({ where: { identifier: { in: bootstrap } } })).toBe(
+      0,
+    );
+    expect(await db.inspect.user.findUnique({ where: { email: invite.email } })).toMatchObject({
+      role: "admin",
+      emailVerified: true,
+    });
+  });
+});
+
+describe("legacy admin invitation acceptance against the real Better Auth", () => {
   it.each(["change-password", "reset-password"] as const)(
     "a temporary-password sign-in paused at INSERT cannot survive the invitee's %s",
     async (replacement) => {

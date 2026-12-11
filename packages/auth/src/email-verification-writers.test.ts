@@ -45,7 +45,7 @@ const reviewed: Record<string, string> = {
   // Reviewed 12-10 (names-wssp-1210): the invite name field uses the shared display-text check (translated message); the emailVerified read is unchanged, read only.
   // Reviewed 12-11 (uiux16-wssp-1210): Admin users reorganizes list, invite and confirmation UI. The unverified pill still reads emailVerified; this page adds no proof writer.
   "apps/web/src/components/admin/admin-users-page.tsx":
-    "5e47decb52ff770765239b23c175f6c5ae102c3ce27608e9cce945fb31c32225",
+    "f77876f16898646621c47406bb6c6f53d7988bcd8ac8d6475fbdc7e6e837940a",
   "apps/worker/src/operational-alerts.ts":
     "c60c93d8c519bfb0a69f84a088a27b57799a4f7e368070a872d7673cc9497d59",
   // Reviewed 11-24: comment only (sign-up answers are address-independent).
@@ -72,7 +72,7 @@ const reviewed: Record<string, string> = {
   // Reviewed 12-06 (rel11-wssp): updates pinned Better Auth version comment to 1.7.29; mailbox proof unchanged.
   // Reviewed 12-07 (issuer-wssp-1207): passes resolveTwoFactorIssuer(resolveAppName()) to twoFactor({ issuer, totpOptions }), enforces it on /two-factor/enable, and attaches the deployment logo `image` parameter via withTwoFactorTotpImage in hooks.after; mailbox proof unchanged.
   // Reviewed 12-10 (names-wssp-1210): refuses names with control/direction characters (sign-up and update-user before-hook, user create/update database hooks) and cleans OAuth client names in the Prisma extension; mailbox proof configuration and writers unchanged.
-  "packages/auth/src/index.ts": "6affd1e0b74564757c76a64472231dadd0bf9e7db216c1301f264a2c31b8dd8e",
+  "packages/auth/src/index.ts": "bf722dea9a34687c73d436dffe45c9144434d1893a65e0e2247c3d55b3b01355",
   // Refusals only: no Better Auth create with emailVerified=true, no update carrying email,
   // no emailVerified write outside /verify-email. Writes nothing.
   // Activation: only mediates BA verify-email proof writes under PW -> owner,
@@ -81,18 +81,17 @@ const reviewed: Record<string, string> = {
   // Reviewed 12-06 (boot-wssp-1206): serializes verified admin create and unverified->verified admin activation under lockAdminGovernance (490049 -> PW -> owner) and purges bootstrap/setup tokens; unverified signup leaves tokens intact; proof policy unchanged.
   // Reviewed 12-07 (flake-wssp-1207): notifies in-process bootstrap reminder listeners after committed admin activation/creation purges tokens; proof policy unchanged.
   "packages/auth/src/password-reset-adapter.ts":
-    "597e862f081bbfbfca8b50225ba4da502f660362900e6968ee8567b48b107160",
+    "dfef2dffc4bc66e15d150641c83e1f5e748e8585a1be27f706f40790c1a11979",
   "packages/auth/src/mailbox-proof-policy.ts":
     "b0f9738a039840e2abe1b026b768df4cc4d1d54dbaa3df7dd4d55875e9402c25",
-  // Invites: no proof write. The mailed accept link is Better Auth's own
-  // verify-email link (admin-invite-verification.ts mints its signed token, as
-  // its sendVerificationEmail does); Better Auth's endpoint writes the proof.
-  // The new row is created with mustChangePassword, not emailVerified.
-  // Reviewed 11-26 (tpl-e2e5-fups lane C): the invite input takes the invitee's locale, written in the same insert, plus the mail's expiry days; still no proof write.
-  // Reset-race: only invite budget key/ceiling changed (30/hour); proof handling unchanged.
-  // Reviewed 12-10 (names-wssp-1210): the invite name uses the shared display-text rule (displayText(100)); still no proof write.
+  // Admin issuance, rotation and revocation write only Verification records.
+  // The user list's emailVerified reference is a metadata projection.
   "packages/api/src/routers/users.ts":
-    "8e92bfa62d748d74f373642a8bdec6a898aae9a926df7efa1ed5dca4d774a2dc",
+    "28db2a4989498e80d6e0fa3544892641f54de79ccd335d8dec5ed53639dcf558",
+  // Invite acceptance verifies a new account only by spending the current,
+  // unexpired invite bearer in the same transaction as credential creation.
+  "packages/auth/src/admin-invite-verification.ts":
+    "219467c80bbea881de81ba949249776eea74a0de70230f8f2088be72bfb48b13",
   // App shell: reads the session's emailVerified to show admins their 2FA deadline (read only).
   // Reviewed 11-26 (wssp-fix): pending/error frames added; the emailVerified read is unchanged.
   // Reviewed 11-26 (wssp-fix phase B): pendingFrame staticData and the route content skeleton; the emailVerified read is unchanged, read only.
@@ -102,7 +101,7 @@ const reviewed: Record<string, string> = {
     "1e1610631d0f0fafef95705f5a297437d46029576cb7eaee9b721d3a7001c5a0",
   // Webhooks: isAdminAccountAuthorized reads the gate snapshot's emailVerified (read only).
   "packages/api/src/lib/sensitive-session-two-factor-gate.ts":
-    "6a51bb5c7a528ca30fda6700413196bda144bbfc9f6f58d77e878250c192cbcf",
+    "758109045ddfc928e23e74f8d5a50c363f8cd127e87f3c9f2def426c1bd44140",
   // Webhook disable notice: selects emailVerified to skip unverified addresses (read only).
   "apps/worker/src/handlers/deliver-webhook.ts":
     "2aa4705a8815f360e7fe7cdbec2f67887ba88ef0cfe8a86c80507cf739fbb48e",
@@ -152,7 +151,7 @@ function productionSources(directory: string): string[] {
 }
 
 describe("verified mailbox writer inventory", () => {
-  it("production code has only reads/projections; Better Auth owns mailbox proof", () => {
+  it("production mailbox proof is limited to the reviewed writers", () => {
     const failures = ["apps", "packages", "scripts"]
       .flatMap((dir) => productionSources(join(root, dir)))
       .flatMap((path) =>

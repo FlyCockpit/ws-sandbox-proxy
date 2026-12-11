@@ -353,9 +353,19 @@ changing it requires moving the volume mount too.
 
 Only one server process may own the spool. Generated Dokploy updates and
 rollbacks use `stop-first`, preventing old/new replicas from overlapping on it.
+
 Recovery completes before listening. PostgreSQL stores transfer metadata but no
 file payload; restoring PostgreSQL without its matching spool fails affected
 sessions safely. Workers and one-shot migration jobs do not mount transfer content.
+
+### Rollback and pending admin invitations
+
+Before rolling back to an image that predates link-only admin invitations,
+revoke pending invitations in **Admin → Users**. Those images cannot retire
+an outstanding invitation when they archive or delete an account at the
+invited address. Issue fresh links after returning to a version that supports
+them. If the rollback already happened, wait seven days from the last invite
+issuance before making the newer redemption endpoint available again.
 
 ### Reverse proxy client IP
 

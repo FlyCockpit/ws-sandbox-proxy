@@ -182,6 +182,7 @@ export async function isAdminSessionAuthorized(
   options: {
     now?: Date;
     db?: Pick<Prisma.TransactionClient, "session" | "user" | "appSetting">;
+    onAuthorized?: ((tx: Prisma.TransactionClient) => Promise<void>) | undefined;
   } = {},
 ): Promise<boolean> {
   if (!session?.user?.id || !session.session?.id) return false;
@@ -203,7 +204,9 @@ export async function isAdminSessionAuthorized(
   return prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${session.user.id} FOR SHARE`;
     await tx.$queryRaw`SELECT id FROM "session" WHERE id = ${session.session.id} FOR SHARE`;
-    return decide(tx);
+    const allowed = await decide(tx);
+    if (allowed && options.onAuthorized) await options.onAuthorized(tx);
+    return allowed;
   });
 }
 

@@ -187,7 +187,7 @@ it("serializes a demotion behind an in-flight invitation and mails only after co
   const b = await seed();
   const email = `${randomUUID()}@example.test`;
   sendEmail.mockClear();
-  const gate = db.pauseAt("invite", { before: "user.create" });
+  const gate = db.pauseAt("invite", { before: "verification.create" });
   const pending = db.run("invite", () =>
     b.client.invite({ email, name: "Invitee", role: "admin", locale: "en-US" }),
   );
@@ -201,20 +201,17 @@ it("serializes a demotion behind an in-flight invitation and mails only after co
   expect(sendEmail).not.toHaveBeenCalled();
   gate.release();
   const invited = await pending;
-  expect(invited.emailSent).toBe(true);
+  expect(invited.inviteUrl).toBeNull();
   expect(sendEmail).toHaveBeenCalledOnce();
   await demoteGate.waitReached();
   demoteGate.release();
   await expect(demotion).resolves.toEqual({ success: true });
-  const created = await db.inspect.user.findUniqueOrThrow({
-    where: { email },
-    include: { accounts: true },
+  expect(await db.inspect.user.count({ where: { email } })).toBe(0);
+  expect(
+    await db.inspect.verification.findUnique({ where: { id: invited.inviteId } }),
+  ).toMatchObject({
+    identifier: `admin-invite:${email}`,
   });
-  expect(created.role).toBe("admin");
-  expect(created.accounts).toMatchObject([
-    { providerId: "credential", accountId: created.id, password: "hashed" },
-  ]);
-  await db.inspect.user.update({ where: { id: created.id }, data: { role: "user" } });
   await db.inspect.user.update({ where: { id: a.id }, data: { role: "user" } });
 });
 
@@ -223,7 +220,7 @@ it("refuses the response when a demotion lands between the invitation commit and
   const b = await seed();
   const email = `${randomUUID()}@example.test`;
   sendEmail.mockClear();
-  const write = db.pauseAt("invite", { before: "user.create" });
+  const write = db.pauseAt("invite", { before: "verification.create" });
   const pending = db.run("invite", () =>
     b.client.invite({ email, name: "Invitee", role: "admin", locale: "en-US" }),
   );
@@ -240,14 +237,12 @@ it("refuses the response when a demotion lands between the invitation commit and
   });
   finalGate.release();
   await outcome;
-  // The committed account and its post-commit mail stand regardless of the refusal.
-  const created = await db.inspect.user.findUniqueOrThrow({
-    where: { email },
-    include: { accounts: true },
-  });
-  expect(created.accounts).toMatchObject([{ providerId: "credential", accountId: created.id }]);
+  // The committed invitation and its post-commit mail stand regardless of the refusal.
+  expect(await db.inspect.user.count({ where: { email } })).toBe(0);
+  expect(
+    await db.inspect.verification.count({ where: { identifier: `admin-invite:${email}` } }),
+  ).toBe(1);
   expect(sendEmail).toHaveBeenCalledOnce();
-  await db.inspect.user.update({ where: { id: created.id }, data: { role: "user" } });
   await db.inspect.user.update({ where: { id: a.id }, data: { role: "user" } });
 });
 
@@ -258,20 +253,15 @@ it("leaves unrelated authority tickets valid across committed and rolled-back in
   const email = `${randomUUID()}@example.test`;
   await expect(
     admin.client.invite({ email, name: "Invitee", role: "user", locale: "en-US" }),
-  ).resolves.toMatchObject({ emailSent: true });
+  ).resolves.toMatchObject({ inviteUrl: null });
   expect(ticket()).toBe(true);
-  // The invitee must replace the admin-known password; only the mailed accept
-  // link (Better Auth's verify-email) verifies the address.
-  expect(
-    await db.inspect.user.findUniqueOrThrow({
-      where: { email },
-      select: { mustChangePassword: true, emailVerified: true },
-    }),
-  ).toEqual({ mustChangePassword: true, emailVerified: false });
-  const rollback = db.pauseAt("invite", { after: "account.create" });
+  expect(await db.inspect.user.count({ where: { email } })).toBe(0);
+  const failedEmail = `${randomUUID()}@example.test`;
+  sendEmail.mockClear();
+  const rollback = db.pauseAt("invite", { after: "verification.create" });
   const failed = db.run("invite", () =>
     admin.client.invite({
-      email: `${randomUUID()}@example.test`,
+      email: failedEmail,
       name: "Other",
       role: "user",
       locale: "en-US",
@@ -285,7 +275,13 @@ it("leaves unrelated authority tickets valid across committed and rolled-back in
   await expect(failed).rejects.toThrow();
   expect(ticket()).toBe(true);
   expect(inFlight()).toBe(true);
-  expect(await db.inspect.user.count({ where: { email } })).toBe(1);
+  expect(
+    await db.inspect.verification.count({ where: { identifier: `admin-invite:${failedEmail}` } }),
+  ).toBe(0);
+  expect(sendEmail).not.toHaveBeenCalled();
+  expect(
+    await db.inspect.verification.count({ where: { identifier: `admin-invite:${email}` } }),
+  ).toBe(1);
   await db.inspect.user.update({ where: { id: admin.id }, data: { role: "user" } });
 });
 
@@ -312,3 +308,123 @@ it("serializes a session revocation with the final admin gate instead of accepti
   await expect(admin.client.list({ limit: 1 })).rejects.toMatchObject({ code: "NOT_FOUND" });
   await db.inspect.user.update({ where: { id: admin.id }, data: { role: "user" } });
 });
+
+it("rotates and revokes pending invitations without exposing stored verification data", async () => {
+  const admin = await seed();
+  const input = {
+    email: `${randomUUID()}@example.test`,
+    name: "Pending Invite",
+    locale: "en-US",
+  } as const;
+  const initial = await admin.client.invite(input);
+  const renewed = await admin.client.resendInvite({ inviteId: initial.inviteId });
+  expect(renewed.inviteId).not.toBe(initial.inviteId);
+  expect(await db.inspect.verification.findUnique({ where: { id: initial.inviteId } })).toBeNull();
+  const pending = await admin.client.pendingInvites({});
+  expect(pending.invites.find(({ id }) => id === renewed.inviteId)).toEqual({
+    ...input,
+    id: renewed.inviteId,
+    expiresAt: expect.any(Date),
+    role: "user",
+  });
+  await admin.client.revokeInvite({ inviteId: renewed.inviteId });
+  expect(await db.inspect.verification.findUnique({ where: { id: renewed.inviteId } })).toBeNull();
+  await expect(admin.client.resendInvite({ inviteId: renewed.inviteId })).rejects.toMatchObject({
+    code: "NOT_FOUND",
+  });
+  expect(await db.inspect.user.count({ where: { email: input.email } })).toBe(0);
+  await db.inspect.user.update({ where: { id: admin.id }, data: { role: "user" } });
+});
+
+it.each(["rotate", "revoke"] as const)(
+  "does not report a stale link when a competing admin action can %s it during SMTP",
+  async (action) => {
+    const admin = await seed();
+    const input = {
+      email: `${randomUUID()}@example.test`,
+      name: "Pending",
+      locale: "en-US",
+    } as const;
+    for (const smtpFails of [false, true]) {
+      const reached = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      sendEmail.mockImplementationOnce(async () => {
+        reached.resolve();
+        await release.promise;
+        if (smtpFails) throw new Error("injected SMTP error");
+      });
+      const first = admin.client.invite(input);
+      const rejected = expect(first).rejects.toMatchObject({
+        data: { code: "admin.invite_refused" },
+      });
+      try {
+        await reached.promise;
+        const row = await db.inspect.verification.findFirstOrThrow({
+          where: { identifier: `admin-invite:${input.email}` },
+        });
+        if (action === "rotate") await admin.client.resendInvite({ inviteId: row.id });
+        else await admin.client.revokeInvite({ inviteId: row.id });
+      } finally {
+        release.resolve();
+      }
+      await rejected;
+    }
+    await db.inspect.user.update({ where: { id: admin.id }, data: { role: "user" } });
+  },
+);
+
+it("archive retires the address's pending invite and restore does not bring it back", async () => {
+  const admin = await seed();
+  const email = `${randomUUID()}@example.test`;
+  const invite = await admin.client.invite({
+    email,
+    name: "Pending",
+    role: "admin",
+    locale: "en-US",
+  });
+  const existing = await db.inspect.user.create({ data: { email, name: "Registered separately" } });
+  await admin.client.archive({ userId: existing.id });
+  expect(await db.inspect.verification.findUnique({ where: { id: invite.inviteId } })).toBeNull();
+  await admin.client.unarchive({ userId: existing.id });
+  expect(await db.inspect.verification.findUnique({ where: { id: invite.inviteId } })).toBeNull();
+  expect(await db.inspect.user.findUnique({ where: { id: existing.id } })).toMatchObject({
+    role: "user",
+    emailVerified: false,
+    banned: false,
+  });
+  await db.inspect.user.update({ where: { id: admin.id }, data: { role: "user" } });
+});
+
+it.each(["rotate", "revoke"] as const)(
+  "checks invitation generation at the admin return gate when a competing action can %s the link",
+  async (action) => {
+    const admin = await seed();
+    const email = `${randomUUID()}@example.test`;
+    // Exercise the fallback, which must never return a superseded bearer.
+    sendEmail.mockRejectedValueOnce(new Error("injected SMTP error"));
+    const issue = db.pauseAt("issue-exit", { before: "verification.create" });
+    const first = db.run("issue-exit", () =>
+      admin.client.invite({ email, name: "Pending", locale: "en-US" }),
+    );
+    const rejected = expect(first).rejects.toMatchObject({
+      data: { code: "admin.invite_refused" },
+    });
+    await issue.waitReached();
+    const gate = db.pauseAt("issue-exit", {
+      before: /^sql:SELECT id FROM "user" WHERE id = \? FOR SHARE$/,
+    });
+    issue.release();
+    await gate.waitReached();
+    try {
+      const row = await db.inspect.verification.findFirstOrThrow({
+        where: { identifier: `admin-invite:${email}` },
+      });
+      if (action === "rotate") await admin.client.resendInvite({ inviteId: row.id });
+      else await admin.client.revokeInvite({ inviteId: row.id });
+    } finally {
+      gate.release();
+    }
+    await rejected;
+    await db.inspect.user.update({ where: { id: admin.id }, data: { role: "user" } });
+  },
+);
