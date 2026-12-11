@@ -1,13 +1,12 @@
 /** Display-text CHECKs: the database refuses exactly what `@wssp/config/display-text` refuses. */
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 import { DISPLAY_TEXT_SQL_CLASS, displayText, displayTextProblem } from "@wssp/config/display-text";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { pgTestDatabase } from "./testing/pg";
+import { pgTestDatabase, readTestMigrationSql } from "./testing/pg";
 
 type PgError = Error & { code?: string; constraint?: string; table?: string };
 type PgClient = {
@@ -23,6 +22,7 @@ const { schemaCheckConstraints } = (await import(
 const repoChecks = schemaCheckConstraints(
   fileURLToPath(new URL("../prisma/schema", import.meta.url)),
 );
+const migration = await readTestMigrationSql("display_text_names");
 
 /** Every stored name, label or one-line description covered by the rule. */
 const COVERED = [
@@ -53,13 +53,6 @@ afterAll(async () => {
 
 describe("display-text CHECKs (real PostgreSQL)", () => {
   it("declares one CHECK per covered column, built from the shared class", () => {
-    const migration = readFileSync(
-      new URL(
-        "../prisma/migrations/20261210180000_display_text_names/migration.sql",
-        import.meta.url,
-      ),
-      "utf8",
-    );
     for (const [table, column, name] of COVERED) {
       const check = repoChecks.find((item) => item.name === name);
       expect(check, name).toMatchObject({
@@ -114,13 +107,6 @@ describe("display-text CHECKs (real PostgreSQL)", () => {
   });
 
   it("the migration rewrites exactly the rows that break the rule, deterministically, and logs them", async () => {
-    const migration = readFileSync(
-      new URL(
-        "../prisma/migrations/20261210180000_display_text_names/migration.sql",
-        import.meta.url,
-      ),
-      "utf8",
-    );
     const section = migration.slice(
       migration.indexOf("-- wssp:display-text:start"),
       migration.indexOf("-- wssp:display-text:end"),

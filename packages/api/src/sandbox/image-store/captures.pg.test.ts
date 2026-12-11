@@ -32,8 +32,7 @@ vi.mock("@wssp/db", async () => ({
 }));
 
 import { randomUUID } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
-import { pgTestDatabase } from "@wssp/db/testing/pg";
+import { pgTestDatabase, readTestMigrationSql } from "@wssp/db/testing/pg";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { isUniqueConstraintViolation } from "../../lib/prisma-errors";
 import type { ServicePrincipal } from "../../lib/sdk-key-access";
@@ -183,13 +182,9 @@ it("a published capture requires image.bootIdentity whatever its parent required
   ).toEqual({ requiredCapabilities: ["image.bootIdentity"] });
 });
 
-/** The migration's own backfill statement (between its markers); found by
- * name, so a re-timestamp (`db:migrate:rebase`) keeps the test. */
-function backfillSql(): string {
-  const dir = new URL("../../../../db/prisma/migrations/", import.meta.url);
-  const folder = readdirSync(dir).find((name) => name.endsWith("_host_capability_fence"));
-  if (!folder) throw new Error("host_capability_fence migration missing");
-  const sql = readFileSync(new URL(`${folder}/migration.sql`, dir), "utf8");
+/** The migration's own backfill statement, including after a re-timestamp or release squash. */
+async function backfillSql(): Promise<string> {
+  const sql = await readTestMigrationSql("host_capability_fence");
   const start = sql.indexOf("-- wssp:backfill-boot-identity:start");
   const end = sql.indexOf("-- wssp:backfill-boot-identity:end");
   if (start < 0 || end < start) throw new Error("backfill markers missing");
@@ -241,7 +236,7 @@ describe("boot-identity backfill from recorded host updates (imgcap, migration)"
           endedAt: new Date(capturedAt!.getTime() + offsetSeconds * 1000),
         },
       });
-    await db.inspect.$executeRawUnsafe(backfillSql());
+    await db.inspect.$executeRawUnsafe(await backfillSql());
     expect(
       (
         await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({

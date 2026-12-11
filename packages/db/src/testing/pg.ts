@@ -21,10 +21,36 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { sharedVars } from "@wssp/env/vars/shared";
 import { afterAll, afterEach, inject } from "vitest";
 
 import { createPrismaClient } from "../client";
+
+/** Read the shipped SQL for a named test fixture, including after a release squash retires its archive. */
+export async function readTestMigrationSql(suffix: string): Promise<string> {
+  const { readMigrationsFolder } = (await import(
+    new URL("../../../../scripts/db/lib/migration-state.mjs", import.meta.url).href
+  )) as { readMigrationsFolder(dir: string): { name: string; sql: string }[] };
+  const { splitSections, wrappedBody } = (await import(
+    new URL("../../../../scripts/db/lib/replaces.mjs", import.meta.url).href
+  )) as {
+    splitSections(sql: string): { sections: { name: string; text: string }[] };
+    wrappedBody(sql: string): string;
+  };
+  const dir = fileURLToPath(new URL("../../prisma/migrations/", import.meta.url));
+  const matches = readMigrationsFolder(dir)
+    .flatMap(({ name, sql }) =>
+      /^\d{14}_release_/.test(name)
+        ? splitSections(wrappedBody(sql)).sections
+        : [{ name, text: sql }],
+    )
+    .filter(({ name }) => name.endsWith(`_${suffix}`));
+  if (matches.length !== 1) {
+    throw new Error(`Expected one migration named "${suffix}", found ${matches.length}`);
+  }
+  return matches[0]!.text;
+}
 
 declare module "vitest" {
   export interface ProvidedContext {

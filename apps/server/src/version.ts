@@ -2,4 +2,4 @@
  * The server and CLI version this build ships; `/install.sh` installs the matching `wssp`.
  * Bump with `apps/cli/Cargo.toml` (`install-script.test.ts` and the release workflow check both).
  */
-export const SERVER_VERSION = "1.5.0";
+export const SERVER_VERSION = "1.6.0";
