@@ -1,4 +1,4 @@
-import type { Prisma } from "@wssp/db";
+import prisma, { type Prisma } from "@wssp/db";
 import { type SandboxTunnelDto, TUNNEL_ERRORS } from "@wssp/sandbox-contracts";
 import { previewUrls } from "./tun-client";
 
@@ -23,13 +23,80 @@ export type SandboxTunnelRow = Prisma.SandboxTunnelGetPayload<{
   select: typeof sandboxTunnelSelect;
 }>;
 
-/** A tunnel-server create or clean-up in flight holds its row
+/** A tunnel-server create, rotation or clean-up in flight holds its row
  * (`creatingUntil`) this long at most (its calls time out after 10 s each);
  * an expired hold becomes a label sweep. */
 export const TUNNEL_HOLD_MS = 120_000;
-/** A create, or a clean-up's next call, starts only this long before its
- * hold ends (≥ the request timeout). */
-export const TUNNEL_HOLD_MARGIN_MS = 30_000;
+/** The minimum remaining hold time when a request starts (≥ its timeout). */
+const TUNNEL_HOLD_MARGIN_MS = 30_000;
+
+export type TunnelHold = {
+  sandboxId: string;
+  userId: string;
+  serverKey: string;
+  generation: number;
+  creatingUntil: Date;
+};
+
+export async function readTunnelClock(client: Pick<Prisma.TransactionClient, "$queryRaw">) {
+  const [row] = await client.$queryRaw<{ now: Date }[]>`
+    SELECT clock_timestamp() AT TIME ZONE 'UTC' AS now`;
+  if (!row) throw new Error("tunnel clock unavailable");
+  return row.now;
+}
+
+/** Keep the exact hold locked through request start. Commit without waiting
+ * for the provider and charge time spent waiting for the database to the
+ * start margin. The row key fences a retired configuration. */
+export async function dispatchWithTunnelHold<T>(
+  hold: TunnelHold,
+  request: () => Promise<T>,
+  absentHost?: { id: string | null; graceMs: number },
+) {
+  const started = performance.now();
+  let dispatched: { pending: Promise<T> } | undefined;
+  const { pending } = await prisma
+    .$transaction(async (tx) => {
+      if (absentHost) {
+        // Heartbeats lock the host. Follow host → sandbox → tunnel order
+        // so a reconnect or reassignment can win before the first delete.
+        const [host] = await tx.$queryRaw<{ fresh: boolean }[]>`
+          SELECT "lastHeartbeatAt" >= (clock_timestamp() AT TIME ZONE 'UTC') -
+            ${absentHost.graceMs} * interval '1 millisecond' AS fresh
+          FROM sandbox_host WHERE id = ${absentHost.id} FOR SHARE`;
+        const [sandbox] = await tx.$queryRaw<{ sandboxHostId: string | null }[]>`
+          SELECT "sandboxHostId" FROM sandbox_instance
+          WHERE id = ${hold.sandboxId} AND "userId" = ${hold.userId} FOR SHARE`;
+        if (host?.fresh || sandbox?.sandboxHostId !== absentHost.id)
+          throw new Error("tunnel host absence no longer confirmed");
+      }
+      const [row] = await tx.$queryRaw<{ now: Date }[]>`
+      SELECT clock_timestamp() AT TIME ZONE 'UTC' AS now
+      FROM sandbox_tunnel
+      WHERE "sandboxId" = ${hold.sandboxId} AND "userId" = ${hold.userId}
+        AND "serverKey" = ${hold.serverKey} AND generation = ${hold.generation}
+        AND "creatingUntil" = ${hold.creatingUntil}
+      FOR SHARE`;
+      if (
+        !row ||
+        hold.creatingUntil.getTime() - row.now.getTime() - (performance.now() - started) <
+          TUNNEL_HOLD_MARGIN_MS
+      )
+        throw new Error("tunnel hold ran out or was superseded");
+      const pending = request();
+      // A failed request can settle before the database releases the lock.
+      void pending.catch(() => undefined);
+      dispatched = { pending };
+      return dispatched;
+    })
+    .catch((error: unknown) => {
+      // A lost commit reply does not cancel the request or let a successor
+      // take over early. The provider result still governs settlement.
+      if (!dispatched) throw error;
+      return dispatched;
+    });
+  return pending;
+}
 
 /** Rows that may have a tunnel on the tunnel server (a recorded one, a
  * label sweep owed, or a create in flight): exactly those with a server key. */

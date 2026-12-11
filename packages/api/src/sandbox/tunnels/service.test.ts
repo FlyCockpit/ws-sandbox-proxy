@@ -82,6 +82,17 @@ vi.mock("@wssp/db", () => {
           ? [{ ...link, now: new Date() }]
           : [];
       }
+      if (text.includes("clock_timestamp")) {
+        if (text.includes("FROM sandbox_tunnel")) {
+          const [sandboxId, userId, serverKey, generation, creatingUntil] = values;
+          if (
+            !db.row ||
+            !matches(db.row, { sandboxId, userId, serverKey, generation, creatingUntil })
+          )
+            return [];
+        }
+        return [{ now: new Date() }];
+      }
       return [];
     }),
     sandboxTunnelLink: {
@@ -198,10 +209,20 @@ const tun = vi.hoisted(() => ({
     expiresAt: new Date(1_800_000_000_000),
   })),
   deleteTunnel: vi.fn(async () => undefined),
-  tunnelsByLabel: vi.fn(async () => {
-    db.duringSweep?.();
-    return [] as string[];
-  }),
+  tunnelsByLabel: vi.fn(
+    async (
+      _server: unknown,
+      _label: string,
+      _fetch?: unknown,
+      dispatch?: <T>(request: () => Promise<T>) => Promise<T>,
+    ) => {
+      const request = async () => {
+        db.duringSweep?.();
+        return [] as string[];
+      };
+      return dispatch ? dispatch(request) : request();
+    },
+  ),
 }));
 vi.mock("./tun-client", async (original) => ({
   ...(await original<typeof import("./tun-client")>()),
@@ -305,6 +326,15 @@ describe("closing a tunnel", () => {
     expect(tun.tunnelsByLabel).not.toHaveBeenCalled();
     expect(db.row?.creatingUntil).toEqual(createHold);
     expect(db.row?.serverKey).toBe("key-1");
+  });
+
+  it("revokes the known provider ID immediately while a rotation holds the row", async () => {
+    const hold = new Date(Date.now() + 60_000);
+    if (db.row) db.row.creatingUntil = hold;
+    await closeTunnelRow(owner, "sbx");
+    expect(tun.deleteTunnel).toHaveBeenCalledWith(expect.anything(), "tun1");
+    expect(tun.tunnelsByLabel).not.toHaveBeenCalled();
+    expect(db.row?.creatingUntil).toEqual(hold);
   });
 
   it("never cleans up with another configuration's credential", async () => {

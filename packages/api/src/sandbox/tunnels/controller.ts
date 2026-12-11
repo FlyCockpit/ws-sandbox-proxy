@@ -15,13 +15,15 @@ import {
   tunnelKeys,
 } from "./config";
 import {
+  dispatchWithTunnelHold,
   owesSweep,
+  readTunnelClock,
   recordTunnelEvent,
   type SandboxTunnelRow,
   sandboxTunnelSelect,
-  TUNNEL_HOLD_MARGIN_MS,
   TUNNEL_HOLD_MS,
   TUNNEL_OWED,
+  type TunnelHold,
   tunnelLabel,
 } from "./rows";
 import * as tun from "./tun-client";
@@ -63,8 +65,6 @@ const HOST_AWAY_GRACE_MS = 60_000;
 const SETTLE_MS = 5_000;
 const RETRY_MS = 60_000;
 const REPLACED_RETRIES = 5;
-const CREATE_LEASE_MS = TUNNEL_HOLD_MS;
-const CREATE_START_MARGIN_MS = TUNNEL_HOLD_MARGIN_MS;
 /** An apply the connection could not take is retried after this. */
 const UNSENT_RETRY_MS = 10_000;
 const EVENT_RETENTION_MS = 90 * 24 * 3600 * 1000;
@@ -91,9 +91,6 @@ type Row = SandboxTunnelRow & {
   appliedAt: Date | null;
   creatingUntil: Date | null;
 };
-/** A create (or clean-up) hold: its exact deadline identifies it; a
- * create's bumped the generation. */
-type Hold = { until: Date; generation: number };
 type SandboxFacts = {
   id: string;
   userId: string;
@@ -365,7 +362,7 @@ export class TunnelController {
           // pagination:audited — bounded by the ≤PAGE due sandbox ids
           where: {
             sandboxId: { in: due.map((sandbox) => sandbox.id) },
-            creatingUntil: { gt: new Date(this.now()) },
+            creatingUntil: { gt: await readTunnelClock(prisma) },
           },
           select: { sandboxId: true },
         })
@@ -610,30 +607,15 @@ export class TunnelController {
   }
 
   /** Delete every tunnel labelled for the sandbox except `keep`, each call
-   * only while `hold` (when given) has time left for it. */
-  private async sweepLabel(
-    server: TunnelServer,
-    sandboxId: string,
-    keep: string | null,
-    hold?: Hold,
-  ) {
+   * while the hold is current and has time left for it. */
+  private async sweepLabel(server: TunnelServer, hold: TunnelHold, keep: string | null) {
     for (const id of await this.tun.tunnelsByLabel(
       server,
-      tunnelLabel(server.serverKey, sandboxId),
+      tunnelLabel(hold.serverKey, hold.sandboxId),
       undefined,
-      () => this.requireHoldTime(hold),
+      (request) => dispatchWithTunnelHold(hold, request),
     ))
-      if (id !== keep) {
-        this.requireHoldTime(hold);
-        await this.tun.deleteTunnel(server, id);
-      }
-  }
-
-  /** A remote call never starts late in its hold: it must end before the
-   * hold can expire into a sweep (and so before a newer create can start). */
-  private requireHoldTime(hold: Hold | undefined) {
-    if (hold && this.now() > hold.until.getTime() - CREATE_START_MARGIN_MS)
-      throw new Error("tunnel clean-up hold ran out");
+      if (id !== keep) await dispatchWithTunnelHold(hold, () => this.tun.deleteTunnel(server, id));
   }
 
   /**
@@ -646,33 +628,27 @@ export class TunnelController {
    * waits for the hold, so none starts during the sweep. No bump: an in-sync
    * tunnel whose label is swept stays applied.
    */
-  private async holdForCleanup(row: Row): Promise<Hold | null> {
+  private async holdForCleanup(row: Row): Promise<TunnelHold | null> {
     if (row.serverKey === null || row.creatingUntil !== null) return null;
-    const until = new Date(this.now() + CREATE_LEASE_MS);
+    const creatingUntil = new Date((await readTunnelClock(prisma)).getTime() + TUNNEL_HOLD_MS);
+    const { sandboxId, userId, generation, serverKey, tunTunnelId } = row;
     const held = await prisma.sandboxTunnel.updateMany({
-      where: {
-        sandboxId: row.sandboxId,
-        userId: row.userId,
-        generation: row.generation,
-        serverKey: row.serverKey,
-        tunTunnelId: row.tunTunnelId,
-        creatingUntil: null,
-      },
-      data: { creatingUntil: until },
+      where: { sandboxId, userId, generation, serverKey, tunTunnelId, creatingUntil: null },
+      data: { creatingUntil },
     });
-    return held.count === 1 ? { until, generation: row.generation } : null;
+    return held.count === 1 ? { sandboxId, userId, generation, serverKey, creatingUntil } : null;
   }
 
   /** A clean-up that could not finish gives its hold back; the row keeps
    * every obligation it had (if this fails, the hold expires into a sweep). */
-  private async releaseCleanup(row: Row, hold: Hold) {
+  private async releaseCleanup({ sandboxId, userId, serverKey, creatingUntil }: TunnelHold) {
     await prisma.sandboxTunnel
       .updateMany({
-        where: { sandboxId: row.sandboxId, creatingUntil: hold.until },
+        where: { sandboxId, userId, serverKey, creatingUntil },
         data: { creatingUntil: null },
       })
       .catch(() => {
-        console.error(`[tunnels] could not release a clean-up hold for ${row.sandboxId}`);
+        console.error(`[tunnels] could not release a clean-up hold for ${sandboxId}`);
       });
   }
 
@@ -694,17 +670,25 @@ export class TunnelController {
     row: Row,
     next: Prisma.SandboxTunnelUpdateManyMutationInput | "delete",
     drain = false,
+    absentHostId?: string | null,
   ) {
-    let hold: Hold | null = null;
+    let hold: TunnelHold | null = null;
     if (row.serverKey !== null) {
       hold = await this.holdForCleanup(row);
       if (!hold) return;
       try {
-        this.requireHoldTime(hold);
-        if (row.tunTunnelId) await this.tun.deleteTunnel(server, row.tunTunnelId);
-        await this.sweepLabel(server, row.sandboxId, null, hold);
+        const id = row.tunTunnelId;
+        if (id)
+          await dispatchWithTunnelHold(
+            hold,
+            () => this.tun.deleteTunnel(server, id),
+            absentHostId === undefined
+              ? undefined
+              : { id: absentHostId, graceMs: HOST_AWAY_GRACE_MS },
+          );
+        await this.sweepLabel(server, hold, null);
       } catch (error) {
-        await this.releaseCleanup(row, hold);
+        await this.releaseCleanup(hold);
         throw error;
       }
     }
@@ -719,7 +703,7 @@ export class TunnelController {
         userId: row.userId,
         generation: row.generation,
         serverKey: row.serverKey,
-        ...(hold ? { creatingUntil: hold.until } : {}),
+        ...(hold ? { creatingUntil: hold.creatingUntil } : {}),
       };
       const changed =
         next === "delete"
@@ -748,7 +732,7 @@ export class TunnelController {
     try {
       await prisma.$transaction(settle);
     } catch (error) {
-      if (hold) await this.releaseCleanup(row, hold);
+      if (hold) await this.releaseCleanup(hold);
       throw error;
     }
     // The settle forgot the row's host (the trigger recorded its client-stop
@@ -766,10 +750,12 @@ export class TunnelController {
       // A create is in flight (another pass or process): its save or
       // compensation settles the row. An expired hold is an ambiguous create:
       // its label sweep is owed, and the bump fences its late save.
-      if (row.creatingUntil.getTime() < this.now())
+      if (row.creatingUntil <= (await readTunnelClock(prisma)))
         await prisma.sandboxTunnel.updateMany({
           where: {
             sandboxId: row.sandboxId,
+            userId: row.userId,
+            generation: row.generation,
             creatingUntil: row.creatingUntil,
             serverKey: row.serverKey,
           },
@@ -821,21 +807,21 @@ export class TunnelController {
       (!running || (await this.guestAccess(sandbox)));
     // Heartbeats only: a short relay drop (status DISCONNECTED) keeps the
     // tunnel for the grace like a silent connection.
-    const stale = (beat: Date | null | undefined) =>
-      !beat || this.now() - beat.getTime() > HOST_AWAY_GRACE_MS;
+    const stale = async (beat: Date | null | undefined) =>
+      !beat || (await readTunnelClock(prisma)).getTime() - beat.getTime() > HOST_AWAY_GRACE_MS;
     // The pass's snapshot may be old by now (slow tunnel-server calls before
     // this row): confirm absence with a fresh heartbeat before acting on it.
     const away =
-      stale(host?.lastHeartbeatAt) &&
+      (await stale(host?.lastHeartbeatAt)) &&
       (!host ||
-        stale(
+        (await stale(
           (
             await prisma.sandboxHost.findUnique({
               where: { id: host.id },
               select: { lastHeartbeatAt: true },
             })
           )?.lastHeartbeatAt,
-        ));
+        )));
     const link = host ? this.bridge()?.link(host.id) : null;
     const usable = !!link && link.capable && link.ownerId === host?.userId;
     // A stop (and a start) since the apply invalidates the tunnel even if no
@@ -848,11 +834,8 @@ export class TunnelController {
 
     const lostCapability = (!!link && !link.capable) || (!!host && !shared);
     if (row.tunTunnelId && (!running || restarted || away || lostCapability)) {
-      // A running sandbox whose host still heartbeats (to another server
-      // process, or reconnecting within the grace) keeps its tunnel.
-      if (running && !restarted && !away && !lostCapability) return;
       const lostHost = running && !restarted;
-      await this.takeDown(server, row, {
+      const next: Prisma.SandboxTunnelUpdateManyMutationInput = {
         state: lostHost && host && !shared && !updateOnly ? "ERROR" : "SUSPENDED",
         lastError: updateOnly
           ? null
@@ -861,12 +844,20 @@ export class TunnelController {
             : lostHost && host && !capability
               ? "refused"
               : null,
-      });
+      };
+      const absentHostId = lostHost && !lostCapability ? sandbox.sandboxHostId : undefined;
+      await this.takeDown(server, row, next, false, absentHostId);
       return;
     }
-    if (running && shared && !away && usable && link && host) {
-      if (now - link.reconciledAt < SETTLE_MS) return;
-      if ((this.retryAt.get(row.sandboxId) ?? 0) > now) return;
+    const ready = running && shared && !away;
+    if (
+      ready &&
+      usable &&
+      link &&
+      host &&
+      now - link.reconciledAt >= SETTLE_MS &&
+      (this.retryAt.get(row.sandboxId) ?? 0) <= now
+    ) {
       const seen = this.applied.get(row.sandboxId);
       const current =
         !!seen &&
@@ -898,10 +889,10 @@ export class TunnelController {
     }
     // A running sandbox on a heartbeating host this process holds no usable
     // session for is driven by the process that does (or by the next one to
-    // register it): its state and sweep are left to that process, which a
-    // snapshot from here could only undo.
-    if (running && shared && !away) return;
-    if (owesSweep(row)) await this.clearSweep(server, row);
+    // register it). A row without a tracked provider ID can settle its label
+    // debt while the host is reconnecting, settling or backing off.
+    if (owesSweep(row) && (!ready || !row.tunTunnelId)) await this.clearSweep(server, row);
+    if (ready) return;
     const state = !running || updateOnly ? "SUSPENDED" : host && !shared ? "ERROR" : "PENDING";
     const lastError = state !== "ERROR" ? null : capability ? "not_shared" : "refused";
     if (row.state !== state || (state === "ERROR" && row.lastError !== lastError)) {
@@ -932,14 +923,14 @@ export class TunnelController {
    * configured until its save or compensation settled. The bump fences every
    * write from an older read of the row.
    */
-  private async holdForCreate(server: TunnelServer, row: Row): Promise<Hold | null> {
+  private async holdForCreate(server: TunnelServer, row: Row): Promise<TunnelHold | null> {
     return prisma
       .$transaction(async (tx) => {
         const [config] = await tx.$queryRaw<{ disabledAt: Date | null; serverKey: string }[]>`
           SELECT "disabledAt", "serverKey" FROM tunnel_server_config
           WHERE id = ${TUNNEL_CONFIG_ID} FOR SHARE`;
         if (!config || config.disabledAt || config.serverKey !== server.serverKey) return null;
-        const until = new Date(this.now() + CREATE_LEASE_MS);
+        const creatingUntil = new Date((await readTunnelClock(tx)).getTime() + TUNNEL_HOLD_MS);
         const held = await tx.sandboxTunnel.updateMany({
           where: {
             sandboxId: row.sandboxId,
@@ -950,14 +941,21 @@ export class TunnelController {
             closedAt: null,
           },
           data: {
-            creatingUntil: until,
+            creatingUntil,
             serverKey: server.serverKey,
             // credential-settlement: exempt (preview-tunnel row generation)
             generation: { increment: 1 },
           },
         });
-        // credential-settlement: exempt (preview-tunnel row generation)
-        return held.count === 1 ? { until, generation: row.generation + 1 } : null;
+        if (held.count !== 1) return null;
+        return {
+          sandboxId: row.sandboxId,
+          userId: row.userId,
+          serverKey: server.serverKey,
+          creatingUntil,
+          // credential-settlement: exempt (preview-tunnel row generation)
+          generation: row.generation + 1,
+        };
       })
       .catch(() => null);
   }
@@ -971,8 +969,9 @@ export class TunnelController {
    * row was retired), the obligation is recorded again only while this
    * configuration is current: a closed tombstone carries it if the row is gone.
    */
-  private async releaseCreate(server: TunnelServer, row: Row, hold: Hold, owe: boolean) {
-    const mine = { sandboxId: row.sandboxId, creatingUntil: hold.until };
+  private async releaseCreate(server: TunnelServer, row: Row, hold: TunnelHold, owe: boolean) {
+    const { sandboxId, userId, serverKey, creatingUntil } = hold;
+    const mine = { sandboxId, userId, serverKey, creatingUntil };
     try {
       if (!owe) {
         await prisma.$transaction(async (tx) => {
@@ -1043,13 +1042,13 @@ export class TunnelController {
     const hold = await this.holdForCleanup(row);
     if (!hold) return;
     try {
-      await this.sweepLabel(server, row.sandboxId, row.tunTunnelId, hold);
+      await this.sweepLabel(server, hold, row.tunTunnelId);
       const settled = await prisma.sandboxTunnel.updateMany({
         where: {
           sandboxId: row.sandboxId,
           userId: row.userId,
           generation: row.generation,
-          creatingUntil: hold.until,
+          creatingUntil: hold.creatingUntil,
           serverKey: row.serverKey,
           tunTunnelId: row.tunTunnelId,
         },
@@ -1061,9 +1060,9 @@ export class TunnelController {
       });
       // A missed settle (a late obligation bumped the generation) keeps the
       // row's obligations and gives the hold back.
-      if (settled.count !== 1) await this.releaseCleanup(row, hold);
+      if (settled.count !== 1) await this.releaseCleanup(hold);
     } catch (error) {
-      await this.releaseCleanup(row, hold);
+      await this.releaseCleanup(hold);
       throw error;
     }
   }
@@ -1079,53 +1078,42 @@ export class TunnelController {
     let hostTemplate = row.hostTemplate;
     let token: string;
     let created = false;
-    let hold: Hold | null = null;
+    const hold = tunnelId ? await this.holdForCleanup(row) : await this.holdForCreate(server, row);
+    if (!hold) return;
     // This attempt is the retry; a failure below owes the next one.
     this.failed.delete(row.sandboxId);
-    /** The create request itself is what failed (not the sweep before it). */
+    /** Only a dispatched request can leave a new tunnel behind. */
     let creating = false;
     try {
       if (tunnelId) {
+        const id = tunnelId;
         try {
-          token = await this.tun.rotateTunnelToken(server, tunnelId);
+          token = await dispatchWithTunnelHold(hold, () => this.tun.rotateTunnelToken(server, id));
         } catch (error) {
           if (error instanceof tun.TunServerError && error.notFound) {
             // Deleted or expired out of band: forget it (the row keeps its
             // key, so its label is swept), recreate next pass.
-            await prisma.sandboxTunnel.updateMany({
-              where: {
-                sandboxId: row.sandboxId,
-                userId: row.userId,
-                generation: row.generation,
-                serverKey: row.serverKey,
-                creatingUntil: null,
-              },
-              data: { tunTunnelId: null, hostTemplate: null, hostId: null },
+            const forgotten = await prisma.sandboxTunnel.updateMany({
+              where: hold,
+              data: { tunTunnelId: null, hostTemplate: null, hostId: null, creatingUntil: null },
             });
+            if (forgotten.count !== 1) await this.releaseCleanup(hold);
             return;
           }
           throw error;
         }
       } else {
-        // The hold first: it proves this configuration is current and the
-        // row unchanged since the pass read it, before anything remote.
-        hold = await this.holdForCreate(server, row);
-        if (!hold) return;
         // A create whose answer (or save) was lost left a labelled tunnel
         // nothing records: delete such leftovers first (each call only while
         // the hold has time left: a stalled sweep must never outlive it).
-        await this.sweepLabel(server, row.sandboxId, null, hold);
-        // A create never starts late in its hold (a stalled process): its
-        // request must end before the hold can expire into a sweep.
-        if (this.now() > hold.until.getTime() - CREATE_START_MARGIN_MS) {
-          await this.releaseCreate(server, row, hold, false);
-          return;
-        }
-        creating = true;
-        const fresh = await this.tun.createTunnel(server, {
-          label: tunnelLabel(server.serverKey, row.sandboxId),
-          // Every port the sandbox may ever declare: ports change at runtime.
-          maxPorts: TUNNEL_MAX_PORTS,
+        await this.sweepLabel(server, hold, null);
+        const fresh = await dispatchWithTunnelHold(hold, () => {
+          creating = true;
+          return this.tun.createTunnel(server, {
+            label: tunnelLabel(server.serverKey, row.sandboxId),
+            // Every port the sandbox may ever declare: ports change at runtime.
+            maxPorts: TUNNEL_MAX_PORTS,
+          });
         });
         tunnelId = fresh.id;
         hostTemplate = fresh.hostTemplate;
@@ -1143,19 +1131,21 @@ export class TunnelController {
       // and the label is clean; any other failure (timeout, 5xx, malformed
       // answer, or the sweep before it) owes the label sweep (and keeps the
       // configuration).
-      const definite = creating && status >= 400 && status < 500;
-      await this.setRow(
-        { ...row, generation: hold?.generation ?? row.generation },
-        { state: "ERROR", lastError: quota ? "quota" : "server_unavailable" },
-      );
-      if (hold) await this.releaseCreate(server, row, hold, !definite);
+      await prisma.sandboxTunnel.updateMany({
+        where: hold,
+        data: {
+          state: "ERROR",
+          lastError: quota ? "quota" : "server_unavailable",
+          ...(!row.tunTunnelId && !creating ? { sweepLabel: true } : {}),
+        },
+      });
+      if (creating) await this.releaseCreate(server, row, hold, !(status >= 400 && status < 500));
+      else await this.releaseCleanup(hold);
       return;
     }
-    // The generation this apply was prepared on (a hold bumped it).
-    const base = hold?.generation ?? row.generation;
     // credential-settlement: exempt (the tunnel row's own apply generation,
     // not a sandbox generation writer).
-    const generation = base + 1;
+    const generation = hold.generation + 1;
     const outcome = await prisma
       .$transaction(async (tx) => {
         // Serialized with the admin's turn-off: a tunnel made under a
@@ -1169,7 +1159,7 @@ export class TunnelController {
         // (and start) meanwhile means links must not carry over.
         const [current] = await tx.$queryRaw<
           { state: string; lastStoppedAt: Date | null; now: Date }[]
-        >`SELECT state::text AS state, "lastStoppedAt", clock_timestamp() AS now
+        >`SELECT state::text AS state, "lastStoppedAt", clock_timestamp() AT TIME ZONE 'UTC' AS now
           FROM sandbox_instance WHERE id = ${row.sandboxId} AND "userId" = ${row.userId} FOR SHARE`;
         if (
           current?.state !== "READY" ||
@@ -1177,14 +1167,7 @@ export class TunnelController {
         )
           return "stale" as const;
         const updated = await tx.sandboxTunnel.updateMany({
-          where: {
-            sandboxId: row.sandboxId,
-            userId: row.userId,
-            generation: base,
-            serverKey: server.serverKey,
-            // A rotation never lands during another pass's clean-up hold.
-            creatingUntil: hold ? hold.until : null,
-          },
+          where: hold,
           data: {
             tunTunnelId: tunnelId,
             hostTemplate,
@@ -1208,7 +1191,10 @@ export class TunnelController {
         return config.disabledAt == null ? ("saved" as const) : ("draining" as const);
       })
       .catch(() => "failed" as const);
-    if (outcome === "stale" || outcome === "failed") {
+    // After a lost commit reply the row may already own the new tunnel.
+    // Reconciliation handles either the saved row or the expiring hold.
+    if (outcome === "failed") return;
+    if (outcome === "stale") {
       // Closed, re-exposed or turned off meanwhile: a tunnel we just made
       // must not leak. If it cannot be deleted now, the row's label sweep is
       // owed (the tunnel server keeps the label as the durable record).
@@ -1217,8 +1203,8 @@ export class TunnelController {
           () => true,
           () => false,
         );
-        if (hold) await this.releaseCreate(server, row, hold, !gone);
-      }
+        await this.releaseCreate(server, row, hold, !gone);
+      } else await this.releaseCleanup(hold);
       return;
     }
     if (outcome === "draining") return;

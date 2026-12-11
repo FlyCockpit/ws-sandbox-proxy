@@ -245,21 +245,25 @@ vi.mock("@wssp/db", () => {
       deleteMany: vi.fn(async () => ({ count: 1 })),
       findUnique: vi.fn(async () => ({ ...db.config })),
     },
-    $queryRaw: vi.fn(async (query: TemplateStringsArray) =>
-      query.join("?").includes("tunnelPortsAckHostId")
-        ? db.portsDue
-        : query.join("?").includes("sandbox_instance")
-          ? db.sandbox
-            ? [
-                {
-                  state: db.sandbox.state,
-                  lastStoppedAt: db.sandbox.lastStoppedAt,
-                  now: new Date(db.clock),
-                },
-              ]
-            : []
-          : [{ ...db.config, apiUrl: "https://tunnel.example.com" }],
-    ),
+    $queryRaw: vi.fn(async (query: TemplateStringsArray, ...values: unknown[]) => {
+      const sql = query.join("?");
+      const now = new Date(db.clock);
+      if (sql.includes("tunnelPortsAckHostId")) return db.portsDue;
+      if (sql.includes("FROM sandbox_tunnel")) {
+        const [sandboxId, userId, serverKey, generation, creatingUntil] = values;
+        const row = db.rows.get(String(sandboxId));
+        return row && matches(row, { userId, serverKey, generation, creatingUntil })
+          ? [{ now }]
+          : [];
+      }
+      if (sql.includes("FROM sandbox_host")) {
+        const beat = db.host.lastHeartbeatAt;
+        return [{ fresh: beat instanceof Date && db.clock - beat.getTime() <= Number(values[0]) }];
+      }
+      if (sql.includes("FROM sandbox_instance")) return db.sandbox ? [{ ...db.sandbox, now }] : [];
+      if (sql.includes("clock_timestamp")) return [{ now }];
+      return [{ ...db.config, apiUrl: "https://tunnel.example.com" }];
+    }),
     $executeRaw: vi.fn(async () => db.ackCount),
     sandboxTunnelEvent: {
       create: vi.fn(async ({ data }: { data: { kind: string } }) => {
@@ -298,11 +302,16 @@ function setup() {
     })),
     rotateTunnelToken: vi.fn(async () => `tntun_${"b".repeat(43)}`),
     deleteTunnel: vi.fn(async () => undefined),
-    // Calls the caller's per-page deadline check, as the real listing does.
+    // Uses the caller's per-page dispatch guard, as the real listing does.
     tunnelsByLabel: vi.fn(
-      async (_server: unknown, _label: string, _fetch?: unknown, beforePage?: () => void) => {
-        beforePage?.();
-        return [] as string[];
+      async (
+        _server: unknown,
+        _label: string,
+        _fetch?: unknown,
+        dispatch?: <T>(request: () => Promise<T>) => Promise<T>,
+      ) => {
+        const request = async () => [] as string[];
+        return dispatch ? dispatch(request) : request();
       },
     ),
     tunnelsWithLabelPrefix: vi.fn(async () => ({
@@ -338,6 +347,7 @@ function setup() {
     sent,
     advance: (ms: number) => {
       now += ms;
+      db.clock += ms;
     },
     reconnect: () => {
       epoch += 1;
@@ -368,6 +378,7 @@ beforeEach(() => {
     lastStoppedAt: null,
   };
   db.portsDue = [];
+  db.clock = 1_000_000;
   db.ackCount = 1;
   db.host.status = "CONNECTED";
   db.host.relayUpdateOnly = false;
@@ -767,6 +778,28 @@ describe("tunnel controller invalidation", () => {
     expect(db.rows.get("sbx")?.tunTunnelId).toBe("tun1");
   });
 
+  it("samples heartbeat age when visiting each row after a slow provider request", async () => {
+    const t = setup();
+    await t.controller.tick();
+    const target = db.rows.get("sbx")!;
+    db.rows.delete("sbx");
+    db.rows.set("earlier", {
+      ...target,
+      sandboxId: "earlier",
+      tunTunnelId: "tunEarlier",
+      hostId: null,
+    });
+    db.rows.set("sbx", target);
+    t.tun.deleteTunnel.mockImplementationOnce(async () => {
+      t.advance(70_000);
+    });
+
+    await t.controller.tick();
+
+    expect(t.tun.deleteTunnel).toHaveBeenCalledWith(server, "tun1");
+    expect(db.rows.get("sbx")).toMatchObject({ tunTunnelId: null, state: "SUSPENDED" });
+  });
+
   it("a hold taken while a pass retires the row keeps the row", async () => {
     const t = setup();
     // The row owes a label sweep (a key without a tunnel).
@@ -827,6 +860,72 @@ describe("tunnel controller invalidation", () => {
     await t.controller.tick();
     expect(t.tun.deleteTunnel).toHaveBeenCalledWith(server, "tunOld");
     expect(db.rows.get("sbx")?.creatingUntil).toBe(other);
+  });
+
+  it("keeps a recorded provider ID when the create save loses its reply", async () => {
+    const t = setup();
+    const prisma = (await import("@wssp/db")).default as unknown as {
+      $transaction: ReturnType<typeof vi.fn>;
+    };
+    const original = prisma.$transaction.getMockImplementation();
+    prisma.$transaction.mockImplementation(async (fn: unknown) => {
+      const result = await original?.(fn);
+      if (result === "saved") throw new Error("lost commit reply");
+      return result;
+    });
+    try {
+      await t.controller.tick();
+    } finally {
+      prisma.$transaction.mockImplementation(original as never);
+    }
+    expect(t.tun.deleteTunnel).not.toHaveBeenCalled();
+    expect(db.rows.get("sbx")).toMatchObject({ tunTunnelId: "tun1", creatingUntil: null });
+    await t.controller.tick();
+    expect(t.tun.rotateTunnelToken).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a dispatched create under its hold when admission loses its commit reply", async () => {
+    const t = setup();
+    const prisma = (await import("@wssp/db")).default as unknown as {
+      $transaction: ReturnType<typeof vi.fn>;
+    };
+    const original = prisma.$transaction.getMockImplementation();
+    const lost = Promise.withResolvers<void>();
+    const response = Promise.withResolvers<{
+      id: string;
+      token: string;
+      hostTemplate: string;
+    }>();
+    t.tun.createTunnel.mockReturnValueOnce(response.promise);
+    prisma.$transaction.mockImplementation(async (fn: unknown) => {
+      const result = await original?.(fn);
+      if (result && result.pending === response.promise) {
+        lost.resolve();
+        throw new Error("lost admission commit reply");
+      }
+      return result;
+    });
+    const tick = t.controller.tick();
+    try {
+      await Promise.race([
+        lost.promise,
+        tick.then(() => {
+          throw new Error("provider create did not start");
+        }),
+      ]);
+      await new TunnelController({
+        tun: t.tun,
+        server: async () => server,
+        now: () => db.clock,
+      }).tick();
+      expect(db.rows.get("sbx")?.creatingUntil).not.toBeNull();
+      expect(t.tun.createTunnel).toHaveBeenCalledTimes(1);
+    } finally {
+      response.resolve({ id: "tun1", token: "fixture", hostTemplate: "{port}-tun1.example" });
+      prisma.$transaction.mockImplementation(original as never);
+      await tick;
+    }
+    expect(db.rows.get("sbx")).toMatchObject({ tunTunnelId: "tun1", creatingUntil: null });
   });
 
   it("a pass with an older configuration never settles a cleanup", async () => {
@@ -1174,8 +1273,8 @@ describe("tunnel controller clean-up holds", () => {
       { ...row, creatingUntil: null },
     ]);
     await t.controller.tick();
-    expect(t.tun.rotateTunnelToken).toHaveBeenCalledTimes(1);
-    // Its save missed (the hold): nothing applied, the hold untouched.
+    expect(t.tun.rotateTunnelToken).not.toHaveBeenCalled();
+    // The hold acquisition missed: nothing dispatched or applied.
     expect(t.sent).toHaveLength(before);
     expect(db.rows.get("sbx")?.creatingUntil).toEqual(new Date(1_000_000 + 60_000));
   });

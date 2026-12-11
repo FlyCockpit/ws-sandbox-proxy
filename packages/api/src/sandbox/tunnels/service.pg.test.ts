@@ -55,13 +55,14 @@ vi.mock("./tun-client", async (actual) => ({
  */
 import { randomUUID } from "node:crypto";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runCapacityQueuePass } from "../capacity-queue";
 import { leaseNow } from "../lease";
 import { createSandbox } from "../services/sandboxes";
 import { poolFixture } from "../testing/pool-fixtures";
 import { seedSandboxInstance } from "../testing/resource-fixtures";
 import { TunnelController } from "./controller";
+import { tunnelLabel } from "./rows";
 import {
   closeSandboxTunnel,
   closeTunnelRow,
@@ -80,12 +81,13 @@ let f: Fixture;
 
 beforeEach(async () => {
   vi.clearAllMocks();
-  tun.createTunnel.mockResolvedValue({ id: "tunX", token: "t", hostTemplate: "{port}-x.example" });
+  f = await poolFixture(db);
+  const id = providerId(f.id);
+  tun.createTunnel.mockResolvedValue({ id, token: "t", hostTemplate: `{port}-${id}.example` });
   tun.rotateTunnelToken.mockResolvedValue("t");
   tun.deleteTunnel.mockResolvedValue(undefined);
   tun.tunnelsByLabel.mockResolvedValue([]);
   tun.tunnelsWithLabelPrefix.mockResolvedValue({ ids: [], next: null });
-  f = await poolFixture(db);
   await db.inspect.sandboxHost.update({
     where: { id: f.host.id },
     data: {
@@ -113,6 +115,15 @@ beforeEach(async () => {
   });
 });
 
+afterEach(async () => {
+  // The controller visits every tunnel in this file's disposable database.
+  await db.inspect.sandboxTunnel.deleteMany({ where: { userId: f.id } });
+});
+
+function providerId(sandboxId: string, suffix = "") {
+  return sandboxId.replaceAll("-", "") + suffix;
+}
+
 async function sandbox(data: Record<string, unknown> = {}) {
   return seedSandboxInstance(db.inspect, {
     data: {
@@ -137,6 +148,102 @@ function row(sandboxId: string) {
 function controller(now = () => Date.now()) {
   return new TunnelController({ tun, now, server: async () => tunServer, bridge: () => null });
 }
+
+it.each(["heartbeat", "reassignment"])(
+  "keeps the provider ID after %s before absence teardown dispatch",
+  async (change) => {
+    const s = await sandbox();
+    const id = providerId(s.id);
+    await db.inspect.$executeRaw`
+    UPDATE sandbox_host SET "lastHeartbeatAt" = (clock_timestamp() AT TIME ZONE 'UTC') - interval '2 minutes'
+    WHERE id = ${f.host.id}`;
+    await db.inspect.sandboxTunnel.create({
+      data: {
+        sandboxId: s.id,
+        userId: f.id,
+        ports: [3000],
+        state: "CONNECTED",
+        tunTunnelId: id,
+        hostId: f.host.id,
+        generation: 4,
+        serverKey: tunServer.serverKey,
+      },
+    });
+    const gate = db.pauseAt("away", { after: "sandboxHost.findUnique" });
+    const tick = db.run("away", () => controller().tick());
+    try {
+      await Promise.race([
+        gate.waitReached(),
+        tick.then(() => {
+          throw new Error("the stale heartbeat confirmation was not reached");
+        }),
+      ]);
+      if (change === "heartbeat") {
+        await db.inspect.$executeRaw`
+        UPDATE sandbox_host SET "lastHeartbeatAt" = clock_timestamp() AT TIME ZONE 'UTC'
+        WHERE id = ${f.host.id}`;
+      } else {
+        const storage = await db.inspect.sandboxHostStoragePool.findFirstOrThrow({
+          where: { sandboxHostId: f.other.id, userId: f.id, name: "default" },
+        });
+        await db.inspect.sandbox.update({
+          where: { id: s.id },
+          data: {
+            sandboxHostId: f.other.id,
+            storagePoolId: storage.id,
+            storagePoolName: storage.name,
+            storageMarker: storage.marker,
+          },
+        });
+      }
+    } finally {
+      gate.release();
+      await tick;
+    }
+    expect(tun.deleteTunnel).not.toHaveBeenCalledWith(tunServer, id);
+    expect(await row(s.id)).toMatchObject({
+      state: "CONNECTED",
+      tunTunnelId: id,
+      creatingUntil: null,
+      generation: 4,
+    });
+  },
+);
+
+it.each([-180_000, 180_000])(
+  "keeps a healthy preview connected with %i ms server clock skew",
+  async (skew) => {
+    const s = await sandbox();
+    const id = providerId(s.id);
+    await db.inspect.$executeRaw`
+    UPDATE sandbox_host SET "lastHeartbeatAt" = clock_timestamp() AT TIME ZONE 'UTC'
+    WHERE id = ${f.host.id}`;
+    await db.inspect.sandboxTunnel.create({
+      data: {
+        sandboxId: s.id,
+        userId: f.id,
+        ports: [3000],
+        state: "CONNECTED",
+        tunTunnelId: id,
+        hostId: f.host.id,
+        generation: 4,
+        serverKey: tunServer.serverKey,
+      },
+    });
+
+    // The host is connected to a different replica and has a current DB heartbeat.
+    await controller(() => Date.now() + skew).tick();
+
+    expect(tun.deleteTunnel).not.toHaveBeenCalledWith(tunServer, id);
+    expect(tun.tunnelsByLabel).not.toHaveBeenCalledWith(
+      tunServer,
+      tunnelLabel(tunServer.serverKey, s.id),
+      undefined,
+      expect.any(Function),
+    );
+    expect(await row(s.id)).toMatchObject({ state: "CONNECTED", tunTunnelId: id, generation: 4 });
+  },
+);
 
 it("serializes two same-owner exposes competing for one finite slot", async () => {
   const first = await sandbox();
@@ -310,19 +417,19 @@ describe("runtime tunnel-port changes (PostgreSQL)", () => {
         userId: f.id,
         ports: [3000, 5173],
         state: "CONNECTED",
-        tunTunnelId: "tun1",
+        tunTunnelId: providerId(s.id),
         hostId: f.host.id,
         generation: 4,
         serverKey: "key-1",
       },
     });
-    tun.tunnelsByLabel.mockResolvedValueOnce(["tunStray"]);
+    tun.tunnelsByLabel.mockResolvedValueOnce([providerId(s.id, "stray")]);
     const out = await updateSandboxTunnelPorts(f.owner, { id: s.id, remove: [5173] });
     expect(out).toMatchObject({ ports: [3000], revision: 1 });
     // Every link and gate session of the old tunnel dies with it (they are
     // per tunnel on the tunnel server), before the host hears of the change.
-    expect(tun.deleteTunnel).toHaveBeenCalledWith(tunServer, "tun1");
-    expect(tun.deleteTunnel).toHaveBeenCalledWith(tunServer, "tunStray");
+    expect(tun.deleteTunnel).toHaveBeenCalledWith(tunServer, providerId(s.id));
+    expect(tun.deleteTunnel).toHaveBeenCalledWith(tunServer, providerId(s.id, "stray"));
     expect(await row(s.id)).toMatchObject({
       ports: [3000],
       state: "PENDING",
@@ -340,6 +447,109 @@ describe("runtime tunnel-port changes (PostgreSQL)", () => {
     expect((await row(s.id))?.closedAt).not.toBeNull();
   });
 
+  it("a superseded port cleanup sends no provider request after its replacement is created", async () => {
+    const s = await sandbox({ tunnelPorts: [3000, 5173] });
+    const original = providerId(s.id, "old");
+    const replacement = providerId(s.id, "new");
+    const label = tunnelLabel(tunServer.serverKey, s.id);
+    await db.inspect.$executeRaw`
+      UPDATE sandbox_host SET "lastHeartbeatAt" = clock_timestamp() AT TIME ZONE 'UTC'
+      WHERE id = ${f.host.id}`;
+    await db.inspect.sandboxTunnel.create({
+      data: {
+        sandboxId: s.id,
+        userId: f.id,
+        ports: [3000, 5173],
+        state: "CONNECTED",
+        tunTunnelId: original,
+        hostId: f.host.id,
+        generation: 4,
+        serverKey: tunServer.serverKey,
+      },
+    });
+
+    const providerRequests: string[] = [];
+    const providerTunnels = new Set([original]);
+    const deleted = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    tun.deleteTunnel.mockImplementation(async (_server, id: string) => {
+      if (id !== original && id !== replacement) return;
+      providerRequests.push(`delete ${id}`);
+      providerTunnels.delete(id);
+      if (id === original) {
+        deleted.resolve();
+        await resume.promise;
+      }
+    });
+    // Record actual pagination requests inside the dispatch guard, not entry
+    // to the listing helper. A stale listing would discover the replacement.
+    tun.tunnelsByLabel.mockImplementation(async (_server, requestedLabel, _fetch, dispatch) => {
+      const request = async () => {
+        if (requestedLabel !== label) return [];
+        providerRequests.push("list");
+        return [...providerTunnels];
+      };
+      return dispatch ? dispatch(request) : request();
+    });
+    tun.createTunnel.mockImplementation(async (_server, input) => {
+      expect(input.label).toBe(label);
+      providerRequests.push(`create ${replacement}`);
+      providerTunnels.add(replacement);
+      return { id: replacement, token: "fixture", hostTemplate: `{port}-${replacement}.example` };
+    });
+
+    const first = updateSandboxTunnelPorts(f.owner, { id: s.id, remove: [5173] });
+    try {
+      await Promise.race([
+        deleted.promise,
+        first.then(() => {
+          throw new Error("the old tunnel was not immediately revoked");
+        }),
+      ]);
+      // The old request is between its immediate exact delete and its list.
+      // Age the persisted deadline, then let a second controller recover it.
+      await db.inspect.$executeRaw`
+        UPDATE sandbox_tunnel SET "creatingUntil" = (clock_timestamp() AT TIME ZONE 'UTC') - interval '1 second'
+        WHERE "sandboxId" = ${s.id}`;
+      await db.inspect.sandbox.update({
+        where: { id: s.id },
+        data: { tunnelPortsAckHostId: f.host.id, tunnelPortsAckRevision: 1 },
+      });
+      const successor = new TunnelController({
+        tun,
+        server: async () => tunServer,
+        bridge: () => ({
+          link: (hostId) =>
+            hostId === f.host.id
+              ? {
+                  hostId,
+                  ownerId: f.id,
+                  epoch: 1,
+                  reconciledAt: 0,
+                  capable: true,
+                  plan: true,
+                  send: () => true,
+                }
+              : null,
+        }),
+      });
+      await successor.tick();
+      await successor.tick();
+      const replaced = await row(s.id);
+      expect(replaced).toMatchObject({ tunTunnelId: replacement, creatingUntil: null });
+      expect(providerRequests).toEqual([`delete ${original}`, "list", `create ${replacement}`]);
+
+      resume.resolve();
+      await first;
+      expect(providerRequests).toEqual([`delete ${original}`, "list", `create ${replacement}`]);
+      expect([...providerTunnels]).toEqual([replacement]);
+      expect(await row(s.id)).toEqual(replaced);
+    } finally {
+      resume.resolve();
+      await first;
+    }
+  });
+
   it("a failed clean-up keeps the sweep owed and lets the hold go", async () => {
     const s = await sandbox({ tunnelPorts: [3000, 5173] });
     await db.inspect.sandboxTunnel.create({
@@ -348,7 +558,7 @@ describe("runtime tunnel-port changes (PostgreSQL)", () => {
         userId: f.id,
         ports: [3000, 5173],
         state: "CONNECTED",
-        tunTunnelId: "tun1",
+        tunTunnelId: providerId(s.id),
         generation: 4,
         serverKey: "key-1",
       },
@@ -362,6 +572,99 @@ describe("runtime tunnel-port changes (PostgreSQL)", () => {
       serverKey: "key-1",
       creatingUntil: null,
     });
+    // A different replica can clear the retired label while this host
+    // heartbeats without a reconciled tunnel link here.
+    tun.tunnelsByLabel.mockResolvedValueOnce([providerId(s.id)]);
+    await controller().tick();
+    expect(tun.deleteTunnel).toHaveBeenLastCalledWith(tunServer, providerId(s.id));
+    expect(await row(s.id)).toMatchObject({ serverKey: null, sweepLabel: false });
+  });
+
+  it("a superseded rotation cannot release port sync while removal revokes the old ID", async () => {
+    const s = await sandbox({ tunnelPorts: [3000, 5173] });
+    const id = providerId(s.id);
+    await db.inspect.sandboxTunnel.create({
+      data: {
+        sandboxId: s.id,
+        userId: f.id,
+        ports: [3000, 5173],
+        state: "CONNECTED",
+        tunTunnelId: id,
+        generation: 4,
+        serverKey: tunServer.serverKey,
+      },
+    });
+    const rotating = Promise.withResolvers<void>();
+    const rotated = Promise.withResolvers<string>();
+    const deleting = Promise.withResolvers<void>();
+    const deleted = Promise.withResolvers<void>();
+    tun.rotateTunnelToken.mockImplementation((_server, tunnelId) => {
+      expect(tunnelId).toBe(id);
+      rotating.resolve();
+      return rotated.promise;
+    });
+    tun.deleteTunnel.mockImplementation(async (_server, tunnelId) => {
+      if (tunnelId === id) {
+        deleting.resolve();
+        await deleted.promise;
+      }
+    });
+    const plans: number[] = [];
+    const linked = new TunnelController({
+      tun,
+      server: async () => tunServer,
+      bridge: () => ({
+        link: (hostId) =>
+          hostId === f.host.id
+            ? {
+                hostId,
+                ownerId: f.id,
+                epoch: 1,
+                reconciledAt: 0,
+                capable: true,
+                plan: true,
+                send: (frame) => {
+                  if (frame.type === "tunnel.ports" && frame.sandboxId === s.id)
+                    plans.push(frame.revision);
+                  return true;
+                },
+              }
+            : null,
+      }),
+    });
+    const apply = linked.tick();
+    let removal: Promise<unknown> | undefined;
+    try {
+      await Promise.race([
+        rotating.promise,
+        apply.then(() => {
+          throw new Error("rotation did not reach the provider");
+        }),
+      ]);
+      const oldHold = (await row(s.id))?.creatingUntil;
+      removal = updateSandboxTunnelPorts(f.owner, { id: s.id, remove: [5173] });
+      await Promise.race([
+        deleting.promise,
+        removal.then(() => {
+          throw new Error("the retired ID was not immediately revoked");
+        }),
+      ]);
+      const publisherHold = (await row(s.id))?.creatingUntil;
+      expect(publisherHold).not.toBeNull();
+      expect(publisherHold).not.toEqual(oldHold);
+      rotated.resolve("fixture");
+      await apply;
+      expect((await row(s.id))?.creatingUntil).toEqual(publisherHold);
+      await linked.tick();
+      expect(plans).toEqual([]);
+    } finally {
+      rotated.resolve("fixture");
+      deleted.resolve();
+      await apply;
+      await removal;
+    }
+    await linked.tick();
+    expect(plans).toEqual([1]);
   });
 });
 
@@ -432,7 +735,7 @@ describe("carried (c) interleavings on real PostgreSQL", () => {
         userId: f.id,
         ports: [3000],
         state: "SUSPENDED",
-        tunTunnelId: "tun1",
+        tunTunnelId: providerId(s.id),
         generation: 3,
         closedAt: new Date(),
         serverKey: "key-1",
@@ -440,13 +743,13 @@ describe("carried (c) interleavings on real PostgreSQL", () => {
     });
     let exposed: unknown;
     tun.tunnelsByLabel.mockImplementationOnce(async () => {
-      // The take-down holds the row and has deleted tun1; the owner exposes.
+      // The take-down holds the row and has deleted the tunnel; the owner exposes.
       exposed = await exposeSandboxTunnel(f.owner, { id: s.id }).catch((error) => error);
       return [];
     });
     await controller().tick();
     expect(exposed).toMatchObject({ data: { code: "sandbox.tunnel_not_ready" } });
-    expect(tun.deleteTunnel).toHaveBeenCalledWith(tunServer, "tun1");
+    expect(tun.deleteTunnel).toHaveBeenCalledWith(tunServer, providerId(s.id));
     expect(await row(s.id)).toMatchObject({
       tunTunnelId: null,
       serverKey: null,
@@ -466,7 +769,7 @@ describe("carried (c) interleavings on real PostgreSQL", () => {
         userId: f.id,
         ports: [3000],
         state: "CONNECTED",
-        tunTunnelId: "tun1",
+        tunTunnelId: providerId(s.id),
         generation: 3,
         serverKey: "key-1",
       },
@@ -518,8 +821,6 @@ describe("carried (c) interleavings on real PostgreSQL", () => {
       server: async () => tunServer,
       bridge: () => ({ link: () => link }),
     });
-    // Another process, 3 minutes later (A's hold expired), without a link.
-    const later = () => t0 + 180_000;
     let cleanup: Promise<void> | null = null;
     // B parks inside its label sweep (its clean-up hold committed) until A's
     // whole tick, compensation included, has finished: no timers decide it.
@@ -533,14 +834,20 @@ describe("carried (c) interleavings on real PostgreSQL", () => {
     });
     tun.createTunnel.mockImplementationOnce(async () => {
       // B: the expired hold becomes an owed sweep (generation bumped) ...
-      await controller(later).tick();
+      await db.inspect.$executeRaw`
+        UPDATE sandbox_tunnel SET "creatingUntil" = (clock_timestamp() AT TIME ZONE 'UTC') - interval '1 second'
+        WHERE "sandboxId" = ${s.id}`;
+      await db.inspect.$executeRaw`
+        UPDATE sandbox_host SET "lastHeartbeatAt" = (clock_timestamp() AT TIME ZONE 'UTC') - interval '2 minutes'
+        WHERE id = ${f.host.id}`;
+      await controller().tick();
       // ... and B's clean-up of it holds the row while A's create returns.
       tun.tunnelsByLabel.mockImplementationOnce(async () => {
         entered();
         await parked;
         return [];
       });
-      const tick = controller(later).tick();
+      const tick = controller().tick();
       cleanup = tick;
       await Promise.race([
         holding,
@@ -549,7 +856,11 @@ describe("carried (c) interleavings on real PostgreSQL", () => {
         }),
       ]);
       expect((await row(s.id))?.creatingUntil).not.toBeNull();
-      return { id: "tunA", token: "t", hostTemplate: "{port}-a.example" };
+      return {
+        id: providerId(s.id, "late"),
+        token: "t",
+        hostTemplate: `{port}-${providerId(s.id, "late")}.example`,
+      };
     });
     // A's compensating delete fails: its fallback must record the sweep.
     tun.deleteTunnel.mockRejectedValueOnce(new Error("tunnel server down"));
@@ -558,7 +869,7 @@ describe("carried (c) interleavings on real PostgreSQL", () => {
       try {
         await creatorA.tick();
         // A settled while B still held the row.
-        expect(tun.deleteTunnel).toHaveBeenCalledWith(tunServer, "tunA");
+        expect(tun.deleteTunnel).toHaveBeenCalledWith(tunServer, providerId(s.id, "late"));
       } finally {
         releaseB();
       }
@@ -570,9 +881,9 @@ describe("carried (c) interleavings on real PostgreSQL", () => {
     const owed = await row(s.id);
     expect(owed).toMatchObject({ sweepLabel: true, serverKey: "key-1", creatingUntil: null });
     // The next pass sweeps A's leftover by its label.
-    tun.tunnelsByLabel.mockResolvedValueOnce(["tunA"]);
-    await controller(later).tick();
-    expect(tun.deleteTunnel).toHaveBeenLastCalledWith(tunServer, "tunA");
+    tun.tunnelsByLabel.mockResolvedValueOnce([providerId(s.id, "late")]);
+    await controller().tick();
+    expect(tun.deleteTunnel).toHaveBeenLastCalledWith(tunServer, providerId(s.id, "late"));
     expect(await row(s.id)).toMatchObject({ sweepLabel: false, creatingUntil: null });
   });
 });
@@ -593,8 +904,8 @@ describe("a closed tunnel's clean-up (PostgreSQL)", () => {
         userId: f.id,
         ports: [3000],
         state: "CONNECTED",
-        tunTunnelId: "tun1",
-        hostTemplate: "{port}-tun1.example",
+        tunTunnelId: providerId(s.id),
+        hostTemplate: `{port}-${providerId(s.id)}.example`,
         hostId: f.host.id,
         generation: 3,
         serverKey: "key-1",
@@ -651,7 +962,7 @@ describe("a closed tunnel's clean-up (PostgreSQL)", () => {
       sandboxId: s.id,
       generation: 4,
       state: "connected",
-      tunnelId: "tun1",
+      tunnelId: providerId(s.id),
     });
     expect(await stops(s.id)).toHaveLength(1);
     await linked.onStatus(f.host.id, 1, {

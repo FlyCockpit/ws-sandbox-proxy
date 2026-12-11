@@ -52,16 +52,16 @@ describe("tunnel clean-up holds (PostgreSQL)", () => {
         userId: "owner",
         ports: [3000],
         state: "SUSPENDED",
-        tunTunnelId: "tun1",
+        tunTunnelId: "staleOriginal",
         generation: 5,
         closedAt: new Date(),
         serverKey: "key-1",
       },
     });
     const tun = tunDouble();
-    tun.tunnelsByLabel.mockResolvedValue(["tun2"]);
+    tun.tunnelsByLabel.mockResolvedValue(["staleReplacement"]);
     // After this pass read the row: another process finished its clean-up,
-    // the owner exposed again and a create recorded tun2 under the same label.
+    // the owner exposed again and a create recorded the replacement under the same label.
     const spy = vi.spyOn(db.prisma.sandbox, "findMany");
     spy.mockImplementationOnce((async (...args: Parameters<typeof db.prisma.sandbox.findMany>) => {
       await db.prisma.sandboxTunnel.update({
@@ -74,7 +74,7 @@ describe("tunnel clean-up holds (PostgreSQL)", () => {
           closedAt: null,
           generation: 8,
           state: "CONNECTED",
-          tunTunnelId: "tun2",
+          tunTunnelId: "staleReplacement",
           serverKey: "key-1",
         },
       });
@@ -89,7 +89,12 @@ describe("tunnel clean-up holds (PostgreSQL)", () => {
         where: { sandboxId },
         select: { tunTunnelId: true, serverKey: true, creatingUntil: true, closedAt: true },
       }),
-    ).toEqual({ tunTunnelId: "tun2", serverKey: "key-1", creatingUntil: null, closedAt: null });
+    ).toEqual({
+      tunTunnelId: "staleReplacement",
+      serverKey: "key-1",
+      creatingUntil: null,
+      closedAt: null,
+    });
   });
 
   it("of two passes holding the same snapshot only one calls the tunnel server", async () => {
@@ -100,7 +105,7 @@ describe("tunnel clean-up holds (PostgreSQL)", () => {
         userId: "owner",
         ports: [3000],
         state: "SUSPENDED",
-        tunTunnelId: "tun1",
+        tunTunnelId: "raceOriginal",
         generation: 3,
         closedAt: new Date(),
         serverKey: "key-1",
@@ -142,7 +147,7 @@ describe("tunnel clean-up holds (PostgreSQL)", () => {
         userId: "owner",
         ports: [3000],
         state: "SUSPENDED",
-        tunTunnelId: "tun1",
+        tunTunnelId: "exposeOriginal",
         generation: 3,
         closedAt: new Date(),
         serverKey: "key-1",
@@ -165,7 +170,12 @@ describe("tunnel clean-up holds (PostgreSQL)", () => {
         where: { sandboxId },
         select: { tunTunnelId: true, serverKey: true, creatingUntil: true, generation: true },
       }),
-    ).toEqual({ tunTunnelId: "tun1", serverKey: "key-1", creatingUntil: null, generation: 4 });
+    ).toEqual({
+      tunTunnelId: "exposeOriginal",
+      serverKey: "key-1",
+      creatingUntil: null,
+      generation: 4,
+    });
     await controller(tun).tick();
     expect(await db.prisma.sandboxTunnel.findUnique({ where: { sandboxId } })).toBeNull();
   });

@@ -163,9 +163,10 @@ describe("tunnel server client", () => {
     let pages = 0;
     const late = new Error("late");
     await expect(
-      tunnelsByLabel(server, "wssp:s", fetch, () => {
+      tunnelsByLabel(server, "wssp:s", fetch, async (request) => {
         pages += 1;
         if (pages === 2) throw late;
+        return request();
       }),
     ).rejects.toBe(late);
     // The second page was never requested.

@@ -30,11 +30,12 @@ import {
   tunnelConfigured,
 } from "./config";
 import {
+  dispatchWithTunnelHold,
   readSandboxTunnelDto,
+  readTunnelClock,
   recordTunnelEvent,
   type SandboxTunnelRow,
   sandboxTunnelSelect,
-  TUNNEL_HOLD_MARGIN_MS,
   TUNNEL_HOLD_MS,
   toSandboxTunnelDto,
   tunnelLabel,
@@ -269,7 +270,7 @@ export async function closeTunnelRow(
     // this close cleans up, under the row's hold.
     const hold =
       row.serverKey !== null && row.creatingUntil === null
-        ? new Date(Date.now() + TUNNEL_HOLD_MS)
+        ? new Date((await readTunnelClock(tx)).getTime() + TUNNEL_HOLD_MS)
         : null;
     const updated = await tx.sandboxTunnel.update({
       where: { sandboxId, userId },
@@ -323,39 +324,31 @@ async function cleanUpHeld(input: {
   tunnelId: string | null;
 }) {
   const { sandboxId, userId, after, hold, tunnelId } = input;
-  if (!hold) return;
-  // Each call starts early enough to end before the hold can expire.
-  const inTime = () => {
-    if (Date.now() > hold.getTime() - TUNNEL_HOLD_MARGIN_MS)
-      throw new Error("tunnel clean-up hold ran out");
-  };
+  const { serverKey, generation } = after;
+  if (serverKey === null || (!hold && !tunnelId)) return;
+  const identity = { sandboxId, userId, serverKey, creatingUntil: hold };
   let settled = false;
   try {
     const server = await readTunnelServer();
     // Only with the configuration the remote state belongs to.
-    if (server && server.serverKey === after.serverKey) {
-      inTime();
+    if (server && server.serverKey === serverKey) {
+      // The committed mutation retired this exact ID. Revoke it immediately
+      // even if an earlier apply or clean-up still holds the row.
       if (tunnelId) await deleteTunnel(server, tunnelId);
+      if (!hold) return;
+      const owned = { ...identity, creatingUntil: hold, generation };
       for (const id of await tunnelsByLabel(
         server,
-        tunnelLabel(server.serverKey, sandboxId),
+        tunnelLabel(serverKey, sandboxId),
         undefined,
-        inTime,
-      )) {
-        inTime();
-        await deleteTunnel(server, id);
-      }
+        (request) => dispatchWithTunnelHold(owned, request),
+      ))
+        await dispatchWithTunnelHold(owned, () => deleteTunnel(server, id));
       // Settled by the hold and the change's generation (a late obligation
       // meanwhile bumps it: then the hold is given back and the controller
       // finishes). Until then a closed row refuses a re-expose.
       const done = await prisma.sandboxTunnel.updateMany({
-        where: {
-          sandboxId,
-          userId,
-          generation: after.generation,
-          creatingUntil: hold,
-          serverKey: after.serverKey,
-        },
+        where: owned,
         data: {
           tunTunnelId: null,
           hostTemplate: null,
@@ -370,9 +363,9 @@ async function cleanUpHeld(input: {
   } catch {
     // The controller retries the deletion.
   }
-  if (!settled)
+  if (hold && !settled)
     await prisma.sandboxTunnel
-      .updateMany({ where: { sandboxId, creatingUntil: hold }, data: { creatingUntil: null } })
+      .updateMany({ where: identity, data: { creatingUntil: null } })
       .catch(() => {
         // The hold expires into a label sweep.
       });
@@ -455,13 +448,13 @@ export const updateSandboxTunnelPorts = serviceProcedure(
       } | null = null;
       if (row && kept.length < row.ports.length) {
         // An exposed port leaves: this transaction replaces (or closes) the
-        // tunnel. Remote state and no create in flight: it cleans up under
-        // the row's hold (a create in flight fails its compare-and-set on the
-        // bumped generation and deletes what it made).
-        const hold =
-          row.serverKey !== null && row.creatingUntil === null
-            ? new Date(Date.now() + TUNNEL_HOLD_MS)
-            : null;
+        // tunnel. A recorded ID rules out a create in flight. Give removal
+        // its own deadline so an older hold cannot release the port gate.
+        let hold: Date | null = null;
+        if (row.serverKey !== null && (row.creatingUntil === null || row.tunTunnelId !== null)) {
+          const deadline = (await readTunnelClock(tx)).getTime() + TUNNEL_HOLD_MS;
+          hold = new Date(Math.max(deadline, (row.creatingUntil?.getTime() ?? 0) + 1));
+        }
         const after = await tx.sandboxTunnel.update({
           where: { sandboxId: sandbox.id, userId },
           data: {

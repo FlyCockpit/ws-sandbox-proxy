@@ -220,8 +220,13 @@ const WRITERS: readonly Entry[] = [
   },
   {
     file: "packages/api/src/sandbox/tunnels/controller.ts",
-    text: "return held.count === 1 ? { until, generation: row.generation + 1 } : null;",
+    text: "generation: row.generation + 1,",
     exempt: "preview-tunnel row: the generation a create hold took",
+  },
+  {
+    file: "packages/api/src/sandbox/tunnels/controller.ts",
+    text: "const generation = hold.generation + 1;",
+    exempt: "preview-tunnel row: create and rotation settle their held generation",
   },
   {
     file: "packages/api/src/sandbox/tunnels/controller.ts",

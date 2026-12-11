@@ -163,26 +163,27 @@ export async function deleteTunnel(
 
 /** Tunnel ids carrying exactly this label (the service sees only its own).
  * Strict: a malformed page, or a tunnel with another label, is an error —
- * never "nothing there". Follows `next_cursor` (bounded). `beforePage` runs
- * before every request (a caller's deadline check may throw). */
+ * never "nothing there". Follows `next_cursor` (bounded). The controller
+ * and publisher pass their hold's dispatch guard for every request. */
 export async function tunnelsByLabel(
   server: Pick<TunnelServer, "apiUrl" | "credential">,
   label: string,
   doFetch?: TunFetch,
-  beforePage?: () => void,
+  dispatch?: <T>(request: () => Promise<T>) => Promise<T>,
 ): Promise<string[]> {
   const ids: string[] = [];
   let cursor: string | null = null;
   for (let page = 0; page < 20; page++) {
-    beforePage?.();
     const query: string = `label=${encodeURIComponent(label)}&limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
-    const body: { tunnels?: unknown; next_cursor?: unknown } = await call(
-      server,
-      "GET",
-      `/v1/tunnels?${query}`,
-      undefined,
-      doFetch,
-    );
+    const request = () =>
+      call<{ tunnels?: unknown; next_cursor?: unknown }>(
+        server,
+        "GET",
+        `/v1/tunnels?${query}`,
+        undefined,
+        doFetch,
+      );
+    const body = await (dispatch ? dispatch(request) : request());
     if (!Array.isArray(body.tunnels)) throw new TunServerError(200, "invalid_body");
     for (const tunnel of body.tunnels as { id?: unknown; label?: unknown }[]) {
       if (tunnel?.label !== label) throw new TunServerError(200, "invalid_body");
