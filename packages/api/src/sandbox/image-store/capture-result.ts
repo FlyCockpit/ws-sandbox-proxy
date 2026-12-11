@@ -39,7 +39,7 @@ export async function recordCaptureResult(
       hostId: input.hostId,
       state: "PENDING",
       ...(shrunk.data !== undefined
-        ? { buildId: null, Operation: { Sandbox: { diskGiB: { gt: shrunk.data } } } }
+        ? { Operation: { Sandbox: { diskGiB: { gt: shrunk.data } } } }
         : {}),
     },
     data: {

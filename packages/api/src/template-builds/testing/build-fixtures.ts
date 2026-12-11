@@ -132,7 +132,7 @@ export function fakeDaemon(db: PgTestDatabase) {
       await inspect.sandbox.update({ where: { id: sandboxId }, data: { state: "STOPPED" } });
     },
     /** The host's CAPTURED result for a capture operation. */
-    async captured(operationId: string, hostId: string, epoch: number) {
+    async captured(operationId: string, hostId: string, epoch: number, shrunkDiskGiB?: number) {
       await inspect.$transaction((tx) =>
         recordCaptureResult(tx, {
           operationId,
@@ -142,6 +142,7 @@ export function fakeDaemon(db: PgTestDatabase) {
             fingerprint: `sha256:${"f".repeat(64)}`,
             sizeBytes: 1024,
             architecture: "x86_64",
+            shrunkDiskGiB,
           },
         }),
       );
@@ -177,6 +178,7 @@ export async function completeBuild(
   daemon: ReturnType<typeof fakeDaemon>,
   owner: { id: string; host: { id: string; connectionEpoch: number } },
   buildId: string,
+  shrunkDiskGiB?: number,
 ) {
   const row = () => db.inspect.sandboxTemplateBuild.findUniqueOrThrow({ where: { id: buildId } });
   const advance = () => advanceTemplateBuild({ id: buildId, userId: owner.id });
@@ -198,7 +200,7 @@ export async function completeBuild(
   await daemon.stopped(stop.id, sandbox.id);
   await advance(); // capture claimed
   const capture = (await row()).captureOperationId ?? fail("a capture operation");
-  await daemon.captured(capture, owner.host.id, owner.host.connectionEpoch);
+  await daemon.captured(capture, owner.host.id, owner.host.connectionEpoch, shrunkDiskGiB);
   if ((await finalizeCapture(capture)).kind !== "finalized") fail("a finalized capture");
   const done = await row();
   if (done.state !== "SUCCEEDED") fail("SUCCEEDED");

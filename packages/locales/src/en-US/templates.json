@@ -554,7 +554,7 @@
       "memory": "Memory (MiB)",
       "disk": "Build disk (GiB)",
       "defaultDisk": "Default sandbox disk (GiB)",
-      "resourcesHint": "Leave empty to use the recipe's or the base template's size. The build disk becomes the new template's minimum disk (blank: the base's minimum + 2 GiB), so keep it small; the default sandbox disk is what creates get when they omit a size (blank: the base's default).",
+      "resourcesHint": "Leave empty to use the recipe or base template sizes. The build disk defaults to the base minimum plus 2 GiB. After capture, the new template minimum follows the image size and stays at or above the base minimum. The sandbox disk defaults to the base default or the new minimum, whichever is larger.",
       "timeout": "Time limit (minutes)",
       "timeoutHint": "Counts step time only; at most {{max}} minutes.",
       "numberInvalid": "Enter a whole number in range, or leave it empty.",

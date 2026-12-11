@@ -399,6 +399,7 @@ for (const scope of ["templates:read", "templates:build", null] as const) {
       timeoutMinutes: 30,
       reservedMinutes: 30,
       chargedMinutes: null,
+      defaultDiskGiB: 32,
       revisionId: null,
       cacheHitRevisionId: null,
       errorCode: null,

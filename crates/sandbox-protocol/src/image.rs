@@ -88,6 +88,9 @@ pub struct ImageCapabilitiesV11 {
     /// `builder = false`). Omitted while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub build: bool,
+    /// Accepts the build shrink opt-in on a capture dispatch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub build_shrink: bool,
     /// Builds for other accounts (`accept_foreign_builds`). Requires `build`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accept_foreign_builds: bool,
@@ -99,6 +102,7 @@ impl ImageCapabilitiesV11 {
             && self.formats.len() <= 4
             && self.formats.iter().all(|f| f == "unified")
             && (!self.build || self.capture)
+            && (!self.build_shrink || self.build)
             && (!self.accept_foreign_builds || self.build)
     }
 }
@@ -258,6 +262,9 @@ pub struct DispatchCaptureV11 {
     pub stopped: bool,
     /// The host must upload the published image to the store (S3 mode).
     pub upload: bool,
+    /// The server accepts a measured disk size from a build capture.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shrink_build: bool,
 }
 
 impl DispatchCaptureV11 {

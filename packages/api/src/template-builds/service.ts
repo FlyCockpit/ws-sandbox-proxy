@@ -80,7 +80,7 @@ export type CreateTemplateBuildInput = {
   sandboxHostId?: string;
   /** Override the recipe's resources (themselves overriding the base). */
   resources?: VmSizeOverrides;
-  /** The published revision's default disk (default: the base's, at least the build disk). */
+  /** Defaults to the base's default and is raised if the published image requires more. */
   defaultDiskGiB?: number;
   nestedVirt?: boolean;
   timeoutMinutes?: number;
@@ -514,8 +514,7 @@ export async function acceptTemplateBuild(
           {
             cpuCount: base.cpuCount,
             memoryMiB: base.memoryMiB,
-            // Unsized builds stay small: the build disk is the published
-            // revision's floor, and every descendant's.
+            // Space for what the recipe installs in the temporary build VM.
             diskGiB: Math.min(base.minDiskGiB + BUILD_DISK_HEADROOM_GIB, VM_SIZE_LIMITS.diskGiBMax),
           },
           { ...(parsed.recipe.resources ?? {}), ...(input.resources ?? {}) },
@@ -526,8 +525,8 @@ export async function acceptTemplateBuild(
       // The build VM's root holds the base image: it needs at least the base's
       // floor (the same refusal as a sandbox create).
       assertDiskFitsImage(base, size.diskGiB);
-      const defaultDiskGiB = input.defaultDiskGiB ?? Math.max(base.defaultDiskGiB, size.diskGiB);
-      if (defaultDiskGiB < size.diskGiB) throw diskBelowImage();
+      const defaultDiskGiB = input.defaultDiskGiB ?? base.defaultDiskGiB;
+      if (defaultDiskGiB < base.minDiskGiB) throw diskBelowImage();
       const digest = await buildDigest({
         recipeDigest,
         baseRevisionId: base.id,

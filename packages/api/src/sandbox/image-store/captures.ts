@@ -930,7 +930,8 @@ export async function finalizeCapture(
       where: { id: sandbox.templateRevisionId, userId: capture.userId },
     });
     const built = build ? await buildRevisionFields(tx, build) : null;
-    const minDiskGiB = capture.shrunkDiskGiB ?? sandbox.diskGiB;
+    const imageDiskGiB = capture.shrunkDiskGiB ?? sandbox.diskGiB;
+    const minDiskGiB = built ? Math.max(parent.minDiskGiB, imageDiskGiB) : imageDiskGiB;
     const wsspRecipe =
       build && built
         ? await builtWithWsspRecipe({

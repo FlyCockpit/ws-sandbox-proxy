@@ -66,19 +66,20 @@ a build of another size.
 
 ### Disk size
 
-The build VM's disk becomes the new revision's `minDiskGiB`: the image is that
-VM's whole root, and roots never shrink, so it is also the floor of every
-template built or captured from it. Builds therefore default to a small disk:
-the base's `minDiskGiB` plus 2 GiB of headroom for what the steps install
-(10 GiB on the 8 GiB community base). A recipe or request that installs more
+The temporary build VM defaults to the base's `minDiskGiB` plus 2 GiB of
+headroom for what the steps install (10 GiB on the 8 GiB community base).
+A recipe or request that installs more
 sets `resources.diskGiB` (request: top-level `diskGiB`); one below the base's
 minimum is refused with `sandbox.disk_below_image`.
 
-The new revision's `defaultDiskGiB` (what creates get when they omit a size) is
-the request's `defaultDiskGiB`, else the base's default, never below the build
-disk: a build on the community base keeps the 32 GiB default. A sandbox created
-larger than the minimum grows its root filesystem at create
-([root disk](./sandboxes.md#root-disk-minimum-and-default)).
+During capture the daemon measures and shrinks supported roots using the
+[capture shrink rules](../operations/templates.md#capture). The captured disk
+size sets the new revision's `minDiskGiB`, floored at the base's minimum.
+If the daemon publishes an unshrunk disk, the build VM's full size is the floor.
+The revision's `defaultDiskGiB` comes from the request or the base's default
+and grows if the published minimum is larger. `wssp template builds start` and
+`get` report both values. The minimum is pending until an image is available.
+A sandbox started above the minimum grows its [root disk](./sandboxes.md#root-disk-minimum-and-default).
 
 A build carries two digests, shown on its page under their API names.
 `buildDigest` is the match key: the recipe plus the resolved base revision,
@@ -119,7 +120,7 @@ The canonical recipe is JSON:
 | `from`       | `{template, tag?}` (a template slug; no tag means `latest`) or `{revisionId}`                                                                      |
 | `args`       | Values for declared ARGs. A build request can override them; an undeclared name is refused                                                         |
 | `steps`      | Up to 256, applied in order (below)                                                                                                                |
-| `resources`  | CPU, guest RAM and disk of the build VM; CPU and RAM are the new revision's defaults, the disk its minimum ([disk size](#disk-size))               |
+| `resources`  | CPU, guest RAM and disk of the build VM. CPU and RAM become revision defaults. Capture sets the disk minimum ([disk size](#disk-size)).            |
 | `egress`     | The build VM's egress request ([egress](#egress))                                                                                                  |
 | `scrubPaths` | Up to 16 extra absolute guest paths removed at capture, on top of the mandatory scrub list                                                         |
 | `start`      | `{command, ready?, readyTimeoutMs?}`: run at every boot of a sandbox from the revision (see [Start and ready commands](#start-and-ready-commands)) |

@@ -142,8 +142,29 @@ export function toTemplateBuildDto(
   };
 }
 
+/** Build start and detail report the resulting image sizes when published. */
+export async function toTemplateBuildDetailDto(
+  ownerId: string,
+  row: TemplateBuildSummary,
+  egressModeReason: SandboxEgressModeReason | null = null,
+  placement?: TemplateBuildPlacementDto,
+): Promise<TemplateBuildDto> {
+  const revisionId = row.revisionId ?? row.cacheHitRevisionId;
+  const sizes = revisionId
+    ? await prisma.sandboxTemplateRevision.findFirst({
+        where: { id: revisionId, userId: ownerId, templateId: row.templateId },
+        select: { minDiskGiB: true, defaultDiskGiB: true },
+      })
+    : null;
+  return {
+    ...toTemplateBuildDto(row, egressModeReason, placement),
+    minDiskGiB: sizes?.minDiskGiB ?? null,
+    defaultDiskGiB: sizes?.defaultDiskGiB ?? row.defaultDiskGiB,
+  };
+}
+
 /**
- * Browser plane only (the `/v1` DTO is unchanged): each build with its
+ * Browser plane only: each build with its
  * template's display name (label, else slug), its slug, and the result
  * revision's number, so pages show `slug:tag` and `slug vN` and never raw
  * ids. Builds are owner-scoped, and so are both lookups.
@@ -255,6 +276,7 @@ export function isTemplateBuildTerminal(build: { state: TemplateBuildStateDto })
 const readTemplateBuild = async (
   principal: Principal,
   input: z.input<typeof templateBuildIdInput>,
+  includeDiskSizes = false,
 ) => {
   const { id } = parse(templateBuildIdInput, input);
   const row = await prisma.sandboxTemplateBuild.findFirst({
@@ -263,11 +285,11 @@ const readTemplateBuild = async (
   });
   if (!row) throw templateBuildNotFound();
   const reasons = await buildEgressModeReasons(principal.ownerId, [row.id]);
-  return toTemplateBuildDto(
-    row,
-    reasons.get(row.id) ?? null,
-    await buildPlacementView(principal, row.id),
-  );
+  const reason = reasons.get(row.id) ?? null;
+  const placement = await buildPlacementView(principal, row.id);
+  return includeDiskSizes
+    ? toTemplateBuildDetailDto(principal.ownerId, row, reason, placement)
+    : toTemplateBuildDto(row, reason, placement);
 };
 
 const readTemplateBuilds = async (
@@ -355,9 +377,15 @@ async function consumeBuildBudget(principal: Principal) {
  * `templates:build` (and `templates:write` to create the template by slug). */
 export const createTemplateBuild = serviceProcedure(
   { action: "templates.build" },
-  async (principal: Principal, input: CreateTemplateBuildInput) => {
+  async (principal: Principal, input: CreateTemplateBuildInput, includeDiskSizes = false) => {
     await consumeBuildBudget(principal);
-    return acceptTemplateBuild(principal, input);
+    const accepted = await acceptTemplateBuild(principal, input);
+    return {
+      ...accepted,
+      detail: includeDiskSizes
+        ? await toTemplateBuildDetailDto(principal.ownerId, accepted.build)
+        : undefined,
+    };
   },
 );
 

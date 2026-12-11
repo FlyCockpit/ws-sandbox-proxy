@@ -69,7 +69,6 @@ const build = {
   cpuCount: 2,
   memoryMiB: 2048,
   diskGiB: 16,
-  defaultDiskGiB: 16,
   verifySandboxId: null,
   egressRequest: { mode: "allowlist", domains: ["pypi.org"], cidrs: [] },
   timeoutMinutes: 30,

@@ -211,6 +211,8 @@ fn print_build(build: &Value) -> Result<()> {
     for key in [
         "revisionId",
         "cacheHitRevisionId",
+        "minDiskGiB",
+        "defaultDiskGiB",
         "errorCode",
         "errorDetail",
         "failureStepIndex",
@@ -243,7 +245,7 @@ fn print_build(build: &Value) -> Result<()> {
 }
 
 fn get(args: &GetArgs) -> Result<()> {
-    let client = client(args.json)?;
+    let client = client(args.json)?.with_status_details();
     get_with_client(&client, args)
 }
 
@@ -420,7 +422,7 @@ fn read_source(path: &std::path::Path) -> Result<String> {
 const COPY_HINT: &str = "COPY builds need the SDK or dashboard for now";
 
 fn start(args: &StartArgs) -> Result<()> {
-    let client = client(args.json)?;
+    let client = client(args.json)?.with_status_details();
     let mut body = serde_json::json!({});
     if let Some(path) = &args.dockerfile {
         let source = read_source(path)?;

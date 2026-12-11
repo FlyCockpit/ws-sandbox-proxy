@@ -85,11 +85,16 @@ export const imageCapabilitiesV11Schema = z
     formats: z.array(z.literal("unified")).min(1).max(4),
     /** Template builds (omitted while false); requires `capture`. */
     build: z.boolean().optional(),
+    /** Build capture accepts the shrink opt-in from the server. */
+    buildShrink: z.boolean().optional(),
     /** Builds for other accounts (omitted while false); requires `build`. */
     acceptForeignBuilds: z.boolean().optional(),
   })
   .refine(
-    (value) => (!value.build || value.capture) && (!value.acceptForeignBuilds || value.build),
+    (value) =>
+      (!value.build || value.capture) &&
+      (!value.acceptForeignBuilds || value.build) &&
+      (!value.buildShrink || value.build),
     "build capabilities require capture",
   );
 export type ImageCapabilitiesV11 = z.infer<typeof imageCapabilitiesV11Schema>;
@@ -228,6 +233,7 @@ export const dispatchCaptureV11Schema = z.strictObject({
   scrubPaths: z.array(scrubPathSchema).max(CAPTURE_SCRUB_PATHS_MAX),
   stopped: z.boolean(),
   upload: z.boolean(),
+  shrinkBuild: z.literal(true).optional(),
 });
 export type DispatchCaptureV11 = z.infer<typeof dispatchCaptureV11Schema>;
 

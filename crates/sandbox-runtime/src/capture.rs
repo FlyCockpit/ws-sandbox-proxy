@@ -114,8 +114,7 @@ pub struct CaptureRequest {
     /// credential journal). Scrubbed frozen, links unlinked and never
     /// followed, absence verified; see [`credential_scrub_targets`].
     pub credential_scrub_paths: Vec<String>,
-    /// A staging reservation and pinned source size for a workload capture.
-    /// Build captures keep their recipe's disk allocation as their floor.
+    /// A staging reservation and pinned source size for measuring and shrinking.
     pub shrink: Option<CaptureShrink>,
 }
 

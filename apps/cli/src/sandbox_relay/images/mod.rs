@@ -1471,6 +1471,7 @@ impl ImageService {
             lease_from_ready: true,
             formats: vec!["unified".into()],
             build: self.builds_enabled(),
+            build_shrink: self.builds_enabled(),
             accept_foreign_builds: self.builds_enabled()
                 && self.inner.settings.accept_foreign_builds,
         }

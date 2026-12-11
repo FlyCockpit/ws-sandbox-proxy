@@ -146,6 +146,41 @@ const RUN_RECIPE = {
   from: { template: "base" },
   steps: [{ type: "run", script: "true" }],
 };
+
+it("includes build disk sizes only for clients that request status details", async () => {
+  const f = await buildOwnerFixture(db);
+  const ownerKey = await mintKey(f, "ALL_OWNED", [
+    "templates:read",
+    "templates:build",
+    "templates:write",
+  ]);
+  const prefer = { prefer: "wssp-status-details" };
+  const accepted = await call(
+    ownerKey.secret,
+    "POST",
+    "/v1/template-builds",
+    {
+      template: { slug: "disk-detail" },
+      recipe: RUN_RECIPE,
+      sandboxHostId: f.host.id,
+    },
+    { ...prefer, "idempotency-key": randomUUID() },
+  );
+  expect(accepted.status).toBe(201);
+  const { build } = (await accepted.json()) as { build: { id: string } };
+  expect(build).toMatchObject({ minDiskGiB: null, defaultDiskGiB: expect.any(Number) });
+  const path = `/v1/template-builds/${build.id}`;
+  const legacy = await call(ownerKey.secret, "GET", path);
+  expect(legacy.status).toBe(200);
+  expect(await legacy.json()).not.toHaveProperty("minDiskGiB");
+  const detailed = await call(ownerKey.secret, "GET", path, undefined, prefer);
+  expect(detailed.status).toBe(200);
+  expect(await detailed.json()).toMatchObject({
+    minDiskGiB: null,
+    defaultDiskGiB: expect.any(Number),
+  });
+});
+
 async function createOverHttp(
   secret: string,
   f: Fixture,

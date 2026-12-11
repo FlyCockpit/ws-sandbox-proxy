@@ -484,7 +484,7 @@ impl Client {
             .method(method.http())
             .uri(url.as_str())
             .header("Authorization", format!("Bearer {}", self.secret));
-        if self.status_details && matches!(method, Method::Get) {
+        if self.status_details {
             request = request.header("Prefer", "wssp-status-details");
         }
         if let Some(key) = idempotency_key {

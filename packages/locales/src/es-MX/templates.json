@@ -282,7 +282,7 @@
       "memory": "Memoria (MiB)",
       "disk": "Disco de compilación (GiB)",
       "defaultDisk": "Disco predeterminado del sandbox (GiB)",
-      "resourcesHint": "Déjalo vacío para usar el tamaño de la receta o de la plantilla base. El disco de compilación se convierte en el disco mínimo de la nueva plantilla (vacío: el mínimo de la base + 2 GiB), así que mantenlo pequeño; el disco predeterminado del sandbox es lo que reciben las creaciones que omiten un tamaño (vacío: el predeterminado de la base).",
+      "resourcesHint": "Deja los campos vacíos para usar los tamaños de la receta o de la plantilla base. El disco de compilación usa el mínimo de la base más 2 GiB. Después de la captura, el mínimo de la nueva plantilla depende del tamaño de la imagen y nunca queda por debajo del mínimo de la base. El disco predeterminado del sandbox usa el valor de la base o el nuevo mínimo, el que sea mayor.",
       "timeout": "Límite de tiempo (minutos)",
       "timeoutHint": "Cuenta solo el tiempo de paso; máximo {{max}} minutos.",
       "numberInvalid": "Ingresa un número entero en rango, o déjalo vacío.",

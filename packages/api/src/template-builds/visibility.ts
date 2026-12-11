@@ -48,6 +48,7 @@ export const buildViewSelect = {
   timeoutMinutes: true,
   reservedMinutes: true,
   chargedMinutes: true,
+  defaultDiskGiB: true,
   revisionId: true,
   cacheHitRevisionId: true,
   errorCode: true,

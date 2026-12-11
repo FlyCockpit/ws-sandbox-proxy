@@ -32,7 +32,8 @@
         "acceptForeign": false,
         "leaseFromReady": true,
         "formats": ["unified"],
-        "build": true
+        "build": true,
+        "buildShrink": true
       },
       "egressRefusedHints": true,
       "templateStartup": true,

@@ -232,6 +232,7 @@ fn capabilities(runtime_kind: RuntimeKind, reason: Option<NestedVirtReason>) -> 
             lease_from_ready: true,
             formats: vec!["unified".into()],
             build: true,
+            build_shrink: true,
             accept_foreign_builds: true,
         }),
         egress_refused_hints: true,

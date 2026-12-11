@@ -201,6 +201,10 @@ export const templateBuildSchema = z
     revisionId: resourceIdSchema.nullable(),
     /** An earlier identical build's revision (no VM ran). */
     cacheHitRevisionId: resourceIdSchema.nullable(),
+    /** Build start/detail with Prefer: wssp-status-details. Null until an image supplies the minimum. */
+    minDiskGiB: vmDiskGiBSchema.nullable().optional(),
+    /** Build start/detail only. The planned default until the revision is ready. */
+    defaultDiskGiB: vmDiskGiBSchema.optional(),
     errorCode: z.enum(TEMPLATE_BUILD_ERROR_CODES).nullable(),
     /** Typed cause behind `errorCode` (code-shaped, never message text). */
     errorDetail: z.string().max(64).nullable(),
@@ -279,11 +283,10 @@ export const templateBuildCreateFieldsSchema = z
     sandboxHostId: resourceIdSchema.optional(),
     /**
      * Build VM size; overrides the recipe's resources, which override the
-     * base. The build VM's `diskGiB` becomes the revision's `minDiskGiB`
-     * (default: the base's `minDiskGiB` + 2 GiB).
+     * base. Build disk defaults to the base's `minDiskGiB` + 2 GiB.
      */
     ...vmSizeOverridesSchema.shape,
-    /** The revision's `defaultDiskGiB` (default: the base's default, at least the build disk). */
+    /** Defaults to the base's default and is raised if the published image requires more. */
     defaultDiskGiB: vmDiskGiBSchema.optional(),
     /** Published revision default, never enabled on the build VM. */
     nestedVirt: z.boolean().optional(),

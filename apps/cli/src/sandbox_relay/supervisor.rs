@@ -2766,10 +2766,11 @@ fn run_capture(
         .into());
     }
     let source = journal.lease(&d.sandbox_id);
-    let build_capture = source
-        .as_ref()
-        .is_some_and(|lease| lease.build_id.is_some());
-    let staged = source.as_ref().filter(|_| !build_capture).and_then(|lease| {
+    // Older servers refuse a measured size on build results. Only try
+    // shrinking a build when this dispatch opted in.
+    let shrink =
+        capture.shrink_build || source.as_ref().is_none_or(|lease| lease.build_id.is_none());
+    let staged = source.as_ref().filter(|_| shrink).and_then(|lease| {
         let allocation = lease.allocation.as_ref()?;
         match images.stage_capture_shrink(allocation.disk_gi_b) {
             Ok(staged) => Some(staged),
@@ -2779,7 +2780,7 @@ fn run_capture(
             }
         }
     });
-    let staging_unavailable = !build_capture && staged.is_none();
+    let staging_unavailable = shrink && staged.is_none();
     let request = sandbox_runtime::CaptureRequest {
         sandbox_id: d.sandbox_id.clone(),
         operation_id: d.operation_id.clone(),

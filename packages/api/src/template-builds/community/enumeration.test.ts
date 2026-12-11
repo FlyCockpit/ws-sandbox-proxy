@@ -89,8 +89,8 @@ const REVIEWED_LOADERS: Record<string, { count: number; reason: string }> = {
     reason: "display label of a capture's revision (slug, number)",
   },
   "packages/api/src/template-builds/views.ts": {
-    count: 1,
-    reason: "display label of a build's revisions (number)",
+    count: 2,
+    reason: "owner-scoped build revision metadata (display number and published disk sizes)",
   },
   "packages/api/src/sandbox/image-store/jobs.ts": {
     count: 1,

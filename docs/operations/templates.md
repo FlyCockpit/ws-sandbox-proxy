@@ -859,7 +859,8 @@ sandbox into a new revision of its template (or another template you own).
   forced, read-only `e2fsck` on the result. If shrinking fails, it publishes
   the untouched scrubbed disk and reports `shrinkWarning: "published_unshrunk"`
   on the operation. A disk that would not get smaller simply keeps its size.
-  Template builds keep the recipe's disk floor.
+  Template builds use the same shrink path on supporting daemons and keep
+  the base revision's minimum as a floor.
 - **Host requirements for shrinking.** The daemon user needs a working KVM
   libguestfs appliance, the system Python bindings (`python3-guestfs` on
   Debian/Ubuntu), and `qemu-img`. An operator can verify the appliance with

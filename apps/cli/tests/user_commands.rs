@@ -4287,6 +4287,8 @@ fn template_builds_get_human_json_and_missing_targets() {
     for target in [Some(("hostId", "host-1")), Some(("poolId", "pool-1")), None] {
         for json in [false, true] {
             let mut row = build_row("FAILED", Value::Null);
+            row["minDiskGiB"] = json!(32);
+            row["defaultDiskGiB"] = json!(48);
             row.as_object_mut().unwrap().remove("hostId");
             row.as_object_mut().unwrap().remove("poolId");
             if let Some((key, value)) = target {
@@ -4297,6 +4299,7 @@ fn template_builds_get_human_json_and_missing_targets() {
             let server = Server::new(move |_, request| {
                 assert!(request.is("GET", "/v1/template-builds/build-1"));
                 assert!(!request.target.contains("waitMs"));
+                assert_eq!(request.header("Prefer"), Some("wssp-status-details"));
                 reply(200, answer.clone())
             });
             save_login(tmp.path(), &server.url, &sdk_key('B'));
@@ -4314,6 +4317,8 @@ fn template_builds_get_human_json_and_missing_targets() {
                     "id: build-1",
                     "template: tpl-1",
                     "tag: latest",
+                    "minDiskGiB: 32",
+                    "defaultDiskGiB: 48",
                     "steps: n  kind  state  exitCode",
                     "0  run  failed  1",
                     "failureStepIndex: 0",
@@ -4909,6 +4914,7 @@ fn build_start_sends_recipe_or_dockerfile_resources_args_and_resolved_or_new_tem
                     }
                     if request.is("POST", "/v1/template-builds") {
                         assert!(request.header("idempotency-key").is_some());
+                        assert_eq!(request.header("Prefer"), Some("wssp-status-details"));
                         let mut expected = json!({"template":if existing {json!({"id":"tpl-1"})} else {json!({"slug":"brand-new"})},"sandboxHostId":"host-1","cpuCount":2,"memoryMiB":1024,"diskGiB":8,"defaultDiskGiB":12,"timeoutMinutes":10,"noCache":true,"buildArgs":{"A":"last=part","B":""}});
                         if recipe {
                             expected["recipe"] = json!({"version":1,"base":"base","steps":[]});

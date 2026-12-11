@@ -171,7 +171,6 @@ const buildSelect = {
   cpuCount: true,
   memoryMiB: true,
   diskGiB: true,
-  defaultDiskGiB: true,
   egressRequest: true,
   timeoutMinutes: true,
   waitForCapacityMs: true,
@@ -426,7 +425,6 @@ export function freezeInput(
     | "cpuCount"
     | "memoryMiB"
     | "diskGiB"
-    | "defaultDiskGiB"
     | "egressRequest"
     | "timeoutMinutes"
     | "waitForCapacityMs"
@@ -498,7 +496,6 @@ export function freezeInput(
           nestedVirt: false,
           cpuCount: build.cpuCount,
           memoryMiB: build.memoryMiB,
-          diskGiB: build.defaultDiskGiB,
           idempotencyKey: key,
           timeoutMs: VERIFY_WINDOW_MINUTES * 60_000,
           lifecycle: { onTimeout: "kill" },

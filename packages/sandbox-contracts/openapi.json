@@ -43153,6 +43153,23 @@
               }
             ]
           },
+          "minDiskGiB": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 2048
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "defaultDiskGiB": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2048
+          },
           "errorCode": {
             "anyOf": [
               {

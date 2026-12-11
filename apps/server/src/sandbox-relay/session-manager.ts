@@ -2042,7 +2042,14 @@ export class SandboxRelaySessionManager {
               egressPolicy: input.egressPolicy,
               egressPolicyHash: input.egressPolicyHash,
               ...(input.image ? { image: input.image } : {}),
-              ...(input.capture ? { capture: input.capture } : {}),
+              ...(input.capture
+                ? {
+                    capture: {
+                      ...input.capture,
+                      shrinkBuild: session.imageFeatures?.buildShrink ? (true as const) : undefined,
+                    },
+                  }
+                : {}),
               ...(input.build ? { build: input.build } : {}),
               ...(input.startup ? { startup: input.startup } : {}),
               ...(input.guestSudo ? { guestSudo: true as const } : {}),

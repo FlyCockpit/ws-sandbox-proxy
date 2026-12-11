@@ -26,8 +26,8 @@ export type CommunityImageEntry = {
   slug: string;
   /**
    * The prep build VM's size. `diskGiB` is the published base's
-   * `minDiskGiB` (its root never shrinks, so it is every derived template's
-   * floor): small on purpose. `defaultDiskGiB` is what a create from the base
+   * `minDiskGiB`, inherited as the floor for derived builds.
+   * `defaultDiskGiB` is what a create from the base
    * gets when it omits a size.
    */
   resources: { cpuCount: number; memoryMiB: number; diskGiB: number; defaultDiskGiB: number };

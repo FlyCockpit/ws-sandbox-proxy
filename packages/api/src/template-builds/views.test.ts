@@ -247,6 +247,7 @@ const buildRow = {
   timeoutMinutes: 30,
   reservedMinutes: 30,
   chargedMinutes: null,
+  defaultDiskGiB: 32,
   revisionId: null,
   cacheHitRevisionId: null,
   errorCode: null,
@@ -259,6 +260,66 @@ const buildRow = {
   updatedAt: new Date(0),
   completedAt: null,
 } satisfies import("./visibility").TemplateBuildSummary;
+
+it.each(["revisionId", "cacheHitRevisionId"] as const)(
+  "reports actual published disk sizes for %s",
+  async (field) => {
+    db.sandboxTemplateRevision.findFirst.mockResolvedValueOnce({
+      minDiskGiB: 34,
+      defaultDiskGiB: 34,
+    } as never);
+    await expect(
+      views.toTemplateBuildDetailDto("owner-1", { ...buildRow, [field]: "revision-1" }),
+    ).resolves.toMatchObject({ minDiskGiB: 34, defaultDiskGiB: 34 });
+    expect(db.sandboxTemplateRevision.findFirst).toHaveBeenCalledWith({
+      where: { userId: "owner-1", id: "revision-1", templateId: buildRow.templateId },
+      select: { minDiskGiB: true, defaultDiskGiB: true },
+    });
+  },
+);
+
+it("shows the planned default while the minimum is pending", async () => {
+  await expect(views.toTemplateBuildDetailDto("owner-1", buildRow)).resolves.toMatchObject({
+    minDiskGiB: null,
+    defaultDiskGiB: 32,
+  });
+});
+
+it.each(["revisionId", "cacheHitRevisionId"] as const)(
+  "withholds start details if the SDK key is revoked during the %s lookup",
+  async (field) => {
+    const principal = key("ALL_OWNED");
+    const { withAuthorityChange } = await import("@wssp/db/authority");
+    const service = await import("./service");
+    const accept = vi.spyOn(service, "acceptTemplateBuild").mockResolvedValueOnce({
+      build: { ...buildRow, [field]: "revision-1" },
+      joined: false,
+      cacheHit: field === "cacheHitRevisionId",
+      needsContext: false,
+    });
+    storeKey("ALL_OWNED", SERVICE_SCOPES);
+    db.sandboxTemplateRevision.findFirst.mockImplementationOnce(
+      () =>
+        withAuthorityChange({ credentialId: principal.keyId }, async () => {
+          db.sdkKey.findUnique.mockResolvedValue(null);
+          return { minDiskGiB: 32, defaultDiskGiB: 32 };
+        }) as never,
+    );
+    try {
+      await expect(
+        views.createTemplateBuild(
+          principal,
+          { idempotencyKey: "k", template: { id: "t" }, recipe: {}, sandboxHostId: "h" },
+          true,
+        ),
+      ).rejects.toMatchObject({ code: "FORBIDDEN" });
+      expect(accept).toHaveBeenCalledOnce();
+    } finally {
+      accept.mockRestore();
+      storeKey("ALL_OWNED", SERVICE_SCOPES);
+    }
+  },
+);
 
 it.each(["templates:read", "templates:build"] as const)(
   "%s reads builds with the same placement DTO and ALLOWLIST visibility",

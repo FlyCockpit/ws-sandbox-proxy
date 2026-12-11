@@ -1636,6 +1636,43 @@ describe("ordered socket authority", () => {
     expect(manager.isHostConnected("host-1")).toBe(false);
   });
 
+  it.each([undefined, true])(
+    "opts build capture into shrinking on supporting hosts (%s)",
+    async (buildShrink) => {
+      const host = await registered(false, true, {
+        image: {
+          fetch: true,
+          serve: true,
+          publish: true,
+          capture: true,
+          acceptForeign: false,
+          leaseFromReady: true,
+          formats: ["unified"],
+          build: true,
+          buildShrink,
+        },
+      });
+      const capture = { scrubPaths: [], stopped: true, upload: false };
+      expect(
+        await manager.dispatchOperation("host-1", {
+          authorizingPrincipal: { kind: "session" },
+          connectionEpoch: 1,
+          operationId: "op-1",
+          sandboxId: "sbx-1",
+          idempotencyKey: "key",
+          bodyHash: "a".repeat(64),
+          kind: "sandbox.capture",
+          generation: 1,
+          attempt: 1,
+          capture,
+        }),
+      ).toBe("sent");
+      expect(JSON.parse(host.sends.at(-1)!).capture).toEqual(
+        buildShrink ? { ...capture, shrinkBuild: true } : capture,
+      );
+    },
+  );
+
   it("binds outbound controls and dispatch to the committed epoch", async () => {
     const host = await registered();
     expect(manager.isHostConnected("host-1", 1)).toBe(true);

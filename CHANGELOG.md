@@ -4,6 +4,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+- Template builds size published revisions from the measured root where capture shrinking is available. `wssp template builds start` and `get` report the minimum and default disk sizes.
 - Settings shows a recovery-required badge on affected tool sign-in rows.
 - Initial tunnel server setup verifies the service credential before opening the admin write transaction.
 - Container releases retry SBOM and provenance attestation up to twice after a signing service failure.

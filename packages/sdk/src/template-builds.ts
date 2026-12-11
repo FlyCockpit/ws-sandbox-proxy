@@ -51,7 +51,7 @@ export type TemplateBuildOptions = {
   cpuCount?: number;
   memoryMiB?: number;
   diskGiB?: number;
-  /** The new revision's `defaultDiskGiB` (default: the base's, at least the build disk). */
+  /** Defaults to the base's default and is raised if the published image requires more. */
   defaultDiskGiB?: number;
   /** Published workload default; the managed build VM always keeps nesting off. */
   nestedVirt?: boolean;

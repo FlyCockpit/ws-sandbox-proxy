@@ -25,10 +25,11 @@ import { outputPageReady, type RouteHandlers } from "./reads.js";
  * its handle. A join never gets it.
  */
 export const templateBuildHandlers = {
-  createTemplateBuild: async (principal, { body, idempotencyKey }) => {
+  createTemplateBuild: async (principal, { body, idempotencyKey }, context) => {
     const accepted = await createTemplateBuild(
       principal,
       templateBuildInputFromBody(body, idempotencyKey),
+      context?.includeStatus,
     );
     // `needsContext` is false for joins and cache hits; an idempotent replay
     // of the accepting request re-opens (idempotently) the same upload.
@@ -38,7 +39,7 @@ export const templateBuildHandlers = {
         )
       : null;
     return {
-      build: toTemplateBuildDto(accepted.build),
+      build: accepted.detail ?? toTemplateBuildDto(accepted.build),
       joined: accepted.joined,
       cacheHit: accepted.cacheHit,
       contextUpload,
@@ -71,7 +72,7 @@ export const templateBuildHandlers = {
         const read = grantOf(principal).has("templates:build")
           ? getTemplateBuild
           : getTemplateBuildForRead;
-        const build = await read(principal, { id: params.id });
+        const build = await read(principal, { id: params.id }, context?.includeStatus);
         first ??= build.updatedAt;
         return build;
       },
