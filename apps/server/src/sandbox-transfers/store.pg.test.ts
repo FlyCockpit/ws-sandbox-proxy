@@ -617,17 +617,20 @@ it("expires content at idle or absolute deadline but preserves receipts and acti
     f.store.write(s.principal, healthy.id, 0, Buffer.from([3]), hash(Buffer.from([3]))),
   );
   const expired = expect(writing).rejects.toMatchObject({ status: 410 });
-  await gate.waitReached();
-  await db.inspect.sandboxTransfer.update({
-    where: { id: healthy.id },
-    data: { expiresAt: new Date(0) },
-  });
-  await f.store.sweep();
-  expect(await fs.readdir(f.root)).toEqual([`${healthy.id}.spool`]);
-  await expect(
-    f.store.write(s.principal, healthy.id, 0, Buffer.from([3]), hash(Buffer.from([3]))),
-  ).rejects.toMatchObject({ status: 409 });
-  gate.release();
+  try {
+    await gate.waitReached();
+    await db.inspect.sandboxTransfer.update({
+      where: { id: healthy.id },
+      data: { expiresAt: new Date(0) },
+    });
+    await f.store.sweep();
+    expect(await fs.readdir(f.root)).toEqual([`${healthy.id}.spool`]);
+    await expect(
+      f.store.write(s.principal, healthy.id, 0, Buffer.from([3]), hash(Buffer.from([3]))),
+    ).rejects.toMatchObject({ status: 429, code: "TOO_MANY_REQUESTS" });
+  } finally {
+    gate.release();
+  }
   await expired;
   await f.store.sweep();
   expect(await fs.readdir(f.root)).toEqual([]);

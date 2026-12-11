@@ -378,8 +378,13 @@ function discard(response: Response): void {
  * deadline is enforced here as well: a cancelled read ends early and throws.
  */
 async function readBody(response: Response, signal: AbortSignal): Promise<string | null> {
-  if (!response.body) return "";
-  const reader = response.body.getReader();
+  const body = response.body;
+  if (signal.aborted) {
+    void body?.cancel().catch(() => {});
+    signal.throwIfAborted();
+  }
+  if (!body) return "";
+  const reader = body.getReader();
   const cancel = () => {
     reader.cancel().catch(() => {});
   };
@@ -495,6 +500,7 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
     response: Response;
     fail: Fail;
     interrupted(error: unknown): WsspError;
+    headerInterrupted(): boolean;
     /** End the deadline; the response (or its body) no longer races the timer. */
     disarmTimer(): void;
     /** Fully release: timer plus the caller-abort wiring. Terminal exactly once. */
@@ -532,12 +538,20 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
         ...extra,
       });
     const controller = new AbortController();
+    const capture = args.routeId === "downloadFile";
+    const deadline = capture ? performance.now() + args.timeoutMs : Infinity;
     let timedOut = false;
-    const timer = setTimeout(() => {
+    const expire = () => {
       timedOut = true;
       controller.abort();
-    }, args.timeoutMs);
+    };
+    const timer = setTimeout(expire, args.timeoutMs);
     const onAbort = () => controller.abort();
+    const headerInterrupted = () => {
+      if (!capture) return false;
+      if (!controller.signal.aborted && performance.now() >= deadline) expire();
+      return controller.signal.aborted;
+    };
     args.signal?.addEventListener("abort", onAbort, { once: true });
     let timerArmed = true;
     const disarmTimer = () => {
@@ -573,11 +587,12 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
     };
     const interrupted = (error: unknown) =>
       transportFailure(timedOut ? "timeout" : args.signal?.aborted ? "aborted" : "network", error);
-    try {
+    async function fetchHeaders(): Promise<Response> {
       let target = args.url;
       let method = args.method;
-      let response: Response;
       for (let hop = 0; ; hop++) {
+        if (headerInterrupted()) throw interrupted(undefined);
+        let response: Response;
         try {
           response = await fetchImpl(target.href, {
             method,
@@ -591,9 +606,15 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
             signal: controller.signal,
           });
         } catch (error) {
+          headerInterrupted();
           throw interrupted(error);
         }
-        if (!isRedirect(response)) break;
+        const redirect = isRedirect(response);
+        if (headerInterrupted()) {
+          discard(response);
+          throw interrupted(undefined);
+        }
+        if (!redirect) return response;
         discard(response);
         const preservesMethod = response.status === 307 || response.status === 308;
         let next: URL | null = null;
@@ -618,10 +639,31 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
         // body: a header-only download stays HEAD across every hop.
         method = preservesMethod || method === "HEAD" ? method : "GET";
       }
+    }
+    // Settle header acquisition even if an injected adapter ignores abort.
+    // The fetch path still owns and discards a response that arrives late.
+    let rejectHeaders!: (error: WsspError) => void;
+    const abortHeaders = () => rejectHeaders(interrupted(undefined));
+    const stopped = capture
+      ? new Promise<never>((_, reject) => {
+          rejectHeaders = reject;
+          controller.signal.addEventListener("abort", abortHeaders, { once: true });
+        })
+      : null;
+    if (capture && args.signal?.aborted) onAbort();
+    try {
+      const response = stopped
+        ? await Promise.race([fetchHeaders(), stopped])
+        : await fetchHeaders();
+      if (headerInterrupted()) {
+        discard(response);
+        throw interrupted(undefined);
+      }
       return {
         response,
         fail,
         interrupted,
+        headerInterrupted,
         disarmTimer,
         release,
         controller,
@@ -630,6 +672,8 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
     } catch (error) {
       release();
       throw error;
+    } finally {
+      controller.signal.removeEventListener("abort", abortHeaders);
     }
   }
 
@@ -1101,6 +1145,10 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
     const status = response.status as 200 | 206;
     const bad = (detail: string): WsspError =>
       exchange.fail("protocol", detail, { reason: "invalid_response", status });
+    const encoding = response.headers.get("content-encoding");
+    if (encoding && encoding.toLowerCase() !== "identity") {
+      throw bad("the response uses an unexpected Content-Encoding.");
+    }
     const etagHeader = response.headers.get("etag");
     const etag = etagHeader ? ETAG_PATTERN.exec(etagHeader) : null;
     const sha256 = etag?.[1];
@@ -1135,15 +1183,13 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
     if (spanOk && !spanOk(status, start, size, length)) {
       throw bad("the response does not cover the requested span.");
     }
+    // This is the last header-only step. The caller's catch still owns the
+    // response and can discard it if validation reached the deadline.
+    if (exchange.headerInterrupted()) throw exchange.interrupted(undefined);
     if (head) {
       exchange.release();
       discard(response);
       return { status, sha256, etag: etagHeader, size, start, length, body: null };
-    }
-    if (exchange.callerSignal?.aborted) {
-      exchange.release();
-      discard(response);
-      throw exchange.fail("aborted", "aborted before the response body was read.", { status });
     }
     return { status, sha256, etag: etagHeader, size, start, length, body: watchBody(exchange) };
   }
@@ -1186,6 +1232,7 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
       method: input.head === true ? "HEAD" : "GET",
       headers: {
         authorization: `Bearer ${apiKey}`,
+        "accept-encoding": "identity",
         ...(rangeHeader !== undefined ? { range: rangeHeader } : {}),
         ...(input.ifRange !== undefined ? { "if-range": input.ifRange } : {}),
       },

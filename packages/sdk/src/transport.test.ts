@@ -863,6 +863,60 @@ describe("timeouts and aborts", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it.each([200, 307])(
+    "discards expired download headers (%s) before the timer fires",
+    async (status) => {
+      const now = vi.spyOn(performance, "now").mockReturnValue(100);
+      const cancel = vi.fn();
+      const fetch = vi.fn<FetchLike>(async () => {
+        now.mockReturnValue(121);
+        return new Response(new ReadableStream({ cancel }), {
+          status,
+          headers: status === 307 ? { location: "/late" } : {},
+        });
+      });
+      const transport = createWsspTransport({ baseUrl: BASE, apiKey: KEY, fetch, timeoutMs: 20 });
+      try {
+        const pending = transport.downloadContent({ params: { id: "op_1" } });
+        expect(await failure(pending)).toMatchObject({ kind: "timeout", reason: "timeout" });
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(cancel).toHaveBeenCalledTimes(1);
+      } finally {
+        now.mockRestore();
+      }
+    },
+  );
+
+  it.each(["status", "headers", "body"] as const)(
+    "discards a refused download cancelled while reading its %s",
+    async (property) => {
+      const controller = new AbortController();
+      const cancel = vi.fn();
+      const response = new Response(new ReadableStream({ cancel }), { status: 403 });
+      const value = response[property];
+      let first = true;
+      Object.defineProperty(response, property, {
+        get() {
+          if (first) {
+            first = false;
+            controller.abort();
+          }
+          return value;
+        },
+      });
+      const { transport } = transportWith(response);
+      expect(
+        await failure(
+          transport.downloadContent({
+            params: { id: "op_1" },
+            signal: controller.signal,
+          }),
+        ),
+      ).toMatchObject({ kind: "aborted", reason: "aborted" });
+      expect(cancel).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("maps a network failure", async () => {
     const refused = async () => {
       throw new TypeError("fetch failed");
@@ -1088,6 +1142,54 @@ describe("transport downloadContent body errors", () => {
 });
 
 describe("transport downloadContent body cancellation", () => {
+  it.each(["GET", "Range", "HEAD"] as const)(
+    "discards verified %s headers that reach the deadline during validation",
+    async (mode) => {
+      const now = vi.spyOn(performance, "now").mockReturnValue(100);
+      const cancel = vi.fn();
+      const response = new Response(new ReadableStream({ cancel }), {
+        status: mode === "Range" ? 206 : 200,
+        headers: {
+          etag: `"${"a".repeat(64)}"`,
+          "content-length": "1",
+          ...(mode === "Range" ? { "content-range": "bytes 1-1/2" } : {}),
+        },
+      });
+      const get = response.headers.get.bind(response.headers);
+      vi.spyOn(response.headers, "get").mockImplementation((name) => {
+        if (name === "content-length") now.mockReturnValue(121);
+        return get(name);
+      });
+      const fetch = vi.fn<FetchLike>(async () => response);
+      const transport = createWsspTransport({ baseUrl: BASE, apiKey: KEY, fetch, timeoutMs: 20 });
+      try {
+        const opened = transport.downloadContent({
+          params: { id: "op_1" },
+          ...(mode === "Range" ? { range: { start: 1 } } : {}),
+          head: mode === "HEAD",
+        });
+        expect(await failure(opened)).toMatchObject({ kind: "timeout", reason: "timeout" });
+        expect(cancel).toHaveBeenCalledOnce();
+      } finally {
+        now.mockRestore();
+      }
+    },
+  );
+
+  it.each(["whole", "range"])(
+    "times out initial %s headers even if the adapter ignores abort",
+    async (mode) => {
+      const fetch = vi.fn<FetchLike>(() => new Promise(() => {}));
+      const transport = createWsspTransport({ baseUrl: BASE, apiKey: KEY, fetch, timeoutMs: 20 });
+      const opened = transport.downloadContent({
+        params: { id: "op_stall" },
+        ...(mode === "range" ? { range: { start: 20 }, ifRange: `"${"a".repeat(64)}"` } : {}),
+      });
+      expect(await failure(opened)).toMatchObject({ kind: "timeout", reason: "timeout" });
+      expect(fetch.mock.calls[0]![1].signal?.aborted).toBe(true);
+    },
+  );
+
   it("caller-signal cancellation DURING a pending read errors the stream — never a clean EOF", async () => {
     // A WHATWG body's cancel() resolves a pending read with done: true; the
     // wrapper must still error the stream so no caller accepts a truncated

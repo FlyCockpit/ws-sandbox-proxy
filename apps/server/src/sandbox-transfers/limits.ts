@@ -18,6 +18,7 @@ export function transferError(
     | "TRANSFER_EXPIRED"
     | "TRANSFER_QUOTA"
     | "TRANSFER_IO"
+    | "TOO_MANY_REQUESTS"
     | "CONFLICT"
     | "BAD_REQUEST"
     | "NOT_FOUND"
@@ -38,6 +39,7 @@ export function transferError(
       TRANSFER_EXPIRED: 410,
       TRANSFER_QUOTA: 429,
       TRANSFER_IO: 503,
+      TOO_MANY_REQUESTS: 429,
       CONFLICT: 409,
       BAD_REQUEST: 400,
       NOT_FOUND: 404,

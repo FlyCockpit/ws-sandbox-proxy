@@ -478,6 +478,7 @@ impl Client {
         idempotency_key: Option<&str>,
         timeout: Duration,
         recv_response_timeout: Option<Duration>,
+        range: Option<(u64, &str)>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
         let url = self.url(path, query)?;
         let mut request = ureq::http::Request::builder()
@@ -489,6 +490,14 @@ impl Client {
         }
         if let Some(key) = idempotency_key {
             request = request.header("Idempotency-Key", key);
+        }
+        if recv_response_timeout.is_some() {
+            request = request.header("Accept-Encoding", "identity");
+        }
+        if let Some((offset, etag)) = range {
+            request = request
+                .header("Range", format!("bytes={offset}-"))
+                .header("If-Range", etag);
         }
         let payload: Vec<u8> = match body {
             Body::None => {
@@ -545,8 +554,16 @@ impl Client {
         idempotency_key: Option<&str>,
         timeout: Duration,
     ) -> Result<T> {
-        let mut response =
-            self.exchange(method, path, query, body, idempotency_key, timeout, None)?;
+        let mut response = self.exchange(
+            method,
+            path,
+            query,
+            body,
+            idempotency_key,
+            timeout,
+            None,
+            None,
+        )?;
         let result = response
             .body_mut()
             .with_config()
@@ -665,64 +682,108 @@ impl Client {
     }
 
     /// Stream a completed capture (`GET /v1/operations/{id}/content`) into
-    /// `out`, verifying its length and the SHA-256 of its strong ETag.
+    /// `out`, resuming an incomplete body on the same capture and verifying
+    /// the SHA-256 of the assembled bytes.
     pub fn download(&self, path: &str, out: &mut dyn std::io::Write) -> Result<Downloaded> {
-        let mut response = retry_rate_limited(Instant::now() + RATE_LIMIT_RETRY_WINDOW, |left| {
-            self.exchange(
-                Method::Get,
-                path,
-                &[],
-                Body::None,
-                None,
-                Duration::from_secs(3600),
-                Some(left.min(REQUEST_TIMEOUT)),
-            )
-        })?;
-        let header = |name: &str| {
-            response
-                .headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned)
-        };
-        let expected = header("etag")
-            .map(|etag| etag.trim_matches('"').to_ascii_lowercase())
-            .filter(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-            .context("the download is missing its SHA-256 ETag")?;
-        let length = header("content-length").and_then(|v| v.parse::<u64>().ok());
-        let mut reader = response
-            .body_mut()
-            .with_config()
-            .limit(TRANSFER_MAX_BYTES)
-            .reader();
+        let deadline = Instant::now() + Duration::from_secs(3600);
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
         let mut buffer = vec![0_u8; 64 * 1024];
         let mut total = 0_u64;
+        let mut capture: Option<(String, u64)> = None;
+        let mut resumes_left = 2;
         loop {
-            let n = reader.read(&mut buffer).context("reading the download")?;
-            if n == 0 {
-                break;
-            }
-            digest.update(&buffer[..n]);
-            out.write_all(&buffer[..n])
-                .context("writing the downloaded bytes")?;
-            total += n as u64;
-        }
-        if let Some(length) = length {
+            let mut response = retry_rate_limited(
+                deadline.min(Instant::now() + RATE_LIMIT_RETRY_WINDOW),
+                |left| {
+                    self.exchange(
+                        Method::Get,
+                        path,
+                        &[],
+                        Body::None,
+                        None,
+                        deadline.saturating_duration_since(Instant::now()),
+                        Some(left.min(REQUEST_TIMEOUT)),
+                        capture.as_ref().map(|(etag, _)| (total, etag.as_str())),
+                    )
+                },
+            )?;
+            let header = |name| response.headers().get(name).and_then(|v| v.to_str().ok());
+            let etag = header("etag").context("the download is missing its SHA-256 ETag")?;
+            let length = header("content-length")
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|&length| length <= TRANSFER_MAX_BYTES)
+                .context("the download is missing a valid content length")?;
             anyhow::ensure!(
-                length == total,
-                "the download ended after {total} of {length} bytes"
+                header("content-encoding")
+                    .is_none_or(|value| value.eq_ignore_ascii_case("identity")),
+                "the download uses an unexpected content encoding"
             );
+            let (etag, size) = if let Some((original_etag, size)) = &capture {
+                let range = format!("bytes {total}-{}/{size}", size - 1);
+                anyhow::ensure!(
+                    response.status().as_u16() == 206
+                        && etag == original_etag.as_str()
+                        && length == size - total
+                        && header("content-range") == Some(range.as_str()),
+                    "the resumed download does not match the original capture"
+                );
+                (original_etag.as_str(), *size)
+            } else {
+                anyhow::ensure!(
+                    response.status().as_u16() == 200 && header("content-range").is_none(),
+                    "the server did not return the whole capture"
+                );
+                let sha = etag.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+                anyhow::ensure!(
+                    sha.is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())),
+                    "the download is missing its SHA-256 ETag"
+                );
+                let (etag, size) = capture.insert((etag.to_owned(), length));
+                (etag.as_str(), *size)
+            };
+            let mut reader = response.body_mut().with_config().limit(length + 1).reader();
+            let error = loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) if total == size => {
+                        let sha256 = hex(digest.finish().as_ref());
+                        anyhow::ensure!(
+                            etag[1..65].eq_ignore_ascii_case(&sha256),
+                            "the downloaded bytes do not match their SHA-256"
+                        );
+                        return Ok(Downloaded {
+                            bytes: total,
+                            sha256,
+                        });
+                    }
+                    Ok(0) => {
+                        break anyhow::anyhow!("the download ended after {total} of {size} bytes");
+                    }
+                    Ok(n) => {
+                        anyhow::ensure!(
+                            total + n as u64 <= size,
+                            "the download exceeded its declared length"
+                        );
+                        out.write_all(&buffer[..n])
+                            .context("writing the downloaded bytes")?;
+                        digest.update(&buffer[..n]);
+                        total += n as u64;
+                    }
+                    Err(error) => {
+                        let error = ureq::Error::from(error);
+                        let transient = is_transient_transport(&error);
+                        let error = anyhow::Error::new(error).context("reading the download");
+                        if !transient {
+                            return Err(error);
+                        }
+                        break error;
+                    }
+                }
+            };
+            if total == size || resumes_left == 0 || Instant::now() >= deadline {
+                return Err(error);
+            }
+            resumes_left -= 1;
         }
-        let sha256 = hex(digest.finish().as_ref());
-        anyhow::ensure!(
-            sha256 == expected,
-            "the downloaded bytes do not match their SHA-256"
-        );
-        Ok(Downloaded {
-            bytes: total,
-            sha256,
-        })
     }
 }
 

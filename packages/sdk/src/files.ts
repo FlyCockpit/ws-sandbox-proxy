@@ -98,10 +98,9 @@ export type TransferLimitsInfo = {
 };
 
 /**
- * One opened download. `stream` is validated as it flows: a short or long
- * body and a whole-content hash mismatch error the stream (a mid-stream
- * revocation or expiry surfaces the same way, and the capture can be
- * re-opened with `resumeDownload` at the received offset).
+ * One opened download. An interrupted body can reopen the same capture at
+ * the next byte. The stream checks its length and, when it spans the whole
+ * capture, the SHA-256. A failed download can be reopened with `resumeDownload`.
  */
 export type FileDownload = {
   readonly operationId: string;
@@ -810,6 +809,8 @@ export function createFilesApi(
   function wrapDownload(
     content: DownloadContent & { operationId: string },
     context: PollContext,
+    signal: AbortSignal | undefined,
+    reopen: (seen: number, signal: AbortSignal) => Promise<DownloadContent>,
   ): FileDownload {
     // The hash covers the whole capture: only a response spanning it verifies.
     const whole = content.start === 0 && content.length === content.size;
@@ -823,8 +824,12 @@ export function createFilesApi(
     };
     const hash = createHash("sha256");
     let seen = 0;
-    const body = content.body;
-    const reader = body?.getReader();
+    let reader = content.body?.getReader();
+    let resumesLeft = 2;
+    const cancellation = new AbortController();
+    const resumeSignal = signal
+      ? AbortSignal.any([signal, cancellation.signal])
+      : cancellation.signal;
     // Every body-stage failure carries the capture's recovery identity: with
     // an SDK-generated key this is the only handle for replaying (rather than
     // duplicating) an already-accepted capture after a truncation, a hash
@@ -842,58 +847,65 @@ export function createFilesApi(
     const validated = new ReadableStream<Uint8Array>(
       {
         async pull(c) {
-          if (!reader) {
-            c.close();
-            return;
-          }
-          let result: Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>>;
-          try {
-            result = await reader.read();
-          } catch (error) {
-            // A typed abort from the transport body (caller signal fired
-            // mid-read) stays an abort — never a length failure or a
-            // TRANSFER_IO misreport — but the transport error carries no
-            // capture identity: attach the operation ID and the reservation
-            // key so an SDK-generated-key download stays recoverable.
-            if (isWsspError(error, "aborted")) {
-              throw new WsspError({
-                kind: "aborted",
-                reason: "aborted",
-                message: `${context.label}: the download was aborted.`,
+          while (reader) {
+            const result = await reader.read().catch((error: unknown) => {
+              if (isWsspError(error, "aborted")) {
+                throw attachErrorContext(error, {
+                  operationId: content.operationId,
+                  idempotencyKey: recoveryKey,
+                });
+              }
+              return integrity(
+                `the stream broke after ${seen} of ${content.length} bytes.`,
+                transport.redactCause(error),
+              );
+            });
+            if (cancellation.signal.aborted) return;
+            if (!(result instanceof WsspError) && !result.done) {
+              seen += result.value.byteLength;
+              if (seen > content.length) {
+                void reader.cancel().catch(() => {});
+                throw integrity(`the body overran the declared ${content.length} bytes.`);
+              }
+              if (whole) hash.update(result.value);
+              c.enqueue(result.value);
+              return;
+            }
+            if (seen === content.length) {
+              if (result instanceof WsspError) throw result;
+              if (whole && hash.digest("hex") !== content.sha256) {
+                throw integrity("the received bytes do not match the capture SHA-256.");
+              }
+              c.close();
+              return;
+            }
+            if (resumesLeft === 0) {
+              throw result instanceof WsspError
+                ? result
+                : integrity(`the body ended at ${seen} of ${content.length} bytes.`);
+            }
+            resumesLeft -= 1;
+            try {
+              const resumed = await reopen(seen, resumeSignal);
+              if (cancellation.signal.aborted) {
+                void resumed.body?.cancel().catch(() => {});
+                return;
+              }
+              reader = resumed.body?.getReader();
+            } catch (error) {
+              if (cancellation.signal.aborted) return;
+              throw attachErrorContext(error, {
                 operationId: content.operationId,
                 idempotencyKey: recoveryKey,
               });
             }
-            // A body failure's raw message can carry credentials (an injected
-            // adapter's diagnostics): fixed public text plus a REDACTED cause.
-            throw integrity(
-              `the stream broke after ${seen} of ${content.length} bytes.`,
-              transport.redactCause(error),
-            );
           }
-          if (result.done) {
-            if (seen !== content.length) {
-              throw integrity(`the body ended at ${seen} of ${content.length} bytes.`);
-            }
-            if (whole && hash.digest("hex") !== content.sha256) {
-              throw integrity("the received bytes do not match the capture SHA-256.");
-            }
-            c.close();
-            return;
-          }
-          seen += result.value.byteLength;
-          if (seen > content.length) {
-            // Request cancellation without AWAITING it: a body whose cancel()
-            // never settles must not hold the error path open.
-            void reader.cancel().catch(() => {});
-            throw integrity(`the body overran the declared ${content.length} bytes.`);
-          }
-          hash.update(result.value);
-          c.enqueue(result.value);
+          c.close();
         },
         cancel(reason) {
           // Requested, never awaited: a body whose cancel() never settles
           // must not hang a consumer's `download.stream.cancel()`.
+          cancellation.abort();
           void reader?.cancel(reason).catch(() => {});
         },
       },
@@ -989,35 +1001,34 @@ export function createFilesApi(
     timeoutMs: number | undefined,
     context: PollContext,
   ): Promise<FileDownload> {
-    const content = await transport.downloadContent({
-      params: { id: operationId },
-      range,
-      ifRange,
-      signal,
-      timeoutMs,
-    });
-    const tagged = { ...content, operationId };
-    if (range !== undefined && content.status !== 206) {
-      // A range request answered 200: the If-Range validator mismatched (or
-      // the range was dropped) — the capture changed under the resume.
-      void content.body?.cancel().catch(() => {});
-      throw new WsspError({
-        kind: "conflict",
-        message: `${context.label}: the capture no longer matches the resumed download; restart it from byte 0.`,
-        operationId,
+    async function open(
+      range: DownloadRange | undefined,
+      ifRange: string | undefined,
+      signal: AbortSignal | undefined,
+      originalSize?: number,
+    ): Promise<DownloadContent> {
+      const content = await transport.downloadContent({
+        params: { id: operationId },
+        range,
+        ifRange,
+        signal,
+        timeoutMs,
       });
+      if (
+        (range !== undefined && content.status !== 206) ||
+        (ifRange !== undefined && content.etag !== ifRange) ||
+        (originalSize !== undefined && content.size !== originalSize)
+      ) {
+        void content.body?.cancel().catch(() => {});
+        throw new WsspError({
+          kind: "conflict",
+          message: `${context.label}: the capture no longer matches the resumed download; restart it from byte 0.`,
+          operationId,
+        });
+      }
+      return content;
     }
-    if (ifRange !== undefined && content.etag !== ifRange) {
-      // A correctly-ranged 206 from a DIFFERENT capture: whole-content
-      // hashing is skipped at nonzero offsets, so without this check the
-      // caller would splice a foreign tail onto the resumed prefix.
-      void content.body?.cancel().catch(() => {});
-      throw new WsspError({
-        kind: "conflict",
-        message: `${context.label}: the capture ETag changed under the resumed download; restart it from byte 0.`,
-        operationId,
-      });
-    }
+    const content = await open(range, ifRange, signal);
     if (expectStart !== undefined && content.start !== expectStart) {
       void content.body?.cancel().catch(() => {});
       throw new WsspError({
@@ -1027,7 +1038,12 @@ export function createFilesApi(
         operationId,
       });
     }
-    return wrapDownload(tagged, context);
+    return wrapDownload({ ...content, operationId }, context, signal, (seen, resumeSignal) => {
+      const start = content.start + seen;
+      const endExclusive = content.start + content.length;
+      const range = endExclusive === content.size ? { start } : { start, end: endExclusive - 1 };
+      return open(range, content.etag, resumeSignal, content.size);
+    });
   }
 
   async function download(

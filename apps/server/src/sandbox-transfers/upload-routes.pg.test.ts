@@ -216,10 +216,16 @@ async function commit(
   id: string,
   key = "commit",
   sha256 = hash(new Uint8Array([0, 255, 13])),
+  base = "/v1",
 ) {
-  return app.request(`/v1/transfers/${id}/commit`, {
+  return app.request(`${base}/transfers/${id}/commit`, {
     method: "POST",
-    headers: { ...f.headers, "content-type": "application/json", "idempotency-key": key },
+    headers: {
+      ...f.headers,
+      origin: "https://wssp.example",
+      "content-type": "application/json",
+      "idempotency-key": key,
+    },
     body: JSON.stringify({ sha256 }),
   });
 }
@@ -263,6 +269,37 @@ it("commits binary bytes once with durable outbox and replays after generation c
     }),
   ).toBe(1);
 });
+
+it.each(["/v1", "/api/dashboard"])(
+  "%s throttles a replay while an accepted upload chunk still holds its write permit",
+  async (base) => {
+    const f = await seed();
+    if (base === "/api/dashboard") await browserSession(f.userId);
+    const row = await create(f, 3, base);
+    const committed = db.pauseAt("first", { after: "sandboxTransfer.update" });
+    const writing = db.run("first", async () => put(f, row.id, undefined, base));
+    await committed.waitReached();
+    const beforeReply = db.pauseAt("first", { before: "sandboxTransfer.findFirst" });
+    committed.release();
+    try {
+      await beforeReply.waitReached();
+      const stored = await db.inspect.sandboxTransfer.findUniqueOrThrow({ where: { id: row.id } });
+      expect(stored.receivedBytes).toBe(3n);
+      const response = await put(f, row.id, undefined, base);
+      expect(response.status).toBe(429);
+      expect(await response.json()).toMatchObject({ error: { code: "TOO_MANY_REQUESTS" } });
+    } finally {
+      beforeReply.release();
+      expect((await writing).status).toBe(200);
+    }
+    expect((await put(f, row.id, undefined, base)).status).toBe(200);
+    const conflict = await put(f, row.id, new Uint8Array([1, 2, 3]), base);
+    expect(conflict.status).toBe(409);
+    expect(await db.inspect.sandboxTransferChunk.count({ where: { transferId: row.id } })).toBe(1);
+    expect((await commit(f, row.id, undefined, undefined, base)).status).toBe(202);
+  },
+);
+
 it("serializes concurrent commit and abort without a second operation or released source", async () => {
   const f = await seed(),
     row = await create(f);

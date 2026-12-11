@@ -1051,8 +1051,9 @@ await wssp.files.remove(sandboxId, "/home/user/reports/note.txt"); // nonrecursi
   that wins first leaves the destination untouched; an outcome the host cannot
   prove is `unknown`, never success.
 - A download is one capture of the guest file, sealed with a whole-file
-  SHA-256 and served by byte range. `resumeDownload` continues at an offset
-  only while the capture's ETag still matches. Once every byte has been
+  SHA-256 and served by byte range. An interrupted stream can reopen that
+  capture up to twice at the next byte. Automatic retries and explicit
+  `resumeDownload` both require the same ETag. Once every byte has been
   delivered (by one stream, or by an interrupted one plus its resume), the
   capture stops counting against the store at once, and its content is kept
   for a 60-second grace and then retired. "Delivered" means the server handed

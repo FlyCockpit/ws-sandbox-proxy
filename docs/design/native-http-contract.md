@@ -245,9 +245,10 @@ abort racing the guest replacement cancels it under a derived key and
 confirms the TARGET operation's terminal state before reporting a stop.
 `download`/`resumeDownload`/`downloadRange` read captures as validated
 streams: the response must span the ETag-advertised content to hash-verify,
-length is fenced, a resume is guarded by If-Range (a replaced capture is a
-conflict, not a silent restart), and a mid-stream break errors the stream as
-`TRANSFER_IO`. `readBytes`/`writeBytes` are the bounded conveniences (default
+length is fenced, and an interrupted body can reopen the same capture up to
+twice using Range and If-Range. A changed capture yields a conflict and a
+body that still breaks after the retries yields `TRANSFER_IO`.
+`readBytes`/`writeBytes` are the bounded conveniences (default
 32 MiB of client memory, independent of the 1 GiB server cap); `stat` returns
 existence (`null` only for a confirmed missing file — a missing sandbox is a
 typed `not_found`, never null). The server's transfer ceiling is discoverable

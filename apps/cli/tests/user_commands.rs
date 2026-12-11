@@ -124,10 +124,18 @@ impl Server {
                     .iter()
                     .map(|(k, v)| format!("{k}: {v}\r\n"))
                     .collect();
+                let length = if response
+                    .headers
+                    .iter()
+                    .any(|(name, _)| name == "Content-Length")
+                {
+                    String::new()
+                } else {
+                    format!("Content-Length: {}\r\n", response.body.len())
+                };
                 let header = format!(
-                    "HTTP/1.1 {} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+                    "HTTP/1.1 {} Fixture\r\nContent-Type: application/json\r\n{length}{extra}Connection: close\r\n\r\n",
                     response.status,
-                    response.body.len()
                 );
                 let _ = stream.write_all(header.as_bytes());
                 let _ = stream.write_all(response.body.as_bytes());
@@ -2193,6 +2201,117 @@ fn failed_content_read_preserves_the_accepted_capture_id() {
 }
 
 #[test]
+fn files_read_reopens_the_same_capture_after_a_broken_body() {
+    const PATH: &str = "/v1/operations/op-1/content";
+    const PAYLOAD: &str = "captured contents";
+    let digest =
+        wssp::api::hex(ring::digest::digest(&ring::digest::SHA256, PAYLOAD.as_bytes()).as_ref());
+    for fault in [
+        "",
+        "changed ETag",
+        "changed size",
+        "wrong span",
+        "replacement",
+        "denied",
+        "corrupt tail",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let etag = format!("\"{digest}\"");
+        let server = Server::new(move |i, request| match i {
+            0 => {
+                assert!(request.is("POST", "/v1/sandboxes/sbx-1/files/download"));
+                reply(
+                    202,
+                    json!({"operationId":"op-1","state":"QUEUED","location":"/v1/operations/op-1"}),
+                )
+            }
+            1 => {
+                assert!(request.is("GET", "/v1/operations/op-1"));
+                reply(200, json!({"state":"SUCCEEDED","outcome":"succeeded"}))
+            }
+            2 => {
+                assert!(request.is("GET", PATH));
+                assert!(request.header("range").is_none());
+                Reply {
+                    status: 200,
+                    body: PAYLOAD[..8].into(),
+                    headers: vec![
+                        ("Content-Length".into(), PAYLOAD.len().to_string()),
+                        ("ETag".into(), etag.clone()),
+                    ],
+                }
+            }
+            3 => {
+                assert!(request.is("GET", PATH));
+                assert_eq!(request.header("range"), Some("bytes=8-"));
+                assert_eq!(request.header("if-range"), Some(etag.as_str()));
+                if fault == "denied" {
+                    return api_error(403, "FORBIDDEN", "Forbidden.", None);
+                }
+                let total = PAYLOAD.len() + usize::from(fault == "changed size");
+                let tag = if fault == "changed ETag" {
+                    format!("\"{}\"", "a".repeat(64))
+                } else {
+                    etag.clone()
+                };
+                let mut body = PAYLOAD[8..].to_owned();
+                if fault == "changed size" {
+                    body.push('!');
+                } else if fault == "corrupt tail" {
+                    body.replace_range(..1, "X");
+                }
+                let start = if fault == "wrong span" { 7 } else { 8 };
+                Reply {
+                    status: if fault == "replacement" { 200 } else { 206 },
+                    body,
+                    headers: vec![
+                        (
+                            "Content-Range".into(),
+                            format!("bytes {start}-{}/{total}", total - 1),
+                        ),
+                        ("ETag".into(), tag),
+                    ],
+                }
+            }
+            _ => panic!("unexpected request {request:?}"),
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('U'));
+        let target = tmp.path().join("out");
+        fs::write(&target, "original").unwrap();
+        let out = wssp(
+            tmp.path(),
+            &[
+                "sandbox",
+                "files",
+                "read",
+                "sbx-1",
+                "/tmp/file",
+                "--output",
+                target.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            out.status.success(),
+            fault.is_empty(),
+            "{fault}: {}",
+            text(&out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            if fault.is_empty() {
+                PAYLOAD
+            } else {
+                "original"
+            }
+        );
+        assert_eq!(server.requests().len(), 4);
+        if !fault.is_empty() {
+            assert!(text(&out.stderr).contains("wssp sandbox operation -- op-1"));
+        }
+    }
+}
+
+#[test]
 fn sandbox_get_prints_relay_and_installed_lease_with_pending_renewal() {
     let tmp = tempfile::tempdir().unwrap();
     let server = Server::new(|_, request| {
@@ -2875,6 +2994,67 @@ fn files_write_resolves_a_sandbox_name_and_spools_a_fifo_like_stdin() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     let body: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["bytes"], 10);
+}
+
+#[test]
+fn files_write_replays_a_lost_chunk_ack_and_accepts_a_complete_cursor() {
+    const TRANSFER: &str = "00000000-0000-4000-8000-000000000001";
+    const CONTENT: &str = "upload";
+    for received in [0, CONTENT.len()] {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("input");
+        fs::write(&source, CONTENT).unwrap();
+        let server = Server::new(move |i, request| {
+            if request.is("POST", "/v1/transfers") {
+                return reply(
+                    201,
+                    json!({"id":TRANSFER,"chunkBytes":1_048_576,"receivedBytes":received}),
+                );
+            }
+            if request.is("PUT", &format!("/v1/transfers/{TRANSFER}")) {
+                assert_eq!(request.header("content-range"), Some("bytes 0-5/6"));
+                assert_eq!(request.body, CONTENT);
+                if i == 1 {
+                    return Reply {
+                        status: 200,
+                        body: "{".into(),
+                        headers: vec![("Content-Length".into(), "20".into())],
+                    };
+                }
+                return reply(200, json!({"receivedBytes":CONTENT.len()}));
+            }
+            if request.is("POST", &format!("/v1/transfers/{TRANSFER}/commit")) {
+                let sha = ring::digest::digest(&ring::digest::SHA256, CONTENT.as_bytes());
+                assert_eq!(request.json()["sha256"], wssp::api::hex(sha.as_ref()));
+                return reply(
+                    202,
+                    json!({"operationId":"op-9","state":"QUEUED","location":"/v1/operations/op-9"}),
+                );
+            }
+            assert!(request.is("GET", "/v1/operations/op-9"));
+            reply(200, json!({"state":"SUCCEEDED","outcome":"succeeded"}))
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('U'));
+        let out = wssp(
+            tmp.path(),
+            &[
+                "sandbox",
+                "files",
+                "write",
+                "sbx-1",
+                "/tmp/file",
+                "--from",
+                source.to_str().unwrap(),
+            ],
+        );
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let chunks = server
+            .requests()
+            .into_iter()
+            .filter(|req| req.method == "PUT")
+            .count();
+        assert_eq!(chunks, if received == 0 { 2 } else { 0 });
+    }
 }
 
 #[test]

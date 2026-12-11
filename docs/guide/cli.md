@@ -513,11 +513,12 @@ wssp sandbox files mv <sandbox-id> /home/user/a.txt /home/user/b.txt
 wssp sandbox files rm <sandbox-id> /home/user/data --recursive
 ```
 
-Paths are absolute guest paths. `read` verifies the download's SHA-256;
-with `--output` it writes the file only after the whole download verified.
-`write` uploads through a resumable transfer (at most 1 GiB) and commits it
-by SHA-256; `--from -`, or a source that is not a regular file (a FIFO,
-`/dev/stdin`, `<(cmd)`), is read into a private temporary file first so the
+Paths are absolute guest paths. If the response body breaks, `read` can resume
+from the next byte of the same capture while its SHA-256 ETag matches. With
+`--output`, it publishes the file after verifying the complete download.
+`write` retries unacknowledged chunks in the same upload (at most 1 GiB) and
+commits it by SHA-256. A source such as `--from -`, a FIFO,
+`/dev/stdin` or `<(cmd)` is read into a private temporary file first so the
 length is known. An upload reservation whose chunk size is not the contract's
 1 MiB is refused before any byte is sent. `read --output` creates the file with the usual mode (0666
 less the umask).

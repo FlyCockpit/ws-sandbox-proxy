@@ -1095,7 +1095,7 @@ describe("files.download and readBytes", () => {
     expect(error.code).toBe("TRANSFER_IO");
   });
 
-  it("a mid-stream break errors the stream as TRANSFER_IO", async () => {
+  it("a mid-stream break resumes the same captured operation in place", async () => {
     const server = fakeServer({});
     const data = makeBytes(300_000);
     const baseFetch = server.fetch.getMockImplementation()!;
@@ -1106,20 +1106,22 @@ describe("files.download and readBytes", () => {
         plantCapture(server, body.operationId, data);
         return json(202, body);
       }
+      if (new Headers(init.headers).has("range")) server.state.fault.truncateBodyAt = undefined;
       return baseFetch(url, init);
     });
     server.state.fault.truncateBodyAt = 100_000;
     const download = await server.client.files.download("sbx_1", "/app/blob");
-    const error = await failure(
-      (async () => {
-        const reader = download.stream.getReader();
-        for (;;) {
-          if ((await reader.read()).done) return;
-        }
-      })(),
-    );
-    expect(error.kind).toBe("unavailable");
-    expect(error.code).toBe("TRANSFER_IO");
+    expect(await download.bytes()).toEqual(data);
+    const reads = server.calls.filter(({ url }) => url.endsWith("/content"));
+    expect(reads).toHaveLength(2);
+    expect(reads[1]!.url).toBe(reads[0]!.url);
+    expect(reads[1]!.init.headers).toMatchObject({
+      range: "bytes=100000-",
+      "if-range": download.etag,
+    });
+    expect(
+      [...server.state.operations.values()].filter((op) => op.kind === "GET_FILE"),
+    ).toHaveLength(1);
   });
 
   it("an expired capture is gone (410), a pending one a conflict (409)", async () => {
@@ -1171,6 +1173,128 @@ async function withCapture(size: number, seed = 7) {
 }
 
 describe("ranges and resume", () => {
+  it("resumes an interrupted bounded range only to its original end", async () => {
+    const { server, data, opId } = await withCapture(1000);
+    server.state.fault.truncateBodyAt = 20;
+    const baseFetch = server.fetch.getMockImplementation()!;
+    server.fetch.mockImplementation((url, init) => {
+      if (new Headers(init.headers).has("if-range")) server.state.fault.truncateBodyAt = undefined;
+      return baseFetch(url, init);
+    });
+    const download = await server.client.files.downloadRange(opId, { start: 100, end: 199 });
+    expect(await download.bytes()).toEqual(data.subarray(100, 200));
+    expect(server.calls[1]!.init.headers).toMatchObject({
+      range: "bytes=120-199",
+      "if-range": download.etag,
+    });
+  });
+
+  it.each(["etag", "size", "span", "replacement", "denied"])(
+    "keeps a resumed response with changed %s from the consumer",
+    async (fault) => {
+      const { server, data, opId } = await withCapture(100);
+      server.state.fault.truncateBodyAt = 20;
+      const baseFetch = server.fetch.getMockImplementation()!;
+      server.fetch.mockImplementation(async (url, init) => {
+        if (!new Headers(init.headers).has("if-range")) return baseFetch(url, init);
+        if (fault === "denied") return json(403, {});
+        const body = new Uint8Array(fault === "replacement" ? 100 : 30);
+        return new Response(body, {
+          status: fault === "replacement" ? 200 : 206,
+          headers: {
+            etag: `"${fault === "etag" ? "f".repeat(64) : sha256(data)}"`,
+            "content-length": String(body.length),
+            ...(fault === "replacement"
+              ? {}
+              : {
+                  "content-range":
+                    fault === "span"
+                      ? "bytes 19-48/100"
+                      : `bytes 20-49/${fault === "size" ? 999 : 100}`,
+                }),
+          },
+        });
+      });
+      const download = await server.client.files.downloadRange(opId, { start: 0, end: 49 });
+      const reader = download.stream.getReader();
+      expect((await reader.read()).value).toEqual(data.subarray(0, 20));
+      const error = await failure(reader.read());
+      expect(error.operationId).toBe(opId);
+      if (fault === "denied") expect(error.status).toBe(403);
+      else if (fault === "span") expect(error.kind).toBe("protocol");
+      else expect(error.kind).toBe("conflict");
+    },
+  );
+
+  it.each(["stream", "caller", "timeout"])(
+    "interrupts a pending resume on %s and discards a response that arrives late",
+    async (cancelFrom) => {
+      const { server, opId } = await withCapture(100);
+      server.state.fault.truncateBodyAt = 20;
+      const baseFetch = server.fetch.getMockImplementation()!;
+      let arrived!: () => void;
+      const started = new Promise<void>((resolve) => {
+        arrived = resolve;
+      });
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let resumeSignal: AbortSignal | null | undefined;
+      server.fetch.mockImplementation(async (url, init) => {
+        if (new Headers(init.headers).has("if-range")) {
+          resumeSignal = init.signal;
+          arrived();
+          await held;
+          if (cancelFrom === "timeout") {
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                cancel() {
+                  server.state.cancelledBodies += 1;
+                },
+              }),
+              { status: 307, headers: { location: "/would-retry" } },
+            );
+          }
+          server.state.fault.truncateBodyAt = undefined;
+        }
+        return baseFetch(url, init);
+      });
+      const controller = new AbortController();
+      const client = createWsspClient({
+        baseUrl: BASE,
+        apiKey: KEY,
+        fetch: server.fetch,
+        timeoutMs: 200,
+      });
+      const download = await client.files.downloadRange(
+        opId,
+        { start: 0 },
+        { signal: controller.signal },
+      );
+      const reader = download.stream.getReader();
+      await reader.read();
+      const pending = reader.read();
+      await started;
+      try {
+        if (cancelFrom === "stream") {
+          await reader.cancel();
+          expect(await pending).toEqual({ done: true, value: undefined });
+        } else if (cancelFrom === "caller") {
+          controller.abort();
+          expect(await failure(pending)).toMatchObject({ kind: "aborted", operationId: opId });
+        } else {
+          expect(await failure(pending)).toMatchObject({ kind: "timeout", operationId: opId });
+        }
+        expect(resumeSignal?.aborted).toBe(true);
+      } finally {
+        release();
+      }
+      await vi.waitFor(() => expect(server.state.cancelledBodies).toBe(1));
+      expect(server.fetch).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it("downloadRange reads one inclusive range with the exact bytes", async () => {
     const { server, data, opId } = await withCapture(1000);
     const range = await server.client.files.downloadRange(opId, { start: 100, end: 199 });
@@ -1819,22 +1943,18 @@ describe("files.upload and download — round-2 review", () => {
     }
   });
 
-  it("a cleanly-closed short body fails as TRANSFER_IO", async () => {
+  it("a cleanly-closed short body resumes at the received offset", async () => {
     const server = fakeServer({});
-    serveCapture(server, makeBytes(40));
-    server.state.fault.shortBodyCloseAt = 30; // closes CLEANLY 10 bytes early
+    const data = makeBytes(40);
+    serveCapture(server, data);
+    server.state.fault.shortBodyCloseAt = 30;
     const download = await server.client.files.download("sbx_1", "/app/d.bin", {});
-    const error = await failure(
-      (async () => {
-        const reader = download.stream.getReader();
-        for (;;) {
-          if ((await reader.read()).done) return;
-        }
-      })(),
-    );
-    expect(error.kind).toBe("unavailable");
-    expect(error.code).toBe("TRANSFER_IO");
-    expect(error.message).toContain("ended at 30 of 40");
+    expect(await download.bytes()).toEqual(data);
+    const reads = server.calls.filter(({ url }) => url.endsWith("/content"));
+    expect(reads[1]!.init.headers).toMatchObject({
+      range: "bytes=30-",
+      "if-range": download.etag,
+    });
   });
 
   it("a body overrunning a forged Content-Length fails as TRANSFER_IO", async () => {
@@ -2619,12 +2739,13 @@ describe("files.upload and download — round-7 review", () => {
       }
       return baseFetch(String(url), init);
     });
-    server.state.fault.shortBodyCloseAt = 30; // closes cleanly 10 bytes early
+    server.state.fault.shortBodyCloseAt = 0; // every attempt ends cleanly without progress
     const error = await failure(server.client.files.readBytes("sbx_1", "/app/f"));
     expect(error.code).toBe("TRANSFER_IO");
     expect(error.operationId).not.toBeNull();
     // The generated capture key survives the body-stage failure.
     expect(error.idempotencyKey).not.toBeNull();
+    expect(server.calls.filter(({ url }) => url.endsWith("/content"))).toHaveLength(3);
     const key = error.idempotencyKey as string;
     // Retrying under that key REPLAYS the accepted capture instead of
     // submitting another one.

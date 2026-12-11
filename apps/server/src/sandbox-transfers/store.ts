@@ -440,9 +440,13 @@ export class TransferStore implements RelayCaptures {
       stream.slot();
     });
   }
-  private run<T>(id: string, body: () => Promise<T>): Promise<T> {
+  private run<T>(
+    id: string,
+    body: () => Promise<T>,
+    busyCode: "CONFLICT" | "TOO_MANY_REQUESTS" = "CONFLICT",
+  ): Promise<T> {
     if (this.closed) return Promise.reject(transferError("TRANSFER_IO"));
-    if (this.busy(id)) return Promise.reject(transferError("CONFLICT"));
+    if (this.busy(id)) return Promise.reject(transferError(busyCode));
     if (this.work.size >= this.limits.globalActive)
       return Promise.reject(transferError("TRANSFER_QUOTA"));
     const task = Promise.resolve()
@@ -497,8 +501,13 @@ export class TransferStore implements RelayCaptures {
       },
     );
   }
-  private ownerRun<T>(owner: Principal, id: string, body: (check: () => void) => Promise<T>) {
-    return this.run(id, () => this.authorized(owner, body));
+  private ownerRun<T>(
+    owner: Principal,
+    id: string,
+    body: (check: () => void) => Promise<T>,
+    busyCode?: "TOO_MANY_REQUESTS",
+  ) {
+    return this.run(id, () => this.authorized(owner, body), busyCode);
   }
   /** Browser-policy revalidation at chunk boundaries (C27/C30): a session
    * principal's ban, archival or required-2FA change must stop its stream even
@@ -951,63 +960,70 @@ export class TransferStore implements RelayCaptures {
   ) {
     // Reject before capturing/copying request bytes in an asynchronous task.
     if (bytes.byteLength > TRANSFER_CHUNK_BYTES) throw transferError("PAYLOAD_TOO_LARGE");
-    return this.ownerRun(owner, id, async () => {
-      bytes = Buffer.from(bytes);
-      const row = await this.owned(owner, id);
-      await this.current(row);
-      checkChunk(Number(row.totalBytes), offset, bytes.byteLength);
-      const actualDigest = digest(bytes);
-      if (expectedDigest !== undefined && actualDigest !== expectedDigest)
-        throw transferError("BAD_REQUEST");
-      const old = await prisma.sandboxTransferChunk.findUnique({
-        where: { transferId_offset: { transferId: id, offset: BigInt(offset) } },
-      });
-      if (old) {
-        if (old.digest !== actualDigest || old.length !== bytes.byteLength)
-          throw transferError("CONFLICT");
-        return receipt(await this.owned(owner, id));
-      }
-      if (row.state !== "OPEN" || BigInt(offset) !== row.receivedBytes)
-        throw transferError("CONFLICT");
-      try {
-        const file = await this.file(id);
-        try {
-          // A prior DB rollback/crash may have left an unacknowledged tail.
-          await file.truncate(offset);
-          await writeFully(file, bytes, offset);
-          await file.sync();
-        } finally {
-          await file.close();
+    // A replay can arrive while the first write is still releasing its permit.
+    // Throttle that replay until it can reach the offset/digest comparison.
+    return this.ownerRun(
+      owner,
+      id,
+      async () => {
+        bytes = Buffer.from(bytes);
+        const row = await this.owned(owner, id);
+        await this.current(row);
+        checkChunk(Number(row.totalBytes), offset, bytes.byteLength);
+        const actualDigest = digest(bytes);
+        if (expectedDigest !== undefined && actualDigest !== expectedDigest)
+          throw transferError("BAD_REQUEST");
+        const old = await prisma.sandboxTransferChunk.findUnique({
+          where: { transferId_offset: { transferId: id, offset: BigInt(offset) } },
+        });
+        if (old) {
+          if (old.digest !== actualDigest || old.length !== bytes.byteLength)
+            throw transferError("CONFLICT");
+          return receipt(await this.owned(owner, id));
         }
-      } catch {
-        await this.retire(id, "FAILED");
-        throw transferError("TRANSFER_IO");
-      }
-      const updated = await this.transaction(owner, id, async (tx, latest) => {
-        await this.current(latest, tx);
-        if (latest.state !== "OPEN" || latest.receivedBytes !== BigInt(offset))
+        if (row.state !== "OPEN" || BigInt(offset) !== row.receivedBytes)
           throw transferError("CONFLICT");
-        await tx.sandboxTransferChunk.create({
-          data: {
-            transferId: id,
-            offset: BigInt(offset),
-            length: bytes.byteLength,
-            digest: actualDigest,
-          },
+        try {
+          const file = await this.file(id);
+          try {
+            // A prior DB rollback/crash may have left an unacknowledged tail.
+            await file.truncate(offset);
+            await writeFully(file, bytes, offset);
+            await file.sync();
+          } finally {
+            await file.close();
+          }
+        } catch {
+          await this.retire(id, "FAILED");
+          throw transferError("TRANSFER_IO");
+        }
+        const updated = await this.transaction(owner, id, async (tx, latest) => {
+          await this.current(latest, tx);
+          if (latest.state !== "OPEN" || latest.receivedBytes !== BigInt(offset))
+            throw transferError("CONFLICT");
+          await tx.sandboxTransferChunk.create({
+            data: {
+              transferId: id,
+              offset: BigInt(offset),
+              length: bytes.byteLength,
+              digest: actualDigest,
+            },
+          });
+          return tx.sandboxTransfer.update({
+            where: { id },
+            data: {
+              receivedBytes: BigInt(offset + bytes.byteLength),
+              idleExpiresAt: new Date(
+                Math.min(Date.now() + this.limits.idleMs, latest.expiresAt.getTime()),
+              ),
+            },
+          });
         });
-        return tx.sandboxTransfer.update({
-          where: { id },
-          data: {
-            receivedBytes: BigInt(offset + bytes.byteLength),
-            idleExpiresAt: new Date(
-              Math.min(Date.now() + this.limits.idleMs, latest.expiresAt.getTime()),
-            ),
-          },
-        });
-      });
-      await this.owned(owner, id);
-      return receipt(updated);
-    });
+        await this.owned(owner, id);
+        return receipt(updated);
+      },
+      "TOO_MANY_REQUESTS",
+    );
   }
   /** Commit intent, operation and outbox are atomic; hashing holds only the
    * local transfer permit. Replays use the recorded generation after expiry. */

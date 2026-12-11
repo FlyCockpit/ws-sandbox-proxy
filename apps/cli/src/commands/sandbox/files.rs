@@ -508,7 +508,7 @@ fn upload(
         .and_then(Value::as_u64)
         .unwrap_or(0);
     anyhow::ensure!(
-        offset <= total && offset.is_multiple_of(chunk),
+        offset <= total && (offset == total || offset.is_multiple_of(chunk)),
         "the upload reservation has an unusable cursor"
     );
     file.seek(std::io::SeekFrom::Start(offset))?;
