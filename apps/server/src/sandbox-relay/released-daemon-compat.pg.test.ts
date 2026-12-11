@@ -17,6 +17,7 @@ import { lockOwnerForAdmission } from "@wssp/db/account-deletion";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { poolFixture } from "../../../../packages/api/src/sandbox/testing/pool-fixtures";
+import legacyHello from "../../../../packages/config/src/released-daemon/hello-1.4.1.json";
 import { launchCapabilityVerdict } from "./dispatch-gates";
 import { commitHostHello } from "./host-hello";
 import { recordHostAdmission } from "./inventory-reconcile";
@@ -50,7 +51,11 @@ vi.mock("@wssp/queue", () => ({ redisConnection: {}, ensureRunnableJob: vi.fn() 
 const db = await pgTestDatabase();
 afterAll(() => db.close());
 
-describe.each(["previous", "current", "main"] as const)(
+const mainCapabilities = HOST_CAPABILITIES.filter(
+  (capability) => !UNRELEASED_HOST_CAPABILITIES.includes(capability),
+);
+
+describe.each(["previous", "current", "main", "1.4.1"] as const)(
   "released daemon %s (PostgreSQL)",
   (role) => {
     it("F5/F6: committed hello → pending SQL → admission → placement and admitted dispatch", async () => {
@@ -65,7 +70,7 @@ describe.each(["previous", "current", "main"] as const)(
         where: { poolId: f.pool.id, sandboxHostId: f.other.id },
         data: { enabled: false },
       });
-      const parsed = classifyRelayHello(helloFixture(role), "1.0");
+      const parsed = classifyRelayHello(role === "1.4.1" ? legacyHello : helloFixture(role), "1.0");
       if (parsed.kind !== "full") throw new Error(`${role}: hello refused`);
       const message = parsed.hello;
       // Bind the recorded wire frame to this file's disposable owner/host.
@@ -75,12 +80,7 @@ describe.each(["previous", "current", "main"] as const)(
       const identity = { hostId: f.host.id, userId: f.id };
       const now = new Date();
       const connectionEpoch = await commitHostHello({ identity, message, now });
-      const expected = expectedHostCapabilities(
-        role,
-        HOST_CAPABILITIES.filter(
-          (capability) => !UNRELEASED_HOST_CAPABILITIES.includes(capability),
-        ),
-      );
+      const expected = role === "1.4.1" ? [] : expectedHostCapabilities(role, mainCapabilities);
       const missing = expectedMissingCapability(required, expected);
       const capable = missing === null;
       const passes = async (pending: boolean) =>

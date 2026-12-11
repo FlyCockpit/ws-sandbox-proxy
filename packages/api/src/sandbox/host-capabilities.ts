@@ -30,9 +30,7 @@ export const UNRELEASED_HOST_CAPABILITIES: readonly HostCapability[] = [];
  * test keeps these main-only tables exact; the source scan also checks optional keys
  * absent from BOTH recorded hellos. Values name the rule handling an absent key.
  */
-export const MAIN_ONLY_HELLO_CAPABILITIES: Readonly<Record<string, string>> = {
-  bootIdentity: "image.bootIdentity: firstRelease 1.5.0 (helloHostCapabilities)",
-};
+export const MAIN_ONLY_HELLO_CAPABILITIES: Readonly<Record<string, string>> = {};
 export const MAIN_ONLY_HELLO_FIELDS: Readonly<Record<string, string>> = {};
 export const OPTIONAL_HELLO_CAPABILITIES: Readonly<Record<string, string>> = {
   nestedVirt: "host-hello/session-manager: absent is false; launchNestedVirtVerdict refuses opt-in",
