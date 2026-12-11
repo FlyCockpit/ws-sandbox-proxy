@@ -34,7 +34,7 @@ use wssp::connect_client::wire::{
 
 #[path = "../../../crates/sandbox-runtime/tests/support/managed_child.rs"]
 mod managed_child;
-use managed_child::ManagedChild;
+use managed_child::{ManagedChild, PUBLISH_IDENTITY, Pinned, published_identity};
 
 #[path = "support/latency.rs"]
 mod latency;
@@ -1418,13 +1418,6 @@ fn blocked_in(pid: u32, syscall: &str, fd: &str) -> bool {
 const WRITE_SYSCALL: &str = "1";
 #[cfg(target_arch = "aarch64")]
 const WRITE_SYSCALL: &str = "64";
-
-/// A raw signal, only for a process that is not our child (the ProxyCommand's
-/// `cat`); our own children are signalled through `ManagedChild`'s slot.
-fn signal(pid: u32, signal: rustix::process::Signal) {
-    let _ =
-        rustix::process::kill_process(rustix::process::Pid::from_raw(pid as i32).unwrap(), signal);
-}
 
 /// The endpoint binary, as the generated ProxyCommand names it.
 fn wssp_exe() -> PathBuf {
@@ -3401,9 +3394,12 @@ fn ssh_killed_while_a_forward_is_jammed_ends_the_endpoint_within_the_bound() {
 /// `cat` later then blocks no write, or blocks the endpoint's stdout with
 /// too little behind it to fill the transport.
 struct PipedProxy {
+    // The detached filter is outside the session's process group. Pin it
+    // before stopping it so Drop kills it even if the test never calls release.
+    cat: Pinned,
+    cat_identity: (u32, u64),
     session: ManagedChild,
     endpoint: u32,
-    cat: u32,
     /// Reads ssh's stdout until ssh is gone.
     output: thread::JoinHandle<()>,
 }
@@ -3415,12 +3411,20 @@ impl PipedProxy {
 
     /// With ssh's own stdin `stdin` (piped: the test uploads through it).
     fn spawn_with(world: &World, args: &[String], stdin: Stdio) -> Self {
+        std::fs::write(
+            world.path("proxy-cat.sh"),
+            format!("set -e\nwssp_pid=$$ wssp_at=\"$1/cat.id\"\n{PUBLISH_IDENTITY}\nexec cat\n"),
+        )
+        .unwrap();
         let proxy = format!(
-            "ProxyCommand=\"{}\" ssh --stdio %n | setsid cat",
+            "ProxyCommand=\"{}\" ssh --stdio %n | setsid sh \"$WSSP_TEST_PROXY_DIR/proxy-cat.sh\" \"$WSSP_TEST_PROXY_DIR\"",
             wssp_exe().display()
         );
         let mut ssh = world.ssh();
-        ssh.args(["-o", &proxy]).args(args).stdin(stdin);
+        ssh.env("WSSP_TEST_PROXY_DIR", world.root.path())
+            .args(["-o", &proxy])
+            .args(args)
+            .stdin(stdin);
         let mut session = ManagedChild::spawn(&mut ssh).unwrap();
         let output = {
             let mut stdout = session.stdout.take().unwrap();
@@ -3429,30 +3433,32 @@ impl PipedProxy {
                 while stdout.read(&mut chunk).is_ok_and(|n| n > 0) {}
             })
         };
-        let endpoint = endpoint_of(session.id());
-        let mut cat = None;
-        wait_until(
-            Duration::from_secs(20),
-            "no cat in the ProxyCommand",
-            || {
-                cat = descendants(session.id()).into_iter().find(|pid| {
-                    std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                        .is_ok_and(|comm| comm.trim() == "cat")
-                });
-                cat.is_some()
-            },
+        let (pid, start) = published_identity(&world.path("cat.id"));
+        let cat = Pinned::new(pid, start);
+        assert!(
+            cat.is_pinned(),
+            "the proxy filter exited before it was pinned"
         );
+        let endpoint = endpoint_of(session.id());
         Self {
+            cat,
+            cat_identity: (pid, start),
             session,
             endpoint,
-            cat: cat.unwrap_or_default(),
             output,
         }
     }
 
     /// Stop `cat` and wait until the endpoint's stdout write blocks.
     fn block_stdout(&self) {
-        signal(self.cat, rustix::process::Signal::STOP);
+        let (pid, start) = self.cat_identity;
+        self.cat.signal(rustix::process::Signal::STOP);
+        wait_until(LIMIT, "the proxy filter did not stop", || {
+            std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| {
+                status.lines().any(|line| line.starts_with("State:\tT"))
+                    && managed_child::is_running(pid, start)
+            })
+        });
         wait_until(
             Duration::from_secs(30),
             "the endpoint's stdout never blocked",
@@ -3462,13 +3468,29 @@ impl PipedProxy {
 
     /// Let `cat` go and wait for ssh.
     fn release(mut self) {
-        signal(self.cat, rustix::process::Signal::CONT);
+        self.cat.signal(rustix::process::Signal::CONT);
         let _ = self
             .session
             .signal(rustix_signal(rustix::process::Signal::TERM));
         let _ = exit_within(&mut self.session, Duration::from_secs(20), "ssh");
         join_within(self.output, LIMIT, "the reader of ssh's stdout");
     }
+}
+
+#[test]
+fn dropping_a_piped_proxy_kills_its_stopped_cat() {
+    require!("ssh");
+    let world = World::new();
+    let proxy = PipedProxy::spawn(&world, &["sbx_1.wssp".into(), "yes".into()]);
+    let (pid, start) = proxy.cat_identity;
+    wait_until(Duration::from_secs(20), "the session never opened", || {
+        !world.fake.opens().is_empty()
+    });
+    proxy.block_stdout();
+    drop(proxy);
+    wait_until(LIMIT, "the stopped cat outlived its proxy", || {
+        !managed_child::is_running(pid, start)
+    });
 }
 
 /// Invariants 1 and 4: ssh stops reading the endpoint's stdout (a stopped
@@ -3939,57 +3961,58 @@ fn flooding_service(bytes: usize) -> u16 {
     port
 }
 
-/// Invariants 4 and 6: the client of a forward stops reading, so the SSH
-/// window and the channel's whole output credit are used up and its writer
-/// waits for window; a wssp abort (backpressure) still closes the SSH
-/// channel at once, without waiting for the client to read.
+/// Invariants 4 and 6: the client of a forward withholds receive-window
+/// credit, so the writer waits for window with WSSP output credit full.
+/// A WSSP backpressure abort still closes the channel without that credit.
 #[test]
 fn a_wssp_abort_closes_a_channel_whose_client_stopped_reading() {
-    require!("ssh");
     let world = World::new();
-    let flood_port = flooding_service(256 * 1024 * 1024);
-    let (_session, stderr, ports) = forwarding(&world, 1, &[], |ports| {
-        vec![
-            "-vv".into(),
-            "-N".into(),
-            "-L".into(),
-            format!("127.0.0.1:{}:localhost:{flood_port}", ports[0]),
-            "sbx_1.wssp".into(),
-        ]
-    });
-    let mut client = connect_to(ports[0]);
-    // The writer waits for window, and still does a while later (the client
-    // never reads, so the window stays used up), with the fake's credit full.
+    let flood_port = flooding_service(2 * 1024 * 1024);
+    let mut client = raw::Raw::connect(&world);
+    let ours = 1;
+    client.send(
+        raw::Msg::new(raw::OPEN)
+            .str("direct-tcpip")
+            .u32(ours)
+            .u32(1)
+            .u32(32 * 1024)
+            .str("localhost")
+            .u32(u32::from(flood_port))
+            .str("127.0.0.1")
+            .u32(1),
+    );
+    let reply = client.next();
+    assert_eq!(reply[0], raw::OPEN_CONFIRMATION, "{reply:?}");
+    let mut opened = raw::Fields(&reply[1..]);
+    assert_eq!(opened.u32(), ours);
+    let theirs = opened.u32();
+    let data = client.next();
+    assert_eq!(data[0], raw::DATA, "{data:?}");
+    let mut fields = raw::Fields(&data[1..]);
+    assert_eq!(fields.u32(), ours);
+    assert_eq!(fields.bytes().len(), 1, "the first byte fills the window");
+    // The raw client sends no window adjust. The writer stays blocked until
+    // the endpoint receives the abort, regardless of scheduling and buffers.
     wait_until(
         Duration::from_secs(30),
         "the forward's writer never waited for window",
-        || {
-            world.writer_blocked() && world.fake.knobs.out_full.load(Ordering::SeqCst) > 0 && {
-                thread::sleep(Duration::from_millis(300));
-                world.writer_blocked()
-            }
-        },
+        || world.writer_blocked() && world.fake.knobs.out_full.load(Ordering::SeqCst) > 0,
     );
-    let before = stderr.text().matches("rcvd close").count();
     world
         .fake
         .knobs
         .close_port
         .store(flood_port, Ordering::SeqCst);
-    wait_until(
-        Duration::from_secs(10),
-        "the aborted channel waited for its client",
-        || stderr.text().matches("rcvd close").count() > before,
+    assert_eq!(client.next(), raw::Msg::new(raw::CLOSE).u32(ours).0);
+    client.send(raw::Msg::new(raw::CLOSE).u32(theirs));
+
+    // The abort ends only this channel. A new command uses the same transport.
+    let session = 2;
+    let remote = client.open_session(session, 1024);
+    assert_eq!(
+        client.exec(session, remote, "printf still-open"),
+        (b"still-open".to_vec(), 0)
     );
-    // The client then sees the end of a cut stream: an EOF or a reset,
-    // never the read timeout of a socket left open.
-    let mut back = Vec::new();
-    match client.read_to_end(&mut back) {
-        Ok(_) => {}
-        Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
-        Err(error) => panic!("the cut stream never ended: {error}"),
-    }
-    assert!(back.len() < 256 * 1024 * 1024);
 }
 
 /// The natural end keeps FIFO order: a guest that writes more than the

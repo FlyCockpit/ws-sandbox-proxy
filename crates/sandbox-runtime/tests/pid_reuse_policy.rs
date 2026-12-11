@@ -296,12 +296,6 @@ const ALLOWED_IN_TESTS: &[(&str, &str, usize, &str)] = &[
         "signal(): the PID-1 wrapper's namespace init, a live descendant whose NSpid was just read",
     ),
     (
-        "apps/cli/tests/ssh_stdio.rs",
-        "kill_process(",
-        1,
-        "signal(): the ProxyCommand's `cat` (not our child), found among the live session's descendants while ssh runs",
-    ),
-    (
         "crates/sandbox-runtime/src/incus/channel_shim_tests.rs",
         "Command::new(\"kill\")",
         1,
