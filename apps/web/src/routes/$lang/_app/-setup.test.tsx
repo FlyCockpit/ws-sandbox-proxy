@@ -1,7 +1,10 @@
 // @vitest-environment jsdom
 
+import { waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import enAuth from "@wssp/locales/src/en-US/auth.json";
 import enCommon from "@wssp/locales/src/en-US/common.json";
+import enCredentials from "@wssp/locales/src/en-US/credentials.json";
 import enValidation from "@wssp/locales/src/en-US/validation.json";
 import { createInstance } from "i18next";
 import { act, type ReactNode } from "react";
@@ -108,12 +111,6 @@ vi.mock("@wssp/ui/components/sileo", () => ({
   toast: { error: fixture.toastError, success: fixture.toastSuccess },
 }));
 
-vi.mock("@/components/two-factor-setup-details", () => ({
-  TwoFactorSetupDetails: ({ totpURI, backupCodes }: { totpURI: string; backupCodes: string[] }) => (
-    <div data-testid="totp-details" data-uri={totpURI} data-codes={backupCodes.join(",")} />
-  ),
-}));
-
 const { Route } = await import("./setup");
 const Page = (
   Route as unknown as {
@@ -130,7 +127,12 @@ beforeAll(async () => {
   await i18n.init({
     lng: "en-US",
     resources: {
-      "en-US": { auth: enAuth, common: enCommon, validation: enValidation },
+      "en-US": {
+        auth: enAuth,
+        common: enCommon,
+        credentials: enCredentials,
+        validation: enValidation,
+      },
     },
     interpolation: { escapeValue: false },
     react: { useSuspense: false },
@@ -309,6 +311,7 @@ describe("/$lang/setup", () => {
   });
 
   it("transitions Step 1 → Step 2 optional TOTP enrollment and finishes to APP_HOME", async () => {
+    const user = userEvent.setup();
     fixture.config = {
       bootstrapSetupState: "available",
       bootstrapRequiresAdminEmail: false,
@@ -361,7 +364,18 @@ describe("/$lang/setup", () => {
       password: "a-very-long-password-1234",
       method: "totp",
     });
-    expect(container.querySelector('[data-testid="totp-details"]')).not.toBeNull();
+    await waitFor(() =>
+      expect(container.querySelector('svg[width="180"][height="180"] path')).toBeTruthy(),
+    );
+    expect(container.textContent).not.toContain("JBSWY3DPEHPK3PXP");
+    expect(container.textContent).not.toContain("CODE-1");
+    const button = (name: string) => within(container).getByRole("button", { name });
+    await act(async () => user.click(button(enAuth.twoFactor.copyBackupCodesAriaLabel)));
+    expect(await navigator.clipboard.readText()).toBe("CODE-1\nCODE-2");
+    expect(container.textContent).not.toContain("CODE-1");
+    await act(async () => user.click(button(enAuth.twoFactor.showSetupKey)));
+    expect(container.textContent).toContain("JBSWY3DPEHPK3PXP");
+    expect(container.textContent).not.toContain("CODE-1");
 
     const codeInput = container.querySelector<HTMLInputElement>("#setup-verify-code");
     if (!codeInput) throw new Error("missing TOTP verification input");

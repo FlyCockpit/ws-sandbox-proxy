@@ -728,7 +728,12 @@ export function PoolSharing({
     name: string;
     hosts: number;
   } | null>(null);
-  const [secret, setSecret] = useState<{ link: string; sent: boolean } | null>(null);
+  const [secret, setSecret] = useState<{
+    link: string;
+    sent: boolean;
+    generation: number;
+  } | null>(null);
+  const inviteGeneration = useRef(0);
   const action = useSharingAction(lang);
   const revokeShare = useMutation({
     ...orpc.sandboxPools.revokeShare.mutationOptions(),
@@ -789,7 +794,9 @@ export function PoolSharing({
     >
       {secret ? (
         <div className="flex min-w-0 flex-col gap-2">
+          {/* A new invitation starts masked even if the previous one was visible. */}
           <OneTimeSecretPanel
+            key={secret.generation}
             secret={secret.link}
             label={t("hosts:sharing.copyLink")}
             onDone={() => setSecret(null)}
@@ -914,9 +921,11 @@ export function PoolSharing({
                                 : "hosts:sharing.rotatedToast",
                             ),
                           );
+                          inviteGeneration.current += 1;
                           setSecret({
                             link: `${window.location.origin}/${lang}/settings/pools/invite#${result.token}`,
                             sent: result.sent,
+                            generation: inviteGeneration.current,
                           });
                         },
                         {

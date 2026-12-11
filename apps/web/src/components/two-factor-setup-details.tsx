@@ -1,8 +1,6 @@
-import { CodeSnippet } from "@wssp/ui/components/code-snippet";
-import { CopyField } from "@wssp/ui/components/copy-field";
-import { toast } from "@wssp/ui/components/sileo";
 import { useTranslation } from "react-i18next";
 
+import { OneTimeSecretPanel } from "@/components/credentials/credential-parts";
 import { LazyQRCode } from "@/components/lazy-qr-code";
 
 function secretFromTotpURI(totpURI: string) {
@@ -23,7 +21,7 @@ export function TwoFactorSetupDetails({
   manualPrompt: string;
   backupCodesLabel: string;
 }) {
-  const { t } = useTranslation(["auth", "errors"]);
+  const { t } = useTranslation("auth");
   const secret = secretFromTotpURI(totpURI);
 
   return (
@@ -36,28 +34,24 @@ export function TwoFactorSetupDetails({
           </div>
         </div>
       ) : null}
-      <div className="space-y-2">
-        <p className="text-sm text-muted-foreground">{manualPrompt}</p>
-        {secret ? (
-          <CopyField
-            value={secret}
-            copyLabel={t("auth:twoFactor.copySecretAriaLabel")}
-            onCopied={() => toast.success(t("auth:twoFactor.secretCopied"))}
-            onCopyError={() => toast.error(t("errors:couldNotCopy"))}
-          />
-        ) : null}
-      </div>
+      {secret ? (
+        <OneTimeSecretPanel
+          secret={secret}
+          label={manualPrompt}
+          copyLabel={t("twoFactor.copySecretAriaLabel")}
+          showLabel={t("twoFactor.showSetupKey")}
+          hideLabel={t("twoFactor.hideSetupKey")}
+        />
+      ) : null}
 
       {backupCodes.length > 0 ? (
-        <div className="space-y-2">
-          <p className="text-sm font-medium">{backupCodesLabel}</p>
-          <CodeSnippet
-            code={backupCodes.join("\n")}
-            copyLabel={t("auth:twoFactor.copyBackupCodesAriaLabel")}
-            onCopied={() => toast.success(t("auth:twoFactor.backupCodesCopied"))}
-            onCopyError={() => toast.error(t("errors:couldNotCopy"))}
-          />
-        </div>
+        <OneTimeSecretPanel
+          secret={backupCodes.join("\n")}
+          label={backupCodesLabel}
+          copyLabel={t("twoFactor.copyBackupCodesAriaLabel")}
+          showLabel={t("twoFactor.showBackupCodes")}
+          hideLabel={t("twoFactor.hideBackupCodes")}
+        />
       ) : null}
     </>
   );

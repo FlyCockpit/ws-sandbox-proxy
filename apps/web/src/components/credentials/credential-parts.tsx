@@ -35,12 +35,6 @@ import { dateTimeTitle } from "@/lib/format-date-time";
 import { type HostConnectionState, hostConnectionState, toMs } from "@/lib/host-status";
 import { formatRelativeTime } from "@/utils/relative-time";
 
-/**
- * Shared pieces of the Host credentials and SDK keys pages (C45). The only
- * component that ever receives a raw secret is {@link OneTimeSecretPanel}; it
- * masks it by default and never logs it.
- */
-
 const MASK = "•".repeat(24);
 
 /** A stable ref callback: runs once, when the element enters the document. */
@@ -55,12 +49,15 @@ export function OneTimeSecretPanel({
   warning,
   doneLabel,
   copyLabel,
+  showLabel,
+  hideLabel,
   focusOnMount = false,
   children,
 }: {
   secret: string;
   label: string;
-  onDone: () => void;
+  /** Omit when an enclosing setup flow owns the next step. */
+  onDone?: () => void;
   /**
    * Move focus to the panel's heading when it appears. For a panel that
    * replaces the form that held focus (otherwise focus falls to `<body>`).
@@ -72,12 +69,15 @@ export function OneTimeSecretPanel({
   doneLabel?: string;
   /** Replaces the copy button's default accessible name ("Copy secret"). */
   copyLabel?: string;
+  showLabel?: string;
+  hideLabel?: string;
   children?: ReactNode;
 }) {
   const { t } = useTranslation(["credentials", "common"]);
   const [visible, setVisible] = useState(false);
   const { copied, copy } = useCopyToClipboard();
   const [copyFailed, setCopyFailed] = useState(false);
+  const notice = warning ?? (onDone ? t("credentials:reveal.onceWarning") : undefined);
 
   return (
     <section
@@ -92,13 +92,15 @@ export function OneTimeSecretPanel({
       >
         {label}
       </p>
-      <p role="status" className="text-sm text-muted-foreground">
-        {warning ?? t("credentials:reveal.onceWarning")}
-      </p>
-      <div className="flex min-w-0 items-center gap-2">
+      {notice !== undefined ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          {notice}
+        </p>
+      ) : null}
+      <div className="flex min-w-0 items-start gap-2">
         <code
           data-secret-value=""
-          className="min-w-0 flex-1 overflow-x-auto overscroll-x-contain whitespace-nowrap rounded-md border bg-background px-2.5 py-2 font-mono text-xs"
+          className="min-w-0 flex-1 overflow-x-auto overscroll-x-contain whitespace-pre rounded-md border bg-background px-2.5 py-2 font-mono text-xs leading-5"
         >
           {visible ? secret : MASK}
         </code>
@@ -107,7 +109,11 @@ export function OneTimeSecretPanel({
           variant="outline"
           size="icon-touch"
           aria-pressed={visible}
-          aria-label={visible ? t("credentials:reveal.hide") : t("credentials:reveal.show")}
+          aria-label={
+            visible
+              ? (hideLabel ?? t("credentials:reveal.hide"))
+              : (showLabel ?? t("credentials:reveal.show"))
+          }
           onClick={() => setVisible((current) => !current)}
         >
           {visible ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
@@ -133,9 +139,11 @@ export function OneTimeSecretPanel({
         </p>
       ) : null}
       {children}
-      <Button type="button" size="touch" onClick={onDone}>
-        {doneLabel ?? t("credentials:reveal.done")}
-      </Button>
+      {onDone ? (
+        <Button type="button" size="touch" onClick={onDone}>
+          {doneLabel ?? t("credentials:reveal.done")}
+        </Button>
+      ) : null}
     </section>
   );
 }

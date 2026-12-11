@@ -777,7 +777,7 @@ it("a rate-limited resend uses the invitation limit message", async () => {
   expect(screen.queryByText(/Too many sharing changes/)).toBeNull();
 });
 
-it("a resent invitation link is shown with the inviter's forwarding warning, once", async () => {
+it("masks a regenerated invitation after an earlier link was shown", async () => {
   rows.invites = [
     {
       id: "pending",
@@ -789,7 +789,11 @@ it("a resent invitation link is shown with the inviter's forwarding warning, onc
       expiredAt: null,
     },
   ];
-  resend.mockResolvedValue({ token: `wssp_inv_${"r".repeat(43)}`, sent: true });
+  const firstToken = `wssp_inv_${"a".repeat(43)}`;
+  const nextToken = `wssp_inv_${"b".repeat(43)}`;
+  resend
+    .mockResolvedValueOnce({ token: firstToken, sent: true })
+    .mockResolvedValueOnce({ token: nextToken, sent: true });
   const user = userEvent.setup();
   await mount("manage");
   // Before any link is revealed, the dialog describes sharing, not the link.
@@ -798,6 +802,20 @@ it("a resent invitation link is shown with the inviter's forwarding warning, onc
   await user.click(await screen.findByRole("button", { name: en.sharing.resend }));
   await waitFor(() => expect(resend).toHaveBeenCalledTimes(1));
   expect(await screen.findAllByText(en.sharing.forwardingInviter)).toHaveLength(1);
+  await user.click(screen.getByRole("button", { name: credentials.reveal.show }));
+  expect(document.body.textContent).toContain(firstToken);
+
+  await user.click(screen.getByRole("button", { name: en.sharing.resend }));
+  await waitFor(() => expect(resend).toHaveBeenCalledTimes(2));
+  expect(document.body.textContent).not.toContain(firstToken);
+  expect(document.body.textContent).not.toContain(nextToken);
+  await user.click(screen.getByRole("button", { name: credentials.reveal.copy }));
+  expect(await navigator.clipboard.readText()).toBe(
+    `${window.location.origin}/en-US/settings/pools/invite#${nextToken}`,
+  );
+  expect(document.body.textContent).not.toContain(nextToken);
+  await user.click(screen.getByRole("button", { name: credentials.reveal.show }));
+  expect(document.body.textContent).toContain(nextToken);
 });
 
 it.each(["", "not-an-email", `${"a".repeat(310)}@example.test`])(

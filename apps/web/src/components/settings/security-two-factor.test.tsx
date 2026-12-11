@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -40,12 +41,14 @@ vi.mock("@/utils/friendly-error", () => ({
   friendly: () => "friendly",
   isRateLimit: (error: { status?: number } | null) => error?.status === 429,
 }));
-vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+vi.mock("react-i18next", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react-i18next")>()),
+  useTranslation: () => ({ t: (key: string) => key }),
+}));
 vi.mock("@/components/settings/account-settings-layout", () => ({
   AccountSettingsLayout: ({ children }: { children: ReactNode }) => <div>{children}</div>,
 }));
 vi.mock("@/components/settings/change-password-card", () => ({ ChangePasswordCard: () => null }));
-vi.mock("@/components/two-factor-setup-details", () => ({ TwoFactorSetupDetails: () => null }));
 vi.mock("@/components/leave-guard-dialog", () => ({
   LeaveGuardDialog: ({ active, title }: { active: boolean; title: string }) =>
     active ? <div data-leave-guard="">{title}</div> : null,
@@ -60,7 +63,11 @@ const SecurityPage = mod.Route.options.component;
 
 beforeEach(() => {
   fx.enable.mockReset().mockResolvedValue({
-    data: { method: "totp", totpURI: "otpauth://totp/x?secret=ABC", backupCodes: ["a"] },
+    data: {
+      method: "totp",
+      totpURI: "otpauth://totp/x?secret=TESTSETUPKEY",
+      backupCodes: ["TEST-CODE-1", "TEST-CODE-2"],
+    },
   });
   fx.verifyTotp.mockReset();
   fx.disable.mockReset().mockReturnValue(new Promise(() => {}));
@@ -109,6 +116,7 @@ describe("security settings 2FA Cancel", () => {
   });
 
   it("numbers the steps, guards the backup codes and goes back from the code to them", async () => {
+    const user = userEvent.setup();
     render(<SecurityPage />);
     fireEvent.click(enable());
     expect(
@@ -119,7 +127,18 @@ describe("security settings 2FA Cancel", () => {
     fireEvent.click(button("settings:security.continueToSetup"));
     const saved = await screen.findByRole("button", { name: "settings:security.savedBackupCodes" });
     expect(document.querySelector("[data-two-factor-step='2']")).toBeTruthy();
-    // The one-time backup codes are on screen: leaving asks first.
+    await waitFor(() =>
+      expect(document.querySelector('svg[width="180"][height="180"] path')).toBeTruthy(),
+    );
+    expect(document.body.textContent).not.toContain("TESTSETUPKEY");
+    expect(document.body.textContent).not.toContain("TEST-CODE-1");
+    await user.click(button("twoFactor.copySecretAriaLabel"));
+    expect(await navigator.clipboard.readText()).toBe("TESTSETUPKEY");
+    expect(document.body.textContent).not.toContain("TESTSETUPKEY");
+    await user.click(button("twoFactor.showBackupCodes"));
+    expect(document.body.textContent).toContain("TEST-CODE-1\nTEST-CODE-2");
+    expect(document.body.textContent).not.toContain("TESTSETUPKEY");
+    // The one-time backup codes can be saved here, so leaving asks first.
     expect(document.querySelector("[data-leave-guard]")?.textContent).toBe(
       "settings:security.leaveCodes.title",
     );
@@ -132,6 +151,7 @@ describe("security settings 2FA Cancel", () => {
     fireEvent.click(button("settings:security.backToCodes"));
     // Same enrollment: no second enable call, and the typed code is dropped.
     expect(button("settings:security.savedBackupCodes")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("TEST-CODE-1");
     expect(fx.enable).toHaveBeenCalledOnce();
     fireEvent.click(button("settings:security.savedBackupCodes"));
     expect((screen.getByLabelText("auth:fields.verificationCode") as HTMLInputElement).value).toBe(

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { TWO_FACTOR_ENROLLMENT_GRACE_MS } from "@wssp/auth/two-factor-policy";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -8,12 +8,14 @@ const auth = vi.hoisted(() => ({ enable: vi.fn(), verifyTotp: vi.fn() }));
 vi.mock("@/lib/auth-client", () => ({
   authClient: { twoFactor: { enable: auth.enable, verifyTotp: auth.verifyTotp } },
 }));
-vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+vi.mock("react-i18next", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react-i18next")>()),
+  useTranslation: () => ({ t: (key: string) => key }),
+}));
 vi.mock("@/utils/friendly-error", () => ({
   friendly: () => "friendly",
   isRateLimit: (error: { status?: number } | null) => error?.status === 429,
 }));
-vi.mock("@/components/two-factor-setup-details", () => ({ TwoFactorSetupDetails: () => null }));
 
 import type {
   ForcedTwoFactorSettings,
@@ -146,13 +148,30 @@ describe("enrollment takeover errors sit under their field", () => {
 
   it("puts a refused authenticator code under the code field", async () => {
     auth.enable.mockResolvedValue({
-      data: { method: "totp", totpURI: "otpauth://totp/x?secret=ABC", backupCodes: [] },
+      data: {
+        method: "totp",
+        totpURI: "otpauth://totp/x?secret=TESTSETUPKEY",
+        backupCodes: ["TEST-BACKUP-CODE"],
+      },
     });
     auth.verifyTotp.mockResolvedValue({ error: { code: "INVALID_CODE", status: 401 } });
     const password = await toPasswordStep();
     fireEvent.change(password, { target: { value: "pw" } });
     fireEvent.click(screen.getByRole("button", { name: "twoFactor.continue" }));
     const code = (await screen.findByLabelText("fields.verificationCode")) as HTMLInputElement;
+    await waitFor(() =>
+      expect(document.querySelector('svg[width="180"][height="180"] path')).toBeTruthy(),
+    );
+    expect(document.body.textContent).not.toContain("TESTSETUPKEY");
+    expect(document.body.textContent).not.toContain("TEST-BACKUP-CODE");
+    fireEvent.click(screen.getByRole("button", { name: "twoFactor.showSetupKey" }));
+    expect(document.body.textContent).toContain("TESTSETUPKEY");
+    expect(document.body.textContent).not.toContain("TEST-BACKUP-CODE");
+    fireEvent.click(screen.getByRole("button", { name: "twoFactor.hideSetupKey" }));
+    expect(document.body.textContent).not.toContain("TESTSETUPKEY");
+    fireEvent.click(screen.getByRole("button", { name: "twoFactor.showBackupCodes" }));
+    expect(document.body.textContent).toContain("TEST-BACKUP-CODE");
+    expect(document.body.textContent).not.toContain("TESTSETUPKEY");
     fireEvent.change(code, { target: { value: "123456" } });
     fireEvent.click(screen.getByRole("button", { name: "twoFactor.verifyAndEnable" }));
     const alert = await screen.findByRole("alert");
