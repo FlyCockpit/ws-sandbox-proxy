@@ -1,4 +1,4 @@
-//! `wssp sandbox ports …`: the preview tunnel routes of a tunnel sandbox
+//! `wssp sandbox ports …`: the preview tunnel routes of a sandbox
 //! (`/v1/sandboxes/{id}/tunnel`, docs/guide/tunnels.md).
 
 use anyhow::Result;
@@ -22,7 +22,7 @@ pub enum PortsCommand {
     Get(IdArgs),
     /// Expose declared ports through the tunnel (default: every declared port).
     Expose(ExposeArgs),
-    /// Change the declared ports of a tunnel sandbox.
+    /// Declare or remove preview ports. Adding the first port enables tunnels on a running sandbox.
     Set(SetArgs),
     /// Close the tunnel; every link to it stops working.
     Close(IdArgs),

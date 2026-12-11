@@ -76,7 +76,7 @@ export const networkInputSchema = z
     /**
      * Preview tunnels: makes this a tunnel sandbox, with the guest ports that
      * may be exposed (≤ 8; `[]` declares none yet). Change them later with
-     * `POST /v1/sandboxes/{id}/tunnel/ports`. Needs a configured tunnel
+     * `PUT /v1/sandboxes/{id}/tunnel/ports`. Needs a configured tunnel
      * server and a host that runs the tunnel client; otherwise
      * `UNSUPPORTED_CAPABILITY`.
      */

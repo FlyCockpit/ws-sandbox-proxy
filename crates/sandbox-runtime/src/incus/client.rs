@@ -4555,13 +4555,25 @@ impl IncusClient {
         headers: &[&str],
         timeout: Duration,
     ) -> Result<serde_json::Value, RuntimeError> {
+        self.query_body_timed_with_mode(method, path, body, headers, timeout, false)
+    }
+
+    pub(super) fn query_body_timed_with_mode(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        headers: &[&str],
+        timeout: Duration,
+        require_stream: bool,
+    ) -> Result<serde_json::Value, RuntimeError> {
         let started = Instant::now();
         use std::sync::atomic::Ordering;
         let mut args = vec!["query", "--raw", "-X", method];
         for header in headers {
             args.extend(["--header", header]);
         }
-        let attempted = if self.query_body_mode.load(Ordering::Acquire) == 1 {
+        let attempted = if !require_stream && self.query_body_mode.load(Ordering::Acquire) == 1 {
             None
         } else {
             Some(self.run_with_stdin_timed(
@@ -4571,13 +4583,16 @@ impl IncusClient {
                 timeout,
             )?)
         };
-        let out = match attempted {
-            Some(out) if !rejects_data_file_flag(&out) => {
-                self.query_body_mode.store(2, Ordering::Release);
-                out
-            }
+        let (out, streamed) = match attempted {
+            Some(out) if !rejects_data_file_flag(&out) => (out, true),
             _ => {
                 self.query_body_mode.store(1, Ordering::Release);
+                if require_stream {
+                    return Err(RuntimeError::new(
+                        SandboxErrorCode::HostRuntimeUnsupported,
+                        "incus CLI did not send the request because it lacks streamed bodies",
+                    ));
+                }
                 if body.len() > INLINE_QUERY_BODY_MAX {
                     return Err(RuntimeError::new(
                         SandboxErrorCode::Internal,
@@ -4596,26 +4611,40 @@ impl IncusClient {
                         format!("incus query {method} deadline elapsed before the inline retry"),
                     ));
                 }
-                self.run_bounded(
-                    &[args.as_slice(), &["-d", body, path]].concat(),
+                (
+                    self.run_bounded(
+                        &[args.as_slice(), &["-d", body, path]].concat(),
+                        false,
+                        remaining,
+                    )?,
                     false,
-                    remaining,
-                )?
+                )
             }
         };
-        if !headers.is_empty() {
-            if out.exit_code != 0 && out.stderr.contains("unknown flag: --header") {
-                // Flag parsing fails before any daemon request. Retain the
-                // established identity-specific writer on older supported CLIs.
-                self.acl_update_mode.store(1, Ordering::Release);
-                return Err(RuntimeError::new(
-                    SandboxErrorCode::HostRuntimeUnsupported,
-                    "incus CLI does not support conditional ACL updates",
-                ));
-            }
-            self.acl_update_mode.store(2, Ordering::Release);
+        if !headers.is_empty()
+            && out.exit_code != 0
+            && out.stderr.contains("unknown flag: --header")
+        {
+            // Flag parsing fails before any daemon request. Retain the
+            // established identity-specific writer on older supported CLIs.
+            self.acl_update_mode.store(1, Ordering::Release);
+            return Err(RuntimeError::new(
+                SandboxErrorCode::HostRuntimeUnsupported,
+                "incus CLI does not support conditional ACL updates",
+            ));
         }
-        match parse_query_envelope(&out) {
+        let response = parse_query_envelope(&out);
+        // A successful daemon request proves that the CLI parsed these
+        // flags. A child that died early cannot seed positive caches.
+        if matches!(&response, QueryEnvelope::Sync(_)) {
+            if streamed {
+                self.query_body_mode.store(2, Ordering::Release);
+            }
+            if !headers.is_empty() {
+                self.acl_update_mode.store(2, Ordering::Release);
+            }
+        }
+        match response {
             QueryEnvelope::Error(err) => Err(api_status_error(err)),
             QueryEnvelope::Sync(metadata) => Ok(metadata),
             QueryEnvelope::Unparseable => Err(host_cli_error("query", &out)),

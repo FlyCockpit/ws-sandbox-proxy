@@ -400,9 +400,10 @@ export function tunnelRefused(reason: TunnelRefusalReason) {
     tunnel_off: "Preview tunnels are not configured on this deployment.",
     tunnel_no_host: "No eligible host runs preview tunnels for you.",
     tunnel_host_unsupported: "This sandbox's host does not run preview tunnels.",
+    tunnel_live_ports_unsupported:
+      "Update the host daemon and Incus CLI to add the first preview port to a running sandbox.",
     tunnel_not_shared: "The host owner does not allow preview tunnels for other users' sandboxes.",
-    tunnel_not_enabled:
-      "This sandbox was created without network.tunnelPorts; only tunnel sandboxes change their ports.",
+    tunnel_not_enabled: "This sandbox has no preview tunnel port declaration.",
   };
   return sandboxOrpcError(SandboxErrorCode.unsupportedCapability, messages[reason], "BAD_REQUEST", {
     capability: "tunnel",

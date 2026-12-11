@@ -64,11 +64,12 @@ pub(crate) struct TunnelSettings {
 }
 
 impl TunnelSettings {
-    pub(crate) fn capability(&self) -> TunnelCapabilityV11 {
+    fn capability(&self, live_ports: bool) -> TunnelCapabilityV11 {
         TunnelCapabilityV11 {
             client_sha256: self.client_sha256.clone(),
             max_tunnels: self.max_tunnels,
             allow_for_others: self.allow_for_others,
+            live_ports,
         }
     }
 }
@@ -351,7 +352,8 @@ impl TunnelManager {
     }
 
     pub(crate) fn capability(&self) -> TunnelCapabilityV11 {
-        self.settings.capability()
+        self.settings
+            .capability(self.runtime.supports_live_tunnel_ports())
     }
 
     fn dir(&self, sandbox_id: &str) -> PathBuf {

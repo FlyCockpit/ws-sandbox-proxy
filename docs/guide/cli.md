@@ -525,10 +525,12 @@ less the umask).
 
 ### Preview tunnels
 
-For a sandbox created with declared tunnel ports (see
-[preview tunnels](./tunnels.md)):
+Declare ports when you create a sandbox or add them once a workload is running.
+See [preview tunnels](./tunnels.md) for node requirements.
 
 ```sh
+wssp sandbox create --template <template> --pool <pool> --port 3000 --port 8080 --wait
+wssp sandbox ports set <running-sandbox-id> --add 3000
 wssp sandbox ports get <sandbox-id>
 wssp sandbox ports expose <sandbox-id> 3000 8080
 wssp sandbox ports set <sandbox-id> --add 5173 --remove 8080

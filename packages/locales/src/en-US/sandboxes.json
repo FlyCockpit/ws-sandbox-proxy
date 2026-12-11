@@ -1019,11 +1019,11 @@
     "forwardLabel": "Forward a port to your computer",
     "forwardHint": "Replace 8080 with the port your app listens on inside the sandbox, then open http://localhost:8080.",
     "copyForward": "Copy port forward command",
-    "declared": "Preview ports declared at create: {{ports}}",
+    "declared": "Declared preview ports: {{ports}}",
     "linkLabel": "Share a preview of port {{port}}",
     "copyLink": "Copy preview link command for port {{port}}",
     "cliOnly": "Shareable preview links are made with the wssp CLI or the API today; the dashboard cannot create them yet.",
-    "noTunnel": "This sandbox was created without preview ports, so it cannot get a shareable link. A port forward still works.",
+    "noTunnel": "Add a preview port with wssp sandbox ports set before sharing a link.",
     "guide": "Preview tunnels guide",
     "guideCli": "CLI guide: shells and port forwards"
   }

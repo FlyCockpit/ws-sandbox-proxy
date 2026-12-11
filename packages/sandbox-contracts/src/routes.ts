@@ -1155,6 +1155,30 @@ const KEY_ROUTES = {
   },
 } as const satisfies Record<string, SdkRoute>;
 
+const tunnelPortsUpdateRoute = {
+  method: "post",
+  path: "/v1/sandboxes/{id}/tunnel/ports",
+  summary:
+    "Declare or remove preview ports, including the first port on a running workload. The host changes its network plan and stops forwarding a removed port; removing an exposed port replaces the tunnel, so every link to it stops working. Audited.",
+  feature: "sandboxes.tunnel",
+  scopes: ["sandboxes:tunnel"],
+  idempotency: false,
+  successStatus: 200,
+  body: updateTunnelPortsBodySchema,
+  params: resourceIdParamsSchema,
+  query: emptyQuerySchema,
+  response: { name: "SandboxTunnelPorts", schema: sandboxTunnelPortsSchema },
+  notFound: "sandbox.not_found",
+  paginated: false,
+  errors: [
+    "UNSUPPORTED_CAPABILITY",
+    "sandbox.state_conflict",
+    "sandbox.tunnel_ports_limit",
+    "sandbox.tunnel_not_ready",
+    "sandbox.tunnel_unavailable",
+  ],
+} as const satisfies SdkRoute;
+
 export const JSON_ROUTES = {
   ...KEY_ROUTES,
   ...HOST_ROUTES,
@@ -1484,28 +1508,8 @@ export const JSON_ROUTES = {
     paginated: false,
     errors: ["sandbox.tunnel_not_found", "UNSUPPORTED_CAPABILITY"],
   },
-  updateSandboxTunnelPorts: {
-    method: "post",
-    path: "/v1/sandboxes/{id}/tunnel/ports",
-    summary:
-      "Add or remove a tunnel sandbox's declared ports at runtime. The host changes its network plan and stops forwarding a removed port; removing an exposed port replaces the tunnel, so every link to it stops working. Audited.",
-    feature: "sandboxes.tunnel",
-    scopes: ["sandboxes:tunnel"],
-    idempotency: false,
-    successStatus: 200,
-    body: updateTunnelPortsBodySchema,
-    params: resourceIdParamsSchema,
-    query: emptyQuerySchema,
-    response: { name: "SandboxTunnelPorts", schema: sandboxTunnelPortsSchema },
-    notFound: "sandbox.not_found",
-    paginated: false,
-    errors: [
-      "UNSUPPORTED_CAPABILITY",
-      "sandbox.tunnel_ports_limit",
-      "sandbox.tunnel_not_ready",
-      "sandbox.tunnel_unavailable",
-    ],
-  },
+  updateSandboxTunnelPorts: tunnelPortsUpdateRoute,
+  putSandboxTunnelPorts: { ...tunnelPortsUpdateRoute, method: "put" },
   createSandboxTunnelLink: {
     method: "post",
     path: "/v1/sandboxes/{id}/tunnel/links",

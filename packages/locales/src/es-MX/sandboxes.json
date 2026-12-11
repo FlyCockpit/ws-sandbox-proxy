@@ -1019,11 +1019,11 @@
     "forwardLabel": "Reenviar un puerto a tu computadora",
     "forwardHint": "Cambia 8080 por el puerto en el que escucha tu app dentro del sandbox y luego abre http://localhost:8080.",
     "copyForward": "Copiar comando de reenvío de puerto",
-    "declared": "Puertos de vista previa declarados al crear: {{ports}}",
+    "declared": "Puertos de vista previa declarados: {{ports}}",
     "linkLabel": "Compartir una vista previa del puerto {{port}}",
     "copyLink": "Copiar comando del enlace de vista previa del puerto {{port}}",
     "cliOnly": "Por ahora, los enlaces de vista previa para compartir se crean con la CLI de wssp o con la API; el panel todavía no puede crearlos.",
-    "noTunnel": "Este sandbox se creó sin puertos de vista previa, así que no puede tener un enlace para compartir. El reenvío de puertos sí funciona.",
+    "noTunnel": "Agrega un puerto de vista previa con wssp sandbox ports set antes de compartir un enlace.",
     "guide": "Guía de túneles de vista previa",
     "guideCli": "Guía de la CLI: shells y reenvío de puertos"
   }

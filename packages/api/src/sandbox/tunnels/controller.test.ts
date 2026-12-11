@@ -112,7 +112,18 @@ function matches(row: Row, where: Record<string, unknown>) {
 vi.mock("@wssp/db", () => {
   const client = {
     sandboxTunnel: {
-      findMany: vi.fn(async () => [...db.rows.values()].map((row) => ({ ...row }))),
+      findMany: vi.fn(async (args?: { where?: { sandboxId?: { in?: string[] } } }) => {
+        const due = args?.where?.sandboxId?.in;
+        return [...db.rows.values()]
+          .filter(
+            (row) =>
+              !due ||
+              (due.includes(row.sandboxId) &&
+                ((row.creatingUntil !== null && row.creatingUntil.getTime() > db.clock) ||
+                  (row.serverKey !== null && (row.sweepLabel || row.closedAt !== null)))),
+          )
+          .map((row) => ({ ...row }));
+      }),
       count: vi.fn(async (args?: { where?: { OR?: unknown[] } }) =>
         args?.where?.OR
           ? [...db.rows.values()].filter((row) => row.closedAt === null || row.serverKey !== null)
@@ -248,13 +259,14 @@ vi.mock("@wssp/db", () => {
     $queryRaw: vi.fn(async (query: TemplateStringsArray, ...values: unknown[]) => {
       const sql = query.join("?");
       const now = new Date(db.clock);
-      if (sql.includes("tunnelPortsAckHostId")) return db.portsDue;
+      if (sql.includes("ORDER BY id LIMIT")) return db.portsDue;
       if (sql.includes("FROM sandbox_tunnel")) {
-        const [sandboxId, userId, serverKey, generation, creatingUntil] = values;
+        const [sandboxId, userId, serverKey, generation, holdOrHost, tunTunnelId] = values;
         const row = db.rows.get(String(sandboxId));
-        return row && matches(row, { userId, serverKey, generation, creatingUntil })
-          ? [{ now }]
-          : [];
+        const where = sql.includes('"closedAt" IS NULL')
+          ? { hostId: holdOrHost, tunTunnelId, closedAt: null }
+          : { creatingUntil: holdOrHost };
+        return row && matches(row, { userId, serverKey, generation, ...where }) ? [{ now }] : [];
       }
       if (sql.includes("FROM sandbox_host")) {
         const beat = db.host.lastHeartbeatAt;
@@ -1457,7 +1469,7 @@ describe("tunnel controller: runtime port changes", () => {
     const original = prisma.$queryRaw.getMockImplementation();
     prisma.$queryRaw.mockImplementation(
       async (query: TemplateStringsArray, ...values: unknown[]) => {
-        if (!query.join("?").includes("tunnelPortsAckHostId")) return original?.(query, ...values);
+        if (!query.join("?").includes("ORDER BY id LIMIT")) return original?.(query, ...values);
         const from = values[0] as string;
         return all.filter((sandbox) => sandbox.id > from).slice(0, 500);
       },
@@ -1551,10 +1563,12 @@ describe("tunnel controller: runtime port changes", () => {
       ...unknown[],
     ];
     const text = query.join("?");
-    expect(text).toContain('"sandboxHostId" = ?');
+    expect(text).toContain('"sandboxHostId" = current_host.id');
+    expect(text).toContain('"connectionEpoch" = ?');
     expect(text).toContain('<= "tunnelPortsRevision"');
     expect(values).toContain("host-1");
     expect(values).toContain(4);
+    expect(values).toContain(7);
     // Refusals never acknowledge.
     for (const outcome of ["absent", "refused", "failed"] as const)
       await t.controller.onPortsStatus("host-1", 7, {

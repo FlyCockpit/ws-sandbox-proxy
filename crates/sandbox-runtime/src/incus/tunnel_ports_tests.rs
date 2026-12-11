@@ -10,7 +10,7 @@ use super::network::{
     SandboxNetworkPlan, TUNNEL_INGRESS_RULE_TAG, sandbox_network_names, test_plan,
     with_tunnel_variant,
 };
-use super::shim_tests::client_for;
+use super::shim_tests::{client_for, client_for_with_log};
 use crate::egress::TunnelPortsPending;
 
 fn tunnel_plan(ports: &[u16]) -> SandboxNetworkPlan {
@@ -150,19 +150,32 @@ fn ports_are_added_and_removed_in_the_acl_and_the_record_together() {
 }
 
 #[test]
-fn only_tunnel_sandboxes_with_a_recorded_plan_change_ports() {
+fn first_declaration_uses_the_existing_guest_pin() {
     let client = client_for("running");
     // No plan on this host.
     let (result, kept) = update(&client, 1, &[3000]);
     assert_eq!(result.outcome, Outcome::Absent);
     assert!(kept.is_empty());
-    // A sandbox created without tunnels is never pinned at runtime.
+    // An ordinary sandbox already has a pin and an ACL with no tunnel rule.
     let plain = test_plan("sbx-1");
     applied(&client, &plain);
-    let (result, kept) = update(&client, 1, &[3000]);
-    assert_eq!(result.outcome, Outcome::Refused);
-    assert!(kept.is_empty());
     assert_eq!(live_tunnel_ports(&client), None);
+    let (result, kept) = update(&client, 1, &[3000]);
+    assert_eq!((result.outcome, result.revision), (Outcome::Applied, 1));
+    assert_eq!(kept, vec![Vec::<u16>::new()]);
+    let enabled = client.persisted_enforcement_plan("sbx-1").unwrap();
+    assert_eq!(enabled.guest_ipv4(), plain.guest_ipv4());
+    assert_eq!(
+        enabled.rules,
+        with_tunnel_variant(&plain.rules, plain.gateway, &[3000])
+    );
+    assert_eq!(live_tunnel_ports(&client).as_deref(), Some("3000"));
+    assert!(live_matches_record(&client, &plain));
+    let (result, _) = update(&client, 2, &[]);
+    assert_eq!((result.outcome, result.revision), (Outcome::Applied, 2));
+    assert_eq!(recorded(&client).tunnel_ports, Some(vec![]));
+    assert_eq!(live_tunnel_ports(&client), None);
+    assert!(live_matches_record(&client, &plain));
     // Malformed requests never reach the host's state.
     let err = client
         .update_tunnel_ports("sbx-1", 1, &[4000, 3000], &|_| {})
@@ -180,6 +193,10 @@ fn leave_pending(client: &IncusClient, revision: u64, ports: &[u16], live: &[u16
     let path = client.plans_dir().join("sbx-1.json");
     let mut record: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    if record["settings"]["tunnel_ports"].is_null() {
+        record["settings"]["tunnel_ports"] = serde_json::json!([]);
+        record[super::tunnel_ports::FIRST_ACTIVATION] = true.into();
+    }
     record["settings"]["tunnel_pending"] = serde_json::to_value(TunnelPortsPending {
         revision,
         ports: ports.to_vec(),
@@ -200,6 +217,224 @@ fn leave_pending(client: &IncusClient, revision: u64, ports: &[u16], live: &[u16
             Ok(())
         })
         .expect("seed the live ACL");
+}
+
+#[test]
+fn first_declaration_recovers_with_a_fresh_client_on_either_side_of_the_acl_write() {
+    for live in [&[][..], &[3000][..]] {
+        let client = client_for("running");
+        let plain = test_plan("sbx-1");
+        applied(&client, &plain);
+        // Interrupt the actual update after intent is durable and before
+        // Incus receives the conditional write.
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.update_tunnel_ports("sbx-1", 1, &[3000], &|kept| {
+                assert!(kept.is_empty());
+                panic!("interrupted before the conditional write");
+            })
+        }));
+        assert!(interrupted.is_err());
+        assert_eq!(recorded(&client).tunnel_ports, Some(vec![]));
+        assert_eq!(recorded(&client).tunnel_pending.unwrap().revision, 1);
+        assert_eq!(live_tunnel_ports(&client), None);
+        if !live.is_empty() {
+            // Also cover the state left if Incus applied the conditional
+            // write but the daemon died before committing the record.
+            leave_pending(&client, 1, &[3000], live);
+        }
+        let mut restarted = IncusClient::new(client.binary.clone(), client.project.clone());
+        restarted.state_dir = client.state_dir.clone();
+        drop(client);
+        assert!(live_matches_record(&restarted, &plain));
+        let pending = restarted.persisted_enforcement_plan("sbx-1").unwrap();
+        assert!(pending.tunnel_first_activation);
+        assert!(!pending.tunnel_enabled());
+        assert!(pending.tunnel_target_ports().is_empty());
+
+        let (result, _) = update(&restarted, 1, &[3000]);
+        assert_eq!((result.outcome, result.revision), (Outcome::Applied, 1));
+        assert_eq!(live_tunnel_ports(&restarted).as_deref(), Some("3000"));
+        let (replay, kept) = update(&restarted, 1, &[5173]);
+        assert_eq!((replay.outcome, replay.revision), (Outcome::Applied, 1));
+        assert!(kept.is_empty());
+        assert_eq!(live_tunnel_ports(&restarted).as_deref(), Some("3000"));
+        assert_eq!(recorded(&restarted).tunnel_pending, None);
+        assert!(restarted.live_acl_matches_record("sbx-1"));
+    }
+}
+
+#[test]
+fn first_declaration_does_not_ratify_an_existing_unrecorded_rule() {
+    let client = client_for("running");
+    let plain = test_plan("sbx-1");
+    applied(&client, &plain);
+    let path = client.plans_dir().join("sbx-1.json");
+    let committed = std::fs::read(&path).unwrap();
+    leave_pending(&client, 1, &[3000], &[3000]);
+    std::fs::write(path, committed).unwrap();
+
+    let error = client
+        .update_tunnel_ports("sbx-1", 1, &[3000], &|_| {})
+        .expect_err("unrecorded tunnel rule");
+    assert_eq!(error.code, SandboxErrorCode::IdempotencyConflict);
+    assert_eq!(recorded(&client).tunnel_ports, None);
+    assert_eq!(recorded(&client).tunnel_pending, None);
+    assert!(!client.live_acl_matches_record("sbx-1"));
+}
+
+#[test]
+fn older_inline_cli_keeps_compact_updates_and_refuses_an_unrecoverable_write() {
+    let (client, log) = client_for_with_log("running");
+    applied(&client, &tunnel_plan(&[]));
+    let inline_cli = log.parent().unwrap().join("cli-without-data-file");
+    std::fs::write(&inline_cli, "").unwrap();
+    let mut restarted = IncusClient::new(client.binary.clone(), client.project.clone());
+    restarted.state_dir = client.state_dir.clone();
+    assert!(!restarted.supports_live_tunnel_ports());
+    // A sandbox enabled at create can still change ports on the inline CLI.
+    assert_eq!(update(&restarted, 1, &[3000]).0.outcome, Outcome::Applied);
+
+    // Standalone DNS fences can grow an ACL past the inline argv limit.
+    std::fs::remove_file(&inline_cli).unwrap();
+    seed_large_dns_acl(&client);
+    std::fs::write(&inline_cli, "").unwrap();
+    let error = restarted
+        .update_tunnel_ports("sbx-1", 2, &[5173], &|_| {
+            panic!("must not prepare an oversized PUT")
+        })
+        .expect_err("too large for the inline CLI");
+    assert_eq!(error.code, SandboxErrorCode::HostRuntimeUnsupported);
+    assert_eq!(recorded(&restarted).tunnel_pending, None);
+    assert_eq!(recorded(&restarted).tunnel_revision, 1);
+    assert_eq!(live_tunnel_ports(&restarted).as_deref(), Some("3000"));
+}
+
+fn seed_large_dns_acl(client: &IncusClient) {
+    let (_, acl) = sandbox_network_names("sbx-1");
+    client
+        .update_acl(&acl, std::time::Duration::from_secs(10), |metadata| {
+            metadata["egress"] = (0..1000)
+                .map(|index| {
+                    serde_json::json!({
+                        "action": "reject", "destination": "128.66.0.7/32", "state": "enabled",
+                        "description": format!("wssp-dns-fence-{index:04}"),
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into();
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn oversized_pending_acl_rolls_back_on_a_cold_streaming_cli_without_a_hello() {
+    let client = client_for("running");
+    applied(&client, &test_plan("sbx-1"));
+    seed_large_dns_acl(&client);
+    leave_pending(&client, 1, &[3000], &[3000]);
+    let mut restarted = IncusClient::new(client.binary.clone(), client.project.clone());
+    restarted.state_dir = client.state_dir.clone();
+    drop(client);
+    {
+        let lock = restarted.sandbox_lock("sbx-1");
+        let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        restarted.resolve_tunnel_pending_locked("sbx-1").unwrap();
+    }
+    assert_eq!(recorded(&restarted).tunnel_pending, None);
+    assert_eq!(live_tunnel_ports(&restarted), None);
+    let (_, acl) = sandbox_network_names("sbx-1");
+    assert_eq!(
+        restarted
+            .read_sandbox_acl(&acl)
+            .unwrap()
+            .unwrap()
+            .egress
+            .len(),
+        1000
+    );
+}
+
+#[test]
+fn a_query_that_dies_before_parsing_never_qualifies_the_cli() {
+    let (client, log) = client_for_with_log("running");
+    let fail_probe = log.parent().unwrap().join("cli-query-exits-before-parsing");
+    std::fs::write(&fail_probe, "").unwrap();
+    assert!(!client.supports_live_tunnel_ports());
+    assert!(!client.supports_live_tunnel_ports());
+    std::fs::remove_file(fail_probe).unwrap();
+    assert!(client.supports_live_tunnel_ports());
+}
+
+#[test]
+fn first_declaration_rollback_waits_for_streaming_and_restores_the_plain_plan() {
+    let (client, log) = client_for_with_log("running");
+    applied(&client, &test_plan("sbx-1"));
+    let inline_cli = log.parent().unwrap().join("cli-without-data-file");
+    let error = client
+        .update_tunnel_ports("sbx-1", 1, &[3000], &|_| {
+            std::fs::write(&inline_cli, "").unwrap();
+        })
+        .expect_err("first declaration cannot fall back to an inline request");
+    assert_eq!(error.code, SandboxErrorCode::HostRuntimeUnsupported);
+    assert_eq!(recorded(&client).tunnel_pending.unwrap().revision, 1);
+    assert_eq!(recorded(&client).tunnel_ports, Some(vec![]));
+    assert_eq!(live_tunnel_ports(&client), None);
+    assert!(client.live_acl_matches_record("sbx-1"));
+    // Also cover a landed PUT and restart while the CLI can only send inline.
+    std::fs::remove_file(&inline_cli).unwrap();
+    leave_pending(&client, 1, &[3000], &[3000]);
+    std::fs::write(&inline_cli, "").unwrap();
+    let mut restarted = IncusClient::new(client.binary.clone(), client.project.clone());
+    restarted.state_dir = client.state_dir.clone();
+    let lock = restarted.sandbox_lock("sbx-1");
+    let _guard = lock.lock().unwrap();
+    assert!(
+        restarted.probe_atomic_acl_updates(),
+        "the inline path works"
+    );
+    assert_eq!(
+        restarted
+            .resolve_tunnel_pending_locked("sbx-1")
+            .unwrap_err()
+            .code,
+        SandboxErrorCode::HostRuntimeUnsupported
+    );
+    assert_eq!(recorded(&restarted).tunnel_pending.unwrap().revision, 1);
+    assert_eq!(live_tunnel_ports(&restarted).as_deref(), Some("3000"));
+    assert!(restarted.live_acl_matches_record("sbx-1"));
+    std::fs::remove_file(&inline_cli).unwrap();
+    restarted.resolve_tunnel_pending_locked("sbx-1").unwrap();
+    assert_eq!(recorded(&restarted).tunnel_pending, None);
+    assert_eq!(recorded(&restarted).tunnel_ports, None);
+    assert_eq!(live_tunnel_ports(&restarted), None);
+}
+
+#[test]
+fn first_declaration_marker_survives_legacy_rollback_and_is_ignored_after_legacy_commit() {
+    let client = client_for("running");
+    applied(&client, &test_plan("sbx-1"));
+    leave_pending(&client, 1, &[3000], &[]);
+    let path = client.plans_dir().join("sbx-1.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    // 1.6.0 can clear or settle its pending tuple and leaves the unknown envelope field alone.
+    record["settings"]["tunnel_pending"] = serde_json::Value::Null;
+    std::fs::write(&path, record.to_string()).unwrap();
+    assert!(
+        !client
+            .persisted_enforcement_plan("sbx-1")
+            .unwrap()
+            .tunnel_enabled()
+    );
+    record["settings"]["tunnel_revision"] = 1.into();
+    std::fs::write(path, record.to_string()).unwrap();
+    assert!(
+        client
+            .persisted_enforcement_plan("sbx-1")
+            .unwrap()
+            .tunnel_enabled()
+    );
 }
 
 #[test]

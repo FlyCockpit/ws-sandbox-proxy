@@ -328,11 +328,53 @@ pub(super) fn api_rule(rule: &AclRule) -> serde_json::Value {
     value
 }
 
+fn acl_put_body(metadata: &serde_json::Value, revision: &str) -> String {
+    let mut config = metadata["config"].clone();
+    config["user.wssp.acl-revision"] = revision.into();
+    serde_json::json!({
+        "description": metadata.get("description").and_then(serde_json::Value::as_str).unwrap_or_default(),
+        "config": config, "ingress": metadata["ingress"], "egress": metadata["egress"],
+    })
+    .to_string()
+}
+
 impl IncusClient {
     pub(crate) fn supports_atomic_acl_updates(&self) -> bool {
         self.acl_update_mode
             .load(std::sync::atomic::Ordering::Acquire)
             != 1
+    }
+
+    /// An unknown mode permits probing during provisioning. A live tunnel
+    /// offer needs evidence that the client accepts the conditional header
+    /// before a write-ahead record can depend on it for recovery.
+    pub(crate) fn probe_atomic_acl_updates(&self) -> bool {
+        self.probe_acl_transport(false)
+    }
+
+    pub(crate) fn supports_live_tunnel_ports(&self) -> bool {
+        // A first declaration may encounter an ACL enlarged by standing
+        // DNS fences. Taking that contract requires the full-body transport.
+        self.probe_acl_transport(true)
+    }
+
+    fn probe_acl_transport(&self, require_stream: bool) -> bool {
+        use std::sync::atomic::Ordering;
+        match (self.acl_update_mode.load(Ordering::Acquire), require_stream) {
+            (1, false) => false,
+            (2, false) => true,
+            (2, true) if self.query_body_mode.load(Ordering::Acquire) == 2 => true,
+            _ => self
+                .query_body_timed_with_mode(
+                    "GET",
+                    &with_query_params("/1.0", &[("project", self.project.as_str())]),
+                    "",
+                    &["If-Match: *"],
+                    self.agent_timeout.min(std::time::Duration::from_secs(3)),
+                    require_stream,
+                )
+                .is_ok(),
+        }
     }
 
     /// One read-modify-PUT under the FIFO lane, with one cumulative call budget.
@@ -344,10 +386,40 @@ impl IncusClient {
         timeout: std::time::Duration,
         edit: impl FnOnce(&mut serde_json::Value) -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
+        self.update_acl_with_intent(
+            name,
+            timeout,
+            edit,
+            None::<fn() -> Result<(), RuntimeError>>,
+            false,
+        )
+    }
+
+    /// Prepare the conditional write before making the tunnel edit durable.
+    /// First enablement requires a full-body transport for later rollback.
+    pub(super) fn update_acl_with_intent(
+        &self,
+        name: &str,
+        timeout: std::time::Duration,
+        edit: impl FnOnce(&mut serde_json::Value) -> Result<(), RuntimeError>,
+        write_ahead: Option<impl FnOnce() -> Result<(), RuntimeError>>,
+        require_stream: bool,
+    ) -> Result<(), RuntimeError> {
         if !self.supports_atomic_acl_updates() {
             return Err(RuntimeError::new(
                 SandboxErrorCode::HostRuntimeUnsupported,
                 "incus CLI does not support conditional ACL updates",
+            ));
+        }
+        if require_stream
+            && self
+                .query_body_mode
+                .load(std::sync::atomic::Ordering::Acquire)
+                != 2
+        {
+            return Err(RuntimeError::new(
+                SandboxErrorCode::HostRuntimeUnsupported,
+                "live tunnel writes need conditional ACL updates with a streamed body",
             ));
         }
         let deadline = std::time::Instant::now() + timeout;
@@ -358,7 +430,6 @@ impl IncusClient {
             deadline.saturating_duration_since(std::time::Instant::now()),
         )?;
         let etag = acl_etag(&metadata)?;
-        edit(&mut metadata)?;
         let mut revision = [0u8; 16];
         getrandom::fill(&mut revision).map_err(|err| {
             RuntimeError::new(
@@ -366,21 +437,37 @@ impl IncusClient {
                 format!("cannot allocate ACL revision: {err}"),
             )
         })?;
-        metadata["config"]["user.wssp.acl-revision"] = revision
+        let revision = revision
             .iter()
             .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-            .into();
-        let body = serde_json::json!({
-            "description": metadata.get("description").and_then(serde_json::Value::as_str).unwrap_or_default(),
-            "config": metadata["config"], "ingress": metadata["ingress"], "egress": metadata["egress"],
-        });
-        self.query_body_timed(
+            .collect::<String>();
+        let inline_intent = write_ahead.is_some()
+            && self
+                .query_body_mode
+                .load(std::sync::atomic::Ordering::Acquire)
+                != 2;
+        let rollback_too_large = inline_intent
+            && acl_put_body(&metadata, &revision).len() > super::client::INLINE_QUERY_BODY_MAX;
+        edit(&mut metadata)?;
+        let body = acl_put_body(&metadata, &revision);
+        if rollback_too_large
+            || (inline_intent && body.len() > super::client::INLINE_QUERY_BODY_MAX)
+        {
+            return Err(RuntimeError::new(
+                SandboxErrorCode::HostRuntimeUnsupported,
+                "this Incus CLI cannot send the complete tunnel ACL for an update or rollback",
+            ));
+        }
+        if let Some(write_ahead) = write_ahead {
+            write_ahead()?;
+        }
+        self.query_body_timed_with_mode(
             "PUT",
             &path,
-            &body.to_string(),
+            &body,
             &[&format!("If-Match: \"{etag}\"")],
             deadline.saturating_duration_since(std::time::Instant::now()),
+            require_stream,
         )?;
         Ok(())
     }
@@ -888,6 +975,7 @@ impl IncusClient {
         plan.rules = recorded.rules;
         plan.mode = recorded.mode;
         plan.settings = recorded.settings;
+        plan.tunnel_first_activation = recorded.tunnel_first_activation;
         plan.dnsmasq_base = recorded.dnsmasq_base;
         plan.denied_grants = recorded.denied_grants;
         Ok(())
@@ -4154,6 +4242,9 @@ impl IncusClient {
         if let Some(hash) = &plan.policy_hash {
             record["hash"] = serde_json::Value::String(hash.clone());
         }
+        if plan.tunnel_first_activation {
+            record[super::tunnel_ports::FIRST_ACTIVATION] = true.into();
+        }
         let record = record.to_string();
         self.write_durable_record(
             &self.plans_dir(),
@@ -4339,6 +4430,12 @@ impl IncusClient {
             return Ok(None);
         }
         let (network_name, acl_name) = sandbox_network_names(sandbox_id);
+        // A released daemon can settle the revision without clearing this newer key.
+        let tunnel_first_activation = parsed[super::tunnel_ports::FIRST_ACTIVATION] == true
+            && settings.as_ref().is_some_and(|settings| {
+                settings.tunnel_revision == 0
+                    && settings.tunnel_ports.as_ref().is_some_and(Vec::is_empty)
+            });
         Ok(Some(SandboxNetworkPlan {
             sandbox_id: sandbox_id.to_string(),
             binding: None,
@@ -4353,6 +4450,7 @@ impl IncusClient {
             resolved_domains: Vec::new(),
             mode,
             settings,
+            tunnel_first_activation,
             dnsmasq_base,
             denied_grants,
         }))

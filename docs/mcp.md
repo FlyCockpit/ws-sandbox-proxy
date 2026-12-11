@@ -270,9 +270,10 @@ authority is still moving when the request arrives gets HTTP 503 with
 
 ### Preview tunnels
 
-For a sandbox created with `network.tunnelPorts`: `sandbox_tunnel_expose` opens
-the tunnel (poll `sandbox_tunnel_get` until `connected`), `sandbox_tunnel_close`
-closes it and `sandbox_tunnel_ports` changes the declared ports. Access links
+`sandbox_tunnel_ports` changes the declared ports and can enable tunnels on a
+running workload. You can also declare ports at create with `network.tunnelPorts`.
+`sandbox_tunnel_expose` opens the tunnel (poll `sandbox_tunnel_get` until
+`connected`) and `sandbox_tunnel_close` closes it. Access links
 (`wssp sandbox ports link`) and their revocation have no tool: a link is a
 bearer secret for a person's browser, and one an agent minted would land in its
 transcript and its model provider's logs. As with the CLI's `wssp sandbox ports`
@@ -280,7 +281,10 @@ commands, the native tunnel calls take no idempotency key, so these tools accept
 none and return none. A retry is harmless: exposing the same ports again returns
 the tunnel unchanged (a tunnel in `error` is tried again, as a fresh expose
 would) and closing a closed tunnel returns it as closed; after a
-lost reply, `sandbox_tunnel_get` shows the current state.
+lost expose or close reply, `sandbox_tunnel_get` shows the current exposure.
+After a lost port-change reply, `sandbox_get` shows the current declaration
+with the `sandboxes:read` scope. Repeating the same add and remove applies
+them to the current declaration.
 
 ### What MCP leaves out
 

@@ -537,6 +537,8 @@ impl FakeState {
             });
         self.root_disks
             .remove(&crate::default_incus_instance_name(&request.sandbox_id));
+        self.tunnel_targets.remove(&request.sandbox_id);
+        self.tunnel_revisions.remove(&request.sandbox_id);
         Ok(KillSandboxResponse {
             sandbox: SandboxRecord {
                 sandbox_id: sandbox.sandbox_id,
@@ -1805,8 +1807,7 @@ impl FakeRuntime {
         Self::default()
     }
 
-    /// Preview tunnels: record `sandbox_id`'s plan target (tests; a create
-    /// with tunnel ports records `10.0.0.2` itself).
+    /// Preview tunnels: record `sandbox_id`'s plan target for a test.
     pub fn set_tunnel_target(&self, sandbox_id: &str, target: std::net::Ipv4Addr, ports: Vec<u16>) {
         self.state
             .lock()
@@ -2183,6 +2184,10 @@ fn simulated<T>(value: T) -> crate::Completed<T> {
 }
 
 impl SandboxRuntime for FakeRuntime {
+    fn supports_live_tunnel_ports(&self) -> bool {
+        true
+    }
+
     fn tunnel_target(&self, sandbox_id: &str) -> Option<(std::net::Ipv4Addr, Vec<u16>)> {
         self.state
             .lock()
@@ -2224,9 +2229,13 @@ impl SandboxRuntime for FakeRuntime {
         };
         before_acl(&kept);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, current)) = state.tunnel_targets.get_mut(sandbox_id) {
-            *current = ports.to_vec();
-        }
+        let Some((_, current)) = state.tunnel_targets.get_mut(sandbox_id) else {
+            return Ok(crate::TunnelPortsUpdate {
+                outcome: Outcome::Absent,
+                revision,
+            });
+        };
+        *current = ports.to_vec();
         state
             .tunnel_revisions
             .insert(sandbox_id.to_string(), revision);

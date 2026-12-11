@@ -17,7 +17,10 @@ vi.mock("@wssp/queue", () => ({ redisConnection: {} }));
 vi.mock("@wssp/db", async () => ({
   default: (await (await import("@wssp/db/testing/pg")).pgTestDatabase()).prisma,
 }));
-vi.mock("../sharing-access", () => ({ currentHostUsability: vi.fn(async () => true) }));
+vi.mock("../sharing-access", async (actual) => ({
+  ...(await actual<typeof import("../sharing-access")>()),
+  currentHostUsability: vi.fn(async () => true),
+}));
 const tunServer = vi.hoisted(() => ({
   apiUrl: "https://tunnel.example.com",
   credential: `tnsvc_${"s".repeat(43)}`,
@@ -60,7 +63,8 @@ import { runCapacityQueuePass } from "../capacity-queue";
 import { leaseNow } from "../lease";
 import { createSandbox } from "../services/sandboxes";
 import { poolFixture } from "../testing/pool-fixtures";
-import { seedSandboxInstance } from "../testing/resource-fixtures";
+import { seedSandboxInstance, seedTemplateRevision } from "../testing/resource-fixtures";
+import { bindTunnelBridge, type TunnelHostLink } from "./bridge";
 import { TunnelController } from "./controller";
 import { tunnelLabel } from "./rows";
 import {
@@ -88,11 +92,31 @@ beforeEach(async () => {
   tun.deleteTunnel.mockResolvedValue(undefined);
   tun.tunnelsByLabel.mockResolvedValue([]);
   tun.tunnelsWithLabelPrefix.mockResolvedValue({ ids: [], next: null });
+  bindTunnelBridge({
+    link: (hostId) =>
+      hostId === f.host.id
+        ? {
+            hostId,
+            ownerId: f.id,
+            epoch: f.host.connectionEpoch,
+            reconciledAt: Date.now(),
+            capable: true,
+            plan: true,
+            send: () => true,
+          }
+        : null,
+  });
   await db.inspect.sandboxHost.update({
     where: { id: f.host.id },
     data: {
-      daemonTunnel: { clientSha256: "a".repeat(64), maxTunnels: 4, allowForOthers: false },
+      daemonTunnel: {
+        clientSha256: "a".repeat(64),
+        maxTunnels: 4,
+        allowForOthers: false,
+        livePorts: true,
+      },
       daemonTunnelPorts: true,
+      relayProtocolEpoch: f.host.connectionEpoch,
     },
   });
   await db.inspect.tunnelServerConfig.upsert({
@@ -114,6 +138,7 @@ beforeEach(async () => {
     },
   });
 });
+afterEach(() => bindTunnelBridge(null));
 
 afterEach(async () => {
   // The controller visits every tunnel in this file's disposable database.
@@ -145,8 +170,29 @@ function row(sandboxId: string) {
   return db.inspect.sandboxTunnel.findUnique({ where: { sandboxId } });
 }
 
-function controller(now = () => Date.now()) {
-  return new TunnelController({ tun, now, server: async () => tunServer, bridge: () => null });
+function controller(now = () => Date.now(), send?: TunnelHostLink["send"]) {
+  return new TunnelController({
+    tun,
+    now,
+    server: async () => tunServer,
+    bridge: () =>
+      send
+        ? {
+            link: (hostId) =>
+              hostId === f.host.id
+                ? {
+                    hostId,
+                    ownerId: f.id,
+                    epoch: f.host.connectionEpoch,
+                    reconciledAt: 0,
+                    capable: true,
+                    plan: true,
+                    send,
+                  }
+                : null,
+          }
+        : null,
+  });
 }
 
 it.each(["heartbeat", "reassignment"])(
@@ -373,11 +419,166 @@ describe("runtime tunnel-port changes (PostgreSQL)", () => {
     expect(applied.state).toBe("applied");
   });
 
-  it("refuses a sandbox created without tunnels and more than eight ports", async () => {
+  it("enables a plain running sandbox and keeps it enabled after the last port is removed", async () => {
+    const plain = await sandbox({ tunnelEnabled: false, tunnelPorts: [] });
+    const update = (add: number[], remove: number[] = []) =>
+      updateSandboxTunnelPorts(f.owner, { id: plain.id, add, remove });
+    await expect(update([], [3000])).resolves.toMatchObject({
+      ports: [],
+      revision: 0,
+      state: "applied",
+    });
+    await expect(
+      db.inspect.sandbox.findUniqueOrThrow({ where: { id: plain.id } }),
+    ).resolves.toMatchObject({ tunnelEnabled: false });
+    await expect(update([5173, 3000])).resolves.toMatchObject({
+      ports: [3000, 5173],
+      revision: 1,
+      state: "pending",
+    });
+    await expect(update([3000])).resolves.toMatchObject({ revision: 1, state: "pending" });
+    const ack = {
+      type: "tunnel.portsStatus",
+      sandboxId: plain.id,
+      outcome: "applied",
+      revision: 1,
+    } as const;
+    const converger = controller();
+    await converger.onPortsStatus(f.host.id, f.host.connectionEpoch - 1, ack);
+    await expect(update([3000])).resolves.toMatchObject({ revision: 1, state: "pending" });
+    await converger.onPortsStatus(f.host.id, f.host.connectionEpoch, ack);
+    await expect(update([3000])).resolves.toMatchObject({ revision: 1, state: "applied" });
+    await expect(update([], [3000, 5173])).resolves.toMatchObject({
+      ports: [],
+      revision: 2,
+      state: "pending",
+    });
+    await expect(
+      db.inspect.sandbox.findUniqueOrThrow({ where: { id: plain.id } }),
+    ).resolves.toMatchObject({ tunnelEnabled: true, tunnelPorts: [], tunnelPortsRevision: 2 });
+  });
+
+  it("refuses first enablement with a released daemon while preserving existing updates", async () => {
+    await db.inspect.sandboxHost.update({
+      where: { id: f.host.id },
+      data: {
+        daemonTunnel: { clientSha256: "a".repeat(64), maxTunnels: 4, allowForOthers: false },
+      },
+    });
     const plain = await sandbox({ tunnelEnabled: false, tunnelPorts: [] });
     await expect(
       updateSandboxTunnelPorts(f.owner, { id: plain.id, add: [3000] }),
-    ).rejects.toMatchObject({ data: { reason: "tunnel_not_enabled" } });
+    ).rejects.toMatchObject({ data: { reason: "tunnel_live_ports_unsupported" } });
+    await expect(
+      db.inspect.sandbox.findUniqueOrThrow({ where: { id: plain.id } }),
+    ).resolves.toMatchObject({ tunnelEnabled: false, tunnelPorts: [], tunnelPortsRevision: 0 });
+    const enabled = await sandbox();
+    await expect(
+      updateSandboxTunnelPorts(f.owner, { id: enabled.id, add: [5173] }),
+    ).resolves.toMatchObject({ ports: [3000, 5173], revision: 1, state: "pending" });
+  });
+
+  it("requires a running workload on first enablement", async () => {
+    const plain = { tunnelEnabled: false, tunnelPorts: [] };
+    const stopped = await sandbox({ ...plain, state: "STOPPED" });
+    const managed = await sandbox({ ...plain, purpose: "CREDENTIAL_LOGIN" });
+    await expect(
+      updateSandboxTunnelPorts(f.owner, { id: stopped.id, add: [3000] }),
+    ).rejects.toMatchObject({ data: { code: "sandbox.state_conflict" } });
+    await expect(
+      updateSandboxTunnelPorts(f.owner, { id: managed.id, add: [3000] }),
+    ).rejects.toThrow();
+    await expect(
+      db.inspect.sandbox.findUniqueOrThrow({ where: { id: managed.id } }),
+    ).resolves.toMatchObject({ tunnelEnabled: false, tunnelPortsRevision: 0 });
+  });
+
+  it("does not admit first enablement using an offer retained across disconnect", async () => {
+    const plain = await sandbox({ tunnelEnabled: false, tunnelPorts: [] });
+    const nextEpoch = f.host.connectionEpoch + 1;
+    await db.inspect.sandboxHost.update({
+      where: { id: f.host.id },
+      data: {
+        status: "DISCONNECTED",
+        connectionEpoch: nextEpoch,
+        relayProtocolEpoch: nextEpoch,
+      },
+    });
+    await expect(
+      updateSandboxTunnelPorts(f.owner, { id: plain.id, add: [3000] }),
+    ).rejects.toMatchObject({ data: { reason: "tunnel_host_unsupported" } });
+    await expect(
+      db.inspect.sandbox.findUniqueOrThrow({ where: { id: plain.id } }),
+    ).resolves.toMatchObject({ tunnelEnabled: false, tunnelPorts: [], tunnelPortsRevision: 0 });
+    expect(await db.inspect.sandboxTunnelEvent.count({ where: { sandboxId: plain.id } })).toBe(0);
+  });
+
+  it("rejects a registered offer after the socket disappears before disconnect is recorded", async () => {
+    const plain = await sandbox({ tunnelEnabled: false, tunnelPorts: [] });
+    bindTunnelBridge(null);
+    await expect(
+      updateSandboxTunnelPorts(f.owner, { id: plain.id, add: [3000] }),
+    ).rejects.toMatchObject({ data: { code: "sandbox.state_conflict" } });
+    await expect(
+      db.inspect.sandbox.findUniqueOrThrow({ where: { id: plain.id } }),
+    ).resolves.toMatchObject({ tunnelEnabled: false, tunnelPorts: [], tunnelPortsRevision: 0 });
+    expect(await db.inspect.sandboxTunnelEvent.count({ where: { sandboxId: plain.id } })).toBe(0);
+  });
+
+  it("requires both sandbox ownership and consent from a shared host", async () => {
+    const guest = await poolFixture(db);
+    await db.inspect.share.create({
+      data: { poolId: f.pool.id, ownerUserId: f.id, granteeUserId: guest.id },
+    });
+    await db.inspect.sandboxPoolMember.updateMany({
+      where: { poolId: f.pool.id, sandboxHostId: f.other.id },
+      data: { enabled: false },
+    });
+    const rev = await seedTemplateRevision(db.inspect, {
+      data: {
+        userId: guest.id,
+        sandboxHostId: f.host.id,
+        slug: "shared-host-template",
+        label: "Shared host template",
+        incusFingerprint: f.revision.incusFingerprint,
+      },
+    });
+    const box = await createSandbox(guest.owner, {
+      poolId: f.pool.id,
+      template: `revision/${rev.id}`,
+      idempotencyKey: randomUUID(),
+    });
+    const placed = await db.inspect.sandbox.update({
+      where: { id: box.id },
+      data: { state: "READY" },
+    });
+    expect(placed.sandboxHostId).toBe(f.host.id);
+    const input = { id: box.id, add: [3000] };
+    await expect(updateSandboxTunnelPorts(f.owner, input)).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+    await expect(updateSandboxTunnelPorts(guest.owner, input)).rejects.toMatchObject({
+      data: { reason: "tunnel_not_shared" },
+    });
+    await db.inspect.sandboxHost.update({
+      where: { id: f.host.id },
+      data: {
+        daemonTunnel: {
+          clientSha256: "a".repeat(64),
+          maxTunnels: 4,
+          allowForOthers: true,
+          livePorts: true,
+        },
+      },
+    });
+    await expect(updateSandboxTunnelPorts(guest.owner, input)).resolves.toMatchObject({
+      ports: [3000],
+      revision: 1,
+      state: "pending",
+    });
+  });
+
+  it("refuses more than eight ports", async () => {
     const full = await sandbox({ tunnelPorts: [1, 2, 3, 4, 5, 6, 7, 8] });
     await expect(
       updateSandboxTunnelPorts(f.owner, { id: full.id, add: [9] }),
@@ -387,8 +588,8 @@ describe("runtime tunnel-port changes (PostgreSQL)", () => {
     ).toBe(0);
   });
 
-  it("concurrent changes serialize on the sandbox row: none is lost", async () => {
-    const s = await sandbox();
+  it("concurrent first declarations serialize on the sandbox row: none is lost", async () => {
+    const s = await sandbox({ tunnelEnabled: false, tunnelPorts: [] });
     const gate = db.pauseAt("first", { after: /FOR UPDATE$/ });
     const first = db.run("first", () =>
       updateSandboxTunnelPorts(f.owner, { id: s.id, add: [4000] }),
@@ -405,7 +606,8 @@ describe("runtime tunnel-port changes (PostgreSQL)", () => {
     }
     await Promise.all([first, second]);
     const stored = await db.inspect.sandbox.findUniqueOrThrow({ where: { id: s.id } });
-    expect([...stored.tunnelPorts].sort((a, b) => a - b)).toEqual([3000, 4000, 5000]);
+    expect(stored.tunnelEnabled).toBe(true);
+    expect(stored.tunnelPorts).toEqual([4000, 5000]);
     expect(stored.tunnelPortsRevision).toBe(2);
   });
 
@@ -549,6 +751,99 @@ describe("runtime tunnel-port changes (PostgreSQL)", () => {
       await first;
     }
   });
+
+  it("rechecks the port ACK after saving a provider ID and before enqueueing apply", async () => {
+    const s = await sandbox();
+    await exposeSandboxTunnel(f.owner, { id: s.id });
+    let now = Date.now();
+    const applied: number[][] = [];
+    const linked = controller(
+      () => now,
+      (frame) => {
+        if (frame.type === "tunnel.apply" && frame.sandboxId === s.id) applied.push(frame.ports);
+        return true;
+      },
+    );
+    const beforeEnqueue = db.pauseAt("apply", {
+      before: /^sql:SELECT 1 AS ok FROM tunnel_server_config/,
+    });
+    const first = db.run("apply", () => linked.tick());
+    try {
+      await Promise.race([
+        beforeEnqueue.waitReached(),
+        first.then(() => {
+          throw new Error("apply returned without the final eligibility check");
+        }),
+      ]);
+      expect((await row(s.id))?.tunTunnelId).not.toBeNull();
+      const desired = await updateSandboxTunnelPorts(f.owner, { id: s.id, add: [5173] });
+      expect(desired).toMatchObject({ revision: 1, state: "pending" });
+    } finally {
+      beforeEnqueue.release();
+      await first;
+    }
+    expect(applied).toEqual([]);
+    await db.inspect.sandbox.update({
+      where: { id: s.id },
+      data: { tunnelPortsAckHostId: f.host.id, tunnelPortsAckRevision: 1 },
+    });
+    now += 15_000;
+    await linked.tick();
+    expect(applied).toEqual([[3000]]);
+  });
+
+  it.each([
+    { remove: [5173], expired: false },
+    { remove: [3000, 5173], expired: false },
+    { remove: [5173], expired: true },
+    { remove: [3000, 5173], expired: true },
+  ])(
+    "holds the port frame while provider cleanup is owed ($remove, expired=$expired)",
+    async ({ remove, expired }) => {
+      const s = await sandbox({ tunnelPorts: [3000, 5173] });
+      const id = providerId(s.id);
+      await db.inspect.sandboxTunnel.create({
+        data: {
+          sandboxId: s.id,
+          userId: f.id,
+          ports: [3000, 5173],
+          state: "CONNECTED",
+          tunTunnelId: id,
+          generation: 4,
+          serverKey: "key-1",
+        },
+      });
+      tun.deleteTunnel.mockRejectedValueOnce(new Error("tunnel server down"));
+      await updateSandboxTunnelPorts(f.owner, { id: s.id, remove });
+      const closed = remove.length === 2;
+      expect(await row(s.id)).toMatchObject({
+        tunTunnelId: closed ? id : null,
+        sweepLabel: !closed,
+        serverKey: "key-1",
+        creatingUntil: null,
+      });
+      const plans: number[] = [];
+      const linked = controller(undefined, (frame) => {
+        if (frame.type === "tunnel.ports" && frame.sandboxId === s.id) plans.push(frame.revision);
+        return true;
+      });
+      if (expired) {
+        await db.inspect.sandboxTunnel.update({
+          where: { sandboxId: s.id },
+          data: { creatingUntil: new Date(0) },
+        });
+        await linked.tick();
+        expect(plans).toEqual([]);
+      }
+      tun.tunnelsByLabel.mockResolvedValueOnce([id]);
+      await linked.tick();
+      expect(plans).toEqual([]);
+      expect(tun.deleteTunnel).toHaveBeenLastCalledWith(tunServer, id);
+      expect(await row(s.id)).toMatchObject({ serverKey: null, sweepLabel: false });
+      await linked.tick();
+      expect(plans).toEqual([1]);
+    },
+  );
 
   it("a failed clean-up keeps the sweep owed and lets the hold go", async () => {
     const s = await sandbox({ tunnelPorts: [3000, 5173] });

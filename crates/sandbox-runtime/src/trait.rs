@@ -1435,7 +1435,12 @@ pub trait SandboxRuntime: Send + Sync {
         None
     }
 
-    /// Preview tunnels: replace a tunnel sandbox's declared ports with this
+    /// Whether the runtime can add first ports to an existing sandbox plan.
+    fn supports_live_tunnel_ports(&self) -> bool {
+        false
+    }
+
+    /// Preview tunnels: replace a sandbox's declared ports with this
     /// server-issued revision (`tunnel.ports`), atomically under the
     /// sandbox's lifecycle lock and the recorded plan's fences. `before_acl`
     /// is called with the ports the host's client may still forward, after

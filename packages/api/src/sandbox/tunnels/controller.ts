@@ -330,9 +330,8 @@ export class TunnelController {
    * Send `tunnel.ports` to the host of every tunnel sandbox whose current
    * host has not acknowledged its current declared ports (bounded page,
    * throttled per sandbox, only to a host registered here whose daemon
-   * records tunnel plans). While the sandbox's tunnel row is held (a clean-up
-   * of a replaced tunnel in flight) the frame waits: the old tunnel, with
-   * every link to it, goes first.
+   * records tunnel plans). The frame waits while the tunnel row is held or
+   * still owes removal of a retired provider tunnel and its links.
    */
   private async syncPorts() {
     const bridge = this.bridge();
@@ -362,7 +361,13 @@ export class TunnelController {
           // pagination:audited — bounded by the ≤PAGE due sandbox ids
           where: {
             sandboxId: { in: due.map((sandbox) => sandbox.id) },
-            creatingUntil: { gt: await readTunnelClock(prisma) },
+            OR: [
+              { creatingUntil: { gt: await readTunnelClock(prisma) } },
+              {
+                serverKey: { not: null },
+                OR: [{ sweepLabel: true }, { closedAt: { not: null } }],
+              },
+            ],
           },
           select: { sandboxId: true },
         })
@@ -495,19 +500,24 @@ export class TunnelController {
     if (settled.count > 0) this.stopsSent.delete(`${sandboxId}\0${hostId}`);
   }
 
-  /** `tunnel.portsStatus` from a registered host session: an `applied`
-   * acknowledges the revision for that host only while it is the sandbox's
-   * current host (a late answer from an earlier host never counts). */
-  async onPortsStatus(hostId: string, _epoch: number, status: TunnelPortsStatusV11) {
+  /** Accept an acknowledgment only from the current host session. The
+   * committed plan and its acknowledgment both survive daemon restarts. */
+  async onPortsStatus(hostId: string, epoch: number, status: TunnelPortsStatusV11) {
     if (status.outcome !== "applied") {
       const last = this.portsSent.get(status.sandboxId);
-      if (last && last.hostId === hostId) last.wait = PORTS_BACKOFF_MS;
+      if (last && last.hostId === hostId && last.epoch === epoch) last.wait = PORTS_BACKOFF_MS;
       return;
     }
     const acked = await prisma.$executeRaw`
+      WITH current_host AS (
+        SELECT id FROM sandbox_host WHERE id = ${hostId} AND "connectionEpoch" = ${epoch}
+          AND status = 'CONNECTED' AND NOT "relayUpdateOnly" FOR SHARE
+      )
       UPDATE sandbox_instance
       SET "tunnelPortsAckHostId" = ${hostId}, "tunnelPortsAckRevision" = ${status.revision}
-      WHERE id = ${status.sandboxId} AND "sandboxHostId" = ${hostId} AND "tunnelEnabled"
+      FROM current_host
+      WHERE sandbox_instance.id = ${status.sandboxId} AND "sandboxHostId" = current_host.id
+        AND state NOT IN ('DELETED', 'OFFLOADED') AND "tunnelEnabled"
         AND ${status.revision} <= "tunnelPortsRevision"
         AND ("tunnelPortsAckHostId" IS DISTINCT FROM ${hostId}
              OR "tunnelPortsAckRevision" < ${status.revision})`;
@@ -1158,11 +1168,22 @@ export class TunnelController {
         // The sandbox must still be in the run the pass observed: a stop
         // (and start) meanwhile means links must not carry over.
         const [current] = await tx.$queryRaw<
-          { state: string; lastStoppedAt: Date | null; now: Date }[]
-        >`SELECT state::text AS state, "lastStoppedAt", clock_timestamp() AT TIME ZONE 'UTC' AS now
+          (Pick<
+            SandboxFacts,
+            | "state"
+            | "lastStoppedAt"
+            | "sandboxHostId"
+            | "tunnelPortsRevision"
+            | "tunnelPortsAckHostId"
+            | "tunnelPortsAckRevision"
+          > & { now: Date })[]
+        >`SELECT state::text AS state, "lastStoppedAt", clock_timestamp() AT TIME ZONE 'UTC' AS now,
+            "sandboxHostId", "tunnelPortsRevision", "tunnelPortsAckHostId", "tunnelPortsAckRevision"
           FROM sandbox_instance WHERE id = ${row.sandboxId} AND "userId" = ${row.userId} FOR SHARE`;
         if (
           current?.state !== "READY" ||
+          current.sandboxHostId !== host.id ||
+          !tunnelPortsAcked(current, host.id) ||
           (current.lastStoppedAt?.getTime() ?? null) !== (sandbox.lastStoppedAt?.getTime() ?? null)
         )
           return "stale" as const;
@@ -1208,14 +1229,38 @@ export class TunnelController {
       return;
     }
     if (outcome === "draining") return;
-    const sent = link.send({
-      type: "tunnel.apply",
-      sandboxId: row.sandboxId,
-      generation,
-      server: server.apiUrl,
-      token,
-      ports: [...row.ports].sort((a, b) => a - b),
-    });
+    // The provider ID is durable. Hold the current eligibility through enqueue.
+    const sent = await prisma
+      .$transaction(async (tx) => {
+        const [configured] = await tx.$queryRaw<{ ok: number }[]>`
+          SELECT 1 AS ok FROM tunnel_server_config WHERE id = ${TUNNEL_CONFIG_ID}
+            AND "serverKey" = ${server.serverKey} AND "disabledAt" IS NULL FOR SHARE`;
+        if (!configured) return false;
+        const [ready] = await tx.$queryRaw<{ ok: number }[]>`
+          SELECT 1 AS ok FROM sandbox_instance WHERE id = ${row.sandboxId} AND "userId" = ${row.userId}
+            AND state = 'READY' AND "sandboxHostId" = ${host.id}
+            AND "lastStoppedAt" IS NOT DISTINCT FROM ${sandbox.lastStoppedAt}
+            AND ("tunnelPortsRevision" = 0 OR ("tunnelPortsAckHostId" = ${host.id}
+              AND "tunnelPortsAckRevision" >= "tunnelPortsRevision")) FOR SHARE`;
+        if (!ready) return false;
+        const [saved] = await tx.$queryRaw<{ ok: number }[]>`
+          SELECT 1 AS ok FROM sandbox_tunnel WHERE "sandboxId" = ${row.sandboxId}
+            AND "userId" = ${row.userId} AND "serverKey" = ${server.serverKey}
+            AND generation = ${generation} AND "hostId" = ${host.id}
+            AND "tunTunnelId" = ${tunnelId} AND "closedAt" IS NULL FOR SHARE`;
+        return (
+          !!saved &&
+          link.send({
+            type: "tunnel.apply",
+            sandboxId: row.sandboxId,
+            generation,
+            server: server.apiUrl,
+            token,
+            ports: [...row.ports].sort((a, b) => a - b),
+          })
+        );
+      })
+      .catch(() => false);
     if (sent) this.applied.set(row.sandboxId, { hostId: host.id, epoch: link.epoch, generation });
     else {
       // Not delivered (the connection went away): retry later, never in a

@@ -76,6 +76,9 @@ pub struct TunnelCapabilityV11 {
     pub max_tunnels: u32,
     /// Node owner consent: other users' sandboxes may use tunnels here.
     pub allow_for_others: bool,
+    /// The daemon can add the first ports to an existing ordinary sandbox.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live_ports: bool,
 }
 
 impl TunnelCapabilityV11 {

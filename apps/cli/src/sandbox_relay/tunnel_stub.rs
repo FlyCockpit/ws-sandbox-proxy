@@ -36,6 +36,7 @@ fn unreachable_manager() -> TunnelCapabilityV11 {
         client_sha256: String::new(),
         max_tunnels: 0,
         allow_for_others: false,
+        live_ports: false,
     }
 }
 

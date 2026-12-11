@@ -25,7 +25,7 @@ export function SandboxDocLink({ page, label }: { page: DocPage; label: string }
 /**
  * "Ports & previews" (design review #4, the minimum): the CLI port forward
  * that reaches an app in the sandbox from your computer, and, for a sandbox
- * created with preview ports, the CLI command that mints a share link. The
+ * with declared preview ports, the CLI command that mints a share link. The
  * dashboard cannot share a preview itself yet, and says so plainly.
  */
 export function SandboxPorts({

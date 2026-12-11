@@ -26,6 +26,13 @@ import {
 import { requestInput } from "./errors.js";
 import type { RouteHandlers } from "./reads.js";
 
+const updateTunnelPorts: RouteHandlers["updateSandboxTunnelPorts"] = (owner, { params, body }) =>
+  updateSandboxTunnelPorts(owner, {
+    id: params.id,
+    ...(body.add ? { add: body.add } : {}),
+    ...(body.remove ? { remove: body.remove } : {}),
+  });
+
 export const sandboxMutationHandlers = {
   createSandbox: async (owner, { body, idempotencyKey }) => {
     await createSandbox(owner, requestInput(createSandboxInput, { ...body, idempotencyKey }));
@@ -73,12 +80,8 @@ export const sandboxMutationHandlers = {
     createSandboxTunnelLink(owner, { ...body, id: params.id }),
   revokeSandboxTunnelLink: (owner, { params }) =>
     revokeSandboxTunnelLink(owner, { id: params.id, linkId: params.linkId }),
-  updateSandboxTunnelPorts: (owner, { params, body }) =>
-    updateSandboxTunnelPorts(owner, {
-      id: params.id,
-      ...(body.add ? { add: body.add } : {}),
-      ...(body.remove ? { remove: body.remove } : {}),
-    }),
+  updateSandboxTunnelPorts: updateTunnelPorts,
+  putSandboxTunnelPorts: updateTunnelPorts,
 } satisfies Pick<
   RouteHandlers,
   | "createSandbox"
@@ -95,4 +98,5 @@ export const sandboxMutationHandlers = {
   | "createSandboxTunnelLink"
   | "revokeSandboxTunnelLink"
   | "updateSandboxTunnelPorts"
+  | "putSandboxTunnelPorts"
 >;

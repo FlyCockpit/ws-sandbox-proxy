@@ -97,7 +97,7 @@ const READS: Record<string, number> = {
   "packages/api/src/sandbox/connect-binding.ts": 1,
   // Preview tunnels: a destroyed sandbox's tunnel is deleted, and port
   // changes skip destroyed sandboxes; reads.
-  "packages/api/src/sandbox/tunnels/controller.ts": 2,
+  "packages/api/src/sandbox/tunnels/controller.ts": 3,
   "packages/api/src/sandbox/tunnels/service.ts": 4,
   "packages/api/src/template-builds/cleanup.ts": 1,
   "packages/api/src/template-builds/decide.ts": 1,

@@ -750,6 +750,8 @@ pub(crate) struct SandboxNetworkPlan {
     /// Node settings captured during materialization. Pure compile-time plans
     /// may omit them; a persisted enforcement plan requires them.
     pub settings: Option<EgressSettings>,
+    /// An ordinary plan temporarily carries empty declared ports so 1.6.0 can read its intent.
+    pub tunnel_first_activation: bool,
     /// The `raw.dnsmasq` body this sandbox's bridge must carry while no DNS
     /// publication state exists (§2.2): the open-mode resolver, or the
     /// allowlist base plus `local=/<blocked>/` lines. Recorded.
@@ -790,11 +792,13 @@ impl SandboxNetworkPlan {
             .unwrap_or_default()
     }
 
-    /// A tunnel sandbox (created with `tunnelPorts`, possibly none).
+    /// A sandbox with preview tunnels enabled and possibly no ports declared.
     pub(crate) fn tunnel_enabled(&self) -> bool {
-        self.settings
-            .as_ref()
-            .is_some_and(|settings| settings.tunnel_ports.is_some())
+        !self.tunnel_first_activation
+            && self
+                .settings
+                .as_ref()
+                .is_some_and(|settings| settings.tunnel_ports.is_some())
     }
 
     /// The ports the host's client may forward: the committed declared
@@ -815,8 +819,7 @@ impl SandboxNetworkPlan {
     /// The pinned guest address for preview tunnels: present only on a tunnel
     /// sandbox's plan with a real gateway (never on the identity-only plan).
     pub(crate) fn pinned_guest_address(&self) -> Option<Ipv4Addr> {
-        (self.tunnel_enabled() && !self.gateway.is_unspecified())
-            .then(|| tunnel_guest_address(self.gateway))
+        self.guest_ipv4().filter(|_| self.tunnel_enabled())
     }
 
     /// Deterministic guest IPv4 address (`<gateway>.2`) pinned on every
@@ -903,6 +906,7 @@ pub(crate) fn enforcement_identity_plan(sandbox_id: &str) -> SandboxNetworkPlan 
         resolved_domains: Vec::new(),
         mode: EgressMode::Allowlist,
         settings: None,
+        tunnel_first_activation: false,
         dnsmasq_base: super::dns::base_dnsmasq_config(),
         denied_grants: Vec::new(),
     }
@@ -1002,10 +1006,9 @@ pub(crate) const CREDENTIAL_PROXY_RULE_TAG: &str = "wssp-credential-proxy";
 /// guest's own replies ride the stateful ACL.
 pub(crate) const TUNNEL_INGRESS_RULE_TAG: &str = "wssp-tunnel-ingress";
 
-/// The guest address a tunnel-carrying sandbox is pinned to: the first host
-/// after the bridge gateway (`x.y.z.2` in the sandbox's own /24).
+/// The guest address used by both the tunnel rule and the NIC pin.
 pub(crate) fn tunnel_guest_address(gateway: Ipv4Addr) -> Ipv4Addr {
-    Ipv4Addr::from(u32::from(gateway).wrapping_add(1))
+    crate::guard::anti_spoof::sandbox_guest_ipv4(gateway)
 }
 
 /// The one `wssp-tunnel-ingress` allow for these declared ports (none for
@@ -1553,6 +1556,7 @@ pub(crate) fn compile_network_plan_allocating(
         resolved_domains,
         mode: policy.mode,
         settings: Some(settings.clone()),
+        tunnel_first_activation: false,
         dnsmasq_base,
         denied_grants,
     })

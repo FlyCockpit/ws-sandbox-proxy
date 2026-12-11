@@ -8197,9 +8197,9 @@ impl IncusClient {
         {
             if !super::tunnel_ports::tunnel_rule_is_known_variant(
                 &observed.ingress,
+                &observed.egress,
                 plan.gateway,
-                plan.tunnel_ports(),
-                &pending.ports,
+                &[plan.tunnel_ports(), &pending.ports],
             ) {
                 return Err(internal_error(
                     "the live tunnel rule is neither the recorded nor the pending variant; refusing to ratify the drift",

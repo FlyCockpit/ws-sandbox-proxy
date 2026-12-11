@@ -241,8 +241,8 @@ pub struct EgressSettings {
     /// only for build VMs in allowlist mode; no resolver ever logs queries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused_dns_stub_port: Option<u16>,
-    /// Preview tunnels: `Some` for a tunnel sandbox (its guest address is
-    /// pinned), with its declared ports (possibly none). Non-empty ports
+    /// Preview tunnels: `Some` for a tunnel-enabled sandbox, with its
+    /// declared ports (possibly none). Non-empty ports
     /// compile to the one `wssp-tunnel-ingress` allow (gateway → pinned
     /// guest address, tcp, exactly these ports). Changed at runtime only by
     /// a server-issued `tunnel.ports` (`update_tunnel_ports`).

@@ -119,6 +119,10 @@ pub struct CreateArgs {
     #[arg(long, value_name = "GiB")]
     pub disk: Option<u32>,
 
+    /// Declare a preview-tunnel port at create (repeatable, up to 8).
+    #[arg(long = "port", value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
+    pub ports: Vec<u16>,
+
     /// Expose nested KVM (requires an opted-in host); omitted uses the API default.
     #[arg(
         long,
@@ -584,6 +588,14 @@ struct CreateBody<'a> {
     metadata: Option<std::collections::BTreeMap<&'a str, &'a str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     credentials: Option<Vec<CreateCredential<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network: Option<CreateNetwork<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateNetwork<'a> {
+    tunnel_ports: &'a [u16],
 }
 
 #[derive(Serialize)]
@@ -604,6 +616,12 @@ struct Accepted<'a> {
 }
 
 fn create(args: &CreateArgs) -> Result<()> {
+    let mut ports = args.ports.clone();
+    ports.sort_unstable();
+    if !sandbox_protocol::valid_declared_tunnel_ports(&ports) {
+        return Err(anyhow::anyhow!("pass at most 8 distinct `--port` values"))
+            .context(CodedError::new(ExitCode::Usage));
+    }
     let client = client(args.json)?.with_status_details();
     use crate::commands::resolve::{self, Resource};
     let pool = args
@@ -668,6 +686,9 @@ fn create(args: &CreateArgs) -> Result<()> {
         cpu_count: args.cpu,
         memory_mi_b: args.memory,
         disk_gi_b: args.disk,
+        network: (!ports.is_empty()).then_some(CreateNetwork {
+            tunnel_ports: &ports,
+        }),
         metadata: (!args.metadata.is_empty()).then(|| {
             args.metadata
                 .iter()

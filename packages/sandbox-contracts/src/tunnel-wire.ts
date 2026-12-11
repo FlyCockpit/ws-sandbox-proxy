@@ -27,6 +27,7 @@ export const tunnelCapabilityV11Schema = z.object({
   clientSha256: z.string().regex(/^[0-9a-f]{64}$/),
   maxTunnels: z.number().int().min(1).max(256),
   allowForOthers: z.boolean(),
+  livePorts: z.literal(true).optional(),
 });
 export type TunnelCapabilityV11 = z.infer<typeof tunnelCapabilityV11Schema>;
 
@@ -69,7 +70,7 @@ export const tunnelStatusV11Schema = z
 export type TunnelStatusV11 = z.infer<typeof tunnelStatusV11Schema>;
 
 /**
- * Server → host: a tunnel sandbox's declared ports changed at runtime (the
+ * Server → host: a sandbox's declared ports changed at runtime (the
  * full set, with its revision). The host replaces its recorded plan's tunnel
  * rule only above the revision it recorded.
  */

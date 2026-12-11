@@ -866,9 +866,8 @@ model Sandbox {
   /// Effective guest sudo, resolved once at materialization
   /// (resolveEffectiveGuestSudo). Immutable.
   guestSudo                  Boolean                   @default(false)
-  /// Preview tunnels: a tunnel sandbox (created with `network.tunnelPorts`,
-  /// possibly empty): its guest address is pinned on the host, it is placed
-  /// on tunnel hosts, and only it may change its declared ports. Immutable.
+  /// Preview tunnels enabled at create or on the first live declaration.
+  /// Stays enabled when the declared set becomes empty.
   tunnelEnabled              Boolean                   @default(false)
   /// Preview tunnels: the declared ports (ascending, at most 8), set at
   /// create and changed at runtime only through the audited update call

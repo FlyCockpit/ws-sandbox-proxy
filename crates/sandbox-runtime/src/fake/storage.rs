@@ -223,16 +223,23 @@ impl FakeRuntime {
                     .refused_dns_hint_creates
                     .insert(request.sandbox_id.clone());
             }
-            if let Some(ports) = &request.egress_settings.tunnel_ports {
-                state.tunnel_targets.insert(
-                    request.sandbox_id.clone(),
-                    (std::net::Ipv4Addr::new(10, 0, 0, 2), ports.clone()),
-                );
-                state.tunnel_revisions.insert(
-                    request.sandbox_id.clone(),
-                    request.egress_settings.tunnel_revision,
-                );
-            }
+            state
+                .tunnel_targets
+                .entry(request.sandbox_id.clone())
+                .or_insert_with(|| {
+                    (
+                        std::net::Ipv4Addr::new(10, 0, 0, 2),
+                        request
+                            .egress_settings
+                            .tunnel_ports
+                            .clone()
+                            .unwrap_or_default(),
+                    )
+                });
+            state
+                .tunnel_revisions
+                .entry(request.sandbox_id.clone())
+                .or_insert(request.egress_settings.tunnel_revision);
             Ok(simulated(created))
         })();
         outcome.map_err(|error: crate::EffectError| {

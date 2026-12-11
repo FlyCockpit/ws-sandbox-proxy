@@ -4010,18 +4010,19 @@ fn sandbox_create_resolves_names_once_before_idempotent_retries_and_preserves_se
             )
         });
         save_login(tmp.path(), &server.url, &sdk_key('C'));
-        let out = wssp(
-            tmp.path(),
-            &[
-                "sandbox",
-                "create",
-                placement,
-                value,
-                "--template",
-                selector,
-                "--json",
-            ],
-        );
+        let mut args = vec![
+            "sandbox",
+            "create",
+            placement,
+            value,
+            "--template",
+            selector,
+            "--json",
+        ];
+        if selector == "Ubuntu" {
+            args.extend(["--port", "5173", "--port", "3000"]);
+        }
+        let out = wssp(tmp.path(), &args);
         assert!(out.status.success(), "{}", text(&out.stderr));
         assert_eq!(
             serde_json::from_slice::<Value>(&out.stdout).unwrap(),
@@ -4037,6 +4038,11 @@ fn sandbox_create_resolves_names_once_before_idempotent_retries_and_preserves_se
         assert!(mutations[0].header("idempotency-key").is_some());
         let body = mutations[0].json();
         assert_eq!(body["template"], expected);
+        if selector == "Ubuntu" {
+            assert_eq!(body["network"], json!({"tunnelPorts":[3000,5173]}));
+        } else {
+            assert!(body.get("network").is_none());
+        }
         if placement == "--pool" {
             assert_eq!(body["poolId"], "pool-1");
             assert!(body.get("sandboxHostId").is_none());
@@ -4050,6 +4056,33 @@ fn sandbox_create_resolves_names_once_before_idempotent_retries_and_preserves_se
             .filter(|request| request.is("GET", "/v1/templates"))
             .count();
         assert_eq!(template_reads, usize::from(selector == "Ubuntu"));
+    }
+}
+
+#[test]
+fn sandbox_create_rejects_invalid_preview_ports_before_authentication() {
+    let tmp = tempfile::tempdir().unwrap();
+    for ports in [
+        vec!["--port", "0"],
+        vec!["--port", "65536"],
+        vec!["--port", "3000", "--port", "3000"],
+    ] {
+        let mut args = vec![
+            "sandbox",
+            "create",
+            "--host",
+            "host-1",
+            "--template",
+            "revision/rev-1",
+        ];
+        args.extend(ports);
+        let out = wssp(tmp.path(), &args);
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+        assert!(
+            text(&out.stderr).contains("--port"),
+            "{}",
+            text(&out.stderr)
+        );
     }
 }
 

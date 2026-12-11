@@ -1,4 +1,4 @@
-//! Preview tunnels: a tunnel sandbox's declared ports changed at runtime by
+//! Preview tunnels: a sandbox's declared ports changed at runtime by
 //! a server-issued `tunnel.ports` (docs/guide/tunnels.md).
 //!
 //! The recorded plan (`network-plans/<id>.json`) is the drift checker's
@@ -14,7 +14,8 @@
 //! 3. an earlier unconfirmed change is rolled back first (one confirmed ACL
 //!    write to the committed variant; a confirmed write changes the ACL's
 //!    ETag, so no earlier uncertain write can land afterwards);
-//! 4. write-ahead: the record gains `tunnel_pending` (this revision); from
+//! 4. check the current ACL variant on the ETag snapshot, then write ahead:
+//!    the record gains `tunnel_pending` (this revision); from
 //!    here every comparison accepts the committed or this variant, and the
 //!    client may forward only ports both keep;
 //! 5. `before_acl` stops a client forwarding anything else (its live
@@ -34,12 +35,14 @@ use sandbox_protocol::{SandboxErrorCode, TunnelPortsOutcomeV11 as Outcome};
 use super::acl::{ObservedRule, api_rule};
 use super::client::IncusClient;
 use super::network::{
-    AclDirection, AclRule, NETWORK_PROJECT_TAG, NETWORK_SANDBOX_TAG, SandboxNetworkPlan,
-    TUNNEL_INGRESS_RULE_TAG, sandbox_network_names, tunnel_ingress_rule, with_tunnel_variant,
+    AclRule, NETWORK_PROJECT_TAG, NETWORK_SANDBOX_TAG, SandboxNetworkPlan, TUNNEL_INGRESS_RULE_TAG,
+    sandbox_network_names, tunnel_ingress_rule, with_tunnel_variant,
 };
 use crate::TunnelPortsUpdate;
 use crate::egress::{EgressSettings, TunnelPortsPending};
 use crate::error::RuntimeError;
+
+pub(super) const FIRST_ACTIVATION: &str = "tunnel_first_activation";
 
 fn internal(message: impl Into<String>) -> RuntimeError {
     RuntimeError::new(SandboxErrorCode::Internal, message)
@@ -54,7 +57,8 @@ impl IncusClient {
         ports: &[u16],
         before_acl: &dyn Fn(&[u16]),
     ) -> Result<TunnelPortsUpdate, RuntimeError> {
-        crate::validate_managed_instance_name(&crate::default_incus_instance_name(sandbox_id))?;
+        let instance = crate::default_incus_instance_name(sandbox_id);
+        crate::validate_managed_instance_name(&instance)?;
         if revision == 0 || !sandbox_protocol::valid_declared_tunnel_ports(ports) {
             return Err(RuntimeError::new(
                 SandboxErrorCode::ProtocolError,
@@ -69,7 +73,7 @@ impl IncusClient {
             let Some(plan) = self.persisted_enforcement_plan_checked(sandbox_id)? else {
                 return Ok(answer(Outcome::Absent, revision));
             };
-            if !plan.tunnel_enabled() || plan.pinned_guest_address().is_none() {
+            if plan.guest_ipv4().is_none() {
                 return Ok(answer(Outcome::Refused, revision));
             }
             // A record whose bridge is gone (a teardown that could not
@@ -82,24 +86,39 @@ impl IncusClient {
             if revision <= settings.tunnel_revision {
                 return Ok(answer(Outcome::Applied, settings.tunnel_revision));
             }
-            self.rewrite_tunnel_record(sandbox_id, |settings, _| {
-                settings.tunnel_pending = Some(TunnelPortsPending {
-                    revision,
-                    ports: ports.to_vec(),
-                });
-                Ok(None)
-            })?;
+            let first = !plan.tunnel_enabled();
+            if first {
+                if !self.supports_live_tunnel_ports() {
+                    return Ok(answer(Outcome::Refused, revision));
+                }
+                self.verify_instance_devices(&instance, &plan)?;
+            } else if !self.probe_atomic_acl_updates() {
+                return Ok(answer(Outcome::Refused, revision));
+            }
             let forwardable: Vec<u16> = plan
                 .tunnel_ports()
                 .iter()
                 .copied()
                 .filter(|port| ports.contains(port))
                 .collect();
-            before_acl(&forwardable);
-            let committed = plan.tunnel_ports().to_vec();
-            if let Err(error) = self.write_tunnel_rule(&plan, &[&committed, ports], ports) {
-                // Best effort: a confirmed roll-back clears the pending
-                // change now; otherwise it stays (tolerated) for the retry.
+            if let Err(error) = self.write_tunnel_rule(
+                &plan,
+                &[plan.tunnel_ports()],
+                ports,
+                Some(|| {
+                    self.rewrite_tunnel_record(sandbox_id, |settings, _| {
+                        settings.tunnel_pending = Some(TunnelPortsPending {
+                            revision,
+                            ports: ports.to_vec(),
+                        });
+                        Ok(None)
+                    })?;
+                    before_acl(&forwardable);
+                    Ok(())
+                }),
+                first,
+            ) {
+                // Ambiguous sends keep the marker until a confirmed rollback.
                 let _ = self.roll_back_tunnel_pending_held(sandbox_id);
                 return Err(error);
             }
@@ -156,7 +175,18 @@ impl IncusClient {
             return Ok(());
         };
         let committed = plan.tunnel_ports().to_vec();
-        self.write_tunnel_rule(&plan, &[&committed, &pending.ports], &committed)?;
+        if !self.live_network_matches(&plan) {
+            return Err(internal(
+                "the pending tunnel change has no matching live network",
+            ));
+        }
+        self.write_tunnel_rule(
+            &plan,
+            &[&committed, &pending.ports],
+            &committed,
+            None::<fn() -> Result<(), RuntimeError>>,
+            plan.tunnel_first_activation,
+        )?;
         self.rewrite_tunnel_record(sandbox_id, |settings, _| {
             settings.tunnel_pending = None;
             Ok(None)
@@ -172,56 +202,67 @@ impl IncusClient {
         plan: &SandboxNetworkPlan,
         allowed: &[&[u16]],
         ports: &[u16],
+        write_ahead: Option<impl FnOnce() -> Result<(), RuntimeError>>,
+        require_stream: bool,
     ) -> Result<(), RuntimeError> {
+        // Recovery can run before hello and with preview clients disabled.
+        // Qualify a cold transport here as well as on first enablement.
+        let supported = if require_stream {
+            self.supports_live_tunnel_ports()
+        } else {
+            self.probe_atomic_acl_updates()
+        };
+        if !supported {
+            return Err(RuntimeError::new(
+                SandboxErrorCode::HostRuntimeUnsupported,
+                "incus CLI cannot perform the conditional tunnel ACL write",
+            ));
+        }
         let (_, acl_name) = sandbox_network_names(&plan.sandbox_id);
         let gateway = plan.gateway;
-        self.update_acl(&acl_name, self.agent_timeout, |metadata| {
-            let config = &metadata["config"];
-            if config[NETWORK_SANDBOX_TAG].as_str() != Some(plan.sandbox_id.as_str())
-                || config[NETWORK_PROJECT_TAG].as_str() != Some(self.project.as_str())
-            {
-                return Err(super::acl::foreign_object("network acl", &acl_name));
-            }
-            let ingress = metadata["ingress"].as_array().cloned().unwrap_or_default();
-            let live: Vec<ObservedRule> = ingress
-                .iter()
-                .map(ObservedRule::from_json)
-                .collect::<Result<_, _>>()?;
-            let tagged: Vec<&ObservedRule> = live
-                .iter()
-                .filter(|rule| rule.description == TUNNEL_INGRESS_RULE_TAG)
-                .collect();
-            let known = allowed.iter().any(|variant| {
-                match (tunnel_ingress_rule(gateway, variant), tagged.as_slice()) {
-                    (None, []) => true,
-                    (Some(expected), [observed]) => observed.matches_plan(&expected),
-                    _ => false,
+        self.update_acl_with_intent(
+            &acl_name,
+            self.agent_timeout,
+            |metadata| {
+                let config = &metadata["config"];
+                if config[NETWORK_SANDBOX_TAG].as_str() != Some(plan.sandbox_id.as_str())
+                    || config[NETWORK_PROJECT_TAG].as_str() != Some(self.project.as_str())
+                {
+                    return Err(super::acl::foreign_object("network acl", &acl_name));
                 }
-            });
-            // A tunnel rule is always the first ingress rule.
-            let placed = tagged.is_empty()
-                || live
-                    .first()
-                    .is_some_and(|rule| rule.description == TUNNEL_INGRESS_RULE_TAG);
-            if !known || !placed {
-                return Err(RuntimeError::new(
-                    SandboxErrorCode::IdempotencyConflict,
-                    "the sandbox's live tunnel rule differs from its recorded plan",
-                ));
-            }
-            let mut next: Vec<serde_json::Value> = ingress
-                .into_iter()
-                .filter(|rule| {
-                    rule.get("description").and_then(serde_json::Value::as_str)
-                        != Some(TUNNEL_INGRESS_RULE_TAG)
-                })
-                .collect();
-            if let Some(rule) = tunnel_ingress_rule(gateway, ports) {
-                next.insert(0, api_rule(&rule));
-            }
-            metadata["ingress"] = next.into();
-            Ok(())
-        })
+                let ingress = metadata["ingress"].as_array().cloned().unwrap_or_default();
+                let live: Vec<ObservedRule> = ingress
+                    .iter()
+                    .map(ObservedRule::from_json)
+                    .collect::<Result<_, _>>()?;
+                let egress: Vec<ObservedRule> = metadata["egress"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(ObservedRule::from_json)
+                    .collect::<Result<_, _>>()?;
+                if !tunnel_rule_is_known_variant(&live, &egress, gateway, allowed) {
+                    return Err(RuntimeError::new(
+                        SandboxErrorCode::IdempotencyConflict,
+                        "the sandbox's live tunnel rule differs from its recorded plan",
+                    ));
+                }
+                let mut next: Vec<serde_json::Value> = ingress
+                    .into_iter()
+                    .filter(|rule| {
+                        rule.get("description").and_then(serde_json::Value::as_str)
+                            != Some(TUNNEL_INGRESS_RULE_TAG)
+                    })
+                    .collect();
+                if let Some(rule) = tunnel_ingress_rule(gateway, ports) {
+                    next.insert(0, api_rule(&rule));
+                }
+                metadata["ingress"] = next.into();
+                Ok(())
+            },
+            write_ahead,
+            require_stream,
+        )
     }
 
     /// Fresh read-modify-write of the recorded plan's tunnel fields (other
@@ -250,6 +291,19 @@ impl IncusClient {
             let rules = with_tunnel_variant(&plan.rules, gateway, &ports);
             record["rules"] = serde_json::to_value(&rules)
                 .map_err(|err| internal(format!("cannot encode the plan rules: {err}")))?;
+        }
+        if !plan.tunnel_enabled() && settings.tunnel_pending.is_some() {
+            // Keep the 1.6.0 settings shape readable while preserving the first-activation fence.
+            settings.tunnel_ports = Some(Vec::new());
+            record[FIRST_ACTIVATION] = true.into();
+        } else {
+            if plan.tunnel_first_activation && settings.tunnel_revision == 0 {
+                settings.tunnel_ports = None;
+            }
+            record
+                .as_object_mut()
+                .ok_or_else(|| internal("the recorded plan is not an object"))?
+                .remove(FIRST_ACTIVATION);
         }
         settings.validate()?;
         record["settings"] = serde_json::to_value(&settings)
@@ -286,22 +340,21 @@ fn recorded_settings(plan: &SandboxNetworkPlan) -> Result<EgressSettings, Runtim
 /// separately — the live one must be one of the two variants — and the
 /// record keeps its committed rule.
 pub(crate) fn tunnel_rule_is_known_variant(
-    observed: &[ObservedRule],
+    ingress: &[ObservedRule],
+    egress: &[ObservedRule],
     gateway: std::net::Ipv4Addr,
-    committed: &[u16],
-    pending: &[u16],
+    allowed: &[&[u16]],
 ) -> bool {
-    let tagged: Vec<&ObservedRule> = observed
-        .iter()
-        .filter(|rule| rule.description == TUNNEL_INGRESS_RULE_TAG)
-        .collect();
-    [committed, pending].iter().any(|variant| {
-        match (tunnel_ingress_rule(gateway, variant), tagged.as_slice()) {
-            (None, []) => true,
-            (Some(expected), [rule]) => {
-                expected.direction == AclDirection::Ingress && rule.matches_plan(&expected)
-            }
+    let tagged = |rule: &ObservedRule| rule.description == TUNNEL_INGRESS_RULE_TAG;
+    if egress.iter().any(tagged) || ingress.iter().skip(1).any(tagged) {
+        return false;
+    }
+    let first = ingress.first().filter(|rule| tagged(rule));
+    allowed.iter().any(
+        |variant| match (tunnel_ingress_rule(gateway, variant), first) {
+            (None, None) => true,
+            (Some(expected), Some(rule)) => rule.matches_plan(&expected),
             _ => false,
-        }
-    })
+        },
+    )
 }

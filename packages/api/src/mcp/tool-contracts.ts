@@ -287,7 +287,7 @@ export const MCP_TOOLS = [
       })
       .strict(),
     true,
-    `Add or remove a tunnel sandbox's declared preview-tunnel ports (for a dev server started on a new port), like \`wssp sandbox ports set\`. Removing an exposed port replaces the tunnel and ends its links. Then sandbox_tunnel_expose the new port. ${tunnelOnce}`,
+    "Add or remove declared preview-tunnel ports, like `wssp sandbox ports set`. Adding the first port enables tunnels on a running workload. Removing an exposed port replaces the tunnel and ends its links. Use sandbox_tunnel_expose to expose a declared port. Not replayed automatically (no idempotency key). After a lost reply, check sandbox_get with sandboxes:read or repeat the same add and remove against the current declaration.",
     {
       add: "Guest ports to declare, e.g. [5173].",
       remove: "Declared guest ports to remove.",
@@ -308,7 +308,7 @@ export const MCP_TOOLS = [
     ["sandboxes.tunnelExpose"],
     z.object({ id, ports: exposeTunnelBodySchema.shape.ports }).strict(),
     true,
-    `Expose declared guest ports of a tunnel sandbox (created with \`network.tunnelPorts\`) through a preview tunnel, like \`wssp sandbox ports expose\`. Returns the tunnel; poll sandbox_tunnel_get until \`state\` is connected. Exposing the same ports again returns the tunnel unchanged (one in \`error\` is tried again). ${tunnelOnce}`,
+    `Expose guest ports declared at create or with sandbox_tunnel_ports, like \`wssp sandbox ports expose\`. Returns the tunnel; poll sandbox_tunnel_get until \`state\` is connected. Exposing the same ports again returns the tunnel unchanged (one in \`error\` is tried again). ${tunnelOnce}`,
     { ports: "Declared ports to expose, e.g. [3000]. Omitted: every declared port." },
     false,
   ),

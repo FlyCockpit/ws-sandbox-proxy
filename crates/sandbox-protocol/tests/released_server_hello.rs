@@ -270,6 +270,7 @@ fn capabilities(runtime_kind: RuntimeKind, reason: Option<NestedVirtReason>) -> 
             client_sha256: "ab".repeat(32),
             max_tunnels: 16,
             allow_for_others: true,
+            live_ports: true,
         }),
         tunnel_ports: true,
         channels: Some(ChannelsCapability {

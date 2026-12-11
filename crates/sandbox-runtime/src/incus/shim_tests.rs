@@ -1683,6 +1683,9 @@ PYRM
     exit 0
     ;;
   query)
+    if [ -f "$statedir/cli-query-exits-before-parsing" ]; then
+      exit 137
+    fi
     if [ -n "$project" ]; then
       echo "Error: --project cannot be used with the query command" >&2
       exit 1

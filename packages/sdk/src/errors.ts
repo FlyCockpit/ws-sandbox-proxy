@@ -76,9 +76,11 @@ export type WsspErrorReason =
   | "tunnel_no_host"
   /** `UNSUPPORTED_CAPABILITY` (tunnel): this sandbox's host does not run the tunnel client. */
   | "tunnel_host_unsupported"
+  /** `UNSUPPORTED_CAPABILITY` (tunnel): update the daemon to declare the first ports live. */
+  | "tunnel_live_ports_unsupported"
   /** `UNSUPPORTED_CAPABILITY` (tunnel): the host owner does not allow tunnels for others. */
   | "tunnel_not_shared"
-  /** `UNSUPPORTED_CAPABILITY` (tunnel): the sandbox was created without `network.tunnelPorts`. */
+  /** `UNSUPPORTED_CAPABILITY` (tunnel): the sandbox has no preview tunnel port declaration. */
   | "tunnel_not_enabled"
   /** `UNSUPPORTED_CAPABILITY` (connect): the sandbox's node does not support CLI shells yet. */
   | "connect_host_outdated"

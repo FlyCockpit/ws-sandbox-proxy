@@ -72,6 +72,7 @@
           "tunnel": {
             "allowForOthers": true,
             "clientSha256": "abababababababababababababababababababababababababababababababab",
+            "livePorts": true,
             "maxTunnels": 16
           },
           "tunnelPorts": true
@@ -204,6 +205,7 @@
           "tunnel": {
             "allowForOthers": true,
             "clientSha256": "abababababababababababababababababababababababababababababababab",
+            "livePorts": true,
             "maxTunnels": 16
           },
           "tunnelPorts": true
@@ -332,6 +334,7 @@
           "tunnel": {
             "allowForOthers": true,
             "clientSha256": "abababababababababababababababababababababababababababababababab",
+            "livePorts": true,
             "maxTunnels": 16
           },
           "tunnelPorts": true
@@ -464,6 +467,7 @@
           "tunnel": {
             "allowForOthers": true,
             "clientSha256": "abababababababababababababababababababababababababababababababab",
+            "livePorts": true,
             "maxTunnels": 16
           },
           "tunnelPorts": true

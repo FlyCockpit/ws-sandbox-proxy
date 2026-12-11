@@ -6,9 +6,9 @@ import { TUNNEL_MAX_PORTS } from "./tunnel-wire";
  * configured tunnel server refuses every tunnel call with
  * `UNSUPPORTED_CAPABILITY` and `reason: "tunnel_off"`.
  *
- * Ports are DECLARED at create (`network.tunnelPorts`, possibly `[]`: a
- * tunnel sandbox with no ports yet) and changed at runtime only through the
- * audited `POST /v1/sandboxes/{id}/tunnel/ports`: the host's network plan
+ * Ports are declared at create (`network.tunnelPorts`, possibly `[]`) or
+ * at runtime through the audited `PUT /v1/sandboxes/{id}/tunnel/ports`:
+ * the host's network plan
  * admits only declared ports, and only from the host-side tunnel client.
  * Exposing chooses a subset; links open one.
  */
@@ -34,15 +34,16 @@ export function normalizeTunnelPorts(ports: readonly number[]): number[] {
  * Why `UNSUPPORTED_CAPABILITY` refused a tunnel call (`reason`):
  * `tunnel_off` (no tunnel server configured on this deployment),
  * `tunnel_no_host` (no eligible host runs the tunnel client for this caller),
- * `tunnel_host_unsupported` (this sandbox's host does not), `tunnel_not_shared`
+ * `tunnel_host_unsupported` (this sandbox's host does not),
+ * `tunnel_live_ports_unsupported` (the host daemon must be updated), `tunnel_not_shared`
  * (another user's host whose owner does not allow tunnels for others),
- * `tunnel_not_enabled` (the sandbox was created without `network.tunnelPorts`:
- * only tunnel sandboxes change their ports).
+ * `tunnel_not_enabled` (the sandbox has no preview tunnel port declaration).
  */
 export const TUNNEL_REFUSAL_REASONS = [
   "tunnel_off",
   "tunnel_no_host",
   "tunnel_host_unsupported",
+  "tunnel_live_ports_unsupported",
   "tunnel_not_shared",
   "tunnel_not_enabled",
 ] as const;

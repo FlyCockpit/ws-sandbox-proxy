@@ -14,15 +14,14 @@ exactly as before: `GET /v1/capabilities` reports `ports.tunnel: false` and no
 
 ## How it works
 
-1. **Declare ports at create.** `POST /v1/sandboxes` with
-   `network: { tunnelPorts: [3000, 5173] }` (at most 8; `[]` makes a tunnel
-   sandbox with no ports yet). The host pins the sandbox's address
-   (`x.y.z.2` in its own /24) and compiles the ports into its recorded
-   network plan as one rule: TCP from the bridge gateway to that address on
-   exactly those ports. The drift checker watches that rule like every other
-   one. Nothing else on the host or the network can reach the guest's ports.
-   Only a sandbox created with `tunnelPorts` (even `[]`) is a tunnel sandbox;
-   the others can never get ports later.
+1. **Declare ports.** At create, use `network: { tunnelPorts: [3000, 5173] }`
+   or `wssp sandbox create … --port 3000 --port 5173`. To enable tunnels on
+   a running workload, add its first port with `wssp sandbox ports set … --add 3000`.
+   The host pins every sandbox's address (`x.y.z.2` in its own /24).
+   It records one rule allowing TCP from the bridge gateway to that address
+   on exactly the declared ports. The drift checker watches that rule like
+   every other one. Up to eight ports can be declared. An empty declaration
+   at create enables tunnels without opening any ports.
 2. **Expose.** `PUT /v1/sandboxes/{id}/tunnel` `{ports?}` (a subset of the
    declared ports; default all) with an API key that has the
    `sandboxes:tunnel` scope. The server creates a link-mode tunnel on the
@@ -60,9 +59,10 @@ exactly as before: `GET /v1/capabilities` reports `ports.tunnel: false` and no
    through it is confirmed cut, then `done`. See
    [Closing and cleanup](#closing-and-cleanup).
 
-6. **Change ports at runtime.** `POST /v1/sandboxes/{id}/tunnel/ports`
+6. **Change ports at runtime.** `PUT /v1/sandboxes/{id}/tunnel/ports`
    `{add?, remove?}` (scope `sandboxes:tunnel`; also the MCP tool
-   `sandbox_tunnel_ports`) for a dev server started on a new port. It answers
+   `sandbox_tunnel_ports`) for a dev server started on a new port. The
+   existing POST method also works. The call returns
    the declared set, its `revision` and `state`: `pending` until the
    sandbox's host recorded the change, then `applied`. See
    [Changing ports at runtime](#changing-ports-at-runtime).
@@ -114,8 +114,14 @@ link you gave them: `DELETE /v1/sandboxes/{id}/tunnel/links/{linkId}` (scope
 ## Changing ports at runtime
 
 - **Who:** the owner or an API key with `sandboxes:tunnel` (the same
-  per-account budget as expose, close and link mints), on a tunnel sandbox in
-  any state but deleted; at most 8 declared ports. Every change is one
+  per-account budget as expose, close and link mints). Adding the first port
+  on a running workload enables tunnels if its node has a verified tunnel
+  client and supports live enablement. If the API returns
+  `tunnel_live_ports_unsupported`, update the host daemon and its Incus CLI
+  so it can use `incus query --header` and `--data-file` to enable live ports,
+  then retry. Launch-time declarations continue to use the launch plan.
+  A tunnel-enabled sandbox can still change its ports while stopped or
+  offloaded. Every change is one
   transaction that re-checks the caller's authority, bumps the sandbox's
   `tunnelPortsRevision` (never reset), and records a `ports.changed` audit
   event (actor, key, new set and revision).
@@ -139,7 +145,9 @@ link you gave them: `DELETE /v1/sandboxes/{id}/tunnel/links/{linkId}` (scope
   tunnel, not per port, so the call deletes the old tunnel first (every link
   and browser session of it stops working, `401`) and the controller
   creates a new one for the remaining ports (a new preview origin: mint new
-  links). Removing the last exposed port closes the tunnel. The host hears
+  links). Removing the last exposed port closes the tunnel. Removing the
+  last declared port removes the access rule and keeps tunnels enabled.
+  The host hears
   of the removal only after the old tunnel is deleted (or its clean-up
   hold has ended).
 

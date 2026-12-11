@@ -4,6 +4,7 @@ import {
   type SandboxTunnelDto,
   type SandboxTunnelPortsDto,
   TUNNEL_MAX_PORTS,
+  type TunnelCapabilityV11,
   type TunnelLinkDto,
   type TunnelLinkRevokedDto,
 } from "@wssp/sandbox-contracts";
@@ -12,6 +13,7 @@ import { consumeSandboxWriteBudget } from "../budgets";
 import type { Principal } from "../contracts";
 import {
   sandboxNotFound,
+  sandboxStateConflict,
   tunnelLinkNotFound,
   tunnelNotFound,
   tunnelNotReady,
@@ -22,7 +24,7 @@ import {
   tunnelUnavailable,
 } from "../errors";
 import { budgetSubjectOf, recordedKeyIdOf } from "../principal-kinds";
-import { wakeTunnelController } from "./bridge";
+import { tunnelBridge, wakeTunnelController } from "./bridge";
 import {
   readTunnelServer,
   TUNNEL_CONFIG_ID,
@@ -372,7 +374,7 @@ async function cleanUpHeld(input: {
 }
 
 /**
- * Add or remove a tunnel sandbox's declared ports at runtime (audited). One
+ * Add or remove a sandbox's declared ports at runtime (audited). One
  * transaction re-authorizes the caller, locks the sandbox and its tunnel row,
  * bumps `tunnelPortsRevision` (the controller sends the host `tunnel.ports`
  * until the sandbox's current host acknowledges it), and narrows the exposed
@@ -394,8 +396,6 @@ export const updateSandboxTunnelPorts = serviceProcedure(
     await spend(owner);
     await requireConfigured();
     const sandbox = await ownedSandbox(owner, input.id);
-    if (sandbox.purpose !== "WORKLOAD" || !sandbox.tunnelEnabled)
-      throw tunnelRefused("tunnel_not_enabled");
     const add = input.add ?? [];
     const remove = new Set(input.remove ?? []);
     const userId = owner.ownerId;
@@ -407,21 +407,42 @@ export const updateSandboxTunnelPorts = serviceProcedure(
       const [config] = await tx.$queryRaw<{ disabledAt: Date | null }[]>`
         SELECT "disabledAt" FROM tunnel_server_config WHERE id = ${TUNNEL_CONFIG_ID} FOR SHARE`;
       if (!config || config.disabledAt) throw tunnelRefused("tunnel_off");
+      // First enablement reads the current hello under the host lock (H → S).
+      // The sandbox read before this transaction is only a host locator.
+      const [host] =
+        !sandbox.tunnelEnabled && add.length > 0 && sandbox.sandboxHostId
+          ? await tx.$queryRaw<
+              {
+                userId: string;
+                connectionEpoch: number;
+                daemonTunnel: TunnelCapabilityV11 | null;
+                daemonTunnelPorts: boolean;
+              }[]
+            >`SELECT "userId", "connectionEpoch", "daemonTunnel", "daemonTunnelPorts" FROM sandbox_host
+              WHERE id = ${sandbox.sandboxHostId} AND "deletionRequestedAt" IS NULL
+                AND status = 'CONNECTED'
+                AND "relayProtocolEpoch" = "connectionEpoch" AND NOT "relayUpdateOnly"
+              FOR SHARE`
+          : [];
       // The sandbox row first (as every lifecycle writer), then the tunnel row.
       const [current] = await tx.$queryRaw<
         {
+          purpose: string;
+          state: string;
+          tunnelEnabled: boolean;
           tunnelPorts: number[];
           tunnelPortsRevision: number;
           tunnelPortsAckHostId: string | null;
           tunnelPortsAckRevision: number;
           sandboxHostId: string | null;
         }[]
-      >`SELECT "tunnelPorts", "tunnelPortsRevision", "tunnelPortsAckHostId",
-               "tunnelPortsAckRevision", "sandboxHostId"
+      >`SELECT purpose::text AS purpose, state::text AS state, "tunnelEnabled", "tunnelPorts",
+               "tunnelPortsRevision", "tunnelPortsAckHostId", "tunnelPortsAckRevision", "sandboxHostId"
         FROM sandbox_instance
-        WHERE id = ${sandbox.id} AND "userId" = ${userId} AND "tunnelEnabled"
+        WHERE id = ${sandbox.id} AND "userId" = ${userId}
           AND state <> 'DELETED' FOR UPDATE`;
       if (!current) throw sandboxNotFound();
+      if (current.purpose !== "WORKLOAD") throw sandboxStateConflict();
       const next = normalizeTunnelPorts([
         ...new Set([...current.tunnelPorts, ...add].filter((port) => !remove.has(port))),
       ]);
@@ -429,10 +450,28 @@ export const updateSandboxTunnelPorts = serviceProcedure(
       const declared = normalizeTunnelPorts(current.tunnelPorts);
       if (next.length === declared.length && next.every((port, i) => port === declared[i]))
         return { ports: next, ...current, cleanup: null };
+      if (!current.tunnelEnabled) {
+        if (
+          current.state !== "READY" ||
+          !current.sandboxHostId ||
+          current.sandboxHostId !== sandbox.sandboxHostId
+        )
+          throw sandboxStateConflict("Preview tunnels can first be enabled on a running sandbox.");
+        if (!host?.daemonTunnel) throw tunnelRefused("tunnel_host_unsupported");
+        if (!host.daemonTunnelPorts || host.daemonTunnel.livePorts !== true)
+          throw tunnelRefused("tunnel_live_ports_unsupported");
+        if (host.userId !== userId && host.daemonTunnel.allowForOthers !== true)
+          throw tunnelRefused("tunnel_not_shared");
+        // The relay can lose a socket before its disconnect write commits.
+        // Confirm the admitted database offer belongs to a live session.
+        const link = tunnelBridge()?.link(current.sandboxHostId);
+        if (!link || link.epoch !== host.connectionEpoch || !link.capable || !link.plan)
+          throw sandboxStateConflict("The sandbox's host is reconnecting. Retry once it is ready.");
+      }
       const revision = current.tunnelPortsRevision + 1;
       await tx.sandbox.updateMany({
         where: { id: sandbox.id, userId },
-        data: { tunnelPorts: next, tunnelPortsRevision: revision },
+        data: { tunnelEnabled: true, tunnelPorts: next, tunnelPortsRevision: revision },
       });
       await tx.$queryRaw`SELECT 1 AS locked FROM sandbox_tunnel
         WHERE "sandboxId" = ${sandbox.id} AND "userId" = ${userId} FOR UPDATE`;
