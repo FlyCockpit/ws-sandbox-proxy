@@ -492,7 +492,8 @@ async function queuedStat(prior = false) {
     await db.inspect.sandboxOperation.update({
       where: { id: op.id },
       data: {
-        state: "DISPATCHED",
+        // A positive audit has already requeued the earlier exact attempt.
+        state: "QUEUED",
         dispatchAttempt: 1,
         dispatchedHostId: f.host.id,
         dispatchedConnectionEpoch: 0,
@@ -990,7 +991,7 @@ it.each(["first-unsent", "prior-possible", "frame-possible"] as const)(
       await db.inspect.sandboxOperation.update({
         where: { id: accepted.operationId },
         data: {
-          state: "DISPATCHED",
+          state: "QUEUED",
           dispatchAttempt: 1,
           dispatchedHostId: f.host.id,
           dispatchedConnectionEpoch: 0,

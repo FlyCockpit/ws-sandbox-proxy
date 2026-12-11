@@ -340,8 +340,9 @@ JSON metadata `{type: "data", channel, stream, seq}` (at most 1 KiB) and a body 
 - `openedAt` and `closedAt` are the relay's own instants (at `hello` and at the end), never the write's.
 - The writes are detached from the relay. One writer per server process runs at most 2 at once, each one short
   transaction on the audit's own PostgreSQL pool (`CONNECT_AUDIT_POOL` in `packages/db/src/client.ts`, created on
-  the first write): at most 2 connections, outside `DATABASE_POOL_MAX`, so a server process may hold up to
-  `DATABASE_POOL_MAX + 2`. Acquiring or opening a connection fails after 2 s (the waiter is removed), every session
+  the first write): at most 2 connections, outside `DATABASE_POOL_MAX`. The dispatch watchdog uses one further
+  connection on its own pool, so a server process may hold up to `DATABASE_POOL_MAX + 3`. Acquiring or opening
+  an audit connection fails after 2 s (the waiter is removed), every audit session
   starts with a 2 s `statement_timeout` (a startup setting, so BEGIN is covered too), every query has a 3 s
   client-side bound and the transaction a 5 s timeout. A stalled database therefore holds at most those 2 extra
   connections and never queues audit work on the shared pool that relay authorization reads use. The pool closes

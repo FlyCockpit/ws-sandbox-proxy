@@ -646,9 +646,13 @@ describe("races with exactly one winner", () => {
     const fresh = await import("./operation-handlers.js");
     vi.doUnmock("./session-manager.js");
 
-    // Claim first: the banned owner's undispatched-epoch row takes attempt+1
-    // offline and settles; the late adoption is refused.
+    // After the audit requeued the attempt, the owner lost admission. An
+    // offline claim settles the row and refuses the late adoption.
     const claimed = await seed({ banned: true });
+    await db.inspect.sandboxOperation.update({
+      where: { id: claimed.operation.id },
+      data: { state: "QUEUED" },
+    });
     await isolateOutbox(claimed.sandbox.id);
     await processSandboxOutboxBatch(() => new Date());
     const afterClaim = await claimed.row();
@@ -1115,6 +1119,8 @@ describe("lease-policy pull-ins across adoption and the dispatch audit", () => {
       sandboxId: s.sandbox.id,
       generation: 1,
       attempt: 1,
+      connectionEpoch: OLD,
+      requestBodyHash: HASH,
       idempotencyKey: s.idempotencyKey,
       kind: s.wire,
     });
@@ -1728,7 +1734,7 @@ describe("session frame rules", () => {
     await manager?.dispose();
   });
 
-  async function registered(reconcile: boolean) {
+  async function registered(reconcile: boolean, connectedAt?: Date) {
     const { SandboxRelaySessionManager } = await import("./session-manager.js");
     const s = await seed({ state: "RUNNING" });
     // The reconnecting hello bumps the host from NOW to NOW + 1.
@@ -1736,7 +1742,7 @@ describe("session frame rules", () => {
       where: { id: s.host.id },
       data: { status: "DISCONNECTED" },
     });
-    manager = new SandboxRelaySessionManager();
+    manager = new SandboxRelaySessionManager({ dispatchWatchdogReader: db.prisma });
     const frames: Record<string, unknown>[] = [];
     let closed = false;
     const socket = {
@@ -1750,6 +1756,7 @@ describe("session frame rules", () => {
     };
     manager.acceptAuthenticatedSocket({
       socket,
+      now: connectedAt,
       identity: {
         hostId: s.host.id,
         userId: s.userId,
@@ -1831,6 +1838,7 @@ describe("session frame rules", () => {
       complete: true,
       entries: [expect.objectContaining({ operationId: r.s.operation.id, connectionEpoch: OLD })],
     });
+    expect(page?.entries).not.toContainEqual(expect.objectContaining({ requestBodyHash: HASH }));
     manager!.handleTextFrame(
       r.socket,
       JSON.stringify({
@@ -1843,6 +1851,73 @@ describe("session frame rules", () => {
     expect(r.closed()).toBe(false);
     expect((await r.s.row()).state).toBe("QUEUED");
   });
+
+  async function agedDispatch() {
+    const old = new Date(Date.now() - 120_000);
+    const r = await registered(true, old);
+    await db.inspect.sandboxOperation.update({
+      where: { id: r.s.operation.id },
+      data: {
+        state: "DISPATCHED",
+        acceptedAttempt: null,
+        dispatchedConnectionEpoch: NOW + 1,
+        dispatchedAt: old,
+        completedAt: null,
+        errorCode: null,
+      },
+    });
+    return r;
+  }
+
+  it("rotates the live epoch for an aged exact dispatch without changing the attempt", async () => {
+    const r = await agedDispatch();
+    manager!.handleTextFrame(r.socket, JSON.stringify({ type: "heartbeat", id: "watchdog" }));
+    await manager!.drain(r.socket);
+    expect(r.frames).toContainEqual(expect.objectContaining({ type: "heartbeat.pong" }));
+    await vi.waitFor(() => expect(r.closed()).toBe(true), { timeout: 3_000 });
+    await vi.waitFor(async () =>
+      expect(await db.inspect.sandboxHost.findUnique({ where: { id: r.s.host.id } })).toMatchObject(
+        {
+          connectionEpoch: NOW + 2,
+          status: "DISCONNECTED",
+        },
+      ),
+    );
+    expect(await r.s.row()).toMatchObject({
+      state: "DISPATCHED",
+      dispatchAttempt: 1,
+      dispatchedConnectionEpoch: NOW + 1,
+    });
+  });
+
+  it.each(["acknowledged", "old epoch", "cooldown"])(
+    "keeps the live socket for %s",
+    async (reason) => {
+      const r = await agedDispatch();
+      if (reason === "cooldown") {
+        await db.inspect.sandboxHost.update({
+          where: { id: r.s.host.id },
+          data: { lastDisconnectedAt: new Date() },
+        });
+      } else {
+        await db.inspect.sandboxOperation.update({
+          where: { id: r.s.operation.id },
+          data:
+            reason === "acknowledged" ? { acceptedAttempt: 1 } : { dispatchedConnectionEpoch: OLD },
+        });
+      }
+      const probe = db.pauseAt("watchdog", { after: /^sql:SELECT operation.id FROM/ });
+      const heartbeat = db.run("watchdog", async () => {
+        manager!.handleTextFrame(r.socket, JSON.stringify({ type: "heartbeat", id: "watchdog" }));
+        await manager!.drain(r.socket);
+      });
+      await probe.waitReached();
+      probe.release();
+      await heartbeat;
+      expect(r.frames).toContainEqual(expect.objectContaining({ type: "heartbeat.pong" }));
+      expect(r.closed()).toBe(false);
+    },
+  );
 
   it("a verdict for an attempt the server never offered is a protocol error", async () => {
     const r = await registered(false);
@@ -1890,6 +1965,8 @@ describe("reconnect dispatch audit (live finding B-1)", () => {
     sandboxId: s.sandbox.id,
     generation: 1,
     attempt: 1,
+    connectionEpoch: OLD,
+    requestBodyHash: HASH,
     idempotencyKey: s.idempotencyKey,
     kind: s.wire,
   });
@@ -2084,6 +2161,8 @@ describe("reconnect dispatch audit (live finding B-1)", () => {
     for (const patch of [
       { attempt: 2 },
       { generation: 2 },
+      { connectionEpoch: OLD - 1 },
+      { requestBodyHash: "b".repeat(64) },
       { idempotencyKey: "other" },
       { sender: { ...s.sender, connectionEpoch: OLD } },
       { sender: { ...s.sender, isCurrent: () => false } },

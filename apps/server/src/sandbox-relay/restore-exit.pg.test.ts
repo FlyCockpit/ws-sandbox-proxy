@@ -842,6 +842,11 @@ describe("outbox and census restore exits (§8.7 X1, U3)", () => {
     const placed = await placedRestore(true);
     await processSandboxOutboxBatch(clock);
     await reconnectTarget(placed);
+    // The key is revoked after the audit already requeued the old attempt.
+    await db.inspect.sandboxOperation.update({
+      where: { id: placed.operationId },
+      data: { state: "QUEUED" },
+    });
     await revokeKey(placed);
     vi.mocked(manager.dispatchOperation).mockClear();
     await processSandboxOutboxBatch(clock);

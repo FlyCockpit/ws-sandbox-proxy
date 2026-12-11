@@ -1194,13 +1194,28 @@ export const getOperation = serviceProcedure(
     action: "operations.get",
     target: (input: OperationIdInput) => ({ operationId: input.operationId }),
   },
-  async (owner: Principal, input: OperationIdInput) => {
-    const result = await ownedOperation(input.operationId, owner.ownerId, operationPublicSelect);
+  async (owner: Principal, input: OperationIdInput, includeStatus = false) => {
+    const { acceptedAttempt, dispatchAttempt, dispatchedConnectionEpoch, ...result } =
+      await ownedOperation(input.operationId, owner.ownerId, {
+        ...operationPublicSelect,
+        acceptedAttempt: true,
+        dispatchAttempt: true,
+        dispatchedConnectionEpoch: true,
+      });
     await authorizeServiceAction(owner, "operations.get", { operationId: input.operationId });
     const readiness = operationReadiness(result.errorCode, result.failure);
     const reason = launchCapabilityReasonOfFailure(result.errorCode, result.failure);
+    const awaitingAck =
+      includeStatus &&
+      (result.state === "DISPATCHED" || result.state === "CANCEL_REQUESTED") &&
+      result.errorCode !== "superseded" &&
+      dispatchAttempt > 0 &&
+      acceptedAttempt !== dispatchAttempt &&
+      dispatchedConnectionEpoch != null &&
+      result.dispatchedAt;
     return {
       ...result,
+      ...(awaitingAck ? { dispatchBlocker: "delivery_unconfirmed" as const } : {}),
       ...(reason ? { reason } : {}),
       ...readiness,
       failure: operationFailureOf(result.failure) ?? null,

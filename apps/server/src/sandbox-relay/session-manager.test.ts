@@ -305,7 +305,9 @@ beforeEach(async () => {
   store = relayStore("GET_FILE");
   store.hosts.get("host-1")!.connectionEpoch = 0;
   installFenceTransaction(db, store);
-  manager = new SandboxRelaySessionManager();
+  manager = new SandboxRelaySessionManager({
+    dispatchWatchdogReader: { $queryRaw: vi.fn().mockResolvedValue([]) },
+  });
   await captures.discardCapture("op-1", 1);
   db.sandboxHost.updateMany.mockImplementation((args) =>
     prismaPromise(prisma.$transaction((tx) => tx.sandboxHost.updateMany(args))),

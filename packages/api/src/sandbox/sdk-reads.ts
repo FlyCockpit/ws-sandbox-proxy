@@ -277,10 +277,10 @@ export async function sdkUpdateSandbox(
   );
 }
 
-export async function sdkGetOperation(principal: Principal, id: string) {
+export async function sdkGetOperation(principal: Principal, id: string, includeStatus = false) {
   const receipt = await getActionReceipt(principal, { id });
   if (receipt) return receipt;
-  const operation = await getOperation(principal, { operationId: id });
+  const operation = await getOperation(principal, { operationId: id }, includeStatus);
   // Operation access establishes ownership and sandbox visibility. Guest
   // filenames additionally need file read access or the capture grant.
   const scopes = grantOf(principal);

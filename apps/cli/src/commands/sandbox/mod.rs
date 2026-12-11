@@ -781,7 +781,7 @@ fn operation_recovery(operation_id: &str, reattach: bool) -> String {
 }
 
 fn operation(args: &OperationArgs) -> Result<()> {
-    let client = client(args.json)?;
+    let client = client(args.json)?.with_status_details();
     let path = format!("/v1/operations/{}", segment(&args.id)?);
     let operation: Value = client.get(&path, &[])?;
     if args.json {
@@ -792,6 +792,9 @@ fn operation(args: &OperationArgs) -> Result<()> {
             "{key}: {}",
             crate::commands::resolve::field(&operation, key)
         ))?;
+    }
+    if let Some(blocker) = operation.get("dispatchBlocker").and_then(Value::as_str) {
+        output::line(format!("dispatchBlocker: {}", output::remote_text(blocker)))?;
     }
     Ok(())
 }

@@ -854,7 +854,8 @@ it.each(
         requestBodyHash: "a".repeat(64),
         resultVersion: kind === "STAT_PATH" ? null : 1,
         ...(kind === "RUN_COMMAND" ? { processId: randomUUID() } : {}),
-        state: prior ? "DISPATCHED" : "QUEUED",
+        // A prior dispatch is re-claimable only after its audit requeued it.
+        state: "QUEUED",
         dispatchAttempt: prior ? 1 : 0,
         dispatchedHostId: prior ? f.hostId : null,
         dispatchedConnectionEpoch: prior ? 7 : null,
@@ -876,7 +877,7 @@ it.each(
       if (prior)
         await db.inspect.sandboxOperation.update({
           where: { id: op.id },
-          data: { state: "DISPATCHED", dispatchAttempt: 1 },
+          data: { dispatchAttempt: 1 },
         });
     }
     await seedDispatchEvent(db.inspect, {
@@ -1153,7 +1154,7 @@ it.each([false, true])(
       await db.inspect.sandboxOperation.update({
         where: { id: accepted.operationId },
         data: {
-          state: "DISPATCHED",
+          state: "QUEUED",
           dispatchAttempt: 1,
           dispatchedHostId: f.hostId,
           dispatchedConnectionEpoch: 8,

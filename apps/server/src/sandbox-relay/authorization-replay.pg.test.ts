@@ -221,6 +221,12 @@ it.each(["key", "revision-grant"] as const)(
       },
     });
     await reconnectHost(f.host.id);
+    // The key can be revoked after the old attempt's audit requeues it.
+    if (reason === "key")
+      await db.inspect.sandboxOperation.update({
+        where: { id: f.operation.id },
+        data: { state: "QUEUED" },
+      });
     await refuse(f, reason);
     expect(await processSandboxOutboxBatch(clock)).toBe(0);
     const row = await state(f);
@@ -599,7 +605,8 @@ it.each([
       await db.inspect.sandboxOperation.update({
         where: { id: f.operation.id },
         data: {
-          state: "DISPATCHED",
+          // Model a positive audit before the attribution damage below.
+          state: "QUEUED",
           dispatchAttempt: priorAttempt,
           dispatchedHostId: f.host.id,
           dispatchedConnectionEpoch: 1,

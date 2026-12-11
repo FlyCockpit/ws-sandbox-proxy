@@ -1007,6 +1007,8 @@ export const operationSchema = z
     updatedAt: isoDateTimeSchema,
     dispatchedAt: isoDateTimeSchema.nullable(),
     completedAt: isoDateTimeSchema.nullable(),
+    /** Delivery blocker for an unacknowledged dispatch. Requires wssp-status-details. */
+    dispatchBlocker: z.literal("delivery_unconfirmed").optional(),
     /** Host-reported progress (image download, capture phases); omitted when none. */
     progress: operationProgressSchema.optional(),
     /** CAPTURE_TEMPLATE only: the revision the capture produced. */

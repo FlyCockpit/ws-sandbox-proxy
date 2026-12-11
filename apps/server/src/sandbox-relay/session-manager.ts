@@ -49,6 +49,7 @@ import {
   type CommittedAuthorityScope,
   onAuthorityCommitted,
 } from "@wssp/db/authority";
+import { createPrismaClient } from "@wssp/db/client";
 import { env } from "@wssp/env/server";
 import {
   dispatchHasDiskFields,
@@ -107,6 +108,7 @@ import {
   PENDING_RECEIPT_MAX_HOLD_MS,
   type RelaySender,
   settleUndeliveredDispatch,
+  UNDELIVERED_REDISPATCH_MAX_ATTEMPT,
 } from "./operation-handlers.js";
 import {
   CHANNEL_LIMITS,
@@ -182,6 +184,9 @@ export const SANDBOX_RELAY_LIVENESS_TIMEOUT_MS = 45_000;
 /** A liveness check that fires this late means the event loop stalled: frames
  * and pongs may be waiting behind it, so it defers instead of deciding. */
 const LIVENESS_LATE_CHECK_MS = 1_000;
+const DISPATCH_ACK_WATCHDOG_MS = 60_000;
+const DISPATCH_WATCHDOG_PROBE_INTERVAL_MS = 10_000;
+const DISPATCH_WATCHDOG_RECONNECT_COOLDOWN_MS = 120_000;
 /** A parsed command-output chunk waiting in a receive queue (D3b). */
 type QueuedOutput = { metadata: StreamBinaryMetadata; body: Uint8Array };
 type ReceiveWork = { run: () => Promise<void>; bytes: number; output?: QueuedOutput };
@@ -200,6 +205,8 @@ type ReceiveQueue = {
   draining: boolean;
   /** Socket reads are paused until the queue drains to the low-water mark. */
   paused: boolean;
+  /** A positive watchdog probe asked this reader to drain before rotation. */
+  dispatchAuditOperationId?: string;
 };
 const WS_READY_STATE_OPEN = 1;
 const SANDBOX_RELAY_UNREGISTERED_STALE_AFTER_MS = 10_000;
@@ -388,6 +395,7 @@ type SessionState = {
   /** D11: re-runs settlement of `pendingReceipts` holds while the session
    * stays open, so a hold expires without a reconnect. */
   pendingReceiptSweep?: ReturnType<typeof setInterval>;
+  nextDispatchWatchdogAt?: number;
   /** Ordered host terminal frames awaiting a fresh authority ticket (bounded). */
   terminalHold: { frames: HeldTerminalFrame[]; bytes: number; refreshing: boolean };
   /** Hello `channels`: the negotiated kinds; absent: no channel frames. */
@@ -673,6 +681,10 @@ export class SandboxRelaySessionManager {
   livenessTimeoutMs: number;
 
   private readonly currentProtocolVersion: string;
+  private readonly dispatchWatchdogQueue = new Set<SessionState>();
+  private dispatchWatchdogProbe?: Promise<void>;
+  private readonly dispatchWatchdogReader?: Pick<typeof prisma, "$queryRaw">;
+  private dispatchWatchdogClient?: typeof prisma;
 
   constructor(
     options: {
@@ -680,12 +692,14 @@ export class SandboxRelaySessionManager {
       maxSocketsPerHost?: number;
       pingIntervalMs?: number;
       livenessTimeoutMs?: number;
+      dispatchWatchdogReader?: Pick<typeof prisma, "$queryRaw">;
     } = {},
   ) {
     this.currentProtocolVersion = options.currentProtocolVersion ?? SANDBOX_RELAY_PROTOCOL_VERSION;
     this.maxSocketsPerHost = options.maxSocketsPerHost ?? DEFAULT_MAX_SOCKETS_PER_HOST;
     this.pingIntervalMs = options.pingIntervalMs ?? SANDBOX_RELAY_PING_INTERVAL_MS;
     this.livenessTimeoutMs = options.livenessTimeoutMs ?? SANDBOX_RELAY_LIVENESS_TIMEOUT_MS;
+    this.dispatchWatchdogReader = options.dispatchWatchdogReader;
   }
 
   private fileAcks = new Map<
@@ -1256,6 +1270,117 @@ export class SandboxRelaySessionManager {
       registered: session.registered,
       silentMs: now - liveness.lastSeenMs,
       sessionAgeMs: now - session.connectedAt.getTime(),
+    });
+    this.removeSession(socket);
+  }
+
+  private canRotateForDispatchAudit(session: SessionState) {
+    return (
+      session.reconciled &&
+      !session.quiescing &&
+      session.authorized() &&
+      this.isCurrentRegistered(session, session.socket)
+    );
+  }
+
+  private queueDispatchWatchdog(session: SessionState) {
+    const now = Date.now();
+    if (
+      now - session.connectedAt.getTime() < DISPATCH_WATCHDOG_RECONNECT_COOLDOWN_MS ||
+      now < (session.nextDispatchWatchdogAt ?? 0) ||
+      this.queues.get(session.socket)?.dispatchAuditOperationId ||
+      !this.canRotateForDispatchAudit(session)
+    )
+      return;
+    session.nextDispatchWatchdogAt = now + DISPATCH_WATCHDOG_PROBE_INTERVAL_MS;
+    this.dispatchWatchdogQueue.add(session);
+    this.dispatchWatchdogProbe ??= Promise.resolve().then(() => this.drainDispatchWatchdog());
+  }
+
+  /** One short query at a time. Heartbeats never wait for this FIFO. */
+  private async drainDispatchWatchdog() {
+    try {
+      for (const session of this.dispatchWatchdogQueue) {
+        this.dispatchWatchdogQueue.delete(session);
+        if (this.canRotateForDispatchAudit(session))
+          await this.watchUnacknowledgedDispatch(session);
+      }
+    } finally {
+      this.dispatchWatchdogProbe = undefined;
+    }
+  }
+
+  /** Rotate once for this socket so the next session can audit under a new
+   * epoch. Only a positive exact-attempt verdict may restore QUEUED. */
+  private async watchUnacknowledgedDispatch(session: SessionState) {
+    const { socket, identity, connectionEpoch } = session;
+    try {
+      // Bound checkout and I/O in the driver that owns them. The relay's
+      // authorization pool has no dependency on this best-effort reader.
+      if (!this.dispatchWatchdogReader && !this.dispatchWatchdogClient) {
+        const url = URL.parse(env.DATABASE_URL);
+        // pg gives URL parameters precedence over driver settings.
+        url?.searchParams.set("query_timeout", "750");
+        this.dispatchWatchdogClient = createPrismaClient({
+          connectionString: url?.toString() ?? env.DATABASE_URL,
+          max: 1,
+          driver: {
+            connectionTimeoutMillis: 500,
+            statementTimeoutMs: 500,
+            query_timeout: 750,
+            idleTimeoutMillis: 5_000,
+          },
+        });
+      }
+      const reader = this.dispatchWatchdogReader ?? this.dispatchWatchdogClient;
+      if (!reader) return;
+      const [blocked] = await reader.$queryRaw<{ id: string }[]>`
+        SELECT operation.id FROM sandbox_mutation_operation AS operation
+        JOIN sandbox_instance AS sandbox
+          ON sandbox.id = operation."sandboxId"
+          AND sandbox."userId" = operation."userId"
+          AND sandbox.generation = operation.generation
+        JOIN sandbox_host AS host
+          ON host.id = sandbox."sandboxHostId"
+          AND host."userId" = sandbox."hostOwnerId"
+          AND host."connectionEpoch" = operation."dispatchedConnectionEpoch"
+        WHERE operation."dispatchedHostId" = ${identity.hostId}
+          AND operation."dispatchedConnectionEpoch" = ${connectionEpoch}
+          AND sandbox."sandboxHostId" = ${identity.hostId}
+          AND sandbox."hostOwnerId" = ${identity.userId}
+          AND operation.state IN ('DISPATCHED', 'CANCEL_REQUESTED')
+          AND operation."acceptedAttempt" IS DISTINCT FROM operation."dispatchAttempt"
+          AND operation."errorCode" IS DISTINCT FROM 'superseded'
+          AND operation."dispatchAttempt" > 0
+          AND (operation."dispatchAttempt" <= ${UNDELIVERED_REDISPATCH_MAX_ATTEMPT}
+            OR operation.kind IN ('STOP_SANDBOX', 'KILL_SANDBOX'))
+          AND operation."dispatchedAt" <= statement_timestamp()
+            - ${DISPATCH_ACK_WATCHDOG_MS} * interval '1 millisecond'
+          AND (host."lastDisconnectedAt" IS NULL OR host."lastDisconnectedAt" <=
+            statement_timestamp() - ${DISPATCH_WATCHDOG_RECONNECT_COOLDOWN_MS} * interval '1 millisecond')
+        LIMIT 1`;
+      const queue = this.queues.get(socket);
+      if (blocked && queue && this.canRotateForDispatchAudit(session)) {
+        queue.dispatchAuditOperationId = blocked.id;
+        if (queue.frames === 0) this.rotateForDispatchAudit(socket, queue);
+        else if (!queue.paused) {
+          socket.pause?.();
+          queue.paused = true;
+        }
+      }
+    } catch (error) {
+      logContainedFrameFailure("dispatch.watchdog", error);
+    }
+  }
+
+  private rotateForDispatchAudit(socket: SandboxRelaySocket, queue: ReceiveQueue) {
+    const operationId = queue.dispatchAuditOperationId;
+    queue.dispatchAuditOperationId = undefined;
+    const session = this.sessionsBySocket.get(socket);
+    if (!operationId || !session || !this.canRotateForDispatchAudit(session)) return;
+    console.info("[sandbox-relay] rotating socket for dispatch audit:", {
+      operationId,
+      connectionEpoch: session.connectionEpoch,
     });
     this.removeSession(socket);
   }
@@ -2720,7 +2845,7 @@ export class SandboxRelaySessionManager {
                   type: "dispatch.audit.page",
                   page: message.page,
                   complete: page.complete,
-                  entries: page.entries,
+                  entries: page.entries.map(({ requestBodyHash: _hash, ...entry }) => entry),
                 },
                 session.protocolVersion,
               ),
@@ -2942,6 +3067,7 @@ export class SandboxRelaySessionManager {
               session.protocolVersion,
             ),
           );
+          this.queueDispatchWatchdog(session);
           return;
         }
         case "private.config.refused":
@@ -3471,6 +3597,7 @@ export class SandboxRelaySessionManager {
   /** Deterministic drain for shutdown/tests; every received frame shares this tail. */
   async drain(socket: SandboxRelaySocket): Promise<void> {
     await this.frameTail.get(socket);
+    if (this.dispatchWatchdogProbe) await this.dispatchWatchdogProbe;
   }
 
   removeSession(
@@ -3481,6 +3608,7 @@ export class SandboxRelaySessionManager {
   ) {
     const session = this.sessionsBySocket.get(socket);
     if (!session) return;
+    this.dispatchWatchdogQueue.delete(session);
     // Held terminal and channel frames are never delivered once the session is gone.
     session.terminalHold.frames.length = 0;
     session.terminalHold.bytes = 0;
@@ -3623,11 +3751,14 @@ export class SandboxRelaySessionManager {
     }
     this.pendingProbes.clear();
     for (const socket of this.sessionsBySocket.keys()) this.removeSession(socket);
-    return Promise.allSettled([...this.helloRegistrations]).then(async () => {
-      // A hello removed above may commit during the drain and register its
-      // epoch revocation only then. Read the set after those hellos settle.
-      while (this.epochRevocations.size) await Promise.allSettled([...this.epochRevocations]);
-    });
+    return Promise.allSettled([...this.helloRegistrations, this.dispatchWatchdogProbe]).then(
+      async () => {
+        await this.dispatchWatchdogClient?.$disconnect().catch(() => {});
+        // A hello removed above may commit during the drain and register its
+        // epoch revocation only then. Read the set after those hellos settle.
+        while (this.epochRevocations.size) await Promise.allSettled([...this.epochRevocations]);
+      },
+    );
   }
 
   private nextAllocationSequence(session: SessionState): number {
@@ -4126,8 +4257,13 @@ export class SandboxRelaySessionManager {
           else await item.run();
           queue.frames -= batch.length;
           for (const taken of batch) queue.bytes -= taken.bytes;
+          if (queue.frames === 0 && queue.dispatchAuditOperationId) {
+            this.rotateForDispatchAudit(socket, queue);
+            if (this.queues.get(socket) !== queue) break;
+          }
           if (
             queue.paused &&
+            !queue.dispatchAuditOperationId &&
             queue.frames <= SANDBOX_RECEIVE_RESUME_FRAMES &&
             queue.bytes <= SANDBOX_RECEIVE_RESUME_BYTES
           ) {

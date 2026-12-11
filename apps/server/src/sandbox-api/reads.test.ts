@@ -829,6 +829,36 @@ describe("disclosure", () => {
     }
   });
 
+  it("exposes the live delivery blocker only on opted-in operation reads", async () => {
+    const path = "/v1/operations/op1";
+    const headers = { ...bearer, Prefer: "wssp-status-details" };
+    const pending = {
+      ...operationRow("DISPATCHED", null),
+      dispatchedConnectionEpoch: 4,
+      dispatchAttempt: 2,
+      acceptedAttempt: null,
+    };
+    db.sandboxOperation.findFirst.mockResolvedValue(pending as never);
+    expect(await json(await get(path))).not.toHaveProperty("dispatchBlocker");
+    expect(await json(await get(path, headers))).toMatchObject({
+      state: "DISPATCHED",
+      dispatchBlocker: "delivery_unconfirmed",
+    });
+    db.sandboxOperation.findFirst.mockResolvedValue({
+      ...pending,
+      dispatchedAt: new Date(),
+    } as never);
+    expect(await json(await get(path, headers))).toMatchObject({
+      dispatchBlocker: "delivery_unconfirmed",
+    });
+    db.sandboxOperation.findFirst.mockResolvedValue({
+      ...pending,
+      state: "CANCEL_REQUESTED",
+      acceptedAttempt: pending.dispatchAttempt,
+    } as never);
+    expect(await json(await get(path, headers))).not.toHaveProperty("dispatchBlocker");
+  });
+
   it("omits internal host, sandbox and template columns", async () => {
     const texts = [
       await (await get("/v1/hosts")).text(),

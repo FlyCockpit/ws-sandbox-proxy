@@ -2778,6 +2778,7 @@ export type DispatchAuditEntry = {
   attempt: number;
   connectionEpoch: number;
   idempotencyKey: string;
+  requestBodyHash: string;
   kind: string;
 };
 
@@ -2814,6 +2815,7 @@ export async function listUnacknowledgedDispatches(
         acceptedAttempt: true,
         dispatchedConnectionEpoch: true,
         idempotencyKey: true,
+        requestBodyHash: true,
         kind: true,
         errorCode: true,
       },
@@ -2839,6 +2841,7 @@ export async function listUnacknowledgedDispatches(
       attempt: row.dispatchAttempt,
       connectionEpoch: row.dispatchedConnectionEpoch,
       idempotencyKey: row.idempotencyKey,
+      requestBodyHash: row.requestBodyHash,
       kind,
     });
   }
@@ -2865,7 +2868,7 @@ export async function listUnacknowledgedDispatches(
  */
 type UndeliveredVerdict = "requeued" | "cancelled" | "failed" | false;
 export async function settleUndeliveredDispatch(
-  input: Omit<DispatchAuditEntry, "connectionEpoch"> & { sender: RelaySender },
+  input: DispatchAuditEntry & { sender: RelaySender },
   clock: LeaseClock = leaseNow,
 ): Promise<UndeliveredVerdict> {
   const { sender } = input;
@@ -2914,6 +2917,7 @@ export async function settleUndeliveredDispatch(
         acceptedAttempt: true,
         dispatchedConnectionEpoch: true,
         idempotencyKey: true,
+        requestBodyHash: true,
         authorizingKeyId: true,
         completedAt: true,
         dispatchedAt: true,
@@ -2925,7 +2929,8 @@ export async function settleUndeliveredDispatch(
         op.errorCode !== "superseded" &&
         op.acceptedAttempt !== input.attempt &&
         op.idempotencyKey === input.idempotencyKey &&
-        op.dispatchedConnectionEpoch != null &&
+        op.requestBodyHash === input.requestBodyHash &&
+        op.dispatchedConnectionEpoch === input.connectionEpoch &&
         op.dispatchedConnectionEpoch < sender.connectionEpoch,
     );
     const now = await leaseTransactionNow(tx, clock);

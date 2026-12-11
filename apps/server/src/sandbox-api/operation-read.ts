@@ -10,6 +10,7 @@ export async function readOperation(
   operationId: string,
   waitMs: number | undefined,
   signal?: AbortSignal,
+  includeStatus = false,
 ) {
   return (
     await withOperationWait({
@@ -18,7 +19,7 @@ export async function readOperation(
       waitMs,
       signal,
       read: async () => {
-        const operation = await sdkGetOperation(principal, operationId);
+        const operation = await sdkGetOperation(principal, operationId, includeStatus);
         // A create waiting for capacity can wait hours: answer at once
         // (no held waiter slot); the SDK polls it slowly with jitter.
         const waiting =

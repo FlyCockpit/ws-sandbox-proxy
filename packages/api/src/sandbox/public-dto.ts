@@ -205,6 +205,7 @@ export type OperationRow = {
   state: OperationState;
   generation: number;
   errorCode: string | null;
+  dispatchBlocker?: OperationDto["dispatchBlocker"];
   reason?: "nested_virt";
   /** Already derived from the stored failure record (`getOperation`). */
   readinessReason?: string;
@@ -367,6 +368,7 @@ export function toOperationDto(row: OperationRow, includeScrubReport = false): O
     updatedAt: iso(row.updatedAt),
     dispatchedAt: isoOrNull(row.dispatchedAt),
     completedAt: isoOrNull(row.completedAt),
+    ...(row.dispatchBlocker ? { dispatchBlocker: row.dispatchBlocker } : {}),
     ...(row.progressPhase && PROGRESS_PHASES.has(row.progressPhase) && row.progressAt
       ? {
           progress: {

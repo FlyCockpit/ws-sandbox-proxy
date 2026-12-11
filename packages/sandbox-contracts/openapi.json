@@ -38728,6 +38728,10 @@
                   }
                 ]
               },
+              "dispatchBlocker": {
+                "type": "string",
+                "const": "delivery_unconfirmed"
+              },
               "progress": {
                 "type": "object",
                 "properties": {

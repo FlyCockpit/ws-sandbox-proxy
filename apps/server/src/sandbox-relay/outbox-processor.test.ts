@@ -557,7 +557,7 @@ describe("durable outbound fences", () => {
     );
   });
 
-  it("N4: reconnect retries only unacknowledged DISPATCHED with a new attempt", async () => {
+  it("N4: a new epoch alone cannot redispatch unacknowledged work", async () => {
     vi.mocked(manager.dispatchOperation).mockResolvedValue("sent_then_lost_authority");
     await processSandboxOutboxBatch();
     await processSandboxOutboxBatch();
@@ -566,12 +566,12 @@ describe("durable outbound fences", () => {
     store.hosts.get("host-1")!.journalKeyAcknowledgedEpoch = 2;
     vi.mocked(manager.dispatchOperation).mockResolvedValue("sent");
     await processSandboxOutboxBatch();
-    expect(manager.dispatchOperation).toHaveBeenLastCalledWith(
-      "host-1",
-      expect.objectContaining({ attempt: 2, connectionEpoch: 2 }),
-    );
-    expect(await result()).toEqual({ written: false });
-    expect(store.operations.get("op-1")!.state).toBe("DISPATCHED");
+    expect(manager.dispatchOperation).toHaveBeenCalledTimes(1);
+    expect(store.operations.get("op-1")).toMatchObject({
+      state: "DISPATCHED",
+      dispatchAttempt: 1,
+      dispatchedConnectionEpoch: 1,
+    });
   });
   it.each(["ACCEPTED", "RUNNING"])("never redispatches %s on reconnect", async (state) => {
     running("command.run");
@@ -893,7 +893,7 @@ describe("durable outbound fences", () => {
   });
   it("retries start the new attempt at the persisted counter without allocating in dispatch", async () => {
     Object.assign(store.operations.get("op-1")!, {
-      state: "DISPATCHED",
+      state: "QUEUED", // The reconnect audit already proved non-delivery.
       dispatchedHostId: "host-1",
       dispatchAttempt: 1,
       dispatchedConnectionEpoch: 1,
@@ -1915,6 +1915,7 @@ it("allocation journal lineage survives same-journal retries and is permanently 
       daemonFeatures: { egressPolicy: true, terminal: false, journalId: id.repeat(32) },
     });
     for (const row of store.availability.values()) row.verifiedConnectionEpoch = epoch;
+    store.operations.get("op-1")!.state = "QUEUED"; // Model the audit's committed requeue.
     Object.assign(store.outbox.get("evt-1")!, {
       claimedAt: null,
       claimToken: null,
@@ -1944,7 +1945,7 @@ it.each([false, true])(
       kind: "CREATE_SANDBOX",
       ...(retry
         ? {
-            state: "DISPATCHED",
+            state: "QUEUED",
             dispatchAttempt: 1,
             dispatchedHostId: "host-1",
             dispatchedConnectionEpoch: 1,

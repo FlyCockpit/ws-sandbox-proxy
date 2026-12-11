@@ -1203,15 +1203,9 @@ async function dispatchClaimedEvent(
         sequence: sequence as number,
       };
     }
-    // Only QUEUED or unacknowledged DISPATCHED from an older epoch may claim.
-    // A proven first pre-frame refusal restores QUEUED for same-epoch retry;
-    // possible prior effects still require a replacement connection.
-    requireRelayFence(
-      operation.state === "QUEUED" ||
-        (operation.state === "DISPATCHED" &&
-          operation.dispatchedConnectionEpoch != null &&
-          operation.dispatchedConnectionEpoch < host.connectionEpoch),
-    );
+    // An epoch change alone cannot authorize another send. The exact-attempt
+    // audit (or a proven pre-frame refusal) must first restore QUEUED.
+    requireRelayFence(operation.state === "QUEUED");
     requireRelayFence(operation.kind !== "RUN_COMMAND" || operation.processPid === null);
     if (
       authority === "active" &&

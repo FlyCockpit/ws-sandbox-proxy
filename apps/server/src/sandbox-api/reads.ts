@@ -240,7 +240,7 @@ export function sdkReadHandlers(registered: readonly SdkRouteId[]): RouteHandler
     getSandbox: (principal, { params }, context) =>
       sdkGetSandbox(principal, params.id, context?.includeStatus),
     getOperation: (principal, { params, query }, context) =>
-      readOperation(principal, params.id, query.waitMs, context?.signal),
+      readOperation(principal, params.id, query.waitMs, context?.signal, context?.includeStatus),
     getCommandOutput: (principal, { params, query }, context) =>
       withOperationWait({
         ownerId: principal.ownerId,
