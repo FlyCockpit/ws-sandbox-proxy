@@ -28,11 +28,12 @@ export const loginsRouter = {
     .handler(({ input, context }) =>
       logins.getDefinition(sessionPrincipal(context.session.user.id), input),
     ),
-  listLogins: protectedProcedure
-    .input(logins.credentialPageInput)
-    .handler(({ input, context }) =>
-      logins.listLogins(sessionPrincipal(context.session.user.id), input),
-    ),
+  listLogins: protectedProcedure.input(logins.credentialPageInput).handler(({ input, context }) =>
+    logins.listLogins(sessionPrincipal(context.session.user.id), {
+      ...input,
+      includeRecoveryStatus: true,
+    }),
+  ),
   getLogin: protectedProcedure
     .input(logins.credentialIdInput)
     .handler(({ input, context }) =>

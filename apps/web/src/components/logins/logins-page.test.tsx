@@ -175,6 +175,23 @@ describe("LoginsPage", () => {
     expect(await screen.findByText("Tool v2")).toBeTruthy();
   });
 
+  it("shows recovery required only on the affected tool sign-in row", async () => {
+    const row = {
+      mode: "EXCLUSIVE",
+      delivery: "GUEST",
+      definition: { id: "def_1", slug: "tool", version: 2, displayName: "Tool" },
+    };
+    server.logins = [
+      { ...row, id: "cred_1", name: "needs attention", recoveryRequired: true },
+      { ...row, id: "cred_2", name: "working", recoveryRequired: false },
+    ];
+    renderPage();
+    const affected = (await screen.findByRole("link", { name: "needs attention" })).closest("li")!;
+    const unaffected = screen.getByRole("link", { name: "working" }).closest("li")!;
+    expect(within(affected).getByText(enLogins.leases.state.RECOVERY_REQUIRED)).toBeTruthy();
+    expect(within(unaffected).queryByText(enLogins.leases.state.RECOVERY_REQUIRED)).toBeNull();
+  });
+
   it("uses the tool sign-in noun on the page and offers the first step from the empty states", async () => {
     const user = userEvent.setup();
     renderPage();

@@ -190,6 +190,11 @@ export function LoginsPage({ lang }: { lang: string }) {
                             <BidiText>{login.name}</BidiText>
                           </Link>
                           <div className="flex flex-wrap gap-1.5">
+                            {login.recoveryRequired ? (
+                              <Badge variant="destructive">
+                                {t("logins:leases.state.RECOVERY_REQUIRED")}
+                              </Badge>
+                            ) : null}
                             <Badge>{t(`logins:mode.${login.mode}`)}</Badge>
                             <Badge>{t(`logins:delivery.${login.delivery}`)}</Badge>
                           </div>

@@ -247,6 +247,10 @@ describe("credential services (pg)", () => {
           releasedAt: blocker === "recovery" ? null : new Date(),
         },
       });
+      const list = await service.listLogins(actor, { limit: 1, includeRecoveryStatus: true });
+      expect(list.items).toEqual([{ ...login, recoveryRequired: blocker === "recovery" }]);
+      const sdkShape = await service.listLogins(actor, { limit: 1 });
+      expect(sdkShape.items).toEqual([login]);
       if (blocker === "residue") {
         const binding = await db.inspect.credentialBinding.create({
           data: {

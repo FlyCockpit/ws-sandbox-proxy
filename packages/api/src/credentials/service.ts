@@ -516,17 +516,31 @@ export const archiveDefinition = serviceProcedure(
 
 export const listLogins = serviceProcedure(
   { action: "credentials.list" },
-  async (principal: Principal, input: z.input<typeof credentialPageInput>) => {
+  async (
+    principal: Principal,
+    input: z.input<typeof credentialPageInput> & { includeRecoveryStatus?: boolean },
+  ) => {
     requireCredentials("read");
     const page = parse(credentialPageInput, input);
     const rows = await prisma.credential.findMany({
       where: withCursor(credentialAccessFilter(principal), "createdAt", page.cursor, "desc"),
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       take: pageTake(page.limit),
-      select: loginSelect,
+      select: {
+        ...loginSelect,
+        Leases: input.includeRecoveryStatus
+          ? { where: { state: { equals: "RECOVERY_REQUIRED" } }, select: { id: true }, take: 1 }
+          : false,
+      },
     });
     const result = cursorPage(rows, page.limit, "createdAt");
-    return { items: result.items.map(toLoginDto), nextCursor: result.nextCursor };
+    return {
+      items: result.items.map((row) => ({
+        ...toLoginDto(row),
+        ...(row.Leases ? { recoveryRequired: row.Leases.length > 0 } : {}),
+      })),
+      nextCursor: result.nextCursor,
+    };
   },
 );
 

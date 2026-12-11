@@ -4,6 +4,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+- Settings shows a recovery-required badge on affected tool sign-in rows.
 - Initial tunnel server setup verifies the service credential before opening the admin write transaction.
 - Container releases retry SBOM and provenance attestation up to twice after a signing service failure.
 - Added regression coverage for releasing every unreferenced host copy when a template is archived or its revision is retired.
