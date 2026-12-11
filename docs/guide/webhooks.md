@@ -165,9 +165,9 @@ Rules for receivers:
   the owner gets one email naming the destination host. Fix the receiver, then
   enable the endpoint; enabling resets the failure counters. Events that occur
   while an endpoint is disabled are not sent.
-- **Send test event** queues a signed `webhook.test` delivery. **Redeliver**
-  sends an earlier delivery's event again as a new delivery with the same
-  `webhook-id` and identical body.
+- **Send test event** queues a signed `webhook.test` delivery. **Redeliver
+  event** sends an earlier delivery's event again as a new delivery with the
+  same `webhook-id` and identical body.
 
 ## Destinations
 

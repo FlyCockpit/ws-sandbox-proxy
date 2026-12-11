@@ -7,18 +7,25 @@ import { AdvancedSection, FormPage, FormSection } from "@wssp/ui/components/form
 import { FieldError, TextField } from "@wssp/ui/components/text-field";
 import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
 import { cn } from "@wssp/ui/lib/utils";
-import { ChevronLeft } from "lucide-react";
 import { useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { OneTimeSecretPanel, SecretLeaveGuard } from "@/components/credentials/credential-parts";
+import { OneTimeSecretPanel } from "@/components/credentials/credential-parts";
 import { EmptyState } from "@/components/empty-state";
 import { FormPageStatus } from "@/components/form-page-status";
 import { InlineRetry } from "@/components/inline-retry";
 import { PageHeader } from "@/components/page-shell";
 import { SkeletonList } from "@/components/skeleton-list";
-import { useTwoFactorRedirect, useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
+import { useTwoFactorRedirect } from "@/hooks/use-two-factor-redirect";
+import { useWebhookQueryRedirect, useWebhookVisit } from "@/hooks/use-webhook-visit";
 import { type WebhookProblem, webhookProblem } from "@/lib/webhook-rules";
 import { orpc } from "@/utils/orpc";
+import {
+  showUrlRefusal,
+  submitWebhookForm,
+  urlProblemKey,
+  WebhookSecretLeaveGuard,
+  WebhooksBackLink,
+} from "./webhook-parts";
 import {
   DEFAULT_WEBHOOK_DRAFT,
   EventCheckboxes,
@@ -27,22 +34,6 @@ import {
   kindsSummaryKey,
   webhookDraftSchema,
 } from "./webhooks-page";
-
-function WebhooksBackLink({ lang, disabled = false }: { lang: string; disabled?: boolean }) {
-  const { t } = useTranslation("webhooks");
-  return (
-    <Link
-      to="/$lang/settings/webhooks"
-      params={{ lang }}
-      disabled={disabled}
-      data-webhooks-back=""
-      className="-ms-2 inline-flex min-h-11 items-center gap-1 rounded-md px-2 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-disabled:pointer-events-none aria-disabled:opacity-50"
-    >
-      <ChevronLeft aria-hidden="true" className="size-4" />
-      {t("title")}
-    </Link>
-  );
-}
 
 /**
  * Add a webhook endpoint: a page (the event list does not fit a dialog).
@@ -53,16 +44,57 @@ function WebhooksBackLink({ lang, disabled = false }: { lang: string; disabled?:
  * first: a create still in flight would reveal its secret to nobody.
  */
 export function CreateWebhookPage({ lang }: { lang: string }) {
+  return <CreateWebhookVisit key={lang} lang={lang} />;
+}
+
+type CreateVisit = ReturnType<typeof useWebhookVisit<{ id: string; secret: string }>>;
+
+function CreateWebhookVisit({ lang }: { lang: string }) {
+  const visit = useWebhookVisit<{ id: string; secret: string }>();
+  return (
+    <>
+      <WebhookSecretLeaveGuard shouldBlock={visit.shouldBlock} />
+      <CreateWebhookContent key={visit.generation} lang={lang} visit={visit} />
+    </>
+  );
+}
+
+function CreateWebhookContent({ lang, visit }: { lang: string; visit: CreateVisit }) {
   const { t } = useTranslation(["webhooks", "common"]);
   const status = useQuery({
     ...orpc.webhooks.status.queryOptions(),
     meta: { skipGlobalErrorToast: true },
   });
-  useTwoFactorRedirectOnError(lang, [status.error]);
+  useWebhookQueryRedirect(lang, status.error, visit.ownsPage);
   const navigate = useNavigate();
-  const [created, setCreated] = useState<{ id: string; secret: string } | null>(null);
-  const [pending, setPending] = useState(false);
-  const guard = <SecretLeaveGuard active={pending || created !== null} />;
+  const created = visit.receipt;
+  if (created)
+    return (
+      <div data-webhook-created="" className="flex min-w-0 flex-col gap-6">
+        <PageHeader
+          back={<WebhooksBackLink lang={lang} />}
+          title={t("webhooks:create.createdTitle")}
+          description={t("webhooks:create.createdDescription")}
+        />
+        <OneTimeSecretPanel
+          secret={created.secret}
+          label={t("webhooks:create.secretLabel")}
+          warning={t("webhooks:secret.onceWarning")}
+          doneLabel={t("webhooks:create.secretDone")}
+          // The form that held focus is gone: the secret takes it.
+          focusOnMount
+          onDone={() => {
+            if (!visit.acknowledge(created)) return;
+            void navigate({
+              to: "/$lang/settings/webhooks/$endpointId",
+              params: { lang, endpointId: created.id },
+            });
+          }}
+        >
+          <p className="text-sm text-muted-foreground">{t("webhooks:create.secretHint")}</p>
+        </OneTimeSecretPanel>
+      </div>
+    );
   if (status.isPending) return <SkeletonList layout="resource" count={2} />;
   // A failed read is not "not configured": say so and offer a retry.
   if (status.data === undefined)
@@ -86,58 +118,14 @@ export function CreateWebhookPage({ lang }: { lang: string }) {
         />
       </div>
     );
-  if (created)
-    return (
-      <div data-webhook-created="" className="flex min-w-0 flex-col gap-6">
-        {guard}
-        <PageHeader
-          back={<WebhooksBackLink lang={lang} />}
-          title={t("webhooks:create.createdTitle")}
-          description={t("webhooks:create.createdDescription")}
-        />
-        <OneTimeSecretPanel
-          secret={created.secret}
-          label={t("webhooks:create.secretLabel")}
-          onDone={() =>
-            void navigate({
-              to: "/$lang/settings/webhooks/$endpointId",
-              params: { lang, endpointId: created.id },
-              // Done is the person confirming the secret is saved.
-              ignoreBlocker: true,
-            })
-          }
-        >
-          <p className="text-sm text-muted-foreground">{t("webhooks:create.secretHint")}</p>
-        </OneTimeSecretPanel>
-      </div>
-    );
-  return (
-    <>
-      {guard}
-      <CreateWebhookForm
-        lang={lang}
-        onCreated={setCreated}
-        pending={pending}
-        setPending={setPending}
-      />
-    </>
-  );
+  return <CreateWebhookForm lang={lang} visit={visit} />;
 }
 
-function CreateWebhookForm({
-  lang,
-  onCreated,
-  pending,
-  setPending,
-}: {
-  lang: string;
-  onCreated: (created: { id: string; secret: string }) => void;
-  pending: boolean;
-  setPending: (pending: boolean) => void;
-}) {
+function CreateWebhookForm({ lang, visit }: { lang: string; visit: CreateVisit }) {
   const { t } = useTranslation(["webhooks", "common"]);
   const queryClient = useQueryClient();
   const redirect = useTwoFactorRedirect(lang);
+  const { pending } = visit;
   const root = useRef<HTMLDivElement>(null);
   const eventsErrorId = useId();
   const [problem, setProblem] = useState<WebhookProblem | null>(null);
@@ -146,8 +134,9 @@ function CreateWebhookForm({
     validators: { onSubmit: webhookDraftSchema(t) },
     onSubmitInvalid: () => focusFirstInvalidField(root.current),
     onSubmit: async ({ value }) => {
+      const settle = visit.start("secret");
+      if (!settle) return;
       setProblem(null);
-      setPending(true);
       try {
         const result = await orpc.webhooks.create.call({
           url: value.url.trim(),
@@ -155,23 +144,17 @@ function CreateWebhookForm({
           events: [...value.events],
           ...(value.kinds === "all" ? { operationKinds: "all" as const } : {}),
         });
-        onCreated({ id: result.endpoint.id, secret: result.secret });
+        settle(() => visit.publish({ id: result.endpoint.id, secret: result.secret }));
       } catch (error) {
-        if (!redirect(error)) {
+        settle(() => {
+          if (redirect(error)) return;
           const next = webhookProblem(error);
-          if (next === "destinationInvalid") {
-            form.setFieldMeta("url", (meta) => ({
-              ...meta,
-              errorMap: {
-                ...meta.errorMap,
-                onSubmit: t("webhooks:problem.destinationUnreachable"),
-              },
-            }));
-            focusFirstInvalidField(root.current);
-          } else setProblem(next);
-        }
+          const urlKey = urlProblemKey(next);
+          // A refusal of the URL shows under the URL field, which gets focus.
+          if (urlKey) showUrlRefusal(form, t(urlKey), root.current);
+          else setProblem(next);
+        });
       } finally {
-        setPending(false);
         invalidateWebhooks(queryClient);
       }
     },
@@ -190,7 +173,7 @@ function CreateWebhookForm({
       onSubmit={(event) => {
         event.preventDefault();
         event.stopPropagation();
-        void form.handleSubmit();
+        submitWebhookForm(form);
       }}
       actions={
         <>
@@ -244,6 +227,7 @@ function CreateWebhookForm({
                   onChange={field.handleChange}
                   invalid={field.state.meta.errors.length > 0}
                   errorId={eventsErrorId}
+                  hideLegend
                 />
                 <FieldError id={eventsErrorId} errors={field.state.meta.errors} />
               </>
@@ -252,7 +236,7 @@ function CreateWebhookForm({
         </FormSection>
         <AdvancedSection
           gridClassName="lg:grid-cols-1"
-          title={t("webhooks:form.details")}
+          title={t("webhooks:form.descriptionSection")}
           summary={
             values.description.trim() ? (
               <BidiText>{values.description.trim()}</BidiText>

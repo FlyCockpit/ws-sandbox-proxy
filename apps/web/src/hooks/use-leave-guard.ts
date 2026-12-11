@@ -6,11 +6,13 @@ import { useBlocker } from "@tanstack/react-router";
  * chooses `proceed` or `reset`, and closing or reloading the tab gets the
  * browser's own "leave site?" prompt (`beforeunload`).
  */
-export function useLeaveGuard(active: boolean) {
+export function useLeaveGuard(active: boolean | (() => boolean)) {
+  // A live predicate reads pending requests and receipts when navigation starts.
+  const shouldBlock = typeof active === "function" ? active : () => active;
   const blocker = useBlocker({
-    shouldBlockFn: () => active,
-    enableBeforeUnload: () => active,
-    disabled: !active,
+    shouldBlockFn: shouldBlock,
+    enableBeforeUnload: shouldBlock,
+    disabled: active === false,
     withResolver: true,
   });
   return blocker.status === "blocked"

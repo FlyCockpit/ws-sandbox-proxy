@@ -1,19 +1,20 @@
 {
   "title": "Webhooks",
-  "description": "Signed HTTPS callbacks when your sandboxes and operations change state.",
+  "description": "Signed HTTPS notifications when your sandboxes and operations change state.",
   "notConfigured": {
     "title": "Webhooks are not configured",
     "description": "This server has no DATA_ENCRYPTION_KEY, so webhook endpoints cannot be created. Ask the operator to enable them."
   },
   "empty": {
     "title": "No webhook endpoints yet",
-    "description": "Add an endpoint to receive sandbox and operation events. Each delivery is signed; verify it with your endpoint's secret."
+    "description": "Add an endpoint to receive signed HTTPS deliveries when your sandboxes and operations change state. Verify each delivery with the endpoint's signing secret."
   },
   "list": {
     "label": "Webhook endpoints",
     "open": "Open {{host}}",
     "events": "Events",
-    "failing": "{{count}} consecutive failures",
+    "failing_one": "{{count}} consecutive failure",
+    "failing_other": "{{count}} consecutive failures",
     "healthy": "Healthy"
   },
   "status": {
@@ -30,62 +31,64 @@
     "sandbox.destroyed": "Sandbox destroyed",
     "sandbox.offloaded": "Sandbox offloaded",
     "operation.completed": "Operation completed",
-    "credential.capture_failed": "Login capture failed (sandbox kept running)",
-    "credential.capture_lost": "Login capture lost",
-    "credential.recovery_required": "Login recovery required",
-    "credential.needs_login": "Login needs a new sign-in",
+    "credential.capture_failed": "Tool sign-in capture failed (sandbox kept running)",
+    "credential.capture_lost": "Tool sign-in capture lost",
+    "credential.recovery_required": "Tool sign-in recovery required",
+    "credential.needs_login": "Tool sign-in needs signing in again",
     "webhook.test": "Test event"
   },
   "form": {
     "url": "Endpoint URL",
-    "urlHint": "HTTPS only. Private and internal addresses are refused unless the operator allowlisted them for your account.",
+    "urlHint": "Use an https:// URL, for example https://hooks.example.com/wssp. Private and internal addresses are refused unless the operator allowlisted them for your account.",
     "description": "Description (optional)",
     "events": "Events",
     "kinds": "Operation kinds for “Operation completed”",
-    "kindsDefault": "Lifecycle and commands (create, stop, kill, reconnect, lease renewal, run command)",
+    "kindsDefault": "Lifecycle and commands (create, stop, destroy, reconnect, lifetime renewal, run command)",
     "kindsAll": "All operation kinds (includes high-volume file and process reads)",
     "kindsCustom": "Custom selection (set through the API)",
-    "enabled": "Enabled",
     "urlRequired": "Enter the endpoint URL.",
     "urlTooLong": "Use at most 2048 characters.",
     "eventsRequired": "Choose at least one event.",
     "descriptionTooLong": "Use at most 200 characters.",
     "destination": "Destination",
-    "eventsHint": "Choose what to be told about. A group's box selects all of its events.",
+    "eventsHint": "Choose the events to send to this endpoint. A group's checkbox selects or clears all of its events.",
     "groupAll": "All {{group}} events",
     "groupCount": "{{chosen}} of {{total}}",
-    "details": "Details",
     "noDescription": "No description",
     "kindsSection": "Operation kinds",
     "kindsDefaultShort": "Lifecycle and commands",
     "kindsAllShort": "All kinds",
-    "kindsCustomShort": "Custom (API)"
+    "kindsCustomShort": "Custom (API)",
+    "descriptionSection": "Description"
   },
   "create": {
     "statusFailed": "Couldn't check whether webhooks are set up on this server.",
     "action": "Add endpoint",
     "title": "Add a webhook endpoint",
-    "description": "Events that commit after the endpoint exists are delivered to it.",
+    "description": "Only events that happen after you add this endpoint are delivered to it.",
     "submit": "Add endpoint",
     "submitting": "Adding…",
     "secretLabel": "Signing secret",
-    "secretHint": "Verify every delivery with this secret (Standard Webhooks). It is shown only now; store it with your receiver.",
+    "secretHint": "Use it with any Standard Webhooks verifier to check the signature of every delivery. Store it with your receiver.",
     "createdTitle": "Endpoint added",
     "createdDescription": "Store the signing secret with your receiver now. Once you confirm you saved it, the endpoint opens so you can send a test event.",
     "status_one": "{{count}} event selected",
-    "status_other": "{{count}} events selected"
+    "status_other": "{{count}} events selected",
+    "secretDone": "I've saved it — open endpoint"
   },
   "edit": {
-    "action": "Edit",
+    "action": "Edit endpoint",
     "title": "Edit endpoint",
     "description": "Changes apply to deliveries attempted from now on.",
     "saved": "Endpoint saved."
   },
   "toggle": {
-    "enable": "Enable",
-    "disable": "Disable",
+    "enable": "Enable endpoint",
+    "disable": "Disable endpoint",
     "enabled": "Endpoint enabled.",
-    "disabled": "Endpoint disabled."
+    "disabled": "Endpoint disabled.",
+    "enabling": "Enabling…",
+    "disabling": "Disabling…"
   },
   "rotate": {
     "action": "Rotate secret",
@@ -96,29 +99,33 @@
     "overlapHour": "1 hour",
     "overlapDay": "24 hours",
     "overlapWeek": "7 days",
-    "confirm": "Rotate",
-    "secretLabel": "New signing secret"
+    "confirm": "Rotate secret",
+    "secretLabel": "New signing secret",
+    "pending": "Rotating…",
+    "overlapNoneCaution": "With no overlap the old secret stops working at once. Deliveries fail verification at your receiver until it uses the new secret."
   },
   "test": {
     "action": "Send test event",
-    "queued": "Test event queued. It appears in the delivery log below."
+    "queued": "Test event queued. It appears in the delivery log below.",
+    "pending": "Sending…"
   },
   "delete": {
-    "action": "Delete",
+    "action": "Delete endpoint",
     "title": "Delete the endpoint for {{host}}?",
     "description": "The endpoint and its delivery log are deleted. Pending deliveries are dropped.",
     "typePrompt": "Type the endpoint host to confirm",
     "copyHost": "Copy host",
-    "done": "Endpoint deleted."
+    "done": "Endpoint deleted.",
+    "pending": "Deleting…"
   },
   "detail": {
-    "back": "All webhook endpoints",
     "notFound": "This webhook endpoint does not exist or was deleted.",
-    "secretVersion": "Secret version {{version}}",
+    "secretVersion": "Version {{version}}",
     "previousSecretUntil": "Previous secret valid until {{date}}",
-    "lastSuccess": "Last success {{when}}",
-    "lastFailure": "Last failure {{when}} ({{errorClass}})",
-    "never": "never"
+    "lastSuccess": "Last success",
+    "lastFailure": "Last failure",
+    "never": "Never",
+    "secret": "Signing secret"
   },
   "deliveries": {
     "title": "Delivery log",
@@ -128,7 +135,7 @@
     "all": "All states",
     "attempts": "{{count}} of {{max}} attempts",
     "nextAttempt": "Next attempt {{when}}",
-    "open": "Details",
+    "open": "Inspect delivery",
     "kind": {
       "event": "Event",
       "test": "Test",
@@ -140,10 +147,14 @@
       "SUCCEEDED": "Succeeded",
       "FAILED": "Failed",
       "CANCELLED": "Cancelled"
-    }
+    },
+    "emptyDescription": "Deliveries appear here when a subscribed event happens. To try the endpoint now, use Send test event.",
+    "emptyFiltered": "No deliveries match this state.",
+    "clearFilters": "Clear filters",
+    "openLabel": "Inspect delivery: {{event}}, {{state}}, {{when}}"
   },
   "delivery": {
-    "title": "Delivery {{id}}",
+    "title": "{{event}} delivery",
     "eventId": "Event ID (webhook-id)",
     "attempts": "Attempts",
     "noAttempts": "No attempts yet.",
@@ -152,8 +163,11 @@
     "duration": "{{ms}} ms",
     "address": "Connected to {{address}}",
     "response": "Response excerpt",
-    "redeliver": "Redeliver",
-    "redelivered": "Redelivery queued with the same webhook-id."
+    "redeliver": "Redeliver event",
+    "redelivered": "Redelivery queued with the same webhook-id.",
+    "id": "Delivery ID",
+    "copyResponse": "Copy response excerpt",
+    "redelivering": "Redelivering…"
   },
   "errorClass": {
     "dns_failed": "DNS lookup failed",
@@ -190,5 +204,14 @@
     "sandbox": "Sandboxes",
     "operation": "Operations",
     "credential": "Tool sign-ins"
+  },
+  "secret": {
+    "onceWarning": "Copy it now. It is shown only once; if you lose it, rotate the signing secret."
+  },
+  "leave": {
+    "title": "Leave without saving the signing secret?",
+    "description": "It is shown only once. If you leave now it cannot be shown again; you would have to rotate the signing secret.",
+    "stay": "Stay and copy it",
+    "leave": "Leave anyway"
   }
 }

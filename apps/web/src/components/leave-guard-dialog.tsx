@@ -22,7 +22,7 @@ export function LeaveGuardDialog({
   stayLabel,
   leaveLabel,
 }: {
-  active: boolean;
+  active: boolean | (() => boolean);
   title: string;
   description: string;
   stayLabel: string;

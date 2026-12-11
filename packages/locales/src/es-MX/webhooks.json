@@ -3,23 +3,25 @@
     "statusFailed": "No se pudo comprobar si los webhooks están configurados en este servidor.",
     "action": "Agregar endpoint",
     "title": "Agregar un endpoint de webhook",
-    "description": "Los eventos que se confirmen después de que exista el endpoint se entregarán a él.",
+    "description": "Solo se le entregan los eventos que ocurran después de que agregues este endpoint.",
     "submit": "Agregar endpoint",
     "submitting": "Agregando…",
     "secretLabel": "Secreto de firma",
-    "secretHint": "Verifica cada entrega con este secreto (Standard Webhooks). Se muestra solo ahora; guárdalo con tu receptor.",
+    "secretHint": "Úsalo con cualquier verificador de Standard Webhooks para comprobar la firma de cada entrega. Guárdalo con tu receptor.",
     "createdTitle": "Endpoint agregado",
     "createdDescription": "Guarda ahora el secreto de firma junto a tu receptor. Cuando confirmes que lo guardaste, se abre el endpoint para que envíes un evento de prueba.",
     "status_one": "{{count}} evento seleccionado",
-    "status_other": "{{count}} eventos seleccionados"
+    "status_other": "{{count}} eventos seleccionados",
+    "secretDone": "Ya lo guardé — abrir endpoint"
   },
   "delete": {
-    "action": "Eliminar",
+    "action": "Eliminar endpoint",
     "title": "¿Eliminar el endpoint para {{host}}?",
     "description": "El endpoint y su registro de entregas se eliminan. Las entregas pendientes se descartan.",
     "typePrompt": "Escribe el host del endpoint para confirmar",
     "copyHost": "Copiar host",
-    "done": "Endpoint eliminado."
+    "done": "Endpoint eliminado.",
+    "pending": "Eliminando…"
   },
   "deliveries": {
     "title": "Registro de entregas",
@@ -29,7 +31,7 @@
     "all": "Todos los estados",
     "attempts": "{{count}} de {{max}} intentos",
     "nextAttempt": "Próximo intento {{when}}",
-    "open": "Detalles",
+    "open": "Inspeccionar entrega",
     "kind": {
       "event": "Evento",
       "test": "Prueba",
@@ -41,10 +43,14 @@
       "SUCCEEDED": "Exitosa",
       "FAILED": "Fallida",
       "CANCELLED": "Cancelada"
-    }
+    },
+    "emptyDescription": "Las entregas aparecen aquí cuando ocurre un evento suscrito. Para probar el endpoint ahora, usa Enviar evento de prueba.",
+    "emptyFiltered": "Ninguna entrega coincide con este estado.",
+    "clearFilters": "Limpiar filtros",
+    "openLabel": "Inspeccionar entrega: {{event}}, {{state}}, {{when}}"
   },
   "delivery": {
-    "title": "Entrega {{id}}",
+    "title": "Entrega: {{event}}",
     "eventId": "ID del evento (webhook-id)",
     "attempts": "Intentos",
     "noAttempts": "Sin intentos aún.",
@@ -53,28 +59,31 @@
     "duration": "{{ms}} ms",
     "address": "Conectado a {{address}}",
     "response": "Extracto de respuesta",
-    "redeliver": "Reenviar",
-    "redelivered": "Reenvío en cola con el mismo webhook-id."
+    "redeliver": "Reenviar evento",
+    "redelivered": "Reenvío en cola con el mismo webhook-id.",
+    "id": "ID de la entrega",
+    "copyResponse": "Copiar extracto de respuesta",
+    "redelivering": "Reenviando…"
   },
-  "description": "Llamadas HTTPS firmadas cuando tus sandboxes y operaciones cambian de estado.",
+  "description": "Notificaciones HTTPS firmadas cuando tus sandboxes y operaciones cambian de estado.",
   "detail": {
-    "back": "Todos los endpoints de webhook",
     "notFound": "Este endpoint de webhook no existe o fue eliminado.",
-    "secretVersion": "Versión del secreto {{version}}",
+    "secretVersion": "Versión {{version}}",
     "previousSecretUntil": "Secreto anterior válido hasta {{date}}",
-    "lastSuccess": "Último éxito {{when}}",
-    "lastFailure": "Última falla {{when}} ({{errorClass}})",
-    "never": "nunca"
+    "lastSuccess": "Último éxito",
+    "lastFailure": "Última falla",
+    "never": "Nunca",
+    "secret": "Secreto de firma"
   },
   "edit": {
-    "action": "Editar",
+    "action": "Editar endpoint",
     "title": "Editar endpoint",
     "description": "Los cambios se aplican a los intentos de entrega a partir de ahora.",
     "saved": "Endpoint guardado."
   },
   "empty": {
     "title": "Sin endpoints de webhook aún",
-    "description": "Agrega un endpoint para recibir eventos de sandbox y operaciones. Cada entrega está firmada; veríficala con el secreto de tu endpoint."
+    "description": "Agrega un endpoint para recibir entregas HTTPS firmadas cuando tus sandboxes y operaciones cambien de estado. Verifica cada entrega con el secreto de firma del endpoint."
   },
   "errorClass": {
     "dns_failed": "Falló la búsqueda DNS",
@@ -100,42 +109,42 @@
     "sandbox.destroyed": "Sandbox destruido",
     "sandbox.offloaded": "Sandbox descargado al almacén",
     "operation.completed": "Operación completada",
-    "credential.capture_failed": "Falló la captura del inicio de sesión (el sandbox siguió en ejecución)",
-    "credential.capture_lost": "Se perdió la captura del inicio de sesión",
-    "credential.recovery_required": "Se requiere recuperar el inicio de sesión",
-    "credential.needs_login": "El inicio de sesión requiere iniciar sesión de nuevo",
+    "credential.capture_failed": "Falló la captura del inicio de sesión de herramienta (el sandbox siguió en ejecución)",
+    "credential.capture_lost": "Se perdió la captura del inicio de sesión de herramienta",
+    "credential.recovery_required": "El inicio de sesión de herramienta requiere recuperación",
+    "credential.needs_login": "El inicio de sesión de herramienta requiere iniciar sesión de nuevo",
     "webhook.test": "Evento de prueba"
   },
   "form": {
     "url": "URL del endpoint",
-    "urlHint": "Solo HTTPS. Las direcciones privadas e internas se rechazan a menos que el operador las haya incluido en la lista blanca para tu cuenta.",
+    "urlHint": "Usa una URL https://, por ejemplo https://hooks.example.com/wssp. Las direcciones privadas e internas se rechazan a menos que el operador las haya permitido para tu cuenta.",
     "description": "Descripción (opcional)",
     "events": "Eventos",
     "kinds": "Tipos de operación para \"Operación completada\"",
-    "kindsDefault": "Ciclo de vida y comandos (crear, detener, matar, reconectar, renovación de concesión, ejecutar comando)",
+    "kindsDefault": "Ciclo de vida y comandos (crear, detener, destruir, reconectar, renovar vigencia, ejecutar comando)",
     "kindsAll": "Todos los tipos de operación (incluye lecturas de archivos y procesos de alto volumen)",
     "kindsCustom": "Selección personalizada (establecida a través de la API)",
-    "enabled": "Habilitado",
     "urlRequired": "Ingresa la URL del endpoint.",
     "urlTooLong": "Usa como máximo 2048 caracteres.",
     "eventsRequired": "Elige al menos un evento.",
     "descriptionTooLong": "Usa como máximo 200 caracteres.",
     "destination": "Destino",
-    "eventsHint": "Elige de qué quieres enterarte. La casilla de un grupo selecciona todos sus eventos.",
+    "eventsHint": "Elige los eventos que se enviarán a este endpoint. La casilla de un grupo selecciona o quita todos sus eventos.",
     "groupAll": "Todos los eventos de {{group}}",
     "groupCount": "{{chosen}} de {{total}}",
-    "details": "Detalles",
     "noDescription": "Sin descripción",
     "kindsSection": "Tipos de operación",
     "kindsDefaultShort": "Ciclo de vida y comandos",
     "kindsAllShort": "Todos los tipos",
-    "kindsCustomShort": "Personalizado (API)"
+    "kindsCustomShort": "Personalizado (API)",
+    "descriptionSection": "Descripción"
   },
   "list": {
     "label": "Endpoints de webhook",
     "open": "Abrir {{host}}",
     "events": "Eventos",
-    "failing": "{{count}} fallas consecutivas",
+    "failing_one": "{{count}} falla consecutiva",
+    "failing_other": "{{count}} fallas consecutivas",
     "healthy": "Saludable"
   },
   "notConfigured": {
@@ -165,8 +174,10 @@
     "overlapHour": "1 hora",
     "overlapDay": "24 horas",
     "overlapWeek": "7 días",
-    "confirm": "Rotar",
-    "secretLabel": "Nuevo secreto de firma"
+    "confirm": "Rotar secreto",
+    "secretLabel": "Nuevo secreto de firma",
+    "pending": "Rotando…",
+    "overlapNoneCaution": "Sin superposición, el secreto anterior deja de funcionar de inmediato. Las entregas fallarán la verificación en tu receptor hasta que use el nuevo secreto."
   },
   "status": {
     "enabled": "Habilitado",
@@ -177,18 +188,30 @@
   },
   "test": {
     "action": "Enviar evento de prueba",
-    "queued": "Evento de prueba en cola. Aparece en el registro de entregas abajo."
+    "queued": "Evento de prueba en cola. Aparece en el registro de entregas abajo.",
+    "pending": "Enviando…"
   },
   "title": "Webhooks",
   "toggle": {
-    "enable": "Habilitar",
-    "disable": "Deshabilitar",
+    "enable": "Habilitar endpoint",
+    "disable": "Deshabilitar endpoint",
     "enabled": "Endpoint habilitado.",
-    "disabled": "Endpoint deshabilitado."
+    "disabled": "Endpoint deshabilitado.",
+    "enabling": "Habilitando…",
+    "disabling": "Deshabilitando…"
   },
   "eventGroup": {
     "sandbox": "Sandboxes",
     "operation": "Operaciones",
     "credential": "Inicios de sesión de herramientas"
+  },
+  "secret": {
+    "onceWarning": "Cópialo ahora. Se muestra una sola vez; si lo pierdes, rota el secreto de firma."
+  },
+  "leave": {
+    "title": "¿Salir sin guardar el secreto de firma?",
+    "description": "Se muestra una sola vez. Si sales ahora no se podrá mostrar de nuevo; tendrías que rotar el secreto de firma.",
+    "stay": "Quedarme y copiarlo",
+    "leave": "Salir de todos modos"
   }
 }

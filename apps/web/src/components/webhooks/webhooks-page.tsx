@@ -1,6 +1,5 @@
 import { type QueryClient, useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { Badge } from "@wssp/ui/components/badge";
 import { BidiText } from "@wssp/ui/components/bidi-text";
 import { buttonVariants } from "@wssp/ui/components/button";
 import { Checkbox } from "@wssp/ui/components/checkbox";
@@ -11,11 +10,13 @@ import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { DASHBOARD_PAGE_LIMIT } from "@/components/dashboard/resource-list";
 import { EmptyState } from "@/components/empty-state";
+import { InlineRetry } from "@/components/inline-retry";
 import { LoadMore } from "@/components/load-more";
 import { PageHeader } from "@/components/page-shell";
 import { QueryBoundary } from "@/components/query-boundary";
 import { SettingsBackLink } from "@/components/settings/settings-back-link";
 import { SkeletonList } from "@/components/skeleton-list";
+import { listFocusAfterDelete, WebhookStatusBadge } from "@/components/webhooks/webhook-parts";
 import { useTwoFactorRedirectOnError } from "@/hooks/use-two-factor-redirect";
 import { displayTextError } from "@/lib/display-text";
 import {
@@ -76,6 +77,8 @@ export function WebhooksPage({ lang }: { lang: string }) {
               to="/$lang/settings/webhooks/new"
               params={{ lang }}
               data-webhook-add=""
+              // Arriving from a deleted endpoint's page, this takes the focus.
+              ref={listFocusAfterDelete.receive}
               className={cn(buttonVariants({ size: "touch" }), "self-start")}
             >
               <Plus aria-hidden="true" />
@@ -86,6 +89,13 @@ export function WebhooksPage({ lang }: { lang: string }) {
       />
       {status.isPending ? (
         <SkeletonList layout="resource" count={2} className="rounded-xl border" />
+      ) : status.data === undefined ? (
+        // A failed read is not "not configured": say so and offer a retry.
+        <InlineRetry
+          className="rounded-xl border px-4"
+          message={t("webhooks:create.statusFailed")}
+          onRetry={() => void status.refetch()}
+        />
       ) : !configured ? (
         <EmptyState
           className="rounded-xl border px-4"
@@ -110,6 +120,17 @@ export function WebhooksPage({ lang }: { lang: string }) {
               className="rounded-xl border px-4"
               title={t("webhooks:empty.title")}
               description={t("webhooks:empty.description")}
+              action={
+                <Link
+                  to="/$lang/settings/webhooks/new"
+                  params={{ lang }}
+                  data-webhook-add-empty=""
+                  className={cn(buttonVariants({ size: "touch", variant: "outline" }), "mt-2")}
+                >
+                  <Plus aria-hidden="true" />
+                  {t("webhooks:create.action")}
+                </Link>
+              }
             />
           }
         >
@@ -129,26 +150,15 @@ export function WebhooksPage({ lang }: { lang: string }) {
                           to="/$lang/settings/webhooks/$endpointId"
                           params={{ lang, endpointId: endpoint.id }}
                           aria-label={t("webhooks:list.open", { host: webhookHost(endpoint.url) })}
-                          className="inline-flex min-h-11 min-w-0 items-center break-all font-medium underline underline-offset-4"
+                          className="inline-flex min-h-11 min-w-0 items-center font-medium [overflow-wrap:anywhere] underline underline-offset-4"
                         >
                           <BidiText>{endpoint.url}</BidiText>
                         </Link>
-                        {/* An enabled endpoint whose latest deliveries fail is not healthy:
-                          say so in the badge, not only in grey text below. */}
-                        <Badge
-                          data-webhook-status={
-                            !endpoint.enabled ? "disabled" : failing ? "failing" : "enabled"
-                          }
-                          variant={
-                            !endpoint.enabled ? "destructive" : failing ? "warning" : "secondary"
-                          }
-                        >
-                          {!endpoint.enabled
-                            ? t("webhooks:status.disabled")
-                            : failing
-                              ? t("webhooks:status.failing")
-                              : t("webhooks:status.enabled")}
-                        </Badge>
+                        <WebhookStatusBadge
+                          enabled={endpoint.enabled}
+                          failing={failing}
+                          disabledReason={endpoint.disabledReason}
+                        />
                       </div>
                       {endpoint.description ? (
                         <p className="break-words text-sm text-muted-foreground">
@@ -218,12 +228,15 @@ export function EventCheckboxes({
   onChange,
   errorId,
   invalid = false,
+  hideLegend = false,
 }: {
   value: readonly WebhookEvent[];
   onChange: (next: WebhookEvent[]) => void;
   /** The inline error's id while "choose at least one" is showing. */
   errorId?: string;
   invalid?: boolean;
+  /** Under a section already titled "Events": keep the legend for screen readers only. */
+  hideLegend?: boolean;
 }) {
   const { t } = useTranslation(["webhooks"]);
   const idBase = useId();
@@ -235,7 +248,9 @@ export function EventCheckboxes({
       aria-describedby={invalid ? errorId : undefined}
       className="flex min-w-0 flex-col gap-3"
     >
-      <legend className="mb-1 text-sm font-medium">{t("webhooks:form.events")}</legend>
+      <legend className={hideLegend ? "sr-only" : "mb-1 text-sm font-medium"}>
+        {t("webhooks:form.events")}
+      </legend>
       <div className="grid min-w-0 gap-3 sm:grid-cols-2">
         {webhookEventGroups().map(([group, events], index) => {
           const chosen = events.filter((event) => value.includes(event));
