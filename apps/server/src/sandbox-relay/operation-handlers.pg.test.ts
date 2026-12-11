@@ -2500,3 +2500,279 @@ describe("WP6: file.put proven not issued is requeued while its source is retain
     }
   });
 });
+
+describe("a person's cancel of a download whose guest read finished", () => {
+  const SHA = "d".repeat(64);
+  let sealed: { transferId: string; size: number; sha256: string } | undefined;
+  const discarded: string[] = [];
+  let unbindCaptures: (() => void) | undefined;
+  beforeEach(() => {
+    sealed = undefined;
+    discarded.length = 0;
+    unbindCaptures = bindRelayCaptures({
+      admitCapture: async () => {
+        throw new Error("unexpected capture IO");
+      },
+      completedCapture: async () => sealed,
+      discardCapture: async (operationId) => {
+        discarded.push(operationId);
+      },
+    });
+  });
+  afterEach(() => unbindCaptures?.());
+
+  type Report = {
+    state: "succeeded" | "failed" | "unknown_outcome";
+    code?: "cancelled" | "internal" | "timeout";
+    /** Exact receipt (default) or a live result on the current epoch. */
+    live?: boolean;
+    result?: Record<string, unknown>;
+  };
+  function report(s: Awaited<ReturnType<typeof seed>>, r: Report) {
+    return {
+      sender: s.sender,
+      operationId: s.operation.id,
+      sandboxId: s.sandbox.id,
+      generation: 1,
+      attempt: 1,
+      state: r.state,
+      ...(r.code ? { error: { code: r.code, message: "host text" } } : {}),
+      ...(r.result
+        ? { result: r.result }
+        : r.state === "succeeded"
+          ? { result: { size: 3, sha256: SHA } }
+          : {}),
+      ...(r.live
+        ? {}
+        : { receipt: { bodyHash: HASH, idempotencyKey: s.idempotencyKey, kind: s.wire } }),
+    };
+  }
+
+  it("the SUCCEEDED receipt without its capture settles FAILED cancelled; the live result after it is a no-op", async () => {
+    const s = await seed({ kind: "GET_FILE", state: "CANCEL_REQUESTED" });
+    const receipt = report(s, { state: "succeeded" });
+    const outcome = await applyOperationResult(receipt);
+    expect(outcome).toEqual({ written: true });
+    const settled = await s.row();
+    expect(settled).toMatchObject({
+      state: "FAILED",
+      errorCode: "cancelled",
+      completedAt: expect.any(Date),
+      // The receipt re-bound the row to the current epoch, so the live
+      // result below passes every identity fence and meets only the terminal row.
+      dispatchedConnectionEpoch: NOW,
+    });
+    // The undelivered capture is released, and the host's receipt is confirmed.
+    expect(discarded).toEqual([s.operation.id]);
+    expect(await confirmOperationReceipt({ ...receipt, ...outcome })).toMatchObject({
+      type: "receipt.confirmed",
+      operationId: s.operation.id,
+      kind: "file.get",
+    });
+    expect(
+      await applyOperationResult(report(s, { state: "failed", code: "cancelled", live: true })),
+    ).toEqual({ written: false });
+    // Replaying the same receipt (every reconnect) changes nothing either.
+    expect(await applyOperationResult(receipt)).toEqual({ written: false });
+    expect(await s.row()).toEqual(settled);
+  });
+
+  // Every (server row, host report, capture) pair through the result path:
+  // only the server's own person cancel turns an undelivered or uncertain
+  // download into `cancelled`; a sealed capture stays a success; a host
+  // failure is never relabelled; other kinds keep their outcome; without a
+  // person cancel, or with evidence GET_FILE never carries, the inconsistent
+  // pair stays protocol_error.
+  const VERSIONED = {
+    version: 1,
+    observedAt: new Date().toISOString(),
+    payload: null,
+    continuation: null,
+    birth: null,
+    failure: null,
+  };
+  it.each<{
+    name: string;
+    kind?: "GET_FILE" | "PUT_FILE";
+    state: OperationState;
+    errorCode?: string;
+    report: Report;
+    sealed?: { size: number; sha256: string };
+    expected: { state: OperationState; errorCode?: string | null };
+  }>([
+    {
+      name: "cancelled GET, live succeeded without its capture: cancelled",
+      state: "CANCEL_REQUESTED",
+      report: { state: "succeeded", live: true },
+      expected: { state: "FAILED", errorCode: "cancelled" },
+    },
+    {
+      name: "cancelled GET, UNKNOWN receipt after a reconnect: cancelled",
+      state: "CANCEL_REQUESTED",
+      report: { state: "unknown_outcome" },
+      expected: { state: "FAILED", errorCode: "cancelled" },
+    },
+    {
+      name: "cancelled GET, sealed capture: a real success is kept",
+      state: "CANCEL_REQUESTED",
+      report: { state: "succeeded" },
+      sealed: { size: 3, sha256: SHA },
+      expected: { state: "SUCCEEDED", errorCode: null },
+    },
+    {
+      name: "cancelled GET, sealed capture with another digest: protocol_error",
+      state: "CANCEL_REQUESTED",
+      report: { state: "succeeded" },
+      sealed: { size: 3, sha256: "e".repeat(64) },
+      expected: { state: "FAILED", errorCode: "protocol_error" },
+    },
+    {
+      name: "cancelled GET, a versioned envelope GET_FILE never carries: protocol_error",
+      state: "CANCEL_REQUESTED",
+      report: { state: "succeeded", result: VERSIONED },
+      expected: { state: "FAILED", errorCode: "protocol_error" },
+    },
+    {
+      // Refused, then the WP0 verdict strips the envelope: still never a cancel.
+      name: "cancelled GET, UNKNOWN receipt with a versioned envelope: the UNKNOWN verdict",
+      state: "CANCEL_REQUESTED",
+      report: { state: "unknown_outcome", result: VERSIONED },
+      expected: { state: "UNKNOWN_OUTCOME" },
+    },
+    {
+      name: "uncancelled GET, no capture: still protocol_error",
+      state: "RUNNING",
+      report: { state: "succeeded" },
+      expected: { state: "FAILED", errorCode: "protocol_error" },
+    },
+    {
+      name: "uncancelled GET, UNKNOWN receipt: stays UNKNOWN",
+      state: "RUNNING",
+      report: { state: "unknown_outcome" },
+      expected: { state: "UNKNOWN_OUTCOME" },
+    },
+    {
+      // Not reachable in production (supersession also bumps the sandbox
+      // generation); it pins the errorCode half of the person-cancel test.
+      name: "superseded GET (no person cancel), no capture: still protocol_error",
+      state: "CANCEL_REQUESTED",
+      errorCode: "superseded",
+      report: { state: "succeeded" },
+      expected: { state: "FAILED", errorCode: "protocol_error" },
+    },
+    {
+      name: "superseded GET (no person cancel), UNKNOWN receipt: stays UNKNOWN",
+      state: "CANCEL_REQUESTED",
+      errorCode: "superseded",
+      report: { state: "unknown_outcome" },
+      expected: { state: "UNKNOWN_OUTCOME" },
+    },
+    {
+      name: "cancelled GET, host reports failed/cancelled: cancelled",
+      state: "CANCEL_REQUESTED",
+      report: { state: "failed", code: "cancelled" },
+      expected: { state: "FAILED", errorCode: "cancelled" },
+    },
+    {
+      name: "cancelled GET, host reports a real failure: the failure is kept",
+      state: "CANCEL_REQUESTED",
+      report: { state: "failed", code: "internal" },
+      expected: { state: "FAILED", errorCode: "internal" },
+    },
+    {
+      name: "cancelled GET, host reports an expired download: the timeout is kept",
+      state: "CANCEL_REQUESTED",
+      report: { state: "failed", code: "timeout" },
+      expected: { state: "FAILED", errorCode: "timeout" },
+    },
+    {
+      name: "cancelled PUT, SUCCEEDED receipt: the completed write is kept",
+      kind: "PUT_FILE",
+      state: "CANCEL_REQUESTED",
+      report: { state: "succeeded", result: {} },
+      expected: { state: "SUCCEEDED", errorCode: null },
+    },
+    {
+      name: "cancelled PUT, UNKNOWN receipt: stays UNKNOWN (an effect may exist)",
+      kind: "PUT_FILE",
+      state: "CANCEL_REQUESTED",
+      report: { state: "unknown_outcome" },
+      expected: { state: "UNKNOWN_OUTCOME" },
+    },
+    {
+      name: "cancelled PUT, host reports failed/cancelled: cancelled",
+      kind: "PUT_FILE",
+      state: "CANCEL_REQUESTED",
+      report: { state: "failed", code: "cancelled" },
+      expected: { state: "FAILED", errorCode: "cancelled" },
+    },
+    {
+      name: "cancelled PUT, host reports a real failure: the failure is kept",
+      kind: "PUT_FILE",
+      state: "CANCEL_REQUESTED",
+      report: { state: "failed", code: "internal" },
+      expected: { state: "FAILED", errorCode: "internal" },
+    },
+  ])("$name", async (c) => {
+    const s = await seed({
+      kind: c.kind ?? "GET_FILE",
+      state: c.state,
+      errorCode: c.errorCode ?? null,
+    });
+    if (c.report.live)
+      await db.inspect.sandboxOperation.update({
+        where: { id: s.operation.id },
+        data: { dispatchedConnectionEpoch: NOW },
+      });
+    if (c.sealed) sealed = { transferId: `tr-${s.operation.id}`, ...c.sealed };
+    expect((await applyOperationResult(report(s, c.report))).written).toBe(true);
+    expect(await s.row()).toMatchObject(c.expected);
+  });
+
+  // No receipt at all (journal lost, or a pending receipt held past its bound):
+  // reconciliation applies the same rule, only to a person-cancelled download.
+  it.each<{
+    name: string;
+    kind: SandboxOperationKind;
+    state: OperationState;
+    errorCode?: string;
+    expected: { state: OperationState; errorCode: string };
+  }>([
+    {
+      name: "person-cancelled GET settles FAILED cancelled",
+      kind: "GET_FILE",
+      state: "CANCEL_REQUESTED",
+      expected: { state: "FAILED", errorCode: "cancelled" },
+    },
+    {
+      name: "uncancelled GET stays UNKNOWN",
+      kind: "GET_FILE",
+      state: "RUNNING",
+      expected: { state: "UNKNOWN_OUTCOME", errorCode: "unknown_outcome" },
+    },
+    {
+      name: "superseded GET stays UNKNOWN superseded",
+      kind: "GET_FILE",
+      state: "CANCEL_REQUESTED",
+      errorCode: "superseded",
+      expected: { state: "UNKNOWN_OUTCOME", errorCode: "superseded" },
+    },
+    {
+      name: "person-cancelled PUT stays UNKNOWN (an effect may exist)",
+      kind: "PUT_FILE",
+      state: "CANCEL_REQUESTED",
+      expected: { state: "UNKNOWN_OUTCOME", errorCode: "unknown_outcome" },
+    },
+    {
+      name: "person-cancelled command stays UNKNOWN",
+      kind: "RUN_COMMAND",
+      state: "CANCEL_REQUESTED",
+      expected: { state: "UNKNOWN_OUTCOME", errorCode: "unknown_outcome" },
+    },
+  ])("reconciliation without a receipt: $name", async (c) => {
+    const s = await seed({ kind: c.kind, state: c.state, errorCode: c.errorCode ?? null });
+    expect(await finishHostReconciliation(s.sender)).toBe(true);
+    expect(await s.row()).toMatchObject({ ...c.expected, completedAt: expect.any(Date) });
+    expect(discarded).toEqual(c.kind === "GET_FILE" ? [s.operation.id] : []);
+  });
+});

@@ -16,6 +16,10 @@ import {
 import type { CaptureChunk } from "./captures.js";
 import type { TransferLimits } from "./limits.js";
 
+vi.mock("@wssp/api/sandbox/budgets", () => ({
+  consumeCreateConnectBudget: async () => {},
+  consumeSandboxWriteBudget: async () => {},
+}));
 vi.mock("@wssp/db", async () => ({
   default: (await (await import("@wssp/db/testing/pg")).pgTestDatabase()).prisma,
 }));
@@ -440,12 +444,8 @@ it("serves parallel reads of one sealed capture while exclusive tasks still conf
   expect((await f.store.status(s.principal, done!.transferId)).state).toBe("SEALED");
 });
 
-it("3A refused capture preclaims outbox before transfer", async () => {
-  const s = await seed(),
-    f = await start();
-  const { bindRelayCaptures } = await import("./captures.js");
-  bindRelayCaptures(f.store);
-  const { acceptFencedBinaryChunk } = await import("../sandbox-relay/operation-handlers.js");
+async function seedFencedDownload() {
+  const s = await seed();
   await db.inspect.sandboxHost.update({
     where: { id: s.sandbox.sandboxHostId! },
     data: { connectionEpoch: 1 },
@@ -483,6 +483,125 @@ it("3A refused capture preclaims outbox before transfer", async () => {
     ended: false,
     body: new Uint8Array(CHUNK).fill(1),
   };
+  return { s, op, event, input };
+}
+
+it.each([
+  { order: "cancel before seal", pauseSeal: true },
+  { order: "seal before cancel", pauseSeal: false },
+])("settles the receipt and real capture with $order", async ({ pauseSeal }) => {
+  const { s, op, input } = await seedFencedDownload();
+  const { store, root } = await start();
+  const { bindRelayCaptures } = await import("./captures.js");
+  const { acceptFencedBinaryChunk, applyOperationResult, confirmOperationReceipt } = await import(
+    "../sandbox-relay/operation-handlers.js"
+  );
+  const { cancelAction } = await import("@wssp/api/sandbox/process-controls");
+  const unbind = bindRelayCaptures(store);
+  const tail = new Uint8Array([9, 8]);
+  const content = Buffer.concat([input.body, tail]);
+  const synced = gate();
+  const release = gate();
+  let writing: Promise<boolean> | undefined;
+  try {
+    expect(await acceptFencedBinaryChunk(input)).toBe(true);
+    const transfer = await db.inspect.sandboxTransfer.findUniqueOrThrow({
+      where: { operationId_operationAttempt: { operationId: op.id, operationAttempt: 1 } },
+    });
+    expect(transfer).toMatchObject({ state: "OPEN", reservationHeld: true });
+
+    if (pauseSeal) {
+      fault.holdSync = async () => {
+        synced.resolve();
+        await release.promise;
+      };
+    }
+    writing = acceptFencedBinaryChunk({
+      ...input,
+      sequence: 1,
+      offset: CHUNK,
+      body: tail,
+      ended: true,
+    });
+    if (pauseSeal) {
+      // The final bytes are on disk. The transfer's sealed metadata has yet
+      // to commit, as can happen when a receipt arrives across a reconnect.
+      await Promise.race([
+        synced.promise,
+        writing.then(() => {
+          throw new Error("final chunk finished without reaching the seal barrier");
+        }),
+      ]);
+    } else {
+      expect(await writing).toBe(true);
+    }
+
+    expect(
+      await cancelAction(s.principal, { operationId: op.id, idempotencyKey: randomUUID() }),
+    ).toMatchObject({ state: "CANCEL_REQUESTED" });
+    const receipt = {
+      sender: input.sender,
+      operationId: op.id,
+      sandboxId: s.sandbox.id,
+      generation: op.generation,
+      attempt: input.attempt,
+      state: "succeeded",
+      result: { size: content.length, sha256: sha(content) },
+      receipt: {
+        kind: "file.get",
+        bodyHash: op.requestBodyHash,
+        idempotencyKey: op.idempotencyKey,
+      },
+    };
+    expect(await applyOperationResult(receipt)).toEqual({ written: true });
+    expect(await confirmOperationReceipt({ ...receipt, written: true })).toMatchObject({
+      type: "receipt.confirmed",
+      operationId: op.id,
+    });
+    const settled = await db.inspect.sandboxOperation.findUniqueOrThrow({ where: { id: op.id } });
+    if (pauseSeal) {
+      expect(settled).toMatchObject({
+        state: "FAILED",
+        errorCode: "cancelled",
+        errorDetail: "Operation cancelled.",
+      });
+      release.resolve();
+      expect(await writing).toBe(false);
+      expect(await acceptFencedBinaryChunk(input)).toBe(false);
+      await store.sweep();
+      expect(
+        await db.inspect.sandboxTransfer.findUniqueOrThrow({ where: { id: transfer.id } }),
+      ).toMatchObject({ state: "FAILED", reservationHeld: false });
+      await expect(fs.access(join(root, `${transfer.id}.spool`))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    } else {
+      expect(settled).toMatchObject({
+        state: "SUCCEEDED",
+        errorCode: null,
+        result: { transferId: transfer.id },
+      });
+      const source = await store.downloadSource(s.principal, op.id);
+      try {
+        expect(await source.read(0, CHUNK)).toEqual(content.subarray(0, CHUNK));
+        expect(await source.read(CHUNK, tail.length)).toEqual(content.subarray(CHUNK));
+      } finally {
+        source.close();
+      }
+    }
+  } finally {
+    release.resolve();
+    await writing;
+    unbind();
+  }
+});
+
+it("3A refused capture preclaims outbox before transfer", async () => {
+  const { op, event, input } = await seedFencedDownload();
+  const f = await start();
+  const { bindRelayCaptures } = await import("./captures.js");
+  bindRelayCaptures(f.store);
+  const { acceptFencedBinaryChunk } = await import("../sandbox-relay/operation-handlers.js");
   expect(await acceptFencedBinaryChunk(input)).toBe(true);
   const transfer = await db.inspect.sandboxTransfer.findFirstOrThrow({
     where: { operationId: op.id },

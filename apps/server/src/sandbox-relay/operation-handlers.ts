@@ -296,6 +296,7 @@ async function acquireInboundFence(
       idempotencyKey: true,
       dispatchedConnectionEpoch: true,
       completedAt: true,
+      errorCode: true,
       leaseRevisionAccepted: true,
       leaseExpiresAtAccepted: true,
       leaseExpireActionAccepted: true,
@@ -986,6 +987,57 @@ async function exactReceiptOwed(input: ResultInput) {
   }, null);
 }
 
+/**
+ * The person's own cancel (process-controls.ts `cancelOperation`; its dispatch
+ * in outbox-processor.ts keeps the row as is). Supersession also writes
+ * CANCEL_REQUESTED, always with errorCode `superseded` (relay-fence.ts
+ * `retireSupersededOperations`, outbox-processor.ts retirement). Any new
+ * system writer of CANCEL_REQUESTED must set an errorCode too.
+ */
+function personCancelRequested(operation: { state: string; errorCode: string | null }) {
+  return operation.state === "CANCEL_REQUESTED" && operation.errorCode === null;
+}
+
+/**
+ * Invariant: a download the person cancelled settles FAILED `cancelled`
+ * whatever stage the host reached, and no host can turn a failure into a
+ * cancel: only the server's own person cancel (read under the operation row
+ * lock) admits it, and a host `failed/<code>` report is never relabelled.
+ *
+ * GET_FILE is the one two-phase kind whose host evidence can outrun delivery:
+ * the guest read finishes (the host journals SUCCEEDED) while the bytes are
+ * still crossing. On `operation.cancel` the host replays that SUCCEEDED
+ * receipt with the window still open; after a reconnect it reports the same
+ * receipt as UNKNOWN (its download bytes are gone); a pruned receipt is
+ * UNKNOWN too. With a person cancel and no sealed capture, each of these
+ * means "read done, delivery cancelled" (a read has no guest effect to be
+ * uncertain about). A sealed capture is a real success and is kept; any
+ * other success without its capture, or a versioned envelope GET_FILE never
+ * carries, stays a refusal and takes the unchanged WP0 verdict (protocol_error;
+ * an UNKNOWN report stays UNKNOWN). Reconciliation applies the same
+ * rule when no receipt arrives (`finishHostReconciliation`). PUT_FILE and the
+ * other kinds keep UNKNOWN: there it is real uncertainty about an effect.
+ */
+async function cancelledUndeliveredDownload(
+  tx: Prisma.TransactionClient,
+  input: ResultInput,
+  operation: { kind: string; state: string; errorCode: string | null },
+  opState: OperationState,
+) {
+  if (
+    operation.kind !== "GET_FILE" ||
+    !personCancelRequested(operation) ||
+    // Host evidence only: a server verdict (WP0) has already classified a
+    // refused report and stripped its result; it is never a cancellation.
+    input.verdict === true ||
+    input.result?.version !== undefined
+  )
+    return false;
+  if (opState === "UNKNOWN_OUTCOME") return true;
+  if (opState !== "SUCCEEDED") return false;
+  return (await relayCaptures().completedCapture(input.operationId, input.attempt, tx)) == null;
+}
+
 async function applyResultOnce(
   input: ResultInput,
   clock: LeaseClock,
@@ -1043,6 +1095,15 @@ async function applyResultOnce(
             select: { id: true },
           })) === null,
         );
+      if (await cancelledUndeliveredDownload(tx, input, operation, opState)) {
+        opState = "FAILED";
+        input = {
+          ...input,
+          state: "failed",
+          result: undefined,
+          error: { code: "cancelled", message: safeOperationError("cancelled").message },
+        };
+      }
       // CLI logins (§7.1): a launch publishes READY only when every lease it
       // launched is ACTIVE. A host that reports ready without having installed
       // them all is treated as an install failure.
@@ -2123,6 +2184,10 @@ export async function finishHostReconciliation(
           requireRelayFence(sender.isCurrent?.() !== false);
           return true;
         }
+        // A download the person cancelled has no guest effect to be unsure
+        // about: it settles as that cancel (cancelledUndeliveredDownload).
+        const cancelledDownload = current.kind === "GET_FILE" && personCancelRequested(current);
+        const settledState = cancelledDownload ? "FAILED" : "UNKNOWN_OUTCOME";
         await casActiveOperation(
           tx,
           {
@@ -2134,9 +2199,15 @@ export async function finishHostReconciliation(
             attempt: operation.dispatchAttempt,
           },
           {
-            state: "UNKNOWN_OUTCOME",
-            errorCode: current.errorCode === "superseded" ? "superseded" : "unknown_outcome",
-            errorDetail: "Host inventory has no confirmed outcome.",
+            state: settledState,
+            errorCode: cancelledDownload
+              ? "cancelled"
+              : current.errorCode === "superseded"
+                ? "superseded"
+                : "unknown_outcome",
+            errorDetail: cancelledDownload
+              ? safeOperationError("cancelled").message
+              : "Host inventory has no confirmed outcome.",
             // A retired row can already carry its first completion (C26):
             // reconciliation must not restart the output-retention deadline.
             completedAt: current.completedAt ?? now,
@@ -2149,7 +2220,7 @@ export async function finishHostReconciliation(
             sandboxId: operation.sandboxId,
             generation: operation.generation,
             kind: current.kind,
-            state: "UNKNOWN_OUTCOME",
+            state: settledState,
           },
           now,
         );
