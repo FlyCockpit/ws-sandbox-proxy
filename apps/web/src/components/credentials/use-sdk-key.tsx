@@ -1,6 +1,7 @@
 import { env } from "@wssp/env/web";
 import { CodeSnippet } from "@wssp/ui/components/code-snippet";
 import { CopyField } from "@wssp/ui/components/copy-field";
+import { AdvancedSection } from "@wssp/ui/components/form-page";
 import { useTranslation } from "react-i18next";
 import { docsUrl } from "@/lib/docs-links";
 import { hostCommands } from "@/lib/host-status";
@@ -11,7 +12,7 @@ function sdkApiBaseUrl(serverUrl: string): string {
 }
 
 /**
- * The snippets of the "Use this key" block. The key itself is never in them:
+ * The snippets of the "How to use an SDK key" block. The key itself is never in them:
  * they read it from `WSSP_SDK_KEY` / `WSSP_API_KEY`, so copying a snippet
  * never copies the secret.
  */
@@ -54,36 +55,38 @@ function GuideLink({ page, label }: { page: "sdkKeys" | "cli"; label: string }) 
 }
 
 /**
- * "Use this key": the API base URL, a curl check, the TypeScript SDK and the
- * `wssp` CLI, with links into the guide. Shown under a newly created key and
- * on the SDK keys page.
+ * "How to use an SDK key": the API base URL, a curl check, the TypeScript SDK
+ * and the `wssp` CLI, with links into the guide. Reference material, so it is
+ * a collapsed section with a one-line summary; it starts open under a newly
+ * created key and while the account has no key yet.
  */
-export function UseSdkKey() {
+export function UseSdkKey({ defaultOpen = false }: { defaultOpen?: boolean }) {
   const { t } = useTranslation("sdkKeys");
   const snippets = sdkKeySnippets(env.VITE_SERVER_URL);
   return (
-    <section
-      aria-labelledby="use-sdk-key-title"
+    <AdvancedSection
       data-use-sdk-key=""
-      className="flex min-w-0 flex-col gap-3 rounded-xl border p-4"
+      title={t("useKey.title")}
+      summary={t("useKey.summary")}
+      defaultOpen={defaultOpen}
+      gridClassName="lg:grid-cols-1"
     >
-      <h2 id="use-sdk-key-title" className="font-semibold">
-        {t("useKey.title")}
-      </h2>
-      <p className="text-sm text-muted-foreground">{t("useKey.description")}</p>
-      <p className="text-sm font-medium">{t("useKey.apiUrl")}</p>
-      <CopyField value={snippets.apiUrl} copyLabel={t("useKey.copyApiUrl")} />
-      <p className="text-sm">{t("useKey.curl")}</p>
-      <CodeSnippet code={snippets.curl} copyLabel={t("useKey.copyCurl")} wrap />
-      <p className="text-sm">{t("useKey.sdk")}</p>
-      <CodeSnippet code={snippets.sdk} copyLabel={t("useKey.copySdk")} wrap />
-      <GuideLink page="sdkKeys" label={t("useKey.sdkDocs")} />
-      <p className="text-sm">{t("useKey.cli")}</p>
-      <CodeSnippet code={snippets.cliInstall} copyLabel={t("useKey.copyCliInstall")} wrap />
-      <CodeSnippet code={snippets.cliUse} copyLabel={t("useKey.copyCliUse")} wrap />
-      <p className="text-sm text-muted-foreground">{t("useKey.cliLogin")}</p>
-      <CodeSnippet code={snippets.cliLogin} copyLabel={t("useKey.copyCliLogin")} wrap />
-      <GuideLink page="cli" label={t("useKey.cliDocs")} />
-    </section>
+      <div className="flex min-w-0 flex-col gap-3">
+        <p className="text-sm text-muted-foreground">{t("useKey.description")}</p>
+        <p className="text-sm font-medium">{t("useKey.apiUrl")}</p>
+        <CopyField value={snippets.apiUrl} copyLabel={t("useKey.copyApiUrl")} />
+        <p className="text-sm">{t("useKey.curl")}</p>
+        <CodeSnippet code={snippets.curl} copyLabel={t("useKey.copyCurl")} wrap />
+        <p className="text-sm">{t("useKey.sdk")}</p>
+        <CodeSnippet code={snippets.sdk} copyLabel={t("useKey.copySdk")} wrap />
+        <GuideLink page="sdkKeys" label={t("useKey.sdkDocs")} />
+        <p className="text-sm">{t("useKey.cli")}</p>
+        <CodeSnippet code={snippets.cliInstall} copyLabel={t("useKey.copyCliInstall")} wrap />
+        <CodeSnippet code={snippets.cliUse} copyLabel={t("useKey.copyCliUse")} wrap />
+        <p className="text-sm text-muted-foreground">{t("useKey.cliLogin")}</p>
+        <CodeSnippet code={snippets.cliLogin} copyLabel={t("useKey.copyCliLogin")} wrap />
+        <GuideLink page="cli" label={t("useKey.cliDocs")} />
+      </div>
+    </AdvancedSection>
   );
 }

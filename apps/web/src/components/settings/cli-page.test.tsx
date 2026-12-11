@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import enCommon from "@wssp/locales/src/en-US/common.json";
 import enCredentials from "@wssp/locales/src/en-US/credentials.json";
@@ -110,16 +110,23 @@ it("shows commands and CLI sessions and requires typed confirmation to revoke", 
     origin: "CLI_LOGIN",
     activeOnly: true,
   });
-  expect(screen.getByText("Access: Read")).toBeTruthy();
-  expect(screen.getByText("Access: Write")).toBeTruthy();
-  await userEvent.click(screen.getAllByRole("button", { name: /revoke/i })[0]!);
-  const dialog = screen.getByRole("alertdialog");
-  const button =
-    dialog.querySelector('button[type="submit"]') ??
-    Array.from(dialog.querySelectorAll("button")).find((b) => /revoke/i.test(b.textContent ?? ""));
-  expect(button?.hasAttribute("disabled")).toBe(true);
-  await userEvent.type(dialog.querySelector("input")!, "Laptop");
-  if (!button) throw new Error("Missing confirmation button");
+  const sessions = [...document.querySelectorAll<HTMLElement>("[data-cli-session]")];
+  expect(sessions.map((session) => session.querySelector("dd")?.textContent)).toEqual([
+    enSettings.cli.read,
+    enSettings.cli.write,
+  ]);
+  expect(within(sessions[0]!).getByText(enSettings.cli.access).tagName).toBe("DT");
+  // Each row's revoke names its session; the visible label names the object.
+  const revoke = screen.getByRole("button", { name: "Revoke session: Laptop" });
+  expect(revoke.textContent).toBe("Revoke session");
+  expect(screen.getByRole("button", { name: "Revoke session: Desktop" })).toBeTruthy();
+  await userEvent.click(revoke);
+  const dialog = within(screen.getByRole("alertdialog"));
+  // The name to type can be copied, as on SDK keys.
+  expect(dialog.getByRole("button", { name: enSettings.cli.copyName })).toBeTruthy();
+  const button = dialog.getByRole("button", { name: "Revoke session" });
+  expect(button.hasAttribute("disabled")).toBe(true);
+  await userEvent.type(dialog.getByLabelText(enSettings.cli.typePrompt), "Laptop");
   await userEvent.click(button);
   await waitFor(() => expect(server.revoke).toHaveBeenCalledWith({ id: "1" }));
 });

@@ -9,7 +9,7 @@
     "action": "Create SDK key",
     "title": "Create an SDK key",
     "description": "Pick what the key may do. Host access and CLI shells are only under Custom.",
-    "submit": "Create key",
+    "submit": "Create SDK key",
     "secretLabel": "Your new SDK key",
     "usageHint": "Send it as Authorization: Bearer <key> to the /v1 API."
   },
@@ -20,7 +20,7 @@
     "allowlistHosts": "Hosts: {{names}}",
     "allowlistTemplates": "Template revisions: {{names}}",
     "allowlistPools": "Pools: {{names}}",
-    "allowlistLogins": "Logins: {{names}}",
+    "allowlistLogins": "Tool sign-ins: {{names}}",
     "otherSandboxes": "May access your other sandboxes within its resource grants",
     "cliLogin": "wssp CLI session",
     "maxLiveSandboxes_one": "Up to {{count}} live sandbox",
@@ -28,14 +28,16 @@
     "revoked": "Revoked",
     "showScopes_one": "Show the {{count}} permission",
     "showScopes_other": "Show all {{count}} permissions",
-    "sandboxes": "Sandboxes"
+    "sandboxes": "Sandboxes",
+    "none": "None"
   },
   "revoke": {
     "title": "Revoke {{name}}?",
     "description": "Requests with this key fail from now on. Work it already started is not cancelled.",
     "done": "SDK key revoked.",
     "typePrompt": "Type the key name to confirm",
-    "copyName": "Copy key name"
+    "copyName": "Copy key name",
+    "action": "Revoke key"
   },
   "form": {
     "scopes": "Scopes",
@@ -67,16 +69,16 @@
       "REJECTED": "Image rejected"
     },
     "ownedPool": "Owned by you",
-    "credentialsUseDisclosure": "This credential can put login values into sandboxes (credentials:use) and run commands or read files there. Whoever holds it can read those values back. Grant it only to code you trust with the logins themselves.",
+    "credentialsUseDisclosure": "This credential can put tool sign-in values into sandboxes (credentials:use) and run commands or read files there. Whoever holds it can read those values back. Grant it only to code you trust with the tool sign-ins themselves.",
     "logins": "Tool sign-ins",
-    "loginsHint": "The logins this credential may use, read or change. Leave empty for none.",
-    "loginsRequired": "With credentials:use, choose at least one login this credential may use.",
-    "loginsFailed": "Couldn't load your logins.",
-    "noLogins": "You have no Tool sign-ins yet.",
-    "moreLogins": "Load more logins",
+    "loginsHint": "The tool sign-ins this credential may use, read or change. Leave empty for none.",
+    "loginsRequired": "With credentials:use, choose at least one tool sign-in this credential may use.",
+    "loginsFailed": "Couldn't load your tool sign-ins.",
+    "noLogins": "You have no tool sign-ins yet.",
+    "moreLogins": "Load more tool sign-ins",
     "ownSandboxesOnly": "Own sandboxes only",
     "ownSandboxesOnlyHint": "Only sandboxes originally created with this credential, including commands, files and operations. Host commands are not limited by this option.",
-    "hostScopeWarning": "The daemon user is an Incus admin. Host commands and host file tools can reach every sandbox on the node, including other users’ sandboxes in shared pools. “Own sandboxes only” does not limit host access. Host access also requires the setting to be enabled on the node.",
+    "hostScopeWarning": "The daemon user is an Incus admin. Host commands and host file tools can reach every sandbox on the host, including other users’ sandboxes in shared pools. “Own sandboxes only” does not limit host access. Host access also requires the setting to be enabled on the host.",
     "access": "Access",
     "preset": {
       "readOnly": {
@@ -89,7 +91,7 @@
       },
       "fullAccess": {
         "title": "Full access",
-        "description": "Everything except host access, CLI shells, pool setup and archiving or deleting templates: also creating templates, preview links, webhooks and Tool sign-ins."
+        "description": "Everything except host access, CLI shells, pool setup and archiving or deleting templates: also creating templates, preview links, webhooks and tool sign-ins."
       },
       "custom": {
         "title": "Custom",
@@ -108,12 +110,18 @@
       "sandboxes": "Sandboxes"
     },
     "summary": {
-      "allowlist_one": "Only selected resources ({{count}} chosen)",
-      "allowlist_other": "Only selected resources ({{count}} chosen)",
       "pools_one": "{{count}} selected pool",
       "pools_other": "{{count}} selected pools",
-      "allSandboxes": "All sandboxes within its grants"
-    }
+      "allSandboxes": "All sandboxes within its grants",
+      "allowlistNone": "Only selected resources (none chosen)",
+      "hosts_one": "{{count}} host",
+      "hosts_other": "{{count}} hosts",
+      "revisions_one": "{{count}} revision",
+      "revisions_other": "{{count}} revisions",
+      "logins_one": "{{count}} tool sign-in",
+      "logins_other": "{{count}} tool sign-ins"
+    },
+    "morePools": "Load more pools"
   },
   "scopeGroup": {
     "hosts": "Hosts",
@@ -129,7 +137,7 @@
     "setup": "Setup (agents only)"
   },
   "scopeGroupHint": {
-    "connect": "Unjournaled interactive shell, exec and forward access to your sandboxes as the guest user. Nothing it runs or transfers is recorded, only when it connected. For CI that needs scp or rsync; leave it off otherwise.",
+    "connect": "Interactive shell, command and port-forward access to your sandboxes as the guest user. Commands and file transfers are not recorded in Activity, only when the session connected. For CI that needs scp or rsync; leave it off otherwise.",
     "setup": "Lets an agent set up pools and templates for you: create, change and delete your pools, and add, enable, disable or remove your own hosts in them. With templates:write it can also register, retire and permanently delete templates. Sharing, invitations and host enrollment stay with you."
   },
   "scope": {
@@ -171,9 +179,9 @@
       "write": "Manage webhook endpoints that receive events for every sandbox on the account. Needs a credential over all owned resources and all usable pools."
     },
     "credentials": {
-      "read": "List login definitions, logins, accounts, instances and their events. Never returns a value.",
-      "write": "Create and edit login definitions, logins, accounts and instances, pause accounts and upload values. Values are write-only.",
-      "use": "Attach and free logins on sandboxes, name them at create and pin them on start. The login's value reaches the guest: with commands:execute or files:read this credential can read it back. A restricted credential reaches only the logins it names."
+      "read": "List tool sign-in definitions, tool sign-ins, accounts, instances and their events. Never returns a value.",
+      "write": "Create and edit tool sign-in definitions, tool sign-ins, accounts and instances, pause accounts and upload values. Values are write-only.",
+      "use": "Attach and free tool sign-ins on sandboxes, name them at create and pin them on start. The tool sign-in's value reaches the guest: with commands:execute or files:read this credential can read it back. A restricted credential reaches only the tool sign-ins it names."
     },
     "setup": {
       "write": "Create, change and delete your pools and manage your own hosts in them; with templates:write, register, retire and permanently delete templates."
@@ -195,15 +203,16 @@
     "title": "Pool selection (independent of hosts/revisions)",
     "ALL_USABLE": "All currently usable pools",
     "SELECTED": "Selected pools only",
-    "immutable": "Credentials are immutable. Losing a grant removes future pool access; regrant requires a new selected credential. Retained creator work stays bound to its original credential.",
-    "revisionContext": "Pool to discover your exact revisions on foreign hosts"
+    "immutable": "Credentials can't be edited after they are created. If this credential loses access to a pool, it can no longer use that pool; to restore access, create a new credential. Sandboxes it already created stay bound to it.",
+    "revisionContext": "Shared pool to look up your exact template revisions on hosts you don't own",
+    "choosePool": "Choose a pool (optional)"
   },
   "emptyActive": {
     "title": "No active SDK keys",
-    "description": "Your revoked keys are hidden. Choose Include revoked to see them."
+    "description": "Your revoked keys are hidden. Choose Show revoked to see them."
   },
   "useKey": {
-    "title": "Use this key",
+    "title": "How to use an SDK key",
     "description": "Send the key as Authorization: Bearer <key>. Keep it in a secret store or an environment variable, never in code.",
     "apiUrl": "API base URL",
     "copyApiUrl": "Copy API base URL",
@@ -217,7 +226,8 @@
     "cliLogin": "On your own computer, sign in with wssp login instead. It creates its own key.",
     "copyCliLogin": "Copy login command",
     "sdkDocs": "SDK keys and scopes guide",
-    "cliDocs": "CLI guide"
+    "cliDocs": "CLI guide",
+    "summary": "API base URL, curl check, TypeScript SDK and CLI examples"
   },
   "scopeTitle": {
     "hosts": {
@@ -258,9 +268,9 @@
       "write": "Manage webhooks"
     },
     "credentials": {
-      "read": "View Tool sign-ins",
-      "write": "Manage Tool sign-ins",
-      "use": "Use Tool sign-ins in sandboxes"
+      "read": "View tool sign-ins",
+      "write": "Manage tool sign-ins",
+      "use": "Use tool sign-ins in sandboxes"
     },
     "setup": {
       "write": "Set up pools and templates"

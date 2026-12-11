@@ -8,6 +8,7 @@ import { AdvancedSection } from "@wssp/ui/components/form-page";
 import { Label } from "@wssp/ui/components/label";
 import { SelectItem } from "@wssp/ui/components/select";
 import { TextareaField, TextField } from "@wssp/ui/components/text-field";
+import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
 import type { TFunction } from "i18next";
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -33,7 +34,7 @@ import { orpc } from "@/utils/orpc";
 /**
  * Start a login sandbox: "Add account"
  * (a new account and its first instance), "Add another instance" (a new
- * instance of an account) or "Re-login" (an existing instance). The server
+ * instance of an account) or "Sign in again" (an existing instance). The server
  * places a small, short-lived sandbox, then the session page shows its
  * terminal. A pool target without an own host that fits refuses
  * `login_needs_consent`; the dialog then asks for consent to a host the
@@ -214,6 +215,9 @@ export function StartLoginDialog({
       timeoutMinutes: String(LOGIN_TIMEOUT_DEFAULT_MIN),
     } as StartLoginDraft,
     validators: { onSubmit: draftSchema(t) },
+    // The first invalid field takes focus; its collapsed section opens first.
+    onSubmitInvalid: () =>
+      focusFirstInvalidField(document.querySelector<HTMLFormElement>("[data-start-login] form")),
     onSubmit: async ({ value }) => {
       setProblem(null);
       setNeedsUpload(false);
@@ -484,7 +488,7 @@ export function StartLoginDialog({
                   inputMode="numeric"
                   autoComplete="off"
                   inputClassName="min-h-11"
-                  maxLength={3}
+                  disabled={pending}
                 />
               )}
             </form.Field>

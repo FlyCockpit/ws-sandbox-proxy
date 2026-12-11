@@ -96,7 +96,10 @@ export function InstanceRecovery({
 
   return (
     <div className="flex min-w-0 flex-col gap-3 rounded-lg border p-3" data-instance-recovery="">
-      <h5 className="text-sm font-medium">{t("logins:leases.heading")}</h5>
+      <div className="min-w-0 space-y-0.5">
+        <h5 className="text-sm font-medium">{t("logins:leases.heading")}</h5>
+        <p className="text-xs text-muted-foreground">{t("logins:leases.description")}</p>
+      </div>
       <QueryBoundary
         query={{
           data: leaseRows,

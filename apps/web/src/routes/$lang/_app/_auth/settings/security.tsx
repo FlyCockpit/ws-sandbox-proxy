@@ -15,6 +15,7 @@ import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { InlineInputField } from "@/components/auth/inline-input-field";
+import { LeaveGuardDialog } from "@/components/leave-guard-dialog";
 import { AccountSettingsLayout } from "@/components/settings/account-settings-layout";
 import { ChangePasswordCard } from "@/components/settings/change-password-card";
 import { TwoFactorSetupDetails } from "@/components/two-factor-setup-details";
@@ -40,9 +41,9 @@ function SecuritySettings() {
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
             {has2FA ? (
-              <ShieldCheck className="size-5 text-green-500" />
+              <ShieldCheck aria-hidden="true" className="size-5 text-green-500" />
             ) : (
-              <ShieldOff className="size-5 text-muted-foreground" />
+              <ShieldOff aria-hidden="true" className="size-5 text-muted-foreground" />
             )}
             {t("security.twoFactorTitle")}
           </CardTitle>
@@ -139,6 +140,13 @@ function Enable2FASection() {
     setBackupCodes([]);
   };
 
+  /** "Step 2 of 3": where this screen sits in the enrollment. */
+  const stepLabel = (current: number) => (
+    <p className="text-xs font-medium text-muted-foreground" data-two-factor-step={current}>
+      {t("settings:security.step", { current, total: 3 })}
+    </p>
+  );
+
   const cancelButton = (
     <Button className="min-h-[44px]" variant="ghost" disabled={isLoading} onClick={cancel}>
       {t("common:actions.cancel")}
@@ -220,6 +228,7 @@ function Enable2FASection() {
   if (step === "password") {
     return (
       <div className="space-y-4 max-w-sm">
+        {stepLabel(1)}
         <p className="text-sm text-muted-foreground">
           {t("settings:security.confirmPasswordPrompt")}
         </p>
@@ -241,7 +250,7 @@ function Enable2FASection() {
         />
         <div className="flex gap-2">
           <Button className="min-h-[44px]" onClick={handleEnable} disabled={isLoading}>
-            {isLoading ? t("auth:twoFactor.settingUp") : t("auth:twoFactor.continue")}
+            {isLoading ? t("auth:twoFactor.settingUp") : t("settings:security.continueToSetup")}
           </Button>
           {cancelButton}
         </div>
@@ -252,6 +261,15 @@ function Enable2FASection() {
   if (step === "setup") {
     return (
       <div className="space-y-4 max-w-sm">
+        {/* The backup codes are shown only here: ask before a navigation throws them away. */}
+        <LeaveGuardDialog
+          active
+          title={t("settings:security.leaveCodes.title")}
+          description={t("settings:security.leaveCodes.description")}
+          stayLabel={t("settings:security.leaveCodes.stay")}
+          leaveLabel={t("settings:security.leaveCodes.leave")}
+        />
+        {stepLabel(2)}
         <TwoFactorSetupDetails
           backupCodes={backupCodes}
           backupCodesLabel={t("settings:security.saveBackupCodes")}
@@ -272,6 +290,7 @@ function Enable2FASection() {
 
   return (
     <div className="space-y-4 max-w-sm">
+      {stepLabel(3)}
       <p className="text-sm text-muted-foreground">{t("settings:security.verifyPrompt")}</p>
       <InlineInputField
         id="setup-verify-code"
@@ -300,6 +319,19 @@ function Enable2FASection() {
         >
           {isLoading ? t("auth:twoFactor.verifying") : t("settings:security.verifyAndEnable")}
         </Button>
+        <Button
+          className="min-h-[44px]"
+          variant="outline"
+          disabled={isLoading}
+          onClick={() => {
+            // Back to the QR code and backup codes; the same enrollment continues.
+            setVerifyCode("");
+            setCodeError(null);
+            setStep("setup");
+          }}
+        >
+          {t("settings:security.backToCodes")}
+        </Button>
         {cancelButton}
       </div>
     </div>
@@ -315,6 +347,8 @@ function Disable2FASection() {
   const { t } = useTranslation(["settings", "auth", "common"]);
 
   const handleDisable = async () => {
+    // Enter and the button both call this: never with an empty password or twice.
+    if (!password || isLoading) return;
     setIsLoading(true);
     setPasswordError(null);
     try {

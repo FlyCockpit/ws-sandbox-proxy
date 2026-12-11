@@ -177,7 +177,11 @@ export function ChangePasswordCard({
             )}
           </form.Field>
 
-          <p className="text-sm text-muted-foreground">
+          <p
+            role="note"
+            data-password-revocation-warning=""
+            className="rounded-lg border border-state-warning/40 bg-state-warning-bg p-3 text-sm text-foreground"
+          >
             {t("settings:security.passwordSessionRevocation")}
           </p>
 

@@ -1,6 +1,6 @@
 import { useForm, useStore } from "@tanstack/react-form";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { useNavigate } from "@tanstack/react-router";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -32,8 +32,7 @@ import {
 import { toast } from "@wssp/ui/components/sileo";
 import { Switch } from "@wssp/ui/components/switch";
 import { TextField } from "@wssp/ui/components/text-field";
-import { ArrowLeft } from "lucide-react";
-import { useId, useState } from "react";
+import { type ReactNode, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
@@ -45,6 +44,7 @@ import { LoginActivity, OpenLoginSessions } from "@/components/logins/login-acti
 import {
   invalidateLogins,
   type LoginItem,
+  LoginsBackLink,
   ProblemText,
   useLoginsAvailability,
 } from "@/components/logins/logins-shared";
@@ -78,17 +78,17 @@ export function LoginDetailPage({ lang, loginId }: { lang: string; loginId: stri
   });
   useTwoFactorRedirectOnError(lang, [login.error]);
   const missing = login.isError && loginProblem(login.error) === "notFound";
+  const back = <LoginsBackLink lang={lang} />;
+  // The loaded page carries the back link in its header; every other state
+  // (loading, unavailable, not found, load error) shows it on its own.
+  const loaded =
+    (availability === "enabled" || availability === "readOnly") &&
+    login.data !== undefined &&
+    !login.isError;
 
   return (
     <div className="flex min-w-0 flex-col gap-6">
-      <Link
-        to="/$lang/settings/tool-sign-ins"
-        params={{ lang }}
-        className="inline-flex min-h-11 items-center gap-2 text-sm underline underline-offset-4"
-      >
-        <ArrowLeft aria-hidden="true" className="size-4" />
-        {t("logins:detail.back")}
-      </Link>
+      {loaded ? null : back}
       {availability === "pending" ? (
         <SkeletonList layout="resource" count={2} className="rounded-xl border" />
       ) : availability === "unavailable" ? (
@@ -98,7 +98,11 @@ export function LoginDetailPage({ lang, loginId }: { lang: string; loginId: stri
           description={t("logins:unavailable.description")}
         />
       ) : missing ? (
-        <EmptyState className="rounded-xl border px-4" title={t("logins:detail.notFound")} />
+        <EmptyState
+          className="rounded-xl border px-4"
+          title={t("logins:detail.notFound")}
+          description={t("logins:detail.notFoundDescription")}
+        />
       ) : (
         <QueryBoundary
           query={{
@@ -112,7 +116,14 @@ export function LoginDetailPage({ lang, loginId }: { lang: string; loginId: stri
           skeleton={<SkeletonList layout="resource" count={2} className="rounded-xl border" />}
           errorMessage={t("dashboard:list.loadFailed")}
         >
-          {(data) => <LoginBody lang={lang} login={data} writable={availability === "enabled"} />}
+          {(data) => (
+            <LoginBody
+              lang={lang}
+              login={data}
+              writable={availability === "enabled"}
+              back={loaded ? back : undefined}
+            />
+          )}
         </QueryBoundary>
       )}
     </div>
@@ -123,10 +134,12 @@ function LoginBody({
   lang,
   login,
   writable,
+  back,
 }: {
   lang: string;
   login: LoginItem;
   writable: boolean;
+  back?: ReactNode;
 }) {
   const { t } = useTranslation(["logins", "common"]);
   const queryClient = useQueryClient();
@@ -154,6 +167,7 @@ function LoginBody({
   return (
     <div className="flex min-w-0 flex-col gap-6">
       <PageHeader
+        back={back}
         title={login.name}
         description={t("logins:list.definition", {
           name: login.definition.displayName,
@@ -169,7 +183,7 @@ function LoginBody({
                   variant="outline"
                   onClick={() => setEditing(true)}
                 >
-                  {t("common:actions.edit")}
+                  {t("logins:edit.title")}
                 </Button>
                 <Button
                   type="button"
@@ -290,6 +304,9 @@ function LoginSettings({
           {login.checkpointIntervalMin === null
             ? t("logins:settings.checkpointsOff")
             : t("logins:settings.checkpointsEvery", { minutes: login.checkpointIntervalMin })}
+          <span className="block text-xs text-muted-foreground">
+            {t("logins:settings.checkpointsHint")}
+          </span>
         </dd>
         <dt className="text-muted-foreground">{t("logins:settings.digest")}</dt>
         <dd className="break-all font-mono text-xs">{login.definitionDigest}</dd>

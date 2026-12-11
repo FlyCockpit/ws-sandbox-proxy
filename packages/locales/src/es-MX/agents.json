@@ -9,32 +9,37 @@
     "action": "Crear token de agente",
     "title": "Crear un token de agente",
     "description": "Elige solo los permisos y recursos que necesita tu agente y selecciona una fecha de vencimiento.",
-    "submit": "Crear token",
+    "submit": "Crear token de agente",
     "secretLabel": "Tu nuevo token de agente",
     "usageHint": "Envíalo como Authorization: Bearer <token> a /mcp. Guárdalo de forma segura; solo se muestra una vez."
   },
   "connect": {
-    "title": "Conectar un agente",
+    "title": "Conectar un agente MCP",
     "description": "URL del endpoint MCP",
     "protocol": "Compatible con MCP 2026-07-28 y 2025-06-18 sin estado.",
     "oauth": "Usa OAuth para iniciar sesión y aprobar cada aplicación conectada, o configura un token:",
     "token": "Configura WSSP_AGENT_TOKEN con tu token en tu entorno local. Para OAuth con Codex, ejecuta: codex mcp login wssp.",
     "copyUrl": "Copiar URL de MCP",
     "copyCommand": "Copiar comando de conexión",
-    "copyConfig": "Copiar configuración del agente"
+    "copyConfig": "Copiar configuración del agente",
+    "summary": "URL del endpoint MCP y fragmentos de configuración para Claude Code y Codex",
+    "claudeLabel": "Claude Code (OAuth o token):",
+    "codexLabel": "Codex (~/.codex/config.toml):"
   },
   "apps": {
     "title": "Aplicaciones conectadas",
-    "empty": "No hay aplicaciones conectadas.",
     "revoked": "Aplicación conectada revocada.",
     "ownOnly": "Solo los sandboxes creados por esta aplicación",
     "allSandboxes": "Puede acceder a tus otros sandboxes dentro de los recursos autorizados",
-    "revokeTitle": "¿Revocar aplicación conectada?",
+    "revokeTitle": "¿Revocar {{name}}?",
     "revokeDescription": "Revoca el permiso de esta aplicación y sus tokens de actualización. Tendrá que pedirte autorización de nuevo.",
     "unnamed": "Aplicación MCP",
     "typePrompt": "Escribe el nombre de la aplicación para confirmar",
     "typePromptWord": "Escribe esta palabra para confirmar. Sustituye al nombre de la aplicación.",
-    "copyWord": "Copiar la palabra que debes escribir"
+    "copyWord": "Copiar la palabra que debes escribir",
+    "emptyTitle": "Aún no hay aplicaciones conectadas",
+    "emptyDescription": "Las aplicaciones aparecen aquí después de que apruebas un cliente MCP con OAuth, por ejemplo Claude Code o Codex.",
+    "revokeAction": "Revocar aplicación"
   },
   "consent": {
     "title": "¿Permitir acceso al agente?",
@@ -195,7 +200,8 @@
     "badge": "Revocado",
     "description": "Las solicitudes con este token fallan desde ahora. El trabajo que ya inició no se cancela.",
     "typePrompt": "Escribe el nombre del token para confirmar",
-    "copyName": "Copiar nombre del token"
+    "copyName": "Copiar nombre del token",
+    "action": "Revocar token"
   },
   "expiry": {
     "custom": "Fecha personalizada",
@@ -209,6 +215,6 @@
   },
   "emptyActive": {
     "title": "No hay tokens de agente activos",
-    "description": "Tus tokens revocados están ocultos. Elige Incluir revocadas para verlos."
+    "description": "Tus tokens revocados están ocultos. Elige Mostrar revocadas para verlos."
   }
 }

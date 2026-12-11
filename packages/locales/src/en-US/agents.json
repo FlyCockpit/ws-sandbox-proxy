@@ -9,32 +9,37 @@
     "action": "Create agent token",
     "title": "Create an agent token",
     "description": "Choose only the scopes and resources your agent needs, and select an expiry.",
-    "submit": "Create token",
+    "submit": "Create agent token",
     "secretLabel": "Your new agent token",
     "usageHint": "Send it as Authorization: Bearer <token> to /mcp. Store it securely; it is shown only once."
   },
   "connect": {
-    "title": "Connect an agent",
+    "title": "Connect an MCP agent",
     "description": "MCP endpoint URL",
     "protocol": "Supports MCP 2026-07-28 and stateless 2025-06-18.",
     "oauth": "Use OAuth to sign in and approve each connected app, or configure a token:",
     "token": "Set WSSP_AGENT_TOKEN to your agent token in your local environment. For OAuth with Codex, run: codex mcp login wssp.",
     "copyUrl": "Copy MCP URL",
     "copyCommand": "Copy connection command",
-    "copyConfig": "Copy agent configuration"
+    "copyConfig": "Copy agent configuration",
+    "summary": "MCP endpoint URL and setup snippets for Claude Code and Codex",
+    "claudeLabel": "Claude Code (OAuth or token):",
+    "codexLabel": "Codex (~/.codex/config.toml):"
   },
   "apps": {
     "title": "Connected apps",
-    "empty": "No connected apps.",
     "revoked": "Connected app revoked.",
     "ownOnly": "Only sandboxes created by this app",
     "allSandboxes": "May access your other sandboxes within its resource grants",
-    "revokeTitle": "Revoke connected app?",
+    "revokeTitle": "Revoke {{name}}?",
     "revokeDescription": "Revoke this app’s grant and refresh tokens. It must ask you again before accessing resources.",
     "unnamed": "MCP application",
     "typePrompt": "Type the app name to confirm",
     "typePromptWord": "Type this word to confirm. It stands in for the app name.",
-    "copyWord": "Copy the word to type"
+    "copyWord": "Copy the word to type",
+    "emptyTitle": "No connected apps yet",
+    "emptyDescription": "Apps appear here after you approve an MCP client with OAuth, for example Claude Code or Codex.",
+    "revokeAction": "Revoke app"
   },
   "consent": {
     "title": "Allow agent access?",
@@ -195,7 +200,8 @@
     "badge": "Revoked",
     "description": "Requests with this token fail from now on. Work it already started is not cancelled.",
     "typePrompt": "Type the token name to confirm",
-    "copyName": "Copy token name"
+    "copyName": "Copy token name",
+    "action": "Revoke token"
   },
   "expiry": {
     "custom": "Custom date",
@@ -209,6 +215,6 @@
   },
   "emptyActive": {
     "title": "No active agent tokens",
-    "description": "Your revoked tokens are hidden. Choose Include revoked to see them."
+    "description": "Your revoked tokens are hidden. Choose Show revoked to see them."
   }
 }

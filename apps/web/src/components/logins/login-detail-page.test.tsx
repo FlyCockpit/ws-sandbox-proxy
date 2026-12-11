@@ -6,11 +6,13 @@ import userEvent from "@testing-library/user-event";
 import enCommon from "@wssp/locales/src/en-US/common.json";
 import enDashboard from "@wssp/locales/src/en-US/dashboard.json";
 import enLogins from "@wssp/locales/src/en-US/logins.json";
+import enSandboxes from "@wssp/locales/src/en-US/sandboxes.json";
 import { createInstance, type InterpolationOptions } from "i18next";
 import type { ReactNode } from "react";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18N_INTERPOLATION, isolateDisplayText } from "@/i18n/interpolation";
+import { selectOption } from "@/test/select-option";
 import { formatRelativeTime } from "@/utils/relative-time";
 
 /**
@@ -60,6 +62,13 @@ vi.mock("@/utils/orpc", () => {
   });
   return {
     orpc: {
+      sandboxHosts: {
+        listHosts: page("hosts", () => [{ id: "host-1", slug: "lab", label: "Lab" }]),
+      },
+      sandboxPools: { listUsable: page("pools", () => []) },
+      sandboxTemplates: {
+        listTemplates: page("templates", () => [{ id: "template-1", slug: "base", label: "Base" }]),
+      },
       logins: {
         key: () => ["logins"],
         status: {
@@ -101,6 +110,7 @@ vi.mock("@/utils/orpc", () => {
         updateInstance: mutation("updateInstance"),
         deleteInstance: mutation("deleteInstance"),
         writeValue: mutation("writeValue"),
+        startLogin: mutation("startLogin"),
       },
     },
   };
@@ -112,7 +122,14 @@ function renderPage(interpolation: InterpolationOptions = { escapeValue: false }
   const i18n = createInstance();
   void i18n.init({
     lng: "en-US",
-    resources: { "en-US": { logins: enLogins, common: enCommon, dashboard: enDashboard } },
+    resources: {
+      "en-US": {
+        logins: enLogins,
+        common: enCommon,
+        dashboard: enDashboard,
+        sandboxes: enSandboxes,
+      },
+    },
     interpolation,
   });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -248,6 +265,76 @@ describe("LoginDetailPage", () => {
     );
   });
 
+  it("names each row action and keeps instance deletion visible", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("laptop");
+    expect(screen.getByRole("button", { name: "Edit tool sign-in" })).toBeTruthy();
+    // Deleting the tool sign-in stays visible, not in a menu.
+    expect(screen.getByRole("button", { name: "Delete tool sign-in" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Rename Account 1" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Delete account: Account 1" }).textContent).toBe(
+      "Delete account",
+    );
+    expect(screen.getByRole("button", { name: "Sign in again: laptop" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Edit instance: laptop" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Delete instance: laptop" }));
+    const confirm = await screen.findByRole("alertdialog");
+    const action = within(confirm).getByRole("button", { name: "Delete instance" });
+    expect((action as HTMLButtonElement).disabled).toBe(true);
+    await user.type(within(confirm).getByRole("textbox"), "laptop");
+    await user.click(action);
+    await waitFor(() =>
+      expect(server.calls).toContainEqual({
+        name: "deleteInstance",
+        input: { credentialId: "cred_1", instanceId: "ins_1" },
+      }),
+    );
+  });
+
+  it("summarises the holders while the recovery section is closed", async () => {
+    renderPage();
+    await screen.findByText("laptop");
+    const holders = document.querySelector<HTMLElement>("[data-instance-holders]")!;
+    expect(
+      within(holders)
+        .getByRole("button", { name: enLogins.leases.show })
+        .getAttribute("aria-expanded"),
+    ).toBe("false");
+    expect(within(holders).getByText("0 holders")).toBeTruthy();
+    // The lease and rejected-capture lists are not loaded until it is opened.
+    expect(document.querySelector("[data-instance-recovery]")).toBeNull();
+  });
+
+  it("blocks a sign-in with an invalid lifetime and uses the corrected minutes", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Sign in again: laptop" }));
+    const form = within(await screen.findByRole("dialog"));
+    await selectOption(user, form.getByLabelText(enSandboxes.create.host), "Lab (lab)");
+    await selectOption(user, form.getByLabelText(enSandboxes.create.template), "Base (base)");
+    await user.click(form.getByText(enLogins.session.start.lifetimeSection));
+    const timeout = form.getByRole("textbox", { name: enLogins.session.start.timeout });
+    await user.clear(timeout);
+    await user.type(timeout, "1000");
+    expect(timeout).toHaveProperty("value", "1000");
+    const start = form.getByRole("button", { name: enLogins.session.start.submit });
+    await user.click(start);
+    expect(
+      await form.findByText(enLogins.session.start.timeoutRange.replace("{{max}}", "120")),
+    ).toBeTruthy();
+    expect(server.calls).toHaveLength(0);
+    await user.clear(timeout);
+    await user.type(timeout, "5");
+    await user.click(start);
+    await waitFor(() =>
+      expect(server.calls).toContainEqual({
+        name: "startLogin",
+        input: expect.objectContaining({ instanceId: "ins_1", timeoutMs: 300_000 }),
+      }),
+    );
+  });
+
   it("resumes a paused account", async () => {
     const user = userEvent.setup();
     renderPage();
@@ -264,7 +351,7 @@ describe("LoginDetailPage", () => {
   it("uploads a value write-only through a password field", async () => {
     const user = userEvent.setup();
     renderPage();
-    await user.click(await screen.findByRole("button", { name: enLogins.upload.action }));
+    await user.click(await screen.findByRole("button", { name: "Upload value for laptop" }));
     const dialog = await screen.findByRole("dialog");
     const input = within(dialog).getByLabelText("TOOL_TOKEN");
     expect(input.getAttribute("type")).toBe("password");

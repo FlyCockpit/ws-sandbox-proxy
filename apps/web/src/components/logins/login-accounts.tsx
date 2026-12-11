@@ -161,6 +161,19 @@ export function AccountsSection({
             className="rounded-xl border px-4"
             title={t("logins:accounts.empty.title")}
             description={t("logins:accounts.empty.description")}
+            action={
+              writable ? (
+                <Button
+                  type="button"
+                  size="touch"
+                  className="mt-2"
+                  data-empty-add-account=""
+                  onClick={() => setLoggingIn(true)}
+                >
+                  {t("logins:session.addAccount")}
+                </Button>
+              ) : undefined
+            }
           />
         }
       >
@@ -249,11 +262,23 @@ function AccountCard({
         </div>
         {writable ? (
           <div className="flex flex-wrap gap-2">
-            <Button type="button" size="touch" variant="outline" onClick={() => setRenaming(true)}>
+            <Button
+              type="button"
+              size="touch"
+              variant="outline"
+              aria-label={t("logins:accounts.renameNamed", { name: label })}
+              onClick={() => setRenaming(true)}
+            >
               {t("logins:accounts.rename")}
             </Button>
-            <Button type="button" size="touch" variant="outline" onClick={() => setDeleting(true)}>
-              {t("common:actions.delete")}
+            <Button
+              type="button"
+              size="touch"
+              variant="outline"
+              aria-label={t("logins:accounts.deleteNamed", { name: label })}
+              onClick={() => setDeleting(true)}
+            >
+              {t("logins:accounts.deleteConfirm")}
             </Button>
           </div>
         ) : null}
@@ -310,6 +335,7 @@ function AccountCard({
         confirmToken={label}
         typePrompt={t("logins:accounts.deletePrompt")}
         copyAriaLabel={t("logins:accounts.copyName")}
+        confirmLabel={t("logins:accounts.deleteConfirm")}
         isPending={remove.isPending}
         onConfirm={async () => {
           setProblem(null);
@@ -684,19 +710,38 @@ function InstanceRow({
               type="button"
               size="touch"
               variant="outline"
+              aria-label={t("logins:instances.reloginNamed", { name: label })}
               disabled={instance.loginInProgress}
               onClick={onRelogin}
             >
               {t("logins:session.relogin")}
             </Button>
-            <Button type="button" size="touch" variant="outline" onClick={() => setUploading(true)}>
+            <Button
+              type="button"
+              size="touch"
+              variant="outline"
+              aria-label={t("logins:instances.uploadNamed", { name: label })}
+              onClick={() => setUploading(true)}
+            >
               {t("logins:upload.action")}
             </Button>
-            <Button type="button" size="touch" variant="outline" onClick={() => setEditing(true)}>
-              {t("common:actions.edit")}
+            <Button
+              type="button"
+              size="touch"
+              variant="outline"
+              aria-label={t("logins:instances.editNamed", { name: label })}
+              onClick={() => setEditing(true)}
+            >
+              {t("logins:instances.edit")}
             </Button>
-            <Button type="button" size="touch" variant="outline" onClick={() => setDeleting(true)}>
-              {t("common:actions.delete")}
+            <Button
+              type="button"
+              size="touch"
+              variant="outline"
+              aria-label={t("logins:instances.deleteNamed", { name: label })}
+              onClick={() => setDeleting(true)}
+            >
+              {t("logins:instances.delete")}
             </Button>
           </div>
         ) : null}
@@ -722,16 +767,20 @@ function InstanceRow({
         </p>
       ) : null}
       <ProblemText problem={problem} />
-      <Button
-        type="button"
-        size="touch"
-        variant="ghost"
-        className="self-start"
-        aria-expanded={recovery}
-        onClick={() => setRecovery((open) => !open)}
-      >
-        {recovery ? t("logins:leases.hide") : t("logins:leases.show")}
-      </Button>
+      <div className="flex flex-wrap items-center gap-x-3" data-instance-holders="">
+        <Button
+          type="button"
+          size="touch"
+          variant="outline"
+          aria-expanded={recovery}
+          onClick={() => setRecovery((open) => !open)}
+        >
+          {t(recovery ? "logins:leases.hide" : "logins:leases.show")}
+        </Button>
+        <span className="text-sm text-muted-foreground">
+          {t("logins:leases.summary", { count: instance.activeLeases })}
+        </span>
+      </div>
       {recovery ? (
         <InstanceRecovery lang={lang} login={login} instance={instance} writable={writable} />
       ) : null}
@@ -760,6 +809,7 @@ function InstanceRow({
         confirmToken={label}
         typePrompt={t("logins:instances.deletePrompt")}
         copyAriaLabel={t("logins:instances.copyName")}
+        confirmLabel={t("logins:instances.delete")}
         isPending={remove.isPending}
         onConfirm={async () => {
           setProblem(null);

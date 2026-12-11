@@ -13,6 +13,9 @@ import { Input } from "@wssp/ui/components/input";
 import { Label } from "@wssp/ui/components/label";
 import { toast } from "@wssp/ui/components/sileo";
 import { Skeleton } from "@wssp/ui/components/skeleton";
+import { TextField } from "@wssp/ui/components/text-field";
+import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
+import { useId, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import z from "zod";
 import { QueryBoundary } from "@/components/query-boundary";
@@ -23,9 +26,16 @@ import { orpc } from "@/utils/orpc";
 
 type ProfileUser = { name?: string | null; email: string; role?: string | null };
 
+const NAME_MIN = 2;
+const NAME_MAX = 100;
+
 function buildProfileSchema(t: ReturnType<typeof useTranslation>["t"]) {
   return z.object({
-    name: z.string().superRefine(displayTextCheck(t)).min(2).max(100),
+    name: z
+      .string()
+      .superRefine(displayTextCheck(t))
+      .min(NAME_MIN, t("settings:profile.nameTooShort", { min: NAME_MIN }))
+      .max(NAME_MAX, t("settings:profile.nameTooLong", { max: NAME_MAX })),
   });
 }
 
@@ -43,7 +53,15 @@ function hasAdminRole(role: string | null | undefined): boolean {
 export function ProfileSettings({ user }: { user: ProfileUser }) {
   const { t } = useTranslation(["settings", "auth", "common"]);
   const queryClient = useQueryClient();
-  const notificationPrefs = useQuery(orpc.settings.myNotificationPreferences.queryOptions());
+  const isAdmin = hasAdminRole(user.role);
+  const formRef = useRef<HTMLFormElement>(null);
+  const emailId = useId();
+  const emailHintId = useId();
+  // Admin-only preference: everyone else never sees the checkbox, so never asks for it.
+  const notificationPrefs = useQuery({
+    ...orpc.settings.myNotificationPreferences.queryOptions(),
+    enabled: isAdmin,
+  });
   const updateNotificationPrefs = useMutation(
     orpc.settings.updateMyNotificationPreferences.mutationOptions({
       onSuccess: () => {
@@ -76,6 +94,7 @@ export function ProfileSettings({ user }: { user: ProfileUser }) {
     validators: {
       onSubmit: buildProfileSchema(t),
     },
+    onSubmitInvalid: () => focusFirstInvalidField(formRef.current),
   });
 
   return (
@@ -86,6 +105,8 @@ export function ProfileSettings({ user }: { user: ProfileUser }) {
       </CardHeader>
       <CardContent>
         <form
+          ref={formRef}
+          noValidate
           onSubmit={(e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -94,29 +115,30 @@ export function ProfileSettings({ user }: { user: ProfileUser }) {
           className="space-y-4"
         >
           <div className="space-y-2">
-            <Label>{t("auth:fields.email")}</Label>
-            <Input value={user.email} disabled />
-            <p className="text-xs text-muted-foreground">{t("settings:profile.emailReadonly")}</p>
+            <Label htmlFor={emailId}>{t("auth:fields.email")}</Label>
+            <Input
+              id={emailId}
+              type="email"
+              autoComplete="email"
+              aria-describedby={emailHintId}
+              value={user.email}
+              disabled
+              className="min-h-11"
+            />
+            <p id={emailHintId} className="text-xs text-muted-foreground">
+              {t("settings:profile.emailReadonly")}
+            </p>
           </div>
 
           <form.Field name="name">
             {(field) => (
-              <div className="space-y-2">
-                <Label htmlFor={field.name}>{t("auth:fields.name")}</Label>
-                <Input
-                  id={field.name}
-                  name={field.name}
-                  autoComplete="name"
-                  value={field.state.value}
-                  onBlur={field.handleBlur}
-                  onChange={(e) => field.handleChange(e.target.value)}
-                />
-                {field.state.meta.errors.map((error) => (
-                  <p key={error?.message} className="text-sm text-destructive">
-                    {error?.message}
-                  </p>
-                ))}
-              </div>
+              <TextField
+                field={field}
+                label={t("auth:fields.name")}
+                autoComplete="name"
+                inputMode="text"
+                inputClassName="min-h-11"
+              />
             )}
           </form.Field>
 
@@ -127,21 +149,21 @@ export function ProfileSettings({ user }: { user: ProfileUser }) {
             })}
           >
             {({ canSubmit, isSubmitting }) => (
-              <Button type="submit" disabled={!canSubmit || isSubmitting}>
+              <Button type="submit" size="touch" disabled={!canSubmit || isSubmitting}>
                 {isSubmitting ? t("common:actions.saving") : t("common:actions.saveChanges")}
               </Button>
             )}
           </form.Subscribe>
         </form>
 
-        {hasAdminRole(user.role) ? (
+        {isAdmin ? (
           <div className="mt-6 border-t pt-6">
             <QueryBoundary
               query={notificationPrefs}
               skeleton={<Skeleton className="h-16 w-full" />}
             >
               {(preferences) => (
-                <div className="flex items-start gap-3">
+                <div className="flex min-h-11 items-start gap-3">
                   <Checkbox
                     id="operational-alerts"
                     checked={preferences.operationalAlerts}

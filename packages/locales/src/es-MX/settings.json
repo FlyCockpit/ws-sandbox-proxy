@@ -23,7 +23,7 @@
     "groups": {
       "infrastructure": "Infraestructura",
       "developer": "Desarrollo",
-      "logins": "Inicios de sesión de herramientas para sandboxes",
+      "logins": "Acceso a herramientas",
       "account": "Cuenta"
     },
     "items": {
@@ -41,7 +41,7 @@
       },
       "webhooks": {
         "label": "Webhooks",
-        "description": "Llamadas firmadas cuando cambia el estado de sandboxes y operaciones."
+        "description": "Notificaciones HTTP firmadas cuando cambia el estado de sandboxes y operaciones."
       },
       "logins": {
         "label": "Inicios de sesión de herramientas para sandboxes",
@@ -61,7 +61,7 @@
       },
       "agentTokens": {
         "label": "Tokens de agentes",
-        "description": "Tokens de agentes y aplicaciones MCP conectadas"
+        "description": "Tokens con alcance y aplicaciones OAuth para agentes de IA que se conectan por MCP."
       },
       "cli": {
         "label": "wssp CLI",
@@ -93,42 +93,44 @@
   "navSecurity": "Seguridad",
   "profile": {
     "title": "Perfil",
-    "description": "Administra tu información de perfil",
-    "emailReadonly": "El correo electrónico no se puede cambiar",
+    "description": "Actualiza tu nombre visible y los datos de tu cuenta.",
+    "emailReadonly": "Aquí no se puede cambiar el correo electrónico. Contacta a un administrador si necesitas actualizar el tuyo.",
     "saved": "Perfil actualizado",
-    "saveError": "No se pudo actualizar tu perfil. Intenta de nuevo.",
+    "saveError": "No se pudo actualizar tu perfil. Revisa tu conexión e inténtalo de nuevo.",
     "operationalAlerts": "Enviarme correos sobre fallas operativas",
     "operationalAlertsDescription": "Recibe alertas de administración cuando los trabajos en segundo plano fallen permanentemente.",
     "notificationsSaved": "Preferencia de notificaciones actualizada",
-    "notificationsSaveError": "No se pudo actualizar la preferencia de notificaciones. Intenta de nuevo."
+    "notificationsSaveError": "No se pudo actualizar tu preferencia de notificaciones. Revisa tu conexión e inténtalo de nuevo.",
+    "nameTooShort": "Usa al menos {{min}} caracteres.",
+    "nameTooLong": "Usa como máximo {{max}} caracteres."
   },
   "security": {
-    "twoFactorTitle": "Autenticación de Dos Factores",
-    "enabledDescription": "La autenticación de dos factores está habilitada en tu cuenta",
-    "disabledDescription": "Añade una capa extra de seguridad a tu cuenta",
-    "enable2FA": "Habilitar Autenticación de Dos Factores",
-    "disable2FA": "Deshabilitar Autenticación de Dos Factores",
+    "twoFactorTitle": "Autenticación de dos factores",
+    "enabledDescription": "La autenticación de dos factores está habilitada en tu cuenta.",
+    "disabledDescription": "Añade una capa extra de seguridad con una aplicación de autenticación.",
+    "enable2FA": "Habilitar la autenticación de dos factores",
+    "disable2FA": "Deshabilitar la autenticación de dos factores",
     "confirmPasswordPrompt": "Confirma tu contraseña para configurar la autenticación de dos factores.",
     "addKeyToApp": "Añade esta clave a tu aplicación autenticadora (Authy, Google Authenticator, etc.):",
     "saveBackupCodes": "Guarda estos códigos de respaldo en un lugar seguro:",
     "savedBackupCodes": "He guardado mis códigos de respaldo",
     "verifyPrompt": "Ingresa el código de 6 dígitos de tu aplicación autenticadora para verificar la configuración.",
-    "verifyAndEnable": "Verificar y Habilitar",
-    "couldNotStartSetup": "No se pudo iniciar la configuración de 2FA. Intenta de nuevo.",
+    "verifyAndEnable": "Verificar y habilitar 2FA",
+    "couldNotStartSetup": "No se pudo iniciar la configuración de 2FA. Revisa tu contraseña y tu conexión, e inténtalo de nuevo.",
     "enabledSuccess": "Autenticación de dos factores habilitada",
     "disablePrompt": "Ingresa tu contraseña para deshabilitar la autenticación de dos factores.",
     "disable": "Deshabilitar 2FA",
     "disabling": "Deshabilitando…",
-    "couldNotDisable": "No se pudo deshabilitar 2FA. Intenta de nuevo.",
+    "couldNotDisable": "No se pudo deshabilitar 2FA. Revisa tu contraseña y tu conexión, e inténtalo de nuevo.",
     "disabledSuccess": "Autenticación de dos factores deshabilitada",
     "scanQrPrompt": "Escanea esto con tu aplicación de autenticación",
     "passwordTitle": "Contraseña",
     "passwordDescription": "Cambia la contraseña que usas para iniciar sesión.",
-    "passwordLoadError": "No se pudieron cargar tus configuraciones de contraseña.",
+    "passwordLoadError": "No se pudo cargar la configuración de tu contraseña. Revisa tu conexión e inténtalo de nuevo.",
     "currentPasswordLabel": "Contraseña actual",
     "newPasswordLabel": "Nueva contraseña",
     "confirmPasswordLabel": "Confirma la nueva contraseña",
-    "passwordSessionRevocation": "Después de cambiar tu contraseña, se cerrará la sesión en todos los demás dispositivos. Se revocarán las sesiones de wssp CLI, las claves de API, los tokens de acceso personal y el acceso de los clientes MCP. Vuelve a iniciar sesión en la CLI y configura tus integraciones con credenciales nuevas. La sesión de este dispositivo seguirá abierta.",
+    "passwordSessionRevocation": "Cambiar tu contraseña cierra la sesión en todos los demás dispositivos y revoca todas las sesiones de la CLI de wssp, las claves de SDK, los tokens de agente y las aplicaciones MCP conectadas. Vuelve a iniciar sesión en la CLI y reemplaza las credenciales en tus integraciones. Este dispositivo conserva su sesión.",
     "changePassword": "Cambiar contraseña",
     "changingPassword": "Cambiando contraseña…",
     "passwordChangedSuccess": "Contraseña cambiada. Los otros dispositivos han cerrado sesión.",
@@ -138,23 +140,36 @@
     "newPasswordTooLong": "Usa como máximo {{max}} caracteres.",
     "confirmPasswordRequired": "Ingresa la nueva contraseña otra vez.",
     "passwordReused": "Elige una contraseña distinta de la temporal.",
-    "passwordChangeError": "No se pudo cambiar tu contraseña. Intenta de nuevo."
+    "passwordChangeError": "No se pudo cambiar tu contraseña. Revisa tu conexión e inténtalo de nuevo.",
+    "step": "Paso {{current}} de {{total}}",
+    "continueToSetup": "Continuar con la configuración del autenticador",
+    "backToCodes": "Volver a los códigos de respaldo",
+    "leaveCodes": {
+      "title": "¿Salir antes de terminar la configuración de 2FA?",
+      "description": "Estos códigos de respaldo solo se muestran durante la configuración. Si sales ahora, la configuración no termina y tendrás que empezar de nuevo.",
+      "stay": "Quedarme y terminar",
+      "leave": "Salir de todos modos"
+    }
   },
   "title": "Configuración",
   "cli": {
     "title": "wssp CLI",
-    "intro": "Usa la línea de comandos de wssp en tu computadora: instálala, inicia sesión y revoca las sesiones que ya no uses.",
+    "intro": "Usa la línea de comandos de wssp en tu computadora: instálala, inicia sesión y revoca las sesiones de la CLI que ya no uses.",
     "install": "1. Instala",
     "login": "2. Inicia sesión",
     "copyInstall": "Copiar comando de instalación",
     "copyLogin": "Copiar comando de inicio de sesión",
-    "guidance": "¿Solo necesitas lectura? Usa --access read. También puedes limitar grupos (--pools), sandboxes (--own-only, --limit) y vigencia (--expires). La página de aprobación muestra exactamente lo que pide la CLI.",
+    "guidance": "¿Solo necesitas acceso de lectura? Usa --access read. También puedes limitar grupos (--pools), restringirla a los sandboxes que cree esta sesión (--own-only), limitar los sandboxes activos (--limit) o definir una vigencia (--expires). La página de aprobación muestra cada permiso antes de que apruebes.",
     "sessions": "3. Tus sesiones de la CLI de wssp",
-    "empty": "Aún no hay sesiones de la CLI de wssp. Ejecuta el comando anterior para iniciar sesión.",
     "access": "Acceso",
     "read": "Lectura",
     "write": "Escritura",
     "pools": "Grupos",
-    "allPools": "Todos los grupos disponibles"
+    "allPools": "Todos los grupos disponibles",
+    "emptyTitle": "No hay sesiones activas de la CLI de wssp",
+    "emptyDescription": "Ejecuta el comando de inicio de sesión de arriba en tu computadora y luego apruébalo en tu navegador.",
+    "revoke": "Revocar sesión",
+    "typePrompt": "Escribe el nombre de la sesión para confirmar",
+    "copyName": "Copiar nombre de la sesión"
   }
 }

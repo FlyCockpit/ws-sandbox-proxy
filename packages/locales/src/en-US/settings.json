@@ -4,23 +4,25 @@
   "title": "Settings",
   "profile": {
     "title": "Profile",
-    "description": "Manage your profile information",
-    "emailReadonly": "Email cannot be changed",
+    "description": "Update your display name and account details.",
+    "emailReadonly": "Email addresses can't be changed here. Contact an administrator if you need to update yours.",
     "saved": "Profile updated",
-    "saveError": "Couldn't update your profile. Try again.",
+    "saveError": "Couldn't update your profile. Check your connection and try again.",
     "operationalAlerts": "Email me about operational failures",
     "operationalAlertsDescription": "Receive admin alerts when background jobs fail permanently.",
     "notificationsSaved": "Notification preference updated",
-    "notificationsSaveError": "Couldn't update notification preference. Try again."
+    "notificationsSaveError": "Couldn't update your notification preference. Check your connection and try again.",
+    "nameTooShort": "Use at least {{min}} characters.",
+    "nameTooLong": "Use at most {{max}} characters."
   },
   "security": {
     "passwordTitle": "Password",
     "passwordDescription": "Change the password you use to sign in.",
-    "passwordLoadError": "Couldn't load your password settings.",
+    "passwordLoadError": "Couldn't load your password settings. Check your connection and try again.",
     "currentPasswordLabel": "Current password",
     "newPasswordLabel": "New password",
     "confirmPasswordLabel": "Confirm new password",
-    "passwordSessionRevocation": "After your password changes, every other device will be signed out. wssp CLI sessions, API keys, personal access tokens and MCP client access will be revoked. Sign in to the CLI again and give integrations replacement credentials. This device will stay signed in.",
+    "passwordSessionRevocation": "Changing your password signs out every other device and revokes all wssp CLI sessions, SDK keys, agent tokens and connected MCP apps. Sign in to the CLI again and replace the credentials in your integrations. This device stays signed in.",
     "changePassword": "Change password",
     "changingPassword": "Changing password…",
     "passwordChangedSuccess": "Password changed. Other devices have been signed out.",
@@ -30,26 +32,35 @@
     "newPasswordTooLong": "Use at most {{max}} characters.",
     "confirmPasswordRequired": "Enter the new password again.",
     "passwordReused": "Choose a password different from the temporary one.",
-    "passwordChangeError": "Couldn't change your password. Try again.",
-    "twoFactorTitle": "Two-Factor Authentication",
-    "enabledDescription": "Two-factor authentication is enabled for your account",
-    "disabledDescription": "Add an extra layer of security to your account",
-    "enable2FA": "Enable Two-Factor Authentication",
-    "disable2FA": "Disable Two-Factor Authentication",
+    "passwordChangeError": "Couldn't change your password. Check your connection and try again.",
+    "twoFactorTitle": "Two-factor authentication",
+    "enabledDescription": "Two-factor authentication is enabled for your account.",
+    "disabledDescription": "Add an extra layer of security with an authenticator app.",
+    "enable2FA": "Enable two-factor authentication",
+    "disable2FA": "Disable two-factor authentication",
     "confirmPasswordPrompt": "Confirm your password to set up two-factor authentication.",
     "scanQrPrompt": "Scan this with your authenticator app",
     "addKeyToApp": "Add this key to your authenticator app (Authy, Google Authenticator, etc.):",
     "saveBackupCodes": "Save these backup codes in a safe place:",
     "savedBackupCodes": "I've saved my backup codes",
     "verifyPrompt": "Enter the 6-digit code from your authenticator app to verify setup.",
-    "verifyAndEnable": "Verify & Enable",
-    "couldNotStartSetup": "Couldn't start 2FA setup. Try again.",
+    "verifyAndEnable": "Verify and enable 2FA",
+    "couldNotStartSetup": "Couldn't start 2FA setup. Check your password and connection, then try again.",
     "enabledSuccess": "Two-factor authentication enabled",
     "disablePrompt": "Enter your password to disable two-factor authentication.",
     "disable": "Disable 2FA",
     "disabling": "Disabling…",
-    "couldNotDisable": "Couldn't disable 2FA. Try again.",
-    "disabledSuccess": "Two-factor authentication disabled"
+    "couldNotDisable": "Couldn't disable 2FA. Check your password and connection, then try again.",
+    "disabledSuccess": "Two-factor authentication disabled",
+    "step": "Step {{current}} of {{total}}",
+    "continueToSetup": "Continue to authenticator setup",
+    "backToCodes": "Back to backup codes",
+    "leaveCodes": {
+      "title": "Leave before finishing 2FA setup?",
+      "description": "These backup codes are shown only during setup. If you leave now, setup is not finished and you will have to start again.",
+      "stay": "Stay and finish setup",
+      "leave": "Leave anyway"
+    }
   },
   "images": {
     "title": "Template images",
@@ -95,7 +106,7 @@
     "groups": {
       "infrastructure": "Infrastructure",
       "developer": "Developer",
-      "logins": "Sandbox tool sign-ins",
+      "logins": "Tool access",
       "account": "Account"
     },
     "items": {
@@ -113,7 +124,7 @@
       },
       "webhooks": {
         "label": "Webhooks",
-        "description": "Signed callbacks when sandboxes and operations change state."
+        "description": "Signed HTTP notifications when sandboxes and operations change state."
       },
       "logins": {
         "label": "Sandbox tool sign-ins",
@@ -133,7 +144,7 @@
       },
       "agentTokens": {
         "label": "Agent tokens",
-        "description": "Agent tokens and connected MCP apps"
+        "description": "Scoped tokens and OAuth apps for AI agents that connect over MCP."
       },
       "cli": {
         "label": "wssp CLI",
@@ -143,18 +154,22 @@
   },
   "cli": {
     "title": "wssp CLI",
-    "intro": "Use the wssp command line on your computer: install it, log it in, and revoke logins you no longer use.",
+    "intro": "Use the wssp command line on your computer: install it, sign in, and revoke CLI sessions you no longer use.",
     "install": "1. Install",
-    "login": "2. Log in",
+    "login": "2. Sign in",
     "copyInstall": "Copy install command",
     "copyLogin": "Copy login command",
-    "guidance": "Need read only? Use --access read. You can also limit pools (--pools), sandboxes (--own-only, --limit) and expiry (--expires). The approval page shows exactly what the CLI asks for.",
+    "guidance": "Need read-only access? Use --access read. You can also limit pools (--pools), restrict it to sandboxes this session creates (--own-only), cap live sandboxes (--limit) or set an expiry (--expires). The approval page shows every permission before you approve.",
     "sessions": "3. Your wssp CLI sessions",
-    "empty": "No wssp CLI sessions yet. Run the command above to log in.",
     "access": "Access",
     "read": "Read",
     "write": "Write",
     "pools": "Pools",
-    "allPools": "All usable pools"
+    "allPools": "All usable pools",
+    "emptyTitle": "No active wssp CLI sessions",
+    "emptyDescription": "Run the sign-in command above on your computer, then approve it in your browser.",
+    "revoke": "Revoke session",
+    "typePrompt": "Type the session name to confirm",
+    "copyName": "Copy session name"
   }
 }

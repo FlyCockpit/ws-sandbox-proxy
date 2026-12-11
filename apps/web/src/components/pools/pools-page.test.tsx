@@ -24,6 +24,7 @@ const state = vi.hoisted(() => ({
   previewAffected: 0,
   shared: [] as Record<string, unknown>[],
   sharedGate: null as Promise<void> | null,
+  ownerHostsGate: null as Promise<void> | null,
 }));
 const toastSuccess = vi.hoisted(() => vi.fn());
 vi.mock("@wssp/ui/components/sileo", () => ({ toast: { success: toastSuccess } }));
@@ -52,14 +53,23 @@ vi.mock("@/utils/orpc", () => {
       initialPageParam: unknown;
       getNextPageParam: (page: { nextCursor: string | null }) => unknown;
     }) => ({
-      queryKey: name === "pools-members" ? ["pools", "members"] : [name],
+      // Like the real client, the key carries the input: two reads of one
+      // procedure with different inputs are two queries.
+      queryKey:
+        name === "pools-members"
+          ? ["pools", "members"]
+          : name === "hosts"
+            ? [name, { ...options.input(undefined), cursor: undefined }]
+            : [name],
       initialPageParam: options.initialPageParam,
       getNextPageParam: options.getNextPageParam,
       queryFn: async ({ pageParam }: { pageParam: string | undefined }) => {
         const input = options.input(pageParam);
         state.reads.push({ kind: name, input });
         if (name === "shared" && state.sharedGate) await state.sharedGate;
-        const error = state.errors[name]?.shift();
+        const ownerProbe = name === "hosts" && input.limit === 1;
+        if (ownerProbe && state.ownerHostsGate) await state.ownerHostsGate;
+        const error = state.errors[ownerProbe ? "ownerHosts" : name]?.shift();
         if (error) throw error;
         const start = Number(pageParam ?? 0);
         const size = Math.min(Number(input.limit), state.pageSize);
@@ -198,6 +208,7 @@ beforeEach(() => {
   state.previewAffected = 0;
   state.shared = [];
   state.sharedGate = null;
+  state.ownerHostsGate = null;
 });
 function Harness({
   lang,
@@ -619,6 +630,56 @@ it("excludes every existing member, including unloaded and disabled members, and
       { kind: "hosts", input: { cursor: undefined, limit: 100, excludePoolId: "pool-1" } },
     ]),
   );
+  expect(state.calls).toHaveLength(0);
+});
+
+it.each(["en-US", "es-MX"])(
+  "%s: adding a pool host with no host at all offers Add a host, not 'already members'",
+  async (lang) => {
+    const text = lang === "en-US" ? en : es;
+    state.pools = [{ id: "pool-1", slug: "lab", label: "Pool" }];
+    state.hosts = [];
+    const user = userEvent.setup();
+    await mount(lang);
+    await user.click(await screen.findByRole("button", { name: text.pools.actions.hosts }));
+    await user.click(screen.getByRole("button", { name: text.pools.add }));
+    const popup = within((await screen.findAllByRole("dialog")).at(-1)!);
+    expect(await popup.findByText(text.pools.ownerHasNoHosts)).toBeTruthy();
+    expect(popup.getByText(text.enroll.pageTitle).tagName).toBe("A");
+    expect(popup.queryByText(text.pools.noHostsToAdd)).toBeNull();
+    expect(
+      (popup.getByRole("button", { name: text.pools.addSubmit }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  },
+);
+
+it("retries the owner host probe before showing an empty-state conclusion", async () => {
+  const ownerHosts = Promise.withResolvers<void>();
+  state.pools = [{ id: "pool-1", slug: "lab", label: "Pool" }];
+  state.hosts = [];
+  state.errors.ownerHosts = [new Error("Could not load owner hosts")];
+  state.ownerHostsGate = ownerHosts.promise;
+  const user = userEvent.setup();
+  await mount();
+  await user.click(await screen.findByRole("button", { name: en.pools.actions.hosts }));
+  await user.click(screen.getByRole("button", { name: en.pools.add }));
+  const popup = within((await screen.findAllByRole("dialog")).at(-1)!);
+  await waitFor(() =>
+    expect(state.reads).toContainEqual({
+      kind: "hosts",
+      input: { cursor: undefined, limit: 1 },
+    }),
+  );
+  expect(popup.queryByText(en.pools.noHostsToAdd)).toBeNull();
+  expect(popup.queryByText(en.pools.ownerHasNoHosts)).toBeNull();
+  ownerHosts.resolve();
+  expect(await popup.findByText(en.pools.ownerHostsFailed)).toBeTruthy();
+  expect(popup.queryByText(en.pools.noHostsToAdd)).toBeNull();
+  await user.click(popup.getByRole("button", { name: common.actions.tryAgain }));
+  expect(await popup.findByText(en.pools.ownerHasNoHosts)).toBeTruthy();
+  expect(
+    state.reads.filter(({ kind, input }) => kind === "hosts" && input.limit === 1),
+  ).toHaveLength(2);
   expect(state.calls).toHaveLength(0);
 });
 

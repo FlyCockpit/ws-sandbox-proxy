@@ -656,11 +656,11 @@ try {
   });
   await stage("path 1: admin enrols TOTP in the browser", async () => {
     await visit(admin, "/en-US/settings/security");
-    await clickText(admin, "button", "Enable Two-Factor Authentication");
+    await clickText(admin, "button", "Enable two-factor authentication");
     await waitFor(admin, present("#confirm-password"), "2FA password step");
     await sleep(4000);
     await abSecret(admin, [["fill", "#confirm-password", adminPassword]]);
-    await clickText(admin, "button", "Continue");
+    await clickText(admin, "button", "Continue to authenticator setup");
     const key = await waitFor(
       admin,
       `(() => { for (const el of document.querySelectorAll("main *")) { const t = el.childElementCount === 0 ? el.textContent.trim() : ""; if (/^[A-Z2-7]{16,}$/.test(t)) return t; } return false; })()`,
@@ -670,10 +670,10 @@ try {
     await waitFor(admin, present("#setup-verify-code"), "TOTP code step");
     await sleep(4000);
     await abSecret(admin, [["fill", "#setup-verify-code", totp(key)]]);
-    await clickText(admin, "button", "Verify & Enable");
+    await clickText(admin, "button", "Verify and enable 2FA");
     await waitFor(
       admin,
-      `[...document.querySelectorAll("button")].some((b) => b.textContent.trim() === "Disable Two-Factor Authentication")`,
+      `[...document.querySelectorAll("button")].some((b) => b.textContent.trim() === "Disable two-factor authentication")`,
       "2FA enabled",
     );
   });

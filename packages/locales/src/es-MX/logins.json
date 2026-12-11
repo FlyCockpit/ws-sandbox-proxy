@@ -24,22 +24,25 @@
       "title": "Aún no hay cuentas",
       "description": "Agrega una cuenta, agrégale una instancia y luego sube un valor."
     },
-    "addEmpty": "Agregar cuenta vacía"
+    "addEmpty": "Agregar cuenta vacía",
+    "renameNamed": "Cambiar nombre de {{name}}",
+    "deleteNamed": "Eliminar cuenta: {{name}}",
+    "deleteConfirm": "Eliminar cuenta"
   },
   "create": {
-    "action": "Crear inicio de sesión",
-    "title": "Crear un inicio de sesión",
-    "description": "Un inicio de sesión fija una versión de definición. Después agrega cuentas e instancias en su página.",
-    "submit": "Crear inicio de sesión",
+    "action": "Crear inicio de sesión de herramienta",
+    "title": "Crear un inicio de sesión de herramienta",
+    "description": "Un inicio de sesión de herramienta fija una versión de definición. Después agrega cuentas e instancias en su página.",
+    "submit": "Crear inicio de sesión de herramienta",
     "submitting": "Creando…",
-    "done": "Inicio de sesión “{{name}}” creado.",
+    "done": "Inicio de sesión de herramienta “{{name}}” creado.",
     "modeExclusive": "Exclusivo: cada instancia la usa un solo sandbox a la vez, y sus tokens se copian de vuelta cuando el sandbox se detiene.",
     "modeShareable": "Compartible: varios sandboxes pueden usar una instancia al mismo tiempo. No se copia nada de vuelta."
   },
   "definitions": {
-    "heading": "Definiciones",
-    "description": "Documentos JSON que describen cómo inicia sesión una CLI y dónde guarda sus tokens. Cada versión guardada es inmutable.",
-    "label": "Definiciones de inicio de sesión",
+    "heading": "Definiciones de inicio de sesión de herramienta",
+    "description": "Documentos JSON que describen cómo inicia sesión una herramienta y dónde guarda sus tokens. Cada versión guardada es inmutable.",
+    "label": "Definiciones de inicio de sesión de herramienta",
     "title": "{{name}} v{{version}}",
     "digest": "Resumen {{digest}}",
     "archived": "Archivada",
@@ -48,7 +51,7 @@
     "add": "Agregar definición",
     "adding": "Agregando…",
     "added": "Definición guardada.",
-    "addTitle": "Agregar una definición de inicio de sesión",
+    "addTitle": "Agregar una definición de inicio de sesión de herramienta",
     "addDescription": "Pega el JSON de la definición. Guardar una definición con un id existente agrega una nueva versión de ella.",
     "json": "JSON de la definición",
     "jsonHint": "Se revisa mientras escribes con las mismas reglas que aplica el servidor.",
@@ -59,46 +62,53 @@
     },
     "archive": "Archivar",
     "archiveTitle": "¿Archivar {{name}} v{{version}}?",
-    "archiveDescription": "Las versiones archivadas no se pueden usar para nuevos inicios de sesión ni para cambios de versión. Los inicios de sesión que ya la usan siguen funcionando.",
+    "archiveDescription": "Las versiones archivadas no se pueden usar para nuevos inicios de sesión de herramientas ni para cambios de versión. Los inicios de sesión de herramientas que ya usan esta versión siguen funcionando.",
     "archivedDone": "Definición archivada.",
     "empty": {
       "title": "Aún no hay definiciones",
-      "description": "Agrega una definición para describir el comando de inicio de sesión de una CLI y sus archivos de tokens o variables de entorno."
-    }
+      "description": "Agrega una definición para describir el comando de inicio de sesión de una herramienta y sus archivos de tokens o variables de entorno."
+    },
+    "archiveConfirm": "Archivar definición",
+    "viewNamed": "Ver {{name}} v{{version}}",
+    "archiveNamed": "Archivar {{name}} v{{version}}",
+    "summary_one": "{{count}} definición",
+    "summary_other": "{{count}} definiciones",
+    "summaryNone": "Ninguna todavía"
   },
   "delete": {
-    "action": "Eliminar inicio de sesión",
+    "action": "Eliminar inicio de sesión de herramienta",
     "title": "¿Eliminar {{name}}?",
-    "description": "Elimina el inicio de sesión con todas sus cuentas, instancias y valores guardados. Se rechaza mientras un sandbox usa el inicio de sesión.",
-    "typePrompt": "Escribe el nombre del inicio de sesión para confirmar",
-    "copyName": "Copiar el nombre del inicio de sesión",
-    "done": "Inicio de sesión eliminado."
+    "description": "Elimina este inicio de sesión de herramienta junto con todas sus cuentas, instancias y valores guardados. Se rechaza mientras un sandbox lo usa.",
+    "typePrompt": "Escribe el nombre del inicio de sesión de herramienta para confirmar",
+    "copyName": "Copiar el nombre del inicio de sesión de herramienta",
+    "done": "Inicio de sesión de herramienta eliminado."
   },
   "delivery": {
     "GUEST": "Instalado en el sandbox",
     "PROXY": "Mediante proxy (el valor nunca entra al sandbox)"
   },
-  "description": "Inicia sesión en una CLI una vez por conjunto de tokens; WS Sandbox Proxy guarda cada valor cifrado y en modo solo escritura, y lo instala en los sandboxes a los que lo adjuntes.",
+  "description": "Inicia sesión en una herramienta de sandbox una vez por conjunto de tokens. WS Sandbox Proxy guarda cada valor cifrado y en modo solo escritura, y lo entrega a los sandboxes a los que lo adjuntes.",
   "detail": {
-    "back": "Todos los inicios de sesión",
-    "notFound": "Este inicio de sesión no existe o fue eliminado."
+    "back": "Todos los inicios de sesión de herramientas",
+    "notFound": "Este inicio de sesión de herramienta no existe o fue eliminado.",
+    "notFoundDescription": "Vuelve a todos los inicios de sesión de herramientas para abrir otro o crear uno nuevo."
   },
   "edit": {
-    "title": "Editar inicio de sesión",
-    "description": "Cambia el nombre del inicio de sesión o la frecuencia de los puntos de control de los tokens.",
+    "title": "Editar inicio de sesión de herramienta",
+    "description": "Cambia el nombre de este inicio de sesión de herramienta o la frecuencia de los puntos de control de los tokens.",
     "saved": "Guardado."
   },
   "empty": {
-    "title": "Aún no hay inicios de sesión",
-    "description": "Agrega una definición abajo y luego crea un inicio de sesión a partir de ella."
+    "title": "Aún no hay inicios de sesión de herramientas",
+    "description": "Agrega una definición abajo y luego crea un inicio de sesión de herramienta a partir de ella."
   },
   "events": {
     "heading": "Actividad",
-    "label": "Actividad del inicio de sesión",
+    "label": "Actividad del inicio de sesión de herramienta",
     "empty": "Todavía no hay actividad.",
     "type": {
-      "created": "Inicio de sesión creado",
-      "deleted": "Inicio de sesión eliminado",
+      "created": "Inicio de sesión de herramienta creado",
+      "deleted": "Inicio de sesión de herramienta eliminado",
       "settings_changed": "Configuración cambiada",
       "policy_changed": "Política de copia de vuelta o de hosts cambiada",
       "repinned": "Versión de la definición cambiada",
@@ -119,8 +129,8 @@
       "login_saved": "Inicio de sesión guardado",
       "login_failed": "Inicio de sesión incompleto",
       "login_cancelled": "Inicio de sesión cancelado",
-      "bundle_redelivered": "Inicio de sesión reenviado tras reconectar el host",
-      "bundle_redelivery_refused": "Solicitud repetida de inicio de sesión rechazada"
+      "bundle_redelivered": "Inicio de sesión de herramienta reenviado tras reconectar el host",
+      "bundle_redelivery_refused": "Solicitud repetida de inicio de sesión de herramienta rechazada"
     }
   },
   "form": {
@@ -135,7 +145,7 @@
     "moreDefinitions": "Cargar más definiciones",
     "noDefinitions": "No hay definiciones disponibles. Agrega una primero.",
     "delivery": "Entrega",
-    "deliveryHint": "La entrega mediante proxy mantiene las claves de API completamente fuera del sandbox. La entrega no se puede cambiar después de crear el inicio de sesión.",
+    "deliveryHint": "La entrega mediante proxy mantiene las claves de API completamente fuera del sandbox. La entrega no se puede cambiar después de crear el inicio de sesión de herramienta.",
     "copyBack": "Copiar los tokens de vuelta cuando un sandbox se detenga",
     "checkpoint": "Intervalo de puntos de control en minutos (opcional)",
     "checkpointHint": "De 5 a 240. Déjalo vacío para desactivar los puntos de control.",
@@ -153,7 +163,7 @@
     "empty": "No hay instancias.",
     "addTitle": "Agregar una instancia a {{account}}",
     "addDescription": "Una instancia es un conjunto independiente de tokens. WS Sandbox Proxy no puede comprobar que pertenezca a esta cuenta del proveedor; inicia sesión en ella con la misma cuenta.",
-    "exclusiveHint": "Cada instancia de un inicio de sesión exclusivo la usa un solo sandbox a la vez.",
+    "exclusiveHint": "Cada instancia de un inicio de sesión de herramienta exclusivo la usa un solo sandbox a la vez.",
     "added": "Instancia agregada.",
     "editTitle": "Editar instancia",
     "state": {
@@ -172,7 +182,13 @@
     "deletePrompt": "Escribe el nombre de la instancia para confirmar",
     "copyName": "Copiar el nombre de la instancia",
     "deleted": "Instancia eliminada.",
-    "addEmpty": "Agregar instancia vacía"
+    "addEmpty": "Agregar instancia vacía",
+    "edit": "Editar instancia",
+    "delete": "Eliminar instancia",
+    "editNamed": "Editar instancia: {{name}}",
+    "deleteNamed": "Eliminar instancia: {{name}}",
+    "reloginNamed": "Volver a iniciar sesión: {{name}}",
+    "uploadNamed": "Subir un valor para {{name}}"
   },
   "leases": {
     "show": "Titulares y recuperación",
@@ -197,15 +213,18 @@
     "forceRelease": "Forzar liberación",
     "releasing": "Liberando…",
     "forceReleaseTitle": "¿Forzar la liberación de este préstamo?",
-    "forceReleaseDescription": "La instancia queda libre de inmediato. La copia del inicio de sesión en el sandbox ya no se guarda de vuelta y sus archivos se quitan en su próximo arranque.",
+    "forceReleaseDescription": "La instancia queda libre de inmediato. La copia del inicio de sesión de herramienta en el sandbox ya no se guarda de vuelta y sus archivos se quitan en su próximo arranque.",
     "lostRotation": "Si el proveedor renovó los tokens dentro de ese sandbox, los tokens más nuevos se pierden y el valor guardado puede dejar de funcionar, así que quizá debas iniciar sesión otra vez.",
     "promote": "Conservar el punto de control #{{seq}} como valor guardado",
     "released": "Préstamo liberado.",
-    "releasedPromoted": "Préstamo liberado; el punto de control #{{seq}} es ahora el valor guardado."
+    "releasedPromoted": "Préstamo liberado; el punto de control #{{seq}} es ahora el valor guardado.",
+    "description": "Sandboxes y sesiones de inicio que usan ahora los tokens de esta instancia.",
+    "summary_one": "{{count}} titular",
+    "summary_other": "{{count}} titulares"
   },
   "list": {
-    "heading": "Tus inicios de sesión",
-    "label": "Inicios de sesión",
+    "heading": "Tus inicios de sesión de herramientas",
+    "label": "Inicios de sesión de herramientas",
     "definition": "{{name}} (versión {{version}})"
   },
   "mode": {
@@ -214,43 +233,43 @@
   },
   "picker": {
     "heading": "Inicios de sesión de herramientas",
-    "hint": "Instala hasta 8 inicios de sesión en el sandbox nuevo. Las cuentas e instancias elegidas aplican solo a esta creación.",
-    "login": "Inicio de sesión",
-    "chooseLogin": "Elige un inicio de sesión",
-    "loginRequired": "Elige un inicio de sesión.",
+    "hint": "Instala hasta 8 inicios de sesión de herramientas en el sandbox nuevo. Las cuentas e instancias elegidas aplican solo a esta creación.",
+    "login": "Inicio de sesión de herramienta",
+    "chooseLogin": "Elige un inicio de sesión de herramienta",
+    "loginRequired": "Elige un inicio de sesión de herramienta.",
     "account": "Cuenta",
     "instance": "Instancia",
     "any": "Cualquiera disponible",
     "paused": "{{name}} (en pausa)",
     "instanceOption": "{{name}} · {{state}}",
     "oneShot": "Esta elección aplica solo a esta solicitud; un arranque posterior vuelve a elegir cualquier instancia disponible.",
-    "add": "Agregar un inicio de sesión",
+    "add": "Agregar un inicio de sesión de herramienta",
     "remove": "Quitar",
-    "max": "Máximo {{max}} inicios de sesión por sandbox.",
-    "proxyNote": "Los inicios de sesión con proxy solo se pueden adjuntar después a un sandbox creado con uno: nombra aquí un inicio de sesión con proxy para activar el proxy de credenciales en este sandbox. Que un host pueda ejecutar el proxy depende del host."
+    "max": "Máximo {{max}} inicios de sesión de herramientas por sandbox.",
+    "proxyNote": "Los inicios de sesión de herramientas con proxy solo se pueden adjuntar después a un sandbox creado con uno: nombra aquí un inicio de sesión de herramienta con proxy para activar el proxy de credenciales en este sandbox. Que un host pueda ejecutar el proxy depende del host."
   },
   "problem": {
-    "notFound": "Este inicio de sesión ya no existe.",
+    "notFound": "Este inicio de sesión de herramienta ya no existe.",
     "definitionNotFound": "Esa versión de definición no está disponible (puede estar archivada).",
     "accountNotFound": "Esta cuenta ya no existe.",
     "instanceNotFound": "Esta instancia ya no existe.",
     "nameTaken": "Ese nombre ya está en uso.",
-    "busy": "Un sandbox o una sesión de inicio de sesión lo está usando. Libéralo o espera, y vuelve a intentarlo.",
-    "repinBlocked": "Un sandbox usa este inicio de sesión, o aún hay tokens de un sandbox detenido por recuperar o guardar. Vuelve a intentarlo cuando se resuelva.",
-    "repinIncompatible": "Esa versión cambia el modo de uso compartido o ya no admite la entrega mediante proxy, así que el inicio de sesión no puede moverse a ella.",
-    "repinConfirmErase": "Esta versión cambia la configuración del proxy. Escribe el nombre del inicio de sesión para borrar los valores guardados y continuar.",
-    "valueInvalid": "El valor no coincide con la definición.",
+    "busy": "Un sandbox o una sesión de inicio lo está usando. Libéralo o espera, y vuelve a intentarlo.",
+    "repinBlocked": "Un sandbox usa este inicio de sesión de herramienta, o aún hay tokens de un sandbox detenido por recuperar o guardar. Vuelve a intentarlo cuando se resuelva.",
+    "repinIncompatible": "Esa versión cambia el modo de uso compartido o ya no admite la entrega mediante proxy, así que el inicio de sesión de herramienta no puede moverse a ella.",
+    "repinConfirmErase": "Esta versión cambia la configuración del proxy. Escribe el nombre del inicio de sesión de herramienta para borrar los valores guardados y continuar.",
+    "valueInvalid": "El valor subido no coincide con los archivos o las variables de entorno que espera esta definición. Revisa cada entrada y vuelve a intentarlo.",
     "valueInvalidEntry": "El valor de {{entry}} no coincide con la definición.",
     "definitionInvalid": "La definición no es válida.",
-    "schemaVersionUnsupported": "Este schemaVersion no es compatible.",
-    "definitionCorrupt": "La definición guardada ya no coincide con su resumen. Cambia el inicio de sesión a una versión nueva.",
-    "limit": "Se alcanzó un límite de inicios de sesión.",
+    "schemaVersionUnsupported": "Este servidor no admite la versión de esquema de esta definición. Usa una versión de esquema anterior y vuelve a intentarlo.",
+    "definitionCorrupt": "La definición guardada ya no coincide con su resumen. Usa Cambiar versión para mover el inicio de sesión de herramienta a una versión nueva.",
+    "limit": "Alcanzaste un límite de inicios de sesión de herramientas para esta cuenta. Elimina un inicio de sesión de herramienta, una cuenta o una instancia que no uses y vuelve a intentarlo.",
     "unavailable": "Los inicios de sesión de herramientas no están disponibles en este servidor por ahora.",
     "rateLimited": "Demasiados cambios en poco tiempo. Espera un momento y vuelve a intentarlo.",
     "forbidden": "Este cambio requiere un inicio de sesión vigente del propietario de la cuenta. Vuelve a iniciar sesión e inténtalo de nuevo.",
-    "generic": "Algo salió mal. Inténtalo de nuevo."
+    "generic": "No se pudo completar la solicitud. Revisa tu conexión y vuelve a intentarlo."
   },
-  "readOnly": "Los inicios de sesión de herramientas están desactivados en este servidor. Puedes revisar y eliminar inicios de sesión, pero no crearlos ni cambiarlos.",
+  "readOnly": "Los inicios de sesión de herramientas están desactivados en este servidor. Puedes revisarlos y eliminarlos, pero no crearlos ni cambiarlos.",
   "rejected": {
     "heading": "Capturas rechazadas",
     "description": "Las capturas de tokens que no pasaron las comprobaciones se conservan cifradas en el host hasta que las descartes.",
@@ -260,7 +279,7 @@
     "discard": "Descartar capturas rechazadas",
     "discardTitle": "¿Descartar las capturas rechazadas de {{name}}?",
     "discardDescription": "Los hosts borran estas capturas. No se pueden recuperar después.",
-    "discardConfirm": "Descartar",
+    "discardConfirm": "Descartar capturas",
     "discarding": "Descartando…",
     "discarded_one": "Se descartó {{count}} captura.",
     "discarded_other": "Se descartaron {{count}} capturas."
@@ -268,7 +287,7 @@
   "repin": {
     "action": "Cambiar versión",
     "title": "Cambiar la versión de definición de {{name}}",
-    "description": "Mueve el inicio de sesión a otra versión de la misma definición. Los valores guardados se vuelven a cifrar para la nueva versión. No es posible mientras un sandbox usa el inicio de sesión.",
+    "description": "Mueve el inicio de sesión de herramienta a otra versión de la misma definición. Los valores guardados se vuelven a cifrar para la nueva versión. No es posible mientras un sandbox usa el inicio de sesión de herramienta.",
     "version": "Nueva versión",
     "noVersions": "No hay otra versión disponible de esta definición.",
     "confirmErase": "Este cambio borra los valores guardados mediante proxy. Escribe “{{name}}” para confirmar.",
@@ -283,7 +302,7 @@
     "relogin": "Volver a iniciar sesión",
     "title": "Sesión de inicio",
     "titleNamed": "Iniciar sesión: {{name}}",
-    "description": "Ejecuta el comando de inicio de sesión en la terminal de abajo y luego guarda. Los tokens se guardan cifrados; WS Sandbox Proxy nunca los muestra.",
+    "description": "Ejecuta el comando de inicio de sesión en la terminal de abajo y luego guarda los tokens. Se guardan cifrados; WS Sandbox Proxy nunca los muestra.",
     "notFound": "Esta sesión de inicio no existe.",
     "stateHeading": "Estado",
     "state": {
@@ -297,16 +316,16 @@
     },
     "stateHint": {
       "PROVISIONING": "Iniciando el sandbox de inicio de sesión. Esta página se actualiza sola.",
-      "READY": "Conecta la terminal, ejecuta el comando de inicio de sesión y luego elige Guardar.",
+      "READY": "Conecta la terminal, ejecuta el comando de inicio de sesión y luego elige Guardar tokens.",
       "SAVING": "Guardando los tokens…",
       "SAVED": "Guardado. La instancia está lista para usarse.",
-      "FAILED": "Los tokens guardados estaban incompletos. Corrige el inicio de sesión en la terminal y elige Guardar de nuevo.",
+      "FAILED": "Los tokens guardados estaban incompletos. Corrige el inicio de sesión en la terminal y elige Guardar tokens de nuevo.",
       "CANCELLED": "Cancelada. La instancia no cambió.",
       "EXPIRED": "El sandbox de inicio venció antes de guardar los tokens. La instancia no cambió."
     },
     "expires": "El sandbox de inicio termina: {{when}}",
     "foreignHost": "Este sandbox de inicio se ejecuta en un host que no es tuyo; su operador podría leer los tokens.",
-    "backToLogin": "Volver al inicio de sesión",
+    "backToLogin": "Volver al inicio de sesión de herramienta",
     "openHeading": "Inicio de sesión en curso",
     "resume": "Abrir la sesión de inicio",
     "command": {
@@ -314,12 +333,12 @@
       "hint": "Cópialo, o conecta la terminal y usa “Escríbelo por mí”.",
       "copy": "Copiar comando de inicio de sesión",
       "doneWhenExits": "El inicio de sesión termina cuando este comando sale.",
-      "unsupported": "Este inicio de sesión usa una devolución por navegador, que WS Sandbox Proxy todavía no puede ejecutar. Sube un valor en su lugar."
+      "unsupported": "Este inicio de sesión de herramienta usa una devolución por navegador, que WS Sandbox Proxy todavía no puede ejecutar. Sube un valor en su lugar."
     },
     "actions": {
       "heading": "Terminar",
-      "hint": "Guardar copia los tokens del sandbox de inicio y los guarda cifrados. Comprobar ejecuta el comando de verificación de la definición.",
-      "save": "Guardar",
+      "hint": "Guardar tokens copia los tokens del sandbox de inicio y los guarda cifrados. Comprobar inicio de sesión ejecuta el comando de verificación de la definición.",
+      "save": "Guardar tokens",
       "saving": "Guardando…",
       "verify": "Comprobar inicio de sesión",
       "cancel": "Cancelar inicio de sesión"
@@ -345,7 +364,7 @@
       "titleAccount": "Agregar una cuenta iniciando sesión",
       "titleInstance": "Agregar otra instancia a {{account}}",
       "titleRelogin": "Volver a iniciar sesión: {{instance}}",
-      "description": "WS Sandbox Proxy inicia un sandbox pequeño y de corta duración donde ejecutas el comando de inicio de sesión de la CLI. No se instala nada de este inicio de sesión antes.",
+      "description": "WS Sandbox Proxy inicia un sandbox pequeño y de corta duración donde ejecutas el comando de inicio de sesión de la herramienta. Antes no se instala en él nada de este inicio de sesión de herramienta.",
       "unverifiedAccount": "WS Sandbox Proxy no puede comprobar en qué cuenta del proveedor inicias sesión. Usa aquí una cuenta por cada cuenta del proveedor.",
       "reloginHint": "Los tokens nuevos reemplazan el valor de esta instancia cuando guardas.",
       "accountName": "Nombre de la cuenta (opcional)",
@@ -353,14 +372,14 @@
       "option": "{{label}} ({{slug}})",
       "ownHostHint": "Solo tus propios hosts pueden ejecutar un sandbox de inicio directamente.",
       "placementRequired": "Elige dónde se ejecuta el sandbox de inicio.",
-      "templateRequired": "Elige una plantilla con la CLI instalada.",
+      "templateRequired": "Elige una plantilla con la herramienta instalada.",
       "egress": "Dominios de red adicionales (opcional)",
-      "egressHint": "Uno por línea, se agregan a los dominios de inicio de la definición.",
+      "egressHint": "Uno por línea, se agregan a los dominios de inicio de sesión de la definición.",
       "egressInvalid": "Escribe como máximo 32 dominios, uno por línea, sin espacios.",
       "timeout": "Límite de tiempo en minutos",
       "timeoutHint": "De 1 a {{max}}. El sandbox termina después de este tiempo si no has guardado.",
       "timeoutRange": "Escribe un número entero de minutos de 1 a {{max}}.",
-      "uploadHint": "Abre Subir en la instancia para guardar un valor directamente.",
+      "uploadHint": "Abre Subir valor en la instancia para guardar un valor directamente.",
       "submit": "Iniciar sesión",
       "submitting": "Iniciando…",
       "networkSection": "Red",
@@ -369,13 +388,14 @@
       "networkSummary_other": "{{count}} dominios adicionales",
       "lifetimeSection": "Duración",
       "lifetimeSummary": "Termina después de {{minutes}} min"
-    }
+    },
+    "notFoundDescription": "Puede haber terminado o haberse cancelado. Vuelve a todos los inicios de sesión de herramientas e inicia una nueva desde la página del inicio de sesión de herramienta."
   },
   "settings": {
     "heading": "Configuración",
     "mode": "Uso compartido",
     "delivery": "Entrega",
-    "deliveryFixed": "(se definió al crear el inicio de sesión)",
+    "deliveryFixed": "(se definió al crear el inicio de sesión de herramienta)",
     "checkpoints": "Puntos de control",
     "checkpointsOff": "Desactivados",
     "checkpointsEvery": "Cada {{minutes}} minutos",
@@ -383,10 +403,11 @@
     "copyBack": "Copia de vuelta",
     "copyBackHint": "Guarda los tokens renovados del sandbox cuando se detiene.",
     "foreign": "Hosts que no son tuyos",
-    "foreignHint": "Desactivado: este inicio de sesión solo se ejecuta en tus propios hosts.",
+    "foreignHint": "Desactivado: este inicio de sesión de herramienta solo se ejecuta en tus propios hosts.",
     "foreignConfirmTitle": "¿Permitir hosts que no son tuyos?",
-    "foreignConfirm": "Permitir",
-    "saved": "Configuración guardada."
+    "foreignConfirm": "Permitir hosts que no son míos",
+    "saved": "Configuración guardada.",
+    "checkpointsHint": "Guarda periódicamente los tokens renovados mientras un sandbox está en ejecución, para poder recuperarlos si un host se detiene de forma inesperada."
   },
   "title": "Inicios de sesión de herramientas para sandboxes",
   "unavailable": {
@@ -394,26 +415,26 @@
     "description": "Este servidor no ha habilitado los inicios de sesión de herramientas. Pide al operador que los habilite."
   },
   "upload": {
-    "action": "Subir",
+    "action": "Subir valor",
     "title": "Subir un valor para {{name}}",
     "description": "Los valores son de solo escritura: WS Sandbox Proxy los cifra y nunca los vuelve a mostrar.",
     "replaces": "Subir un valor reemplaza el valor guardado.",
     "optional": "{{name}} (opcional)",
     "filesHint": "Elige cada archivo desde tu computadora. Como máximo {{max}} KiB en total. Sube el contenido de directorios mediante la API.",
-    "submit": "Subir",
+    "submit": "Subir valor",
     "submitting": "Subiendo…",
     "done": "Valor guardado.",
     "problem": {
       "missing": "Completa todas las entradas obligatorias.",
       "nothing": "Escribe al menos un valor.",
-      "tooLarge": "Los archivos superan el tamaño que permite esta definición."
+      "tooLarge": "Los archivos elegidos superan el límite de tamaño de esta definición. Elige archivos más pequeños u omite los opcionales, y vuelve a subirlos."
     }
   },
   "warning": {
-    "shareRotation": "Este inicio de sesión es compartible y su definición indica que los tokens pueden rotar. Los sandboxes que comparten una instancia pueden cerrarse la sesión entre sí; es mejor usar instancias separadas.",
-    "foreign": "Los hosts que no son tuyos recibirán los valores de este inicio de sesión, y sus operadores podrían leerlos. Permítelo solo para hosts cuyos operadores sean de tu confianza."
+    "shareRotation": "Este inicio de sesión de herramienta es compartible y su definición indica que los tokens pueden rotar. Los sandboxes que comparten una instancia pueden cerrarse la sesión entre sí; es mejor usar instancias separadas.",
+    "foreign": "Los hosts que no son tuyos recibirán los valores de este inicio de sesión de herramienta, y sus operadores podrían leerlos. Permítelo solo para hosts cuyos operadores sean de tu confianza."
   },
-  "subtitle": "Guarda inicios de sesión de Claude Code, Codex, gh y otras herramientas que ejecutas en sandboxes. Para usar wssp login y gestionar sus sesiones, ve a",
+  "subtitle": "Para herramientas que ejecutas dentro de sandboxes, como Claude Code, Codex o gh. Para iniciar sesión en la CLI de wssp en tu computadora, ve a",
   "cliLink": "wssp CLI",
   "pageTitle": "Inicios de sesión de herramientas para sandboxes"
 }

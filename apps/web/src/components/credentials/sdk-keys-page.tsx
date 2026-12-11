@@ -1,5 +1,6 @@
 import { useForm, useStore } from "@tanstack/react-form";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { isKnownServiceScope } from "@wssp/api/lib/service-scopes";
 import type { AppRouterClient } from "@wssp/api/routers/index";
 import type { AgentTokenExpiryPolicy } from "@wssp/config/agent-token-limits";
@@ -7,9 +8,9 @@ import { Badge } from "@wssp/ui/components/badge";
 import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button } from "@wssp/ui/components/button";
 import { Checkbox } from "@wssp/ui/components/checkbox";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@wssp/ui/components/dialog";
 import { AdvancedSection, FormSection } from "@wssp/ui/components/form-page";
 import { RadioGroup, RadioGroupItem } from "@wssp/ui/components/radio-group";
+import { SelectItem } from "@wssp/ui/components/select";
 import {
   Sheet,
   SheetBody,
@@ -21,6 +22,7 @@ import {
 } from "@wssp/ui/components/sheet";
 import { TextField } from "@wssp/ui/components/text-field";
 import { FIRST_INVALID_SELECTOR, focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
+import type { TFunction } from "i18next";
 import { ChevronRight, Plus } from "lucide-react";
 import { type ReactNode, useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
@@ -36,6 +38,7 @@ import {
 } from "@/components/credentials/credential-parts";
 import { DASHBOARD_PAGE_LIMIT } from "@/components/dashboard/resource-list";
 import { EmptyState } from "@/components/empty-state";
+import { FormSelect } from "@/components/form-select";
 import { InlineRetry } from "@/components/inline-retry";
 import { LoadMore } from "@/components/load-more";
 import { PageHeader } from "@/components/page-shell";
@@ -102,7 +105,15 @@ type KeyPage = Awaited<ReturnType<AppRouterClient["sdkKeys"]["list"]>>;
 type KeyItem = KeyPage["items"][number];
 type ListFilter = "active" | "all";
 
-export function SdkKeysPage({ lang, agent = false }: { lang: string; agent?: boolean }) {
+export function SdkKeysPage({
+  lang,
+  agent = false,
+  agentDetails,
+}: {
+  lang: string;
+  agent?: boolean;
+  agentDetails?: (showSetup: boolean) => ReactNode;
+}) {
   const api = agent ? orpc.agentTokens : orpc.sdkKeys;
   const ns = agent ? "agents" : "sdkKeys";
   const { t, i18n } = useTranslation(["sdkKeys", "agents", "credentials", "dashboard", "common"]);
@@ -121,7 +132,6 @@ export function SdkKeysPage({ lang, agent = false }: { lang: string; agent?: boo
     }),
     meta: { skipGlobalErrorToast: true },
   });
-  useTwoFactorRedirectOnError(lang, [keys.error]);
   const [minting, setMinting] = useState(false);
   // Page-level, not dialog-level: the minted key is shown inline and stays
   // until the owner dismisses it (M7-S4).
@@ -142,8 +152,43 @@ export function SdkKeysPage({ lang, agent = false }: { lang: string; agent?: boo
     enabled: !includeRevoked && rows?.length === 0,
     meta: { skipGlobalErrorToast: true },
   });
-  const hasRevoked = (revokedProbe.data?.items.length ?? 0) > 0;
+  useTwoFactorRedirectOnError(lang, [keys.error, revokedProbe.error]);
   const revealed = oneTime.revealed;
+  const firstUse =
+    keys.isSuccess &&
+    rows?.length === 0 &&
+    (includeRevoked || (revokedProbe.isSuccess && revokedProbe.data.items.length === 0));
+  const emptyState = (hasRevoked: boolean) => (
+    <EmptyState
+      className="rounded-xl border px-4"
+      title={t(hasRevoked ? `${ns}:emptyActive.title` : `${ns}:empty.title`)}
+      description={t(hasRevoked ? `${ns}:emptyActive.description` : `${ns}:empty.description`)}
+      action={
+        hasRevoked ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="touch"
+            className="mt-2"
+            onClick={() => setFilter("all")}
+          >
+            {t("credentials:filter.showRevoked")}
+          </Button>
+        ) : (
+          <Button
+            type="button"
+            size="touch"
+            className="mt-2"
+            disabled={revealed != null}
+            onClick={() => setMinting(true)}
+          >
+            <Plus aria-hidden="true" />
+            {t(`${ns}:mint.action`)}
+          </Button>
+        )
+      }
+    />
+  );
 
   return (
     <div className="flex min-w-0 flex-col gap-6">
@@ -163,6 +208,19 @@ export function SdkKeysPage({ lang, agent = false }: { lang: string; agent?: boo
           </Button>
         }
       />
+      {agent ? null : (
+        <p className="text-sm text-muted-foreground" data-cli-hint="">
+          {t("sdkKeys:cliHint")}{" "}
+          <Link
+            className="inline-flex min-h-11 items-center underline"
+            to="/$lang/settings/cli"
+            params={{ lang }}
+          >
+            {t("sdkKeys:cliHintLink")}
+          </Link>
+          .
+        </p>
+      )}
       <SecretLeaveGuard active={revealed != null} />
       {revealed ? (
         <>
@@ -173,7 +231,7 @@ export function SdkKeysPage({ lang, agent = false }: { lang: string; agent?: boo
           >
             <p className="text-sm text-muted-foreground">{t(`${ns}:mint.usageHint`)}</p>
           </OneTimeSecretPanel>
-          {agent ? null : <UseSdkKey />}
+          {agent ? null : <UseSdkKey defaultOpen />}
         </>
       ) : null}
       <OrphanedCredentialsAlert orphans={oneTime.orphans} onRetry={oneTime.retryOrphan} />
@@ -199,13 +257,17 @@ export function SdkKeysPage({ lang, agent = false }: { lang: string; agent?: boo
         errorMessage={t("dashboard:list.loadFailed")}
         isEmpty={(items) => items.length === 0}
         empty={
-          <EmptyState
-            className="rounded-xl border px-4"
-            title={t(hasRevoked ? `${ns}:emptyActive.title` : `${ns}:empty.title`)}
-            description={t(
-              hasRevoked ? `${ns}:emptyActive.description` : `${ns}:empty.description`,
-            )}
-          />
+          includeRevoked ? (
+            emptyState(false)
+          ) : (
+            <QueryBoundary
+              query={revokedProbe}
+              skeleton={<SkeletonList layout="resource" count={1} className="rounded-xl border" />}
+              errorMessage={t("dashboard:list.loadFailed")}
+            >
+              {(result) => emptyState(result.items.length > 0)}
+            </QueryBoundary>
+          )
         }
       >
         {(items) => (
@@ -230,7 +292,9 @@ export function SdkKeysPage({ lang, agent = false }: { lang: string; agent?: boo
           </>
         )}
       </QueryBoundary>
-      {agent || revealed ? null : <UseSdkKey />}
+      {agent && agentDetails?.(revealed != null || firstUse)}
+      {/* Reference material: open while there is no key yet, folded once there is one. */}
+      {agent || revealed ? null : <UseSdkKey defaultOpen={firstUse} />}
       {minting ? (
         <CredentialGrantEditor
           mode={agent ? "agent" : "sdk"}
@@ -272,6 +336,7 @@ function SdkKeyRow({
   const knownScopes = sdkKey.scopes.filter(isKnownServiceScope);
   const access =
     knownScopes.length === sdkKey.scopes.length ? accessChoiceFor(knownScopes) : "custom";
+  const revokeAction = t(agent ? "agents:revoke.action" : "sdkKeys:revoke.action");
   const scopeChips = (
     <ul aria-label={t("sdkKeys:list.scopes")} className="flex min-w-0 flex-wrap gap-1.5">
       {sdkKey.scopes.map((scope) => (
@@ -320,11 +385,14 @@ function SdkKeyRow({
             type="button"
             variant="destructive"
             size="touch"
-            aria-label={t("credentials:revoke.actionNamed", { name: sdkKey.name })}
+            aria-label={t("credentials:revoke.fullActionNamed", {
+              action: revokeAction,
+              name: sdkKey.name,
+            })}
             disabled={revoke.mutation.isPending}
             onClick={() => revoke.setConfirming(true)}
           >
-            {t("credentials:revoke.action")}
+            {revokeAction}
           </Button>
         )}
       </div>
@@ -378,28 +446,30 @@ function SdkKeyRow({
               <p>{t("sdkKeys:list.allowlistTitle")}</p>
               <p data-allowlist="hosts" className="break-words text-muted-foreground">
                 {t("sdkKeys:list.allowlistHosts", {
-                  names: listNames(
-                    sdkKey.hostAllowlist.map((host) =>
-                      translateText(t, "credentials:host.label", {
-                        label: host.label,
-                        slug: host.slug,
-                      }),
-                    ),
-                    locale,
-                  ),
+                  names:
+                    listNames(
+                      sdkKey.hostAllowlist.map((host) =>
+                        translateText(t, "credentials:host.label", {
+                          label: host.label,
+                          slug: host.slug,
+                        }),
+                      ),
+                      locale,
+                    ) || t("sdkKeys:list.none"),
                 })}
               </p>
               <p data-allowlist="templates" className="break-words text-muted-foreground">
                 {t("sdkKeys:list.allowlistTemplates", {
-                  names: listNames(
-                    sdkKey.revisionAllowlist.map((revision) =>
-                      translateText(t, "sdkKeys:resourceIdentity", {
-                        label: revision.label,
-                        id: revision.id,
-                      }),
-                    ),
-                    locale,
-                  ),
+                  names:
+                    listNames(
+                      sdkKey.revisionAllowlist.map((revision) =>
+                        translateText(t, "sdkKeys:resourceIdentity", {
+                          label: revision.label,
+                          id: revision.id,
+                        }),
+                      ),
+                      locale,
+                    ) || t("sdkKeys:list.none"),
                 })}
               </p>
               {(sdkKey.credentialAllowlist ?? []).length > 0 ? (
@@ -426,15 +496,16 @@ function SdkKeyRow({
             {sdkKey.poolMode === "SELECTED" ? (
               <span data-allowlist="pools" className="block break-words text-muted-foreground">
                 {t("sdkKeys:list.allowlistPools", {
-                  names: listNames(
-                    (sdkKey.poolAllowlist ?? []).map((pool) =>
-                      translateText(t, "sdkKeys:resourceIdentity", {
-                        label: pool.label,
-                        id: pool.id,
-                      }),
-                    ),
-                    locale,
-                  ),
+                  names:
+                    listNames(
+                      (sdkKey.poolAllowlist ?? []).map((pool) =>
+                        translateText(t, "sdkKeys:resourceIdentity", {
+                          label: pool.label,
+                          id: pool.id,
+                        }),
+                      ),
+                      locale,
+                    ) || t("sdkKeys:list.none"),
                 })}
               </span>
             ) : null}
@@ -488,7 +559,7 @@ function SdkKeyRow({
           confirmToken={sdkKey.name}
           typePrompt={t(agent ? "agents:revoke.typePrompt" : "sdkKeys:revoke.typePrompt")}
           copyAriaLabel={t(agent ? "agents:revoke.copyName" : "sdkKeys:revoke.copyName")}
-          confirmLabel={t("credentials:revoke.confirm")}
+          confirmLabel={t(agent ? "agents:revoke.action" : "sdkKeys:revoke.action")}
           pendingLabel={t("credentials:revoke.pending")}
           isPending={revoke.mutation.isPending}
           onConfirm={() => revoke.mutation.mutate(sdkKey.id)}
@@ -496,6 +567,17 @@ function SdkKeyRow({
       )}
     </li>
   );
+}
+
+/** "2 hosts · 1 revision · 1 tool sign-in": what the closed Resources section holds. */
+function allowlistSummary(
+  t: TFunction<["sdkKeys", "agents", "credentials", "common"]>,
+  counts: { hosts: number; revisions: number; logins: number },
+): string {
+  const parts = (["hosts", "revisions", "logins"] as const).flatMap((kind) =>
+    counts[kind] > 0 ? [t(`sdkKeys:form.summary.${kind}`, { count: counts[kind] })] : [],
+  );
+  return parts.length === 0 ? t("sdkKeys:form.summary.allowlistNone") : parts.join(" · ");
 }
 
 /** "A, B and C" in the UI locale; each name is its own bidi isolate. */
@@ -542,7 +624,7 @@ export function CredentialGrantEditor(props: CredentialGrantEditorProps) {
 }
 
 function AgentTokenGrantEditor(props: CredentialGrantEditorProps) {
-  const { t } = useTranslation(["agents"]);
+  const { t } = useTranslation(["agents", "common"]);
   const policy = useQuery({
     ...orpc.agentTokens.expiryPolicy.queryOptions(),
     meta: { skipGlobalErrorToast: true },
@@ -556,24 +638,34 @@ function AgentTokenGrantEditor(props: CredentialGrantEditorProps) {
       </>
     );
   return (
-    <Dialog
+    <Sheet
       open
       onOpenChange={(open) => {
         if (!open) props.onClose();
       }}
     >
-      <DialogContent showCloseButton={false}>
-        <DialogHeader>
-          <DialogTitle>{t("agents:mint.title")}</DialogTitle>
-        </DialogHeader>
-        <QueryBoundary query={policy} skeleton={<SkeletonList />}>
-          {() => null}
-        </QueryBoundary>
-        <Button type="button" size="touch" variant="outline" onClick={props.onClose}>
-          {t("agents:expiry.close")}
-        </Button>
-      </DialogContent>
-    </Dialog>
+      <SheetContent
+        side="right"
+        size="wide"
+        closeLabel={t("common:actions.close")}
+        className="gap-0 overflow-hidden"
+      >
+        <SheetHeader className="border-b pt-[max(1rem,var(--safe-area-top))]">
+          <SheetTitle className="text-base">{t("agents:mint.title")}</SheetTitle>
+          <SheetDescription className="text-sm">{t("agents:mint.description")}</SheetDescription>
+        </SheetHeader>
+        <SheetBody className="pt-4">
+          <QueryBoundary query={policy} skeleton={<SkeletonList />}>
+            {() => null}
+          </QueryBoundary>
+        </SheetBody>
+        <SheetFooter className="flex-row flex-wrap justify-end gap-2">
+          <Button type="button" size="touch" variant="outline" onClick={props.onClose}>
+            {t("agents:expiry.close")}
+          </Button>
+        </SheetFooter>
+      </SheetContent>
+    </Sheet>
   );
 }
 
@@ -618,6 +710,7 @@ function GrantEditor({
   const redirect = useTwoFactorRedirect(lang);
   const formRef = useRef<HTMLFormElement>(null);
   const expiryId = useId();
+  const revisionPoolSelectId = useId();
   const errorIds = {
     scopes: useId(),
     resources: useId(),
@@ -786,11 +879,10 @@ function GrantEditor({
   const resourceSummary =
     values.resourceMode === "ALL_OWNED"
       ? t("sdkKeys:form.mode.ALL_OWNED")
-      : t("sdkKeys:form.summary.allowlist", {
-          count:
-            values.hostIds.length +
-            values.templateRevisionIds.length +
-            (values.credentialIds?.length ?? 0),
+      : allowlistSummary(t, {
+          hosts: values.hostIds.length,
+          revisions: values.templateRevisionIds.length,
+          logins: values.credentialIds?.length ?? 0,
         });
   const poolSummary =
     values.poolMode === "SELECTED"
@@ -884,17 +976,18 @@ function GrantEditor({
           <p
             role="note"
             data-credentials-use-disclosure=""
-            className="rounded-lg border border-amber-500/50 p-3 text-sm text-amber-800 dark:text-amber-300"
+            className="rounded-lg border border-state-warning/50 bg-state-warning-bg p-3 text-sm text-foreground"
           >
             {t("sdkKeys:form.credentialsUseDisclosure")}
           </p>
         ) : null}
-        {/* The consent page already shows this warning above the form. */}
+        {/* The consent page shows its own warning above the form. */}
         {mode !== "consent" &&
         values.scopes.some((scope) => scope === "hosts:execute" || scope === "hosts:files") ? (
           <p
             role="note"
-            className="rounded-lg border border-amber-500/50 p-3 text-sm text-amber-800 dark:text-amber-300"
+            data-host-scope-warning=""
+            className="rounded-lg border border-state-warning/50 bg-state-warning-bg p-3 text-sm text-foreground"
           >
             {t("sdkKeys:form.hostScopeWarning")}
           </p>
@@ -972,27 +1065,28 @@ function GrantEditor({
               )}
             </form.Field>
             {values.resourceMode === "ALLOWLIST" && !values.hostIds.length ? (
-              <label className="flex min-h-11 flex-col gap-2 text-sm">
-                {t("sdkKeys:poolMode.revisionContext")}
-                <select
-                  className="min-h-11 rounded border bg-background"
-                  autoComplete="off"
+              <div className="flex min-w-0 flex-col gap-2 text-sm">
+                <label htmlFor={revisionPoolSelectId} className="font-medium">
+                  {t("sdkKeys:poolMode.revisionContext")}
+                </label>
+                <FormSelect
+                  id={revisionPoolSelectId}
                   value={revisionPoolId}
-                  onChange={(e) => setRevisionPoolId(e.target.value)}
+                  optionsSettled={!poolsQuery.isPending && !poolsQuery.hasNextPage}
+                  onValueChange={setRevisionPoolId}
                 >
-                  <option value="">{t("sdkKeys:form.pools")}</option>
-                  {/* A native option holds text only: names are isolated inside the string. */}
+                  <SelectItem value="">{t("sdkKeys:poolMode.choosePool")}</SelectItem>
                   {pools.map((pool) => (
-                    <option key={pool.id} value={pool.id}>
+                    <SelectItem key={pool.id} value={pool.id}>
                       {`${isolateDisplayText(pool.label)} · ${
                         "owner" in pool
                           ? isolateDisplayText(pool.owner?.name ?? "")
                           : t("sdkKeys:form.ownedPool")
                       } · ${pool.id}`}
-                    </option>
+                    </SelectItem>
                   ))}
-                </select>
-              </label>
+                </FormSelect>
+              </div>
             ) : null}
             {values.resourceMode === "ALLOWLIST" ? (
               <AllowlistPicker
@@ -1055,28 +1149,33 @@ function GrantEditor({
           >
             <form.Field name="poolMode">
               {(field) => (
-                <fieldset className="flex min-w-0 flex-col">
-                  <legend className="text-sm font-medium">{t("sdkKeys:poolMode.title")}</legend>
-                  {(["ALL_USABLE", "SELECTED"] as const).map((poolMode) => (
-                    <label key={poolMode} className="flex min-h-11 items-center gap-3 text-sm">
-                      <input
-                        type="radio"
-                        name="poolMode"
-                        autoComplete="off"
-                        checked={field.state.value === poolMode}
-                        aria-invalid={
-                          (errors.pools.length > 0 && field.state.value === poolMode) || undefined
-                        }
-                        aria-describedby={
-                          errors.pools.length > 0 && field.state.value === poolMode
-                            ? errorIds.pools
-                            : undefined
-                        }
-                        onChange={() => field.handleChange(poolMode)}
-                      />
-                      {t(`sdkKeys:poolMode.${poolMode}`)}
-                    </label>
-                  ))}
+                <fieldset className="flex min-w-0 flex-col gap-1">
+                  <legend className="mb-1 text-sm font-medium">
+                    {t("sdkKeys:poolMode.title")}
+                  </legend>
+                  <RadioGroup
+                    aria-label={t("sdkKeys:poolMode.title")}
+                    name="poolMode"
+                    value={field.state.value ?? "ALL_USABLE"}
+                    onValueChange={(value: "ALL_USABLE" | "SELECTED") => field.handleChange(value)}
+                  >
+                    {(["ALL_USABLE", "SELECTED"] as const).map((poolMode) => (
+                      <label key={poolMode} className="flex min-h-11 items-center gap-3 text-sm">
+                        <RadioGroupItem
+                          value={poolMode}
+                          aria-invalid={
+                            (errors.pools.length > 0 && field.state.value === poolMode) || undefined
+                          }
+                          aria-describedby={
+                            errors.pools.length > 0 && field.state.value === poolMode
+                              ? errorIds.pools
+                              : undefined
+                          }
+                        />
+                        {t(`sdkKeys:poolMode.${poolMode}`)}
+                      </label>
+                    ))}
+                  </RadioGroup>
                 </fieldset>
               )}
             </form.Field>
@@ -1437,7 +1536,7 @@ function PoolGrantPicker({
   const { t } = useTranslation(["sdkKeys", "common"]);
   return (
     <fieldset className="flex flex-col gap-2">
-      <legend>{t("sdkKeys:form.pools")}</legend>
+      <legend className="text-sm font-medium">{t("sdkKeys:form.pools")}</legend>
       <p className="text-xs text-muted-foreground">{t("sdkKeys:form.poolsHint")}</p>
       {query.isPending ? <SkeletonList count={1} /> : null}
       {query.isError ? (
@@ -1465,6 +1564,7 @@ function PoolGrantPicker({
         hasNextPage={query.hasNextPage}
         isFetchingNextPage={query.isFetchingNextPage}
         onLoadMore={() => void query.fetchNextPage()}
+        label={t("sdkKeys:form.morePools")}
       />
     </fieldset>
   );

@@ -7,6 +7,7 @@ import { useTranslation } from "react-i18next";
 import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
 import { CredentialDates, useRevoke } from "@/components/credentials/credential-parts";
 import { DASHBOARD_PAGE_LIMIT } from "@/components/dashboard/resource-list";
+import { EmptyState } from "@/components/empty-state";
 import { Command } from "@/components/hosts/add-host-page";
 import { InlineRetry } from "@/components/inline-retry";
 import { LoadMore } from "@/components/load-more";
@@ -66,7 +67,7 @@ export function CliPage({ lang }: { lang: string }) {
             copyLabel={t("settings:cli.copyLogin")}
           />
         </WideContent>
-        <p>{t("settings:cli.guidance")}</p>
+        <p className="max-w-prose text-sm text-muted-foreground">{t("settings:cli.guidance")}</p>
       </section>
       <section className="flex min-w-0 flex-col gap-3">
         <h2 className="font-heading text-lg font-semibold">{t("settings:cli.sessions")}</h2>
@@ -75,7 +76,11 @@ export function CliPage({ lang }: { lang: string }) {
         ) : null}
         {keys.isError ? <InlineRetry onRetry={() => void keys.refetch()} /> : null}
         {rows?.length === 0 && !keys.hasNextPage && !keys.isError ? (
-          <p>{t("settings:cli.empty")}</p>
+          <EmptyState
+            className="rounded-xl border px-4"
+            title={t("settings:cli.emptyTitle")}
+            description={t("settings:cli.emptyDescription")}
+          />
         ) : null}
         <ul className="flex min-w-0 flex-col gap-3">
           {rows?.map((key) => (
@@ -110,6 +115,7 @@ function CliKey({
   now: number;
 }) {
   const { t } = useTranslation(["settings", "sdkKeys", "credentials"]);
+  const revokeAction = t("settings:cli.revoke");
   const revoke = useRevoke(
     lang,
     (id) => orpc.sdkKeys.revoke.call({ id }),
@@ -117,23 +123,49 @@ function CliKey({
     (client) => void client.invalidateQueries({ queryKey: orpc.sdkKeys.list.key() }),
   );
   return (
-    <li className="flex min-w-0 flex-col gap-3 rounded-xl border p-4">
-      <h3 className="break-words font-semibold">
-        <BidiText>{item.name}</BidiText>
-      </h3>
-      <p>
-        {t("settings:cli.access")}:{" "}
-        {t(item.scopes.includes("sandboxes:create") ? "settings:cli.write" : "settings:cli.read")}
-      </p>
-      <p className="break-words">
-        {t("settings:cli.pools")}:{" "}
-        {item.poolMode === "ALL_USABLE"
-          ? t("settings:cli.allPools")
-          : isolateDisplayList(
-              item.poolAllowlist.map((pool) => pool.label),
-              ", ",
-            ) || "—"}
-      </p>
+    <li
+      data-cli-session={item.id}
+      className="flex min-w-0 flex-col gap-3 rounded-xl border bg-card p-4 text-card-foreground"
+    >
+      <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
+        <h3 className="min-w-0 flex-1 font-semibold [overflow-wrap:anywhere]">
+          <BidiText>{item.name}</BidiText>
+        </h3>
+        <Button
+          type="button"
+          size="touch"
+          variant="destructive"
+          aria-label={t("credentials:revoke.fullActionNamed", {
+            action: revokeAction,
+            name: item.name,
+          })}
+          disabled={revoke.mutation.isPending}
+          onClick={() => revoke.setConfirming(true)}
+        >
+          {revokeAction}
+        </Button>
+      </div>
+      <dl className="grid min-w-0 gap-3 text-sm sm:grid-cols-2">
+        <div className="min-w-0">
+          <dt className="text-xs text-muted-foreground">{t("settings:cli.access")}</dt>
+          <dd>
+            {t(
+              item.scopes.includes("sandboxes:create") ? "settings:cli.write" : "settings:cli.read",
+            )}
+          </dd>
+        </div>
+        <div className="min-w-0">
+          <dt className="text-xs text-muted-foreground">{t("settings:cli.pools")}</dt>
+          <dd className="break-words">
+            {item.poolMode === "ALL_USABLE"
+              ? t("settings:cli.allPools")
+              : isolateDisplayList(
+                  item.poolAllowlist.map((pool) => pool.label),
+                  ", ",
+                ) || t("sdkKeys:list.none")}
+          </dd>
+        </div>
+      </dl>
       <CredentialDates
         createdAt={item.createdAt}
         expiresAt={item.expiresAt}
@@ -141,20 +173,20 @@ function CliKey({
         now={now}
         locale={locale}
       />
-      {revoke.problem ? <p role="alert">{t(`credentials:problem.${revoke.problem}`)}</p> : null}
-      <div>
-        <Button size="touch" variant="outline" onClick={() => revoke.setConfirming(true)}>
-          {t("credentials:revoke.confirm")}
-        </Button>
-      </div>
+      {revoke.problem ? (
+        <p role="alert" className="text-sm text-destructive">
+          {t(`credentials:problem.${revoke.problem}`)}
+        </p>
+      ) : null}
       <ConfirmDeleteDialog
         open={revoke.confirming}
         onOpenChange={revoke.setConfirming}
         title={t("sdkKeys:revoke.title", { name: item.name })}
         description={t("sdkKeys:revoke.description")}
         confirmToken={item.name}
-        typePrompt={t("sdkKeys:revoke.typePrompt")}
-        confirmLabel={t("credentials:revoke.confirm")}
+        typePrompt={t("settings:cli.typePrompt")}
+        copyAriaLabel={t("settings:cli.copyName")}
+        confirmLabel={t("settings:cli.revoke")}
         pendingLabel={t("credentials:revoke.pending")}
         isPending={revoke.mutation.isPending}
         onConfirm={() => revoke.mutation.mutate(item.id)}

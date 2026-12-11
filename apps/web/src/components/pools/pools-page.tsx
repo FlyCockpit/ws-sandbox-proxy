@@ -43,6 +43,7 @@ import { InlineRetry } from "@/components/inline-retry";
 import { LoadMore } from "@/components/load-more";
 import { PageActions } from "@/components/page-actions";
 import { PageHeader } from "@/components/page-shell";
+import { QueryBoundary } from "@/components/query-boundary";
 import { ResourceIdentity } from "@/components/resource-identity";
 import { SettingsBackLink } from "@/components/settings/settings-back-link";
 import { SkeletonList } from "@/components/skeleton-list";
@@ -1004,7 +1005,6 @@ function AddMember({
     }),
     meta: { skipGlobalErrorToast: true },
   });
-  useTwoFactorRedirectOnError(lang, [hosts.error]);
   const add = useMutation({
     ...orpc.sandboxPools.addMember.mutationOptions(),
     meta: { skipGlobalErrorToast: true },
@@ -1043,6 +1043,19 @@ function AddMember({
   const choices =
     hosts.data?.pages.flatMap((page) => page.items).filter((host) => !host.deletionRequestedAt) ??
     [];
+  // An empty picker has two causes with different next steps: every host is
+  // already a member (nothing to do), or the owner has no host at all (add
+  // one). Only asked when the first list came back empty.
+  const nothingToOffer = hosts.isSuccess && !hosts.hasNextPage && choices.length === 0;
+  const anyHost = useInfiniteQuery({
+    ...orpc.sandboxHosts.listHosts.infiniteOptions({
+      ...paging,
+      input: (cursor: string | undefined) => ({ cursor, limit: 1 }),
+    }),
+    enabled: nothingToOffer,
+    meta: { skipGlobalErrorToast: true },
+  });
+  useTwoFactorRedirectOnError(lang, [hosts.error, anyHost.error]);
   return (
     <Dialog
       open
@@ -1090,8 +1103,34 @@ function AddMember({
             )}
           </form.Field>
           {hosts.isPending ? <SkeletonList count={1} /> : null}
-          {!hosts.isPending && !hosts.isError && choices.length === 0 ? (
-            <p>{t(hosts.hasNextPage ? "hosts:pools.noHostsOnPage" : "hosts:pools.noHostsToAdd")}</p>
+          {nothingToOffer ? (
+            <QueryBoundary
+              query={anyHost}
+              skeleton={<SkeletonList count={1} />}
+              errorMessage={t("hosts:pools.ownerHostsFailed")}
+            >
+              {(data) =>
+                data.pages[0]?.items.length === 0 ? (
+                  <div
+                    data-add-member-no-hosts=""
+                    className="flex min-w-0 flex-col items-start gap-3"
+                  >
+                    <p className="text-sm">{t("hosts:pools.ownerHasNoHosts")}</p>
+                    <Link
+                      to="/$lang/settings/hosts/add"
+                      params={{ lang }}
+                      className={buttonVariants({ size: "touch" })}
+                    >
+                      {t("hosts:enroll.pageTitle")}
+                    </Link>
+                  </div>
+                ) : (
+                  <p className="text-sm text-muted-foreground">{t("hosts:pools.noHostsToAdd")}</p>
+                )
+              }
+            </QueryBoundary>
+          ) : hosts.isSuccess && choices.length === 0 ? (
+            <p className="text-sm text-muted-foreground">{t("hosts:pools.noHostsOnPage")}</p>
           ) : null}
           {hosts.isError ? (
             <InlineRetry message={t("hosts:pools.failed")} onRetry={() => void hosts.refetch()} />

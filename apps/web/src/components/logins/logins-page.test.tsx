@@ -175,6 +175,46 @@ describe("LoginsPage", () => {
     expect(await screen.findByText("Tool v2")).toBeTruthy();
   });
 
+  it("uses the tool sign-in noun on the page and offers the first step from the empty states", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    expect(await screen.findByText("No tool sign-ins yet")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Your tool sign-ins" })).toBeTruthy();
+    // Both the header and the empty state create a tool sign-in.
+    expect(screen.getAllByRole("button", { name: "Create tool sign-in" })).toHaveLength(2);
+    // No definition yet: the definitions section starts open with its own CTA.
+    const section = document.querySelector<HTMLDetailsElement>("[data-definitions]")!;
+    await waitFor(() => expect(section.open).toBe(true));
+    expect(within(section).getByText("Tool sign-in definitions")).toBeTruthy();
+    expect(await within(section).findByText(enLogins.definitions.empty.title)).toBeTruthy();
+    await user.click(section.querySelector<HTMLElement>("[data-empty-add-definition]")!);
+    expect(await screen.findByText("Add a tool sign-in definition")).toBeTruthy();
+  });
+
+  it("folds the definitions behind a count once one exists, with named row actions", async () => {
+    server.definitions = [
+      {
+        id: "def_1",
+        slug: "tool",
+        version: 2,
+        digest: "ab".repeat(32),
+        displayName: "Tool",
+        archivedAt: null,
+        createdAt: "2026-11-01T00:00:00.000Z",
+      },
+    ];
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("1 definition");
+    const section = document.querySelector<HTMLDetailsElement>("[data-definitions]")!;
+    expect(section.open).toBe(false);
+    section.open = true;
+    expect(within(section).getByRole("button", { name: "View Tool v2" })).toBeTruthy();
+    await user.click(within(section).getByRole("button", { name: "Archive Tool v2" }));
+    const confirm = await screen.findByRole("alertdialog");
+    expect(within(confirm).getByRole("button", { name: "Archive definition" })).toBeTruthy();
+  });
+
   it("validates a pasted definition live and only submits a valid one", async () => {
     const user = userEvent.setup();
     renderPage();
@@ -263,11 +303,12 @@ describe("LoginsPage", () => {
       await selectOption(user, trigger, "API v1");
       expect(trigger.textContent).toContain("API v1");
       const proxy = await within(dialog).findByRole("radio", { name: enLogins.delivery.PROXY });
-      expect((proxy as HTMLInputElement).checked).toBe(true);
+      expect(proxy.getAttribute("aria-checked")).toBe("true");
       expect(
-        (within(dialog).getByRole("radio", { name: enLogins.delivery.GUEST }) as HTMLInputElement)
-          .checked,
-      ).toBe(false);
+        within(dialog)
+          .getByRole("radio", { name: enLogins.delivery.GUEST })
+          .getAttribute("aria-checked"),
+      ).toBe("false");
       expect(within(dialog).getByText(enLogins.form.deliveryHint)).toBeTruthy();
       // An explicit choice holds until the definition changes.
       await user.click(within(dialog).getByRole("radio", { name: enLogins.delivery.GUEST }));
@@ -277,7 +318,7 @@ describe("LoginsPage", () => {
       );
       await selectOption(user, trigger, "API v1");
       const again = await within(dialog).findByRole("radio", { name: enLogins.delivery.PROXY });
-      expect((again as HTMLInputElement).checked).toBe(true);
+      expect(again.getAttribute("aria-checked")).toBe("true");
       fireEvent.change(within(dialog).getByLabelText(enLogins.form.name), {
         target: { value: "api" },
       });

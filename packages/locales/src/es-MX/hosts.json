@@ -379,6 +379,8 @@
       "unreachable": "No se pudo conectar con el servidor. Revisa tu conexión e inténtalo de nuevo."
     },
     "noHostsToAdd": "Todos los hosts ya son miembros o están pendientes de eliminación.",
+    "ownerHasNoHosts": "Aún no tienes hosts. Agrega un host antes de añadirlo a este grupo.",
+    "ownerHostsFailed": "No se pudo comprobar si tienes hosts.",
     "noHostsOnPage": "No hay hosts para agregar en esta página. Carga más hosts.",
     "imageCacheField": "Caché de imágenes por miembro (GiB)",
     "imageCacheHint": "Máximo de GiB de imágenes de otras cuentas almacenadas en caché en cada host contribuido. Déjalo vacío para sin límite de grupo.",

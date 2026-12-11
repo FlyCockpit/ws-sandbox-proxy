@@ -281,6 +281,8 @@
       "unreachable": "Couldn't reach the server. Check your connection and try again."
     },
     "noHostsToAdd": "All hosts are already members, or pending deletion.",
+    "ownerHasNoHosts": "You have no hosts yet. Add a host before adding it to this pool.",
+    "ownerHostsFailed": "Could not check whether you have any hosts.",
     "noHostsOnPage": "No hosts to add on this page. Load more hosts.",
     "imageCacheField": "Image cache per member (GiB)",
     "imageCacheHint": "Most GiB of other accounts' images cached on each contributed host. Leave empty for no pool limit.",

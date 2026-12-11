@@ -44,6 +44,7 @@ import { isolateDisplayList, isolateDisplayText } from "@/i18n/interpolation";
 import { formatDateTime } from "@/lib/format-date-time";
 import { formatGraceDuration, formatWait } from "@/lib/format-duration";
 import { leaseLimitText, parseLeaseLimit } from "@/lib/lease-duration";
+import { isQueryAccessError } from "@/lib/query-access-error";
 import { orpc } from "@/utils/orpc";
 import { PoolCapacityDialog } from "./pool-capacity";
 import { PoolHostPolicyNotice } from "./pool-host-policy";
@@ -1041,7 +1042,11 @@ function ContributionForm({
     enabled: nothingToOffer,
     meta: { skipGlobalErrorToast: true },
   });
-  const noOwnHosts = nothingToOffer && anyHost.data?.pages[0]?.items.length === 0;
+  const ownerHostCount =
+    nothingToOffer && !(anyHost.isError && isQueryAccessError(anyHost.error))
+      ? anyHost.data?.pages[0]?.items.length
+      : undefined;
+  const noOwnHosts = ownerHostCount === 0;
   const form = useForm({
     defaultValues: {
       sandboxHostId: member?.sandboxHostId ?? "",
@@ -1106,13 +1111,7 @@ function ContributionForm({
               {hosts.isPending || (nothingToOffer && anyHost.isPending) ? (
                 <SkeletonList count={1} />
               ) : null}
-              {nothingToOffer && anyHost.isError ? (
-                <InlineRetry
-                  message={t("hosts:pools.failed")}
-                  onRetry={() => void anyHost.refetch()}
-                />
-              ) : null}
-              {(nothingToOffer && anyHost.isSuccess) ||
+              {ownerHostCount !== undefined ||
               (!hosts.isPending &&
                 !hosts.isError &&
                 hosts.hasNextPage &&
@@ -1198,6 +1197,8 @@ function ContributionForm({
       <SheetContent
         closeLabel={t("common:actions.close")}
         data-contribution-form={member ? "edit" : "create"}
+        // Full width on phones, like the People sheet on the same page.
+        className="data-[side=right]:w-full"
       >
         <SheetHeader>
           <SheetTitle>
@@ -1220,10 +1221,19 @@ function ContributionForm({
             if (!noOwnHosts) void form.handleSubmit();
           }}
         >
-          <SheetBody className="flex min-w-0 flex-col gap-3">{fields}</SheetBody>
+          <SheetBody className="flex min-w-0 flex-col gap-3">
+            {nothingToOffer && anyHost.isError ? (
+              <InlineRetry
+                message={t("hosts:pools.failed")}
+                onRetry={() => void anyHost.refetch()}
+              />
+            ) : null}
+            {fields}
+          </SheetBody>
           <SheetFooter>
             <Button size="touch" type="button" variant="outline" onClick={onClose}>
-              {t(noOwnHosts ? "common:actions.close" : "common:actions.cancel")}
+              {/* Never "Close": that is the name of the sheet's own close button. */}
+              {t("common:actions.cancel")}
             </Button>
             {noOwnHosts ? null : (
               <Button

@@ -79,12 +79,20 @@ const SAME_TERM: readonly (readonly string[])[] = [
   ["nav:items.sandboxes", "sandboxes:title"],
   ["nav:items.templates", "templates:title"],
   ["nav:items.hosts", "settings:hub.items.hosts.label"],
-  ["settings:hub.items.logins.label", "settings:hub.groups.logins", "logins:title"],
+  ["settings:hub.items.logins.label", "logins:title"],
   ["settings:hub.items.pools.label", "hosts:pools.title"],
   ["settings:navImages", "settings:hub.items.images.label"],
 ];
 
 describe("terminology is consistent across pages", () => {
+  it.each(SUPPORTED_LOCALES)(
+    "%s: the tool-access section and its card have distinct labels",
+    (locale) => {
+      const settings = leaves(bundle(locale, "settings"));
+      expect(settings.get("hub.groups.logins")).not.toBe(settings.get("hub.items.logins.label"));
+    },
+  );
+
   it.each(
     SUPPORTED_LOCALES.flatMap((locale) => SAME_TERM.map((group) => [locale, group] as const)),
   )("%s: %j use one term", (locale, group) => {

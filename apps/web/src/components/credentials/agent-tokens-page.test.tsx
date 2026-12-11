@@ -17,7 +17,10 @@ const state = vi.hoisted(() => ({
   revoke: vi.fn(),
 }));
 vi.mock("@wssp/env/web", () => ({ env: { VITE_SERVER_URL: "https://example.test" } }));
-vi.mock("./sdk-keys-page", () => ({ SdkKeysPage: () => null }));
+vi.mock("./sdk-keys-page", () => ({
+  SdkKeysPage: ({ agentDetails }: { agentDetails: (showSetup: boolean) => React.ReactNode }) =>
+    agentDetails(false),
+}));
 vi.mock("@/hooks/use-two-factor-redirect", () => ({ useTwoFactorRedirectOnError: () => {} }));
 vi.mock("@/utils/orpc", () => ({ orpc: { mcpGrants: { list: { infiniteOptions: () => ({}) } } } }));
 vi.mock("@tanstack/react-query", () => ({
@@ -59,22 +62,30 @@ const bundles = {
 };
 type Lang = keyof typeof bundles;
 
-async function show(lang: Lang, clientName: string | null, lastUsedAt: Date | null = null) {
-  state.items = [
-    {
-      id: "g1",
-      clientId: "client",
-      clientName,
-      createdAt: new Date(Date.now() - 3 * 3_600_000),
-      SdkKey: {
-        scopes: [],
-        ownSandboxesOnly: false,
-        resourceMode: "ALL_OWNED",
-        poolMode: "ALL_USABLE",
-        lastUsedAt,
-      },
-    },
-  ];
+async function show(
+  lang: Lang,
+  clientName: string | null,
+  lastUsedAt: Date | null = null,
+  scopes: string[] = [],
+  none = false,
+) {
+  state.items = none
+    ? []
+    : [
+        {
+          id: "g1",
+          clientId: "client",
+          clientName,
+          createdAt: new Date(Date.now() - 3 * 3_600_000),
+          SdkKey: {
+            scopes,
+            ownSandboxesOnly: false,
+            resourceMode: "ALL_OWNED",
+            poolMode: "ALL_USABLE",
+            lastUsedAt,
+          },
+        },
+      ];
   const i18n = createInstance();
   await i18n.init({
     lng: lang,
@@ -110,7 +121,9 @@ for (const lang of ["en-US", "es-MX"] as const) {
     expect(document.querySelector("img")).toBeNull();
     fireEvent.click(
       screen.getByRole("button", {
-        name: credentials.revoke.actionNamed.replace("{{name}}", () => name),
+        name: credentials.revoke.fullActionNamed
+          .replace("{{action}}", agents.apps.revokeAction)
+          .replace("{{name}}", () => name),
       }),
     );
     const dialog = within(screen.getByRole("alertdialog"));
@@ -119,7 +132,7 @@ for (const lang of ["en-US", "es-MX"] as const) {
       word === name ? agents.apps.typePrompt : agents.apps.typePromptWord,
     );
     const confirm = dialog.getByRole("button", {
-      name: credentials.revoke.confirm,
+      name: agents.apps.revokeAction,
     }) as HTMLButtonElement;
     fireEvent.change(input, { target: { value: `${word}x` } });
     expect(confirm.disabled).toBe(true);
@@ -127,6 +140,40 @@ for (const lang of ["en-US", "es-MX"] as const) {
     expect(confirm.disabled).toBe(false);
     fireEvent.click(confirm);
     expect(state.revoke).toHaveBeenCalledExactlyOnceWith("g1");
+  });
+
+  it(`${lang}: names the app in the revoke title, translates its scopes and keeps apps above setup`, async () => {
+    await show(lang, "Claude Code", null, ["sandboxes:create", "future:scope"]);
+    const chips = [...document.querySelectorAll("[data-scope]")];
+    expect(chips.map((chip) => chip.textContent)).toEqual([
+      bundles[lang].sdkKeys.scopeTitle.sandboxes.create,
+      "future:scope",
+    ]);
+    expect(chips[0]?.getAttribute("title")).toBe("sandboxes:create");
+    const connect = document.querySelector<HTMLDetailsElement>("[data-connect-agent]")!;
+    expect(connect.open).toBe(false);
+    expect(within(connect).getByText(agents.connect.title)).toBeTruthy();
+    expect(within(connect).getByText(agents.connect.claudeLabel)).toBeTruthy();
+    const apps = screen.getByRole("heading", { name: agents.apps.title });
+    expect(apps.compareDocumentPosition(connect) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const revoke = screen.getByRole("button", {
+      name: credentials.revoke.fullActionNamed
+        .replace("{{action}}", agents.apps.revokeAction)
+        .replace("{{name}}", "Claude Code"),
+    });
+    expect(revoke.textContent).toBe(agents.apps.revokeAction);
+    fireEvent.click(revoke);
+    expect(
+      within(screen.getByRole("alertdialog")).getByText(
+        agents.apps.revokeTitle.replace("{{name}}", "Claude Code"),
+      ),
+    ).toBeTruthy();
+  });
+
+  it(`${lang}: an account with no connected app says how one appears`, async () => {
+    await show(lang, null, null, [], true);
+    expect(screen.getByText(agents.apps.emptyTitle)).toBeTruthy();
+    expect(screen.getByText(agents.apps.emptyDescription)).toBeTruthy();
   });
 
   it(`${lang}: shows when the connected app was last used`, async () => {

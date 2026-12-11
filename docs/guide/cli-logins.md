@@ -40,7 +40,8 @@ login "codex"  (definition codex-cli v3, exclusive, copy-back on)
      └─ instance #1      NEEDS_LOGIN
 ```
 
-The dashboard and SDK say login, account and instance. The API paths and
+The dashboard says tool sign-in, account and instance (this guide and the
+SDK shorten the first to login). The API paths and
 code use `credential` (`/v1/credentials`, `CredentialInstance`).
 
 **Instance states** are automatic; there is no manual pause on an instance.
@@ -86,7 +87,7 @@ When logins are available, `GET /v1/capabilities` lists the features
    `POST /v1/credential-definitions`). Start from an
    [example](#example-definitions-user-owned) and check it against the CLI's
    current documentation.
-2. **Create a login** from that definition version. Delivery, copy-back and
+2. **Create tool sign-in** from that definition version. Delivery, copy-back and
    the foreign-hosts opt-in are chosen here, in the dashboard.
 3. **Add an account**, then get a value into an instance: a
    [login sandbox](#login-sandbox) for tools that sign in interactively, or an
@@ -243,7 +244,7 @@ operations (202 with a receipt) and take an `Idempotency-Key`.
 
 For tools that sign in interactively (device code, paste a code, a TUI), the
 dashboard starts a **login sandbox**: **Add account**, **Add another
-instance**, or **Re-login** on an instance.
+instance**, or **Sign in again** on an instance.
 
 1. WS Sandbox Proxy creates a dedicated sandbox from the template you choose, on your own
    hosts first, with egress to the definition's `login.egress.domains` plus
@@ -253,7 +254,7 @@ instance**, or **Re-login** on an instance.
    meanwhile. No value is installed: a re-login starts clean.
 2. Run `login.command` in the login page's terminal (copy it, or let the page
    type it). `browser-callback` sign-ins are not supported.
-3. **Save** runs the optional `verifyCommand`, then captures the declared
+3. **Save tokens** runs the optional `verifyCommand`, then captures the declared
    files. On success the instance becomes READY and the sandbox is destroyed.
    If required files are missing, the session fails, the instance keeps its
    previous value, and the sandbox stays so you can try again.
@@ -272,7 +273,7 @@ up by upload instead (`credential.login_requires_upload`).
 ### Upload
 
 `PUT /v1/credentials/{id}/instances/{instanceId}/value` (scope
-`credentials:write`), or **Upload** in the dashboard. Files are base64; the
+`credentials:write`), or **Upload value** in the dashboard. Files are base64; the
 server checks them, and every env and proxied header value, against the
 definition, then encrypts them. The response is metadata only
 (`storageSeq`, `sizeBytes`, `state`); no route ever returns a value.

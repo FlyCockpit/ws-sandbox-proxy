@@ -1,5 +1,5 @@
 import enValidation from "@wssp/locales/src/en-US/validation.json";
-import { selectOption } from "@/test/select-option";
+import { openSelect, selectOption } from "@/test/select-option";
 
 vi.mock("@wssp/api/sandbox/budgets", () => ({
   consumeCreateConnectBudget: async () => {},
@@ -47,6 +47,8 @@ const server = vi.hoisted(() => ({
   pools: [] as Record<string, unknown>[],
   calls: [] as { procedure: string; input: unknown }[],
   listError: null as unknown,
+  listProbeError: null as unknown,
+  listProbeGate: null as Promise<void> | null,
   pickerError: null as unknown,
   pickerPageSize: 100,
   mintError: null as unknown,
@@ -179,6 +181,8 @@ vi.mock("@/utils/orpc", () => {
             queryKey: ["sdkKeys", "list", "probe", input],
             queryFn: async () => {
               record("listProbe", input);
+              if (server.listProbeGate) await server.listProbeGate;
+              if (server.listProbeError) throw server.listProbeError;
               return {
                 items: structuredClone(
                   server.keys
@@ -299,14 +303,14 @@ beforeAll(async () => {
 });
 
 let client: QueryClient;
-function mount(agent = false) {
+function mount(agent = false, agentDetails?: (showSetup: boolean) => ReactNode) {
   client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   return render(
     <QueryClientProvider client={client}>
       <I18nextProvider i18n={i18n}>
-        <SdkKeysPage lang="en-US" agent={agent} />
+        <SdkKeysPage lang="en-US" agent={agent} agentDetails={agentDetails} />
       </I18nextProvider>
     </QueryClientProvider>,
   );
@@ -351,6 +355,8 @@ beforeEach(() => {
   ];
   server.calls = [];
   server.listError = null;
+  server.listProbeError = null;
+  server.listProbeGate = null;
   server.pickerError = null;
   server.pickerPageSize = 100;
   server.mintError = null;
@@ -925,7 +931,9 @@ describe("revoking an SDK key", () => {
     const user = userEvent.setup();
     mount();
     await screen.findByRole("list", { name: enSdkKeys.title });
-    await user.click(within(row("key-z")).getByRole("button", { name: "Revoke ci key" }));
+    const trigger = within(row("key-z")).getByRole("button", { name: "Revoke key: ci key" });
+    expect(trigger.textContent).toBe("Revoke key");
+    await user.click(trigger);
     const confirm = await screen.findByRole("alertdialog");
     // The name to type is shown above the field, never as a placeholder.
     expect(
@@ -934,7 +942,8 @@ describe("revoking an SDK key", () => {
     expect(confirm.querySelector("[data-confirm-token]")?.textContent).toContain("ci key");
     expect(within(confirm).getByText("Revoke ci key?")).toBeTruthy();
     expect(calls("revoke")).toHaveLength(0);
-    const action = within(confirm).getByRole("button", { name: enCredentials.revoke.confirm });
+    // Object-qualified in the dialog as on the row: "Revoke key".
+    const action = within(confirm).getByRole("button", { name: "Revoke key" });
     expect((action as HTMLButtonElement).disabled).toBe(true);
     await user.type(within(confirm).getByLabelText(enSdkKeys.revoke.typePrompt), "wrong");
     expect((action as HTMLButtonElement).disabled).toBe(true);
@@ -948,7 +957,8 @@ describe("revoking an SDK key", () => {
     expect(await screen.findByText(enSdkKeys.emptyActive.title)).toBeTruthy();
     expect(screen.queryByText(enSdkKeys.empty.title)).toBeNull();
     expect(toast.success).toHaveBeenCalledWith(enSdkKeys.revoke.done);
-    await user.click(screen.getByRole("button", { name: enCredentials.filter.all }));
+    // The filtered empty state resets the filter itself.
+    await user.click(screen.getByRole("button", { name: "Show revoked" }));
     const revoked = await waitFor(() => {
       const found = row("key-z");
       if (!found) throw new Error("no revoked row");
@@ -985,7 +995,7 @@ it("mints selected pool grants alongside independent host/revision grants with a
   await user.click(within(dialog()).getByRole("radio", { name: enSdkKeys.poolMode.SELECTED }));
   await within(dialog()).findByRole("checkbox", { name: /Pool A \(a\)/ });
   expect(within(dialog()).queryByRole("checkbox", { name: /Pool B \(b\)/ })).toBeNull();
-  await user.click(within(dialog()).getByRole("button", { name: enCommon.actions.loadMore }));
+  await user.click(within(dialog()).getByRole("button", { name: "Load more pools" }));
   await user.click(await within(dialog()).findByRole("checkbox", { name: /Pool B \(b\)/ }));
   await user.click(within(dialog()).getByRole("checkbox", { name: "Alpha (alpha)" }));
   await user.click(within(dialog()).getByRole("checkbox", { name: /Ubuntu \(ubuntu\)/ }));
@@ -1093,9 +1103,17 @@ it("identifies owned pools in both selected grants and revision discovery", asyn
   await user.click(within(dialog()).getByRole("radio", { name: enSdkKeys.poolMode.SELECTED }));
   await within(dialog()).findByText(enSdkKeys.form.ownedPool);
   await user.click(within(dialog()).getByRole("radio", { name: /Only selected hosts/ }));
-  expect(within(dialog()).getByRole("option", { name: /My pool/ }).textContent).toContain(
-    enSdkKeys.form.ownedPool,
-  );
+  const picker = within(dialog()).getByRole("combobox", {
+    name: enSdkKeys.poolMode.revisionContext,
+  });
+  expect(picker.textContent).toContain("Choose a pool (optional)");
+  const popup = await openSelect(user, picker);
+  const ownedPool = await popup.findByRole("option", { name: /My pool/ });
+  expect(ownedPool.textContent).toContain(enSdkKeys.form.ownedPool);
+  await user.click(ownedPool);
+  expect(picker.textContent).toContain("My pool");
+  await selectOption(user, picker, enSdkKeys.poolMode.choosePool);
+  expect(picker.textContent).toContain(enSdkKeys.poolMode.choosePool);
 });
 
 it("mints own-sandboxes-only when the checkbox is selected", async () => {
@@ -1113,7 +1131,7 @@ it("mints own-sandboxes-only when the checkbox is selected", async () => {
 
 it("uses the deployment expiry policy for agent tokens and submits own-only by default", async () => {
   const user = userEvent.setup();
-  mount(true);
+  mount(true, (open) => <details data-agent-setup="" open={open} />);
   await user.click(screen.getByRole("button", { name: enAgents.mint.action }));
   await user.type(await within(dialog()).findByLabelText(enCredentials.form.name), "helper");
   await chooseCustom(user);
@@ -1133,6 +1151,7 @@ it("uses the deployment expiry policy for agent tokens and submits own-only by d
   await user.click(screen.getByRole("option", { name: enCredentials.expiry["30d"] }));
   await user.click(within(dialog()).getByRole("button", { name: enAgents.mint.submit }));
   await screen.findByText(enCredentials.reveal.onceWarning);
+  expect(document.querySelector<HTMLDetailsElement>("[data-agent-setup]")?.open).toBe(true);
   expect(calls("create")[0]?.input).toMatchObject({
     ownSandboxesOnly: true,
     expiresAt: expect.any(Date),
@@ -1301,7 +1320,7 @@ it("marks an existing no-expiry agent token as blocked by policy, without hiding
   const blocked = row("agent-never");
   expect(blocked.getAttribute("data-blocked-by-policy")).toBe("true");
   expect(within(blocked).getByText(enAgents.expiry.blockedByPolicy)).toBeTruthy();
-  expect(within(blocked).getByRole("button", { name: "Revoke never" })).toBeTruthy();
+  expect(within(blocked).getByRole("button", { name: "Revoke token: never" })).toBeTruthy();
   const dated = row("agent-dated");
   expect(dated.getAttribute("data-blocked-by-policy")).toBeNull();
   expect(within(dated).queryByText(enAgents.expiry.blockedByPolicy)).toBeNull();
@@ -1330,12 +1349,12 @@ it("revoking an agent token says the agent token was revoked", async () => {
   const user = userEvent.setup();
   mount(true);
   await screen.findByText("wssp_agent_abcdefghijkl…");
-  await user.click(within(row("agent-z")).getByRole("button", { name: "Revoke ci agent" }));
+  await user.click(within(row("agent-z")).getByRole("button", { name: "Revoke token: ci agent" }));
   const confirm = await screen.findByRole("alertdialog");
   // The dialog speaks of a token, not a key.
   expect(within(confirm).getByText(enAgents.revoke.description)).toBeTruthy();
   await user.type(within(confirm).getByLabelText(enAgents.revoke.typePrompt), "ci agent");
-  await user.click(within(confirm).getByRole("button", { name: enCredentials.revoke.confirm }));
+  await user.click(within(confirm).getByRole("button", { name: "Revoke token" }));
   await waitFor(() => expect(toast.success).toHaveBeenCalledWith(enAgents.revoke.done));
   expect(toast.success).not.toHaveBeenCalledWith(enSdkKeys.revoke.done);
   await user.click(screen.getByRole("button", { name: enCredentials.filter.all }));
@@ -1741,10 +1760,13 @@ describe("use this key (design-review2 #5)", () => {
   it("the page shows the API base URL, SDK and CLI snippets and guide paths, never a key", async () => {
     mount();
     const block = await waitFor(() => {
-      const found = document.querySelector<HTMLElement>("[data-use-sdk-key]");
+      const found = document.querySelector<HTMLDetailsElement>("[data-use-sdk-key]");
       if (!found) throw new Error("no block");
       return found;
     });
+    // Reference material: titled, and open while the account has no key yet.
+    expect(within(block).getByText("How to use an SDK key")).toBeTruthy();
+    await waitFor(() => expect(block.open).toBe(true));
     const origin = window.location.origin;
     expect(within(block).getByText(`${origin}/v1`)).toBeTruthy();
     expect(block.textContent).toContain(
@@ -1770,7 +1792,8 @@ describe("use this key (design-review2 #5)", () => {
       if (!found) throw new Error("no panel");
       return found;
     });
-    const block = document.querySelector("[data-use-sdk-key]")!;
+    const block = document.querySelector<HTMLDetailsElement>("[data-use-sdk-key]")!;
+    expect(block.open).toBe(true);
     expect(panel.compareDocumentPosition(block) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(document.querySelectorAll("[data-use-sdk-key]")).toHaveLength(1);
     expect(block.textContent).not.toContain(server.secrets[0]!);
@@ -1778,6 +1801,112 @@ describe("use this key (design-review2 #5)", () => {
     mount(true);
     await waitFor(() => expect(row("key-1")).toBeTruthy());
     expect(document.querySelector("[data-use-sdk-key]")).toBeNull();
+  });
+});
+
+describe("cycle 5: settings copy and disclosure", () => {
+  it.each([
+    { agent: false, labels: enSdkKeys },
+    { agent: true, labels: enAgents },
+  ])(
+    "waits for and retries the revoked-credential probe ($labels.title)",
+    async ({ agent, labels }) => {
+      const probe = Promise.withResolvers<void>();
+      server.listProbeGate = probe.promise;
+      server.listProbeError = new Error("Request failed");
+      const user = userEvent.setup();
+      mount(agent);
+      await waitFor(() => expect(calls("listProbe")).toHaveLength(1));
+      expect(screen.queryByText(labels.empty.title)).toBeNull();
+      expect(screen.queryByText(labels.emptyActive.title)).toBeNull();
+      probe.resolve();
+      const retry = await screen.findByRole("button", { name: enCommon.actions.tryAgain });
+      expect(screen.queryByText(labels.empty.title)).toBeNull();
+      server.listProbeError = null;
+      await user.click(retry);
+      expect(await screen.findByText(labels.empty.title)).toBeTruthy();
+      expect(calls("listProbe")).toHaveLength(2);
+    },
+  );
+
+  it("an empty allowlist reads None, never a dangling colon", async () => {
+    server.keys = [
+      {
+        id: "key-n",
+        name: "narrow",
+        resourceMode: "ALLOWLIST",
+        poolMode: "SELECTED",
+        poolAllowlist: [],
+        scopes: ["sandboxes:read"],
+        lookupPrefix: "wssp_sdk_abcdefghijkl",
+        lastUsedAt: null,
+        revokedAt: null,
+        expiresAt: null,
+        createdAt: new Date(),
+        hostAllowlist: [],
+        revisionAllowlist: [],
+      },
+    ];
+    mount();
+    await screen.findByRole("list", { name: enSdkKeys.title });
+    const key = row("key-n");
+    expect(key.querySelector("[data-allowlist=hosts]")?.textContent).toBe("Hosts: None");
+    expect(key.querySelector("[data-allowlist=templates]")?.textContent).toBe(
+      "Template revisions: None",
+    );
+    expect(key.querySelector("[data-allowlist=pools]")?.textContent).toBe("Pools: None");
+  });
+
+  it("the CLI hint sits below the page heading on SDK keys only", async () => {
+    const view = mount();
+    const heading = await screen.findByRole("heading", { level: 1, name: enSdkKeys.title });
+    const hint = document.querySelector<HTMLElement>("[data-cli-hint]")!;
+    expect(hint.textContent).toContain(enSdkKeys.cliHint);
+    expect(heading.compareDocumentPosition(hint) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    view.unmount();
+    mount(true);
+    await screen.findByRole("heading", { level: 1, name: enAgents.title });
+    expect(document.querySelector("[data-cli-hint]")).toBeNull();
+  });
+
+  it("the first-use empty state creates a key itself", async () => {
+    const user = userEvent.setup();
+    mount();
+    await screen.findByText(enSdkKeys.empty.title);
+    const create = screen.getAllByRole("button", { name: enSdkKeys.mint.action });
+    expect(create).toHaveLength(2);
+    await user.click(create[1]!);
+    expect(within(dialog()).getByRole("button", { name: "Create SDK key" })).toBeTruthy();
+  });
+
+  it("the closed Resources section names what is selected by type", async () => {
+    server.hosts = [{ id: "host-a", slug: "alpha", label: "Alpha" }];
+    const user = userEvent.setup();
+    mount();
+    await openMint(user);
+    const summary = () =>
+      dialog().querySelector('[data-section="resources"] [data-slot="advanced-section-summary"]')
+        ?.textContent;
+    expect(summary()).toBe(enSdkKeys.form.mode.ALL_OWNED);
+    await user.click(within(dialog()).getByRole("radio", { name: /Only selected hosts/ }));
+    expect(summary()).toBe("Only selected resources (none chosen)");
+    await user.click(await within(dialog()).findByRole("checkbox", { name: "Alpha (alpha)" }));
+    expect(summary()).toBe("1 host");
+    await user.click(await within(dialog()).findByRole("checkbox", { name: "work" }));
+    expect(summary()).toBe("1 host · 1 tool sign-in");
+  });
+
+  it("a failed agent expiry policy load keeps the sheet closable by name", async () => {
+    server.policyError = new Error("network");
+    const user = userEvent.setup();
+    mount(true);
+    await screen.findByRole("heading", { level: 1, name: enAgents.title });
+    await user.click(screen.getAllByRole("button", { name: enAgents.mint.action })[0]!);
+    const sheet = await screen.findByRole("dialog");
+    expect(within(sheet).getByText(enAgents.mint.title)).toBeTruthy();
+    await user.click(within(sheet).getByRole("button", { name: enCommon.actions.close }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    server.policyError = null;
   });
 });
 

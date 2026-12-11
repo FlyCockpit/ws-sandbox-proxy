@@ -1,18 +1,18 @@
 {
   "title": "Sandbox tool sign-ins",
-  "description": "Log in to a CLI once per token set; WS Sandbox Proxy keeps each value encrypted and write-only, and installs it in the sandboxes you attach it to.",
+  "description": "Sign in to a sandbox tool once per token set. WS Sandbox Proxy keeps each value encrypted and write-only, and delivers it to the sandboxes you attach it to.",
   "unavailable": {
     "title": "Tool sign-ins are not available",
     "description": "This server has not enabled Tool sign-ins. Ask the operator to enable them."
   },
-  "readOnly": "Tool sign-ins are switched off on this server. You can review and delete logins, but not create or change them.",
+  "readOnly": "Tool sign-ins are switched off on this server. You can review and delete tool sign-ins, but not create or change them.",
   "empty": {
-    "title": "No logins yet",
-    "description": "Add a definition below, then create a login from it."
+    "title": "No tool sign-ins yet",
+    "description": "Add a definition below, then create a tool sign-in from it."
   },
   "list": {
-    "heading": "Your logins",
-    "label": "Logins",
+    "heading": "Your tool sign-ins",
+    "label": "Tool sign-ins",
     "definition": "{{name}} (version {{version}})"
   },
   "mode": {
@@ -24,9 +24,9 @@
     "PROXY": "Proxied (value never enters the sandbox)"
   },
   "definitions": {
-    "heading": "Definitions",
-    "description": "JSON documents that describe how a CLI logs in and where its tokens live. Each saved version is immutable.",
-    "label": "Login definitions",
+    "heading": "Tool sign-in definitions",
+    "description": "JSON documents that describe how a tool signs in and where its tokens live. Each saved version is immutable.",
+    "label": "Tool sign-in definitions",
     "title": "{{name}} v{{version}}",
     "digest": "Digest {{digest}}",
     "archived": "Archived",
@@ -35,7 +35,7 @@
     "add": "Add definition",
     "adding": "Adding…",
     "added": "Definition saved.",
-    "addTitle": "Add a login definition",
+    "addTitle": "Add a tool sign-in definition",
     "addDescription": "Paste the definition JSON. Saving a definition with an existing id adds a new version of it.",
     "json": "Definition JSON",
     "jsonHint": "Checked as you type with the same rules the server applies.",
@@ -46,20 +46,26 @@
     },
     "archive": "Archive",
     "archiveTitle": "Archive {{name}} v{{version}}?",
-    "archiveDescription": "Archived versions can't be used for new logins or re-pins. Logins already pinned to it keep working.",
+    "archiveDescription": "Archived versions can't be used for new tool sign-ins or version changes. Tool sign-ins already pinned to this version keep working.",
     "archivedDone": "Definition archived.",
     "empty": {
       "title": "No definitions yet",
-      "description": "Add a definition to describe a CLI's login command and token files or environment variables."
-    }
+      "description": "Add a definition to describe a tool's sign-in command and its token files or environment variables."
+    },
+    "archiveConfirm": "Archive definition",
+    "viewNamed": "View {{name}} v{{version}}",
+    "archiveNamed": "Archive {{name}} v{{version}}",
+    "summary_one": "{{count}} definition",
+    "summary_other": "{{count}} definitions",
+    "summaryNone": "None yet"
   },
   "create": {
-    "action": "Create login",
-    "title": "Create a login",
-    "description": "A login pins one definition version. Add accounts and instances on its page afterwards.",
-    "submit": "Create login",
+    "action": "Create tool sign-in",
+    "title": "Create a tool sign-in",
+    "description": "A tool sign-in pins one definition version. Add accounts and instances on its page afterwards.",
+    "submit": "Create tool sign-in",
     "submitting": "Creating…",
-    "done": "Login “{{name}}” created.",
+    "done": "Tool sign-in “{{name}}” created.",
     "modeExclusive": "Exclusive: each instance is used by one sandbox at a time, and its tokens are copied back when the sandbox stops.",
     "modeShareable": "Shareable: several sandboxes can use one instance at once. Nothing is copied back."
   },
@@ -75,7 +81,7 @@
     "moreDefinitions": "Load more definitions",
     "noDefinitions": "No definitions are available. Add one first.",
     "delivery": "Delivery",
-    "deliveryHint": "Proxied delivery keeps API keys out of the sandbox entirely. Delivery can't be changed after the login is created.",
+    "deliveryHint": "Proxied delivery keeps API keys out of the sandbox entirely. Delivery can't be changed after the tool sign-in is created.",
     "copyBack": "Copy tokens back when a sandbox stops",
     "foreignAllowed": "Allow hosts I don't own (shared pools)",
     "checkpoint": "Checkpoint interval in minutes (optional)",
@@ -87,18 +93,19 @@
     "maxConcurrentRange": "Enter a whole number from 1 to 100000, or leave it empty."
   },
   "warning": {
-    "shareRotation": "This login is shareable, and its definition says the tokens may rotate. Sandboxes sharing one instance can sign each other out; prefer separate instances.",
-    "foreign": "Hosts you don't own will receive this login's values, and their operators could read them. Only allow this for hosts whose operators you trust."
+    "shareRotation": "This tool sign-in is shareable, and its definition says the tokens may rotate. Sandboxes sharing one instance can sign each other out; prefer separate instances.",
+    "foreign": "Hosts you don't own will receive this tool sign-in's values, and their operators could read them. Only allow this for hosts whose operators you trust."
   },
   "detail": {
-    "back": "All logins",
-    "notFound": "This login doesn't exist or was deleted."
+    "back": "All tool sign-ins",
+    "notFound": "This tool sign-in doesn't exist or was deleted.",
+    "notFoundDescription": "Go back to all tool sign-ins to open another one or create a new one."
   },
   "settings": {
     "heading": "Settings",
     "mode": "Sharing",
     "delivery": "Delivery",
-    "deliveryFixed": "(set when the login was created)",
+    "deliveryFixed": "(set when the tool sign-in was created)",
     "checkpoints": "Checkpoints",
     "checkpointsOff": "Off",
     "checkpointsEvery": "Every {{minutes}} minutes",
@@ -106,20 +113,21 @@
     "copyBack": "Copy back",
     "copyBackHint": "Save refreshed tokens from the sandbox when it stops.",
     "foreign": "Hosts you don't own",
-    "foreignHint": "Off: this login only runs on your own hosts.",
+    "foreignHint": "Off: this tool sign-in only runs on your own hosts.",
     "foreignConfirmTitle": "Allow hosts you don't own?",
-    "foreignConfirm": "Allow",
-    "saved": "Settings saved."
+    "foreignConfirm": "Allow hosts I don't own",
+    "saved": "Settings saved.",
+    "checkpointsHint": "Saves refreshed tokens periodically while a sandbox runs, so they can be recovered if a host stops unexpectedly."
   },
   "edit": {
-    "title": "Edit login",
-    "description": "Rename the login or change how often tokens are checkpointed.",
+    "title": "Edit tool sign-in",
+    "description": "Rename this tool sign-in or change how often tokens are checkpointed.",
     "saved": "Saved."
   },
   "repin": {
     "action": "Change version",
     "title": "Change the definition version of {{name}}",
-    "description": "Moves the login to another version of the same definition. Stored values are re-encrypted for the new version. Not possible while a sandbox is using the login.",
+    "description": "Moves the tool sign-in to another version of the same definition. Stored values are re-encrypted for the new version. Not possible while a sandbox is using the tool sign-in.",
     "version": "New version",
     "noVersions": "No other version of this definition is available.",
     "confirmErase": "This change erases the stored proxied values. Type “{{name}}” to confirm.",
@@ -129,12 +137,12 @@
     "done": "Definition version changed."
   },
   "delete": {
-    "action": "Delete login",
+    "action": "Delete tool sign-in",
     "title": "Delete {{name}}?",
-    "description": "Deletes the login with all its accounts, instances and stored values. It is refused while a sandbox is using the login.",
-    "typePrompt": "Type the login's name to confirm",
-    "copyName": "Copy the login name",
-    "done": "Login deleted."
+    "description": "Deletes this tool sign-in along with all its accounts, instances and stored values. Refused while a sandbox is using it.",
+    "typePrompt": "Type the tool sign-in name to confirm",
+    "copyName": "Copy tool sign-in name",
+    "done": "Tool sign-in deleted."
   },
   "accounts": {
     "heading": "Accounts",
@@ -161,7 +169,10 @@
       "title": "No accounts yet",
       "description": "Add an account, add an instance to it, then upload a value."
     },
-    "addEmpty": "Add empty account"
+    "addEmpty": "Add empty account",
+    "renameNamed": "Rename {{name}}",
+    "deleteNamed": "Delete account: {{name}}",
+    "deleteConfirm": "Delete account"
   },
   "instances": {
     "heading": "Instances",
@@ -169,16 +180,16 @@
     "unnamed": "Instance {{ordinal}}",
     "empty": "No instances.",
     "addTitle": "Add an instance to {{account}}",
-    "addDescription": "An instance is an independent set of tokens. WS Sandbox Proxy cannot check that it belongs to this provider account; log in to it with the same account.",
-    "exclusiveHint": "Each instance of an exclusive login is used by one sandbox at a time.",
+    "addDescription": "An instance is an independent set of tokens. WS Sandbox Proxy cannot check that it belongs to this provider account; sign in to it with the same account.",
+    "exclusiveHint": "Each instance of an exclusive tool sign-in is used by one sandbox at a time.",
     "added": "Instance added.",
     "editTitle": "Edit instance",
     "state": {
       "READY": "Ready",
-      "NEEDS_LOGIN": "Needs login",
+      "NEEDS_LOGIN": "Needs sign-in",
       "EMPTY": "Empty"
     },
-    "loginInProgress": "Login in progress",
+    "loginInProgress": "Sign-in in progress",
     "holders": "In use by {{count}} of {{capacity}}",
     "holdersUnlimited": "In use by {{count}} (no limit)",
     "lastCapture": "Last saved {{when}}",
@@ -189,70 +200,76 @@
     "deletePrompt": "Type the instance's name to confirm",
     "copyName": "Copy the instance name",
     "deleted": "Instance deleted.",
-    "addEmpty": "Add empty instance"
+    "addEmpty": "Add empty instance",
+    "edit": "Edit instance",
+    "delete": "Delete instance",
+    "editNamed": "Edit instance: {{name}}",
+    "deleteNamed": "Delete instance: {{name}}",
+    "reloginNamed": "Sign in again: {{name}}",
+    "uploadNamed": "Upload value for {{name}}"
   },
   "upload": {
-    "action": "Upload",
+    "action": "Upload value",
     "title": "Upload a value for {{name}}",
     "description": "Values are write-only: WS Sandbox Proxy encrypts them and never shows them again.",
     "replaces": "Uploading replaces the stored value.",
     "optional": "{{name}} (optional)",
     "filesHint": "Pick each file from your computer. At most {{max}} KiB in total. Upload directory contents through the API.",
-    "submit": "Upload",
+    "submit": "Upload value",
     "submitting": "Uploading…",
     "done": "Value stored.",
     "problem": {
       "missing": "Fill in every required entry.",
       "nothing": "Enter at least one value.",
-      "tooLarge": "The files are larger than this definition allows."
+      "tooLarge": "The selected files exceed this definition's size limit. Choose smaller files or leave out optional ones, then upload again."
     }
   },
   "problem": {
-    "notFound": "This login no longer exists.",
+    "notFound": "This tool sign-in no longer exists.",
     "definitionNotFound": "That definition version is not available (it may be archived).",
     "accountNotFound": "This account no longer exists.",
     "instanceNotFound": "This instance no longer exists.",
     "nameTaken": "That name is already used.",
-    "busy": "A sandbox or a login session is using it. Free it or wait, then try again.",
-    "repinBlocked": "A sandbox is using this login, or tokens from a stopped sandbox still need to be recovered or saved. Try again once they settle.",
-    "repinIncompatible": "That version changes the sharing mode or no longer supports proxied delivery, so the login can't move to it.",
-    "repinConfirmErase": "This version changes the proxy settings. Type the login's name to erase the stored values and continue.",
-    "valueInvalid": "The value doesn't match the definition.",
+    "busy": "A sandbox or a sign-in session is using it. Free it or wait, then try again.",
+    "repinBlocked": "A sandbox is using this tool sign-in, or tokens from a stopped sandbox still need to be recovered or saved. Try again once they settle.",
+    "repinIncompatible": "That version changes the sharing mode or no longer supports proxied delivery, so the tool sign-in can't move to it.",
+    "repinConfirmErase": "This version changes the proxy settings. Type the tool sign-in name to erase the stored values and continue.",
+    "valueInvalid": "The uploaded value doesn't match this definition's expected files or environment variables. Check each entry and try again.",
     "valueInvalidEntry": "The value for {{entry}} doesn't match the definition.",
     "definitionInvalid": "The definition is invalid.",
-    "schemaVersionUnsupported": "This schemaVersion is not supported.",
-    "definitionCorrupt": "The stored definition no longer matches its digest. Re-pin the login to a fresh version.",
-    "limit": "A login limit was reached.",
+    "schemaVersionUnsupported": "This server doesn't support this definition's schema version. Use an earlier schema version and try again.",
+    "definitionCorrupt": "The stored definition no longer matches its digest. Use Change version to move the tool sign-in to a fresh version.",
+    "limit": "You've reached a tool sign-in limit for this account. Delete an unused tool sign-in, account or instance, then try again.",
     "unavailable": "Tool sign-ins are not available on this server right now.",
     "rateLimited": "Too many changes in a short time. Wait a moment and try again.",
     "forbidden": "This change needs a current sign-in by the account owner. Sign in again and retry.",
-    "generic": "Something went wrong. Try again."
+    "generic": "Couldn't complete that request. Check your connection and try again."
   },
   "picker": {
     "heading": "Tool sign-ins",
-    "hint": "Install up to 8 logins in the new sandbox. Account and instance choices apply to this create only.",
-    "login": "Login",
-    "chooseLogin": "Choose a login",
-    "loginRequired": "Choose a login.",
+    "hint": "Install up to 8 tool sign-ins in the new sandbox. Account and instance choices apply to this create only.",
+    "login": "Tool sign-in",
+    "chooseLogin": "Choose a tool sign-in",
+    "loginRequired": "Choose a tool sign-in.",
     "account": "Account",
     "instance": "Instance",
     "any": "Any available",
     "paused": "{{name}} (paused)",
     "instanceOption": "{{name}} · {{state}}",
     "oneShot": "This choice applies to this request only; a later start picks any available instance again.",
-    "add": "Add a login",
+    "add": "Add a tool sign-in",
     "remove": "Remove",
-    "max": "At most {{max}} logins per sandbox.",
-    "proxyNote": "Proxied logins can be attached later only to a sandbox created with one: name a proxied login here to turn on the credential proxy for this sandbox. Whether a host can run the proxy depends on the host."
+    "max": "At most {{max}} tool sign-ins per sandbox.",
+    "proxyNote": "Proxied tool sign-ins can be attached later only to a sandbox created with one: name a proxied tool sign-in here to turn on the credential proxy for this sandbox. Whether a host can run the proxy depends on the host."
   },
   "session": {
     "addAccount": "Add account",
     "addInstance": "Add another instance",
-    "relogin": "Re-login",
-    "title": "Login session",
-    "titleNamed": "Log in: {{name}}",
-    "description": "Run the login command in the terminal below, then save. The tokens are stored encrypted; WS Sandbox Proxy never shows them.",
-    "notFound": "This login session doesn't exist.",
+    "relogin": "Sign in again",
+    "title": "Sign-in session",
+    "titleNamed": "Sign in: {{name}}",
+    "description": "Run the sign-in command in the terminal below, then save the tokens. They are stored encrypted; WS Sandbox Proxy never shows them.",
+    "notFound": "This sign-in session doesn't exist.",
     "stateHeading": "Status",
     "state": {
       "PROVISIONING": "Starting",
@@ -264,33 +281,33 @@
       "EXPIRED": "Expired"
     },
     "stateHint": {
-      "PROVISIONING": "Starting the login sandbox. This page updates on its own.",
-      "READY": "Attach the terminal, run the login command, then choose Save.",
+      "PROVISIONING": "Starting the sign-in sandbox. This page updates on its own.",
+      "READY": "Attach the terminal, run the sign-in command, then choose Save tokens.",
       "SAVING": "Saving the tokens…",
       "SAVED": "Saved. The instance is ready to use.",
-      "FAILED": "The saved tokens were incomplete. Fix the login in the terminal, then choose Save again.",
+      "FAILED": "The saved tokens were incomplete. Fix the sign-in in the terminal, then choose Save tokens again.",
       "CANCELLED": "Cancelled. The instance was not changed.",
-      "EXPIRED": "The login sandbox expired before the tokens were saved. The instance was not changed."
+      "EXPIRED": "The sign-in sandbox expired before the tokens were saved. The instance was not changed."
     },
-    "expires": "Login sandbox ends: {{when}}",
-    "foreignHost": "This login sandbox runs on a host you don't own; its operator could read the tokens.",
-    "backToLogin": "Back to the login",
-    "openHeading": "Login in progress",
-    "resume": "Open the login session",
+    "expires": "Sign-in sandbox ends: {{when}}",
+    "foreignHost": "This sign-in sandbox runs on a host you don't own; its operator could read the tokens.",
+    "backToLogin": "Back to the tool sign-in",
+    "openHeading": "Sign-in in progress",
+    "resume": "Open the sign-in session",
     "command": {
-      "heading": "Login command",
+      "heading": "Sign-in command",
       "hint": "Copy it, or attach the terminal and use “Type it for me”.",
-      "copy": "Copy login command",
-      "doneWhenExits": "The login is complete when this command exits.",
-      "unsupported": "This login uses a browser callback, which WS Sandbox Proxy can't run yet. Upload a value instead."
+      "copy": "Copy sign-in command",
+      "doneWhenExits": "The sign-in is complete when this command exits.",
+      "unsupported": "This tool sign-in uses a browser callback, which WS Sandbox Proxy can't run yet. Upload a value instead."
     },
     "actions": {
       "heading": "Finish",
-      "hint": "Save copies the tokens from the login sandbox and stores them encrypted. Check runs the definition's verify command.",
-      "save": "Save",
+      "hint": "Save tokens copies the tokens from the sign-in sandbox and stores them encrypted. Check sign-in runs the definition's verify command.",
+      "save": "Save tokens",
       "saving": "Saving…",
-      "verify": "Check login",
-      "cancel": "Cancel login"
+      "verify": "Check sign-in",
+      "cancel": "Cancel sign-in"
     },
     "verify": {
       "running": "Checking…",
@@ -299,37 +316,37 @@
       "unknown": "The check ended without an exit code."
     },
     "saveRequested": "Saving the tokens.",
-    "cancelled": "Login cancelled.",
-    "cancelTitle": "Cancel this login?",
-    "cancelDescription": "The login sandbox is destroyed and nothing is saved. The instance keeps its current value.",
+    "cancelled": "Sign-in cancelled.",
+    "cancelTitle": "Cancel this sign-in?",
+    "cancelDescription": "The sign-in sandbox is destroyed and nothing is saved. The instance keeps its current value.",
     "keepWorking": "Keep working",
     "consent": {
       "title": "Use a host you don't own?",
-      "warning": "None of your own hosts in this pool can run the login sandbox. A host you don't own would receive the tokens, and its operator could read them.",
-      "checkbox": "I understand; use a host I don't own for this login",
+      "warning": "None of your own hosts in this pool can run the sign-in sandbox. A host you don't own would receive the tokens, and its operator could read them.",
+      "checkbox": "I understand; use a host I don't own for this sign-in",
       "required": "Tick the box to allow a host you don't own, or choose another target."
     },
     "start": {
-      "titleAccount": "Add an account by logging in",
+      "titleAccount": "Add an account by signing in",
       "titleInstance": "Add another instance to {{account}}",
-      "titleRelogin": "Log in again: {{instance}}",
-      "description": "WS Sandbox Proxy starts a small, short-lived sandbox where you run the CLI's login command. Nothing is installed in it from this login first.",
-      "unverifiedAccount": "WS Sandbox Proxy can't check which provider account you log in to. Use one account here per provider account.",
+      "titleRelogin": "Sign in again: {{instance}}",
+      "description": "WS Sandbox Proxy starts a small, short-lived sandbox where you run the tool's sign-in command. Nothing from this tool sign-in is installed in it first.",
+      "unverifiedAccount": "WS Sandbox Proxy can't check which provider account you sign in to. Use one account here per provider account.",
       "reloginHint": "The new tokens replace this instance's value when you save.",
       "accountName": "Account name (optional)",
       "instanceName": "Instance name (optional)",
       "option": "{{label}} ({{slug}})",
-      "ownHostHint": "Only your own hosts can run a login sandbox directly.",
-      "placementRequired": "Choose where the login sandbox runs.",
-      "templateRequired": "Choose a template with the CLI installed.",
+      "ownHostHint": "Only your own hosts can run a sign-in sandbox directly.",
+      "placementRequired": "Choose where the sign-in sandbox runs.",
+      "templateRequired": "Choose a template with the tool installed.",
       "egress": "Extra network domains (optional)",
-      "egressHint": "One per line, added to the definition's login domains.",
+      "egressHint": "One per line, added to the definition's sign-in domains.",
       "egressInvalid": "Enter at most 32 domains, one per line, with no spaces.",
       "timeout": "Time limit in minutes",
       "timeoutHint": "1 to {{max}}. The sandbox ends after this time if you haven't saved.",
       "timeoutRange": "Enter a whole number of minutes from 1 to {{max}}.",
-      "uploadHint": "Open the instance's Upload to store a value directly.",
-      "submit": "Start login",
+      "uploadHint": "Open the instance's Upload value to store a value directly.",
+      "submit": "Start sign-in",
       "submitting": "Starting…",
       "networkSection": "Network",
       "networkNone": "No extra domains",
@@ -337,7 +354,8 @@
       "networkSummary_other": "{{count}} extra domains",
       "lifetimeSection": "Lifetime",
       "lifetimeSummary": "Ends after {{minutes}} min"
-    }
+    },
+    "notFoundDescription": "It may have ended or been cancelled. Go back to all tool sign-ins and start a new one from the tool sign-in's page."
   },
   "leases": {
     "show": "Holders and recovery",
@@ -355,18 +373,21 @@
     },
     "kind": {
       "WORKLOAD": "Sandbox",
-      "LOGIN": "Login session"
+      "LOGIN": "Sign-in session"
     },
     "checkpoint": "Checkpoint #{{seq}} saved {{when}}",
     "noCheckpoint": "No checkpoint newer than the stored value.",
     "forceRelease": "Force release",
     "releasing": "Releasing…",
     "forceReleaseTitle": "Force release this lease?",
-    "forceReleaseDescription": "The instance becomes free at once. The sandbox's copy of the login is no longer saved back, and its files are removed at its next start.",
-    "lostRotation": "If the provider rotated the tokens inside that sandbox, the newest tokens are lost and the stored value may stop working, so you may need to log in again.",
+    "forceReleaseDescription": "The instance becomes free at once. The sandbox's copy of the tool sign-in is no longer saved back, and its files are removed at its next start.",
+    "lostRotation": "If the provider rotated the tokens inside that sandbox, the newest tokens are lost and the stored value may stop working, so you may need to sign in again.",
     "promote": "Keep checkpoint #{{seq}} as the stored value",
     "released": "Lease released.",
-    "releasedPromoted": "Lease released; checkpoint #{{seq}} is now the stored value."
+    "releasedPromoted": "Lease released; checkpoint #{{seq}} is now the stored value.",
+    "description": "Sandboxes and sign-in sessions currently using this instance's tokens.",
+    "summary_one": "{{count}} holder",
+    "summary_other": "{{count}} holders"
   },
   "rejected": {
     "heading": "Rejected captures",
@@ -377,18 +398,18 @@
     "discard": "Discard rejected captures",
     "discardTitle": "Discard the rejected captures of {{name}}?",
     "discardDescription": "Hosts delete these captures. They can't be recovered afterwards.",
-    "discardConfirm": "Discard",
+    "discardConfirm": "Discard captures",
     "discarding": "Discarding…",
     "discarded_one": "Discarded {{count}} capture.",
     "discarded_other": "Discarded {{count}} captures."
   },
   "events": {
     "heading": "Activity",
-    "label": "Login activity",
+    "label": "Tool sign-in activity",
     "empty": "No activity yet.",
     "type": {
-      "created": "Login created",
-      "deleted": "Login deleted",
+      "created": "Tool sign-in created",
+      "deleted": "Tool sign-in deleted",
       "settings_changed": "Settings changed",
       "policy_changed": "Copy-back or host policy changed",
       "repinned": "Definition version changed",
@@ -401,19 +422,19 @@
       "capture_failed": "Saving tokens failed",
       "capture_lost": "Tokens could not be saved back",
       "recovery_required": "Recovery required",
-      "needs_login": "Needs login",
+      "needs_login": "Needs sign-in",
       "force_released": "Lease force-released",
       "checkpoint_promoted": "Checkpoint kept as the stored value",
       "rejected_discarded": "Rejected captures discarded",
-      "login_started": "Login started",
-      "login_saved": "Login saved",
-      "login_failed": "Login incomplete",
-      "login_cancelled": "Login cancelled",
-      "bundle_redelivered": "Login sent again after a host reconnect",
-      "bundle_redelivery_refused": "Repeated login request refused"
+      "login_started": "Sign-in started",
+      "login_saved": "Sign-in saved",
+      "login_failed": "Sign-in incomplete",
+      "login_cancelled": "Sign-in cancelled",
+      "bundle_redelivered": "Tool sign-in sent again after a host reconnect",
+      "bundle_redelivery_refused": "Repeated tool sign-in request refused"
     }
   },
-  "subtitle": "Save sign-ins for Claude Code, Codex, gh and other tools you run inside sandboxes. For wssp login and its sessions, go to",
+  "subtitle": "For tools you run inside sandboxes, such as Claude Code, Codex or gh. To sign in to the wssp CLI on your computer, go to",
   "cliLink": "wssp CLI",
   "pageTitle": "Sandbox tool sign-ins"
 }

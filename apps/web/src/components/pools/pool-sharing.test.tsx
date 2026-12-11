@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import common from "@wssp/locales/src/en-US/common.json";
 import credentials from "@wssp/locales/src/en-US/credentials.json";
@@ -26,6 +26,7 @@ const rows = vi.hoisted(() => ({
   hosts: [] as unknown[],
   /** Every host the account owns (the unfiltered list); null: same as `hosts`. */
   ownHosts: null as unknown[] | null,
+  ownHostsError: null as unknown,
 }));
 const CLOSED_POLICY = {
   hosts: 2,
@@ -53,25 +54,29 @@ vi.mock("@/utils/orpc", () => {
       ...options,
       // The same list read with another input is another query.
       queryKey: [name, options.input?.(undefined)],
-      queryFn: async () => ({
-        items:
+      queryFn: async () => {
+        const ownerProbe =
           name === "hosts" &&
-          rows.ownHosts &&
-          !(options.input?.(undefined) as { excludePoolId?: string } | undefined)?.excludePoolId
-            ? rows.ownHosts
-            : name === "contributions"
-              ? rows.contributions
-              : name === "invites"
-                ? rows.invites
-                : name === "shares"
-                  ? rows.shares
-                  : name === "shared" && rows.shared
-                    ? rows.shared
-                    : name === "hosts"
-                      ? rows.hosts
-                      : items,
-        nextCursor: null,
-      }),
+          !(options.input?.(undefined) as { excludePoolId?: string } | undefined)?.excludePoolId;
+        if (ownerProbe && rows.ownHostsError) throw rows.ownHostsError;
+        return {
+          items:
+            ownerProbe && rows.ownHosts
+              ? rows.ownHosts
+              : name === "contributions"
+                ? rows.contributions
+                : name === "invites"
+                  ? rows.invites
+                  : name === "shares"
+                    ? rows.shares
+                    : name === "shared" && rows.shared
+                      ? rows.shared
+                      : name === "hosts"
+                        ? rows.hosts
+                        : items,
+          nextCursor: null,
+        };
+      },
     }),
   });
   return {
@@ -139,6 +144,7 @@ afterEach(() => {
   rows.shares = [];
   rows.hosts = [];
   rows.ownHosts = null;
+  rows.ownHostsError = null;
   toastSuccess.mockReset();
   rows.hostPolicy = { ...CLOSED_POLICY, viewer: "owner", allowForeignBuilds: null };
 });
@@ -469,7 +475,11 @@ it.each([
       within(footer)
         .getAllByRole("button")
         .map((button) => button.textContent),
-    ).toEqual([actions.actions.close]);
+    ).toEqual([actions.actions.cancel]);
+    // Exactly one control is named "Close": the sheet's own close button.
+    expect(within(sheet).getAllByRole("button", { name: actions.actions.close })).toHaveLength(1);
+    // Full width on a phone, like the People sheet on the same page.
+    expect(sheet.className).toContain("data-[side=right]:w-full");
   },
 );
 
@@ -492,6 +502,27 @@ it("contributing with every host already in the pool says so and cannot submit",
       }) as HTMLButtonElement
     ).disabled,
   ).toBe(true);
+});
+
+it("keeps the enrollment action during a transient probe failure and hides it on denial", async () => {
+  rows.shared = [CONTRIBUTING_POOL];
+  const user = userEvent.setup();
+  const { client } = await mount("shared");
+  await user.click(await screen.findByRole("button", { name: en.sharing.contribute }));
+  const sheet = within(await screen.findByRole("dialog"));
+  expect(await sheet.findByRole("link", { name: en.enroll.pageTitle })).toBeTruthy();
+  const refetch = () => client.refetchQueries({ queryKey: ["hosts", { limit: 1 }], exact: true });
+  rows.ownHostsError = new Error("Temporary host lookup failure");
+  await act(refetch);
+  expect(await sheet.findByRole("button", { name: common.actions.tryAgain })).toBeTruthy();
+  expect(sheet.getByRole("link", { name: en.enroll.pageTitle })).toBeTruthy();
+  expect(sheet.queryByRole("button", { name: en.sharing.contributeSubmit })).toBeNull();
+
+  rows.ownHostsError = { code: "FORBIDDEN" };
+  await act(refetch);
+  await waitFor(() => expect(sheet.queryByRole("link", { name: en.enroll.pageTitle })).toBeNull());
+  expect(sheet.getByRole("button", { name: common.actions.tryAgain })).toBeTruthy();
+  expect(contribute).not.toHaveBeenCalled();
 });
 
 it("contributing needs a chosen host: the refusal is inline, then the host is contributed", async () => {

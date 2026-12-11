@@ -1,5 +1,6 @@
 import type { LucideIcon } from "lucide-react";
 import {
+  Bot,
   Boxes,
   FileKey,
   HardDrive,
@@ -264,7 +265,7 @@ export const settingsHubGroups: readonly SettingsHubGroup[] = [
         path: "/settings/agent-tokens",
         labelKey: "settings:hub.items.agentTokens.label",
         descriptionKey: "settings:hub.items.agentTokens.description",
-        icon: KeyRound,
+        icon: Bot,
         exact: false,
       },
       {

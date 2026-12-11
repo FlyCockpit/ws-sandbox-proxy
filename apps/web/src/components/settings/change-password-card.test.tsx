@@ -75,9 +75,18 @@ describe("change password validation", () => {
 
 it("discloses credential revocation and replacement before submission in both locales", () => {
   render(<ChangePasswordCard />);
-  expect(screen.getByText(/API.*MCP/).textContent).toMatch(/replacement credentials/);
-  expect(enSettings.security.passwordSessionRevocation).toMatch(/CLI/);
-  expect(esSettings.security.passwordSessionRevocation).toMatch(/CLI.*API.*MCP/);
-  expect(esSettings.security.passwordSessionRevocation).toMatch(/credenciales nuevas/);
+  // A Layer 1 warning callout naming the product's own credential nouns.
+  const warning = screen.getByRole("note");
+  expect(warning.hasAttribute("data-password-revocation-warning")).toBe(true);
+  expect(warning.textContent).toBe(enSettings.security.passwordSessionRevocation);
+  expect(warning.textContent).toMatch(
+    /wssp CLI sessions, SDK keys, agent tokens and connected MCP apps/,
+  );
+  expect(warning.textContent).toMatch(/replace the credentials in your integrations/);
+  expect(warning.textContent).not.toMatch(/API keys|personal access tokens/);
+  expect(esSettings.security.passwordSessionRevocation).toMatch(
+    /CLI.*claves de SDK.*tokens de agente.*MCP/,
+  );
+  expect(esSettings.security.passwordSessionRevocation).toMatch(/reemplaza las credenciales/);
   expect(changePassword).not.toHaveBeenCalled();
 });

@@ -17,9 +17,13 @@ const fixture = vi.hoisted(() => ({
     refetch: vi.fn(),
   },
   mutate: vi.fn(),
+  queryOptions: [] as { enabled?: boolean }[],
 }));
 vi.mock("@tanstack/react-query", () => ({
-  useQuery: () => fixture.query,
+  useQuery: (options: { enabled?: boolean }) => {
+    fixture.queryOptions.push(options);
+    return fixture.query;
+  },
   useMutation: () => ({ mutate: fixture.mutate, isPending: false }),
   useQueryClient: () => ({ invalidateQueries: vi.fn() }),
 }));
@@ -57,6 +61,7 @@ beforeEach(() => {
     refetch: vi.fn(),
   };
   fixture.mutate.mockClear();
+  fixture.queryOptions = [];
 });
 afterEach(cleanup);
 const tree = () => (
@@ -104,4 +109,43 @@ it("refuses a profile name containing a direction control", async () => {
   fireEvent.submit(screen.getByLabelText(enAuth.fields.name).closest("form")!);
   expect(await screen.findByText(/U\+202E/)).toBeTruthy();
   await waitFor(() => expect(authClient.updateUser).not.toHaveBeenCalled());
+});
+
+it("asks for the admin-only alert preference only for an admin", () => {
+  render(tree());
+  expect(fixture.queryOptions.at(-1)?.enabled).toBe(true);
+  cleanup();
+  fixture.queryOptions = [];
+  render(
+    <I18nextProvider i18n={i18n}>
+      <ProfileSettings user={{ email: "dev@example.test", name: "Dev", role: "user" }} />
+    </I18nextProvider>,
+  );
+  expect(fixture.queryOptions.length).toBeGreaterThan(0);
+  expect(fixture.queryOptions.every((options) => options.enabled === false)).toBe(true);
+  expect(screen.queryByRole("checkbox")).toBeNull();
+});
+
+it("labels the read-only email and describes it with its hint", () => {
+  render(tree());
+  const email = screen.getByLabelText(enAuth.fields.email) as HTMLInputElement;
+  expect(email.disabled).toBe(true);
+  expect(email.getAttribute("autocomplete")).toBe("email");
+  expect(document.getElementById(email.getAttribute("aria-describedby")!)?.textContent).toBe(
+    enSettings.profile.emailReadonly,
+  );
+});
+
+it("explains a too-short name in words, marks the field and keeps the 44px save button", async () => {
+  render(tree());
+  const name = screen.getByLabelText(enAuth.fields.name);
+  fireEvent.change(name, { target: { value: "a" } });
+  fireEvent.submit(name.closest("form")!);
+  expect((await screen.findByRole("alert")).textContent).toBe("Use at least 2 characters.");
+  expect(name.getAttribute("aria-invalid")).toBe("true");
+  expect(name.closest("form")?.noValidate).toBe(true);
+  expect(screen.getByRole("button", { name: enCommon.actions.saveChanges }).className).toContain(
+    "h-11",
+  );
+  expect(authClient.updateUser).not.toHaveBeenCalled();
 });

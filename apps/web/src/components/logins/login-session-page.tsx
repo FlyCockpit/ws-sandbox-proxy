@@ -15,11 +15,10 @@ import { Badge } from "@wssp/ui/components/badge";
 import { Button } from "@wssp/ui/components/button";
 import { CopyField } from "@wssp/ui/components/copy-field";
 import { toast } from "@wssp/ui/components/sileo";
-import { ArrowLeft } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/empty-state";
-import { invalidateLogins } from "@/components/logins/logins-shared";
+import { invalidateLogins, LoginsBackLink } from "@/components/logins/logins-shared";
 import { PageHeader } from "@/components/page-shell";
 import { QueryBoundary } from "@/components/query-boundary";
 import { SandboxTerminal } from "@/components/sandboxes/sandbox-terminal";
@@ -92,18 +91,20 @@ export function LoginSessionPage({ lang, sessionId }: { lang: string; sessionId:
   const missing =
     session.isError && credentialErrorCode(session.error) === "login_session_not_found";
 
+  const back = <LoginsBackLink lang={lang} />;
+  // The loaded page carries the back link in its header; loading, not-found
+  // and load-error states show it on its own.
+  const loaded = session.data !== undefined && !session.isError;
+
   return (
     <div className="flex min-w-0 flex-col gap-6">
-      <Link
-        to="/$lang/settings/tool-sign-ins"
-        params={{ lang }}
-        className="inline-flex min-h-11 items-center gap-2 text-sm underline underline-offset-4"
-      >
-        <ArrowLeft aria-hidden="true" className="size-4" />
-        {t("logins:detail.back")}
-      </Link>
+      {loaded ? null : back}
       {missing ? (
-        <EmptyState className="rounded-xl border px-4" title={t("logins:session.notFound")} />
+        <EmptyState
+          className="rounded-xl border px-4"
+          title={t("logins:session.notFound")}
+          description={t("logins:session.notFoundDescription")}
+        />
       ) : (
         <QueryBoundary
           query={{
@@ -117,14 +118,22 @@ export function LoginSessionPage({ lang, sessionId }: { lang: string; sessionId:
           skeleton={<SkeletonList layout="resource" count={2} className="rounded-xl border" />}
           errorMessage={t("dashboard:list.loadFailed")}
         >
-          {(data) => <SessionBody lang={lang} session={data} />}
+          {(data) => <SessionBody lang={lang} session={data} back={loaded ? back : undefined} />}
         </QueryBoundary>
       )}
     </div>
   );
 }
 
-function SessionBody({ lang, session }: { lang: string; session: LoginSession }) {
+function SessionBody({
+  lang,
+  session,
+  back,
+}: {
+  lang: string;
+  session: LoginSession;
+  back?: ReactNode;
+}) {
   const { t, i18n } = useTranslation(["logins", "terminal", "common"]);
   const queryClient = useQueryClient();
   const redirect = useTwoFactorRedirect(lang);
@@ -192,6 +201,7 @@ function SessionBody({ lang, session }: { lang: string; session: LoginSession })
   return (
     <div className="flex min-w-0 flex-col gap-6" data-login-session-state={state}>
       <PageHeader
+        back={back}
         title={
           loginName
             ? translateText(t, "logins:session.titleNamed", { name: loginName })

@@ -1,7 +1,9 @@
 import { type QueryClient, useQuery } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import type { AppRouterClient } from "@wssp/api/routers/index";
 import { BidiText } from "@wssp/ui/components/bidi-text";
 import type { TFunction } from "i18next";
+import { ArrowLeft } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { DefinitionIssue, LoginProblem } from "@/lib/login-rules";
 import { orpc } from "@/utils/orpc";
@@ -94,4 +96,20 @@ export function accountLabel(t: TFunction, account: Pick<AccountItem, "name" | "
 /** "Instance 3" when unnamed. */
 export function instanceLabel(t: TFunction, instance: Pick<InstanceItem, "name" | "ordinal">) {
   return instance.name ?? t("logins:instances.unnamed", { ordinal: instance.ordinal });
+}
+
+/** "‹ All tool sign-ins": the way back to the list, 44px tall. */
+export function LoginsBackLink({ lang }: { lang: string }) {
+  const { t } = useTranslation(["logins"]);
+  return (
+    <Link
+      to="/$lang/settings/tool-sign-ins"
+      params={{ lang }}
+      data-logins-back=""
+      className="inline-flex min-h-11 items-center gap-2 text-sm underline underline-offset-4"
+    >
+      <ArrowLeft aria-hidden="true" className="size-4" />
+      {t("logins:detail.back")}
+    </Link>
+  );
 }
