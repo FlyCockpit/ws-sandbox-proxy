@@ -127,8 +127,8 @@ export const sandboxTunnelSchema = z
     ports: z.array(tunnelPortSchema).max(TUNNEL_MAX_PORTS),
     /**
      * `pending` (waiting for a running sandbox on a connected host),
-     * `connecting`, `connected`, `suspended` (stopped, offloaded or host away:
-     * no tunnel exists until it runs again), `error` (`lastError`) or
+     * `connecting`, `connected`, `suspended` (forwarding paused, with origins
+     * retained during a heartbeat outage), `error` (`lastError`) or
      * `closed` (closed by its owner; see `cleanup`).
      */
     state: z.enum(TUNNEL_STATES),

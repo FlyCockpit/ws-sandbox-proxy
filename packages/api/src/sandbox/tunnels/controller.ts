@@ -5,6 +5,7 @@ import {
   type TunnelStatusV11,
 } from "@wssp/sandbox-contracts";
 import { fenceWriteKey, readDataKeyEpoch } from "../../crypto/data-key-epoch";
+import { lockPoolGraphShared } from "../pool-locks";
 import { currentHostUsability } from "../sharing-access";
 import { type TunnelBridge, type TunnelHostLink, tunnelBridge } from "./bridge";
 import {
@@ -37,8 +38,9 @@ import * as tun from "./tun-client";
  *   per-tunnel token is created (or rotated) right before each apply, sent
  *   only to that host, and never stored. Each apply bumps `generation`
  *   (compare-and-set), and the host ignores older frames.
+ * - heartbeat loss suspends forwarding by revoking the token. Keep the provider ID.
  * - anything else (closed, sandbox stopped since the apply, offloaded,
- *   destroyed, host away longer than the grace, integration turning off) →
+ *   destroyed, lease expired, host ineligible, integration turning off) →
  *   every tunnel labelled for the sandbox is deleted on the tunnel server
  *   (which cuts every client and link off even if the host never hears
  *   about it), then the host is told to stop the client. Rows of deleted
@@ -104,7 +106,24 @@ type SandboxFacts = {
   tunnelPortsAckHostId: string | null;
   tunnelPortsAckRevision: number;
   lastStoppedAt: Date | null;
+  readyAt: Date | null;
+  leaseExpiresAt: Date | null;
+  leaseExpiresAtEffective: Date | null;
 };
+
+type PreviewLease = Pick<
+  SandboxFacts,
+  "leaseExpiresAt" | "leaseExpiresAtEffective" | "accessGraceUntil"
+>;
+
+function tunnelLeaseExpired(sandbox: PreviewLease, now: Date): boolean {
+  return (
+    Math.min(
+      sandbox.leaseExpiresAt?.getTime() ?? Infinity,
+      sandbox.leaseExpiresAtEffective?.getTime() ?? Infinity,
+    ) <= now.getTime()
+  );
+}
 
 /** The sandbox's current host recorded its current declared ports (a
  * sandbox whose ports never changed carries them in its launch). */
@@ -134,6 +153,17 @@ function capabilityOf(host: Host | null): { allowForOthers: boolean } | null {
   const value = host?.daemonTunnel;
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   return { allowForOthers: (value as { allowForOthers?: unknown }).allowForOthers === true };
+}
+
+function offersPreview(host: Host | null, userId: string): boolean {
+  const capability = capabilityOf(host);
+  return (
+    !!host &&
+    !!capability &&
+    !host.deletionRequestedAt &&
+    !host.relayUpdateOnly &&
+    (host.userId === userId || capability.allowForOthers)
+  );
 }
 
 export class TunnelController {
@@ -270,6 +300,9 @@ export class TunnelController {
             tunnelPortsAckHostId: true,
             tunnelPortsAckRevision: true,
             lastStoppedAt: true,
+            readyAt: true,
+            leaseExpiresAt: true,
+            leaseExpiresAtEffective: true,
           },
         })
       ).map((sandbox) => [`${sandbox.id}\0${sandbox.userId}`, sandbox]),
@@ -680,23 +713,16 @@ export class TunnelController {
     row: Row,
     next: Prisma.SandboxTunnelUpdateManyMutationInput | "delete",
     drain = false,
-    absentHostId?: string | null,
+    providerId = row.tunTunnelId,
   ) {
     let hold: TunnelHold | null = null;
     if (row.serverKey !== null) {
       hold = await this.holdForCleanup(row);
       if (!hold) return;
       try {
-        const id = row.tunTunnelId;
-        if (id)
-          await dispatchWithTunnelHold(
-            hold,
-            () => this.tun.deleteTunnel(server, id),
-            absentHostId === undefined
-              ? undefined
-              : { id: absentHostId, graceMs: HOST_AWAY_GRACE_MS },
-          );
-        await this.sweepLabel(server, hold, null);
+        if (providerId)
+          await dispatchWithTunnelHold(hold, () => this.tun.deleteTunnel(server, providerId));
+        await this.sweepLabel(server, hold, providerId);
       } catch (error) {
         await this.releaseCleanup(hold);
         throw error;
@@ -731,12 +757,12 @@ export class TunnelController {
               },
             });
       if (changed.count !== 1 && hold) throw new Error("tunnel clean-up superseded");
-      if (changed.count === 1 && row.tunTunnelId)
+      if (changed.count === 1 && providerId)
         await recordTunnelEvent(tx, {
           kind: "tunnel.deleted",
           userId: row.userId,
           sandboxId: row.sandboxId,
-          detail: row.tunTunnelId,
+          detail: providerId,
         });
     };
     try {
@@ -803,49 +829,53 @@ export class TunnelController {
       return;
     }
     const now = this.now();
+    const dbNow = await readTunnelClock(prisma);
     // READY is the one state whose guest runs (docs/state-machine).
-    const running = sandbox.state === "READY";
+    const expired = sandbox.state === "READY" && tunnelLeaseExpired(sandbox, dbNow);
+    if (expired && row.tunTunnelId) {
+      await this.retireRetained(server, row, sandbox);
+      return;
+    }
+    const running = sandbox.state === "READY" && !expired;
     const updateOnly =
       host?.relayUpdateOnly === true || (!!host && this.bridge()?.updateOnly?.(host.id) === true);
     const capability = capabilityOf(host);
     const shared =
-      !!host &&
       !updateOnly &&
-      !!capability &&
-      !host.deletionRequestedAt &&
-      (host.userId === row.userId || capability.allowForOthers) &&
-      (!running || (await this.guestAccess(sandbox)));
+      offersPreview(host, row.userId) &&
+      (!running || (await this.guestAuthority(sandbox))?.() === true);
     // Heartbeats only: a short relay drop (status DISCONNECTED) keeps the
     // tunnel for the grace like a silent connection.
-    const stale = async (beat: Date | null | undefined) =>
-      !beat || (await readTunnelClock(prisma)).getTime() - beat.getTime() > HOST_AWAY_GRACE_MS;
+    const stale = (beat: Date | null | undefined, clock: Date) =>
+      !beat || clock.getTime() - beat.getTime() > HOST_AWAY_GRACE_MS;
     // The pass's snapshot may be old by now (slow tunnel-server calls before
     // this row): confirm absence with a fresh heartbeat before acting on it.
     const away =
-      (await stale(host?.lastHeartbeatAt)) &&
+      stale(host?.lastHeartbeatAt, dbNow) &&
       (!host ||
-        (await stale(
+        stale(
           (
             await prisma.sandboxHost.findUnique({
               where: { id: host.id },
               select: { lastHeartbeatAt: true },
             })
           )?.lastHeartbeatAt,
-        )));
+          await readTunnelClock(prisma),
+        ));
     const link = host ? this.bridge()?.link(host.id) : null;
     const usable = !!link && link.capable && link.ownerId === host?.userId;
     // A stop (and a start) since the apply invalidates the tunnel even if no
     // pass saw the sandbox stopped: links never survive a restart.
     const restarted =
-      !!row.tunTunnelId &&
-      !!row.appliedAt &&
-      !!sandbox.lastStoppedAt &&
-      sandbox.lastStoppedAt.getTime() >= row.appliedAt.getTime();
+      (row.hostId !== null && row.hostId !== sandbox.sandboxHostId) ||
+      (row.appliedAt !== null &&
+        ((sandbox.lastStoppedAt?.getTime() ?? -Infinity) >= row.appliedAt.getTime() ||
+          (sandbox.readyAt?.getTime() ?? -Infinity) > row.appliedAt.getTime()));
 
     const lostCapability = (!!link && !link.capable) || (!!host && !shared);
-    if (row.tunTunnelId && (!running || restarted || away || lostCapability)) {
+    if (row.tunTunnelId && (!running || restarted || !host || lostCapability)) {
       const lostHost = running && !restarted;
-      const next: Prisma.SandboxTunnelUpdateManyMutationInput = {
+      const next = {
         state: lostHost && host && !shared && !updateOnly ? "ERROR" : "SUSPENDED",
         lastError: updateOnly
           ? null
@@ -854,9 +884,15 @@ export class TunnelController {
             : lostHost && host && !capability
               ? "refused"
               : null,
-      };
-      const absentHostId = lostHost && !lostCapability ? sandbox.sandboxHostId : undefined;
-      await this.takeDown(server, row, next, false, absentHostId);
+      } as const;
+      if (lostHost) await this.retireRetained(server, row, sandbox, next);
+      else await this.takeDown(server, row, next);
+      return;
+    }
+    if (row.tunTunnelId && host && away) {
+      if (row.state !== "SUSPENDED" || row.hostId !== null)
+        await this.suspend(server, row, row.tunTunnelId, host.id, sandbox);
+      else if (owesSweep(row)) await this.clearSweep(server, row);
       return;
     }
     const ready = running && shared && !away;
@@ -911,19 +947,150 @@ export class TunnelController {
     }
   }
 
-  /**
-   * The gate of commands and files (`requireGuestAccess`): a sandbox on
-   * another owner's host, or placed through a pool, keeps its tunnel only
-   * while its access path is current.
-   */
-  private async guestAccess(sandbox: SandboxFacts): Promise<boolean> {
-    if (
-      !sandbox.sandboxHostId ||
-      sandbox.hostOwnerId == null ||
-      (sandbox.hostOwnerId === sandbox.userId && !sandbox.usagePoolId && !sandbox.accessGraceUntil)
-    )
-      return true;
-    return prisma.$transaction((tx) => currentHostUsability(tx, sandbox.userId, sandbox.id));
+  private async lockPreviewHost(tx: Prisma.TransactionClient, sandbox: SandboxFacts) {
+    if (sandbox.usagePoolId) await lockPoolGraphShared(tx, [sandbox.usagePoolId]);
+    const [host] = await tx.$queryRaw<(Host & { connectionEpoch: number })[]>`
+      SELECT id, "userId", "lastHeartbeatAt", "deletionRequestedAt", "daemonTunnel", "relayUpdateOnly", "connectionEpoch"
+      FROM sandbox_host WHERE id = ${sandbox.sandboxHostId} FOR SHARE`;
+    return host ?? null;
+  }
+
+  /** Commit retirement before provider deletion, with durable cleanup debt. */
+  private async retireRetained(
+    server: TunnelServer,
+    row: Row,
+    sandbox: SandboxFacts,
+    loss?: { state: "ERROR" | "SUSPENDED"; lastError: string | null },
+  ) {
+    const retired = await prisma.$transaction(async (tx) => {
+      const host = loss ? await this.lockPreviewHost(tx, sandbox) : null;
+      const [current] = await tx.$queryRaw<PreviewLease[]>`
+        SELECT "leaseExpiresAt", "leaseExpiresAtEffective", "accessGraceUntil" FROM sandbox_instance
+        WHERE id = ${row.sandboxId} AND "userId" = ${row.userId} AND state = 'READY'
+          AND "lastStoppedAt" IS NOT DISTINCT FROM ${sandbox.lastStoppedAt}
+          AND "readyAt" IS NOT DISTINCT FROM ${sandbox.readyAt}
+          AND "usagePoolId" IS NOT DISTINCT FROM ${sandbox.usagePoolId}
+          AND "sandboxHostId" IS NOT DISTINCT FROM ${sandbox.sandboxHostId} FOR SHARE`;
+      if (!current) return;
+      if (loss) {
+        if (
+          offersPreview(host, row.userId) &&
+          (await this.guestAuthority(
+            { ...sandbox, accessGraceUntil: current.accessGraceUntil },
+            tx,
+          ))
+        )
+          return;
+      } else if (!tunnelLeaseExpired(current, await readTunnelClock(tx))) return;
+      return this.markRetired(tx, row, loss);
+    });
+    if (!retired) return;
+    await this.takeDown(
+      server,
+      { ...row, ...retired, tunTunnelId: null },
+      {},
+      false,
+      row.tunTunnelId,
+    );
+  }
+
+  private async markRetired(
+    tx: Prisma.TransactionClient,
+    row: Pick<Row, "sandboxId" | "userId" | "tunTunnelId" | "serverKey">,
+    next?: Pick<Row, "state" | "lastError">,
+  ) {
+    // Re-expose can advance the generation without changing which identity
+    // needs retirement. Leave any outstanding provider hold to its owner.
+    const [retired] = await tx.sandboxTunnel.updateManyAndReturn({
+      where: {
+        sandboxId: row.sandboxId,
+        userId: row.userId,
+        tunTunnelId: row.tunTunnelId,
+        serverKey: row.serverKey,
+        closedAt: null,
+      },
+      data: {
+        state: "SUSPENDED",
+        lastError: null,
+        ...next,
+        tunTunnelId: null,
+        hostTemplate: null,
+        hostId: null,
+        connectedAt: null,
+        sweepLabel: true,
+        // credential-settlement: exempt (preview-tunnel row generation)
+        generation: { increment: 1 },
+      },
+      select: { generation: true, creatingUntil: true },
+    });
+    return retired;
+  }
+
+  private async suspend(
+    server: TunnelServer,
+    row: Row,
+    tunnelId: string,
+    hostId: string,
+    sandbox: SandboxFacts,
+  ) {
+    const hold = await this.holdForCleanup(row);
+    if (!hold) return;
+    // Discard the rotated credential to cut off the old client.
+    const rotated = await this.rotate(server, tunnelId, hold, {
+      id: hostId,
+      graceMs: HOST_AWAY_GRACE_MS,
+      sameRun: sandbox,
+    });
+    if ("error" in rotated) {
+      if (!rotated.ambiguous) await this.releaseCleanup(hold);
+      throw rotated.error;
+    }
+    // Preserve appliedAt for restart detection. The trigger sets the stop floor.
+    const suspended = await prisma.sandboxTunnel.updateMany({
+      where: hold,
+      data: {
+        state: "SUSPENDED",
+        lastError: null,
+        hostId: null,
+        connectedAt: null,
+        creatingUntil: null,
+        // credential-settlement: exempt (preview-tunnel row generation)
+        generation: { increment: 1 },
+        ...(rotated.token === null ? { tunTunnelId: null, hostTemplate: null } : {}),
+      },
+    });
+    if (suspended.count !== 1) {
+      await this.releaseCleanup(hold);
+      return;
+    }
+    this.applied.delete(row.sandboxId);
+    if (row.hostId) await this.syncClientStops(row.sandboxId).catch(() => undefined);
+  }
+
+  /** Null is a durable denial. A ticket that moved blocks enqueue while
+   * leaving retirement for a later, definitive check. */
+  private async guestAuthority(
+    sandbox: SandboxFacts,
+    tx?: Prisma.TransactionClient,
+  ): Promise<(() => boolean) | null> {
+    if (sandbox.hostOwnerId === sandbox.userId && !sandbox.usagePoolId && !sandbox.accessGraceUntil)
+      return () => true;
+    let authorityIsCurrent = () => true;
+    let moved = false;
+    const check = (client: Prisma.TransactionClient) =>
+      currentHostUsability(
+        client,
+        sandbox.userId,
+        sandbox.id,
+        (current) => {
+          authorityIsCurrent = current;
+        },
+        () => {
+          moved = true;
+        },
+      );
+    if (await (tx ? check(tx) : prisma.$transaction(check))) return authorityIsCurrent;
+    return moved ? () => false : null;
   }
 
   /**
@@ -1077,6 +1244,40 @@ export class TunnelController {
     }
   }
 
+  private async rotate(
+    server: TunnelServer,
+    id: string,
+    hold: TunnelHold,
+    absentHost?: Parameters<typeof dispatchWithTunnelHold>[2],
+  ) {
+    let started = false;
+    try {
+      const token = await dispatchWithTunnelHold(
+        hold,
+        () => {
+          started = true;
+          return this.tun.rotateTunnelToken(server, id);
+        },
+        absentHost,
+      );
+      return { token } as const;
+    } catch (error) {
+      if (
+        error instanceof tun.TunServerError &&
+        (error.notFound || (error.status === 409 && error.code === "tunnel_expired"))
+      )
+        return { token: null } as const;
+      // A request may have changed the provider's token even if its reply
+      // was lost or malformed. Retain the shared hold through recovery.
+      const refused =
+        error instanceof tun.TunServerError &&
+        error.status >= 400 &&
+        error.status < 500 &&
+        error.status !== 408;
+      return { error, ambiguous: started && !refused } as const;
+    }
+  }
+
   private async apply(
     server: TunnelServer,
     row: Row,
@@ -1088,30 +1289,32 @@ export class TunnelController {
     let hostTemplate = row.hostTemplate;
     let token: string;
     let created = false;
+    const resuming = tunnelId !== null && row.state === "SUSPENDED";
     const hold = tunnelId ? await this.holdForCleanup(row) : await this.holdForCreate(server, row);
     if (!hold) return;
     // This attempt is the retry; a failure below owes the next one.
     this.failed.delete(row.sandboxId);
     /** Only a dispatched request can leave a new tunnel behind. */
     let creating = false;
+    let release = true;
     try {
       if (tunnelId) {
-        const id = tunnelId;
-        try {
-          token = await dispatchWithTunnelHold(hold, () => this.tun.rotateTunnelToken(server, id));
-        } catch (error) {
-          if (error instanceof tun.TunServerError && error.notFound) {
-            // Deleted or expired out of band: forget it (the row keeps its
-            // key, so its label is swept), recreate next pass.
-            const forgotten = await prisma.sandboxTunnel.updateMany({
-              where: hold,
-              data: { tunTunnelId: null, hostTemplate: null, hostId: null, creatingUntil: null },
-            });
-            if (forgotten.count !== 1) await this.releaseCleanup(hold);
-            return;
-          }
-          throw error;
+        const rotated = await this.rotate(server, tunnelId, hold);
+        if ("error" in rotated) {
+          release = !rotated.ambiguous;
+          throw rotated.error;
         }
+        if (rotated.token === null) {
+          // The key stays so the label is swept before recreation.
+          release = false;
+          const forgotten = await prisma.sandboxTunnel.updateMany({
+            where: hold,
+            data: { tunTunnelId: null, hostTemplate: null, hostId: null, creatingUntil: null },
+          });
+          if (forgotten.count !== 1) await this.releaseCleanup(hold);
+          return;
+        }
+        token = rotated.token;
       } else {
         // A create whose answer (or save) was lost left a labelled tunnel
         // nothing records: delete such leftovers first (each call only while
@@ -1144,13 +1347,13 @@ export class TunnelController {
       await prisma.sandboxTunnel.updateMany({
         where: hold,
         data: {
-          state: "ERROR",
+          state: resuming ? "SUSPENDED" : "ERROR",
           lastError: quota ? "quota" : "server_unavailable",
           ...(!row.tunTunnelId && !creating ? { sweepLabel: true } : {}),
         },
       });
       if (creating) await this.releaseCreate(server, row, hold, !(status >= 400 && status < 500));
-      else await this.releaseCleanup(hold);
+      else if (release) await this.releaseCleanup(hold);
       return;
     }
     // credential-settlement: exempt (the tunnel row's own apply generation,
@@ -1172,19 +1375,21 @@ export class TunnelController {
             SandboxFacts,
             | "state"
             | "lastStoppedAt"
+            | "readyAt"
             | "sandboxHostId"
             | "tunnelPortsRevision"
             | "tunnelPortsAckHostId"
             | "tunnelPortsAckRevision"
           > & { now: Date })[]
-        >`SELECT state::text AS state, "lastStoppedAt", clock_timestamp() AT TIME ZONE 'UTC' AS now,
+        >`SELECT state::text AS state, "lastStoppedAt", "readyAt", clock_timestamp() AT TIME ZONE 'UTC' AS now,
             "sandboxHostId", "tunnelPortsRevision", "tunnelPortsAckHostId", "tunnelPortsAckRevision"
           FROM sandbox_instance WHERE id = ${row.sandboxId} AND "userId" = ${row.userId} FOR SHARE`;
         if (
           current?.state !== "READY" ||
           current.sandboxHostId !== host.id ||
           !tunnelPortsAcked(current, host.id) ||
-          (current.lastStoppedAt?.getTime() ?? null) !== (sandbox.lastStoppedAt?.getTime() ?? null)
+          current.lastStoppedAt?.getTime() !== sandbox.lastStoppedAt?.getTime() ||
+          current.readyAt?.getTime() !== sandbox.readyAt?.getTime()
         )
           return "stale" as const;
         const updated = await tx.sandboxTunnel.updateMany({
@@ -1236,20 +1441,43 @@ export class TunnelController {
           SELECT 1 AS ok FROM tunnel_server_config WHERE id = ${TUNNEL_CONFIG_ID}
             AND "serverKey" = ${server.serverKey} AND "disabledAt" IS NULL FOR SHARE`;
         if (!configured) return false;
-        const [ready] = await tx.$queryRaw<{ ok: number }[]>`
-          SELECT 1 AS ok FROM sandbox_instance WHERE id = ${row.sandboxId} AND "userId" = ${row.userId}
+        const currentHost = await this.lockPreviewHost(tx, sandbox);
+        const [ready] = await tx.$queryRaw<PreviewLease[]>`
+          SELECT "leaseExpiresAt", "leaseExpiresAtEffective", "accessGraceUntil" FROM sandbox_instance
+          WHERE id = ${row.sandboxId} AND "userId" = ${row.userId}
             AND state = 'READY' AND "sandboxHostId" = ${host.id}
             AND "lastStoppedAt" IS NOT DISTINCT FROM ${sandbox.lastStoppedAt}
+            AND "readyAt" IS NOT DISTINCT FROM ${sandbox.readyAt}
+            AND "usagePoolId" IS NOT DISTINCT FROM ${sandbox.usagePoolId}
             AND ("tunnelPortsRevision" = 0 OR ("tunnelPortsAckHostId" = ${host.id}
               AND "tunnelPortsAckRevision" >= "tunnelPortsRevision")) FOR SHARE`;
         if (!ready) return false;
+        const authorityIsCurrent =
+          offersPreview(currentHost, row.userId) &&
+          (await this.guestAuthority({ ...sandbox, accessGraceUntil: ready.accessGraceUntil }, tx));
+        if (!authorityIsCurrent) {
+          await this.markRetired(tx, {
+            ...row,
+            serverKey: server.serverKey,
+            tunTunnelId: tunnelId,
+          });
+          return false;
+        }
         const [saved] = await tx.$queryRaw<{ ok: number }[]>`
           SELECT 1 AS ok FROM sandbox_tunnel WHERE "sandboxId" = ${row.sandboxId}
             AND "userId" = ${row.userId} AND "serverKey" = ${server.serverKey}
             AND generation = ${generation} AND "hostId" = ${host.id}
-            AND "tunTunnelId" = ${tunnelId} AND "closedAt" IS NULL FOR SHARE`;
+            AND "tunTunnelId" = ${tunnelId} AND "closedAt" IS NULL
+            AND "creatingUntil" IS NULL FOR SHARE`;
+        if (!saved) return false;
+        const now = await readTunnelClock(tx);
         return (
-          !!saved &&
+          !tunnelLeaseExpired(ready, now) &&
+          authorityIsCurrent() &&
+          currentHost?.connectionEpoch === link.epoch &&
+          currentHost.userId === link.ownerId &&
+          !!currentHost.lastHeartbeatAt &&
+          now.getTime() - currentHost.lastHeartbeatAt.getTime() <= HOST_AWAY_GRACE_MS &&
           link.send({
             type: "tunnel.apply",
             sandboxId: row.sandboxId,

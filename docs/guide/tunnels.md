@@ -190,15 +190,19 @@ owed. That host obligation is kept and counts again at the next close.
 
 ## Lifecycle
 
-| Event                                          | What happens                                                                                                                                                                      |
-| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Stop, offload, destroy                         | The server deletes the tunnel on the tunnel server and tells the node to stop the client (`suspended`).                                                                           |
-| Start / restore                                | A new tunnel is created and applied (new preview hostname; mint new links).                                                                                                       |
-| Node daemon restart or relay reconnect         | Clients stop with the daemon. After the node registers again the server rotates the tunnel's token and re-applies it: same hostname, open previews reconnect after a few seconds. |
-| Node gone (no heartbeat for 60 s)              | The server deletes the tunnel. A shorter relay drop keeps it.                                                                                                                     |
-| Shared-pool access lapses                      | The server deletes the tunnel (`error`, `not_shared`), as commands and files are refused.                                                                                         |
-| Tunnel deleted or expired on the tunnel server | The client exits; the server creates a new one while the sandbox runs.                                                                                                            |
-| Network teardown on the node                   | The client is stopped and reaped before the sandbox's bridge and subnet are released, so a reused subnet can never be reached through an old tunnel.                              |
+| Event                                          | What happens                                                                                                                                                                                                                            |
+| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Stop, offload, destroy                         | The server deletes the tunnel on the tunnel server and tells the node to stop the client (`suspended`).                                                                                                                                 |
+| Start / restore                                | A new tunnel is created and applied (new preview hostname; mint new links).                                                                                                                                                             |
+| Node daemon restart or relay reconnect         | Clients stop with the daemon. After the node registers again the server rotates the tunnel's token and re-applies it: same hostname, open previews reconnect after a few seconds.                                                       |
+| Node heartbeat missing for 60 s                | The server revokes the client token and suspends forwarding. The same hostname, still-valid links and browser sessions work again when the eligible node reconnects to the same running sandbox. Suspension does not extend any expiry. |
+| Shared-pool access lapses                      | The server deletes the tunnel (`error`, `not_shared`), as commands and files are refused.                                                                                                                                               |
+| Tunnel deleted or expired on the tunnel server | The client exits; the server creates a new one while the sandbox runs.                                                                                                                                                                  |
+| Network teardown on the node                   | The client is stopped and reaped before the sandbox's bridge and subnet are released, so a reused subnet can never be reached through an old tunnel.                                                                                    |
+
+The sandbox lease and the provider's tunnel lifetime still apply during
+suspension. A suspended preview retains its origins, but the publisher can
+only mint new links once forwarding reconnects.
 
 ## Admin: configure the tunnel server
 

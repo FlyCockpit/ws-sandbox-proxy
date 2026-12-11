@@ -173,6 +173,14 @@ vi.mock("@wssp/db", () => {
           return { count: 1 };
         },
       ),
+      updateManyAndReturn: vi.fn(
+        async ({ where, data }: { where: Record<string, unknown>; data: Partial<Row> }) => {
+          const row = [...db.rows.values()].find((candidate) => matches(candidate, where));
+          if (!row) return [];
+          write(row, data);
+          return [{ generation: row.generation, creatingUntil: row.creatingUntil }];
+        },
+      ),
       deleteMany: vi.fn(async ({ where }: { where: Record<string, unknown> }) => {
         const row = [...db.rows.values()].find((candidate) => matches(candidate, where));
         if (!row) return { count: 0 };
@@ -264,11 +272,12 @@ vi.mock("@wssp/db", () => {
         const [sandboxId, userId, serverKey, generation, holdOrHost, tunTunnelId] = values;
         const row = db.rows.get(String(sandboxId));
         const where = sql.includes('"closedAt" IS NULL')
-          ? { hostId: holdOrHost, tunTunnelId, closedAt: null }
+          ? { hostId: holdOrHost, tunTunnelId, closedAt: null, creatingUntil: null }
           : { creatingUntil: holdOrHost };
         return row && matches(row, { userId, serverKey, generation, ...where }) ? [{ now }] : [];
       }
       if (sql.includes("FROM sandbox_host")) {
+        if (!sql.includes("AS fresh")) return [db.host];
         const beat = db.host.lastHeartbeatAt;
         return [{ fresh: beat instanceof Date && db.clock - beat.getTime() <= Number(values[0]) }];
       }
@@ -363,6 +372,7 @@ function setup() {
     },
     reconnect: () => {
       epoch += 1;
+      db.host.connectionEpoch = epoch;
     },
     unlink: () => {
       linked = false;
@@ -371,6 +381,7 @@ function setup() {
       linked = true;
       capable = withClient;
       epoch += 1;
+      db.host.connectionEpoch = epoch;
     },
   };
 }
@@ -394,6 +405,7 @@ beforeEach(() => {
   db.ackCount = 1;
   db.host.status = "CONNECTED";
   db.host.relayUpdateOnly = false;
+  db.host.connectionEpoch = 7;
   db.host.lastHeartbeatAt = new Date(1_000_000);
   db.rows.set("sbx", {
     sandboxId: "sbx",
@@ -510,7 +522,7 @@ describe("tunnel controller", () => {
     expect(db.rows.get("sbx")).toMatchObject({ generation: 4, state: "CONNECTING" });
   });
 
-  it("keeps the tunnel through a short host outage and deletes it after the grace", async () => {
+  it("suspends after the heartbeat grace and applies a fresh token on reconnect", async () => {
     const t = setup();
     await t.controller.tick();
     t.unlink();
@@ -518,15 +530,40 @@ describe("tunnel controller", () => {
     db.host.status = "DISCONNECTED";
     t.advance(30_000);
     await t.controller.tick();
-    expect(t.tun.deleteTunnel).not.toHaveBeenCalled();
+    expect(t.tun.rotateTunnelToken).not.toHaveBeenCalled();
     t.advance(60_000);
+    t.tun.rotateTunnelToken.mockResolvedValueOnce("discarded");
     await t.controller.tick();
-    expect(t.tun.deleteTunnel).toHaveBeenCalledWith(server, "tun1");
-    expect(db.rows.get("sbx")?.tunTunnelId).toBeNull();
+    expect(t.tun.rotateTunnelToken).toHaveBeenCalledExactlyOnceWith(server, "tun1");
+    expect(t.tun.deleteTunnel).not.toHaveBeenCalled();
+    expect(t.sent).toHaveLength(1);
+    expect(db.rows.get("sbx")).toMatchObject({
+      tunTunnelId: "tun1",
+      state: "SUSPENDED",
+      generation: 3,
+      hostId: null,
+      appliedAt: new Date(1_000_000),
+    });
+    await t.controller.tick();
+    expect(t.tun.rotateTunnelToken).toHaveBeenCalledTimes(1);
+
+    db.host.lastHeartbeatAt = new Date(db.clock);
+    t.relink();
+    await t.controller.tick();
+    expect(t.tun.createTunnel).toHaveBeenCalledTimes(1);
+    expect(t.tun.rotateTunnelToken).toHaveBeenCalledTimes(2);
+    expect(t.sent.slice(1)).toEqual([
+      expect.objectContaining({ type: "tunnel.clear", generation: 3 }),
+      expect.objectContaining({
+        type: "tunnel.apply",
+        token: `tntun_${"b".repeat(43)}`,
+        generation: 4,
+      }),
+    ]);
   });
 
   it.each(["durable", "live"])(
-    "retires an active tunnel on an update-only reconnect (%s evidence) and never places another",
+    "requires a current durable hello to retire an active tunnel on an update-only reconnect (%s)",
     async (evidence) => {
       const t = setup();
       await t.controller.tick();
@@ -541,6 +578,12 @@ describe("tunnel controller", () => {
         bridge: () => ({ link: () => null, updateOnly: () => evidence === "live" }),
       });
       await controller.tick();
+      if (evidence === "live") {
+        expect(t.tun.deleteTunnel).not.toHaveBeenCalled();
+        expect(db.rows.get("sbx")?.tunTunnelId).toBe("tun1");
+        db.host.relayUpdateOnly = true;
+        await controller.tick();
+      }
       expect(t.tun.deleteTunnel).toHaveBeenCalledWith(server, "tun1");
       expect(db.rows.get("sbx")).toMatchObject({
         tunTunnelId: null,
@@ -778,7 +821,7 @@ describe("tunnel controller invalidation", () => {
     expect(db.rows.has("sbx")).toBe(false);
   });
 
-  it("confirms a host's absence with a fresh heartbeat before deleting", async () => {
+  it("confirms a host's absence with a fresh heartbeat before suspending", async () => {
     const t = setup();
     await t.controller.tick();
     // The pass's snapshot is old, the host kept heartbeating meanwhile.
@@ -786,6 +829,7 @@ describe("tunnel controller invalidation", () => {
     db.snapshotBeat = new Date(1_000_000);
     db.host.lastHeartbeatAt = new Date(1_000_000 + 85_000);
     await t.controller.tick();
+    expect(t.tun.rotateTunnelToken).not.toHaveBeenCalled();
     expect(t.tun.deleteTunnel).not.toHaveBeenCalled();
     expect(db.rows.get("sbx")?.tunTunnelId).toBe("tun1");
   });
@@ -808,8 +852,9 @@ describe("tunnel controller invalidation", () => {
 
     await t.controller.tick();
 
-    expect(t.tun.deleteTunnel).toHaveBeenCalledWith(server, "tun1");
-    expect(db.rows.get("sbx")).toMatchObject({ tunTunnelId: null, state: "SUSPENDED" });
+    expect(t.tun.deleteTunnel).toHaveBeenCalledExactlyOnceWith(server, "tunEarlier");
+    expect(t.tun.rotateTunnelToken).toHaveBeenCalledExactlyOnceWith(server, "tun1");
+    expect(db.rows.get("sbx")).toMatchObject({ tunTunnelId: "tun1", state: "SUSPENDED" });
   });
 
   it("a hold taken while a pass retires the row keeps the row", async () => {
@@ -1082,11 +1127,12 @@ describe("tunnel controller invalidation", () => {
     await t.controller.tick();
     prisma.sandboxTunnel.updateMany.mockImplementation(real as never);
     expect(db.rows.get("sbx")).toMatchObject({ state: "ERROR", lastError: "server_unavailable" });
-    t.advance(61_000);
-    db.host.lastHeartbeatAt = new Date(1_000_000 + 61_000);
+    t.advance(121_000);
+    db.host.lastHeartbeatAt = new Date(db.clock);
+    await t.controller.tick();
     await t.controller.tick();
     expect(t.tun.rotateTunnelToken).toHaveBeenCalledTimes(2);
-    expect(db.rows.get("sbx")).toMatchObject({ state: "CONNECTING", generation: 3 });
+    expect(db.rows.get("sbx")).toMatchObject({ state: "CONNECTING", generation: 4 });
   });
 
   it("never creates a tunnel for a host without a fresh heartbeat", async () => {
@@ -1626,8 +1672,9 @@ describe("client-stop obligations", () => {
   it("a host that missed the stop gets it when it is back, and only its stopped report settles it", async () => {
     const t = setup();
     await t.controller.tick();
-    // The host is away past the grace: the tunnel is deleted without it.
+    // An explicit stop retires the tunnel even with no relay to the host.
     t.unlink();
+    stopSandbox();
     t.advance(120_000);
     await t.controller.tick();
     expect(t.tun.deleteTunnel).toHaveBeenCalledWith(server, "tun1");

@@ -82,6 +82,10 @@ describe("tunnel server client", () => {
     await expect(
       rotateTunnelToken(server, "abc123", respond(200, { tunnel_token: "tncli_nope" })),
     ).rejects.toBeInstanceOf(TunServerError);
+    await expect(rotateTunnelToken(server, "abc123", respond(200, null))).rejects.toMatchObject({
+      status: 200,
+      code: "invalid_body",
+    });
     // A redirect is an error, not a hop.
     await expect(rotateTunnelToken(server, "abc123", respond(302))).rejects.toMatchObject({
       status: 302,

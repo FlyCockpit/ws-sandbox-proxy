@@ -21,6 +21,7 @@ vi.mock("../sharing-access", async (actual) => ({
   ...(await actual<typeof import("../sharing-access")>()),
   currentHostUsability: vi.fn(async () => true),
 }));
+vi.mock("../sharing-budgets", () => ({ consumeSharingWrite: vi.fn(async () => {}) }));
 const tunServer = vi.hoisted(() => ({
   apiUrl: "https://tunnel.example.com",
   credential: `tnsvc_${"s".repeat(43)}`,
@@ -62,6 +63,9 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import { runCapacityQueuePass } from "../capacity-queue";
 import { leaseNow } from "../lease";
 import { createSandbox } from "../services/sandboxes";
+import { revokePoolShare } from "../services/sharing";
+import { currentHostUsability } from "../sharing-access";
+import { withSharingAuthorityChange } from "../sharing-authority";
 import { poolFixture } from "../testing/pool-fixtures";
 import { seedSandboxInstance, seedTemplateRevision } from "../testing/resource-fixtures";
 import { bindTunnelBridge, type TunnelHostLink } from "./bridge";
@@ -76,6 +80,7 @@ import {
   revokeSandboxTunnelLink,
   updateSandboxTunnelPorts,
 } from "./service";
+import { TunServerError } from "./tun-client";
 
 const db = await pgTestDatabase();
 afterAll(() => db.close());
@@ -85,6 +90,7 @@ let f: Fixture;
 
 beforeEach(async () => {
   vi.clearAllMocks();
+  vi.mocked(currentHostUsability).mockResolvedValue(true);
   f = await poolFixture(db);
   const id = providerId(f.id);
   tun.createTunnel.mockResolvedValue({ id, token: "t", hostTemplate: `{port}-${id}.example` });
@@ -196,7 +202,7 @@ function controller(now = () => Date.now(), send?: TunnelHostLink["send"]) {
 }
 
 it.each(["heartbeat", "reassignment"])(
-  "keeps the provider ID after %s before absence teardown dispatch",
+  "keeps the provider ID after %s before suspension dispatch",
   async (change) => {
     const s = await sandbox();
     const id = providerId(s.id);
@@ -247,6 +253,7 @@ it.each(["heartbeat", "reassignment"])(
       await tick;
     }
     expect(tun.deleteTunnel).not.toHaveBeenCalledWith(tunServer, id);
+    expect(tun.rotateTunnelToken).not.toHaveBeenCalled();
     expect(await row(s.id)).toMatchObject({
       state: "CONNECTED",
       tunTunnelId: id,
@@ -255,6 +262,447 @@ it.each(["heartbeat", "reassignment"])(
     });
   },
 );
+
+async function connectedPreview(
+  s: Awaited<ReturnType<typeof sandbox>>,
+  state: "CONNECTED" | "SUSPENDED" = "CONNECTED",
+) {
+  const id = providerId(s.id);
+  return db.inspect.sandboxTunnel.create({
+    data: {
+      sandboxId: s.id,
+      userId: f.id,
+      ports: [3000],
+      state,
+      tunTunnelId: id,
+      hostTemplate: `{port}-${id}.example`,
+      hostId: state === "CONNECTED" ? f.host.id : null,
+      appliedAt: new Date(Date.now() - 180_000),
+      generation: 4,
+      serverKey: tunServer.serverKey,
+    },
+  });
+}
+
+async function setHeartbeat(away: boolean) {
+  await db.inspect.$executeRaw`
+    UPDATE sandbox_host SET "lastHeartbeatAt" = (clock_timestamp() AT TIME ZONE 'UTC') -
+      ${away ? 120 : 0} * interval '1 second' WHERE id = ${f.host.id}`;
+}
+
+function connectedController(send: TunnelHostLink["send"], host = f.host) {
+  return new TunnelController({
+    tun,
+    server: async () => tunServer,
+    bridge: () => ({
+      link: (hostId) =>
+        hostId === host.id
+          ? {
+              hostId,
+              ownerId: host.userId,
+              epoch: host.connectionEpoch,
+              reconciledAt: 0,
+              capable: true,
+              plan: true,
+              send,
+            }
+          : null,
+    }),
+  });
+}
+
+describe("heartbeat suspension (PostgreSQL)", () => {
+  it("retains identity and fences its old status across a controller restart and resume", async () => {
+    const s = await sandbox();
+    const original = await connectedPreview(s);
+    await setHeartbeat(true);
+    tun.rotateTunnelToken.mockResolvedValueOnce("discarded").mockResolvedValueOnce("fresh");
+    await controller().tick();
+    const expected = {
+      state: "SUSPENDED",
+      tunTunnelId: original.tunTunnelId,
+      hostTemplate: original.hostTemplate,
+      serverKey: original.serverKey,
+      appliedAt: original.appliedAt,
+      hostId: null,
+      generation: 5,
+    };
+    expect(await row(s.id)).toMatchObject(expected);
+    expect(
+      await db.inspect.sandboxTunnelClientStop.findMany({ where: { sandboxId: s.id } }),
+    ).toMatchObject([{ hostId: f.host.id, generation: 5 }]);
+
+    const restartedController = controller();
+    await restartedController.onStatus(f.host.id, 1, {
+      type: "tunnel.status",
+      sandboxId: s.id,
+      generation: 4,
+      state: "connected",
+      tunnelId: original.tunTunnelId!,
+    });
+    await restartedController.tick();
+    expect(await row(s.id)).toMatchObject(expected);
+    expect(tun.rotateTunnelToken).toHaveBeenCalledTimes(1);
+
+    await setHeartbeat(false);
+    const send = vi.fn(() => true);
+    const resumed = connectedController(send);
+    await resumed.tick();
+    expect(send.mock.calls).toEqual([
+      [expect.objectContaining({ type: "tunnel.clear", sandboxId: s.id, generation: 5 })],
+      [
+        expect.objectContaining({
+          type: "tunnel.apply",
+          sandboxId: s.id,
+          generation: 6,
+          token: "fresh",
+        }),
+      ],
+    ]);
+    expect(await row(s.id)).toMatchObject({
+      tunTunnelId: original.tunTunnelId,
+      state: "CONNECTING",
+      hostId: f.host.id,
+      generation: 6,
+    });
+    await resumed.onStatus(f.host.id, 2, {
+      type: "tunnel.status",
+      sandboxId: s.id,
+      generation: 6,
+      state: "connected",
+      tunnelId: original.tunTunnelId!,
+    });
+    expect((await row(s.id))?.state).toBe("CONNECTED");
+    expect(tun.rotateTunnelToken).toHaveBeenCalledTimes(2);
+    expect(tun.deleteTunnel).not.toHaveBeenCalled();
+    expect(tun.createTunnel).not.toHaveBeenCalled();
+  });
+
+  it.each(["suspend", "resume"] as const)(
+    "keeps the hold on an uncertain %s rotation across controllers",
+    async (phase) => {
+      const s = await sandbox();
+      await connectedPreview(s, phase === "suspend" ? "CONNECTED" : "SUSPENDED");
+      await setHeartbeat(phase === "suspend");
+      tun.rotateTunnelToken.mockRejectedValueOnce(new TunServerError(0, "unreachable"));
+      const send = vi.fn(() => true);
+      await (phase === "suspend" ? controller() : connectedController(send)).tick();
+      const deadline = (await row(s.id))?.creatingUntil;
+      expect(deadline).toBeInstanceOf(Date);
+      await setHeartbeat(false);
+      await connectedController(send).tick();
+      expect((await row(s.id))?.creatingUntil).toEqual(deadline);
+      expect(send).not.toHaveBeenCalled();
+      expect(tun.rotateTunnelToken).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["suspended", "re-exposed"])(
+    "retires a %s identity when the host loses eligibility",
+    async (phase) => {
+      const s = await sandbox({ tunnelPorts: [3000, 5173] });
+      const original = await connectedPreview(s, "SUSPENDED");
+      if (phase === "re-exposed") {
+        await exposeSandboxTunnel(f.owner, { id: s.id, ports: [3000, 5173] });
+        expect(await row(s.id)).toMatchObject({
+          state: "PENDING",
+          tunTunnelId: original.tunTunnelId,
+        });
+      }
+      const oldId = original.tunTunnelId!;
+      const existingHost = await db.inspect.sandboxHost.findUniqueOrThrow({
+        where: { id: f.host.id },
+      });
+      await db.inspect.sandboxHost.update({
+        where: { id: f.host.id },
+        data: { relayUpdateOnly: true },
+      });
+      tun.tunnelsByLabel.mockResolvedValue([oldId]);
+      tun.deleteTunnel.mockRejectedValueOnce(new TunServerError(503, "unavailable"));
+
+      if (phase === "re-exposed") {
+        const gate = db.pauseAt("retire", { before: "sandboxTunnel.updateManyAndReturn" });
+        const tick = db.run("retire", () => controller().tick());
+        try {
+          await Promise.race([
+            gate.waitReached(),
+            tick.then(() => {
+              throw new Error("eligibility retirement did not start");
+            }),
+          ]);
+          await exposeSandboxTunnel(f.owner, { id: s.id, ports: [3000] });
+          expect((await row(s.id))?.generation).toBe(original.generation + 2);
+        } finally {
+          gate.release();
+          await tick;
+        }
+      } else {
+        await controller().tick();
+      }
+      expect(tun.deleteTunnel).toHaveBeenCalledExactlyOnceWith(tunServer, oldId);
+      expect(await row(s.id)).toMatchObject({ tunTunnelId: null, sweepLabel: true });
+      await db.inspect.sandboxHost.update({
+        where: { id: f.host.id },
+        data: { relayUpdateOnly: existingHost.relayUpdateOnly },
+      });
+      await setHeartbeat(false);
+      await connectedController(vi.fn(() => true)).tick();
+      expect(tun.rotateTunnelToken).not.toHaveBeenCalled();
+      expect(tun.deleteTunnel).toHaveBeenCalledTimes(2);
+      expect((await row(s.id))?.tunTunnelId).toBe(providerId(f.id));
+    },
+  );
+
+  it.each(["revoked", "revoked on first create", "in flight", "current"])(
+    "rechecks a %s pool grant at enqueue",
+    async (grant) => {
+      const foreign = await poolFixture(db);
+      const { currentHostUsability: realHostUsability } =
+        await vi.importActual<typeof import("../sharing-access")>("../sharing-access");
+      vi.mocked(currentHostUsability).mockImplementation(realHostUsability);
+      await db.inspect.share.create({
+        data: {
+          poolId: foreign.pool.id,
+          ownerUserId: foreign.id,
+          granteeUserId: f.id,
+          canUse: true,
+        },
+      });
+      const member = await db.inspect.sandboxPoolMember.findUniqueOrThrow({
+        where: {
+          poolId_sandboxHostId: { poolId: foreign.pool.id, sandboxHostId: foreign.host.id },
+        },
+      });
+      await db.inspect.sandboxHost.update({
+        where: { id: foreign.host.id },
+        data: {
+          lastHeartbeatAt: new Date(),
+          daemonTunnel: { clientSha256: "a".repeat(64), maxTunnels: 4, allowForOthers: true },
+        },
+      });
+      const s = await sandbox({
+        originHostId: foreign.host.id,
+        sandboxHostId: foreign.host.id,
+        hostOwnerId: foreign.id,
+        usagePoolId: foreign.pool.id,
+        usageMemberId: member.id,
+        tunnelPorts: [3000, 5173],
+      });
+      const firstCreate = grant === "revoked on first create";
+      const original = firstCreate ? null : await connectedPreview(s, "SUSPENDED");
+      await exposeSandboxTunnel(f.owner, { id: s.id, ports: [3000, 5173] });
+      expect(await row(s.id)).toMatchObject({
+        state: "PENDING",
+        tunTunnelId: original?.tunTunnelId ?? null,
+      });
+      const started = Promise.withResolvers<void>();
+      const response = Promise.withResolvers<string>();
+      if (firstCreate) {
+        tun.createTunnel.mockImplementationOnce(async () => {
+          started.resolve();
+          const token = await response.promise;
+          const id = providerId(s.id);
+          return { id, token, hostTemplate: `{port}-${id}.example` };
+        });
+      } else {
+        tun.rotateTunnelToken.mockImplementationOnce(() => {
+          started.resolve();
+          return response.promise;
+        });
+      }
+      const send = vi.fn(() => true);
+      const tick = connectedController(send, foreign.host).tick();
+      try {
+        await Promise.race([
+          started.promise,
+          tick.then(() => {
+            throw new Error("authorized provider request did not start");
+          }),
+        ]);
+        if (grant === "revoked" || firstCreate) {
+          await revokePoolShare(foreign.owner, { poolId: foreign.pool.id, granteeUserId: f.id });
+        } else if (grant === "in flight") {
+          await withSharingAuthorityChange([foreign.id], async () => {
+            response.resolve("rotated");
+            await tick;
+            await connectedController(send, foreign.host).tick();
+            expect(send).not.toHaveBeenCalled();
+            expect(tun.deleteTunnel).not.toHaveBeenCalled();
+            expect(await row(s.id)).toMatchObject({ tunTunnelId: original?.tunTunnelId });
+          });
+          await connectedController(send, foreign.host).tick();
+        }
+      } finally {
+        response.resolve("rotated");
+        await tick;
+      }
+      if (grant === "revoked" || firstCreate) {
+        expect(send).not.toHaveBeenCalled();
+        expect(await row(s.id)).toMatchObject({ tunTunnelId: null, sweepLabel: true });
+      } else {
+        expect(send).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ type: "tunnel.apply" }),
+        );
+        expect(await row(s.id)).toMatchObject({ tunTunnelId: original?.tunTunnelId });
+      }
+    },
+  );
+
+  it("sends a resume only to the relay epoch recorded in PostgreSQL", async () => {
+    const s = await sandbox();
+    const original = await connectedPreview(s, "SUSPENDED");
+    await setHeartbeat(false);
+    const oldSend = vi.fn(() => true);
+    const gate = db.pauseAt("resume", {
+      before: /^sql:SELECT 1 AS ok FROM tunnel_server_config/,
+    });
+    const tick = db.run("resume", () => connectedController(oldSend).tick());
+    let current: typeof f.host;
+    try {
+      await Promise.race([
+        gate.waitReached(),
+        tick.then(() => {
+          throw new Error("resume enqueue checkpoint was not reached");
+        }),
+      ]);
+      current = await db.inspect.sandboxHost.update({
+        where: { id: f.host.id },
+        data: { connectionEpoch: { increment: 1 } },
+      });
+    } finally {
+      gate.release();
+      await tick;
+    }
+    expect(oldSend).not.toHaveBeenCalled();
+    const currentSend = vi.fn(() => true);
+    await connectedController(currentSend, current).tick();
+    expect(currentSend).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ type: "tunnel.apply" }),
+    );
+    expect(await row(s.id)).toMatchObject({ tunTunnelId: original.tunTunnelId });
+  });
+
+  it.each(["leaseExpiresAt", "leaseExpiresAtEffective"] as const)(
+    "checks %s after the fresh resume credential is saved and before enqueue",
+    async (deadline) => {
+      const future = new Date(Date.now() + 120_000);
+      const s = await sandbox({ leaseExpiresAt: future, leaseExpiresAtEffective: future });
+      const original = await connectedPreview(s, "SUSPENDED");
+      await setHeartbeat(false);
+      const send = vi.fn(() => true);
+      const gate = db.pauseAt("resume", {
+        before: /^sql:SELECT 1 AS ok FROM tunnel_server_config/,
+      });
+      const tick = db.run("resume", () => connectedController(send).tick());
+      try {
+        await Promise.race([
+          gate.waitReached(),
+          tick.then(() => {
+            throw new Error("resume enqueue checkpoint was not reached");
+          }),
+        ]);
+        expect(await row(s.id)).toMatchObject({ tunTunnelId: original.tunTunnelId, generation: 5 });
+        await db.inspect.sandbox.update({
+          where: { id: s.id },
+          data: { [deadline]: new Date(Date.now() - 10_000) },
+        });
+      } finally {
+        gate.release();
+        await tick;
+      }
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
+
+  it("treats the provider's expired response as identity loss during suspension", async () => {
+    const s = await sandbox();
+    await connectedPreview(s);
+    await setHeartbeat(true);
+    tun.rotateTunnelToken.mockRejectedValueOnce(new TunServerError(409, "tunnel_expired"));
+    await controller().tick();
+    expect(await row(s.id)).toMatchObject({
+      tunTunnelId: null,
+      hostTemplate: null,
+      state: "SUSPENDED",
+      generation: 5,
+      serverKey: tunServer.serverKey,
+      creatingUntil: null,
+    });
+  });
+
+  it("retires a suspended identity when the sandbox stops and starts between passes", async () => {
+    const s = await sandbox();
+    const original = await connectedPreview(s, "SUSPENDED");
+    await setHeartbeat(true);
+    await db.inspect.sandbox.update({ where: { id: s.id }, data: { state: "STOPPED" } });
+    await db.inspect.sandbox.update({ where: { id: s.id }, data: { state: "READY" } });
+    await controller().tick();
+    expect(tun.deleteTunnel).toHaveBeenCalledExactlyOnceWith(tunServer, original.tunTunnelId);
+    expect(await row(s.id)).toMatchObject({ tunTunnelId: null, serverKey: null });
+    expect(tun.rotateTunnelToken).not.toHaveBeenCalled();
+  });
+
+  it.each(["leaseExpiresAt", "leaseExpiresAtEffective"] as const)(
+    "retires the identity at the earlier %s deadline even when provider cleanup fails",
+    async (deadline) => {
+      const now = Date.now();
+      const future = new Date(now + 120_000);
+      const s = await sandbox({
+        leaseExpiresAt: future,
+        leaseExpiresAtEffective: future,
+        [deadline]: new Date(now - 10_000),
+      });
+      const original = await connectedPreview(s, "SUSPENDED");
+      const oldId = original.tunTunnelId!;
+      tun.tunnelsByLabel.mockResolvedValue([oldId]);
+      tun.deleteTunnel.mockRejectedValueOnce(new TunServerError(0, "unreachable"));
+      await controller().tick();
+      expect(tun.deleteTunnel).toHaveBeenCalledExactlyOnceWith(tunServer, oldId);
+      expect(await row(s.id)).toMatchObject({
+        tunTunnelId: null,
+        hostTemplate: null,
+        sweepLabel: true,
+        serverKey: tunServer.serverKey,
+        state: "SUSPENDED",
+      });
+
+      await db.inspect.sandbox.update({ where: { id: s.id }, data: { [deadline]: future } });
+      await setHeartbeat(false);
+      const send = vi.fn(() => true);
+      await connectedController(send).tick();
+      expect(tun.rotateTunnelToken).not.toHaveBeenCalled();
+      expect(tun.deleteTunnel).toHaveBeenCalledTimes(2);
+      expect(tun.createTunnel).toHaveBeenCalledTimes(1);
+      expect((await row(s.id))?.tunTunnelId).toBe(providerId(f.id));
+    },
+  );
+
+  it("keeps a suspended identity if the lease renewal wins before retirement", async () => {
+    const s = await sandbox({ leaseExpiresAt: new Date(Date.now() - 10_000) });
+    const original = await connectedPreview(s, "SUSPENDED");
+    await setHeartbeat(true);
+    const gate = db.pauseAt("expiry", { after: "sandbox.findMany" });
+    const tick = db.run("expiry", () => controller().tick());
+    try {
+      await Promise.race([
+        gate.waitReached(),
+        tick.then(() => {
+          throw new Error("lease snapshot was not reached");
+        }),
+      ]);
+      await db.inspect.sandbox.update({
+        where: { id: s.id },
+        data: { leaseExpiresAt: new Date(Date.now() + 120_000) },
+      });
+    } finally {
+      gate.release();
+      await tick;
+    }
+    expect(await row(s.id)).toEqual(original);
+    expect(tun.deleteTunnel).not.toHaveBeenCalled();
+    expect(tun.rotateTunnelToken).not.toHaveBeenCalled();
+  });
+});
 
 it.each([-180_000, 180_000])(
   "keeps a healthy preview connected with %i ms server clock skew",
@@ -726,7 +1174,7 @@ describe("runtime tunnel-port changes (PostgreSQL)", () => {
               ? {
                   hostId,
                   ownerId: f.id,
-                  epoch: 1,
+                  epoch: f.host.connectionEpoch,
                   reconciledAt: 0,
                   capable: true,
                   plan: true,
@@ -914,7 +1362,7 @@ describe("runtime tunnel-port changes (PostgreSQL)", () => {
             ? {
                 hostId,
                 ownerId: f.id,
-                epoch: 1,
+                epoch: f.host.connectionEpoch,
                 reconciledAt: 0,
                 capable: true,
                 plan: true,
@@ -1100,7 +1548,7 @@ describe("carried (c) interleavings on real PostgreSQL", () => {
     const link = {
       hostId: f.host.id,
       ownerId: f.id,
-      epoch: 1,
+      epoch: f.host.connectionEpoch,
       reconciledAt: t0 - 60_000,
       capable: true,
       plan: true,

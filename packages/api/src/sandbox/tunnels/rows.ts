@@ -51,7 +51,11 @@ export async function readTunnelClock(client: Pick<Prisma.TransactionClient, "$q
 export async function dispatchWithTunnelHold<T>(
   hold: TunnelHold,
   request: () => Promise<T>,
-  absentHost?: { id: string | null; graceMs: number },
+  absentHost?: {
+    id: string;
+    graceMs: number;
+    sameRun: { lastStoppedAt: Date | null; readyAt: Date | null };
+  },
 ) {
   const started = performance.now();
   let dispatched: { pending: Promise<T> } | undefined;
@@ -59,15 +63,29 @@ export async function dispatchWithTunnelHold<T>(
     .$transaction(async (tx) => {
       if (absentHost) {
         // Heartbeats lock the host. Follow host → sandbox → tunnel order
-        // so a reconnect or reassignment can win before the first delete.
+        // so a reconnect or reassignment can win before token revocation.
         const [host] = await tx.$queryRaw<{ fresh: boolean }[]>`
           SELECT "lastHeartbeatAt" >= (clock_timestamp() AT TIME ZONE 'UTC') -
             ${absentHost.graceMs} * interval '1 millisecond' AS fresh
           FROM sandbox_host WHERE id = ${absentHost.id} FOR SHARE`;
-        const [sandbox] = await tx.$queryRaw<{ sandboxHostId: string | null }[]>`
-          SELECT "sandboxHostId" FROM sandbox_instance
+        const [sandbox] = await tx.$queryRaw<
+          {
+            sandboxHostId: string | null;
+            state: string;
+            lastStoppedAt: Date | null;
+            readyAt: Date | null;
+          }[]
+        >`
+          SELECT "sandboxHostId", state::text AS state, "lastStoppedAt", "readyAt" FROM sandbox_instance
           WHERE id = ${hold.sandboxId} AND "userId" = ${hold.userId} FOR SHARE`;
-        if (host?.fresh || sandbox?.sandboxHostId !== absentHost.id)
+        if (
+          !host ||
+          host.fresh ||
+          sandbox?.sandboxHostId !== absentHost.id ||
+          sandbox.state !== "READY" ||
+          sandbox.lastStoppedAt?.getTime() !== absentHost.sameRun.lastStoppedAt?.getTime() ||
+          sandbox.readyAt?.getTime() !== absentHost.sameRun.readyAt?.getTime()
+        )
           throw new Error("tunnel host absence no longer confirmed");
       }
       const [row] = await tx.$queryRaw<{ now: Date }[]>`

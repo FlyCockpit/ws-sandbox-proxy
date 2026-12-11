@@ -136,7 +136,7 @@ export async function rotateTunnelToken(
     {},
     doFetch,
   );
-  if (typeof rotated.tunnel_token !== "string" || !TOKEN.test(rotated.tunnel_token))
+  if (typeof rotated?.tunnel_token !== "string" || !TOKEN.test(rotated.tunnel_token))
     throw new TunServerError(200, "invalid_body");
   return rotated.tunnel_token;
 }

@@ -220,6 +220,16 @@ const WRITERS: readonly Entry[] = [
   },
   {
     file: "packages/api/src/sandbox/tunnels/controller.ts",
+    text: "generation: { increment: 1 },",
+    exempt: "preview-tunnel row: retirement fences cleanup after expiry or eligibility loss",
+  },
+  {
+    file: "packages/api/src/sandbox/tunnels/controller.ts",
+    text: "generation: { increment: 1 },",
+    exempt: "preview-tunnel row: suspension fences old client reports",
+  },
+  {
+    file: "packages/api/src/sandbox/tunnels/controller.ts",
     text: "generation: row.generation + 1,",
     exempt: "preview-tunnel row: the generation a create hold took",
   },
