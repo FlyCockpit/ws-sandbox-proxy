@@ -1005,8 +1005,16 @@ fn an_open_build_never_gets_a_stub_even_from_supplied_settings() {
     assert!(!raw_dnsmasq(&dir).contains("127.0.0.1"));
 }
 
-/// A restarted daemon (its stubs stopped with it) re-binds the recorded port
-/// on its first drain; teardown stops the stub and retires the record.
+/// Stop the old daemon's stub and let maintenance retry within the test's
+/// deadline if the recorded port is temporarily occupied.
+fn restart_dns_stub(runtime: &super::IncusKvmRuntime, sandbox_id: &str) {
+    let stubs = &runtime.client().dns_stubs;
+    *stubs.retry_override.lock().unwrap() = Some(Duration::ZERO);
+    stubs.release(sandbox_id);
+}
+
+/// The first drain starts recovery of the recorded port. Teardown stops the
+/// recovered stub and retires the record.
 #[test]
 fn the_dns_stub_is_rebound_after_restart_and_released_on_teardown() {
     let (runtime, _log) = runtime_for("stopped");
@@ -1014,15 +1022,34 @@ fn the_dns_stub_is_rebound_after_restart_and_released_on_teardown() {
         .create_bound(&create_allowlist_build(true))
         .expect("allowlist build create");
     let port = runtime.client().dns_stubs.port("sbx-1").expect("stub runs");
-    // Restart: the old process's stubs are gone.
-    runtime.client().dns_stubs.release("sbx-1");
+    restart_dns_stub(&runtime, "sbx-1");
     let recorded = runtime.client().recorded_dns_stubs();
     assert_eq!(recorded.len(), 1);
     assert_eq!(
         (recorded[0].sandbox_id.as_str(), recorded[0].port),
         ("sbx-1", port)
     );
+    // Exercise a failed bind before recovery when the test can take the port.
+    // Another process may already hold it. The DNS stub's unit test covers
+    // the blocked attempt with an exclusively acquired socket.
+    let blocker = match std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+        Ok(socket) => Some(socket),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
+        Err(error) => panic!("could not bind the recorded DNS stub port: {error}"),
+    };
     assert!(runtime.drain_refused_dns_names().is_empty());
+    if blocker.is_some() {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while runtime.client().dns_stubs.recovery_failures().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a taken port is reported"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(runtime.client().dns_stubs.port("sbx-1"), None);
+    }
+    drop(blocker);
     assert!(runtime.wait_hint_maintenance(), "the stubs recover");
     assert_eq!(runtime.client().dns_stubs.port("sbx-1"), Some(port));
 
@@ -1057,8 +1084,7 @@ fn the_rebound_dns_stub_keeps_the_recorded_granted_names() {
         .create_bound(&request)
         .expect("allowlist build create");
     let port = runtime.client().dns_stubs.port("sbx-1").expect("stub runs");
-    // Restart: the old process's stubs are gone.
-    runtime.client().dns_stubs.release("sbx-1");
+    restart_dns_stub(&runtime, "sbx-1");
     let recorded = runtime.client().recorded_dns_stubs();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].port, port);
@@ -1092,8 +1118,7 @@ fn restarted_with_slow_recovery(delay: Duration) -> (super::IncusKvmRuntime, u16
         .create_bound(&create_allowlist_build(true))
         .expect("allowlist build create");
     let port = runtime.client().dns_stubs.port("sbx-1").expect("stub runs");
-    // Restart: the old process's stubs are gone.
-    runtime.client().dns_stubs.release("sbx-1");
+    restart_dns_stub(&runtime, "sbx-1");
     *runtime
         .client()
         .dns_stubs

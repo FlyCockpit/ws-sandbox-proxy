@@ -1,6 +1,7 @@
 //! Relay regression with FakeRuntime; no Incus process is launched.
 use super::connect::*;
 use sandbox_protocol::*;
+use std::io::Write;
 use std::time::Duration;
 use tungstenite::Message;
 fn next(
@@ -20,6 +21,17 @@ fn send(
 }
 #[test]
 fn host_requests_are_epoch_fenced_owned_and_lowering_reports_before_ack() {
+    // Cargo's lib-only build can omit the host command supervisor. Write
+    // directly to stderr so the exclusion is visible with test capture on.
+    if let Err(error) = crate::host_process::test_wssp_binary() {
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+        writeln!(
+            std::io::stderr().lock(),
+            "skipping host access wire test: {error}"
+        )
+        .expect("report why the host access wire test was skipped");
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut config = crate::config::Config::default();
     config.set_agent_host_commands(true).unwrap();
@@ -98,8 +110,13 @@ fn host_requests_are_epoch_fenced_owned_and_lowering_reports_before_ack() {
     valid["ownerId"] = serde_json::json!("owner-1");
     send(&mut wire, valid);
     loop {
-        if let DaemonControlMessage::HostExecStarted(_) = next(&mut wire) {
-            break;
+        match next(&mut wire) {
+            DaemonControlMessage::HostExecStarted(_) => break,
+            // Fail with the reason instead of waiting until the daemon gives up.
+            DaemonControlMessage::HostExecRejected(r) => {
+                panic!("the valid start was rejected: {:?}", r.reason)
+            }
+            _ => {}
         }
     }
     send(

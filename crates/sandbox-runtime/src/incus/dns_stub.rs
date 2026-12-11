@@ -304,6 +304,10 @@ pub(crate) struct DnsStubs {
     /// Test hook: the maintenance worker's read of the recorded stubs.
     #[cfg(test)]
     pub(crate) slow_recorded: SlowRecorded,
+    /// Test hook: schedules another recovery attempt within the test's wait
+    /// if the recorded port is still occupied.
+    #[cfg(test)]
+    pub(crate) retry_override: Mutex<Option<Duration>>,
 }
 
 /// Test hook: makes the maintenance worker's `recorded_dns_stubs` read slow
@@ -332,6 +336,8 @@ impl DnsStubs {
             peer_roots,
             #[cfg(test)]
             slow_recorded: SlowRecorded::default(),
+            #[cfg(test)]
+            retry_override: Mutex::default(),
         }
     }
 }
@@ -435,7 +441,11 @@ impl DnsStubs {
         }
         let mut recovery = lock(&self.recovery);
         recovery.done = failures.is_empty();
-        recovery.next_at = Some(Instant::now() + self.retry);
+        #[cfg(test)]
+        let retry = lock(&self.retry_override).unwrap_or(self.retry);
+        #[cfg(not(test))]
+        let retry = self.retry;
+        recovery.next_at = Some(Instant::now() + retry);
         recovery.failures = failures;
     }
 

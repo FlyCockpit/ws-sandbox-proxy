@@ -496,8 +496,11 @@ impl Tree {
 pub(crate) fn command(report: &Path, argv: &[String]) -> io::Result<Command> {
     #[cfg(not(test))]
     let exe = Path::new("/proc/self/exe");
+    // A missing binary is a test-setup error, not a spawn failure to report:
+    // every caller would only see `SpawnFailed` (or a later timeout).
     #[cfg(test)]
-    let exe = test_wssp_binary()?;
+    let exe = test_wssp_binary()
+        .unwrap_or_else(|error| panic!("a host command needs the wssp binary: {error}"));
     let mut cmd = sandbox_runtime::host_agent_command(exe);
     cmd.arg(ENTRY).arg(report).args(argv);
     Ok(cmd)
