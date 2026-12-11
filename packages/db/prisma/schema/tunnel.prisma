@@ -23,8 +23,10 @@ model TunnelServerConfig {
   /// tunnel row's remote state carries it; the configuration goes only when
   /// no row references it (or by the admin's remove-now, which forgets them).
   serverKey            String
-  /// Live tunnels one account may hold across its sandboxes.
+  /// Finite limit across an account's sandboxes, also used by older servers.
   maxTunnelsPerOwner   Int       @default(10)
+  /// True when the admin disables the local account cap. Null keeps the finite limit.
+  unlimitedPerOwner   Boolean?
   /// Turning off: set by the admin; the integration is off for callers while
   /// the controller deletes every tunnel with this credential, then removes
   /// this row.

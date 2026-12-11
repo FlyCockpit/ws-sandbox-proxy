@@ -194,15 +194,19 @@ owed. That host obligation is kept and counts again at the next close.
 
 ## Admin: configure the tunnel server
 
-1. On the tunnel server, create a service credential for this deployment (its
-   own tunnel quota, no user management):
+1. Create a service credential for this deployment under **Services** in the
+   Tunnel web UI, or run
    `tunnel-server service add wssp --max-tunnels 50 --token-file ./wssp.svc`.
-2. In the dashboard: **Admin → Settings → Preview tunnels**. Enter the
-   server's `https://` origin and the `tnsvc_…` credential, and the per-account
-   tunnel limit. The server checks the credential against the tunnel server
-   before storing it. It is sealed with `DATA_ENCRYPTION_KEY` (required) under
-   its own key purpose, bound to the URL, and never shown again. Data-key
-   rotation reseals it automatically.
+2. In the wssp dashboard, open **Admin → Settings → Preview tunnels**. Paste
+   the `tnsvc_…@host` connection string into **Service credential** to fill
+   the HTTPS URL. If you use the bare token from a token file, enter the
+   server's HTTPS origin separately. The server checks the credential before
+   sealing it with `DATA_ENCRYPTION_KEY` and binding it to the URL. The
+   dashboard shows its stored status and data-key rotation reseals it.
+   The per-account limit defaults to 10. Select **Unlimited tunnels per
+   account** to remove that cap after upgrading every wssp server replica.
+   Tunnel service quotas and host limits still apply. Before rolling back to
+   an older server, save a finite limit.
 3. **Turn off tunnels** turns the integration off for callers at once; the
    server then deletes every tunnel on the tunnel server with the stored
    credential, closes every tunnel, deletes any other tunnel labelled for this

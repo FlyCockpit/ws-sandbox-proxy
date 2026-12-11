@@ -1,6 +1,7 @@
 import { useForm } from "@tanstack/react-form";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ADMIN_ERROR_CODES, TUNNEL_CONFIG_REFUSALS } from "@wssp/api/lib/admin-error-codes";
+import { parseTunnelServerInput } from "@wssp/api/lib/tunnel-config-input";
 import { Button } from "@wssp/ui/components/button";
 import {
   Card,
@@ -9,12 +10,14 @@ import {
   CardHeader,
   CardTitle,
 } from "@wssp/ui/components/card";
+import { Checkbox } from "@wssp/ui/components/checkbox";
+import { Label } from "@wssp/ui/components/label";
 import { toast } from "@wssp/ui/components/sileo";
 import { Skeleton } from "@wssp/ui/components/skeleton";
 import { TextField } from "@wssp/ui/components/text-field";
 import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
 import { Cable } from "lucide-react";
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { AdvancedDetails } from "@/components/advanced-details";
@@ -211,7 +214,7 @@ export function TunnelServerCard() {
 type TunnelConfigView = {
   configured: boolean;
   apiUrl: string | null;
-  maxTunnelsPerOwner: number;
+  maxTunnelsPerOwner: number | null;
   keyAvailable: boolean;
 };
 
@@ -224,41 +227,59 @@ function TunnelServerForm({
   data: TunnelConfigView;
   pending: boolean;
   onSave: (value: {
-    apiUrl: string;
+    apiUrl?: string;
     credential?: string;
-    maxTunnelsPerOwner: number;
+    maxTunnelsPerOwner: number | null;
   }) => Promise<void>;
   onClear: () => void;
 }) {
   const { t } = useTranslation(["admin", "common"]);
   const formRef = useRef<HTMLFormElement>(null);
+  const unlimitedId = useId();
   const form = useForm({
     defaultValues: {
       apiUrl: data.apiUrl ?? "",
       credential: "",
-      maxTunnelsPerOwner: String(data.maxTunnelsPerOwner),
+      unlimited: data.maxTunnelsPerOwner === null,
+      maxTunnelsPerOwner: String(data.maxTunnelsPerOwner ?? 10),
     },
     validators: {
-      onSubmit: z.object({
-        apiUrl: z
-          .string()
-          .refine(
-            (value) => /^https:\/\/[^/\s]+\/?$/.test(value.trim()),
-            t("admin:settings.tunnel.urlInvalid"),
-          ),
-        credential: z
-          .string()
-          .refine(
-            (value) => value.trim() === "" || /^tnsvc_[A-Za-z0-9_-]{16,120}$/.test(value.trim()),
-            t("admin:settings.tunnel.credentialInvalid"),
-          ),
-        maxTunnelsPerOwner: z
-          .string()
-          .refine(
-            (value) => /^[1-9][0-9]{0,3}$/.test(value.trim()) && Number(value) <= 1000,
-            t("admin:settings.tunnel.maxInvalid"),
-          ),
-      }),
+      onSubmit: z
+        .object({
+          apiUrl: z.string(),
+          credential: z.string(),
+          unlimited: z.boolean(),
+          maxTunnelsPerOwner: z.string(),
+        })
+        .superRefine(({ apiUrl, credential, unlimited, maxTunnelsPerOwner }, ctx) => {
+          if (!data.configured) {
+            const parsed = parseTunnelServerInput(apiUrl, credential);
+            if ("reason" in parsed) {
+              ctx.addIssue({
+                code: "custom",
+                path: [parsed.field],
+                message: t(`admin:settings.tunnel.refused.${parsed.reason}`),
+              });
+            } else if (parsed.credential === null) {
+              ctx.addIssue({
+                code: "custom",
+                path: ["credential"],
+                message: t("admin:settings.tunnel.refused.credential_required"),
+              });
+            }
+          }
+          if (
+            !unlimited &&
+            (!/^[1-9][0-9]{0,3}$/.test(maxTunnelsPerOwner.trim()) ||
+              Number(maxTunnelsPerOwner) > 1000)
+          ) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["maxTunnelsPerOwner"],
+              message: t("admin:settings.tunnel.maxInvalid"),
+            });
+          }
+        }),
     },
     onSubmitInvalid: () => {
       focusFirstInvalidField(formRef.current);
@@ -266,9 +287,9 @@ function TunnelServerForm({
     onSubmit: async ({ value }) => {
       try {
         await onSave({
-          apiUrl: value.apiUrl.trim(),
+          ...(value.apiUrl.trim() ? { apiUrl: value.apiUrl.trim() } : {}),
           ...(value.credential.trim() ? { credential: value.credential.trim() } : {}),
-          maxTunnelsPerOwner: Number(value.maxTunnelsPerOwner),
+          maxTunnelsPerOwner: value.unlimited ? null : Number(value.maxTunnelsPerOwner),
         });
         form.setFieldValue("credential", "");
       } catch {
@@ -309,18 +330,6 @@ function TunnelServerForm({
         </div>
       ) : (
         <>
-          <form.Field name="apiUrl">
-            {(field) => (
-              <TextField
-                field={field}
-                label={t("admin:settings.tunnel.urlLabel")}
-                description={t("admin:settings.tunnel.urlHint")}
-                type="url"
-                autoComplete="url"
-                inputClassName="min-h-11"
-              />
-            )}
-          </form.Field>
           <form.Field name="credential">
             {(field) => (
               <TextField
@@ -333,23 +342,66 @@ function TunnelServerForm({
               />
             )}
           </form.Field>
+          <form.Subscribe selector={(state) => state.values.credential}>
+            {(credential) => {
+              const parsed = parseTunnelServerInput("", credential);
+              const inferredUrl = "apiUrl" in parsed ? parsed.apiUrl : "";
+              return (
+                <form.Field name="apiUrl">
+                  {(field) => (
+                    <TextField
+                      field={{
+                        name: field.name,
+                        state: { ...field.state, value: field.state.value || inferredUrl },
+                        handleBlur: field.handleBlur,
+                        handleChange: field.handleChange,
+                      }}
+                      label={t("admin:settings.tunnel.urlLabel")}
+                      description={t("admin:settings.tunnel.urlHint")}
+                      type="url"
+                      autoComplete="url"
+                      inputClassName="min-h-11"
+                    />
+                  )}
+                </form.Field>
+              );
+            }}
+          </form.Subscribe>
         </>
       )}
-      <form.Field name="maxTunnelsPerOwner">
+      <form.Field name="unlimited">
         {(field) => (
-          <TextField
-            field={field}
-            label={t("admin:settings.tunnel.maxLabel")}
-            description={t("admin:settings.tunnel.maxHint")}
-            type="number"
-            min={1}
-            max={1000}
-            inputMode="numeric"
-            autoComplete="off"
-            inputClassName="min-h-11"
-          />
+          <div className="flex min-h-11 items-center gap-2">
+            <Checkbox
+              id={unlimitedId}
+              checked={field.state.value}
+              onCheckedChange={field.handleChange}
+            />
+            <Label htmlFor={unlimitedId}>{t("admin:settings.tunnel.maxUnlimited")}</Label>
+          </div>
         )}
       </form.Field>
+      <form.Subscribe selector={(state) => state.values.unlimited}>
+        {(unlimited) =>
+          unlimited ? null : (
+            <form.Field name="maxTunnelsPerOwner">
+              {(field) => (
+                <TextField
+                  field={field}
+                  label={t("admin:settings.tunnel.maxLabel")}
+                  description={t("admin:settings.tunnel.maxHint")}
+                  type="number"
+                  min={1}
+                  max={1000}
+                  inputMode="numeric"
+                  autoComplete="off"
+                  inputClassName="min-h-11"
+                />
+              )}
+            </form.Field>
+          )
+        }
+      </form.Subscribe>
       <div className="flex flex-wrap gap-2">
         <Button type="submit" className="min-h-[44px]" disabled={pending || !data.keyAvailable}>
           {pending

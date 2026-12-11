@@ -139,8 +139,8 @@ export const exposeSandboxTunnel = serviceProcedure(
       // Serialized with the turn-off's final removal (FOR UPDATE there): no
       // open row appears once tunnels are turning off or gone.
       const [config] = await tx.$queryRaw<
-        { maxTunnelsPerOwner: number; disabledAt: Date | null }[]
-      >`SELECT "maxTunnelsPerOwner", "disabledAt" FROM tunnel_server_config
+        { maxTunnelsPerOwner: number; unlimitedPerOwner: boolean | null; disabledAt: Date | null }[]
+      >`SELECT "maxTunnelsPerOwner", "unlimitedPerOwner", "disabledAt" FROM tunnel_server_config
         WHERE id = ${TUNNEL_CONFIG_ID} FOR SHARE`;
       if (!config || config.disabledAt) throw tunnelRefused("tunnel_off");
       // The sandbox row before the tunnel row (as the port update takes
@@ -165,7 +165,7 @@ export const exposeSandboxTunnel = serviceProcedure(
       // A closed row whose remote state is not confirmed deleted yet must
       // not be reopened (its old links would work again): retry shortly.
       if (existing && !open && existing.serverKey !== null) throw tunnelNotReady();
-      if (!open) {
+      if (!open && !config.unlimitedPerOwner) {
         const held = await tx.sandboxTunnel.count({
           where: { userId: owner.ownerId, closedAt: null },
         });

@@ -3,6 +3,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { parseTunnelServerInput } from "@wssp/api/lib/tunnel-config-input";
 import enAdmin from "@wssp/locales/src/en-US/admin.json";
 import enCommon from "@wssp/locales/src/en-US/common.json";
 import { createInstance, type i18n as I18n } from "i18next";
@@ -32,7 +33,7 @@ const server = vi.hoisted(() => ({
     configured: false,
     turningOff: false,
     apiUrl: null as string | null,
-    maxTunnelsPerOwner: 10,
+    maxTunnelsPerOwner: 10 as number | null,
     updatedAt: null,
     keyAvailable: true,
     tunnels: { total: 0, connected: 0 },
@@ -73,15 +74,32 @@ vi.mock("@/utils/orpc", () => ({
       },
       set: {
         mutationOptions: () => ({
-          mutationFn: async (input: { apiUrl: string; credential?: string }) => {
+          mutationFn: async (input: {
+            apiUrl?: string;
+            credential?: string;
+            maxTunnelsPerOwner: number | null;
+          }) => {
             server.calls.push({ procedure: "tunnelSet", input });
             if (server.tunnelError) {
               const error = server.tunnelError;
               server.tunnelError = null;
               throw error;
             }
-            server.tunnel = { ...server.tunnel, configured: true, apiUrl: input.apiUrl };
-            return { configured: true, apiUrl: input.apiUrl, changed: true };
+            const quotaOnly =
+              !input.credential &&
+              server.tunnel.configured &&
+              input.apiUrl === server.tunnel.apiUrl;
+            const parsed = quotaOnly
+              ? { apiUrl: server.tunnel.apiUrl }
+              : parseTunnelServerInput(input.apiUrl, input.credential);
+            if ("reason" in parsed) throw new Error(parsed.reason);
+            server.tunnel = {
+              ...server.tunnel,
+              configured: true,
+              apiUrl: parsed.apiUrl,
+              maxTunnelsPerOwner: input.maxTunnelsPerOwner,
+            };
+            return { configured: true, apiUrl: parsed.apiUrl, changed: true };
           },
         }),
       },
@@ -356,6 +374,7 @@ describe("admin settings", () => {
     const setup = document.querySelector<HTMLDetailsElement>("details[data-admin-tunnel-setup]")!;
     expect(setup.open).toBe(false);
     expect(setup.querySelector("summary")?.textContent).toContain(enAdmin.settings.tunnel.title);
+    await u.click(within(setup).getByText(enAdmin.settings.tunnel.title));
     const url = screen.getByLabelText(enAdmin.settings.tunnel.urlLabel) as HTMLInputElement;
     const credential = screen.getByLabelText(
       enAdmin.settings.tunnel.credentialLabel,
@@ -364,10 +383,31 @@ describe("admin settings", () => {
     const save = screen.getByRole("button", { name: enAdmin.settings.tunnel.save });
     await u.type(url, "http://tunnel.example.com/path");
     await u.click(save);
-    expect(await screen.findByText(enAdmin.settings.tunnel.urlInvalid)).toBeTruthy();
+    expect(await screen.findByText(enAdmin.settings.tunnel.refused.url_invalid)).toBeTruthy();
     await u.clear(url);
+    await u.click(credential);
+    await u.paste(`tnenr_${"a".repeat(43)}@tunnel.example.com`);
+    await u.click(save);
+    expect(
+      await screen.findByText(enAdmin.settings.tunnel.refused.credential_is_machine_login),
+    ).toBeTruthy();
+    await waitFor(() => expect(document.activeElement).toBe(credential));
+    await u.clear(credential);
+    const service = `tnsvc_${"a".repeat(43)}@tunnel.example.com`;
+    await u.paste(service);
+    expect(url.value).toBe("https://tunnel.example.com");
+    await u.click(url);
+    url.select();
+    await u.paste("https://other.example.com");
+    await u.click(save);
+    expect(await screen.findByText(enAdmin.settings.tunnel.refused.url_mismatch)).toBeTruthy();
+    expect(server.calls.filter((call) => call.procedure === "tunnelSet")).toEqual([]);
+    await u.clear(url);
+    expect(url.value).toBe("https://tunnel.example.com");
+    const bare = service.split("@")[0]!;
+    await u.clear(credential);
+    await u.paste(bare);
     await u.type(url, "https://tunnel.example.com");
-    await u.type(credential, `tnsvc_${"a".repeat(43)}`);
     server.tunnelError = Object.assign(new Error("refused"), {
       code: "CONFLICT",
       data: { code: "admin.tunnel_config_refused", reason: "credential_rejected" },
@@ -376,11 +416,18 @@ describe("admin settings", () => {
     expect(
       await screen.findByText(enAdmin.settings.tunnel.refused.credential_rejected),
     ).toBeTruthy();
+    expect(server.calls.filter((call) => call.procedure === "tunnelSet").at(-1)?.input).toEqual({
+      apiUrl: "https://tunnel.example.com",
+      credential: bare,
+      maxTunnelsPerOwner: 10,
+    });
+    await u.clear(url);
+    await u.clear(credential);
+    await u.paste(service);
     await u.click(save);
     await waitFor(() =>
       expect(server.calls.filter((call) => call.procedure === "tunnelSet").at(-1)?.input).toEqual({
-        apiUrl: "https://tunnel.example.com",
-        credential: `tnsvc_${"a".repeat(43)}`,
+        credential: service,
         maxTunnelsPerOwner: 10,
       }),
     );
@@ -411,6 +458,49 @@ describe("admin settings", () => {
       }),
     );
     expect(within(card).getByRole("button", { name: enAdmin.settings.tunnel.clear })).toBeTruthy();
+    await u.click(
+      within(card).getByRole("checkbox", { name: enAdmin.settings.tunnel.maxUnlimited }),
+    );
+    expect(screen.queryByLabelText(enAdmin.settings.tunnel.maxLabel)).toBeNull();
+    await u.click(within(card).getByRole("button", { name: enCommon.actions.saveChanges }));
+    await waitFor(() => expect(server.tunnel.maxTunnelsPerOwner).toBeNull());
+    cleanup();
+    mount();
+    const unlimited = await screen.findByRole("checkbox", {
+      name: enAdmin.settings.tunnel.maxUnlimited,
+    });
+    expect(unlimited.getAttribute("aria-checked")).toBe("true");
+    expect(screen.queryByLabelText(enAdmin.settings.tunnel.maxLabel)).toBeNull();
+    await u.click(unlimited);
+    expect(screen.getByLabelText(enAdmin.settings.tunnel.maxLabel)).toHaveProperty("value", "10");
+    const configuredForm = unlimited.closest("form")!;
+    await u.click(
+      within(configuredForm).getByRole("button", { name: enCommon.actions.saveChanges }),
+    );
+    await waitFor(() => expect(server.tunnel.maxTunnelsPerOwner).toBe(10));
+  });
+
+  it("preview tunnels: an existing legacy origin can still change its per-account limit", async () => {
+    const u = userEvent.setup();
+    const apiUrl = "https://edge-.example.com";
+    server.tunnel = { ...server.tunnel, apiUrl, configured: true };
+    mount();
+    const unlimited = await screen.findByRole("checkbox", {
+      name: enAdmin.settings.tunnel.maxUnlimited,
+    });
+    const form = unlimited.closest("form")!;
+    const save = within(form).getByRole("button", { name: enCommon.actions.saveChanges });
+    await u.click(unlimited);
+    await u.click(save);
+    await waitFor(() => expect(server.tunnel.maxTunnelsPerOwner).toBeNull());
+    await u.click(unlimited);
+    await u.click(save);
+    await waitFor(() => expect(server.tunnel.maxTunnelsPerOwner).toBe(10));
+    const saves = server.calls.filter((call) => call.procedure === "tunnelSet");
+    expect(saves.map((call) => call.input)).toEqual([
+      { apiUrl, maxTunnelsPerOwner: null },
+      { apiUrl, maxTunnelsPerOwner: 10 },
+    ]);
   });
 
   it("offload grace (§6a): shows the server's value, refuses out-of-range input, saves a valid one", async () => {

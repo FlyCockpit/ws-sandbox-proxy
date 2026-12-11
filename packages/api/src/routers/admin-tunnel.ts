@@ -4,16 +4,15 @@ import { z } from "zod";
 import { DataKeyStaleWriter, fenceWriteKey, staleWriterError } from "../crypto/data-key-epoch";
 import { adminOr404Procedure, adminWriteProcedure } from "../index";
 import { ADMIN_ERROR_CODES, type TunnelConfigRefusal } from "../lib/admin-error-codes";
+import { parseTunnelServerInput } from "../lib/tunnel-config-input";
 import { wakeTunnelController } from "../sandbox/tunnels/bridge";
 import {
   credentialSha256,
   mintServerKey,
-  normalizeTunnelApiUrl,
   sealCredential,
   TUNNEL_CONFIG_ID,
   tunnelConfigPublicSelect,
   tunnelKeys,
-  validServiceCredential,
 } from "../sandbox/tunnels/config";
 import { recordTunnelEvent, TUNNEL_OWED } from "../sandbox/tunnels/rows";
 import { checkCredential, TunServerError } from "../sandbox/tunnels/tun-client";
@@ -58,7 +57,7 @@ export const adminTunnelRouter = {
       /** Turning off: tunnels are being deleted; the setting disappears after. */
       turningOff: row?.disabledAt != null,
       apiUrl: row?.apiUrl ?? null,
-      maxTunnelsPerOwner: row?.maxTunnelsPerOwner ?? 10,
+      maxTunnelsPerOwner: row?.unlimitedPerOwner ? null : (row?.maxTunnelsPerOwner ?? 10),
       updatedAt: row?.updatedAt.toISOString() ?? null,
       /** DATA_ENCRYPTION_KEY is set: a credential can be stored. */
       keyAvailable: tunnelKeys() !== null,
@@ -70,45 +69,57 @@ export const adminTunnelRouter = {
     .input(
       z
         .object({
-          apiUrl: z.string().max(300),
+          apiUrl: z.string().max(300).optional(),
           /** Write-only; omitted keeps the stored one (same server only). */
-          credential: z.string().max(200).optional(),
-          maxTunnelsPerOwner: z.number().int().min(1).max(1000).optional(),
+          credential: z.string().max(400).optional(),
+          maxTunnelsPerOwner: z.number().int().min(1).max(1000).nullable().optional(),
         })
         .strict(),
     )
     .handler(async ({ input, context }) => {
-      const apiUrl = normalizeTunnelApiUrl(input.apiUrl);
-      if (!apiUrl) refuse("url_invalid");
-      const keys = tunnelKeys();
-      if (!keys) refuse("key_missing");
-      const credential = input.credential?.trim() || null;
-      if (credential !== null && !validServiceCredential(credential)) refuse("credential_invalid");
+      const parsed = parseTunnelServerInput(input.apiUrl, input.credential);
+      if ("reason" in parsed && (parsed.reason !== "url_invalid" || input.credential?.trim()))
+        refuse(parsed.reason);
+      const { maxTunnelsPerOwner } = input;
       // Serialized with the controller (FOR SHARE) and other admins.
       const [locked] = await context.adminTx.$queryRaw<
         { disabledAt: Date | null; apiUrl: string; credentialSha256: string }[]
       >`SELECT "disabledAt", "apiUrl", "credentialSha256" FROM tunnel_server_config
         WHERE id = ${TUNNEL_CONFIG_ID} FOR UPDATE`;
+      // A quota-only write can keep an exact stored origin from before the
+      // stricter setup grammar. This path can never dial or create a server.
+      if ("reason" in parsed && (!locked || input.apiUrl?.trim() !== locked.apiUrl))
+        refuse(parsed.reason);
+      const keys = tunnelKeys();
+      if (!keys) refuse("key_missing");
       const actor = context.session.user.id;
       if (locked) {
         // A configuration keeps its server and credential for its whole life:
         // tunnels made with it are deleted with it. Another server or
         // credential: turn tunnels off, wait until the setting is gone, then
         // configure it.
+        const apiUrl = "reason" in parsed ? input.apiUrl?.trim() : parsed.apiUrl;
+        const credential = "reason" in parsed ? null : parsed.credential;
         if (locked.disabledAt) refuse("turning_off");
         if (
           locked.apiUrl !== apiUrl ||
           (credential !== null && credentialSha256(credential) !== locked.credentialSha256)
         )
           refuse("turn_off_first");
-        const maxTunnelsPerOwner = input.maxTunnelsPerOwner;
         if (maxTunnelsPerOwner !== undefined)
           await context.adminTx.tunnelServerConfig.update({
             where: { id: TUNNEL_CONFIG_ID },
-            data: { maxTunnelsPerOwner, updatedById: actor },
+            data: {
+              ...(maxTunnelsPerOwner === null
+                ? { unlimitedPerOwner: true }
+                : { maxTunnelsPerOwner, unlimitedPerOwner: null }),
+              updatedById: actor,
+            },
           });
-        return { configured: true, apiUrl, changed: false };
+        return { configured: true, apiUrl: locked.apiUrl, changed: false };
       }
+      if ("reason" in parsed) refuse(parsed.reason);
+      const { apiUrl, credential } = parsed;
       if (credential === null) refuse("credential_required");
       try {
         await checkCredential({ apiUrl, credential });
@@ -134,7 +145,8 @@ export const adminTunnelRouter = {
             credentialKeyId: sealed.keyId,
             credentialSha256: hash,
             serverKey: mintServerKey(apiUrl, hash),
-            maxTunnelsPerOwner: input.maxTunnelsPerOwner ?? 10,
+            maxTunnelsPerOwner: maxTunnelsPerOwner ?? 10,
+            unlimitedPerOwner: maxTunnelsPerOwner === null ? true : null,
             updatedById: actor,
           },
         });

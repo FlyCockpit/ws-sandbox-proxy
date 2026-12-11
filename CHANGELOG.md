@@ -10,6 +10,8 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ### Added
 
+- Preview tunnel setup accepts a Tunnel service connection string and fills the server URL. Admins can remove wssp's per-account tunnel cap with **Unlimited tunnels per account**. Tunnel service quotas and host limits still apply.
+
 - Template tags without a browser session: `PUT /v1/templates/{id}/tags/{tag}` (`{revisionId}`) points a tag at a live revision and `DELETE /v1/templates/{id}/tags/{tag}` removes it (scope `templates:write`; a restricted key must hold the revision the tag leaves and the one it moves to; server feature `templates.tags`). CLI: `wssp template tag set <tpl> <tag> <rev>` and `wssp template tag rm <tpl> <tag>`. Revision listings (`GET /v1/templates/{id}/revisions`, `wssp template get`, the dashboard) now show each revision's `tags` (up to 32, with `tagsTruncated` when a revision holds more); tag moves put at most 32 tags on one revision.
 
 ### Changed

@@ -95,7 +95,12 @@ beforeEach(async () => {
   });
   await db.inspect.tunnelServerConfig.upsert({
     where: { id: "default" },
-    update: { disabledAt: null, serverKey: "key-1" },
+    update: {
+      disabledAt: null,
+      serverKey: "key-1",
+      maxTunnelsPerOwner: 10,
+      unlimitedPerOwner: null,
+    },
     create: {
       id: "default",
       apiUrl: tunServer.apiUrl,
@@ -132,6 +137,72 @@ function row(sandboxId: string) {
 function controller(now = () => Date.now()) {
   return new TunnelController({ tun, now, server: async () => tunServer, bridge: () => null });
 }
+
+it("serializes two same-owner exposes competing for one finite slot", async () => {
+  const first = await sandbox();
+  const second = await sandbox();
+  await db.inspect.tunnelServerConfig.update({
+    where: { id: "default" },
+    data: { maxTunnelsPerOwner: 1 },
+  });
+  const gate = db.pauseAt("first", { after: /pg_advisory_xact_lock/ });
+  const admitted = db.run("first", () => exposeSandboxTunnel(f.owner, { id: first.id }));
+  await gate.waitReached();
+  const waiting = db
+    .run("second", () => exposeSandboxTunnel(f.owner, { id: second.id }))
+    .catch((error: unknown) => error);
+  try {
+    const blocked = await db.waitUntilBlocked("second", { by: "first" });
+    expect(blocked.query).toContain("pg_advisory_xact_lock");
+  } finally {
+    gate.release();
+  }
+  await expect(admitted).resolves.toMatchObject({ sandboxId: first.id });
+  expect(await waiting).toMatchObject({ data: { code: "sandbox.tunnel_quota" } });
+});
+
+it("unlimited permits a second tunnel and a finite quota only gates new tunnels", async () => {
+  const first = await sandbox();
+  const second = await sandbox();
+  const third = await sandbox();
+  await db.inspect.tunnelServerConfig.update({
+    where: { id: "default" },
+    data: { maxTunnelsPerOwner: 1 },
+  });
+  await exposeSandboxTunnel(f.owner, { id: first.id });
+  await expect(exposeSandboxTunnel(f.owner, { id: second.id })).rejects.toMatchObject({
+    data: { code: "sandbox.tunnel_quota" },
+  });
+  const gate = db.pauseAt("unlimited", { after: "tunnelServerConfig.update" });
+  const setting = db.run("unlimited", () =>
+    db.prisma.$transaction((tx) =>
+      tx.tunnelServerConfig.update({
+        where: { id: "default" },
+        data: { unlimitedPerOwner: true },
+      }),
+    ),
+  );
+  await gate.waitReached();
+  const admission = db.run("admission", () => exposeSandboxTunnel(f.owner, { id: second.id }));
+  try {
+    const blocked = await db.waitUntilBlocked("admission", { by: "unlimited" });
+    expect(blocked.query).toContain("tunnel_server_config");
+  } finally {
+    gate.release();
+  }
+  await setting;
+  await expect(admission).resolves.toMatchObject({ sandboxId: second.id });
+  await db.inspect.tunnelServerConfig.update({
+    where: { id: "default" },
+    data: { maxTunnelsPerOwner: 1, unlimitedPerOwner: null },
+  });
+  await expect(exposeSandboxTunnel(f.owner, { id: second.id })).resolves.toMatchObject({
+    sandboxId: second.id,
+  });
+  await expect(exposeSandboxTunnel(f.owner, { id: third.id })).rejects.toMatchObject({
+    data: { code: "sandbox.tunnel_quota" },
+  });
+});
 
 describe("retried expose and close (MCP sends them once, without a key)", () => {
   it("exposing the same ports again returns the open tunnel unchanged (one in error is retried); closing again returns it closed", async () => {

@@ -26,32 +26,6 @@ const NONCE_BYTES = 12;
 
 type TunnelKey = DataSubkey<typeof TUNNEL_CREDENTIAL_PURPOSE>;
 
-/** `https://host[:port]`, lowercase, no path/query/userinfo; null if invalid. */
-export function normalizeTunnelApiUrl(raw: string): string | null {
-  let url: URL;
-  try {
-    url = new URL(raw.trim());
-  } catch {
-    return null;
-  }
-  if (
-    url.protocol !== "https:" ||
-    url.username !== "" ||
-    url.password !== "" ||
-    (url.pathname !== "/" && url.pathname !== "") ||
-    url.search !== "" ||
-    url.hash !== "" ||
-    url.origin.length > 256 ||
-    // The relay and the node accept host names and IPv4 literals only.
-    url.hostname.includes(":") ||
-    url.hostname.startsWith("[") ||
-    // Exactly what the relay's `tunnel.apply` schema carries to the node.
-    !/^https:\/\/[A-Za-z0-9][A-Za-z0-9.:-]*$/.test(url.origin)
-  )
-    return null;
-  return url.origin;
-}
-
 /** SHA-256 (hex) of a service credential. */
 export function credentialSha256(credential: string): string {
   return createHash("sha256").update(credential).digest("hex");
@@ -73,11 +47,6 @@ export function mintServerKey(apiUrl: string, credentialHash: string): string {
       ]),
     )
     .digest("hex");
-}
-
-/** A tunnel service credential: `tnsvc_` and base64url. */
-export function validServiceCredential(value: string): boolean {
-  return /^tnsvc_[A-Za-z0-9_-]{16,120}$/.test(value);
 }
 
 function aad(apiUrl: string): Buffer {
@@ -154,6 +123,7 @@ export function openCredential(
 export const tunnelConfigPublicSelect = {
   apiUrl: true,
   maxTunnelsPerOwner: true,
+  unlimitedPerOwner: true,
   disabledAt: true,
   updatedAt: true,
 } satisfies Prisma.TunnelServerConfigSelect;
@@ -163,6 +133,7 @@ const tunnelConfigSecretSelect = {
   serverKey: true,
   apiUrl: true,
   maxTunnelsPerOwner: true,
+  unlimitedPerOwner: true,
   disabledAt: true,
   credentialCiphertext: true,
   credentialNonce: true,
@@ -172,7 +143,7 @@ const tunnelConfigSecretSelect = {
 export type TunnelServer = {
   apiUrl: string;
   credential: string;
-  maxTunnelsPerOwner: number;
+  maxTunnelsPerOwner: number | null;
   /** Root kid the credential is sealed under (rewrap when it is not current). */
   keyId: string;
   /** Turning off: only deletions happen until the row is removed. */
@@ -207,7 +178,7 @@ export async function readTunnelServer(client: Reader = prisma): Promise<TunnelS
   if (!keys) throw new TunnelCredentialUnavailable();
   return {
     apiUrl: row.apiUrl,
-    maxTunnelsPerOwner: row.maxTunnelsPerOwner,
+    maxTunnelsPerOwner: row.unlimitedPerOwner ? null : row.maxTunnelsPerOwner,
     keyId: row.credentialKeyId,
     draining: row.disabledAt != null,
     serverKey: row.serverKey,

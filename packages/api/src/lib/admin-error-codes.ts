@@ -36,8 +36,14 @@ export const ADMIN_ERROR_CODES = {
 /** `data.reason` of {@link ADMIN_ERROR_CODES.tunnelConfigRefused}; the tunnel card translates each. */
 export const TUNNEL_CONFIG_REFUSALS = [
   "url_invalid",
+  "url_mismatch",
   "key_missing",
   "credential_invalid",
+  "credential_host_invalid",
+  "credential_is_machine_login",
+  "credential_is_machine_token",
+  "credential_is_tunnel_token",
+  "credential_is_access_token",
   "credential_required",
   "credential_rejected",
   "server_unreachable",

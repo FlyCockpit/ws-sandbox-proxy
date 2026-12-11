@@ -25,6 +25,9 @@
     "./lib/admin-error-codes": {
       "default": "./src/lib/admin-error-codes.ts"
     },
+    "./lib/tunnel-config-input": {
+      "default": "./src/lib/tunnel-config-input.ts"
+    },
     "./lib/backup-freshness": {
       "default": "./src/lib/backup-freshness.ts"
     },
