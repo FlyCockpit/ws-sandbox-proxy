@@ -156,7 +156,9 @@ async function capture(
   owner: Awaited<ReturnType<typeof seed>>["owner"],
   chunk: CaptureChunk,
 ) {
-  const publish = await db.prisma.$transaction((tx) => store.admitCapture(tx, owner, chunk));
+  const publish = await db.prisma.$transaction((tx) =>
+    store.admitCapture(tx, owner, chunk, (write) => db.prisma.$transaction(write)),
+  );
   await publish?.();
   return publish;
 }
@@ -485,6 +487,70 @@ async function seedFencedDownload() {
   };
   return { s, op, event, input };
 }
+
+it.each([0, 1])("refuses stale capture publication after %s committed chunks", async (sequence) => {
+  const { op, input } = await seedFencedDownload();
+  const { store } = await start();
+  const { bindRelayCaptures } = await import("./captures.js");
+  const { acceptFencedBinaryChunk } = await import("../sandbox-relay/operation-handlers.js");
+  const unbind = bindRelayCaptures(store);
+  const synced = gate();
+  const release = gate();
+  if (sequence === 1) expect(await acceptFencedBinaryChunk(input)).toBe(true);
+  const offset = sequence * CHUNK;
+  const stale = { ...input, sequence, offset, ended: true };
+  fault.holdSync = async () => {
+    synced.resolve();
+    await release.promise;
+  };
+  const writing = acceptFencedBinaryChunk(stale);
+  try {
+    await Promise.race([
+      synced.promise,
+      writing.then(() => {
+        throw new Error("chunk finished without reaching the spool barrier");
+      }),
+    ]);
+    await db.inspect.sandboxHost.update({
+      where: { id: input.sender.hostId },
+      data: { connectionEpoch: 2 },
+    });
+    release.resolve();
+    expect(await writing).toBe(false);
+    const transfer = await db.inspect.sandboxTransfer.findUniqueOrThrow({
+      where: { operationId_operationAttempt: { operationId: op.id, operationAttempt: 1 } },
+    });
+    expect(transfer).toMatchObject({
+      state: sequence === 0 ? "ALLOCATING" : "OPEN",
+      receivedBytes: BigInt(offset),
+      sha256: null,
+    });
+    expect(
+      await db.inspect.sandboxTransferChunk.count({ where: { transferId: transfer.id } }),
+    ).toBe(sequence);
+    // A current owner can stage the same private spool after the refused commit.
+    await db.inspect.sandboxOperation.update({
+      where: { id: op.id },
+      data: { dispatchedConnectionEpoch: 2 },
+    });
+    const body = Buffer.from([9, 8]);
+    expect(
+      await acceptFencedBinaryChunk({
+        ...stale,
+        sender: { ...input.sender, connectionEpoch: 2 },
+        body,
+      }),
+    ).toBe(true);
+    expect(await store.completedCapture(op.id, 1)).toMatchObject({
+      size: offset + body.length,
+      sha256: sha(Buffer.concat([input.body.subarray(0, offset), body])),
+    });
+  } finally {
+    release.resolve();
+    await writing;
+    unbind();
+  }
+});
 
 it.each([
   { order: "cancel before seal", pauseSeal: true },

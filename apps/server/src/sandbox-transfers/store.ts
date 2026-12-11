@@ -44,6 +44,7 @@ import {
   type CaptureChunk,
   type CaptureOwner,
   CaptureRefused,
+  type CaptureTransaction,
   type CompletedCapture,
   type RelayCaptures,
 } from "./captures.js";
@@ -1359,6 +1360,7 @@ export class TransferStore implements RelayCaptures {
     tx: Prisma.TransactionClient,
     owner: CaptureOwner,
     chunk: CaptureChunk,
+    publish: CaptureTransaction,
   ): Promise<(() => Promise<void>) | null> {
     if (this.closed) throw transferError("TRANSFER_IO");
     const { operationId, attempt, sequence, offset, body, ended } = chunk;
@@ -1462,20 +1464,38 @@ export class TransferStore implements RelayCaptures {
       });
     }
     const id = row.id;
-    const create = row.state === "ALLOCATING";
-    return () => this.run(id, () => this.writeCapture(id, create, chunk, chunkDigest));
+    return () => this.run(id, () => this.writeCapture(id, chunk, chunkDigest, publish));
   }
   /** Disk first (fsync), then chunk metadata; the relay ACKs only after both. */
   private async writeCapture(
     id: string,
-    create: boolean,
     chunk: CaptureChunk,
     chunkDigest: string,
+    publish: CaptureTransaction,
   ) {
+    const requireTail = (row: SandboxTransfer) => {
+      if (
+        !["ALLOCATING", "OPEN"].includes(row.state) ||
+        this.expired(row) ||
+        row.receivedBytes !== BigInt(chunk.offset)
+      )
+        throw transferError("TRANSFER_EXPIRED");
+    };
+    // A closure admitted before a competing writer acquired the permit can
+    // only stage the still-uncommitted tail.
+    const staged = await prisma.sandboxTransfer.findUniqueOrThrow({ where: { id } });
+    requireTail(staged);
+    const create = staged.state === "ALLOCATING";
     const end = chunk.offset + chunk.body.byteLength;
     let sealedDigest: string | undefined;
     try {
-      const file = await this.file(id, create);
+      // An earlier refused publication may have created this private spool.
+      const file = await openSpoolFile(
+        this.root,
+        this.rootIdentity,
+        this.path(id),
+        create && "allow",
+      );
       try {
         // A prior crash or failed commit may have left an unacknowledged tail.
         await file.truncate(chunk.offset);
@@ -1501,15 +1521,10 @@ export class TransferStore implements RelayCaptures {
       await this.retire(id, "FAILED");
       throw error;
     }
-    await prisma.$transaction(async (tx) => {
+    await publish(async (tx) => {
       await tx.$queryRaw`SELECT id FROM sandbox_stream_transfer WHERE id = ${id} FOR UPDATE`;
       const row = await tx.sandboxTransfer.findUniqueOrThrow({ where: { id } });
-      if (
-        !["ALLOCATING", "OPEN"].includes(row.state) ||
-        this.expired(row) ||
-        row.receivedBytes !== BigInt(chunk.offset)
-      )
-        throw transferError("TRANSFER_EXPIRED");
+      requireTail(row);
       if (chunk.body.byteLength > 0)
         await tx.sandboxTransferChunk.create({
           data: {

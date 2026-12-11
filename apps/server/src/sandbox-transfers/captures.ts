@@ -17,6 +17,10 @@ export type CaptureChunk = {
   ended: boolean;
 };
 export type CompletedCapture = { transferId: string; size: number; sha256: string };
+/** Runs the metadata write under the caller's current relay fence. */
+export type CaptureTransaction = (
+  write: (tx: Prisma.TransactionClient) => Promise<void>,
+) => Promise<void>;
 /** A capture chunk the store will never accept; the operation fails with `code`. */
 export class CaptureRefused extends Error {
   constructor(
@@ -36,6 +40,7 @@ export interface RelayCaptures {
     tx: Prisma.TransactionClient,
     owner: CaptureOwner,
     chunk: CaptureChunk,
+    publish: CaptureTransaction,
   ): Promise<(() => Promise<void>) | null>;
   completedCapture(
     operationId: string,

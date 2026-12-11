@@ -71,14 +71,19 @@ export function bindMemoryCaptures() {
       body: Uint8Array,
       ended: boolean,
     ) {
-      const publish = await port.admitCapture({} as never, {} as never, {
-        operationId,
-        attempt,
-        sequence,
-        offset: sequence * TRANSFER_CHUNK_BYTES,
-        body,
-        ended,
-      });
+      const publish = await port.admitCapture(
+        {} as never,
+        {} as never,
+        {
+          operationId,
+          attempt,
+          sequence,
+          offset: sequence * TRANSFER_CHUNK_BYTES,
+          body,
+          ended,
+        },
+        async () => {},
+      );
       await publish?.();
     },
   };

@@ -233,7 +233,12 @@ async function capture(
     const ended = offset + body.length >= source.size;
     const store = state.store!;
     const publish = await db.prisma.$transaction((tx) =>
-      store.admitCapture(tx, owner, { operationId, attempt: 1, sequence, offset, body, ended }),
+      store.admitCapture(
+        tx,
+        owner,
+        { operationId, attempt: 1, sequence, offset, body, ended },
+        (write) => db.prisma.$transaction(write),
+      ),
     );
     await publish?.();
     offset += body.length;

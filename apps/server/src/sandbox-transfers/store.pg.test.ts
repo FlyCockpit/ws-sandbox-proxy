@@ -1528,6 +1528,7 @@ it("E-17 a relay capture is admitted beside a settled upload no admission has re
         body: Buffer.from([1]),
         ended: true,
       },
+      (write) => db.prisma.$transaction(write),
     ),
   );
   await publish?.();

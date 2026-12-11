@@ -408,6 +408,18 @@ export async function acceptFencedBinaryChunk(input: {
           body: input.body,
           ended: input.ended,
         },
+        async (write) => {
+          // The admit transaction released H/S/O before the spool fsync.
+          // Reacquire them before publishing bytes or acknowledging the chunk.
+          const written = await relayTransaction(async (tx) => {
+            const latest = await acquireInboundFence(tx, input);
+            requireRelayFence(latest.kind === "GET_FILE");
+            await write(tx);
+            requireRelayFence(input.sender.isCurrent?.() !== false);
+            return true;
+          }, false);
+          requireRelayFence(written);
+        },
       );
     } catch (error) {
       if (!(error instanceof CaptureRefused)) throw error;
