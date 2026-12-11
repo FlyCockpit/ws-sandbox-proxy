@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -192,10 +192,24 @@ async function main(args) {
       throw new Error(`${release?.tag ?? "main"} changed control rejection wording: ${literal}`);
     }
   }
-  run("cargo", ["build", "-p", "wssp", "--bin", "wssp", "--locked"], {
+  const cargoOptions = {
     cwd: src,
     env: { ...process.env, CARGO_TARGET_DIR: target },
-  });
+  };
+  if (role === "current") {
+    // Use the release's own parser. Only the integration test and its data
+    // come from this tree.
+    for (const file of ["tests/released_corpus.rs", "fixtures/server_frame_corpus.json"]) {
+      const path = join("crates", "sandbox-protocol", file);
+      await copyFile(join(root, path), join(src, path));
+    }
+    run(
+      "cargo",
+      ["test", "-p", "sandbox-protocol", "--locked", "--test", "released_corpus"],
+      cargoOptions,
+    );
+  }
+  run("cargo", ["build", "-p", "wssp", "--bin", "wssp", "--locked"], cargoOptions);
   const bin = resolve(target, "debug", "wssp");
   const banner = execFileSync(bin, ["--version"], { encoding: "utf8" }).trim();
   if (release && banner !== `wssp ${release.version}`) {

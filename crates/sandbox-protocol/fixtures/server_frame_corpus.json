@@ -1,0 +1,1551 @@
+{
+  "version": 1,
+  "decisions": {
+    "hello.update_only": {
+      "kind": "released-parse",
+      "phase": "Older hello with update channel; session-manager.ts"
+    },
+    "host.update.offer": {
+      "kind": "released-parse",
+      "phase": "Matching epoch, channel=1, remote=allowed; session-manager.ts; packages/api/src/sandbox/host-updates.ts"
+    },
+    "host.update.ack": {
+      "kind": "released-parse",
+      "phase": "Durably settled update progress; session-manager.ts"
+    },
+    "hello.ok": {
+      "kind": "released-parse",
+      "phase": "Successful full hello, optional capabilities echoed only when offered; session-manager.ts"
+    },
+    "heartbeat.pong": {
+      "kind": "released-parse",
+      "phase": "Persisted heartbeat, full or update-only; session-manager.ts"
+    },
+    "protocol.error": {
+      "kind": "released-parse",
+      "phase": "Admission/protocol refusal, including pre-hello; session-manager.ts"
+    },
+    "journal.key.install": {
+      "kind": "released-parse",
+      "phase": "Every full welcome; session-manager.ts"
+    },
+    "private.config.install": {
+      "kind": "released-parse",
+      "phase": "Authorized operation and acknowledged journal binding; outbox-processor.ts; session-manager.ts"
+    },
+    "host.policy.lower": {
+      "kind": "released-parse",
+      "phase": "Owner lower or durable veto replay; host-access.ts; session-manager.ts"
+    },
+    "host.terminal-policy.raise": {
+      "kind": "released-parse",
+      "phase": "Authorized live owner request with no pending raise; host-terminal-policy.ts"
+    },
+    "host.exec.start": {
+      "kind": "released-parse",
+      "phase": "Owner host-command request and node policy; host-access.ts"
+    },
+    "host.exec.poll": {
+      "kind": "released-parse",
+      "phase": "Authorized command status; host-access.ts"
+    },
+    "host.exec.stdin": {
+      "kind": "released-parse",
+      "phase": "Authorized command input; host-access.ts"
+    },
+    "host.exec.cancel": {
+      "kind": "released-parse",
+      "phase": "Authorized command cancel; host-access.ts"
+    },
+    "host.file.request": {
+      "kind": "released-parse",
+      "phase": "Owner host-file request and node policy; host-access.ts"
+    },
+    "allocation.attest.request": {
+      "kind": "released-parse",
+      "phase": "Reconciled current session, periodic/targeted census; allocation-attestation.ts; session-manager.ts"
+    },
+    "availability.request": {
+      "kind": "released-parse",
+      "phase": "Reconciled census page/retry; availability-census.ts; session-manager.ts"
+    },
+    "receipt.confirmed": {
+      "kind": "released-parse",
+      "phase": "Receipt settlement/requeue, cleanup or commandRetire proof; operation-handlers.ts"
+    },
+    "receipt.pruned.ack": {
+      "kind": "released-parse",
+      "phase": "Exact pruned binding accepted; session-manager.ts"
+    },
+    "receipt.ack": {
+      "kind": "released-parse",
+      "phase": "Pruned report or receipt processed; session-manager.ts"
+    },
+    "dispatch.audit.page": {
+      "kind": "released-parse",
+      "phase": "Requested ordered page during reconciliation; session-manager.ts"
+    },
+    "operation.adopt.result": {
+      "kind": "released-parse",
+      "phase": "Adoption request during reconciliation; session-manager.ts"
+    },
+    "inventory.ack": {
+      "kind": "released-parse",
+      "phase": "Judged initial census; censusEntryResults; session-manager.ts"
+    },
+    "sandbox.expiry_status.ack": {
+      "kind": "released-parse",
+      "phase": "Judged ordered batch with observation fence; session-manager.ts"
+    },
+    "host.quiesce.ack": {
+      "kind": "released-parse",
+      "phase": "Offered quiesce, current epoch and increasing sequence; session-manager.ts"
+    },
+    "operation.dispatch": {
+      "kind": "released-parse",
+      "phase": "Authorized reconciled session; feature gates at session-manager.ts; packages/api/src/sandbox/dispatch-control-envelope.ts"
+    },
+    "operation.cancel": {
+      "kind": "released-parse",
+      "phase": "Authorized exact incarnation, reason=cancelled; session-manager.ts"
+    },
+    "command.output.ack": {
+      "kind": "released-parse",
+      "phase": "Accepted fenced stdout/stderr chunk or batch; session-manager.ts"
+    },
+    "file.chunk.ack": {
+      "kind": "released-parse",
+      "phase": "Accepted fenced download chunk; session-manager.ts"
+    },
+    "sandbox.probe.request": {
+      "kind": "released-parse",
+      "phase": "Authorized workload on reconciled host; session-manager.ts"
+    },
+    "image.verify.request": {
+      "kind": "released-parse",
+      "phase": "Reconciled host owned by requester; session-manager.ts"
+    },
+    "terminal.open": {
+      "kind": "released-parse",
+      "phase": "Eligible terminal link, terminal capability and policy; terminal-manager.ts"
+    },
+    "terminal.resume": {
+      "kind": "released-parse",
+      "phase": "Negotiated terminalResume after reconciliation; terminal-manager.ts"
+    },
+    "terminal.resize": {
+      "kind": "released-parse",
+      "phase": "Live terminal; terminal-manager.ts"
+    },
+    "terminal.close": {
+      "kind": "released-parse",
+      "phase": "Explicit close/replacement/expiry/shutdown/error; terminal-manager.ts"
+    },
+    "terminal.ack": {
+      "kind": "released-parse",
+      "phase": "Output delivered to attachment; terminal-manager.ts"
+    },
+    "channel.open": {
+      "kind": "released-parse",
+      "phase": "Offered channel kind on authorized reconciled link; connect-manager.ts"
+    },
+    "channel.ack": {
+      "kind": "released-parse",
+      "phase": "Delivered output credit; connect-manager.ts"
+    },
+    "channel.eof": {
+      "kind": "released-parse",
+      "phase": "Queued client stdin EOF; connect-manager.ts"
+    },
+    "channel.resize": {
+      "kind": "released-parse",
+      "phase": "Queued PTY resize; connect-manager.ts"
+    },
+    "channel.signal": {
+      "kind": "released-parse",
+      "phase": "Queued exec signal; connect-manager.ts"
+    },
+    "channel.close": {
+      "kind": "released-parse",
+      "phase": "Client/server close, including kill-intent upgrade; connect-manager.ts"
+    },
+    "tunnel.apply": {
+      "kind": "released-parse",
+      "phase": "Reconciled tunnel-capable host, live binding; packages/api/src/sandbox/tunnels/controller.ts; session-manager.ts"
+    },
+    "tunnel.clear": {
+      "kind": "released-parse",
+      "phase": "Outstanding stop obligation; packages/api/src/sandbox/tunnels/controller.ts; session-manager.ts"
+    },
+    "tunnel.ports": {
+      "kind": "released-parse",
+      "phase": "Negotiated tunnelPorts, revision delivery/retry; packages/api/src/sandbox/tunnels/controller.ts; session-manager.ts"
+    },
+    "egress.blocklist": {
+      "kind": "released-parse",
+      "phase": "Every full connection; egress-blocklist.ts; session-manager.ts"
+    },
+    "image.fetch.grant": {
+      "kind": "released-parse",
+      "phase": "Authorized image fetch, or disk restore; image-handlers.ts; disk-handlers.ts"
+    },
+    "image.fetch.refused": {
+      "kind": "released-parse",
+      "phase": "Fetch refusal/contained failure; image-handlers.ts; disk-handlers.ts; session-manager.ts"
+    },
+    "image.serve.request": {
+      "kind": "released-parse",
+      "phase": "Authorized RELAY source; image-handlers.ts; session-manager.ts"
+    },
+    "image.publish.request": {
+      "kind": "released-parse",
+      "phase": "Image publish backfill; sandbox-image-relay/scheduler.ts; session-manager.ts"
+    },
+    "image.links.grant": {
+      "kind": "released-parse",
+      "phase": "Authorized RELAY link window; image-handlers.ts"
+    },
+    "image.upload.grant": {
+      "kind": "released-parse",
+      "phase": "Authorized upload begin/renew, S3 available; image-handlers.ts"
+    },
+    "image.job.resume.result": {
+      "kind": "released-parse",
+      "phase": "Transfer or capture-attempt resume; image-handlers.ts"
+    },
+    "image.job.cancel": {
+      "kind": "released-parse",
+      "phase": "Refused/stale/corrupt/expired/cancelled work; image-handlers.ts; session-manager.ts; sandbox-image-relay/scheduler.ts"
+    },
+    "image.release": {
+      "kind": "released-parse",
+      "phase": "Stored artifact/GC/access loss/orphan cleanup; image-handlers.ts; sandbox-image-relay/scheduler.ts"
+    },
+    "image.cache.census.ack": {
+      "kind": "released-parse",
+      "phase": "Accepted bounded census page; image-handlers.ts"
+    },
+    "report.ack": {
+      "kind": "released-parse",
+      "phase": "Durable image/disk outcome done with reportId; session-manager.ts"
+    },
+    "disk.offload.request": {
+      "kind": "released-parse",
+      "phase": "Stopped sandbox export, diskOffload; sandbox-image-relay/scheduler.ts; session-manager.ts"
+    },
+    "disk.offload.stored": {
+      "kind": "released-parse",
+      "phase": "Verified stored disk/reconnect recovery; packages/api/src/sandbox/disk-offload/store.ts; disk-handlers.ts"
+    },
+    "disk.offload.cancel": {
+      "kind": "released-parse",
+      "phase": "Refused/stale/completed upload or resume; disk-handlers.ts; sandbox-image-relay/scheduler.ts"
+    },
+    "disk.upload.grant": {
+      "kind": "released-parse",
+      "phase": "Authorized offload begin/continuation, first grant has key; disk-handlers.ts"
+    },
+    "disk.upload.resumed": {
+      "kind": "released-parse",
+      "phase": "Authorized resume with stored parts, no key; disk-handlers.ts"
+    },
+    "disk.evict.suggest": {
+      "kind": "released-parse",
+      "phase": "Stopped cached copy under drain/storage pressure; packages/api/src/sandbox/disk-offload/evict.ts"
+    },
+    "disk.evict.grant": {
+      "kind": "released-parse",
+      "phase": "Accepted request or server-issued eviction; packages/api/src/sandbox/disk-offload/evict.ts"
+    },
+    "disk.evict.refused": {
+      "kind": "released-parse",
+      "phase": "Refused/stale eviction; packages/api/src/sandbox/disk-offload/evict.ts; disk-handlers.ts"
+    },
+    "disk.discard": {
+      "kind": "released-parse",
+      "phase": "Stale copy discard obligation; packages/api/src/sandbox/disk-offload/discard.ts"
+    },
+    "credential.return.key": {
+      "kind": "released-parse",
+      "phase": "sealedReturn, key available, host epoch behind; packages/api/src/credentials/return-keys.ts; credential-handlers.ts; session-manager.ts"
+    },
+    "credential.spec.chunk": {
+      "kind": "released-parse",
+      "phase": "Accepted spec request, spec available; credential-handlers.ts"
+    },
+    "credential.spec.refused": {
+      "kind": "released-parse",
+      "phase": "Unavailable spec/digest/operation refusal; credential-handlers.ts"
+    },
+    "credential.bundle.begin": {
+      "kind": "released-parse",
+      "phase": "Authorized install/restore grant; credential-handlers.ts"
+    },
+    "credential.bundle.chunk": {
+      "kind": "released-parse",
+      "phase": "Each granted bundle chunk; credential-handlers.ts"
+    },
+    "credential.bundle.refused": {
+      "kind": "released-parse",
+      "phase": "Busy/service/auth refusal or contained failure; credential-handlers.ts; session-manager.ts"
+    },
+    "credential.quarantine.discard": {
+      "kind": "released-parse",
+      "phase": "Census cleanup or authorized discard; credential-handlers.ts; packages/api/src/credentials/owner-actions.ts"
+    },
+    "credential.capture.ack": {
+      "kind": "released-parse",
+      "phase": "Busy or completed capture judgement; credential-handlers.ts"
+    },
+    "credential.revoke": {
+      "kind": "released-parse",
+      "phase": "Owner revokes live lease; packages/api/src/credentials/owner-actions.ts; session-manager.ts"
+    },
+    "credential.census.ack": {
+      "kind": "released-parse",
+      "phase": "Accumulated valid census page; credential-handlers.ts"
+    },
+    "sandbox.state": {
+      "kind": "not-sent",
+      "reason": "Inventory §4: no constructor in apps/server/src or packages/api/src; protocol.ts union only; released daemon ignores this tag."
+    }
+  },
+  "samples": [
+    {
+      "name": "binary/channel/stdin",
+      "tag": "channel.data",
+      "family": "channel",
+      "hex": "000000c27b2274797065223a226368616e6e656c2e64617461222c2266656e6365223a7b226368616e6e656c4964223a226368616e2d31222c22636f6e6e656374696f6e4964223a22636f6e6e2d31222c22686f73744964223a22686f73742d31222c2265706f6368223a312c22746172676574223a7b226b696e64223a2273616e64626f78222c2273616e64626f784964223a227362782d31222c2267656e65726174696f6e223a317d7d2c2273747265616d223a22737464696e222c22736571223a307d00ff800a"
+    },
+    {
+      "name": "binary/fileUpload/chunk",
+      "tag": "stream.chunk",
+      "family": "stream",
+      "hex": "000000a07b2274797065223a2273747265616d2e6368756e6b222c2273747265616d4964223a2266696c652d6f702d31222c226f7065726174696f6e4964223a226f702d31222c2267656e65726174696f6e223a312c22617474656d7074223a312c2273657175656e6365223a302c226f6666736574223a302c22666c616773223a7b2266696c6555706c6f6164223a747275657d2c2266696e616c223a66616c73657d00ff800a"
+    },
+    {
+      "name": "binary/fileUpload/empty-final",
+      "tag": "stream.end",
+      "family": "stream",
+      "hex": "0000009d7b2274797065223a2273747265616d2e656e64222c2273747265616d4964223a2266696c652d6f702d31222c226f7065726174696f6e4964223a226f702d31222c2267656e65726174696f6e223a312c22617474656d7074223a312c2273657175656e6365223a302c226f6666736574223a302c22666c616773223a7b2266696c6555706c6f6164223a747275657d2c2266696e616c223a747275657d"
+    },
+    {
+      "name": "binary/fileUpload/end",
+      "tag": "stream.end",
+      "family": "stream",
+      "hex": "0000009d7b2274797065223a2273747265616d2e656e64222c2273747265616d4964223a2266696c652d6f702d31222c226f7065726174696f6e4964223a226f702d31222c2267656e65726174696f6e223a312c22617474656d7074223a312c2273657175656e6365223a302c226f6666736574223a302c22666c616773223a7b2266696c6555706c6f6164223a747275657d2c2266696e616c223a747275657d00ff800a"
+    },
+    {
+      "name": "binary/stdin/chunk",
+      "tag": "stream.chunk",
+      "family": "stream",
+      "hex": "000000917b2274797065223a2273747265616d2e6368756e6b222c2273747265616d4964223a22737464696e2d6f702d31222c226f7065726174696f6e4964223a226f702d31222c2267656e65726174696f6e223a312c22617474656d7074223a312c2273657175656e6365223a302c22666c616773223a7b22737464696e223a747275657d2c2266696e616c223a66616c73657d00ff800a"
+    },
+    {
+      "name": "binary/stdin/empty-final",
+      "tag": "stream.end",
+      "family": "stream",
+      "hex": "0000008e7b2274797065223a2273747265616d2e656e64222c2273747265616d4964223a22737464696e2d6f702d31222c226f7065726174696f6e4964223a226f702d31222c2267656e65726174696f6e223a312c22617474656d7074223a312c2273657175656e6365223a302c22666c616773223a7b22737464696e223a747275657d2c2266696e616c223a747275657d"
+    },
+    {
+      "name": "binary/stdin/end",
+      "tag": "stream.end",
+      "family": "stream",
+      "hex": "0000008e7b2274797065223a2273747265616d2e656e64222c2273747265616d4964223a22737464696e2d6f702d31222c226f7065726174696f6e4964223a226f702d31222c2267656e65726174696f6e223a312c22617474656d7074223a312c2273657175656e6365223a302c22666c616773223a7b22737464696e223a747275657d2c2266696e616c223a747275657d00ff800a"
+    },
+    {
+      "name": "binary/terminal/host-input",
+      "tag": "terminal.data",
+      "family": "terminal",
+      "hex": "000000927b2274797065223a227465726d696e616c2e64617461222c2266656e6365223a7b2273657373696f6e4964223a227465726d2d31222c226f7065726174696f6e4964223a227465726d6f702d31222c22686f73744964223a22686f73742d31222c2265706f6368223a312c22746172676574223a7b226b696e64223a22686f7374227d7d2c2273657175656e6365223a307d00ff800a"
+    },
+    {
+      "name": "binary/terminal/input",
+      "tag": "terminal.data",
+      "family": "terminal",
+      "hex": "000000b87b2274797065223a227465726d696e616c2e64617461222c2266656e6365223a7b2273657373696f6e4964223a227465726d2d31222c226f7065726174696f6e4964223a227465726d6f702d31222c22686f73744964223a22686f73742d31222c2265706f6368223a312c22746172676574223a7b226b696e64223a2273616e64626f78222c2273616e64626f784964223a227362782d31222c2267656e65726174696f6e223a317d7d2c2273657175656e6365223a307d00ff800a"
+    },
+    {
+      "name": "bypass/heartbeat.pong",
+      "tag": "heartbeat.pong",
+      "family": "json",
+      "text": "{\"type\":\"heartbeat.pong\",\"id\":\"heartbeat-1\",\"receivedAt\":\"2027-01-15T08:00:00.000Z\"}"
+    },
+    {
+      "name": "bypass/hello.update_only",
+      "tag": "hello.update_only",
+      "family": "json",
+      "text": "{\"type\":\"hello.update_only\",\"protocolVersion\":\"1.0\",\"updateChannel\":1,\"serverVersion\":\"1.6.0\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "bypass/host.update.ack",
+      "tag": "host.update.ack",
+      "family": "json",
+      "text": "{\"type\":\"host.update.ack\",\"updateId\":\"AAAAAAAAAAAAAAAAAAAAAA\"}"
+    },
+    {
+      "name": "bypass/host.update.offer",
+      "tag": "host.update.offer",
+      "family": "json",
+      "text": "{\"type\":\"host.update.offer\",\"updateId\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"version\":\"1.6.0\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"requiredGuardVersion\":1,\"rollbackAfterSecs\":180}"
+    },
+    {
+      "name": "producer/allocation.attest.request/0",
+      "tag": "allocation.attest.request",
+      "family": "json",
+      "text": "{\"type\":\"allocation.attest.request\",\"connectionEpoch\":1,\"barrier\":1,\"sandboxIds\":[\"sbx-1\"],\"allocations\":[{\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"allocation\":{\"cpuCount\":1,\"memoryMiB\":1024,\"diskGiB\":32,\"storagePoolName\":\"default\",\"storageMarker\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"chargedMemoryMiB\":1344,\"chargedVcpu\":1,\"rootChargeGiB\":33}}]}"
+    },
+    {
+      "name": "producer/availability.request/0",
+      "tag": "availability.request",
+      "family": "json",
+      "text": "{\"type\":\"availability.request\",\"connectionEpoch\":1,\"requestId\":\"request-1\",\"page\":0,\"bindings\":[{\"revisionId\":\"rev-1\",\"artifact\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"manifestHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\"}]}"
+    },
+    {
+      "name": "producer/channel.ack/0",
+      "tag": "channel.ack",
+      "family": "json",
+      "text": "{\"type\":\"channel.ack\",\"fence\":{\"channelId\":\"chan-1\",\"connectionId\":\"conn-1\",\"hostId\":\"host-1\",\"epoch\":1,\"target\":{\"kind\":\"sandbox\",\"sandboxId\":\"sbx-1\",\"generation\":1}},\"stream\":\"stdout\",\"seq\":1}"
+    },
+    {
+      "name": "producer/channel.close/0",
+      "tag": "channel.close",
+      "family": "json",
+      "text": "{\"type\":\"channel.close\",\"fence\":{\"channelId\":\"chan-1\",\"connectionId\":\"conn-1\",\"hostId\":\"host-1\",\"epoch\":1,\"target\":{\"kind\":\"sandbox\",\"sandboxId\":\"sbx-1\",\"generation\":1}},\"intent\":\"client\"}"
+    },
+    {
+      "name": "producer/channel.eof/0",
+      "tag": "channel.eof",
+      "family": "json",
+      "text": "{\"type\":\"channel.eof\",\"fence\":{\"channelId\":\"chan-1\",\"connectionId\":\"conn-1\",\"hostId\":\"host-1\",\"epoch\":1,\"target\":{\"kind\":\"sandbox\",\"sandboxId\":\"sbx-1\",\"generation\":1}},\"stream\":\"stdin\",\"frames\":1}"
+    },
+    {
+      "name": "producer/channel.open/0",
+      "tag": "channel.open",
+      "family": "json",
+      "text": "{\"type\":\"channel.open\",\"fence\":{\"channelId\":\"chan-1\",\"connectionId\":\"conn-1\",\"hostId\":\"host-1\",\"epoch\":1,\"target\":{\"kind\":\"sandbox\",\"sandboxId\":\"sbx-1\",\"generation\":1}},\"kind\":\"pty\",\"login\":true,\"pty\":{\"rows\":24,\"cols\":80,\"term\":\"xterm\"}}"
+    },
+    {
+      "name": "producer/channel.open/1",
+      "tag": "channel.open",
+      "family": "json",
+      "text": "{\"type\":\"channel.open\",\"fence\":{\"channelId\":\"chan-1\",\"connectionId\":\"conn-1\",\"hostId\":\"host-1\",\"epoch\":1,\"target\":{\"kind\":\"sandbox\",\"sandboxId\":\"sbx-1\",\"generation\":1}},\"kind\":\"pty\",\"login\":false,\"argv\":[\"/bin/bash\"],\"cwd\":\"/home/user\",\"env\":{\"LANG\":\"C.UTF-8\"},\"pty\":{\"rows\":24,\"cols\":80,\"term\":\"xterm-256color\"}}"
+    },
+    {
+      "name": "producer/channel.open/2",
+      "tag": "channel.open",
+      "family": "json",
+      "text": "{\"type\":\"channel.open\",\"fence\":{\"channelId\":\"chan-1\",\"connectionId\":\"conn-1\",\"hostId\":\"host-1\",\"epoch\":1,\"target\":{\"kind\":\"sandbox\",\"sandboxId\":\"sbx-1\",\"generation\":1}},\"kind\":\"exec\",\"login\":false,\"argv\":[\"git\",\"status\"],\"cwd\":\"/home/user\",\"env\":{\"LANG\":\"C.UTF-8\"}}"
+    },
+    {
+      "name": "producer/channel.open/3",
+      "tag": "channel.open",
+      "family": "json",
+      "text": "{\"type\":\"channel.open\",\"fence\":{\"channelId\":\"chan-1\",\"connectionId\":\"conn-1\",\"hostId\":\"host-1\",\"epoch\":1,\"target\":{\"kind\":\"sandbox\",\"sandboxId\":\"sbx-1\",\"generation\":1}},\"kind\":\"tcp\",\"login\":false,\"port\":8080}"
+    },
+    {
+      "name": "producer/channel.open/4",
+      "tag": "channel.open",
+      "family": "json",
+      "text": "{\"type\":\"channel.open\",\"fence\":{\"channelId\":\"chan-1\",\"connectionId\":\"conn-1\",\"hostId\":\"host-1\",\"epoch\":1,\"target\":{\"kind\":\"sandbox\",\"sandboxId\":\"sbx-1\",\"generation\":1}},\"kind\":\"unix\",\"login\":false,\"path\":\"/run/app.sock\"}"
+    },
+    {
+      "name": "producer/channel.resize/0",
+      "tag": "channel.resize",
+      "family": "json",
+      "text": "{\"type\":\"channel.resize\",\"fence\":{\"channelId\":\"chan-1\",\"connectionId\":\"conn-1\",\"hostId\":\"host-1\",\"epoch\":1,\"target\":{\"kind\":\"sandbox\",\"sandboxId\":\"sbx-1\",\"generation\":1}},\"rows\":40,\"cols\":120}"
+    },
+    {
+      "name": "producer/channel.signal/0",
+      "tag": "channel.signal",
+      "family": "json",
+      "text": "{\"type\":\"channel.signal\",\"fence\":{\"channelId\":\"chan-1\",\"connectionId\":\"conn-1\",\"hostId\":\"host-1\",\"epoch\":1,\"target\":{\"kind\":\"sandbox\",\"sandboxId\":\"sbx-1\",\"generation\":1}},\"signal\":\"TERM\"}"
+    },
+    {
+      "name": "producer/command.output.ack/0",
+      "tag": "command.output.ack",
+      "family": "json",
+      "text": "{\"type\":\"command.output.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sequence\":1,\"offset\":4096}"
+    },
+    {
+      "name": "producer/credential.bundle.begin/0",
+      "tag": "credential.bundle.begin",
+      "family": "json",
+      "text": "{\"type\":\"credential.bundle.begin\",\"requestId\":\"bundle-1\",\"bindingId\":\"binding-1\",\"storageSeq\":1,\"fileCount\":1,\"envCount\":1,\"bundleLen\":4096,\"chunkCount\":1}"
+    },
+    {
+      "name": "producer/credential.bundle.chunk/0",
+      "tag": "credential.bundle.chunk",
+      "family": "json",
+      "text": "{\"type\":\"credential.bundle.chunk\",\"requestId\":\"bundle-1\",\"seq\":0,\"data\":\"e30\"}"
+    },
+    {
+      "name": "producer/credential.bundle.refused/0",
+      "tag": "credential.bundle.refused",
+      "family": "json",
+      "text": "{\"type\":\"credential.bundle.refused\",\"requestId\":\"bundle-1\",\"code\":\"residue_pending\"}"
+    },
+    {
+      "name": "producer/credential.capture.ack/0",
+      "tag": "credential.capture.ack",
+      "family": "json",
+      "text": "{\"type\":\"credential.capture.ack\",\"captureId\":\"capture-1\",\"outcome\":\"committed\"}"
+    },
+    {
+      "name": "producer/credential.capture.ack/1",
+      "tag": "credential.capture.ack",
+      "family": "json",
+      "text": "{\"type\":\"credential.capture.ack\",\"captureId\":\"capture-1\",\"outcome\":\"rejected\",\"reason\":\"binding_closed\"}"
+    },
+    {
+      "name": "producer/credential.census.ack/0",
+      "tag": "credential.census.ack",
+      "family": "json",
+      "text": "{\"type\":\"credential.census.ack\",\"page\":0}"
+    },
+    {
+      "name": "producer/credential.quarantine.discard/0",
+      "tag": "credential.quarantine.discard",
+      "family": "json",
+      "text": "{\"type\":\"credential.quarantine.discard\",\"captureIds\":[\"capture-1\"],\"reason\":\"owner_discard\"}"
+    },
+    {
+      "name": "producer/credential.return.key/0",
+      "tag": "credential.return.key",
+      "family": "json",
+      "text": "{\"type\":\"credential.return.key\",\"kidR\":\"0123456789abcdef\",\"epoch\":1,\"publicKey\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"serverOrigin\":\"https://corpus.example.test\"}"
+    },
+    {
+      "name": "producer/credential.revoke/0",
+      "tag": "credential.revoke",
+      "family": "json",
+      "text": "{\"type\":\"credential.revoke\",\"leaseId\":\"lease-1\",\"reason\":\"force_released\"}"
+    },
+    {
+      "name": "producer/credential.spec.chunk/0",
+      "tag": "credential.spec.chunk",
+      "family": "json",
+      "text": "{\"type\":\"credential.spec.chunk\",\"operationId\":\"op-1\",\"seq\":0,\"data\":\"e30\"}"
+    },
+    {
+      "name": "producer/credential.spec.refused/0",
+      "tag": "credential.spec.refused",
+      "family": "json",
+      "text": "{\"type\":\"credential.spec.refused\",\"operationId\":\"op-1\",\"code\":\"operation_terminal\"}"
+    },
+    {
+      "name": "producer/disk.discard/0",
+      "tag": "disk.discard",
+      "family": "json",
+      "text": "{\"type\":\"disk.discard\",\"sandboxId\":\"sbx-1\",\"copyId\":\"copy-1\",\"createKey\":\"create-1\",\"baseFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"storagePoolName\":\"default\",\"storageMarker\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/disk.evict.grant/0",
+      "tag": "disk.evict.grant",
+      "family": "json",
+      "text": "{\"type\":\"disk.evict.grant\",\"sandboxId\":\"sbx-1\",\"offloadId\":\"off-1\",\"seq\":1,\"grantId\":\"grant-1\",\"expiresAtUnixMs\":1800000000000}"
+    },
+    {
+      "name": "producer/disk.evict.refused/0",
+      "tag": "disk.evict.refused",
+      "family": "json",
+      "text": "{\"type\":\"disk.evict.refused\",\"sandboxId\":\"sbx-1\",\"offloadId\":\"off-1\",\"seq\":1,\"code\":\"sandbox.disk_busy\"}"
+    },
+    {
+      "name": "producer/disk.evict.suggest/0",
+      "tag": "disk.evict.suggest",
+      "family": "json",
+      "text": "{\"type\":\"disk.evict.suggest\",\"sandboxId\":\"sbx-1\",\"offloadId\":\"off-1\",\"seq\":1}"
+    },
+    {
+      "name": "producer/disk.offload.cancel/0",
+      "tag": "disk.offload.cancel",
+      "family": "json",
+      "text": "{\"type\":\"disk.offload.cancel\",\"sandboxId\":\"sbx-1\",\"offloadId\":\"off-1\",\"seq\":1,\"reason\":\"superseded\"}"
+    },
+    {
+      "name": "producer/disk.offload.request/0",
+      "tag": "disk.offload.request",
+      "family": "json",
+      "text": "{\"type\":\"disk.offload.request\",\"sandboxId\":\"sbx-1\",\"offloadId\":\"off-1\",\"seq\":1,\"generation\":1}"
+    },
+    {
+      "name": "producer/disk.offload.stored/0",
+      "tag": "disk.offload.stored",
+      "family": "json",
+      "text": "{\"type\":\"disk.offload.stored\",\"sandboxId\":\"sbx-1\",\"offloadId\":\"off-1\",\"seq\":1,\"generation\":1,\"fingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/disk.upload.grant/0",
+      "tag": "disk.upload.grant",
+      "family": "json",
+      "text": "{\"type\":\"disk.upload.grant\",\"sandboxId\":\"sbx-1\",\"offloadId\":\"off-1\",\"seq\":1,\"sessionId\":\"session-1\",\"transferId\":\"transfer-1\",\"partSize\":67108880,\"parts\":[{\"n\":1,\"url\":\"https://bucket.example.test/part/1\",\"sizeBytes\":4096}],\"expiresAtUnixMs\":1800000000000}"
+    },
+    {
+      "name": "producer/disk.upload.grant/1",
+      "tag": "disk.upload.grant",
+      "family": "json",
+      "text": "{\"type\":\"disk.upload.grant\",\"sandboxId\":\"sbx-1\",\"offloadId\":\"off-1\",\"seq\":1,\"sessionId\":\"session-1\",\"transferId\":\"transfer-1\",\"partSize\":67108880,\"parts\":[{\"n\":1,\"url\":\"https://bucket.example.test/part/1\",\"sizeBytes\":4096}],\"expiresAtUnixMs\":1800000000000,\"encryption\":{\"scheme\":\"aes256gcm-r1\",\"key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}}"
+    },
+    {
+      "name": "producer/disk.upload.resumed/0",
+      "tag": "disk.upload.resumed",
+      "family": "json",
+      "text": "{\"type\":\"disk.upload.resumed\",\"sandboxId\":\"sbx-1\",\"offloadId\":\"off-1\",\"seq\":1,\"sessionId\":\"session-1\",\"transferId\":\"transfer-1\",\"partSize\":67108880,\"stored\":[[1,2]],\"parts\":[{\"n\":3,\"url\":\"https://bucket.example.test/part/1\",\"sizeBytes\":4096}],\"expiresAtUnixMs\":1800000000000}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/0",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/1",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":false,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"command.run\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/command.run",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"command.run\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/credential.attach",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"credential.attach\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/credential.free",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"credential.free\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/file.get",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.get\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/file.list",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.list\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/file.mkdir",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.mkdir\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/file.move",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.move\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/file.put",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.put\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/file.remove",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.remove\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/file.stat",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.stat\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/process.list",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"process.list\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/process.signal",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"process.signal\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/sandbox.capture",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.capture\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/sandbox.create",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.create\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/sandbox.kill",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.kill\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/sandbox.lease.renew",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.lease.renew\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/sandbox.probe",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.probe\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/sandbox.reconnect",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.reconnect\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/dispatch.audit.page/sandbox.stop",
+      "tag": "dispatch.audit.page",
+      "family": "json",
+      "text": "{\"type\":\"dispatch.audit.page\",\"page\":0,\"complete\":true,\"entries\":[{\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.stop\",\"connectionEpoch\":1}]}"
+    },
+    {
+      "name": "producer/egress.blocklist/0",
+      "tag": "egress.blocklist",
+      "family": "json",
+      "text": "{\"type\":\"egress.blocklist\",\"configured\":false,\"entries\":[],\"digest\":\"sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\"}"
+    },
+    {
+      "name": "producer/egress.blocklist/1",
+      "tag": "egress.blocklist",
+      "family": "json",
+      "text": "{\"type\":\"egress.blocklist\",\"configured\":true,\"entries\":[\"192.0.2.0/24\",\"example.test\"],\"digest\":\"sha256:ab0b01edc0bc21a4a6a98bfc5c233777d4603ba44a8d7824c4dd113c76028cae\"}"
+    },
+    {
+      "name": "producer/egress.blocklist/2",
+      "tag": "egress.blocklist",
+      "family": "json",
+      "text": "{\"type\":\"egress.blocklist\",\"configured\":true,\"entries\":[],\"digest\":\"sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\",\"invalid\":true}"
+    },
+    {
+      "name": "producer/file.chunk.ack/0",
+      "tag": "file.chunk.ack",
+      "family": "json",
+      "text": "{\"type\":\"file.chunk.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sequence\":1,\"offset\":4096}"
+    },
+    {
+      "name": "producer/heartbeat.pong/0",
+      "tag": "heartbeat.pong",
+      "family": "json",
+      "text": "{\"type\":\"heartbeat.pong\",\"id\":\"heartbeat-1\",\"receivedAt\":\"2027-01-15T08:00:00.000Z\"}"
+    },
+    {
+      "name": "producer/hello.ok/0",
+      "tag": "hello.ok",
+      "family": "json",
+      "text": "{\"type\":\"hello.ok\",\"id\":\"hello-1\",\"protocolVersion\":\"1.0\",\"supportedProtocolVersions\":[\"1.0\"],\"capabilities\":{\"protocolVersion\":\"1.0\",\"binaryFrames\":true,\"cancellation\":true,\"maxBinaryChunkBytes\":1048576,\"streamWindowChunks\":4,\"outputChunkBytes\":65536,\"censusEntryResults\":true,\"pendingReceipts\":true,\"expiryStatusResults\":true,\"observationFence\":true,\"commandRetire\":true},\"hostOwnerId\":\"owner-1\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/hello.ok/1",
+      "tag": "hello.ok",
+      "family": "json",
+      "text": "{\"type\":\"hello.ok\",\"id\":\"hello-1\",\"protocolVersion\":\"1.0\",\"supportedProtocolVersions\":[\"1.0\"],\"capabilities\":{\"protocolVersion\":\"1.0\",\"binaryFrames\":true,\"cancellation\":true,\"maxBinaryChunkBytes\":1048576,\"streamWindowChunks\":4,\"outputChunkBytes\":65536,\"censusEntryResults\":true,\"pendingReceipts\":true,\"expiryStatusResults\":true,\"expiryObservationStatus\":true,\"observationFence\":true,\"commandRetire\":true,\"channels\":{\"kinds\":[\"pty\",\"exec\",\"tcp\",\"unix\"]},\"quiesce\":true,\"terminalResume\":true},\"hostOwnerId\":\"owner-1\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/host.exec.cancel/0",
+      "tag": "host.exec.cancel",
+      "family": "json",
+      "text": "{\"type\":\"host.exec.cancel\",\"connectionEpoch\":1,\"requestId\":\"request-1\",\"commandId\":\"abcdefghijklmnopqrstuv\"}"
+    },
+    {
+      "name": "producer/host.exec.poll/0",
+      "tag": "host.exec.poll",
+      "family": "json",
+      "text": "{\"type\":\"host.exec.poll\",\"connectionEpoch\":1,\"requestId\":\"request-1\",\"commandId\":\"abcdefghijklmnopqrstuv\",\"stdoutOffset\":0,\"stderrOffset\":0,\"maxBytes\":65536}"
+    },
+    {
+      "name": "producer/host.exec.start/0",
+      "tag": "host.exec.start",
+      "family": "json",
+      "text": "{\"type\":\"host.exec.start\",\"connectionEpoch\":1,\"requestId\":\"request-1\",\"commandId\":\"abcdefghijklmnopqrstuv\",\"ownerId\":\"owner-1\",\"agentPolicyRevision\":2,\"argv\":[\"printf\",\"hello\"],\"timeoutMs\":1000,\"stdin\":false}"
+    },
+    {
+      "name": "producer/host.exec.start/1",
+      "tag": "host.exec.start",
+      "family": "json",
+      "text": "{\"type\":\"host.exec.start\",\"connectionEpoch\":1,\"requestId\":\"request-1\",\"commandId\":\"abcdefghijklmnopqrstuv\",\"ownerId\":\"owner-1\",\"agentPolicyRevision\":2,\"script\":\"printf hello\",\"cwd\":\"/srv/project\",\"timeoutMs\":1000,\"stdin\":true}"
+    },
+    {
+      "name": "producer/host.exec.stdin/0",
+      "tag": "host.exec.stdin",
+      "family": "json",
+      "text": "{\"type\":\"host.exec.stdin\",\"connectionEpoch\":1,\"requestId\":\"request-1\",\"commandId\":\"abcdefghijklmnopqrstuv\",\"data\":\"eA==\",\"eof\":false}"
+    },
+    {
+      "name": "producer/host.exec.stdin/1",
+      "tag": "host.exec.stdin",
+      "family": "json",
+      "text": "{\"type\":\"host.exec.stdin\",\"connectionEpoch\":1,\"requestId\":\"request-1\",\"commandId\":\"abcdefghijklmnopqrstuv\",\"data\":\"\",\"eof\":true}"
+    },
+    {
+      "name": "producer/host.file.request/0",
+      "tag": "host.file.request",
+      "family": "json",
+      "text": "{\"type\":\"host.file.request\",\"connectionEpoch\":1,\"requestId\":\"request-1\",\"ownerId\":\"owner-1\",\"agentPolicyRevision\":2,\"op\":\"read\",\"path\":\"/srv/file\"}"
+    },
+    {
+      "name": "producer/host.file.request/1",
+      "tag": "host.file.request",
+      "family": "json",
+      "text": "{\"type\":\"host.file.request\",\"connectionEpoch\":1,\"requestId\":\"request-1\",\"ownerId\":\"owner-1\",\"agentPolicyRevision\":2,\"op\":\"read\",\"path\":\"/srv/file\",\"offset\":1,\"maxBytes\":262144}"
+    },
+    {
+      "name": "producer/host.file.request/2",
+      "tag": "host.file.request",
+      "family": "json",
+      "text": "{\"type\":\"host.file.request\",\"connectionEpoch\":1,\"requestId\":\"request-1\",\"ownerId\":\"owner-1\",\"agentPolicyRevision\":2,\"op\":\"list\",\"path\":\"/srv\"}"
+    },
+    {
+      "name": "producer/host.file.request/3",
+      "tag": "host.file.request",
+      "family": "json",
+      "text": "{\"type\":\"host.file.request\",\"connectionEpoch\":1,\"requestId\":\"request-1\",\"ownerId\":\"owner-1\",\"agentPolicyRevision\":2,\"op\":\"write\",\"path\":\"/srv/file\",\"content\":\"hello\",\"expectedEtag\":\"h:abcdefghijklmnopqrstuv\",\"createOnly\":false}"
+    },
+    {
+      "name": "producer/host.file.request/4",
+      "tag": "host.file.request",
+      "family": "json",
+      "text": "{\"type\":\"host.file.request\",\"connectionEpoch\":1,\"requestId\":\"request-1\",\"ownerId\":\"owner-1\",\"agentPolicyRevision\":2,\"op\":\"edit\",\"path\":\"/srv/file\",\"edits\":[{\"oldText\":\"hello\",\"newText\":\"world\"}],\"expectedEtag\":\"h:abcdefghijklmnopqrstuv\"}"
+    },
+    {
+      "name": "producer/host.policy.lower/0",
+      "tag": "host.policy.lower",
+      "family": "json",
+      "text": "{\"type\":\"host.policy.lower\",\"connectionEpoch\":1,\"requestId\":\"request-1\",\"target\":\"hostCommands\"}"
+    },
+    {
+      "name": "producer/host.policy.lower/1",
+      "tag": "host.policy.lower",
+      "family": "json",
+      "text": "{\"type\":\"host.policy.lower\",\"connectionEpoch\":1,\"requestId\":\"request-1\",\"target\":\"hostTerminal\"}"
+    },
+    {
+      "name": "producer/host.quiesce.ack/0",
+      "tag": "host.quiesce.ack",
+      "family": "json",
+      "text": "{\"type\":\"host.quiesce.ack\",\"sequence\":1}"
+    },
+    {
+      "name": "producer/host.terminal-policy.raise/0",
+      "tag": "host.terminal-policy.raise",
+      "family": "json",
+      "text": "{\"type\":\"host.terminal-policy.raise\",\"connectionEpoch\":1,\"requestId\":\"request-1\"}"
+    },
+    {
+      "name": "producer/image.cache.census.ack/0",
+      "tag": "image.cache.census.ack",
+      "family": "json",
+      "text": "{\"type\":\"image.cache.census.ack\",\"page\":0}"
+    },
+    {
+      "name": "producer/image.fetch.grant/0",
+      "tag": "image.fetch.grant",
+      "family": "json",
+      "text": "{\"type\":\"image.fetch.grant\",\"requestId\":\"fetch-1\",\"transferId\":\"transfer-1\",\"mode\":\"S3\",\"sizeBytes\":4096,\"partSize\":67108864,\"expiresAtUnixMs\":1800000000000,\"url\":\"https://bucket.example.test/image\"}"
+    },
+    {
+      "name": "producer/image.fetch.grant/1",
+      "tag": "image.fetch.grant",
+      "family": "json",
+      "text": "{\"type\":\"image.fetch.grant\",\"requestId\":\"fetch-1\",\"transferId\":\"transfer-1\",\"mode\":\"S3\",\"sizeBytes\":4096,\"partSize\":67108864,\"expiresAtUnixMs\":1800000000000,\"url\":\"https://bucket.example.test/image\",\"encryption\":{\"scheme\":\"aes256gcm-r1\",\"key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}}"
+    },
+    {
+      "name": "producer/image.fetch.grant/2",
+      "tag": "image.fetch.grant",
+      "family": "json",
+      "text": "{\"type\":\"image.fetch.grant\",\"requestId\":\"fetch-1\",\"transferId\":\"transfer-1\",\"mode\":\"RELAY\",\"sizeBytes\":4096,\"partSize\":33554432,\"expiresAtUnixMs\":1800000000000,\"links\":[{\"part\":1,\"linkId\":\"link-1\",\"token\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}]}"
+    },
+    {
+      "name": "producer/image.fetch.refused/0",
+      "tag": "image.fetch.refused",
+      "family": "json",
+      "text": "{\"type\":\"image.fetch.refused\",\"requestId\":\"fetch-1\",\"code\":\"image_unavailable\"}"
+    },
+    {
+      "name": "producer/image.job.cancel/0",
+      "tag": "image.job.cancel",
+      "family": "json",
+      "text": "{\"type\":\"image.job.cancel\",\"transferId\":\"transfer-1\",\"reason\":\"access_lost\"}"
+    },
+    {
+      "name": "producer/image.job.cancel/1",
+      "tag": "image.job.cancel",
+      "family": "json",
+      "text": "{\"type\":\"image.job.cancel\",\"transferId\":\"none\",\"reason\":\"stale_capture\",\"requestId\":\"upload-1\"}"
+    },
+    {
+      "name": "producer/image.job.resume.result/0",
+      "tag": "image.job.resume.result",
+      "family": "json",
+      "text": "{\"type\":\"image.job.resume.result\",\"transferId\":\"transfer-1\",\"continue\":true}"
+    },
+    {
+      "name": "producer/image.job.resume.result/1",
+      "tag": "image.job.resume.result",
+      "family": "json",
+      "text": "{\"type\":\"image.job.resume.result\",\"operationId\":\"op-1\",\"attempt\":1,\"continue\":false}"
+    },
+    {
+      "name": "producer/image.links.grant/0",
+      "tag": "image.links.grant",
+      "family": "json",
+      "text": "{\"type\":\"image.links.grant\",\"transferId\":\"transfer-1\",\"role\":\"DEST\",\"links\":[{\"part\":1,\"linkId\":\"link-1\",\"token\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}]}"
+    },
+    {
+      "name": "producer/image.publish.request/0",
+      "tag": "image.publish.request",
+      "family": "json",
+      "text": "{\"type\":\"image.publish.request\",\"transferId\":\"transfer-1\",\"imageOwnerId\":\"owner-1\",\"fingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/image.release/0",
+      "tag": "image.release",
+      "family": "json",
+      "text": "{\"type\":\"image.release\",\"fingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"imageOwnerId\":\"owner-1\",\"reason\":\"stored\"}"
+    },
+    {
+      "name": "producer/image.serve.request/0",
+      "tag": "image.serve.request",
+      "family": "json",
+      "text": "{\"type\":\"image.serve.request\",\"transferId\":\"transfer-1\",\"imageOwnerId\":\"owner-1\",\"fingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sizeBytes\":4096,\"partSize\":33554432,\"links\":[{\"part\":1,\"linkId\":\"link-1\",\"token\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}]}"
+    },
+    {
+      "name": "producer/image.upload.grant/0",
+      "tag": "image.upload.grant",
+      "family": "json",
+      "text": "{\"type\":\"image.upload.grant\",\"transferId\":\"transfer-1\",\"partSize\":67108864,\"parts\":[{\"n\":1,\"url\":\"https://bucket.example.test/part/1\",\"sizeBytes\":4096}],\"expiresAtUnixMs\":1800000000000,\"ttlSeconds\":600}"
+    },
+    {
+      "name": "producer/image.upload.grant/1",
+      "tag": "image.upload.grant",
+      "family": "json",
+      "text": "{\"type\":\"image.upload.grant\",\"transferId\":\"transfer-1\",\"requestId\":\"upload-1\",\"partSize\":67108864,\"parts\":[{\"n\":1,\"url\":\"https://bucket.example.test/part/1\",\"sizeBytes\":4096}],\"expiresAtUnixMs\":1800000000000,\"ttlSeconds\":600,\"encryption\":{\"scheme\":\"aes256gcm-r1\",\"key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}}"
+    },
+    {
+      "name": "producer/image.verify.request/0",
+      "tag": "image.verify.request",
+      "family": "json",
+      "text": "{\"type\":\"image.verify.request\",\"requestId\":\"verify-1\",\"imageRef\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"expectedArchitecture\":\"x86_64\"}"
+    },
+    {
+      "name": "producer/inventory.ack/0",
+      "tag": "inventory.ack",
+      "family": "json",
+      "text": "{\"type\":\"inventory.ack\",\"page\":0,\"entryResults\":[]}"
+    },
+    {
+      "name": "producer/inventory.ack/1",
+      "tag": "inventory.ack",
+      "family": "json",
+      "text": "{\"type\":\"inventory.ack\",\"page\":0,\"entryResults\":[{\"sandboxId\":\"sbx-1\",\"outcome\":\"converged\",\"rootRetired\":true}]}"
+    },
+    {
+      "name": "producer/journal.key.install/0",
+      "tag": "journal.key.install",
+      "family": "json",
+      "text": "{\"type\":\"journal.key.install\",\"connectionEpoch\":1,\"keyVersion\":1,\"keyId\":\"960ec9940b3b99f16ed9dff3be38f8f8\",\"server\":\"wss://corpus.example.test/ws/sandbox-host\",\"hostOwnerId\":\"owner-1\",\"hostId\":\"host-1\",\"keyHex\":\"f870da47fe7dec610f749c799e65562d7ed95f74595bfde4aaa91e0b29cea240\"}"
+    },
+    {
+      "name": "producer/operation.adopt.result/0",
+      "tag": "operation.adopt.result",
+      "family": "json",
+      "text": "{\"type\":\"operation.adopt.result\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"adopted\":true}"
+    },
+    {
+      "name": "producer/operation.cancel/0",
+      "tag": "operation.cancel",
+      "family": "json",
+      "text": "{\"type\":\"operation.cancel\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"reason\":\"cancelled\"}"
+    },
+    {
+      "name": "producer/operation.dispatch/command.run/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"command.run\",\"generation\":1,\"attempt\":1,\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"incusName\":\"wssp-sbx-sbx-1\",\"timeoutMs\":1000,\"stdinSequence\":0,\"recursive\":false,\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"privateConfig\":{\"configId\":\"config-1\",\"bindingScheme\":\"hmac-sha256-v1\",\"bindingKeyId\":\"dddddddddddddddddddddddddddddddd\",\"bindingMac\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"argv\":[\"printf\",\"hello\"],\"cwd\":\"/home/user\",\"env\":[[\"LANG\",\"C.UTF-8\"]],\"resultVersion\":1,\"processId\":\"process-1\"}"
+    },
+    {
+      "name": "producer/operation.dispatch/command.run/1",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"command.run\",\"generation\":1,\"attempt\":1,\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"incusName\":\"wssp-sbx-sbx-1\",\"timeoutMs\":1000,\"stdinSequence\":0,\"recursive\":false,\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"privateConfig\":{\"configId\":\"config-1\",\"bindingScheme\":\"hmac-sha256-v1\",\"bindingKeyId\":\"dddddddddddddddddddddddddddddddd\",\"bindingMac\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"script\":\"printf hello\",\"cwd\":\"/home/user\",\"env\":[[\"LANG\",\"C.UTF-8\"]],\"resultVersion\":1,\"processId\":\"process-1\"}"
+    },
+    {
+      "name": "producer/operation.dispatch/command.run/2",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"command.run\",\"generation\":1,\"attempt\":1,\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"incusName\":\"wssp-sbx-sbx-1\",\"timeoutMs\":1000,\"stdinSequence\":0,\"recursive\":false,\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"privateConfig\":{\"configId\":\"config-1\",\"bindingScheme\":\"hmac-sha256-v1\",\"bindingKeyId\":\"dddddddddddddddddddddddddddddddd\",\"bindingMac\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"argv\":[\"printf\",\"hello\"],\"cwd\":\"/home/user\",\"env\":[[\"LANG\",\"C.UTF-8\"]],\"resultVersion\":1,\"processId\":\"process-1\",\"runAs\":\"root\"}"
+    },
+    {
+      "name": "producer/operation.dispatch/command.run/3",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"command.run\",\"generation\":1,\"attempt\":1,\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"incusName\":\"wssp-sbx-sbx-1\",\"timeoutMs\":1000,\"stdinSequence\":0,\"recursive\":false,\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"privateConfig\":{\"configId\":\"config-1\",\"bindingScheme\":\"hmac-sha256-v1\",\"bindingKeyId\":\"dddddddddddddddddddddddddddddddd\",\"bindingMac\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"cwd\":\"/home/user\",\"resultVersion\":1,\"processId\":\"process-1\",\"buildCopy\":{\"contextPath\":\"/var/tmp/wssp-build/build-1/context.tar\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"src\":[\"app\",\"src/*.js\"],\"dest\":\"/opt/app\",\"owner\":\"user\",\"mode\":420}}"
+    },
+    {
+      "name": "producer/operation.dispatch/credential.attach/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"credential.attach\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"credentialSpec\":{\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bytes\":1024}}"
+    },
+    {
+      "name": "producer/operation.dispatch/credential.free/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"credential.free\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"credentialSpec\":{\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bytes\":1024}}"
+    },
+    {
+      "name": "producer/operation.dispatch/file.get/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.get\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"path\":\"/home/user/file\",\"resultVersion\":1}"
+    },
+    {
+      "name": "producer/operation.dispatch/file.list/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.list\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"path\":\"/home/user\",\"recursive\":true,\"maxDepth\":8,\"resultVersion\":1,\"limit\":100,\"continuation\":{\"lastKey\":\"file\",\"root\":\"/home/user\",\"depth\":1,\"limit\":100,\"generation\":1,\"kind\":\"LIST_DIR\"}}"
+    },
+    {
+      "name": "producer/operation.dispatch/file.mkdir/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.mkdir\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"path\":\"/home/user/dir\",\"recursive\":true,\"resultVersion\":1}"
+    },
+    {
+      "name": "producer/operation.dispatch/file.move/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.move\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"path\":\"/home/user/file\",\"destPath\":\"/home/user/other\",\"resultVersion\":1}"
+    },
+    {
+      "name": "producer/operation.dispatch/file.put/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.put\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"path\":\"/home/user/file\",\"fileSize\":4096,\"fileSha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"resultVersion\":1}"
+    },
+    {
+      "name": "producer/operation.dispatch/file.remove/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.remove\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"path\":\"/home/user/dir\",\"recursive\":true,\"resultVersion\":1}"
+    },
+    {
+      "name": "producer/operation.dispatch/file.stat/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.stat\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"path\":\"/home/user/file\",\"resultVersion\":1}"
+    },
+    {
+      "name": "producer/operation.dispatch/process.list/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"process.list\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"resultVersion\":1,\"limit\":100,\"continuation\":{\"lastKey\":\"process-1\",\"root\":\"/\",\"depth\":1,\"limit\":100,\"generation\":1,\"kind\":\"LIST_PROCESSES\"}}"
+    },
+    {
+      "name": "producer/operation.dispatch/process.signal/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"process.signal\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"resultVersion\":1,\"process\":{\"sandboxId\":\"sbx-1\",\"generation\":1,\"processId\":\"process-1\",\"attempt\":1,\"pid\":4242},\"targetOperationId\":\"command-1\",\"pid\":4242,\"signal\":\"SIGTERM\"}"
+    },
+    {
+      "name": "producer/operation.dispatch/sandbox.capture/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.capture\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"capture\":{\"stopped\":true,\"upload\":true,\"scrubPaths\":[\"/home/user/.cache/*\"]},\"credentialSpec\":{\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bytes\":1024}}"
+    },
+    {
+      "name": "producer/operation.dispatch/sandbox.create/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.create\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"allocation\":{\"cpuCount\":1,\"memoryMiB\":1024,\"diskGiB\":32,\"storagePoolName\":\"default\",\"storageMarker\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"chargedMemoryMiB\":1344,\"chargedVcpu\":1,\"rootChargeGiB\":33},\"cpuCount\":1,\"memoryMiB\":1024,\"egressPolicy\":{\"domains\":[\"example.test\"],\"cidrs\":[\"128.66.0.0/24\"]},\"egressPolicyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"privateConfig\":{\"configId\":\"config-1\",\"bindingScheme\":\"hmac-sha256-v1\",\"bindingKeyId\":\"dddddddddddddddddddddddddddddddd\",\"bindingMac\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"env\":[[\"LANG\",\"C.UTF-8\"]],\"credentialSpec\":{\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bytes\":1024},\"guestSudo\":true,\"guestRoot\":true,\"nestedVirt\":true,\"tunnelPorts\":[80,443],\"tunnelPortsRevision\":1,\"launchMode\":\"new_root\",\"startup\":{\"command\":\"./serve\",\"ready\":\"./ready\",\"readyTimeoutMs\":5000,\"cwd\":\"/home/user\"},\"lease\":{\"revision\":1,\"deadlineUnixMs\":1800000000000,\"action\":\"stop\",\"expiryPolicy\":\"retry-force-60s\",\"fromReadyMs\":60000},\"image\":{\"fingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sizeBytes\":4096,\"format\":\"unified\",\"source\":\"fetch\"}}"
+    },
+    {
+      "name": "producer/operation.dispatch/sandbox.create/1",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.create\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"allocation\":{\"cpuCount\":1,\"memoryMiB\":1024,\"diskGiB\":32,\"storagePoolName\":\"default\",\"storageMarker\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"chargedMemoryMiB\":1344,\"chargedVcpu\":1,\"rootChargeGiB\":33},\"cpuCount\":1,\"memoryMiB\":1024,\"egressPolicy\":{\"mode\":\"open\",\"domains\":[],\"cidrs\":[]},\"egressPolicyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"privateConfig\":{\"configId\":\"config-1\",\"bindingScheme\":\"hmac-sha256-v1\",\"bindingKeyId\":\"dddddddddddddddddddddddddddddddd\",\"bindingMac\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"env\":[[\"LANG\",\"C.UTF-8\"]],\"credentialSpec\":{\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bytes\":1024},\"guestSudo\":true,\"guestRoot\":true,\"nestedVirt\":true,\"tunnelPorts\":[80,443],\"tunnelPortsRevision\":1,\"launchMode\":\"new_root\",\"startup\":{\"command\":\"./serve\",\"ready\":\"./ready\",\"readyTimeoutMs\":5000,\"cwd\":\"/home/user\"},\"lease\":{\"revision\":1,\"deadlineUnixMs\":1800000000000,\"action\":\"stop\",\"expiryPolicy\":\"retry-force-60s\",\"fromReadyMs\":60000}}"
+    },
+    {
+      "name": "producer/operation.dispatch/sandbox.create/2",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.create\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"allocation\":{\"cpuCount\":1,\"memoryMiB\":1024,\"diskGiB\":32,\"storagePoolName\":\"default\",\"storageMarker\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"chargedMemoryMiB\":1344,\"chargedVcpu\":1,\"rootChargeGiB\":33},\"cpuCount\":1,\"memoryMiB\":1024,\"egressPolicy\":{\"domains\":[\"example.test\"],\"cidrs\":[\"128.66.0.0/24\"]},\"egressPolicyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"privateConfig\":{\"configId\":\"config-1\",\"bindingScheme\":\"hmac-sha256-v1\",\"bindingKeyId\":\"dddddddddddddddddddddddddddddddd\",\"bindingMac\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"env\":[[\"LANG\",\"C.UTF-8\"]],\"tunnelPorts\":[80,443],\"tunnelPortsRevision\":1,\"launchMode\":\"new_root\",\"lease\":{\"revision\":1,\"deadlineUnixMs\":1800000000000,\"action\":\"stop\",\"expiryPolicy\":\"retry-force-60s\",\"fromReadyMs\":60000},\"build\":{\"buildId\":\"build-1\"}}"
+    },
+    {
+      "name": "producer/operation.dispatch/sandbox.create/3",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.create\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"allocation\":{\"cpuCount\":1,\"memoryMiB\":1024,\"diskGiB\":32,\"storagePoolName\":\"default\",\"storageMarker\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"chargedMemoryMiB\":1344,\"chargedVcpu\":1,\"rootChargeGiB\":33},\"cpuCount\":1,\"memoryMiB\":1024,\"egressPolicy\":{\"domains\":[\"example.test\"],\"cidrs\":[\"128.66.0.0/24\"]},\"egressPolicyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"privateConfig\":{\"configId\":\"config-1\",\"bindingScheme\":\"hmac-sha256-v1\",\"bindingKeyId\":\"dddddddddddddddddddddddddddddddd\",\"bindingMac\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"env\":[[\"LANG\",\"C.UTF-8\"]],\"tunnelPorts\":[80,443],\"tunnelPortsRevision\":1,\"launchMode\":\"new_root\",\"lease\":{\"revision\":1,\"deadlineUnixMs\":1800000000000,\"action\":\"stop\",\"expiryPolicy\":\"retry-force-60s\",\"fromReadyMs\":60000},\"build\":{\"buildId\":\"build-1\",\"bootstrap\":true},\"image\":{\"fingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sizeBytes\":4096,\"format\":\"split\",\"source\":\"upstream\",\"upstream\":{\"metaPath\":\"images/ubuntu/test/incus.tar.xz\",\"metaSha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"metaSize\":1024,\"diskPath\":\"images/ubuntu/test/disk.qcow2\",\"diskSha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"diskSize\":3072}}}"
+    },
+    {
+      "name": "producer/operation.dispatch/sandbox.kill/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"sandboxOwnerId\":\"owner-1\",\"operationId\":\"op-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.kill\",\"generation\":1,\"attempt\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"recursive\":true,\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"allocation\":{\"cpuCount\":1,\"memoryMiB\":1024,\"diskGiB\":32,\"storagePoolName\":\"default\",\"storageMarker\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"chargedMemoryMiB\":1344,\"chargedVcpu\":1,\"rootChargeGiB\":33},\"digestScheme\":\"sha256-env-free-v1\",\"credentialSpec\":{\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bytes\":1024}}"
+    },
+    {
+      "name": "producer/operation.dispatch/sandbox.lease.renew/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.lease.renew\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"lease\":{\"revision\":2,\"deadlineUnixMs\":1800000000000,\"action\":\"destroy\",\"expiryPolicy\":\"retry-force-60s\",\"shortenOnly\":true}}"
+    },
+    {
+      "name": "producer/operation.dispatch/sandbox.probe/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.probe\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\"}"
+    },
+    {
+      "name": "producer/operation.dispatch/sandbox.reconnect/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.reconnect\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"allocation\":{\"cpuCount\":1,\"memoryMiB\":1024,\"diskGiB\":32,\"storagePoolName\":\"default\",\"storageMarker\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"chargedMemoryMiB\":1344,\"chargedVcpu\":1,\"rootChargeGiB\":33},\"cpuCount\":1,\"memoryMiB\":1024,\"egressPolicy\":{\"domains\":[\"example.test\"],\"cidrs\":[\"128.66.0.0/24\"]},\"egressPolicyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"privateConfig\":{\"configId\":\"config-1\",\"bindingScheme\":\"hmac-sha256-v1\",\"bindingKeyId\":\"dddddddddddddddddddddddddddddddd\",\"bindingMac\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"env\":[[\"LANG\",\"C.UTF-8\"]],\"credentialSpec\":{\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bytes\":1024},\"guestSudo\":true,\"guestRoot\":true,\"nestedVirt\":true,\"tunnelPorts\":[80,443],\"tunnelPortsRevision\":1,\"launchMode\":\"new_root\",\"startup\":{\"command\":\"./serve\",\"ready\":\"./ready\",\"readyTimeoutMs\":5000,\"cwd\":\"/home/user\"},\"lease\":{\"revision\":1,\"deadlineUnixMs\":1800000000000,\"action\":\"stop\",\"expiryPolicy\":\"retry-force-60s\",\"fromReadyMs\":60000},\"image\":{\"fingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sizeBytes\":4096,\"format\":\"unified\",\"source\":\"fetch\"},\"restore\":{\"offloadId\":\"off-1\",\"seq\":1,\"fingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"cloudInitInstanceId\":\"5f1c2a9e-1b2c-4d3e-8f90-0a1b2c3d4e5f\"},\"diskBaseFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/operation.dispatch/sandbox.reconnect/1",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.reconnect\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"allocation\":{\"cpuCount\":1,\"memoryMiB\":1024,\"diskGiB\":32,\"storagePoolName\":\"default\",\"storageMarker\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"chargedMemoryMiB\":1344,\"chargedVcpu\":1,\"rootChargeGiB\":33},\"cpuCount\":1,\"memoryMiB\":1024,\"egressPolicy\":{\"domains\":[\"example.test\"],\"cidrs\":[\"128.66.0.0/24\"]},\"egressPolicyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"privateConfig\":{\"configId\":\"config-1\",\"bindingScheme\":\"hmac-sha256-v1\",\"bindingKeyId\":\"dddddddddddddddddddddddddddddddd\",\"bindingMac\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"env\":[[\"LANG\",\"C.UTF-8\"]],\"credentialSpec\":{\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bytes\":1024},\"guestSudo\":true,\"guestRoot\":true,\"nestedVirt\":true,\"tunnelPorts\":[80,443],\"tunnelPortsRevision\":1,\"launchMode\":\"cold\",\"startup\":{\"command\":\"./serve\",\"ready\":\"./ready\",\"readyTimeoutMs\":5000,\"cwd\":\"/home/user\"},\"lease\":{\"revision\":1,\"deadlineUnixMs\":1800000000000,\"action\":\"stop\",\"expiryPolicy\":\"retry-force-60s\",\"fromReadyMs\":60000},\"expectDisk\":{\"seq\":1,\"fingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}"
+    },
+    {
+      "name": "producer/operation.dispatch/sandbox.stop/0",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"sandboxOwnerId\":\"owner-1\",\"operationId\":\"op-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.stop\",\"generation\":1,\"attempt\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"recursive\":false,\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"allocation\":{\"cpuCount\":1,\"memoryMiB\":1024,\"diskGiB\":32,\"storagePoolName\":\"default\",\"storageMarker\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"chargedMemoryMiB\":1344,\"chargedVcpu\":1,\"rootChargeGiB\":33},\"digestScheme\":\"sha256-env-free-v1\",\"credentialSpec\":{\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bytes\":1024}}"
+    },
+    {
+      "name": "producer/private.config.install/0",
+      "tag": "private.config.install",
+      "family": "json",
+      "text": "{\"type\":\"private.config.install\",\"connectionEpoch\":1,\"server\":\"wss://corpus.example.test/ws/sandbox-host\",\"hostId\":\"host-1\",\"hostOwnerId\":\"owner-1\",\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"generation\":1,\"config\":{\"configId\":\"config-1\",\"bindingScheme\":\"hmac-sha256-v1\",\"bindingKeyId\":\"dddddddddddddddddddddddddddddddd\",\"bindingMac\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"env\":[[\"LANG\",\"C.UTF-8\"]],\"refusalToken\":\"install-token\"}"
+    },
+    {
+      "name": "producer/protocol.error/0",
+      "tag": "protocol.error",
+      "family": "json",
+      "text": "{\"type\":\"protocol.error\",\"failure\":\"protocol_error\",\"message\":\"Invalid frame.\"}"
+    },
+    {
+      "name": "producer/protocol.error/1",
+      "tag": "protocol.error",
+      "family": "json",
+      "text": "{\"type\":\"protocol.error\",\"failure\":\"protocol_error\",\"message\":\"Invalid operation.\",\"operationId\":\"op-1\"}"
+    },
+    {
+      "name": "producer/receipt.ack/0",
+      "tag": "receipt.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.ack\",\"operationId\":\"op-1\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/0",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"command.run\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/1",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.create\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"cleanupGeneration\":2}"
+    },
+    {
+      "name": "producer/receipt.confirmed/2",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"command.run\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"retireCommand\":true}"
+    },
+    {
+      "name": "producer/receipt.confirmed/credential.attach",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"credential.attach\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/credential.free",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"credential.free\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/file.get",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.get\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/file.list",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.list\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/file.mkdir",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.mkdir\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/file.move",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.move\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/file.put",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.put\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/file.remove",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.remove\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/file.stat",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.stat\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/process.list",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"process.list\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/process.signal",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"process.signal\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/sandbox.capture",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.capture\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/sandbox.create",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.create\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/sandbox.kill",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.kill\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/sandbox.lease.renew",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.lease.renew\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/sandbox.probe",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.probe\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/sandbox.reconnect",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.reconnect\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.confirmed/sandbox.stop",
+      "tag": "receipt.confirmed",
+      "family": "json",
+      "text": "{\"type\":\"receipt.confirmed\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.stop\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/0",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"command.run\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/credential.attach",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"credential.attach\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/credential.free",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"credential.free\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/file.get",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.get\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/file.list",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.list\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/file.mkdir",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.mkdir\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/file.move",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.move\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/file.put",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.put\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/file.remove",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.remove\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/file.stat",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.stat\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/process.list",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"process.list\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/process.signal",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"process.signal\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/sandbox.capture",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.capture\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/sandbox.create",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.create\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/sandbox.kill",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.kill\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/sandbox.lease.renew",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.lease.renew\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/sandbox.probe",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.probe\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/sandbox.reconnect",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.reconnect\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/receipt.pruned.ack/sandbox.stop",
+      "tag": "receipt.pruned.ack",
+      "family": "json",
+      "text": "{\"type\":\"receipt.pruned.ack\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.stop\",\"connectionEpoch\":1}"
+    },
+    {
+      "name": "producer/report.ack/0",
+      "tag": "report.ack",
+      "family": "json",
+      "text": "{\"type\":\"report.ack\",\"reportId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/sandbox.expiry_status.ack/0",
+      "tag": "sandbox.expiry_status.ack",
+      "family": "json",
+      "text": "{\"type\":\"sandbox.expiry_status.ack\",\"batch\":1,\"entryResults\":[{\"sandboxId\":\"sbx-1\",\"outcome\":\"converged\",\"rootRetired\":true},{\"sandboxId\":\"sbx-2\",\"outcome\":\"superseded\"}]}"
+    },
+    {
+      "name": "producer/sandbox.probe.request/0",
+      "tag": "sandbox.probe.request",
+      "family": "json",
+      "text": "{\"type\":\"sandbox.probe.request\",\"requestId\":\"probe-1\",\"sandboxId\":\"sbx-1\",\"generation\":1,\"hostId\":\"host-1\",\"hostOwnerId\":\"owner-1\",\"sandboxOwnerId\":\"owner-1\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\"}"
+    },
+    {
+      "name": "producer/terminal.ack/0",
+      "tag": "terminal.ack",
+      "family": "json",
+      "text": "{\"type\":\"terminal.ack\",\"fence\":{\"sessionId\":\"term-1\",\"operationId\":\"termop-1\",\"hostId\":\"host-1\",\"epoch\":1,\"target\":{\"kind\":\"sandbox\",\"sandboxId\":\"sbx-1\",\"generation\":1}},\"sequence\":1}"
+    },
+    {
+      "name": "producer/terminal.close/0",
+      "tag": "terminal.close",
+      "family": "json",
+      "text": "{\"type\":\"terminal.close\",\"requestId\":\"close-1\",\"fence\":{\"sessionId\":\"term-1\",\"operationId\":\"termop-1\",\"hostId\":\"host-1\",\"epoch\":1,\"target\":{\"kind\":\"sandbox\",\"sandboxId\":\"sbx-1\",\"generation\":1}},\"intent\":\"backpressure\"}"
+    },
+    {
+      "name": "producer/terminal.open/0",
+      "tag": "terminal.open",
+      "family": "json",
+      "text": "{\"type\":\"terminal.open\",\"requestId\":\"open-1\",\"fence\":{\"sessionId\":\"term-1\",\"operationId\":\"termop-1\",\"hostId\":\"host-1\",\"epoch\":1,\"target\":{\"kind\":\"sandbox\",\"sandboxId\":\"sbx-1\",\"generation\":1}},\"rows\":24,\"cols\":80}"
+    },
+    {
+      "name": "producer/terminal.open/1",
+      "tag": "terminal.open",
+      "family": "json",
+      "text": "{\"type\":\"terminal.open\",\"requestId\":\"open-1\",\"fence\":{\"sessionId\":\"term-1\",\"operationId\":\"termop-1\",\"hostId\":\"host-1\",\"epoch\":1,\"target\":{\"kind\":\"sandbox\",\"sandboxId\":\"sbx-1\",\"generation\":1}},\"rows\":24,\"cols\":80,\"cwd\":\"/home/user\"}"
+    },
+    {
+      "name": "producer/terminal.open/2",
+      "tag": "terminal.open",
+      "family": "json",
+      "text": "{\"type\":\"terminal.open\",\"requestId\":\"open-1\",\"fence\":{\"sessionId\":\"term-1\",\"operationId\":\"termop-1\",\"hostId\":\"host-1\",\"epoch\":1,\"target\":{\"kind\":\"host\"}},\"rows\":24,\"cols\":80,\"hostPolicy\":{\"policyRevision\":2,\"proofRequired\":true}}"
+    },
+    {
+      "name": "producer/terminal.resize/0",
+      "tag": "terminal.resize",
+      "family": "json",
+      "text": "{\"type\":\"terminal.resize\",\"requestId\":\"resize-1\",\"fence\":{\"sessionId\":\"term-1\",\"operationId\":\"termop-1\",\"hostId\":\"host-1\",\"epoch\":1,\"target\":{\"kind\":\"sandbox\",\"sandboxId\":\"sbx-1\",\"generation\":1}},\"rows\":40,\"cols\":120}"
+    },
+    {
+      "name": "producer/terminal.resume/0",
+      "tag": "terminal.resume",
+      "family": "json",
+      "text": "{\"type\":\"terminal.resume\",\"requestId\":\"resume-1\",\"fence\":{\"sessionId\":\"term-1\",\"operationId\":\"termop-1\",\"hostId\":\"host-1\",\"epoch\":1,\"target\":{\"kind\":\"sandbox\",\"sandboxId\":\"sbx-1\",\"generation\":1}},\"rows\":24,\"cols\":80,\"nextOutputSeq\":1}"
+    },
+    {
+      "name": "producer/tunnel.apply/0",
+      "tag": "tunnel.apply",
+      "family": "json",
+      "text": "{\"type\":\"tunnel.apply\",\"sandboxId\":\"sbx-1\",\"generation\":1,\"server\":\"https://tunnel.example.test\",\"token\":\"tntun_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"ports\":[80,443]}"
+    },
+    {
+      "name": "producer/tunnel.clear/0",
+      "tag": "tunnel.clear",
+      "family": "json",
+      "text": "{\"type\":\"tunnel.clear\",\"sandboxId\":\"sbx-1\",\"generation\":1}"
+    },
+    {
+      "name": "producer/tunnel.ports/0",
+      "tag": "tunnel.ports",
+      "family": "json",
+      "text": "{\"type\":\"tunnel.ports\",\"sandboxId\":\"sbx-1\",\"revision\":1,\"ports\":[80,443]}"
+    },
+    {
+      "name": "producer/wire/command.run",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"command.run\",\"generation\":1,\"attempt\":1,\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"timeoutMs\":1000,\"stdinSequence\":0,\"recursive\":false,\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"argv\":[\"true\"],\"resultVersion\":1,\"processId\":\"process-1\"}"
+    },
+    {
+      "name": "producer/wire/command.run-env",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"command.run\",\"generation\":1,\"attempt\":1,\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"timeoutMs\":1000,\"stdinSequence\":0,\"recursive\":false,\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"argv\":[\"true\"],\"resultVersion\":1,\"processId\":\"process-1\",\"env\":[[\"KEYED_ENV\",\"value\"]]}"
+    },
+    {
+      "name": "producer/wire/command.run-private-env",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"command.run\",\"generation\":1,\"attempt\":1,\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"timeoutMs\":1000,\"stdinSequence\":0,\"recursive\":false,\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"privateConfig\":{\"configId\":\"config-1\",\"bindingScheme\":\"hmac-sha256-v1\",\"bindingKeyId\":\"dddddddddddddddddddddddddddddddd\",\"bindingMac\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"argv\":[\"true\"],\"resultVersion\":1,\"processId\":\"process-1\",\"env\":[[\"KEYED_ENV\",\"value\"]]}"
+    },
+    {
+      "name": "producer/wire/file.stat-missing",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.stat\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"path\":\"/home/user/missing\",\"argv\":[\"true\"],\"timeoutMs\":1000,\"recursive\":false,\"resultVersion\":1}"
+    },
+    {
+      "name": "producer/wire/pg-create",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.create\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"allocation\":{\"cpuCount\":1,\"memoryMiB\":1024,\"diskGiB\":32,\"storagePoolName\":\"default\",\"storageMarker\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"chargedMemoryMiB\":1344,\"chargedVcpu\":1,\"rootChargeGiB\":33},\"cpuCount\":1,\"memoryMiB\":1024,\"recursive\":false,\"privateConfig\":{\"configId\":\"config-1\",\"bindingScheme\":\"hmac-sha256-v1\",\"bindingKeyId\":\"dddddddddddddddddddddddddddddddd\",\"bindingMac\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"egressPolicy\":{\"mode\":\"open\",\"domains\":[],\"cidrs\":[]},\"egressPolicyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"lease\":{\"revision\":1,\"deadlineUnixMs\":1800000000000,\"action\":\"stop\",\"expiryPolicy\":\"retry-force-60s\",\"fromReadyMs\":60000}}"
+    },
+    {
+      "name": "producer/wire/pg-create-fetch",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.create\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"templateRevisionId\":\"rev-1\",\"verificationConnectionEpoch\":1,\"incusName\":\"wssp-sbx-sbx-1\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"allocation\":{\"cpuCount\":1,\"memoryMiB\":1024,\"diskGiB\":32,\"storagePoolName\":\"default\",\"storageMarker\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"chargedMemoryMiB\":1344,\"chargedVcpu\":1,\"rootChargeGiB\":33},\"cpuCount\":1,\"memoryMiB\":1024,\"recursive\":false,\"privateConfig\":{\"configId\":\"config-1\",\"bindingScheme\":\"hmac-sha256-v1\",\"bindingKeyId\":\"dddddddddddddddddddddddddddddddd\",\"bindingMac\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"egressPolicy\":{\"mode\":\"open\",\"domains\":[],\"cidrs\":[]},\"egressPolicyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"lease\":{\"revision\":1,\"deadlineUnixMs\":1800000000000,\"action\":\"stop\",\"expiryPolicy\":\"retry-force-60s\",\"fromReadyMs\":60000},\"image\":{\"fingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sizeBytes\":4096,\"format\":\"unified\",\"source\":\"fetch\"}}"
+    },
+    {
+      "name": "producer/wire/pg-file.get",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.get\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"incusName\":\"wssp-sbx-sbx-1\",\"path\":\"/home/user/file\",\"recursive\":false}"
+    },
+    {
+      "name": "producer/wire/pg-file.put",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.put\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"incusName\":\"wssp-sbx-sbx-1\",\"path\":\"/home/user/file\",\"recursive\":false,\"fileSize\":4096,\"fileSha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "producer/wire/pg-file.stat",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"file.stat\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"incusName\":\"wssp-sbx-sbx-1\",\"path\":\"/home/user/file\",\"recursive\":false,\"resultVersion\":1}"
+    },
+    {
+      "name": "producer/wire/private-config-empty",
+      "tag": "private.config.install",
+      "family": "json",
+      "text": "{\"type\":\"private.config.install\",\"connectionEpoch\":1,\"server\":\"wss://corpus.example.test/ws/sandbox-host\",\"hostId\":\"host-1\",\"hostOwnerId\":\"owner-1\",\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"generation\":1,\"config\":{\"configId\":\"config-1\",\"bindingScheme\":\"hmac-sha256-v1\",\"bindingKeyId\":\"dddddddddddddddddddddddddddddddd\",\"bindingMac\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"env\":[],\"refusalToken\":\"install-token\"}"
+    },
+    {
+      "name": "producer/wire/sandbox.create",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.create\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"verificationConnectionEpoch\":1,\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"allocation\":{\"cpuCount\":1,\"memoryMiB\":1024,\"diskGiB\":32,\"storagePoolName\":\"default\",\"storageMarker\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"chargedMemoryMiB\":1344,\"chargedVcpu\":1,\"rootChargeGiB\":33},\"cpuCount\":1,\"memoryMiB\":1024,\"argv\":[\"true\"],\"timeoutMs\":1000,\"recursive\":false,\"egressPolicy\":{\"domains\":[],\"cidrs\":[]},\"egressPolicyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"lease\":{\"revision\":1,\"deadlineUnixMs\":1800000000000,\"action\":\"stop\",\"expiryPolicy\":\"retry-force-60s\",\"fromReadyMs\":60000}}"
+    },
+    {
+      "name": "producer/wire/sandbox.reconnect",
+      "tag": "operation.dispatch",
+      "family": "json",
+      "text": "{\"type\":\"operation.dispatch\",\"operationId\":\"op-1\",\"generation\":1,\"attempt\":1,\"sandboxOwnerId\":\"owner-1\",\"sandboxId\":\"sbx-1\",\"idempotencyKey\":\"key-1\",\"kind\":\"sandbox.reconnect\",\"bodyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"templateDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"incusFingerprint\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"architecture\":\"x86_64\",\"guestUid\":1000,\"guestGid\":1000,\"guestHome\":\"/home/user\",\"guestShell\":\"/bin/bash\",\"digestScheme\":\"hmac-sha256-v1\",\"digestKeyId\":\"dddddddddddddddddddddddddddddddd\",\"allocation\":{\"cpuCount\":1,\"memoryMiB\":1024,\"diskGiB\":32,\"storagePoolName\":\"default\",\"storageMarker\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"chargedMemoryMiB\":1344,\"chargedVcpu\":1,\"rootChargeGiB\":33},\"cpuCount\":1,\"memoryMiB\":1024,\"argv\":[\"true\"],\"timeoutMs\":1000,\"recursive\":false,\"egressPolicy\":{\"domains\":[],\"cidrs\":[]},\"egressPolicyHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"lease\":{\"revision\":1,\"deadlineUnixMs\":1800000000000,\"action\":\"stop\",\"expiryPolicy\":\"retry-force-60s\",\"fromReadyMs\":60000}}"
+    }
+  ]
+}

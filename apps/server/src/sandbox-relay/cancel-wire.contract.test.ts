@@ -453,7 +453,11 @@ async function setup(
     await prisma.$transaction((tx) =>
       reserveOperationResult(tx, { ownerId: "user-1", operationId: "op-1" }),
     );
-  server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  server = new WebSocketServer({
+    host: "127.0.0.1",
+    port: 0,
+    handleProtocols: (protocols, request) => selectWebSocketSubprotocol(protocols, request.url),
+  });
   server.on("connection", (socket) => {
     if (refuseConnections) {
       socket.terminate();
@@ -2982,6 +2986,7 @@ it.each([false, true])(
     });
     const ws = new WebSocketServer({
       server: http,
+      handleProtocols: (protocols, request) => selectWebSocketSubprotocol(protocols, request.url),
       verifyClient: (info, done) => {
         const headers = new Headers();
         for (const [key, value] of Object.entries(info.req.headers))

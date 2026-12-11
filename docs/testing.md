@@ -603,15 +603,21 @@ currently proves the bounded surfaces below, with the remaining wire gaps explic
   hello case; `--role previous` also selects that one case via `helloPattern`.
   Harness knobs and every shared stderr rejection literal must exist in the
   daemon's Rust source before building; observed parse/validation rejection fails.
+- **Frame corpus** (default `pnpm test:released-daemon`): runs representative
+  server frames through the pinned crate's own `parse_server_control_for_version`
+  and binary parsers. The fixture covers the closed control and binary tag
+  sets, including conditional and unsolicited sends. Update representative
+  samples in `crates/sandbox-protocol/fixtures/server_frame_corpus.json`, regenerate
+  the wire bytes with the server encoders, and review the fixture diff.
 
-The wire leg does **not** exercise native `file.put`/`file.get` transfer, a
-create-time image fetch, the released CLI's `/v1` client, or the complete frame
-surface. Image fetch is **covered by: unit F9 capability + pg placement only**.
-Native file transfer has no released-daemon wire proof in this lane. Conditional
-or unsolicited frames such as `host.policy.lower`, and nested-virt, tunnel and
-credential dispatch fields, are not enumerated or driven by this lane. Incus and
-guard doubles prove server decisions and sampled protocol exchanges, not real VM
-behaviour; release binaries compile the debug harness knobs out.
+  ```sh
+  pnpm --filter server exec vitest run src/sandbox-relay/server-frame-corpus.test.ts --update
+  ```
+
+Native `file.put`/`file.get` execution, create-time image fetch and the released
+CLI's `/v1` client remain outside the wire cases. The corpus exercises parsing.
+Incus and guard doubles exercise server decisions and sampled protocol exchanges.
+Image fetch capability and placement have unit and PostgreSQL coverage.
 
 Hello normalization keeps keys, update presence and every capability value.
 Only identity/display, temporary paths, machine-derived `update.method`,
