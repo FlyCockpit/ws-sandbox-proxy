@@ -169,7 +169,7 @@ fn finish_operation(
             ))
         };
     }
-    let operation = await_operation(client, &receipt.operation_id)?;
+    let operation = await_operation(client, &receipt.operation_id, false)?;
     if json_mode {
         output::json(&operation)
     } else {

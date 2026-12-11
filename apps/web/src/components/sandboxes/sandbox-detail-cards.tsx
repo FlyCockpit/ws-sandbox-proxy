@@ -332,15 +332,15 @@ export function LifetimeCard({
   // A stopped VM has no running lifetime: a term still ahead is never
   // "in 4 hours, then stop" (only the history of one that ended is shown).
   const stopped = sandboxPhase(sandbox.state) === "stopped";
-  const describe = (term: LeaseTerm | null) =>
+  const describe = (term: LeaseTerm | null, clock = now) =>
     term == null
       ? t("sandboxes:expiry.none")
-      : stopped && !term.unlimited && term.expiresAt > now
+      : stopped && !term.unlimited && term.expiresAt > clock
         ? t("sandboxes:lifetime.notRunning")
         : term.unlimited || isUnlimitedLeaseEnd(term.expiresAt)
           ? t("sandboxes:expiry.unlimited")
           : t("sandboxes:expiry.at", {
-              when: formatRelativeTime(term.expiresAt, locale, now),
+              when: formatRelativeTime(term.expiresAt, locale, clock),
               action: t(`sandboxes:expiry.action.${term.onExpire}`),
             });
   const termTitle = (term: LeaseTerm | null) =>
@@ -435,7 +435,9 @@ export function LifetimeCard({
               data-lease-ack={lease.ack}
               title={stopped ? undefined : termTitle(lease.requested)}
             >
-              {stopped ? t("sandboxes:lifetime.stopped") : describe(lease.requested)}
+              {stopped
+                ? t("sandboxes:lifetime.stopped")
+                : describe(lease.effective, observationNow)}
             </span>
             <span className="block text-xs text-muted-foreground">
               {t("sandboxes:lifetime.ack.acknowledged")}
@@ -484,7 +486,7 @@ export function LifetimeCard({
           >
             {lease.effective == null
               ? t("sandboxes:lifetime.notAcknowledged")
-              : describe(lease.effective)}
+              : describe(lease.effective, observationNow)}
           </span>
           <span className="block text-xs text-muted-foreground">
             {t(`sandboxes:lifetime.ack.${lease.ack}`)}

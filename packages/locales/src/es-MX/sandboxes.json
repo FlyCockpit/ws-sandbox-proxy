@@ -630,11 +630,12 @@
     "effective": "Confirmado por el host",
     "startsAtReady": "El tiempo de vida empieza cuando el sandbox esté listo",
     "notAcknowledged": "El host aún no lo confirma",
+    "renewalPending": "Renovación pendiente — el host aún no la confirma",
     "waiting": "El tiempo de vida comienza cuando se asigna un host. Nada se ejecuta mientras la creación espera.",
     "ack": {
       "pending": "El host aún no confirma la última solicitud, así que el nuevo tiempo de vida todavía no está garantizado.",
       "acknowledged": "El host mantiene este tiempo de vida.",
-      "differs": "El host mantiene un tiempo de vida distinto del solicitado."
+      "differs": "El host aún no confirma la vigencia solicitada."
     },
     "revision": "Revisión {{revision}}",
     "hostEnforced": "Aplicado por el host",
@@ -865,10 +866,9 @@
     "shortenTitle": "¿Acortar el tiempo de vida?",
     "shortenDescription": "El nuevo tiempo de vida termina antes que el actual ({{from}} → {{to}}). El sandbox se detiene antes.",
     "shortenDescriptionDestroy": "El nuevo tiempo de vida termina antes que el actual ({{from}} → {{to}}). El sandbox se destruye antes.",
+    "shortenRequested": "La nueva solicitud adelanta el vencimiento solicitado ({{from}} → {{to}}). La vigencia confirmada sigue activa hasta que el host instale otra.",
     "shortenConfirm": "Acortar tiempo de vida",
-    "doneStop": "Tiempo de vida renovado. Ahora se detiene a las {{time}}.",
-    "doneDestroy": "Tiempo de vida renovado. Ahora se destruye a las {{time}}.",
-    "doneUnlimited": "Tiempo de vida renovado. Ahora no tiene límite de tiempo."
+    "accepted": "Renovación solicitada."
   },
   "restoreLoginWait": {
     "inUse": "La restauración esperó, pero todas las instancias de inicio de sesión coincidentes siguieron en uso. Detén un sandbox que use una o agrega una instancia, luego inicia de nuevo.",
@@ -986,7 +986,7 @@
     "stopsAt": "Se detiene a las {{time}}",
     "destroysAt": "Se destruye a las {{time}}",
     "left": "en {{span}}",
-    "endingNow": "terminando ahora",
+    "endingNow": "plazo vencido",
     "renew": "Renovar tiempo de vida",
     "stopped": "No está en ejecución. Al iniciarlo recibe de nuevo {{lifetime}}, salvo que elijas otro.",
     "stoppedUnlimited": "No está en ejecución. Al iniciarlo vuelve a no tener límite de tiempo, salvo que elijas otro."

@@ -6,6 +6,7 @@ import {
   type BuildCopyV11,
   buildCopyV11Schema,
   buildIdOfContextPath,
+  isUnlimitedLeaseEnd,
   metadataSchema,
   normalizeTunnelPorts,
   publicOperationErrorCode,
@@ -149,6 +150,7 @@ import {
   reserveLiveResources,
 } from "../host-admission";
 import { probeHostSandbox } from "../host-image-verifier";
+import { hostRelayStatus, hostRelayStatusSelect } from "../host-relay-status";
 import { requireHostJournalKeyAck } from "../idempotency";
 import { isReservedInternalIdempotencyKey } from "../idempotency-key-reserved";
 import { requireKeySandboxAllowance } from "../key-sandbox-limit";
@@ -162,6 +164,7 @@ import {
   type LeaseClock,
   leaseNow,
   leaseTransactionNow,
+  readLeaseRenewalPending,
   rememberedLeaseTimeoutMs,
   requeueRestoreCleanup,
   resolveLeaseTimeout,
@@ -1095,15 +1098,41 @@ async function rejectUnsupported(
   throw unsupportedCapability(capability);
 }
 
+const sandboxStatusReadSelect = {
+  ...sandboxReadSelect,
+  SandboxHost: { select: hostRelayStatusSelect },
+} satisfies Prisma.SandboxSelect;
+
+function sandboxStatusView(
+  row: Prisma.SandboxGetPayload<{ select: typeof sandboxStatusReadSelect }>,
+  ownerId: string,
+  includeStatus: boolean | undefined,
+) {
+  const { SandboxHost, ...sandbox } = row;
+  return {
+    ...redactSandbox(sandbox, ownerId),
+    ...(includeStatus
+      ? {
+          relayStatus:
+            row.hostOwnerId === ownerId && SandboxHost ? hostRelayStatus(SandboxHost) : null,
+        }
+      : {}),
+  };
+}
+
 export const listSandboxes = serviceProcedure(
   { action: "sandboxes.list" },
-  async (owner: Principal, input: ListSandboxesInput) => {
-    const query = await sandboxListReadQuery(owner, input);
+  async (owner: Principal, input: ListSandboxesInput & { includeStatus?: boolean }) => {
+    const { includeStatus, ...filters } = input;
+    const query = await sandboxListReadQuery(owner, filters);
     const rows = await prisma.sandbox.findMany({
       where: query.where,
       orderBy: query.orderBy,
       take: query.take,
-      select: sandboxReadSelect,
+      select: {
+        ...sandboxStatusReadSelect,
+        SandboxHost: includeStatus ? sandboxStatusReadSelect.SandboxHost : false,
+      },
     });
     await authorizeServiceAction(owner, "sandboxes.list");
     const waits = await capacityWaitViews(
@@ -1112,7 +1141,10 @@ export const listSandboxes = serviceProcedure(
       rows.filter((row) => row.state === "WAITING_FOR_CAPACITY").map((row) => row.id),
     );
     return sandboxListPage(
-      rows.map((row) => redactSandbox({ ...row, capacityWait: waits.get(row.id) }, owner.ownerId)),
+      rows.map((row) => ({
+        ...sandboxStatusView(row, owner.ownerId, includeStatus),
+        capacityWait: waits.get(row.id),
+      })),
       query,
     );
   },
@@ -1120,10 +1152,16 @@ export const listSandboxes = serviceProcedure(
 
 export const getSandbox = serviceProcedure(
   { action: "sandboxes.get", target: (input: SandboxIdInput) => ({ sandboxId: input.id }) },
-  async (owner: Principal, input: SandboxIdInput) => {
+  async (owner: Principal, input: SandboxIdInput & { includeStatus?: boolean }) => {
     const sandbox = await findOwnedOrThrow({
       find: (args) => prisma.sandbox.findFirst(args),
-      args: { where: { id: input.id }, select: sandboxReadSelect },
+      args: {
+        where: { id: input.id },
+        select: {
+          ...sandboxStatusReadSelect,
+          SandboxHost: input.includeStatus ? sandboxStatusReadSelect.SandboxHost : false,
+        },
+      },
       owner: { field: "userId", id: owner.ownerId },
       notFound: NOT_FOUND,
     });
@@ -1131,7 +1169,23 @@ export const getSandbox = serviceProcedure(
       sandbox.state === "WAITING_FOR_CAPACITY"
         ? (await capacityWaitViews(prisma, owner.ownerId, [sandbox.id])).get(sandbox.id)
         : undefined;
-    return redactSandbox({ ...sandbox, capacityWait }, owner.ownerId);
+    const deadline = sandbox.leaseExpiresAtEffective;
+    return {
+      ...sandboxStatusView(sandbox, owner.ownerId, input.includeStatus),
+      capacityWait,
+      ...(input.includeStatus
+        ? {
+            renewalPending: await readLeaseRenewalPending(sandbox, owner.ownerId),
+            leaseRemainingMs:
+              deadline &&
+              !isUnlimitedLeaseEnd(deadline) &&
+              sandbox.state !== "STOPPED" &&
+              sandbox.state !== "DELETED"
+                ? Math.max(0, deadline.getTime() - Date.now())
+                : null,
+          }
+        : {}),
+    };
   },
 );
 

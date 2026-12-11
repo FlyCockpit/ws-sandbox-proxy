@@ -155,6 +155,38 @@ export async function rememberedLeaseTimeoutMs(
 export type LeaseClock = () => Date;
 export const leaseNow: LeaseClock = () => new Date();
 
+/** An accepted renewal of the current lease that has no matching host proof yet. */
+export async function readLeaseRenewalPending(
+  sandbox: {
+    id: string;
+    generation: number;
+    leaseRevision: number;
+    leaseRevisionEffective: number | null;
+    leaseExpiresAtRequested: Date | null;
+  },
+  ownerId: string,
+): Promise<boolean> {
+  if (
+    !sandbox.leaseExpiresAtRequested ||
+    sandbox.leaseRevision <= (sandbox.leaseRevisionEffective ?? 0)
+  )
+    return false;
+  return Boolean(
+    await prisma.sandboxOperation.findFirst({
+      where: {
+        sandboxId: sandbox.id,
+        userId: ownerId,
+        generation: sandbox.generation,
+        kind: "RENEW_SANDBOX_LEASE",
+        leaseRevisionAccepted: sandbox.leaseRevision,
+        leaseTimeoutMs: { not: null },
+        state: { notIn: ["FAILED", "CANCELLED"] },
+      },
+      select: { id: true },
+    }),
+  );
+}
+
 /** Sample once after H/S, including after lock waits. The injected clock is
  * an internal test seam; production acceptance/ACK time comes from PostgreSQL. */
 export function leaseTransactionNow(

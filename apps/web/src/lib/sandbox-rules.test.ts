@@ -116,6 +116,7 @@ describe("requested versus host-acknowledged lifetime", () => {
   const at = new Date(NOW + 3_600_000);
   const base = {
     leaseRevision: 2,
+    leaseRevisionEffective: null,
     leaseExpiresAtRequested: at,
     leaseExpireActionRequested: "STOP" as const,
     leaseExpiresAtEffective: null,
@@ -131,10 +132,19 @@ describe("requested versus host-acknowledged lifetime", () => {
     expect(
       leaseView({
         ...base,
+        leaseRevisionEffective: 2,
         leaseExpiresAtEffective: at.toISOString(),
         leaseExpireActionEffective: "STOP",
       }).ack,
     ).toBe("acknowledged");
+    expect(
+      leaseView({
+        ...base,
+        leaseRevisionEffective: 1,
+        leaseExpiresAtEffective: at,
+        leaseExpireActionEffective: "STOP",
+      }).ack,
+    ).toBe("differs");
     // The host still holds the previous term (an older expiry or action).
     expect(
       leaseView({
@@ -328,6 +338,7 @@ describe("renewal and guest paths", () => {
   it("renders the far-future end as no time limit", () => {
     const view = leaseView({
       leaseRevision: 2,
+      leaseRevisionEffective: 1,
       leaseExpiresAtRequested: "9999-12-31T23:59:59.999Z",
       leaseExpireActionRequested: "STOP",
       leaseExpiresAtEffective: "2030-01-01T00:00:00.000Z",

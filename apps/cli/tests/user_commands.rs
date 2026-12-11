@@ -1992,6 +1992,235 @@ fn server_requested_retry_delays_are_never_shortened() {
 }
 
 #[test]
+fn bad_gateway_replays_a_keyed_write_and_held_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|i, request| match i {
+        0 | 1 => {
+            assert!(request.is("POST", "/v1/sandboxes/sbx-1/stop"));
+            if i == 0 {
+                reply(502, json!("bad gateway"))
+            } else {
+                reply(
+                    202,
+                    json!({"operationId":"op-1","state":"QUEUED","location":"/v1/operations/op-1"}),
+                )
+            }
+        }
+        _ => {
+            assert!(request.is("GET", "/v1/operations/op-1"));
+            assert!(request.target.contains("waitMs="));
+            if i == 2 {
+                reply(502, json!("bad gateway"))
+            } else {
+                reply(200, json!({"state":"SUCCEEDED","outcome":"succeeded"}))
+            }
+        }
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('U'));
+    let out = wssp(tmp.path(), &["sandbox", "stop", "sbx-1", "--wait"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].body, requests[1].body);
+    let key = requests[0].header("Idempotency-Key");
+    assert!(key.is_some());
+    assert_eq!(key, requests[1].header("Idempotency-Key"));
+    assert_eq!(requests[2].target, requests[3].target);
+}
+
+#[test]
+fn an_unreadable_accepted_receipt_keeps_the_original_submission_key() {
+    for args in [
+        &["sandbox", "stop", "sbx-1"][..],
+        &["sandbox", "exec", "sbx-1", "--detach", "--", "true"][..],
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(|_, _| reply(202, json!("incomplete receipt")));
+        save_login(tmp.path(), &server.url, &sdk_key('U'));
+        let out = wssp(tmp.path(), args);
+        assert!(!out.status.success());
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        let key = requests[0].header("Idempotency-Key").unwrap();
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains(key), "{stderr}");
+        assert!(
+            stderr.contains("replay only the same API request"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn bad_gateway_does_not_replay_chunks_downloads_or_unkeyed_writes() {
+    use wssp::api::{Client, Method, api_error_of};
+    use wssp::user_state::{CredentialSource, UserCredential};
+
+    let server = Server::new(|i, _| {
+        if i < 3 {
+            reply(502, json!("bad gateway"))
+        } else {
+            reply(200, json!({}))
+        }
+    });
+    let client = Client::new(&UserCredential {
+        origin: server.url.clone(),
+        secret: sdk_key('U'),
+        source: CredentialSource::File,
+        login: None,
+        ca_file: None,
+    })
+    .unwrap();
+    let write = client.send::<Value, _>(Method::Post, "/v1/unkeyed", Some(&json!({})));
+    let chunk = client.put_chunk("/v1/transfers/t-1", b"test", 0, 4);
+    let mut bytes = Vec::new();
+    let download = client.download("/v1/operations/op-1/content", &mut bytes);
+    for error in [
+        write.err().unwrap(),
+        chunk.err().unwrap(),
+        download.err().unwrap(),
+    ] {
+        assert_eq!(api_error_of(&error).unwrap().status, 502);
+    }
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].is("POST", "/v1/unkeyed"));
+    assert!(requests[1].is("PUT", "/v1/transfers/t-1"));
+    assert!(requests[2].is("GET", "/v1/operations/op-1/content"));
+    assert!(bytes.is_empty());
+}
+
+#[test]
+fn failed_exec_wait_prints_inspect_and_reattach_commands() {
+    for state in [None, Some("UNKNOWN_OUTCOME"), Some("FAILED")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(move |i, request| {
+            let bad_gateway = || {
+                let mut error = reply(502, json!("bad gateway"));
+                error.headers.push(("Retry-After".into(), "3600".into()));
+                error
+            };
+            if request.is("POST", "/v1/sandboxes/sbx-1/commands") {
+                return reply(
+                    202,
+                    json!({
+                        "operationId":"op-1","state":"QUEUED","location":"/v1/operations/op-1"
+                    }),
+                );
+            }
+            if request.is("GET", "/v1/operations/op-1") {
+                if i == 2 && state.is_some() {
+                    return bad_gateway();
+                }
+                return reply(
+                    200,
+                    json!({"id":"op-1","state":"RUNNING","outcome":"pending"}),
+                );
+            }
+            assert!(request.is("GET", "/v1/operations/op-1/output"));
+            if i == 1 {
+                let Some(state) = state else {
+                    return bad_gateway();
+                };
+                let mut page = output_page(&[], None, state == "FAILED");
+                page["state"] = json!(state);
+                return reply(200, page);
+            }
+            reply(200, output_page(&[("stdout", b"recovered")], Some(0), true))
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('U'));
+        let out = wssp(tmp.path(), &["sandbox", "exec", "sbx-1", "--", "true"]);
+        assert_eq!(out.status.code(), Some(125));
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains("wssp sandbox operation -- op-1"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("wssp sandbox logs --follow -- op-1"),
+            "{stderr}"
+        );
+        assert_eq!(server.requests().len(), if state.is_some() { 3 } else { 2 });
+        let inspect = wssp(tmp.path(), &["sandbox", "operation", "--", "op-1"]);
+        assert!(inspect.status.success(), "{}", text(&inspect.stderr));
+        assert!(text(&inspect.stdout).contains("state: RUNNING"));
+        let attach = wssp(tmp.path(), &["sandbox", "logs", "--follow", "--", "op-1"]);
+        assert!(attach.status.success(), "{}", text(&attach.stderr));
+        assert_eq!(attach.stdout, b"recovered");
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .filter(|request| request.method == "POST")
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn failed_content_read_preserves_the_accepted_capture_id() {
+    for output in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(|_, request| {
+            if request.is("POST", "/v1/sandboxes/sbx-1/files/download") {
+                return reply(
+                    202,
+                    json!({
+                        "operationId":"op-1","state":"QUEUED","location":"/v1/operations/op-1"
+                    }),
+                );
+            }
+            if request.is("GET", "/v1/operations/op-1") {
+                return reply(200, json!({"state":"SUCCEEDED","outcome":"succeeded"}));
+            }
+            assert!(request.is("GET", "/v1/operations/op-1/content"));
+            reply(502, json!("bad gateway"))
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('U'));
+        let target = tmp.path().join("out");
+        let mut args = vec!["sandbox", "files", "read", "sbx-1", "/tmp/file"];
+        if output {
+            args.extend(["--output", target.to_str().unwrap()]);
+        }
+        let result = wssp(tmp.path(), &args);
+        assert_eq!(result.status.code(), Some(11));
+        assert!(text(&result.stderr).contains("wssp sandbox operation -- op-1"));
+        assert_eq!(server.requests().len(), 3);
+        assert!(!target.exists());
+        assert!(result.stdout.is_empty());
+    }
+}
+
+#[test]
+fn sandbox_get_prints_relay_and_installed_lease_with_pending_renewal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, request| {
+        assert!(request.is("GET", "/v1/sandboxes/sbx-1"));
+        assert_eq!(request.header("Prefer"), Some("wssp-status-details"));
+        reply(
+            200,
+            json!({
+                "id": "sbx-1", "state": "READY", "relayStatus": "reconciling",
+                "lease": {
+                    "effective": {"expiresAt":"2026-12-18T00:00:00.000Z","onExpire":"stop"},
+                    "requested": {"expiresAt":"2026-12-19T00:00:00.000Z","onExpire":"destroy"},
+                    "remainingMs": 59999, "renewalPending": true
+                }
+            }),
+        )
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('U'));
+    let out = wssp(tmp.path(), &["sandbox", "get", "sbx-1"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("state: READY\nrelayStatus: reconciling"));
+    assert!(stdout.contains("2026-12-18T00:00:00.000Z (60s remaining); on expiry: stop"));
+    assert!(stdout.contains("renewal pending — host has not confirmed"));
+    assert!(!stdout.contains("2026-12-19"));
+}
+
+#[test]
 fn start_sends_the_lease_only_when_timeout_is_given() {
     let tmp = tempfile::tempdir().unwrap();
     let server = Server::new(|_, request| {
@@ -3647,7 +3876,7 @@ fn sandbox_create_resolves_names_once_before_idempotent_retries_and_preserves_se
 #[test]
 fn sandbox_create_wait_json_returns_the_ready_record_with_id() {
     let tmp = tempfile::tempdir().unwrap();
-    let sandbox = json!({"id":"sbx-1","name":"quiet-otter","state":"READY","generation":1});
+    let sandbox = json!({"id":"sbx-1","name":"quiet-otter","state":"READY","generation":1,"relayStatus":"ready"});
     let expected = sandbox.clone();
     let server = Server::new(move |_, request| {
         if request.is("GET", "/v1/hosts") {
@@ -3666,6 +3895,7 @@ fn sandbox_create_wait_json_returns_the_ready_record_with_id() {
             );
         }
         assert!(request.is("GET", "/v1/sandboxes/sbx-1"), "{request:?}");
+        assert_eq!(request.header("Prefer"), Some("wssp-status-details"));
         reply(200, sandbox.clone())
     });
     save_login(tmp.path(), &server.url, &sdk_key('C'));
@@ -5510,7 +5740,10 @@ fn build_logs_follow_paces_immediate_empty_idle_cycles() {
     let tmp = tempfile::tempdir().unwrap();
     let times = Arc::new(Mutex::new(Vec::new()));
     let observed = times.clone();
-    let server = Server::new(move |_, request| {
+    let server = Server::new(move |i, request| {
+        if matches!(i, 0 | 2) {
+            return reply(502, json!("bad gateway"));
+        }
         if request.is("GET", "/v1/template-builds/build-1") {
             return reply(200, build_row("RUNNING", Value::Null));
         }
@@ -5532,6 +5765,9 @@ fn build_logs_follow_paces_immediate_empty_idle_cycles() {
         ],
     );
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let requests = server.requests();
+    assert_eq!(requests[0].target, requests[1].target);
+    assert_eq!(requests[2].target, requests[3].target);
     let times = times.lock().unwrap();
     assert_eq!(times.len(), 4);
     // A cycle under 500 ms sleeps for one second; allow scheduling slack.

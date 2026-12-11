@@ -89,7 +89,7 @@ pub fn exit_code_for(status: u16, code: &str) -> ExitCode {
         403 => ExitCode::Forbidden,
         409 if is_limit_code(code) => ExitCode::LimitReached,
         409 => ExitCode::Conflict,
-        429 | 503 | 504 => ExitCode::Retryable,
+        429 | 502 | 503 | 504 => ExitCode::Retryable,
         404 => ExitCode::NotFound,
         400 | 413 | 415 => ExitCode::Usage,
         _ => ExitCode::Failure,
@@ -277,7 +277,7 @@ impl std::fmt::Display for EarlierSubmissionUnknown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "an earlier submission may have been accepted (idempotency key `{}`)",
+            "an earlier submission may have been accepted (idempotency key `{}`); replay only the same API request with this key",
             self.0
         )
     }
@@ -291,13 +291,13 @@ pub(crate) fn sandbox_id_refused(err: &anyhow::Error, code: &str) -> bool {
         && api_error_of(err).is_some_and(|api| api.status == 404 && api.code == code)
 }
 
-/// Whether an error is worth retrying unchanged: 429/503/504, or a transport
+/// Whether an error is worth retrying unchanged: 429/502/503/504, or a transport
 /// failure that a later attempt can cure (a timeout after the name resolved,
 /// a refused, reset or dropped connection). TLS and certificate failures, DNS
 /// failures, invalid URLs, redirects and protocol errors fail at once.
 pub fn is_transient(err: &anyhow::Error) -> bool {
     if let Some(error) = api_error_of(err) {
-        return matches!(error.status, 429 | 503 | 504);
+        return matches!(error.status, 429 | 502 | 503 | 504);
     }
     err.chain().any(|cause| {
         cause
@@ -403,6 +403,7 @@ pub struct Client {
     secret: String,
     trust: crate::tls::Trust,
     direct: bool,
+    status_details: bool,
 }
 
 impl std::fmt::Debug for Client {
@@ -421,11 +422,17 @@ impl Client {
             trust: credential.trust()?,
             secret: credential.secret.clone(),
             origin,
+            status_details: false,
         })
     }
 
     pub fn origin(&self) -> &str {
         &self.origin
+    }
+
+    pub(crate) fn with_status_details(mut self) -> Self {
+        self.status_details = true;
+        self
     }
 
     fn agent(
@@ -477,6 +484,9 @@ impl Client {
             .method(method.http())
             .uri(url.as_str())
             .header("Authorization", format!("Bearer {}", self.secret));
+        if self.status_details && matches!(method, Method::Get) {
+            request = request.header("Prefer", "wssp-status-details");
+        }
         if let Some(key) = idempotency_key {
             request = request.header("Idempotency-Key", key);
         }
@@ -537,13 +547,17 @@ impl Client {
     ) -> Result<T> {
         let mut response =
             self.exchange(method, path, query, body, idempotency_key, timeout, None)?;
-        let text = response
+        let result = response
             .body_mut()
             .with_config()
             .limit(JSON_BODY_MAX_BYTES)
             .read_to_string()
-            .context("reading the server answer")?;
-        serde_json::from_str(&text).context("parsing the server answer")
+            .context("reading the server answer")
+            .and_then(|text| serde_json::from_str(&text).context("parsing the server answer"));
+        match idempotency_key {
+            Some(key) => result.with_context(|| EarlierSubmissionUnknown(key.to_owned())),
+            None => result,
+        }
     }
 
     pub fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T> {
@@ -597,7 +611,7 @@ impl Client {
     }
 
     /// An idempotent mutation: one key, re-sent unchanged while the answer is
-    /// transient (429/503/504 or none), so a lost answer never doubles the
+    /// transient (429/502/503/504 or none), so a lost answer never doubles the
     /// action.
     pub fn mutate<T: DeserializeOwned, B: Serialize + ?Sized>(
         &self,
@@ -608,7 +622,7 @@ impl Client {
         let body = encode_body(body)?;
         let key = idempotency_key()?;
         let mut uncertain = false;
-        retry_transient(Instant::now() + Duration::from_secs(120), || {
+        let result = retry_transient(Instant::now() + Duration::from_secs(120), true, || {
             let result = self.request(
                 method,
                 path,
@@ -618,22 +632,23 @@ impl Client {
                 REQUEST_TIMEOUT,
             );
             if let Err(error) = &result {
-                if uncertain
-                    && (sandbox_id_refused(error, SANDBOX_NOT_FOUND)
-                        || sandbox_id_refused(error, UPLOAD_SANDBOX_NOT_FOUND))
-                {
-                    return result.context(EarlierSubmissionUnknown(key.clone()));
-                }
                 uncertain |=
                     is_transient(error) && api_error_of(error).is_none_or(|api| api.status != 429);
             }
             result
+        });
+        result.map_err(|error| {
+            if uncertain && error.downcast_ref::<EarlierSubmissionUnknown>().is_none() {
+                error.context(EarlierSubmissionUnknown(key))
+            } else {
+                error
+            }
         })
     }
 
     /// One upload chunk (`PUT /v1/transfers/{id}`), replay-safe.
     pub fn put_chunk(&self, path: &str, bytes: &[u8], offset: u64, total: u64) -> Result<Value> {
-        retry_transient(Instant::now() + Duration::from_secs(120), || {
+        retry_transient(Instant::now() + Duration::from_secs(120), false, || {
             self.request(
                 Method::Put,
                 path,
@@ -906,12 +921,20 @@ pub fn sleep_unless(delay: Duration, interrupted: &dyn Fn() -> bool) -> bool {
 
 /// Retry `attempt` while it fails transiently (see [`retry_delay`]) until
 /// `deadline`; a wait that would outlast the deadline returns the error.
-pub fn retry_transient<T>(deadline: Instant, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+/// Keyed submissions and read polls may replay a proxy 502.
+pub fn retry_transient<T>(
+    deadline: Instant,
+    retry_bad_gateway: bool,
+    mut attempt: impl FnMut() -> Result<T>,
+) -> Result<T> {
     let mut backoff = INITIAL_BACKOFF;
     loop {
         match attempt() {
             Ok(value) => return Ok(value),
             Err(error) => {
+                if !retry_bad_gateway && api_error_of(&error).is_some_and(|api| api.status == 502) {
+                    return Err(error);
+                }
                 let Some(delay) = retry_delay(&error, &mut backoff, Instant::now(), deadline)
                 else {
                     return Err(error);

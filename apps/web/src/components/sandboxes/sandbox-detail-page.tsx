@@ -77,7 +77,7 @@ import {
   sandboxLabels,
   sandboxTitle,
 } from "@/lib/sandbox-rules";
-import { sandboxDisplayOverride } from "@/lib/sandbox-status";
+import { finiteDeadline, sandboxDisplayOverride } from "@/lib/sandbox-status";
 import { revisionLabel } from "@/lib/template-rules";
 import { orpc } from "@/utils/orpc";
 import { formatRelativeTime } from "@/utils/relative-time";
@@ -123,6 +123,8 @@ const sandboxDetailRefetchInterval = createIdleBackoff<SandboxView>({
           data.disk?.offloadState ?? null,
           data.host?.id ?? null,
           data.host?.status ?? null,
+          data.host?.relayStatus ?? null,
+          data.renewalPending,
           data.host?.deletionRequestedAt ?? null,
           data.lastLifecycleOperation?.id ?? null,
           data.lastLifecycleOperation?.state ?? null,
@@ -145,6 +147,14 @@ export function SandboxDetailPage({ lang, sandboxId }: { lang: string; sandboxId
   useTwoFactorRedirectOnError(lang, [query.error]);
   const now = useStatusClock(query.dataUpdatedAt);
   const observationNow = Date.now();
+  const installedDeadline = finiteDeadline(query.data?.leaseExpiresAtEffective);
+  useRerenderAt(
+    installedDeadline !== null &&
+      installedDeadline > observationNow &&
+      query.data?.state !== "STOPPED"
+      ? Math.min(installedDeadline, observationNow + 60_000 - (observationNow % 60_000))
+      : null,
+  );
   useRerenderAt(nextHostStateChangeAt(query.data?.host ? [query.data.host] : [], now));
   useRerenderAt(
     nextExpiryObservationChangeAt(
@@ -415,6 +425,7 @@ function SandboxDetail({
       <SandboxSummary
         sandbox={sandbox}
         locale={locale}
+        now={now}
         canRenew={actions.has("renew") && !pending}
         onRenew={() => setOpen("renew")}
         hideErrorHint={sandbox.state === "ERROR"}

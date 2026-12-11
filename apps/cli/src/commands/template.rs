@@ -376,14 +376,18 @@ fn create(args: &CreateArgs) -> Result<()> {
         ))?;
     }
     if args.wait && !created["build"].is_null() {
+        let id = super::sandbox::segment(resolve::id(&created["build"])?)?;
         return crate::commands::template_builds::get_with_client(
             &client,
             &crate::commands::template_builds::GetArgs {
-                id: resolve::id(&created["build"])?.to_owned(),
+                id: id.to_owned(),
                 wait: true,
                 json: args.json,
             },
-        );
+        )
+        .with_context(|| {
+            format!("inspect build `{id}` with `wssp template builds get --wait -- {id}`")
+        });
     }
     if args.json {
         output::json(&created)?;

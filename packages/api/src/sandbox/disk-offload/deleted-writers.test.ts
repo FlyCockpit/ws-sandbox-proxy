@@ -88,7 +88,8 @@ const READS: Record<string, number> = {
   "packages/api/src/sandbox/sandbox-list.ts": 1,
   "packages/api/src/sandbox/sandbox-names.ts": 1,
   "packages/api/src/sandbox/services/hosts.ts": 1,
-  "packages/api/src/sandbox/services/sandboxes.ts": 2,
+  // Includes the status read that omits a deleted sandbox's lease countdown.
+  "packages/api/src/sandbox/services/sandboxes.ts": 3,
   "packages/api/src/sandbox/sharing-access.ts": 2,
   "packages/api/src/sandbox/state-transitions.ts": 13,
   "packages/api/src/sandbox/terminal-tickets.ts": 1,

@@ -969,6 +969,7 @@ export function fakeSandboxOrpc(server: FakeSandboxServer) {
               leaseExpireAction: action,
               leaseExpiresAtRequested: deadline,
               leaseExpireActionRequested: action,
+              renewalPending: true,
             });
             const op = lifecycle(row, "RENEW_SANDBOX_LEASE");
             Object.assign(op, {
@@ -1092,6 +1093,7 @@ export function sandboxRow(overrides: Row = {}): Row {
     sandboxHostId: "host-1",
     leaseRevision: 1,
     leaseRevisionEffective: null,
+    renewalPending: false,
     leaseExpiresAt: new Date(now + 3_600_000),
     leaseExpireAction: "STOP",
     leaseExpiresAtRequested: new Date(now + 3_600_000),

@@ -10,6 +10,7 @@ import {
 } from "@/components/sandboxes/sandbox-parts";
 import { useRerenderAt } from "@/hooks/use-rerender-at";
 import { dateTimeTitle } from "@/lib/format-date-time";
+import { hostConnectionState } from "@/lib/host-status";
 import { formatLeaseDuration } from "@/lib/lease-duration";
 import { sandboxPhase } from "@/lib/sandbox-rules";
 import {
@@ -45,19 +46,23 @@ export function sectionId(section: SandboxSection): string {
 export function SandboxSummary({
   sandbox,
   locale,
+  now,
   onRenew,
   canRenew,
   hideErrorHint = false,
 }: {
   sandbox: SandboxView;
   locale: string;
+  now: number;
   onRenew: () => void;
   canRenew: boolean;
   hideErrorHint?: boolean;
 }) {
-  const { t } = useTranslation(["sandboxes"]);
+  const { t } = useTranslation(["sandboxes", "hosts"]);
   const display = sandboxDisplayOverride(sandbox);
   const phase = sandboxPhase(sandbox.state);
+  const connection = sandbox.host ? hostConnectionState(sandbox.host, now) : null;
+  const relay = connection === "ready" ? (sandbox.host?.relayStatus ?? connection) : connection;
   const hint = display
     ? t(`sandboxes:displayHint.${display}`)
     : phase === "ready" || (hideErrorHint && sandbox.state === "ERROR")
@@ -67,6 +72,16 @@ export function SandboxSummary({
     <div data-sandbox-summary="" className="flex min-w-0 flex-col gap-3">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <StatePill state={sandbox.state} display={display} />
+        {relay ? (
+          <span data-sandbox-relay={relay} className="text-sm text-muted-foreground">
+            {t("hosts:relayStatus.summary", {
+              state:
+                relay === "reconciling" || relay === "update_only" || relay === "ready"
+                  ? t(`hosts:relayStatus.${relay}`)
+                  : t(`hosts:status.${relay}`),
+            })}
+          </span>
+        ) : null}
         <DiskLocationBadge disk={sandbox.disk} />
         {hint ? <p className="min-w-0 text-sm text-muted-foreground">{hint}</p> : null}
       </div>
@@ -143,9 +158,8 @@ function LifetimeSummary({
 }) {
   const { t } = useTranslation(["sandboxes"]);
   const now = Date.now();
-  const deadline = finiteDeadline(sandbox.leaseExpiresAt);
+  const deadline = finiteDeadline(sandbox.leaseExpiresAtEffective);
   const live = ["READY", "UNREACHABLE", "RECOVERED"].includes(sandbox.state);
-  useRerenderAt(live && deadline !== null ? now + 60_000 - (now % 60_000) : null);
   const phase = sandboxPhase(sandbox.state);
   const display = sandboxDisplayOverride(sandbox);
   let line: string | null = null;
@@ -164,7 +178,7 @@ function LifetimeSummary({
           });
   else if (sandbox.leasePendingReady === true || phase === "starting")
     line = t("sandboxes:lifetime.startsAtReady");
-  else if (sandbox.leaseExpiresAt == null) line = t("sandboxes:expiry.none");
+  else if (sandbox.leaseExpiresAtEffective == null) line = t("sandboxes:lifetime.notAcknowledged");
   else if (deadline === null) line = t("sandboxes:expiry.unlimited");
   if (line === null && (deadline === null || !live)) return null;
   return (
@@ -175,7 +189,7 @@ function LifetimeSummary({
       ) : deadline !== null ? (
         <span title={dateTimeTitle(deadline, locale)}>
           {t(
-            sandbox.leaseExpireAction === "DESTROY"
+            sandbox.leaseExpireActionEffective === "DESTROY"
               ? "sandboxes:summary.destroysAt"
               : "sandboxes:summary.stopsAt",
             { time: formatClock(deadline, locale, now) },
@@ -187,6 +201,11 @@ function LifetimeSummary({
               : t("sandboxes:summary.endingNow")}
             )
           </span>
+        </span>
+      ) : null}
+      {sandbox.renewalPending ? (
+        <span role="status" data-renewal-pending="">
+          {t("sandboxes:lifetime.renewalPending")}
         </span>
       ) : null}
       {canRenew ? (

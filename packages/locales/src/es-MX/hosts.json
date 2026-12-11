@@ -629,6 +629,12 @@
     "revoked": "Credencial revocada",
     "deleting": "Eliminación pendiente"
   },
+  "relayStatus": {
+    "summary": "Relé · {{state}}",
+    "ready": "Listo",
+    "reconciling": "Conciliando",
+    "update_only": "Solo actualización"
+  },
   "statusHint": {
     "stale": "No hay latido reciente. El daemon puede estar caído o inaccesible, así que el trabajo que se le envíe puede no empezar hasta que vuelva.",
     "quarantined": "El daemon está en ejecución, pero el servidor rechaza su inventario, así que el host no recibe trabajo. Sigue reintentando por sí solo; no hay nada que iniciar.",

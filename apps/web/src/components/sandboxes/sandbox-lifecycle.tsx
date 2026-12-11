@@ -99,7 +99,7 @@ export function useSandboxLifecycle(
   /** The dialog to open at once (the list's Start/Stop opens its confirmation). */
   initialOpen: LifecycleDialog | null = null,
 ) {
-  const { t, i18n } = useTranslation(["sandboxes"]);
+  const { t } = useTranslation(["sandboxes"]);
   const queryClient = useQueryClient();
   const redirect = useTwoFactorRedirect(lang);
   const intents = useRef(new IntentKeys());
@@ -143,8 +143,6 @@ export function useSandboxLifecycle(
     ...orpc.sandboxes.killSandbox.mutationOptions(),
     ...handlers(() => t("sandboxes:destroy.done")),
   });
-  // The renewal's toast names the new end: counted from acceptance, so "now".
-  const renewedFor = useRef(0);
   // The last renewal sent. While its intent is still held (the outcome is
   // uncertain), reopening Renew starts from this choice, so a retry replays
   // that request instead of a recomputed default with a new key.
@@ -154,18 +152,7 @@ export function useSandboxLifecycle(
   const startSent = useRef<{ sandboxId: string; minutes: string } | null>(null);
   const renew = useMutation({
     ...orpc.sandboxes.setSandboxTimeout.mutationOptions(),
-    ...handlers(() =>
-      renewedFor.current === 0
-        ? t("sandboxes:renew.doneUnlimited")
-        : t(
-            sandbox.leaseExpireAction === "DESTROY"
-              ? "sandboxes:renew.doneDestroy"
-              : "sandboxes:renew.doneStop",
-            {
-              time: formatClock(Date.now() + renewedFor.current, i18n.language, Date.now()),
-            },
-          ),
-    ),
+    ...handlers(() => t("sandboxes:renew.accepted")),
   });
   // Re-queue the cleanup of a failed restore.
   const retryCleanup = useMutation({
@@ -200,7 +187,6 @@ export function useSandboxLifecycle(
       setOpen("destroy");
     },
     mutations: { stop, reconnect, start, destroy, renew, retryCleanup },
-    renewedFor,
     renewSent,
     startSent,
   };
@@ -562,11 +548,14 @@ function RenewDialog({
 }) {
   const { t, i18n } = useTranslation(["sandboxes", "common"]);
   const locale = i18n.language;
-  const { setOpen, problem, intents, signature, mutations, renewedFor, renewSent } = lifecycle;
+  const { setOpen, problem, intents, signature, mutations, renewSent } = lifecycle;
   const { renew } = mutations;
   const onExpire = sandbox.leaseExpireAction === "DESTROY" ? "destroy" : "stop";
   const [opened] = useState(() => Date.now());
-  const current = finiteDeadline(sandbox.leaseExpiresAt);
+  const requested = finiteDeadline(sandbox.leaseExpiresAt);
+  const installed = finiteDeadline(sandbox.leaseExpiresAtEffective);
+  const installedAction = sandbox.leaseExpireActionEffective === "DESTROY" ? "destroy" : "stop";
+  const hasInstalled = sandbox.leaseExpiresAtEffective != null;
   const [minutes, setMinutes] = useState(() => {
     const sent = renewSent.current;
     if (
@@ -576,22 +565,26 @@ function RenewDialog({
       return sent.minutes;
     return renewDefaultMinutes({
       ...lifetimeLimit,
-      remainingMs: current === null ? null : Math.max(0, current - opened),
+      remainingMs: requested === null ? null : Math.max(0, requested - opened),
       rememberedMs: sandbox.rememberedLeaseTimeoutMs || null,
     });
   });
   const [confirming, setConfirming] = useState(false);
   const now = Date.now();
   const timeoutMs = lifetimeMs(minutes, lifetimeLimit);
-  const preview = renewPreview(minutes, current, now);
-  const term = (deadline: number | null) =>
+  const installedPreview = hasInstalled ? renewPreview(minutes, installed, now) : null;
+  const requestedPreview =
+    !hasInstalled || sandbox.renewalPending ? renewPreview(minutes, requested, now) : null;
+  const preview = installedPreview ?? requestedPreview;
+  const shortensInstalled = installedPreview?.shortens === true;
+  const shortens = shortensInstalled || requestedPreview?.shortens === true;
+  const term = (deadline: number | null, action = onExpire) =>
     deadline === null
       ? t("sandboxes:renew.termUnlimited")
-      : t(onExpire === "destroy" ? "sandboxes:renew.termDestroy" : "sandboxes:renew.termStop", {
+      : t(action === "destroy" ? "sandboxes:renew.termDestroy" : "sandboxes:renew.termStop", {
           time: formatClock(deadline, locale, now),
         });
   const submit = () => {
-    renewedFor.current = timeoutMs ?? 0;
     renewSent.current = { sandboxId: sandbox.id, minutes };
     renew.mutate(
       intents.current.for("renew", signature({ minutes, onExpire }), (idempotencyKey) =>
@@ -610,11 +603,13 @@ function RenewDialog({
           <DialogDescription>
             {confirming && preview
               ? t(
-                  onExpire === "destroy"
-                    ? "sandboxes:renew.shortenDescriptionDestroy"
-                    : "sandboxes:renew.shortenDescription",
+                  !shortensInstalled
+                    ? "sandboxes:renew.shortenRequested"
+                    : onExpire === "destroy"
+                      ? "sandboxes:renew.shortenDescriptionDestroy"
+                      : "sandboxes:renew.shortenDescription",
                   {
-                    from: term(current),
+                    from: shortensInstalled ? term(installed, installedAction) : term(requested),
                     to: term(preview.newDeadline),
                   },
                 )
@@ -635,13 +630,17 @@ function RenewDialog({
             <dl data-renew-preview="" className="grid min-w-0 gap-1 text-sm">
               <div className="flex min-w-0 flex-wrap gap-x-2">
                 <dt className="text-muted-foreground">{t("sandboxes:renew.now")}</dt>
-                <dd data-renew-now="">{term(current)}</dd>
+                <dd data-renew-now="">
+                  {hasInstalled
+                    ? term(installed, installedAction)
+                    : t("sandboxes:lifetime.notAcknowledged")}
+                </dd>
               </div>
               <div className="flex min-w-0 flex-wrap gap-x-2">
                 <dt className="text-muted-foreground">{t("sandboxes:renew.next")}</dt>
                 <dd
                   data-renew-next=""
-                  className={preview?.shortens ? "font-medium text-destructive" : "font-medium"}
+                  className={shortens ? "font-medium text-destructive" : "font-medium"}
                 >
                   {preview ? term(preview.newDeadline) : "—"}
                 </dd>
@@ -674,7 +673,7 @@ function RenewDialog({
               type="button"
               size="touch"
               disabled={disabled}
-              onClick={() => (preview?.shortens ? setConfirming(true) : submit())}
+              onClick={() => (shortens ? setConfirming(true) : submit())}
             >
               {renew.isPending ? t("sandboxes:renew.pending") : t("sandboxes:renew.submit")}
             </Button>

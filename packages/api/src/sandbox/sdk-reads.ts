@@ -70,6 +70,7 @@ type HostRow = {
   slug: string;
   label: string;
   status: HostConnectionStatus;
+  relayStatus?: HostDto["relayStatus"];
   lastConnectedAt: Date | null;
   lastHeartbeatAt: Date | null;
   capacity: HostDto["capacity"];
@@ -93,12 +94,13 @@ type HostRow = {
   updatedAt: Date;
 };
 
-export function toHostDto(row: HostRow): HostDto {
+export function toHostDto(row: HostRow, includeStatus = false): HostDto {
   return {
     id: row.id,
     slug: row.slug,
     label: row.label,
     status: row.status,
+    ...(includeStatus ? { relayStatus: row.relayStatus } : {}),
     agentAccess: row.agentAccess ?? { owned: false },
     lastConnectedAt: isoOrNull(row.lastConnectedAt),
     lastHeartbeatAt: isoOrNull(row.lastHeartbeatAt),
@@ -219,9 +221,16 @@ function pageInput(query: SdkPageQuery) {
   return { limit: query.limit ?? PAGE_SIZE_DEFAULT, cursor: query.cursor };
 }
 
-export async function sdkListHosts(principal: Principal, query: SdkPageQuery): Promise<HostPage> {
+export async function sdkListHosts(
+  principal: Principal,
+  query: SdkPageQuery,
+  includeStatus = false,
+): Promise<HostPage> {
   const page = await listHosts(principal, pageInput(query));
-  return { items: page.items.map(toHostDto), nextCursor: page.nextCursor };
+  return {
+    items: page.items.map((row) => toHostDto(row, includeStatus)),
+    nextCursor: page.nextCursor,
+  };
 }
 
 export async function sdkListTemplates(
@@ -236,16 +245,22 @@ export async function sdkListSandboxes(
   principal: Principal,
   /** MCP can also pass `status` for an explicit history view. */
   query: z.output<typeof sandboxListQuerySchema> & { status?: SandboxListStatus },
+  includeStatus = false,
 ): Promise<SandboxPage> {
   const page = await listSandboxes(principal, {
     ...query,
     limit: query.limit ?? PAGE_SIZE_DEFAULT,
+    includeStatus,
   });
   return { items: page.items.map(toSandboxDto), nextCursor: page.nextCursor };
 }
 
-export async function sdkGetSandbox(principal: Principal, id: string): Promise<SandboxDto> {
-  return toSandboxDto(await getSandbox(principal, { id }));
+export async function sdkGetSandbox(
+  principal: Principal,
+  id: string,
+  includeStatus = false,
+): Promise<SandboxDto> {
+  return toSandboxDto(await getSandbox(principal, { id, includeStatus }));
 }
 
 export async function sdkUpdateSandbox(

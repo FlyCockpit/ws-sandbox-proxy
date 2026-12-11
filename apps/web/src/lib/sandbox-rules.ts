@@ -264,6 +264,8 @@ function term(at: Date | string | null, action: "STOP" | "DESTROY" | null): Leas
 
 export type LeaseFields = {
   leaseRevision: number;
+  leaseRevisionEffective: number | null;
+  renewalPending?: boolean;
   leaseExpiresAtRequested: Date | string | null;
   leaseExpireActionRequested: "STOP" | "DESTROY" | null;
   leaseExpiresAtEffective: Date | string | null;
@@ -287,9 +289,10 @@ export function leaseView(sandbox: LeaseFields): {
   const requested = term(sandbox.leaseExpiresAtRequested, sandbox.leaseExpireActionRequested);
   const effective = term(sandbox.leaseExpiresAtEffective, sandbox.leaseExpireActionEffective);
   const ack: LeaseAck =
-    effective == null
+    effective == null || sandbox.renewalPending
       ? "pending"
       : requested != null &&
+          sandbox.leaseRevisionEffective === sandbox.leaseRevision &&
           requested.expiresAt === effective.expiresAt &&
           requested.onExpire === effective.onExpire
         ? "acknowledged"

@@ -97,7 +97,7 @@ type RouteInput<K extends SdkRouteId> = {
   ? { body: z.output<B>; idempotencyKey: string }
   : { body?: never; idempotencyKey?: never });
 /** Per-request context: `signal` aborts when the client disconnects. */
-type RouteContext = { signal?: AbortSignal };
+type RouteContext = { signal?: AbortSignal; includeStatus?: boolean };
 export type RouteHandlers = {
   [K in JsonRouteId]: (
     principal: ServicePrincipal,
@@ -129,8 +129,8 @@ const CREATED_LOCATION: Partial<Record<JsonRouteId, (value: unknown) => string>>
  */
 export function sdkReadHandlers(registered: readonly SdkRouteId[]): RouteHandlers {
   return {
-    getHost: async (principal, { params }) =>
-      toHostDto(await getHost(principal, { id: params.hostId })),
+    getHost: async (principal, { params }, context) =>
+      toHostDto(await getHost(principal, { id: params.hostId }), context?.includeStatus),
     startHostCommand: (principal, { params, body, idempotencyKey }) =>
       runHostCommand(principal, { ...params, ...body, idempotencyKey }),
     getHostCommand: (principal, { params, query }) =>
@@ -220,7 +220,8 @@ export function sdkReadHandlers(registered: readonly SdkRouteId[]): RouteHandler
       sdkListPoolMembers(principal, params.id, query),
     getPoolCapacity: (principal, { params, query }) =>
       getPoolCapacity(principal, { ...query, id: params.id }),
-    listHosts: (principal, { query }) => sdkListHosts(principal, query),
+    listHosts: (principal, { query }, context) =>
+      sdkListHosts(principal, query, context?.includeStatus),
     listTemplateRevisions: (principal, { params, query }) =>
       sdkListTemplateRevisions(principal, {
         ...query,
@@ -234,8 +235,10 @@ export function sdkReadHandlers(registered: readonly SdkRouteId[]): RouteHandler
         templateId: params.id,
       }),
     listTemplates: (principal, { query }) => sdkListTemplates(principal, query),
-    listSandboxes: (principal, { query }) => sdkListSandboxes(principal, query),
-    getSandbox: (principal, { params }) => sdkGetSandbox(principal, params.id),
+    listSandboxes: (principal, { query }, context) =>
+      sdkListSandboxes(principal, query, context?.includeStatus),
+    getSandbox: (principal, { params }, context) =>
+      sdkGetSandbox(principal, params.id, context?.includeStatus),
     getOperation: (principal, { params, query }, context) =>
       readOperation(principal, params.id, query.waitMs, context?.signal),
     getCommandOutput: (principal, { params, query }, context) =>
@@ -416,7 +419,10 @@ export function registerSdkReadRoutes(
         value = await handler(
           c.var.principal,
           { params, query, body, idempotencyKey: key },
-          { signal: c.req.raw.signal },
+          {
+            signal: c.req.raw.signal,
+            includeStatus: c.req.header("Prefer") === "wssp-status-details",
+          },
         );
         if (receipt) {
           const accepted = value as { operationId: string; state: unknown };

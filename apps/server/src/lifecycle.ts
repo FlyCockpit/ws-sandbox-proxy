@@ -3,6 +3,7 @@ import { startDataKeyHeartbeat } from "@wssp/api/crypto/data-key-heartbeat";
 import { initializeHostMemoryReservations } from "@wssp/api/sandbox/host-admission";
 import { bindHostExpiryObservation } from "@wssp/api/sandbox/host-expiry-observation";
 import { bindHostImageVerifier, bindHostSandboxProbe } from "@wssp/api/sandbox/host-image-verifier";
+import { bindHostRelayStatus } from "@wssp/api/sandbox/host-relay-status";
 import { bindHostTerminalPolicy } from "@wssp/api/sandbox/host-terminal-policy";
 import { bindImageSchedulerWake } from "@wssp/api/sandbox/image-store/config";
 import { releaseAllOperationWaiters } from "@wssp/api/sandbox/operation-waiters";
@@ -375,6 +376,9 @@ export function createServerLifecycle() {
           readSandbox: (hostId, sandboxId) =>
             sandboxRelaySessionManager.readSandboxExpiryObservation(hostId, sandboxId),
         });
+        bindHostRelayStatus((hostId, epoch) =>
+          sandboxRelaySessionManager.isHostConnected(hostId, epoch),
+        );
         stopSandboxOutbox = startSandboxOutboxProcessor(startup.signal);
         const wakeImages = startImageScheduler(
           (hostId, epoch, frame) => sandboxRelaySessionManager.sendImageFrame(hostId, epoch, frame),

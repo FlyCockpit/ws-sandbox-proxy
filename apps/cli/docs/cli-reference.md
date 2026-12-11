@@ -191,6 +191,19 @@ wssp sandbox get [OPTIONS] <ID>
 | `--wait` | Wait until the sandbox is READY (or will not become READY), e.g. to resume an interrupted `sandbox create --wait` |  |
 | `--json` | Emit JSON instead of human-readable text |  |
 
+### `wssp sandbox operation`
+
+Inspect an accepted sandbox operation by its operation ID.
+
+```text
+wssp sandbox operation [OPTIONS] <ID>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<ID>` |  | required |
+| `--json` |  |  |
+
 ### `wssp sandbox exec`
 
 Run a command in a sandbox and stream its output; exits with the command's exit code.

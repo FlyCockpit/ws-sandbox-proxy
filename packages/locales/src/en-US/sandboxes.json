@@ -141,11 +141,12 @@
     "effective": "Acknowledged by host",
     "startsAtReady": "The lifetime starts when the sandbox is ready",
     "notAcknowledged": "Not acknowledged by the host yet",
+    "renewalPending": "Renewal pending — host has not confirmed",
     "waiting": "The lifetime starts when a host is assigned. Nothing runs while the create waits.",
     "ack": {
       "pending": "The host has not acknowledged the latest request, so the new lifetime is not guaranteed yet.",
       "acknowledged": "The host holds this lifetime.",
-      "differs": "The host holds a different lifetime than the one requested."
+      "differs": "The host has not confirmed the requested lease."
     },
     "revision": "Revision {{revision}}",
     "hostEnforced": "Enforced by host",
@@ -199,10 +200,9 @@
     "shortenTitle": "Shorten the lifetime?",
     "shortenDescription": "The new lifetime ends earlier than the current one ({{from}} → {{to}}). The sandbox stops sooner.",
     "shortenDescriptionDestroy": "The new lifetime ends earlier than the current one ({{from}} → {{to}}). The sandbox is destroyed sooner.",
+    "shortenRequested": "The new request moves the requested end earlier ({{from}} → {{to}}). The confirmed lease stays in effect until the host installs a new one.",
     "shortenConfirm": "Shorten lifetime",
-    "doneStop": "Lifetime renewed. It now stops at {{time}}.",
-    "doneDestroy": "Lifetime renewed. It is now destroyed at {{time}}.",
-    "doneUnlimited": "Lifetime renewed. It now has no time limit."
+    "accepted": "Renewal requested."
   },
   "stop": {
     "action": "Stop",
@@ -986,7 +986,7 @@
     "stopsAt": "Stops at {{time}}",
     "destroysAt": "Destroyed at {{time}}",
     "left": "in {{span}}",
-    "endingNow": "ending now",
+    "endingNow": "deadline elapsed",
     "renew": "Renew lifetime",
     "stopped": "Not running. A start gives it {{lifetime}} again unless you choose another.",
     "stoppedUnlimited": "Not running. A start gives it no time limit again unless you choose another."

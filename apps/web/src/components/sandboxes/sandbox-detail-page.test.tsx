@@ -1271,11 +1271,14 @@ describe("lifecycle", () => {
       /in 4 hours, then stop/,
     );
     expect(screen.getByText("Revision 2")).toBeTruthy();
+    expect(screen.getByText(enSandboxes.lifetime.renewalPending)).toBeTruthy();
 
     // The acknowledgement arrives.
     Object.assign(sandbox(), {
       leaseExpiresAtEffective: sandbox().leaseExpiresAtRequested,
       leaseExpireActionEffective: sandbox().leaseExpireActionRequested,
+      leaseRevisionEffective: sandbox().leaseRevision,
+      renewalPending: false,
     });
     await refetch();
     // Deadline, request and host term now agree: one line, no repeated breakdown.
@@ -1288,6 +1291,7 @@ describe("lifecycle", () => {
     expect(document.querySelector("[data-lease-requested]")).toBeNull();
     expect(screen.queryByText(enSandboxes.lifetime.deadline)).toBeNull();
     expect(screen.queryByText("Revision 2")).toBeNull();
+    expect(screen.queryByText(enSandboxes.lifetime.renewalPending)).toBeNull();
   });
 
   it("two expiry cycles: each expiry is shown, and each cold start is its own request", async () => {
@@ -2545,7 +2549,16 @@ describe("header summary and structure (design review #7)", () => {
 
   it("the lifetime summary is an absolute time with what is left and Renew", async () => {
     const at = Date.now() + 2 * 3_600_000 + 30 * 60_000;
-    server.current.sandboxes = [sandboxRow({ leaseExpiresAt: new Date(at) })];
+    server.current.sandboxes = [
+      sandboxRow({
+        host: { ...fakeHost(), relayStatus: "reconciling" },
+        leaseExpiresAt: new Date(at + 3_600_000),
+        leaseExpireAction: "DESTROY",
+        leaseExpiresAtEffective: new Date(at),
+        leaseExpireActionEffective: "STOP",
+        renewalPending: true,
+      }),
+    ];
     mount();
     const summary = await waitFor(() => {
       const found = document.querySelector<HTMLElement>("[data-lifetime-summary]");
@@ -2556,6 +2569,10 @@ describe("header summary and structure (design review #7)", () => {
     // hour:minute expectation would fail late in the evening.
     expect(summary.textContent).toContain(`Stops at ${formatClock(at, "en-US", Date.now())}`);
     expect(summary.textContent).toMatch(/\(in 2 hr 29 min|\(in 2 hr 30 min/);
+    expect(summary.textContent).toContain(enSandboxes.lifetime.renewalPending);
+    expect(document.querySelector("[data-sandbox-relay]")?.textContent).toContain(
+      enHosts.relayStatus.reconciling,
+    );
     expect(
       within(summary).getByRole("button", { name: enSandboxes.renew.action }).textContent,
     ).toBe(enSandboxes.summary.renew);
@@ -2657,7 +2674,13 @@ describe("header summary and structure (design review #7)", () => {
 describe("renew (design review #2)", () => {
   it("starts at the current lifetime or the next step up, and shows Now → New", async () => {
     // One hour left; the sandbox runs with a two-hour lifetime.
-    server.current.sandboxes = [sandboxRow({ rememberedLeaseTimeoutMs: 2 * 3_600_000 })];
+    server.current.sandboxes = [
+      sandboxRow({
+        rememberedLeaseTimeoutMs: 2 * 3_600_000,
+        leaseExpiresAtEffective: new Date(Date.now() + 3_600_000),
+        leaseExpireActionEffective: "STOP",
+      }),
+    ];
     const user = userEvent.setup();
     mount();
     await user.click(await screen.findByRole("button", { name: enSandboxes.renew.action }));
@@ -2669,9 +2692,9 @@ describe("renew (design review #2)", () => {
     await user.click(popup.getByRole("button", { name: enSandboxes.renew.submit }));
     await waitFor(() => expect(calls("setSandboxTimeout")).toHaveLength(1));
     expect(calls("setSandboxTimeout")[0]?.input).toMatchObject({ timeoutMs: 2 * 3_600_000 });
-    // The toast says what changed.
+    // Acceptance does not claim the host changed its deadline.
     await waitFor(() => expect(toast.success).toHaveBeenCalled());
-    expect(toast.success.mock.calls.at(-1)?.[0]).toMatch(/^Lifetime renewed\. It now stops at /);
+    expect(toast.success.mock.calls.at(-1)?.[0]).toBe(enSandboxes.renew.accepted);
   });
 
   it("never defaults to a shorter lifetime than what is left", async () => {
@@ -2687,10 +2710,20 @@ describe("renew (design review #2)", () => {
   });
 
   it("a choice that ends earlier asks again, and Back keeps the lifetime", async () => {
+    server.current.sandboxes = [
+      sandboxRow({
+        leaseExpiresAt: new Date(Date.now() + 3_600_000),
+        leaseExpiresAtEffective: new Date(Date.now() + 2 * 3_600_000),
+        leaseExpireActionEffective: "STOP",
+        rememberedLeaseTimeoutMs: 3_600_000,
+        renewalPending: true,
+      }),
+    ];
     const user = userEvent.setup();
     mount();
     await user.click(await screen.findByRole("button", { name: enSandboxes.renew.action }));
     const popup = within(screen.getByRole("dialog"));
+    expect(popup.getByLabelText(enSandboxes.lifetime.field).textContent).toContain("1 hour");
     await selectOption(user, popup.getByLabelText(enSandboxes.lifetime.field), /^5 minutes$/);
     await user.click(popup.getByRole("button", { name: enSandboxes.renew.submit }));
     expect(await popup.findByText(enSandboxes.renew.shortenTitle)).toBeTruthy();
@@ -2700,8 +2733,19 @@ describe("renew (design review #2)", () => {
     expect(calls("setSandboxTimeout")).toHaveLength(0);
   });
 
-  it("shortening a destroy-on-expire lease says the sandbox is destroyed sooner", async () => {
-    server.current.sandboxes = [sandboxRow({ leaseExpireAction: "DESTROY" })];
+  it.each([
+    ["STOP", "stops sooner"],
+    ["DESTROY", "destroyed sooner"],
+  ])("shortening both terms shows the installed %s consequence", async (action, consequence) => {
+    server.current.sandboxes = [
+      sandboxRow({
+        leaseExpireAction: action,
+        leaseExpiresAt: new Date(Date.now() + 4 * 3_600_000),
+        leaseExpiresAtEffective: new Date(Date.now() + 3_600_000),
+        leaseExpireActionEffective: action,
+        renewalPending: true,
+      }),
+    ];
     const user = userEvent.setup();
     mount();
     await user.click(await screen.findByRole("button", { name: enSandboxes.renew.action }));
@@ -2709,8 +2753,38 @@ describe("renew (design review #2)", () => {
     await selectOption(user, popup.getByLabelText(enSandboxes.lifetime.field), /^5 minutes$/);
     await user.click(popup.getByRole("button", { name: enSandboxes.renew.submit }));
     expect(await popup.findByText(enSandboxes.renew.shortenTitle)).toBeTruthy();
-    expect(popup.getByText(/destroyed sooner/)).toBeTruthy();
+    expect(popup.getByText(new RegExp(consequence))).toBeTruthy();
   });
+
+  it.each([true, false])(
+    "describes only a pending longer request as shortened (%s)",
+    async (renewalPending) => {
+      server.current.sandboxes = [
+        sandboxRow({
+          leaseExpiresAt: new Date(Date.now() + 4 * 3_600_000),
+          leaseExpiresAtEffective: new Date(Date.now() + 3_600_000),
+          leaseExpireActionEffective: "STOP",
+          leaseRevision: 2,
+          leaseRevisionEffective: 1,
+          rememberedLeaseTimeoutMs: 4 * 3_600_000,
+          renewalPending,
+        }),
+      ];
+      const user = userEvent.setup();
+      mount();
+      await user.click(await screen.findByRole("button", { name: enSandboxes.renew.action }));
+      const popup = within(screen.getByRole("dialog"));
+      expect(popup.getByLabelText(enSandboxes.lifetime.field).textContent).toContain("4 hours");
+      await selectOption(user, popup.getByLabelText(enSandboxes.lifetime.field), /^2 hours$/);
+      await user.click(popup.getByRole("button", { name: enSandboxes.renew.submit }));
+      if (renewalPending) {
+        expect(await popup.findByText(/moves the requested end earlier/)).toBeTruthy();
+        expect(calls("setSandboxTimeout")).toHaveLength(0);
+      } else {
+        await waitFor(() => expect(calls("setSandboxTimeout")).toHaveLength(1));
+      }
+    },
+  );
 });
 
 it("Reconnect explains itself in a confirmation before it sends a warm reconnect", async () => {

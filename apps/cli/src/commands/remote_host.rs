@@ -39,23 +39,25 @@ fn guard(host: &Value) -> String {
 }
 
 pub(crate) fn list(args: &crate::commands::template::ListArgs) -> Result<()> {
-    let page: Value =
-        client(args.json)?.get("/v1/hosts", &crate::commands::pool::page_query(args))?;
+    let page: Value = client(args.json)?
+        .with_status_details()
+        .get("/v1/hosts", &crate::commands::pool::page_query(args))?;
     if args.json {
         return output::json(&page);
     }
     output::line(format!(
-        "{:<26} {:<26} {:<26} {:<12} {:<8} GUARD",
-        "ID", "SLUG", "LABEL", "STATUS", "DRAINING"
+        "{:<26} {:<26} {:<26} {:<12} {:<12} {:<8} GUARD",
+        "ID", "SLUG", "LABEL", "STATUS", "RELAY", "DRAINING"
     ))?;
     if let Some(items) = page.get("items").and_then(Value::as_array) {
         for item in items {
             output::line(format!(
-                "{:<26} {:<26} {:<26} {:<12} {:<8} {}",
+                "{:<26} {:<26} {:<26} {:<12} {:<12} {:<8} {}",
                 field(item, "id"),
                 field(item, "slug"),
                 field(item, "label"),
                 field(item, "status"),
+                field(item, "relayStatus"),
                 field(item, "draining"),
                 guard(item)
             ))?;
@@ -69,14 +71,14 @@ pub(crate) fn list(args: &crate::commands::template::ListArgs) -> Result<()> {
 }
 
 pub(crate) fn get(args: &GetArgs) -> Result<()> {
-    let client = client(args.json)?;
+    let client = client(args.json)?.with_status_details();
     let host = resolve::resolve(&client, Resource::Host, &args.host)?;
     let id = crate::commands::sandbox::segment(resolve::id_or_value(host.as_ref(), &args.host)?)?;
     let detail: Value = client.get(&format!("/v1/hosts/{id}"), &[])?;
     if args.json {
         return output::json(&detail);
     }
-    for key in ["id", "slug", "label", "status", "draining"] {
+    for key in ["id", "slug", "label", "status", "relayStatus", "draining"] {
         output::line(format!("{key}: {}", field(&detail, key)))?;
     }
     output::line(format!("GUARD: {}", guard(&detail)))?;

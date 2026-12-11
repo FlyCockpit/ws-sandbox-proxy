@@ -1289,6 +1289,17 @@ runtime acted is an error; other failures and unknown outcomes are warnings.
   note above).
 - Exit codes: [CLI README](../../apps/cli/README.md#exit-codes).
 
+## Host outage
+
+1. **Check relay status alongside lifecycle.** In the dashboard, open the host and the sandbox detail, or run `wssp host get HOST` and `wssp sandbox get SANDBOX`. A sandbox recorded as READY can still be unreachable. The daemon reconnects to the same host identity, reconciles its journal and inventory, then resumes dispatch. Accepted operations can stay queued during this time. An interactive shell or forward may need a new connection after recovery.
+2. **Check the effective lease.** On sandbox detail, look at the host-acknowledged term under Lifetime, or read `lease.effective` in `wssp sandbox get SANDBOX --json`. The daemon enforces its installed deadline even while disconnected. If renewal is pending, plan around the last confirmed deadline and expiry action until the host confirms the new term. If the node is powered off, expiry is reconciled when it can run again.
+3. **Recover an accepted operation by ID.** Run the inspect command printed by the CLI, `wssp sandbox operation OPERATION_ID`, to check its recorded outcome. For exec output, run `wssp sandbox logs OPERATION_ID --follow`. If the outcome is unknown, inspect the sandbox and any side effects before submitting fresh work. Some output may be missing even when the outcome was recovered.
+4. **Replay only an uncertain submission.** If no receipt arrived and you have the original idempotency key, repeat the same authenticated API request with the same method, URL, body, and `Idempotency-Key` header (or the same `idempotencyKey` in the SDK). CLI retries of a keyed submission keep this key within that invocation. Running a mutation again in a new CLI invocation creates a fresh key. A known operation ID is enough to resume inspection without submitting work again.
+
+For a disk you need to keep, choose **Stop** as the expiry action when you create the sandbox, and choose a lease long enough to cover a likely outage within your pool's policy. Stop keeps the disk available for a later start. Destroy removes the disk, including when the effective lease expires while the host is disconnected. Keep a separate copy of important data.
+
+The CLI asks for the extra status fields with `Prefer: wssp-status-details` on `GET /v1/hosts`, `GET /v1/sandboxes`, and their detail routes. On sandbox detail, `lease.remainingMs` is the countdown sampled by the server when it reads the installed term, and `lease.renewalPending` reports confirmation still outstanding.
+
 ## Capacity, drain and deletion
 
 Revision defaults are 1 vCPU / 1024 MiB / 32 GiB. Create independently overrides

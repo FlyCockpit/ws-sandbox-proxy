@@ -34,6 +34,21 @@ export const STATE_TONE: Record<HostConnectionState, string> = {
   deleting: "border-destructive/40 bg-destructive/10 text-destructive",
 };
 
+export function HostRelayBadge({ host, state }: { host: HostItem; state: HostConnectionState }) {
+  const { t } = useTranslation("hosts");
+  const relay = host.relayStatus;
+  if (
+    state !== "ready" ||
+    (relay !== "reconciling" && relay !== "update_only" && relay !== "ready")
+  )
+    return null;
+  return (
+    <Pill tone={STATE_TONE[relay === "ready" ? "ready" : "reconnecting"]} data-host-relay={relay}>
+      {t("relayStatus.summary", { state: t(`relayStatus.${relay}`) })}
+    </Pill>
+  );
+}
+
 /** A MiB amount as a GiB number with at most one decimal (94208 → "92"); the caller adds the unit. */
 export function formatGiB(mib: number, locale: string): string {
   return new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(mib / 1024);
@@ -108,6 +123,7 @@ export function HostRow({
             <Pill tone={STATE_TONE[state]} data-host-status={state}>
               {t(`status.${state}`)}
             </Pill>
+            <HostRelayBadge host={host} state={state} />
             <HostUpdateBadges host={host} view={updateView} />
             {drainBadge ? (
               <Pill

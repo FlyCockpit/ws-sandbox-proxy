@@ -103,7 +103,7 @@ pub(super) fn run(args: &Args) -> Result<()> {
             ))
         };
     }
-    let operation = await_operation(&client, &receipt.operation_id)?;
+    let operation = await_operation(&client, &receipt.operation_id, false)?;
     if args.json {
         return output::json(&operation);
     }

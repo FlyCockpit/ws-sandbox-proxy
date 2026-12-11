@@ -63,6 +63,7 @@ import { hostCredentialLabels } from "../host-audit";
 import { admittedHostCapabilities } from "../host-capabilities";
 import { auditHostDrain, setHostDrainInTransaction } from "../host-drain";
 import { readHostExpiryObservation } from "../host-expiry-observation";
+import { hostRelayStatus, hostRelayStatusSelect } from "../host-relay-status";
 import { readHostTerminalPolicy } from "../host-terminal-policy";
 import { compareHostVersions, type HostUpdateRelease, hostUpdateBadge } from "../host-update-rules";
 import { hostUpdateCachedRelease } from "../host-updates";
@@ -121,11 +122,10 @@ function storageView(
   });
 }
 const hostSelect = {
-  relayUpdateOnly: true,
+  ...hostRelayStatusSelect,
   daemonUpdate: true,
   remoteUpdatePolicy: true,
   Updates: { where: { endedAt: null }, take: 1, select: { phase: true } },
-  id: true,
   userId: true,
   agentHostCommandsVetoedAt: true,
   hostTerminalVetoedAt: true,
@@ -135,12 +135,9 @@ const hostSelect = {
     take: VM_SIZE_LIMITS.storagePoolMax,
     select: storageSelect,
   },
-  deletionRequestedAt: true,
   slug: true,
   label: true,
-  status: true,
   lastConnectedAt: true,
-  lastHeartbeatAt: true,
   connectionCount: true,
   daemonVcpuBudget: true,
   vcpuReserved: true,
@@ -150,14 +147,11 @@ const hostSelect = {
   daemonMaxCpuCount: true,
   admissionEpoch: true,
   admissionReportedAt: true,
-  connectionEpoch: true,
-  inventoryAcknowledgedEpoch: true,
   daemonSchedulable: true,
   liveCount: true,
   draining: true,
   drainOffload: true,
   // The owner's own node: why the server refuses its inventory (E3-B-02).
-  quarantinedAt: true,
   quarantineReason: true,
   egressEnforcement: true,
   daemonFeatures: true,
@@ -197,6 +191,9 @@ function hostView(
     admissionReportedAt,
     connectionEpoch,
     inventoryAcknowledgedEpoch,
+    journalKeyAcknowledgedEpoch: _journalAck,
+    journalKeyVersion: _journalVersion,
+    journalKeyId: _journalId,
     daemonSchedulable,
     daemonFeatures,
     daemonOpenEgressForOthers,
@@ -268,6 +265,7 @@ function hostView(
     hostCapabilities: nestedCurrent ? admittedHostCapabilities(features) : [],
     ...(nestedVirtReason === undefined ? {} : { nestedVirtReason }),
     updateOnly: relayUpdateOnly,
+    relayStatus: hostRelayStatus(row),
     update: {
       availableVersion: badge === "available" ? newerVersion : null,
       badge,

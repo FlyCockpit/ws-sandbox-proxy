@@ -43,6 +43,7 @@ import { EnrollHost } from "@/components/hosts/add-host-page";
 import {
   formatGiB,
   type HostItem,
+  HostRelayBadge,
   HostRow,
   Meter,
   Pill,
@@ -388,6 +389,7 @@ export function HostCard({
               <Pill tone={STATE_TONE[state]} data-host-status={state}>
                 {t(`hosts:status.${state}`)}
               </Pill>
+              <HostRelayBadge host={host} state={state} />
               <HostUpdateBadges host={host} view={updateView} />
               {host.quarantinedAt && state !== "quarantined" ? (
                 <Pill tone={STATE_TONE.quarantined} data-host-quarantined="">

@@ -80,8 +80,8 @@ fn run_inner(args: &Args) -> Result<()> {
         if let Some(cursor) = &cursor {
             query.push(("cursor", cursor.clone()));
         }
-        let page: Value = client
-            .get_held(
+        let read_page = || {
+            client.get_held(
                 &path,
                 &query,
                 if args.follow && terminal_build.is_none() {
@@ -90,7 +90,13 @@ fn run_inner(args: &Args) -> Result<()> {
                     0
                 },
             )
-            .map_err(crate::commands::template::write_error)?;
+        };
+        let page: Value = if args.follow {
+            crate::api::retry_poll(Instant::now() + Duration::from_secs(120), read_page)
+        } else {
+            read_page()
+        }
+        .map_err(crate::commands::template::write_error)?;
         anyhow::ensure!(
             page["buildId"].as_str() == Some(id),
             "the log page belongs to a different build"
@@ -157,8 +163,10 @@ fn run_inner(args: &Args) -> Result<()> {
         // A cancelled build or an earlier failure can leave this step pending
         // or running. Check once per idle cycle, then drain again without a hold
         // to catch output that arrived before the build became terminal.
-        let build: Value = client
-            .get(&build_path, &[])
+        let build: Value =
+            crate::api::retry_poll(Instant::now() + Duration::from_secs(120), || {
+                client.get(&build_path, &[])
+            })
             .map_err(crate::commands::template::write_error)?;
         if let Some(state @ ("SUCCEEDED" | "FAILED" | "CANCELLED")) = build["state"].as_str() {
             terminal_build = Some(state.to_owned());

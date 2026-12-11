@@ -49,6 +49,8 @@ pub enum SandboxCommand {
     List(ListArgs),
     /// Show one sandbox.
     Get(GetArgs),
+    /// Inspect an accepted sandbox operation by its operation ID.
+    Operation(OperationArgs),
     /// Run a command in a sandbox and stream its output; exits with the command's exit code.
     Exec(exec::ExecArgs),
     /// Open a shell in a sandbox, or run a command there interactively; exits with the remote status.
@@ -182,6 +184,13 @@ pub struct GetArgs {
 }
 
 #[derive(Debug, clap::Args)]
+pub struct OperationArgs {
+    pub id: String,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, clap::Args)]
 pub struct LifecycleArgs {
     /// Sandbox id or exact name.
     pub id: String,
@@ -223,6 +232,7 @@ pub fn run(args: &Args, quiet: bool) -> Result<()> {
         SandboxCommand::Capture(args) => capture::run(args),
         SandboxCommand::List(args) => list(args),
         SandboxCommand::Get(args) => get(args),
+        SandboxCommand::Operation(args) => operation(args),
         SandboxCommand::Exec(args) => exec::exec(args),
         SandboxCommand::Shell(args) => shell::shell(args),
         SandboxCommand::Forward(args) => forward::forward(args),
@@ -319,12 +329,17 @@ fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
 
 /// Follow an accepted operation until it leaves `pending`; fail unless it
 /// succeeded. Returns the operation.
-pub(crate) fn await_operation(client: &Client, operation_id: &str) -> Result<Value> {
+pub(crate) fn await_operation(
+    client: &Client,
+    operation_id: &str,
+    reattach: bool,
+) -> Result<Value> {
     let deadline = Instant::now() + OPERATION_DEADLINE;
     let path = format!("/v1/operations/{}", segment(operation_id)?);
     loop {
         let operation: Value =
-            crate::api::retry_poll(deadline, || client.get_held(&path, &[], WAIT_MS))?;
+            crate::api::retry_poll(deadline, || client.get_held(&path, &[], WAIT_MS))
+                .with_context(|| operation_recovery(operation_id, reattach))?;
         let outcome = str_field(&operation, "outcome");
         if outcome != "pending" {
             return if outcome == "succeeded" {
@@ -335,8 +350,8 @@ pub(crate) fn await_operation(client: &Client, operation_id: &str) -> Result<Val
         }
         if Instant::now() >= deadline {
             anyhow::bail!(
-                "operation `{operation_id}` is still {}; follow it with `wssp sandbox get` or rerun with a later check",
-                output::remote_text(str_field(&operation, "state"))
+                "operation `{operation_id}` is still {}; inspect it with `wssp sandbox operation -- {operation_id}`",
+                output::remote_text(str_field(&operation, "state")),
             );
         }
     }
@@ -413,11 +428,12 @@ pub(crate) fn result_operation<B: Serialize>(
 }
 
 fn read_operation_result(client: &Client, receipt: &MutationReceipt) -> Result<Value> {
-    await_operation(client, &receipt.operation_id)?;
+    await_operation(client, &receipt.operation_id, false)?;
     let result_path = format!("/v1/operations/{}/result", segment(&receipt.operation_id)?);
     let deadline = Instant::now() + Duration::from_secs(120);
     let result: Value =
-        crate::api::retry_poll(deadline, || client.get_held(&result_path, &[], WAIT_MS))?;
+        crate::api::retry_poll(deadline, || client.get_held(&result_path, &[], WAIT_MS))
+            .with_context(|| operation_recovery(&receipt.operation_id, false))?;
     result
         .get("result")
         .filter(|r| !r.is_null())
@@ -490,6 +506,7 @@ fn print_sandbox(sandbox: &Value) -> Result<()> {
         "id",
         "name",
         "state",
+        "relayStatus",
         "templateId",
         "templateRevisionId",
         "hostId",
@@ -503,6 +520,26 @@ fn print_sandbox(sandbox: &Value) -> Result<()> {
             Some(other) => output::remote_text(&other.to_string()),
         };
         output::line(format!("{key}: {value}"))?;
+    }
+    let lease = &sandbox["lease"];
+    let effective = &lease["effective"];
+    let deadline = match effective["expiresAt"].as_str() {
+        Some("9999-12-31T23:59:59.999Z") => "unlimited".to_owned(),
+        Some(at) => output::remote_text(at),
+        None => "no host-confirmed deadline".to_owned(),
+    };
+    let remaining = match lease["remainingMs"].as_u64() {
+        Some(0) => " (deadline elapsed)".to_owned(),
+        Some(ms) => format!(" ({}s remaining)", ms.div_ceil(1000)),
+        None => String::new(),
+    };
+    let action = effective["onExpire"]
+        .as_str()
+        .map(|action| format!("; on expiry: {}", output::remote_text(action)))
+        .unwrap_or_default();
+    output::line(format!("effective lease: {deadline}{remaining}{action}"))?;
+    if lease["renewalPending"].as_bool() == Some(true) {
+        output::line("renewal pending — host has not confirmed")?;
     }
     output::line(format!(
         "size: {} vCPU, {} MiB, {} GiB",
@@ -567,7 +604,7 @@ struct Accepted<'a> {
 }
 
 fn create(args: &CreateArgs) -> Result<()> {
-    let client = client(args.json)?;
+    let client = client(args.json)?.with_status_details();
     use crate::commands::resolve::{self, Resource};
     let pool = args
         .pool
@@ -663,7 +700,7 @@ fn create(args: &CreateArgs) -> Result<()> {
     // on stdout and names what to look at, so a lost answer never leaves a
     // sandbox nobody knows about.
     let operation_id = output::remote_text(&receipt.operation_id);
-    let read = accepted_operation(&client, &receipt.operation_id).and_then(|operation| {
+    let read = accepted_operation(&client, &receipt.operation_id, false).and_then(|operation| {
         let sandbox_id = operation
             .get("sandboxId")
             .and_then(Value::as_str)
@@ -704,8 +741,10 @@ fn create(args: &CreateArgs) -> Result<()> {
             "accepted sandbox `{sandbox_id}` (operation `{operation_id}`); waiting until it is READY"
         ))?;
     }
-    let waited = await_operation(&client, &receipt.operation_id)
-        .and_then(|_| wait_ready(&client, &sandbox_id, false));
+    let waited = await_operation(&client, &receipt.operation_id, false).and_then(|_| {
+        wait_ready(&client, &sandbox_id, false)
+            .with_context(|| operation_recovery(&receipt.operation_id, false))
+    });
     match waited {
         Ok(sandbox) if args.json => output::json(&sandbox),
         Ok(sandbox) => print_sandbox(&sandbox),
@@ -720,11 +759,41 @@ fn create(args: &CreateArgs) -> Result<()> {
 
 /// The created operation, read with [`crate::api::retry_poll`] (the create
 /// is accepted, so a resolver blip is not a reason to lose its id).
-fn accepted_operation(client: &Client, operation_id: &str) -> Result<Value> {
+fn accepted_operation(client: &Client, operation_id: &str, reattach: bool) -> Result<Value> {
     let path = format!("/v1/operations/{}", segment(operation_id)?);
     crate::api::retry_poll(Instant::now() + Duration::from_secs(120), || {
         client.get(&path, &[])
     })
+    .with_context(|| operation_recovery(operation_id, reattach))
+}
+
+fn operation_recovery(operation_id: &str, reattach: bool) -> String {
+    let id = shell_quote(operation_id);
+    let mut hint = format!(
+        "could not follow operation `{operation_id}`; inspect it with `wssp sandbox operation -- {id}`"
+    );
+    if reattach {
+        hint.push_str(&format!(
+            ", or reattach with `wssp sandbox logs --follow -- {id}`"
+        ));
+    }
+    output::remote_text(&hint)
+}
+
+fn operation(args: &OperationArgs) -> Result<()> {
+    let client = client(args.json)?;
+    let path = format!("/v1/operations/{}", segment(&args.id)?);
+    let operation: Value = client.get(&path, &[])?;
+    if args.json {
+        return output::json(&operation);
+    }
+    for key in ["id", "sandboxId", "kind", "state", "outcome", "errorCode"] {
+        output::line(format!(
+            "{key}: {}",
+            crate::commands::resolve::field(&operation, key)
+        ))?;
+    }
+    Ok(())
 }
 
 fn print_accepted(accepted: &Accepted<'_>, json: bool) -> Result<()> {
@@ -759,7 +828,7 @@ fn wait_failed_hint(sandbox_id: &str) -> String {
 }
 
 fn list(args: &ListArgs) -> Result<()> {
-    let client = client(args.json)?;
+    let client = client(args.json)?.with_status_details();
     let mut query = Vec::new();
     if !args.states.is_empty() {
         let states: Vec<String> = args.states.iter().map(|s| s.to_ascii_uppercase()).collect();
@@ -784,8 +853,8 @@ fn list(args: &ListArgs) -> Result<()> {
         output::line("no sandboxes")?;
     } else {
         output::line(format!(
-            "{:<36} {:<28} {:<22} {:<26} CREATED",
-            "ID", "NAME", "STATE", "HOST"
+            "{:<36} {:<28} {:<22} {:<12} {:<26} CREATED",
+            "ID", "NAME", "STATE", "RELAY", "HOST"
         ))?;
     }
     for item in &items {
@@ -796,10 +865,11 @@ fn list(args: &ListArgs) -> Result<()> {
 
 fn sandbox_list_row(item: &Value) -> String {
     format!(
-        "{:<36} {:<28} {:<22} {:<26} {}",
+        "{:<36} {:<28} {:<22} {:<12} {:<26} {}",
         output::remote_text(str_field(item, "id")),
         output::remote_text(str_field(item, "name")),
         output::remote_text(str_field(item, "state")),
+        crate::commands::resolve::field(item, "relayStatus"),
         output::remote_text(str_field(item, "hostId")),
         output::remote_text(str_field(item, "createdAt"))
     )
@@ -845,7 +915,7 @@ pub(crate) fn shell_quote(text: &str) -> String {
 }
 
 fn get(args: &GetArgs) -> Result<()> {
-    let client = client(args.json)?;
+    let client = client(args.json)?.with_status_details();
     let mut sandbox: Value =
         sandbox_action(&client, &args.id, crate::api::SANDBOX_NOT_FOUND, |id| {
             client.get(&format!("/v1/sandboxes/{id}"), &[])
@@ -884,7 +954,7 @@ fn destroy(args: &DestroyArgs) -> Result<()> {
 }
 
 fn lifecycle(args: &LifecycleArgs, action: Lifecycle) -> Result<()> {
-    let client = client(args.json)?;
+    let client = client(args.json)?.with_status_details();
     let (method, suffix, body, verb) = match action {
         Lifecycle::Stop => (Method::Post, "/stop", json!({}), "stop"),
         Lifecycle::Start(timeout_ms) => (
@@ -914,9 +984,10 @@ fn lifecycle(args: &LifecycleArgs, action: Lifecycle) -> Result<()> {
             ))
         };
     }
-    let operation = await_operation(&client, &receipt.operation_id)?;
+    let operation = await_operation(&client, &receipt.operation_id, false)?;
     if matches!(action, Lifecycle::Start(_)) {
-        let sandbox = wait_ready(&client, &id, false)?;
+        let sandbox = wait_ready(&client, &id, false)
+            .with_context(|| operation_recovery(&receipt.operation_id, false))?;
         return if args.json {
             output::json(&sandbox)
         } else {

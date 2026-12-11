@@ -297,15 +297,18 @@ fn read(args: &ReadArgs) -> Result<()> {
             &json!({ "path": args.path }),
         )
     })?;
-    await_operation(&client, &receipt.operation_id)?;
+    await_operation(&client, &receipt.operation_id, false)?;
     let content = format!("/v1/operations/{}/content", segment(&receipt.operation_id)?);
+    let download = |out: &mut dyn std::io::Write| {
+        client
+            .download(&content, out)
+            .with_context(|| super::operation_recovery(&receipt.operation_id, false))
+    };
     let Some(target) = &args.output else {
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
         // A closed stdout (`| head`) is exit 141, never a silent success.
-        client
-            .download(&content, &mut out)
-            .map_err(super::output_closed)?;
+        download(&mut out).map_err(super::output_closed)?;
         return out
             .flush()
             .context("flushing stdout")
@@ -333,7 +336,7 @@ fn read(args: &ReadArgs) -> Result<()> {
     let mut temp = builder
         .tempfile_in(parent)
         .with_context(|| format!("creating a file in `{}`", parent.display()))?;
-    let downloaded = client.download(&content, temp.as_file_mut())?;
+    let downloaded = download(temp.as_file_mut())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -476,7 +479,7 @@ fn write(args: &WriteArgs) -> Result<()> {
             return Err(error);
         }
     };
-    await_operation(&client, &receipt.operation_id)?;
+    await_operation(&client, &receipt.operation_id, false)?;
     if args.json {
         output::json(&Written {
             path: &args.path,

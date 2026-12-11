@@ -47,6 +47,7 @@ type FakeHost = {
   slug: string;
   label: string;
   status: "DISCONNECTED" | "CONNECTED" | "STALE" | "REVOKED";
+  relayStatus?: "reconciling" | "ready";
   lastConnectedAt: Date | null;
   lastHeartbeatAt: Date | null;
   deletionRequestedAt: Date | null;
@@ -356,6 +357,16 @@ afterEach(() => {
 });
 
 describe("hosts page query states", () => {
+  it("shows reconciliation alongside the recorded connection", async () => {
+    server.hosts = [fakeHost({ relayStatus: "reconciling" })];
+    mountPage();
+    const list = await screen.findByRole("list", { name: enHosts.listRegion });
+    expect(within(list).getByText(enHosts.status.ready)).toBeTruthy();
+    expect(list.querySelector('[data-host-relay="reconciling"]')?.textContent).toContain(
+      enHosts.relayStatus.reconciling,
+    );
+  });
+
   it("pending shows the skeleton, not the empty state", () => {
     server.listPending = true;
     mountPage();

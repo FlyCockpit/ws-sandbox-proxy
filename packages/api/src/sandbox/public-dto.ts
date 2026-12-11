@@ -87,6 +87,9 @@ export type SandboxRow = SandboxDiskFacts & {
   originPoolId: string | null;
   state: SandboxState;
   generation: number;
+  relayStatus?: SandboxDto["relayStatus"];
+  renewalPending?: boolean;
+  leaseRemainingMs?: number | null;
   startedAt?: Date | null;
   readyAt?: Date | null;
   leaseRevision: number;
@@ -151,6 +154,7 @@ export function toSandboxDto(row: SandboxRow): SandboxDto {
     originPoolId: row.originPoolId,
     state: row.state,
     generation: row.generation,
+    ...(row.relayStatus === undefined ? {} : { relayStatus: row.relayStatus }),
     lease: {
       revision: row.leaseRevision,
       // Until the host ACKs a READY-based lease there is no deadline yet.
@@ -160,6 +164,8 @@ export function toSandboxDto(row: SandboxRow): SandboxDto {
         ? null
         : leaseTerm(row.leaseExpiresAtRequested, row.leaseExpireActionRequested),
       effective: leaseTerm(row.leaseExpiresAtEffective, row.leaseExpireActionEffective),
+      ...(row.renewalPending === undefined ? {} : { renewalPending: row.renewalPending }),
+      ...(row.leaseRemainingMs === undefined ? {} : { remainingMs: row.leaseRemainingMs }),
     },
     endAt: isoOrNull(row.leaseExpiresAtEffective),
     startedAt: isoOrNull(row.startedAt ?? null),

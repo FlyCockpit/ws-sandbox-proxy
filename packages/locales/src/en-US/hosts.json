@@ -59,6 +59,12 @@
     "revoked": "Credential revoked",
     "deleting": "Deletion pending"
   },
+  "relayStatus": {
+    "summary": "Relay · {{state}}",
+    "ready": "Ready",
+    "reconciling": "Reconciling",
+    "update_only": "Update only"
+  },
   "statusHint": {
     "stale": "No recent heartbeat. The daemon may be down or unreachable, so work sent to it may not start until it is back.",
     "quarantined": "The daemon is running, but the server refuses its inventory, so the host takes no work. It keeps retrying on its own; there is nothing to start.",

@@ -214,9 +214,10 @@ fn follow_output(
         let started = Instant::now();
         let hold = if follow { WAIT_MS } else { 0 };
         let page: OutputPage =
-            crate::api::retry_transient(Instant::now() + Duration::from_secs(120), || {
+            crate::api::retry_poll(Instant::now() + Duration::from_secs(120), || {
                 client.get_held(&path, &query, hold)
-            })?;
+            })
+            .with_context(|| super::operation_recovery(operation_id, follow))?;
         anyhow::ensure!(
             page.operation_id == operation_id,
             "the output page belongs to a different operation"
@@ -256,8 +257,7 @@ fn follow_output(
             });
         }
         if page.state == "UNKNOWN_OUTCOME" {
-            let operation: Value =
-                client.get(&format!("/v1/operations/{}", segment(operation_id)?), &[])?;
+            let operation = super::accepted_operation(client, operation_id, true)?;
             if str_field(&operation, "outcome") == "unknown" {
                 return Err(super::operation_failure(operation_id, &operation));
             }
@@ -641,7 +641,7 @@ fn submit(
     let interrupted_error = |ambiguous: bool| {
         let message = if ambiguous {
             format!(
-                "interrupted while starting the command; an earlier attempt may have been accepted (idempotency key `{key}`): check `wssp sandbox ps {id}` and cancel it with the dashboard"
+                "interrupted while starting the command; an earlier attempt may have been accepted (idempotency key `{key}`); replay only the same API request with this key, or check `wssp sandbox ps {id}`"
             )
         } else {
             "interrupted before the command was started".to_owned()
@@ -663,12 +663,18 @@ fn submit(
             Ok(receipt) => return Ok(receipt),
             Err(error) => error,
         };
-        if ambiguous && crate::api::sandbox_id_refused(&error, crate::api::SANDBOX_NOT_FOUND) {
-            return Err(error.context(crate::api::EarlierSubmissionUnknown(key)));
-        }
-        ambiguous |= may_have_been_accepted(&error);
+        ambiguous |= crate::api::is_transient(&error) && may_have_been_accepted(&error);
         let Some(delay) = crate::api::retry_delay(&error, &mut backoff, Instant::now(), deadline)
         else {
+            let error = if ambiguous
+                && error
+                    .downcast_ref::<crate::api::EarlierSubmissionUnknown>()
+                    .is_none()
+            {
+                error.context(crate::api::EarlierSubmissionUnknown(key))
+            } else {
+                error
+            };
             if is_interrupted() {
                 // Interrupted while the attempt was in flight; it was refused.
                 return Err(error.context(CodedError::new(ExitCode::Interrupted)));
@@ -776,7 +782,7 @@ fn run_exec(client: &Client, id: &str, args: &ExecArgs) -> Result<()> {
     // a FAILED, CANCELLED or unknown operation is wssp-side (125), whatever
     // exit code the page carries.
     if end.state != "SUCCEEDED" {
-        super::await_operation(client, &receipt.operation_id)?;
+        super::await_operation(client, &receipt.operation_id, true)?;
     }
     let Some(exit_code) = end.exit_code else {
         anyhow::bail!(

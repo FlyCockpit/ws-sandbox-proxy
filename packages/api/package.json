@@ -326,6 +326,9 @@
     "./sandbox/host-terminal-policy": {
       "default": "./src/sandbox/host-terminal-policy.ts"
     },
+    "./sandbox/host-relay-status": {
+      "default": "./src/sandbox/host-relay-status.ts"
+    },
     "./sandbox/host-expiry-observation": {
       "default": "./src/sandbox/host-expiry-observation.ts"
     },

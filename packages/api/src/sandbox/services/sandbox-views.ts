@@ -12,7 +12,8 @@ import { sandboxDiskDto, sandboxDiskSelect } from "../disk-offload/disk-view";
 import { recordedEgressPolicy, recordedEgressRequest } from "../egress-policy";
 import { guestSudoReasonDto } from "../guest-sudo-policy";
 import { readSandboxExpiryObservation } from "../host-expiry-observation";
-import { rememberedLeaseTimeoutMs as readRememberedLease } from "../lease";
+import { hostRelayStatus, hostRelayStatusSelect } from "../host-relay-status";
+import { readLeaseRenewalPending, rememberedLeaseTimeoutMs as readRememberedLease } from "../lease";
 import { readLockedPathLimit } from "../lease-policy";
 import { egressModeReasonDto } from "../public-dto";
 import { sandboxListPage, sandboxListReadQuery } from "../sandbox-list";
@@ -90,15 +91,11 @@ const sandboxViewSelect = {
   updatedAt: true,
   SandboxHost: {
     select: {
-      id: true,
+      ...hostRelayStatusSelect,
       slug: true,
       label: true,
-      status: true,
       lastConnectedAt: true,
-      lastHeartbeatAt: true,
-      deletionRequestedAt: true,
       draining: true,
-      quarantinedAt: true,
     },
   },
   SandboxTemplateRevision: {
@@ -167,6 +164,21 @@ function toSandboxView(
     row.sandboxHostId && row.hostExpiryConfirmedAt === null
       ? readSandboxExpiryObservation(row.sandboxHostId, row.id)
       : null;
+  const host =
+    hostOwnerId === creatorId && SandboxHost
+      ? {
+          id: SandboxHost.id,
+          slug: SandboxHost.slug,
+          label: SandboxHost.label,
+          status: SandboxHost.status,
+          lastConnectedAt: SandboxHost.lastConnectedAt,
+          lastHeartbeatAt: SandboxHost.lastHeartbeatAt,
+          deletionRequestedAt: SandboxHost.deletionRequestedAt,
+          draining: SandboxHost.draining,
+          quarantinedAt: SandboxHost.quarantinedAt,
+          relayStatus: hostRelayStatus(SandboxHost),
+        }
+      : null;
   return {
     ...row,
     // Owner view: the same disk facts as the /v1 DTO, never the raw offload rows.
@@ -203,7 +215,7 @@ function toSandboxView(
     expiryFailureReason:
       row.lastErrorCode === "expiry_failed" ? safeOperationError("expiry_failed").message : null,
     ...(expiryObservation ? { expiryObservation } : {}),
-    host: hostOwnerId === creatorId ? SandboxHost : null,
+    host,
     template: {
       ...template,
       revisionId: SandboxTemplateRevision.id,
@@ -291,6 +303,7 @@ export const getSandboxView = serviceProcedure(
     const placementPool = await placementPoolLabel(owner.ownerId, row.originPoolId);
     return {
       ...toSandboxView(row, owner.ownerId),
+      renewalPending: await readLeaseRenewalPending(row, owner.ownerId),
       leaseLimit,
       rememberedLeaseTimeoutMs,
       capacityWait,

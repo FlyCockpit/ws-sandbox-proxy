@@ -496,6 +496,71 @@ describe("route and schema coverage", () => {
     }
   });
 
+  it("adds opted-in status without disclosing a shared sandbox's host", async () => {
+    const installed = new Date(Date.now() + 60_000);
+    const SandboxHost = {
+      ...hostRow,
+      lastHeartbeatAt: new Date(),
+      inventoryAcknowledgedEpoch: 2,
+    };
+    const row = {
+      ...sandboxRow("READY"),
+      hostOwnerId: "owner-a",
+      SandboxHost,
+      leaseRevisionEffective: 2,
+      leaseExpiresAtEffective: installed,
+      leaseExpireActionEffective: "STOP",
+    };
+    db.sandbox.findFirst.mockResolvedValue(row as never);
+    db.sandboxOperation.findFirst.mockResolvedValue({ id: "renewal" } as never);
+    const legacy = await get("/v1/sandboxes/sbx1");
+    expect(legacy.status).toBe(200);
+    const legacyBody = await json(legacy);
+    expect(legacyBody).not.toHaveProperty("relayStatus");
+    expect(legacyBody).not.toHaveProperty("lease.renewalPending");
+    expect(legacyBody).not.toHaveProperty("lease.remainingMs");
+    const headers = { ...bearer, Prefer: "wssp-status-details" };
+    for (const state of ["READY", "UNREACHABLE", "RECOVERED"]) {
+      db.sandbox.findFirst.mockResolvedValue({
+        ...row,
+        state,
+        leaseExpiresAtRequested: installed,
+      } as never);
+      const status = await get("/v1/sandboxes/sbx1", headers);
+      expect(status.status).toBe(200);
+      expect(await json(status)).toMatchObject({
+        state,
+        relayStatus: "reconciling",
+        lease: {
+          effective: { expiresAt: installed.toISOString(), onExpire: "stop" },
+          renewalPending: true,
+          remainingMs: expect.any(Number),
+        },
+      });
+    }
+    expect(db.sandboxOperation.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          generation: 2,
+          kind: "RENEW_SANDBOX_LEASE",
+          leaseRevisionAccepted: 3,
+        }),
+      }),
+    );
+    db.sandbox.findFirst.mockResolvedValue({
+      ...row,
+      hostOwnerId: "other-owner",
+      leaseRevisionEffective: 3,
+    } as never);
+    const shared = await get("/v1/sandboxes/sbx1", headers);
+    expect(shared.status).toBe(200);
+    expect(await json(shared)).toMatchObject({
+      hostId: null,
+      relayStatus: null,
+      lease: { renewalPending: false },
+    });
+  });
+
   it("serves populated availability without dashboard-only host fields", async () => {
     db.sandboxTemplateAvailability.findMany.mockResolvedValue([
       {

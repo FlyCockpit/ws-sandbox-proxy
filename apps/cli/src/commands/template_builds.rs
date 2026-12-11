@@ -259,7 +259,7 @@ pub(crate) fn get_with_client(client: &crate::api::Client, args: &GetArgs) -> Re
             let query = [("waitMs", wait_ms.to_string())];
             let timeout = Duration::from_secs(30) + Duration::from_millis(wait_ms);
             let deadline = Instant::now() + WAIT_RETRY_WINDOW;
-            match crate::api::retry_transient(deadline, || {
+            match crate::api::retry_transient(deadline, true, || {
                 let left = deadline.saturating_duration_since(Instant::now());
                 client.request(
                     crate::api::Method::Get,

@@ -288,12 +288,13 @@ Sandbox states are `REQUESTED`, `SCHEDULED`, `PROVISIONING`, `READY`,
 
 Operation submissions (create, stop, start, destroy, exec, file changes) and
 upload reservations and commits are sent with one idempotency key and re-sent
-unchanged while the server answers 429, 503 or 504, or the connection times
-out, is refused or drops, so a retry never repeats an action. Upload chunks are
-re-sent the same way without a key: each chunk names its byte range, so a
-replay rewrites the same bytes. Releasing a failed upload is a single best-effort
+unchanged while the server answers 429, 502, 503 or 504, or the connection times
+out, is refused or drops, so a retry never repeats an action. Read polls also
+retry 502. Upload chunks retain their existing retries for 429, 503, 504 and
+transient connection errors. Each chunk names its byte range, so a replay
+rewrites the same bytes. Releasing a failed upload is a single best-effort
 call. `sandbox ports expose|set|close|link` and `logout` carry no idempotency
-key and are sent once; on 429, 503 or 504 they fail with exit 11. When such an
+key and are sent once; on 429, 502, 503 or 504 they fail with exit 11. When such an
 answer leaves the outcome unknown, check before repeating: `sandbox ports get`
 shows the tunnel (a repeated `close` of a tunnel that did close returns the
 closed tunnel), and a repeated `link` mints a new link
@@ -309,6 +310,7 @@ client's own backoff (1, 2, 4 … 16 s) is capped.
 wssp sandbox exec quiet-otter -- uname -a
 wssp sandbox exec <sandbox-id> --cwd /home/user/app --env NODE_ENV=test --timeout 10m -- npm test
 wssp sandbox exec <sandbox-id> --detach -- ./long-job.sh   # prints the operation id
+wssp sandbox operation <operation-id>
 wssp sandbox logs <operation-id> --follow
 wssp sandbox ps <sandbox-id>
 ```
@@ -754,7 +756,7 @@ operator logs at info.
 | 8    | forbidden: the login's scopes do not allow it (403)                                                                                                                       |
 | 9    | a limit was reached: `sandbox.key_limit_reached`, a quota, `sandbox.capacity_queue_full`, or `sandbox pull --max-size`                                                    |
 | 10   | any other conflict (409)                                                                                                                                                  |
-| 11   | retryable: the server answered 429, 503 or 504                                                                                                                            |
+| 11   | retryable: the server answered 429, 502, 503 or 504                                                                                                                       |
 | 125  | `sandbox exec`/`shell`/`forward` and `ssh --stdio` only: wssp failed or ended the session, or the outcome is unknown (or the command exited 125)                          |
 | 130  | `sandbox exec` interrupted with Ctrl-C (cancellation requested); `sandbox shell` without a tty: a second Ctrl-C closed the channel; `sandbox forward` stopped with Ctrl-C |
 | 141  | stdout closed early: `sandbox exec` (cancellation requested), `logs`, `files read`                                                                                        |

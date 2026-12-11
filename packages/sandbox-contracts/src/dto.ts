@@ -553,12 +553,25 @@ export const hostAgentAccessSchema = z.discriminatedUnion("owned", [
 ]);
 export type HostAgentAccess = z.infer<typeof hostAgentAccessSchema>;
 
+const hostRelayStatusSchema = z.enum([
+  "deleting",
+  "revoked",
+  "quarantined",
+  "offline",
+  "stale",
+  "update_only",
+  "reconciling",
+  "ready",
+]);
+
 export const hostSchema = z
   .object({
     id: resourceIdSchema,
     slug: z.string(),
     label: z.string(),
     status: z.enum(HOST_STATUSES),
+    /** Relay observation returned with `Prefer: wssp-status-details`. */
+    relayStatus: hostRelayStatusSchema.optional(),
     agentAccess: hostAgentAccessSchema,
     lastConnectedAt: isoDateTimeSchema.nullable(),
     lastHeartbeatAt: isoDateTimeSchema.nullable(),
@@ -818,6 +831,8 @@ export const sandboxSchema = z
     originPoolId: resourceIdSchema.nullable(),
     state: z.enum(SANDBOX_STATES),
     generation: z.number().int().min(0),
+    /** Relay observation for an owned host, with `Prefer: wssp-status-details`. */
+    relayStatus: hostRelayStatusSchema.nullable().optional(),
     lease: z
       .object({
         revision: z.number().int().min(0),
@@ -831,6 +846,10 @@ export const sandboxSchema = z
         requested: leaseTermSchema.nullable(),
         /** Lease the host acknowledged; null until the host confirms one. */
         effective: leaseTermSchema.nullable(),
+        /** An accepted renewal is still awaiting proof of host installation. */
+        renewalPending: z.boolean().optional(),
+        /** Time to the effective deadline at read time, in milliseconds. Null for no timer. */
+        remainingMs: z.number().int().min(0).nullable().optional(),
       })
       .strict(),
     endAt: isoDateTimeSchema
