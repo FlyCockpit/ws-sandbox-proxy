@@ -1108,6 +1108,40 @@ export function installFenceTransaction(
             await lock("operations", String(values[0]));
             return store.operations.has(String(values[0])) ? [{ id: values[0] }] : [];
           }
+          if (sql.includes(`kind = 'PUT_FILE' AND state = 'DISPATCHED' FOR SHARE`)) {
+            const operation = await model("operations").findFirst({
+              where: {
+                id: values[0],
+                userId: values[1],
+                sandboxId: values[2],
+                dispatchAttempt: values[3],
+                dispatchedHostId: values[4],
+                generation: values[5],
+                dispatchedConnectionEpoch: values[6],
+                kind: "PUT_FILE",
+                state: "DISPATCHED",
+              },
+            });
+            return operation ? [operation] : [];
+          }
+          if (sql.includes("SELECT payload FROM sandbox_dispatch_outbox WHERE id =")) {
+            const event = await model("outbox").findFirst({
+              where: {
+                id: values[0],
+                userId: values[1],
+                aggregateId: values[2],
+                claimToken: values[4],
+                sentConnectionEpoch: values[5],
+                processedAt: null,
+                sentAt: null,
+              },
+            });
+            return event ? [event] : [];
+          }
+          if (sql.includes("SELECT id FROM sandbox_stream_transfer WHERE id =")) {
+            // Upload source bytes and admission are supplied by the test store.
+            return [{ id: values[0] }];
+          }
           if (sql.includes("FROM sandbox_instance WHERE") && sql.includes("generation =")) {
             const where = { id: values[0], userId: values[1], generation: values[2] };
             const result = await model("sandboxes").updateMany({

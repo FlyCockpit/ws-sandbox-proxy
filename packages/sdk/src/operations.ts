@@ -222,7 +222,7 @@ export function ensureSucceeded(operation: OperationRead, context: PollContext):
   throw new WsspError({
     kind: "unknown",
     reason: "server_error",
-    message: `${context.label}: the operation outcome is unknown; ${context.idempotencyKey ? "retry only with the same idempotency key." : "recover using this operation ID; do not submit replacement work."}`,
+    message: `${context.label}: the operation outcome is unknown; inspect the affected resource before retrying. ${context.idempotencyKey ? "Then retry only with the same idempotency key." : "To check its status, recover using this operation ID; do not submit replacement work."}`,
     ...base,
   });
 }

@@ -82,6 +82,7 @@ const WRITERS: readonly Entry[] = [
       "obsolete retirement: CANCEL_REQUESTED/UNKNOWN_OUTCOME of a superseded attempt; the superseding generation writer settled its leases",
   },
   { file: OUTBOX, text: CAS, helper: "settleOperationCredentials", near: 15 },
+  { file: OUTBOX, text: CAS, exempt: "expired queued PUT_FILE owns no credential work" },
   { file: OUTBOX, text: CAS, helper: "settleOperationCredentials", near: 15 },
   { file: OUTBOX, text: CAS, helper: "settleOperationCredentials", near: 15 },
   {
@@ -143,6 +144,11 @@ const WRITERS: readonly Entry[] = [
       "UNKNOWN launches at or below a host-proven expiry: the expiry's generation writer settled their launch leases (settleCredentialTeardown)",
   },
   // Host results and reconciliation.
+  {
+    file: HANDLERS,
+    text: `UPDATE sandbox_mutation_operation o SET state = 'UNKNOWN_OUTCOME', "updatedAt" = \${now},`,
+    exempt: "stranded queued PUT_FILE owns no credential work",
+  },
   {
     file: HANDLERS,
     text: "const written = await tx.sandboxOperation.updateMany({",

@@ -151,7 +151,7 @@ struct Reconciled {
 /// The server side of reconciliation that also answers adoption. Asserts
 /// every adoption precedes the census. Ends at the initial policy report.
 fn reconcile(wire: &mut Wire, answer: impl FnMut(&str) -> bool) -> Reconciled {
-    reconcile_auditing(wire, answer, |_| serde_json::Value::Array(Vec::new()))
+    reconcile_auditing(wire, answer, |_| json!([]), |_, _| None)
 }
 
 /// [`reconcile`], also answering dispatch-audit requests with `audit(page)`.
@@ -159,6 +159,7 @@ fn reconcile_auditing(
     wire: &mut Wire,
     mut answer: impl FnMut(&str) -> bool,
     mut audit: impl FnMut(u64) -> serde_json::Value,
+    mut confirmation: impl FnMut(&str, u64) -> Option<serde_json::Value>,
 ) -> Reconciled {
     let mut seen = Reconciled::default();
     let mut census = false;
@@ -188,9 +189,13 @@ fn reconcile_auditing(
             }
             DaemonControlMessage::OperationReceipt {
                 operation_id,
+                attempt,
                 state,
                 ..
             } => {
+                if let Some(message) = confirmation(&operation_id, attempt) {
+                    send(wire, message);
+                }
                 send(
                     wire,
                     json!({"type":"receipt.ack","operationId":operation_id}),
@@ -1730,6 +1735,7 @@ fn reconnect_audit_proves_lost_dispatches_never_received() {
             assert_eq!(page, 0);
             json!([entry("lost", 1), entry("known", 1), entry("foreign", 7)])
         },
+        |_, _| None,
     );
     let verdict = |id: &str| {
         seen.audit
@@ -1751,6 +1757,75 @@ fn reconnect_audit_proves_lost_dispatches_never_received() {
     drop(wire);
 }
 
+#[test]
+fn put_fallback_audits_the_successor_after_exact_predecessor_confirmation() {
+    let dir = tempfile::tempdir().expect("dir");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
+    let fake = sandbox_runtime::FakeRuntime::new();
+    seed(&listener, dir.path(), &fake);
+    let options = options(&listener, dir.path(), Duration::from_secs(5));
+    let shutdown = options.shutdown.clone();
+    let daemon = spawn_daemon(options, fake, None);
+    let dispatch = |id: &str, attempt: u64| {
+        json!({"sandboxOwnerId":"owner", "type":"operation.dispatch", "operationId":id,
+            "sandboxId":"sbx", "kind":"file.put", "path":"/home/x", "fileSize":3,
+            "fileSha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "incusFingerprint":sandbox_runtime::CreateSandboxRequest::for_test("sbx", "key").template_digest,
+            "generation":1, "attempt":attempt, "idempotencyKey":id, "bodyHash":"a".repeat(64)})
+    };
+    let confirmed = |id: &str| {
+        json!({"sandboxOwnerId":"owner", "type":"receipt.confirmed", "operationId":id,
+            "sandboxId":"sbx", "kind":"file.put", "generation":1, "attempt":1,
+            "idempotencyKey":id, "bodyHash":"a".repeat(64)})
+    };
+    let mut wire = accept(&listener);
+    register(&mut wire, 1);
+    crate::sandbox_relay::test_support::ack_registration(&mut wire);
+    for id in ["lost", "delivered", "unconfirmed"] {
+        send(&mut wire, dispatch(id, 1));
+        until(&mut wire, |m| accepted(m, id));
+    }
+    reset(wire);
+
+    let mut wire = accept(&listener);
+    register(&mut wire, 2);
+    let _ = reconcile(&mut wire, |_| false);
+    send(&mut wire, confirmed("delivered"));
+    send(&mut wire, dispatch("delivered", 2));
+    until(&mut wire, |m| accepted(m, "delivered"));
+    send(&mut wire, dispatch("unconfirmed", 2));
+    until(&mut wire, |m| {
+        matches!(m, DaemonControlMessage::OperationReceipt {
+        operation_id, attempt: 1, state: OperationState::Failed, ..
+    } if operation_id == "unconfirmed")
+    });
+    reset(wire);
+
+    let mut wire = accept(&listener);
+    register(&mut wire, 3);
+    let seen = reconcile_auditing(
+        &mut wire,
+        |_| false,
+        |_| {
+            json!(["lost", "delivered", "unconfirmed"].map(|id|
+            json!({"sandboxOwnerId":"owner","operationId":id,"sandboxId":"sbx","generation":1,
+                "attempt":2,"connectionEpoch":2,"idempotencyKey":id,"kind":"file.put"})))
+        },
+        |id, attempt| (id == "lost" && attempt == 1).then(|| confirmed(id)),
+    );
+    for (id, received) in [("lost", false), ("delivered", true), ("unconfirmed", true)] {
+        assert_eq!(
+            seen.audit
+                .iter()
+                .find(|v| v.operation_id == id)
+                .map(|v| v.received),
+            Some(received)
+        );
+    }
+    finish(daemon, shutdown);
+    drop(wire);
+}
+
 /// The first session of a process owns no older epoch: no audit is sent.
 #[test]
 fn a_first_session_sends_no_dispatch_audit() {
@@ -1767,6 +1842,7 @@ fn a_first_session_sends_no_dispatch_audit() {
         &mut wire,
         |_| true,
         |_| panic!("no audit on a first session"),
+        |_, _| None,
     );
     assert!(seen.audit.is_empty());
     finish(daemon, shutdown);

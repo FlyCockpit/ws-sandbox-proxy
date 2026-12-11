@@ -53,6 +53,7 @@ import {
   casActiveOperation,
   casSandboxGeneration,
   lockCurrentHostEpoch,
+  lockHostForHello,
   operationActiveFenceWhere,
   relayTransaction,
   requireRelayFence,
@@ -432,7 +433,6 @@ async function dispatchEvent(
   // operation, because no same-epoch scan may retry a DISPATCHED operation.
   const streamSlot =
     kind === "file.put" ? sandboxRelaySessionManager.reserveFileStreamSlot() : null;
-  if (kind === "file.put" && !streamSlot) return false;
   try {
     return await dispatchClaimedEvent(
       event,
@@ -818,6 +818,38 @@ async function dispatchClaimedEvent(
       return null;
     }
 
+    // A retry whose sealed source expired can settle even while its host is offline.
+    if (
+      kind === "file.put" &&
+      operation.kind === "PUT_FILE" &&
+      operation.state === "QUEUED" &&
+      operation.dispatchAttempt > 0 &&
+      typeof payload.transferId === "string"
+    ) {
+      const source = await tx.sandboxTransfer.findFirst({
+        where: {
+          id: payload.transferId,
+          userId: event.userId,
+          operationId,
+          state: "SEALED",
+          reservationHeld: true,
+          idleExpiresAt: { gt: now },
+          expiresAt: { gt: now },
+        },
+        select: { id: true },
+      });
+      if (!source) {
+        await casActiveOperation(tx, fence, {
+          state: "FAILED",
+          completedAt: now,
+          errorCode: "transfer_expired",
+          errorDetail: safeOperationError("transfer_expired").message,
+        });
+        await retireClaimableEvent(tx, event, now);
+        return null;
+      }
+    }
+    if (kind === "file.put" && !streamSlot) return null;
     const authorizingKeyId = recordedKeyIdOf(principal);
     // Corrupt non-control attribution must settle its target with C-26, just
     // like an invalid system intent; consuming only the event strands capacity.
@@ -1558,6 +1590,9 @@ async function dispatchClaimedEvent(
         bodyHash: prepared.bodyHash,
         digestScheme: prepared.digestScheme,
         digestKeyId: prepared.digestKeyId,
+        ...(kind === "file.put" && typeof payload.transferId === "string"
+          ? { filePutClaim: { id: event.id, token: claimToken, transferId: payload.transferId } }
+          : {}),
         // Reserved before the claim committed; dispatch adopts it.
         fileStreamSlot: streamSlot ?? undefined,
         lease: LEASE_DISPATCH_KINDS.has(kind) ? leaseWireSchema.parse(payload.lease) : undefined,
@@ -1611,7 +1646,7 @@ async function dispatchClaimedEvent(
       }, false);
       return false;
     }
-    await terminalizeDeterministicDispatchFailure({
+    const retired = await terminalizeDeterministicDispatchFailure({
       event,
       hostId,
       operationId,
@@ -1635,6 +1670,18 @@ async function dispatchClaimedEvent(
             : "request_too_large",
       ).message,
     });
+    if (!retired && kind === "file.put" && !frameMayHaveBeenSent)
+      await settleRefusedDispatch({
+        event,
+        hostId,
+        operationId,
+        sandboxId,
+        generation,
+        prepared,
+        claimToken,
+        clock,
+        cancelPutOnly: true,
+      });
     return false;
   }
   if (!sent || !confirmed) {
@@ -1649,6 +1696,7 @@ async function dispatchClaimedEvent(
         claimToken,
         clock,
         inactiveHost: hostCredential ? (tx) => hostCredential(prepared.epoch, tx) : undefined,
+        filePut: kind === "file.put",
       });
     } else if (!sent && prepared.control) {
       // Controls re-read their own principal; no target-operation authorizer fallback.
@@ -1943,7 +1991,17 @@ async function terminalizeDeterministicDispatchFailure(input: {
           operation.dispatchedHostId === null &&
           operation.dispatchedConnectionEpoch === null &&
           operation.acceptedAttempt === null));
-    const failedState = provenFirstClaim && input.neverSent ? "FAILED" : "UNKNOWN_OUTCOME";
+    const unsentPut =
+      input.neverSent &&
+      operation.kind === "PUT_FILE" &&
+      operation.acceptedAttempt === null &&
+      operation.state !== "UNKNOWN_OUTCOME";
+    const cancelled = unsentPut && operation.state === "CANCEL_REQUESTED";
+    const failedState = cancelled
+      ? "CANCELLED"
+      : unsentPut || (provenFirstClaim && input.neverSent)
+        ? "FAILED"
+        : "UNKNOWN_OUTCOME";
     const failed = await tx.sandboxOperation.updateMany({
       where: {
         ...operationActiveFenceWhere(fence),
@@ -1955,8 +2013,8 @@ async function terminalizeDeterministicDispatchFailure(input: {
         state: failedState,
         ...(input.refusal && failedState === "FAILED" ? { dispatchAttempt: 1 } : {}),
         completedAt: now,
-        errorCode: input.errorCode,
-        errorDetail: input.errorDetail,
+        errorCode: cancelled ? "cancelled" : input.errorCode,
+        errorDetail: cancelled ? safeOperationError("cancelled").message : input.errorDetail,
       },
     });
     requireRelayFence(failed.count === 1);
@@ -2066,12 +2124,22 @@ async function settleRefusedDispatch(input: {
   claimToken: string;
   clock: LeaseClock;
   inactiveHost?: (tx: Prisma.TransactionClient) => Promise<"active" | "inactive" | "indeterminate">;
+  cancelPutOnly?: true;
+  filePut?: boolean;
 }): Promise<void> {
   await relayTransaction(async (tx) => {
     const principal = input.prepared.principal;
     const principalKeyId = recordedKeyIdOf(principal);
     if (principalKeyId !== null)
       await tx.$queryRaw`SELECT id FROM sdk_key WHERE id = ${principalKeyId} FOR SHARE`;
+    if (input.filePut || input.cancelPutOnly) {
+      const located = await tx.sandboxHost.findFirst({
+        where: { id: input.hostId },
+        select: { userId: true },
+      });
+      requireRelayFence(located != null);
+      await lockHostForHello(tx, input.hostId, located.userId);
+    }
     const host = await lockCurrentHostEpoch(tx, input.hostId);
     await requireRelayWorkload(
       tx,
@@ -2167,6 +2235,20 @@ async function settleRefusedDispatch(input: {
         support.relayProtocolVersion != null &&
         !(support.relayProtocolVersion === "1.0"));
     const first = input.prepared.firstClaim && input.prepared.attempt === 1;
+    // The caller proved no frame escaped. A replacement hello can clear its
+    // token, while its exact attempt and the person's cancel intent survive.
+    const [cancelIntent] =
+      operation.kind === "PUT_FILE" && operation.state === "UNKNOWN_OUTCOME"
+        ? await tx.$queryRaw<{ id: string }[]>`
+          SELECT id FROM sandbox_dispatch_outbox WHERE "userId" = ${input.event.userId}
+            AND "aggregateId" = ${input.sandboxId} AND "operationId" = ${input.operationId}
+            AND "eventType" = 'sandbox.operation_cancel_requested'
+            AND payload->'dispatchAttempt' = to_jsonb(${input.prepared.attempt}::int) LIMIT 1`
+        : [];
+    const cancelledPut =
+      operation.kind === "PUT_FILE" &&
+      ((operation.state === "CANCEL_REQUESTED" && operation.errorCode === null) || !!cancelIntent);
+    if (input.cancelPutOnly && !cancelledPut) return false;
     // Reconcile may win H first and conservatively retire this attempt UNKNOWN.
     // The caller's explicit no-frame refusal still proves this exact first claim
     // unsent. Only that proof plus a current persisted refusal may resolve it;
@@ -2181,8 +2263,7 @@ async function settleRefusedDispatch(input: {
         operation.errorCode ?? "",
       ) &&
       operation.processPid === null &&
-      first &&
-      unsupported &&
+      ((first && unsupported) || cancelledPut) &&
       host.connectionEpoch > input.prepared.epoch;
     requireRelayFence(operation.state !== "UNKNOWN_OUTCOME" || reconciledUnknown);
     // Hello reopens an old epoch's event by clearing its claim. While H
@@ -2195,7 +2276,7 @@ async function settleRefusedDispatch(input: {
       ...(reconciledUnknown ? {} : { processedAt: null }),
       sentAt: null,
       sentConnectionEpoch: input.prepared.epoch,
-      ...(unsupported && host.connectionEpoch > input.prepared.epoch
+      ...((unsupported || cancelledPut) && host.connectionEpoch > input.prepared.epoch
         ? { OR: [{ claimToken: input.claimToken }, { claimToken: null }] }
         : { claimToken: input.claimToken }),
     };
@@ -2241,7 +2322,7 @@ async function settleRefusedDispatch(input: {
       restore ||
       (operation.kind === "RECONNECT_SANDBOX" && sandbox.state === "STOPPED");
     if (hostStatus === "inactive" && allocation) status = "inactive";
-    const cancelled = first && operation.state === "CANCEL_REQUESTED";
+    const cancelled = cancelledPut || (first && operation.state === "CANCEL_REQUESTED");
     const state = cancelled
       ? "CANCELLED"
       : unsupported

@@ -79,7 +79,7 @@ import {
   isLifecycleOperationKind,
   sandboxStateForLifecycleResult,
 } from "@wssp/api/sandbox/state-transitions";
-import type { OperationState, Prisma, SandboxOperationKind, SandboxState } from "@wssp/db";
+import type { OperationState, Prisma, SandboxState } from "@wssp/db";
 import { lockOwnerForAdmission } from "@wssp/db/account-deletion";
 import { Prisma as PrismaValue } from "@wssp/db/client";
 import {
@@ -811,6 +811,72 @@ async function reopenDispatchIntent(
   });
 }
 
+/** O is held. The original intent can be processed already when the host
+ * accepted the upload. Only its own sealed source can authorize a restart. */
+async function reopenFilePut(
+  tx: Prisma.TransactionClient,
+  input: {
+    ownerId: string;
+    sandboxId: string;
+    operationId: string;
+    generation: number;
+    hostId: string;
+    idempotencyKey: string;
+  },
+  now: Date,
+  receiptAttempt?: number,
+): Promise<boolean> {
+  const events = await tx.$queryRaw<{ id: string; payload: Prisma.JsonValue }[]>`
+    SELECT id, payload FROM sandbox_dispatch_outbox
+    WHERE "userId" = ${input.ownerId} AND "aggregateType" = 'sandbox'
+      AND "aggregateId" = ${input.sandboxId} AND "eventType" = 'sandbox.file_put_requested'
+      AND ${outboxOperationSql(input.operationId)}
+    ORDER BY id LIMIT 2 FOR UPDATE`;
+  const event = events[0];
+  const payload = jsonObject(event?.payload);
+  if (
+    events.length !== 1 ||
+    !event ||
+    payload?.kind !== "file.put" ||
+    payload.operationId !== input.operationId ||
+    payload.sandboxId !== input.sandboxId ||
+    payload.sandboxHostId !== input.hostId ||
+    payload.generation !== input.generation ||
+    payload.idempotencyKey !== input.idempotencyKey ||
+    typeof payload.transferId !== "string" ||
+    typeof payload.path !== "string"
+  )
+    return false;
+  const [source] = await tx.$queryRaw<{ id: string }[]>`
+    SELECT id FROM sandbox_stream_transfer
+    WHERE id = ${payload.transferId} AND "operationId" = ${input.operationId}
+      AND "userId" = ${input.ownerId} AND "sandboxId" = ${input.sandboxId}
+      AND generation = ${input.generation} AND "acceptedHostId" = ${input.hostId}
+      AND "guestPath" = ${payload.path} AND direction = 'UPLOAD'
+      AND state = 'SEALED' AND "reservationHeld" AND sha256 IS NOT NULL
+      AND "idleExpiresAt" > ${now} AND "expiresAt" > ${now}
+    FOR SHARE`;
+  if (!source) return false;
+  await tx.outboxEvent.update({
+    where: { id: event.id },
+    data: {
+      processedAt: null,
+      sentAt: null,
+      claimToken: null,
+      claimedAt: null,
+      sentConnectionEpoch: null,
+      // The host keeps one receipt per operation. A later receipt can exist
+      // only after the earlier one was cleared. An audit creates no receipt.
+      ...(receiptAttempt === undefined
+        ? {}
+        : {
+            payload: { ...payload, unissuedPutAttempt: receiptAttempt } as Prisma.InputJsonObject,
+          }),
+    },
+  });
+  return true;
+}
+
 /**
  * WP6 step 1: a `file.put` the host proved it never issued is dispatched again
  * as attempt + 1 instead of settling FAILED, while its source is still
@@ -818,58 +884,25 @@ async function reopenDispatchIntent(
  * requeue cap. Runs in the result transaction after the inbound fence (owner →
  * H → S → O), then outbox, then the transfer row (the commit's order). Returns
  * the receipt confirmation for the settled attempt, or null to settle as before.
- *
- * The confirmation is built here, in the same transaction, because the host
- * must drop its receipt for this attempt before attempt + 1 reaches it (a
- * retained receipt would be replayed for the new dispatch). The caller sends
- * it before yielding to IO, so it precedes any claim of the reopened intent.
  */
 async function requeueUnissuedFilePut(
   tx: Prisma.TransactionClient,
   input: FencedRelayInput,
   operation: {
-    id: string;
-    kind: SandboxOperationKind;
-    state: OperationState;
     requestBodyHash: string;
     idempotencyKey: string;
   },
   now: Date,
 ): Promise<RequeueConfirmation | null> {
   const ownerId = workloadOwner(input);
-  await prelockOperationOutbox(tx, ownerId, input.sandboxId, input.operationId);
-  const [source] = await tx.$queryRaw<
-    {
-      state: string;
-      reservationHeld: boolean;
-      sha256: string | null;
-      idleExpiresAt: Date;
-      expiresAt: Date;
-      generation: number;
-    }[]
-  >`SELECT state, "reservationHeld", sha256, "idleExpiresAt", "expiresAt", generation
-    FROM sandbox_stream_transfer
-    WHERE "operationId" = ${input.operationId} AND "userId" = ${ownerId}
-      AND "sandboxId" = ${input.sandboxId} AND direction = 'UPLOAD'
-    FOR SHARE`;
-  const retained =
-    source != null &&
-    source.state === "SEALED" &&
-    source.reservationHeld &&
-    source.sha256 != null &&
-    source.generation === input.generation &&
-    source.idleExpiresAt > now &&
-    source.expiresAt > now;
-  if (!retained) return null;
-  const kind = relayDispatchKind(operation.kind);
-  requireRelayFence(kind === "file.put");
-  await casInboundOperation(tx, input, { state: "QUEUED" });
-  await reopenDispatchIntent(tx, {
+  const binding = {
+    ...input,
     ownerId,
-    sandboxId: input.sandboxId,
-    operationId: input.operationId,
-    kind,
-  });
+    hostId: input.sender.hostId,
+    idempotencyKey: operation.idempotencyKey,
+  };
+  if (!(await reopenFilePut(tx, binding, now, input.attempt))) return null;
+  await casInboundOperation(tx, input, { state: "QUEUED" });
   requireRelayFence(input.sender.isCurrent?.() !== false);
   return {
     type: "receipt.confirmed",
@@ -880,7 +913,7 @@ async function requeueUnissuedFilePut(
     attempt: input.attempt,
     bodyHash: operation.requestBodyHash,
     idempotencyKey: operation.idempotencyKey,
-    kind,
+    kind: "file.put",
   };
 }
 
@@ -2003,8 +2036,8 @@ async function applyResultOnce(
           fingerprint: input.result?.fingerprint,
         })
       : null;
-  // A wake only: any claim it triggers needs IO, so the caller's
-  // confirmation send (no IO in between) always precedes attempt + 1.
+  // Dispatch can race the immediate confirmation. The successor also sends
+  // the saved disposition before its own control frame.
   if (outcome.requeued) notifySandboxDispatchPending();
   return {
     written: outcome.written,
@@ -2059,7 +2092,10 @@ export async function finishHostReconciliation(
           Sandbox: { hostOwnerId: sender.userId, sandboxHostId: sender.hostId },
           dispatchedHostId: sender.hostId,
           dispatchedConnectionEpoch: { lt: sender.connectionEpoch },
-          state: { in: ["DISPATCHED", "ACCEPTED", "RUNNING", "CANCEL_REQUESTED"] },
+          OR: [
+            { state: { in: ["DISPATCHED", "ACCEPTED", "RUNNING", "CANCEL_REQUESTED"] } },
+            { state: "QUEUED", kind: "PUT_FILE", dispatchAttempt: { gt: 0 } },
+          ],
           // A recorded settlement (a capture its finalizer completes) has an
           // outcome; it never becomes UNKNOWN (RECEIPT_SETTLED_WHERE).
           NOT: { OR: RECEIPT_SETTLED_WHERE },
@@ -2187,6 +2223,27 @@ export async function finishHostReconciliation(
           },
         });
         requireRelayFence(current != null);
+        if (current.state === "QUEUED") {
+          if (current.kind !== "PUT_FILE") return false;
+          // A legacy requeue could leave the canonical upload intent processed.
+          // Only those stranded uploads retire here; a live intent can dispatch.
+          const now = await leaseTransactionNow(tx, clock);
+          await tx.$executeRaw`
+            UPDATE sandbox_mutation_operation o SET state = 'UNKNOWN_OUTCOME', "updatedAt" = ${now},
+              "completedAt" = COALESCE(o."completedAt", ${now}), "errorCode" = 'unknown_outcome',
+              "errorDetail" = 'Inspect the destination before retrying the upload.'
+            WHERE o.id = ${current.id} AND o."userId" = ${current.userId}
+              AND o."dispatchAttempt" = ${current.dispatchAttempt} AND o.state = 'QUEUED'
+              AND o."dispatchedConnectionEpoch" < ${sender.connectionEpoch}
+              AND NOT EXISTS (
+                SELECT 1 FROM sandbox_dispatch_outbox e WHERE e."userId" = o."userId"
+                AND e."aggregateType" = 'sandbox' AND e."aggregateId" = o."sandboxId"
+                AND e."operationId" = o.id AND e."eventType" = 'sandbox.file_put_requested'
+                AND e."processedAt" IS NULL
+              )`;
+          requireRelayFence(sender.isCurrent?.() !== false);
+          return true;
+        }
         const leaseRow = await tx.sandbox.findFirst({
           where: { id: operation.sandboxId, userId: operation.userId },
         });
@@ -2285,11 +2342,11 @@ export async function confirmOperationReceipt(
   input: FencedRelayInput & {
     written: boolean;
     state: string;
+    error?: ResultInput["error"];
     requeued?: RequeueConfirmation;
   },
 ) {
-  // WP6: a requeued attempt was confirmed in its own result transaction; no
-  // IO may run between that commit and this frame's send.
+  // A newly requeued attempt's disposition was saved in its result transaction.
   if (input.requeued) return input.requeued;
   // A terminal download can report unknown after losing transient bytes. Its
   // exact-binding terminal row is still confirmation authority. A genuinely
@@ -2302,6 +2359,10 @@ export async function confirmOperationReceipt(
   // no sandbox stop is involved. Never for a template-build sandbox (D1: its
   // VM refuses process control).
   const retirable = input.receipt?.kind === "command.run" && input.state === "unknown_outcome";
+  const putReplay =
+    input.receipt?.kind === "file.put" &&
+    input.state === "failed" &&
+    input.error?.code === "host_effect_not_issued";
   return relayTransaction(async (tx) => {
     // Offload §8.10: terminal work of a now-hostless sandbox is confirmed to
     // the host it was dispatched to, on retained placement evidence.
@@ -2313,15 +2374,36 @@ export async function confirmOperationReceipt(
       input.sender.userId,
     );
     await requireRelayReceiptWorkload(tx, input.sender, input);
+    const ownerId = workloadOwner(input);
+    const putProof =
+      putReplay &&
+      (await tx.outboxEvent.findFirst({
+        where: {
+          userId: ownerId,
+          aggregateType: "sandbox",
+          aggregateId: input.sandboxId,
+          eventType: "sandbox.file_put_requested",
+          ...outboxOperationWhere(input.operationId),
+          payload: { path: ["unissuedPutAttempt"], equals: input.attempt },
+        },
+        select: { id: true },
+      }));
     const operation = await tx.sandboxOperation.findFirst({
       where: {
         id: input.operationId,
         sandboxId: input.sandboxId,
-        userId: workloadOwner(input),
+        userId: ownerId,
         dispatchedHostId: input.sender.hostId,
         generation: input.generation,
-        dispatchAttempt: input.attempt,
-        OR: [...RECEIPT_SETTLED_WHERE, ...(retirable ? [RETIRABLE_UNKNOWN_COMMAND_WHERE] : [])],
+        dispatchAttempt: putProof ? { gte: input.attempt } : input.attempt,
+        ...(putProof
+          ? { kind: "PUT_FILE" as const }
+          : {
+              OR: [
+                ...RECEIPT_SETTLED_WHERE,
+                ...(retirable ? [RETIRABLE_UNKNOWN_COMMAND_WHERE] : []),
+              ],
+            }),
       },
       select: {
         kind: true,
@@ -2348,7 +2430,7 @@ export async function confirmOperationReceipt(
           kind === input.receipt.kind,
       );
     else requireRelayFence(operation.dispatchedConnectionEpoch === input.sender.connectionEpoch);
-    const retireCommand = operation.state === "UNKNOWN_OUTCOME";
+    const retireCommand = !putProof && operation.state === "UNKNOWN_OUTCOME";
     requireRelayFence(!retireCommand || (retirable && kind === "command.run"));
     // UNKNOWN host receipts are not terminal locally. Permanent server history
     // (including superseded CANCELLED and lease-expired FAILED) plus positive
@@ -3008,7 +3090,10 @@ export async function settleUndeliveredDispatch(
     // UNKNOWN, then allocation attestation settles them. Teardown must keep
     // requeuing until it completes; per-operation host refusals cannot loop
     // the session. Non-lifecycle work settles as never issued at the bound.
-    if (input.attempt >= UNDELIVERED_REDISPATCH_MAX_ATTEMPT) {
+    const isPut = op.kind === "PUT_FILE";
+    if (
+      input.attempt >= (isPut ? FILE_PUT_REQUEUE_MAX_ATTEMPT : UNDELIVERED_REDISPATCH_MAX_ATTEMPT)
+    ) {
       if (op.kind === "CREATE_SANDBOX" || op.kind === "RECONNECT_SANDBOX") return false;
       if (!isLifecycleOperationKind(op.kind)) {
         await settle("FAILED", "host_effect_not_issued");
@@ -3022,6 +3107,7 @@ export async function settleUndeliveredDispatch(
           userId: input.sandboxOwnerId,
           aggregateType: "sandbox",
           aggregateId: input.sandboxId,
+          ...(isPut ? { eventType: "sandbox.file_put_requested" } : {}),
           AND: [
             outboxOperationWhere(input.operationId),
             { payload: { path: ["kind"], equals: input.kind } },
@@ -3064,6 +3150,22 @@ export async function settleUndeliveredDispatch(
         return "failed";
       }
     }
+    if (
+      isPut &&
+      !(await reopenFilePut(
+        tx,
+        {
+          ...input,
+          ownerId: input.sandboxOwnerId,
+          hostId: sender.hostId,
+        },
+        now,
+      ))
+    ) {
+      await settle("FAILED", "host_effect_not_issued");
+      requireRelayFence(sender.isCurrent?.() !== false);
+      return "failed";
+    }
     const requeued = await tx.sandboxOperation.updateMany({
       where: {
         id: input.operationId,
@@ -3078,12 +3180,13 @@ export async function settleUndeliveredDispatch(
       data: { state: "QUEUED" },
     });
     requireRelayFence(requeued.count === 1);
-    await reopenDispatchIntent(tx, {
-      ownerId: input.sandboxOwnerId,
-      sandboxId: input.sandboxId,
-      operationId: input.operationId,
-      kind: input.kind,
-    });
+    if (!isPut)
+      await reopenDispatchIntent(tx, {
+        ownerId: input.sandboxOwnerId,
+        sandboxId: input.sandboxId,
+        operationId: input.operationId,
+        kind: input.kind,
+      });
     requireRelayFence(sender.isCurrent?.() !== false);
     return "requeued";
   }, false);

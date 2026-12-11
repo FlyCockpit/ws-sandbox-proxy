@@ -56,6 +56,7 @@ const {
   listUnacknowledgedDispatches,
   settleUndeliveredDispatch,
   applyOperationResult,
+  applyOperationProgress,
   acceptFencedBinaryChunk,
   applyProcessStarted,
   confirmOperationReceipt,
@@ -205,7 +206,12 @@ async function seed(options: SeedOptions = {}) {
       userId,
       aggregateType: "sandbox",
       aggregateId: sandbox.id,
-      eventType: launch ? "sandbox.create_requested" : `sandbox.${wire}_requested`,
+      eventType:
+        kind === "PUT_FILE"
+          ? "sandbox.file_put_requested"
+          : launch
+            ? "sandbox.create_requested"
+            : `sandbox.${wire}_requested`,
       claimedAt: null,
       claimToken: null,
       sentAt: null,
@@ -2001,7 +2007,7 @@ describe("reconnect dispatch audit (live finding B-1)", () => {
     expect(await settleUndeliveredDispatch(entryOf(s))).toBe(false);
   });
 
-  it("the processor then claims it as attempt + 1 on the new epoch", async () => {
+  it("reopens an accepted upload and confirms the predecessor after the successor claim", async () => {
     vi.resetModules();
     const sessionManager = {
       isHostConnected: vi.fn().mockReturnValue(true),
@@ -2472,7 +2478,7 @@ describe("WP6: file.put proven not issued is requeued while its source is retain
     const sessionManager = {
       isHostConnected: vi.fn().mockReturnValue(true),
       dispatchOperation: vi.fn().mockResolvedValue("sent"),
-      reserveFileStreamSlot: vi.fn(() => ({ release: () => {} })),
+      reserveFileStreamSlot: vi.fn<() => { release(): void } | null>(() => ({ release: () => {} })),
       captureHostDispatchCredential: undefined,
     };
     const uploadSource = vi.fn(async () => ({ size: 1, sha256: SHA, read: async () => [] }));
@@ -2483,8 +2489,14 @@ describe("WP6: file.put proven not issued is requeued while its source is retain
     const { processSandboxOutboxBatch } = await import("./outbox-processor.js");
     vi.doUnmock("./session-manager.js");
     vi.doUnmock("../sandbox-transfers/runtime.js");
-    const s = await upload();
-    expect((await applyOperationResult(s.notIssued())).requeued).toBeDefined();
+    const s = await upload({ epoch: NOW });
+    const proof = s.notIssued();
+    expect(
+      await applyOperationProgress({ ...proof, receipt: undefined, state: "accepted" }),
+    ).toMatchObject({ written: true });
+    expect(await s.event(s.dispatch.id)).toMatchObject({ processedAt: expect.any(Date) });
+    const { requeued } = await applyOperationResult(proof);
+    expect(requeued).toBeDefined();
     await isolateOutbox(s.sandbox.id);
     await processSandboxOutboxBatch(() => new Date());
     expect(uploadSource).toHaveBeenCalledWith(`tr-${s.operation.id}`, s.operation.id);
@@ -2495,12 +2507,163 @@ describe("WP6: file.put proven not issued is requeued while its source is retain
         kind: "file.put",
         attempt: 2,
         connectionEpoch: NOW,
+        filePutClaim: {
+          id: s.dispatch.id,
+          token: expect.any(String),
+          transferId: `tr-${s.operation.id}`,
+        },
       }),
     );
     expect(await s.row()).toMatchObject({
       state: "DISPATCHED",
       dispatchAttempt: 2,
       dispatchedConnectionEpoch: NOW,
+    });
+    expect(await confirmOperationReceipt({ ...proof, written: false })).toEqual(requeued);
+    expect(
+      await confirmOperationReceipt({
+        ...proof,
+        written: false,
+        receipt: { ...proof.receipt!, bodyHash: "f".repeat(64) },
+      }),
+    ).toBeNull();
+    const successor = s.notIssued(2);
+    expect(await confirmOperationReceipt({ ...successor, written: false })).toBeNull();
+    await db.inspect.sandboxHost.update({
+      where: { id: s.host.id },
+      data: { connectionEpoch: NOW + 2, journalKeyAcknowledgedEpoch: null },
+    });
+    const sender = { ...s.sender, connectionEpoch: NOW + 2 };
+    const page = await listUnacknowledgedDispatches(sender, undefined, 64);
+    expect(page.entries).toEqual([
+      expect.objectContaining({ operationId: s.operation.id, attempt: 2 }),
+    ]);
+    expect(await settleUndeliveredDispatch({ ...page.entries[0]!, sender })).toBe("requeued");
+    expect(await s.event(s.dispatch.id)).toMatchObject({
+      processedAt: null,
+      sentAt: null,
+      payload: { unissuedPutAttempt: 1 },
+    });
+    expect(await s.row()).toMatchObject({ state: "QUEUED", dispatchAttempt: 2 });
+    const past = new Date(Date.now() - 1_000);
+    await db.inspect.sandboxTransfer.update({
+      where: { id: `tr-${s.operation.id}` },
+      data: { idleExpiresAt: past },
+    });
+    sessionManager.isHostConnected.mockReturnValue(false);
+    sessionManager.reserveFileStreamSlot.mockReturnValueOnce(null);
+    await processSandboxOutboxBatch(() => new Date());
+    expect(await s.row()).toMatchObject({
+      state: "FAILED",
+      errorCode: "transfer_expired",
+      dispatchAttempt: 2,
+    });
+    expect(sessionManager.dispatchOperation).toHaveBeenCalledTimes(1);
+
+    const { SandboxRelayDispatchValidationError } = await import("./protocol.js");
+    for (const duringLock of [false, true]) {
+      const cancelled = await upload({ epoch: NOW });
+      expect((await applyOperationResult(cancelled.notIssued())).requeued).toBeDefined();
+      await isolateOutbox(cancelled.sandbox.id);
+      sessionManager.isHostConnected.mockReturnValue(true);
+      const gate = duringLock
+        ? db.pauseAt("put-replacement", { after: /SELECT id FROM sandbox_host .*FOR UPDATE/ })
+        : undefined;
+      let replacement: Promise<void> | undefined;
+      sessionManager.dispatchOperation.mockImplementationOnce(async () => {
+        await db.inspect.sandboxOperation.update({
+          where: { id: cancelled.operation.id },
+          data: { state: "CANCEL_REQUESTED" },
+        });
+        await cancelled.control("operation.cancel", { dispatchAttempt: 2, connectionEpoch: NOW });
+        replacement = db.run("put-replacement", () =>
+          db.prisma.$transaction(async (tx) => {
+            await tx.$queryRaw`SELECT id FROM sandbox_host WHERE id = ${cancelled.host.id} FOR UPDATE`;
+            await tx.sandboxHost.update({
+              where: { id: cancelled.host.id },
+              data: { connectionEpoch: NOW + 2, journalKeyAcknowledgedEpoch: null },
+            });
+            await tx.outboxEvent.update({
+              where: { id: cancelled.dispatch.id },
+              data: { claimToken: null, claimedAt: null, sentAt: null },
+            });
+          }),
+        );
+        if (gate) {
+          await gate.waitReached();
+          throw new SandboxRelayDispatchValidationError("expired before enqueue");
+        }
+        await replacement;
+        expect(
+          await finishHostReconciliation({ ...cancelled.sender, connectionEpoch: NOW + 2 }),
+        ).toBe(true);
+        expect(await cancelled.row()).toMatchObject({
+          state: "UNKNOWN_OUTCOME",
+          dispatchAttempt: 2,
+        });
+        return "refused_before_frame";
+      });
+      const dispatch = db.run("put-refusal", () => processSandboxOutboxBatch(() => new Date()));
+      try {
+        if (gate) {
+          await gate.waitReached();
+          await db.waitUntilBlocked("put-refusal", { by: "put-replacement" });
+        }
+      } finally {
+        gate?.release();
+      }
+      await Promise.all([dispatch, replacement]);
+      expect(await cancelled.row()).toMatchObject({
+        state: "CANCELLED",
+        errorCode: "cancelled",
+        dispatchAttempt: 2,
+      });
+    }
+  });
+
+  it("keeps uncertainty for an accepted successor without a receipt", async () => {
+    const s = await upload({ epoch: NOW, attempt: 2 });
+    expect(
+      await applyOperationProgress({ ...s.notIssued(2, false), state: "accepted" }),
+    ).toMatchObject({ written: true });
+    await db.inspect.sandboxHost.update({
+      where: { id: s.host.id },
+      data: { connectionEpoch: NOW + 2 },
+    });
+    const sender = { ...s.sender, connectionEpoch: NOW + 2 };
+    expect(await listUnacknowledgedDispatches(sender, undefined, 64)).toMatchObject({
+      entries: [],
+    });
+    expect(await finishHostReconciliation(sender)).toBe(true);
+    expect(await s.row()).toMatchObject({ state: "UNKNOWN_OUTCOME", dispatchAttempt: 2 });
+  });
+
+  it("surfaces legacy queued uploads with only a processed intent as uncertain", async () => {
+    const s = await upload();
+    await db.inspect.sandboxOperation.update({
+      where: { id: s.operation.id },
+      data: { state: "QUEUED" },
+    });
+    await db.inspect.outboxEvent.update({
+      where: { id: s.dispatch.id },
+      data: { processedAt: new Date() },
+    });
+    expect(await finishHostReconciliation(s.sender)).toBe(true);
+    expect(await s.row()).toMatchObject({
+      state: "UNKNOWN_OUTCOME",
+      errorCode: "unknown_outcome",
+      errorDetail: "Inspect the destination before retrying the upload.",
+    });
+    const owner = { kind: "session" as const, ownerId: s.userId };
+    expect(await sdkGetOperation(owner, s.operation.id)).toMatchObject({
+      outcome: "unknown",
+      errorCode: "unknown_outcome",
+    });
+    expect(await getOperationView(owner, { operationId: s.operation.id })).toMatchObject({
+      errorMessage: expect.stringContaining("Inspect the affected resource before retrying"),
+    });
+    expect(await receiptFailure(owner, s.operation.id)).toMatchObject({
+      errorMessage: expect.stringContaining("Inspect the affected resource before retrying"),
     });
   });
 

@@ -4,9 +4,11 @@ import type { Principal } from "./contracts";
 import { recordedKeyIdOf } from "./principal-kinds";
 import { operationPublicSelect, toOperationDto } from "./public-dto";
 import { GUEST_PYTHON3_MISSING } from "./readiness-detail";
+import { safeOperationError } from "./sensitive-errors";
 
-/** The catalog message of a public error code; operation-only codes have none. */
+/** Fixed public guidance. Stored operation details are private. */
 export function publicErrorMessage(code: string | null | undefined): string | undefined {
+  if (code === "unknown_outcome") return safeOperationError(code).message;
   return isSdkErrorCode(code) ? SDK_ERRORS[code][1] : undefined;
 }
 

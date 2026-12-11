@@ -501,6 +501,7 @@ export type DispatchOperationInput = {
     sha256: string;
     read: (offset: number, length: number) => Promise<Uint8Array>;
   };
+  filePutClaim?: { id: string; token: string; transferId: string };
   /** Capacity reserved by the caller before any durable dispatch claim. */
   fileStreamSlot?: FileStreamSlot;
   stdinEof?: boolean;
@@ -2197,6 +2198,78 @@ export class SandboxRelaySessionManager {
         if (streamKey) this.fileStreams.delete(streamKey);
         return "refused_before_frame";
       }
+    } else if (input.kind === "file.put" && input.filePutClaim) {
+      const claim = input.filePutClaim;
+      let sent = false;
+      try {
+        const outcome = await relayTransaction(async (tx) => {
+          if (dispatchKeyId !== null)
+            await tx.$queryRaw`SELECT id FROM sdk_key WHERE id = ${dispatchKeyId} FOR SHARE`;
+          await lockHostByEpoch(tx, hostId, session.connectionEpoch, session.identity.userId);
+          const ownerId = workload.sandboxOwnerId;
+          const [sandbox] = await tx.$queryRaw<{ id: string }[]>`
+            SELECT id FROM sandbox_instance WHERE id = ${input.sandboxId} AND "userId" = ${ownerId}
+              AND generation = ${input.generation} AND "sandboxHostId" = ${hostId} AND state = 'READY'
+            FOR SHARE`;
+          if (!sandbox) return false;
+          const [operation] = await tx.$queryRaw<
+            { requestBodyHash: string; idempotencyKey: string }[]
+          >`
+            SELECT "requestBodyHash", "idempotencyKey" FROM sandbox_mutation_operation
+            WHERE id = ${input.operationId} AND "userId" = ${ownerId} AND "sandboxId" = ${input.sandboxId}
+              AND "dispatchAttempt" = ${input.attempt} AND "dispatchedHostId" = ${hostId}
+              AND generation = ${input.generation} AND "dispatchedConnectionEpoch" = ${session.connectionEpoch}
+              AND kind = 'PUT_FILE' AND state = 'DISPATCHED' FOR SHARE`;
+          if (!operation) return false;
+          const [event] = await tx.$queryRaw<{ payload: { unissuedPutAttempt?: unknown } }[]>`
+            SELECT payload FROM sandbox_dispatch_outbox WHERE id = ${claim.id}
+              AND "userId" = ${ownerId} AND "aggregateId" = ${input.sandboxId}
+              AND "operationId" = ${input.operationId} AND "eventType" = 'sandbox.file_put_requested'
+              AND "claimToken" = ${claim.token} AND "sentConnectionEpoch" = ${session.connectionEpoch}
+              AND "processedAt" IS NULL AND "sentAt" IS NULL FOR SHARE`;
+          if (!event) return false;
+          const [source] = await tx.$queryRaw<{ id: string }[]>`
+            SELECT id FROM sandbox_stream_transfer WHERE id = ${claim.transferId}
+              AND "operationId" = ${input.operationId} AND "userId" = ${ownerId}
+              AND state = 'SEALED' AND "reservationHeld"
+              AND LEAST("idleExpiresAt", "expiresAt") > (clock_timestamp() AT TIME ZONE 'UTC')
+            FOR SHARE`;
+          if (!source) return "expired" as const;
+          if (!current() || !this.isCurrentRegistered(session, socket)) return false;
+          const predecessor = event.payload.unissuedPutAttempt;
+          if (
+            typeof predecessor === "number" &&
+            Number.isInteger(predecessor) &&
+            predecessor > 0 &&
+            predecessor < input.attempt
+          )
+            socket.send(
+              encodeServerControlMessage(
+                {
+                  type: "receipt.confirmed",
+                  kind: input.kind,
+                  sandboxOwnerId: ownerId,
+                  sandboxId: input.sandboxId,
+                  operationId: input.operationId,
+                  generation: input.generation,
+                  attempt: predecessor,
+                  bodyHash: operation.requestBodyHash,
+                  idempotencyKey: operation.idempotencyKey,
+                },
+                session.protocolVersion,
+              ),
+            );
+          input.onPossibleDispatchFrame?.();
+          socket.send(encoded);
+          return true;
+        }, false);
+        if (outcome === "expired")
+          throw new SandboxRelayDispatchValidationError("Upload source is no longer available.");
+        sent = outcome;
+      } finally {
+        if (!sent && streamKey) this.fileStreams.delete(streamKey);
+      }
+      if (!sent) return "refused_before_frame";
     } else {
       input.onPossibleDispatchFrame?.();
       socket.send(encoded);

@@ -282,14 +282,7 @@ pub(super) fn reconcile_after_hello(
     // still-running receipt resolution, may hold its lock (live finding R-1).
     let mut busy = adoption.map(Adoption::busy).unwrap_or_default();
     busy.extend(resolutions.busy_sandboxes());
-    // Carried work is adopted, and the dispatch
-    // audit answered, before any receipt is replayed. A receipt resolution
-    // may wait up to 30 s; waiting on stalled ones first could exhaust the
-    // carry grace and revoke healthy carried commands. Independent: carried
-    // receipts are skipped by the replay below (`carried`), adoption sends
-    // only the carried attempts' own receipts, and the audit's verdict reads
-    // the journal, which replay only shrinks for operations the server has
-    // then settled (no longer unacknowledged).
+    // Adopt before potentially slow receipt resolution to preserve carry grace.
     if let Some(adoption) = adoption {
         adopt_carried(
             journal,
@@ -300,10 +293,6 @@ pub(super) fn reconcile_after_hello(
             adoption,
             deferred,
         )?;
-        // Only a reconnect of this process can own an older epoch's frames.
-        if adoption.authority.attached_before(adoption.epoch) {
-            audit_dispatches(journal, socket, wire, key_control, adoption, deferred)?;
-        }
     }
     // Present later lifecycle evidence before its predecessors. The server can
     // settle old UNKNOWN rows and return cleanup-bound confirmations in this
@@ -354,6 +343,11 @@ pub(super) fn reconcile_after_hello(
             deferred,
             &operation_id,
         )?;
+    }
+    // An exact confirmation can clear a PUT predecessor even when the audited
+    // successor never arrived. A receipt ACK alone leaves the journal intact.
+    if let Some(adoption) = adoption.filter(|a| a.authority.attached_before(a.epoch)) {
+        audit_dispatches(journal, socket, wire, key_control, adoption, deferred)?;
     }
     // A receipt deferred above still holds its sandbox: the census must not
     // wait on it either (WP2).
@@ -1681,16 +1675,21 @@ pub fn resolve_receipt(
     // upload was never issued: chunks were still arriving when the process
     // died. Destination bytes that already match are not this attempt's
     // evidence; settle as not issued instead of manufacturing a success.
-    if receipt.phase == ReceiptPhase::Intent && receipt.kind == "file.put" {
-        return journal.record_result(
-            &receipt.operation_id,
-            OperationState::Failed,
-            None,
-            // Not issued, not cancelled: nobody asked for a cancel (B-2).
-            Some(SandboxErrorCode::HostEffectNotIssued),
-            Some("upload interrupted before issue".into()),
-        );
-    }
+    let receipt = if receipt.phase == ReceiptPhase::Intent && receipt.kind == "file.put" {
+        journal.settle_not_issued(&receipt.operation_id, receipt.generation, receipt.attempt)?;
+        let latest = journal
+            .lookup(&receipt.operation_id)
+            .filter(|latest| {
+                latest.generation == receipt.generation && latest.attempt == receipt.attempt
+            })
+            .context("upload receipt changed during recovery")?;
+        if latest.phase == ReceiptPhase::Result || latest.digest_pruned {
+            return Ok(latest);
+        }
+        latest
+    } else {
+        receipt
+    };
     // C28: an interrupted upload is settled from guest evidence, keyed by the
     // attempt-derived staging identity. Positive only for the exact bytes.
     if receipt.kind == "file.put"

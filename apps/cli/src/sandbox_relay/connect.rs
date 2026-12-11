@@ -5085,6 +5085,13 @@ fn handle_dispatch(
             Err(error),
         );
     }
+    // A predecessor's result is evidence only for its journaled attempt.
+    if dispatch.kind == "file.put"
+        && let Decision::Replay(existing) = &decision
+        && existing.attempt != dispatch.attempt
+    {
+        return super::reconcile::send_receipt(socket, wire, existing.clone());
+    }
     match authority.accept_dispatch(
         &dispatch.operation_id,
         &dispatch.sandbox_id,

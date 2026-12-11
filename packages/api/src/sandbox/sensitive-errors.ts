@@ -424,7 +424,7 @@ const OPERATION_ERRORS = {
   transfer_expired: "Transfer expired.",
   transfer_quota: "Transfer capacity is full.",
   transport: "Host transport failed.",
-  unknown_outcome: "Operation outcome is unknown.",
+  unknown_outcome: "Operation outcome is unknown. Inspect the affected resource before retrying.",
   unsupported_capability: "Capability is unsupported.",
   host_capability_missing:
     "The host's daemon cannot create a sandbox from this template's image (image.bootIdentity); update the host daemon (wssp host update) or use an updated host, then retry.",
