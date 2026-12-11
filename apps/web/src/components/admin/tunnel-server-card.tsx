@@ -12,10 +12,12 @@ import {
 import { toast } from "@wssp/ui/components/sileo";
 import { Skeleton } from "@wssp/ui/components/skeleton";
 import { TextField } from "@wssp/ui/components/text-field";
+import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
 import { Cable } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
+import { AdvancedDetails } from "@/components/advanced-details";
 import { InlineRetry } from "@/components/inline-retry";
 import { adminProblem, adminProblemKey } from "@/lib/admin-errors";
 import { orpc } from "@/utils/orpc";
@@ -76,77 +78,102 @@ export function TunnelServerCard() {
     },
     onError: (error: Error) => setProblem(tunnelProblemKey(error)),
   });
+  const body = (
+    <>
+      {config.isPending ? (
+        <Skeleton className="h-40 w-full" />
+      ) : config.isError ? (
+        <InlineRetry
+          className="py-6"
+          message={t("admin:settings.tunnel.loadFailed")}
+          onRetry={() => void config.refetch()}
+        />
+      ) : (
+        <>
+          <p className="text-sm" data-testid="tunnel-status">
+            {config.data.turningOff
+              ? t("admin:settings.tunnel.statusTurningOff", { total: config.data.tunnels.total })
+              : config.data.configured
+                ? t("admin:settings.tunnel.statusOn", {
+                    url: config.data.apiUrl,
+                    total: config.data.tunnels.total,
+                    connected: config.data.tunnels.connected,
+                  })
+                : t("admin:settings.tunnel.statusOff")}
+          </p>
+          {!config.data.keyAvailable ? (
+            <p className="text-sm text-destructive">{t("admin:settings.tunnel.keyMissing")}</p>
+          ) : null}
+          {config.data.turningOff ? (
+            <Button
+              type="button"
+              variant="outline"
+              className="min-h-[44px]"
+              onClick={() => {
+                setProblem(null);
+                setRemoveNow(true);
+                setConfirmClear(true);
+              }}
+            >
+              {t("admin:settings.tunnel.removeNow")}
+            </Button>
+          ) : null}
+          {config.data.turningOff ? null : (
+            <TunnelServerForm
+              // A saved or removed server starts the form over.
+              key={config.data.configured ? "configured" : "new"}
+              data={config.data}
+              pending={save.isPending}
+              onSave={async (value) => {
+                await save.mutateAsync(value);
+                toast.success(t("admin:settings.tunnel.saved"));
+                refresh();
+              }}
+              onClear={() => {
+                setProblem(null);
+                setConfirmClear(true);
+              }}
+            />
+          )}
+          {problem && !confirmClear ? (
+            <p role="alert" className="text-sm text-destructive">
+              {t(`admin:${problem}`)}
+            </p>
+          ) : null}
+        </>
+      )}
+    </>
+  );
+  // Optional and off: one closed line. Once a server is configured (or is
+  // being turned off) the card is in full view again.
+  const collapsed = config.isSuccess && !config.data.configured && !config.data.turningOff;
   return (
     <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <Cable aria-hidden className="size-5" />
-          {t("settings.tunnel.title")}
-        </CardTitle>
-        <CardDescription>{t("settings.tunnel.description")}</CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        {config.isPending ? (
-          <Skeleton className="h-40 w-full" />
-        ) : config.isError ? (
-          <InlineRetry
-            className="py-6"
-            message={t("settings.tunnel.loadFailed")}
-            onRetry={() => void config.refetch()}
-          />
-        ) : (
-          <>
-            <p className="text-sm" data-testid="tunnel-status">
-              {config.data.turningOff
-                ? t("settings.tunnel.statusTurningOff", { total: config.data.tunnels.total })
-                : config.data.configured
-                  ? t("settings.tunnel.statusOn", {
-                      url: config.data.apiUrl,
-                      total: config.data.tunnels.total,
-                      connected: config.data.tunnels.connected,
-                    })
-                  : t("settings.tunnel.statusOff")}
+      {collapsed ? (
+        <CardContent>
+          <AdvancedDetails
+            data-admin-tunnel-setup=""
+            summary={t("admin:settings.tunnel.title")}
+            preview={<span className="font-sans">{t("admin:settings.tunnel.offPreview")}</span>}
+          >
+            <p className="text-sm text-muted-foreground">
+              {t("admin:settings.tunnel.description")}
             </p>
-            {!config.data.keyAvailable ? (
-              <p className="text-sm text-destructive">{t("settings.tunnel.keyMissing")}</p>
-            ) : null}
-            {config.data.turningOff ? (
-              <Button
-                type="button"
-                variant="outline"
-                className="min-h-[44px]"
-                onClick={() => {
-                  setProblem(null);
-                  setRemoveNow(true);
-                  setConfirmClear(true);
-                }}
-              >
-                {t("settings.tunnel.removeNow")}
-              </Button>
-            ) : null}
-            {config.data.turningOff ? null : (
-              <TunnelServerForm
-                data={config.data}
-                pending={save.isPending}
-                onSave={async (value) => {
-                  await save.mutateAsync(value);
-                  toast.success(t("settings.tunnel.saved"));
-                  refresh();
-                }}
-                onClear={() => {
-                  setProblem(null);
-                  setConfirmClear(true);
-                }}
-              />
-            )}
-            {problem && !confirmClear ? (
-              <p role="alert" className="text-sm text-destructive">
-                {t(problem)}
-              </p>
-            ) : null}
-          </>
-        )}
-      </CardContent>
+            {body}
+          </AdvancedDetails>
+        </CardContent>
+      ) : (
+        <>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <Cable aria-hidden className="size-5" />
+              {t("admin:settings.tunnel.title")}
+            </CardTitle>
+            <CardDescription>{t("admin:settings.tunnel.description")}</CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">{body}</CardContent>
+        </>
+      )}
       {confirmClear ? (
         <AdminConfirmDialog
           open
@@ -157,17 +184,23 @@ export function TunnelServerCard() {
               setProblem(null);
             }
           }}
-          title={t(removeNow ? "settings.tunnel.removeNowTitle" : "settings.tunnel.confirmTitle")}
+          title={t(
+            removeNow
+              ? "admin:settings.tunnel.removeNowTitle"
+              : "admin:settings.tunnel.confirmTitle",
+          )}
           description={t(
             removeNow
-              ? "settings.tunnel.removeNowDescription"
-              : "settings.tunnel.confirmDescription",
+              ? "admin:settings.tunnel.removeNowDescription"
+              : "admin:settings.tunnel.confirmDescription",
           )}
-          confirmLabel={t(removeNow ? "settings.tunnel.removeNow" : "settings.tunnel.clear")}
-          pendingLabel={t("settings.updating")}
+          confirmLabel={t(
+            removeNow ? "admin:settings.tunnel.removeNow" : "admin:settings.tunnel.clear",
+          )}
+          pendingLabel={t("admin:settings.updating")}
           destructive
           isPending={clear.isPending}
-          problem={problem ? t(problem) : null}
+          problem={problem ? t(`admin:${problem}`) : null}
           onConfirm={() => clear.mutate(removeNow ? { removeNow: true } : undefined)}
         />
       ) : null}
@@ -197,7 +230,8 @@ function TunnelServerForm({
   }) => Promise<void>;
   onClear: () => void;
 }) {
-  const { t } = useTranslation("admin");
+  const { t } = useTranslation(["admin", "common"]);
+  const formRef = useRef<HTMLFormElement>(null);
   const form = useForm({
     defaultValues: {
       apiUrl: data.apiUrl ?? "",
@@ -210,21 +244,24 @@ function TunnelServerForm({
           .string()
           .refine(
             (value) => /^https:\/\/[^/\s]+\/?$/.test(value.trim()),
-            t("settings.tunnel.urlInvalid"),
+            t("admin:settings.tunnel.urlInvalid"),
           ),
         credential: z
           .string()
           .refine(
             (value) => value.trim() === "" || /^tnsvc_[A-Za-z0-9_-]{16,120}$/.test(value.trim()),
-            t("settings.tunnel.credentialInvalid"),
+            t("admin:settings.tunnel.credentialInvalid"),
           ),
         maxTunnelsPerOwner: z
           .string()
           .refine(
             (value) => /^[1-9][0-9]{0,3}$/.test(value.trim()) && Number(value) <= 1000,
-            t("settings.tunnel.maxInvalid"),
+            t("admin:settings.tunnel.maxInvalid"),
           ),
       }),
+    },
+    onSubmitInvalid: () => {
+      focusFirstInvalidField(formRef.current);
     },
     onSubmit: async ({ value }) => {
       try {
@@ -242,6 +279,7 @@ function TunnelServerForm({
 
   return (
     <form
+      ref={formRef}
       noValidate
       className="flex min-w-0 flex-col gap-4"
       onSubmit={(event) => {
@@ -249,40 +287,60 @@ function TunnelServerForm({
         void form.handleSubmit();
       }}
     >
-      <form.Field name="apiUrl">
-        {(field) => (
-          <TextField
-            field={field}
-            label={t("settings.tunnel.urlLabel")}
-            description={t("settings.tunnel.urlHint")}
-            type="url"
-            autoComplete="url"
-            inputClassName="min-h-11"
-          />
-        )}
-      </form.Field>
-      <form.Field name="credential">
-        {(field) => (
-          <TextField
-            field={field}
-            label={t("settings.tunnel.credentialLabel")}
-            description={
-              data.configured
-                ? t("settings.tunnel.credentialKeep")
-                : t("settings.tunnel.credentialHint")
-            }
-            type="password"
-            autoComplete="off"
-            inputClassName="min-h-11"
-          />
-        )}
-      </form.Field>
+      {data.configured ? (
+        // The server and its credential cannot change while configured (the
+        // server refuses it), so they are shown, not offered as fields.
+        <div data-tunnel-fixed="" className="flex min-w-0 flex-col gap-2">
+          <dl className="divide-y rounded-lg border text-sm">
+            <div className="flex min-w-0 flex-col gap-1 px-4 py-2">
+              <dt className="text-muted-foreground">{t("admin:settings.tunnel.urlLabel")}</dt>
+              <dd className="font-medium [overflow-wrap:anywhere]">{data.apiUrl}</dd>
+            </div>
+            <div className="flex min-w-0 flex-col gap-1 px-4 py-2">
+              <dt className="text-muted-foreground">
+                {t("admin:settings.tunnel.credentialLabel")}
+              </dt>
+              <dd className="font-medium">{t("admin:settings.tunnel.credentialStored")}</dd>
+            </div>
+          </dl>
+          <p className="text-xs text-muted-foreground">
+            {t("admin:settings.tunnel.credentialKeep")}
+          </p>
+        </div>
+      ) : (
+        <>
+          <form.Field name="apiUrl">
+            {(field) => (
+              <TextField
+                field={field}
+                label={t("admin:settings.tunnel.urlLabel")}
+                description={t("admin:settings.tunnel.urlHint")}
+                type="url"
+                autoComplete="url"
+                inputClassName="min-h-11"
+              />
+            )}
+          </form.Field>
+          <form.Field name="credential">
+            {(field) => (
+              <TextField
+                field={field}
+                label={t("admin:settings.tunnel.credentialLabel")}
+                description={t("admin:settings.tunnel.credentialHint")}
+                type="password"
+                autoComplete="off"
+                inputClassName="min-h-11"
+              />
+            )}
+          </form.Field>
+        </>
+      )}
       <form.Field name="maxTunnelsPerOwner">
         {(field) => (
           <TextField
             field={field}
-            label={t("settings.tunnel.maxLabel")}
-            description={t("settings.tunnel.maxHint")}
+            label={t("admin:settings.tunnel.maxLabel")}
+            description={t("admin:settings.tunnel.maxHint")}
             type="number"
             min={1}
             max={1000}
@@ -294,11 +352,15 @@ function TunnelServerForm({
       </form.Field>
       <div className="flex flex-wrap gap-2">
         <Button type="submit" className="min-h-[44px]" disabled={pending || !data.keyAvailable}>
-          {pending ? t("settings.updating") : t("settings.tunnel.save")}
+          {pending
+            ? t("admin:settings.updating")
+            : data.configured
+              ? t("common:actions.saveChanges")
+              : t("admin:settings.tunnel.save")}
         </Button>
         {data.configured ? (
           <Button type="button" variant="outline" className="min-h-[44px]" onClick={onClear}>
-            {t("settings.tunnel.clear")}
+            {t("admin:settings.tunnel.clear")}
           </Button>
         ) : null}
       </div>

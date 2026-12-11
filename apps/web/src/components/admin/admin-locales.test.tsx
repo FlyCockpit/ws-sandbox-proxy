@@ -32,6 +32,10 @@ import { DEFAULT_OBSERVABILITY_SEARCH } from "@/lib/admin-observability-search";
  */
 
 vi.mock("@wssp/ui/components/sileo", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+// The users page's reveal dialog guards leaving the page through the router.
+vi.mock("@/hooks/use-leave-guard", () => ({
+  useLeaveGuard: () => ({ blocked: false, stay: () => {}, leave: () => {} }),
+}));
 vi.mock("@tanstack/react-router", () => ({
   Link: ({ children, className, to }: { children: ReactNode; className?: string; to: string }) => (
     <a className={className} href={to}>
@@ -318,11 +322,11 @@ describe("admin locales", () => {
       // Wait for the data-backed parts of each page.
       await screen.findByText("h-1");
       await screen.findAllByText("a@example.com", { exact: false });
-      await screen.findByText(bundles[lng].admin.settings.policies.signupEnabled.title);
+      await screen.findByText(bundles[lng].admin.settings.policies.signupEnabled.description);
 
-      await screen.findByText("2 vCPU · 3072 MiB · 32 GiB");
+      await screen.findByText("2 vCPU · 3,072 MiB · 32 GiB");
       expect(document.querySelector("[data-admin-host-memory]")?.textContent).toBe(
-        bundles[lng].admin.observability.memoryReserved.replace("{{value}}", "3072"),
+        bundles[lng].admin.observability.memoryReserved.replace("{{value}}", "3,072"),
       );
       expect(missing).toEqual([]);
       for (const button of screen.getAllByRole("button")) {

@@ -31,8 +31,9 @@
   },
   "dataKey": {
     "title": "Clave de cifrado de datos",
-    "description": "Con qué clave raíz se sellan los nuevos datos cifrados, cuántas filas conserva cada clave y las claves de retorno con las que los hosts sellan las capturas de inicio de sesión. Solo identificadores de clave; los valores de las claves nunca llegan a esta página.",
+    "description": "Muestra qué clave de cifrado sella los secretos nuevos, cuántas filas de la base de datos siguen usando cada clave y las claves de retorno con las que los hosts cifran los inicios de sesión de herramientas capturados. Aquí solo aparecen identificadores de clave; los valores de las claves nunca salen del servidor.",
     "loadFailed": "No se pudo cargar el estado de la clave de datos.",
+    "refreshFailed": "No se pudo actualizar el estado de las claves. Lo que se muestra aquí puede estar desactualizado.",
     "notConfigured": "DATA_ENCRYPTION_KEY no está configurada en este servidor: los webhooks y los inicios de sesión de herramientas están desactivados.",
     "epoch": "Época {{epoch}}: las escrituras se sellan con {{kid}}.",
     "previous": "Clave anterior: {{kid}}",
@@ -40,7 +41,7 @@
     "noEpoch": "Aún no se han escrito datos cifrados.",
     "kidsLabel": "Claves",
     "columns": {
-      "kid": "Id de clave",
+      "kid": "ID de clave",
       "rows": "Filas",
       "state": "Estado",
       "actions": "Acciones"
@@ -51,13 +52,14 @@
       "inUse": "Aún hay filas selladas con ella",
       "held": "la tiene este servidor"
     },
-    "promote": "Promover",
+    "promote": "Promover clave",
+    "promoteAriaLabel": "Promover clave {{kid}}",
     "promoting": "Promoviendo…",
     "promoteTitle": "¿Cambiar las escrituras a esta clave?",
-    "promoteDescription": "Cada nueva escritura cifrada se sellará con {{kid}}. El cambio espera a las escrituras en curso. Un servidor o worker que no tenga esta clave rechaza escrituras hasta que se vuelva a desplegar con ella. Después, el worker vuelve a envolver las filas existentes.",
+    "promoteDescription": "Cada nueva escritura cifrada se sellará con {{kid}}. El cambio espera a las escrituras en curso. Un servidor o worker que no tenga esta clave rechaza escrituras hasta que se vuelva a desplegar con ella. Después, el worker vuelve a cifrar las filas existentes con la clave nueva.",
     "promoted": "Las escrituras cambiaron a la nueva clave.",
     "heartbeatsLabel": "Procesos",
-    "heartbeatsAdvisory": "Solo informativo: los procesos reportan cada 30 segundos los ids de clave que tienen.",
+    "heartbeatsAdvisory": "Solo informativo: los procesos reportan cada 30 segundos los ID de clave que tienen.",
     "heartbeatsUnavailable": "Los reportes de procesos no están disponibles.",
     "heartbeatsNone": "Ningún proceso ha reportado en los últimos dos minutos.",
     "heartbeat": "{{role}}: {{kids}}",
@@ -73,7 +75,7 @@
       "rotate": "Rotar clave de retorno",
       "rotating": "Rotando…",
       "rotateTitle": "¿Rotar la clave de retorno?",
-      "rotateDescription": "Los hosts reciben una nueva clave con la que sellar las capturas de inicio de sesión. La clave actual se retira y sigue abriendo las capturas selladas antes del cambio.",
+      "rotateDescription": "Los hosts reciben una clave nueva para cifrar los inicios de sesión de herramientas capturados. La clave actual se retira, pero sigue abriendo las capturas cifradas antes del cambio.",
       "rotated": "Clave de retorno rotada.",
       "epoch": "Época {{epoch}}",
       "state": {
@@ -88,19 +90,19 @@
       "quarantined_other": "{{formatted}} capturas en cuarentena",
       "showHosts": "Mostrar hosts que bloquean",
       "hideHosts": "Ocultar hosts que bloquean",
-      "destroy": "Destruir",
-      "destroyAnyway": "Destruir de todos modos",
+      "destroy": "Destruir clave de retorno",
+      "destroyAnyway": "Destruir clave de todos modos",
       "destroying": "Destruyendo…",
       "destroyTitle": "¿Destruir la clave de retorno {{kid}}?",
       "destroyDescription": "La clave privada se borra para siempre. Las capturas selladas con ella no se podrán volver a abrir.",
       "destroyQuarantinedDescription_one": "La clave privada se borra para siempre. {{count}} captura en cuarentena está sellada con ella y no se podrá volver a abrir.",
       "destroyQuarantinedDescription_other": "La clave privada se borra para siempre. {{count}} capturas en cuarentena están selladas con ella y no se podrán volver a abrir.",
-      "destroyPrompt": "Escribe el id de la clave para confirmar",
-      "copyKid": "Copiar id de clave",
+      "destroyPrompt": "Escribe el ID de la clave para confirmar",
+      "copyKid": "Copiar ID de clave",
       "destroyed": "Clave de retorno destruida.",
-      "ackedAt": "Confirmó una clave más nueva {{at}}; esperando un reporte vaciado",
-      "notAcked": "No ha confirmado una clave más nueva",
-      "declareLost": "Declarar perdido",
+      "ackedAt": "Confirmó una clave más nueva {{at}}; aún termina las capturas con la anterior",
+      "notAcked": "Aún no ha confirmado una clave más nueva",
+      "declareLost": "Declarar host perdido",
       "declaringLost": "Declarando…",
       "declareLostTitle": "¿Declarar perdido este host?",
       "declareLostDescription": "El host {{host}} nunca se volverá a conectar, así que ya no bloquea la destrucción de {{kid}}. Las capturas que aún tenga con esa clave se pierden. Esto no se puede deshacer.",
@@ -108,16 +110,16 @@
     },
     "refusals": {
       "not_configured": "DATA_ENCRYPTION_KEY no está configurada en este servidor.",
-      "kid_malformed": "Ese no es un id de clave válido.",
+      "kid_malformed": "Ese no es un ID de clave válido.",
       "key_not_held": "Este servidor no tiene esa clave. Despliégala primero (como DATA_ENCRYPTION_KEY_PREVIOUS).",
       "not_initialized": "Aún no hay clave de retorno.",
       "not_found": "Esa clave o ese host ya no existe.",
       "current": "La clave de retorno actual no se puede destruir. Rota primero.",
       "already_destroyed": "Esa clave ya está destruida.",
       "host_not_drained": "Un host aún no confirmó que ya no necesita esta clave. Espéralo o decláralo perdido.",
-      "quarantined_envelopes": "Hay capturas en cuarentena selladas con esta clave. Actualiza y confirma de nuevo.",
+      "quarantined_envelopes": "Hay capturas en cuarentena selladas con esta clave. Cuando aparezca su cantidad en este diálogo, revísala y vuelve a escribir el ID de la clave para destruirla de todos modos.",
       "already_declared": "Ese host ya está declarado perdido.",
-      "confirmation_mismatch": "El id de clave escrito no coincide.",
+      "confirmation_mismatch": "El ID de clave escrito no coincide.",
       "stale": "Este servidor no tiene la clave de datos actual. Reintenta cuando se vuelva a desplegar.",
       "generic": "La acción de clave falló. Inténtalo de nuevo."
     }
@@ -127,8 +129,8 @@
     "title": "Cuotas de imagen para {{name}}",
     "description": "Los cambios solo reducen el límite de implementación; se aplica el valor menor.",
     "loadFailed": "No se pudieron cargar las cuotas de imagen de esta cuenta.",
-    "stored": "Imágenes almacenadas (GiB)",
-    "downloads": "Descargas de imagen por hora",
+    "stored": "Imágenes de plantilla almacenadas (GiB)",
+    "downloads": "Descargas de imágenes de plantilla por hora",
     "blankHint": "Déjalo vacío para usar el límite de implementación.",
     "invalidStored": "Ingresa un número entero de 0 a 1048576, o déjalo vacío.",
     "invalidDownloads": "Ingresa un número entero de 0 a 100000, o déjalo vacío.",
@@ -149,7 +151,7 @@
   },
   "observability": {
     "title": "Observabilidad",
-    "description": "Metadatos de todos los propietarios: hosts, sandboxes y operaciones por id, estado y fecha, además del estado de mantenimiento. Aquí nunca se muestran comandos, salida, archivos ni credenciales.",
+    "description": "Metadatos de todos los propietarios: hosts, sandboxes y operaciones por ID, estado y fecha, además del estado de mantenimiento. Aquí nunca se muestran comandos, salida, archivos ni credenciales.",
     "tabsAriaLabel": "Vistas de observabilidad",
     "tabs": {
       "hosts": "Hosts",
@@ -165,13 +167,17 @@
       "operations": "Operaciones"
     },
     "leases": {
-      "ariaLabel": "Tiempos de vida y cola del relay",
+      "title": "Tiempos de vida y cola del relay",
+      "description": "Un valor distinto de cero significa que los hosts van atrasados al detener sandboxes vencidos, confirmar renovaciones de tiempo de vida o recibir comandos en cola.",
       "expiredPending": "Vencidos, esperando detención",
       "unacknowledgedRenewals": "Renovaciones sin confirmar por el host",
       "hostEnforced": "Vencimientos aplicados sin conexión",
       "quarantinedHosts": "Hosts en cuarentena",
       "relayOutbox": "Pendientes en la bandeja del relay"
     },
+    "nothingWaiting": "Nada en espera",
+    "attentionCount_one": "{{formatted}} conteo requiere atención",
+    "attentionCount_other": "{{formatted}} conteos requieren atención",
     "summaryLoadFailed": "No se pudieron cargar los totales.",
     "filters": {
       "owner": "Propietario",
@@ -224,18 +230,38 @@
     "quarantined": "En cuarentena",
     "draining": "Drenando",
     "generation": "Generación {{generation}}",
-    "filterByOwner": "Mostrar solo el propietario {{id}}",
-    "filterByHost": "Mostrar solo el host {{id}}",
-    "filterBySandbox": "Mostrar solo el sandbox {{id}}",
-    "showHostSandboxes": "Mostrar los sandboxes del host {{id}}",
-    "showSandboxOperations": "Mostrar las operaciones del sandbox {{id}}",
+    "filterByOwner": "{{name}}: mostrar solo este propietario",
+    "filterByHost": "Filtrar por host {{target}}",
+    "filterBySandbox": "Filtrar por sandbox {{target}}",
+    "showHostSandboxes": "Sandboxes en {{target}}",
+    "showSandboxOperations": "Operaciones de {{target}}",
     "paginationAriaLabel": "Páginas",
     "previous": "Anterior",
     "next": "Siguiente",
     "pageLabel": "Página {{page}}",
     "rowsOnPage_one": "{{count}} fila en esta página",
     "rowsOnPage_other": "{{count}} filas en esta página",
-    "empty": "Ninguna fila coincide con estos filtros.",
+    "emptyUnfiltered": {
+      "hosts": "Aún no hay hosts inscritos",
+      "sandboxes": "Aún no hay sandboxes",
+      "operations": "Aún no hay operaciones registradas"
+    },
+    "emptyUnfilteredDescription": {
+      "hosts": "Un host aparece aquí cuando un propietario lo inscribe.",
+      "sandboxes": "Un sandbox aparece aquí cuando un propietario lo crea.",
+      "operations": "Una operación aparece aquí cuando un sandbox ejecuta una."
+    },
+    "emptyFiltered": {
+      "hosts": "Ningún host coincide con estos filtros",
+      "sandboxes": "Ningún sandbox coincide con estos filtros",
+      "operations": "Ninguna operación coincide con estos filtros"
+    },
+    "emptyFilteredDescription": "Cambia o quita los filtros para ver más.",
+    "emptyFilteredClear": {
+      "hosts": "Quitar filtros y mostrar todos los hosts",
+      "sandboxes": "Quitar filtros y mostrar todos los sandboxes",
+      "operations": "Quitar filtros y mostrar todas las operaciones"
+    },
     "loading": "Cargando…",
     "loadFailed": "No se pudo cargar.",
     "loadFailedShort": "No se pudo cargar.",
@@ -264,26 +290,31 @@
       "failedLoadFailed": "No se pudieron cargar los trabajos fallidos.",
       "noneFailed": "Sin trabajos fallidos",
       "noneFailedDescription": "Las colas de mantenimiento no tienen trabajos fallidos retenidos. Esta lista se actualiza automáticamente mientras está abierta.",
-      "noJobId": "sin id de trabajo",
+      "noJobId": "sin ID de trabajo",
       "attempts_one": "{{count}} intento",
       "attempts_other": "{{count}} intentos"
     },
     "allocation": "{{cpuCount}} vCPU · {{memoryMiB}} MiB · {{diskGiB}} GiB",
     "memoryReserved": "Reservada: {{value}} MiB",
     "memoryBudget": "Presupuesto: {{value}} MiB",
-    "cpuCap": "Límite por VM: {{value}} vCPU",
+    "cpuCap": "Límite por sandbox: {{value}} vCPU",
     "budgetNotReported": "Presupuesto de RAM sin informar",
     "cpuNotReported": "Límite de CPU sin informar",
     "vcpuNotReported": "Presupuesto total de vCPU no reportado",
     "vcpuBudget": "{{reserved}} / {{budget}} vCPU reservadas",
     "webhooks": {
-      "ariaLabel": "Webhooks",
+      "ariaLabel": "Contadores de entrega de webhooks",
+      "title": "Entrega y endpoints de webhooks",
+      "description": "Actividad de entrega de todos los propietarios en las últimas 24 horas. De cada endpoint solo se muestra el dominio de destino, nunca rutas de URL, secretos ni contenidos.",
+      "noFailures": "Sin fallas",
+      "listAttentionPreview": "Hay endpoints que requieren atención",
+      "listFailedPreview": "No se pudo cargar la lista de endpoints",
       "endpoints": "Endpoints de webhook",
       "enabled": "Endpoints habilitados",
       "disabledForFailures": "Deshabilitado por fallas",
       "pending24h": "Entregas pendientes (24 h)",
       "failed24h": "Entregas fallidas (24 h)",
-      "listLabel": "Endpoints de webhook (solo host)",
+      "listLabel": "Endpoints de webhook (solo dominio de destino)",
       "empty": "Sin endpoints de webhook.",
       "loadFailed": "No se pudieron cargar los endpoints de webhook.",
       "failures": "{{formatted}} fallas consecutivas",
@@ -311,7 +342,8 @@
     "rowActions": {
       "sandboxes": "Sandboxes",
       "operations": "Operaciones",
-      "filter": "Filtrar"
+      "filterByHost": "Filtrar por host",
+      "filterBySandbox": "Filtrar por sandbox"
     },
     "revisionOf": "Revisión"
   },
@@ -323,13 +355,25 @@
     "signupClosed": "cerrado",
     "required": "obligatoria",
     "notRequired": "no obligatoria",
-    "policyLink": "Cambiar en Configuración"
+    "policyLink": "Cambiar en Configuración",
+    "policyLoadFailed": "No se pudo cargar el resumen de la política de acceso.",
+    "links": {
+      "users": "Administrar usuarios",
+      "observability": "Abrir observabilidad",
+      "settings": "Administrar configuración"
+    }
   },
   "setup": {
-    "title": "Configuración del despliegue",
+    "title": "Configuración de la implementación",
     "description": "Con qué está configurado este servidor. Aquí nunca se muestran valores; cada elemento se define en el entorno del servidor salvo que se indique otra cosa.",
     "docsLink": "Variables de entorno",
-    "unknown": "No se pudo cargar este estado. Recarga la página para intentarlo de nuevo.",
+    "unknown": "No se pudo cargar este estado.",
+    "retryAriaLabel": "Intentar de nuevo: {{title}}",
+    "allClear": "Nada requiere atención.",
+    "checking": "Revisando los servicios restantes…",
+    "settledSummary": "Servicios configurados y opcionales",
+    "settledCount_one": "{{count}} elemento",
+    "settledCount_other": "{{count}} elementos",
     "maintenanceLink": "Abrir Observabilidad › Mantenimiento",
     "settingsLink": "Abrir Configuración",
     "email": {
@@ -391,27 +435,31 @@
     "force2faAdminWarning": "Debes activar 2FA en tu propia cuenta antes de exigirla a otros.",
     "securityLink": "Abrir la configuración de seguridad",
     "recoveryNote": "Tu propia contraseña, segundo factor y códigos de respaldo se gestionan en la configuración de seguridad de tu cuenta, no aquí.",
-    "enable": "Activar",
-    "disable": "Desactivar",
     "updating": "Actualizando…",
     "policies": {
       "force2faInternalUsers": {
         "title": "Exigir 2FA a los administradores",
         "description": "Obligatorio por omisión. Los administradores sin segundo factor pierden el área de administración cuando vence su plazo de inscripción de 24 horas desde el registro.",
         "on": "Obligatorio",
-        "off": "No obligatorio"
+        "off": "No obligatorio",
+        "enableAction": "Exigir 2FA a administradores",
+        "disableAction": "Dejar de exigir 2FA a administradores"
       },
       "force2faPublicUsers": {
         "title": "Exigir 2FA a todos los demás",
         "description": "Las cuentas que no son de administrador deben configurar un segundo factor. Mientras no lo hagan, se rechazan el panel, sus claves de SDK y sus credenciales de host cuando vence su plazo de inscripción.",
         "on": "Obligatorio",
-        "off": "No obligatorio"
+        "off": "No obligatorio",
+        "enableAction": "Exigir 2FA a usuarios",
+        "disableAction": "Dejar de exigir 2FA a usuarios"
       },
       "signupEnabled": {
-        "title": "Registro abierto",
+        "title": "Registro público",
         "description": "Permite que cualquiera cree una cuenta desde la página de registro. Si está desactivado, las cuentas solo se crean por invitación (y con los correos de administrador configurados).",
         "on": "Cualquiera puede registrarse",
-        "off": "Solo por invitación"
+        "off": "Solo por invitación",
+        "enableAction": "Abrir el registro",
+        "disableAction": "Cerrar el registro"
       }
     },
     "confirm": {
@@ -453,8 +501,10 @@
       "description": "Cuando un sandbox descargado vuelve a iniciarse, su copia en el almacén de imágenes se conserva durante este tiempo como margen de recuperación y después se elimina. La copia nunca se restaura automáticamente.",
       "label": "Conservar la copia durante (segundos)",
       "hint": "0 la elimina en cuanto el sandbox está en ejecución; como máximo 604800 (7 días). El valor predeterminado es 3600 (1 hora).",
-      "invalid": "Escribe un número entero de segundos entre 0 y 604800.",
-      "save": "Guardar",
+      "invalid": "Escribe un número entero de segundos entre 0 y 604800 (7 días).",
+      "preview": "Cada copia se conserva durante {{duration}}.",
+      "previewZero": "Cada copia se elimina en cuanto su sandbox está en ejecución.",
+      "immediately": "Se eliminan de inmediato",
       "saved": "Retención de la copia guardada."
     },
     "tunnel": {
@@ -462,6 +512,7 @@
       "description": "Conecta un servidor de túneles para que los sandboxes compartan los puertos declarados mediante enlaces de corta duración. El host ejecuta el cliente del túnel fuera de la VM; no se instala nada en el invitado. Sin un servidor de túneles todo lo demás funciona igual y las llamadas de la API de túneles responden que los túneles no están configurados.",
       "loadFailed": "No se pudo cargar la configuración del servidor de túneles.",
       "statusOff": "Sin configurar: los túneles de vista previa están desactivados.",
+      "offPreview": "Desactivados",
       "statusOn": "Conectado a {{url}}. Túneles: {{total}} ({{connected}} conectados).",
       "keyMissing": "Configura DATA_ENCRYPTION_KEY en el servidor para guardar una credencial de túnel.",
       "urlLabel": "URL del servidor de túneles",
@@ -469,6 +520,7 @@
       "urlInvalid": "Ingresa un origen https:// sin ruta.",
       "credentialLabel": "Credencial de servicio",
       "credentialHint": "Una credencial tnsvc_ creada en el servidor de túneles con tunnel-server service add. Se guarda cifrada y no se vuelve a mostrar.",
+      "credentialStored": "Guardada cifrada; no se vuelve a mostrar",
       "credentialKeep": "El servidor y la credencial se mantienen como están configurados; aquí solo puede cambiar el límite. Para otro servidor o credencial, desactiva los túneles, espera a que desaparezca la configuración y luego configúralo.",
       "credentialInvalid": "Una credencial de servicio empieza con tnsvc_.",
       "maxLabel": "Túneles por cuenta",
@@ -495,8 +547,10 @@
       "removeNowTitle": "¿Eliminar ahora la configuración del servidor de túneles?",
       "removeNowDescription": "Úsalo solo si el servidor de túneles ya no existe. wssp olvida todos los túneles de inmediato; los túneles que sigan en el servidor de túneles se detienen cuando terminan sus 7 días de vida."
     },
-    "limitsTitle": "Límites vigentes",
+    "limitsTitle": "Límites vigentes de la implementación",
     "limitsDescription": "Los define la configuración de la implementación y aquí son de solo lectura.",
+    "limitsCount_one": "{{count}} límite",
+    "limitsCount_other": "{{count}} límites",
     "limits": {
       "commandPayloadMaxBytes": "Solicitud de comando más grande",
       "commandTimeoutDefaultMs": "Tiempo límite de comando predeterminado",
@@ -509,7 +563,7 @@
       "transferGlobalActive": "Transferencias activas en total",
       "transferIdleSeconds": "Vencimiento de transferencia inactiva",
       "transferAbsoluteSeconds": "Duración máxima de una transferencia",
-      "sandboxLeaseMaxMs": "Vigencia máxima de sandbox (despliegue)"
+      "sandboxLeaseMaxMs": "Vigencia máxima de sandbox (implementación)"
     },
     "unlimited": "Sin límite"
   },
@@ -534,6 +588,8 @@
     "tabArchived": "Archivados",
     "searchPlaceholder": "Buscar nombre o correo",
     "allUsers": "Todos los usuarios",
+    "activeUsers": "Usuarios activos",
+    "archivedUsers": "Usuarios archivados",
     "loadFailed": "No se pudieron cargar los usuarios.",
     "loading": "Cargando…",
     "loadFailedShort": "No se pudo cargar.",
@@ -543,8 +599,12 @@
     "noActive": "Sin usuarios activos",
     "noArchived": "Sin usuarios archivados",
     "noUsersYet": "Sin usuarios aún",
-    "tryDifferentQuery": "Intenta una búsqueda diferente.",
-    "inviteFirst": "Invita al primero.",
+    "emptySearchDescription": "Prueba con otro nombre o correo, o quita los filtros.",
+    "emptyArchivedDescription": "Las cuentas archivadas aparecen aquí y se pueden restaurar en cualquier momento.",
+    "emptyActiveDescription": "Todas las cuentas están archivadas. Muestra todos los usuarios para restaurar una, o invita a alguien nuevo.",
+    "emptyAllDescription": "Invita a la primera persona para darle acceso a esta implementación.",
+    "clearFilters": "Quitar filtros",
+    "showAllUsers": "Mostrar todos los usuarios",
     "youBadge": "tú",
     "adminBadge": "administrador",
     "userBadge": "usuario",
@@ -556,7 +616,9 @@
     "promoteToAdmin": "Promover a administrador",
     "restoreUser": "Restaurar usuario",
     "archiveUser": "Archivar usuario",
-    "deleteAction": "Eliminar…",
+    "deleteAction": "Eliminar usuario…",
+    "deleteConfirmAction": "Eliminar usuario",
+    "deletingUser": "Eliminando usuario…",
     "roleUpdated": "Rol actualizado",
     "userArchived": "Usuario archivado",
     "userRestored": "Usuario restaurado",
@@ -569,17 +631,27 @@
     "roleLabel": "Rol",
     "roleUser": "Usuario",
     "roleAdmin": "Administrador",
+    "roleAdminNote": "Los administradores pueden administrar todas las cuentas, ver los metadatos de los hosts, sandboxes y operaciones de cada propietario, y cambiar la política de la implementación.",
     "localeLabel": "Idioma de los correos",
     "localeDescription": "La invitación y todos los correos posteriores usan este idioma. La persona puede cambiarlo después con el menú de idioma.",
     "sendInvite": "Enviar invitación",
     "inviting": "Invitando…",
     "revealTitle": "Invitación enviada",
+    "revealNotEmailedTitle": "Usuario creado: comparte la contraseña temporal",
     "revealEmailedDescription": "Se ha enviado a {{email}} una contraseña temporal por correo. También puedes copiarla a continuación si es necesario. La persona debe abrir el correo de invitación para verificar su dirección antes de que funcione la contraseña.",
     "revealNotEmailedDescription": "La cuenta para {{email}} se creó, pero no se pudo enviar el correo. Comparte la contraseña temporal por otro medio. Restablece el envío de correo y pide a la persona que solicite un enlace de verificación desde el inicio de sesión o la página de reenvío antes de iniciar sesión.",
     "tempPasswordLabel": "Contraseña temporal",
     "copyTempPasswordAriaLabel": "Copiar contraseña temporal",
-    "tempPasswordHint": "Esta contraseña solo se muestra una vez. En su primer inicio de sesión, la persona confirma su dirección de correo con el enlace que recibe y vuelve a iniciar sesión. Después debe cambiar la contraseña.",
+    "tempPasswordHint": "Solo se muestra una vez. La persona abre el enlace del correo de invitación para confirmar su dirección, inicia sesión con esta contraseña temporal y después elige su propia contraseña.",
+    "tempPasswordHintNotEmailed": "Solo se muestra una vez. No se envió ningún correo, así que entrega tú esta contraseña temporal a la persona. Cuando confirme su dirección con un enlace de verificación solicitado desde la página de inicio de sesión, inicia sesión con ella y elige su propia contraseña.",
     "savedPassword": "He guardado la contraseña",
+    "leaveReveal": {
+      "title": "¿Salir sin guardar la contraseña?",
+      "description": "La contraseña temporal solo se muestra esta vez y no se envió por correo. Si sales ahora no se puede volver a mostrar, y la persona tendrá que restablecer su contraseña antes de poder iniciar sesión.",
+      "descriptionEmailed": "La contraseña temporal no se vuelve a mostrar aquí. La persona la sigue teniendo en su correo de invitación, así que podrá iniciar sesión de todos modos; solo ya no podrás copiarla desde esta página.",
+      "stay": "Quedarme y copiarla",
+      "leave": "Salir de todos modos"
+    },
     "deleteTitle": "¿Eliminar este usuario?",
     "deleteDescription": "Esto elimina permanentemente la cuenta junto con sus sesiones, credenciales, claves de SDK, plantillas y los registros de sandboxes y operaciones terminados. Se rechaza mientras la cuenta aún tenga hosts, sandboxes, operaciones sin terminar, eventos pendientes o transferencias activas. Para conservar la cuenta pero bloquear el acceso, archívala.",
     "typeEmailToConfirm": "Escribe el correo del usuario para confirmar",
@@ -596,7 +668,7 @@
       "demoteAction": "Quitar rol de administrador",
       "archiveTitle": "¿Archivar a {{name}}?",
       "archiveDescription": "Se cierra su sesión en todas partes y no puede iniciar sesión. Sus claves de SDK y credenciales de host dejan de funcionar y sus hosts conectados se desconectan. Sus hosts, sandboxes y datos se conservan, y al restaurar la cuenta puede volver a iniciar sesión.",
-      "archiveAction": "Archivar"
+      "archiveAction": "Archivar usuario"
     },
     "cliLogins_one": "{{count}} inicio de sesión de herramientas · {{instances}} instancias",
     "cliLogins_other": "{{count}} inicios de sesión de herramientas · {{instances}} instancias"

@@ -12,6 +12,7 @@ import { orpc } from "@/utils/orpc";
 
 import { BackupStatusCard } from "./backup-status-card";
 import { DataKeyCard } from "./data-key-card";
+import { useAdminReadRetry } from "./use-admin-read-retry";
 
 /** Most recent failed maintenance jobs shown (server maximum is 100). */
 const FAILED_JOB_LIMIT = 50;
@@ -48,8 +49,10 @@ function QueueName({ name }: { name: string }) {
 
 function QueueCounts() {
   const { t, i18n } = useTranslation("admin");
+  const options = orpc.adminObservability.counters.queryOptions();
   const counters = useQuery({
-    ...orpc.adminObservability.counters.queryOptions(),
+    ...options,
+    retry: useAdminReadRetry(options.queryKey),
     meta: { skipGlobalErrorToast: true },
   });
   const number = new Intl.NumberFormat(i18n.language);

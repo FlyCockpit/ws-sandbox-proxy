@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { env } from "@wssp/env/web";
+import { Button } from "@wssp/ui/components/button";
 import {
   Card,
   CardContent,
@@ -11,11 +12,15 @@ import {
 import { Skeleton } from "@wssp/ui/components/skeleton";
 import { cn } from "@wssp/ui/lib/utils";
 import { CheckCircle2, CircleDashed, ListChecks, TriangleAlert } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { AdvancedDetails } from "@/components/advanced-details";
 import { DEFAULT_OBSERVABILITY_SEARCH } from "@/lib/admin-observability-search";
 import { docsUrl } from "@/lib/docs-links";
+import { isQueryAccessError } from "@/lib/query-access-error";
 import { orpc } from "@/utils/orpc";
+
+import { useAdminReadRetry } from "./use-admin-read-retry";
 
 /** `ok`: set up; `optional`: off, and fine to leave off; `missing`: off, and something needs it; `problem`: on but not working. */
 type SetupState = "ok" | "optional" | "missing" | "problem";
@@ -41,8 +46,18 @@ const queryMeta = { meta: { skipGlobalErrorToast: true } };
 export function DeploymentSetupCard({ lang }: { lang: string }) {
   const { t } = useTranslation("admin");
   const appConfig = useQuery({ ...orpc.appConfig.queryOptions(), ...queryMeta });
-  const settings = useQuery({ ...orpc.settings.adminGet.queryOptions(), ...queryMeta });
-  const dataKey = useQuery({ ...orpc.adminDataKeys.status.queryOptions(), ...queryMeta });
+  const settingsOptions = orpc.settings.adminGet.queryOptions();
+  const dataKeyOptions = orpc.adminDataKeys.status.queryOptions();
+  const settings = useQuery({
+    ...settingsOptions,
+    ...queryMeta,
+    retry: useAdminReadRetry(settingsOptions.queryKey),
+  });
+  const dataKey = useQuery({
+    ...dataKeyOptions,
+    ...queryMeta,
+    retry: useAdminReadRetry(dataKeyOptions.queryKey),
+  });
   const backups = useQuery({ ...orpc.queue.backupStatus.queryOptions(), ...queryMeta });
   const tunnel = useQuery({ ...orpc.adminTunnel.get.queryOptions(), ...queryMeta });
   const docsHref = docsUrl(env.VITE_DOCS_URL, "environment");
@@ -97,6 +112,86 @@ export function DeploymentSetupCard({ lang }: { lang: string }) {
       : "optional"
     : null;
 
+  const rows: SetupRowProps[] = [
+    ...(settings.data?.setupKeySet && !isQueryAccessError(settings.error)
+      ? [
+          {
+            id: "setup-key",
+            state: "problem" as const,
+            failed: false,
+            title: t("setup.setupKey.title"),
+            status: t("setup.setupKey.set"),
+          },
+        ]
+      : []),
+    {
+      id: "email",
+      state: emailState,
+      failed: appConfig.isError,
+      onRetry: () => void appConfig.refetch(),
+      title: t("setup.email.title"),
+      status: emailState === "ok" ? t("setup.email.ok") : t("setup.email.missing"),
+    },
+    {
+      id: "image-store",
+      state: imageState,
+      failed: imageUnknown,
+      onRetry: () => void settings.refetch(),
+      title: t("setup.imageStore.title"),
+      status: imageMode ? t(`setup.imageStore.${imageMode}`) : "",
+    },
+    {
+      id: "data-key",
+      state: keyState,
+      failed: dataKey.isError,
+      onRetry: () => void dataKey.refetch(),
+      title: t("setup.dataKey.title"),
+      status: keyState === "ok" ? t("setup.dataKey.ok") : t("setup.dataKey.missing"),
+    },
+    {
+      id: "backups",
+      state: backupState,
+      failed: backups.isError,
+      onRetry: () => void backups.refetch(),
+      title: t("setup.backups.title"),
+      status:
+        backupState === "problem" && backupVerdict === null
+          ? t("setup.backups.unknown")
+          : backupState
+            ? t(`setup.backups.${backupState}`)
+            : "",
+      action: backupState === "problem" ? observabilityLink : null,
+    },
+    {
+      id: "tunnels",
+      state: tunnelState,
+      failed: tunnel.isError,
+      onRetry: () => void tunnel.refetch(),
+      title: t("setup.tunnels.title"),
+      status:
+        tunnelState === "ok"
+          ? t("setup.tunnels.ok", { url: tunnel.data?.apiUrl ?? "" })
+          : t("setup.tunnels.optional"),
+      action: settingsLink,
+    },
+  ];
+  // Each read can put its own problem in view immediately. Keep that row in
+  // place through retry and recovery, and group the other rows after their
+  // first answers. The all-clear message depends on current results.
+  const needsLook = (row: SetupRowProps) =>
+    row.failed || row.state === "missing" || row.state === "problem";
+  const [pinned, setPinned] = useState<ReadonlySet<string>>(() => new Set());
+  const unpinned = rows.filter((row) => needsLook(row) && !pinned.has(row.id));
+  const inViewIds =
+    unpinned.length > 0 ? new Set([...pinned, ...unpinned.map((row) => row.id)]) : pinned;
+  if (inViewIds !== pinned) setPinned(inViewIds);
+  const inView = rows.filter((row) => inViewIds.has(row.id));
+  const rest = rows.filter((row) => !inViewIds.has(row.id));
+  const checking = rest.some((row) => row.state === null);
+  const settled = rest.filter((row) => row.state !== null);
+  const allClear = rows.every((row) => row.state !== null && !needsLook(row));
+  const renderRow = (row: SetupRowProps) => <SetupRow key={row.id} {...row} />;
+
   return (
     <Card data-deployment-setup="">
       <CardHeader className="space-y-2">
@@ -116,87 +211,59 @@ export function DeploymentSetupCard({ lang }: { lang: string }) {
           </a>
         </CardDescription>
       </CardHeader>
-      <CardContent>
-        <ul className="flex min-w-0 flex-col divide-y">
-          {settings.data?.setupKeySet ? (
-            <SetupRow
-              id="setup-key"
-              state="problem"
-              failed={false}
-              title={t("setup.setupKey.title")}
-              status={t("setup.setupKey.set")}
-            />
-          ) : null}
-          <SetupRow
-            id="email"
-            state={emailState}
-            failed={appConfig.isError}
-            title={t("setup.email.title")}
-            status={emailState === "ok" ? t("setup.email.ok") : t("setup.email.missing")}
-          />
-          <SetupRow
-            id="image-store"
-            state={imageState}
-            failed={imageUnknown}
-            title={t("setup.imageStore.title")}
-            status={imageMode ? t(`setup.imageStore.${imageMode}`) : ""}
-          />
-          <SetupRow
-            id="data-key"
-            state={keyState}
-            failed={dataKey.isError}
-            title={t("setup.dataKey.title")}
-            status={keyState === "ok" ? t("setup.dataKey.ok") : t("setup.dataKey.missing")}
-          />
-          <SetupRow
-            id="backups"
-            state={backupState}
-            failed={backups.isError}
-            title={t("setup.backups.title")}
-            status={
-              backupState === "problem" && backupVerdict === null
-                ? t("setup.backups.unknown")
-                : backupState
-                  ? t(`setup.backups.${backupState}`)
-                  : ""
+      <CardContent className="space-y-2">
+        {inView.length > 0 ? (
+          <ul className="flex min-w-0 flex-col divide-y">{inView.map(renderRow)}</ul>
+        ) : null}
+        {checking ? (
+          // One line for every unanswered read, with one constant text, so a
+          // screen reader hears it once and not once per read.
+          <div
+            role="status"
+            data-setup-pending=""
+            className="flex min-w-0 items-center gap-3 py-1 text-sm text-muted-foreground"
+          >
+            <Skeleton aria-hidden className="size-4 shrink-0 rounded-full" />
+            <span>{t("setup.checking")}</span>
+          </div>
+        ) : allClear ? (
+          <p data-setup-all-clear="" className="text-sm text-muted-foreground">
+            {t("setup.allClear")}
+          </p>
+        ) : null}
+        {!checking && settled.length > 0 ? (
+          // Healthy and deliberately-off features stay one click away.
+          <AdvancedDetails
+            data-setup-settled=""
+            summary={t("setup.settledSummary")}
+            preview={
+              <span className="font-sans">
+                {t("setup.settledCount", { count: settled.length })}
+              </span>
             }
-            action={backupState === "problem" ? observabilityLink : null}
-          />
-          <SetupRow
-            id="tunnels"
-            state={tunnelState}
-            failed={tunnel.isError}
-            title={t("setup.tunnels.title")}
-            status={
-              tunnelState === "ok"
-                ? t("setup.tunnels.ok", { url: tunnel.data?.apiUrl ?? "" })
-                : t("setup.tunnels.optional")
-            }
-            action={settingsLink}
-          />
-        </ul>
+          >
+            <ul className="flex min-w-0 flex-col divide-y">{settled.map(renderRow)}</ul>
+          </AdvancedDetails>
+        ) : null}
       </CardContent>
     </Card>
   );
 }
 
-function SetupRow({
-  id,
-  state,
-  failed,
-  title,
-  status,
-  action = null,
-}: {
+type SetupRowProps = {
   id: string;
   state: SetupState | null;
   failed: boolean;
+  /** Re-reads the status this row is built from. */
+  onRetry?: () => void;
   title: string;
   status: string;
   action?: ReactNode;
-}) {
-  const { t } = useTranslation("admin");
-  const Icon = state ? STATE_ICON[state] : null;
+};
+
+function SetupRow({ id, state, failed, onRetry, title, status, action = null }: SetupRowProps) {
+  const { t } = useTranslation(["admin", "common"]);
+  const Icon = state && !failed ? STATE_ICON[state] : null;
   return (
     <li
       data-setup-row={id}
@@ -219,7 +286,23 @@ function SetupRow({
       <div className="flex min-w-0 flex-1 flex-col gap-0.5 text-sm">
         <p className="font-medium">{title}</p>
         {failed ? (
-          <p className="text-muted-foreground">{t("setup.unknown")}</p>
+          <>
+            <p className="text-muted-foreground">{t("admin:setup.unknown")}</p>
+            {onRetry ? (
+              <div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="min-h-[44px]"
+                  aria-label={t("admin:setup.retryAriaLabel", { title })}
+                  onClick={onRetry}
+                >
+                  {t("common:actions.tryAgain")}
+                </Button>
+              </div>
+            ) : null}
+          </>
         ) : state === null ? (
           <Skeleton className="h-4 w-full max-w-sm" />
         ) : (

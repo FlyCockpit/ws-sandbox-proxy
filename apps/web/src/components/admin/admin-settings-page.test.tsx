@@ -213,9 +213,13 @@ describe("admin settings", () => {
     expect(limit("commandTimeoutMaxMs")).toBe("30 minutes");
     expect(limit("sandboxLeaseMaxMs")).toBe("No limit");
     expect(limit("transferOwnerActive")).toBe("4");
-    // Limits have no controls: the three policy toggles and the offload
-    // grace's save are the only buttons.
-    expect(screen.getAllByRole("button")).toHaveLength(4);
+    // Reference only: closed by default, under a title that says whose limits.
+    const limits = document.querySelector<HTMLDetailsElement>("details[data-admin-limits]")!;
+    expect(limits.open).toBe(false);
+    expect(limits.querySelector("summary")?.textContent).toContain(enAdmin.settings.limitsTitle);
+    expect(limits.querySelector("summary")?.textContent).toContain("12 limits");
+    // Limits have no controls.
+    expect(within(limits).queryAllByRole("button")).toHaveLength(0);
   });
 
   it("confirms before turning off the administrator 2FA requirement, then shows the server value", async () => {
@@ -224,7 +228,7 @@ describe("admin settings", () => {
     await screen.findByText(enAdmin.settings.policies.force2faInternalUsers.title);
     await u.click(
       within(policyRow("force2faInternalUsers")).getByRole("button", {
-        name: enAdmin.settings.disable,
+        name: enAdmin.settings.policies.force2faInternalUsers.disableAction,
       }),
     );
     const dialog = await screen.findByRole("alertdialog");
@@ -240,11 +244,16 @@ describe("admin settings", () => {
 
     await u.click(
       within(policyRow("force2faInternalUsers")).getByRole("button", {
-        name: enAdmin.settings.disable,
+        name: enAdmin.settings.policies.force2faInternalUsers.disableAction,
       }),
     );
     const again = await screen.findByRole("alertdialog");
-    await u.click(within(again).getByRole("button", { name: enAdmin.settings.disable }));
+    // The confirm button says what it does, not a bare "Disable".
+    await u.click(
+      within(again).getByRole("button", {
+        name: enAdmin.settings.policies.force2faInternalUsers.disableAction,
+      }),
+    );
     await waitFor(() =>
       expect(policyRow("force2faInternalUsers").getAttribute("data-enabled")).toBe("false"),
     );
@@ -258,12 +267,18 @@ describe("admin settings", () => {
     const u = userEvent.setup();
     server.ignoreWrites = true;
     mount();
-    await screen.findByText(enAdmin.settings.policies.signupEnabled.title);
+    await screen.findByText(enAdmin.settings.policies.signupEnabled.description);
     await u.click(
-      within(policyRow("signupEnabled")).getByRole("button", { name: enAdmin.settings.enable }),
+      within(policyRow("signupEnabled")).getByRole("button", {
+        name: enAdmin.settings.policies.signupEnabled.enableAction,
+      }),
     );
     const dialog = await screen.findByRole("alertdialog");
-    await u.click(within(dialog).getByRole("button", { name: enAdmin.settings.enable }));
+    await u.click(
+      within(dialog).getByRole("button", {
+        name: enAdmin.settings.policies.signupEnabled.enableAction,
+      }),
+    );
     await waitFor(() =>
       expect(server.calls.filter((call) => call.procedure === "adminGet").length).toBe(2),
     );
@@ -275,11 +290,20 @@ describe("admin settings", () => {
     mount(false);
     await screen.findByText(enAdmin.settings.policies.force2faPublicUsers.title);
     expect(screen.getByText(enAdmin.settings.force2faAdminWarning, { exact: false })).toBeTruthy();
+    const blocked = within(policyRow("force2faPublicUsers")).getByRole("button", {
+      name: enAdmin.settings.policies.force2faPublicUsers.enableAction,
+    });
+    expect(blocked).toHaveProperty("disabled", true);
+    // The disabled button points at the warning that explains it.
     expect(
-      within(policyRow("force2faPublicUsers")).getByRole("button", {
-        name: enAdmin.settings.enable,
-      }),
-    ).toHaveProperty("disabled", true);
+      document.getElementById(blocked.getAttribute("aria-describedby") ?? "")?.textContent,
+    ).toContain(enAdmin.settings.force2faAdminWarning);
+    // Sign-up is not blocked by the admin's own 2FA.
+    expect(
+      within(policyRow("signupEnabled"))
+        .getByRole("button", { name: enAdmin.settings.policies.signupEnabled.enableAction })
+        .getAttribute("aria-describedby"),
+    ).toBeNull();
     cleanup();
 
     // A stale session claimed 2FA; the server knows better and refuses.
@@ -287,7 +311,7 @@ describe("admin settings", () => {
     await screen.findByText(enAdmin.settings.policies.force2faPublicUsers.title);
     await u.click(
       within(policyRow("force2faPublicUsers")).getByRole("button", {
-        name: enAdmin.settings.enable,
+        name: enAdmin.settings.policies.force2faPublicUsers.enableAction,
       }),
     );
     const dialog = await screen.findByRole("alertdialog");
@@ -295,7 +319,11 @@ describe("admin settings", () => {
       code: "FORBIDDEN",
       data: { code: "admin.own_two_factor_required" },
     });
-    await u.click(within(dialog).getByRole("button", { name: enAdmin.settings.enable }));
+    await u.click(
+      within(dialog).getByRole("button", {
+        name: enAdmin.settings.policies.force2faPublicUsers.enableAction,
+      }),
+    );
     expect((await within(dialog).findByRole("alert")).textContent).toBe(
       enAdmin.problems.ownTwoFactorRequired,
     );
@@ -306,7 +334,10 @@ describe("admin settings", () => {
     mount();
     await screen.findByText(enAdmin.settings.recoveryNote, { exact: false });
     const links = screen.getAllByRole("link", { name: enAdmin.settings.securityLink });
-    for (const link of links) expect(link.getAttribute("href")).toBe("/en-US/settings/security");
+    for (const link of links) {
+      expect(link.getAttribute("href")).toBe("/en-US/settings/security");
+      expect(link.className).toContain("min-h-11");
+    }
   });
 
   it("classifies which changes weaken a safeguard", () => {
@@ -321,6 +352,10 @@ describe("admin settings", () => {
     const u = userEvent.setup();
     mount();
     expect(await screen.findByText(enAdmin.settings.tunnel.statusOff)).toBeTruthy();
+    // Off and optional: one closed line until an admin opens it.
+    const setup = document.querySelector<HTMLDetailsElement>("details[data-admin-tunnel-setup]")!;
+    expect(setup.open).toBe(false);
+    expect(setup.querySelector("summary")?.textContent).toContain(enAdmin.settings.tunnel.title);
     const url = screen.getByLabelText(enAdmin.settings.tunnel.urlLabel) as HTMLInputElement;
     const credential = screen.getByLabelText(
       enAdmin.settings.tunnel.credentialLabel,
@@ -350,8 +385,32 @@ describe("admin settings", () => {
       }),
     );
     expect(toast.success).toHaveBeenCalledWith(enAdmin.settings.tunnel.saved);
-    // The credential is never echoed back into the form.
-    await waitFor(() => expect(credential.value).toBe(""));
+    // Once configured, the server and credential are shown, not offered as
+    // fields (the server refuses changing them); the credential is never
+    // echoed back. Only the limit stays editable, beside Turn off tunnels.
+    const fixed = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>("[data-tunnel-fixed]");
+      if (!found) throw new Error("not configured yet");
+      return found;
+    });
+    expect(fixed.textContent).toContain("https://tunnel.example.com");
+    expect(fixed.textContent).toContain(enAdmin.settings.tunnel.credentialStored);
+    expect(fixed.textContent).not.toContain("tnsvc_");
+    expect(screen.queryByLabelText(enAdmin.settings.tunnel.urlLabel)).toBeNull();
+    expect(screen.queryByLabelText(enAdmin.settings.tunnel.credentialLabel)).toBeNull();
+    expect(document.querySelector("details[data-admin-tunnel-setup]")).toBeNull();
+    const max = screen.getByLabelText(enAdmin.settings.tunnel.maxLabel) as HTMLInputElement;
+    await u.clear(max);
+    await u.type(max, "25");
+    const card = fixed.closest("form") as HTMLElement;
+    await u.click(within(card).getByRole("button", { name: enCommon.actions.saveChanges }));
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.procedure === "tunnelSet").at(-1)?.input).toEqual({
+        apiUrl: "https://tunnel.example.com",
+        maxTunnelsPerOwner: 25,
+      }),
+    );
+    expect(within(card).getByRole("button", { name: enAdmin.settings.tunnel.clear })).toBeTruthy();
   });
 
   it("offload grace (§6a): shows the server's value, refuses out-of-range input, saves a valid one", async () => {
@@ -361,14 +420,44 @@ describe("admin settings", () => {
       enAdmin.settings.offloadGrace.label,
     )) as HTMLInputElement;
     expect(field.value).toBe("3600");
-    const save = screen.getByRole("button", { name: enAdmin.settings.offloadGrace.save });
+    // Optional and closed by default, showing the value in force as a duration.
+    const section = field.closest<HTMLDetailsElement>("details[data-admin-offload-grace]")!;
+    expect(section.open).toBe(false);
+    expect(section.querySelector("summary")?.textContent).toContain("1 hour");
+    const preview = () => section.querySelector("[data-admin-offload-preview]")?.textContent;
+    expect(preview()).toBe(enAdmin.settings.offloadGrace.preview.replace("{{duration}}", "1 hour"));
+    const save = within(section).getByRole("button", { name: enCommon.actions.saveChanges });
     await u.clear(field);
     await u.type(field, "604801");
-    await u.click(save);
+    // Above the maximum: the reason shows as it is typed, in place of the
+    // read-back, and the same single message stays after a refused submit.
     expect(await screen.findByText(enAdmin.settings.offloadGrace.invalid)).toBeTruthy();
+    expect(preview()).toBeUndefined();
+    expect(field.getAttribute("aria-invalid")).toBe("true");
+    await u.click(save);
+    await waitFor(() => expect(document.activeElement).toBe(field));
+    expect(screen.getAllByText(enAdmin.settings.offloadGrace.invalid)).toHaveLength(1);
     expect(updates()).toEqual([]);
+    // The read-back sits with the field, before the submit button.
+    await u.clear(field);
+    await u.type(field, "5400");
+    expect(screen.queryByText(enAdmin.settings.offloadGrace.invalid)).toBeNull();
+    const readBack = section.querySelector("[data-admin-offload-preview]")!;
+    expect(readBack.textContent).toBe(
+      enAdmin.settings.offloadGrace.preview.replace("{{duration}}", "90 minutes"),
+    );
+    expect(readBack.parentElement?.contains(field)).toBe(true);
+    expect(readBack.compareDocumentPosition(save) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // A number input takes no thousands separator, so the hint and the error
+    // show the limits the way they have to be typed.
+    expect(enAdmin.settings.offloadGrace.hint).toContain("604800");
+    expect(enAdmin.settings.offloadGrace.invalid).toContain("604800");
+    await u.clear(field);
+    await u.type(field, "604800");
+    expect(preview()).toBe(enAdmin.settings.offloadGrace.preview.replace("{{duration}}", "7 days"));
     await u.clear(field);
     await u.type(field, "0");
+    expect(preview()).toBe(enAdmin.settings.offloadGrace.previewZero);
     await u.click(save);
     await waitFor(() =>
       expect(updates()).toEqual([

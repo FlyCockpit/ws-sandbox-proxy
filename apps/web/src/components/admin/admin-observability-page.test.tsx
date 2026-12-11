@@ -37,6 +37,17 @@ const server = vi.hoisted(() => ({
   operations: [] as unknown[],
   listError: null as unknown,
   users: [] as { id: string; name: string; email: string }[],
+  /** Lease counts and the two webhook failure counts the counters report. */
+  leases: 0,
+  webhookFailures: 0,
+  endpointState: "sustained_failures" as "enabled" | "sustained_failures",
+  /** When set, the webhook endpoint list fails to load. */
+  endpointsError: null as unknown,
+  /** When set, the webhook endpoint list does not answer until it resolves. */
+  endpointsGate: null as Promise<void> | null,
+  /** When set, the counters read fails (the lists still load). */
+  countersError: null as unknown,
+  countersGate: null as Promise<void> | null,
 }));
 
 vi.mock("@wssp/ui/components/sileo", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
@@ -55,6 +66,10 @@ vi.mock("@/utils/orpc", () => {
       queryFn: async () => {
         server.calls.push({ procedure, input });
         if (server.listError) throw server.listError;
+        if (procedure === "counters") {
+          if (server.countersGate) await server.countersGate;
+          if (server.countersError) throw server.countersError;
+        }
         return structuredClone(respond(input));
       },
     }),
@@ -84,18 +99,24 @@ vi.mock("@/utils/orpc", () => {
           sandboxes: 5,
           operations: 1200,
           leases: {
-            expiredPending: 11,
-            unacknowledgedRenewals: 12,
-            hostEnforced: 13,
-            quarantinedHosts: 14,
-            relayOutbox: 15,
+            expiredPending: server.leases,
+            unacknowledgedRenewals: server.leases && server.leases + 1,
+            hostEnforced: server.leases && server.leases + 2,
+            quarantinedHosts: server.leases && server.leases + 3,
+            relayOutbox: server.leases && server.leases + 4,
           },
           queues: [],
           webhooks: {
             endpoints: 4,
             enabled: 3,
-            disabledForFailures: 1,
-            deliveries24h: { PENDING: 2, IN_FLIGHT: 0, SUCCEEDED: 9, FAILED: 1, CANCELLED: 0 },
+            disabledForFailures: server.webhookFailures,
+            deliveries24h: {
+              PENDING: 2,
+              IN_FLIGHT: 0,
+              SUCCEEDED: 9,
+              FAILED: server.webhookFailures,
+              CANCELLED: 0,
+            },
             oldestPendingAgeSeconds: 30,
             errorClasses24h: [],
           },
@@ -109,22 +130,26 @@ vi.mock("@/utils/orpc", () => {
             queryKey: ["adminObservability", "listWebhookEndpoints"],
             initialPageParam: options.initialPageParam,
             getNextPageParam: options.getNextPageParam,
-            queryFn: async () => ({
-              items: [
-                {
-                  id: "whe-1",
-                  ownerId: "owner-9",
-                  owner: { name: "Grace", email: "grace@example.test" },
-                  createdAt: new Date(0),
-                  host: "hooks.example.com",
-                  state: "sustained_failures",
-                  consecutiveFailures: 21,
-                  failingSince: null,
-                  lastSuccessAt: null,
-                },
-              ],
-              nextCursor: null,
-            }),
+            queryFn: async () => {
+              if (server.endpointsGate) await server.endpointsGate;
+              if (server.endpointsError) throw server.endpointsError;
+              return {
+                items: [
+                  {
+                    id: "whe-1",
+                    ownerId: "owner-9",
+                    owner: { name: "Grace", email: "grace@example.test" },
+                    createdAt: new Date(0),
+                    host: "hooks.example.com",
+                    state: server.endpointState,
+                    consecutiveFailures: server.endpointState === "sustained_failures" ? 21 : 0,
+                    failingSince: null,
+                    lastSuccessAt: null,
+                  },
+                ],
+                nextCursor: null,
+              };
+            },
           }),
         },
         listHosts: list(
@@ -213,8 +238,13 @@ function Harness({ initial }: { initial: ObservabilitySearch }) {
   );
 }
 
+let client: QueryClient;
+/** A counters refetch, as window focus or the totals' Try again would do. */
+const refetchCounters = () =>
+  act(() => client.refetchQueries({ queryKey: ["adminObservability", "counters"] }));
+
 function mount(initial: Partial<ObservabilitySearch> = {}) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
       <I18nextProvider i18n={i18n}>
@@ -232,6 +262,14 @@ beforeEach(() => {
   server.calls = [];
   server.listError = null;
   server.users = [];
+  // The long-standing fixture: every lease count and both failure counts non-zero.
+  server.leases = 11;
+  server.webhookFailures = 1;
+  server.endpointState = "sustained_failures";
+  server.endpointsError = null;
+  server.endpointsGate = null;
+  server.countersError = null;
+  server.countersGate = null;
   server.sandboxes = [];
   server.operations = [];
   server.hostPages = {
@@ -274,7 +312,11 @@ describe("admin observability", () => {
     const u = userEvent.setup();
     mount();
     expect((await screen.findByText("1,200")).getAttribute("data-counter")).toBe("operations");
-    const leases = screen.getByRole("region", { name: enAdmin.observability.leases.ariaLabel });
+    const leases = screen.getByRole("region", { name: enAdmin.observability.leases.title });
+    // Non-zero backlog opens its section and marks each count that is not zero.
+    const leaseSection = leases.closest<HTMLDetailsElement>("details[data-admin-leases]")!;
+    await waitFor(() => expect(leaseSection.open).toBe(true));
+    expect(leases.querySelectorAll("[data-counter-attention]")).toHaveLength(5);
     expect(
       [...leases.querySelectorAll("[data-counter]")].map((tile) => [
         tile.getAttribute("data-counter"),
@@ -321,11 +363,14 @@ describe("admin observability", () => {
     await screen.findByText("h-1");
 
     // Clicking an owner id narrows the view to that owner.
-    await u.click(
-      screen.getByRole("button", {
-        name: enAdmin.observability.filterByOwner.replace("{{id}}", "owner-1"),
-      }),
+    const ownerButton = screen.getByRole("button", {
+      name: enAdmin.observability.filterByOwner.replace("{{name}}", "Ada Lovelace"),
+    });
+    // The accessible name starts with the visible text (WCAG 2.5.3).
+    expect(ownerButton.getAttribute("aria-label")?.startsWith(ownerButton.textContent ?? "-")).toBe(
+      true,
     );
+    await u.click(ownerButton);
     expect(currentSearch.owner).toBe("owner-1");
     await waitFor(() =>
       expect(hostCalls().at(-1)?.input).toEqual({
@@ -400,7 +445,7 @@ describe("admin observability", () => {
     await screen.findByText("h-3");
     await u.click(
       screen.getByRole("button", {
-        name: enAdmin.observability.showHostSandboxes.replace("{{id}}", "h-3"),
+        name: enAdmin.observability.showHostSandboxes.replace("{{target}}", "h-3"),
       }),
     );
     await screen.findByText("sbx-1");
@@ -415,7 +460,15 @@ describe("admin observability", () => {
     });
     expect(screen.getByText(enSandboxes.state.READY)).toBeTruthy();
     expect(screen.getByText("Generation 7")).toBeTruthy();
-    expect(screen.getByText("2 vCPU · 3072 MiB · 32 GiB")).toBeTruthy();
+    expect(screen.getByText("2 vCPU · 3,072 MiB · 32 GiB")).toBeTruthy();
+    // Row actions name what they act on, starting with their visible text.
+    const sandboxRow = document.querySelector('tr[data-row-id="sbx-1"]') as HTMLElement;
+    expect(
+      within(sandboxRow).getByRole("button", { name: "Operations for quiet-otter" }).textContent,
+    ).toBe(enAdmin.observability.rowActions.operations);
+    expect(
+      within(sandboxRow).getByRole("button", { name: "Filter by host rack-2" }).textContent,
+    ).toBe(enAdmin.observability.rowActions.filterByHost);
     // Owner-chosen names sit above their id chips.
     const row = document.querySelector('tr[data-row-id="sbx-1"]') as HTMLElement;
     const names = [...row.querySelectorAll("[data-admin-name]")].map((node) => node.textContent);
@@ -487,10 +540,54 @@ describe("admin observability", () => {
     expect((await screen.findAllByText(enAdmin.observability.loadFailed)).length).toBeGreaterThan(
       0,
     );
-    expect(screen.queryByText(enAdmin.observability.empty)).toBeNull();
+    expect(screen.queryByText(enAdmin.observability.emptyUnfiltered.hosts)).toBeNull();
+    expect(screen.queryByText(enAdmin.observability.emptyFiltered.hosts)).toBeNull();
     expect(
       screen.getAllByRole("button", { name: enCommon.actions.tryAgain }).length,
     ).toBeGreaterThan(0);
+  });
+
+  it("tells an empty list from a filtered one, and Clear filters recovers", async () => {
+    server.hostPages = { "": { items: [], nextCursor: null } };
+    const u = userEvent.setup();
+    mount();
+    expect(await screen.findByText(enAdmin.observability.emptyUnfiltered.hosts)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: enAdmin.observability.filters.clear })).toBeNull();
+    cleanup();
+
+    mount({ hostStatus: "STALE" });
+    const title = await screen.findByText(enAdmin.observability.emptyFiltered.hosts);
+    const empty = title.closest("section") as HTMLElement;
+    // Two clear controls are on screen (filter bar and empty state); they do
+    // the same thing under different names, both starting with the visible words.
+    const clears = screen.getAllByRole("button", { name: /^Clear filters/ });
+    expect(clears.map((button) => button.getAttribute("aria-label") ?? button.textContent)).toEqual(
+      [enAdmin.observability.filters.clear, enAdmin.observability.emptyFilteredClear.hosts],
+    );
+    expect(clears[1]?.textContent).toBe(enAdmin.observability.filters.clear);
+    await u.click(
+      within(empty).getByRole("button", { name: enAdmin.observability.emptyFilteredClear.hosts }),
+    );
+    expect(currentSearch.hostStatus).toBe("all");
+    expect(await screen.findByText(enAdmin.observability.emptyUnfiltered.hosts)).toBeTruthy();
+  });
+
+  it("an owner picked from a webhook endpoint on Maintenance opens that owner's hosts", async () => {
+    const u = userEvent.setup();
+    mount({ tab: "maintenance" });
+    await screen.findByTestId("maintenance");
+    const endpoint = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>('[data-webhook-endpoint="whe-1"]');
+      if (!found) throw new Error("no endpoint");
+      return found;
+    });
+    await u.click(
+      within(endpoint).getByRole("button", {
+        name: enAdmin.observability.filterByOwner.replace("{{name}}", "Grace"),
+      }),
+    );
+    expect(currentSearch).toMatchObject({ tab: "hosts", owner: "owner-9" });
+    await waitFor(() => expect(hostCalls().at(-1)?.input?.ownerId).toBe("owner-9"));
   });
 
   it("puts maintenance status inside observability", async () => {
@@ -510,6 +607,21 @@ it("shows webhook counters and endpoint hosts as metadata only", async () => {
   expect(row?.textContent).toContain(enAdmin.observability.webhooks.state.sustained_failures);
   expect(row?.textContent).not.toMatch(/\/|\?|token/);
   expect(document.querySelector('[data-counter="disabledForFailures"]')?.textContent).toBe("1");
+  // Failures open the webhook section; its list says "domain", not "host".
+  const section = row?.closest<HTMLDetailsElement>("details[data-admin-webhooks]");
+  expect(section?.querySelector("summary")?.textContent).toContain(
+    enAdmin.observability.webhooks.title,
+  );
+  await waitFor(() => expect(section?.open).toBe(true));
+  expect(
+    screen.getByRole("heading", { name: enAdmin.observability.webhooks.listLabel }),
+  ).toBeTruthy();
+  expect(enAdmin.observability.webhooks.listLabel).not.toMatch(/host/i);
+  const tile = (key: string) =>
+    document.querySelector<HTMLElement>(`[data-counter="${key}"]`)?.parentElement;
+  expect(tile("disabledForFailures")?.dataset.counterAttention).toBe("");
+  // Healthy counts are not marked.
+  expect(tile("endpoints")?.dataset.counterAttention).toBeUndefined();
 });
 
 it("shows owners by name with ids in copy chips, full labels, durations and singular counts", async () => {
@@ -542,7 +654,7 @@ it("shows owners by name with ids in copy chips, full labels, durations and sing
   // Clicking the owner's name narrows to them and the filter shows the name.
   await u.click(
     within(row).getByRole("button", {
-      name: enAdmin.observability.filterByOwner.replace("{{id}}", "owner-1"),
+      name: enAdmin.observability.filterByOwner.replace("{{name}}", "Ada Lovelace"),
     }),
   );
   expect(currentSearch.owner).toBe("owner-1");
@@ -557,4 +669,322 @@ it("formats ages as coarse durations", async () => {
   expect(formatAgeSeconds(125, "en-US")).toBe("2 min");
   expect(formatAgeSeconds(3 * 3600 + 5 * 60, "en-US")).toBe("3 hr 5 min");
   expect(formatAgeSeconds(2 * 86400 + 4 * 3600, "en-US")).toBe("2 days 4 hr");
+});
+
+describe("observability counter sections belong to the reader once shown", () => {
+  const section = (name: "leases" | "webhooks") =>
+    waitFor(() => {
+      const found = document.querySelector<HTMLDetailsElement>(`details[data-admin-${name}]`);
+      if (!found) throw new Error(`no ${name} section`);
+      return found;
+    });
+  const preview = (details: HTMLDetailsElement) =>
+    details.querySelector("summary [data-attention-preview]")?.textContent;
+  const toggle = async (u: ReturnType<typeof userEvent.setup>, details: HTMLDetailsElement) => {
+    const summary = details.querySelector("summary") as HTMLElement;
+    summary.tabIndex = 0; // jsdom does not make <summary> focusable by itself
+    await u.click(summary);
+    summary.focus();
+    return summary;
+  };
+
+  it.each([
+    { name: "leases", from: "clear", to: "anomaly" },
+    { name: "leases", from: "anomaly", to: "clear" },
+    { name: "webhooks", from: "clear", to: "anomaly" },
+    { name: "webhooks", from: "anomaly", to: "clear" },
+  ] as const)(
+    "a hand-toggled $name section survives a refetch from $from to $to",
+    async ({ name, from, to }) => {
+      const set = (state: "clear" | "anomaly") => {
+        server.leases = state === "anomaly" ? 11 : 0;
+        server.webhookFailures = state === "anomaly" ? 1 : 0;
+      };
+      set(from);
+      server.endpointState = "enabled";
+      let release = () => {};
+      server.endpointsGate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const u = userEvent.setup();
+      mount();
+      const details = await section(name);
+      // Seeded from the counts known at mount: open only when something is wrong.
+      expect(details.open).toBe(from === "anomaly");
+      const summary = await toggle(u, details);
+      await waitFor(() => expect(details.open).toBe(from !== "anomaly"));
+      expect(document.activeElement).toBe(summary);
+
+      await act(async () => release());
+      set(to);
+      await refetchCounters();
+      // The new counts arrived (the tiles show them)…
+      const tile = name === "leases" ? "expiredPending" : "failed24h";
+      await waitFor(() =>
+        expect(document.querySelector(`[data-counter="${tile}"]`)?.textContent).toBe(
+          to === "anomaly" ? (name === "leases" ? "11" : "1") : "0",
+        ),
+      );
+      // …and nothing moved: same element, same open state, same focus.
+      expect(document.querySelector(`details[data-admin-${name}]`)).toBe(details);
+      expect(details.isConnected).toBe(true);
+      expect(details.open).toBe(from !== "anomaly");
+      expect(document.activeElement).toBe(summary);
+      expect(summary.isConnected).toBe(true);
+    },
+  );
+
+  it("a closed section whose counts become non-zero says so in its summary", async () => {
+    server.leases = 0;
+    server.webhookFailures = 0;
+    server.endpointState = "enabled";
+    mount();
+    const leases = await section("leases");
+    const webhooks = await section("webhooks");
+    expect(leases.open).toBe(false);
+    expect(webhooks.open).toBe(false);
+    expect(preview(leases)).toBeUndefined();
+    expect(preview(webhooks)).toBeUndefined();
+    expect(leases.querySelector("summary")?.textContent).toContain(
+      enAdmin.observability.nothingWaiting,
+    );
+    await waitFor(() =>
+      expect(webhooks.querySelector("summary")?.textContent).toContain(
+        enAdmin.observability.webhooks.noFailures,
+      ),
+    );
+
+    server.leases = 7;
+    server.webhookFailures = 2;
+    await refetchCounters();
+    await waitFor(() => expect(preview(leases)).toBe("5 counts need attention"));
+    expect(preview(webhooks)).toBe("2 counts need attention");
+    // Still closed, and no longer claiming all is well.
+    expect(leases.open).toBe(false);
+    expect(webhooks.open).toBe(false);
+    expect(leases.querySelector("summary")?.textContent).not.toContain(
+      enAdmin.observability.nothingWaiting,
+    );
+    expect(webhooks.querySelector("summary")?.textContent).not.toContain(
+      enAdmin.observability.webhooks.noFailures,
+    );
+    // The marker is the same amber as the tiles it counts.
+    expect(leases.querySelector("summary [data-attention-preview] span")?.className).toContain(
+      "amber",
+    );
+
+    server.leases = 0;
+    server.webhookFailures = 0;
+    await refetchCounters();
+    await waitFor(() => expect(preview(leases)).toBeUndefined());
+    expect(preview(webhooks)).toBeUndefined();
+  });
+
+  it("a failure count shows while the endpoint list has not answered", async () => {
+    server.leases = 0;
+    server.webhookFailures = 2;
+    let release = () => {};
+    server.endpointsGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const user = userEvent.setup();
+    mount();
+    // Mounted and seeded on the counters alone: open, with the count.
+    const webhooks = await section("webhooks");
+    expect(webhooks.open).toBe(true);
+    expect(webhooks.querySelector('[data-counter="failed24h"]')?.textContent).toBe("2");
+    expect(client.getQueryState(["adminObservability", "listWebhookEndpoints"])?.status).toBe(
+      "pending",
+    );
+    expect(within(webhooks).queryByText("hooks.example.com")).toBeNull();
+    const summary = await toggle(user, webhooks);
+    await waitFor(() => expect(webhooks.open).toBe(false));
+    // The list answers later, inside the same section, without reopening it.
+    await act(async () => release());
+    expect(await within(webhooks).findByText("hooks.example.com")).toBeTruthy();
+    expect(document.querySelector("details[data-admin-webhooks]")).toBe(webhooks);
+    expect(webhooks.open).toBe(false);
+    expect(document.activeElement).toBe(summary);
+  });
+
+  it("shows unhealthy endpoints with counters pending and keeps the explicit toggle on their arrival", async () => {
+    server.webhookFailures = 0;
+    let release = () => {};
+    server.countersGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const user = userEvent.setup();
+    mount();
+    const webhooks = await section("webhooks");
+    expect(webhooks.open).toBe(true);
+    const endpoint = within(
+      webhooks.querySelector<HTMLElement>('[data-webhook-endpoint="whe-1"]')!,
+    );
+    expect(endpoint.getByText("hooks.example.com")).toBeTruthy();
+    expect(
+      endpoint.getByText(enAdmin.observability.webhooks.state.sustained_failures),
+    ).toBeTruthy();
+    expect(endpoint.getByText("21 consecutive failures")).toBeTruthy();
+    expect(webhooks.querySelector('[data-counter="failed24h"]')).toBeNull();
+    expect(document.querySelector("details[data-admin-leases]")).toBeNull();
+    const summary = await toggle(user, webhooks);
+    await waitFor(() => expect(webhooks.open).toBe(false));
+    expect(preview(webhooks)).toBe(enAdmin.observability.webhooks.listAttentionPreview);
+
+    await act(async () => release());
+    await waitFor(() =>
+      expect(webhooks.querySelector('[data-counter="failed24h"]')?.textContent).toBe("0"),
+    );
+    expect(document.querySelector("details[data-admin-webhooks]")).toBe(webhooks);
+    expect(webhooks.open).toBe(false);
+    expect(document.activeElement).toBe(summary);
+    expect(preview(webhooks)).toBe(enAdmin.observability.webhooks.listAttentionPreview);
+  });
+
+  it("shows unhealthy endpoints after a failed first counters read and recovers in place", async () => {
+    server.leases = 7;
+    server.webhookFailures = 2;
+    server.countersError = new Error("network");
+    mount();
+    expect(await screen.findByText(enAdmin.observability.summaryLoadFailed)).toBeTruthy();
+    const webhooks = await section("webhooks");
+    expect(webhooks.open).toBe(true);
+    expect(await within(webhooks).findByText("hooks.example.com")).toBeTruthy();
+    expect(document.querySelector("details[data-admin-leases]")).toBeNull();
+    expect(webhooks.querySelector('[data-counter="failed24h"]')).toBeNull();
+    server.countersError = null;
+    await refetchCounters();
+    expect((await section("leases")).open).toBe(true);
+    expect(document.querySelector("details[data-admin-webhooks]")).toBe(webhooks);
+    expect(webhooks.open).toBe(true);
+    expect(webhooks.querySelector('[data-counter="failed24h"]')?.textContent).toBe("2");
+  });
+
+  it("makes an endpoint failure retryable before the counters have answered", async () => {
+    server.webhookFailures = 0;
+    server.endpointsError = new Error("network");
+    let release = () => {};
+    server.countersGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const user = userEvent.setup();
+    mount();
+    expect(await screen.findByText(enAdmin.observability.webhooks.loadFailed)).toBeTruthy();
+    expect(document.querySelector("details[data-admin-webhooks]")).toBeNull();
+
+    server.endpointsError = null;
+    await user.click(screen.getByRole("button", { name: enCommon.actions.tryAgain }));
+    await waitFor(() =>
+      expect(screen.queryByText(enAdmin.observability.webhooks.loadFailed)).toBeNull(),
+    );
+    const webhooks = await section("webhooks");
+    expect(webhooks.open).toBe(true);
+    expect(await within(webhooks).findByText("hooks.example.com")).toBeTruthy();
+    expect(webhooks.querySelector('[data-counter="failed24h"]')).toBeNull();
+
+    await act(async () => release());
+    expect(document.querySelector("details[data-admin-webhooks]")).toBe(webhooks);
+    expect(webhooks.open).toBe(true);
+  });
+
+  it("clears warm counter projections on denial through a failed retry and restores them on success", async () => {
+    mount();
+    const leases = await section("leases");
+    const webhooks = await section("webhooks");
+    const total = () => document.querySelector('[data-counter="users"]');
+    const lease = () => leases.querySelector('[data-counter="expiredPending"]');
+    const webhook = () => webhooks.querySelector('[data-counter="failed24h"]');
+    await waitFor(() => expect(webhook()?.textContent).toBe("1"));
+
+    server.countersError = new Error("network");
+    await refetchCounters();
+    expect(await screen.findByText(enAdmin.observability.summaryLoadFailed)).toBeTruthy();
+    expect(lease()?.textContent).toBe("11");
+    expect(webhook()?.textContent).toBe("1");
+
+    for (const error of [{ code: "NOT_FOUND" }, new Error("network")]) {
+      server.countersError = error;
+      await refetchCounters();
+      await waitFor(() => {
+        expect(webhook()).toBeNull();
+        expect(client.getQueryData(["adminObservability", "counters", undefined])).toBeUndefined();
+      });
+      expect(lease()).toBeNull();
+      expect(total()).toBeNull();
+      expect(preview(leases)).toBeUndefined();
+      expect(preview(webhooks)).toBe(enAdmin.observability.webhooks.listAttentionPreview);
+      expect(within(webhooks).getByText("hooks.example.com")).toBeTruthy();
+    }
+
+    server.countersError = null;
+    await refetchCounters();
+    await waitFor(() => expect(webhook()?.textContent).toBe("1"));
+    expect(lease()?.textContent).toBe("11");
+    expect(total()?.textContent).toBe("3");
+  });
+
+  it("keeps denied webhook rows hidden through a failed retry while counters remain readable", async () => {
+    mount();
+    const webhooks = await section("webhooks");
+    expect(await within(webhooks).findByText("hooks.example.com")).toBeTruthy();
+    const queryKey = ["adminObservability", "listWebhookEndpoints"];
+
+    for (const error of [{ status: 403 }, new Error("network")]) {
+      server.endpointsError = error;
+      await act(() => client.refetchQueries({ queryKey }));
+      expect(
+        await within(webhooks).findByText(enAdmin.observability.webhooks.loadFailed),
+      ).toBeTruthy();
+      expect(within(webhooks).queryByText("hooks.example.com")).toBeNull();
+      expect(client.getQueryData(queryKey)).toBeUndefined();
+      expect(webhooks.querySelector('[data-counter="failed24h"]')?.textContent).toBe("1");
+    }
+
+    server.endpointsError = null;
+    await act(() => client.refetchQueries({ queryKey }));
+    expect(await within(webhooks).findByText("hooks.example.com")).toBeTruthy();
+    expect(webhooks.open).toBe(true);
+  });
+
+  it("a failed endpoint list is named by the closed summary, and a successful retry keeps the list in view", async () => {
+    server.leases = 0;
+    server.webhookFailures = 0;
+    server.endpointsError = new Error("network");
+    const u = userEvent.setup();
+    mount();
+    const webhooks = await section("webhooks");
+    // The list failing does not open the section; the summary says so instead.
+    expect(webhooks.open).toBe(false);
+    await waitFor(() =>
+      expect(preview(webhooks)).toBe(enAdmin.observability.webhooks.listFailedPreview),
+    );
+    await toggle(u, webhooks);
+    await waitFor(() => expect(webhooks.open).toBe(true));
+    expect(within(webhooks).getByText(enAdmin.observability.webhooks.loadFailed)).toBeTruthy();
+
+    server.endpointsError = null;
+    await u.click(within(webhooks).getByRole("button", { name: enCommon.actions.tryAgain }));
+    expect(await within(webhooks).findByText("hooks.example.com")).toBeTruthy();
+    // Same section, still open, with the list the admin asked for.
+    expect(document.querySelector("details[data-admin-webhooks]")).toBe(webhooks);
+    expect(webhooks.isConnected).toBe(true);
+    expect(webhooks.open).toBe(true);
+    expect(preview(webhooks)).toBe(enAdmin.observability.webhooks.listAttentionPreview);
+  });
+
+  it("names both problems when a failure count and a failed endpoint list coincide", async () => {
+    server.leases = 0;
+    server.webhookFailures = 3;
+    server.endpointsError = new Error("network");
+    const u = userEvent.setup();
+    mount();
+    const webhooks = await section("webhooks");
+    await toggle(u, webhooks);
+    await waitFor(() => expect(webhooks.open).toBe(false));
+    await waitFor(() =>
+      expect(preview(webhooks)).toBe(
+        `2 counts need attention · ${enAdmin.observability.webhooks.listFailedPreview}`,
+      ),
+    );
+  });
 });

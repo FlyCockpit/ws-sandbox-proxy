@@ -13,11 +13,12 @@ import {
 import { toast } from "@wssp/ui/components/sileo";
 import { Skeleton } from "@wssp/ui/components/skeleton";
 import { TextField } from "@wssp/ui/components/text-field";
+import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
 import { cn } from "@wssp/ui/lib/utils";
-import { Archive, Gauge, Shield } from "lucide-react";
-import { useState } from "react";
+import { Shield } from "lucide-react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { z } from "zod";
+import { AdvancedDetails } from "@/components/advanced-details";
 import { InlineRetry } from "@/components/inline-retry";
 import { PageHeader, PageShell } from "@/components/page-shell";
 import { type AdminProblem, adminProblem, adminProblemKey } from "@/lib/admin-errors";
@@ -26,6 +27,7 @@ import { orpc } from "@/utils/orpc";
 
 import { AdminConfirmDialog } from "./admin-confirm-dialog";
 import { TunnelServerCard } from "./tunnel-server-card";
+import { useAdminReadRetry } from "./use-admin-read-retry";
 
 type AdminSettings = Awaited<ReturnType<AppRouterClient["settings"]["adminGet"]>>;
 type PolicyKey = "signupEnabled" | "force2faInternalUsers" | "force2faPublicUsers";
@@ -36,6 +38,8 @@ const POLICY_KEYS: readonly PolicyKey[] = [
   "force2faPublicUsers",
   "signupEnabled",
 ];
+
+const FORCE_2FA_WARNING_ID = "admin-force-2fa-warning";
 
 /** A change that removes a safeguard (weaker security or wider access). */
 export function isWeakeningChange(change: PolicyChange): boolean {
@@ -52,8 +56,10 @@ export function isWeakeningChange(change: PolicyChange): boolean {
 export function AdminSettingsPage({ lang, adminHas2FA }: { lang: string; adminHas2FA: boolean }) {
   const { t } = useTranslation(["admin", "common"]);
   const queryClient = useQueryClient();
+  const options = orpc.settings.adminGet.queryOptions();
   const settings = useQuery({
-    ...orpc.settings.adminGet.queryOptions(),
+    ...options,
+    retry: useAdminReadRetry(options.queryKey),
     meta: { skipGlobalErrorToast: true },
   });
   const [change, setChange] = useState<PolicyChange | null>(null);
@@ -111,12 +117,12 @@ export function AdminSettingsPage({ lang, adminHas2FA }: { lang: string; adminHa
             </CardHeader>
             <CardContent className="space-y-4">
               {!adminHas2FA ? (
-                <p className="text-sm text-destructive">
+                <p id={FORCE_2FA_WARNING_ID} className="text-sm text-destructive">
                   {t("admin:settings.force2faAdminWarning")}{" "}
                   <Link
                     to="/$lang/settings/security"
                     params={{ lang }}
-                    className="font-medium underline underline-offset-2"
+                    className="inline-flex min-h-11 items-center font-medium underline underline-offset-2"
                   >
                     {t("admin:settings.securityLink")}
                   </Link>
@@ -147,7 +153,7 @@ export function AdminSettingsPage({ lang, adminHas2FA }: { lang: string; adminHa
             <Link
               to="/$lang/settings/security"
               params={{ lang }}
-              className="font-medium text-foreground underline underline-offset-2"
+              className="inline-flex min-h-11 items-center font-medium text-foreground underline underline-offset-2"
             >
               {t("admin:settings.securityLink")}
             </Link>
@@ -168,7 +174,9 @@ export function AdminSettingsPage({ lang, adminHas2FA }: { lang: string; adminHa
           description={t(
             `admin:settings.confirm.${change.key}.${change.next ? "on" : "off"}Description`,
           )}
-          confirmLabel={t(change.next ? "admin:settings.enable" : "admin:settings.disable")}
+          confirmLabel={t(
+            `admin:settings.policies.${change.key}.${change.next ? "enableAction" : "disableAction"}`,
+          )}
           pendingLabel={t("admin:settings.updating")}
           destructive={isWeakeningChange(change)}
           isPending={update.isPending}
@@ -221,9 +229,11 @@ function PolicyRow({
         size="sm"
         className="min-h-[44px] shrink-0 self-start"
         disabled={isUpdating || (!enabled && enableBlocked)}
+        // Why it is off: the warning above the policies says what to do first.
+        aria-describedby={!enabled && enableBlocked ? FORCE_2FA_WARNING_ID : undefined}
         onClick={() => onChange(!enabled)}
       >
-        {enabled ? t("settings.disable") : t("settings.enable")}
+        {t(`settings.policies.${policy}.${enabled ? "disableAction" : "enableAction"}`)}
       </Button>
     </div>
   );
@@ -238,7 +248,8 @@ const CONSUMED_GRACE_KEY = "sandbox.offload.consumedGraceSeconds";
  * (a salvage window only; never restorable). Deployment-wide, admin only.
  */
 function OffloadGraceCard({ seconds, onSaved }: { seconds: number; onSaved: () => void }) {
-  const { t } = useTranslation("admin");
+  const { t, i18n } = useTranslation(["admin", "common"]);
+  const formRef = useRef<HTMLFormElement>(null);
   const [problem, setProblem] = useState<AdminProblem | null>(null);
   const save = useMutation({
     ...orpc.settings.update.mutationOptions(),
@@ -248,21 +259,13 @@ function OffloadGraceCard({ seconds, onSaved }: { seconds: number; onSaved: () =
   });
   const form = useForm({
     defaultValues: { grace: String(seconds) },
-    validators: {
-      onSubmit: z.object({
-        grace: z
-          .string()
-          .refine(
-            (value) =>
-              /^(0|[1-9][0-9]*)$/.test(value.trim()) && Number(value) <= CONSUMED_GRACE_MAX_SECONDS,
-            t("settings.offloadGrace.invalid"),
-          ),
-      }),
+    onSubmitInvalid: () => {
+      focusFirstInvalidField(formRef.current);
     },
     onSubmit: async ({ value }) => {
       try {
         await save.mutateAsync({ key: CONSUMED_GRACE_KEY, value: value.grace.trim() });
-        toast.success(t("settings.offloadGrace.saved"));
+        toast.success(t("admin:settings.offloadGrace.saved"));
         onSaved();
       } catch {
         // Explained inline from the typed error (see `problem`).
@@ -271,59 +274,96 @@ function OffloadGraceCard({ seconds, onSaved }: { seconds: number; onSaved: () =
   });
   return (
     <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <Archive aria-hidden className="size-5" />
-          {t("settings.offloadGrace.title")}
-        </CardTitle>
-        <CardDescription>{t("settings.offloadGrace.description")}</CardDescription>
-      </CardHeader>
       <CardContent>
-        <form
-          noValidate
-          className="flex min-w-0 flex-col gap-4 sm:flex-row sm:items-end"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void form.handleSubmit();
-          }}
+        <AdvancedDetails
+          data-admin-offload-grace=""
+          summary={t("admin:settings.offloadGrace.title")}
+          preview={
+            <span className="font-sans">
+              {seconds === 0
+                ? t("admin:settings.offloadGrace.immediately")
+                : formatDuration(seconds * 1000, i18n.language)}
+            </span>
+          }
         >
-          <form.Field name="grace">
-            {(field) => (
-              <TextField
-                field={field}
-                label={t("settings.offloadGrace.label")}
-                description={t("settings.offloadGrace.hint")}
-                type="number"
-                min={0}
-                max={CONSUMED_GRACE_MAX_SECONDS}
-                inputMode="numeric"
-                autoComplete="off"
-                inputClassName="min-h-11"
-              />
-            )}
-          </form.Field>
-          <Button type="submit" className="min-h-[44px] shrink-0" disabled={save.isPending}>
-            {save.isPending ? t("settings.updating") : t("settings.offloadGrace.save")}
-          </Button>
-        </form>
-        {problem ? (
-          <p role="alert" className="mt-2 text-sm text-destructive">
-            {t(adminProblemKey(problem))}
+          <p className="text-sm text-muted-foreground">
+            {t("admin:settings.offloadGrace.description")}
           </p>
-        ) : null}
+          <form
+            ref={formRef}
+            noValidate
+            className="flex min-w-0 flex-col items-start gap-4"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void form.handleSubmit();
+            }}
+          >
+            {/* One rule, checked as the number is typed and again on submit:
+                the field shows either the value read back as a duration or
+                why it cannot be saved, never neither. */}
+            <form.Field
+              name="grace"
+              validators={{
+                onChange: ({ value }) =>
+                  isGraceSeconds(value) ? undefined : t("admin:settings.offloadGrace.invalid"),
+              }}
+            >
+              {(field) => (
+                <div className="flex w-full min-w-0 flex-col gap-2 sm:max-w-sm">
+                  <TextField
+                    field={field}
+                    label={t("admin:settings.offloadGrace.label")}
+                    description={t("admin:settings.offloadGrace.hint")}
+                    type="number"
+                    min={0}
+                    max={CONSUMED_GRACE_MAX_SECONDS}
+                    inputMode="numeric"
+                    autoComplete="off"
+                    inputClassName="min-h-11"
+                  />
+                  {isGraceSeconds(field.state.value) ? (
+                    <p data-admin-offload-preview="" className="text-sm text-muted-foreground">
+                      {Number(field.state.value) === 0
+                        ? t("admin:settings.offloadGrace.previewZero")
+                        : t("admin:settings.offloadGrace.preview", {
+                            duration: formatDuration(
+                              Number(field.state.value) * 1000,
+                              i18n.language,
+                            ),
+                          })}
+                    </p>
+                  ) : null}
+                </div>
+              )}
+            </form.Field>
+            <Button type="submit" className="min-h-[44px] shrink-0" disabled={save.isPending}>
+              {save.isPending ? t("admin:settings.updating") : t("common:actions.saveChanges")}
+            </Button>
+          </form>
+          {problem ? (
+            <p role="alert" className="text-sm text-destructive">
+              {t(`admin:${adminProblemKey(problem)}`)}
+            </p>
+          ) : null}
+        </AdvancedDetails>
       </CardContent>
     </Card>
   );
 }
 
+const isGraceSeconds = (value: string) =>
+  /^(0|[1-9][0-9]*)$/.test(value.trim()) && Number(value) <= CONSUMED_GRACE_MAX_SECONDS;
+
 function formatDuration(ms: number, locale: string): string {
   const seconds = ms / 1000;
   const [value, unit] =
-    seconds % 3600 === 0 && seconds >= 3600
-      ? [seconds / 3600, "hour"]
-      : seconds % 60 === 0 && seconds >= 60
-        ? [seconds / 60, "minute"]
-        : [seconds, "second"];
+    seconds % 86_400 === 0 && seconds >= 86_400
+      ? [seconds / 86_400, "day"]
+      : seconds % 3600 === 0 && seconds >= 3600
+        ? [seconds / 3600, "hour"]
+        : seconds % 60 === 0 && seconds >= 60
+          ? [seconds / 60, "minute"]
+          : [seconds, "second"];
   return new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay: "long" }).format(value);
 }
 
@@ -365,26 +405,29 @@ function LimitsCard({ limits }: { limits: AdminSettings["limits"] }) {
   ];
   return (
     <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <Gauge aria-hidden className="size-5" />
-          {t("settings.limitsTitle")}
-        </CardTitle>
-        <CardDescription>{t("settings.limitsDescription")}</CardDescription>
-      </CardHeader>
       <CardContent>
-        <dl className="divide-y rounded-lg border">
-          {rows.map((row) => (
-            <div
-              key={row.key}
-              data-limit={row.key}
-              className="flex flex-col gap-1 px-4 py-2 text-sm sm:flex-row sm:items-center sm:justify-between"
-            >
-              <dt className="text-muted-foreground">{t(`settings.limits.${row.key}`)}</dt>
-              <dd className="font-medium tabular-nums">{row.value}</dd>
-            </div>
-          ))}
-        </dl>
+        {/* Reference only: nothing here can be changed from this page. */}
+        <AdvancedDetails
+          data-admin-limits=""
+          summary={t("settings.limitsTitle")}
+          preview={
+            <span className="font-sans">{t("settings.limitsCount", { count: rows.length })}</span>
+          }
+        >
+          <p className="text-sm text-muted-foreground">{t("settings.limitsDescription")}</p>
+          <dl className="divide-y rounded-lg border">
+            {rows.map((row) => (
+              <div
+                key={row.key}
+                data-limit={row.key}
+                className="flex flex-col gap-1 px-4 py-2 text-sm sm:flex-row sm:items-center sm:justify-between"
+              >
+                <dt className="text-muted-foreground">{t(`settings.limits.${row.key}`)}</dt>
+                <dd className="font-medium tabular-nums">{row.value}</dd>
+              </div>
+            ))}
+          </dl>
+        </AdvancedDetails>
       </CardContent>
     </Card>
   );

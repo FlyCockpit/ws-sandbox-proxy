@@ -254,7 +254,7 @@ and the per-upload keys of offloaded sandbox disks.
   1. Generate the new key (`openssl rand -hex 32`). Deploy with the **new** key
      as `DATA_ENCRYPTION_KEY_PREVIOUS` and the old key still as
      `DATA_ENCRYPTION_KEY`. Every process now holds both keys.
-  2. Switch writers: `pnpm data-key:promote <new kid>`, or **Promote** on the
+  2. Switch writers: `pnpm data-key:promote <new kid>`, or **Promote key** on the
      admin data-key card (Admin → Observability → Maintenance). The switch
      waits for in-flight writers. Once it commits, no row can be written under
      the old kid. A process still missing the new key refuses writes as
@@ -275,12 +275,14 @@ and the per-upload keys of offloaded sandbox disks.
   holds nothing under any root, so it is never rewrapped or counted.
 - **Return keys** are separate from the data key. **Rotate return key** on the
   same card retires the current host-sealing keypair and issues a new one.
-  **Destroy** a retired key (type its kid to confirm) only after every host
-  that was issued it has acked a newer key and reported a drained census. The
-  other way through the gate is **Declare lost**: a host that will never
+  **Destroy return key** on a retired key (type its key ID to confirm) only after every host
+  that was issued it has confirmed a newer key and reported that it has finished
+  its captures under the old one (the card shows the hosts still blocking). The
+  other way through the gate is **Declare host lost**: a host that will never
   reconnect, declared per host (irreversible, audited). Live quarantined
-  envelopes under the key also need **destroy anyway**. Elapsed time never
-  authorizes destruction.
+  envelopes under the key also need **Destroy key anyway**. If the dialog switches to
+  that action after refreshing, review the count and type the key ID again. Elapsed time
+  never authorizes destruction.
 
 ## CLI logins
 

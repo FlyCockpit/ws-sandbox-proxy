@@ -26,25 +26,28 @@ const ADMIN_LINKS = [
     to: "/$lang/admin/users",
     labelKey: "admin:nav.users",
     descriptionKey: "admin:users.description",
+    linkKey: "admin:overview.links.users",
     icon: Users,
   },
   {
     to: "/$lang/admin/observability",
     labelKey: "admin:nav.observability",
     descriptionKey: "admin:observability.description",
+    linkKey: "admin:overview.links.observability",
     icon: Activity,
   },
   {
     to: "/$lang/admin/settings",
     labelKey: "admin:nav.settings",
     descriptionKey: "admin:settings.description",
+    linkKey: "admin:overview.links.settings",
     icon: Settings,
   },
 ] as const;
 
 function AdminOverview() {
   const { lang } = Route.useParams();
-  const { t } = useTranslation(["admin", "common"]);
+  const { t } = useTranslation("admin");
 
   return (
     <PageShell inFrame width="wide">
@@ -67,7 +70,7 @@ function AdminOverview() {
                 params={{ lang }}
                 className={cn(buttonVariants({ variant: "outline", size: "sm" }), "min-h-[44px]")}
               >
-                {t("common:actions.manage")}
+                {t(item.linkKey)}
               </Link>
             </CardContent>
           </Card>

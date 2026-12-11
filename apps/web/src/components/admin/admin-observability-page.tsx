@@ -19,7 +19,9 @@ import { Boxes, ListChecks, Server, Timer, Users, Webhook, X } from "lucide-reac
 import type { ReactNode } from "react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { AdvancedDetails } from "@/components/advanced-details";
 import { CopyableId } from "@/components/copyable-id";
+import { EmptyState } from "@/components/empty-state";
 import { InlineRetry } from "@/components/inline-retry";
 import { LoadMore } from "@/components/load-more";
 import { PageHeader, PageShell } from "@/components/page-shell";
@@ -46,6 +48,7 @@ import { formatDateTime } from "@/lib/format-date-time";
 import { orpc } from "@/utils/orpc";
 
 import { MaintenanceStatus } from "./maintenance-status";
+import { useAdminReadRetry } from "./use-admin-read-retry";
 
 type HostPage = Awaited<ReturnType<AppRouterClient["adminObservability"]["listHosts"]>>;
 type SandboxPage = Awaited<ReturnType<AppRouterClient["adminObservability"]["listSandboxes"]>>;
@@ -97,7 +100,13 @@ export function AdminObservabilityPage({
   const [ownerNames, setOwnerNames] = useState<Record<string, Owner>>({});
   const filterByOwner = (id: string, owner?: Owner) => {
     if (owner) setOwnerNames((known) => ({ ...known, [id]: owner }));
-    apply({ owner: id });
+    // Maintenance has no owner filter: picking an owner there (from a webhook
+    // endpoint) opens that owner's hosts instead of doing nothing visible.
+    apply(
+      search.tab === "maintenance"
+        ? { ...switchObservabilityTab("hosts"), owner: id }
+        : { owner: id },
+    );
   };
 
   return (
@@ -107,7 +116,8 @@ export function AdminObservabilityPage({
         description={t("admin:observability.description")}
       />
       <Counters />
-      <WebhookEndpoints onOwner={filterByOwner} />
+      <LeaseCounters />
+      <WebhookHealth onOwner={filterByOwner} />
 
       <SegmentedControl
         value={search.tab}
@@ -156,12 +166,19 @@ export function AdminObservabilityPage({
  */
 const COUNTER_GRID_CLASS = "grid grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] gap-3";
 
-function Counters() {
-  const { t, i18n } = useTranslation("admin");
-  const counters = useQuery({
-    ...orpc.adminObservability.counters.queryOptions(),
+function useCounters() {
+  const options = orpc.adminObservability.counters.queryOptions();
+  return useQuery({
+    ...options,
+    retry: useAdminReadRetry(options.queryKey),
     meta: { skipGlobalErrorToast: true },
   });
+}
+
+/** The four deployment totals. A failed read is reported once, here. */
+function Counters() {
+  const { t } = useTranslation("admin");
+  const counters = useCounters();
   if (counters.isError) {
     return (
       <InlineRetry
@@ -177,51 +194,197 @@ function Counters() {
     { key: "sandboxes", icon: Boxes, value: counters.data?.sandboxes },
     { key: "operations", icon: ListChecks, value: counters.data?.operations },
   ] as const;
+  return (
+    <section aria-label={t("observability.summary.ariaLabel")} className={COUNTER_GRID_CLASS}>
+      <CounterTiles tiles={tiles} />
+    </section>
+  );
+}
+
+/**
+ * Seed each disclosure from its first usable read. Later changes update
+ * the summary and tiles while `AdvancedDetails` keeps the reader's open state.
+ */
+function useDisclosureSeed(hasData: boolean, attention: boolean): boolean | null {
+  const [seed, setSeed] = useState<boolean | null>(null);
+  if (seed !== null) return seed;
+  if (!hasData) return null;
+  setSeed(attention);
+  return attention;
+}
+
+/** The closed-summary note that something in the section needs a look. */
+function AttentionPreview({ children }: { children: ReactNode }) {
+  return (
+    <span data-attention-preview="" className="font-sans">
+      <Pill tone="warn">{children}</Pill>
+    </span>
+  );
+}
+
+/**
+ * Lease and relay backlog. Every count is zero on a healthy deployment, so
+ * the section starts closed then and starts open when any of them is not.
+ */
+function LeaseCounters() {
+  const { t, i18n } = useTranslation("admin");
+  const counters = useCounters();
   const leases = counters.data?.leases;
-  const leaseTiles = [
+  const tiles = [
     { key: "expiredPending", value: leases?.expiredPending },
     { key: "unacknowledgedRenewals", value: leases?.unacknowledgedRenewals },
     { key: "hostEnforced", value: leases?.hostEnforced },
     { key: "quarantinedHosts", value: leases?.quarantinedHosts },
     { key: "relayOutbox", value: leases?.relayOutbox },
-  ] as const;
+  ].map((tile) => ({ ...tile, icon: Timer, attention: (tile.value ?? 0) > 0 }));
+  const waiting = tiles.filter((tile) => tile.attention).length;
+  const seed = useDisclosureSeed(leases !== undefined, waiting > 0);
+  // Before the first counts: the totals above report a failed read.
+  if (seed === null) return counters.isError ? null : <Skeleton className="h-11 w-full" />;
   return (
-    <>
-      <section aria-label={t("observability.summary.ariaLabel")} className={COUNTER_GRID_CLASS}>
-        <CounterTiles tiles={tiles} />
-      </section>
-      <section aria-label={t("observability.leases.ariaLabel")} className={COUNTER_GRID_CLASS}>
-        <CounterTiles
-          tiles={leaseTiles.map((tile) => ({ ...tile, icon: Timer }))}
-          prefix="leases"
-        />
-      </section>
-      <section aria-label={t("observability.webhooks.ariaLabel")} className={COUNTER_GRID_CLASS}>
-        <CounterTiles
-          tiles={[
-            { key: "endpoints", value: counters.data?.webhooks.endpoints },
-            { key: "enabled", value: counters.data?.webhooks.enabled },
-            { key: "disabledForFailures", value: counters.data?.webhooks.disabledForFailures },
-            { key: "pending24h", value: counters.data?.webhooks.deliveries24h.PENDING },
-            { key: "failed24h", value: counters.data?.webhooks.deliveries24h.FAILED },
-            {
-              key: "oldestPending",
-              value: counters.data === undefined ? undefined : 0,
-              display:
-                counters.data === undefined
-                  ? undefined
-                  : counters.data.webhooks.oldestPendingAgeSeconds === null
-                    ? t("observability.webhooks.oldestPendingNone")
-                    : formatAgeSeconds(
-                        counters.data.webhooks.oldestPendingAgeSeconds,
-                        i18n.language,
-                      ),
-            },
-          ].map((tile) => ({ ...tile, icon: Webhook }))}
-          prefix="webhooks"
-        />
-      </section>
-    </>
+    <AdvancedDetails
+      data-admin-leases=""
+      className="rounded-md border px-4"
+      summary={t("observability.leases.title")}
+      preview={
+        waiting > 0 ? (
+          <AttentionPreview>
+            {t("observability.attentionCount", {
+              count: waiting,
+              formatted: new Intl.NumberFormat(i18n.language).format(waiting),
+            })}
+          </AttentionPreview>
+        ) : leases !== undefined ? (
+          <span className="font-sans">{t("observability.nothingWaiting")}</span>
+        ) : null
+      }
+      defaultOpen={seed}
+    >
+      <p className="text-sm text-muted-foreground">{t("observability.leases.description")}</p>
+      {leases !== undefined && (
+        <section aria-label={t("observability.leases.title")} className={COUNTER_GRID_CLASS}>
+          <CounterTiles tiles={tiles} prefix="leases" />
+        </section>
+      )}
+    </AdvancedDetails>
+  );
+}
+
+/**
+ * Either successful read can surface its own problems and seed the disclosure.
+ * Once mounted, only the reader changes the open state.
+ */
+function WebhookHealth({ onOwner }: { onOwner: (id: string, owner: Owner) => void }) {
+  const { t, i18n } = useTranslation("admin");
+  const counters = useCounters();
+  const options = orpc.adminObservability.listWebhookEndpoints.infiniteOptions({
+    input: (cursor: string | undefined) => ({ limit: 20, cursor }),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (lastPage: { nextCursor: string | null }) => lastPage.nextCursor ?? undefined,
+  });
+  const endpoints = useInfiniteQuery({
+    ...options,
+    retry: useAdminReadRetry(options.queryKey),
+    meta: { skipGlobalErrorToast: true },
+  });
+  const webhooks = counters.data?.webhooks;
+  const tiles = [
+    { key: "endpoints", value: webhooks?.endpoints },
+    { key: "enabled", value: webhooks?.enabled },
+    {
+      key: "disabledForFailures",
+      value: webhooks?.disabledForFailures,
+      attention: (webhooks?.disabledForFailures ?? 0) > 0,
+    },
+    { key: "pending24h", value: webhooks?.deliveries24h.PENDING },
+    {
+      key: "failed24h",
+      value: webhooks?.deliveries24h.FAILED,
+      attention: (webhooks?.deliveries24h.FAILED ?? 0) > 0,
+    },
+    {
+      key: "oldestPending",
+      value: webhooks === undefined ? undefined : 0,
+      display:
+        webhooks === undefined
+          ? undefined
+          : webhooks.oldestPendingAgeSeconds === null
+            ? t("observability.webhooks.oldestPendingNone")
+            : formatAgeSeconds(webhooks.oldestPendingAgeSeconds, i18n.language),
+    },
+  ].map((tile) => ({ ...tile, icon: Webhook }));
+  const failing = tiles.filter((tile) => tile.attention).length;
+  const rows = endpoints.isError ? undefined : endpoints.data?.pages.flatMap((page) => page.items);
+  const endpointAttention = rows?.some(
+    (row) =>
+      row.state === "sustained_failures" ||
+      (row.state === "enabled" && row.consecutiveFailures > 0),
+  );
+  const seed = useDisclosureSeed(
+    webhooks !== undefined || rows !== undefined,
+    failing > 0 || endpointAttention === true,
+  );
+  if (seed === null) {
+    // Each failure is retryable before either read seeds the disclosure.
+    return endpoints.isError ? (
+      <WebhookEndpointsRetry refetch={endpoints.refetch} />
+    ) : counters.isError ? null : (
+      <Skeleton className="h-11 w-full" />
+    );
+  }
+  const attention = [
+    failing > 0
+      ? t("observability.attentionCount", {
+          count: failing,
+          formatted: new Intl.NumberFormat(i18n.language).format(failing),
+        })
+      : endpointAttention
+        ? t("observability.webhooks.listAttentionPreview")
+        : null,
+    endpoints.isError ? t("observability.webhooks.listFailedPreview") : null,
+  ].filter((part) => part !== null);
+  return (
+    <AdvancedDetails
+      data-admin-webhooks=""
+      className="rounded-md border px-4"
+      summary={t("observability.webhooks.title")}
+      preview={
+        attention.length > 0 ? (
+          <AttentionPreview>{attention.join(" · ")}</AttentionPreview>
+        ) : webhooks !== undefined && rows !== undefined ? (
+          <span className="font-sans">{t("observability.webhooks.noFailures")}</span>
+        ) : null
+      }
+      defaultOpen={seed}
+    >
+      <p className="text-sm text-muted-foreground">{t("observability.webhooks.description")}</p>
+      {(!counters.isError || webhooks !== undefined) && (
+        <section aria-label={t("observability.webhooks.ariaLabel")} className={COUNTER_GRID_CLASS}>
+          <CounterTiles tiles={tiles} prefix="webhooks" />
+        </section>
+      )}
+      <WebhookEndpoints endpoints={endpoints} rows={rows ?? []} onOwner={onOwner} />
+    </AdvancedDetails>
+  );
+}
+
+type WebhookEndpointRow = {
+  id: string;
+  ownerId: string;
+  owner: Owner;
+  host: string;
+  state: "enabled" | "disabled" | "sustained_failures";
+  consecutiveFailures: number;
+};
+
+function WebhookEndpointsRetry({ refetch }: { refetch: () => unknown }) {
+  const { t } = useTranslation("admin");
+  return (
+    <InlineRetry
+      variant="destructive"
+      message={t("observability.webhooks.loadFailed")}
+      onRetry={() => void refetch()}
+    />
   );
 }
 
@@ -230,26 +393,24 @@ function Counters() {
  * state, failure health). No path, query, secret, body, excerpt or address.
  * Admins get no test, redeliver or edit actions.
  */
-function WebhookEndpoints({ onOwner }: { onOwner: (id: string, owner: Owner) => void }) {
+function WebhookEndpoints({
+  endpoints,
+  rows,
+  onOwner,
+}: {
+  endpoints: {
+    isPending: boolean;
+    isError: boolean;
+    hasNextPage: boolean;
+    isFetchingNextPage: boolean;
+    refetch: () => unknown;
+    fetchNextPage: () => unknown;
+  };
+  rows: WebhookEndpointRow[];
+  onOwner: (id: string, owner: Owner) => void;
+}) {
   const { t, i18n } = useTranslation("admin");
-  const endpoints = useInfiniteQuery({
-    ...orpc.adminObservability.listWebhookEndpoints.infiniteOptions({
-      input: (cursor: string | undefined) => ({ limit: 20, cursor }),
-      initialPageParam: undefined as string | undefined,
-      getNextPageParam: (lastPage: { nextCursor: string | null }) =>
-        lastPage.nextCursor ?? undefined,
-    }),
-    meta: { skipGlobalErrorToast: true },
-  });
-  const rows = endpoints.data?.pages.flatMap((page) => page.items) ?? [];
-  if (endpoints.isError)
-    return (
-      <InlineRetry
-        variant="destructive"
-        message={t("observability.webhooks.loadFailed")}
-        onRetry={() => void endpoints.refetch()}
-      />
-    );
+  if (endpoints.isError) return <WebhookEndpointsRetry refetch={endpoints.refetch} />;
   return (
     <section aria-label={t("observability.webhooks.listLabel")} className="min-w-0 space-y-2">
       <h2 className="text-sm font-medium">{t("observability.webhooks.listLabel")}</h2>
@@ -293,12 +454,16 @@ function CounterTiles({
   tiles,
   prefix = "summary",
 }: {
-  /** `display` replaces the formatted number (a duration, "None"). */
+  /**
+   * `display` replaces the formatted number (a duration, "None");
+   * `attention` marks a count that should be zero and is not.
+   */
   tiles: readonly {
     key: string;
     icon: typeof Users;
     value: number | undefined;
     display?: string;
+    attention?: boolean;
   }[];
   prefix?: "summary" | "leases" | "webhooks";
 }) {
@@ -307,7 +472,15 @@ function CounterTiles({
   return (
     <>
       {tiles.map((tile) => (
-        <div key={tile.key} className="min-w-0 rounded-md border p-4">
+        <div
+          key={tile.key}
+          data-counter-attention={tile.attention ? "" : undefined}
+          className={cn(
+            "min-w-0 rounded-md border p-4",
+            // The same amber as a draining host below.
+            tile.attention && "border-amber-500/30 bg-amber-500/10",
+          )}
+        >
           <div className="flex items-center gap-2 text-muted-foreground">
             <tile.icon aria-hidden className="size-4 shrink-0" />
             <p className="min-w-0 text-xs font-medium text-pretty [overflow-wrap:anywhere]">
@@ -518,8 +691,9 @@ function OwnerCell({
       <button
         type="button"
         onClick={() => onFilter(ownerId, owner)}
-        aria-label={t("observability.filterByOwner", { id: ownerId })}
-        title={t("observability.filterByOwner", { id: ownerId })}
+        // Starts with the visible name, so "click Ada" finds it (WCAG 2.5.3).
+        aria-label={t("observability.filterByOwner", { name: owner.name || owner.email })}
+        title={t("observability.filterByOwner", { name: owner.name || owner.email })}
         className="inline-flex min-h-[44px] max-w-full items-center truncate rounded-sm text-left font-medium underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         <BidiText>{owner.name || owner.email}</BidiText>
@@ -570,6 +744,25 @@ function IdCell({
   );
 }
 
+/** Whether the open tab's list is narrowed by any filter. */
+function hasActiveFilters(search: ObservabilitySearch): boolean {
+  return (
+    search.owner !== "" ||
+    (search.tab === "hosts" && search.hostStatus !== "all") ||
+    (search.tab === "sandboxes" && (search.host !== "" || search.sandboxState !== "all")) ||
+    (search.tab === "operations" && (search.sandbox !== "" || search.operationState !== "all"))
+  );
+}
+
+const CLEARED_FILTERS: ObservabilitySearchPatch = {
+  owner: "",
+  hostStatus: "all",
+  host: "",
+  sandboxState: "all",
+  sandbox: "",
+  operationState: "all",
+};
+
 function Filters({
   search,
   invalid,
@@ -586,11 +779,7 @@ function Filters({
   onOwner: (id: string, owner?: Owner) => void;
 }) {
   const { t } = useTranslation(["admin", "operations", "sandboxes"]);
-  const hasFilters =
-    search.owner !== "" ||
-    (search.tab === "hosts" && search.hostStatus !== "all") ||
-    (search.tab === "sandboxes" && (search.host !== "" || search.sandboxState !== "all")) ||
-    (search.tab === "operations" && (search.sandbox !== "" || search.operationState !== "all"));
+  const hasFilters = hasActiveFilters(search);
   return (
     <div className="rounded-md border p-4">
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-[repeat(3,minmax(0,1fr))_auto] lg:items-start">
@@ -672,16 +861,7 @@ function Filters({
             type="button"
             variant="ghost"
             className="min-h-[44px] self-end"
-            onClick={() =>
-              onSearch({
-                owner: "",
-                hostStatus: "all",
-                host: "",
-                sandboxState: "all",
-                sandbox: "",
-                operationState: "all",
-              })
-            }
+            onClick={() => onSearch(CLEARED_FILTERS)}
           >
             {t("admin:observability.filters.clear")}
           </Button>
@@ -742,14 +922,15 @@ function ObservabilityList({
     onNext: (next: string) => setCursors((stack) => [...stack, next]),
   };
 
+  // An empty first page under a filter offers to clear it; without one the
+  // list is simply empty.
+  const filtered = hasActiveFilters(search);
+  const shared = { paging, filtered, onSearch, onOwner };
+
   if (blocked) return settling ? null : <InvalidFilterNotice />;
-  if (search.tab === "hosts")
-    return <HostTable query={hosts} paging={paging} onSearch={onSearch} onOwner={onOwner} />;
-  if (search.tab === "sandboxes")
-    return <SandboxTable query={sandboxes} paging={paging} onSearch={onSearch} onOwner={onOwner} />;
-  return (
-    <OperationTable query={operations} paging={paging} onSearch={onSearch} onOwner={onOwner} />
-  );
+  if (search.tab === "hosts") return <HostTable query={hosts} {...shared} />;
+  if (search.tab === "sandboxes") return <SandboxTable query={sandboxes} {...shared} />;
+  return <OperationTable query={operations} {...shared} />;
 }
 
 function InvalidFilterNotice() {
@@ -765,14 +946,20 @@ type Paging = { page: number; onPrevious: () => void; onNext: (cursor: string) =
 
 function DataShell<T extends { items: unknown[]; nextCursor: string | null }>({
   title,
+  resource,
   query,
   paging,
+  filtered,
+  onClearFilters,
   columns,
   children,
 }: {
   title: string;
+  resource: "hosts" | "sandboxes" | "operations";
   query: ListQuery<T>;
   paging: Paging;
+  filtered: boolean;
+  onClearFilters: () => void;
   columns: number;
   children: (data: T) => ReactNode;
 }) {
@@ -832,9 +1019,30 @@ function DataShell<T extends { items: unknown[]; nextCursor: string | null }>({
           onRetry={() => void query.refetch()}
         />
       ) : data.items.length === 0 ? (
-        <p className="px-4 py-12 text-center text-sm text-muted-foreground">
-          {t("admin:observability.empty")}
-        </p>
+        filtered ? (
+          <EmptyState
+            title={t(`admin:observability.emptyFiltered.${resource}`)}
+            description={t("admin:observability.emptyFilteredDescription")}
+            action={
+              <Button
+                type="button"
+                variant="outline"
+                className="mt-2 min-h-[44px]"
+                // The filter bar above has its own "Clear filters"; this name
+                // starts with the same visible words and says what it shows.
+                aria-label={t(`admin:observability.emptyFilteredClear.${resource}`)}
+                onClick={onClearFilters}
+              >
+                {t("admin:observability.filters.clear")}
+              </Button>
+            }
+          />
+        ) : (
+          <EmptyState
+            title={t(`admin:observability.emptyUnfiltered.${resource}`)}
+            description={t(`admin:observability.emptyUnfilteredDescription.${resource}`)}
+          />
+        )
       ) : (
         <WideContent>{children(data)}</WideContent>
       )}
@@ -896,18 +1104,29 @@ function hostTone(status: string): "ok" | "warn" | "muted" | "bad" {
 function HostTable({
   query,
   paging,
+  filtered,
   onSearch,
   onOwner,
 }: {
   query: ListQuery<HostPage>;
   paging: Paging;
+  filtered: boolean;
   onSearch: (patch: ObservabilitySearchPatch) => void;
   onOwner: (id: string, owner: Owner) => void;
 }) {
-  const { t } = useTranslation("admin");
+  const { t, i18n } = useTranslation("admin");
   const formatDate = useDateFormatter();
+  const number = new Intl.NumberFormat(i18n.language);
   return (
-    <DataShell title={t("observability.tables.hosts")} query={query} paging={paging} columns={6}>
+    <DataShell
+      title={t("observability.tables.hosts")}
+      resource="hosts"
+      query={query}
+      paging={paging}
+      filtered={filtered}
+      onClearFilters={() => onSearch(CLEARED_FILTERS)}
+      columns={6}
+    >
       {(data) => (
         <table className="w-full min-w-[880px] text-left text-xs">
           <thead className="border-b text-muted-foreground">
@@ -930,7 +1149,9 @@ function HostTable({
                     name={row.label}
                     action={{
                       text: t("observability.rowActions.sandboxes"),
-                      label: t("observability.showHostSandboxes", { id: row.id }),
+                      label: t("observability.showHostSandboxes", {
+                        target: row.label || row.id,
+                      }),
                       onClick: () =>
                         onSearch(switchObservabilityTab("sandboxes", { host: row.id })),
                     }}
@@ -955,12 +1176,16 @@ function HostTable({
                   {t("observability.capacityLive", { count: row.liveCount })} ·{" "}
                   {t("observability.capacityStopped", { count: row.rootCount })}
                   <p data-admin-host-memory="">
-                    {t("observability.memoryReserved", { value: row.memoryReservedMiB })}
+                    {t("observability.memoryReserved", {
+                      value: number.format(row.memoryReservedMiB),
+                    })}
                   </p>
                   <p>
                     {row.daemonMemoryBudgetMiB === null
                       ? t("observability.budgetNotReported")
-                      : t("observability.memoryBudget", { value: row.daemonMemoryBudgetMiB })}
+                      : t("observability.memoryBudget", {
+                          value: number.format(row.daemonMemoryBudgetMiB),
+                        })}
                   </p>
                   <p data-admin-host-vcpu="">
                     {row.daemonVcpuBudget === null
@@ -996,21 +1221,27 @@ function sandboxTone(state: string): "ok" | "warn" | "muted" | "bad" {
 function SandboxTable({
   query,
   paging,
+  filtered,
   onSearch,
   onOwner,
 }: {
   query: ListQuery<SandboxPage>;
   paging: Paging;
+  filtered: boolean;
   onSearch: (patch: ObservabilitySearchPatch) => void;
   onOwner: (id: string, owner: Owner) => void;
 }) {
-  const { t } = useTranslation(["admin", "sandboxes"]);
+  const { t, i18n } = useTranslation(["admin", "sandboxes"]);
   const formatDate = useDateFormatter();
+  const number = new Intl.NumberFormat(i18n.language);
   return (
     <DataShell
       title={t("admin:observability.tables.sandboxes")}
+      resource="sandboxes"
       query={query}
       paging={paging}
+      filtered={filtered}
+      onClearFilters={() => onSearch(CLEARED_FILTERS)}
       columns={7}
     >
       {(data) => (
@@ -1036,7 +1267,9 @@ function SandboxTable({
                     name={row.name}
                     action={{
                       text: t("admin:observability.rowActions.operations"),
-                      label: t("admin:observability.showSandboxOperations", { id: row.id }),
+                      label: t("admin:observability.showSandboxOperations", {
+                        target: row.name || row.id,
+                      }),
                       onClick: () =>
                         onSearch(switchObservabilityTab("operations", { sandbox: row.id })),
                     }}
@@ -1058,8 +1291,10 @@ function SandboxTable({
                       idLabel={t("admin:observability.ids.host")}
                       name={row.hostLabel}
                       action={{
-                        text: t("admin:observability.rowActions.filter"),
-                        label: t("admin:observability.filterByHost", { id: row.sandboxHostId }),
+                        text: t("admin:observability.rowActions.filterByHost"),
+                        label: t("admin:observability.filterByHost", {
+                          target: row.hostLabel || row.sandboxHostId,
+                        }),
                         onClick: () => onSearch({ host: row.sandboxHostId ?? "" }),
                       }}
                     />
@@ -1082,7 +1317,7 @@ function SandboxTable({
                 <td data-admin-allocation="" className={`${TD} tabular-nums`}>
                   {t("admin:observability.allocation", {
                     cpuCount: row.cpuCount,
-                    memoryMiB: row.memoryMiB,
+                    memoryMiB: number.format(row.memoryMiB),
                     diskGiB: row.diskGiB,
                   })}
                 </td>
@@ -1106,11 +1341,13 @@ function operationTone(state: string): "ok" | "warn" | "muted" | "bad" {
 function OperationTable({
   query,
   paging,
+  filtered,
   onSearch,
   onOwner,
 }: {
   query: ListQuery<OperationPage>;
   paging: Paging;
+  filtered: boolean;
   onSearch: (patch: ObservabilitySearchPatch) => void;
   onOwner: (id: string, owner: Owner) => void;
 }) {
@@ -1119,8 +1356,11 @@ function OperationTable({
   return (
     <DataShell
       title={t("admin:observability.tables.operations")}
+      resource="operations"
       query={query}
       paging={paging}
+      filtered={filtered}
+      onClearFilters={() => onSearch(CLEARED_FILTERS)}
       columns={6}
     >
       {(data) => (
@@ -1158,8 +1398,10 @@ function OperationTable({
                       idLabel={t("admin:observability.ids.sandbox")}
                       name={row.sandboxName}
                       action={{
-                        text: t("admin:observability.rowActions.filter"),
-                        label: t("admin:observability.filterBySandbox", { id: row.sandboxId }),
+                        text: t("admin:observability.rowActions.filterBySandbox"),
+                        label: t("admin:observability.filterBySandbox", {
+                          target: row.sandboxName || row.sandboxId,
+                        }),
                         onClick: () => onSearch({ sandbox: row.sandboxId ?? "" }),
                       }}
                     />

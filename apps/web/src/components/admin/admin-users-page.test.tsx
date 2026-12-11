@@ -35,10 +35,25 @@ const server = vi.hoisted(() => ({
   users: [] as FakeUser[],
   calls: [] as { procedure: string; input: unknown }[],
   nextError: null as unknown,
+  emailSent: true,
 }));
 
 const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }));
 vi.mock("@wssp/ui/components/sileo", () => ({ toast }));
+
+// The reveal dialog's leave guard holds router navigation; this page is
+// mounted without a router, so the guard reports what it was asked to do.
+const leaveGuard = vi.hoisted(() => ({
+  active: [] as boolean[],
+  /** Stands in for a held navigation: the guard's question is on screen. */
+  blocked: false,
+}));
+vi.mock("@/hooks/use-leave-guard", () => ({
+  useLeaveGuard: (active: boolean) => {
+    leaveGuard.active.push(active);
+    return { blocked: active && leaveGuard.blocked, stay: () => {}, leave: () => {} };
+  },
+}));
 
 vi.mock("@/utils/orpc", () => {
   const record = (procedure: string, input: unknown) => server.calls.push({ procedure, input });
@@ -66,12 +81,24 @@ vi.mock("@/utils/orpc", () => {
             initialPageParam: unknown;
             getNextPageParam: (page: { nextCursor: string | null }) => unknown;
           }) => ({
-            queryKey: ["users", "list"],
+            // Keyed by its input and filtered by the search, as the real list is.
+            queryKey: ["users", "list", options.input(undefined)],
             initialPageParam: options.initialPageParam,
             getNextPageParam: options.getNextPageParam,
             queryFn: async ({ pageParam }: { pageParam: string | undefined }) => {
-              record("list", options.input(pageParam));
-              return { users: structuredClone(server.users), nextCursor: null };
+              const input = options.input(pageParam) as { search?: string };
+              record("list", input);
+              const query = input.search?.toLowerCase() ?? "";
+              return {
+                users: structuredClone(
+                  server.users.filter(
+                    (user) =>
+                      user.name.toLowerCase().includes(query) ||
+                      user.email.toLowerCase().includes(query),
+                  ),
+                ),
+                nextCursor: null,
+              };
             },
           }),
         },
@@ -94,7 +121,7 @@ vi.mock("@/utils/orpc", () => {
         invite: mutation("invite", () => ({
           userId: "new",
           tempPassword: "Qx7-temp-pass",
-          emailSent: true,
+          emailSent: server.emailSent,
         })),
       },
     },
@@ -176,6 +203,9 @@ beforeEach(() => {
   ];
   server.calls = [];
   server.nextError = null;
+  server.emailSent = true;
+  leaveGuard.active = [];
+  leaveGuard.blocked = false;
   toast.success.mockReset();
   toast.error.mockReset();
 });
@@ -280,7 +310,10 @@ describe("admin users mutations", () => {
     await screen.findByText("One");
     const u = await openAction("u-1", "One", enAdmin.users.deleteAction);
     const dialog = await screen.findByRole("alertdialog");
-    const confirm = within(dialog).getByRole("button", { name: enCommon.actions.delete });
+    // The confirm button names what it deletes.
+    const confirm = within(dialog).getByRole("button", {
+      name: enAdmin.users.deleteConfirmAction,
+    });
     expect(confirm).toHaveProperty("disabled", true);
     await u.type(within(dialog).getByRole("textbox"), "one@example.com");
 
@@ -289,7 +322,11 @@ describe("admin users mutations", () => {
     });
     await u.click(confirm);
     const alert = await within(dialog).findByRole("alert");
-    expect(alert.getAttribute("data-deletion-blockers")).toBe("hosts,operations");
+    expect(
+      alert.querySelector("[data-deletion-blockers]")?.getAttribute("data-deletion-blockers"),
+    ).toBe("hosts,operations");
+    // The refusal describes the typed field it sits under.
+    expect(within(dialog).getByRole("textbox").getAttribute("aria-describedby")).toBe(alert.id);
     expect(alert.textContent).toContain(enAdmin.problems.deletionBlocked);
     expect(alert.textContent).toContain(enAdmin.blockers.hosts);
     expect(alert.textContent).toContain(enAdmin.blockers.operations);
@@ -316,7 +353,7 @@ describe("admin users mutations", () => {
     const dialog = await screen.findByRole("alertdialog");
     await u.type(within(dialog).getByRole("textbox"), "one@example.com");
     server.nextError = refusal("admin.account_deletion_blocked", { blockers: [] });
-    await u.click(within(dialog).getByRole("button", { name: enCommon.actions.delete }));
+    await u.click(within(dialog).getByRole("button", { name: enAdmin.users.deleteConfirmAction }));
     expect((await within(dialog).findByRole("alert")).textContent).toBe(
       enAdmin.problems.deletionChanged,
     );
@@ -423,10 +460,224 @@ describe("admin users mutations", () => {
     expect(value().textContent).toBe("Qx7-temp-pass");
     await u.click(within(reveal).getByRole("button", { name: enCredentials.reveal.hide }));
     expect(value().textContent).not.toContain("Qx7-temp-pass");
+    // Leaving the page is guarded while the password is on screen, and
+    // Escape does not throw it away.
+    expect(leaveGuard.active.at(-1)).toBe(true);
+    await u.keyboard("{Escape}");
+    expect(screen.getByRole("dialog", { name: enAdmin.users.revealTitle })).toBeTruthy();
     await u.click(within(reveal).getByRole("button", { name: enAdmin.users.savedPassword }));
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: enAdmin.users.revealTitle })).toBeNull(),
     );
+    expect(leaveGuard.active.at(-1)).toBe(false);
+  });
+
+  it("does not say the invite was sent when the email could not be", async () => {
+    server.emailSent = false;
+    const u = userEvent.setup();
+    mount();
+    await screen.findByText("One");
+    await u.click(screen.getByRole("button", { name: enAdmin.users.invite }));
+    const form = await screen.findByRole("dialog");
+    await u.type(within(form).getByLabelText(enAdmin.users.nameLabel), "New");
+    await u.type(within(form).getByLabelText(enAdmin.users.emailLabel), "new@example.com");
+    await u.click(within(form).getByRole("button", { name: enAdmin.users.sendInvite }));
+    const reveal = await screen.findByRole("dialog", {
+      name: enAdmin.users.revealNotEmailedTitle,
+    });
+    expect(reveal.textContent).toContain("the email could not be sent");
+    expect(screen.queryByText(enAdmin.users.revealTitle)).toBeNull();
+  });
+
+  // Every sentence beside the one-time password is true for the invite's
+  // outcome: with no email sent there is no invitation email to point at, and
+  // with one sent the person is not locked out by the admin leaving.
+  it.each([
+    {
+      emailSent: true,
+      title: enAdmin.users.revealTitle,
+      description: enAdmin.users.revealEmailedDescription,
+      hint: enAdmin.users.tempPasswordHint,
+      leave: enAdmin.users.leaveReveal.descriptionEmailed,
+    },
+    {
+      emailSent: false,
+      title: enAdmin.users.revealNotEmailedTitle,
+      description: enAdmin.users.revealNotEmailedDescription,
+      hint: enAdmin.users.tempPasswordHintNotEmailed,
+      leave: enAdmin.users.leaveReveal.description,
+    },
+  ])(
+    "reveal copy is true when emailSent is $emailSent",
+    async ({ emailSent, title, description, hint, leave }) => {
+      server.emailSent = emailSent;
+      leaveGuard.blocked = true;
+      const u = userEvent.setup();
+      mount();
+      await screen.findByText("One");
+      await u.click(screen.getByRole("button", { name: enAdmin.users.invite }));
+      const form = await screen.findByRole("dialog");
+      await u.type(within(form).getByLabelText(enAdmin.users.nameLabel), "New");
+      await u.type(within(form).getByLabelText(enAdmin.users.emailLabel), "new@example.com");
+      await u.click(within(form).getByRole("button", { name: enAdmin.users.sendInvite }));
+      // The leave guard's question (held navigation) sits over the reveal.
+      // (Whichever of the two stacked dialogs is on top hides the other from
+      // the accessibility tree, so both are read from the DOM.)
+      const guard = await waitFor(() => {
+        const found = document.querySelector<HTMLElement>('[role="alertdialog"]');
+        if (!found) throw new Error("no leave guard");
+        return found;
+      });
+      expect(guard.textContent).toContain(enAdmin.users.leaveReveal.title);
+      const reveal = await waitFor(() => {
+        const found = [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].find(
+          (dialog) => dialog.textContent?.includes(title),
+        );
+        if (!found) throw new Error("no reveal dialog");
+        return found;
+      });
+      expect(reveal.textContent).toContain(title);
+      expect(reveal.textContent).toContain(description.replace("{{email}}", "new@example.com"));
+      expect(reveal.textContent).toContain(hint);
+      expect(guard.textContent).toContain(leave);
+      const other = emailSent ? "not emailed" : "invitation email";
+      if (emailSent) {
+        // Emailed: the person has the password, so no "has to reset" claim.
+        expect(guard.textContent).not.toMatch(/reset their password/);
+        expect(reveal.textContent).toContain("invitation email");
+      } else {
+        // Not emailed: nothing on screen points at an email that does not exist.
+        expect(reveal.textContent).not.toContain(other);
+        expect(guard.textContent).not.toContain(other);
+      }
+      for (const text of [
+        enAdmin.users.tempPasswordHint,
+        enAdmin.users.tempPasswordHintNotEmailed,
+      ]) {
+        expect(reveal.textContent?.includes(text)).toBe(text === hint);
+      }
+    },
+  );
+
+  it("tells the admin what the admin role grants before the invite is sent", async () => {
+    const u = userEvent.setup();
+    mount();
+    await screen.findByText("One");
+    await u.click(screen.getByRole("button", { name: enAdmin.users.invite }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.querySelector("form")?.noValidate).toBe(true);
+    expect(within(dialog).queryByText(enAdmin.users.roleAdminNote)).toBeNull();
+    // The email language is one level down, closed, showing its value.
+    const advanced = dialog.querySelector<HTMLDetailsElement>("details[data-advanced-details]")!;
+    expect(advanced.open).toBe(false);
+    expect(advanced.querySelector("summary")?.textContent).toContain(enAdmin.users.localeLabel);
+    expect(advanced.querySelector("summary")?.textContent).toContain("English (US)");
+    const role = within(dialog).getByLabelText(enAdmin.users.roleLabel);
+    await u.click(role);
+    await u.click(await screen.findByRole("option", { name: enAdmin.users.roleAdmin }));
+    const note = await within(dialog).findByText(enAdmin.users.roleAdminNote);
+    expect(role.getAttribute("aria-describedby")).toBe(note.id);
+  });
+});
+
+describe("admin users list states", () => {
+  it("titles the list after the open tab and separates delete from the other actions", async () => {
+    const u = userEvent.setup();
+    mount();
+    await screen.findByText("One");
+    expect(screen.getByText(enAdmin.users.allUsers)).toBeTruthy();
+    await u.click(screen.getByRole("button", { name: enAdmin.users.tabArchived }));
+    expect(await screen.findByText(enAdmin.users.archivedUsers)).toBeTruthy();
+    await u.click(screen.getByRole("button", { name: enAdmin.users.tabActive }));
+    expect(await screen.findByText(enAdmin.users.activeUsers)).toBeTruthy();
+    // The tabs never shrink beside the search box (no clipped "Archived").
+    const tabs = screen.getByRole("group", { name: enAdmin.users.statusFilterAriaLabel });
+    expect(tabs.parentElement?.className).toContain("shrink-0");
+
+    await screen.findByText("One");
+    await u.click(
+      within(row("u-1")).getByRole("button", {
+        name: enAdmin.users.actionsAriaLabel.replace("{{name}}", "One"),
+      }),
+    );
+    const remove = await screen.findByRole("menuitem", { name: enAdmin.users.deleteAction });
+    expect(remove.getAttribute("data-variant")).toBe("destructive");
+    expect(remove.previousElementSibling?.getAttribute("role")).toBe("separator");
+  });
+
+  it("an empty archived tab says so and leads back to all users, without an invite", async () => {
+    server.users = [];
+    const u = userEvent.setup();
+    mount();
+    // No users at all: the first-use state offers the invite.
+    expect(await screen.findByText(enAdmin.users.noUsersYet)).toBeTruthy();
+    expect(screen.getByText(enAdmin.users.emptyAllDescription)).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: enAdmin.users.invite })).toHaveLength(2);
+
+    await u.click(screen.getByRole("button", { name: enAdmin.users.tabArchived }));
+    expect(await screen.findByText(enAdmin.users.noArchived)).toBeTruthy();
+    expect(screen.getByText(enAdmin.users.emptyArchivedDescription)).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: enAdmin.users.invite })).toHaveLength(1);
+    await u.click(screen.getByRole("button", { name: enAdmin.users.showAllUsers }));
+    expect(await screen.findByText(enAdmin.users.noUsersYet)).toBeTruthy();
+    expect(calls("list").at(-1)?.input).toMatchObject({ status: "all" });
+  });
+
+  it("a search with no match offers Clear filters, which resets the search and the tab", async () => {
+    server.users = [];
+    const u = userEvent.setup();
+    mount();
+    await screen.findByText(enAdmin.users.noUsersYet);
+    await u.click(screen.getByRole("button", { name: enAdmin.users.tabActive }));
+    const search = screen.getByRole("searchbox", { name: enAdmin.users.searchPlaceholder });
+    await u.type(search, "nobody");
+    expect(await screen.findByText(enAdmin.users.noMatch)).toBeTruthy();
+    expect(screen.getByText(enAdmin.users.emptySearchDescription)).toBeTruthy();
+    await u.click(screen.getByRole("button", { name: enAdmin.users.clearFilters }));
+    expect((search as HTMLInputElement).value).toBe("");
+    expect(await screen.findByText(enAdmin.users.noUsersYet)).toBeTruthy();
+    expect(screen.getByText(enAdmin.users.allUsers)).toBeTruthy();
+  });
+
+  it("clearing a search that matched nothing never claims the deployment has no users", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const u = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      mount();
+      await screen.findByText("One");
+      const search = screen.getByRole("searchbox", { name: enAdmin.users.searchPlaceholder });
+      await u.type(search, "nobody");
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      expect(await screen.findByText(enAdmin.users.noMatch)).toBeTruthy();
+      expect(calls("list").at(-1)?.input).toMatchObject({ search: "nobody", status: "all" });
+
+      // Every frame from the click until the full list is back.
+      const seen: string[] = [];
+      const observer = new MutationObserver(() => seen.push(document.body.textContent ?? ""));
+      observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+      await u.click(screen.getByRole("button", { name: enAdmin.users.clearFilters }));
+      seen.push(document.body.textContent ?? "");
+      // Inside the debounce window: the old search's empty result is not relabelled.
+      expect(screen.queryByText(enAdmin.users.noUsersYet)).toBeNull();
+      await act(() => vi.advanceTimersByTimeAsync(400));
+      expect(await screen.findByText("One")).toBeTruthy();
+      observer.disconnect();
+      expect(seen.length).toBeGreaterThan(0);
+      expect(seen.some((text) => text.includes(enAdmin.users.noUsersYet))).toBe(false);
+      // Clearing asks for the unfiltered list at once, not the old search again.
+      expect(calls("list").at(-1)?.input).not.toHaveProperty("search", "nobody");
+
+      // The same holds for emptying the box by hand.
+      await u.type(search, "nobody");
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      await screen.findByText(enAdmin.users.noMatch);
+      await u.clear(search);
+      expect(screen.queryByText(enAdmin.users.noUsersYet)).toBeNull();
+      expect(screen.queryByText(enAdmin.users.noMatch)).toBeNull();
+      expect(await screen.findByText("One")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("labels the invite role select and formats join dates in the UI locale (M7-S15, M7-S16)", async () => {

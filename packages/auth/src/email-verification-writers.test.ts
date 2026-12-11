@@ -43,8 +43,9 @@ const reviewed: Record<string, string> = {
   // Reviewed 11-26 (e2e5-fups): the invite's temporary password uses the masked secret panel; the emailVerified read is unchanged, read only.
   // Reviewed 12-10 (bidiweb-wssp-1210): name, email and ban reason render as bidi isolates (BidiText); the emailVerified read is unchanged, read only.
   // Reviewed 12-10 (names-wssp-1210): the invite name field uses the shared display-text check (translated message); the emailVerified read is unchanged, read only.
+  // Reviewed 12-11 (uiux16-wssp-1210): Admin users reorganizes list, invite and confirmation UI. The unverified pill still reads emailVerified; this page adds no proof writer.
   "apps/web/src/components/admin/admin-users-page.tsx":
-    "7ad930c8e7454245cd46fbcf6d3004421877ff1ec2d244428fd3162ee9b5c180",
+    "5e47decb52ff770765239b23c175f6c5ae102c3ce27608e9cce945fb31c32225",
   "apps/worker/src/operational-alerts.ts":
     "c60c93d8c519bfb0a69f84a088a27b57799a4f7e368070a872d7673cc9497d59",
   // Reviewed 11-24: comment only (sign-up answers are address-independent).

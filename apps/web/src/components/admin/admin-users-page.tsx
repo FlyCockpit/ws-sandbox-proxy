@@ -22,6 +22,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@wssp/ui/components/dropdown-menu";
 import { Input } from "@wssp/ui/components/input";
@@ -36,6 +37,7 @@ import {
 import { toast } from "@wssp/ui/components/sileo";
 import { FieldError, TextField } from "@wssp/ui/components/text-field";
 import { useDebounce } from "@wssp/ui/hooks/use-async-search";
+import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
 import { cn } from "@wssp/ui/lib/utils";
 import {
   Archive,
@@ -46,12 +48,14 @@ import {
   Shield,
   Trash,
 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
+import { AdvancedDetails } from "@/components/advanced-details";
 import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
 import { OneTimeSecretPanel } from "@/components/credentials/credential-parts";
 import { EmptyState } from "@/components/empty-state";
+import { LeaveGuardDialog } from "@/components/leave-guard-dialog";
 import { LoadMore } from "@/components/load-more";
 import { PageHeader, PageShell } from "@/components/page-shell";
 import { QueryBoundary } from "@/components/query-boundary";
@@ -121,14 +125,19 @@ export function AdminUsersPage({ currentUserId }: { currentUserId: string }) {
   const [deleteTarget, setDeleteTarget] = useState<UserRow | null>(null);
   const [quotaTarget, setQuotaTarget] = useState<UserRow | null>(null);
   const [deleteProblem, setDeleteProblem] = useState<AdminProblem | null>(null);
+  // Invariant: the list on screen, its empty state and the request all read
+  // one value, `querySearch`. Typing reaches it after a pause; an emptied box
+  // (Clear filters, or deleting the text) reaches it at once, so the previous
+  // search's empty result is never shown as "no users yet".
   const debouncedSearch = useDebounce(search.trim(), 300);
+  const querySearch = search.trim() === "" ? "" : debouncedSearch;
 
   const listQuery = useInfiniteQuery(
     orpc.users.list.infiniteOptions({
       input: (cursor: string | undefined) => ({
         limit: PAGE_LIMIT,
         cursor,
-        search: debouncedSearch || undefined,
+        search: querySearch || undefined,
         status: statusFilter,
       }),
       initialPageParam: undefined as string | undefined,
@@ -201,6 +210,10 @@ export function AdminUsersPage({ currentUserId }: { currentUserId: string }) {
     },
   });
   const changePending = setRole.isPending || archive.isPending;
+  const clearFilters = () => {
+    setSearch("");
+    setStatusFilter("all");
+  };
 
   // Status is filtered server-side (see users.list), so every loaded row
   // already matches the active tab. Emptiness and pagination are decided on the
@@ -219,8 +232,11 @@ export function AdminUsersPage({ currentUserId }: { currentUserId: string }) {
         }
       />
 
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      {/* The tabs never shrink: when the row is too narrow for both, the search
+          box wraps under them instead of clipping the last tab. */}
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
         <SegmentedControl
+          className="shrink-0"
           value={statusFilter}
           onChange={setStatusFilter}
           ariaLabel={t("admin:users.statusFilterAriaLabel")}
@@ -238,13 +254,19 @@ export function AdminUsersPage({ currentUserId }: { currentUserId: string }) {
           placeholder={t("admin:users.searchPlaceholder")}
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          className="min-h-[44px] sm:max-w-xs"
+          className="min-h-[44px] w-full min-w-[14rem] flex-1 sm:max-w-xs"
         />
       </div>
 
       <Card>
         <CardHeader>
-          <CardTitle>{t("admin:users.allUsers")}</CardTitle>
+          <CardTitle>
+            {statusFilter === "archived"
+              ? t("admin:users.archivedUsers")
+              : statusFilter === "active"
+                ? t("admin:users.activeUsers")
+                : t("admin:users.allUsers")}
+          </CardTitle>
           <CardDescription>
             {listQuery.isPending
               ? t("admin:users.loading")
@@ -264,19 +286,11 @@ export function AdminUsersPage({ currentUserId }: { currentUserId: string }) {
             errorClassName="py-12"
             isEmpty={(data) => data.pages.every((page) => page.users.length === 0)}
             empty={
-              <EmptyState
-                title={
-                  search.trim()
-                    ? t("admin:users.noMatch")
-                    : statusFilter === "archived"
-                      ? t("admin:users.noArchived")
-                      : statusFilter === "active"
-                        ? t("admin:users.noActive")
-                        : t("admin:users.noUsersYet")
-                }
-                description={
-                  search.trim() ? t("admin:users.tryDifferentQuery") : t("admin:users.inviteFirst")
-                }
+              <UsersEmptyState
+                searching={querySearch !== ""}
+                statusFilter={statusFilter}
+                onClearFilters={clearFilters}
+                onInvite={() => setInviteOpen(true)}
               />
             }
           >
@@ -423,17 +437,16 @@ export function AdminUsersPage({ currentUserId }: { currentUserId: string }) {
           }
         }}
         title={t("admin:users.deleteTitle")}
-        description={
-          <>
-            <span className="block">{t("admin:users.deleteDescription")}</span>
-            {deleteProblem ? <DeleteProblem problem={deleteProblem} /> : null}
-          </>
-        }
+        description={t("admin:users.deleteDescription")}
         confirmToken={deleteTarget?.email ?? ""}
         typePrompt={t("admin:users.typeEmailToConfirm")}
         copyAriaLabel={t("admin:users.copyEmailAriaLabel")}
         inputMode="email"
+        confirmLabel={t("admin:users.deleteConfirmAction")}
+        pendingLabel={t("admin:users.deletingUser")}
         isPending={remove.isPending}
+        // The refusal sits beside the typed field, which it describes.
+        error={deleteProblem ? <DeleteProblem problem={deleteProblem} /> : undefined}
         onConfirm={() => {
           if (!deleteTarget) return;
           remove.mutate({ userId: deleteTarget.id });
@@ -444,27 +457,84 @@ export function AdminUsersPage({ currentUserId }: { currentUserId: string }) {
 }
 
 /**
- * A refused deletion, inside the delete dialog. Blockers are live state the
- * owner still has; nothing was deleted, and the account stays usable until
- * they are gone. Other refusals get their own one-line explanation.
+ * Which empty list this is: a search with no match, an empty status tab, or
+ * a deployment with no users. Only the last one offers the invite; the others
+ * lead back to the full list.
+ */
+function UsersEmptyState({
+  searching,
+  statusFilter,
+  onClearFilters,
+  onInvite,
+}: {
+  searching: boolean;
+  statusFilter: StatusFilter;
+  onClearFilters: () => void;
+  onInvite: () => void;
+}) {
+  const { t } = useTranslation("admin");
+  if (searching) {
+    return (
+      <EmptyState
+        title={t("users.noMatch")}
+        description={t("users.emptySearchDescription")}
+        action={
+          <Button variant="outline" className="mt-2 min-h-[44px]" onClick={onClearFilters}>
+            {t("users.clearFilters")}
+          </Button>
+        }
+      />
+    );
+  }
+  if (statusFilter !== "all") {
+    return (
+      <EmptyState
+        title={statusFilter === "archived" ? t("users.noArchived") : t("users.noActive")}
+        description={
+          statusFilter === "archived"
+            ? t("users.emptyArchivedDescription")
+            : t("users.emptyActiveDescription")
+        }
+        action={
+          <Button variant="outline" className="mt-2 min-h-[44px]" onClick={onClearFilters}>
+            {t("users.showAllUsers")}
+          </Button>
+        }
+      />
+    );
+  }
+  return (
+    <EmptyState
+      title={t("users.noUsersYet")}
+      description={t("users.emptyAllDescription")}
+      action={
+        <Button className="mt-2 min-h-[44px]" onClick={onInvite}>
+          <Plus className="size-4" /> {t("users.invite")}
+        </Button>
+      }
+    />
+  );
+}
+
+/**
+ * A refused deletion, in the delete dialog's error slot (which announces it
+ * and ties it to the typed field). Blockers are live state the owner still
+ * has; nothing was deleted, and the account stays usable until they are gone.
+ * Other refusals get their own one-line explanation.
  */
 function DeleteProblem({ problem }: { problem: AdminProblem }) {
   const { t } = useTranslation("admin");
   if (problem.kind !== "deletionBlocked") {
     return (
-      <span
-        role="alert"
-        className="mt-3 block rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive"
-      >
+      <span className="block rounded-md border border-destructive/30 bg-destructive/5 p-3">
         {t(adminProblemKey(problem))}
       </span>
     );
   }
   return (
     <span
-      role="alert"
       data-deletion-blockers={problem.blockers.join(",")}
-      className="mt-3 block rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm"
+      className="block rounded-md border border-destructive/30 bg-destructive/5 p-3"
     >
       <span className="block font-medium text-destructive">{t("problems.deletionBlocked")}</span>
       <span className="mt-2 block space-y-1">
@@ -546,7 +616,10 @@ function UserActions({
           <HardDrive className="size-4" />
           {t("imageQuota.action")}
         </DropdownMenuItem>
-        <DropdownMenuItem disabled={isSelf} onClick={onDelete}>
+        {/* The kit's menus render every item in one colour, whatever its
+            variant: the divider and the object-naming label set Delete apart. */}
+        <DropdownMenuSeparator />
+        <DropdownMenuItem variant="destructive" disabled={isSelf} onClick={onDelete}>
           <Trash className="size-4" />
           {t("users.deleteAction")}
         </DropdownMenuItem>
@@ -603,6 +676,7 @@ function InviteUserDialog({
   // changes it when the invitee reads another one.
   const adminLocale: Locale = isSupportedLocale(i18n.language) ? i18n.language : "en-US";
   const [problem, setProblem] = useState<AdminProblem | null>(null);
+  const formRef = useRef<HTMLFormElement>(null);
   const invite = useMutation({
     ...orpc.users.invite.mutationOptions(),
     meta: { skipGlobalErrorToast: true },
@@ -618,6 +692,9 @@ function InviteUserDialog({
       locale: adminLocale,
     },
     validators: { onChange: buildInviteSchema(t) },
+    onSubmitInvalid: () => {
+      focusFirstInvalidField(formRef.current);
+    },
     onSubmit: async ({ value }) => {
       try {
         const result = await invite.mutateAsync(value);
@@ -653,6 +730,8 @@ function InviteUserDialog({
         </DialogHeader>
 
         <form
+          ref={formRef}
+          noValidate
           onSubmit={(e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -698,7 +777,13 @@ function InviteUserDialog({
                   ]}
                   onValueChange={(v) => field.handleChange(v as "user" | "admin")}
                 >
-                  <SelectTrigger id={field.name} className="w-full min-h-[44px]">
+                  <SelectTrigger
+                    id={field.name}
+                    aria-describedby={
+                      field.state.value === "admin" ? `${field.name}-admin-note` : undefined
+                    }
+                    className="w-full min-h-[44px]"
+                  >
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -706,6 +791,11 @@ function InviteUserDialog({
                     <SelectItem value="admin">{t("admin:users.roleAdmin")}</SelectItem>
                   </SelectContent>
                 </Select>
+                {field.state.value === "admin" ? (
+                  <p id={`${field.name}-admin-note`} className="text-xs text-muted-foreground">
+                    {t("admin:users.roleAdminNote")}
+                  </p>
+                ) : null}
                 <FieldError errors={field.state.meta.errors} />
               </div>
             )}
@@ -713,38 +803,46 @@ function InviteUserDialog({
 
           <form.Field name="locale">
             {(field) => (
-              <div className="space-y-1.5">
-                <Label htmlFor={field.name}>{t("admin:users.localeLabel")}</Label>
-                <Select
-                  value={field.state.value}
-                  items={SUPPORTED_LOCALES.map((locale) => ({
-                    value: locale,
-                    label: LOCALE_LABELS[locale],
-                  }))}
-                  onValueChange={(v) => {
-                    if (isSupportedLocale(v)) field.handleChange(v);
-                  }}
-                >
-                  <SelectTrigger
-                    id={field.name}
-                    aria-describedby={`${field.name}-description`}
-                    className="w-full min-h-[44px]"
+              // Defaults to the admin's own language, so it stays out of the way.
+              <AdvancedDetails
+                summary={t("admin:users.localeLabel")}
+                preview={<span className="font-sans">{LOCALE_LABELS[field.state.value]}</span>}
+              >
+                <div className="space-y-1.5">
+                  <Label htmlFor={field.name} className="sr-only">
+                    {t("admin:users.localeLabel")}
+                  </Label>
+                  <Select
+                    value={field.state.value}
+                    items={SUPPORTED_LOCALES.map((locale) => ({
+                      value: locale,
+                      label: LOCALE_LABELS[locale],
+                    }))}
+                    onValueChange={(v) => {
+                      if (isSupportedLocale(v)) field.handleChange(v);
+                    }}
                   >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {SUPPORTED_LOCALES.map((locale) => (
-                      <SelectItem key={locale} value={locale} lang={locale}>
-                        {LOCALE_LABELS[locale]}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <p id={`${field.name}-description`} className="text-xs text-muted-foreground">
-                  {t("admin:users.localeDescription")}
-                </p>
-                <FieldError errors={field.state.meta.errors} />
-              </div>
+                    <SelectTrigger
+                      id={field.name}
+                      aria-describedby={`${field.name}-description`}
+                      className="w-full min-h-[44px]"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {SUPPORTED_LOCALES.map((locale) => (
+                        <SelectItem key={locale} value={locale} lang={locale}>
+                          {LOCALE_LABELS[locale]}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <p id={`${field.name}-description`} className="text-xs text-muted-foreground">
+                    {t("admin:users.localeDescription")}
+                  </p>
+                  <FieldError errors={field.state.meta.errors} />
+                </div>
+              </AdvancedDetails>
             )}
           </form.Field>
 
@@ -784,41 +882,81 @@ function InviteUserDialog({
   );
 }
 
+type InviteReveal = { email: string; tempPassword: string; emailSent: boolean };
+
+/**
+ * Invariant: every sentence beside the one-time password is true for the
+ * invite's outcome. The invitation email is the only mail the person gets and
+ * it carries the password and the confirmation link; when it could not be
+ * sent neither exists. All four strings are picked here, from `emailSent`
+ * alone, so the title, description, hint and leave guard cannot disagree.
+ * The closing frame (`reveal === null`) keeps the emailed strings.
+ */
+function useRevealCopy(reveal: InviteReveal | null) {
+  const { t } = useTranslation("admin");
+  const email = reveal?.email ?? "";
+  return reveal?.emailSent === false
+    ? {
+        title: t("users.revealNotEmailedTitle"),
+        description: t("users.revealNotEmailedDescription", { email }),
+        hint: t("users.tempPasswordHintNotEmailed"),
+        leaveDescription: t("users.leaveReveal.description"),
+      }
+    : {
+        title: t("users.revealTitle"),
+        description: t("users.revealEmailedDescription", { email }),
+        hint: t("users.tempPasswordHint"),
+        leaveDescription: t("users.leaveReveal.descriptionEmailed"),
+      };
+}
+
 function RevealInviteDialog({
   reveal,
   onClose,
 }: {
-  reveal: { email: string; tempPassword: string; emailSent: boolean } | null;
+  reveal: InviteReveal | null;
   onClose: () => void;
 }) {
   const { t } = useTranslation(["admin", "common", "errors"]);
+  const copy = useRevealCopy(reveal);
   return (
-    <Dialog
-      open={!!reveal}
-      onOpenChange={(next) => {
-        if (!next) onClose();
-      }}
-    >
-      <DialogContent closeLabel={t("common:actions.close")}>
-        <DialogHeader>
-          <DialogTitle>{t("admin:users.revealTitle")}</DialogTitle>
-          <DialogDescription>
-            {reveal?.emailSent
-              ? t("admin:users.revealEmailedDescription", { email: reveal.email })
-              : t("admin:users.revealNotEmailedDescription", { email: reveal?.email ?? "" })}
-          </DialogDescription>
-        </DialogHeader>
+    <>
+      {/* The password is not shown here again: leaving the page asks first,
+          whether or not the person also has it by email. */}
+      <LeaveGuardDialog
+        active={!!reveal}
+        title={t("admin:users.leaveReveal.title")}
+        description={copy.leaveDescription}
+        stayLabel={t("admin:users.leaveReveal.stay")}
+        leaveLabel={t("admin:users.leaveReveal.leave")}
+      />
+      <Dialog
+        open={!!reveal}
+        // A stray click outside or Escape must not put the password out of
+        // the admin's reach: the dialog closes on "I've saved the password"
+        // or its Close button.
+        disablePointerDismissal
+        onOpenChange={(next, details) => {
+          if (!next && details.reason !== "escape-key") onClose();
+        }}
+      >
+        <DialogContent closeLabel={t("common:actions.close")}>
+          <DialogHeader>
+            <DialogTitle>{copy.title}</DialogTitle>
+            <DialogDescription>{copy.description}</DialogDescription>
+          </DialogHeader>
 
-        {/* Masked by default with Show and Copy, like every other secret. */}
-        <OneTimeSecretPanel
-          secret={reveal?.tempPassword ?? ""}
-          label={t("admin:users.tempPasswordLabel")}
-          warning={t("admin:users.tempPasswordHint")}
-          doneLabel={t("admin:users.savedPassword")}
-          copyLabel={t("admin:users.copyTempPasswordAriaLabel")}
-          onDone={onClose}
-        />
-      </DialogContent>
-    </Dialog>
+          {/* Masked by default with Show and Copy, like every other secret. */}
+          <OneTimeSecretPanel
+            secret={reveal?.tempPassword ?? ""}
+            label={t("admin:users.tempPasswordLabel")}
+            warning={copy.hint}
+            doneLabel={t("admin:users.savedPassword")}
+            copyLabel={t("admin:users.copyTempPasswordAriaLabel")}
+            onDone={onClose}
+          />
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }
