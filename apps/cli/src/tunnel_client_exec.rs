@@ -45,6 +45,7 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// The internal entry's first argument.
 pub const ENTRY: &str = "__wssp-tunnel-client";
@@ -154,9 +155,7 @@ impl ExecPlan {
         // read as the overflow id. The kernel's own verdict on this
         // process's last exec covers that: whatever made it secure makes
         // the client's exec secure too.
-        let auxv = std::fs::read("/proc/self/auxv")
-            .map_err(|error| format!("cannot read this process's auxiliary vector: {error}"))?;
-        not_secure(&auxv)?;
+        initial_exec_security().clone()?;
         if !client.is_absolute() {
             return Err("the path is not absolute".to_string());
         }
@@ -302,6 +301,20 @@ pub fn same_ids(ruid: u32, euid: u32, rgid: u32, egid: u32) -> Result<(), String
             "this process runs with differing real and effective ids (uid {ruid}/{euid}, gid {rgid}/{egid}), so the client would not stop with the daemon; start the daemon as its user directly"
         ))
     }
+}
+
+/// Save this exec's security verdict before daemon hardening restricts access to auxv.
+pub(crate) fn remember_exec_security() {
+    let _ = initial_exec_security();
+}
+
+fn initial_exec_security() -> &'static Result<(), String> {
+    static EXEC_SECURITY: OnceLock<Result<(), String>> = OnceLock::new();
+    EXEC_SECURITY.get_or_init(|| {
+        let auxv = std::fs::read("/proc/self/auxv")
+            .map_err(|error| format!("cannot read this process's auxiliary vector: {error}"))?;
+        not_secure(&auxv)
+    })
 }
 
 /// `AT_SECURE` (23) in an auxiliary vector (native-endian `usize` pairs,

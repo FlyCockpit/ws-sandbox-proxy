@@ -56,6 +56,58 @@ const MAX_SOCKET_PATH: usize = 107;
 /// A production sandbox id is a 24-character cuid2; the tests' are shorter.
 const LONGEST_TEST_SANDBOX_ID: usize = 24;
 
+#[test]
+fn non_dumpable_daemon_offers_preview_tunnels() {
+    const CHILD: &str = "WSSP_TEST_NON_DUMPABLE_TUNNEL";
+    if std::env::var_os(CHILD).is_some() {
+        crate::tunnel_client_exec::remember_exec_security();
+        crate::sandbox_relay::credentials::harden_process().unwrap();
+        assert!(!nix::sys::prctl::get_dumpable().unwrap());
+        if rustix::process::geteuid().as_raw() != 0 {
+            assert_eq!(
+                std::fs::read("/proc/self/auxv").unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+        let client = std::env::current_exe().unwrap();
+        let client_sha256 = file_sha256(&client).unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let manager = TunnelManager::start(
+            Some(TunnelSettings {
+                client,
+                client_sha256: client_sha256.clone(),
+                max_tunnels: 1,
+                allow_for_others: false,
+            }),
+            Arc::new(FakeRuntime::new()),
+            state_dir.path(),
+            Arc::new(|_: &str| LeaseHere::Unknown),
+        )
+        .expect("a hardened daemon should advertise its verified tunnel client");
+        assert_eq!(manager.capability().client_sha256, client_sha256);
+        return;
+    }
+    let runtime_dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/dev/shm")
+        .unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sandbox_relay::tunnel::tests::non_dumpable_daemon_offers_preview_tunnels",
+        ])
+        .env(CHILD, "1")
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 struct Fixture {
     _dir: tempfile::TempDir,
     _run: tempfile::TempDir,

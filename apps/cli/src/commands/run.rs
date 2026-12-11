@@ -103,6 +103,7 @@ pub fn run(args: &RunArgs) -> Result<()> {
     // CLI logins: credential plaintext lives in daemon memory while
     // installing, capturing or proxying; keep it out of core dumps and
     // same-user ptrace. Best effort, before any relay thread starts.
+    crate::tunnel_client_exec::remember_exec_security();
     if let Err(err) = crate::sandbox_relay::credentials::harden_process() {
         tracing::warn!(error = %err, "could not mark the daemon non-dumpable");
     }
