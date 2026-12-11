@@ -1083,6 +1083,11 @@ describe("origin-pin GC (peer mode: captured copies of retired revisions)", () =
       .map((copy) => copy.hostId)
       .sort();
     expect(due).toEqual([f.host.id, hostB.id].sort());
+    await expect(
+      db.inspect.sandboxHostImageReleaseFence.count({
+        where: { fingerprint: retired.fingerprint, reason: "released" },
+      }),
+    ).resolves.toBe(2);
     // The host could not evict yet (its VM was still being torn down) and
     // keeps reporting the copy: the release is re-sent after the retry
     // interval, until the host's image.evicted removes the row.
@@ -1165,6 +1170,11 @@ describe("origin-pin GC (peer mode: captured copies of retired revisions)", () =
       .map((copy) => copy.hostId)
       .sort();
     expect(hosts).toEqual([f.host.id, hostB.id, hostC.id].sort());
+    await expect(
+      db.inspect.sandboxHostImageReleaseFence.count({
+        where: { fingerprint: live.fingerprint, reason: "released" },
+      }),
+    ).resolves.toBe(3);
     // Scoped hostId scan (reconnect census) releases immediately without waiting for retry interval.
     const onReconnect = await unreferencedHostImagesToRelease(
       new Date(now.getTime() + 1_000),
