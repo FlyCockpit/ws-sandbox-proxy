@@ -45,7 +45,8 @@ describe("openImportSource", () => {
     await fs.link(join(root, name), join(base, "other-name"));
     expect(await reason(openImportSource(root, name, 7))).toBe("linked");
     await fs.unlink(join(base, "other-name"));
-    expect(await reason(openImportSource(root, name, 7))).toBe("accepted");
+    const { file } = await openImportSource(root, name, 7);
+    await file.close();
   });
 
   it("refuses a size other than the declared total, in both directions", async () => {
