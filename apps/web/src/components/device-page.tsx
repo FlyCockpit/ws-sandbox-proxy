@@ -1,8 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import type { UserLoginGrant } from "@wssp/config/user-device-login";
 import { BidiText } from "@wssp/ui/components/bidi-text";
-import { Button } from "@wssp/ui/components/button";
+import { Button, buttonVariants } from "@wssp/ui/components/button";
 import {
   Card,
   CardContent,
@@ -11,9 +11,11 @@ import {
   CardTitle,
 } from "@wssp/ui/components/card";
 import { toast } from "@wssp/ui/components/sileo";
+import { cn } from "@wssp/ui/lib/utils";
 import { ShieldCheck, ShieldX } from "lucide-react";
-import { useRef, useState } from "react";
+import { type ReactNode, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import { InlineInputField } from "@/components/auth/inline-input-field";
 import {
   DeviceLoginRequestDetails,
   DeviceLoginRequestSkeleton,
@@ -21,6 +23,7 @@ import {
 } from "@/components/device-login-request";
 import { InlineRetry } from "@/components/inline-retry";
 import { UserLoginApproval } from "@/components/user-login-approval";
+import { APP_HOME } from "@/lib/app-home";
 import {
   DeviceCredentialNotFoundError,
   DeviceHostLimitError,
@@ -257,18 +260,7 @@ function DevicePageRequest({
     });
   };
 
-  if (!userCode) {
-    return (
-      <DeviceShell>
-        <CardHeader>
-          <CardTitle>{t("device.enterCodeTitle")}</CardTitle>
-          <CardDescription>
-            <Trans i18nKey="device.enterCodeDescription" t={t} components={{ code: <code /> }} />
-          </CardDescription>
-        </CardHeader>
-      </DeviceShell>
-    );
-  }
+  if (!userCode) return <DeviceCodeEntry lang={lang} />;
 
   if (decision?.outcome === "approved") {
     const user = decision.kind === "user";
@@ -276,8 +268,8 @@ function DevicePageRequest({
       <DeviceShell>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            <ShieldCheck className="size-5 text-emerald-600" />{" "}
-            {t(user ? "device.user.approved.title" : "device.approved.title")}
+            <ShieldCheck aria-hidden="true" className="size-5 text-emerald-600" />{" "}
+            <h1>{t(user ? "device.user.approved.title" : "device.approved.title")}</h1>
           </CardTitle>
           <CardDescription>
             <Trans
@@ -310,7 +302,8 @@ function DevicePageRequest({
       <DeviceShell>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            <ShieldX className="size-5 text-destructive" /> {t("device.denied.title")}
+            <ShieldX aria-hidden="true" className="size-5 text-destructive" />{" "}
+            <h1>{t("device.denied.title")}</h1>
           </CardTitle>
           <CardDescription>
             {t(
@@ -320,6 +313,7 @@ function DevicePageRequest({
             )}
           </CardDescription>
         </CardHeader>
+        <DeviceNextSteps lang={lang} />
       </DeviceShell>
     );
   }
@@ -328,11 +322,14 @@ function DevicePageRequest({
     return (
       <DeviceShell>
         <CardHeader role="status">
-          <CardTitle>{t(`device.request.${terminalState}`)}</CardTitle>
+          <CardTitle>
+            <h1>{t(`device.request.${terminalState}`)}</h1>
+          </CardTitle>
           <CardDescription>
             <Trans t={t} i18nKey="device.request.restart" components={{ code: <code /> }} />
           </CardDescription>
         </CardHeader>
+        <DeviceNextSteps lang={lang} />
       </DeviceShell>
     );
   }
@@ -342,16 +339,19 @@ function DevicePageRequest({
   const userLogin = requestSummary?.kind === "user" && requestSummary.requestId === boundRequestId;
   const reviewKind = userLogin ? "user" : settledKind;
   return (
-    <DeviceShell>
+    // The CLI-login review has many more controls than the host one.
+    <DeviceShell wide={userLogin}>
       <CardHeader>
         <CardTitle>
-          {t(
-            reviewKind === "user"
-              ? "device.user.approveTitle"
-              : reviewKind === "host"
-                ? "device.approveTitle"
-                : "device.request.reviewTitle",
-          )}
+          <h1>
+            {t(
+              reviewKind === "user"
+                ? "device.user.approveTitle"
+                : reviewKind === "host"
+                  ? "device.approveTitle"
+                  : "device.request.reviewTitle",
+            )}
+          </h1>
         </CardTitle>
         {reviewKind ? (
           <CardDescription>
@@ -424,7 +424,7 @@ function DevicePageRequest({
                 {refusalMessage}
               </p>
             ) : null}
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Button
                 type="button"
                 className="min-h-[44px]"
@@ -450,9 +450,112 @@ function DevicePageRequest({
   );
 }
 
-function DeviceShell({ children }: { children: React.ReactNode }) {
+/**
+ * No `?user_code=` in the URL (a bookmark, an installed PWA, a typed address):
+ * take the code here. Submitting only navigates to the same page with the
+ * code in the URL, exactly what the terminal's link does; the request is
+ * claimed and reviewed there, and nothing is approved from this form.
+ */
+function DeviceCodeEntry({ lang }: { lang: string }) {
+  const { t } = useTranslation("auth");
+  const navigate = useNavigate();
+  const [code, setCode] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const input = useRef<HTMLInputElement>(null);
   return (
-    <div className="container mx-auto flex min-h-[80vh] max-w-md items-center px-4 py-8">
+    <DeviceShell>
+      <CardHeader>
+        <CardTitle>
+          <h1>{t("device.enterCodeTitle")}</h1>
+        </CardTitle>
+        <CardDescription>
+          <Trans
+            i18nKey="device.enterCodeDescription"
+            t={t}
+            components={{ code: <code className="whitespace-nowrap" /> }}
+          />
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <form
+          noValidate
+          className="space-y-4"
+          onSubmit={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            const userCode = code.trim();
+            if (!userCode) {
+              setError(t("device.codeRequired"));
+              input.current?.focus();
+              return;
+            }
+            void navigate({
+              to: "/$lang/device",
+              params: { lang },
+              search: { user_code: userCode },
+            });
+          }}
+        >
+          <InlineInputField
+            id="device-user-code"
+            name="user_code"
+            label={t("device.codeInputLabel")}
+            error={error}
+            inputRef={input}
+            value={code}
+            onChange={(event) => {
+              setCode(event.target.value);
+              setError(null);
+            }}
+            inputMode="text"
+            autoComplete="off"
+            autoCapitalize="characters"
+            autoCorrect="off"
+            spellCheck={false}
+            maxLength={191}
+            className="min-h-11 font-mono"
+          />
+          <Button type="submit" className="min-h-[44px] w-full">
+            {t("device.continueToReview")}
+          </Button>
+        </form>
+      </CardContent>
+    </DeviceShell>
+  );
+}
+
+/** Where to go from a finished request, so a standalone window never dead-ends. */
+function DeviceNextSteps({ lang }: { lang: string }) {
+  const { t } = useTranslation("auth");
+  return (
+    <CardContent className="flex flex-wrap gap-2" data-device-next-steps="">
+      <Link
+        to="/$lang/device"
+        params={{ lang }}
+        search={{ user_code: undefined }}
+        className={cn(buttonVariants({ variant: "outline" }), "min-h-[44px]")}
+      >
+        {t("device.enterAnotherCode")}
+      </Link>
+      <Link
+        to={APP_HOME}
+        params={{ lang }}
+        className={cn(buttonVariants({ variant: "ghost" }), "min-h-[44px]")}
+      >
+        {t("device.openSandboxes")}
+      </Link>
+    </CardContent>
+  );
+}
+
+function DeviceShell({ children, wide }: { children: ReactNode; wide?: boolean }) {
+  return (
+    <div
+      className={cn(
+        "container mx-auto flex min-h-[80vh] items-center px-4 py-8",
+        wide ? "max-w-xl" : "max-w-md",
+      )}
+    >
       <Card className="w-full">{children}</Card>
     </div>
   );

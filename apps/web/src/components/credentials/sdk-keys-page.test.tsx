@@ -1221,6 +1221,7 @@ it("consent defaults host scopes off and own-only on, submits a subset, and can 
   await waitFor(() =>
     expect(onConsent).toHaveBeenCalledWith(
       expect.objectContaining({ scopes: ["hosts:read"], ownSandboxesOnly: true }),
+      false,
     ),
   );
   await user.click(screen.getByRole("checkbox", { name: scopeName("hosts:read") }));
@@ -1894,6 +1895,36 @@ describe("cycle 5: settings copy and disclosure", () => {
     expect(summary()).toBe("1 host");
     await user.click(await within(dialog()).findByRole("checkbox", { name: "work" }));
     expect(summary()).toBe("1 host · 1 tool sign-in");
+  });
+
+  it("warns about host access whenever a host scope is selected, in the consent form too", async () => {
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <I18nextProvider i18n={i18n}>
+          <CredentialGrantEditor
+            lang="en-US"
+            mode="consent"
+            consentName="client"
+            requestedScopes={["hosts:read", "hosts:execute", "hosts:files"]}
+            onConsent={vi.fn()}
+            onClose={vi.fn()}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+    const user = userEvent.setup();
+    const warning = () => document.querySelector("[data-host-scope-warning]");
+    expect(warning()).toBeNull();
+    await user.click(screen.getByRole("checkbox", { name: scopeName("hosts:files") }));
+    expect(warning()?.textContent).toBe(enSdkKeys.form.hostScopeWarning);
+    expect(warning()?.textContent).not.toMatch(/\bnode\b/);
+    // Layer 1: never inside a collapsed section.
+    expect(warning()?.closest("details")).toBeNull();
+    await user.click(screen.getByRole("checkbox", { name: scopeName("hosts:files") }));
+    expect(warning()).toBeNull();
+    await user.click(screen.getByRole("checkbox", { name: scopeName("hosts:execute") }));
+    expect(warning()).toBeTruthy();
   });
 
   it("a failed agent expiry policy load keeps the sheet closable by name", async () => {

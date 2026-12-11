@@ -456,6 +456,134 @@ describe("/$lang/setup", () => {
     }
   });
 
+  it("numbers the two steps and keeps the log instructions one click away", async () => {
+    fixture.config = { bootstrapSetupState: "available", bootstrapRequiresAdminEmail: false };
+    await mountPage();
+    expect(container.querySelector("[data-auth-eyebrow]")?.textContent).toBe("Step 1 of 2");
+    const help = container.querySelector<HTMLDetailsElement>("details[data-setup-token-help]");
+    expect(help?.open).toBe(false);
+    expect(help?.querySelector("summary")?.textContent).toContain(
+      enAuth.bootstrapSetup.logHintTitle,
+    );
+    expect(help?.querySelector("summary")?.className).toContain("min-h-11");
+    expect(help?.textContent).toContain(enAuth.bootstrapSetup.logHint);
+    // The token field still says where the token comes from on the first layer.
+    const token = container.querySelector<HTMLInputElement>('input[name="token"]');
+    expect(help?.contains(token)).toBe(false);
+    expect(token?.getAttribute("autocomplete")).toBe("off");
+    expect(container.textContent).toContain(enAuth.bootstrapSetup.tokenDescription);
+  });
+
+  it("shows a failure that belongs to no field inside the form, next to the action", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      fixture.config = { bootstrapSetupState: "available", bootstrapRequiresAdminEmail: false };
+      fixture.bootstrapMutateAsync.mockRejectedValueOnce(new Error("boom"));
+      await mountPage();
+      await fillAndSubmitAccountForm();
+      const alert = container.querySelector("form [data-form-alert]");
+      expect(alert?.getAttribute("role")).toBe("alert");
+      expect(alert?.textContent).toBe(enAuth.errors.couldNotCreateAccount);
+      expect(fixture.toastError).not.toHaveBeenCalled();
+      expect(fixture.bootstrapReset).toHaveBeenCalledTimes(1);
+      expect(fixture.signInEmail).not.toHaveBeenCalled();
+      // The typed values are kept for another attempt.
+      expect(container.querySelector<HTMLInputElement>('input[name="email"]')?.value).toBe(
+        "admin@example.test",
+      );
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it("holds the setup step and pasted TOTP draft during requests and releases both for retry", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      fixture.config = { bootstrapSetupState: "available", bootstrapRequiresAdminEmail: false };
+      fixture.bootstrapMutateAsync.mockResolvedValueOnce({ success: true });
+      fixture.signInEmail.mockResolvedValueOnce({ data: { user: { id: "admin-1" } }, error: null });
+      let settleEnable: (value: unknown) => void = () => {};
+      let settleVerify: (value: unknown) => void = () => {};
+      fixture.twoFactorEnable
+        .mockReturnValueOnce(new Promise((resolve) => (settleEnable = resolve)))
+        .mockResolvedValueOnce({
+          data: {
+            method: "totp",
+            totpURI: "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP",
+            backupCodes: [],
+          },
+          error: null,
+        });
+      fixture.twoFactorVerifyTotp
+        .mockReturnValueOnce(new Promise((resolve) => (settleVerify = resolve)))
+        .mockResolvedValueOnce({ data: { status: true }, error: null });
+      await mountPage();
+      await fillAndSubmitAccountForm();
+
+      expect(container.querySelector("[data-auth-eyebrow]")?.textContent).toBe("Step 2 of 2");
+      const byText = (text: string) =>
+        Array.from(container.querySelectorAll("button")).find((b) => b.textContent === text);
+      // Skipping says where 2FA can be set up later.
+      expect(byText(enAuth.bootstrapSetup.totpSkip)).toBeTruthy();
+      expect(enAuth.bootstrapSetup.totpSkip).toContain("Settings → Security");
+
+      // A failed start is reported inline and can be retried.
+      await act(async () => byText(enAuth.bootstrapSetup.totpStart)?.click());
+      const offerSkip = byText(enAuth.bootstrapSetup.totpSkip);
+      expect(offerSkip?.disabled).toBe(true);
+      await act(async () => offerSkip?.click());
+      expect(locationAssign).not.toHaveBeenCalled();
+      await act(async () => settleEnable({ data: null, error: { status: 500 } }));
+      expect(container.querySelector("[data-form-alert]")?.textContent).toBe(
+        enAuth.twoFactor.couldNotStartSetup,
+      );
+      expect(fixture.toastError).not.toHaveBeenCalled();
+      await act(async () => byText(enAuth.bootstrapSetup.totpStart)?.click());
+      expect(container.querySelector("[data-form-alert]")).toBeNull();
+
+      const code = container.querySelector<HTMLInputElement>("#setup-verify-code");
+      if (!code) throw new Error("missing TOTP verification input");
+      const form = code.closest("form");
+      expect(form?.noValidate).toBe(true);
+      expect(code.maxLength).toBe(-1);
+      expect(code.getAttribute("autocomplete")).toBe("one-time-code");
+      expect(code.getAttribute("aria-describedby")).toBeTruthy();
+      const finish = form?.querySelector<HTMLButtonElement>("button[type=submit]");
+      expect(finish?.textContent).toBe(enAuth.bootstrapSetup.totpFinish);
+      expect(finish?.disabled).toBe(true);
+      await act(async () => setInputValue(code, "123 456"));
+      expect(code.value).toBe("123456");
+      expect(finish?.disabled).toBe(false);
+      const submitCode = () =>
+        form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      await act(async () => void submitCode());
+      expect(code.readOnly).toBe(true);
+      expect(finish?.disabled).toBe(true);
+      const verifySkip = byText(enAuth.bootstrapSetup.totpSkip);
+      expect(verifySkip?.disabled).toBe(true);
+      await act(async () => {
+        verifySkip?.click();
+        setInputValue(code, "654321");
+        submitCode();
+      });
+      expect(code.value).toBe("123456");
+      expect(fixture.twoFactorVerifyTotp).toHaveBeenCalledExactlyOnceWith({ code: "123456" });
+      expect(locationAssign).not.toHaveBeenCalled();
+      await act(async () => settleVerify({ error: { code: "INVALID_CODE", status: 401 } }));
+      expect(code.readOnly).toBe(false);
+      expect(code.getAttribute("aria-invalid")).toBe("true");
+      expect(document.activeElement).toBe(code);
+      expect(code.selectionEnd).toBe(6);
+      expect(verifySkip?.disabled).toBe(false);
+      await act(async () => setInputValue(code, "654321"));
+      await act(async () => void submitCode());
+      expect(fixture.twoFactorVerifyTotp).toHaveBeenNthCalledWith(2, { code: "654321" });
+      expect(locationAssign).toHaveBeenCalledWith("/en-US/dashboard/sandboxes");
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
   it("falls back to /$lang/login when automatic sign-in fails after admin creation", async () => {
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     try {

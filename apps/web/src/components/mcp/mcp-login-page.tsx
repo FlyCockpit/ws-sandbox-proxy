@@ -1,8 +1,9 @@
 import { Link } from "@tanstack/react-router";
-import { Button } from "@wssp/ui/components/button";
+import { Button, buttonVariants } from "@wssp/ui/components/button";
+import { useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { InlineRetry } from "@/components/inline-retry";
-import { SkeletonList } from "@/components/skeleton-list";
+import { MCP_CARD_CLASS, McpStateCard } from "@/components/mcp/mcp-state-card";
 import { useAuthSession } from "@/hooks/use-auth-session";
 import { useMcpContinue } from "@/hooks/use-mcp-continue";
 import { useMcpReauthenticate } from "@/hooks/use-mcp-reauthenticate";
@@ -15,40 +16,84 @@ function LoginTransaction({ lang, search }: { lang: string; search: Record<strin
   const { state, actions } = useAuthSession();
   const { status, proceed } = useMcpContinue();
   const reauth = useMcpReauthenticate(lang);
+  const actionInFlight = useRef(false);
   const info = parseMcpRequest(search);
-  if (!info.usable) return <p role="alert">{t("consent.invalid")}</p>;
-  if (state.status === "pending" || status === "pending" || reauth.status === "pending")
-    return <SkeletonList count={2} />;
-  // The asynchronous failure is announced (InlineRetry has no live region).
-  if (state.status === "error")
+  if (!info.usable)
     return (
-      <div role="alert">
-        <InlineRetry
-          variant="destructive"
-          message={t("login.sessionCheckFailed")}
-          onRetry={() => void actions.refetch()}
-        />
-      </div>
+      <McpStateCard lang={lang} title={t("consent.invalidTitle")}>
+        <p role="alert" className="break-words">
+          {t("consent.invalid")}
+        </p>
+      </McpStateCard>
     );
+  const progress =
+    reauth.status === "pending"
+      ? t("login.signingOut")
+      : status === "pending"
+        ? t("login.continuing")
+        : state.status === "pending"
+          ? t("login.checkingSession")
+          : null;
+  const run = async (action: () => Promise<void>) => {
+    // Keep the activated button focusable and make the two actions exclusive.
+    if (progress || actionInFlight.current) return;
+    actionInFlight.current = true;
+    try {
+      await action();
+    } finally {
+      actionInFlight.current = false;
+    }
+  };
   return (
-    <section className="mx-auto my-6 flex w-[calc(100%-2rem)] min-w-0 max-w-xl flex-col gap-4 rounded-xl border p-4">
-      <h1>{t("login.title")}</h1>
-      {status === "failed" ? <p role="alert">{t("consent.invalid")}</p> : null}
-      <p className="break-all">{t("login.description", { client: info.clientId })}</p>
+    <section className={MCP_CARD_CLASS}>
+      <h1 className="text-xl font-semibold">{t("login.title")}</h1>
+      <p role="status" className="m-0 text-sm text-muted-foreground empty:-mt-4">
+        {progress}
+      </p>
+      {state.status === "error" && !progress ? (
+        <div role="alert">
+          <InlineRetry
+            variant="destructive"
+            message={t("login.sessionCheckFailed")}
+            onRetry={() => void actions.refetch()}
+          />
+        </div>
+      ) : null}
+      {status === "failed" && !progress && state.status !== "error" ? (
+        <p role="alert" className="break-words text-sm text-destructive">
+          {t("consent.invalid")}
+        </p>
+      ) : null}
+      {state.status !== "error" ? (
+        <p className="break-all">{t("login.description", { client: info.clientId })}</p>
+      ) : null}
       {state.status === "authenticated" ? (
         <>
-          <Button size="touch" onClick={() => void proceed()}>
+          <Button
+            size="touch"
+            aria-disabled={progress !== null}
+            className="aria-disabled:opacity-50"
+            onClick={() => void run(proceed)}
+          >
             {t("login.continue")}
           </Button>
           <p>{t("login.reauthHint")}</p>
-          <Button size="touch" variant="outline" onClick={() => void reauth.reauthenticate()}>
+          <Button
+            size="touch"
+            variant="outline"
+            aria-disabled={progress !== null}
+            className="aria-disabled:opacity-50"
+            onClick={() => void run(reauth.reauthenticate)}
+          >
             {t("login.reauthenticate")}
           </Button>
-          {reauth.status === "failed" ? <p role="alert">{t("login.reauthFailed")}</p> : null}
+          {reauth.status === "failed" && !progress ? (
+            <p role="alert">{t("login.reauthFailed")}</p>
+          ) : null}
         </>
-      ) : (
+      ) : state.status === "anonymous" && !progress ? (
         <Link
-          className="inline-flex min-h-11 items-center underline"
+          className={buttonVariants({ size: "touch" })}
           to="/$lang/login"
           params={{ lang }}
           search={{
@@ -60,7 +105,7 @@ function LoginTransaction({ lang, search }: { lang: string; search: Record<strin
         >
           {t("login.signIn")}
         </Link>
-      )}
+      ) : null}
     </section>
   );
 }

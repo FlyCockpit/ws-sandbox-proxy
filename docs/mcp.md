@@ -65,8 +65,11 @@ existed before it was added do not hold it and gain no new write tools. See
 The consent page is `/{lang}/mcp-consent`, with login handoff through
 `/{lang}/mcp-login`. A person chooses a subset of the client's requested scopes,
 resource and pool modes, host/template/pool/login allowlists, and
-`ownSandboxesOnly` (default `true`). Host scopes and `setup:write` start
-unchecked. An OAuth grant is backed by an `OAUTH_GRANT` credential with no secret.
+`ownSandboxesOnly` (default `true`). When the client requests `offline_access`,
+access renewal starts checked and can be turned off. Host scopes and
+`setup:write` start unchecked. The live summary above Allow and Deny shows the
+selected permissions, resource limits, sandbox restriction and renewal choice.
+An OAuth grant is backed by an `OAUTH_GRANT` credential with no secret.
 Every MCP request reloads the grant and intersects stored scopes with token
 scopes. Revocation invalidates access immediately and deletes that user's access
 and refresh tokens for the client. A revoked consent generation requires signing
@@ -108,14 +111,14 @@ Every refused approval is a 4xx OAuth error (`access_denied`, or
 `invalid_request` for a selection problem) whose `reason` the consent page
 turns into the next step; none is a server error:
 
-| `reason`            | Status | What the page says to do                                         |
-| ------------------- | ------ | ---------------------------------------------------------------- |
-| `consent_stale`     | 403    | Start again from the agent (this page was already used).         |
-| `grant_revoked`     | 403    | Sign out and sign in again (button), then start from the agent.  |
-| `session_expired`   | 401    | Sign out and sign in again (button), then start from the agent.  |
-| `account_not_ready` | 403    | Finish account security setup (2FA, new password), then retry.   |
-| `selection_invalid` | 400    | Review the selection (a resource can't be granted), Allow again. |
-| `consent_busy`      | 409    | Something changed concurrently: Allow again.                     |
+| `reason`            | Status | What the page says to do                                        |
+| ------------------- | ------ | --------------------------------------------------------------- |
+| `consent_stale`     | 403    | Start again from the agent (this page was already used).        |
+| `grant_revoked`     | 403    | Sign out and sign in again (button), then start from the agent. |
+| `session_expired`   | 401    | Sign out and sign in again (button), then start from the agent. |
+| `account_not_ready` | 403    | Finish account security setup (2FA, new password), then retry.  |
+| `selection_invalid` | 400    | Review the selection, then **Allow access** again.              |
+| `consent_busy`      | 409    | Something changed concurrently: **Allow access** again.         |
 
 All tool calls use the native API's credential services. The credential's stored
 scopes, resource allowlists, and creator restrictions remain authoritative. There

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import en from "../../../../../../packages/locales/src/en-US/auth.json";
@@ -10,7 +10,11 @@ const fx = vi.hoisted(() => ({
   navigate: vi.fn(),
   claim: vi.fn(),
   invalidate: vi.fn(),
+  toastError: vi.fn(),
   setup: false,
+  token: "valid-link" as string | undefined,
+  error: undefined as string | undefined,
+  emailEnabled: true,
   lang: "en-US",
   messages: {} as Record<string, unknown>,
 }));
@@ -20,14 +24,22 @@ vi.mock("@tanstack/react-router", async (importOriginal) => ({
   createFileRoute: () => (options: Record<string, unknown>) => ({
     options,
     useParams: () => ({ lang: fx.lang }),
-    useSearch: () => ({ token: "valid-link", ...(fx.setup ? { setup: 1 } : {}) }),
+    useSearch: () => ({ token: fx.token, error: fx.error, ...(fx.setup ? { setup: 1 } : {}) }),
   }),
-  Link: ({ children }: { children: ReactNode }) => <a>{children}</a>,
+  Link: ({ children, to, className }: { children: ReactNode; to: string; className?: string }) => (
+    <a data-to={to} className={className}>
+      {children}
+    </a>
+  ),
   redirect: vi.fn(),
   useNavigate: () => fx.navigate,
 }));
 vi.mock("@tanstack/react-query", () => ({
-  useQuery: () => ({ isPending: false, isError: false }),
+  useQuery: () => ({
+    data: { emailEnabled: fx.emailEnabled },
+    isPending: false,
+    isError: false,
+  }),
   useMutation: () => ({ mutateAsync: fx.claim }),
   useQueryClient: () => ({ invalidateQueries: fx.invalidate }),
 }));
@@ -39,7 +51,7 @@ vi.mock("@/utils/orpc", () => ({
 }));
 vi.mock("@/lib/auth-client", () => ({ authClient: { resetPassword: fx.reset } }));
 vi.mock("@/lib/route-session", () => ({ resolveRouteSession: vi.fn() }));
-vi.mock("@wssp/ui/components/sileo", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+vi.mock("@wssp/ui/components/sileo", () => ({ toast: { success: vi.fn(), error: fx.toastError } }));
 vi.mock("@/utils/friendly-error", () => ({ friendly: () => "Retry", isRateLimit: () => false }));
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -59,6 +71,9 @@ beforeEach(() => {
   fx.reset.mockReset();
   fx.claim.mockReset();
   fx.setup = false;
+  fx.token = "valid-link";
+  fx.error = undefined;
+  fx.emailEnabled = true;
 });
 afterEach(cleanup);
 
@@ -102,12 +117,27 @@ describe.each([
       { token: "valid-link", newPassword: "replacement-password" },
     ]);
   });
-  it("shows the invalid-link card only for an invalid or expired token", async () => {
-    fx.reset.mockResolvedValueOnce({ error: { status: 400, code: "INVALID_TOKEN" } });
-    render(<Page />);
+  it("takes post-submit expiry to the same card, using current email availability without a toast", async () => {
+    let settle: (value: unknown) => void = () => {};
+    fx.reset.mockReturnValueOnce(new Promise((resolve) => (settle = resolve)));
+    const { rerender } = render(<Page />);
     submit(messages);
+    await waitFor(() => expect(fx.reset).toHaveBeenCalledOnce());
+    fx.emailEnabled = false;
+    rerender(<Page />);
+    await act(async () => settle({ error: { status: 400, code: "INVALID_TOKEN" } }));
     expect(await screen.findByText(messages.resetPassword.invalidTitle)).toBeTruthy();
     expect(screen.queryByLabelText(messages.resetPassword.newPasswordLabel)).toBeNull();
+    expect(screen.getByText(messages.resetPassword.invalidDescriptionNoEmail)).toBeTruthy();
+    expect(screen.queryByText(messages.resetPassword.requestNewLink)).toBeNull();
+    expect(screen.getByText(messages.forgotPassword.backToLogin).closest("a")?.dataset.to).toBe(
+      "/$lang/login",
+    );
+    expect(fx.toastError).not.toHaveBeenCalled();
+    fx.emailEnabled = true;
+    rerender(<Page />);
+    expect(screen.getByText(messages.resetPassword.invalidDescription)).toBeTruthy();
+    expect(screen.getByText(messages.resetPassword.requestNewLink)).toBeTruthy();
   });
   it("keeps the form for errors other than invalid tokens", async () => {
     fx.reset.mockResolvedValueOnce({ error: { status: 400, code: "PASSWORD_TOO_SHORT" } });
@@ -129,14 +159,100 @@ describe.each([
     });
     expect(fx.invalidate).toHaveBeenCalledWith({ queryKey: ["appConfig"] });
   });
+  it("states what a reset costs in a warning callout, not in the muted description", () => {
+    render(<Page />);
+    const note = screen.getByRole("note");
+    expect(note.textContent).toBe(messages.resetPassword.disconnectWarning);
+    expect(note.hasAttribute("data-reset-warning")).toBe(true);
+    expect(note.className).toContain("border-state-warning/40");
+    expect(note.className).toContain("bg-state-warning-bg");
+    expect(note.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+    // Before the first field, so it is read before a password is typed.
+    const first = screen.getByLabelText(messages.resetPassword.newPasswordLabel);
+    expect(note.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByText(messages.resetPassword.description)).toBeTruthy();
+    expect(messages.resetPassword.description).not.toMatch(/host/i);
+    expect(first.getAttribute("autocomplete")).toBe("new-password");
+  });
+  it("shows no session warning on the first-administrator setup link", () => {
+    fx.setup = true;
+    render(<Page />);
+    expect(screen.queryByRole("note")).toBeNull();
+    expect(screen.getByText(messages.resetPassword.setup.description)).toBeTruthy();
+  });
+  it("offers a new link from the invalid-link card only when email can deliver one", () => {
+    fx.token = undefined;
+    render(<Page />);
+    expect(screen.getByText(messages.resetPassword.invalidDescription)).toBeTruthy();
+    const request = screen.getByText(messages.resetPassword.requestNewLink).closest("a");
+    expect(request?.dataset.to).toBe("/$lang/forgot-password");
+    expect(request?.className).toContain("bg-primary");
+    const back = screen.getByText(messages.forgotPassword.backToLogin).closest("a");
+    expect(back?.dataset.to).toBe("/$lang/login");
+    expect(back?.className).not.toContain("bg-primary");
+    cleanup();
+
+    fx.token = "unusable-link";
+    fx.error = "INVALID_TOKEN";
+    fx.emailEnabled = false;
+    render(<Page />);
+    expect(screen.queryByText(messages.resetPassword.requestNewLink)).toBeNull();
+    expect(screen.queryByText(messages.resetPassword.invalidDescription)).toBeNull();
+    expect(screen.getByText(messages.resetPassword.invalidDescriptionNoEmail)).toBeTruthy();
+    const only = screen.getByText(messages.forgotPassword.backToLogin).closest("a");
+    expect(only?.dataset.to).toBe("/$lang/login");
+    expect(only?.className).toContain("bg-primary");
+    expect(only?.className).toContain("min-h-[44px]");
+  });
+  it("directs the server administrator to configure mail for ordinary recovery", () => {
+    expect(messages.resetPassword.invalidDescriptionNoEmail).toMatch(
+      lang === "en-US"
+        ? /administrator to configure email delivery/
+        : /administrador.*configure el envío de correo/,
+    );
+  });
+  it("keeps deployment instructions for a first-administrator setup link", () => {
+    fx.setup = true;
+    fx.token = undefined;
+    fx.emailEnabled = false;
+    render(<Page />);
+    expect(screen.getByText(messages.resetPassword.setup.invalidDescription)).toBeTruthy();
+    expect(screen.queryByText(messages.resetPassword.invalidDescriptionNoEmail)).toBeNull();
+    expect(screen.queryByText(messages.resetPassword.requestNewLink)).toBeNull();
+  });
+  it("reports a request that never got an answer inline and keeps both passwords", async () => {
+    fx.reset.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<Page />);
+    submit(messages);
+    const alert = await screen.findByRole("alert");
+    logged.mockRestore();
+    expect(alert.textContent).toBe("Retry");
+    expect(alert.hasAttribute("data-form-alert")).toBe(true);
+    expect(screen.queryByText(messages.resetPassword.invalidTitle)).toBeNull();
+    for (const label of [
+      messages.resetPassword.newPasswordLabel,
+      messages.resetPassword.confirmPasswordLabel,
+    ]) {
+      expect((screen.getByLabelText(label) as HTMLInputElement).value).toBe("replacement-password");
+    }
+    expect(fx.navigate).not.toHaveBeenCalled();
+  });
+  it("moves focus to the first invalid field when submitted empty", async () => {
+    render(<Page />);
+    const first = screen.getByLabelText(messages.resetPassword.newPasswordLabel);
+    expect((first.closest("form") as HTMLFormElement).noValidate).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: messages.resetPassword.submit }));
+    await waitFor(() => expect(document.activeElement).toBe(first));
+    expect(first.getAttribute("aria-invalid")).toBe("true");
+    expect(fx.reset).not.toHaveBeenCalled();
+  });
   it("keeps the cached sign-up mode when the claim fails", async () => {
     fx.setup = true;
     fx.claim.mockRejectedValueOnce(new Error("down"));
-    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
     render(<Page />);
     submit(messages, messages.resetPassword.setup.submit);
-    await waitFor(() => expect(logged).toHaveBeenCalled());
-    logged.mockRestore();
+    expect((await screen.findByRole("alert")).textContent).toBe("Retry");
     expect(fx.navigate).not.toHaveBeenCalled();
     expect(fx.invalidate).not.toHaveBeenCalled();
   });

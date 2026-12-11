@@ -23,9 +23,9 @@
   },
   "userMenu": {
     "myAccount": "My Account",
-    "signIn": "Sign In",
-    "signUp": "Sign Up",
-    "setUp": "Set Up",
+    "signIn": "Sign in",
+    "signUp": "Sign up",
+    "setUp": "Set up",
     "setUpLabel": "Set up this server",
     "signOut": "Sign Out",
     "open": "{{name}}, account menu",

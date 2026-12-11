@@ -51,7 +51,10 @@ function h1s(html: string): string[] {
 describe.each([false, true])("404 (signed in: %s)", (signedIn) => {
   it("has exactly one h1 inside the public shell, the page's title", () => {
     fx.signedIn = signedIn;
-    expect(h1s(renderToStaticMarkup(<PublicNotFoundPage />))).toEqual(["pageNotFound.title"]);
+    const html = renderToStaticMarkup(<PublicNotFoundPage />);
+    expect(h1s(html)).toEqual(["pageNotFound.title"]);
+    // A real heading scale, clearly above the 14px description.
+    expect(html).toMatch(/<h1 class="[^"]*\btext-2xl\b[^"]*\bfont-semibold\b[^"]*">/);
   });
 });
 

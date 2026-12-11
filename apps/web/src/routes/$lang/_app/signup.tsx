@@ -4,12 +4,13 @@ import { createFileRoute, Link, redirect } from "@tanstack/react-router";
 import { Button, buttonVariants } from "@wssp/ui/components/button";
 import { toast } from "@wssp/ui/components/sileo";
 import { TextField } from "@wssp/ui/components/text-field";
+import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
 import { cn } from "@wssp/ui/lib/utils";
 import { type ReactNode, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import z from "zod";
 import { AuthConfigGate } from "@/components/auth/auth-config-gate";
-import { AuthCard } from "@/components/auth/auth-screen";
+import { AuthCard, PoolInviteNotice } from "@/components/auth/auth-screen";
 import { FormAlert } from "@/components/auth/form-alert";
 import { SignupCreatedCard } from "@/components/auth/signup-created-card";
 import { useAuthSessionSettled } from "@/hooks/use-auth-session-settled";
@@ -143,7 +144,7 @@ function SignupPage() {
         }
       >
         {mode === "invite" ? (
-          <p data-pool-invite-notice="">{t("auth:poolInviteReopen")}</p>
+          <PoolInviteNotice>{t("auth:poolInviteReopen")}</PoolInviteNotice>
         ) : byInvitation ? (
           <div
             role="note"
@@ -212,6 +213,7 @@ function SignUpForm({
 
   const form = useForm({
     defaultValues: { name: "", email: "", password: "" },
+    onSubmitInvalid: () => focusFirstInvalidField(formRef.current),
     onSubmit: async ({ value }) => {
       setFormError(null);
       let result: Awaited<ReturnType<typeof authClient.signUp.email>>;
@@ -225,7 +227,9 @@ function SignUpForm({
           { body: poolInviteToken() ? { poolInviteToken: poolInviteToken() } : undefined },
         );
       } catch (error) {
-        toast.error(friendly(error, t("auth:errors.couldNotCreateAccount")));
+        // No answer (offline, server unreachable): inline, next to the button.
+        console.error("[signup.signUp]", error);
+        setFormError(friendly(error, t("auth:errors.couldNotCreateAccount")));
         return;
       }
       if (result.error) {

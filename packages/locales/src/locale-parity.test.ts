@@ -41,6 +41,13 @@ function placeholders(value: unknown): string[] {
 
 const others = SUPPORTED_LOCALES.filter((locale) => locale !== DEFAULT_LOCALE);
 
+it.each([
+  ["en-US", "Manage"],
+  ["es-MX", "Administrar"],
+])("%s retains the shared Manage label", (locale, label) => {
+  expect(leaves(bundle(locale, "common")).get("actions.manage")).toBe(label);
+});
+
 describe("locale bundles — every supported locale matches the default locale", () => {
   it("every supported locale ships exactly the default locale's namespaces", () => {
     expect(namespaces(DEFAULT_LOCALE).length).toBeGreaterThan(0);

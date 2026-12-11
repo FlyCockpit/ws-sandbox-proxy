@@ -806,7 +806,7 @@ try {
     const exited = new Promise((yes) => enroll.once("exit", yes));
     const uri = await until(() => out.match(/verification URI: (\S+)/)?.[1], "device URI", 60000);
     await abSecret(owner, [["open", uri]]);
-    await clickText(owner, "button", "Approve");
+    await clickText(owner, "button", "Approve host");
     const settled = new AbortController();
     const code = await Promise.race([
       exited,

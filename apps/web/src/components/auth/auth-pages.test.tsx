@@ -212,11 +212,11 @@ describe("sign in", () => {
       fill("auth:fields.email", "person@example.test");
       fill("auth:fields.password", "some-password");
       fireEvent.click(screen.getByRole("button", { name: "auth:login.signIn" }));
-      await waitFor(() =>
-        expect(fx.toast.error).toHaveBeenLastCalledWith(
-          kind === "server" ? errors.serverError : errors[kind],
-        ),
-      );
+      // Inline, next to the button (not only a toast that may be missed).
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toBe(kind === "server" ? errors.serverError : errors[kind]);
+      expect(alert.hasAttribute("data-form-alert")).toBe(true);
+      expect(fx.toast.error).not.toHaveBeenCalled();
       expect(screen.getByLabelText("auth:fields.password").getAttribute("aria-invalid")).toBeNull();
       expect(screen.getByLabelText("auth:fields.email")).toHaveProperty(
         "value",
@@ -294,7 +294,29 @@ describe("sign in", () => {
       "/$lang/signup",
     );
     expect(screen.queryByText("auth:login.byInvitation")).toBeNull();
-    expect(screen.getByText("auth:poolInviteReopen")).toBeTruthy();
+    // A callout, not a bare paragraph; the token itself is never rendered.
+    const notice = screen.getByRole("note");
+    expect(notice.textContent).toBe("auth:poolInviteReopen");
+    expect(notice.hasAttribute("data-pool-invite-notice")).toBe(true);
+    expect(notice.className).toContain("border");
+    expect(document.body.innerHTML).not.toContain("wssp_inv_x");
+  });
+
+  it("moves focus to the first invalid field when the form is submitted empty", async () => {
+    render(<LoginPage />);
+    const form = screen.getByLabelText("auth:fields.email").closest("form") as HTMLFormElement;
+    // `noValidate`: the localized inline errors show, not the browser's popup.
+    expect(form.noValidate).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "auth:login.signIn" }));
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByLabelText("auth:fields.email")),
+    );
+    expect(screen.getByLabelText("auth:fields.email").getAttribute("aria-invalid")).toBe("true");
+    expect(fx.signIn).not.toHaveBeenCalled();
+    // The selectors sign-in automation relies on.
+    expect(form.querySelector('input[type="email"]')).not.toBeNull();
+    expect(form.querySelector('input[autocomplete="current-password"]')).not.toBeNull();
+    expect(form.querySelector('button[type="submit"]')).not.toBeNull();
   });
 
   it("sends a short password to the server: sign-in never applies the new-password minimum", async () => {
@@ -466,8 +488,19 @@ describe("sign up", () => {
     fx.inviteToken = "wssp_inv_x";
     render(<SignupPage />);
     expect(screen.queryByText("auth:login.closedTitle")).toBeNull();
-    expect(screen.getByText("auth:poolInviteReopen")).toBeTruthy();
+    const notice = screen.getByRole("note");
+    expect(notice.textContent).toBe("auth:poolInviteReopen");
+    expect(notice.hasAttribute("data-pool-invite-notice")).toBe(true);
     expect(screen.getByLabelText("auth:fields.password")).toBeTruthy();
+  });
+
+  it("moves focus to the first invalid field when sign-up is submitted empty", async () => {
+    render(<SignupPage />);
+    fireEvent.click(screen.getByRole("button", { name: "auth:login.signUp" }));
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByLabelText("auth:fields.name")),
+    );
+    expect(fx.signUp).not.toHaveBeenCalled();
   });
 
   it("states the password rule up front, tied to the field", () => {
@@ -543,6 +576,10 @@ describe("sign up", () => {
     expect(screen.getByText("auth:verifyEmail.accountCreatedNoEmail")).toBeTruthy();
     expect(screen.queryByText("auth:verifyEmail.emailUnavailable")).toBeNull();
     expect(document.querySelector("[data-resend-verification]")).toBeNull();
+    // No link is on its way, so sign-in stays the one (primary) action.
+    expect(screen.queryByText("auth:verifyEmail.afterVerifying")).toBeNull();
+    const signIn = screen.getByText("auth:verifyEmail.signIn").closest("a");
+    expect(signIn?.className).toContain("bg-primary");
   });
 
   it("shows sent copy and ResendVerification when mail is enabled after signup", async () => {
@@ -562,6 +599,14 @@ describe("sign up", () => {
     expect(document.querySelector("[data-resend-verification]")?.getAttribute("data-email")).toBe(
       "person@example.test",
     );
+    // Verifying comes first: sign-in is demoted and introduced by a cue.
+    const cue = screen.getByText("auth:verifyEmail.afterVerifying");
+    const signIn = screen.getByText("auth:verifyEmail.signIn").closest("a") as HTMLElement;
+    expect(cue.compareDocumentPosition(signIn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(signIn.className).not.toContain("bg-primary");
+    expect(signIn.className).toContain("border");
+    expect(signIn.className).toContain("min-h-[44px]");
+    expect(screen.getByRole("note").hasAttribute("data-pool-invite-notice")).toBe(true);
   });
 });
 

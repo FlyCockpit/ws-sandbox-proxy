@@ -6,13 +6,15 @@ import { toast } from "@wssp/ui/components/sileo";
 import { TextField } from "@wssp/ui/components/text-field";
 import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
 import { cn } from "@wssp/ui/lib/utils";
-import { Terminal } from "lucide-react";
 import { type ReactNode, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import z from "zod";
+import { AdvancedDetails } from "@/components/advanced-details";
 import { AuthConfigGate } from "@/components/auth/auth-config-gate";
 import { AuthCard } from "@/components/auth/auth-screen";
+import { FormAlert } from "@/components/auth/form-alert";
 import { InlineInputField } from "@/components/auth/inline-input-field";
+import { sanitizeSixDigitCode, useFactorAction } from "@/components/auth/two-factor-challenge";
 import { TwoFactorSetupDetails } from "@/components/two-factor-setup-details";
 import { useAuthSession } from "@/hooks/use-auth-session";
 import { authClient } from "@/lib/auth-client";
@@ -165,18 +167,19 @@ function SetupPage() {
   } else {
     body = (
       <AuthCard
+        eyebrow={t("auth:bootstrapSetup.step", { current: 1, total: 2 })}
         title={t("auth:bootstrapSetup.title")}
         description={t("auth:bootstrapSetup.description")}
       >
-        <div className="rounded-md border border-border bg-muted/40 p-3 text-sm">
-          <div className="flex items-start gap-2.5">
-            <Terminal className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <div className="min-w-0 space-y-1">
-              <p className="font-medium text-foreground">{t("auth:bootstrapSetup.logHintTitle")}</p>
-              <p className="text-muted-foreground">{t("auth:bootstrapSetup.logHint")}</p>
-            </div>
-          </div>
-        </div>
+        {/* The card and the token field already say the token is in the
+            server logs; how to get at those logs is one click away. */}
+        <AdvancedDetails
+          summary={t("auth:bootstrapSetup.logHintTitle")}
+          data-setup-token-help=""
+          className="rounded-md border border-border bg-muted/40 px-3"
+        >
+          <p className="text-muted-foreground">{t("auth:bootstrapSetup.logHint")}</p>
+        </AdvancedDetails>
         <BootstrapAccountForm
           lang={lang}
           redirectTo={redirectTo}
@@ -234,6 +237,8 @@ function BootstrapAccountForm({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const formRef = useRef<HTMLFormElement>(null);
+  // A failure that belongs to no one field (rate limit, network, server).
+  const [formError, setFormError] = useState<string | null>(null);
 
   const bootstrapAdmin = useMutation(
     orpc.setup.bootstrapFirstAdmin.mutationOptions({
@@ -267,6 +272,7 @@ function BootstrapAccountForm({
     },
     onSubmitInvalid: () => focusFirstInvalidField(formRef.current),
     onSubmit: async ({ value }) => {
+      setFormError(null);
       const email = value.email.trim().toLowerCase();
       const password = value.password;
       try {
@@ -278,7 +284,6 @@ function BootstrapAccountForm({
           locale: lang,
         });
       } catch (err) {
-        console.error("[setup.bootstrapFirstAdmin]", err);
         const code = errorCodeOf(err);
         if (code === "BOOTSTRAP_TOKEN_INVALID") {
           setFieldError("token", t("auth:bootstrapSetup.invalidToken"));
@@ -292,7 +297,7 @@ function BootstrapAccountForm({
           setFieldError("email", t("auth:bootstrapSetup.emailTaken"));
           return;
         }
-        toast.error(friendly(err, t("auth:errors.couldNotCreateAccount")));
+        setFormError(friendly(err, t("auth:errors.couldNotCreateAccount")));
         return;
       } finally {
         // Drop cached mutation variables (plaintext token and password) immediately.
@@ -328,9 +333,8 @@ function BootstrapAccountForm({
           void queryClient.invalidateQueries({ queryKey: orpc.appConfig.queryKey() });
           return;
         }
-        console.error("[setup.autoSignIn]", signIn.error);
-      } catch (err) {
-        console.error("[setup.autoSignIn]", err);
+      } catch {
+        // Fall back to manual sign-in if the automatic request fails.
       }
       onSigningInChange(false);
       markAnonymousOnlyRoute();
@@ -427,6 +431,8 @@ function BootstrapAccountForm({
         )}
       </form.Field>
 
+      <FormAlert message={formError} />
+
       <form.Subscribe
         selector={(state) => ({ canSubmit: state.canSubmit, isSubmitting: state.isSubmitting })}
       >
@@ -462,76 +468,81 @@ function OptionalTwoFactorStep({
   const { t } = useTranslation(["auth"]);
   const [verifyCode, setVerifyCode] = useState("");
   const [codeError, setCodeError] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState(false);
+  // Not the code's fault (rate limit, network, server): above the action.
+  const [stepError, setStepError] = useState<string | null>(null);
+  const action = useFactorAction();
+  const busy = action.pending !== null;
   const codeInput = useRef<HTMLInputElement>(null);
 
   const codeComplete = SIX_DIGITS.test(verifyCode.trim());
 
-  const handleStartTotp = async () => {
-    if (isLoading) return;
-    setIsLoading(true);
+  const startTotp = async (isCurrent: () => boolean) => {
+    setStepError(null);
     try {
       const result = await authClient.twoFactor.enable({
         password,
         method: "totp",
       });
+      if (!isCurrent()) return;
       if (result.error || result.data?.method !== "totp") {
-        console.error("[setup.twoFactor.enable]", result.error);
-        toast.error(t("auth:twoFactor.couldNotStartSetup"));
+        setStepError(t("auth:twoFactor.couldNotStartSetup"));
         return;
       }
       onTotpStarted(result.data.totpURI || "", result.data.backupCodes || []);
-    } catch (err) {
-      console.error("[setup.twoFactor.enable]", err);
-      toast.error(t("auth:twoFactor.couldNotStartSetup"));
-    } finally {
-      setIsLoading(false);
+    } catch {
+      if (isCurrent()) setStepError(t("auth:twoFactor.couldNotStartSetup"));
     }
   };
 
-  const handleVerify = async () => {
-    if (!codeComplete || isLoading) return;
-    setIsLoading(true);
+  const verifyTotp = async (isCurrent: () => boolean) => {
     setCodeError(null);
+    setStepError(null);
     try {
       const result = await authClient.twoFactor.verifyTotp({ code: verifyCode.trim() });
+      if (!isCurrent()) return;
       if (result.error) {
-        console.error("[setup.twoFactor.verifyTotp]", result.error);
         if (isCodeRejection(result.error)) {
           setCodeError(t("auth:errors.invalidTotp"));
           codeInput.current?.focus();
           codeInput.current?.select();
         } else {
-          toast.error(friendly(result.error));
+          setStepError(friendly(result.error));
         }
         return;
       }
       toast.success(t("auth:twoFactor.enabledSuccess"));
       onDone();
     } catch (err) {
-      console.error("[setup.twoFactor.verifyTotp]", err);
-      toast.error(friendly(err));
-    } finally {
-      setIsLoading(false);
+      if (isCurrent()) setStepError(friendly(err));
     }
+  };
+
+  const skip = () => {
+    if (!action.isBusy()) onDone();
   };
 
   return (
     <AuthCard
+      eyebrow={t("auth:bootstrapSetup.step", { current: 2, total: 2 })}
       title={t("auth:bootstrapSetup.totpTitle")}
       description={t("auth:bootstrapSetup.totpDescription")}
     >
       {step === "totp-offer" ? (
         <>
           <p className="text-sm text-muted-foreground">{t("auth:bootstrapSetup.totpGraceNote")}</p>
-          <Button className="min-h-[44px] w-full" onClick={handleStartTotp} disabled={isLoading}>
-            {isLoading ? t("auth:twoFactor.settingUp") : t("auth:bootstrapSetup.totpStart")}
+          <FormAlert message={stepError} />
+          <Button
+            className="min-h-[44px] w-full"
+            onClick={() => void action.run("enable", startTotp)}
+            disabled={busy}
+          >
+            {busy ? t("auth:twoFactor.settingUp") : t("auth:bootstrapSetup.totpStart")}
           </Button>
           <Button
             variant="outline"
-            className="min-h-[44px] w-full"
-            onClick={onDone}
-            disabled={isLoading}
+            className="h-auto min-h-[44px] w-full whitespace-normal"
+            onClick={skip}
+            disabled={busy}
           >
             {t("auth:bootstrapSetup.totpSkip")}
           </Button>
@@ -545,36 +556,45 @@ function OptionalTwoFactorStep({
             qrPrompt={t("auth:twoFactor.scanQrPrompt")}
             totpURI={totpURI}
           />
-          <InlineInputField
-            id="setup-verify-code"
-            label={t("auth:fields.verificationCode")}
-            error={codeError}
-            inputRef={codeInput}
-            inputMode="numeric"
-            autoComplete="one-time-code"
-            maxLength={6}
-            pattern="[0-9]*"
-            value={verifyCode}
-            onChange={(e) => {
-              setVerifyCode(e.target.value.replace(/\D/g, "").slice(0, 6));
-              setCodeError(null);
+          <form
+            noValidate
+            className="space-y-4"
+            onSubmit={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              if (codeComplete) void action.run("verify", verifyTotp);
             }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") void handleVerify();
-            }}
-          />
-          <Button
-            className="min-h-[44px] w-full"
-            onClick={handleVerify}
-            disabled={!codeComplete || isLoading}
           >
-            {isLoading ? t("auth:twoFactor.verifying") : t("auth:bootstrapSetup.totpFinish")}
-          </Button>
+            <InlineInputField
+              id="setup-verify-code"
+              label={t("auth:fields.verificationCode")}
+              description={t("auth:twoFactor.totpCodeHint")}
+              error={codeError}
+              inputRef={codeInput}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              pattern="[0-9]*"
+              value={verifyCode}
+              readOnly={busy}
+              // Digits only, and no `maxLength`: it would cut a pasted
+              // "123 456" before the spaces are stripped.
+              onChange={(e) => {
+                if (action.isBusy()) return;
+                setVerifyCode(sanitizeSixDigitCode(e.target.value));
+                setCodeError(null);
+                setStepError(null);
+              }}
+            />
+            <FormAlert message={stepError} />
+            <Button type="submit" className="min-h-[44px] w-full" disabled={!codeComplete || busy}>
+              {busy ? t("auth:twoFactor.verifying") : t("auth:bootstrapSetup.totpFinish")}
+            </Button>
+          </form>
           <Button
             variant="ghost"
-            className="min-h-[44px] w-full"
-            onClick={onDone}
-            disabled={isLoading}
+            className="h-auto min-h-[44px] w-full whitespace-normal"
+            onClick={skip}
+            disabled={busy}
           >
             {t("auth:bootstrapSetup.totpSkip")}
           </Button>

@@ -4,12 +4,15 @@ import { createFileRoute, Link, redirect, useNavigate } from "@tanstack/react-ro
 import { Button, buttonVariants } from "@wssp/ui/components/button";
 import { toast } from "@wssp/ui/components/sileo";
 import { TextField } from "@wssp/ui/components/text-field";
+import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
 import { cn } from "@wssp/ui/lib/utils";
-import { useState } from "react";
+import { TriangleAlert } from "lucide-react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import z from "zod";
 import { AuthConfigGate } from "@/components/auth/auth-config-gate";
 import { AuthCard } from "@/components/auth/auth-screen";
+import { FormAlert } from "@/components/auth/form-alert";
 import { authClient } from "@/lib/auth-client";
 import { markAnonymousOnlyRoute } from "@/lib/document-identity";
 import { newPasswordSchema, PASSWORD_MIN_LENGTH } from "@/lib/password-policy";
@@ -45,11 +48,15 @@ function ResetPasswordPage() {
   const { token, error, setup } = Route.useSearch();
   const isSetup = setup === 1;
   const {
+    data: configData,
     isPending: configPending,
     isLoadingError: configError,
     refetch: refetchConfig,
   } = useQuery(orpc.appConfig.queryOptions());
   const { t } = useTranslation(["auth", "common"]);
+  // A new link is requested by email: without a mail transport
+  // /forgot-password only bounces back to sign-in, so do not offer it.
+  const canRequestLink = configData?.emailEnabled === true;
   // Better-Auth redirects here with `?error=INVALID_TOKEN` for a bad token; a
   // token that validates on request but is rejected at reset time flips this.
   const [tokenRejected, setTokenRejected] = useState(false);
@@ -82,15 +89,32 @@ function ResetPasswordPage() {
         ) : (
           <AuthCard
             title={t("auth:resetPassword.invalidTitle")}
-            description={t("auth:resetPassword.invalidDescription")}
+            description={t(
+              canRequestLink
+                ? "auth:resetPassword.invalidDescription"
+                : "auth:resetPassword.invalidDescriptionNoEmail",
+            )}
           >
+            {canRequestLink ? (
+              <Link
+                to="/$lang/forgot-password"
+                params={{ lang }}
+                search={{ redirectTo: undefined }}
+                className={cn(buttonVariants(), "min-h-[44px] w-full")}
+              >
+                {t("auth:resetPassword.requestNewLink")}
+              </Link>
+            ) : null}
             <Link
-              to="/$lang/forgot-password"
+              to="/$lang/login"
               params={{ lang }}
               search={{ redirectTo: undefined }}
-              className={cn(buttonVariants(), "min-h-[44px] w-full")}
+              className={cn(
+                buttonVariants({ variant: canRequestLink ? "outline" : "default" }),
+                "min-h-[44px] w-full",
+              )}
             >
-              {t("auth:resetPassword.requestNewLink")}
+              {t("auth:forgotPassword.backToLogin")}
             </Link>
           </AuthCard>
         )
@@ -103,6 +127,21 @@ function ResetPasswordPage() {
               : t("auth:resetPassword.description")
           }
         >
+          {isSetup ? null : (
+            // What a reset costs, said where it cannot be missed: every
+            // session ends and every host has to be reconnected.
+            <div
+              role="note"
+              data-reset-warning=""
+              className="flex gap-2 rounded-md border border-state-warning/40 bg-state-warning-bg px-3 py-2 text-sm text-foreground"
+            >
+              <TriangleAlert
+                aria-hidden="true"
+                className="mt-0.5 size-4 shrink-0 text-state-warning"
+              />
+              <p className="min-w-0">{t("auth:resetPassword.disconnectWarning")}</p>
+            </div>
+          )}
           <ResetPasswordForm
             lang={lang}
             token={token}
@@ -129,9 +168,10 @@ function ResetPasswordForm({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { t } = useTranslation(["auth", "validation"]);
+  const formRef = useRef<HTMLFormElement>(null);
   const [retryableError, setRetryableError] = useState<string | null>(null);
-  // Errors are toasted below (a dead link also swaps in the invalid-link card),
-  // so the global mutation toast would only repeat them.
+  // Errors are shown in the form below (a dead link swaps in the invalid-link
+  // card), so the global mutation toast would only repeat them.
   const claimSetupLink = useMutation(
     orpc.setup.claimFirstAdmin.mutationOptions({ meta: { skipGlobalErrorToast: true } }),
   );
@@ -142,19 +182,19 @@ function ResetPasswordForm({
       await claimSetupLink.mutateAsync({ token, newPassword });
       return true;
     } catch (err) {
-      console.error("[reset-password.setup]", err);
       if (isSetupLinkInvalid(err)) {
         toast.error(t("auth:resetPassword.setup.invalidTitle"));
         onTokenRejected();
         return false;
       }
-      toast.error(friendly(err));
+      setRetryableError(friendly(err));
       return false;
     }
   }
 
   const form = useForm({
     defaultValues: { newPassword: "", confirmPassword: "" },
+    onSubmitInvalid: () => focusFirstInvalidField(formRef.current),
     onSubmit: async ({ value }) => {
       setRetryableError(null);
       if (isSetup) {
@@ -165,17 +205,23 @@ function ResetPasswordForm({
         navigate({ to: "/$lang/login", params: { lang }, search: { redirectTo: undefined } });
         return;
       }
-      const result = await authClient.resetPassword({
-        newPassword: value.newPassword,
-        token,
-      });
+      let result: Awaited<ReturnType<typeof authClient.resetPassword>>;
+      try {
+        result = await authClient.resetPassword({
+          newPassword: value.newPassword,
+          token,
+        });
+      } catch (err) {
+        // Without an answer, keep both values for another attempt.
+        setRetryableError(friendly(err));
+        return;
+      }
       if (result.error) {
         if (isRateLimit(result.error)) {
-          toast.error(friendly(result.error));
+          setRetryableError(friendly(result.error));
           return;
         }
         if (result.error.code === "INVALID_TOKEN") {
-          toast.error(t("auth:resetPassword.failed"));
           onTokenRejected();
           return;
         }
@@ -209,6 +255,8 @@ function ResetPasswordForm({
 
   return (
     <form
+      ref={formRef}
+      noValidate
       onSubmit={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -216,11 +264,6 @@ function ResetPasswordForm({
       }}
       className="space-y-4"
     >
-      {retryableError && (
-        <p role="alert" className="text-sm text-destructive">
-          {retryableError}
-        </p>
-      )}
       <form.Field name="newPassword">
         {(field) => (
           <TextField
@@ -243,6 +286,8 @@ function ResetPasswordForm({
           />
         )}
       </form.Field>
+
+      <FormAlert message={retryableError} />
 
       <form.Subscribe
         selector={(state) => ({ canSubmit: state.canSubmit, isSubmitting: state.isSubmitting })}

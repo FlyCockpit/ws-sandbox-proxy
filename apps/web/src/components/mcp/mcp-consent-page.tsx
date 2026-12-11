@@ -2,10 +2,10 @@ import { useQuery } from "@tanstack/react-query";
 import type { McpConsentRefusalReason } from "@wssp/auth/mcp-consent-reasons";
 import { Button } from "@wssp/ui/components/button";
 import { Checkbox } from "@wssp/ui/components/checkbox";
-import { useState } from "react";
+import { useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { CredentialGrantEditor } from "@/components/credentials/sdk-keys-page";
-import { SkeletonList } from "@/components/skeleton-list";
+import { MCP_CARD_CLASS, McpStateCard } from "@/components/mcp/mcp-state-card";
 import { useMcpReauthenticate } from "@/hooks/use-mcp-reauthenticate";
 import { useMcpSubmit } from "@/hooks/use-mcp-submit";
 import { authClient } from "@/lib/auth-client";
@@ -25,7 +25,12 @@ function ConsentTransaction({ lang, search }: { lang: string; search: Record<str
   const { t } = useTranslation("agents");
   const info = parseMcpRequest(search);
   const [offline, setOffline] = useState(info.scopes.includes("offline_access"));
+  const offlineHintId = useId();
   const { phase, reason, submit } = useMcpSubmit();
+  // Which button started the pending submit, so the status names it.
+  const [decision, setDecision] = useState<"allow" | "deny" | null>(null);
+  const decisionInFlight = useRef(false);
+  const heading = useRef<HTMLHeadingElement>(null);
   const client = useQuery({
     queryKey: ["mcp-client", JSON.stringify(search)],
     enabled: info.usable,
@@ -38,10 +43,30 @@ function ConsentTransaction({ lang, search }: { lang: string; search: Record<str
       return result.data;
     },
   });
-  if (!info.usable || client.isError) return <p role="alert">{t("consent.invalid")}</p>;
+  if (!info.usable || client.isError)
+    return (
+      <McpStateCard lang={lang} title={t("consent.invalidTitle")}>
+        <p role="alert" className="break-words">
+          {t("consent.invalid")}
+        </p>
+      </McpStateCard>
+    );
   if (phase === "failed") return <ConsentRefused lang={lang} reason={reason} />;
-  if (client.isPending) return <SkeletonList count={3} />;
-  if (phase === "denied") return <p role="status">{t("consent.denied")}</p>;
+  if (client.isPending)
+    return (
+      <section className={MCP_CARD_CLASS}>
+        <h1 className="text-xl font-semibold">{t("consent.title")}</h1>
+        <p role="status">{t("consent.loadingClient")}</p>
+      </section>
+    );
+  if (phase === "denied")
+    return (
+      <McpStateCard lang={lang} title={t("consent.deniedTitle")}>
+        <p role="status" className="break-words">
+          {t("consent.denied")}
+        </p>
+      </McpStateCard>
+    );
   const name = client.data?.client_name || info.clientId;
   let destination = "";
   try {
@@ -52,14 +77,28 @@ function ConsentTransaction({ lang, search }: { lang: string; search: Record<str
   // The editor stays mounted while Allow is pending (disabled, not replaced),
   // so a recoverable refusal returns to the exact selection the person made.
   const pending = phase === "pending";
+  const decide = async (accept: boolean, input?: Parameters<typeof submit>[1], renew = false) => {
+    if (pending || decisionInFlight.current) return;
+    decisionInFlight.current = true;
+    // Leave focus in the review while its controls are disabled and on retry.
+    heading.current?.focus();
+    setDecision(accept ? "allow" : "deny");
+    try {
+      await submit(accept, input, renew);
+    } finally {
+      decisionInFlight.current = false;
+    }
+  };
   return (
-    <section
-      aria-busy={pending}
-      className="mx-auto my-6 flex w-[calc(100%-2rem)] min-w-0 max-w-xl flex-col gap-4 rounded-xl border p-4"
-    >
-      <h1 className="text-xl font-semibold">{t("consent.title")}</h1>
+    <section className={MCP_CARD_CLASS}>
+      <h1 ref={heading} tabIndex={-1} className="text-xl font-semibold">
+        {t("consent.title")}
+      </h1>
       <p className="break-words">{t("consent.description", { client: name })}</p>
-      <p className="break-all font-mono">{info.clientId}</p>
+      <dl className="m-0 min-w-0 text-sm" data-consent-client-id="">
+        <dt className="text-muted-foreground">{t("consent.clientId")}</dt>
+        <dd className="m-0 break-all font-mono">{info.clientId}</dd>
+      </dl>
       {destination ? (
         <p className="break-all">{t("consent.destination", { host: destination })}</p>
       ) : null}
@@ -69,31 +108,50 @@ function ConsentTransaction({ lang, search }: { lang: string; search: Record<str
           {t(`consent.refused.${reason}`)}
         </p>
       ) : null}
-      <p
-        role="note"
-        className="rounded-lg border border-amber-500/50 p-3 text-sm text-amber-800 dark:text-amber-300"
+      {/* The host-access warning lives in the grant editor: Layer 1, shown exactly
+          while hosts:execute or hosts:files is ticked (they start unticked). */}
+      <fieldset
+        disabled={pending}
+        inert={pending}
+        aria-busy={pending}
+        className="m-0 flex min-w-0 flex-col gap-4 border-0 p-0"
       >
-        {t("consent.hostWarning")}
-      </p>
-      <fieldset disabled={pending} className="m-0 flex min-w-0 flex-col gap-4 border-0 p-0">
         {info.scopes.includes("offline_access") ? (
-          <label className="flex min-h-11 items-center gap-3">
-            <Checkbox
-              checked={offline}
-              onCheckedChange={(checked) => setOffline(checked === true)}
-            />
-            {t("consent.offline")}
-          </label>
+          <div className="flex min-w-0 flex-col" data-consent-offline="">
+            <label className="flex min-h-11 items-center gap-3">
+              <Checkbox
+                checked={offline}
+                aria-describedby={offlineHintId}
+                onCheckedChange={(checked) => setOffline(checked === true)}
+              />
+              {t("consent.offline")}
+            </label>
+            <p id={offlineHintId} className="m-0 text-xs text-muted-foreground">
+              {t("consent.offlineHint")}
+            </p>
+          </div>
         ) : null}
         <CredentialGrantEditor
           lang={lang}
           mode="consent"
           requestedScopes={info.serviceScopes}
           consentName={name.slice(0, 120)}
-          onClose={() => void submit(false)}
-          onConsent={(input) => submit(true, input, offline)}
+          consentOffline={offline}
+          onClose={() => void decide(false)}
+          onConsent={(input, renew) => decide(true, input, renew)}
         />
       </fieldset>
+      {/* Says which decision is being sent while the form is disabled. */}
+      <p
+        role="status"
+        aria-live="polite"
+        data-consent-pending=""
+        className="m-0 text-sm text-muted-foreground empty:-mt-4"
+      >
+        {pending && decision
+          ? t(decision === "allow" ? "consent.allowing" : "consent.denying")
+          : null}
+      </p>
     </section>
   );
 }
@@ -108,11 +166,9 @@ function ConsentRefused({
 }) {
   const { t } = useTranslation("agents");
   const reauth = useMcpReauthenticate(lang);
-  if (reauth.status === "pending") return <SkeletonList count={2} />;
   const signInAgain = reason === "grant_revoked" || reason === "session_expired";
   return (
-    <section className="mx-auto my-6 flex w-[calc(100%-2rem)] min-w-0 max-w-xl flex-col gap-4 rounded-xl border p-4">
-      <h1 className="text-xl font-semibold">{t("consent.refused.title")}</h1>
+    <McpStateCard lang={lang} title={t("consent.refused.title")}>
       <p role="alert" className="break-words">
         {reason && reason !== "selection_invalid" && reason !== "consent_busy"
           ? t(`consent.refused.${reason}`)
@@ -120,12 +176,22 @@ function ConsentRefused({
       </p>
       {signInAgain ? (
         <>
-          <Button size="touch" variant="outline" onClick={() => void reauth.reauthenticate()}>
+          <Button
+            size="touch"
+            aria-disabled={reauth.status === "pending"}
+            className="aria-disabled:opacity-50"
+            onClick={() => {
+              if (reauth.status !== "pending") void reauth.reauthenticate();
+            }}
+          >
             {t("login.reauthenticate")}
           </Button>
+          <p role="status" className="m-0 text-sm text-muted-foreground empty:-mt-4">
+            {reauth.status === "pending" ? t("login.signingOut") : null}
+          </p>
           {reauth.status === "failed" ? <p role="alert">{t("login.reauthFailed")}</p> : null}
         </>
       ) : null}
-    </section>
+    </McpStateCard>
   );
 }

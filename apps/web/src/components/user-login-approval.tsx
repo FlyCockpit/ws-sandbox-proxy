@@ -648,7 +648,7 @@ export function UserLoginApproval({
             ? t("device.approving")
             : draft.access
               ? t(`device.user.approveAccess.${draft.access}`)
-              : t("device.approve")}
+              : t("device.user.approve")}
         </Button>
         <Button
           type="button"

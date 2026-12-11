@@ -4,12 +4,13 @@ import { createFileRoute, Link, redirect } from "@tanstack/react-router";
 import { Button, buttonVariants } from "@wssp/ui/components/button";
 import { toast } from "@wssp/ui/components/sileo";
 import { TextField } from "@wssp/ui/components/text-field";
+import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
 import { cn } from "@wssp/ui/lib/utils";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import z from "zod";
 import { AuthConfigGate } from "@/components/auth/auth-config-gate";
-import { AuthCard } from "@/components/auth/auth-screen";
+import { AuthCard, PoolInviteNotice } from "@/components/auth/auth-screen";
 import { FormAlert } from "@/components/auth/form-alert";
 import { TwoFactorChallenge } from "@/components/auth/two-factor-challenge";
 import { useAuthSessionSettled } from "@/hooks/use-auth-session-settled";
@@ -92,7 +93,9 @@ function LoginPage() {
         {/* Only for a visitor who arrived from an invitation link: the secret is
             held in memory (lib/pool-invite.ts), and reopening the link after
             sign-in is the one thing they must know. */}
-        {poolInviteToken() ? <p data-pool-invite-notice="">{t("auth:poolInviteReopen")}</p> : null}
+        {poolInviteToken() ? (
+          <PoolInviteNotice>{t("auth:poolInviteReopen")}</PoolInviteNotice>
+        ) : null}
         <SignInForm
           lang={lang}
           redirectTo={postAuthRedirect}
@@ -158,6 +161,7 @@ function SignInForm({
 
   const form = useForm({
     defaultValues: { email: "", password: "" },
+    onSubmitInvalid: () => focusFirstInvalidField(formRef.current),
     onSubmit: async ({ value }) => {
       setFormError(null);
       setUnverified(false);
@@ -165,7 +169,9 @@ function SignInForm({
       try {
         result = await authClient.signIn.email({ email: value.email, password: value.password });
       } catch (error) {
-        toast.error(friendly(error));
+        // No answer (offline, server unreachable): inline, next to the button.
+        console.error("[login.signIn]", error);
+        setFormError(friendly(error));
         return;
       }
       if (result.error) {
@@ -189,7 +195,7 @@ function SignInForm({
           return;
         }
         if (!isCredentialRejection(result.error)) {
-          toast.error(friendly(result.error));
+          setFormError(friendly(result.error));
           return;
         }
         // Wrong email or password (the server never says which): under the

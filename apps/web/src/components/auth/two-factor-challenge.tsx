@@ -3,8 +3,11 @@ import { toast } from "@wssp/ui/components/sileo";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { AdvancedDetails } from "@/components/advanced-details";
 import { AuthCard } from "@/components/auth/auth-screen";
+import { FormAlert } from "@/components/auth/form-alert";
 import { InlineInputField } from "@/components/auth/inline-input-field";
+import { useSubmissionFence } from "@/hooks/use-submission-fence";
 import { authClient } from "@/lib/auth-client";
 import { friendly, isCodeRejection, isRateLimit } from "@/utils/friendly-error";
 import { orpc } from "@/utils/orpc";
@@ -17,6 +20,15 @@ import { orpc } from "@/utils/orpc";
 type ChallengeMode = "totp" | "email" | "backup";
 
 const SIX_DIGITS = /^\d{6}$/;
+
+/**
+ * What the 6-digit field keeps of typed or pasted text: digits only, at most
+ * six. The input carries no `maxLength`, which would cut a pasted "123 456"
+ * to "123 45" before this runs and lose the last digit.
+ */
+export function sanitizeSixDigitCode(raw: string): string {
+  return raw.replace(/\D/g, "").slice(0, 6);
+}
 
 /**
  * Better-Auth's backup codes are ten letters and digits shown as
@@ -39,18 +51,46 @@ export function codeIsComplete(mode: ChallengeMode, code: string): boolean {
 type ChallengeState = {
   mode: ChallengeMode;
   code: string;
+  /** The code was rejected: shown under the field, which takes focus. */
   error: string | null;
-  verifying: boolean;
-  sendingOtp: boolean;
+  /** Rate limit, network or server failure: shown above the submit button. */
+  formError: string | null;
 };
 
 const initialState: ChallengeState = {
   mode: "totp",
   code: "",
   error: null,
-  verifying: false,
-  sendingOtp: false,
+  formError: null,
 };
+
+/**
+ * The action owns the factor draft from dispatch through settlement. The ref
+ * excludes a second event before React commits, and the fence retires late
+ * continuations when the step unmounts.
+ */
+export function useFactorAction() {
+  const { begin } = useSubmissionFence();
+  const active = useRef(false);
+  const [pending, setPending] = useState<"verify" | "send" | "enable" | null>(null);
+
+  const run = async (
+    action: NonNullable<typeof pending>,
+    perform: (isCurrent: () => boolean) => Promise<void>,
+  ) => {
+    if (active.current) return;
+    active.current = true;
+    const isCurrent = begin();
+    setPending(action);
+    try {
+      await perform(isCurrent);
+    } finally {
+      active.current = false;
+      if (isCurrent()) setPending(null);
+    }
+  };
+  return { pending, isBusy: () => active.current, run };
+}
 
 /**
  * The sign-in 2FA step. One state object so a mode switch (authenticator,
@@ -68,6 +108,8 @@ export function TwoFactorChallenge({
 }) {
   const { t } = useTranslation(["auth", "common"]);
   const [state, setState] = useState<ChallengeState>(initialState);
+  const action = useFactorAction();
+  const busy = action.pending !== null;
   const codeRef = useRef<HTMLInputElement | null>(null);
   // Set by a mode switch: the backup field is a different element, so focus
   // moves when it mounts (the ref callback below), not at the click.
@@ -82,7 +124,7 @@ export function TwoFactorChallenge({
   const complete = codeIsComplete(state.mode, state.code);
 
   const switchMode = (mode: ChallengeMode) => {
-    setState((s) => ({ ...s, mode, code: "", error: null }));
+    setState((s) => ({ ...s, mode, code: "", error: null, formError: null }));
     focusNext.current = true;
     codeRef.current?.focus();
   };
@@ -92,9 +134,8 @@ export function TwoFactorChallenge({
     codeRef.current?.focus();
   };
 
-  const verify = async () => {
-    if (!complete || state.verifying) return;
-    setState((s) => ({ ...s, verifying: true, error: null }));
+  const verifyCode = async (isCurrent: () => boolean) => {
+    setState((s) => ({ ...s, error: null, formError: null }));
     try {
       const result =
         state.mode === "backup"
@@ -102,8 +143,8 @@ export function TwoFactorChallenge({
           : state.mode === "email"
             ? await authClient.twoFactor.verifyOtp({ code: state.code.trim() })
             : await authClient.twoFactor.verifyTotp({ code: state.code.trim() });
+      if (!isCurrent()) return;
       if (result.error) {
-        console.error("[login.twoFactor.verify]", state.mode, result.error);
         if (isCodeRejection(result.error)) {
           fail(
             state.mode === "backup"
@@ -113,45 +154,44 @@ export function TwoFactorChallenge({
                 : t("auth:errors.invalidTotp"),
           );
         } else {
-          toast.error(friendly(result.error));
+          const message = friendly(result.error);
+          setState((s) => ({ ...s, formError: message }));
         }
         return;
       }
       onVerified();
     } catch (error) {
-      console.error("[login.twoFactor.verify]", state.mode, error);
-      toast.error(friendly(error));
-    } finally {
-      setState((s) => ({ ...s, verifying: false }));
+      if (isCurrent()) setState((s) => ({ ...s, formError: friendly(error) }));
     }
   };
 
-  const sendEmailOtp = async () => {
-    setState((s) => ({ ...s, sendingOtp: true }));
+  const sendEmailOtp = async (isCurrent: () => boolean) => {
+    setState((s) => ({ ...s, formError: null }));
+    const failed = (error?: unknown) => {
+      if (!isCurrent()) return;
+      const formError = isRateLimit(error) ? friendly(error) : t("auth:twoFactor.couldNotSendCode");
+      setState((s) => ({ ...s, formError }));
+    };
     try {
       // Delivery-aware preflight: Better-Auth's send-otp endpoint reports
       // success even when SMTP delivery fails, so verify the transport is
       // actually reachable before telling the user a code is on the way.
-      const preflight = await orpc.auth.verifyEmailTransport.call().catch((err) => {
-        console.error("[login.twoFactor.verifyEmailTransport]", err);
-        return { ok: false };
-      });
+      const preflight = await orpc.auth.verifyEmailTransport.call();
+      if (!isCurrent()) return;
       if (!preflight.ok) {
-        toast.error(t("auth:twoFactor.couldNotSendCode"));
+        failed();
         return;
       }
       const result = await authClient.twoFactor.sendOtp();
+      if (!isCurrent()) return;
       if (result.error) {
-        console.error("[login.twoFactor.sendOtp]", result.error);
-        toast.error(
-          isRateLimit(result.error) ? friendly(result.error) : t("auth:twoFactor.couldNotSendCode"),
-        );
+        failed(result.error);
         return;
       }
       switchMode("email");
       toast.success(t("auth:twoFactor.codeSent"));
-    } finally {
-      setState((s) => ({ ...s, sendingOtp: false }));
+    } catch (error) {
+      failed(error);
     }
   };
 
@@ -166,11 +206,12 @@ export function TwoFactorChallenge({
   return (
     <AuthCard title={t("auth:twoFactor.title")} description={description}>
       <form
+        noValidate
         className="space-y-4"
         data-challenge-mode={state.mode}
         onSubmit={(event) => {
           event.preventDefault();
-          void verify();
+          if (complete) void action.run("verify", verifyCode);
         }}
       >
         {backup ? (
@@ -185,7 +226,12 @@ export function TwoFactorChallenge({
             inputRef={attachCode}
             placeholder="xxxxx-xxxxx"
             value={state.code}
-            onChange={(e) => setState((s) => ({ ...s, code: e.target.value, error: null }))}
+            readOnly={busy}
+            onChange={(e) => {
+              if (action.isBusy()) return;
+              const code = e.target.value;
+              setState((s) => ({ ...s, code, error: null, formError: null }));
+            }}
             inputMode="text"
             autoComplete="off"
             autoCapitalize="none"
@@ -199,64 +245,86 @@ export function TwoFactorChallenge({
             key="code"
             id="totp-code"
             label={t("auth:fields.verificationCode")}
+            description={t(
+              state.mode === "email"
+                ? "auth:twoFactor.emailCodeHint"
+                : "auth:twoFactor.totpCodeHint",
+            )}
             error={state.error}
             inputRef={attachCode}
             placeholder="000000"
             value={state.code}
-            onChange={(e) => setState((s) => ({ ...s, code: e.target.value, error: null }))}
+            readOnly={busy}
+            // Digits only, and no `maxLength`: see `sanitizeSixDigitCode`.
+            onChange={(e) => {
+              if (action.isBusy()) return;
+              const code = sanitizeSixDigitCode(e.target.value);
+              setState((s) => ({ ...s, code, error: null, formError: null }));
+            }}
             inputMode="numeric"
+            pattern="[0-9]*"
             autoComplete="one-time-code"
-            maxLength={6}
             className="text-center text-lg tracking-widest"
           />
         )}
-        <Button
-          type="submit"
-          className="min-h-[44px] w-full"
-          disabled={!complete || state.verifying}
-        >
-          {state.verifying ? t("auth:twoFactor.verifying") : t("auth:twoFactor.verify")}
+        <FormAlert message={state.formError} />
+        <Button type="submit" className="min-h-[44px] w-full" disabled={!complete || busy}>
+          {action.pending === "verify" ? t("auth:twoFactor.verifying") : t("auth:twoFactor.verify")}
         </Button>
       </form>
-      {state.mode !== "totp" ? (
-        <Button
-          variant="outline"
-          className="min-h-[44px] w-full"
-          onClick={() => switchMode("totp")}
-        >
-          {t("auth:twoFactor.useAuthenticator")}
-        </Button>
-      ) : null}
-      {emailEnabled ? (
-        <Button
-          variant="outline"
-          className="min-h-[44px] w-full"
-          onClick={sendEmailOtp}
-          disabled={state.sendingOtp}
-        >
-          {state.sendingOtp
-            ? t("auth:twoFactor.sendingCode")
-            : state.mode === "email"
-              ? t("auth:twoFactor.resendEmailCode")
-              : t("auth:twoFactor.emailMeCode")}
-        </Button>
-      ) : null}
-      {!backup ? (
-        <Button
-          variant="outline"
-          className="min-h-[44px] w-full"
-          onClick={() => switchMode("backup")}
-        >
-          {t("auth:twoFactor.useBackupCode")}
-        </Button>
-      ) : null}
+      {/* The other ways to prove the second factor stay one click away and
+          out of the way of the code being typed. Once opened it stays open
+          across mode switches (the reader owns it), so "Resend email code"
+          is in reach after "Email me a code". */}
+      <AdvancedDetails summary={t("auth:twoFactor.otherOptions")} data-other-options="">
+        {state.mode !== "totp" ? (
+          <Button
+            variant="outline"
+            className="min-h-[44px] w-full"
+            disabled={busy}
+            onClick={() => {
+              if (!action.isBusy()) switchMode("totp");
+            }}
+          >
+            {t("auth:twoFactor.useAuthenticator")}
+          </Button>
+        ) : null}
+        {emailEnabled ? (
+          <Button
+            variant="outline"
+            className="min-h-[44px] w-full"
+            onClick={() => void action.run("send", sendEmailOtp)}
+            disabled={busy}
+          >
+            {action.pending === "send"
+              ? t("auth:twoFactor.sendingCode")
+              : state.mode === "email"
+                ? t("auth:twoFactor.resendEmailCode")
+                : t("auth:twoFactor.emailMeCode")}
+          </Button>
+        ) : null}
+        {!backup ? (
+          <Button
+            variant="outline"
+            className="min-h-[44px] w-full"
+            disabled={busy}
+            onClick={() => {
+              if (!action.isBusy()) switchMode("backup");
+            }}
+          >
+            {t("auth:twoFactor.useBackupCode")}
+          </Button>
+        ) : null}
+      </AdvancedDetails>
       {/* Cancel: back to the sign-in form with nothing carried over (the
           page unmounts this step, so no code, mode or error survives). */}
       <Button
         variant="ghost"
         className="min-h-[44px] w-full"
-        disabled={state.verifying}
-        onClick={onCancel}
+        disabled={busy}
+        onClick={() => {
+          if (!action.isBusy()) onCancel();
+        }}
       >
         {t("common:actions.cancel")}
       </Button>

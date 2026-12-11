@@ -17,7 +17,9 @@ export function NotFoundPage() {
   const lang = isSupportedLocale(params.lang) ? params.lang : DEFAULT_LOCALE;
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-8 text-center">
-      <h1 className="text-base font-medium">{t("pageNotFound.title")}</h1>
+      <h1 className="font-heading text-2xl font-semibold tracking-tight">
+        {t("pageNotFound.title")}
+      </h1>
       <p className="text-sm text-muted-foreground">{t("pageNotFound.description")}</p>
       <Link to="/$lang" params={{ lang }} className={buttonVariants({ className: "min-h-[44px]" })}>
         {t("pageNotFound.home")}

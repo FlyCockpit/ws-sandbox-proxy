@@ -2,14 +2,15 @@ import { useForm } from "@tanstack/react-form";
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute, Link, redirect } from "@tanstack/react-router";
 import { Button, buttonVariants } from "@wssp/ui/components/button";
-import { toast } from "@wssp/ui/components/sileo";
 import { TextField } from "@wssp/ui/components/text-field";
+import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
 import { cn } from "@wssp/ui/lib/utils";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import z from "zod";
 import { AuthConfigGate } from "@/components/auth/auth-config-gate";
 import { AuthCard } from "@/components/auth/auth-screen";
+import { FormAlert } from "@/components/auth/form-alert";
 import { useAuthSessionSettled } from "@/hooks/use-auth-session-settled";
 import { authClient } from "@/lib/auth-client";
 import { markAnonymousOnlyRoute } from "@/lib/document-identity";
@@ -104,23 +105,38 @@ function ForgotPasswordPage() {
 
 function ForgotPasswordForm({ lang, onSubmitted }: { lang: string; onSubmitted: () => void }) {
   const { t } = useTranslation(["auth"]);
+  const formRef = useRef<HTMLFormElement>(null);
+  // Rate limiting, or a request that never got an answer: shown above the
+  // button, and it never blocks the next attempt.
+  const [formError, setFormError] = useState<string | null>(null);
 
   const form = useForm({
     defaultValues: { email: "" },
+    onSubmitInvalid: () => focusFirstInvalidField(formRef.current),
     onSubmit: async ({ value }) => {
-      const result = await authClient.requestPasswordReset({
-        email: value.email,
-        // Better-Auth resolves this against BETTER_AUTH_URL (the web origin)
-        // and appends `?token=` (or `?error=INVALID_TOKEN`) after validating
-        // the emailed link server-side.
-        redirectTo: `/${lang}/reset-password`,
-      });
+      setFormError(null);
+      let result: Awaited<ReturnType<typeof authClient.requestPasswordReset>>;
+      try {
+        result = await authClient.requestPasswordReset({
+          email: value.email,
+          // Better-Auth resolves this against BETTER_AUTH_URL (the web origin)
+          // and appends `?token=` (or `?error=INVALID_TOKEN`) after validating
+          // the emailed link server-side.
+          redirectTo: `/${lang}/reset-password`,
+        });
+      } catch (error) {
+        // No answer at all (offline, server unreachable): the request did not
+        // go through, whatever the address, so say so and keep the form.
+        console.error("[forgot-password.request]", error);
+        setFormError(friendly(error));
+        return;
+      }
       if (result.error) {
         // Surface rate-limiting so the user knows to wait; for any other error
         // fall through to the success state so we never reveal whether an
         // account exists for that email (no account enumeration).
         if (isRateLimit(result.error)) {
-          toast.error(friendly(result.error));
+          setFormError(friendly(result.error));
           return;
         }
         console.error("[forgot-password.request]", result.error);
@@ -138,6 +154,8 @@ function ForgotPasswordForm({ lang, onSubmitted }: { lang: string; onSubmitted: 
 
   return (
     <form
+      ref={formRef}
+      noValidate
       onSubmit={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -152,9 +170,12 @@ function ForgotPasswordForm({ lang, onSubmitted }: { lang: string; onSubmitted: 
             label={t("auth:fields.email")}
             type="email"
             autoComplete="email"
+            onChange={() => setFormError(null)}
           />
         )}
       </form.Field>
+
+      <FormAlert message={formError} />
 
       <form.Subscribe
         selector={(state) => ({ canSubmit: state.canSubmit, isSubmitting: state.isSubmitting })}

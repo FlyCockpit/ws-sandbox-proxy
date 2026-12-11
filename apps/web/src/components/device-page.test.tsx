@@ -19,6 +19,7 @@ const fake = vi.hoisted(() => ({
   requested: undefined as UserLoginRequested | undefined,
   summary: vi.fn(),
   guard: vi.fn(),
+  navigate: vi.fn(),
 }));
 vi.mock("@/lib/document-identity", () => ({
   isDocumentReplaced: () => fake.replaced,
@@ -27,7 +28,27 @@ vi.mock("@/lib/document-identity", () => ({
 vi.mock("@wssp/env/web", () => ({ env: { VITE_SERVER_URL: "https://api.example.test" } }));
 vi.mock("@wssp/ui/components/sileo", () => ({ toast: fake.toast }));
 vi.mock("@tanstack/react-router", () => ({
-  Link: ({ children }: { children: ReactNode }) => <a href="/en-US/settings">{children}</a>,
+  Link: ({
+    children,
+    to,
+    search,
+    className,
+  }: {
+    children: ReactNode;
+    to: string;
+    search?: Record<string, unknown>;
+    className?: string;
+  }) => (
+    <a
+      href="/en-US/settings"
+      data-to={to}
+      data-search={JSON.stringify(search)}
+      className={className}
+    >
+      {children}
+    </a>
+  ),
+  useNavigate: () => fake.navigate,
 }));
 vi.mock("@/utils/friendly-error", () => ({
   friendly: (_error: unknown, fallback: string) => fallback,
@@ -89,6 +110,7 @@ beforeEach(() => {
   fake.replaced = false;
   fake.requested = undefined;
   fake.summary.mockReset();
+  fake.navigate.mockReset();
   fake.guard.mockReset().mockImplementation(async (response: Response) => response);
   fake.toast.error.mockReset();
   fake.toast.success.mockReset();
@@ -107,11 +129,11 @@ function actionName(kind: "host" | "user", action: "approve" | "deny") {
   return kind === "user" && action === "approve"
     ? fake.requested?.access
       ? en.device.user.approveAccess[fake.requested.access]
-      : en.device.approve
+      : en.device.user.approve
     : en.device[action];
 }
 
-async function renderDevice(kind: "host" | "user") {
+async function renderDevice(kind: "host" | "user", userCode = "ABCDEFGH") {
   fake.kind = kind;
   const i18n = createInstance();
   await i18n.init({
@@ -121,10 +143,22 @@ async function renderDevice(kind: "host" | "user") {
   render(
     <QueryClientProvider client={client}>
       <I18nextProvider i18n={i18n}>
-        <DevicePage lang="en-US" ownerId="owner-1" userCode="ABCDEFGH" />
+        <DevicePage lang="en-US" ownerId="owner-1" userCode={userCode} />
       </I18nextProvider>
     </QueryClientProvider>,
   );
+}
+
+/** The two ways onward from a finished request. */
+function expectNextSteps() {
+  const another = screen.getByRole("link", { name: en.device.enterAnotherCode });
+  expect(another.dataset.to).toBe("/$lang/device");
+  // Back to the code entry form: no code is carried over.
+  expect(another.dataset.search).toBe("{}");
+  expect(another.className).toContain("min-h-[44px]");
+  const home = screen.getByRole("link", { name: en.device.openSandboxes });
+  expect(home.dataset.to).toBe("/$lang/dashboard/sandboxes");
+  expect(home.className).toContain("min-h-[44px]");
 }
 
 async function mount(kind: "host" | "user") {
@@ -351,7 +385,7 @@ it("requires choosing access and sends only one decision in a burst of clicks", 
   expect(screen.getByRole("radio", { name: /Read only/ }).getAttribute("aria-checked")).toBe(
     "false",
   );
-  const form = screen.getByRole("button", { name: en.device.approve }).closest("form");
+  const form = screen.getByRole("button", { name: en.device.user.approve }).closest("form");
   if (!form) throw new Error("Expected a device approval form");
   fireEvent.submit(form);
   expect(fake.fetch).toHaveBeenCalledTimes(1);
@@ -388,8 +422,94 @@ it.each(["expired", "used", "unavailable"] as const)(
     expect(screen.getByText(/Return to your terminal for a new code/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: en.device.deny })).toBeNull();
     expect(fake.summary).not.toHaveBeenCalled();
+    // Not a dead end: a heading and somewhere to go.
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(en.device.request[state]);
+    expectNextSteps();
   },
 );
+
+it("takes a typed code when the URL has none, and only navigates to the review", async () => {
+  await renderDevice("host", "");
+  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(en.device.enterCodeTitle);
+  const code = screen.getByLabelText(en.device.codeInputLabel) as HTMLInputElement;
+  expect(code.id).toBe("device-user-code");
+  expect(code.getAttribute("autocomplete")).toBe("off");
+  expect(code.getAttribute("spellcheck")).toBe("false");
+  const form = code.closest("form") as HTMLFormElement;
+  expect(form.noValidate).toBe(true);
+  const submit = screen.getByRole("button", { name: en.device.continueToReview });
+  expect(submit.getAttribute("type")).toBe("submit");
+  expect(submit.className).toContain("min-h-[44px]");
+
+  // Empty: an inline error on the field, which takes focus; nothing else.
+  const user = userEvent.setup();
+  await user.click(submit);
+  const alert = screen.getByRole("alert");
+  expect(alert.textContent).toBe(en.device.codeRequired);
+  expect(code.getAttribute("aria-invalid")).toBe("true");
+  expect(code.getAttribute("aria-describedby")).toContain(alert.id);
+  expect(document.activeElement).toBe(code);
+  expect(fake.navigate).not.toHaveBeenCalled();
+
+  await user.type(code, "  abcd-efgh ");
+  expect(screen.queryByRole("alert")).toBeNull();
+  await user.keyboard("{Enter}");
+  expect(fake.navigate).toHaveBeenCalledExactlyOnceWith({
+    to: "/$lang/device",
+    params: { lang: "en-US" },
+    search: { user_code: "abcd-efgh" },
+  });
+  // The form decides nothing: no claim, approval or denial was sent.
+  expect(fake.fetch).not.toHaveBeenCalled();
+  expect(fake.summary).not.toHaveBeenCalled();
+});
+
+it("names the host actions, heads the review, and offers next steps once denied", async () => {
+  fake.fetch.mockResolvedValue(Response.json({ deviceRequestId: "request-1" }));
+  await mount("host");
+  expect(en.device.approve).toBe("Approve host");
+  expect(en.device.deny).toBe("Deny request");
+  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(en.device.approveTitle);
+  // The short host review keeps the narrow card.
+  expect(screen.getByRole("heading", { level: 1 }).closest(".container")?.className).toContain(
+    "max-w-md",
+  );
+  fireEvent.click(screen.getByRole("button", { name: en.device.deny }));
+  expect(await screen.findByText(en.device.denied.description)).toBeTruthy();
+  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(en.device.denied.title);
+  expect(fake.fetch.mock.calls[1]?.[0]).toBe("https://api.example.test/api/auth/device/deny");
+  expectNextSteps();
+});
+
+it("gives the CLI login review a wider card and keeps every grant control on the first layer", async () => {
+  fake.requested = { access: "write" };
+  fake.fetch.mockResolvedValue(Response.json({ deviceRequestId: "request-1" }));
+  await mount("user");
+  const heading = screen.getByRole("heading", { level: 1 });
+  expect(heading.textContent).toBe(en.device.user.approveTitle);
+  expect(heading.closest(".container")?.className).toContain("max-w-xl");
+  // Nothing that decides the grant is folded into a disclosure.
+  const form = screen.getByLabelText(en.device.user.nameLabel).closest("form") as HTMLFormElement;
+  expect(form.querySelector("details")).toBeNull();
+  for (const name of [
+    en.device.user.templates,
+    en.device.user.templatesRetire,
+    en.device.user.credentialsRead,
+    en.device.user.credentialsWrite,
+    en.device.user.ownSandboxesOnly,
+  ])
+    expect(screen.getByRole("checkbox", { name }).getAttribute("aria-checked")).toBe("false");
+  expect(
+    screen
+      .getByRole("radio", { name: en.device.user.credentialsUseMode.none })
+      .getAttribute("aria-checked"),
+  ).toBe("true");
+  expect(
+    screen
+      .getByRole("radio", { name: new RegExp(`^${en.device.user.credentialsUseMode.all}`) })
+      .getAttribute("aria-checked"),
+  ).toBe("false");
+});
 
 it("shows the expired state when approval races expiry", async () => {
   fake.fetch

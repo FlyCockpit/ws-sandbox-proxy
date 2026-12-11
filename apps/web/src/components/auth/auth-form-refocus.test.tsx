@@ -27,6 +27,7 @@ const fx = vi.hoisted(() => ({
   config: { signupEnabled: true, adminBootstrapSignupEnabled: false, emailEnabled: true },
   configFailed: false,
   signup: vi.fn(),
+  reset: vi.fn(),
   toastError: vi.fn(),
 }));
 
@@ -70,7 +71,7 @@ vi.mock("@/lib/auth-client", () => ({
     }),
     signIn: { email: vi.fn() },
     signUp: { email: fx.signup },
-    requestPasswordReset: vi.fn(),
+    requestPasswordReset: fx.reset,
   },
 }));
 vi.mock("@/hooks/use-network-status", () => ({ useNetworkStatus: () => true }));
@@ -91,7 +92,7 @@ vi.mock("@/utils/friendly-error", () => ({
   isCredentialRejection: (error: { code?: string }) => error?.code === "INVALID_EMAIL_OR_PASSWORD",
   isCodeRejection: (error: { code?: string }) =>
     ["INVALID_CODE", "INVALID_BACKUP_CODE", "OTP_HAS_EXPIRED"].includes(error?.code ?? ""),
-  isRateLimit: () => false,
+  isRateLimit: (error: { status?: number }) => error?.status === 429,
 }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock("@/components/auth/resend-verification", () => ({ ResendVerification: () => null }));
@@ -132,6 +133,7 @@ beforeEach(() => {
   fx.snapshot = FIRST_LOAD;
   fx.configFailed = false;
   fx.signup.mockReset();
+  fx.reset.mockReset();
   fx.toastError.mockReset();
 });
 afterEach(() => cleanup());
@@ -236,10 +238,65 @@ describe("retained auth configuration", () => {
     }
     const email = input("auth:fields.email") as HTMLInputElement;
     fireEvent.submit(email.closest("form") as HTMLFormElement);
-    await vi.waitFor(() =>
-      expect(fx.toastError).toHaveBeenCalledWith("auth:errors.couldNotCreateAccount"),
-    );
+    // Inline, next to the button: a toast alone is easy to miss.
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("auth:errors.couldNotCreateAccount");
+    expect(alert.hasAttribute("data-form-alert")).toBe(true);
+    expect(fx.toastError).not.toHaveBeenCalled();
     expect(email.value).toBe("person@example.test");
     expect(input("auth:fields.email")).toBe(email);
+  });
+});
+
+describe("forgot password", () => {
+  function submit(value: string) {
+    fx.snapshot = ANONYMOUS;
+    render(<ForgotPasswordPage />);
+    const email = input("auth:fields.email") as HTMLInputElement;
+    fireEvent.change(email, { target: { value } });
+    fireEvent.submit(email.closest("form") as HTMLFormElement);
+    return email;
+  }
+
+  it("focuses the email field and shows the inline error for an invalid address", async () => {
+    const email = submit("not-an-email");
+    // `noValidate`: the localized inline error, not the browser's popup.
+    expect((email.closest("form") as HTMLFormElement).noValidate).toBe(true);
+    await vi.waitFor(() => expect(email.getAttribute("aria-invalid")).toBe("true"));
+    await vi.waitFor(() => expect(document.activeElement).toBe(email));
+    expect(email.getAttribute("autocomplete")).toBe("email");
+    expect(fx.reset).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a request that never got an answer", () => fx.reset.mockRejectedValue(new TypeError("x"))],
+    ["a rate limit", () => fx.reset.mockResolvedValue({ error: { status: 429 } })],
+  ] as const)("reports %s inline and keeps the form for another try", async (_name, arrange) => {
+    arrange();
+    const email = submit("person@example.test");
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("failed");
+    expect(alert.hasAttribute("data-form-alert")).toBe(true);
+    expect(alert.closest("form")).toBe(email.closest("form"));
+    expect(fx.toastError).not.toHaveBeenCalled();
+    expect(screen.queryByText("auth:forgotPassword.successTitle")).toBeNull();
+    expect(input("auth:fields.email")).toBe(email);
+    expect(email.value).toBe("person@example.test");
+    // Editing the address clears it.
+    fireEvent.change(email, { target: { value: "other@example.test" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it.each([
+    ["no account", { error: { status: 400, code: "USER_NOT_FOUND" } }],
+    ["a server error", { error: { status: 500 } }],
+    ["success", { data: { status: true }, error: null }],
+  ] as const)("answers %s with the same neutral confirmation", async (_name, result) => {
+    fx.reset.mockResolvedValue(result);
+    submit("person@example.test");
+    expect(await screen.findByText("auth:forgotPassword.successTitle")).toBeTruthy();
+    expect(screen.getByText("auth:forgotPassword.successDescription")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(fx.toastError).not.toHaveBeenCalled();
   });
 });

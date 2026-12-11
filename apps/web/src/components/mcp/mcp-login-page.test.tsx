@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import en from "@wssp/locales/src/en-US/agents.json";
 import enCommon from "@wssp/locales/src/en-US/common.json";
@@ -12,6 +12,7 @@ import { afterEach, expect, it, vi } from "vitest";
 
 const fake = vi.hoisted(() => ({
   authenticated: false,
+  sessionPending: false,
   sessionError: false,
   refetch: vi.fn(),
   proceed: vi.fn(),
@@ -25,14 +26,30 @@ vi.mock("@/lib/auth-client", () => ({
 vi.mock("@/hooks/use-auth-session", () => ({
   useAuthSession: () => ({
     state: {
-      status: fake.sessionError ? "error" : fake.authenticated ? "authenticated" : "anonymous",
+      status: fake.sessionPending
+        ? "pending"
+        : fake.sessionError
+          ? "error"
+          : fake.authenticated
+            ? "authenticated"
+            : "anonymous",
     },
     actions: { refetch: fake.refetch },
   }),
 }));
 vi.mock("@tanstack/react-router", () => ({
-  Link: ({ search, children }: { search: { redirectTo: string }; children: React.ReactNode }) => (
-    <a href="/en-US/login" data-redirect={search.redirectTo}>
+  Link: ({
+    to,
+    search,
+    className,
+    children,
+  }: {
+    to: string;
+    search?: { redirectTo: string };
+    className?: string;
+    children: React.ReactNode;
+  }) => (
+    <a href={to} data-redirect={search?.redirectTo} className={className}>
       {children}
     </a>
   ),
@@ -48,6 +65,7 @@ import { McpLoginPage } from "./mcp-login-page";
 afterEach(() => {
   cleanup();
   fake.authenticated = false;
+  fake.sessionPending = false;
   fake.sessionError = false;
   vi.clearAllMocks();
   window.history.replaceState(null, "", "/");
@@ -104,8 +122,32 @@ it.each([
     expect(screen.getByRole("alert").textContent).toBe(strings.consent.invalid);
     expect(screen.queryByText(strings.login.sessionCheckFailed)).toBeNull();
     expect(screen.queryByRole("button")).toBeNull();
+    // Framed like the live steps: a heading and a way back into the app.
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(
+      strings.consent.invalidTitle,
+    );
+    expect(screen.getByRole("link", { name: strings.consent.backToApp }).getAttribute("href")).toBe(
+      "/$lang/dashboard/sandboxes",
+    );
   },
 );
+it("gives the page a styled heading and a button-sized sign-in action", async () => {
+  await mount();
+  expect(screen.getByRole("heading", { level: 1 }).className).toContain("text-xl");
+  const signIn = screen.getByRole("link", { name: en.login.signIn });
+  expect(signIn.getAttribute("href")).toBe("/$lang/login");
+  expect(signIn.className).not.toContain("underline ");
+  expect(signIn.className).toMatch(/\bh-11\b|min-h-11|min-h-\[44px\]/);
+});
+it("frames the session check with a named status and no premature sign-in action", async () => {
+  fake.sessionPending = true;
+  await mount();
+  const heading = screen.getByRole("heading", { name: en.login.title });
+  expect(heading.closest("section")?.className).toContain("rounded-xl");
+  expect(screen.getByRole("status").textContent).toBe(en.login.checkingSession);
+  expect(screen.queryByRole("link", { name: en.login.signIn })).toBeNull();
+  expect(fake.proceed).not.toHaveBeenCalled();
+});
 it("keeps the signed raw query, including repeated ba_param values, across login", async () => {
   const raw =
     "?client_id=client&scope=sandboxes%3Aread&ba_param=client_id&ba_param=scope&sig=signed";
@@ -115,37 +157,83 @@ it("keeps the signed raw query, including repeated ba_param values, across login
     `/en-US/mcp-login${raw}`,
   );
 });
-it("continues a signed-in person only after the explicit action", async () => {
+it("keeps Continue framed and focused while excluding other actions until it fails", async () => {
   fake.authenticated = true;
-  fake.proceed.mockResolvedValue({ error: { code: "invalid_signature" } });
+  let settle: (value: unknown) => void = () => {};
+  fake.proceed.mockReturnValueOnce(new Promise((resolve) => (settle = resolve)));
   await mount();
   expect(fake.proceed).not.toHaveBeenCalled();
-  await userEvent.setup().click(screen.getByRole("button", { name: en.login.continue }));
-  expect(fake.proceed).toHaveBeenCalledWith({ postLogin: true });
-  expect(await screen.findByRole("alert")).toHaveProperty("textContent", en.consent.invalid);
+  const user = userEvent.setup();
+  const proceed = screen.getByRole("button", { name: en.login.continue });
+  const signOut = screen.getByRole("button", { name: en.login.reauthenticate });
+  const heading = screen.getByRole("heading", { name: en.login.title });
+  await user.click(proceed);
+  expect(screen.getByRole("heading", { name: en.login.title })).toBe(heading);
+  expect(screen.getByRole("status").textContent).toBe(en.login.continuing);
+  expect(document.activeElement).toBe(proceed);
+  expect(proceed.getAttribute("aria-disabled")).toBe("true");
+  expect(signOut.getAttribute("aria-disabled")).toBe("true");
+  await user.keyboard("{Enter}");
+  await user.click(signOut);
+  expect(fake.proceed).toHaveBeenCalledExactlyOnceWith({ postLogin: true });
+  expect(fake.signOut).not.toHaveBeenCalled();
+  await act(async () => settle({ error: { code: "invalid_signature" } }));
+  expect(screen.getByRole("alert")).toHaveProperty("textContent", en.consent.invalid);
+  expect(proceed.getAttribute("aria-disabled")).toBe("false");
 });
 it("offers fresh sign-in for revoked generations and retains private state when signout fails", async () => {
   fake.authenticated = true;
-  fake.signOut.mockResolvedValue({ error: { code: "NETWORK_ERROR" } });
+  let settle: (value: unknown) => void = () => {};
+  fake.signOut.mockReturnValueOnce(new Promise((resolve) => (settle = resolve)));
   const client = await mount();
-  await userEvent.setup().click(screen.getByRole("button", { name: en.login.reauthenticate }));
-  expect(fake.signOut).toHaveBeenCalledWith({ disableRedirect: true });
+  const user = userEvent.setup();
+  const signOut = screen.getByRole("button", { name: en.login.reauthenticate });
+  await user.click(signOut);
+  expect(screen.getByRole("heading", { name: en.login.title })).toBeTruthy();
+  expect(screen.getByRole("status").textContent).toBe(en.login.signingOut);
+  expect(document.activeElement).toBe(signOut);
+  await user.click(screen.getByRole("button", { name: en.login.continue }));
+  expect(fake.proceed).not.toHaveBeenCalled();
+  await vi.waitFor(() =>
+    expect(fake.signOut).toHaveBeenCalledExactlyOnceWith({ disableRedirect: true }),
+  );
+  await act(async () => settle({ error: { code: "NETWORK_ERROR" } }));
   expect(await screen.findByText(en.login.reauthFailed)).toBeTruthy();
+  expect(signOut.getAttribute("aria-disabled")).toBe("false");
   expect(fake.undo).toHaveBeenCalledOnce();
   expect(fake.leave).not.toHaveBeenCalled();
   expect(client.getQueryData(["private"])).toBe("retained");
 });
-it("re-authentication full-loads login through the quarantine, keeping the signed transaction", async () => {
+it.each([
+  ["current transaction", undefined, true],
+  ["different route", "/en-US/dashboard/sandboxes", true],
+  ["different signed query", "/en-US/mcp-login?client_id=client&sig=replacement", true],
+  ["failed after leaving", "/en-US/dashboard/sandboxes", false],
+] as const)("commits delayed login reauthentication for %s", async (_case, next, success) => {
   fake.authenticated = true;
-  const raw = "?client_id=client&scope=sandboxes%3Aread&sig=signed";
+  const raw =
+    "?client_id=client&scope=sandboxes%3Aread&ba_param=client_id&ba_param=scope&sig=signed";
   window.history.replaceState(null, "", `/en-US/mcp-login${raw}`);
-  fake.signOut.mockResolvedValue({ data: { success: true }, error: null });
-  await mount();
+  let settle: (value: unknown) => void = () => {};
+  fake.signOut.mockReturnValueOnce(new Promise((resolve) => (settle = resolve)));
+  const client = await mount();
   await userEvent.setup().click(screen.getByRole("button", { name: en.login.reauthenticate }));
   await vi.waitFor(() =>
-    expect(fake.leave).toHaveBeenCalledExactlyOnceWith(
-      `/en-US/login?redirectTo=${encodeURIComponent(`/en-US/mcp-login${raw}`)}`,
-    ),
+    expect(fake.signOut).toHaveBeenCalledExactlyOnceWith({ disableRedirect: true }),
   );
-  expect(fake.undo).not.toHaveBeenCalled();
+  expect(fake.leave).not.toHaveBeenCalled();
+  if (next) window.history.pushState(null, "", next);
+  await act(async () => settle({ error: success ? null : { status: 503 } }));
+  if (success) {
+    const destination = next
+      ? "/en-US/login"
+      : `/en-US/login?redirectTo=${encodeURIComponent(`/en-US/mcp-login${raw}`)}`;
+    expect(fake.leave).toHaveBeenCalledExactlyOnceWith(destination);
+    expect(fake.undo).not.toHaveBeenCalled();
+  } else {
+    expect(fake.leave).not.toHaveBeenCalled();
+    expect(fake.undo).toHaveBeenCalledOnce();
+    expect(screen.queryByText(en.login.reauthFailed)).toBeNull();
+    expect(client.getQueryData(["private"])).toBe("retained");
+  }
 });

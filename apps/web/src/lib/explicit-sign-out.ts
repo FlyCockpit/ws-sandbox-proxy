@@ -13,19 +13,19 @@ export type ExplicitSignOutResult = { ok: true } | { ok: false; error: unknown }
 
 /**
  * The one explicit sign-out: mark it (so the identity watcher leaves the page
- * load to it), sign out, and only once that succeeded load `href` (the
- * localized sign-in page) as a new, quarantined document (`leaveDocument`:
+ * load to it), sign out, and only once that succeeded resolve and load the
+ * destination (the localized sign-in page) as a new, quarantined document (`leaveDocument`:
  * the page is hidden and the query cache and other in-memory private state
  * dropped first). A failure, returned or thrown, undoes the mark (still
  * signed in here; if the identity changed meanwhile anyway, the undo replaces
  * the document) and is returned for the caller's feedback. `disableRedirect`
  * keeps the OAuth provider plugin from redirecting the sign-out itself (the
- * MCP re-authentication keeps its signed transaction in `href`). Every
+ * MCP re-authentication can keep its current signed transaction in the destination). Every
  * sign-out button goes through this. docs/design/shell-rules.md § Query cache
  * follows identity.
  */
 export async function signOutAndLeave(
-  href: string,
+  destination: string | (() => string),
   options?: { disableRedirect: true },
 ): Promise<ExplicitSignOutResult> {
   // Dynamic import keeps the sign-out path out of its callers' chunks; the
@@ -42,6 +42,6 @@ export async function signOutAndLeave(
     undo();
     return { ok: false, error };
   }
-  leaveDocument(href);
+  leaveDocument(typeof destination === "string" ? destination : destination());
   return { ok: true };
 }

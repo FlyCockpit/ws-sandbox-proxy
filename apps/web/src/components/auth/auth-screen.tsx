@@ -24,10 +24,13 @@ export function AuthScreen({ children }: { children: ReactNode }) {
 export function AuthCard({
   title,
   description,
+  eyebrow,
   children,
 }: {
   title: string;
   description: ReactNode;
+  /** A short line above the title, e.g. "Step 1 of 2" in a multi-step flow. */
+  eyebrow?: string;
   children: ReactNode;
 }) {
   return (
@@ -40,6 +43,11 @@ export function AuthCard({
         <CardHeader className="text-center max-sm:px-0">
           {/* The card title is the page's heading (sign in, sign up, 2FA…);
               the h1 inherits the title's look. */}
+          {eyebrow ? (
+            <p data-auth-eyebrow="" className="text-xs font-medium text-muted-foreground">
+              {eyebrow}
+            </p>
+          ) : null}
           <CardTitle className="font-heading text-2xl tracking-tight">
             <h1>{title}</h1>
           </CardTitle>
@@ -48,5 +56,22 @@ export function AuthCard({
         <CardContent className="space-y-4 max-sm:px-0">{children}</CardContent>
       </Card>
     </AuthScreen>
+  );
+}
+
+/**
+ * Shown only to a visitor who arrived from a pool invitation link: the secret
+ * is held in memory (lib/pool-invite.ts) and never becomes a DOM target, so
+ * reopening the emailed link after signing in is the one thing they must know.
+ */
+export function PoolInviteNotice({ children }: { children: ReactNode }) {
+  return (
+    <div
+      role="note"
+      data-pool-invite-notice=""
+      className="rounded-md border border-border bg-muted/50 px-3 py-2 text-sm text-foreground"
+    >
+      {children}
+    </div>
   );
 }

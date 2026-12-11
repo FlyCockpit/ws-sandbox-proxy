@@ -1,5 +1,11 @@
 import { useForm, useStore } from "@tanstack/react-form";
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type InfiniteData,
+  type UseInfiniteQueryResult,
+  useInfiniteQuery,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { isKnownServiceScope } from "@wssp/api/lib/service-scopes";
 import type { AppRouterClient } from "@wssp/api/routers/index";
@@ -76,6 +82,7 @@ import {
   unusableScopes,
 } from "@/lib/credential-rules";
 import { displayTextError } from "@/lib/display-text";
+import { retryQueryAfterFailure } from "@/lib/document-identity";
 import { toMs } from "@/lib/host-status";
 import { isQueryAccessError } from "@/lib/query-access-error";
 import { orpc } from "@/utils/orpc";
@@ -103,6 +110,7 @@ const pickerPages = {
 
 type KeyPage = Awaited<ReturnType<AppRouterClient["sdkKeys"]["list"]>>;
 type KeyItem = KeyPage["items"][number];
+type LoginPage = Awaited<ReturnType<AppRouterClient["logins"]["listLogins"]>>;
 type ListFilter = "active" | "all";
 
 export function SdkKeysPage({
@@ -614,7 +622,8 @@ type CredentialGrantEditorProps = {
   mode?: "sdk" | "agent" | "consent";
   requestedScopes?: readonly ServiceScope[];
   consentName?: string;
-  onConsent?: (input: ReturnType<typeof sdkKeyMintInput>) => Promise<void>;
+  consentOffline?: boolean;
+  onConsent?: (input: ReturnType<typeof sdkKeyMintInput>, offline: boolean) => Promise<void>;
   oneTime?: OneTimeSecret<{ id: string }>;
   onClose: () => void;
 };
@@ -702,6 +711,7 @@ function GrantEditor({
   mode = "sdk",
   requestedScopes,
   consentName = "",
+  consentOffline = false,
   onConsent,
   expiryPolicy,
 }: CredentialGrantEditorProps & { expiryPolicy?: AgentTokenExpiryPolicy }) {
@@ -770,7 +780,7 @@ function GrantEditor({
       setProblem(null);
       try {
         if (mode === "consent" && onConsent) {
-          await onConsent(sdkKeyMintInput(value, Date.now()));
+          await onConsent(sdkKeyMintInput(value, Date.now()), consentOffline);
           return;
         }
         if (!oneTime) return;
@@ -840,8 +850,45 @@ function GrantEditor({
     meta: { skipGlobalErrorToast: true },
   });
   const pools = poolsQuery.data?.pages.flatMap((page) => page.items) ?? [];
+  const loginOptions = orpc.logins.listLogins.infiniteOptions({
+    ...pickerPages,
+    input: (cursor: string | undefined) => ({ limit: PICKER_LIMIT, cursor }),
+  });
+  // Other pickers share the list procedure. Keep their cached pages outside the grant review.
+  const grantLoginQueryKey = [...loginOptions.queryKey, "grant-editor"];
+  const retryLogins =
+    queryClient.getQueryDefaults(grantLoginQueryKey).retry ??
+    queryClient.getDefaultOptions().queries?.retry ??
+    retryQueryAfterFailure;
+  const loginsQuery = useInfiniteQuery({
+    ...loginOptions,
+    queryKey: grantLoginQueryKey,
+    enabled: values.resourceMode === "ALLOWLIST",
+    meta: { skipGlobalErrorToast: true },
+    retry: (failures, error) => {
+      if (isQueryAccessError(error)) {
+        // A failed retry must not redisplay these pages after a refusal.
+        queryClient.getQueryCache().find({ queryKey: grantLoginQueryKey, exact: true })?.setState({
+          data: undefined,
+          dataUpdatedAt: 0,
+          status: "pending",
+        });
+        return false;
+      }
+      if (typeof retryLogins === "function") return retryLogins(failures, error);
+      return retryLogins === true || (typeof retryLogins === "number" && failures < retryLogins);
+    },
+  });
+  const logins = isQueryAccessError(loginsQuery.error)
+    ? []
+    : (loginsQuery.data?.pages.flatMap((page) => page.items) ?? []);
   const options = { hosts, templates, pools };
-  useTwoFactorRedirectOnError(lang, [hostsQuery.error, templatesQuery.error, poolsQuery.error]);
+  useTwoFactorRedirectOnError(lang, [
+    hostsQuery.error,
+    templatesQuery.error,
+    poolsQuery.error,
+    values.resourceMode === "ALLOWLIST" ? loginsQuery.error : null,
+  ]);
 
   const problems = attempted ? sdkKeyDraftProblems(values, options) : [];
   const messagesFor = (field: ReturnType<typeof draftProblemField>) =>
@@ -981,9 +1028,8 @@ function GrantEditor({
             {t("sdkKeys:form.credentialsUseDisclosure")}
           </p>
         ) : null}
-        {/* The consent page shows its own warning above the form. */}
-        {mode !== "consent" &&
-        values.scopes.some((scope) => scope === "hosts:execute" || scope === "hosts:files") ? (
+        {/* Layer 1 in every mode, consent included: shown whenever a host scope is selected. */}
+        {values.scopes.some((scope) => scope === "hosts:execute" || scope === "hosts:files") ? (
           <p
             role="note"
             data-host-scope-warning=""
@@ -1132,7 +1178,8 @@ function GrantEditor({
               <form.Field name="credentialIds">
                 {(field) => (
                   <LoginAllowlistPicker
-                    lang={lang}
+                    query={loginsQuery}
+                    rows={logins}
                     selected={field.state.value ?? []}
                     required={values.scopes.includes("credentials:use")}
                     onChange={field.handleChange}
@@ -1232,7 +1279,7 @@ function GrantEditor({
         {(submitting) => (
           <Button type="submit" size="touch" disabled={submitting}>
             {submitting
-              ? t("credentials:form.minting")
+              ? t(mode === "consent" ? "agents:consent.allowing" : "credentials:form.minting")
               : t(mode === "consent" ? "agents:consent.allow" : `${ns}:mint.submit`)}
           </Button>
         )}
@@ -1244,13 +1291,92 @@ function GrantEditor({
     event.stopPropagation();
     submit();
   };
-  if (mode === "consent")
+  if (mode === "consent") {
+    // Use the submission serializer so inactive allowlists and duplicates
+    // never appear in the review as effective limits.
+    const grant = sdkKeyMintInput(values, Date.now());
+    const loginIds = grant.credentialIds ?? [];
+    const selectedPools = "poolMode" in grant && grant.poolMode === "SELECTED";
+    const poolIds = selectedPools && "poolIds" in grant ? (grant.poolIds ?? []) : [];
+    const members = [
+      {
+        kind: "hosts",
+        ids: grant.hostIds,
+        label: (id: string) => hosts.find((host) => host.id === id)?.label,
+      },
+      {
+        kind: "revisions",
+        ids: grant.templateRevisionIds,
+        label: (id: string) => templates.find((template) => template.id === id)?.label,
+      },
+      {
+        kind: "logins",
+        ids: loginIds,
+        label: (id: string) => logins.find((login) => login.id === id)?.name,
+      },
+      {
+        kind: "pools",
+        ids: poolIds,
+        label: (id: string) => pools.find((pool) => pool.id === id)?.label,
+      },
+    ] as const;
     return (
       <form ref={formRef} noValidate className="flex min-w-0 flex-col gap-4" onSubmit={onSubmit}>
         {fields}
+        <div
+          aria-live="polite"
+          aria-atomic="true"
+          data-consent-summary=""
+          className="min-w-0 space-y-1 break-words rounded-lg border p-3 text-sm"
+        >
+          <p className="font-semibold">{t("agents:consent.summary.title")}</p>
+          <ul className="m-0 list-disc space-y-1 ps-5">
+            <li>
+              {t("agents:consent.summary.permissions", {
+                scopes: grant.scopes.join(", ") || t("agents:consent.summary.noPermissions"),
+              })}
+            </li>
+            {grant.resourceMode === "ALL_OWNED" ? (
+              <li>{t("agents:consent.summary.allOwned")}</li>
+            ) : !grant.hostIds.length && !grant.templateRevisionIds.length && !loginIds.length ? (
+              <li>{t("sdkKeys:form.summary.allowlistNone")}</li>
+            ) : null}
+            {members.map(({ kind, ids, label }) =>
+              ids.length ? (
+                <li key={kind}>
+                  {t(`sdkKeys:form.summary.${kind}`, { count: ids.length })}
+                  <ul className="list-disc ps-5">
+                    {ids.map((id) => (
+                      <li key={id}>
+                        <BidiText>{label(id)}</BidiText>{" "}
+                        <span className="break-all font-mono text-xs">{id}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </li>
+              ) : null,
+            )}
+            {!selectedPools ? (
+              <li>{t("sdkKeys:poolMode.ALL_USABLE")}</li>
+            ) : poolIds.length === 0 ? (
+              <li>{t("sdkKeys:form.summary.pools", { count: 0 })}</li>
+            ) : null}
+            <li>
+              {grant.ownSandboxesOnly
+                ? t("agents:apps.ownOnly")
+                : t("sdkKeys:form.summary.allSandboxes")}
+            </li>
+            <li>
+              {t(
+                consentOffline ? "agents:consent.summary.renew" : "agents:consent.summary.noRenew",
+              )}
+            </li>
+          </ul>
+        </div>
         <div className="flex flex-wrap gap-2">{actions}</div>
       </form>
     );
+  }
   const invalidCount =
     errors.name.length + errors.scopes.length + errors.resources.length + errors.pools.length;
   return (
@@ -1572,59 +1698,51 @@ function PoolGrantPicker({
 
 /** The CLI logins an allowlist key reaches (paged; required with credentials:use). */
 function LoginAllowlistPicker({
-  lang,
+  query: logins,
+  rows,
   selected,
   required,
   onChange,
 }: {
-  lang: string;
+  query: UseInfiniteQueryResult<InfiniteData<LoginPage>>;
+  rows: LoginPage["items"];
   selected: readonly string[];
   required: boolean;
   onChange: (next: string[]) => void;
 }) {
   const { t } = useTranslation(["sdkKeys"]);
-  const logins = useInfiniteQuery({
-    ...orpc.logins.listLogins.infiniteOptions({
-      ...pickerPages,
-      input: (cursor: string | undefined) => ({ limit: PICKER_LIMIT, cursor }),
-    }),
-    meta: { skipGlobalErrorToast: true },
-  });
-  useTwoFactorRedirectOnError(lang, [logins.error]);
-  const rows = logins.data?.pages.flatMap((page) => page.items) ?? [];
   return (
     <fieldset className="flex min-w-0 flex-col gap-1" data-login-allowlist="">
       <legend className="text-sm font-medium">{t("sdkKeys:form.logins")}</legend>
       <p className="text-xs text-muted-foreground">
         {required ? t("sdkKeys:form.loginsRequired") : t("sdkKeys:form.loginsHint")}
       </p>
-      {logins.isPending ? (
-        <SkeletonList count={1} className="rounded-xl border" />
-      ) : logins.isError ? (
+      {logins.isPending ? <SkeletonList count={1} className="rounded-xl border" /> : null}
+      {logins.isError ? (
         <InlineRetry
           variant="destructive"
           message={t("sdkKeys:form.loginsFailed")}
           onRetry={() => void logins.refetch()}
         />
-      ) : rows.length === 0 ? (
+      ) : null}
+      {!logins.isPending && !logins.isError && rows.length === 0 ? (
         <p className="text-sm text-muted-foreground">{t("sdkKeys:form.noLogins")}</p>
-      ) : (
-        rows.map((login) => (
-          <label key={login.id} className="flex min-h-11 items-center gap-3 text-sm">
-            <Checkbox
-              name="credentialIds"
-              value={login.id}
-              checked={selected.includes(login.id)}
-              onCheckedChange={(checked) => onChange(toggle(selected, login.id, checked === true))}
-            />
-            <span className="min-w-0 break-words">
-              <BidiText>{login.name}</BidiText>
-            </span>
-          </label>
-        ))
-      )}
+      ) : null}
+      {rows.map((login) => (
+        <label key={login.id} className="flex min-h-11 items-center gap-3 text-sm">
+          <Checkbox
+            name="credentialIds"
+            value={login.id}
+            checked={selected.includes(login.id)}
+            onCheckedChange={(checked) => onChange(toggle(selected, login.id, checked === true))}
+          />
+          <span className="min-w-0 break-words">
+            <BidiText>{login.name}</BidiText>
+          </span>
+        </label>
+      ))}
       <LoadMore
-        hasNextPage={logins.hasNextPage}
+        hasNextPage={rows.length > 0 && logins.hasNextPage}
         isFetchingNextPage={logins.isFetchingNextPage}
         onLoadMore={() => void logins.fetchNextPage()}
         label={t("sdkKeys:form.moreLogins")}

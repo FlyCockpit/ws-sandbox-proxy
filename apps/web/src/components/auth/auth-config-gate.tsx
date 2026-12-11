@@ -49,7 +49,7 @@ export function AuthConfigGate({
         description={t("auth:login.unableToConnectDescription")}
       >
         <Button className="min-h-[44px] w-full" onClick={onRetry}>
-          {t("common:actions.retry")}
+          {t("common:actions.tryAgain")}
         </Button>
       </AuthCard>
     );

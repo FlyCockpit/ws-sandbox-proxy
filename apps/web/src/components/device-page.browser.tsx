@@ -78,6 +78,37 @@ async function run() {
     if (mode === "empty") {
       await until(() => container.textContent?.includes(en.device.enterCodeTitle) ?? false);
       assert(requests.length === 0, "empty code must not claim");
+      // The code can be typed here; submitting only navigates to the review.
+      const code = container.querySelector<HTMLInputElement>("#device-user-code");
+      const form = code?.closest("form");
+      assert(code && form, "empty code offers a code field in a form");
+      assert(
+        container.querySelector("h1")?.textContent === en.device.enterCodeTitle,
+        "the code entry card has a page heading",
+      );
+      const navigations = () =>
+        (Reflect.get(globalThis, "deviceTestNavigations") as unknown[] | undefined) ?? [];
+      form.requestSubmit();
+      await until(() => !!container.querySelector('[role="alert"]'));
+      assert(navigations().length === 0, "an empty code does not navigate");
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+        code,
+        " abcd-efgh ",
+      );
+      code.dispatchEvent(new Event("input", { bubbles: true }));
+      await tick();
+      form.requestSubmit();
+      await until(() => navigations().length === 1);
+      assert(
+        JSON.stringify(navigations()[0]) ===
+          JSON.stringify({
+            to: "/$lang/device",
+            params: { lang: "en-US" },
+            search: { user_code: "abcd-efgh" },
+          }),
+        "the typed code goes to the review URL, trimmed",
+      );
+      assert(requests.length === 0, "entering a code claims nothing by itself");
     } else {
       const approve = () =>
         [...container.querySelectorAll("button")].find(

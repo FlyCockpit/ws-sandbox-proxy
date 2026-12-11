@@ -38,7 +38,7 @@ describe("<Trans> components-prop rendering", () => {
     return renderToStaticMarkup(<I18nextProvider i18n={i18n}>{node}</I18nextProvider>);
   }
 
-  it("renders auth device enterCodeDescription with <code> around the command and the query hint", () => {
+  it("renders auth device enterCodeDescription with <code> around both commands", () => {
     const html = renderTrans(
       <Trans
         i18nKey="device.enterCodeDescription"
@@ -48,7 +48,9 @@ describe("<Trans> components-prop rendering", () => {
     );
 
     expect(html).toContain('<code class="font-mono">wssp host enroll</code>');
-    expect(html).toContain('<code class="font-mono">?user_code=YOURCODE</code>');
+    expect(html).toContain('<code class="font-mono">wssp login</code>');
+    // The page has a code field now: nobody is told to edit the URL by hand.
+    expect(html).not.toContain("user_code");
     expect(html).not.toContain("`");
   });
 });

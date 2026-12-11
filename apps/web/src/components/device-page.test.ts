@@ -355,7 +355,7 @@ async function buildDeviceBundle(): Promise<string> {
     "@wssp/ui/components/sileo":
       "export const toast = { success() { globalThis.deviceTestToasts = (globalThis.deviceTestToasts ?? 0) + 1; }, error(message) { globalThis.deviceTestToasts = (globalThis.deviceTestToasts ?? 0) + 1; (globalThis.deviceTestToastErrors ??= []).push(message); } };",
     "@tanstack/react-router":
-      'import { createElement } from "react"; export const Link = ({ children, to, params, className }) => createElement("a", { "data-to": to, "data-params": JSON.stringify(params), className }, children);',
+      'import { createElement } from "react"; export const Link = ({ children, to, params, className }) => createElement("a", { "data-to": to, "data-params": JSON.stringify(params), className }, children); export const useNavigate = () => (options) => { (globalThis.deviceTestNavigations ??= []).push(options); };',
   };
   const bundle = await build({
     root: fileURLToPath(new URL("../../", import.meta.url)),

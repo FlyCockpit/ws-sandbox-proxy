@@ -1,11 +1,12 @@
 import { useForm } from "@tanstack/react-form";
 import { Button } from "@wssp/ui/components/button";
-import { toast } from "@wssp/ui/components/sileo";
 import { TextField } from "@wssp/ui/components/text-field";
-import { useState } from "react";
+import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import z from "zod";
 
+import { FormAlert } from "@/components/auth/form-alert";
 import { authClient } from "@/lib/auth-client";
 import { friendly, isRateLimit } from "@/utils/friendly-error";
 
@@ -38,7 +39,7 @@ export function ResendVerification({ email }: { email?: string }) {
   // mounts on /api/auth/sign-up/*: `authLimiter` (per IP, all of /api/auth/*
   // except get-session) and `emailRecipientLimiter` (per recipient address,
   // 3/hour by default), which is what actually stops a rotating-IP flood of one
-  // mailbox. Both surface as a 429 that `resend()` below turns into a toast.
+  // mailbox. Both surface as a 429 that `resend()` below reports inline.
   // See docs/operations/production-hardening.md § Per-recipient email flood limits.
   if (sent) {
     return (
@@ -54,54 +55,73 @@ export function ResendVerification({ email }: { email?: string }) {
 }
 
 /**
- * Fire the resend and report whether the caller should flip to the sent state.
- * Returns false only for rate limiting, the one failure a user can act on.
+ * Fire the resend. `null` means the caller flips to the sent state; a string
+ * is a message to show inline next to the action. Only two failures are
+ * reported, neither of which depends on the address: rate limiting and a
+ * request that never got an answer (offline, server unreachable). Every
+ * answer the server did give falls through to the same neutral confirmation.
  */
-async function resend(email: string): Promise<boolean> {
-  const result = await authClient.sendVerificationEmail({ email });
+async function resend(email: string): Promise<string | null> {
+  let result: Awaited<ReturnType<typeof authClient.sendVerificationEmail>>;
+  try {
+    result = await authClient.sendVerificationEmail({ email });
+  } catch (error) {
+    console.error("[resend-verification.send]", error);
+    return friendly(error);
+  }
   if (result.error) {
-    if (isRateLimit(result.error)) {
-      toast.error(friendly(result.error));
-      return false;
-    }
+    if (isRateLimit(result.error)) return friendly(result.error);
     console.error("[resend-verification.send]", result.error);
   }
-  return true;
+  return null;
 }
 
 function ResendButton({ email, onSent }: { email: string; onSent: () => void }) {
   const { t } = useTranslation(["auth"]);
   const [sending, setSending] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
 
   const handleClick = async () => {
     setSending(true);
+    setFormError(null);
     try {
-      if (await resend(email)) onSent();
+      const failure = await resend(email);
+      if (failure) setFormError(failure);
+      else onSent();
     } finally {
       setSending(false);
     }
   };
 
   return (
-    <Button
-      type="button"
-      variant="outline"
-      className="min-h-[44px] w-full"
-      disabled={sending}
-      onClick={handleClick}
-    >
-      {sending ? t("auth:verifyEmail.resending") : t("auth:verifyEmail.resend")}
-    </Button>
+    <>
+      <FormAlert message={formError} />
+      <Button
+        type="button"
+        variant="outline"
+        className="min-h-[44px] w-full"
+        disabled={sending}
+        onClick={handleClick}
+      >
+        {sending ? t("auth:verifyEmail.resending") : t("auth:verifyEmail.resend")}
+      </Button>
+    </>
   );
 }
 
 function ResendForm({ onSent }: { onSent: () => void }) {
   const { t } = useTranslation(["auth"]);
+  const formRef = useRef<HTMLFormElement>(null);
+  const [formError, setFormError] = useState<string | null>(null);
 
   const form = useForm({
     defaultValues: { email: "" },
+    onSubmitInvalid: () => focusFirstInvalidField(formRef.current),
     onSubmit: async ({ value }) => {
-      if (await resend(value.email)) onSent();
+      setFormError(null);
+      const failure = await resend(value.email);
+      if (failure) setFormError(failure);
+      else onSent();
     },
     validators: {
       // Validation messages come from the locale-aware Zod error map installed
@@ -114,6 +134,8 @@ function ResendForm({ onSent }: { onSent: () => void }) {
 
   return (
     <form
+      ref={formRef}
+      noValidate
       onSubmit={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -128,9 +150,12 @@ function ResendForm({ onSent }: { onSent: () => void }) {
             label={t("auth:fields.email")}
             type="email"
             autoComplete="email"
+            onChange={() => setFormError(null)}
           />
         )}
       </form.Field>
+
+      <FormAlert message={formError} />
 
       <form.Subscribe
         selector={(state) => ({ canSubmit: state.canSubmit, isSubmitting: state.isSubmitting })}

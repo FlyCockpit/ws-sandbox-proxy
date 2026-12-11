@@ -3,7 +3,7 @@ import { buttonVariants } from "@wssp/ui/components/button";
 import { cn } from "@wssp/ui/lib/utils";
 import { useTranslation } from "react-i18next";
 
-import { AuthCard } from "@/components/auth/auth-screen";
+import { AuthCard, PoolInviteNotice } from "@/components/auth/auth-screen";
 import { ResendVerification } from "@/components/auth/resend-verification";
 
 /**
@@ -36,12 +36,22 @@ export function SignupCreatedCard({
           : t("auth:verifyEmail.accountCreatedNoEmail", { email })
       }
     >
-      {invited ? <p data-pool-invite-notice="">{t("auth:poolInviteReopen")}</p> : null}
+      {invited ? <PoolInviteNotice>{t("auth:poolInviteReopen")}</PoolInviteNotice> : null}
+      {/* With a link on its way, signing in comes after the email: the cue
+          says so and neither action is styled as the next step. */}
+      {canResend ? (
+        <p data-after-verifying="" className="text-sm text-muted-foreground">
+          {t("auth:verifyEmail.afterVerifying")}
+        </p>
+      ) : null}
       <Link
         to="/$lang/login"
         params={{ lang }}
         search={{ redirectTo }}
-        className={cn(buttonVariants(), "min-h-[44px] w-full")}
+        className={cn(
+          buttonVariants({ variant: canResend ? "outline" : "default" }),
+          "min-h-[44px] w-full",
+        )}
       >
         {t("auth:verifyEmail.signIn")}
       </Link>
