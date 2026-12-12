@@ -2353,25 +2353,24 @@ proof. When a cancel is requested or the `timeoutMs` deadline passes, the host
 runs one guest stop helper against the command's nonce-bound process group.
 The helper records `group_terminated` only if the user command (a live direct
 child of the wrapper) was running when it sent the signal and the group then
-disappeared. Otherwise it records `group_gone`. Then the final streams decide
-the outcome. An attributed stop with no exit frame (KILL escalation), or with
-exit 143/137, is CANCELLED for a cancel and FAILED `timeout` for the deadline.
-An unattributed 143/137 is UNKNOWN_OUTCOME when a stop was issued without an
-observed result, i.e. a helper ran but returned no parsed record: that code
-may be the stop's own effect. Any other
-exit frame is the command's own result and stays SUCCEEDED with that code.
-This covers an unattributed 143 with no blind stop (a command that exited 143
-itself, or a stop the helper proved came after the command ended) and a
-command that handled TERM and exited 0. Every remaining case is
+disappeared. Otherwise it records `group_gone`. After a clean local reap and
+drain, an attributed stop is CANCELLED for a cancel and FAILED `timeout` for
+the deadline. This includes a command that handled TERM and reported its own
+exit code. A CANCELLED result keeps that code when a valid exit frame
+reports a value other than 143 or 137. An unattributed 143/137 is
+UNKNOWN_OUTCOME when a stop was issued without an observed result, such as
+when a helper ran but returned no parsed record. That code may be the stop's
+own effect. Any other unattributed exit frame is the command's own result
+and stays SUCCEEDED with that code. This includes a command that exited 143
+on its own or finished before the helper found it. Every remaining case is
 UNKNOWN_OUTCOME: no banner, an unclean reap or drain, or a group gone without
 attribution and no frame. The helper is tried at most three times per stop.
 After that the host ends its local transport and settles UNKNOWN without a
 best-effort guest group kill. Guest work may remain alive. There is no command
-retry; sandbox stop/kill is recovery. One residual remains: a command that
-exits 143 or 137 by itself in the short window between the helper's liveness
-check (a scan of the guest process table) and its signal is reported as
-stopped. The wire states and codes are `failed` + `timeout` and `cancelled`;
-the server stores whatever the daemon reports.
+retry. Sandbox stop/kill is recovery. A command that exits by itself in the
+short window between the helper's liveness check (a scan of the guest process
+table) and its signal can be reported as stopped. The wire states and codes
+are `failed` + `timeout` and `cancelled`. The server stores the daemon's result.
 
 Command input preserves script bytes and enforces the shared serialized 32 KiB
 command budget, with 120-second default and 1800-second maximum timeout. Stdin

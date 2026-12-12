@@ -5964,7 +5964,7 @@ fn tracked_sigterm_reaches_user_child_under_wrapper() {
         .recv_timeout(Duration::from_secs(10))
         .expect("command finished")
         .expect("response");
-    // Delivery is not death: the command's own natural exit status is kept.
+    // A direct signal leaves the command's exit status as its result.
     assert_eq!(response.command.exit_code, Some(143));
     assert_eq!(
         response.command.state,
@@ -7817,11 +7817,9 @@ fn g3_e19_unproven_deadline_stop_stays_unknown() {
     assert_eq!(err.code, SandboxErrorCode::UnknownOutcome);
 }
 
-/// E-19 inverse: a command that handles TERM and reports its own exit status
-/// keeps that status. The stop happened, but the command's own report is the
-/// evidence, and it is not a signal death.
+/// E-19: a proven deadline stop reports a timeout even if the TERM trap exits 0.
 #[test]
-fn g3_e19_deadline_stop_never_overrides_a_reported_non_signal_exit() {
+fn g3_e19_deadline_stop_is_a_timeout_when_the_command_handles_term() {
     let _ops = super::exec::set_test_guest_ops_dir(Some(g3_ops_dir("e19-handled")));
     let (runtime, _log) = runtime_for("passthrough");
     let supervisor = runtime.exec_supervisor();
@@ -7830,19 +7828,18 @@ fn g3_e19_deadline_stop_never_overrides_a_reported_non_signal_exit() {
         "trap 'exit 0' TERM; echo started; while :; do sleep 0.05; done",
         1_000,
     );
-    let response = run_bound!(supervisor, run(&request))
-        .expect("the command reported its own exit")
-        .into_value();
+    let err = run_bound!(supervisor, run(&request)).expect_err("deadline");
+    assert!(matches!(err, crate::EffectError::Completed(_)), "{err:?}");
+    assert_eq!(err.code, SandboxErrorCode::Timeout);
+    let response = err.command().expect("timeout keeps the command record");
     assert_eq!(
         response.command.state,
-        sandbox_protocol::OperationState::Succeeded
+        sandbox_protocol::OperationState::Failed
     );
-    assert_eq!(response.command.exit_code, Some(0));
+    assert_eq!(response.command.exit_code, None);
 }
 
-/// E-20: cancelling a command that dies to TERM (no trap) is CANCELLED. The
-/// wrapper's exit frame (143) after an attributed stop is the stop's result,
-/// not a natural exit.
+/// E-20: cancelling a command that dies to TERM (no trap) is CANCELLED.
 #[test]
 fn g3_e20_cancel_of_a_term_honouring_command_is_cancelled() {
     let ops = g3_ops_dir("e20");
@@ -7889,10 +7886,9 @@ fn g3_e20_self_exit_143_without_a_stop_stays_succeeded() {
     }
 }
 
-/// E-20 inverse: a cancelled command that handles TERM and exits 0 keeps its
-/// own result (SUCCEEDED/0): only a signal death is attributed to the stop.
+/// E-20: a proven cancel keeps the TERM trap's exit code and output.
 #[test]
-fn g3_e20_cancel_never_overrides_a_reported_non_signal_exit() {
+fn g3_e20_cancel_of_a_term_handling_command_keeps_exit_code_and_output() {
     let ops = g3_ops_dir("e20-handled");
     let ready = ops.join("ready");
     let _ops = super::exec::set_test_guest_ops_dir(Some(ops.clone()));
@@ -7900,19 +7896,24 @@ fn g3_e20_cancel_never_overrides_a_reported_non_signal_exit() {
     let request = g3_command(
         "g3-cancel-handled",
         &format!(
-            "trap 'exit 0' TERM; : > '{}'; while :; do sleep 0.05; done",
+            "trap 'echo got-term; exit 3' TERM; echo up; : > '{}'; while :; do sleep 0.05; done",
             ready.display()
         ),
         30_000,
     );
     let response = g3_cancel_after_banner(&runtime, request, Some(&ready))
-        .expect("the command reported its own exit")
+        .expect("a proven cancel completes")
         .into_value();
     assert_eq!(
         response.command.state,
-        sandbox_protocol::OperationState::Succeeded
+        sandbox_protocol::OperationState::Cancelled
     );
-    assert_eq!(response.command.exit_code, Some(0));
+    assert_eq!(response.command.exit_code, Some(3));
+    assert!(response.command.chunks.iter().any(|chunk| {
+        chunk.stream == crate::CommandStream::Stdout && chunk.bytes == b"up\ngot-term\n"
+    }));
+    let pgid = response.command.guest_pid.expect("guest pid");
+    assert!(!g3_group_alive(pgid), "the cancelled group is gone");
 }
 
 /// TQ-HOST1: an invalid upload destination is refused before any guest

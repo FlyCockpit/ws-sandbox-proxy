@@ -1586,8 +1586,8 @@ impl ExecSupervisor {
                 record
             });
             // Completion may arrive with the helper's last message, or during
-            // the final pipe drain. Natural framing takes precedence at every
-            // continuation, including an earlier failed helper/UNKNOWN receipt.
+            // the final pipe drain. Read it even after a failed helper or an
+            // earlier UNKNOWN receipt.
             drain_pipe(out_rx, stdout);
             drain_pipe(err_rx, stderr);
             observe_natural_hint(natural_hint, stdout, stderr, nonce);
@@ -1606,8 +1606,8 @@ impl ExecSupervisor {
                 );
                 if let Some(local) = local {
                     // The buffers are final only after reap + clean pump joins
-                    // + last channel drain. An unsampled frame followed by a
-                    // tail must bar a stop verdict just like a sampled one does.
+                    // + last channel drain. Keep frame presence even when a
+                    // trailing byte made the frame's exit code inadmissible.
                     let framed = completion_seen.load(Ordering::Acquire)
                         || has_completion_frame(stderr, nonce);
                     let exit = parse_supervised_frames(stdout, stderr, nonce).exit;
@@ -1620,6 +1620,10 @@ impl ExecSupervisor {
                         (StopVerdict::Stopped, Some(terminated)) => {
                             let mut response =
                                 command_observation(request, stdout.clone(), stderr.clone());
+                            if stop == Stop::Cancel {
+                                response.command.exit_code =
+                                    exit.filter(|code| !stop_signal_exit(*code));
+                            }
                             response.command.guest_pid = pgid;
                             response.command.birth = self.birth_of(&request.operation_id);
                             return Ok(stop.proven(response, terminated, local));
@@ -2220,7 +2224,7 @@ impl Stop {
     }
 }
 
-/// The verdict after a supervisor stop, from the FINAL streams only.
+/// The verdict after a supervisor stop, from helper and final stream evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StopVerdict {
     /// The stop ended the command: report CANCELLED or `timeout`.
@@ -2231,8 +2235,7 @@ enum StopVerdict {
     Unknown,
 }
 
-/// The wrapper reports a command ended by the helper's TERM or KILL as the
-/// shell status 128 + signal.
+/// Shell statuses that can represent a TERM or KILL death.
 fn stop_signal_exit(code: i32) -> bool {
     code == 128 + 15 || code == 128 + 9
 }
@@ -2249,14 +2252,11 @@ const STOP_HELPER_ATTEMPTS: u32 = 3;
 /// `unconfirmed_stop`: a stop was issued for this command whose effect was not
 /// observed (a helper with no parsed record, or the best-effort SIGKILL).
 ///
-/// - Attributed, no frame: the wrapper died to the escalated KILL ⇒ Stopped.
-/// - Attributed, frame with 143/137: the command died to the stop ⇒ Stopped.
+/// - Attributed: Stopped, including a command that reports an exit code from
+///   its TERM handler or a wrapper killed before it could emit a frame.
 /// - Unattributed 143/137 after an unconfirmed stop: it may be that stop's
 ///   result or the command's own exit ⇒ Unknown (G3R-1).
-/// - Any other frame (a different code, or no attribution because the command
-///   had already ended) is the command's own result ⇒ Natural, so an exit 143
-///   the command produced itself, or a stop that raced a natural exit, never
-///   becomes CANCELLED/timeout.
+/// - Any other unattributed frame is the command's own result ⇒ Natural.
 /// - No frame and no attribution ⇒ Unknown.
 fn stop_verdict(
     framed: bool,
@@ -2264,12 +2264,11 @@ fn stop_verdict(
     attributed: bool,
     unconfirmed_stop: bool,
 ) -> StopVerdict {
-    let signal_death = exit.is_some_and(stop_signal_exit);
+    let signal_exit = exit.is_some_and(stop_signal_exit);
     match (framed, attributed) {
-        (false, true) => StopVerdict::Stopped,
-        (true, true) if signal_death => StopVerdict::Stopped,
-        (true, false) if signal_death && unconfirmed_stop => StopVerdict::Unknown,
-        (true, _) => StopVerdict::Natural,
+        (_, true) => StopVerdict::Stopped,
+        (true, false) if signal_exit && unconfirmed_stop => StopVerdict::Unknown,
+        (true, false) => StopVerdict::Natural,
         (false, false) => StopVerdict::Unknown,
     }
 }
@@ -3368,11 +3367,10 @@ exec(source)
         assert!(!sink.record(b"late"));
     }
 
-    /// E-19/E-20: the stop verdict table. Only an attributed stop can become
-    /// CANCELLED/timeout; every frame that is not a signal death stays the
-    /// command's own result, and no evidence at all stays UNKNOWN.
+    /// E-19/E-20: an attributed stop wins regardless of the frame. Without
+    /// attribution, the final frame and any unconfirmed stop decide the verdict.
     #[test]
-    fn g3_stop_verdict_requires_attribution_and_a_signal_death() {
+    fn g3_stop_verdict_uses_attribution_regardless_of_exit_code() {
         use StopVerdict::{Natural, Stopped, Unknown};
         for unconfirmed in [false, true] {
             for (framed, exit, attributed, expected) in [
@@ -3382,11 +3380,11 @@ exec(source)
                 (true, Some(143), true, Stopped),
                 (true, Some(137), true, Stopped),
                 // The command handled TERM and reported its own status.
-                (true, Some(0), true, Natural),
-                (true, Some(1), true, Natural),
-                (true, Some(130), true, Natural),
-                // A frame followed by more bytes: no accepted exit, never a stop.
-                (true, None, true, Natural),
+                (true, Some(0), true, Stopped),
+                (true, Some(3), true, Stopped),
+                (true, Some(130), true, Stopped),
+                // A frame followed by more bytes has no accepted exit.
+                (true, None, true, Stopped),
                 (true, None, false, Natural),
                 // An unattributed non-signal exit is always the command's own.
                 (true, Some(0), false, Natural),

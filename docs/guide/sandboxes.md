@@ -538,15 +538,19 @@ to poll again.
   that its own stop ended the command. The stop must find the command still
   running, signal it, and then see its process group gone. When the
   `timeoutMs` budget runs out, the command ends `FAILED` with error code
-  `timeout` (SDK kind `timeout`). A cancel ends `CANCELLED` (SDK kind
-  `aborted`). In other cases the command's own result stands: it finished
-  first, or it handled the signal and reported a normal exit status (for
-  example it trapped SIGTERM and exited 0). A command that exits 143 by itself
-  is `SUCCEEDED` with exit code 143. If the host cannot prove what happened,
+  `timeout` (SDK kind `timeout`). A proven cancel ends `CANCELLED` (SDK kind
+  `aborted`), including when the command handles TERM and exits with its own
+  status. The cancelled result keeps an observed exit code other than 143 or
+  137, and command output remains readable under normal retention rules. A
+  command that finished before the helper looked keeps its result, including
+  `SUCCEEDED` with exit code 143 when it exited with that code on its own.
+  If the host cannot prove what happened,
   the outcome is `UNKNOWN_OUTCOME`. In a [`guestRoot`](#root-in-the-guest)
   sandbox every one of these results is guest-attested: guest root can replace
-  the guest agent and every helper the proof runs, and `CANCELLED` means only
-  that the tracked process group is gone (a `sudo`'d child may have left it).
+  the guest agent and every helper the proof runs, so `CANCELLED` is the
+  guest's own report that the tracked process group was running when signalled
+  and is gone now, not an independently verified stop (a `sudo`'d child may
+  have left the group).
 - If the host loses track of a command (outcome `UNKNOWN_OUTCOME`), it still
   stops it after a cancel, or once the command's own `timeoutMs` budget has
   passed plus about 20 s, measured on the guest's monotonic clock (suspend
