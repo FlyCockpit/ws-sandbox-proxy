@@ -53,12 +53,14 @@ fn short_help(arg: &Arg) -> String {
 }
 
 fn about(command: &Command) -> String {
-    command
+    if let Some(about) = command.get_long_about() {
+        return about.to_string();
+    }
+    let about = command
         .get_about()
-        .map(|about| about.to_string())
-        .unwrap_or_default()
-        .trim_end_matches('.')
-        .to_string()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    format!("{}.", about.trim_end_matches('.'))
 }
 
 /// Arguments whose clap default is computed per target or from the
@@ -155,7 +157,7 @@ fn render_args(out: &mut String, args: &[Arg]) {
 
 fn render_command(out: &mut String, command: &Command, path: &str, globals: &[String]) {
     let _ = writeln!(out, "### `{path}`\n");
-    let _ = writeln!(out, "{}.\n", about(command));
+    let _ = writeln!(out, "{}\n", about(command));
     let usage = command
         .clone()
         .bin_name(path)
@@ -219,6 +221,42 @@ fn cli_reference_matches_clap_definitions() {
          Regenerate: WSSP_BLESS_CLI_REFERENCE=1 cargo test -p wssp --test cli_reference\n\
          --- expected ---\n{expected}"
     );
+}
+
+#[test]
+fn sandbox_exec_long_help_documents_lifetime_and_examples() {
+    let root = cli();
+    let mut exec = root
+        .find_subcommand("sandbox")
+        .unwrap()
+        .find_subcommand("exec")
+        .unwrap()
+        .clone();
+    let help = exec.render_long_help().to_string();
+    let normalized = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for text in [
+        "Waits for the command to finish, streams its output, and exits with its exit code.",
+        "prints the command operation ID",
+        "hits an explicit --timeout",
+        "including lease expiry",
+        "A host reload or update drains running commands up to its quiesce limit, then stops the rest.",
+        "lasts longer than the host’s max_carry",
+        "eligible sandbox lease",
+        "2m in the foreground and 0 when detached",
+    ] {
+        assert!(normalized.contains(text), "{text} missing from {help}");
+    }
+    for example in [
+        "wssp sandbox exec my-sandbox -- echo ready",
+        "wssp sandbox exec --detach my-sandbox -- sleep 86400",
+        "wssp sandbox logs --follow OPERATION_ID",
+        "wssp sandbox ps --all my-sandbox",
+        "wssp sandbox stop-command OPERATION_ID",
+    ] {
+        assert!(help.contains(example), "{help}");
+        let tokens: Vec<_> = example.split_whitespace().skip(1).collect();
+        assert!(check_invocation(&root, &tokens).is_empty(), "{example}");
+    }
 }
 
 /// Markdown files whose `wssp …` invocations must match the CLI.

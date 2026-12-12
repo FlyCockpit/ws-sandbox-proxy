@@ -105,8 +105,7 @@ export async function runHarnessLifecycle(
   let events = 0;
   const long = await client.commands.run(
     id,
-    // The 30-minute bootstrap budget: the guest-side maximum, in the command
-    // input (waitTimeoutMs separately bounds SDK observation).
+    // Exercise the maximum guest timeout. waitTimeoutMs bounds SDK observation.
     { script: input.longScript, timeoutMs: COMMAND_TIMEOUT_MAX_MS },
     {
       onOutput: (event: OutputEvent) => {

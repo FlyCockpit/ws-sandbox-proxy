@@ -1584,7 +1584,6 @@ impl FakeRuntime {
             Some(ms) => Some(std::time::Duration::from_millis(ms)),
             None => Some(std::time::Duration::from_secs(120)),
         };
-        let deadline = started + self.command_delay;
         loop {
             self.check_cancelled()?;
             if self
@@ -1598,10 +1597,8 @@ impl FakeRuntime {
                     RuntimeError::new(SandboxErrorCode::Cancelled, "command cancelled").into(),
                 );
             }
-            if timeout.is_some_and(|budget| {
-                budget < self.command_delay
-                    && self.command_now().saturating_duration_since(started) >= budget
-            }) {
+            let elapsed = self.command_now().saturating_duration_since(started);
+            if timeout.is_some_and(|budget| budget < self.command_delay && elapsed >= budget) {
                 // The fake clock proves a timeout; authority/cancel errors
                 // above retain UNKNOWN rather than inventing completion proof.
                 return Err(SimulatedFailure::completed(RuntimeError::new(
@@ -1609,7 +1606,7 @@ impl FakeRuntime {
                     "command deadline exceeded",
                 )));
             }
-            if self.command_now() >= deadline {
+            if elapsed >= self.command_delay {
                 return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -4330,13 +4327,19 @@ mod tests {
     fn d20_fake_command_clock_positive_and_zero_obey_authority() {
         use std::sync::{Arc, Mutex, mpsc};
         for streamed in [false, true] {
-            for timeout in [None, Some(0), Some(120_000)] {
+            for (timeout, elapsed_secs, expect_timeout) in [
+                (None, 121, true),
+                (Some(0), 3602, false),
+                (Some(120_000), 121, true),
+                (Some(3_600_001), 3602, true),
+                (Some(9_007_199_254_740_991), 3602, false),
+            ] {
                 let mut runtime = seeded();
-                runtime.command_delay = std::time::Duration::from_secs(600);
+                runtime.command_delay = std::time::Duration::from_secs(7_200);
                 let now = std::time::Instant::now();
                 let clock = Arc::new(Mutex::new(now));
                 let permit = Arc::new(crate::RuntimePermit::with_test_clock(
-                    std::time::Duration::from_secs(900),
+                    std::time::Duration::from_secs(7_200),
                     clock.clone(),
                 ));
                 runtime.cancelled = Some(permit.clone());
@@ -4383,7 +4386,7 @@ mod tests {
                 started
                     .recv_timeout(std::time::Duration::from_secs(2))
                     .unwrap();
-                *clock.lock().unwrap() = now + std::time::Duration::from_secs(121);
+                *clock.lock().unwrap() = now + std::time::Duration::from_secs(elapsed_secs);
                 let outcome = result.recv_timeout(std::time::Duration::from_millis(50));
                 let timer_fired = outcome.is_ok();
                 permit.revoke();
@@ -4393,22 +4396,22 @@ mod tests {
                         .unwrap()
                 });
                 worker.join().unwrap();
-                assert_eq!(timer_fired, timeout != Some(0));
+                assert_eq!(timer_fired, expect_timeout);
                 let error = outcome.unwrap_err();
                 assert_eq!(
                     error.state(),
-                    if timeout == Some(0) {
-                        OperationState::UnknownOutcome
-                    } else {
+                    if expect_timeout {
                         OperationState::Failed
+                    } else {
+                        OperationState::UnknownOutcome
                     }
                 );
                 assert_eq!(
                     error.code,
-                    if timeout == Some(0) {
-                        SandboxErrorCode::UnknownOutcome
-                    } else {
+                    if expect_timeout {
                         SandboxErrorCode::Timeout
+                    } else {
+                        SandboxErrorCode::UnknownOutcome
                     }
                 );
             }
@@ -4417,7 +4420,14 @@ mod tests {
 
     #[test]
     fn command_zero_is_not_a_fake_timeout_even_for_sleep() {
-        for timeout in [None, Some(0), Some(1), Some(120_000), Some(1_800_000)] {
+        for timeout in [
+            None,
+            Some(0),
+            Some(1),
+            Some(120_000),
+            Some(3_600_001),
+            Some(9_007_199_254_740_991),
+        ] {
             for script in [false, true] {
                 let runtime = seeded();
                 let request = RunCommandRequest {
@@ -4449,7 +4459,7 @@ mod tests {
                     SandboxErrorCode::Timeout
                 );
                 let mut invalid = request;
-                invalid.timeout_ms = Some(1_800_001);
+                invalid.timeout_ms = Some(9_007_199_254_740_992);
                 assert_eq!(
                     seeded().run_command(&invalid).unwrap_err().code,
                     SandboxErrorCode::ProtocolError

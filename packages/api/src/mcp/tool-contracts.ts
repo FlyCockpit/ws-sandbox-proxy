@@ -1,5 +1,7 @@
 import {
   captureBodySchema,
+  commandTimeoutSchema,
+  cursorSchema,
   exposeTunnelBodySchema,
   guestFilePathSchema,
   hostCommandBodySchema,
@@ -15,6 +17,7 @@ import {
   updateTunnelPortsBodySchema,
 } from "@wssp/sandbox-contracts";
 import { z } from "zod";
+import { cursorPageInput } from "../lib/pagination";
 import { entityId } from "../lib/schemas";
 import type { ServiceAction, ServiceScope } from "../lib/service-scopes";
 import {
@@ -42,8 +45,13 @@ const id = z.string().min(1).max(128);
 const key = { idempotencyKey: idempotencyKey.optional() };
 /** Keep native refinements and strictness (unknown fields refused, never dropped)
  * while allowing the MCP adapter to supply the retry key. */
-function retryableInput<S extends z.ZodRawShape>(base: z.ZodObject<S>) {
-  const { idempotencyKey: _key, ...shape } = base.shape;
+function retryableInput<S extends z.ZodRawShape, Excluded extends keyof S = never>(
+  base: z.ZodObject<S>,
+  excluded?: Excluded,
+) {
+  const { idempotencyKey: _key, ...fields } = base.shape;
+  const shape = fields as Omit<typeof fields, Excluded>;
+  if (excluded !== undefined) Reflect.deleteProperty(shape, excluded);
   const object = z.object({ ...shape, ...key });
   const strict = base._zod.def.catchall?._zod.def.type === "never";
   return (strict ? (object.strict() as unknown as typeof object) : object).superRefine(
@@ -115,8 +123,10 @@ const MCP_COMMON_PARAMS: Readonly<Record<string, string>> = {
 };
 const hostReadKey =
   "Optional request key (same rules as the /v1 Idempotency-Key; generated when omitted). A read is not replayed: retrying reads the file again and may see newer content.";
+const detachedLifetime =
+  "Runs until it exits, is stopped, reaches an explicit timeout, or the sandbox stops (including lease expiry) or is destroyed. A host reload or update drains running commands up to its quiesce limit, then stops the rest. An outage also ends the command if it lasts longer than the host’s max_carry. For a day-long command, arrange a lease that lasts at least a day.";
 const commandFields = {
-  argv: 'Program and arguments, run without a shell, e.g. ["ls", "-la"]. Give exactly one of argv or script.',
+  argv: 'Program and arguments, run without a shell, e.g. ["ls", "-la"]. Give exactly one of argv or script. A bounded argv prefix is visible to readers with commands:read.',
   script:
     'Bash script text, run as the guest user with `/bin/bash -lc`, e.g. "cd app && npm test". Give exactly one of argv or script; to use another shell, pass it in argv.',
   cwd: "Working directory inside the VM (absolute). Omitted: the template's working directory, else the guest user's home.",
@@ -145,6 +155,30 @@ const tunnelOnce =
 const fileResultWait =
   "With operations:read it waits up to waitMs and returns the result; without it, or while still pending, it returns the operation receipt. A retry with the same idempotencyKey never runs it twice and waits again.";
 const entryPath = "Absolute path inside the VM (not `/`).";
+const liveProcessListInput = retryableInput(listProcessesInput.strict()).safeExtend({
+  operationId: id.optional(),
+  waitMs: wait,
+  all: z.literal(false).optional(),
+});
+const commandHistoryInput = cursorPageInput
+  .extend({ id: listProcessesInput.shape.id, waitMs: wait, all: z.literal(true) })
+  .strict();
+// MCP advertises one portable object. Validate its selected branch with the
+// native live census or history schema before either path can dispatch.
+const processListInput = z
+  .strictObject({
+    ...liveProcessListInput.shape,
+    all: z.boolean().optional(),
+    limit: liveProcessListInput.shape.limit.removeDefault().optional(),
+    cursor: cursorSchema.optional(),
+  })
+  .superRefine((input, ctx) => {
+    const branch = input.all === true ? commandHistoryInput : liveProcessListInput;
+    const parsed = branch.safeParse(input);
+    if (!parsed.success)
+      for (const issue of parsed.error.issues)
+        ctx.addIssue({ code: "custom", path: issue.path, message: issue.message });
+  });
 /** Closed inventory: credentials only; no router or session procedure dispatch. */
 export const MCP_TOOLS = [
   tool(
@@ -344,9 +378,9 @@ export const MCP_TOOLS = [
       "operations.getCommandOutput",
       "operations.getCommandResult",
     ],
-    retryableInput(runCommandInput).safeExtend({ waitMs: wait }),
+    retryableInput(runCommandInput, "detached").safeExtend({ waitMs: wait }),
     true,
-    "Run a command in a READY sandbox and wait up to waitMs for it to finish. Give exactly one of argv (a program and its arguments) or script (bash text). Returns output pages and, when done, `result` with the exit code. If it is still running (`complete: false`), continue with command_output using the returned operationId and cursor; the command is not started again.",
+    "Run a foreground command in a READY sandbox. The command timer defaults to 120 seconds. The call returns when it reaches waitMs or its output budget. Execution can continue afterward. Give exactly one of argv (a program and its arguments) or script (bash text). Returns output pages and, when done, `result` with the exit code. If it is still running (`complete: false`), use the returned operationId and cursor to continue observing through command_output.",
     {
       ...commandFields,
       waitMs:
@@ -357,10 +391,17 @@ export const MCP_TOOLS = [
     "command_start",
     ["commands:execute"],
     ["commands.run"],
-    retryableInput(runCommandInput),
+    retryableInput(runCommandInput, "detached").superRefine((input, ctx) => {
+      if (input.timeoutMs === undefined && !commandTimeoutSchema.safeParse(0).success)
+        ctx.addIssue({ code: "custom", path: ["timeoutMs"], message: "sandbox.command_invalid" });
+    }),
     true,
-    "Start a command in a READY sandbox without waiting (for long-running or interactive commands). Give exactly one of argv or script. Returns `operationId`; read output with command_output, send input with command_stdin, stop it with command_cancel.",
-    commandFields,
+    `Start a detached command in a READY sandbox and return its operationId. Omitted timeoutMs defaults to 0 (no command timer). Read output with command_output, send input with command_stdin and stop it with command_cancel. ${detachedLifetime}`,
+    {
+      ...commandFields,
+      timeoutMs:
+        "Command timer in milliseconds (0 through 9007199254740991). Omitted or 0 means no command timer.",
+    },
   ),
   tool(
     "command_output",
@@ -368,7 +409,7 @@ export const MCP_TOOLS = [
     ["operations.getCommandOutput"],
     commandOutputInput.extend({ waitMs: wait }),
     false,
-    "Read the next page of a command's output from a cursor, waiting up to waitMs for new output. `complete: true` means the command has finished; call again with `nextCursor` while `hasMore` is true or it is still running. For output shown inline in an agent, pass a smaller `maxBytes` (e.g. 16384).",
+    "Read the next page of a command's output from a cursor, waiting up to waitMs for new output. `complete: true` means the output stream is closed. Call again with `nextCursor` while more pages are available or the stream is open. Output is retained until the sandbox is destroyed or its retention limit evicts it. Evicted or previously purged output returns OUTPUT_EXPIRED (410). Use a smaller maxBytes such as 16384 for inline output.",
     {
       operationId: "The command's `operationId` from command_run or command_start.",
       cursor:
@@ -398,21 +439,19 @@ export const MCP_TOOLS = [
     ["operations.cancel"],
     z.object({ operationId: id, ...key }),
     true,
-    "Cancel a running command. Returns a cancel receipt; command_output or operation_get shows when it has stopped.",
+    "Request cancellation of a command. Returns an asynchronous receipt. Use command_output or operation_get to observe completion. An already-finished command returns a successful no-op receipt with its recorded state.",
     { operationId: "The command's `operationId` from command_run or command_start." },
   ),
   tool(
     "process_list",
     ["commands:read"],
-    ["processes.list", "operations.get", "operations.getCommandResult"],
-    retryableInput(listProcessesInput.strict()).safeExtend({
-      operationId: id.optional(),
-      waitMs: wait,
-    }),
+    ["processes.list", "operations.listCommands", "operations.get", "operations.getCommandResult"],
+    processListInput,
     true,
-    "List the commands running in a sandbox (like `wssp sandbox ps`): each item has its `process` (pass it unchanged to process_signal), `operationId` (for command_output), command line, cwd and start time. With operations:read it waits up to waitMs and returns the page; without it, it returns the operation receipt. To continue a pending listing, repeat the call with its `operationId`.",
+    "List the commands running in a sandbox, as in `wssp sandbox ps`. Each item includes its process reference for process_signal, operationId for command_output, command line, cwd and start time. With operations:read the call can wait up to waitMs for the page. Otherwise it returns the operation receipt. To continue a pending listing, repeat the call for the same sandbox with its operationId. Set all:true for accepted command history (including finished commands), newest first. History returns items and nextCursor immediately. Anyone with commands:read and sandbox access can see the bounded literal argv prefix. History omits script text, environment and stdin. endedAt is the first recorded outcome time for a confirmed terminal command.",
     {
-      limit: "Most processes per page.",
+      all: "Return retained command history instead of the live process census.",
+      limit: "Most processes or history entries per page.",
       cursor: "`nextCursor` from the previous page of this listing; omit for the first page.",
       operationId: "Continue an earlier listing instead of starting a new one.",
     },
@@ -425,11 +464,12 @@ export const MCP_TOOLS = [
       .object({ process: processRefSchema, signal: processSignalSchema, waitMs: wait, ...key })
       .strict(),
     true,
-    "Send a signal to a running command's process group in a sandbox. Pass the `process` object of an item from process_list unchanged. With operations:read it waits up to waitMs for the delivery result (SIGTERM, SIGINT, SIGHUP); SIGKILL cancels the command like command_cancel and returns its cancel receipt. process_list or command_output then shows when the command has ended.",
+    "Send a signal to a running command's process group in a sandbox. Pass the `process` object of an item from process_list unchanged. With operations:read the call waits up to waitMs for delivery of SIGTERM, SIGINT or SIGHUP. SIGKILL requests canonical cancellation (TERM, then KILL after a short grace period) and returns its cancel receipt. process_list or command_output then shows when the command has ended.",
     {
       process:
         "The `process` object of a process_list item, unchanged: {sandboxId, generation, processId, attempt, pid}.",
-      signal: "SIGTERM (ask to stop), SIGINT (like Ctrl-C), SIGHUP or SIGKILL (stop at once).",
+      signal:
+        "SIGTERM (ask to stop), SIGINT (like Ctrl-C), SIGHUP or SIGKILL (request cancellation with a short grace period).",
     },
   ),
   tool(

@@ -449,7 +449,7 @@
     },
     "OUTPUT_EXPIRED": {
       "status": 410,
-      "message": "Command output has expired; the operation status is still available."
+      "message": "Command output is no longer available. The operation status is still available."
     },
     "webhook.endpoint_not_found": {
       "status": 404,
@@ -16626,25 +16626,6 @@
               }
             }
           },
-          "410": {
-            "description": "Error codes: OPERATION_RESULT_EXPIRED, TRANSFER_EXPIRED, OUTPUT_EXPIRED, webhook.event_expired.",
-            "headers": {
-              "X-Request-Id": {
-                "description": "Server-generated request ID, also echoed in error bodies.",
-                "schema": {
-                  "type": "string",
-                  "format": "uuid"
-                }
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          },
           "413": {
             "description": "Error codes: PAYLOAD_TOO_LARGE.",
             "headers": {
@@ -24082,7 +24063,7 @@
     "/v1/operations/{id}/output": {
       "get": {
         "operationId": "getCommandOutput",
-        "summary": "Read one page (at most 64 KiB) of a command's retained output from a byte cursor, with explicit gaps and the completion watermark. `waitMs` holds an empty page of a running command until output or completion arrives (long-poll).",
+        "summary": "Read up to 64 KiB of retained command output with explicit gaps and a continuation cursor. Output lasts until sandbox destruction or eviction at the sandbox output limit. Evicted or previously purged output returns 410 OUTPUT_EXPIRED. A bounded waitMs holds an empty page while the command runs.",
         "x-wssp-scopes": [
           "operations:read",
           "commands:read"
@@ -24128,7 +24109,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Read one page (at most 64 KiB) of a command's retained output from a byte cursor, with explicit gaps and the completion watermark. `waitMs` holds an empty page of a running command until output or completion arrives (long-poll).",
+            "description": "Read up to 64 KiB of retained command output with explicit gaps and a continuation cursor. Output lasts until sandbox destruction or eviction at the sandbox output limit. Evicted or previously purged output returns 410 OUTPUT_EXPIRED. A bounded waitMs holds an empty page while the command runs.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -27925,6 +27906,278 @@
       }
     },
     "/v1/sandboxes/{id}/commands": {
+      "get": {
+        "operationId": "listCommands",
+        "summary": "List accepted commands newest first, including finished commands. Readers with sandbox access can see the bounded literal argv prefix. History omits script bodies, environment and stdin.",
+        "x-wssp-scopes": [
+          "commands:read"
+        ],
+        "x-wssp-feature": "processes.list",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,2}$"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List accepted commands newest first, including finished commands. Readers with sandbox access can see the bounded literal argv prefix. History omits script bodies, environment and stdin.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandHistoryPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error codes: OPERATION_RESULT_UNSUPPORTED, RESULT_CURSOR_INVALID, sandbox.vm_size_invalid, sandbox.disk_below_image, sandbox.metadata_invalid, sandbox.name_invalid, sandbox.egress_policy_invalid, lease_exceeds_policy, capacity_wait_exceeds_policy, BAD_REQUEST, sandbox.template_image_rejected, sandbox.capture_invalid, host_runtime_unsupported, UNSUPPORTED_CAPABILITY, sandbox.unsupported_capability, sandbox.tunnel_port_undeclared, sandbox.tunnel_ports_limit, webhook.destination_invalid, webhook.destination_blocked, template.build_recipe_invalid, template.build_context_required, template.build_context_too_large, template.build_context_mismatch, template.build_egress_mode_unavailable, credential.unavailable, credential.repin_confirm_erase, credential.value_invalid, credential.spec_too_large, definition.invalid, definition.spec_too_large, definition.schema_version_unsupported.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error codes: UNAUTHORIZED.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error codes: host.not_owned, key.self_revoke_forbidden, FORBIDDEN, template.community_key_scope.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error codes: sandbox.not_found.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error codes: host.agent_access_off, host.node_offline, host_queue.limit, host.file_outcome_unknown, OPERATION_RESULT_NOT_READY, RESULT_CURSOR_STALE, sandbox.process_exited, sandbox.process_stale, sandbox.process_not_started, sandbox.process_stdin_closed, sandbox.process_cancel_pending, sandbox.process_permission_denied, sandbox.process_unknown_outcome, sandbox.process_unavailable, sandbox.vm_size_unsupported, sandbox.vm_size_mismatch, sandbox.name_taken, sandbox.capacity_queue_full, sandbox.key_limit_reached, digest_key_changed, digest_key_unavailable, receipt_digest_pruned, CONFLICT, sandbox.idempotency_conflict, sandbox.state_conflict, sandbox.managed, sandbox.template_not_archived, sandbox.template_revision_tagged, sandbox.template_in_use, sandbox.template_image_missing, sandbox.template_unavailable, sandbox.template_revision_exists, sandbox.template_slug_exists, sandbox.template_image_unavailable, sandbox.template_store_unavailable, sandbox.capture_unsupported, sandbox.capture_policy_forbidden, sandbox.capture_busy, sandbox.disk_evicting, sandbox.restoring, restore_no_allowed_host, sandbox.disk_offloaded, sandbox.disk_unavailable, sandbox.host_forget_unsafe, sandbox.image_quota_exceeded, sandbox.pool_no_compatible_host, sandbox.pool_unavailable, sandbox.share_quota, sandbox.member_quota, sandbox.pool_policy_changed, sandbox.pool_full, sandbox.host_capacity, sandbox.host_draining, sandbox.host_delete_conflict, sandbox.host_unavailable, sandbox.invalid_transition, sandbox.host_capability_missing, sandbox.tunnel_not_ready, sandbox.tunnel_quota, TRANSFER_NOT_READY, webhook.endpoint_limit, webhook.endpoint_disabled, template.build_disabled, template.build_no_builder, template.build_concurrency, template.build_minutes_exhausted, template.build_not_cancellable, template.community_unavailable, template.community_managed, credential.in_use, credential.account_paused, credential.needs_login, credential.limit_reached, credential.repin_blocked, credential.definition_corrupt, credential.name_taken, credential.busy, credential.pending_drain, credential.recovery_required, credential.capture_in_progress, credential.host_forbidden, credential.env_conflict, credential.path_conflict, credential.proxy_not_enabled, credential.already_attached, credential.login_needs_consent, credential.login_requires_upload, credential.login_state.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "Retry-After": {
+                "description": "On host.node_offline, capacity, quota and pool refusals with `retryable: true` (the deployment's `CAPACITY_RETRY_AFTER_SECONDS`). Never sent with `retryable: false`.",
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Error codes: PAYLOAD_TOO_LARGE.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Error codes: UNSUPPORTED_MEDIA_TYPE.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error codes: OPERATION_RESULT_QUOTA, TOO_MANY_REQUESTS, TRANSFER_QUOTA, template.build_context_busy.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error codes: INTERNAL_SERVER_ERROR.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
       "post": {
         "requestBody": {
           "required": false,
@@ -27983,8 +28236,11 @@
                   "timeoutMs": {
                     "type": "integer",
                     "minimum": 0,
-                    "maximum": 1800000,
-                    "description": "Command timeout in milliseconds. 0 means no separate command timer, bounded by the sandbox lease and execution authority; accepted only when limits.commandTimeoutZero is true. Omission defaults to 120000; positive values are at most 1800000."
+                    "maximum": 9007199254740991,
+                    "description": "Command timeout in milliseconds. 0 means no separate command timer, bounded by the sandbox lease and execution authority; accepted only when limits.commandTimeoutZero is true. Omission defaults to 0 for detached commands and 120000 otherwise. Positive values are at most 9007199254740991."
+                  },
+                  "detached": {
+                    "type": "boolean"
                   }
                 },
                 "additionalProperties": false,
@@ -28016,7 +28272,7 @@
           }
         },
         "operationId": "startCommand",
-        "summary": "Accept an idempotent action; poll the operation location for its outcome.",
+        "summary": "Submit a command and receive an operation ID. Detached commands default to no command timer. Foreground commands default to 120 seconds. A command runs until it exits, is stopped, hits its command timeout, or its sandbox stops (including lease expiry) or is destroyed. A host reload or update drains running commands up to its quiesce limit, then stops the rest. An outage also ends the command if it lasts longer than the host’s max_carry.",
         "x-wssp-scopes": [
           "commands:execute"
         ],
@@ -28046,7 +28302,7 @@
         ],
         "responses": {
           "202": {
-            "description": "Accept an idempotent action; poll the operation location for its outcome.",
+            "description": "Submit a command and receive an operation ID. Detached commands default to no command timer. Foreground commands default to 120 seconds. A command runs until it exits, is stopped, hits its command timeout, or its sandbox stops (including lease expiry) or is destroyed. A host reload or update drains running commands up to its quiesce limit, then stops the rest. An outage also ends the command if it lasts longer than the host’s max_carry.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -28600,7 +28856,7 @@
           }
         },
         "operationId": "cancelOperation",
-        "summary": "Accept an idempotent action; poll the operation location for its outcome.",
+        "summary": "Request cancellation and return a receipt. Cancelling an already-finished command succeeds with its recorded state.",
         "x-wssp-scopes": [
           "operations:cancel"
         ],
@@ -28630,7 +28886,7 @@
         ],
         "responses": {
           "202": {
-            "description": "Accept an idempotent action; poll the operation location for its outcome.",
+            "description": "Request cancellation and return a receipt. Cancelling an already-finished command succeeds with its recorded state.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -40590,6 +40846,118 @@
         ],
         "additionalProperties": false
       },
+      "CommandHistoryPage": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "maxItems": 100,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "operationId": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                },
+                "argv": {
+                  "maxItems": 257,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 512
+                  }
+                },
+                "argsTruncated": {
+                  "type": "boolean"
+                },
+                "startedAt": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "endedAt": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "QUEUED",
+                    "DISPATCHED",
+                    "ACCEPTED",
+                    "RUNNING",
+                    "CANCEL_REQUESTED",
+                    "SUCCEEDED",
+                    "FAILED",
+                    "CANCELLED",
+                    "UNKNOWN_OUTCOME"
+                  ]
+                },
+                "exitCode": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": -9007199254740991,
+                      "maximum": 9007199254740991
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "detached": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "operationId",
+                "argv",
+                "argsTruncated",
+                "startedAt",
+                "endedAt",
+                "state",
+                "exitCode",
+                "detached"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "nextCursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "nextCursor"
+        ],
+        "additionalProperties": false
+      },
       "MutationReceipt": {
         "type": "object",
         "properties": {
@@ -40805,8 +41173,9 @@
                 "const": 120000
               },
               "commandTimeoutPositiveMaxMs": {
-                "type": "number",
-                "const": 1800000
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
               },
               "commandTimeoutZero": {
                 "type": "boolean",
@@ -41459,8 +41828,9 @@
                 "const": 120000
               },
               "commandTimeoutPositiveMaxMs": {
-                "type": "number",
-                "const": 1800000
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
               },
               "commandTimeoutZero": {
                 "type": "boolean",

@@ -15,7 +15,7 @@ import {
 } from "@wssp/api/credentials/relay";
 import {
   appendCommandOutputBatch,
-  isCommandOutputExpired,
+  enforceCommandOutputLimit,
   sealCommandOutput,
 } from "@wssp/api/sandbox/command-output";
 import { relayDispatchKind } from "@wssp/api/sandbox/contracts";
@@ -84,8 +84,8 @@ import { Prisma as PrismaValue } from "@wssp/db/client";
 import {
   capacityReasonSchema,
   isResultKind,
-  OUTPUT_RETENTION_MS,
   operationResultSchema,
+  PROCESS_DESCRIPTION_RETENTION_MS,
   readinessCheckFits,
   readinessCheckSchema,
   readinessFailureReasonSchema,
@@ -348,15 +348,6 @@ async function prelockOperationOutbox(
     ORDER BY id FOR UPDATE`;
 }
 
-/** Serialize with output expiry after the operation and outbox locks. */
-async function outputOpen(
-  tx: Prisma.TransactionClient,
-  op: { id: string; completedAt: Date | null },
-) {
-  await tx.$queryRaw`SELECT id FROM sandbox_command_stream WHERE id = ${op.id} FOR UPDATE`;
-  return !isCommandOutputExpired(op.completedAt, await hostDatabaseNow(tx));
-}
-
 /** Admit bytes while all three rows are fenced; they are visible and ACKed only
  * after commit. Command output is durable (C26); file bytes are captured into
  * the C27 transfer store (persistent metadata, shared reservation and expiry). */
@@ -470,7 +461,7 @@ export async function recoverCommandOutput(
     requireRelayFence(input.receipt?.kind === "command.run");
     const op = await acquireInboundFence(tx, input, true);
     await prelockOperationOutbox(tx, workloadOwner(input), op.sandboxId, op.id);
-    requireRelayFence(op.outputLostAttempt !== input.attempt && (await outputOpen(tx, op)));
+    requireRelayFence(op.outputLostAttempt !== input.attempt);
     const header = await tx.sandboxCommandOutput.findUnique({
       where: { id: op.id },
       select: { attempt: true, totalBytes: true, receivedEnd: true, nextSequence: true },
@@ -550,8 +541,8 @@ export async function acceptFencedOutputBatch(input: {
         true,
       );
     await prelockOperationOutbox(tx, workloadOwner(fenced), operation.sandboxId, operationId);
-    requireRelayFence(operation.outputLostAttempt !== attempt && (await outputOpen(tx, operation)));
-    await appendCommandOutputBatch(tx, chunks);
+    requireRelayFence(operation.outputLostAttempt !== attempt);
+    await appendCommandOutputBatch(tx, operation.sandboxId, chunks);
     requireRelayFence(
       sender.isCurrent?.() !== false && recovery?.sender.isCurrent?.() !== false && input.current(),
     );
@@ -1536,20 +1527,6 @@ async function applyResultOnce(
       // Acquire the operation row before observing its buffered file bytes.
       await casInboundOperation(tx, input, { dispatchAttempt: input.attempt });
       await prelockOperationOutbox(tx, workloadOwner(input), input.sandboxId, input.operationId);
-      // Final command results carry the host's byte total: commit the output
-      // completion watermark with the terminal state (fence-rejects a total
-      // below the bytes already stored). Interim UNKNOWN results carry none.
-      if (
-        operation.kind === "RUN_COMMAND" &&
-        typeof input.result?.outputBytes === "number" &&
-        operation.outputLostAttempt !== input.attempt &&
-        (await outputOpen(tx, operation))
-      )
-        await sealCommandOutput(tx, {
-          operationId: input.operationId,
-          attempt: input.attempt,
-          totalBytes: input.result.outputBytes,
-        });
       const downloaded =
         operation.kind === "GET_FILE" && opState === "SUCCEEDED"
           ? await relayCaptures().completedCapture(input.operationId, input.attempt, tx)
@@ -1652,9 +1629,7 @@ async function applyResultOnce(
       });
       await casInboundOperation(tx, input, {
         state: opState,
-        // First completion owns the output-retention deadline (C26): replayed
-        // UNKNOWN receipts and later exact-bound reconciliation must not extend
-        // it, or reconnecting would keep old output readable indefinitely.
+        // Keep the first recorded outcome, even when exact proof later settles UNKNOWN.
         completedAt: operation.completedAt ?? now,
         errorCode: resultError?.code ?? null,
         errorDetail: resultError?.message ?? null,
@@ -1674,7 +1649,7 @@ async function applyResultOnce(
               ...(operation.kind === "RUN_COMMAND"
                 ? {
                     processDescriptionExpiresAt: new Date(
-                      (operation.completedAt ?? now).getTime() + OUTPUT_RETENTION_MS,
+                      (operation.completedAt ?? now).getTime() + PROCESS_DESCRIPTION_RETENTION_MS,
                     ),
                   }
                 : {}),
@@ -1711,6 +1686,21 @@ async function applyResultOnce(
             : {}),
         },
       });
+
+      if (operation.kind === "RUN_COMMAND") {
+        // S and O are held. Publish the terminal state before choosing quota victims.
+        if (
+          typeof input.result?.outputBytes === "number" &&
+          operation.outputLostAttempt !== input.attempt
+        )
+          await sealCommandOutput(tx, {
+            sandboxId: input.sandboxId,
+            operationId: input.operationId,
+            attempt: input.attempt,
+            totalBytes: input.result.outputBytes,
+          });
+        else await enforceCommandOutputLimit(tx, input.sandboxId);
+      }
 
       if (isLifecycleOperationKind(operation.kind)) {
         const sandbox = await tx.sandbox.findFirst({
@@ -2333,8 +2323,7 @@ export async function finishHostReconciliation(
             errorDetail: cancelledDownload
               ? safeOperationError("cancelled").message
               : "Host inventory has no confirmed outcome.",
-            // A retired row can already carry its first completion (C26):
-            // reconciliation must not restart the output-retention deadline.
+            // Command history preserves the first recorded outcome.
             completedAt: current.completedAt ?? now,
           },
         );

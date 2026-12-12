@@ -125,6 +125,7 @@ const COMPONENTS: ReadonlyArray<readonly [string, z.ZodType]> = [
   ["SandboxPage", sandboxPageSchema],
   ["Operation", SDK_ROUTES.getOperation.response.schema],
   ["CommandOutputPage", SDK_ROUTES.getCommandOutput.response.schema],
+  ["CommandHistoryPage", SDK_ROUTES.listCommands.response.schema],
   ["MutationReceipt", mutationReceiptSchema],
   ["TransferReceipt", transferReceiptSchema],
   ["Capabilities", capabilitiesSchema],

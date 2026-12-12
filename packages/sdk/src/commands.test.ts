@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
   isRetryableRefusalCode,
@@ -13,11 +14,6 @@ import { createCommandsApi, type OutputEvent, type RunResult } from "./commands"
 import { WsspError } from "./errors";
 import { OUTPUT_READ_BURST } from "./polling";
 import { createWsspTransport, type FetchLike, type WsspTransport } from "./transport";
-
-// These bounds fixtures explicitly exercise the disabled admission state.
-vi.mock("../../sandbox-contracts/src/command-timeout-policy", () => ({
-  commandTimeoutZeroEnabled: false,
-}));
 
 const KEY = "wssp_sdk_test_canary";
 const BASE = "https://api.example.test/prefix";
@@ -188,7 +184,7 @@ function harness(...steps: Step[]) {
     fetch,
     polling: { intervalMs: 100, maxIntervalMs: 400, waitTimeoutMs: 60_000 },
   });
-  return { client, calls, leftovers };
+  return { client, calls, leftovers, fetch };
 }
 
 type Settled<T> = { value?: T; error?: unknown };
@@ -282,7 +278,7 @@ describe("separate guest and wait budgets", () => {
     });
 
     it(`${helper} uses the same guest budget bounds as run and start`, async () => {
-      for (const timeoutMs of [0, -1, 1.5, 1_800_001, Number.NaN]) {
+      for (const timeoutMs of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, Number.NaN]) {
         const { client, calls } = harness();
         const error = await fails(invoke(client, { timeoutMs }));
         expect(error.kind).toBe("invalid_request");
@@ -1257,46 +1253,105 @@ describe("run submission and budget", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("accepts a 30-minute command timeout and waits it out within the lease", async () => {
-    // Poll sleeps are exactly 60 seconds (min == max == the polling cap, no
-    // jitter), so thirty pending pages push completion to the 30-minute mark:
-    // a wait budget shortened to the 1 s default — or anything under
-    // 30 minutes — would die at an early sleep. The run must complete within
-    // the configured lease (the 1_800_000 ms command budget plus the 60 s
-    // wait floor).
-    const steps: Step[] = [
+  it.each(["plain", "required"] as const)(
+    "writes initial stdin and follows a %s foreground run past one hour",
+    async (evidence) => {
+      const attempt = evidence === "required" ? 1 : 0;
+      const cursor = `${attempt}_0`;
+      const { fetch, calls, leftovers } = harness(
+        json(202, receipt()),
+        json(200, evidence === "required" ? commandResult() : operation("DISPATCHED")),
+        () => Promise.reject(new TypeError("stdin reply lost")),
+        json(202, receipt("rcpt_stdin", "SUCCEEDED")),
+        ...Array.from({ length: 64 }, () => json(200, page({ attempt, nextCursor: cursor }))),
+        json(200, completePage({ attempt, nextCursor: cursor })),
+      );
+      const client = createWsspClient({
+        baseUrl: BASE,
+        apiKey: KEY,
+        fetch,
+        polling: { intervalMs: 60_000, maxIntervalMs: 60_000 },
+      });
+      const startedAt = Date.now();
+      const settled = await drive(
+        client.commands.run(
+          "sbx_1",
+          {
+            script: "cat",
+            timeoutMs: 4_000_000,
+            ...(evidence === "required" ? { startEvidence: evidence } : {}),
+          },
+          { stdin: "hello", idempotencyKey: "long-run-with-stdin" },
+        ),
+        4_100_000,
+      );
+      if (settled.error !== undefined) throw settled.error;
+      expect(settled.value?.exitCode).toBe(0);
+      expect(Date.now() - startedAt).toBeGreaterThan(3_600_000);
+      expect(bodyOf(calls[0]!).timeoutMs).toBe(4_000_000);
+      expect(bodyOf(calls[0]!)).not.toHaveProperty("detached");
+      const writes = calls.filter((call) => call.url.endsWith("/op_1/stdin"));
+      expect(writes.map(bodyOf)).toEqual([
+        { contentBase64: b64("hello"), eof: true },
+        { contentBase64: b64("hello"), eof: true },
+      ]);
+      const keys = writes.map((call) => new Headers(call.init.headers).get("idempotency-key"));
+      expect(keys[0]).toMatch(/^sdk:stdin:[0-9a-f]{64}$/);
+      expect(keys[1]).toBe(keys[0]);
+      expect(leftovers()).toBe(0);
+    },
+  );
+
+  it("keeps the public observer cap before submitting a command or stdin", async () => {
+    const { client, calls } = harness();
+    await expect(
+      client.commands.argv("sbx_1", ["cat"], { stdin: "x", waitTimeoutMs: 3_600_001 }),
+    ).rejects.toThrow(/polling.waitTimeoutMs/);
+    await expect(
+      client.commands.writeStdin("op_1", "x", { waitTimeoutMs: 3_600_001 }),
+    ).rejects.toThrow(/polling.waitTimeoutMs/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("keeps a safe-integer foreground timer through start evidence and follow", async () => {
+    const { client, calls } = harness(
       json(202, receipt()),
-      // Empty pending pages (no bytes yet, cursor unmoved, hasMore false —
-      // each drain returns "not complete" before the no-progress check).
-      ...Array.from({ length: 30 }, () => json(200, page({}))),
-      json(200, completePage()),
-      json(200, operation("SUCCEEDED")),
-    ];
-    const calls: Call[] = [];
-    const fetch = vi.fn<FetchLike>(async (url, init) => {
-      const call: Call = { url, init, at: Date.now() };
-      calls.push(call);
-      const step = steps.shift();
-      if (!step) throw new Error(`unexpected call: ${init.method} ${url}`);
-      return typeof step === "function" ? step(call) : step;
-    });
-    const client = createWsspClient({
-      baseUrl: BASE,
-      apiKey: KEY,
-      fetch,
-      polling: { intervalMs: 60_000, maxIntervalMs: 60_000, waitTimeoutMs: 1_860_000 },
-    });
-    const startedAt = Date.now();
-    const settled = await drive(
-      client.commands.run("sbx_1", { script: "make bootstrap", timeoutMs: 1_800_000 }),
-      2_400_000,
+      json(200, commandResult()),
+      () => new Promise((resolve) => setTimeout(() => resolve(json(200, completePage())), 50)),
     );
-    if (settled.error !== undefined) throw settled.error;
-    const result = settled.value as RunResult;
+    const result = await ok(
+      client.commands.run("sbx_1", {
+        argv: ["true"],
+        timeoutMs: Number.MAX_SAFE_INTEGER,
+        startEvidence: "required",
+      }),
+    );
     expect(result.exitCode).toBe(0);
-    // The fake clock genuinely crossed the 30-minute boundary.
-    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(1_800_000);
-    expect(bodyOf(calls[0] as Call).timeoutMs).toBe(1_800_000);
+    expect(bodyOf(calls[0]!)).toEqual({
+      argv: ["true"],
+      timeoutMs: Number.MAX_SAFE_INTEGER,
+      startEvidence: "required",
+    });
+  });
+
+  it("lists history with a direct cursor read and no mutation key", async () => {
+    const { client, calls } = harness(
+      json(200, { items: [], nextCursor: "next" }),
+      json(200, { items: [], nextCursor: null }),
+    );
+    const first = await ok(client.commands.list("sbx_1", { all: true, limit: 2 }));
+    expect(first.nextCursor).toBe("next");
+    await ok(client.commands.list("sbx_1", { all: true, cursor: first.nextCursor! }));
+    expect(calls.map(({ url }) => new URL(url).pathname)).toEqual([
+      "/prefix/v1/sandboxes/sbx_1/commands",
+      "/prefix/v1/sandboxes/sbx_1/commands",
+    ]);
+    expect(new URL(calls[1]!.url).searchParams.get("cursor")).toBe("next");
+    expect(
+      calls.every(
+        ({ init }) => init.method === "GET" && !new Headers(init.headers).has("Idempotency-Key"),
+      ),
+    ).toBe(true);
   });
 
   it("waits for dispatch before sending initial stdin (queued-to-running)", async () => {
@@ -1406,8 +1461,8 @@ describe("writeStdin", () => {
     expect(calls).toHaveLength(4);
   });
 
-  it("keeps command context for a rejected stdin on a 30-minute command", async () => {
-    const { client, calls } = harness(
+  it("keeps command context for a rejected stdin on a command longer than one hour", async () => {
+    const { fetch, calls } = harness(
       json(202, receipt()),
       json(200, operation("DISPATCHED")),
       json(202, receipt("rcpt_stdin", "FAILED")),
@@ -1417,15 +1472,9 @@ describe("writeStdin", () => {
         kind: "commands.writeStdin",
       }),
     );
+    const client = createWsspClient({ baseUrl: BASE, apiKey: KEY, fetch });
     const error = await fails(
-      client.commands.run(
-        "sbx_1",
-        // The 30-minute guest budget floors the wait deadline at 31 minutes —
-        // far beyond the transport's per-request maximum. The receipt read
-        // must not inherit that budget as a raw request timeout.
-        { script: "long", timeoutMs: 1_800_000 },
-        { stdin: "x" },
-      ),
+      client.commands.run("sbx_1", { script: "long", timeoutMs: 4_000_000 }, { stdin: "x" }),
     );
     expect(error.kind).toBe("conflict");
     expect(error.operationErrorCode).toBe("CONFLICT");
@@ -1445,6 +1494,374 @@ describe("writeStdin", () => {
 });
 
 describe("abort and cancellation", () => {
+  describe.each(["plain", "start evidence", "handle"] as const)(
+    "%s foreground abort owner",
+    (mode) => {
+      const phases = [
+        "output",
+        "output retry",
+        "interim UNKNOWN status",
+        "final status",
+        "410 status",
+        "410 typed result",
+        "exit diagnostic tail",
+        ...(mode === "handle" ? [] : ["stdin write", "stdin retry", "stdin receipt"]),
+        ...(mode === "plain" ? ["dispatch"] : []),
+      ];
+      const key = "foreground-owner";
+      const born = commandResult();
+
+      it.each(phases)("settles a stalled %s with one keyed cancel", async (phase) => {
+        const controller = new AbortController();
+        const expired = phase.startsWith("410");
+        const diagnostic = phase === "exit diagnostic tail";
+        const stdin = phase === "dispatch" || phase.startsWith("stdin");
+        const attempt = mode === "plain" ? 0 : 1;
+        const cursor = `${attempt}_0`;
+        const exitCode = diagnostic || phase === "410 typed result" ? 7 : 0;
+        const completed = () => json(200, completePage({ attempt, nextCursor: cursor, exitCode }));
+        const status = () => json(200, operation("SUCCEEDED"));
+        const steps: Step[] = [json(202, receipt())];
+        if (mode !== "plain") steps.push(json(200, born));
+        if (stdin && phase !== "dispatch" && mode === "plain")
+          steps.push(json(200, operation("DISPATCHED")));
+        if (phase === "stdin retry" || phase === "output retry")
+          steps.push(() => Promise.reject(new TypeError("reply lost")));
+        if (phase === "stdin receipt") steps.push(json(202, receipt("rcpt_stdin", "FAILED")));
+        if (phase === "interim UNKNOWN status")
+          steps.push(json(200, page({ attempt, nextCursor: cursor, state: "UNKNOWN_OUTCOME" })));
+        if (phase === "final status")
+          steps.push(
+            json(
+              200,
+              completePage({ attempt, nextCursor: cursor, state: "FAILED", exitCode: null }),
+            ),
+          );
+        if (expired) steps.push(envelope("OUTPUT_EXPIRED"));
+        if (phase === "410 typed result") steps.push(status());
+        if (diagnostic) steps.push(completed());
+
+        let interrupted: Call | undefined;
+        let release!: (response: Response) => void;
+        const stalled = new Promise<Response>((resolve) => {
+          release = resolve;
+        });
+        steps.push((call) => {
+          interrupted = call;
+          controller.abort();
+          return stalled;
+        });
+        steps.push(json(202, receipt("rcpt_cancel", "SUCCEEDED")));
+        if (expired) {
+          steps.push(
+            envelope("OUTPUT_EXPIRED"),
+            status(),
+            json(200, { ...born, outcome: "succeeded", result: { ...born.result, exitCode } }),
+          );
+        } else {
+          steps.push(completed(), status());
+          if (diagnostic) steps.push(envelope("OUTPUT_EXPIRED"));
+        }
+
+        const { client, calls, leftovers } = harness(...steps);
+        const options = {
+          idempotencyKey: key,
+          onAbort: "cancel" as const,
+          signal: controller.signal,
+          cancelAckTimeoutMs: 1_000,
+          ...(stdin ? { stdin: "x" } : {}),
+          ...(diagnostic ? { maxOutputChars: 32 } : {}),
+        };
+        try {
+          const run =
+            mode === "handle"
+              ? (await ok(client.commands.start("sbx_1", "cat", { idempotencyKey: key }))).wait(
+                  options,
+                )
+              : client.commands.run(
+                  "sbx_1",
+                  {
+                    script: "cat",
+                    ...(mode === "start evidence" ? { startEvidence: "required" as const } : {}),
+                  },
+                  options,
+                );
+          const settled = await drive(run, 2_000);
+          const route = new URL(interrupted!.url).pathname;
+          const endpoint =
+            phase === "stdin receipt"
+              ? "/rcpt_stdin"
+              : stdin && phase !== "dispatch"
+                ? "/op_1/stdin"
+                : phase === "410 typed result"
+                  ? "/op_1/result"
+                  : phase.startsWith("output") || diagnostic
+                    ? "/op_1/output"
+                    : "/op_1";
+          expect(route.endsWith(endpoint)).toBe(true);
+          expect(interrupted?.init.signal?.aborted).toBe(true);
+          const header = (call: Call) => new Headers(call.init.headers).get("idempotency-key");
+          const cancels = calls.filter((call) => call.url.endsWith("/op_1/cancel"));
+          expect(cancels.map(header)).toEqual([
+            `sdk:cancel:${createHash("sha256").update(`cancel:${key}`).digest("hex")}`,
+          ]);
+          if (phase === "stdin retry") {
+            const writes = calls.filter((call) => call.url.endsWith("/op_1/stdin"));
+            const stdinKey = `sdk:stdin:${createHash("sha256").update(`stdin:${key}`).digest("hex")}`;
+            expect(writes.map(header)).toEqual([stdinKey, stdinKey]);
+          }
+          const expected = {
+            operationId: "op_1",
+            process: expired || mode !== "plain" ? born.result.process : null,
+            exitCode,
+            ...(expired || diagnostic ? { outputAvailability: "expired" } : {}),
+          };
+          if (exitCode === 0) expect(settled.value).toMatchObject(expected);
+          else expect(settled.error).toMatchObject({ ...expected, kind: "command_exit" });
+          expect(leftovers()).toBe(0);
+        } finally {
+          const count = calls.length;
+          release(status());
+          await vi.advanceTimersByTimeAsync(25);
+          expect(calls).toHaveLength(count);
+        }
+      });
+    },
+  );
+
+  it.each(["denial", "UNKNOWN", "timeout", "disconnect"] as const)(
+    "preserves %s in ordinary foreground expiry recovery without cancelling",
+    async (outcome) => {
+      let disconnect: (() => void) | undefined;
+      const status =
+        outcome === "denial"
+          ? envelope("FORBIDDEN")
+          : outcome === "UNKNOWN"
+            ? json(200, operation("UNKNOWN_OUTCOME", { errorCode: "unknown_outcome" }))
+            : outcome === "timeout"
+              ? hangs()
+              : () => {
+                  disconnect!();
+                  return new Promise<Response>(() => {});
+                };
+      const { client, calls, leftovers } = harness(
+        json(202, receipt()),
+        json(200, commandResult()),
+        envelope("OUTPUT_EXPIRED"),
+        status,
+      );
+      const handle = await ok(client.commands.start("sbx_1", "cat"));
+      disconnect = handle.disconnect;
+      const settled = await drive(handle.wait({ onAbort: "cancel", waitTimeoutMs: 500 }), 1_000);
+      const error =
+        outcome === "denial"
+          ? { kind: "authorization", code: "FORBIDDEN" }
+          : outcome === "UNKNOWN"
+            ? { kind: "unknown", operationErrorCode: "unknown_outcome" }
+            : { kind: outcome === "timeout" ? "timeout" : "aborted" };
+      expect(settled.error).toMatchObject({ ...error, operationId: "op_1" });
+      expect(calls.filter((call) => call.url.endsWith("/op_1/cancel"))).toEqual([]);
+      expect(leftovers()).toBe(0);
+    },
+  );
+
+  describe.each(["plain", "start evidence"] as const)("%s foreground stdin", (mode) => {
+    const input = {
+      script: "cat",
+      ...(mode === "start evidence" ? { startEvidence: "required" as const } : {}),
+    };
+    const born = commandResult();
+    const ready = () => json(200, mode === "start evidence" ? born : operation("DISPATCHED"));
+
+    it.each([
+      ["before stdin", "cancelled"],
+      ["during the stdin send", "unknown"],
+      ["during the stdin receipt read", "exit"],
+      ["during the stdin receipt read", "expired exit"],
+    ] as const)("settles an abort %s as %s", async (phase, outcome) => {
+      const controller = new AbortController();
+      const key = "foreground-stdin";
+      const derived = (domain: string) =>
+        `sdk:${domain}:${createHash("sha256").update(`${domain}:${key}`).digest("hex")}`;
+      const steps: Step[] = [json(202, receipt()), ready()];
+      const abort = aborting(controller);
+      const remove = controller.signal.removeEventListener.bind(controller.signal);
+      const observer = vi.spyOn(controller.signal, "removeEventListener");
+      // The second poll has consumed dispatch / birth evidence when it detaches
+      // its listener. Abort at that handoff, before the stdin poll can send.
+      observer.mockImplementation((...args) => {
+        remove(...args);
+        if (phase === "before stdin" && observer.mock.calls.length === 2) controller.abort();
+      });
+      if (phase === "during the stdin send") steps.push(abort);
+      if (phase === "during the stdin receipt read") {
+        if (outcome === "expired exit") {
+          steps.push(() => Promise.reject(new TypeError("stdin reply lost")));
+        }
+        steps.push(json(202, receipt("rcpt_stdin", "FAILED")), abort);
+      }
+      if (outcome === "cancelled") steps.push(json(202, receipt("rcpt_cancel", "CANCELLED")));
+      else if (outcome === "unknown") steps.push(hangs());
+      else {
+        steps.push(
+          json(202, receipt("rcpt_cancel", "SUCCEEDED")),
+          outcome === "expired exit"
+            ? envelope("OUTPUT_EXPIRED")
+            : json(200, completePage({ attempt: 1, nextCursor: "1_0" })),
+          json(200, operation("SUCCEEDED")),
+        );
+        if (outcome === "expired exit") {
+          steps.push(
+            json(200, { ...born, outcome: "succeeded", result: { ...born.result, exitCode: 7 } }),
+          );
+        }
+      }
+      const { client, calls, leftovers } = harness(...steps);
+      try {
+        const settled = await drive(
+          client.commands.run("sbx_1", input, {
+            stdin: "x",
+            idempotencyKey: key,
+            onAbort: "cancel",
+            signal: controller.signal,
+            cancelAckTimeoutMs: 1_000,
+          }),
+        );
+        const sentKey = (call: Call) => new Headers(call.init.headers).get("idempotency-key");
+        expect(sentKey(calls[0]!)).toBe(key);
+        const writes = calls.filter((call) => call.url.endsWith("/op_1/stdin"));
+        expect(writes.map(sentKey)).toEqual(
+          Array.from(
+            { length: phase === "before stdin" ? 0 : outcome === "expired exit" ? 2 : 1 },
+            () => derived("stdin"),
+          ),
+        );
+        const cancels = calls.filter((call) => call.url.endsWith("/op_1/cancel"));
+        expect(cancels.map(sentKey)).toEqual([derived("cancel")]);
+        if (phase === "during the stdin receipt read") {
+          expect(calls[writes.length + 2]?.url).toBe(`${BASE}/v1/operations/rcpt_stdin`);
+        }
+        if (outcome === "cancelled") {
+          expect(settled.error).toMatchObject({
+            kind: "aborted",
+            operationId: "op_1",
+            idempotencyKey: key,
+          });
+          expect((settled.error as Error).message).toContain("cancelled");
+        } else if (outcome === "unknown") {
+          expect(settled.error).toMatchObject({
+            kind: "unknown",
+            operationId: "op_1",
+            idempotencyKey: derived("cancel"),
+          });
+        } else {
+          const output = calls.find((call) => new URL(call.url).pathname.endsWith("/op_1/output"));
+          expect(output).toBeDefined();
+          expect(new URL(output!.url).searchParams.get("cursor")).toBe(
+            mode === "start evidence" ? "1_0" : null,
+          );
+          if (outcome === "exit")
+            expect(settled.value).toMatchObject({ operationId: "op_1", exitCode: 0 });
+          else
+            expect(settled.error).toMatchObject({
+              kind: "command_exit",
+              operationId: "op_1",
+              exitCode: 7,
+              outputAvailability: "expired",
+            });
+        }
+        expect(leftovers()).toBe(0);
+      } finally {
+        observer.mockRestore();
+      }
+    });
+
+    it("does not cancel on submission abort or on an ordinary stdin observer timeout", async () => {
+      const controller = new AbortController();
+      const submitting = harness(aborting(controller));
+      expect(
+        await fails(
+          submitting.client.commands.run("sbx_1", input, {
+            stdin: "x",
+            onAbort: "cancel",
+            signal: controller.signal,
+          }),
+        ),
+      ).toMatchObject({ kind: "unknown", reason: "aborted", operationId: null });
+      expect(submitting.calls).toHaveLength(1);
+
+      const observing = harness(json(202, receipt()), ready(), hangs());
+      expect(
+        await fails(
+          observing.client.commands.run("sbx_1", input, {
+            stdin: "x",
+            onAbort: "cancel",
+            waitTimeoutMs: 1_000,
+          }),
+        ),
+      ).toMatchObject({ kind: "unknown", reason: "timeout", operationId: "op_1" });
+      expect(observing.calls).toHaveLength(3);
+      expect(observing.calls[2]?.url).toBe(`${BASE}/v1/operations/op_1/stdin`);
+
+      const reading = harness(
+        json(202, receipt()),
+        ready(),
+        json(202, receipt("rcpt_stdin", "FAILED")),
+        hangs(),
+      );
+      expect(
+        await fails(
+          reading.client.commands.run("sbx_1", input, {
+            stdin: "x",
+            onAbort: "cancel",
+            waitTimeoutMs: 1_000,
+          }),
+        ),
+      ).toMatchObject({
+        kind: mode === "start evidence" ? "unknown" : "timeout",
+        reason: "timeout",
+        operationId: "op_1",
+      });
+      expect(reading.calls).toHaveLength(4);
+      expect(reading.calls[3]?.url).toBe(`${BASE}/v1/operations/rcpt_stdin`);
+    });
+  });
+
+  it("leaves a detached start or a foreground run awaiting birth uncancelled on abort", async () => {
+    const detached = new AbortController();
+    const start = harness(json(202, receipt()), json(200, commandResult()), aborting(detached));
+    expect(
+      await fails(
+        start.client.commands.start("sbx_1", "cat", {
+          stdin: "x",
+          signal: detached.signal,
+        }),
+      ),
+    ).toMatchObject({ kind: "unknown", reason: "aborted", operationId: "op_1" });
+    expect(start.calls).toHaveLength(3);
+    expect(bodyOf(start.calls[0]!)).toMatchObject({ detached: true });
+
+    const foreground = new AbortController();
+    const observing = harness(json(202, receipt()), aborting(foreground));
+    expect(
+      await fails(
+        observing.client.commands.run(
+          "sbx_1",
+          {
+            script: "cat",
+            startEvidence: "required",
+          },
+          {
+            stdin: "x",
+            onAbort: "cancel",
+            signal: foreground.signal,
+          },
+        ),
+      ),
+    ).toMatchObject({ kind: "unknown", reason: "aborted", operationId: "op_1" });
+    expect(observing.calls).toHaveLength(2);
+  });
+
   it("abort requests cancellation and reports aborted only once CANCELLED is confirmed", async () => {
     const controller = new AbortController();
     const { client, calls, leftovers } = harness(
@@ -1864,6 +2281,74 @@ describe("abort and cancellation", () => {
     // A prefix-truncating derivation would collide here (idempotency conflict).
     expect(cancelKeys[0]).toMatch(/^sdk:cancel:[0-9a-f]{64}$/);
     expect(cancelKeys[0]).not.toBe(cancelKeys[1]);
+  });
+
+  it.each([0, 7])(
+    "recovers exit %s when output expires during abort settlement",
+    async (exitCode) => {
+      const controller = new AbortController();
+      const born = commandResult();
+      const { client, calls, leftovers } = harness(
+        json(202, receipt()),
+        () => {
+          controller.abort();
+          return json(200, page({}));
+        },
+        json(202, receipt("rcpt_1", "SUCCEEDED")),
+        envelope("OUTPUT_EXPIRED"),
+        json(200, operation("SUCCEEDED")),
+        json(200, { ...born, outcome: "succeeded", result: { ...born.result, exitCode } }),
+      );
+      const settled = await drive(
+        client.commands.script("sbx_1", "cat", {
+          onAbort: "cancel",
+          signal: controller.signal,
+        }),
+      );
+      const evidence = { operationId: "op_1", exitCode, outputAvailability: "expired", stdout: "" };
+      if (exitCode === 0) expect(settled.value).toMatchObject(evidence);
+      else expect(settled.error).toMatchObject({ ...evidence, kind: "command_exit" });
+      expect(calls.slice(4).map((call) => call.url)).toEqual([
+        `${BASE}/v1/operations/op_1`,
+        `${BASE}/v1/operations/op_1/result`,
+      ]);
+      expect(leftovers()).toBe(0);
+    },
+  );
+
+  it("reports expiry with an unknown exit when the command has no versioned result", async () => {
+    const { client, leftovers } = harness(
+      json(202, receipt()),
+      envelope("OUTPUT_EXPIRED"),
+      json(200, operation("SUCCEEDED")),
+      envelope("OPERATION_RESULT_UNSUPPORTED"),
+    );
+    const error = await fails(client.commands.script("sbx_1", "cat"));
+    expect(error).toMatchObject({ code: "OUTPUT_EXPIRED", operationId: "op_1" });
+    expect(error.message).toContain("exit status is unknown");
+    expect(leftovers()).toBe(0);
+  });
+
+  it("surfaces authorization failure during expired output settlement", async () => {
+    const controller = new AbortController();
+    const { client } = harness(
+      json(202, receipt()),
+      () => {
+        controller.abort();
+        return json(200, page({}));
+      },
+      json(202, receipt("rcpt_1", "SUCCEEDED")),
+      envelope("OUTPUT_EXPIRED"),
+      json(200, operation("SUCCEEDED")),
+      envelope("FORBIDDEN"),
+    );
+    const error = await fails(
+      client.commands.script("sbx_1", "cat", {
+        onAbort: "cancel",
+        signal: controller.signal,
+      }),
+    );
+    expect(error).toMatchObject({ code: "FORBIDDEN", operationId: "op_1" });
   });
 
   it("resolves normally when completion races the abort", async () => {

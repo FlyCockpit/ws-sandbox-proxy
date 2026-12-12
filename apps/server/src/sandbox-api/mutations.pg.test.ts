@@ -433,14 +433,10 @@ it.each(["createSandbox", "startCommand", "stopSandbox", "destroySandbox"] as co
   },
 );
 
-it("recovers a real P2002 winner after rollback without committing the losing outbox", async () => {
-  const f = await fixture();
-  const key = randomUUID();
-  const body = bodyFor("startCommand", f);
-  const gate = db.pauseAt("request", { before: "sandboxOperation.create" });
-  const response = db.run("request", () => request(f, "startCommand", body, key));
-  await gate.waitReached();
-  const winner = await seedAcceptedOperation(db.inspect, {
+function seedForegroundCommandWinner(f: Fixture, body: Record<string, unknown>, key: string) {
+  const input = runCommandInput.parse({ ...body, id: f.sandbox.id, idempotencyKey: key });
+  // The legacy foreground digest includes the default timeout and omits detached.
+  return seedAcceptedOperation(db.inspect, {
     data: {
       userId: f.id,
       sandboxId: f.sandbox.id,
@@ -450,11 +446,21 @@ it("recovers a real P2002 winner after rollback without committing the losing ou
       ...requestDigestMetadata(),
       authorizingKeyId: f.key.key.id,
       requestBodyHash: hashRequestBody(
-        runCommandInput.parse({ ...body, id: f.sandbox.id, idempotencyKey: key }),
+        { ...input, timeoutMs: input.timeoutMs ?? 120_000 },
         { ownerId: f.id, hostOwnerId: f.id, hostId: f.host.id, authorizingKeyId: f.key.key.id },
       ),
     },
   });
+}
+
+it("recovers a real P2002 winner after rollback without committing the losing outbox", async () => {
+  const f = await fixture();
+  const key = randomUUID();
+  const body = bodyFor("startCommand", f);
+  const gate = db.pauseAt("request", { before: "sandboxOperation.create" });
+  const response = db.run("request", () => request(f, "startCommand", body, key));
+  await gate.waitReached();
+  const winner = await seedForegroundCommandWinner(f, body, key);
   gate.release();
   const received = await response;
   expect(received.status).toBe(202);
@@ -1003,26 +1009,7 @@ it.each([
             ),
           },
         })
-      : await seedAcceptedOperation(db.inspect, {
-          data: {
-            userId: f.id,
-            sandboxId: f.sandbox.id,
-            kind: "RUN_COMMAND",
-            generation: 1,
-            idempotencyKey: key,
-            authorizingKeyId: f.key.key.id,
-            ...requestDigestMetadata(),
-            requestBodyHash: hashRequestBody(
-              runCommandInput.parse({ ...body, id: f.sandbox.id, idempotencyKey: key }),
-              {
-                ownerId: f.id,
-                hostOwnerId: f.id,
-                hostId: f.host.id,
-                authorizingKeyId: f.key.key.id,
-              },
-            ),
-          },
-        });
+      : await seedForegroundCommandWinner(f, body, key);
     const { env } = await import("@wssp/env/server");
     const original = env.SANDBOX_REQUEST_HMAC_SECRET;
     Object.assign(env, { SANDBOX_REQUEST_HMAC_SECRET: "fedcba9876543210".repeat(4) });
@@ -1094,21 +1081,7 @@ it.each(["owner", "idempotency"] as const)(
     const insertion = db.pauseAt("request", { before: "sandboxOperation.create" });
     const response = db.run("request", () => request(f, "startCommand", body, key));
     await insertion.waitReached();
-    const winner = await seedAcceptedOperation(db.inspect, {
-      data: {
-        userId: f.id,
-        sandboxId: f.sandbox.id,
-        kind: "RUN_COMMAND",
-        generation: 1,
-        idempotencyKey: key,
-        authorizingKeyId: f.key.key.id,
-        ...requestDigestMetadata(),
-        requestBodyHash: hashRequestBody(
-          runCommandInput.parse({ ...body, id: f.sandbox.id, idempotencyKey: key }),
-          { ownerId: f.id, hostOwnerId: f.id, hostId: f.host.id, authorizingKeyId: f.key.key.id },
-        ),
-      },
-    });
+    const winner = await seedForegroundCommandWinner(f, body, key);
     const recovering = db.pauseAt("request", { before: /^sql:SELECT id FROM "user".*FOR SHARE$/ });
     insertion.release();
     await recovering.waitReached(); // P2002 rolled the first transaction back.

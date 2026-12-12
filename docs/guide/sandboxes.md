@@ -566,11 +566,14 @@ to poll again.
 ## Commands
 
 - Exactly one of `script` (run by `/bin/bash -lc`) or `argv`, with optional `envs`,
-  `cwd` and command `timeoutMs`. Omission means 120000 ms; positive integers
-  are bounded to 1800000 ms. Explicit **0 means no separate command timer**,
-  still bounded by the sandbox lease and host execution authority. A timerless
-  command survives a relay outage until the lease ends or the outage reaches
-  the host's `max_carry` (default 24 h; see the hosts guide). Clients must
+  `cwd`, `detached` and command `timeoutMs`. Foreground omission means 120000 ms.
+  Detached omission and explicit **0 mean no separate command timer**. Positive
+  values can be up to 9007199254740991 ms. A detached command runs until it exits,
+  is stopped, reaches an explicit timeout, or the sandbox stops (including lease
+  expiry) or is destroyed. A host reload or update drains running commands up to its
+  quiesce limit, then stops the rest. An outage also ends the command if it
+  lasts longer than the host’s `max_carry` (default 24 h). For a day-long command,
+  arrange a lease that lasts at least a day. Clients must
   check `limits.commandTimeoutZero`: zero is accepted only when it is true,
   requiring the current relay contract and a supported runtime. When false,
   zero is refused before receipt or guest IO. Old hosts never receive
@@ -603,20 +606,33 @@ to poll again.
   `handle.closeStdin()` (or explicit stdin EOF), cancellation or authority loss;
   this is especially visible with command zero. Observer disconnect never sends
   EOF. Use `commands.start`, then attach with a finite wait and close stdin when
-  appropriate. Output retention is unchanged: no timer does not mean unlimited
-  output or surviving host restart. Recover uncertain acceptance with the
+  appropriate. Recover uncertain acceptance with the
   original idempotency key, never a replacement command.
-- Output streams while the command runs. The server keeps the first 256 KiB
-  and the rolling last 768 KiB. While the daemon stays running, it replays
-  up to 1 MiB of unacknowledged output after relay interruptions. Missing
-  ranges appear as gaps. Read pages from `GET /v1/operations/{id}/output`
-  and use `waitMs` to wait for new bytes. Output expires 24 hours after
-  completion (`OUTPUT_EXPIRED`); the operation status stays readable.
+- Output streams while the command runs. The host and server keep the first
+  256 KiB and the last 768 KiB of output per command; anything between is an
+  explicit gap. While the daemon stays running, it replays up to 1 MiB of
+  unacknowledged output from the committed cursor after relay interruptions.
+  Output is read in pages from
+  `GET /v1/operations/{id}/output` (add `waitMs` to wait for the next bytes
+  instead of polling). Retained output lasts until sandbox destruction or quota
+  eviction. The server evicts the oldest commands’ output first among inactive
+  commands. The sandbox converges to 64 MiB plus active command windows as
+  output is written and the five-minute maintenance sweep reclaims pressure.
+  Evicted or previously purged output returns 410 `OUTPUT_EXPIRED`. The operation
+  status stays readable.
 - The server acknowledges output through the final offset before the daemon
   publishes the result. If a daemon restart loses the end offset, the page
   reports `complete: true`, `truncated: true`, and `totalBytes: null`.
   The unknown-length gap starts at the server's last committed offset
   (`receivedBytes`).
+- `GET /v1/sandboxes/{id}/commands?limit=&cursor=` lists accepted commands newest
+  first with `commands:read`. It includes queued and finished commands, even in a
+  stopped or offloaded sandbox. The bounded literal argv prefix is visible to
+  anyone with that scope and sandbox access. Script bodies, environment and
+  stdin are omitted. `endedAt` reflects the first recorded outcome for a confirmed
+  terminal command, which can precede the actual end after an UNKNOWN outcome.
+- Cancel returns a receipt. A confirmed terminal command returns its recorded
+  state with no further effect. Cancelling does not purge output.
 - stdin is written in chunks of at most 32 KiB once the command has been
   dispatched. An accepted chunk was delivered to the dispatch attempt, not
   necessarily read by the program.
@@ -804,7 +820,7 @@ File stat/list never follow symlinks. Recursive remove is explicit; rename uses
 POSIX destination semantics. Each live page costs an ordinary action and may
 rescan O(N) entries. Pages are bounded by depth 8, visits 100000, a 30-second
 observation budget and byte caps. Observations retain for one hour from acceptance, rename content for 24 hours
-from acceptance, and output/command descriptions for completion plus 24 hours. Lease
+from acceptance, and private attachment descriptions for completion plus 24 hours. Lease
 renewal does not extend that retention. Owner content reservations share 32 MiB,
 with 24 KiB reserved before effects then shrunk to actual bytes.
 
@@ -834,9 +850,9 @@ rescans it in O(N) per page. Byte caps can shorten a page. Cursors bind the
 operation, filters and generation; stale cursors refuse with a typed error.
 
 Stat/list/process-list results expire one hour after acceptance; rename content
-expires after 24 hours. Command output and private descriptions expire 24 hours
-after first completion. Renewal does not extend retention. Native result expiry
-returns 410 `OPERATION_RESULT_EXPIRED`; output expiry is 410 `OUTPUT_EXPIRED`.
+expires after 24 hours. Private attachment descriptions expire 24 hours after
+first completion. Native result expiry returns 410 `OPERATION_RESULT_EXPIRED`.
+An evicted or previously purged output read returns 410 `OUTPUT_EXPIRED`.
 Browser oRPC may use outer `INTERNAL_SERVER_ERROR` while retaining status 410
 and domain `data.code: OPERATION_RESULT_EXPIRED`; classify by domain code/status.
 `startedAfter` requires a datetime with seconds, not just hours and minutes.
@@ -855,8 +871,9 @@ same key. Other catalog 4xx responses are final, except start polling of
 `OPERATION_RESULT_NOT_READY`.
 
 Command `timeoutMs: 0` disables the separate command timer only when
-`limits.commandTimeoutZero` is true. Omission means 120000 ms; positive budgets
-are 1–1800000 ms. The sandbox lease and host authority still bound execution.
+`limits.commandTimeoutZero` is true. Omission means 0 for detached commands
+and 120000 ms for foreground commands. Positive budgets are 1–9007199254740991 ms.
+The sandbox lease and host authority still bound execution.
 Observer `waitTimeoutMs` stays finite (at most 60 minutes); it detaches on expiry.
 Guest bootstrap has a 5000 ms budget and host setup a 15-second bound after
 the tools probe. Startup beyond that bound yields UNKNOWN_OUTCOME. SDK-key

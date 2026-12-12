@@ -1033,6 +1033,26 @@ it.each(["", Buffer.from("initial input").toString("base64")])(
   },
 );
 
+it.each(["SUCCEEDED", "FAILED", "CANCELLED"] as const)(
+  "cancelling an old-generation %s command returns its recorded state and replays",
+  async (state) => {
+    const f = await seed();
+    await db.inspect.sandboxOperation.update({
+      where: { id: f.operation.id },
+      data: { state, completedAt: new Date() },
+    });
+    await db.inspect.sandbox.update({
+      where: { id: f.sandbox.id },
+      data: { generation: 2, state: "STOPPED" },
+    });
+    const input = { operationId: f.operation.id, idempotencyKey: randomUUID() };
+    const receipt = await cancelAction(f.owner, input);
+    expect(receipt.state).toBe(state);
+    expect(await cancelAction(f.owner, input)).toEqual(receipt);
+    expect(await counts(f)).toEqual({ receipts: 1, effects: 0, sequence: 0 });
+  },
+);
+
 it.each(["STAT_PATH", "LIST_PROCESSES", "SIGNAL_PROCESS"] as const)(
   "cancel of stale non-command %s returns a state conflict",
   async (kind) => {

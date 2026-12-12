@@ -241,6 +241,26 @@ now (`POST /v1/sandboxes/{id}/timeout`). `sandbox_start` is the CLI's
 `wssp sandbox start`: a cold start of a `STOPPED` sandbox, optionally with a new
 lease; follow its `operationId` with `operation_get`, then `sandbox_wait_ready`.
 
+`process_list` with `all: true` returns the sandbox's command history instead
+of the live process list: one bounded page (`limit`, `cursor`), newest first,
+with operation ID, argv (script bodies, environment and stdin are never
+included; literal argv is), start and end time, state, exit code and whether it
+was started detached. It needs `commands:read` and creates no operation.
+To advance, pass the returned `nextCursor` as `cursor` on another call with
+`all: true` for the same sandbox.
+`command_start` starts a background command with no timer unless you supply a
+positive `timeoutMs`. It runs until it exits, is stopped with `command_cancel`,
+reaches its explicit timeout, or its sandbox stops (including lease expiry) or
+is destroyed. A host reload or update drains running commands up to its quiesce
+limit, then stops the rest. An outage also ends the command if it lasts longer
+than the host’s `max_carry`. For a day-long command, arrange a lease that lasts
+at least a day. `command_cancel` accepts only command operations.
+
+`command_run` keeps the 120-second default. Command output stays readable until
+sandbox destruction or quota eviction. The sandbox converges to 64 MiB plus
+active command windows, evicting the oldest commands’ output first among
+inactive commands. Evicted output reads as `OUTPUT_EXPIRED` (410).
+
 Every mutating or operation-creating tool except the preview-tunnel ones accepts
 an optional `idempotencyKey` with the same validation as `/v1`'s `Idempotency-Key`. When omitted, a key is
 generated and returned on success or service failure. Retain the key and retry

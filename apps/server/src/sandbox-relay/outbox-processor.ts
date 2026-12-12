@@ -68,6 +68,7 @@ import {
   SandboxIntegrityError,
   safeOperationError,
 } from "@wssp/api/sandbox/sensitive-errors";
+import { acceptedCommandDescription } from "@wssp/api/sandbox/services/operation-views";
 import { bindSharingAccessWake, scanSandboxAccess } from "@wssp/api/sandbox/sharing-access";
 import { SharingAccessScheduler } from "@wssp/api/sandbox/sharing-access-scheduler";
 import {
@@ -85,7 +86,6 @@ import {
   dispatchHasDiskFields,
   dispatchImageV11Schema,
   type EgressPolicyWire,
-  encodedJsonBytes,
   FS_PROCESS_LIMITS,
   isCanonicalEgressPolicyWire,
   pinnedAllocationV11Schema,
@@ -202,45 +202,6 @@ function restoreExitInput(
 }
 
 /** Private description of accepted intent, before env/wrapper rewriting. */
-export function acceptedCommandDescription(payload: Record<string, unknown>) {
-  const script = typeof payload.script === "string";
-  const argv = Array.isArray(payload.argv)
-    ? payload.argv.filter((v): v is string => typeof v === "string")
-    : [];
-  const cmd = script ? "/bin/bash" : argv[0];
-  const cwd =
-    typeof payload.cwd === "string"
-      ? payload.cwd
-      : typeof payload.guestHome === "string"
-        ? payload.guestHome
-        : "/";
-  if (
-    !cmd ||
-    cmd.length > 512 ||
-    cmd.includes("\0") ||
-    !cwd.startsWith("/") ||
-    Buffer.byteLength(cwd) > 4096 ||
-    cwd.includes("\0")
-  )
-    return undefined;
-  const args: string[] = [];
-  let argsTruncated = script;
-  // Match CommandDescription::from_request, including its conservative extra
-  // comma byte. The ingress label check can then compare the stored prefix.
-  let argsBytes = 2;
-  for (const arg of script ? [] : argv.slice(1)) {
-    const bytes = encodedJsonBytes(arg) + 1;
-    if (args.length === 256 || arg.length > 512 || arg.includes("\0") || argsBytes + bytes > 4096) {
-      argsTruncated = true;
-      break;
-    }
-    argsBytes += bytes;
-    args.push(arg);
-  }
-  const description = { cmd, args, argsTruncated, cwd };
-  return encodedJsonBytes(description) <= 12288 ? description : undefined;
-}
-
 const OUTBOX_BATCH = 32;
 // Claims reduce overlapping sends; expiry permits at-least-once delivery.
 // Receiver sequence/order and cancel idempotency own the effect boundary.
@@ -685,9 +646,7 @@ async function dispatchClaimedEvent(
           obsolete && !terminal
             ? {
                 state: sandbox.generation > generation ? "CANCEL_REQUESTED" : "UNKNOWN_OUTCOME",
-                // C26: retirement never moves the output-retention deadline. A
-                // retired row can already carry its first completion; only a
-                // never-completed row is stamped now.
+                // Preserve an outcome already recorded before retirement.
                 completedAt:
                   sandbox.generation > generation
                     ? (operation.completedAt ?? null)

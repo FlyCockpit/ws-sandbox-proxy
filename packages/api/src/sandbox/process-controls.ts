@@ -52,6 +52,7 @@ const controlSelect = {
   dispatchAttempt: true,
   dispatchedHostId: true,
   dispatchedConnectionEpoch: true,
+  digestContext: true,
   processId: true,
   processPid: true,
   processBootId: true,
@@ -143,6 +144,17 @@ export function validateControlRef(
     processError("sandbox.process_not_started");
 }
 
+function terminalCommandCancel(
+  action: ServiceAction,
+  row: { kind: string; state: OperationState },
+) {
+  return (
+    action === "operations.cancel" &&
+    row.kind === "RUN_COMMAND" &&
+    (row.state === "SUCCEEDED" || row.state === "FAILED" || row.state === "CANCELLED")
+  );
+}
+
 /** owner → idempotency → K (authorization) → H → S → O, then DB time.
  * Locate before locks, but make every mutable decision from the locked reread. */
 export async function resolveLockedControl(
@@ -154,12 +166,17 @@ export async function resolveLockedControl(
   const located = await locateControlTarget(tx, owner, input);
   await authorizeServiceAction(owner, action, { operationId: located.id }, tx);
   if (input.process) validateControlRef(located, input.process);
-  const placement = await tx.sandbox.findFirst({
-    where: { id: located.sandboxId, userId: owner.ownerId },
-    select: { sandboxHostId: true },
-  });
-  if (!placement) throw operationNotFound();
-  if (placement.sandboxHostId)
+  // Terminal command states are immutable. Authorize first, then enter the
+  // retained no-op under S → O without acquiring a current host lock.
+  const retained = terminalCommandCancel(action, located);
+  const placement = retained
+    ? null
+    : await tx.sandbox.findFirst({
+        where: { id: located.sandboxId, userId: owner.ownerId },
+        select: { sandboxHostId: true },
+      });
+  if (!retained && !placement) throw operationNotFound();
+  if (placement?.sandboxHostId)
     await lockHostForSandboxOperation(
       tx,
       placement.sandboxHostId,
@@ -182,7 +199,27 @@ export async function resolveLockedControl(
       originPoolId: true,
     },
   });
-  if (!sandbox || sandbox.sandboxHostId !== placement.sandboxHostId) throw sandboxStateConflict();
+  if (!sandbox) throw sandboxStateConflict();
+  const now = await leaseTransactionNow(tx, leaseNow);
+  if (terminalCommandCancel(action, row)) {
+    const snapshot = row.digestContext;
+    const retainedHostId =
+      snapshot &&
+      typeof snapshot === "object" &&
+      !Array.isArray(snapshot) &&
+      typeof snapshot.hostId === "string"
+        ? snapshot.hostId
+        : (row.dispatchedHostId ?? sandbox.originHostId ?? "");
+    const retainedHostOwnerId =
+      snapshot &&
+      typeof snapshot === "object" &&
+      !Array.isArray(snapshot) &&
+      typeof snapshot.hostOwnerId === "string"
+        ? snapshot.hostOwnerId
+        : "";
+    return { row, sandbox: { ...sandbox, originHostId: retainedHostId }, now, retainedHostOwnerId };
+  }
+  if (!placement || sandbox.sandboxHostId !== placement.sandboxHostId) throw sandboxStateConflict();
   // A never-placed (capacity-waiting) sandbox has no process to control.
   // Offload §8.10 / §5a: the control's transport is the CURRENT host (a
   // restore moves it; `Sandbox.originHostId` stays the first host's).
@@ -192,7 +229,6 @@ export async function resolveLockedControl(
     if (row.kind === "RUN_COMMAND") processError("sandbox.process_stale");
     throw sandboxStateConflict();
   }
-  const now = await leaseTransactionNow(tx, leaseNow);
   return { row, sandbox: { ...sandbox, originHostId }, now };
 }
 
@@ -435,9 +471,10 @@ function controlReceipt(action: "commands.writeStdin" | "operations.cancel") {
         }
         // Receipt, stream counter/state and outbox share this commit. No public
         // receipt can survive a rollback at ANY of these statements.
-        const hostOwnerId = (
-          await requestTransportIdentity(tx, owner.ownerId, sandbox.originHostId, sandbox.id)
-        ).hostOwnerId;
+        const hostOwnerId =
+          resolved.retainedHostOwnerId ??
+          (await requestTransportIdentity(tx, owner.ownerId, sandbox.originHostId, sandbox.id))
+            .hostOwnerId;
         const receipt = await tx.sandboxActionReceipt.create({
           data: {
             userId: owner.ownerId,

@@ -2,6 +2,7 @@ import { ORPCError } from "@orpc/server";
 import prisma, { type Prisma } from "@wssp/db";
 import { lockOwnerForAdmission } from "@wssp/db/account-deletion";
 import {
+  PROCESS_ATTACHMENT_UNAVAILABLE_MESSAGE,
   type ProcessConnection,
   type ProcessRef,
   processConnectionSchema,
@@ -9,7 +10,7 @@ import {
   SDK_ERRORS,
 } from "@wssp/sandbox-contracts";
 import { serviceProcedure } from "../lib/sdk-key-access";
-import { encodeOutputCursor, isCommandOutputExpired, outputExpired } from "./command-output";
+import { encodeOutputCursor } from "./command-output";
 import type { Principal } from "./contracts";
 import { resolveLockedControl } from "./process-controls";
 
@@ -18,7 +19,6 @@ const connectionSelect = {
   resultObservedAt: true,
   processDescription: true,
   processDescriptionExpiresAt: true,
-  completedAt: true,
   scalarResult: true,
 } satisfies Prisma.SandboxOperationSelect;
 
@@ -67,11 +67,13 @@ export const connectProcess = serviceProcedure(
       });
       if (!facts?.processStartedAt) return refuse("sandbox.process_not_started");
       if (
-        isCommandOutputExpired(facts.completedAt, now) ||
         (facts.processDescriptionExpiresAt !== null && facts.processDescriptionExpiresAt <= now) ||
         !facts.processDescription
       )
-        throw outputExpired();
+        throw new ORPCError("CONFLICT", {
+          data: { code: "sandbox.process_unavailable", attachmentUnavailable: true },
+          message: PROCESS_ATTACHMENT_UNAVAILABLE_MESSAGE,
+        });
       const header = await tx.sandboxCommandOutput.findUnique({
         where: { id: row.id },
         select: { attempt: true, receivedEnd: true },

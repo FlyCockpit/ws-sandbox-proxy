@@ -1,4 +1,4 @@
-//! `wssp sandbox exec`, `ps` and `logs`: commands and their output.
+//! `wssp sandbox exec`, `ps`, `logs` and `stop-command`.
 //!
 //! `exec` starts the command (`POST /v1/sandboxes/{id}/commands`), then
 //! follows `GET /v1/operations/{id}/output` with held reads from a follower
@@ -34,8 +34,8 @@ pub struct ExecArgs {
     /// Sandbox id or name.
     pub id: String,
 
-    /// Command timeout, e.g. `90s` or `10m` (at most 30m; default 2m).
-    #[arg(long, value_name = "DUR", value_parser = parse_duration_ms)]
+    /// Command timeout, e.g. `90s` or `1d`. Defaults to 2m in the foreground and 0 when detached. Use 0 to disable the command timer.
+    #[arg(long, value_name = "DUR", value_parser = parse_command_timeout)]
     pub timeout: Option<u64>,
 
     /// Working directory in the guest (absolute).
@@ -50,13 +50,19 @@ pub struct ExecArgs {
     #[arg(long)]
     pub detach: bool,
 
-    /// Print `{operationId, exitCode, stdout, stderr, truncated, gaps, restarts}` at the end instead of streaming.
+    /// Print the exit code and captured output as JSON (outputAvailable is false when output expired).
     #[arg(long)]
     pub json: bool,
 
     /// The command and its arguments, after `--`.
     #[arg(last = true, required = true, value_name = "ARGV")]
     pub argv: Vec<String>,
+}
+
+fn parse_command_timeout(text: &str) -> Result<u64, String> {
+    let ms = parse_duration_ms(text)?;
+    sandbox_protocol::validate_command_timeout(Some(ms)).map_err(|(_, message)| message)?;
+    Ok(ms)
 }
 
 #[derive(Debug, clap::Args)]
@@ -78,6 +84,10 @@ pub struct PsArgs {
     /// Sandbox id or exact name.
     pub id: String,
 
+    /// List accepted commands, including queued and finished commands, newest first.
+    #[arg(long)]
+    pub all: bool,
+
     /// Page size, 1–100.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=100))]
     pub limit: Option<u16>,
@@ -87,6 +97,16 @@ pub struct PsArgs {
     pub cursor: Option<String>,
 
     /// Emit JSON instead of human-readable text.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct StopCommandArgs {
+    /// Operation ID of the command (`wssp sandbox exec --detach` prints it).
+    pub operation_id: String,
+
+    /// Emit the cancellation receipt as JSON.
     #[arg(long)]
     pub json: bool,
 }
@@ -518,18 +538,7 @@ fn stop(
     if !cancel {
         return anyhow::Error::msg(reason.to_owned()).context(CodedError::new(code));
     }
-    let result = segment(operation_id).and_then(|id| {
-        let key = idempotency_key()?;
-        client.request::<Value>(
-            Method::Post,
-            &format!("/v1/operations/{id}/cancel"),
-            &[],
-            Body::Json(b"{}"),
-            Some(&key),
-            Duration::from_secs(10),
-        )
-    });
-    let message = match result {
+    let message = match cancel_command(client, operation_id) {
         Ok(_) => format!("{reason}; cancellation of operation `{operation_id}` was requested"),
         Err(error) => format!(
             "{reason}; requesting the cancellation of operation `{operation_id}` failed ({}); cancel it with the dashboard or check `wssp sandbox logs {operation_id}`",
@@ -537,6 +546,42 @@ fn stop(
         ),
     };
     anyhow::Error::msg(message).context(CodedError::new(code))
+}
+
+fn cancel_command(client: &Client, operation_id: &str) -> Result<MutationReceipt> {
+    let id = segment(operation_id)?;
+    let key = idempotency_key()?;
+    client.request(
+        Method::Post,
+        &format!("/v1/operations/{id}/cancel"),
+        &[],
+        Body::Json(b"{}"),
+        Some(&key),
+        INTERRUPT_CANCEL_BUDGET,
+    )
+}
+
+pub fn stop_command(args: &StopCommandArgs) -> Result<()> {
+    let client = client(args.json)?;
+    let id = segment(&args.operation_id)?;
+    match client.get::<Value>(&format!("/v1/operations/{id}"), &[]) {
+        Ok(operation) => anyhow::ensure!(
+            operation["kind"] == "RUN_COMMAND",
+            "operation `{id}` is not a sandbox command"
+        ),
+        // The cancel endpoint checks its own grant when a key lacks status access.
+        Err(error) if crate::api::api_error_of(&error).is_some_and(|api| api.status == 403) => {}
+        Err(error) => return Err(error),
+    }
+    let receipt = cancel_command(&client, id)?;
+    if args.json {
+        return output::json(&receipt).map_err(super::output_closed);
+    }
+    let state = output::remote_text(&receipt.state);
+    output::line(format!(
+        "{id}: {state}. Read retained output with `wssp sandbox logs --follow -- {id}`"
+    ))
+    .map_err(super::output_closed)
 }
 
 /// `POST /v1/sandboxes/{id}/commands` (`commandBodySchema`, argv form).
@@ -550,6 +595,8 @@ struct CommandBody<'a> {
     envs: Option<std::collections::BTreeMap<&'a str, &'a str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detached: Option<bool>,
 }
 
 /// `resultListOptionsSchema`.
@@ -569,6 +616,8 @@ struct ExecResult {
     stdout: String,
     stderr: String,
     truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_available: Option<bool>,
     #[serde(flatten)]
     notes: Notes,
 }
@@ -739,6 +788,7 @@ fn run_exec(client: &Client, id: &str, args: &ExecArgs) -> Result<()> {
                 .collect()
         }),
         timeout_ms: args.timeout,
+        detached: args.detach.then_some(true),
     };
     // Installed before the start: a Ctrl-C while it is in flight cancels the
     // command as soon as its operation id is known.
@@ -770,38 +820,63 @@ fn run_exec(client: &Client, id: &str, args: &ExecArgs) -> Result<()> {
         .map_err(super::output_closed);
     }
     let mut collected = Collected::default();
-    let end = pump(
+    let (exit_code, server_truncated, expired) = match pump(
         client,
         &receipt.operation_id,
         true,
         args.json.then_some(&mut collected),
         &interrupted,
         true,
-    )?;
-    if end.truncated && !args.json {
-        output::diagnostic("wssp: some command output was lost or exceeded retention limits")
-            .map_err(super::output_closed)?;
-    }
-    // The guest's exit code counts only for a command that ran to its end:
-    // a FAILED, CANCELLED or unknown operation is wssp-side (125), whatever
-    // exit code the page carries.
-    if end.state != "SUCCEEDED" {
-        super::await_operation(client, &receipt.operation_id, true)?;
-    }
-    let Some(exit_code) = end.exit_code else {
-        anyhow::bail!(
-            "command `{}` ended ({}) without an exit code",
-            output::remote_text(&receipt.operation_id),
-            output::remote_text(&end.state)
-        );
+    ) {
+        Ok(end) => {
+            if end.truncated && !args.json {
+                output::diagnostic(
+                    "wssp: some command output was lost or exceeded retention limits",
+                )
+                .map_err(super::output_closed)?;
+            }
+            let exit_code = if end.state == "SUCCEEDED" {
+                end.exit_code
+            } else {
+                Some(final_command_exit_code(client, &receipt.operation_id)?)
+            };
+            (exit_code, end.truncated, false)
+        }
+        Err(error) if output_expired(&error) => {
+            let exit =
+                final_command_exit_code(client, &receipt.operation_id).map_err(|failure| {
+                    if crate::api::api_error_of(&failure)
+                        .is_some_and(|api| api.code == "OPERATION_RESULT_UNSUPPORTED")
+                    {
+                        error.context("output expired and the command exit status is unknown")
+                    } else {
+                        failure.context("output no longer available")
+                    }
+                })?;
+            (Some(exit), false, true)
+        }
+        Err(error) => return Err(error),
     };
+    let exit_code = exit_code.with_context(|| {
+        format!(
+            "command `{}` ended without an exit code",
+            output::remote_text(&receipt.operation_id)
+        )
+    })?;
     let Ok(exit_code) = u8::try_from(exit_code) else {
         anyhow::bail!(
             "command `{}` reported exit code {exit_code}, outside 0–255",
             output::remote_text(&receipt.operation_id)
         );
     };
-    let truncated = end.truncated || collected.truncated();
+    let truncated = expired || server_truncated || collected.truncated();
+    if expired && !args.json {
+        output::diagnostic(format!(
+            "wssp: command `{}` exited with code {exit_code} (output no longer available)",
+            output::remote_text(&receipt.operation_id)
+        ))
+        .map_err(super::output_closed)?;
+    }
     if args.json {
         output::json(&ExecResult {
             operation_id: receipt.operation_id.clone(),
@@ -809,6 +884,7 @@ fn run_exec(client: &Client, id: &str, args: &ExecArgs) -> Result<()> {
             stdout: collected.stdout.text(),
             stderr: collected.stderr.text(),
             truncated,
+            output_available: expired.then_some(false),
             notes: collected.notes(),
         })
         .map_err(super::output_closed)?;
@@ -817,6 +893,34 @@ fn run_exec(client: &Client, id: &str, args: &ExecArgs) -> Result<()> {
         Ok(())
     } else {
         Err(anyhow::Error::new(ProcessExit(i32::from(exit_code))))
+    }
+}
+
+fn output_expired(error: &anyhow::Error) -> bool {
+    crate::api::api_error_of(error)
+        .is_some_and(|api| api.status == 410 && api.code == "OUTPUT_EXPIRED")
+}
+
+/// After output following finishes, read status once. This fallback must
+/// never use the generic operation wait or pass through an unconfirmed exit.
+fn final_command_exit_code(client: &Client, operation_id: &str) -> Result<i64> {
+    let id = segment(operation_id)?;
+    let path = format!("/v1/operations/{id}");
+    let recover = || super::operation_recovery(operation_id, true);
+    let operation: Value = client.get_held(&path, &[], 0).with_context(recover)?;
+    match str_field(&operation, "outcome") {
+        "succeeded" => {
+            let result: Value = client
+                .get_held(&format!("{path}/result"), &[], 0)
+                .with_context(recover)?;
+            result
+                .pointer("/result/exitCode")
+                .and_then(Value::as_i64)
+                .context("the command succeeded without an exit code")
+                .with_context(recover)
+        }
+        "failed" | "cancelled" => Err(super::operation_failure(operation_id, &operation)),
+        _ => Err(super::operation_failure(operation_id, &operation)).with_context(recover),
     }
 }
 
@@ -846,7 +950,14 @@ pub fn logs(args: &LogsArgs) -> Result<()> {
         args.json.then_some(&mut collected),
         &interrupted,
         false,
-    )?;
+    )
+    .map_err(|error| {
+        if output_expired(&error) {
+            error.context("output no longer available")
+        } else {
+            error
+        }
+    })?;
     if args.json {
         let truncated = end.truncated || collected.truncated();
         return output::json(&LogsResult {
@@ -882,35 +993,94 @@ fn logs_status_line(end: &FollowEnd) -> String {
 
 pub fn ps(args: &PsArgs) -> Result<()> {
     let client = client(args.json)?;
-    let body = ListOptions {
-        limit: args.limit,
-        cursor: args.cursor.as_deref(),
+    let result: Value = if args.all {
+        let mut query = Vec::new();
+        if let Some(limit) = args.limit {
+            query.push(("limit", limit.to_string()));
+        }
+        if let Some(cursor) = &args.cursor {
+            query.push(("cursor", cursor.clone()));
+        }
+        crate::commands::resolve::sandbox_action(
+            &client,
+            &args.id,
+            crate::api::SANDBOX_NOT_FOUND,
+            |id| client.get(&format!("/v1/sandboxes/{id}/commands"), &query),
+        )?
+    } else {
+        let body = ListOptions {
+            limit: args.limit,
+            cursor: args.cursor.as_deref(),
+        };
+        result_operation(&client, &args.id, "/processes/list", &body)?
     };
-    let result = result_operation(&client, &args.id, "/processes/list", &body)?;
     if args.json {
         return output::json(&result);
     }
-    let items = result
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
+    let items = result["items"]
+        .as_array()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     if items.is_empty() {
-        output::line("no running commands")?;
+        output::line(if args.all {
+            "no commands in history"
+        } else {
+            "no running commands"
+        })?;
+    } else if args.all {
+        output::line(format!(
+            "{:<26} {:<25} {:<25} {:<17} {:<4} {:<8} COMMAND",
+            "OPERATION", "STARTED", "ENDED", "STATE", "EXIT", "DETACHED"
+        ))?;
     } else {
         output::line(format!(
             "{:<8} {:<26} {:<25} COMMAND",
             "PID", "OPERATION", "STARTED"
         ))?;
     }
-    for item in &items {
-        output::line(process_line(item))?;
+    for item in items {
+        output::line(if args.all {
+            history_line(item)
+        } else {
+            process_line(item)
+        })?;
     }
     let mut command = format!("wssp sandbox ps {}", super::shell_quote(&args.id));
+    if args.all {
+        command.push_str(" --all");
+    }
     if let Some(limit) = args.limit {
         command.push_str(&format!(" --limit {limit}"));
     }
     super::print_next_cursor(&result, &command)
+}
+
+fn history_line(item: &Value) -> String {
+    let mut command = item["argv"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(output::remote_text)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if item["argsTruncated"] == true {
+        command.push_str(if command.is_empty() { "…" } else { " …" });
+    }
+    format!(
+        "{:<26} {:<25} {:<25} {:<17} {:<4} {:<8} {}",
+        output::remote_text(str_field(item, "operationId")),
+        output::remote_text(str_field(item, "startedAt")),
+        output::remote_text(str_field(item, "endedAt")),
+        output::remote_text(str_field(item, "state")),
+        item["exitCode"]
+            .as_i64()
+            .map_or_else(|| "-".to_owned(), |code| code.to_string()),
+        item["detached"]
+            .as_bool()
+            .map_or("-", |value| if value { "yes" } else { "no" }),
+        if command.is_empty() { "-" } else { &command },
+    )
 }
 
 fn process_line(item: &Value) -> String {

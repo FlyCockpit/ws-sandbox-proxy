@@ -92,8 +92,8 @@ export {
   type OperationErrorCode,
   OUTPUT_HEAD_BYTES,
   OUTPUT_PAGE_MAX_BYTES,
-  OUTPUT_RETENTION_MS,
   OUTPUT_TAIL_BYTES,
+  PROCESS_DESCRIPTION_RETENTION_MS,
   type ProcessInfo,
   type ProcessRef,
   processRefSchema,
@@ -254,9 +254,9 @@ export const killSandboxInput = sandboxIdInput.extend({
 });
 export type KillSandboxInput = z.infer<typeof killSandboxInput>;
 
-/** PLAN shared command timeout: default 120s, maximum 1800s. */
+/** Foreground default and safe integer limit for the cross-language command timer. */
 export const SANDBOX_COMMAND_TIMEOUT_DEFAULT_MS = 120_000;
-export const SANDBOX_COMMAND_TIMEOUT_MAX_MS = 1_800_000;
+export const SANDBOX_COMMAND_TIMEOUT_MAX_MS = Number.MAX_SAFE_INTEGER;
 
 /** Stored values must retain their meaning, including explicit zero. */
 export class CommandTimeoutValidationError extends Error {
@@ -265,8 +265,11 @@ export class CommandTimeoutValidationError extends Error {
   }
 }
 export type CommandTimeout = { kind: "deadline"; ms: number } | { kind: "none" };
-export function effectiveCommandTimeoutMs(timeoutMs: unknown): CommandTimeout {
-  if (timeoutMs === undefined) return { kind: "deadline", ms: SANDBOX_COMMAND_TIMEOUT_DEFAULT_MS };
+export function effectiveCommandTimeoutMs(timeoutMs: unknown, detached = false): CommandTimeout {
+  if (timeoutMs === undefined)
+    return detached
+      ? { kind: "none" }
+      : { kind: "deadline", ms: SANDBOX_COMMAND_TIMEOUT_DEFAULT_MS };
   if (
     typeof timeoutMs !== "number" ||
     !Number.isInteger(timeoutMs) ||
@@ -315,7 +318,8 @@ const runCommandInputFor = <K extends z.ZodType<string>>(key: K) =>
         .optional(),
       script: hostString("Script").min(1).max(SANDBOX_COMMAND_PAYLOAD_MAX_BYTES).optional(),
       cwd: guestPathInput.optional(),
-      timeoutMs: commandTimeoutSchema.default(SANDBOX_COMMAND_TIMEOUT_DEFAULT_MS),
+      timeoutMs: commandTimeoutSchema.optional(),
+      detached: z.boolean().optional(),
       startEvidence: z.literal("required").optional(),
       envs: envSchema.optional(),
       stdinBase64: stdinBase64Schema.optional(),
@@ -342,6 +346,12 @@ const runCommandInputFor = <K extends z.ZodType<string>>(key: K) =>
           path: [mode === "script" ? "script" : "argv"],
         });
       }
+      if (
+        input.detached === true &&
+        input.timeoutMs === undefined &&
+        !commandTimeoutSchema.safeParse(0).success
+      )
+        ctx.addIssue({ code: "custom", message: "sandbox.command_invalid", path: ["timeoutMs"] });
     });
 export const runCommandInput = runCommandInputFor(idempotencyKey);
 /** The orchestrator's build step input: a `tb:` key, the rest unchanged. */

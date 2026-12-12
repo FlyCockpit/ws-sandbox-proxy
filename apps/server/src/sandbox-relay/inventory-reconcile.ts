@@ -890,7 +890,7 @@ async function settleUnissuedAllocationAbsence(
     },
     data: {
       state: "FAILED",
-      // C26: UNKNOWN's first completion owns the retention deadline.
+      // Preserve the first outcome recorded when the operation became UNKNOWN.
       completedAt: operation.completedAt ?? now,
       errorCode: "host_effect_not_issued",
       errorDetail: "Host proved this allocation was never issued.",

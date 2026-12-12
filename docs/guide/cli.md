@@ -309,16 +309,29 @@ client's own backoff (1, 2, 4 … 16 s) is capped.
 ```sh
 wssp sandbox exec quiet-otter -- uname -a
 wssp sandbox exec <sandbox-id> --cwd /home/user/app --env NODE_ENV=test --timeout 10m -- npm test
-wssp sandbox exec <sandbox-id> --detach -- ./long-job.sh   # prints the operation id
+wssp sandbox exec --detach quiet-otter -- sleep 86400   # requires a lease of at least one day
 wssp sandbox operation <operation-id>
 wssp sandbox logs <operation-id> --follow
-wssp sandbox ps <sandbox-id>
+wssp sandbox ps --all quiet-otter
+wssp sandbox stop-command <operation-id>
 ```
 
 Commands that target a sandbox accept an ID or an exact sandbox name. Name
 lookup uses the login's sandbox list access. If more than one visible sandbox
 matches, the CLI lists the matches and asks for an ID. `sandbox logs` still
-takes the operation ID from `sandbox exec --detach`.
+takes the operation ID printed by `sandbox exec --detach`. A detached
+command defaults to no command timer. It runs until it exits, is stopped,
+reaches an explicit `--timeout`, or the sandbox stops (including lease expiry)
+or is destroyed. A host reload or update drains running commands up to its quiesce
+limit, then stops the rest. An outage also ends the command if it lasts
+longer than the host’s `max_carry`.
+
+`sandbox stop-command` requests cancellation and returns the receipt state.
+Use `logs --follow` to observe completion. Stopping an already-finished
+command succeeds with its recorded state. `sandbox ps --all` pages through
+accepted command history, including finished commands. Anyone with
+`commands:read` on the sandbox can see the bounded literal argv prefix.
+Script bodies, environment and stdin are omitted.
 
 If the server rejects command input and supplies validation details, the CLI
 prints the affected field or argument index and the reason. For example,
@@ -349,6 +362,10 @@ told apart on stderr: a wssp-side 125 always ends with wssp's error message
 adds nothing after the command's own output. The server keeps the first 256 KiB and the last 768 KiB
 of a command's output; omitted ranges and truncation are noted on stderr. If
 the command is dispatched again, its output restarts (noted on stderr).
+The server keeps output until sandbox destruction or eviction at the sandbox's
+64 MiB retention limit. A log read of evicted or previously purged output
+returns `OUTPUT_EXPIRED`. Foreground exec can still report the exit status
+when the output is no longer available.
 `exec --json` prints `{operationId, exitCode, stdout, stderr, truncated, gaps,
 gapsOmitted, restarts}` at the end instead of streaming, keeping the same first
 256 KiB and last 768 KiB of each stream; omitted ranges (`gaps`, the first 256

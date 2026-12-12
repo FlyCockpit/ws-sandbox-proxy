@@ -94,6 +94,7 @@ export {
   COMMAND_TIMEOUT_MAX_MS,
   COMMAND_WAIT_MARGIN_MS,
   type CommandHandle,
+  type CommandHistoryOptions,
   type CommandInput,
   type CommandOptions,
   type CommandStat,

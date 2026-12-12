@@ -7,9 +7,9 @@ import {
   encodedJsonBytes,
   isResultKind,
   type OperationResult,
-  OUTPUT_RETENTION_MS,
   operationOutcome,
   operationResultSchema,
+  PROCESS_DESCRIPTION_RETENTION_MS,
   RESULT_LIMITS,
   resultBodySchema,
   resultContinuationSchema,
@@ -881,12 +881,12 @@ export async function purgeExpiredOperationResults(ownerId: string, batch = 100)
 
 /** Every completion writer's first completedAt is authoritative, including
  * interim UNKNOWN and lifecycle retirement. Older writers need not know the
- * private description column to enforce the unchanged output deadline. */
+ * private description column to enforce the description's retention deadline. */
 function descriptionExpiryWhere(now: Date) {
   return {
     OR: [
       { processDescriptionExpiresAt: { lte: now } },
-      { completedAt: { lte: new Date(now.getTime() - OUTPUT_RETENTION_MS) } },
+      { completedAt: { lte: new Date(now.getTime() - PROCESS_DESCRIPTION_RETENTION_MS) } },
     ],
   };
 }
@@ -932,8 +932,8 @@ export async function sweepOperationResults(
   return lastOwner;
 }
 
-/** Command descriptions share the output deadline, without consuming a result
- * reservation. Active descriptions with no completion deadline remain private. */
+/** Expire only the private command description, which uses no result reservation.
+ * Active descriptions with no completion deadline remain private. */
 export async function purgeExpiredProcessDescriptions(ownerId: string, batch = 100) {
   return prisma.$transaction(async (tx) => {
     await lockOwnerForResultCleanup(tx, ownerId);

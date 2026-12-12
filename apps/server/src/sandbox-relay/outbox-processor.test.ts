@@ -1887,7 +1887,7 @@ it("dispatches initial command stdin from the durable outbox payload", async () 
 });
 
 it("shares accepted command description fixtures with the Rust host", async () => {
-  const { acceptedCommandDescription } = await import("./outbox-processor");
+  const { acceptedCommandDescription } = await import("@wssp/api/sandbox/services/operation-views");
   const cases = (
     await import("../../../../crates/sandbox-protocol/fixtures/command_descriptions.json")
   ).default;

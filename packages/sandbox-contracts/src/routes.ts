@@ -116,6 +116,7 @@ import {
 } from "./mutations";
 import { commandOutputPageSchema, outputQuerySchema } from "./output";
 import {
+  commandHistoryPageSchema,
   processConnectionSchema,
   processConnectQuerySchema,
   processParamsSchema,
@@ -1245,7 +1246,7 @@ export const JSON_ROUTES = {
     response: { name: "ProcessConnection", schema: processConnectionSchema },
     notFound: "sandbox.process_not_found",
     paginated: false,
-    errors: [...processErrors, "OUTPUT_EXPIRED"],
+    errors: processErrors,
   },
   signalProcess: processMutation(
     "signal",
@@ -1467,7 +1468,7 @@ export const JSON_ROUTES = {
     method: "get",
     path: "/v1/operations/{id}/output",
     summary:
-      "Read one page (at most 64 KiB) of a command's retained output from a byte cursor, with explicit gaps and the completion watermark. `waitMs` holds an empty page of a running command until output or completion arrives (long-poll).",
+      "Read up to 64 KiB of retained command output with explicit gaps and a continuation cursor. Output lasts until sandbox destruction or eviction at the sandbox output limit. Evicted or previously purged output returns 410 OUTPUT_EXPIRED. A bounded waitMs holds an empty page while the command runs.",
     feature: "commands.read",
     scopes: ["operations:read", "commands:read"],
     params: resourceIdParamsSchema,
@@ -1654,12 +1655,29 @@ export const JSON_ROUTES = {
     ["sandboxes:read"],
     emptyBodySchema,
   ),
-  startCommand: mutation(
-    "/v1/sandboxes/{id}/commands",
-    "commands.execute",
-    ["commands:execute"],
-    commandBodySchema,
-  ),
+  listCommands: {
+    method: "get",
+    path: "/v1/sandboxes/{id}/commands",
+    feature: "processes.list",
+    scopes: ["commands:read"],
+    summary:
+      "List accepted commands newest first, including finished commands. Readers with sandbox access can see the bounded literal argv prefix. History omits script bodies, environment and stdin.",
+    params: resourceIdParamsSchema,
+    query: pageQuerySchema,
+    response: { name: "CommandHistoryPage", schema: commandHistoryPageSchema },
+    notFound: "sandbox.not_found",
+    paginated: true,
+  },
+  startCommand: {
+    ...mutation(
+      "/v1/sandboxes/{id}/commands",
+      "commands.execute",
+      ["commands:execute"],
+      commandBodySchema,
+    ),
+    summary:
+      "Submit a command and receive an operation ID. Detached commands default to no command timer. Foreground commands default to 120 seconds. A command runs until it exits, is stopped, hits its command timeout, or its sandbox stops (including lease expiry) or is destroyed. A host reload or update drains running commands up to its quiesce limit, then stops the rest. An outage also ends the command if it lasts longer than the host’s max_carry.",
+  },
   writeStdin: mutation(
     "/v1/operations/{id}/stdin",
     "commands.execute",
@@ -1667,13 +1685,17 @@ export const JSON_ROUTES = {
     stdinBodySchema,
     "sandbox.operation_not_found",
   ),
-  cancelOperation: mutation(
-    "/v1/operations/{id}/cancel",
-    "operations.cancel",
-    ["operations:cancel"],
-    emptyBodySchema,
-    "sandbox.operation_not_found",
-  ),
+  cancelOperation: {
+    ...mutation(
+      "/v1/operations/{id}/cancel",
+      "operations.cancel",
+      ["operations:cancel"],
+      emptyBodySchema,
+      "sandbox.operation_not_found",
+    ),
+    summary:
+      "Request cancellation and return a receipt. Cancelling an already-finished command succeeds with its recorded state.",
+  },
   statPath: {
     ...mutation("/v1/sandboxes/{id}/files/stat", "files.metadata", ["files:read"], statBodySchema),
     errors: [
@@ -1924,7 +1946,7 @@ export const SDK_FEATURE_ROUTES = {
   "operations.result": ["getOperation", "getOperationResult"],
   "files.list": ["listDir", "getOperation", "getOperationResult"],
   "commands.background": ["startCommand", "getOperation", "getOperationResult"],
-  "processes.list": ["listProcesses", "getOperation", "getOperationResult"],
+  "processes.list": ["listProcesses", "listCommands", "getOperation", "getOperationResult"],
   "processes.connect": ["connectProcess", "getOperation", "getCommandOutput"],
   "processes.kill": ["killProcess", "cancelOperation", "getOperation"],
   "processes.signal": ["signalProcess", "killProcess", "getOperation"],

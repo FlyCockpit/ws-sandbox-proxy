@@ -45,8 +45,13 @@ const base = {
 };
 
 describe("runCommandInput timeoutMs", () => {
-  it("defaults omitted timeoutMs to 120s", () => {
-    expect(runCommandInput.parse(base).timeoutMs).toBe(SANDBOX_COMMAND_TIMEOUT_DEFAULT_MS);
+  it("normalizes omitted timeout according to submission mode", () => {
+    const foreground = runCommandInput.parse(base);
+    expect(effectiveCommandTimeoutMs(foreground.timeoutMs, foreground.detached)).toEqual({
+      kind: "deadline",
+      ms: SANDBOX_COMMAND_TIMEOUT_DEFAULT_MS,
+    });
+    expect(effectiveCommandTimeoutMs(undefined, true)).toEqual(effectiveCommandTimeoutMs(0));
   });
 
   it("keeps an explicit in-range timeout", () => {
@@ -56,7 +61,7 @@ describe("runCommandInput timeoutMs", () => {
     ).toBe(SANDBOX_COMMAND_TIMEOUT_MAX_MS);
   });
 
-  it("rejects zero and values above 1800s", () => {
+  it("rejects zero and values above the safe integer limit", () => {
     expect(runCommandInput.safeParse({ ...base, timeoutMs: 0 }).success).toBe(false);
     expect(
       runCommandInput.safeParse({ ...base, timeoutMs: SANDBOX_COMMAND_TIMEOUT_MAX_MS + 1 }).success,
@@ -72,7 +77,7 @@ describe("effectiveCommandTimeoutMs", () => {
     }
     expect(effectiveCommandTimeoutMs(0)).toEqual({ kind: "none" });
     expect(encodeCommandTimeoutMs(effectiveCommandTimeoutMs(0))).toBe(0);
-    for (const value of [null, "0", -1, 0.5, NaN, Infinity, 1800001])
+    for (const value of [null, "0", -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])
       expect(() => effectiveCommandTimeoutMs(value)).toThrow("Invalid stored command timeout.");
   });
 });
@@ -340,7 +345,8 @@ describe("D-20 command duration landing switch", () => {
         0.5,
         NaN,
         Infinity,
-        1800001,
+        Number.MAX_SAFE_INTEGER,
+        Number.MAX_SAFE_INTEGER + 1,
         null,
         "0",
       ]) {
@@ -349,7 +355,7 @@ describe("D-20 command duration landing switch", () => {
           (typeof value === "number" &&
             Number.isInteger(value) &&
             value >= (enabled ? 0 : 1) &&
-            value <= 1800000);
+            value <= Number.MAX_SAFE_INTEGER);
         expect(commandBodySchema.safeParse({ argv: ["true"], timeoutMs: value }).success).toBe(
           valid,
         );
@@ -380,7 +386,7 @@ describe("D-20 command duration landing switch", () => {
       expect(JSON.parse(JSON.stringify(build(input))).timeoutMs).toBe(timeoutMs ?? 120000);
       expect(guard(payload, "sbx").timeoutMs).toBe(timeoutMs ?? 120000);
     }
-    for (const timeoutMs of [null, "0", -1, 0.5, NaN, Infinity, 1800001])
+    for (const timeoutMs of [null, "0", -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])
       expect(() =>
         fromPayload({ timeoutMs }, "sbx", { attempt: 1, bodyHash: "", stdinSequence: 0 }),
       ).toThrow();

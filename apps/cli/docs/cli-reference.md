@@ -207,7 +207,19 @@ wssp sandbox operation [OPTIONS] <ID>
 
 ### `wssp sandbox exec`
 
-Run a command in a sandbox and stream its output; exits with the command's exit code.
+Waits for the command to finish, streams its output, and exits with its exit code. WSSP failures have their own exit codes.
+
+With --detach, prints the command operation ID and returns. The command runs until it exits, is stopped, hits an explicit --timeout, or the sandbox stops (including lease expiry) or is destroyed. A host reload or update drains running commands up to its quiesce limit, then stops the rest. An outage also ends the command if it lasts longer than the host’s max_carry.
+
+The day-long example requires an eligible sandbox lease long enough to cover the job.
+
+Examples
+
+    wssp sandbox exec my-sandbox -- echo ready
+    wssp sandbox exec --detach my-sandbox -- sleep 86400
+    wssp sandbox logs --follow OPERATION_ID
+    wssp sandbox ps --all my-sandbox
+    wssp sandbox stop-command OPERATION_ID
 
 ```text
 wssp sandbox exec [OPTIONS] <ID> -- <ARGV>...
@@ -216,11 +228,11 @@ wssp sandbox exec [OPTIONS] <ID> -- <ARGV>...
 | Argument | Description | Notes |
 | --- | --- | --- |
 | `<ID>` | Sandbox id or name | required |
-| `--timeout <DUR>` | Command timeout, e.g. `90s` or `10m` (at most 30m; default 2m) |  |
+| `--timeout <DUR>` | Command timeout, e.g. `90s` or `1d`. Defaults to 2m in the foreground and 0 when detached. Use 0 to disable the command timer |  |
 | `--cwd <P>` | Working directory in the guest (absolute) |  |
 | `--env <K=V>` | Environment variable `KEY=VALUE` for the command (repeatable) |  |
 | `--detach` | Start the command and print its operation id without waiting |  |
-| `--json` | Print `{operationId, exitCode, stdout, stderr, truncated, gaps, restarts}` at the end instead of streaming |  |
+| `--json` | Print the exit code and captured output as JSON (outputAvailable is false when output expired) |  |
 | `<ARGV>` | The command and its arguments, after `--` | required |
 
 ### `wssp sandbox shell`
@@ -258,7 +270,9 @@ wssp sandbox forward [OPTIONS] <SANDBOX> <PORTS>...
 
 ### `wssp sandbox ps`
 
-List the commands running in a sandbox.
+List running commands or page through command history with --all.
+
+History includes literal command arguments. Anyone with commands:read on the sandbox can see them. ENDED shows when the outcome was first recorded.
 
 ```text
 wssp sandbox ps [OPTIONS] <ID>
@@ -267,6 +281,7 @@ wssp sandbox ps [OPTIONS] <ID>
 | Argument | Description | Notes |
 | --- | --- | --- |
 | `<ID>` | Sandbox id or exact name | required |
+| `--all` | List accepted commands, including queued and finished commands, newest first |  |
 | `--limit <N>` | Page size, 1–100 |  |
 | `--cursor <C>` | Continue after a previous page (`nextCursor`) |  |
 | `--json` | Emit JSON instead of human-readable text |  |
@@ -274,6 +289,8 @@ wssp sandbox ps [OPTIONS] <ID>
 ### `wssp sandbox logs`
 
 Print a command's retained output by operation id.
+
+Use --follow to keep reading until completion. If the output has expired, the command exits with an error. Inspect the operation for its status.
 
 ```text
 wssp sandbox logs [OPTIONS] <OPERATION_ID>
@@ -284,6 +301,21 @@ wssp sandbox logs [OPTIONS] <OPERATION_ID>
 | `<OPERATION_ID>` | Operation id of the command (`wssp sandbox exec --detach` prints it) | required |
 | `--follow` | Keep reading until the command completes |  |
 | `--json` | Print `{operationId, state, exitCode, complete, stdout, stderr, truncated, gaps, restarts}` instead of streaming |  |
+
+### `wssp sandbox stop-command`
+
+Request cancellation of a sandbox command by operation ID.
+
+Returns when the request is accepted. Use logs --follow to observe completion and read retained output. A finished command is a successful no-op.
+
+```text
+wssp sandbox stop-command [OPTIONS] <OPERATION_ID>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<OPERATION_ID>` | Operation ID of the command (`wssp sandbox exec --detach` prints it) | required |
+| `--json` | Emit the cancellation receipt as JSON |  |
 
 ### `wssp sandbox stop`
 

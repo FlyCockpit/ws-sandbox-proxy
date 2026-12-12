@@ -2,13 +2,12 @@ import { ORPCError } from "@orpc/server";
 import {
   type CommandOutputChunk,
   OUTPUT_CHUNK_MAX_BYTES,
-  purgeExpiredCommandOutput,
+  purgeDeletedSandboxOutput,
+  sweepCommandOutputPressure,
 } from "@wssp/api/sandbox/command-output";
 import { sweepOperationResults } from "@wssp/api/sandbox/operation-results";
 import { pruneDeletedSandboxOutbox } from "@wssp/api/sandbox/outbox-retention";
-import { hostDatabaseNow } from "@wssp/api/sandbox/relay-fence";
 import { safeErrorLog } from "@wssp/api/sandbox/sensitive-errors";
-import prisma from "@wssp/db";
 import type { StreamBinaryMetadata } from "./protocol.js";
 
 /**
@@ -59,63 +58,61 @@ export function commandOutputChunk(
 }
 
 const OUTPUT_RETENTION_SWEEP_MS = 5 * 60_000;
-/** Each tick may drain for at most this long, well inside its interval. */
-const OUTPUT_SWEEP_BUDGET_MS = 60_000;
-const SWEEP_BATCH = 100;
-
-/** Drains every expired output row as of `now`, in bounded batches, until a
- * short batch, abort, or the tick's time budget (B1-C-8: full drain restored). */
-async function sweepExpiredCommandOutput(
-  now: Date,
-  signal: AbortSignal,
-  budgetMs: number,
-): Promise<number> {
-  const started = performance.now();
-  let total = 0;
-  while (!signal.aborted) {
-    const deleted = await purgeExpiredCommandOutput(now, SWEEP_BATCH);
-    total += deleted;
-    if (deleted < SWEEP_BATCH || performance.now() - started >= budgetMs) break;
-  }
-  return total;
-}
-
-/**
- * Retention task: deletes output content 24 hours after its operation
- * completes, expires operation results, and maintains the dispatch outbox
- * (processed rows of long-deleted sandboxes). Reads already report `OUTPUT_EXPIRED` from the operation's
- * completion time, so a late sweep never makes expired output readable.
- */
+/** Reclaim output pressure, purge DELETED output and maintain results and the outbox. */
 export function startCommandOutputRetention(
   signal: AbortSignal,
   intervalMs = OUTPUT_RETENTION_SWEEP_MS,
-  clock: () => Date | Promise<Date> = () => hostDatabaseNow(prisma),
-  budgetMs = OUTPUT_SWEEP_BUDGET_MS,
 ): () => Promise<void> {
   let running: Promise<unknown> = Promise.resolve();
   let active = false;
+  let outputCursor = "";
+  let pressureCursor = "";
   let resultOwnerCursor = "";
   let outboxPruneCursor = "";
   const sweep = () => {
     if (active || signal.aborted) return;
     active = true;
     running = (async () => {
-      await sweepExpiredCommandOutput(await clock(), signal, budgetMs);
-      if (!signal.aborted)
-        resultOwnerCursor = await sweepOperationResults(resultOwnerCursor, 10, signal);
-      if (!signal.aborted)
-        outboxPruneCursor = (await pruneDeletedSandboxOutbox({ cursor: outboxPruneCursor, signal }))
-          .cursor;
-    })()
-      .catch((error: unknown) => {
+      // A failed phase keeps its cursor and leaves the other phases runnable.
+      try {
+        outputCursor = await purgeDeletedSandboxOutput(outputCursor, signal);
+      } catch (error) {
         console.error(
-          "[sandbox-relay] output retention sweep failed:",
+          "[sandbox-relay] deleted output purge failed:",
           safeErrorLog(error, "retention_failed"),
         );
-      })
-      .finally(() => {
-        active = false;
-      });
+      }
+      if (signal.aborted) return;
+      try {
+        pressureCursor = await sweepCommandOutputPressure(pressureCursor, signal);
+      } catch (error) {
+        console.error(
+          "[sandbox-relay] output pressure sweep failed:",
+          safeErrorLog(error, "retention_failed"),
+        );
+      }
+      if (signal.aborted) return;
+      try {
+        resultOwnerCursor = await sweepOperationResults(resultOwnerCursor, 10, signal);
+      } catch (error) {
+        console.error(
+          "[sandbox-relay] operation result sweep failed:",
+          safeErrorLog(error, "retention_failed"),
+        );
+      }
+      if (signal.aborted) return;
+      try {
+        outboxPruneCursor = (await pruneDeletedSandboxOutbox({ cursor: outboxPruneCursor, signal }))
+          .cursor;
+      } catch (error) {
+        console.error(
+          "[sandbox-relay] deleted outbox prune failed:",
+          safeErrorLog(error, "retention_failed"),
+        );
+      }
+    })().finally(() => {
+      active = false;
+    });
   };
   const timer = setInterval(sweep, intervalMs);
   timer.unref();

@@ -816,7 +816,7 @@ async function timerCommand(version = "1.0") {
   return { ...f, sandbox, accept, events };
 }
 
-it.each([undefined, 0, 1, 120000, 300000, 1800000])(
+it.each([undefined, 0, 1, 120000, 300000, 1800000, Number.MAX_SAFE_INTEGER])(
   "D-20 production persist through live dispatched frame retains %s",
   async (timeoutMs) => {
     zeroPolicy.enabled = true;
@@ -1122,7 +1122,7 @@ it("D-20 admission waits for H before reading a competing downgrade", async () =
   expect(await f.events()).toEqual([]);
 });
 
-it.each([null, "0", -1, 0.5, 1800001])(
+it.each([null, "0", -1, 0.5, Number.MAX_SAFE_INTEGER + 1])(
   "D-20 malformed persisted timeout %s refuses instead of defaulting",
   async (timeoutMs) => {
     zeroPolicy.enabled = true;

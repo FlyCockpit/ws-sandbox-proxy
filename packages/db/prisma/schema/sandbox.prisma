@@ -777,6 +777,7 @@ model SandboxPlacement {
 }
 
 model Sandbox {
+  retainedOutputBytes        BigInt                    @default(0)
   /// Immutable workload requirement, resolved from the request and source revision.
   nestedVirt                 Boolean                   @default(false)
   /// Storage identity pinned before launch; absent on a hostless sandbox.
@@ -991,6 +992,7 @@ model Sandbox {
   @@index([state], map: "sandbox_instance_build_cleanup_idx", where: raw("(\"buildId\" IS NOT NULL)"))
   /// The same scan for verify VMs (community-base T2).
   @@index([state], map: "sandbox_instance_verify_cleanup_idx", where: raw("(\"verifyBuildId\" IS NOT NULL)"))
+  @@index([id], map: "sandbox_instance_output_pressure_idx", where: raw("(\"retainedOutputBytes\" > 67108864)"))
   @@map("sandbox_instance")
 }
 
@@ -1129,11 +1131,13 @@ model SandboxOperation {
 /// byte stream; every other byte is an explicit gap. Written only under the
 /// operation row lock (H → S → O → output). `totalBytes` is the host-reported
 /// total: it is set exactly when the output completion watermark commits.
-/// Content expires 24 hours after the operation completes; the operation row
-/// (status and exit code) outlives it.
+/// Content is retained until sandbox output quota eviction or sandbox deletion.
 model SandboxCommandOutput {
   /// The owning operation's ID.
   id           String                        @id
+  /// Copied from the owning operation for quota scans. Nullable for additive
+  /// migration; the backfill and current writers always populate it.
+  sandboxId    String?
   createdAt    DateTime                      @default(now())
   updatedAt    DateTime                      @default(now()) @updatedAt
   /// Dispatch attempt that authored these bytes; a newer attempt resets them.
@@ -1142,6 +1146,7 @@ model SandboxCommandOutput {
   /// Aggregate byte offset just past the last accepted chunk.
   receivedEnd  BigInt                        @default(0)
   totalBytes   BigInt?
+  evictedAt    DateTime?
   headBytes    Int                           @default(0)
   tailBytes    Int                           @default(0)
   headSegments Int                           @default(0)
@@ -1151,6 +1156,7 @@ model SandboxCommandOutput {
   Operation    SandboxOperation              @relation(fields: [id], references: [id], onDelete: Cascade, onUpdate: Restrict)
   Segments     SandboxCommandOutputSegment[]
 
+  @@index([sandboxId, createdAt, id], map: "sandbox_command_stream_charged_idx", where: raw("((\"evictedAt\" IS NULL) AND ((\"headBytes\" + \"tailBytes\") > 0))"))
   @@map("sandbox_command_stream")
 }
 

@@ -1075,6 +1075,21 @@ export function installFenceTransaction(
           const values = query instanceof PrismaValue.Sql ? query.values : templateValues;
           const sql = parts.join("?");
           store.trace.push(`sql:${sql}`);
+          if (sql.includes('SET "retainedOutputBytes" = "retainedOutputBytes" +')) {
+            const sandbox = store.sandboxes.get(String(values[1]));
+            if (!sandbox) return [];
+            const retainedOutputBytes =
+              BigInt(String(sandbox.retainedOutputBytes ?? 0)) + BigInt(String(values[0]));
+            await model("sandboxes").updateMany({
+              where: { id: sandbox.id },
+              data: { retainedOutputBytes },
+            });
+            return [{ retainedOutputBytes }];
+          }
+          if (sql.includes('SELECT "retainedOutputBytes" FROM sandbox_instance')) {
+            const sandbox = store.sandboxes.get(String(values[0]));
+            return sandbox ? [{ retainedOutputBytes: sandbox.retainedOutputBytes ?? 0n }] : [];
+          }
           if (sql.includes("FROM credential_lease l")) return [];
           // Only the host lock statements (relay-fence.ts): a query that merely
           // reads `sandbox_host_storage_pool` or joins hosts by epoch (the

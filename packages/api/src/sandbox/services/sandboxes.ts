@@ -1788,6 +1788,9 @@ export const runCommand = serviceProcedure(
       [],
       commandInputSource(owner),
     );
+    const timeoutMs = encodeCommandTimeoutMs(
+      effectiveCommandTimeoutMs(input.timeoutMs, input.detached),
+    );
     // The reserved `tb:` namespace belongs to the orchestrator: only the build
     // principal, only under its own build id.
     if (isReservedInternalIdempotencyKey(input.idempotencyKey)) {
@@ -1813,7 +1816,7 @@ export const runCommand = serviceProcedure(
       kind: "RUN_COMMAND",
       fsProcess: { commandEnvironment: (env?.length ?? 0) > 0 },
       eventType: "sandbox.command_requested",
-      body: input,
+      body: { ...input, timeoutMs },
       payload: {
         // A COPY step runs the daemon's fixed helper: no argv/script/env.
         ...("buildCopy" in buildFields
@@ -1824,7 +1827,8 @@ export const runCommand = serviceProcedure(
         ...buildFields,
         cwd,
         ...(input.startEvidence ? { startEvidence: input.startEvidence } : {}),
-        timeoutMs: encodeCommandTimeoutMs(effectiveCommandTimeoutMs(input.timeoutMs)),
+        timeoutMs,
+        ...(input.detached === undefined ? {} : { detached: input.detached }),
         env,
         hasStdin: input.stdinBase64 != null,
         ...(input.stdinBase64 != null ? { stdinBase64: input.stdinBase64 } : {}),

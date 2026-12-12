@@ -303,7 +303,8 @@ rows. Rows never carry the request (command, argv, env, stdin, guest paths), the
 stored `result` JSON, the idempotency key or hash, or output bytes.
 `sandboxes.getOperationView` adds the host's error message (at most 1,024
 characters), the sandbox (`id`, `state`, `generation`) with its host's
-connection summary, and the output expiry time.
+connection summary. `outputExpiresAt` is null. See the
+[command output retention contract](native-http-contract.md#command-output).
 
 The detail page polls the operation only while it is in flight. Command output
 is read through `getCommandOutput` by one loop per open page, one request at a

@@ -29,8 +29,8 @@ const CLASSIFIED: Record<string, Partial<Record<ReaderClass, number>>> = {
   "packages/api/src/sandbox/action-receipts.ts": { authorization: 2 },
   // Current-placement host lock check.
   "packages/api/src/sandbox/host-admission.ts": { authorization: 2 },
-  // Process controls: the transport is the bound (current) host.
-  "packages/api/src/sandbox/process-controls.ts": { authorization: 8 },
+  // Live controls use the bound host. Terminal no-op receipts copy retained provenance.
+  "packages/api/src/sandbox/process-controls.ts": { authorization: 8, history: 2 },
   // Per-placement image-fetch byte accounting.
   "packages/api/src/sandbox/image-placement.ts": { history: 2 },
   // Host-copy release protection: an active operation's placement on this

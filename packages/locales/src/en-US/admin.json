@@ -501,7 +501,7 @@
       "commandTimeoutDefaultMs": "Default command timeout",
       "commandTimeoutMaxMs": "Longest command timeout",
       "outputMaxBytes": "Stored output per operation",
-      "outputRetentionMs": "Output kept after completion",
+      "sandboxOutputMaxBytes": "Retained command output per sandbox",
       "transferMaxBytes": "Largest file transfer",
       "transferDiskBytes": "Transfer spool disk budget",
       "transferOwnerActive": "Active transfers per owner",

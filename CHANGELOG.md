@@ -12,6 +12,13 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 - Webhook billing facts include `sandbox.created` and size, revision, and metadata captured at the transition.
 - Upgrade the server and worker together. An older worker skips `sandbox.created` and renders sandbox events without transition snapshots.
 
+- Detached sandbox commands default to no command timer. Foreground commands keep their two-minute default, and explicit command timers accept safe integer milliseconds.
+- Command history is available through `wssp sandbox ps --all`, the SDK and MCP. Cancelling a finished command succeeds with its recorded state.
+- Command output stays available until sandbox destruction or eviction at the 64 MiB sandbox retention limit. Drain older relay writers and retention workers before applying the counter backfill.
+- Rolling the server back below this release and forward again leaves the per-sandbox output quota approximate (output written by the older server is not charged); it corrects as sandboxes are destroyed.
+- `wssp sandbox stop-command <OPERATION_ID>` stops a background command (TERM, then KILL); `exec --help` documents waiting, `--detach` and its follow-ups.
+- Until hosts run this release, a host daemon on 1.6.0 refuses a command timer above 30 minutes with a per-operation error; commands without a timer (the detached default) work.
+- A `command_start` or SDK `commands.start` reply lost during the upgrade and retried with the same idempotency key gets an idempotency conflict; start it again with a new key.
 - **Breaking (host relay):** Upgrade the server and host daemons together. An older daemon cannot register for workloads and receives instructions to update `wssp`.
 - Template builds size published revisions from the measured root where capture shrinking is available. `wssp template builds start` and `get` report the minimum and default disk sizes.
 - Settings shows a recovery-required badge on affected tool sign-in rows.

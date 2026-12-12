@@ -11,6 +11,7 @@ vi.mock("@wssp/api/sandbox/budgets", () => ({
 
 import { randomUUID } from "node:crypto";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
+import { OUTPUT_HEAD_BYTES, SANDBOX_OUTPUT_RETENTION_BYTES } from "@wssp/sandbox-contracts";
 import { afterAll, expect, it, vi } from "vitest";
 import {
   seedSandboxInstance,
@@ -50,13 +51,12 @@ const {
   applyOperationResult,
   confirmOperationReceipt,
   recoverCommandOutput,
+  finishHostReconciliation,
 } = await import("./operation-handlers.js");
-const { purgeExpiredCommandOutput, readCommandOutputPage } = await import(
-  "@wssp/api/sandbox/command-output"
-);
+const { purgeDeletedSandboxOutput, readCommandOutputPage, sweepCommandOutputPressure } =
+  await import("@wssp/api/sandbox/command-output");
 afterAll(() => db.close());
 
-const HOUR = 3_600_000;
 const receipt = { bodyHash: "a".repeat(64), idempotencyKey: "cmd", kind: "command.run" };
 
 async function seed(state = "RUNNING" as const) {
@@ -146,8 +146,8 @@ async function seed(state = "RUNNING" as const) {
         }
       : {}),
   });
-  const page = (cursor?: string, now = new Date()) =>
-    readCommandOutputPage({ ownerId: id, operationId: operation.id, cursor, now });
+  const page = (cursor?: string) =>
+    readCommandOutputPage({ ownerId: id, operationId: operation.id, cursor });
   const rows = async () => ({
     header: await db.inspect.sandboxCommandOutput.findUnique({ where: { id: operation.id } }),
     segments: await db.inspect.sandboxCommandOutputSegment.count({
@@ -230,24 +230,27 @@ it("resumes at the committed old-epoch cursor and seals only after the explicit 
   ).toBeNull();
   expect(await acceptFencedBinaryChunk(s.chunk(1, 2, [0xac]))).toBe(false);
   const terminal = {
-    ...s.result("succeeded", { receipt, result: { exitCode: 7, outputBytes: 3 } }),
+    ...s.result("succeeded", { receipt, result: { exitCode: 7, outputBytes: 4 } }),
     sender,
   };
   expect(await applyOperationResult(terminal)).toEqual({ written: false, outputPending: true });
   expect(await s.page()).toMatchObject({ complete: false, receivedBytes: 2, gaps: [] });
+  const replay = s.chunk(0, 0, [0xe2, 0x82]);
   const gap = s.chunk(1, 3, [], { gapStart: 2 });
-  expect(
-    await acceptFencedOutputBatch({
+  const recover = (...frames: ReturnType<typeof s.chunk>[]) =>
+    acceptFencedOutputBatch({
       sender,
       operationId: s.operation.id,
       generation: 1,
       attempt: 1,
-      frames: [{ metadata: gap.output, body: gap.body }],
+      frames: frames.map(({ output: metadata, body }) => ({ metadata, body })),
       recovery: evidence,
       current: () => true,
-    }),
-  ).toBe(true);
+    });
+  expect(await recover(replay, gap)).toBe(true);
   expect(await recoverCommandOutput(evidence)).toEqual([2, 3]);
+  expect(await recover(s.chunk(2, 3, [0x7f]))).toBe(true);
+  expect(await recoverCommandOutput(evidence)).toEqual([3, 4]);
   expect(await applyOperationResult(terminal)).toEqual({ written: true });
   expect(await recoverCommandOutput(evidence)).toBeNull();
   const page = await s.page();
@@ -256,13 +259,20 @@ it("resumes at the committed old-epoch cursor and seals only after the explicit 
     exitCode: 7,
     complete: true,
     truncated: true,
-    receivedBytes: 3,
-    totalBytes: 3,
+    receivedBytes: 4,
+    totalBytes: 4,
     gaps: [{ start: 2, end: 3 }],
-    nextCursor: "1_3",
+    nextCursor: "1_4",
   });
-  expect(page.chunks).toEqual([{ stream: "stdout", offset: 0, data: "4oI=" }]);
-  expect(await s.page(page.nextCursor)).toMatchObject({ chunks: [], gaps: [], offset: 3 });
+  expect(page.chunks).toEqual([
+    { stream: "stdout", offset: 0, data: "4oI=" },
+    { stream: "stdout", offset: 3, data: "fw==" },
+  ]);
+  expect(await s.page(page.nextCursor)).toMatchObject({ chunks: [], gaps: [], offset: 4 });
+  expect((await s.rows()).header).toMatchObject({ sandboxId: s.sandbox.id });
+  expect(await db.inspect.sandbox.findUniqueOrThrow({ where: { id: s.sandbox.id } })).toMatchObject(
+    { retainedOutputBytes: 3n },
+  );
 });
 
 it("commits a restart's unknown-length trailing gap after an interim UNKNOWN", async () => {
@@ -296,6 +306,9 @@ it("commits a restart's unknown-length trailing gap after an interim UNKNOWN", a
   });
   expect(await recoverCommandOutput(lost)).toBeNull();
   expect(await acceptFencedBinaryChunk({ ...s.chunk(1, 2, [3]), sender })).toBe(false);
+  expect(await db.inspect.sandbox.findUniqueOrThrow({ where: { id: s.sandbox.id } })).toMatchObject(
+    { retainedOutputBytes: 2n },
+  );
 });
 
 it("records lost output under exact historical custody without changing a superseded outcome", async () => {
@@ -340,77 +353,22 @@ it("records lost output under exact historical custody without changing a supers
   expect(await confirmOperationReceipt({ ...lost, ...outcome })).toEqual(confirmation);
 });
 
-it("samples output expiry after waiting behind the header lock", async () => {
+it("recovers an old interim UNKNOWN and retains its prefix across maintenance", async () => {
   const s = await seed();
   expect(await acceptFencedBinaryChunk(s.chunk(0, 0, [1]))).toBe(true);
   expect(
     await applyOperationResult(s.result("unknown_outcome", { result: { exitCode: null } })),
   ).toEqual({ written: true });
-  const expiresAt = Date.now() + 1800;
   await db.inspect.sandboxOperation.update({
     where: { id: s.operation.id },
-    data: { completedAt: new Date(expiresAt - 24 * HOUR) },
+    data: { completedAt: new Date("2020-01-01") },
   });
-  const locked = Promise.withResolvers<void>();
-  const sweep = Promise.withResolvers<void>();
-  const sweeper = db.inspect.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT id FROM sandbox_command_stream WHERE id = ${s.operation.id} FOR UPDATE`;
-    locked.resolve();
-    await sweep.promise;
-    expect(await purgeExpiredCommandOutput(new Date(), 100, tx)).toBe(1);
-  });
-  await locked.promise;
-  const pending = recoverCommandOutput(s.result("unknown_outcome", { receipt }));
-  try {
-    await vi.waitFor(async () => {
-      const rows = await db.inspect.$queryRaw<{ waiting: boolean }[]>`
-        SELECT EXISTS (
-          SELECT 1 FROM pg_stat_activity
-          WHERE datname = current_database() AND wait_event_type = 'Lock'
-            AND query LIKE 'SELECT id FROM sandbox_command_stream%'
-        ) as waiting`;
-      expect(rows[0]?.waiting).toBe(true);
-    });
-    expect(Date.now()).toBeLessThan(expiresAt);
-    const wait = expiresAt - Date.now() + 30;
-    await new Promise((resolve) => setTimeout(resolve, wait));
-  } finally {
-    sweep.resolve();
-    await sweeper;
-  }
-  expect(await pending).toBeNull();
-  expect(await s.rows()).toEqual({ header: null, segments: 0 });
-});
-
-it("an earlier writer commits before the sweeper, and the expired prefix stays gone", async () => {
-  const s = await seed();
-  expect(await acceptFencedBinaryChunk(s.chunk(0, 0, [1]))).toBe(true);
-  expect(
-    await applyOperationResult(s.result("unknown_outcome", { result: { exitCode: null } })),
-  ).toEqual({ written: true });
-  const expiresAt = Date.now() + 1800;
-  await db.inspect.sandboxOperation.update({
-    where: { id: s.operation.id },
-    data: { completedAt: new Date(expiresAt - 24 * HOUR) },
-  });
-  const gate = db.pauseAt("append", { before: "$transaction.commit" });
-  const append = db.run("append", () => acceptFencedBinaryChunk(s.chunk(1, 1, [2])));
-  await gate.waitReached();
-  let sweep: Promise<number> | undefined;
-  try {
-    expect(Date.now()).toBeLessThan(expiresAt);
-    await new Promise((resolve) => setTimeout(resolve, expiresAt - Date.now() + 30));
-    sweep = db.run("sweep", () =>
-      db.prisma.$transaction((tx) => purgeExpiredCommandOutput(new Date(), 100, tx)),
-    );
-    await db.waitUntilBlocked("sweep", { by: "append" });
-  } finally {
-    gate.release();
-  }
-  expect(await append).toBe(true);
-  expect(await sweep).toBe(1);
-  expect(await recoverCommandOutput(s.result("unknown_outcome", { receipt }))).toBeNull();
-  expect((await s.rows()).header).toBeNull();
+  const signal = new AbortController().signal;
+  await purgeDeletedSandboxOutput("", signal);
+  await sweepCommandOutputPressure("", signal);
+  expect(await recoverCommandOutput(s.result("unknown_outcome", { receipt }))).toEqual([1, 1]);
+  expect(await acceptFencedBinaryChunk(s.chunk(1, 1, [2]))).toBe(true);
+  expect(await s.page()).toMatchObject({ receivedBytes: 2, retainedBytes: 2, expiresAt: null });
 });
 
 it("stale-generation output is fenced and writes no rows", async () => {
@@ -469,7 +427,7 @@ it("retains the exact head and tail of a >1 MiB run in real PostgreSQL within bo
   expect(Buffer.concat(bytes).equals(expected)).toBe(true);
 });
 
-it("expires output 24 hours after completion with status intact; retention purges only expired rows (fake clock)", async () => {
+it("retains completed output across age and stop, cleans it on confirmed destroy, and fences reads", async () => {
   const s = await seed();
   const other = await seed();
   expect(await acceptFencedBinaryChunk(s.chunk(0, 0, [1]))).toBe(true);
@@ -479,79 +437,290 @@ it("expires output 24 hours after completion with status intact; retention purge
       s.result("failed", { receipt, result: { exitCode: 2, outputBytes: 1 } }),
     ),
   ).toEqual({ written: true });
-  const completedAt = (
-    await db.inspect.sandboxOperation.findUniqueOrThrow({ where: { id: s.operation.id } })
-  ).completedAt!;
-  const expiry = new Date(completedAt.getTime() + 24 * HOUR);
-  expect(await s.page(undefined, new Date(expiry.getTime() - 1))).toMatchObject({
-    expiresAt: expiry.toISOString(),
-    exitCode: 2,
-  });
-  await expect(s.page(undefined, expiry)).rejects.toMatchObject({
-    status: 410,
-    data: { code: "OUTPUT_EXPIRED" },
-  });
-  // Before expiry this output survives a sweep; at expiry it goes, while the
-  // still-running operation's output stays. (Earlier tests in this file own
-  // older completed rows, so counts are not asserted here.)
-  await purgeExpiredCommandOutput(new Date(expiry.getTime() - 1));
-  expect((await s.rows()).segments).toBe(1);
-  expect(await purgeExpiredCommandOutput(expiry)).toBeGreaterThanOrEqual(1);
-  expect(await s.rows()).toEqual({ header: null, segments: 0 });
-  expect((await other.rows()).segments).toBe(1);
-  // Status and exit code outlive the content; reads stay typed expiry, never empty success.
-  expect(
-    await db.inspect.sandboxOperation.findUniqueOrThrow({ where: { id: s.operation.id } }),
-  ).toMatchObject({ state: "FAILED", result: { exitCode: 2, pid: 42, outputBytes: 1 } });
-  await expect(s.page(undefined, expiry)).rejects.toMatchObject({ status: 410 });
-});
-
-it("a long-lived interim UNKNOWN cannot accept output past its retention", async () => {
-  const s = await seed();
-  expect(await acceptFencedBinaryChunk(s.chunk(0, 0, [1]))).toBe(true);
-  expect(
-    await applyOperationResult(s.result("unknown_outcome", { result: { exitCode: null } })),
-  ).toEqual({ written: true });
   await db.inspect.sandboxOperation.update({
     where: { id: s.operation.id },
-    data: { completedAt: new Date(Date.now() - 25 * HOUR) },
+    data: { completedAt: new Date("2020-01-01") },
   });
-  expect(await acceptFencedBinaryChunk(s.chunk(1, 1, [2]))).toBe(false);
-  expect((await s.rows()).header).toMatchObject({ receivedEnd: 1n });
+  await db.inspect.sandbox.update({ where: { id: s.sandbox.id }, data: { state: "STOPPED" } });
+  await purgeDeletedSandboxOutput("", new AbortController().signal);
+  expect(await s.page()).toMatchObject({ retainedBytes: 1, expiresAt: null, exitCode: 2 });
+  await db.inspect.sandbox.update({ where: { id: s.sandbox.id }, data: { state: "DELETED" } });
+  await expect(s.page()).rejects.toMatchObject({ code: "NOT_FOUND" });
+  expect((await s.rows()).segments).toBe(1);
+  await purgeDeletedSandboxOutput("", new AbortController().signal);
+  expect(await s.rows()).toEqual({ header: null, segments: 0 });
+  expect((await other.rows()).segments).toBe(1);
+  expect(await db.inspect.sandbox.findUniqueOrThrow({ where: { id: s.sandbox.id } })).toMatchObject(
+    { retainedOutputBytes: 0n },
+  );
 });
 
-it("C26 a later exact receipt never extends the first completion's retention deadline", async () => {
+it("releases a replaced attempt charge and keeps output through cancellation", async () => {
   const s = await seed();
-  expect(await acceptFencedBinaryChunk(s.chunk(0, 0, [1, 2]))).toBe(true);
-  // The reconnect's interim UNKNOWN at T0 owns the retention deadline.
-  expect(
-    await applyOperationResult(
-      s.result("unknown_outcome", { receipt, result: { exitCode: null, outputBytes: 2 } }),
-    ),
-  ).toEqual({ written: true });
-  const interim = await db.inspect.sandboxOperation.findUniqueOrThrow({
+  const owner = { kind: "session" as const, ownerId: s.id };
+  const { cancelAction } = await import("@wssp/api/sandbox/process-controls");
+  await acceptFencedBinaryChunk(s.chunk(0, 0, [1, 2, 3]));
+  await db.inspect.sandboxOperation.update({
     where: { id: s.operation.id },
+    data: { dispatchAttempt: 2, acceptedAttempt: 2 },
   });
-  expect(interim.completedAt).not.toBeNull();
-  await new Promise((resolve) => setTimeout(resolve, 5));
-  // The host's exact receipt reconciles the outcome later; retention stays at T0.
+  const oldCursor = (await s.page()).nextCursor;
+  expect(await acceptFencedBinaryChunk({ ...s.chunk(0, 0, [4], { attempt: 2 }), attempt: 2 })).toBe(
+    true,
+  );
+  expect(await s.page(oldCursor)).toMatchObject({ reset: true, retainedBytes: 1 });
+  const cancel = await cancelAction(owner, {
+    operationId: s.operation.id,
+    idempotencyKey: randomUUID(),
+  });
+  expect(cancel.state).toBe("CANCEL_REQUESTED");
+  const drained = { ...s.chunk(1, 1, [5], { attempt: 2 }), attempt: 2 };
+  expect(await acceptFencedBinaryChunk(drained)).toBe(true);
   expect(
-    await applyOperationResult(
-      s.result("succeeded", { receipt, result: { exitCode: 0, outputBytes: 2 } }),
-    ),
+    await applyOperationResult({
+      ...s.result("cancelled", { receipt }),
+      attempt: 2,
+      result: commandResultFixture(
+        { ...s.operation, dispatchAttempt: 2 },
+        { exitCode: null, outputBytes: 2 },
+      ),
+      error: { code: "cancelled", message: "Cancelled." },
+    }),
   ).toEqual({ written: true });
-  const reconciled = await db.inspect.sandboxOperation.findUniqueOrThrow({
-    where: { id: s.operation.id },
-  });
-  expect(reconciled.state).toBe("SUCCEEDED");
-  expect(reconciled.completedAt?.getTime()).toBe(interim.completedAt?.getTime());
-  // Output expires from the first completion, not from the replay.
-  const expiry = new Date(interim.completedAt!.getTime() + 24 * HOUR);
-  expect(await s.page(undefined, new Date(expiry.getTime() - 1))).toMatchObject({
-    receivedBytes: 2,
-  });
-  await expect(s.page(undefined, expiry)).rejects.toMatchObject({ status: 410 });
+  expect(await s.page()).toMatchObject({ state: "CANCELLED", retainedBytes: 2, totalBytes: 2 });
+  expect(await db.inspect.sandbox.findUniqueOrThrow({ where: { id: s.sandbox.id } })).toMatchObject(
+    { retainedOutputBytes: 2n },
+  );
 });
+
+it("rejects legacy purged output only with recorded nonzero byte evidence", async () => {
+  const s = await seed();
+  await db.inspect.sandboxOperation.update({
+    where: { id: s.operation.id },
+    data: { state: "SUCCEEDED", result: { exitCode: 0, outputBytes: 0 } },
+  });
+  expect(await s.page()).toMatchObject({ chunks: [], retainedBytes: 0, complete: true });
+  await db.inspect.sandboxOperation.update({
+    where: { id: s.operation.id },
+    data: { result: { exitCode: 0, outputBytes: 9 } },
+  });
+  await expect(s.page("1_9")).rejects.toMatchObject({
+    status: 410,
+    data: { code: "OUTPUT_EXPIRED", evicted: false },
+  });
+});
+
+it("counts concurrent ingress once, then evicts the oldest inactive output on pressure", async () => {
+  const s = await seed();
+  const cap = BigInt(SANDBOX_OUTPUT_RETENTION_BYTES);
+  const seedVictim = async (bytes: number, year: number) => {
+    const victim = await seedAcceptedOperation(db.inspect, {
+      data: {
+        userId: s.id,
+        sandboxId: s.sandbox.id,
+        kind: "RUN_COMMAND",
+        state: "UNKNOWN_OUTCOME",
+        generation: 1,
+        idempotencyKey: randomUUID(),
+        requestBodyHash: "a".repeat(64),
+        completedAt: new Date(Date.UTC(year, 0, 1)),
+        dispatchAttempt: 1,
+        dispatchedHostId: s.host.id,
+        dispatchedConnectionEpoch: 1,
+      },
+    });
+    await db.inspect.sandboxCommandOutput.create({
+      data: {
+        id: victim.id,
+        sandboxId: s.sandbox.id,
+        createdAt: new Date(Date.UTC(year, 0, 1)),
+        attempt: 1,
+        headBytes: bytes,
+        headSegments: 1,
+        nextSequence: 1,
+        receivedEnd: BigInt(bytes),
+        Segments: {
+          create: {
+            tail: false,
+            startOffset: 0n,
+            endOffset: BigInt(bytes),
+            bytes: new Uint8Array(bytes),
+            stderrMask: new Uint8Array(Math.ceil(bytes / 8)),
+          },
+        },
+      },
+    });
+    return victim;
+  };
+  const older = await seedVictim(2, 2020);
+  const newer = await seedVictim(1, 2021);
+  // Model an already-filled sandbox; the test only loads the small pressure delta and victims.
+  await db.inspect.sandbox.update({
+    where: { id: s.sandbox.id },
+    data: { retainedOutputBytes: cap },
+  });
+  const frame = s.chunk(0, 0, [7, 8]);
+  expect(
+    await Promise.all([acceptFencedBinaryChunk(frame), acceptFencedBinaryChunk(frame)]),
+  ).toEqual([true, true]);
+  expect(await db.inspect.sandbox.findUniqueOrThrow({ where: { id: s.sandbox.id } })).toMatchObject(
+    { retainedOutputBytes: cap },
+  );
+  const header = (id: string) =>
+    db.inspect.sandboxCommandOutput.findUniqueOrThrow({ where: { id } });
+  expect(await header(older.id)).toMatchObject({ evictedAt: expect.any(Date), headBytes: 0 });
+  expect(await header(newer.id)).toMatchObject({ evictedAt: null, headBytes: 1 });
+  expect((await s.rows()).header).toMatchObject({ evictedAt: null, headBytes: 2 });
+  expect(
+    await db.inspect.sandboxCommandOutputSegment.count({ where: { outputId: older.id } }),
+  ).toBe(0);
+  await expect(
+    readCommandOutputPage({ ownerId: s.id, operationId: older.id, cursor: "1_2" }),
+  ).rejects.toMatchObject({ status: 410, data: { code: "OUTPUT_EXPIRED", evicted: true } });
+  const evictedFrame = {
+    ...s.chunk(1, 2, [9]),
+    operationId: older.id,
+    output: { ...s.chunk(1, 2, [9]).output, streamId: older.id, operationId: older.id },
+  };
+  expect(await acceptFencedBinaryChunk(evictedFrame)).toBe(true);
+  expect(await header(older.id)).toMatchObject({ evictedAt: expect.any(Date), headBytes: 0 });
+});
+
+it.each(["seal", "restart loss", "new attempt"] as const)(
+  "keeps the evicted output cursor durable through %s",
+  async (ending) => {
+    const s = await seed();
+    const first = s.chunk(0, 0, [1, 2]);
+    expect(await acceptFencedBinaryChunk(first)).toBe(true);
+    expect(
+      await applyOperationResult(s.result("unknown_outcome", { result: { exitCode: null } })),
+    ).toEqual({ written: true });
+    const beforeEviction = (await s.rows()).header!;
+    // Model a full sandbox with one older eligible window to debit.
+    await db.inspect.sandbox.update({
+      where: { id: s.sandbox.id },
+      data: { retainedOutputBytes: capBytes + 2n },
+    });
+    await sweepCommandOutputPressure("", new AbortController().signal);
+    const expired = { status: 410, data: { code: "OUTPUT_EXPIRED", evicted: true } };
+    const assertTombstone = async (cursor: Record<string, unknown>) => {
+      const rows = await s.rows();
+      expect(rows.segments).toBe(0);
+      expect(rows.header).toMatchObject({
+        evictedAt: expect.any(Date),
+        headBytes: 0,
+        tailBytes: 0,
+        headSegments: 0,
+        tailSegments: 0,
+        ...cursor,
+      });
+      expect(await retainedBytes(s)).toEqual({ retainedOutputBytes: capBytes });
+      await expect(s.page("1_2")).rejects.toMatchObject(expired);
+      return rows.header!;
+    };
+    const tombstone = await assertTombstone({
+      attempt: 1,
+      nextSequence: 1,
+      receivedEnd: 2n,
+      recent: beforeEviction.recent,
+    });
+    const next = s.chunk(1, 2, [3]);
+    expect(await acceptFencedBinaryChunk(next)).toBe(true);
+    expect(await acceptFencedBinaryChunk(first)).toBe(true);
+    await expect(acceptFencedBinaryChunk(s.chunk(1, 2, [9]))).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+    });
+    await expect(acceptBatch(s, [s.chunk(2, 4, [9])])).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+    });
+    expect(await acceptBatch(s, [s.chunk(2, 3, [4])], { current: () => false })).toBe(false);
+    const afterSingle = await assertTombstone({
+      evictedAt: tombstone.evictedAt,
+      nextSequence: 2,
+      receivedEnd: 3n,
+    });
+    expect(afterSingle.recent).toMatchObject([{ sequence: 0 }, { sequence: 1 }]);
+
+    await db.inspect.sandboxHost.update({ where: { id: s.host.id }, data: { connectionEpoch: 2 } });
+    const sender = { ...s.sender, connectionEpoch: 2 };
+    const evidence = { ...s.result("unknown_outcome", { receipt }), sender };
+    expect(await recoverCommandOutput(evidence)).toEqual([2, 3]);
+    const gap = s.chunk(2, 5, [], { gapStart: 3 });
+    const suffix = s.chunk(3, 5, [6]);
+    const recover = (...frames: ChunkInput[]) =>
+      acceptFencedOutputBatch({
+        sender,
+        operationId: s.operation.id,
+        generation: 1,
+        attempt: 1,
+        frames: frames.map(({ output: metadata, body }) => ({ metadata, body })),
+        current: () => true,
+        recovery: evidence,
+      });
+    expect(await recover(next, gap, suffix)).toBe(true);
+    expect(await recoverCommandOutput(evidence)).toEqual([4, 6]);
+    const advanced = await assertTombstone({ nextSequence: 4, receivedEnd: 6n, totalBytes: null });
+
+    if (ending === "restart loss") {
+      const lost = {
+        ...evidence,
+        result: { outputLost: true },
+        error: { code: "unknown_outcome" as const, message: "unknown_outcome" },
+      };
+      const outcome = await applyOperationResult(lost);
+      expect(outcome).toEqual({ written: true });
+      expect(await confirmOperationReceipt({ ...lost, ...outcome })).toMatchObject({
+        retireCommand: true,
+      });
+      expect(await recoverCommandOutput(evidence)).toBeNull();
+      expect(await recover(s.chunk(4, 6, [7]))).toBe(false);
+      expect(await assertTombstone({ nextSequence: 4, receivedEnd: 6n, totalBytes: null })).toEqual(
+        advanced,
+      );
+      return;
+    }
+
+    const seal = (outputBytes: number, state = "succeeded") =>
+      applyOperationResult({
+        ...s.result(state, {
+          receipt,
+          result: { exitCode: state === "succeeded" ? 0 : null, outputBytes },
+        }),
+        sender,
+      });
+    expect(await seal(7)).toEqual({ written: false, outputPending: true });
+    expect(await recoverCommandOutput(evidence)).toEqual([4, 6]);
+    expect(await seal(6, ending === "seal" ? "succeeded" : "unknown_outcome")).toEqual({
+      written: true,
+    });
+    expect(await recoverCommandOutput(evidence)).toBeNull();
+    await assertTombstone({ nextSequence: 4, receivedEnd: 6n, totalBytes: 6n });
+    if (ending === "seal") return;
+
+    // Model an authorized new dispatch, with all normal relay admission checks.
+    await db.inspect.sandboxOperation.update({
+      where: { id: s.operation.id },
+      data: {
+        state: "RUNNING",
+        dispatchAttempt: 2,
+        acceptedAttempt: 2,
+        dispatchedConnectionEpoch: 2,
+      },
+    });
+    expect(await recover(first)).toBe(false);
+    expect(
+      await acceptFencedBinaryChunk({ ...s.chunk(0, 0, [7], { attempt: 2 }), attempt: 2, sender }),
+    ).toBe(true);
+    await assertTombstone({
+      evictedAt: tombstone.evictedAt,
+      attempt: 2,
+      nextSequence: 1,
+      receivedEnd: 1n,
+      totalBytes: null,
+      recent: [{ sequence: 0 }],
+    });
+  },
+);
 
 it("C26 output of a permanently superseded command reports completion", async () => {
   const s = await seed(); // still RUNNING
@@ -562,89 +731,188 @@ it("C26 output of a permanently superseded command reports completion", async ()
   expect(await acceptFencedBinaryChunk(s.chunk(1, 2, [3]))).toBe(false);
   expect(await s.page()).toMatchObject({ receivedBytes: 2, complete: true, totalBytes: null });
 });
-it("C26 real lifecycle supersession and reconciliation never restart retention, even already expired", async () => {
-  const { killSandbox } = await import("../../../../packages/api/src/sandbox/services/sandboxes");
-  const { finishHostReconciliation } = await import("./operation-handlers.js");
 
-  // A command completes UNKNOWN_OUTCOME at T0; that first completion owns the
-  // output-retention deadline no matter how often later lifecycles supersede it.
-  const s = await seed();
-  expect(await acceptFencedBinaryChunk(s.chunk(0, 0, [1, 2]))).toBe(true);
-  const t0 = new Date();
-  expect(
-    await applyOperationResult(
-      s.result("unknown_outcome", { receipt, result: { exitCode: null, outputBytes: 2 } }),
-      () => t0,
-    ),
-  ).toEqual({ written: true });
-  const owner = { kind: "session" as const, ownerId: s.id };
-  // T1: a real lifecycle intent (kill) advances the generation and retires the
-  // UNKNOWN command.
-  await killSandbox(owner, { id: s.sandbox.id, idempotencyKey: `kill-a-${randomUUID()}` });
-  const retired = await db.inspect.sandboxOperation.findUniqueOrThrow({
-    where: { id: s.operation.id },
-  });
-  expect(retired).toMatchObject({ state: "CANCEL_REQUESTED", errorCode: "superseded" });
-  expect(retired.completedAt?.getTime()).toBe(t0.getTime());
-  // T2: a repeated lifecycle (a retried kill) retires the retired row again —
-  // the deadline still must not move.
-  const { retireSupersededOperations } = await import("@wssp/api/sandbox/relay-fence");
+const windowBytes = 1024 * 1024;
+const capBytes = BigInt(SANDBOX_OUTPUT_RETENTION_BYTES);
+
+/** Seed committed windows with exact segment lengths and the same charge as
+ * the migration backfill, without thousands of relay round trips. */
+async function seedWindows(
+  s: Seeded,
+  count: number,
+  bytes: number,
+  createdAt: Date,
+  state: "RUNNING" | "SUCCEEDED" = "SUCCEEDED",
+) {
+  const ids = Array.from({ length: count }, () => randomUUID()).sort();
+  const headBytes = Math.min(bytes, OUTPUT_HEAD_BYTES);
+  const tailBytes = bytes - headBytes;
+  // Zero-byte fixtures here are already-evicted tombstones.
+  const evictedAt = bytes === 0 ? createdAt : null;
   await db.inspect.$transaction(async (tx) => {
-    await retireSupersededOperations(tx, s.id, s.sandbox.id, 99, new Date());
+    await tx.sandboxOperation.createMany({
+      data: ids.map((id) => ({
+        id,
+        userId: s.id,
+        sandboxId: s.sandbox.id,
+        kind: "RUN_COMMAND",
+        state,
+        generation: 1,
+        idempotencyKey: id,
+        requestBodyHash: s.operation.requestBodyHash,
+        requestDigestScheme: s.operation.requestDigestScheme,
+        digestContext: {},
+        createdAt,
+        completedAt: state === "SUCCEEDED" ? new Date() : null,
+      })),
+    });
+    await tx.sandboxCommandOutput.createMany({
+      data: ids.map((id) => ({
+        id,
+        sandboxId: s.sandbox.id,
+        attempt: 1,
+        receivedEnd: BigInt(bytes),
+        headBytes,
+        tailBytes,
+        headSegments: Math.ceil(headBytes / 8192),
+        tailSegments: Math.ceil(tailBytes / 8192),
+        createdAt,
+        evictedAt,
+      })),
+    });
+    await tx.$executeRaw`
+      INSERT INTO sandbox_command_stream_segment
+        (id, "outputId", tail, "startOffset", "endOffset", bytes, "stderrMask")
+      SELECT h.id || ':' || start, h.id, start >= ${OUTPUT_HEAD_BYTES}, start, start + length,
+        decode(repeat('00', length), 'hex'), decode(repeat('00', (length + 7) / 8), 'hex')
+      FROM sandbox_command_stream h
+      CROSS JOIN LATERAL generate_series(0, h."headBytes" + h."tailBytes" - 1, 8192) AS offsets(start)
+      CROSS JOIN LATERAL (SELECT LEAST(8192, h."headBytes" + h."tailBytes" - start) AS length) piece
+      WHERE h.id = ANY(${ids}::text[])`;
+    await tx.sandbox.update({
+      where: { id: s.sandbox.id },
+      data: { retainedOutputBytes: { increment: BigInt(count * bytes) } },
+    });
   });
-  const retiredAgain = await db.inspect.sandboxOperation.findUniqueOrThrow({
-    where: { id: s.operation.id },
-  });
-  expect(retiredAgain).toMatchObject({ state: "CANCEL_REQUESTED", errorCode: "superseded" });
-  expect(retiredAgain.completedAt?.getTime()).toBe(t0.getTime());
+  return ids;
+}
 
-  // Host-inventory reconciliation of the retired, never-reported command must
-  // not move the deadline either.
-  await db.inspect.sandboxHost.update({
-    where: { id: s.host.id },
-    data: { connectionEpoch: 2 },
+function retainedBytes(s: Seeded) {
+  return db.inspect.sandbox.findUniqueOrThrow({
+    where: { id: s.sandbox.id },
+    select: { retainedOutputBytes: true },
   });
+}
+
+function evictedIds(ids: string[]) {
+  return db.inspect.sandboxCommandOutput
+    .findMany({
+      where: { id: { in: ids }, evictedAt: { not: null } },
+      select: { id: true },
+      orderBy: { id: "asc" },
+    })
+    .then((rows) => rows.map(({ id }) => id));
+}
+
+it.each(["STOPPED", "DELETED"] as const)(
+  "sweeps seeded pressure for an idle sandbox in state %s only if it is extant",
+  async (state) => {
+    const s = await seed();
+    const ids = await seedWindows(s, 65, windowBytes, new Date("2020-01-01"));
+    await db.inspect.sandbox.update({ where: { id: s.sandbox.id }, data: { state } });
+    const signal = new AbortController().signal;
+    await sweepCommandOutputPressure("", signal);
+    if (state === "DELETED") {
+      expect(await evictedIds(ids)).toEqual([]);
+      expect(await retainedBytes(s)).toEqual({ retainedOutputBytes: 65n * BigInt(windowBytes) });
+      await purgeDeletedSandboxOutput("", signal);
+      expect(await db.inspect.sandboxCommandOutput.count({ where: { id: { in: ids } } })).toBe(0);
+      expect(await retainedBytes(s)).toEqual({ retainedOutputBytes: 0n });
+    } else {
+      expect(await evictedIds(ids)).toEqual(ids.slice(0, 1));
+      expect(await retainedBytes(s)).toEqual({ retainedOutputBytes: capBytes });
+    }
+  },
+);
+
+it("keeps active windows and resumes pressure after reconnect settles a command UNKNOWN", async () => {
+  const s = await seed();
+  const active = await seedWindows(s, 64, windowBytes, new Date("2020-01-01"), "RUNNING");
+  expect(await acceptFencedBinaryChunk(s.chunk(0, 0, [7]))).toBe(true);
+  const signal = new AbortController().signal;
+  await sweepCommandOutputPressure("", signal);
+  expect(await retainedBytes(s)).toEqual({ retainedOutputBytes: capBytes + 1n });
+  expect(await evictedIds([...active, s.operation.id])).toEqual([]);
+
+  await db.inspect.sandboxHost.update({ where: { id: s.host.id }, data: { connectionEpoch: 2 } });
+  expect(await finishHostReconciliation({ ...s.sender, connectionEpoch: 2 })).toBe(true);
   expect(
-    await finishHostReconciliation({ userId: s.id, hostId: s.host.id, connectionEpoch: 2 }),
-  ).toBe(true);
-  const reconciled = await db.inspect.sandboxOperation.findUniqueOrThrow({
-    where: { id: s.operation.id },
-  });
-  expect(reconciled.state).toBe("UNKNOWN_OUTCOME");
-  expect(reconciled.completedAt?.getTime()).toBe(t0.getTime());
-  // Reads still answer against the T0 deadline.
-  expect(await s.page(undefined, new Date(t0.getTime() + 24 * HOUR - 1))).toMatchObject({
-    receivedBytes: 2,
-  });
-  await expect(s.page(undefined, new Date(t0.getTime() + 24 * HOUR))).rejects.toMatchObject({
+    await db.inspect.sandboxOperation.findUniqueOrThrow({ where: { id: s.operation.id } }),
+  ).toMatchObject({ state: "UNKNOWN_OUTCOME" });
+  expect(await retainedBytes(s)).toEqual({ retainedOutputBytes: capBytes + 1n });
+  await sweepCommandOutputPressure("", signal);
+  expect(await evictedIds([...active, s.operation.id])).toEqual([s.operation.id]);
+  expect(await retainedBytes(s)).toEqual({ retainedOutputBytes: capBytes });
+  await expect(s.page("1_1")).rejects.toMatchObject({
     status: 410,
+    data: { code: "OUTPUT_EXPIRED", evicted: true },
   });
+});
 
-  // Already expired at supersession time: retirement must not resurrect it.
-  const old = await seed();
-  expect(await acceptFencedBinaryChunk(old.chunk(0, 0, [9]))).toBe(true);
-  const t0Expired = new Date(Date.now() - 25 * HOUR);
+it("bounds the charged horizon before eligibility and retries it after settlement", async () => {
+  const s = await seed();
+  const active = await seedWindows(s, 513, 1, new Date("2020-01-01"), "RUNNING");
+  const newer = await seedWindows(s, 64, windowBytes, new Date("2021-01-01"));
+  const signal = new AbortController().signal;
+  const sweep = () => sweepCommandOutputPressure("", signal);
+
+  await sweep();
+  expect(await retainedBytes(s)).toEqual({ retainedOutputBytes: capBytes + 513n });
+  expect(await evictedIds([...active, ...newer])).toEqual([]);
+
+  await db.inspect.sandboxOperation.updateMany({
+    where: { id: { in: active } },
+    data: { state: "SUCCEEDED", completedAt: new Date() },
+  });
+  await db.inspect.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM sandbox_mutation_operation WHERE id = ${active[0]} FOR UPDATE`;
+    await sweep();
+    expect(await evictedIds(active)).toEqual(active.slice(1, 129));
+  });
+  await sweep();
+  expect(await evictedIds(active)).toEqual(active.slice(0, 256));
+  expect(await evictedIds(newer)).toEqual([]);
+  expect(await retainedBytes(s)).toEqual({ retainedOutputBytes: capBytes + 257n });
+});
+
+it("caps ingress reclamation at one victim batch and resumes past tombstones", async () => {
+  const s = await seed();
+  const tombstones = await seedWindows(s, 150, 0, new Date("2020-01-01"));
+  const tiny = await seedWindows(s, 132, 1, new Date("2021-01-01"));
+  const full = await seedWindows(s, 63, windowBytes, new Date("2022-01-01"));
+  const rest = await seedWindows(s, 1, windowBytes - tiny.length, new Date("2022-01-02"));
+  expect(await retainedBytes(s)).toEqual({ retainedOutputBytes: capBytes });
+
   expect(
-    await applyOperationResult(
-      old.result("unknown_outcome", { receipt, result: { exitCode: null, outputBytes: 1 } }),
-      () => t0Expired,
+    await acceptFencedBinaryChunk(
+      s.chunk(
+        0,
+        0,
+        Array.from(tiny, () => 7),
+      ),
     ),
-  ).toEqual({ written: true });
-  await killSandbox(
-    { kind: "session", ownerId: old.id },
-    { id: old.sandbox.id, idempotencyKey: `kill-c-${randomUUID()}` },
-  );
-  const retiredOld = await db.inspect.sandboxOperation.findUniqueOrThrow({
-    where: { id: old.operation.id },
+  ).toBe(true);
+  expect(await evictedIds(tiny)).toEqual(tiny.slice(0, 128));
+  expect(await retainedBytes(s)).toEqual({ retainedOutputBytes: capBytes + 4n });
+  await sweepCommandOutputPressure("", new AbortController().signal);
+  expect(await evictedIds(tiny)).toEqual(tiny);
+  expect(await evictedIds(tombstones)).toEqual(tombstones);
+  expect(await evictedIds([...full, ...rest, s.operation.id])).toEqual([]);
+  expect(await retainedBytes(s)).toEqual({ retainedOutputBytes: capBytes });
+  expect((await s.rows()).header).toMatchObject({
+    sandboxId: s.sandbox.id,
+    headBytes: tiny.length,
   });
-  expect(retiredOld).toMatchObject({ state: "CANCEL_REQUESTED", errorCode: "superseded" });
-  expect(retiredOld.completedAt?.getTime()).toBe(t0Expired.getTime());
-  await expect(old.page()).rejects.toMatchObject({
-    status: 410,
-    data: { code: "OUTPUT_EXPIRED" },
-  });
-  await purgeExpiredCommandOutput(new Date());
-  expect(await old.rows()).toEqual({ header: null, segments: 0 });
 });
 
 // ── D3b: batched admission and negotiated chunk sizes ──

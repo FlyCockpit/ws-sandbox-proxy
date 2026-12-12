@@ -28,7 +28,9 @@ const db = await pgTestDatabase();
 const access = await import("../lib/sdk-key-access");
 const digests = await import("./idempotency");
 const services = await import("./services/sandboxes");
-const { createSandboxInput, runCommandInput } = await import("./contracts");
+const { createSandboxInput, runCommandInput, SANDBOX_COMMAND_TIMEOUT_DEFAULT_MS } = await import(
+  "./contracts"
+);
 const { mutationOperationReceipt, probeSandboxReceipt } = await import("./sdk-mutations");
 const { bindHostSandboxProbe } = await import("./host-image-verifier");
 const { deleteHost } = await import("./services/hosts");
@@ -181,12 +183,16 @@ it.each(["same", "other"])(
         generation: 1,
         state: "QUEUED",
         ...digests.requestDigestMetadata(),
-        requestBodyHash: digests.hashOperationRequestBody(input, "RUN_COMMAND", {
-          ownerId: f.ownerId,
-          hostId: f.host.id,
-          hostOwnerId: f.ownerId,
-          authorizingKeyId: winnerPrincipal.keyId,
-        }),
+        requestBodyHash: digests.hashOperationRequestBody(
+          { ...input, timeoutMs: SANDBOX_COMMAND_TIMEOUT_DEFAULT_MS },
+          "RUN_COMMAND",
+          {
+            ownerId: f.ownerId,
+            hostId: f.host.id,
+            hostOwnerId: f.ownerId,
+            authorizingKeyId: winnerPrincipal.keyId,
+          },
+        ),
       },
     });
     const digest = vi.spyOn(digests, "hashOperationRequestBody");
@@ -299,7 +305,7 @@ it.each(["success", "error"])(
   },
 );
 
-it("session_reads_retained_history_after_host_deletion", async () => {
+it("a session reads retained status after host deletion and cannot read destroyed sandbox output", async () => {
   const f = await fixture();
   const owner = { kind: "session" as const, ownerId: f.ownerId };
   await db.prisma.$transaction(async (tx) => {
@@ -341,15 +347,15 @@ it("session_reads_retained_history_after_host_deletion", async () => {
     },
   });
   await db.inspect.sandboxCommandOutput.create({
-    data: { id: op.id, attempt: 1, receivedEnd: 0, totalBytes: 0 },
+    data: { id: op.id, sandboxId: op.sandboxId, attempt: 1, receivedEnd: 0, totalBytes: 0 },
   });
   await deleteHost(owner, { id: f.host.id });
   expect(await db.inspect.sandboxHost.findUnique({ where: { id: f.host.id } })).toBeNull();
   expect((await services.getSandbox(owner, { id: f.sandbox.id })).id).toBe(f.sandbox.id);
   expect((await services.getOperation(owner, { operationId: op.id })).id).toBe(op.id);
-  expect(
-    await services.getCommandOutput(owner, { operationId: op.id, maxBytes: 1024 }),
-  ).toMatchObject({ complete: true });
+  await expect(
+    services.getCommandOutput(owner, { operationId: op.id, maxBytes: 1024 }),
+  ).rejects.toMatchObject({ code: "NOT_FOUND" });
   await expect(
     services.getSandbox({ kind: "session", ownerId: f.k2.keyId }, { id: f.sandbox.id }),
   ).rejects.toMatchObject({ code: "NOT_FOUND" });
@@ -485,12 +491,15 @@ it("3B operation and action writers bind request HMAC to owner, original host an
     where: { id: accepted.operationId },
   });
   expect(row.requestBodyHash).toBe(
-    digests.hashRequestBody(input, {
-      ownerId: f.ownerId,
-      hostId: f.host.id,
-      hostOwnerId: f.ownerId,
-      authorizingKeyId: f.k1.keyId,
-    }),
+    digests.hashRequestBody(
+      { ...input, timeoutMs: SANDBOX_COMMAND_TIMEOUT_DEFAULT_MS },
+      {
+        ownerId: f.ownerId,
+        hostId: f.host.id,
+        hostOwnerId: f.ownerId,
+        authorizingKeyId: f.k1.keyId,
+      },
+    ),
   );
   bindHostSandboxProbe(async () => "guest_ready");
   const probe = { id: f.sandbox.id, idempotencyKey: randomUUID() };

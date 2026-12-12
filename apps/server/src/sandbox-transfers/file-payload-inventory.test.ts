@@ -83,8 +83,8 @@ describe("file payload inventory", () => {
       "SandboxImageUploadSession.wrappedKey",
       "SandboxImageUploadSession.wrappedKeyNonce",
       // Bounded command output, the C26 class: a failed build step's output
-      // tail, copied from its command output so it outlives the 24 h output
-      // retention (template builds §3.3). Never file content; its 8 KiB bound
+      // tail, copied from its command output so it outlives the build sandbox
+      // (template builds §3.3). Never file content; its 8 KiB bound
       // is a CHECK, pinned below.
       "SandboxTemplateBuild.failureTail",
       // Preview tunnels: the sealed admin service credential, never file content.

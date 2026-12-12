@@ -32,6 +32,25 @@ wssp template list
 wssp logout                      # name the login, ask, revoke its key and remove it (`--yes` in scripts)
 ```
 
+A day-long detached command requires an eligible sandbox lease long enough to
+cover the job. The first command below prints its operation ID.
+
+```sh
+wssp sandbox exec --detach my-sandbox -- sleep 86400
+wssp sandbox logs --follow <operation-id>
+wssp sandbox ps --all my-sandbox
+wssp sandbox stop-command <operation-id>
+```
+
+A detached command runs until it exits, is stopped, hits an explicit
+`--timeout`, or the sandbox stops (including lease expiry) or is destroyed.
+A host reload or update drains running commands up to its quiesce limit,
+then stops the rest. An outage also ends the command if it lasts longer
+than the host’s `max_carry`. Stopping a finished command succeeds.
+`ps --all` shows command history, including literal arguments visible to
+anyone with `commands:read` on the sandbox. Its end time shows when the
+outcome was first recorded.
+
 As a host operator, every host command lives under `wssp host`:
 
 ```sh
@@ -548,8 +567,10 @@ watermark; the completion owner may still publish later bytes and a final outcom
 The server stores accepted chunks durably (first 256 KiB plus rolling final
 768 KiB per command) and ACKs only after the storing transaction commits. The
 final result's `outputBytes` commits the completion watermark; a chunk arriving
-after it is refused and its bytes read back as a trailing gap. Content expires
-24 hours after the command completes. Output is read through
+after it is refused and its bytes read back as a trailing gap. Output stays
+until sandbox destruction or quota eviction. The sandbox retains up to 64 MiB
+plus active command windows after pressure converges, evicting the oldest
+commands’ output first. Output is read through
 `GET /v1/operations/{id}/output`; see `docs/design/native-http-contract.md`.
 Disconnect/restart never reruns a command to reconstruct output.
 
@@ -803,19 +824,24 @@ retry; recover through sandbox stop/kill. Unknown lifecycle outcomes require sep
 host authority loss revokes old workers and a new relay epoch never adopts old
 pipes. Revoking an SDK key does not cancel commands already accepted.
 
-Command timeoutMs=0 means no separate command timer when
-`limits.commandTimeoutZero` is true; omission remains 120000 ms and positive
-maximum 1800000 ms. Lease/authority, the 5000 ms guest bootstrap budget and
-15-second host setup bound after the tools probe still apply. Waits use finite
-waitTimeoutMs, not guestTimeoutMs or the former wait-only timeoutMs alias.
+Command `timeoutMs` defaults to 120000 ms for foreground commands and 0 for
+detached commands. Zero disables the command timer when
+`limits.commandTimeoutZero` is true. Positive values go up to 9007199254740991
+ms. The lease, authority checks, 5000 ms guest bootstrap budget and 15-second
+host setup bound after the tools probe still apply. Waits use finite
+`waitTimeoutMs`.
 The documented default guest is images:ubuntu/26.04/cloud; 24.04 stays supported
 and HWE requires a verified booted ≥6.9 kernel/probe for non-kill signals.
 Host-Incus 24.04 installation guidance remains unchanged.
 
 See the [filesystem and command behavior](../../docs/guide/sandboxes.md#filesystem-and-command-result-limits)
-for scopes, enum/wire compatibility, 1-hour observations/24-hour retained command
-content, owner-wide 100/600/30 budgets, byte quotas and the
+for scopes, enum/wire compatibility, observation limits, owner-wide
+100/600/30 budgets, byte quotas and the
 [unrun real-guest checklist](../../docs/testing.md#fsprocess-real-guest-acceptance-not-yet-run).
+
+Command output can be evicted under the sandbox's output quota. An expired
+output read returns `410 OUTPUT_EXPIRED`. Foreground `exec` still reports the
+guest exit code when the command result is available.
 
 ## Shared nodes and local host terminals
 

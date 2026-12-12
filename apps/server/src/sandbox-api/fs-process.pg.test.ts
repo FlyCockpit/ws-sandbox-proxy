@@ -281,7 +281,7 @@ it("advertises non-kill signals and binds a signal to the exact owned command", 
 it("connect is one authorized identity/attempt/output snapshot, preserves terminal history offline, and creates no work", async () => {
   const f = await seed();
   await db.inspect.sandboxCommandOutput.create({
-    data: { id: f.command.id, attempt: 1, receivedEnd: 17n },
+    data: { id: f.command.id, sandboxId: f.command.sandboxId, attempt: 1, receivedEnd: 17n },
   });
   const path = `${f.base}?generation=1&processId=${f.process.processId}&attempt=1`;
   const result = await f.request(path);
@@ -334,9 +334,9 @@ it("connect is one authorized identity/attempt/output snapshot, preserves termin
   });
   await db.inspect.sandboxOperation.update({
     where: { id: f.command.id },
-    data: { completedAt: new Date(Date.now() - 86400001) },
+    data: { processDescriptionExpiresAt: new Date(Date.now() - 1) },
   });
-  await error(await f.request(path), 410, "OUTPUT_EXPIRED");
+  await error(await f.request(path), 409, "sandbox.process_unavailable");
 });
 
 it("connect serializes with output writers: no mixed attempt/watermark", async () => {
@@ -350,7 +350,7 @@ it("connect serializes with output writers: no mixed attempt/watermark", async (
     db.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM sandbox_mutation_operation WHERE id=${f.command.id} FOR UPDATE`;
       await tx.sandboxCommandOutput.create({
-        data: { id: f.command.id, attempt: 1, receivedEnd: 29n },
+        data: { id: f.command.id, sandboxId: f.command.sandboxId, attempt: 1, receivedEnd: 29n },
       });
     }),
   );
@@ -778,6 +778,29 @@ it.each([false, true])(
     }
   },
 );
+
+it("binds detached intent and its normalized timer in command replay", async () => {
+  zeroPolicy.enabled = true;
+  const f = await seed();
+  const path = `/sandboxes/${f.sandbox.id}/commands`;
+  const key = randomUUID();
+  const body = { argv: ["true"], detached: true };
+  const first = await f.request(path, body, key);
+  expect(first.status).toBe(202);
+  const accepted = mutationReceiptSchema.parse(await first.json());
+  const replay = await f.request(path, { ...body, timeoutMs: 0 }, key);
+  expect(replay.status).toBe(202);
+  expect(await replay.json()).toEqual(accepted);
+  expect((await f.request(path, { argv: body.argv, timeoutMs: 0 }, key)).status).toBe(409);
+  const event = await db.inspect.outboxEvent.findFirstOrThrow({
+    where: {
+      userId: f.userId,
+      operationId: accepted.operationId,
+      eventType: "sandbox.command_requested",
+    },
+  });
+  expect(event.payload).toMatchObject({ detached: true, timeoutMs: 0 });
+});
 
 it("result reads are server capabilities even after a protocol downgrade", async () => {
   const f = await seed();

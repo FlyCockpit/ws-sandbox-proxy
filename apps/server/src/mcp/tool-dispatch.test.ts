@@ -34,6 +34,9 @@ const mocks = vi.hoisted(() => ({
   removePath: vi.fn(),
   movePath: vi.fn(),
   listProcesses: vi.fn(),
+  listCommands: vi.fn(),
+  authorize: vi.fn(),
+  cancelCommand: vi.fn(),
   signalProcess: vi.fn(),
   setTimeout: vi.fn(),
   reconnect: vi.fn(),
@@ -41,6 +44,7 @@ const mocks = vi.hoisted(() => ({
   tunnelExpose: vi.fn(),
   tunnelClose: vi.fn(),
 }));
+vi.mock("@wssp/api/sandbox/services/operation-views", () => ({ listCommands: mocks.listCommands }));
 vi.mock("../sandbox-api/operation-read.js", () => ({ readOperation: mocks.readOperation }));
 vi.mock("../sandbox-transfers/runtime.js", () => ({ transferStore: () => mocks }));
 vi.mock("../sandbox-transfers/http-admission.js", () => ({
@@ -76,7 +80,7 @@ vi.mock("@wssp/api/sandbox/image-store/captures", () => ({
 }));
 vi.mock("@wssp/api/sandbox/sdk-mutations", () => ({
   writeStdinReceipt: vi.fn(),
-  cancelOperationReceipt: vi.fn(),
+  cancelOperationReceipt: mocks.cancelCommand,
   mutationOperationReceipt: mocks.createReceipt,
   registerTemplateFromAgentReceipt: mocks.registerTemplate,
 }));
@@ -118,6 +122,7 @@ vi.mock("@wssp/api/sandbox/services/host-files", () => ({
   editHostFile: vi.fn(),
 }));
 vi.mock("@wssp/api/lib/sdk-key-access", () => ({
+  authorizeServiceAction: mocks.authorize,
   AgentTokenPolicyBlockedError: class AgentTokenPolicyBlockedError extends Error {},
   authenticateAgentTokenSecret: vi.fn(),
   principalForMcpGrant: vi.fn(),
@@ -325,6 +330,16 @@ it("starts command_run once and returns its final output and exit result", async
   ).toMatchObject({ complete: true, result: { result: { exitCode: 0 } } });
   expect(mocks.runCommand).toHaveBeenCalledOnce();
   expect(mocks.getResult).toHaveBeenCalledWith(p, { operationId: "command" });
+});
+
+it("submits detached intent only from command_start", async () => {
+  mocks.runCommand.mockResolvedValue({ operationId: "command", state: "QUEUED" });
+  const request = { id: "sandbox", script: "true", idempotencyKey: "stable" };
+  await dispatchMcpTool(p, "command_start", request);
+  expect(mocks.runCommand).toHaveBeenCalledWith(p, { ...request, detached: true });
+  await expect(
+    dispatchMcpTool(p, "command_run", { ...request, detached: true, waitMs: 0 }),
+  ).rejects.toMatchObject({ code: "BAD_REQUEST" });
 });
 
 it("returns host_get from the shared host DTO projection", async () => {
@@ -686,11 +701,60 @@ describe("CLI sandbox parity tools", () => {
       operationId: "op",
       waitMs: 0,
     });
+    mocks.authorize.mockResolvedValue({ sandboxId: "sbx", operationKind: "LIST_PROCESSES" });
     await dispatchMcpTool(full, "process_list", { id: "sbx", operationId: "op", waitMs: 0 });
     expect(mocks.statPath).not.toHaveBeenCalled();
     expect(mocks.listProcesses).not.toHaveBeenCalled();
     expect(mocks.getResult).toHaveBeenCalledTimes(2);
   });
+  it("binds live continuation to the sandbox and census kind", async () => {
+    const principal = scoped("commands:read", "operations:read");
+    for (const target of [
+      { sandboxId: "other", operationKind: "LIST_PROCESSES" },
+      { sandboxId: "sbx", operationKind: "RUN_COMMAND" },
+    ]) {
+      mocks.authorize.mockResolvedValue(target);
+      await expect(
+        dispatchMcpTool(principal, "process_list", { id: "sbx", operationId: "op" }),
+      ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    }
+    expect(mocks.getResult).not.toHaveBeenCalled();
+    expect(mocks.listProcesses).not.toHaveBeenCalled();
+  });
+
+  it("returns direct history pages without a replay key or live operation", async () => {
+    const principal = scoped("commands:read");
+    mocks.listCommands.mockResolvedValue({ items: [], nextCursor: null });
+    const response = await callMcpTool(principal, "process_list", {
+      id: "sbx",
+      all: true,
+      limit: 2,
+    });
+    expect(response.structuredContent).toEqual({ result: { items: [], nextCursor: null } });
+    expect(mocks.listCommands).toHaveBeenCalledWith(principal, {
+      id: "sbx",
+      limit: 2,
+      cursor: undefined,
+    });
+    expect(mocks.listProcesses).not.toHaveBeenCalled();
+  });
+
+  it("checks the immutable command kind before attempting cancellation or replay", async () => {
+    const principal = scoped("commands:execute", "operations:cancel");
+    const request = { operationId: "op", idempotencyKey: "cancel" };
+    mocks.authorize.mockResolvedValue({ operationKind: "GET_FILE" });
+    await expect(dispatchMcpTool(principal, "command_cancel", request)).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+    expect(mocks.cancelCommand).not.toHaveBeenCalled();
+    mocks.authorize.mockResolvedValue({ operationKind: "RUN_COMMAND" });
+    mocks.cancelCommand.mockResolvedValue({ operationId: "receipt", state: "SUCCEEDED" });
+    await expect(dispatchMcpTool(principal, "command_cancel", request)).resolves.toMatchObject({
+      state: "SUCCEEDED",
+    });
+    expect(mocks.cancelCommand).toHaveBeenCalledWith(principal, request);
+  });
+
   it("process_signal signals the listed process; SIGKILL returns its cancel receipt", async () => {
     const ref = { sandboxId: "sbx", generation: 1, processId: "proc", attempt: 1, pid: 42 };
     const full = scoped("commands:execute", "operations:cancel", "operations:read");

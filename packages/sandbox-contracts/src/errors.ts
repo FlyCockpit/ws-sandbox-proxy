@@ -171,7 +171,10 @@ export const SDK_ERRORS = {
   TRANSFER_IO: [503, "Transfer storage is unavailable."],
   TRANSFER_NOT_READY: [409, "The file capture is not complete; poll the operation."],
   RANGE_NOT_SATISFIABLE: [416, "The requested byte range cannot be satisfied."],
-  OUTPUT_EXPIRED: [410, "Command output has expired; the operation status is still available."],
+  OUTPUT_EXPIRED: [
+    410,
+    "Command output is no longer available. The operation status is still available.",
+  ],
   "webhook.endpoint_not_found": [404, "Webhook endpoint not found."],
   "webhook.delivery_not_found": [404, "Webhook delivery not found."],
   "webhook.destination_invalid": [400, "Webhook destination URL is invalid."],
@@ -845,3 +848,8 @@ export const sdkErrorEnvelopeSchema = z.strictObject({
 });
 
 export type SdkErrorEnvelope = z.infer<typeof sdkErrorEnvelopeSchema>;
+
+export const COMMAND_OUTPUT_EVICTED_MESSAGE =
+  "Command output expired: the sandbox’s output limit evicted it.";
+export const PROCESS_ATTACHMENT_UNAVAILABLE_MESSAGE =
+  "Process attachment metadata is no longer available.";

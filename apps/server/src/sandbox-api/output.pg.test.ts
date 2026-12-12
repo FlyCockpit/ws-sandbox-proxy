@@ -12,7 +12,7 @@ vi.mock("@wssp/api/sandbox/budgets", () => ({
 
 import { randomUUID } from "node:crypto";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
-import type { CommandOutputPageDto } from "@wssp/sandbox-contracts";
+import type { CommandHistoryPage, CommandOutputPageDto } from "@wssp/sandbox-contracts";
 import { Hono } from "hono";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -124,6 +124,7 @@ async function seedOwner(label: string): Promise<Seeded> {
     await db.inspect.sandboxCommandOutput.create({
       data: {
         id: operation.id,
+        sandboxId: operation.sandboxId,
         attempt: 1,
         nextSequence: 2,
         receivedEnd: 5n,
@@ -274,9 +275,9 @@ describe("GET /v1/operations/{id}/output", () => {
 
   it("expired output is a typed 410 while the operation status stays readable", async () => {
     const key = await mint(a, ["operations:read", "commands:read"]);
-    await db.inspect.sandboxOperation.update({
+    await db.inspect.sandboxCommandOutput.update({
       where: { id: a.commands[1] },
-      data: { completedAt: new Date(Date.now() - 24 * 3_600_000 - 1) },
+      data: { evictedAt: new Date() },
     });
     const expired = await get(`/v1/operations/${a.commands[1]}/output`, key);
     expect(expired.status).toBe(410);
@@ -284,6 +285,97 @@ describe("GET /v1/operations/{id}/output", () => {
     const status = await get(`/v1/operations/${a.commands[1]}`, key);
     expect(status.status).toBe(200);
     expect(await status.json()).toMatchObject({ state: "SUCCEEDED", outcome: "succeeded" });
+  });
+
+  it("pages retained command history with commands:read through a timestamp tie", async () => {
+    const seed = await seedOwner("history");
+    const finished = await db.inspect.sandboxOperation.findUniqueOrThrow({
+      where: { id: seed.commands[0] },
+    });
+    const queued = await seedAcceptedOperation(db.inspect, {
+      data: {
+        userId: seed.owner,
+        sandboxId: finished.sandboxId,
+        kind: "RUN_COMMAND",
+        generation: 1,
+        createdAt: finished.createdAt,
+        idempotencyKey: randomUUID(),
+        requestBodyHash: "a".repeat(64),
+      },
+    });
+    await db.inspect.outboxEvent.createMany({
+      data: [
+        {
+          userId: seed.owner,
+          aggregateId: finished.sandboxId,
+          aggregateType: "sandbox",
+          operationId: finished.id,
+          eventType: "sandbox.command_requested",
+          payload: {
+            script: "private-script",
+            env: [["SECRET", "private-env"]],
+            stdinBase64: "private-stdin",
+          },
+        },
+        {
+          userId: seed.owner,
+          aggregateId: queued.sandboxId,
+          aggregateType: "sandbox",
+          operationId: queued.id,
+          eventType: "sandbox.command_requested",
+          payload: { argv: ["printf", "visible"], detached: true },
+        },
+      ],
+    });
+    const key = await mint(seed, ["commands:read"]);
+    const route = `/v1/sandboxes/${finished.sandboxId}/commands`;
+    const firstResponse = await get(`${route}?limit=1`, key);
+    expect(firstResponse.status).toBe(200);
+    const first = (await firstResponse.json()) as CommandHistoryPage;
+    expect(first.nextCursor).toBeTypeOf("string");
+    const secondResponse = await get(`${route}?limit=1&cursor=${first.nextCursor}`, key);
+    expect(secondResponse.status).toBe(200);
+    const second = (await secondResponse.json()) as CommandHistoryPage;
+    expect(second.nextCursor).toBeNull();
+    const items = [...first.items, ...second.items];
+    expect(items.map(({ operationId }) => operationId)).toEqual(
+      [finished.id, queued.id].sort().reverse(),
+    );
+    expect(items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          operationId: finished.id,
+          argv: ["/bin/bash"],
+          argsTruncated: true,
+          state: "SUCCEEDED",
+          detached: null,
+          endedAt: finished.completedAt?.toISOString(),
+          exitCode: 0,
+        }),
+        expect.objectContaining({
+          operationId: queued.id,
+          argv: ["printf", "visible"],
+          argsTruncated: false,
+          detached: true,
+          startedAt: null,
+          endedAt: null,
+          exitCode: null,
+        }),
+      ]),
+    );
+    expect(JSON.stringify(items)).not.toContain("private-");
+    expect((await get(route, await mint(b, ["commands:read"]))).status).toBe(404);
+    expect((await get(route, await mint(seed, ["operations:read"]))).status).toBe(403);
+    await db.inspect.sandbox.update({
+      where: { id: finished.sandboxId },
+      data: { state: "STOPPED" },
+    });
+    expect((await get(route, key)).status).toBe(200);
+    await db.inspect.sandbox.update({
+      where: { id: finished.sandboxId },
+      data: { state: "DELETED" },
+    });
+    expect((await get(route, key)).status).toBe(404);
   });
 
   it("the browser session service returns the same page shape to the owner only", async () => {

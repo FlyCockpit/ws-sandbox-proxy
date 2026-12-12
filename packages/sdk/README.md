@@ -875,30 +875,35 @@ if (capabilities.limits.commandTimeoutZero) {
   truncation, `startOffset` and `outputAvailability`. String, stack, default
   inspection and JSON contain metadata only. A truly empty retained stream
   is `available`; expired output is empty with `outputAvailability: expired`
-  and `truncated:true` when permanent exit evidence proves nonzero completion.
-  With `check:false`, a requested full-output wait still throws `OUTPUT_EXPIRED`.
+  and `truncated:true` when a bounded status and result read recovers the
+  command's exit code. Checked nonzero exits still throw `CommandExitError`.
+  A direct output read reports `OUTPUT_EXPIRED`.
   Other output authorization, transport and protocol errors remain primary.
 - `timeoutMs` is the guest budget on every command submission form, either
   in the input object or options, never both. Observer waits use
   `waitTimeoutMs`. Command budgets
-  are integers: omission is 120000 ms, positive values are 1..1800000 ms,
-  and **0 means no separate command timer**, bounded by lease and execution
-  authority. Clients must check `limits.commandTimeoutZero`: zero is accepted
+  are integers up to `Number.MAX_SAFE_INTEGER` milliseconds. Omission means
+  120000 ms for `commands.run` and 0 for `commands.start`. **0 means no separate
+  command timer**. A detached command runs until it exits, is stopped, reaches an
+  explicit timeout, or its sandbox stops (including lease expiry) or is destroyed.
+  A host reload or update drains running commands up to its quiesce limit,
+  then stops the rest. An outage also ends the command if it lasts longer than
+  the host’s `max_carry`. For a day-long command, first arrange a lease that lasts at least a day. Clients must check `limits.commandTimeoutZero`: zero is accepted
   only when true, with the current relay/runtime support. When false it refuses
   before IO. Zero is
   never silently remapped. The guest environment/bootstrap helper has
   a 5000 ms setup budget. The host gives up after the tools probe (up to 5000 ms)
   plus a 15 s host setup bound, so a hung start surfaces as `UNKNOWN_OUTCOME` after roughly
-  15–20 s. SDK waits remain finite (at most 60 minutes). An explicit observer
+  15–20 s. Explicit SDK observer waits accept at most 60 minutes. An explicit observer
   `waitTimeoutMs` always wins; otherwise run's default wait covers an explicit
   command budget plus one minute. Wait expiry never requests cancellation.
   Guest timeout has `operationErrorCode: "timeout"`; observer timeout has null.
   Command zero uses the normal finite observer default unless `waitTimeoutMs`
   is supplied. Lease renewal does not restart a positive command timer;
-  shortening/expiry, disconnect or host authority revocation still ends work.
+  shortening or expiry and host authority revocation can end work. The command
+  can continue through relay disconnects within the host’s `max_carry` window.
   Supervised stdin remains open: read-until-EOF can hang until `closeStdin()`
-  or explicit EOF. Detaching never closes stdin or cancels the command. No timer
-  adds no output retention and permits no process adoption after host restart.
+  or explicit EOF. Detaching leaves stdin and command execution open.
 - `start` requires current process-identity support and returns only
   after guest-attested start evidence, including fast completion. No background
   follow is installed, and the handle retains no command input, env, initial
@@ -909,7 +914,13 @@ if (capabilities.limits.commandTimeoutZero) {
   key. A connected host that never acknowledges its key (for example, a
   non-canonical server origin) returns `digest_key_unavailable` (kind
   `conflict`). None of these refusals creates an accepted command.
-- `commands.list` returns one bounded live page of tracked commands. Controls
+- `commands.list(sandboxId)` returns a bounded live page of tracked commands.
+  `commands.list(sandboxId, { all: true, limit, cursor })` reads retained
+  command history directly under `commands:read`. Use the returned `nextCursor`
+  for the next page. Anyone with that scope and sandbox access can see the
+  bounded literal argv prefix. Script bodies, environment and stdin are omitted.
+  `endedAt` is the first recorded outcome time for a confirmed terminal command.
+  Controls
   require a full `ProcessRef` (sandbox, generation, process ID, attempt and PID),
   never a naked PID or an inferred replacement process. `connect(ref)` obtains
   the server's committed attempt/cursor before returning. Its default live
@@ -1437,8 +1448,10 @@ output is 410 OUTPUT_EXPIRED, never an empty success.
 Lists default/cap at 100 and return bounded live pages, not a snapshot or
 unbounded array. Directory pages rescan O(N); byte caps can shorten a page.
 Stat/list/process observations retain for one hour from acceptance; rename
-content for 24 hours from acceptance; output and private command descriptions
-for first completion plus 24 hours. Owner result
+content for 24 hours from acceptance, and private attachment descriptions for
+first completion plus 24 hours. Command output lasts until sandbox destruction
+or quota eviction. The sandbox converges to 64 MiB plus active command windows,
+evicting the oldest commands’ output first among inactive commands. Owner result
 storage reserves 24 KiB per pending content operation under a 32 MiB ceiling,
 then shrinks to actual stored bytes. Renewal grants no extra retention.
 

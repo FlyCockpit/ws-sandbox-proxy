@@ -278,7 +278,6 @@ except Exception:
 );
 
 pub(super) const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
-pub(super) const MAX_COMMAND_TIMEOUT: Duration = Duration::from_secs(1800);
 
 pub(super) fn effective_command_timeout(
     timeout_ms: Option<u64>,
@@ -289,7 +288,7 @@ pub(super) fn effective_command_timeout(
     let fallback = if default.is_zero() {
         DEFAULT_COMMAND_TIMEOUT
     } else {
-        default.min(MAX_COMMAND_TIMEOUT)
+        default
     };
     Ok(match timeout_ms {
         Some(0) => None,
@@ -305,14 +304,14 @@ pub(super) const HOST_SETUP_BUDGET: Duration =
 
 /// Execution starts once at the nonce-bound PID banner; READY precedes argv.
 struct CommandTimer {
-    setup_deadline: Instant,
+    setup_started: Instant,
     budget: Option<Duration>,
     execution_started: Option<Instant>,
 }
 impl CommandTimer {
     fn new(now: Instant, budget: Option<Duration>) -> Self {
         Self {
-            setup_deadline: now + HOST_SETUP_BUDGET,
+            setup_started: now,
             budget,
             execution_started: None,
         }
@@ -323,21 +322,25 @@ impl CommandTimer {
     /// bound start always began within `HOST_SETUP_BUDGET` of the spawn: the
     /// one bound the retire helper's deadline slack relies on.
     fn admits_start(&self, now: Instant) -> bool {
-        self.execution_started.is_some() || now < self.setup_deadline
+        self.execution_started.is_some()
+            || now.saturating_duration_since(self.setup_started) < HOST_SETUP_BUDGET
     }
     fn started(&mut self, now: Instant) {
         if self.admits_start(now) {
             self.execution_started.get_or_insert(now);
         }
     }
-    fn deadline(&self) -> Option<Instant> {
-        match self.execution_started {
-            None => Some(self.setup_deadline),
-            Some(start) => self.budget.map(|budget| start + budget),
-        }
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        // Compare elapsed time to the budget so a large wire duration never
+        // has to fit in a platform Instant.
+        let (start, budget) = match self.execution_started {
+            None => (self.setup_started, HOST_SETUP_BUDGET),
+            Some(start) => (start, self.budget?),
+        };
+        Some(budget.saturating_sub(now.saturating_duration_since(start)))
     }
     fn expired(&self, now: Instant) -> bool {
-        self.deadline().is_some_and(|deadline| now >= deadline)
+        self.remaining(now) == Some(Duration::ZERO)
     }
 }
 
@@ -1511,9 +1514,7 @@ impl ExecSupervisor {
                     output_start,
                 ));
             }
-            thread::sleep(timer.deadline().map_or(POLL, |deadline| {
-                POLL.min(deadline.saturating_duration_since(now))
-            }));
+            thread::sleep(timer.remaining(now).map_or(POLL, |left| POLL.min(left)));
         }
     }
 
@@ -3876,14 +3877,21 @@ exec(source)
             (None, Some(DEFAULT_COMMAND_TIMEOUT)),
             (Some(0), None),
             (Some(1), Some(Duration::from_millis(1))),
-            (Some(1_800_000), Some(MAX_COMMAND_TIMEOUT)),
+            (Some(3_600_001), Some(Duration::from_millis(3_600_001))),
+            (
+                Some(9_007_199_254_740_991),
+                Some(Duration::from_millis(9_007_199_254_740_991)),
+            ),
         ] {
             assert_eq!(
                 effective_command_timeout(wire, DEFAULT_COMMAND_TIMEOUT).unwrap(),
                 expected
             );
         }
-        assert!(effective_command_timeout(Some(1_800_001), DEFAULT_COMMAND_TIMEOUT).is_err());
+        assert!(
+            effective_command_timeout(Some(9_007_199_254_740_992), DEFAULT_COMMAND_TIMEOUT)
+                .is_err()
+        );
         assert_eq!(
             effective_command_timeout(None, Duration::ZERO).unwrap(),
             Some(DEFAULT_COMMAND_TIMEOUT)
@@ -3892,7 +3900,13 @@ exec(source)
     #[test]
     fn command_timer_clock_setup_execution_and_renewal_are_independent() {
         let now = Instant::now();
-        for wire in [None, Some(0), Some(1), Some(1_800_000)] {
+        for wire in [
+            None,
+            Some(0),
+            Some(1),
+            Some(3_600_001),
+            Some(9_007_199_254_740_991),
+        ] {
             let budget = effective_command_timeout(wire, DEFAULT_COMMAND_TIMEOUT).unwrap();
             let mut setup = CommandTimer::new(now, budget);
             assert!(
@@ -3900,15 +3914,22 @@ exec(source)
                 "setup is always finite"
             );
             setup.started(now + Duration::from_secs(1));
-            let original = setup.deadline();
+            let original = setup.remaining(now + Duration::from_secs(4));
             setup.started(now + Duration::from_secs(4)); // renewal cannot restart execution
-            assert_eq!(setup.deadline(), original);
+            assert_eq!(setup.remaining(now + Duration::from_secs(4)), original);
             assert_eq!(
                 setup.expired(now + Duration::from_secs(122)),
                 matches!(wire, None | Some(1))
             );
             if wire == Some(0) {
-                assert_eq!(setup.deadline(), None);
+                assert_eq!(setup.remaining(now + Duration::from_secs(3602)), None);
+            }
+            if wire.is_some_and(|ms| ms > 3_600_000) {
+                assert!(!setup.expired(now + Duration::from_secs(3601)));
+                assert_eq!(
+                    setup.expired(now + Duration::from_secs(3602)),
+                    wire == Some(3_600_001)
+                );
             }
         }
     }
@@ -3925,14 +3946,14 @@ exec(source)
         let stalled = now + Duration::from_secs(40);
         let mut timer = CommandTimer::new(now, Some(budget));
         timer.started(stalled);
-        assert_eq!(timer.deadline(), Some(now + HOST_SETUP_BUDGET));
+        assert!(timer.execution_started.is_none());
         assert!(timer.expired(stalled));
         // Within the setup budget a start still counts, once.
         let mut timer = CommandTimer::new(now, Some(budget));
         let in_time = now + HOST_SETUP_BUDGET - Duration::from_millis(1);
         timer.started(in_time);
         timer.started(stalled);
-        assert_eq!(timer.deadline(), Some(in_time + budget));
+        assert_eq!(timer.remaining(in_time), Some(budget));
         // Invariant: a bound start's runtime deadline is never after the
         // earliest retire-kill time (scope activation >= spawn).
         assert!(

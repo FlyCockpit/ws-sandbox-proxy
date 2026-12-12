@@ -137,7 +137,7 @@ const data: Record<string, unknown> = {
       commandTimeoutDefaultMs: 120_000,
       commandTimeoutMaxMs: 1_800_000,
       outputMaxBytes: 1_048_576,
-      outputRetentionMs: 86_400_000,
+      sandboxOutputMaxBytes: 67_108_864,
       transferMaxBytes: 1_073_741_824,
       transferDiskBytes: 10_737_418_240,
       transferOwnerActive: 4,

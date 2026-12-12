@@ -52,15 +52,41 @@ pub enum SandboxCommand {
     /// Inspect an accepted sandbox operation by its operation ID.
     Operation(OperationArgs),
     /// Run a command in a sandbox and stream its output; exits with the command's exit code.
+    #[command(
+        long_about = "Waits for the command to finish, streams its output, and exits with its exit code. WSSP failures have their own exit codes.
+
+With --detach, prints the command operation ID and returns. The command runs until it exits, is stopped, hits an explicit --timeout, or the sandbox stops (including lease expiry) or is destroyed. A host reload or update drains running commands up to its quiesce limit, then stops the rest. An outage also ends the command if it lasts longer than the host’s max_carry.
+
+The day-long example requires an eligible sandbox lease long enough to cover the job.
+
+Examples
+
+    wssp sandbox exec my-sandbox -- echo ready
+    wssp sandbox exec --detach my-sandbox -- sleep 86400
+    wssp sandbox logs --follow OPERATION_ID
+    wssp sandbox ps --all my-sandbox
+    wssp sandbox stop-command OPERATION_ID"
+    )]
     Exec(exec::ExecArgs),
     /// Open a shell in a sandbox, or run a command there interactively; exits with the remote status.
     Shell(shell::ShellArgs),
     /// Forward local ports (or a local Unix socket) to ports on a sandbox's loopback.
     Forward(forward::ForwardArgs),
-    /// List the commands running in a sandbox.
+    /// List running commands or page through command history with --all.
+    ///
+    /// History includes literal command arguments. Anyone with commands:read
+    /// on the sandbox can see them. ENDED shows when the outcome was first recorded.
     Ps(exec::PsArgs),
     /// Print a command's retained output by operation id.
+    ///
+    /// Use --follow to keep reading until completion. If the output has expired,
+    /// the command exits with an error. Inspect the operation for its status.
     Logs(exec::LogsArgs),
+    /// Request cancellation of a sandbox command by operation ID.
+    ///
+    /// Returns when the request is accepted. Use logs --follow to observe
+    /// completion and read retained output. A finished command is a successful no-op.
+    StopCommand(exec::StopCommandArgs),
     /// Stop a sandbox (its disk is kept).
     Stop(LifecycleArgs),
     /// Start a stopped sandbox again (cold reconnect).
@@ -242,6 +268,7 @@ pub fn run(args: &Args, quiet: bool) -> Result<()> {
         SandboxCommand::Forward(args) => forward::forward(args),
         SandboxCommand::Ps(args) => exec::ps(args),
         SandboxCommand::Logs(args) => exec::logs(args),
+        SandboxCommand::StopCommand(args) => exec::stop_command(args),
         SandboxCommand::Stop(args) => lifecycle(args, Lifecycle::Stop),
         SandboxCommand::Start(args) => lifecycle(&args.lifecycle, Lifecycle::Start(args.timeout)),
         SandboxCommand::Destroy(args) => destroy(args),

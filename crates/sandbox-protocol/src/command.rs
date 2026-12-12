@@ -7,10 +7,12 @@ use crate::error::SandboxErrorCode;
 
 /// Wire None retains the finite default; Some(0) explicitly disables only the command timer.
 pub fn validate_command_timeout(timeout_ms: Option<u64>) -> Result<(), (SandboxErrorCode, String)> {
-    if timeout_ms.is_some_and(|ms| ms > 1_800_000) {
+    // The timeout must round-trip as a JSON number through the control plane.
+    const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+    if timeout_ms.is_some_and(|ms| ms > MAX_SAFE_INTEGER) {
         return Err((
             SandboxErrorCode::ProtocolError,
-            "invalid command timeout".into(),
+            format!("command timeout exceeds {MAX_SAFE_INTEGER} ms"),
         ));
     }
     Ok(())
@@ -114,7 +116,14 @@ mod tests {
     #[test]
     fn command_timeout_wire_encoding_matrix() {
         let base = serde_json::json!({"sandboxOwnerId":"owner", "operationId":"timer", "sandboxId":"sbx", "kind":"command.run", "generation":1, "attempt":1, "idempotencyKey":"timer", "argv":["true"]});
-        for timeout in [None, Some(0), Some(1), Some(120_000), Some(1_800_000)] {
+        for timeout in [
+            None,
+            Some(0),
+            Some(1),
+            Some(120_000),
+            Some(3_600_001),
+            Some(9_007_199_254_740_991),
+        ] {
             let mut body = base.clone();
             if let Some(ms) = timeout {
                 body["timeoutMs"] = ms.into();
@@ -127,7 +136,7 @@ mod tests {
                 assert_eq!(encoded["timeoutMs"], ms);
             }
         }
-        assert!(validate_command_timeout(Some(1_800_001)).is_err());
+        assert!(validate_command_timeout(Some(9_007_199_254_740_992)).is_err());
         for invalid in [
             serde_json::json!(-1),
             serde_json::json!(0.5),

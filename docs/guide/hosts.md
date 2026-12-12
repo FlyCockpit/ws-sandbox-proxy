@@ -1237,9 +1237,13 @@ runtime acted is an error; other failures and unknown outcomes are warnings.
   [Carry window and cap](#carry-window-and-cap). In short: work that never
   started is revoked after `carry_intent_window` (default 10 min) or at the
   sandbox lease, whichever comes first, and settles `host_effect_not_issued`;
-  a running command ends only by its own timeout (`timeout`), the lease
-  (normal lease expiry) or `max_carry` (default 24 h), where the host stops it
-  and reports `host_disconnect_expired`. While work is carried the daemon retries at
+  a detached command runs until it exits, is stopped, reaches an explicit
+  timeout, or its sandbox stops (including lease expiry) or is destroyed.
+  A host reload or update drains running commands up to its quiesce limit, then
+  stops the rest. An outage also ends the command if it lasts longer than the
+  host’s `max_carry` (default 24 h). A proven stop at that cap reports
+  `host_disconnect_expired`. For a day-long command, arrange a lease that
+  lasts at least a day. While work is carried the daemon retries at
   least every second. Uploads still receiving bytes and downloads never
   survive a drop (terminals: see below). An upload the daemon proves it never started writing
   is sent again from the start (at most three times per upload) while the

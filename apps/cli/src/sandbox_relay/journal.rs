@@ -3120,12 +3120,20 @@ mod tests {
     }
 
     #[test]
-    fn command_zero_journal_checksum_reopen_and_replay_bind_exact_timeout() {
+    fn command_timeout_journal_checksum_reopen_and_replay_bind_exact_timeout() {
         let base: OperationDispatch = serde_json::from_value(json!({"sandboxOwnerId":"owner", "operationId":"timer", "sandboxId":"sbx", "kind":"command.run", "generation":1, "attempt":1, "idempotencyKey":"timer", "argv":["true"]})).unwrap();
         for keyed in [true] {
             let mut hashes = std::collections::HashSet::new();
             let mut requests = std::collections::HashSet::new();
-            for timeout in [None, Some(0), Some(1), Some(120_000), Some(1_800_000)] {
+            for timeout in [
+                None,
+                Some(0),
+                Some(1),
+                Some(120_000),
+                Some(1_800_000),
+                Some(3_600_001),
+                Some(9_007_199_254_740_991),
+            ] {
                 let dir = tempfile::tempdir().unwrap();
                 let mut dispatch = base.clone();
                 dispatch.timeout_ms = timeout;

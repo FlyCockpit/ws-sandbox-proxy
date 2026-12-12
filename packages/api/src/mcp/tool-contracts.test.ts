@@ -61,6 +61,17 @@ describe("MCP service boundary", () => {
     }
   });
 
+  it("describes detached lifetime and keeps mode selection on the tool name", () => {
+    const detached = MCP_TOOLS.find((tool) => tool.name === "command_start")!;
+    const foreground = MCP_TOOLS.find((tool) => tool.name === "command_run")!;
+    const args = { id: "sandbox", argv: ["true"], timeoutMs: Number.MAX_SAFE_INTEGER };
+    expect(detached.input.safeParse(args).success).toBe(true);
+    expect(foreground.input.safeParse({ ...args, detached: true }).success).toBe(false);
+    expect(detached.description).toContain("max_carry");
+    expect(detached.description).toContain("lease");
+    expect(foreground.description).toContain("cursor");
+  });
+
   it("keeps the generated coverage document current", () => {
     const expected = coverage();
     if (process.env.UPDATE_MCP_TOOL_COVERAGE === "1") writeFileSync(coveragePath, expected);
@@ -327,7 +338,14 @@ describe("CLI sandbox parity tools", () => {
       );
       expect(entry.scopes, name).toEqual(scopes);
       // Result reads are gated again at dispatch by their own native requirements.
-      for (const extra of entry.actions.slice(1))
+      const extraActions = entry.actions.slice(1);
+      if (name === "process_list") {
+        expect(SERVICE_ACTION_REQUIREMENTS["operations.listCommands"].scopes).toEqual(entry.scopes);
+        expect(extraActions).toContain("operations.listCommands");
+      }
+      for (const extra of extraActions.filter(
+        (action) => name !== "process_list" || action !== "operations.listCommands",
+      ))
         expect(extra, name).toMatch(
           /^operations\.get(?:FileResult|FileMutationResult|RenameResult|CommandResult|SignalResult)?$/,
         );

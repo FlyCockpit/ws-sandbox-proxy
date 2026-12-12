@@ -101,6 +101,7 @@ const actions = {
   writeStdin: "commands.writeStdin",
   sendProcessStdin: "commands.writeStdin",
   listProcesses: "processes.list",
+  listCommands: "operations.listCommands",
   connectProcess: "processes.connect",
   signalProcess: "processes.signal",
   killProcess: "processes.signal",

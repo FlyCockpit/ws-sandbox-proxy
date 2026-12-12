@@ -238,8 +238,9 @@ export async function waitOperation(
   id: string,
   options: WaitOptions = {},
   context: PollContext = { label: `operation ${id}`, operationId: id },
+  remainingMs?: number,
 ): Promise<OperationRead> {
-  const polling = resolvePolling(defaults, options);
+  const polling = resolvePolling(defaults, options, remainingMs);
   const ctx: PollContext = { ...context, operationId: id };
   return poll<OperationRead>(
     async (attempt, { remainingMs }) => {

@@ -382,7 +382,7 @@ function LimitsCard({ limits }: { limits: AdminSettings["limits"] }) {
     },
     { key: "commandTimeoutMaxMs", value: formatDuration(limits.commandTimeoutMaxMs, locale) },
     { key: "outputMaxBytes", value: formatBytes(limits.outputMaxBytes, locale) },
-    { key: "outputRetentionMs", value: formatDuration(limits.outputRetentionMs, locale) },
+    { key: "sandboxOutputMaxBytes", value: formatBytes(limits.sandboxOutputMaxBytes, locale) },
     { key: "transferMaxBytes", value: formatBytes(limits.transferMaxBytes, locale) },
     { key: "transferDiskBytes", value: formatBytes(limits.transferDiskBytes, locale) },
     { key: "transferOwnerActive", value: count.format(limits.transferOwnerActive) },

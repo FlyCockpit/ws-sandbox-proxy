@@ -990,7 +990,11 @@ describe("sandboxesRouter", () => {
     );
     expect(db.sandboxOperation.findFirst).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { id: "op-1", userId: "user-b", Sandbox: { userId: "user-b" } },
+        where: {
+          id: "op-1",
+          userId: "user-b",
+          Sandbox: { userId: "user-b", state: { not: "DELETED" } },
+        },
       }),
     );
     expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), {
@@ -1517,13 +1521,13 @@ describe("sandboxesRouter", () => {
     expect(db.sandboxOperation.create).not.toHaveBeenCalled();
     expect(db.outboxEvent.create).not.toHaveBeenCalled();
   });
-  it("runCommand rejects timeoutMs above 1800s", async () => {
+  it("runCommand rejects timeoutMs above the safe integer limit", async () => {
     await expect(
       client().runCommand({
         id: "sandbox-1",
         idempotencyKey: "cmd-too-long",
         argv: ["true"],
-        timeoutMs: 1_800_001,
+        timeoutMs: Number.MAX_SAFE_INTEGER + 1,
       }),
     ).rejects.toThrow();
     expect(db.outboxEvent.create).not.toHaveBeenCalled();

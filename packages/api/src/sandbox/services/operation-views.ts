@@ -1,13 +1,22 @@
 import prisma, { type OperationState, type Prisma } from "@wssp/db";
 import {
+  type CommandHistoryPage,
+  encodedJsonBytes,
   OPERATION_STATES,
-  OUTPUT_RETENTION_MS,
   publicOperationErrorCode,
 } from "@wssp/sandbox-contracts";
+import type { z } from "zod";
 import { findOwnedOrThrow } from "../../lib/ownership";
-import { cursorPage, pageTake, withCursor } from "../../lib/pagination";
-import { serviceProcedure } from "../../lib/sdk-key-access";
-import type { ListOperationsInput, OperationIdInput, Principal } from "../contracts";
+import { cursorPage, cursorPageInput, pageTake, withCursor } from "../../lib/pagination";
+import { parseRequestInput } from "../../lib/request-input";
+import { authorizeServiceAction, serviceProcedure } from "../../lib/sdk-key-access";
+import {
+  type ListOperationsInput,
+  type OperationIdInput,
+  type Principal,
+  sandboxIdInput,
+} from "../contracts";
+import { sandboxNotFound } from "../errors";
 import { captureErrorDetail } from "../public-dto";
 import {
   guestOperationFailureDetail,
@@ -30,7 +39,7 @@ import { ACTIVE_OPERATION_STATES } from "../state-transitions";
  * loads another kind's result. The detail adds only catalog error text and the
  * sandbox/host summary the page needs to show a deleted sandbox or an offline host truthfully.
  *
- * The SDK plane keeps `getOperation` and its own DTO; it has no list.
+ * The SDK plane has its own operation and command history projections.
  */
 
 /** Every state that is not in flight (UNKNOWN_OUTCOME included: it never resolves on its own). */
@@ -251,11 +260,128 @@ export const getOperationView = serviceProcedure(
       exitCode,
       sandboxState: sandbox.state,
       sandbox: { ...sandbox, host: hostOwnerId === owner.ownerId ? SandboxHost : null },
-      /** Output content is deleted this long after completion (status outlives it). */
-      outputExpiresAt:
-        row.kind === "RUN_COMMAND" && row.completedAt != null
-          ? new Date(row.completedAt.getTime() + OUTPUT_RETENTION_MS)
-          : null,
+      outputExpiresAt: null,
     };
+  },
+);
+
+/** The accepted request description shared by dispatch and retained history. */
+export function acceptedCommandDescription(payload: Record<string, unknown>) {
+  const script = typeof payload.script === "string";
+  const argv = Array.isArray(payload.argv)
+    ? payload.argv.filter((v): v is string => typeof v === "string")
+    : [];
+  const cmd = script ? "/bin/bash" : argv[0];
+  const cwd =
+    typeof payload.cwd === "string"
+      ? payload.cwd
+      : typeof payload.guestHome === "string"
+        ? payload.guestHome
+        : "/";
+  if (
+    !cmd ||
+    cmd.length > 512 ||
+    cmd.includes("\0") ||
+    !cwd.startsWith("/") ||
+    Buffer.byteLength(cwd) > 4096 ||
+    cwd.includes("\0")
+  )
+    return undefined;
+  const args: string[] = [];
+  let argsTruncated = script;
+  // Match CommandDescription::from_request, including its conservative extra
+  // comma byte. The ingress label check can then compare the stored prefix.
+  let argsBytes = 2;
+  for (const arg of script ? [] : argv.slice(1)) {
+    const bytes = encodedJsonBytes(arg) + 1;
+    if (args.length === 256 || arg.length > 512 || arg.includes("\0") || argsBytes + bytes > 4096) {
+      argsTruncated = true;
+      break;
+    }
+    argsBytes += bytes;
+    args.push(arg);
+  }
+  const description = { cmd, args, argsTruncated, cwd };
+  return encodedJsonBytes(description) <= 12288 ? description : undefined;
+}
+
+const listCommandsInput = sandboxIdInput.extend(cursorPageInput.shape);
+type ListCommandsInput = z.input<typeof listCommandsInput>;
+
+export const listCommands = serviceProcedure(
+  {
+    action: "operations.listCommands",
+    target: (input: ListCommandsInput) => ({ sandboxId: input.id }),
+  },
+  async (owner: Principal, input: ListCommandsInput): Promise<CommandHistoryPage> => {
+    const { id, limit, cursor } = parseRequestInput(listCommandsInput, input, "Bad Request");
+    return prisma.$transaction(
+      async (tx) => {
+        await authorizeServiceAction(owner, "operations.listCommands", { sandboxId: id }, tx);
+        const sandbox = await tx.sandbox.findFirst({
+          where: { id, userId: owner.ownerId, state: { not: "DELETED" } },
+          select: { id: true },
+        });
+        if (!sandbox) throw sandboxNotFound();
+        const rows = await tx.sandboxOperation.findMany({
+          where: withCursor(
+            { userId: owner.ownerId, sandboxId: id, kind: "RUN_COMMAND" },
+            "createdAt",
+            cursor,
+            "desc",
+          ),
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          take: pageTake(limit),
+          select: {
+            id: true,
+            createdAt: true,
+            state: true,
+            completedAt: true,
+            processStartedAt: true,
+            result: true,
+          },
+        });
+        const { items, nextCursor } = cursorPage(rows, limit, "createdAt");
+        if (items.length === 0) return { items: [], nextCursor };
+        // Read only the canonical request for an already-bounded page of owned commands.
+        const events = await tx.outboxEvent.findMany({
+          where: {
+            userId: owner.ownerId,
+            aggregateType: "sandbox",
+            aggregateId: id,
+            eventType: "sandbox.command_requested",
+            operationId: { in: items.map((row) => row.id) },
+          },
+          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+          take: items.length,
+          select: { operationId: true, payload: true },
+        });
+        const requests = new Map(events.map(({ operationId, payload }) => [operationId, payload]));
+        return {
+          items: items.map((row) => {
+            const payload = requests.get(row.id);
+            const request =
+              payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
+            const description = acceptedCommandDescription(request);
+            return {
+              operationId: row.id,
+              argv: description ? [description.cmd, ...description.args] : [],
+              argsTruncated: description?.argsTruncated ?? false,
+              startedAt: row.processStartedAt?.toISOString() ?? null,
+              // After UNKNOWN, completedAt still reflects the first recorded outcome.
+              endedAt:
+                row.state === "SUCCEEDED" || row.state === "FAILED" || row.state === "CANCELLED"
+                  ? (row.completedAt?.toISOString() ?? null)
+                  : null,
+              state: row.state,
+              exitCode: exitCodeOf(row.result),
+              detached: typeof request.detached === "boolean" ? request.detached : null,
+            };
+          }),
+          nextCursor,
+        };
+      },
+      { isolationLevel: "RepeatableRead" },
+    );
   },
 );

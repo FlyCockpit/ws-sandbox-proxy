@@ -341,10 +341,10 @@ export const commandTimeoutSchema = z
   .number()
   .int()
   .min(0)
-  .max(1_800_000)
+  .max(Number.MAX_SAFE_INTEGER)
   .refine((value) => value !== 0 || commandTimeoutZeroEnabled, "sandbox.command_invalid")
   .describe(
-    "Command timeout in milliseconds. 0 means no separate command timer, bounded by the sandbox lease and execution authority; accepted only when limits.commandTimeoutZero is true. Omission defaults to 120000; positive values are at most 1800000.",
+    "Command timeout in milliseconds. 0 means no separate command timer, bounded by the sandbox lease and execution authority; accepted only when limits.commandTimeoutZero is true. Omission defaults to 0 for detached commands and 120000 otherwise. Positive values are at most 9007199254740991.",
   );
 export const commandBodySchema = z
   .object({
@@ -376,6 +376,7 @@ export const commandBodySchema = z
     cwd: guestPathSchema.optional(),
     envs: envSchema.optional(),
     timeoutMs: commandTimeoutSchema.optional(),
+    detached: z.boolean().optional(),
   })
   .strict()
   .refine(
@@ -385,6 +386,11 @@ export const commandBodySchema = z
   .refine(
     (input) => commandPayloadBytes(input) <= COMMAND_PAYLOAD_MAX_BYTES,
     "sandbox.command_too_large",
+  )
+  .refine(
+    (input) =>
+      input.detached !== true || input.timeoutMs !== undefined || commandTimeoutZeroEnabled,
+    { message: "sandbox.command_invalid", path: ["timeoutMs"] },
   )
   .meta({
     oneOf: [

@@ -980,8 +980,9 @@ it.each(["stop", "kill"] as const)(
     ).toBe(0);
     expect((await operation(f)).state).toBe("CANCELLED");
     vi.mocked(manager.dispatchOperation).mockClear();
-    await expect(cancelOperation(owner, { operationId: f.op.id })).rejects.toMatchObject({
-      status: 409,
+    await expect(cancelOperation(owner, { operationId: f.op.id })).resolves.toEqual({
+      operationId: f.op.id,
+      state: "CANCELLED",
     });
     await processSandboxOutboxBatch();
     expect(manager.dispatchOperation).not.toHaveBeenCalled();

@@ -15,6 +15,7 @@ export const DEFAULT_POLL_MAX_INTERVAL_MS = 2_000;
 /** Default overall budget of one lifecycle wait. */
 export const DEFAULT_WAIT_TIMEOUT_MS = 10 * 60_000;
 const MAX_WAIT_TIMEOUT_MS = 60 * 60_000;
+const MAX_TIMER_MS = 2_147_483_647;
 /** Default server-side hold of one operation read (long-poll). */
 export const DEFAULT_LONG_POLL_MS = 20_000;
 /** Largest hold a server accepts (`waitMs`). */
@@ -101,6 +102,7 @@ export function withWaitTimeout<T extends PollingOptions>(options: T, timeoutMs:
 export function resolvePolling(
   defaults: PollingOptions | undefined,
   options: PollingOptions | undefined,
+  remainingMs?: number,
 ): ResolvedPolling {
   const defaultTimeout = waitTimeout(defaults);
   const timeout = waitTimeout(options) ?? defaultTimeout;
@@ -120,12 +122,9 @@ export function resolvePolling(
   if (intervalMs > maxIntervalMs) {
     throw new TypeError("polling.intervalMs must not exceed polling.maxIntervalMs.");
   }
-  const timeoutMs = boundedInt(
-    "polling.waitTimeoutMs",
-    timeout ?? DEFAULT_WAIT_TIMEOUT_MS,
-    1,
-    MAX_WAIT_TIMEOUT_MS,
-  );
+  const timeoutMs =
+    remainingMs ??
+    boundedInt("polling.waitTimeoutMs", timeout ?? DEFAULT_WAIT_TIMEOUT_MS, 1, MAX_WAIT_TIMEOUT_MS);
   const longPollMs = boundedInt(
     "polling.longPollMs",
     merged.longPollMs ?? DEFAULT_LONG_POLL_MS,
@@ -340,7 +339,8 @@ export async function poll<T>(
     submission && (inFlight || uncertain)
       ? submissionOutcomeError("timeout", context)
       : waitTimeoutError(context);
-  const deadline = Date.now() + polling.timeoutMs;
+  const started = Date.now();
+  const remainingMs = () => polling.timeoutMs - (Date.now() - started);
   let interval = polling.intervalMs;
   // Catalog 429s and `capacityAtDeadline` transfer submissions (E-18): when the deadline ends
   // while capacity is still full, throw the server's own refusal — a
@@ -362,7 +362,7 @@ export async function poll<T>(
   for (;;) {
     if (signal?.aborted) throw cancelled(false);
     // The deadline bounds every attempt: checked before the attempt starts...
-    const remaining = deadline - Date.now();
+    const remaining = remainingMs();
     if (remaining <= 0) throw exhausted();
     refused = null;
     transient = null;
@@ -378,11 +378,22 @@ export async function poll<T>(
     // handled for the case where the callback wins the race and the
     // interruption promise rejects later.
     interrupted.catch(() => {});
-    const timer = setTimeout(() => {
-      expired = true;
-      attempt.abort();
-      interrupt(expiredError(true));
-    }, remaining);
+    let timer: ReturnType<typeof setTimeout>;
+    const scheduleDeadline = (left: number) =>
+      setTimeout(
+        () => {
+          const remaining = remainingMs();
+          if (remaining > 0) {
+            timer = scheduleDeadline(remaining);
+            return;
+          }
+          expired = true;
+          attempt.abort();
+          interrupt(expiredError(true));
+        },
+        Math.min(left, MAX_TIMER_MS),
+      );
+    timer = scheduleDeadline(remaining);
     const onAbort = () => {
       attempt.abort();
       interrupt(cancelled(true));
@@ -430,7 +441,7 @@ export async function poll<T>(
     }
     // ...and checked before a success is accepted: a terminal answer that
     // arrived past the deadline is not this wait's success.
-    if (Date.now() > deadline) throw expiredError(true);
+    if (remainingMs() < 0) throw expiredError(true);
     if (result.done) return result.value;
     if (result.waited) {
       // The server already waited for us: ask again at once, fresh backoff.
@@ -438,7 +449,7 @@ export async function poll<T>(
       continue;
     }
     // Retry-After wins over the interval cap; the remaining deadline bounds both.
-    const wait = Math.min(Math.max(interval, retryAfterMs ?? 0), deadline - Date.now());
+    const wait = Math.min(Math.max(interval, retryAfterMs ?? 0), remainingMs(), MAX_TIMER_MS);
     if (wait <= 0) throw exhausted();
     await sleep(wait, signal);
     interval = Math.min(interval * 2, polling.maxIntervalMs);

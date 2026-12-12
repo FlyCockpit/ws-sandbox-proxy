@@ -29,7 +29,7 @@ import {
   toPoolDto,
 } from "@wssp/api/sandbox/sdk-reads";
 import { getSandboxCapabilities } from "@wssp/api/sandbox/services/capabilities";
-
+import { listCommands } from "@wssp/api/sandbox/services/operation-views";
 import {
   createPoolFromApi,
   deletePoolFromApi,
@@ -247,6 +247,8 @@ export function sdkReadHandlers(registered: readonly SdkRouteId[]): RouteHandler
         templateId: params.id,
       }),
     listTemplates: (principal, { query }) => sdkListTemplates(principal, query),
+    listCommands: (principal, { params, query }) =>
+      listCommands(principal, { ...query, id: params.id }),
     listSandboxes: (principal, { query }, context) =>
       sdkListSandboxes(principal, query, context?.includeStatus),
     getSandbox: (principal, { params }, context) =>

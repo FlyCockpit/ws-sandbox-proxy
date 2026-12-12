@@ -6,6 +6,7 @@ import {
   OPERATION_STATES,
   type OperationFailure,
   type OperationStateDto,
+  PAGE_SIZE_MAX,
   resourceIdSchema,
 } from "./dto";
 
@@ -122,3 +123,26 @@ export function classifyKillOutcome(target: {
     return "alreadyExited";
   return "unknown";
 }
+
+export const commandHistoryPageSchema = z
+  .object({
+    items: z
+      .array(
+        z
+          .object({
+            operationId: resourceIdSchema,
+            argv: z.array(processArgumentSchema).max(257),
+            argsTruncated: z.boolean(),
+            startedAt: isoDateTimeSchema.nullable(),
+            endedAt: isoDateTimeSchema.nullable(),
+            state: z.enum(OPERATION_STATES),
+            exitCode: z.number().int().nullable(),
+            detached: z.boolean().nullable(),
+          })
+          .strict(),
+      )
+      .max(PAGE_SIZE_MAX),
+    nextCursor: cursorSchema.nullable(),
+  })
+  .strict();
+export type CommandHistoryPage = z.infer<typeof commandHistoryPageSchema>;

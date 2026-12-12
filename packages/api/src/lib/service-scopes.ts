@@ -195,6 +195,7 @@ export const SERVICE_ACTIONS = [
 
   "operations.getReceipt",
   "operations.getCommandOutput",
+  "operations.listCommands",
   "operations.downloadFile",
   "operations.cancel",
   "commands.run",
@@ -441,6 +442,7 @@ export const SERVICE_ACTION_REQUIREMENTS: Record<ServiceAction, ActionRequiremen
   "sandboxes.connect": { scopes: ["sandboxes:connect"], requiresSandbox: true },
   "operations.getReceipt": { scopes: ["operations:read"], requiresHost: true },
   "operations.get": { scopes: ["operations:read"], requiresSandbox: true },
+  "operations.listCommands": { scopes: ["commands:read"], requiresSandbox: true },
   "operations.getCommandOutput": {
     scopes: ["operations:read", "commands:read"],
     requiresSandbox: true,

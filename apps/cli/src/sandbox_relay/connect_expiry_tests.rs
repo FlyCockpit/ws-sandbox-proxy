@@ -840,7 +840,7 @@ fn shortened_and_extended_leases_survive_terminal_auth_failure_with_monotonic_en
 #[test]
 fn d20_command_lease_renew_shorten_expiry_offline_revoke_matrix() {
     use sandbox_runtime::{CommandOutput, RunCommandRequest};
-    for timeout in [0, 1_800_000] {
+    for timeout in [0, 3_600_001] {
         for ending in ["expiry", "shorten", "renew", "offline", "revoke"] {
             let dir = tempfile::tempdir().unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();

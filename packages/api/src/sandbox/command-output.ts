@@ -1,22 +1,22 @@
 import { createHash } from "node:crypto";
 import { ORPCError } from "@orpc/server";
 import prisma, { type OperationState, type Prisma } from "@wssp/db";
+import { Prisma as PrismaValue } from "@wssp/db/client";
 import {
+  COMMAND_OUTPUT_EVICTED_MESSAGE,
   type CommandOutputPageDto,
   OUTPUT_HEAD_BYTES,
   OUTPUT_PAGE_MAX_BYTES,
   OUTPUT_PAGE_MAX_CHUNKS,
-  OUTPUT_RETENTION_MS,
   OUTPUT_TAIL_BYTES,
+  SANDBOX_OUTPUT_RETENTION_BYTES,
+  SDK_ERRORS,
 } from "@wssp/sandbox-contracts";
 import { requestInputRefusal } from "../lib/request-input";
 import { operationNotFound, sandboxStateConflict } from "./errors";
-import {
-  hostDatabaseNow,
-  requireObserved,
-  requireRelayFence,
-  requireResultCompatible,
-} from "./relay-fence";
+import { requireObserved, requireRelayFence, requireResultCompatible } from "./relay-fence";
+import { safeErrorLog } from "./sensitive-errors";
+import { ACTIVE_OPERATION_STATES } from "./state-transitions";
 
 /**
  * Durable command output (C26). One `SandboxCommandOutput` row per RUN_COMMAND
@@ -107,6 +107,7 @@ type HeaderState = {
   nextSequence: number;
   receivedEnd: number;
   totalBytes: number | null;
+  evictedAt: Date | null;
   headBytes: number;
   tailBytes: number;
   headSegments: number;
@@ -143,6 +144,7 @@ async function loadHeader(tx: Tx, operationId: string): Promise<HeaderState | nu
     nextSequence: row.nextSequence,
     receivedEnd: Number(row.receivedEnd),
     totalBytes: row.totalBytes === null ? null : Number(row.totalBytes),
+    evictedAt: row.evictedAt,
     headBytes: row.headBytes,
     tailBytes: row.tailBytes,
     headSegments: row.headSegments,
@@ -158,6 +160,7 @@ function freshHeader(operationId: string, attempt: number): HeaderState {
     nextSequence: 0,
     receivedEnd: 0,
     totalBytes: null,
+    evictedAt: null,
     headBytes: 0,
     tailBytes: 0,
     headSegments: 0,
@@ -182,22 +185,25 @@ function headerData(state: HeaderState) {
 
 /**
  * Returns the header row this attempt may write, creating or resetting it. A
- * newer dispatch attempt discards bytes authored by an older one; an older
- * attempt than the stored one never writes. Caller holds the operation row lock.
+ * newer dispatch attempt resets the cursor and payload while preserving the
+ * eviction marker. An older attempt cannot write. Caller holds the operation row lock.
  */
-async function headerForAttempt(tx: Tx, operationId: string, attempt: number) {
+async function headerForAttempt(tx: Tx, sandboxId: string, operationId: string, attempt: number) {
   const current = await loadHeader(tx, operationId);
   if (current) {
     requireRelayFence(current.attempt <= attempt);
-    if (current.attempt === attempt) return current;
+    const previousBytes = current.headBytes + current.tailBytes;
+    if (current.attempt === attempt) return { state: current, previousBytes };
     await tx.sandboxCommandOutputSegment.deleteMany({ where: { outputId: operationId } });
-    const fresh = freshHeader(operationId, attempt);
+    const fresh = { ...freshHeader(operationId, attempt), evictedAt: current.evictedAt };
     await saveHeader(tx, fresh);
-    return fresh;
+    return { state: fresh, previousBytes };
   }
   const fresh = freshHeader(operationId, attempt);
-  await tx.sandboxCommandOutput.create({ data: { id: operationId, ...headerData(fresh) } });
-  return fresh;
+  await tx.sandboxCommandOutput.create({
+    data: { id: operationId, sandboxId, ...headerData(fresh) },
+  });
+  return { state: fresh, previousBytes: 0 };
 }
 
 async function saveHeader(tx: Tx, state: HeaderState) {
@@ -322,8 +328,12 @@ function validChunk(chunk: CommandOutputChunk): boolean {
  * error); a sealed output or a superseded attempt is a fence rejection.
  * Caller has locked the operation row and verified the exact dispatch binding.
  */
-export async function appendCommandOutput(tx: Tx, chunk: CommandOutputChunk): Promise<true> {
-  return appendCommandOutputBatch(tx, [chunk]);
+export async function appendCommandOutput(
+  tx: Tx,
+  sandboxId: string,
+  chunk: CommandOutputChunk,
+): Promise<true> {
+  return appendCommandOutputBatch(tx, sandboxId, [chunk]);
 }
 
 /**
@@ -335,6 +345,7 @@ export async function appendCommandOutput(tx: Tx, chunk: CommandOutputChunk): Pr
  */
 export async function appendCommandOutputBatch(
   tx: Tx,
+  sandboxId: string,
   chunks: readonly CommandOutputChunk[],
 ): Promise<true> {
   const first = chunks[0];
@@ -348,7 +359,13 @@ export async function appendCommandOutputBatch(
     )
   )
     throw new ORPCError("BAD_REQUEST", { message: "Invalid command output metadata." });
-  const state = await headerForAttempt(tx, first.operationId, first.attempt);
+  const { state, previousBytes } = await headerForAttempt(
+    tx,
+    sandboxId,
+    first.operationId,
+    first.attempt,
+  );
+  // Every ACK commits the same cursor contract. Eviction only discards payload.
   // The completion watermark is final: nothing reopens committed output.
   requireRelayFence(state.totalBytes === null);
   let changed = false;
@@ -368,18 +385,20 @@ export async function appendCommandOutputBatch(
       (offset > end ? chunk.gapStart !== end : chunk.gapStart !== undefined)
     )
       throw new ORPCError("BAD_REQUEST", { message: "Invalid output cursor." });
-    const headLength = Math.max(0, Math.min(body.length, OUTPUT_HEAD_BYTES - offset));
-    if (headLength > 0)
-      await storeRegion(tx, state, false, offset, body.subarray(0, headLength), chunk.stderr);
-    if (headLength < body.length)
-      await storeRegion(
-        tx,
-        state,
-        true,
-        offset + headLength,
-        body.subarray(headLength),
-        chunk.stderr,
-      );
+    if (!state.evictedAt) {
+      const headLength = Math.max(0, Math.min(body.length, OUTPUT_HEAD_BYTES - offset));
+      if (headLength > 0)
+        await storeRegion(tx, state, false, offset, body.subarray(0, headLength), chunk.stderr);
+      if (headLength < body.length)
+        await storeRegion(
+          tx,
+          state,
+          true,
+          offset + headLength,
+          body.subarray(headLength),
+          chunk.stderr,
+        );
+    }
     state.nextSequence += 1;
     state.receivedEnd = offset + body.length;
     state.recent = [...state.recent, { sequence: chunk.sequence, hash }].slice(
@@ -387,7 +406,11 @@ export async function appendCommandOutputBatch(
     );
     changed = true;
   }
-  if (changed) await saveHeader(tx, state);
+  if (changed) {
+    await saveHeader(tx, state);
+    const delta = state.headBytes + state.tailBytes - previousBytes;
+    if (delta !== 0) await enforceCommandOutputLimit(tx, sandboxId, delta);
+  }
   return true;
 }
 
@@ -398,50 +421,158 @@ export async function appendCommandOutputBatch(
  */
 export async function sealCommandOutput(
   tx: Tx,
-  input: { operationId: string; attempt: number; totalBytes: number },
+  input: { sandboxId: string; operationId: string; attempt: number; totalBytes: number },
 ) {
   requireRelayFence(Number.isSafeInteger(input.totalBytes) && input.totalBytes >= 0);
-  const state = await headerForAttempt(tx, input.operationId, input.attempt);
+  const { state, previousBytes } = await headerForAttempt(
+    tx,
+    input.sandboxId,
+    input.operationId,
+    input.attempt,
+  );
   if (state.totalBytes !== null) {
     requireResultCompatible(state.totalBytes === input.totalBytes);
-    return;
+  } else {
+    requireResultCompatible(state.receivedEnd <= input.totalBytes);
+    requireObserved(state.receivedEnd === input.totalBytes);
+    state.totalBytes = input.totalBytes;
+    await saveHeader(tx, state);
   }
-  requireResultCompatible(state.receivedEnd <= input.totalBytes);
-  requireObserved(state.receivedEnd === input.totalBytes);
-  state.totalBytes = input.totalBytes;
-  await saveHeader(tx, state);
+  await enforceCommandOutputLimit(
+    tx,
+    input.sandboxId,
+    state.headBytes + state.tailBytes - previousBytes,
+  );
 }
 
-/** Output content expires 24 hours after its operation completes. */
-export function commandOutputExpiresAt(completedAt: Date | null): Date | null {
-  return completedAt ? new Date(completedAt.getTime() + OUTPUT_RETENTION_MS) : null;
-}
-
-export function isCommandOutputExpired(completedAt: Date | null, now: Date): boolean {
-  const expiresAt = commandOutputExpiresAt(completedAt);
-  return expiresAt !== null && now.getTime() >= expiresAt.getTime();
-}
-
-/** Deletes expired output content in bounded batches; operation rows remain. */
-export async function purgeExpiredCommandOutput(
-  now: Date,
-  batch = 100,
-  client: Pick<typeof prisma, "sandboxCommandOutput"> = prisma,
-): Promise<number> {
-  const expired = {
-    Operation: { completedAt: { lte: new Date(now.getTime() - OUTPUT_RETENTION_MS) } },
-  };
-  const rows = await client.sandboxCommandOutput.findMany({
-    where: expired,
-    select: { id: true },
-    orderBy: { id: "asc" },
-    take: batch,
+/** S serializes charge and eviction across generations. Take victim O locks
+ * before touching output. Each transaction gets one batch. The durable
+ * counter lets maintenance resume pressure after any eligibility change.
+ */
+export async function enforceCommandOutputLimit(
+  tx: Tx,
+  sandboxId: string,
+  delta = 0,
+): Promise<void> {
+  const limit = BigInt(SANDBOX_OUTPUT_RETENTION_BYTES);
+  // A quota-only change must not update the sandbox's lifecycle timestamp.
+  const [counter] =
+    delta === 0
+      ? await tx.$queryRaw<{ retainedOutputBytes: bigint }[]>`
+        SELECT "retainedOutputBytes" FROM sandbox_instance WHERE id = ${sandboxId}`
+      : await tx.$queryRaw<{ retainedOutputBytes: bigint }[]>`
+        UPDATE sandbox_instance SET "retainedOutputBytes" = "retainedOutputBytes" + ${BigInt(delta)}
+        WHERE id = ${sandboxId} RETURNING "retainedOutputBytes"`;
+  requireRelayFence(counter !== undefined);
+  const excess = counter.retainedOutputBytes - limit;
+  if (excess <= 0n) return;
+  // Bound the charged index scan before examining operation states or locks.
+  const candidates = await tx.$queryRaw<{ id: string; bytes: number }[]>`
+    WITH oldest_charged AS MATERIALIZED (
+      SELECT id, "createdAt", "headBytes" + "tailBytes" AS bytes
+      FROM sandbox_command_stream
+      WHERE "sandboxId" = ${sandboxId}
+        AND "evictedAt" IS NULL AND "headBytes" + "tailBytes" > 0
+      ORDER BY "createdAt", id LIMIT 512
+    )
+    SELECT h.id, h.bytes
+    FROM oldest_charged h JOIN sandbox_mutation_operation o ON o.id = h.id
+    WHERE o.state::text NOT IN (${PrismaValue.join([...ACTIVE_OPERATION_STATES])})
+    ORDER BY h."createdAt", h.id
+    LIMIT 128 FOR UPDATE OF o SKIP LOCKED`;
+  if (candidates.length === 0) return;
+  const ids: string[] = [];
+  let released = 0n;
+  for (const candidate of candidates) {
+    ids.push(candidate.id);
+    released += BigInt(candidate.bytes);
+    if (released >= excess) break;
+  }
+  await tx.sandboxCommandOutputSegment.deleteMany({ where: { outputId: { in: ids } } });
+  await tx.sandboxCommandOutput.updateMany({
+    where: { id: { in: ids } },
+    data: { evictedAt: new Date(), headBytes: 0, tailBytes: 0, headSegments: 0, tailSegments: 0 },
   });
-  if (rows.length === 0) return 0;
-  const deleted = await client.sandboxCommandOutput.deleteMany({
-    where: { id: { in: rows.map((row) => row.id) }, ...expired },
-  });
-  return deleted.count;
+  await tx.$executeRaw`
+    UPDATE sandbox_instance SET "retainedOutputBytes" = "retainedOutputBytes" - ${released}
+    WHERE id = ${sandboxId}`;
+}
+
+/** The pressure index discovers debt independently of ingress and settlement.
+ * Keep its literal predicate in both reads so PostgreSQL can match the index.
+ */
+export async function sweepCommandOutputPressure(
+  cursor: string,
+  signal: AbortSignal,
+): Promise<string> {
+  const candidates = await prisma.$queryRaw<{ id: string }[]>`
+    SELECT id FROM sandbox_instance
+    WHERE id > ${cursor} AND "retainedOutputBytes" > 67108864 AND state <> 'DELETED'
+    ORDER BY id LIMIT 20`;
+  for (const { id } of candidates) {
+    if (signal.aborted) return cursor;
+    try {
+      await prisma.$transaction(async (tx) => {
+        const locked = await tx.$queryRaw<{ id: string }[]>`
+          SELECT id FROM sandbox_instance
+          WHERE id = ${id} AND "retainedOutputBytes" > 67108864 AND state <> 'DELETED'
+          FOR UPDATE SKIP LOCKED`;
+        if (locked.length !== 0) await enforceCommandOutputLimit(tx, id);
+      });
+    } catch (error) {
+      console.error("[sandbox] output pressure visit failed:", {
+        sandboxId: id,
+        ...safeErrorLog(error, "retention_failed"),
+      });
+    }
+    // Advance after a rolled-back visit; any remaining debt is retried on wrap.
+    cursor = id;
+  }
+  return candidates.length < 20 ? "" : cursor;
+}
+
+/** Resume bounded DELETED cleanup under S. Readers exclude those sandboxes
+ * as soon as the state write commits, even when their cleanup spans ticks.
+ */
+export async function purgeDeletedSandboxOutput(
+  cursor: string,
+  signal: AbortSignal,
+): Promise<string> {
+  const candidates = await prisma.$queryRaw<{ id: string }[]>`
+    SELECT s.id FROM sandbox_instance s
+    WHERE s.state = 'DELETED' AND s.id > ${cursor}
+      AND EXISTS (
+        SELECT 1 FROM sandbox_mutation_operation o JOIN sandbox_command_stream h ON h.id = o.id
+        WHERE o."sandboxId" = s.id)
+    ORDER BY s.id LIMIT 20`;
+  for (const { id } of candidates) {
+    if (signal.aborted) return cursor;
+    const more = await prisma.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM sandbox_instance WHERE id = ${id} AND state = 'DELETED'
+        FOR UPDATE SKIP LOCKED`;
+      if (locked.length === 0) return false;
+      const headers = await tx.$queryRaw<{ id: string; bytes: number }[]>`
+        SELECT o.id, h."headBytes" + h."tailBytes" AS bytes
+        FROM sandbox_mutation_operation o JOIN sandbox_command_stream h ON h.id = o.id
+        WHERE o."sandboxId" = ${id} ORDER BY o.id LIMIT 101 FOR UPDATE OF o`;
+      const page = headers.slice(0, 100);
+      if (page.length > 0)
+        await tx.sandboxCommandOutput.deleteMany({
+          where: { id: { in: page.map((row) => row.id) } },
+        });
+      const more = headers.length > page.length;
+      const released = page.reduce((sum, row) => sum + BigInt(row.bytes), 0n);
+      await tx.$executeRaw`
+        UPDATE sandbox_instance SET "retainedOutputBytes" =
+          CASE WHEN ${more} THEN "retainedOutputBytes" - ${released} ELSE 0 END
+        WHERE id = ${id}`;
+      return more;
+    });
+    if (more) return cursor;
+    cursor = id;
+  }
+  return candidates.length < 20 ? "" : cursor;
 }
 
 // ── read path ──
@@ -461,11 +592,11 @@ export function decodeOutputCursor(cursor: string): { attempt: number; offset: n
   return { attempt, offset };
 }
 
-export function outputExpired() {
+function outputExpired(evicted: boolean) {
   return new ORPCError("GONE", {
     status: 410,
-    message: "Command output has expired; the operation status is still available.",
-    data: { code: "OUTPUT_EXPIRED" },
+    message: evicted ? COMMAND_OUTPUT_EVICTED_MESSAGE : SDK_ERRORS.OUTPUT_EXPIRED[1],
+    data: { code: "OUTPUT_EXPIRED", evicted },
   });
 }
 
@@ -473,7 +604,6 @@ export type OutputPageOperation = {
   id: string;
   kind: string;
   state: OperationState;
-  completedAt: Date | null;
   result: unknown;
   dispatchAttempt?: number;
   outputLostAttempt?: number | null;
@@ -484,6 +614,7 @@ export type OutputPageHeader = {
   totalBytes: bigint | null;
   headBytes: number;
   tailBytes: number;
+  evictedAt?: Date | null;
 };
 export type OutputPageSegment = {
   startOffset: bigint;
@@ -498,6 +629,21 @@ function exitCodeOf(result: unknown): number | null {
   return typeof code === "number" && Number.isSafeInteger(code) ? code : null;
 }
 
+function requireReadableOutput(header: OutputPageHeader | null, operation: OutputPageOperation) {
+  if (header?.evictedAt) throw outputExpired(true);
+  const { result, outputLostAttempt, dispatchAttempt } = operation;
+  if (
+    header === null &&
+    (outputLostAttempt == null || outputLostAttempt !== dispatchAttempt) &&
+    result !== null &&
+    typeof result === "object" &&
+    "outputBytes" in result &&
+    typeof result.outputBytes === "number" &&
+    result.outputBytes > 0
+  )
+    throw outputExpired(false);
+}
+
 /**
  * Pure page builder. `segments` are the retained segments ending after the
  * cursor, ascending, at most `OUTPUT_PAGE_MAX_SEGMENTS + 1` of them (the extra
@@ -510,13 +656,12 @@ export function buildCommandOutputPage(input: {
   segments: readonly OutputPageSegment[];
   cursor?: string;
   maxBytes?: number;
-  now: Date;
   /** The sandbox generation has advanced past this operation: its output is
    * permanently fenced, so no byte can ever commit again (C26). */
   superseded?: boolean;
 }): CommandOutputPageDto {
   const { operation, header } = input;
-  if (isCommandOutputExpired(operation.completedAt, input.now)) throw outputExpired();
+  requireReadableOutput(header, operation);
   const maxBytes = Math.min(input.maxBytes ?? OUTPUT_PAGE_MAX_BYTES, OUTPUT_PAGE_MAX_BYTES);
   const lostAttempt =
     header?.totalBytes == null && operation.outputLostAttempt === operation.dispatchAttempt
@@ -592,7 +737,6 @@ export function buildCommandOutputPage(input: {
     }
   }
   const retained = (header?.headBytes ?? 0) + (header?.tailBytes ?? 0);
-  const expiresAt = commandOutputExpiresAt(operation.completedAt);
   return {
     operationId: operation.id,
     state: operation.state,
@@ -609,7 +753,7 @@ export function buildCommandOutputPage(input: {
     retainedBytes: retained,
     truncated: lost || retained < bound,
     complete,
-    expiresAt: expiresAt ? expiresAt.toISOString() : null,
+    expiresAt: null,
   };
 }
 
@@ -622,7 +766,6 @@ export async function readCommandOutputPage(input: {
   operationId: string;
   cursor?: string;
   maxBytes?: number;
-  now?: Date;
 }): Promise<CommandOutputPageDto> {
   return prisma.$transaction(
     async (tx) => {
@@ -630,13 +773,12 @@ export async function readCommandOutputPage(input: {
         where: {
           id: input.operationId,
           userId: input.ownerId,
-          Sandbox: { userId: input.ownerId },
+          Sandbox: { userId: input.ownerId, state: { not: "DELETED" } },
         },
         select: {
           id: true,
           kind: true,
           state: true,
-          completedAt: true,
           result: true,
           dispatchAttempt: true,
           outputLostAttempt: true,
@@ -649,8 +791,6 @@ export async function readCommandOutputPage(input: {
       if (!operation) throw operationNotFound();
       if (operation.kind !== "RUN_COMMAND")
         throw sandboxStateConflict("Operation is not a command.");
-      const now = input.now ?? (operation.completedAt ? await hostDatabaseNow(tx) : new Date(0));
-      if (isCommandOutputExpired(operation.completedAt, now)) throw outputExpired();
       const stored = await tx.sandboxCommandOutput.findUnique({
         where: { id: operation.id },
         select: {
@@ -659,14 +799,17 @@ export async function readCommandOutputPage(input: {
           totalBytes: true,
           headBytes: true,
           tailBytes: true,
+          evictedAt: true,
         },
       });
       const header =
         operation.outputLostAttempt != null &&
         operation.outputLostAttempt === operation.dispatchAttempt &&
+        !stored?.evictedAt &&
         stored?.attempt !== operation.dispatchAttempt
           ? null
           : stored;
+      requireReadableOutput(header, operation);
       const cursor = input.cursor === undefined ? undefined : decodeOutputCursor(input.cursor);
       const from = cursor && header && cursor.attempt === header.attempt ? cursor.offset : 0;
       const segments = header
@@ -683,7 +826,6 @@ export async function readCommandOutputPage(input: {
         segments,
         cursor: input.cursor,
         maxBytes: input.maxBytes,
-        now,
         superseded: operation.Sandbox.generation > operation.generation,
       });
     },

@@ -477,7 +477,7 @@ describe("C57 full lifecycle through SDK → /v1 → PostgreSQL → outbox → r
     let finishBoot!: () => void;
     f.daemon.programs.set(longScript, {
       stdout: new TextEncoder().encode("boot: ok\n".repeat(4096)),
-      // Simulated guest time inside the 30-minute budget and the 1 h default lease.
+      // Simulated guest time within the 1 h sandbox lease.
       durationMs: 29 * 60_000,
       exitCode: 0,
       gate: new Promise<void>((resolve) => {
@@ -556,11 +556,11 @@ describe("C57 full lifecycle through SDK → /v1 → PostgreSQL → outbox → r
     expect(transcript.nonzero.exitCode).toBe(1);
     expect(transcript.diagnostics).toMatchObject({ exitCode: 1, complete: true });
     expect(transcript.diagnostics.tail).toBe("exec:script:make test || exit 1\n");
-    // The 30-minute bootstrap budget reached the host verbatim.
+    // The SDK's maximum explicit guest timeout reached the host verbatim.
     const longDispatch = f.daemon.dispatches.find(
       (d) => d.operationId === transcript.longRun.operationId,
     );
-    expect(longDispatch).toMatchObject({ kind: "command.run", timeoutMs: 1_800_000 });
+    expect(longDispatch).toMatchObject({ kind: "command.run", timeoutMs: Number.MAX_SAFE_INTEGER });
     // One VM, one effect per command, then gone.
     expect(f.daemon.effects.creates).toBe(1);
     expect(f.daemon.commandEffects(transcript.longRun.operationId)).toBe(1);

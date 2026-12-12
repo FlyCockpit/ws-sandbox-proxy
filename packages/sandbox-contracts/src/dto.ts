@@ -1136,7 +1136,7 @@ export const FS_PROCESS_LIMITS = {
   listVisitMax: resultLimits.listVisitMax,
   observationTimeoutMs: resultLimits.observationTimeoutMs,
   commandTimeoutDefaultMs: 120000,
-  commandTimeoutPositiveMaxMs: 1800000,
+  commandTimeoutPositiveMaxMs: Number.MAX_SAFE_INTEGER,
   get commandTimeoutZero(): boolean {
     return commandTimeoutZeroEnabled;
   },
@@ -1155,7 +1155,11 @@ export const fsProcessLimitsSchema = z
     listVisitMax: z.literal(FS_PROCESS_LIMITS.listVisitMax),
     observationTimeoutMs: z.literal(FS_PROCESS_LIMITS.observationTimeoutMs),
     commandTimeoutDefaultMs: z.literal(FS_PROCESS_LIMITS.commandTimeoutDefaultMs),
-    commandTimeoutPositiveMaxMs: z.literal(FS_PROCESS_LIMITS.commandTimeoutPositiveMaxMs),
+    commandTimeoutPositiveMaxMs: z
+      .number()
+      .int()
+      .positive()
+      .max(FS_PROCESS_LIMITS.commandTimeoutPositiveMaxMs),
     commandTimeoutZero: z
       .boolean()
       .describe(

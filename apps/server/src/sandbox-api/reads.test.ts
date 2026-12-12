@@ -456,6 +456,7 @@ describe("route and schema coverage", () => {
         "getHostCommand",
         "getQueuedHostCommand",
         "listSandboxes",
+        "listCommands",
         "listTemplates",
         "listTemplateRevisions",
         "listTemplateAvailability",
@@ -485,6 +486,7 @@ describe("route and schema coverage", () => {
       if (SDK_ROUTES[id].feature === "credentials.read") continue; // Real services: credentials.pg.test.ts.
       if (id === "getPoolCapacity") continue; // Real service covered in capacity-view.pg.test.ts.
       if (SDK_ROUTES[id].feature === "templates.build") continue; // Real services: template-builds.pg.test.ts.
+      if (id === "listCommands") db.sandboxOperation.findMany.mockResolvedValueOnce([]);
       const response = await get(concretePath(route.path));
       expect(response.status, id).toBe(200);
       expect(response.headers.get("cache-control")).toBe("no-store");

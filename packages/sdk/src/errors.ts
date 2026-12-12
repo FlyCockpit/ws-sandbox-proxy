@@ -679,7 +679,7 @@ export class CommandExitError extends WsspError {
   constructor(init: CommandExitErrorInit) {
     super({
       kind: "command_exit",
-      message: `Command exited with code ${init.exitCode}.`,
+      message: `Command exited with code ${init.exitCode}.${init.outputAvailability === "expired" ? " Output is no longer available." : ""}`,
       operationId: init.operationId,
       idempotencyKey: init.idempotencyKey,
       process: init.process,

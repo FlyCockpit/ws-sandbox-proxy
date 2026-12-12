@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { FS_PROCESS_LIMITS, guestApiCapabilities } from "./dto";
+import { commandBodySchema } from "./mutations";
 import { commandOutputPageSchema } from "./output";
 import { enabledSdkFeatures, SDK_ROUTE_IDS, SDK_ROUTES, sdkRouteErrorStatuses } from "./routes";
 
@@ -15,12 +16,23 @@ afterEach(() => {
 it.each([false, true])("reports command zero policy state %s", (enabled) => {
   zeroPolicy.enabled = enabled;
   expect(FS_PROCESS_LIMITS.commandTimeoutZero).toBe(enabled);
+  expect(FS_PROCESS_LIMITS.commandTimeoutPositiveMaxMs).toBe(Number.MAX_SAFE_INTEGER);
+  const command = { argv: ["true"], detached: true };
+  expect(commandBodySchema.safeParse(command).success).toBe(enabled);
+  expect(commandBodySchema.safeParse({ ...command, timeoutMs: 0 }).success).toBe(enabled);
+  expect(
+    commandBodySchema.safeParse({ ...command, timeoutMs: Number.MAX_SAFE_INTEGER }).success,
+  ).toBe(true);
+  expect(
+    commandBodySchema.safeParse({ ...command, timeoutMs: Number.MAX_SAFE_INTEGER + 1 }).success,
+  ).toBe(false);
 });
 
 it("requires every endpoint for a feature, including status/result/output dependencies", () => {
   const dependencies = {
     "pools.write": ["createPool", "updatePool", "deletePool"],
     "files.list": ["listDir", "getOperation", "getOperationResult"],
+    "processes.list": ["listProcesses", "listCommands", "getOperation", "getOperationResult"],
     "commands.background": ["startCommand", "getOperation", "getOperationResult"],
     "processes.connect": ["connectProcess", "getOperation", "getCommandOutput"],
     "processes.signal": ["signalProcess", "killProcess", "getOperation"],
@@ -47,7 +59,7 @@ it("advertises kill only while process signals are unavailable", () => {
   expect(guestApiCapabilities(true).signalSupport).toBe("checked-at-call");
 });
 
-it("qualifies multi-parameter process routes explicitly and declares result/connect expiry", () => {
+it("qualifies multi-parameter process routes explicitly and declares result/output expiry", () => {
   for (const id of [
     "connectProcess",
     "signalProcess",
@@ -60,7 +72,7 @@ it("qualifies multi-parameter process routes explicitly and declares result/conn
       expect(params.safeParse({ id: "sandbox", pid }).success).toBe(false);
     expect(params.safeParse({ id: "sandbox", pid: "42", private: "x" }).success).toBe(false);
   }
-  expect(sdkRouteErrorStatuses(SDK_ROUTES.connectProcess)).toContain(410);
+  expect(sdkRouteErrorStatuses(SDK_ROUTES.getCommandOutput)).toContain(410);
   expect(sdkRouteErrorStatuses(SDK_ROUTES.getOperationResult)).toContain(410);
   expect(SDK_ROUTES.getOperationResult.errors).toEqual([
     "OPERATION_RESULT_NOT_READY",

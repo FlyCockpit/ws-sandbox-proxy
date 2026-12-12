@@ -19,8 +19,10 @@ export const OUTPUT_TAIL_BYTES = 768 * 1024;
 export const OUTPUT_PAGE_MAX_BYTES = 64 * 1024;
 /** Most chunks (and gaps) one page returns, even when streams alternate per byte. */
 export const OUTPUT_PAGE_MAX_CHUNKS = 1024;
-/** Output content is kept this long after its operation completes. */
-export const OUTPUT_RETENTION_MS = 24 * 60 * 60 * 1000;
+/** Maximum retained payload of inactive command output per sandbox. */
+export const SANDBOX_OUTPUT_RETENTION_BYTES = 64 * 1024 * 1024;
+/** Private live attachment descriptions expire after completion. */
+export const PROCESS_DESCRIPTION_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 /** Decimal byte budget string, 1–65536. Query values are strings on the wire. */
 export const outputMaxBytesQuerySchema = z

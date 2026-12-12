@@ -364,7 +364,7 @@ describe("getOperationView", () => {
       exitCode: 137,
       sandboxState: "DELETED",
       sandbox: { id: "sbx-1", state: "DELETED", generation: 2, host: null },
-      outputExpiresAt: new Date(at.getTime() + 24 * 60 * 60 * 1000),
+      outputExpiresAt: null,
     });
     expect(view).not.toHaveProperty("Sandbox");
     expect(JSON.stringify(view)).not.toMatch(/"pid"|"result"/);

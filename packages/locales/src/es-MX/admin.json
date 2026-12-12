@@ -562,7 +562,7 @@
       "commandTimeoutDefaultMs": "Tiempo límite de comando predeterminado",
       "commandTimeoutMaxMs": "Tiempo límite de comando máximo",
       "outputMaxBytes": "Salida almacenada por operación",
-      "outputRetentionMs": "Conservación de la salida tras terminar",
+      "sandboxOutputMaxBytes": "Salida de comandos conservada por sandbox",
       "transferMaxBytes": "Transferencia de archivo más grande",
       "transferDiskBytes": "Espacio en disco para transferencias",
       "transferOwnerActive": "Transferencias activas por propietario",

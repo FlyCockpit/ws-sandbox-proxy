@@ -150,6 +150,7 @@ function matches(row: Record<string, unknown>, where: Record<string, unknown>): 
           value.some((child) => matches(child, filter.some as Record<string, unknown>))
         );
       if ("in" in filter) return (filter.in as unknown[]).includes(value);
+      if ("not" in filter) return value !== filter.not;
       if ("lt" in filter) return (value as string | number) < (filter.lt as string | number);
       if (Object.keys(filter).length === 0) return true;
       return (
@@ -214,7 +215,7 @@ beforeEach(() => {
 
 describe("retained sandbox authorization and output boundary", () => {
   it.each(["ALL_OWNED", "ALLOWLIST"] as const)(
-    "%s retains status, operations and command output after destruction",
+    "%s retains operation status and fences output after destruction",
     async (resourceMode) => {
       const actor = principal(
         resourceMode === "ALL_OWNED"
@@ -228,13 +229,11 @@ describe("retained sandbox authorization and output boundary", () => {
       expect(await services.getOperation(actor, { operationId: "op-1" })).toMatchObject({
         state: "SUCCEEDED",
       });
-      // Durable output pages (C26): retained reads keep working after destruction.
-      expect(await services.getCommandOutput(actor, { operationId: "op-1" })).toMatchObject({
-        operationId: "op-1",
-        state: "SUCCEEDED",
-        chunks: [],
-        complete: true,
-      });
+      await expect(services.getCommandOutput(actor, { operationId: "op-1" })).rejects.toMatchObject(
+        {
+          data: { code: "sandbox.operation_not_found" },
+        },
+      );
     },
   );
   it.each(["host", "template"])(
@@ -245,6 +244,8 @@ describe("retained sandbox authorization and output boundary", () => {
           ? { allowedHostIds: new Set(["host-other"]) }
           : { allowedRevisionIds: new Set(["tpl-other"]) },
       );
+      // Retained grants still authorize these reads when the sandbox is stopped.
+      operation.Sandbox = { ...sandbox, state: "STOPPED" };
       for (const read of [
         () => services.getSandbox(actor, { id: "sbx-1" }),
         () => services.getOperation(actor, { operationId: "op-1" }),

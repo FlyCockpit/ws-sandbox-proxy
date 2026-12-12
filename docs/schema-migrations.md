@@ -175,6 +175,8 @@ With no deploy or restart after the 7 days, a deletion waits for the next start.
 
 An older image may start against a newer database only when every migration it lacks is rollback-safe and none of their deletions has run. The runner decides, reading `_wssp_migration`: admitted, the older release registers and logs "older release running against a newer schema (rollback …); scheduled deletions are paused while it runs"; refused, it does not start and names the reason. An older SHA's container `migrate` job applies the same rule and exits 0 or 1. Rollback-safe is a positive allowlist (new tables, nullable or defaulted columns, non-unique indexes, `SET DEFAULT`, the generated templates, DML with a `WHERE`); anything else (`SET NOT NULL`, `ADD VALUE`, a unique index on an existing column, a type change, a relax that drops NOT NULL instead of setting a placeholder, unreadable SQL) makes the release a one-way door, and the CI summary says so.
 
+Rolling the server back below this release and forward again leaves the per-sandbox output quota approximate (output written by the older server is not charged); it corrects as sandboxes are destroyed.
+
 ### Removing an enum value
 
 `--remap 'E.OLD=NEW'` writes the same `-- wssp:enum-remove v1 "E" "OLD"->"NEW" columns …` header into both files:

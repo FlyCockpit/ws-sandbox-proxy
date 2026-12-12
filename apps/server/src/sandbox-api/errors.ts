@@ -6,6 +6,7 @@ import {
   CAPACITY_QUEUE_SCOPES,
   CAPTURE_UNSUPPORTED_REASONS,
   type CapacityReason,
+  COMMAND_OUTPUT_EVICTED_MESSAGE,
   type ConnectRefusalReason,
   capacityReasonSchema,
   capacityWaitMaxSchema,
@@ -27,6 +28,7 @@ import {
   leaseMaxTimeoutMsSchema,
   nestedVirtRefusalReasonSchema,
   type PoolFullReason,
+  PROCESS_ATTACHMENT_UNAVAILABLE_MESSAGE,
   poolFullReasonSchema,
   SDK_ERRORS,
   type SdkErrorCode,
@@ -321,7 +323,17 @@ export function sdkErrorResponse(c: Context, error: unknown): Response {
   if (code === "sandbox.host_reconnecting")
     retryAfterSeconds = HOST_RECONNECTING_RETRY_AFTER_SECONDS;
   if (code === "key.authority_changed") retryAfterSeconds = AUTHORITY_CHANGED_RETRY_AFTER_SECONDS;
-  const [status, message] = SDK_ERRORS[code];
+  const [status, defaultMessage] = SDK_ERRORS[code];
+  const problem =
+    error instanceof ORPCError && error.data && typeof error.data === "object" ? error.data : {};
+  const message =
+    code === "OUTPUT_EXPIRED" && "evicted" in problem && problem.evicted === true
+      ? COMMAND_OUTPUT_EVICTED_MESSAGE
+      : code === "sandbox.process_unavailable" &&
+          "attachmentUnavailable" in problem &&
+          problem.attachmentUnavailable === true
+        ? PROCESS_ATTACHMENT_UNAVAILABLE_MESSAGE
+        : defaultMessage;
   const requestId: string = c.get("requestId");
   if (status >= 500 && code !== "key.authority_changed") {
     // Class and machine code only (e.g. PrismaClientKnownRequestError P2028):

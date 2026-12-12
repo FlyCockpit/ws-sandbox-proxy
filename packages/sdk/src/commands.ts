@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto";
 import {
   COMMAND_PAYLOAD_MAX_BYTES,
+  type CommandHistoryPage,
   type CommandOutputPageDto,
   classifyKillOutcome,
   type commandBodySchema,
   commandPayloadBytes,
   commandTimeoutSchema,
   envSchema,
+  FS_PROCESS_LIMITS,
   type OperationResult,
   type OperationStateDto,
   OUTPUT_TAIL_BYTES,
@@ -58,13 +60,12 @@ import { generateKey, type MutationOptions, submitMutation } from "./sandboxes";
 import { MAX_TIMEOUT_MS as MAX_REQUEST_TIMEOUT_MS, type WsspTransport } from "./transport";
 
 /** Body of `POST /v1/sandboxes/{id}/commands`: exactly one of argv or script. */
-export type CommandInput = z.input<typeof commandBodySchema>;
+export type CommandInput = Omit<z.input<typeof commandBodySchema>, "detached">;
 
-/** Guest-side command budget the server accepts (30 minutes). */
-export const COMMAND_TIMEOUT_MAX_MS = 1_800_000;
+/** Safe integer limit of the guest-side command timer. */
+export const COMMAND_TIMEOUT_MAX_MS = FS_PROCESS_LIMITS.commandTimeoutPositiveMaxMs;
 /**
- * Wait headroom added on top of the guest-side command budget, so a 30-minute
- * command is waited out within the lease instead of hitting the SDK deadline.
+ * Wait headroom added to the guest timer when no observer budget is supplied.
  */
 export const COMMAND_WAIT_MARGIN_MS = 60_000;
 /** Default budget of the separate cancellation-acknowledgement wait. */
@@ -117,7 +118,7 @@ export type RunOptions = MutationOptions & {
 
 /** Convenience command options; execution and SDK wait budgets are separate. */
 export type CommandOptions = RunOptions & {
-  /** Guest execution budget, mapped to CommandInput.timeoutMs (max 30 min). */
+  /** Guest execution budget, mapped to CommandInput.timeoutMs. */
   timeoutMs?: CommandInput["timeoutMs"];
 };
 
@@ -128,6 +129,8 @@ export type RunResult = {
   process: ProcessRef | null;
   startOffset: number;
   operationId: string;
+  /** Present when the exit status was recovered after output became unavailable. */
+  outputAvailability?: "expired";
   /** The guest exit status; check:false returns nonzero natural completion. */
   exitCode: number;
   /** Decoded retained stdout (the final `maxOutputChars` at most). */
@@ -199,7 +202,8 @@ export type ProcessConnectOptions = WaitOptions & {
   fromCursor?: string;
   replay?: "live" | "retained";
 };
-export type ProcessListOptions = MutationOptions & { limit?: number; cursor?: string };
+export type ProcessListOptions = MutationOptions & { all?: false; limit?: number; cursor?: string };
+export type CommandHistoryOptions = WaitOptions & { all: true; limit?: number; cursor?: string };
 export type KillResult = "killed" | "alreadyExited";
 export type SignalResult =
   | Extract<NonNullable<OperationResult["result"]>, { type: "process.signal" }>
@@ -234,6 +238,7 @@ export type CommandsApi = {
     input: CommandInput | string,
     options?: StartOptions,
   ): Promise<CommandHandle>;
+  list(sandboxId: string, options: CommandHistoryOptions): Promise<CommandHistoryPage>;
   list(sandboxId: string, options?: ProcessListOptions): Promise<Page<ProcessInfo>>;
   connect(process: ProcessRef, options?: ProcessConnectOptions): Promise<CommandHandle>;
   signal(
@@ -371,7 +376,7 @@ function resolveRunTimeout(
     options.waitTimeoutMs !== undefined ||
     defaults?.waitTimeoutMs !== undefined
     ? resolved
-    : Math.max(resolved, budget + COMMAND_WAIT_MARGIN_MS);
+    : Math.max(resolved, Math.min(Number.MAX_SAFE_INTEGER, budget + COMMAND_WAIT_MARGIN_MS));
 }
 
 function invalidRequest(context: PollContext, detail: string): WsspError {
@@ -623,7 +628,7 @@ export function createCommandsApi(
     polling: ResolvedPolling,
     info: PollAttempt,
   ): Promise<{ complete: boolean; waited: boolean }> {
-    const deadlineAt = Date.now() + info.remainingMs;
+    const started = Date.now();
     for (;;) {
       attempt.throwIfAborted();
       // Capture the session BEFORE requesting the page: a
@@ -642,13 +647,15 @@ export function createCommandsApi(
         waited,
         held,
         elapsedMs,
-      } = await longPollRead(longPollWaitMs(polling, deadlineAt - Date.now()), (hold, timeoutMs) =>
-        transport.request("getCommandOutput", {
-          params: { id: operationId },
-          query: cursor === undefined ? hold : { cursor, ...hold },
-          signal: attempt,
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        }),
+      } = await longPollRead(
+        longPollWaitMs(polling, info.remainingMs - (Date.now() - started)),
+        (hold, timeoutMs) =>
+          transport.request("getCommandOutput", {
+            params: { id: operationId },
+            query: cursor === undefined ? hold : { cursor, ...hold },
+            signal: attempt,
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          }),
       );
       // The request may have ignored the abort: recheck the attempt signal,
       // then refuse to apply a page whose follow session is stale.
@@ -925,26 +932,36 @@ export function createCommandsApi(
     }
     // Completion raced the abort (or the command failed on its own): drain the
     // remaining output under the acknowledgement deadline and finish normally.
-    const ackPolling = resolvePolling(defaults, {
-      waitTimeoutMs: ackDeadline.remaining(ackContext),
-    });
-    await poll<void>(
-      async (attempt, info) => {
-        const { complete, waited } = await drain(
-          receipt.operationId,
-          pump,
-          attempt,
-          context,
-          options.onOutput,
-          ackPolling,
-          info,
-        );
-        return complete ? { done: true, value: undefined } : { done: false, waited };
-      },
-      ackPolling,
-      undefined,
-      context,
-    );
+    const ackPolling = resolvePolling(defaults, undefined, ackDeadline.remaining(ackContext));
+    try {
+      await poll<void>(
+        async (attempt, info) => {
+          const { complete, waited } = await drain(
+            receipt.operationId,
+            pump,
+            attempt,
+            context,
+            options.onOutput,
+            ackPolling,
+            info,
+          );
+          return complete ? { done: true, value: undefined } : { done: false, waited };
+        },
+        ackPolling,
+        undefined,
+        context,
+      );
+    } catch (error) {
+      if (!isWsspError(error) || error.code !== "OUTPUT_EXPIRED") throw error;
+      return await settleExpiredOutput(
+        receipt.operationId,
+        error,
+        pump,
+        options,
+        ackDeadline,
+        ackContext,
+      );
+    }
     const terminal = await waitOperation(
       transport,
       defaults,
@@ -953,7 +970,7 @@ export function createCommandsApi(
       context,
     );
     ensureSucceeded(terminal, context);
-    return buildResult(receipt, pump, context);
+    return await finalizeExit(buildResult(receipt, pump, context), options, ackDeadline, context);
   }
 
   /**
@@ -979,11 +996,7 @@ export function createCommandsApi(
           ? { done: true, value: dispatchedAt !== null && !TERMINAL_STATES.has(operation.state) }
           : { done: false };
       },
-      resolvePolling(defaults, {
-        ...(options.intervalMs !== undefined ? { intervalMs: options.intervalMs } : {}),
-        ...(options.maxIntervalMs !== undefined ? { maxIntervalMs: options.maxIntervalMs } : {}),
-        waitTimeoutMs: deadline.remaining(context),
-      }),
+      resolvePolling(defaults, pollingShape(options), deadline.remaining(context)),
       options.signal,
       context,
     );
@@ -1024,30 +1037,42 @@ export function createCommandsApi(
               await (event.stream === "stdout" ? options.onStdout : options.onStderr)?.(event.text);
           }
         : undefined;
-    // Every post-start phase (stdin, output, the terminal read) is inside this
-    // try: an abort anywhere after acceptance goes through the
-    // cancellation/completion-race settlement, never a bare wait error.
-    try {
+    async function observe(): Promise<RunResult> {
       if (stdinBase64 !== undefined) {
-        const dispatched = await waitForDispatch(receipt.operationId, options, deadline, {
-          ...context,
-          label: `${context.label} dispatch`,
-        });
+        const dispatched =
+          attachment !== undefined ||
+          (await waitForDispatch(receipt.operationId, options, deadline, {
+            ...context,
+            label: `${context.label} dispatch`,
+          }));
         if (dispatched) {
-          await writeStdinInner(
+          const stdinContext: PollContext = {
+            ...context,
+            label: `${context.label} stdin`,
+            phase: attachment ? "start" : context.phase,
+          };
+          const write = writeStdinInner(
             receipt.operationId,
             stdinBase64,
             derivedKey(key, "stdin"),
             { ...options, eof: true },
             deadline,
-            { ...context, label: `${context.label} stdin` },
+            stdinContext,
           );
+          // Preserve start observation errors for evidence-backed stdin. The
+          // outer boundary also recognizes an uncertain abort of that write.
+          await (attachment
+            ? write.catch((error: unknown) => {
+                throw startObservationError(error, stdinContext);
+              })
+            : write);
         }
       }
-      const followPolling = resolvePolling(defaults, {
-        ...pollingShape(options),
-        waitTimeoutMs: deadline.remaining(context),
-      });
+      const followPolling = resolvePolling(
+        defaults,
+        pollingShape(options),
+        deadline.remaining(context),
+      );
       await poll<void>(
         async (attempt, info) => {
           const { complete, waited } = await drain(
@@ -1073,8 +1098,9 @@ export function createCommandsApi(
           transport,
           defaults,
           receipt.operationId,
-          { ...withWaitTimeout(options, deadline.remaining(context)) },
+          options,
           context,
+          deadline.remaining(context),
         );
         if (operation.kind !== "RUN_COMMAND")
           throw protocolError(context, "command follow returned a different operation kind.");
@@ -1083,74 +1109,29 @@ export function createCommandsApi(
         ensureSucceeded(operation, context);
       }
       return await finalizeExit(buildResult(receipt, pump, context), options, deadline, context);
+    }
+
+    // Once the command identity is confirmed, every foreground await belongs
+    // to this abort owner, including expiry recovery and exit diagnostics.
+    try {
+      return await observe().catch((error: unknown) => {
+        if (!isWsspError(error) || error.code !== "OUTPUT_EXPIRED") throw error;
+        return settleExpiredOutput(receipt.operationId, error, pump, options, deadline, context);
+      });
     } catch (error) {
-      // An abort anywhere after acceptance — the dispatch wait, the stdin
-      // submission (whose send may be uncertain), the output follow or the
-      // terminal read — goes through the cancellation/completion-race
-      // settlement, never a bare wait error.
       if (
         isCallerAbort(options.signal, error) &&
         options.onAbort === "cancel" &&
         !detachSignal?.aborted
       ) {
-        // AWAIT the settlement: the finally fence below must run only after
-        // it, so a callback still blocked when the acknowledgement deadline
-        // expires is fenced at that exit too.
-        return await finalizeExit(
-          await settleAborted(receipt, key, { ...options, onOutput }, pump, context),
-          options,
-          deadline,
+        // Keep the pump's final fence after the independent settlement.
+        return await settleAborted(
+          receipt,
+          key,
+          { ...options, signal: undefined, onOutput },
+          pump,
           context,
         );
-      }
-      if (isWsspError(error) && error.code === "OUTPUT_EXPIRED" && options.check !== false) {
-        try {
-          const operation = await transport.request("getOperation", {
-            params: { id: receipt.operationId },
-            timeoutMs: Math.min(deadline.remaining(context), MAX_REQUEST_TIMEOUT_MS),
-          });
-          if (operation.id !== receipt.operationId || operation.kind !== "RUN_COMMAND")
-            throw protocolError(context, "expired output has a different command identity.");
-          ensureSucceeded(operation, context);
-          const result = await transport.request("getOperationResult", {
-            params: { id: receipt.operationId },
-            timeoutMs: Math.min(deadline.remaining(context), MAX_REQUEST_TIMEOUT_MS),
-          });
-          if (
-            result.kind !== "RUN_COMMAND" ||
-            result.operationId !== receipt.operationId ||
-            result.sandboxId !== operation.sandboxId ||
-            result.generation !== operation.generation ||
-            result.outcome !== "succeeded" ||
-            result.result?.type !== "command"
-          )
-            throw protocolError(
-              context,
-              "expired output exit evidence does not match its command.",
-            );
-          if (result.result.exitCode !== null && result.result.exitCode !== 0)
-            return await finalizeExit(
-              {
-                operationId: receipt.operationId,
-                process: result.result.process,
-                exitCode: result.result.exitCode,
-                stdout: "",
-                stderr: "",
-                startOffset: pump.startOffset,
-                totalBytes: null,
-                receivedBytes: 0,
-                retainedBytes: 0,
-                truncated: true,
-                discarded: { stdout: 0, stderr: 0 },
-              },
-              options,
-              deadline,
-              context,
-              "expired",
-            );
-        } catch (failure) {
-          throw attachProcessError(failure, context.process ?? null, context, "result");
-        }
       }
       throw attachProcessError(error, context.process ?? null, context, "follow");
     } finally {
@@ -1158,6 +1139,83 @@ export function createCommandsApi(
       // callback failure, abort): it commits the range it is inside, then
       // stops instead of delivering callbacks after run() settled.
       pump.session += 1;
+    }
+  }
+
+  // Both foreground drains recover expiry from the same bounded, typed exit evidence.
+  async function settleExpiredOutput(
+    operationId: string,
+    expired: WsspError,
+    pump: Pump,
+    options: RunOptions,
+    deadline: Deadline,
+    context: PollContext,
+  ): Promise<RunResult> {
+    // Bound each single read even if a fetch adapter ignores its abort signal.
+    const read = <T>(request: (attempt: AbortSignal, timeoutMs: number) => Promise<T>) => {
+      const timeoutMs = Math.min(deadline.remaining(context), MAX_REQUEST_TIMEOUT_MS);
+      return poll(
+        async (attempt) => ({ done: true, value: await request(attempt, timeoutMs) }),
+        resolvePolling(defaults, undefined, timeoutMs),
+        options.signal,
+        context,
+        () => false,
+      );
+    };
+    try {
+      const operation = await read((signal, timeoutMs) =>
+        transport.request("getOperation", { params: { id: operationId }, signal, timeoutMs }),
+      );
+      if (operation.id !== operationId || operation.kind !== "RUN_COMMAND")
+        throw protocolError(context, "expired output has a different command identity.");
+      ensureSucceeded(operation, context);
+      let result: OperationResult;
+      try {
+        result = await read((signal, timeoutMs) =>
+          transport.request("getOperationResult", {
+            params: { id: operationId },
+            signal,
+            timeoutMs,
+          }),
+        );
+      } catch (error) {
+        if (!isWsspError(error) || error.code !== "OPERATION_RESULT_UNSUPPORTED") throw error;
+        throw new WsspError({
+          ...expired.toJSON(),
+          message: `${expired.message} The command exit status is unknown.`,
+        });
+      }
+      if (
+        result.kind !== "RUN_COMMAND" ||
+        result.operationId !== operationId ||
+        result.sandboxId !== operation.sandboxId ||
+        result.generation !== operation.generation ||
+        result.outcome !== "succeeded" ||
+        result.result?.type !== "command"
+      )
+        throw protocolError(context, "expired output exit evidence does not match its command.");
+      if (result.result.exitCode === null) throw expired;
+      return await finalizeExit(
+        {
+          operationId,
+          process: result.result.process,
+          outputAvailability: "expired",
+          exitCode: result.result.exitCode,
+          stdout: "",
+          stderr: "",
+          startOffset: pump.startOffset,
+          totalBytes: null,
+          receivedBytes: 0,
+          retainedBytes: 0,
+          truncated: true,
+          discarded: { stdout: 0, stderr: 0 },
+        },
+        options,
+        deadline,
+        context,
+      );
+    } catch (failure) {
+      throw attachProcessError(failure, context.process ?? null, context, "result");
     }
   }
 
@@ -1188,6 +1246,7 @@ export function createCommandsApi(
     if (contentBase64 === "" && options.eof !== true) {
       throw invalidRequest(context, "an empty stdin write requires eof: true.");
     }
+    // Inherit the observer deadline after public wait options have been validated.
     const receipt = await submitMutation(
       (attempt) =>
         transport.request("writeStdin", {
@@ -1196,11 +1255,7 @@ export function createCommandsApi(
           idempotencyKey: key,
           signal: attempt,
         }),
-      resolvePolling(defaults, {
-        ...(options.intervalMs !== undefined ? { intervalMs: options.intervalMs } : {}),
-        ...(options.maxIntervalMs !== undefined ? { maxIntervalMs: options.maxIntervalMs } : {}),
-        waitTimeoutMs: deadline.remaining(context),
-      }),
+      resolvePolling(defaults, pollingShape(options), deadline.remaining(context)),
       options.signal,
       context,
     );
@@ -1213,7 +1268,7 @@ export function createCommandsApi(
     // deadline-bounded polling with the ATTEMPT signal: a raw request with
     // the whole remaining budget as its timeout could hang forever on
     // cancellation-insensitive IO, exceed the transport's per-request maximum
-    // (a 30-minute command's deadline is longer), and lose the command's
+    // (a long command's deadline can exceed it), and lose the command's
     // operation context on failure.
     const read = await poll(
       async (attempt) => {
@@ -1223,7 +1278,7 @@ export function createCommandsApi(
         });
         return { done: true as const, value };
       },
-      resolvePolling(defaults, { waitTimeoutMs: deadline.remaining(context) }),
+      resolvePolling(defaults, undefined, deadline.remaining(context)),
       options.signal,
       context,
     );
@@ -1294,8 +1349,9 @@ export function createCommandsApi(
     if (timeoutMs !== undefined) body.timeoutMs = timeoutMs;
     if (body.timeoutMs !== undefined && !commandTimeoutSchema.safeParse(body.timeoutMs).success)
       throw invalidRequest(context, "Invalid command timeoutMs.");
-    assertPayloadWithinLimit(body, context);
-    return { body, waitOptions };
+    const { detached: _detached, ...command } = body as z.input<typeof commandBodySchema>;
+    assertPayloadWithinLimit(command, context);
+    return { body: command, waitOptions };
   }
   function parseCursor(cursor: string) {
     const match = /^(\d{1,10})_(\d{1,16})$/.exec(cursor);
@@ -1338,24 +1394,24 @@ export function createCommandsApi(
     options: RunOptions,
     deadline: Deadline,
     context: PollContext,
-    initialAvailability: "available" | "expired" = "available",
   ): Promise<RunResult> {
     if (options.check === false || result.exitCode === 0) return result;
     let stdout = result.stdout,
       stderr = result.stderr;
-    let availability: "available" | "expired" = initialAvailability;
+    let availability: "available" | "expired" = result.outputAvailability ?? "available";
     let truncated = result.truncated;
     let startOffset = result.startOffset;
     if (
-      initialAvailability === "available" &&
+      availability === "available" &&
       (result.startOffset > 0 ||
         (options.maxOutputChars !== undefined && options.maxOutputChars < 65536))
     ) {
       try {
-        const retained = await tail(result.operationId, {
-          waitTimeoutMs: deadline.remaining(context),
-          maxChars: 65536,
-        });
+        const retained = await tail(
+          result.operationId,
+          { maxChars: 65536, signal: options.signal },
+          deadline,
+        );
         startOffset = retained.startOffset;
         stdout = retained.stdout;
         stderr = retained.stderr;
@@ -1381,11 +1437,10 @@ export function createCommandsApi(
   }
   function handleFor(
     operationId: string,
-    process: ProcessRef,
+    ref: ProcessRef,
     submissionKey: string | null,
     attachment: { cursor: string; attempt: number; offset: number },
   ): CommandHandle {
-    const ref = checkedRef(process);
     // A connected observer does not know the command submission key. Its
     // local control root is used only for explicit cancellation, never replay metadata.
     const controlRoot = submissionKey ?? generateKey();
@@ -1430,11 +1485,34 @@ export function createCommandsApi(
       cancelAndWait: (options) => cancelAndWait(operationId, options),
     };
   }
-  async function start(
+  function startObservationError(error: unknown, context: PollContext) {
+    if (
+      context.operationId &&
+      isWsspError(error) &&
+      (error.kind === "aborted" || error.kind === "timeout") &&
+      error.operationErrorCode === null
+    )
+      return new WsspError({
+        kind: "unknown",
+        reason: error.kind,
+        message:
+          "Command start observation ended; execution may continue. Recover with the original key or operation.",
+        operationId: context.operationId,
+        idempotencyKey: context.idempotencyKey,
+        phase: "start",
+      });
+    return attachErrorContext(error, {
+      operationId: context.operationId,
+      idempotencyKey: context.idempotencyKey,
+      phase: context.phase,
+    });
+  }
+  async function startWithEvidence(
     sandboxId: string,
     input: CommandInput | string,
     options: StartOptions = {},
-  ): Promise<CommandHandle> {
+    foregroundDeadline?: Deadline,
+  ) {
     const context: PollContext = {
       label: `startCommand ${sandboxId}`,
       idempotencyKey: options.idempotencyKey ?? generateKey(),
@@ -1442,27 +1520,29 @@ export function createCommandsApi(
     };
     const { body, waitOptions } = commandOptions(input, options, context);
     const key = context.idempotencyKey!;
-    const deadline = new Deadline(resolvePolling(defaults, waitOptions).timeoutMs);
+    const deadline =
+      foregroundDeadline ?? new Deadline(resolvePolling(defaults, waitOptions).timeoutMs);
     const stdin = options.stdin === undefined ? undefined : encodeStdin(options.stdin, context);
     try {
       const receipt = await submitMutation(
         (signal) =>
           transport.request("startCommand", {
             params: { id: sandboxId },
-            body: { ...body, startEvidence: "required" },
+            body: {
+              ...body,
+              ...(!foregroundDeadline ? { detached: true } : {}),
+              startEvidence: "required",
+            },
             idempotencyKey: key,
             signal,
           }),
-        resolvePolling(defaults, withWaitTimeout(waitOptions, deadline.remaining(context))),
+        resolvePolling(defaults, waitOptions, deadline.remaining(context)),
         options.signal,
         context,
       );
       context.operationId = receipt.operationId;
       context.phase = "start";
-      const startPolling = resolvePolling(
-        defaults,
-        withWaitTimeout(waitOptions, deadline.remaining(context)),
-      );
+      const startPolling = resolvePolling(defaults, waitOptions, deadline.remaining(context));
       const ref = await poll<ProcessRef>(
         async (signal, { remainingMs }) => {
           // The server holds a not-ready read until the start evidence lands.
@@ -1506,7 +1586,7 @@ export function createCommandsApi(
         options.signal,
         context,
       );
-      if (stdin !== undefined)
+      if (!foregroundDeadline && stdin !== undefined)
         await writeStdinInner(
           receipt.operationId,
           stdin,
@@ -1515,33 +1595,24 @@ export function createCommandsApi(
           deadline,
           context,
         );
-      return handleFor(receipt.operationId, ref, key, {
-        cursor: `${ref.attempt}_0`,
-        attempt: ref.attempt,
-        offset: 0,
-      });
+      return {
+        receipt,
+        ref: checkedRef(ref),
+        key,
+        attachment: { cursor: `${ref.attempt}_0`, attempt: ref.attempt, offset: 0 },
+        stdin,
+      };
     } catch (error) {
-      if (
-        context.operationId &&
-        isWsspError(error) &&
-        (error.kind === "aborted" || error.kind === "timeout") &&
-        error.operationErrorCode === null
-      )
-        throw new WsspError({
-          kind: "unknown",
-          reason: error.kind,
-          message:
-            "Command start observation ended; execution may continue. Recover with the original key or operation.",
-          operationId: context.operationId,
-          idempotencyKey: key,
-          phase: "start",
-        });
-      throw attachErrorContext(error, {
-        operationId: context.operationId,
-        idempotencyKey: key,
-        phase: context.phase,
-      });
+      throw startObservationError(error, context);
     }
+  }
+  async function start(
+    sandboxId: string,
+    input: CommandInput | string,
+    options: StartOptions = {},
+  ): Promise<CommandHandle> {
+    const { receipt, ref, key, attachment } = await startWithEvidence(sandboxId, input, options);
+    return handleFor(receipt.operationId, ref, key, attachment);
   }
   async function run(
     sandboxId: string,
@@ -1558,11 +1629,27 @@ export function createCommandsApi(
     const key = context.idempotencyKey!;
     const deadline = new Deadline(resolveRunTimeout(defaults, waitOptions, body.timeoutMs));
     if (body.startEvidence === "required") {
-      const handle = await start(sandboxId, body, {
-        ...withWaitTimeout(waitOptions, deadline.remaining(context)),
-        idempotencyKey: key,
-      });
-      return handle.wait(withWaitTimeout(waitOptions, deadline.remaining(context)));
+      const started = await startWithEvidence(
+        sandboxId,
+        body,
+        { ...waitOptions, idempotencyKey: key },
+        deadline,
+      );
+      return follow(
+        started.receipt,
+        started.key,
+        waitOptions,
+        deadline,
+        {
+          label: `command ${started.receipt.operationId}`,
+          operationId: started.receipt.operationId,
+          idempotencyKey: started.key,
+          process: started.ref,
+          phase: "follow",
+        },
+        started.stdin,
+        started.attachment,
+      );
     }
     const stdin = options.stdin === undefined ? undefined : encodeStdin(options.stdin, context);
     try {
@@ -1574,7 +1661,7 @@ export function createCommandsApi(
             idempotencyKey: key,
             signal,
           }),
-        resolvePolling(defaults, withWaitTimeout(waitOptions, deadline.remaining(context))),
+        resolvePolling(defaults, waitOptions, deadline.remaining(context)),
         options.signal,
         context,
       );
@@ -1659,10 +1746,26 @@ export function createCommandsApi(
       throw attachProcessError(error, ref, { label: "connect process" }, "follow");
     }
   }
+  function list(sandboxId: string, options: CommandHistoryOptions): Promise<CommandHistoryPage>;
+  function list(sandboxId: string, options?: ProcessListOptions): Promise<Page<ProcessInfo>>;
   async function list(
     sandboxId: string,
-    options: ProcessListOptions = {},
-  ): Promise<Page<ProcessInfo>> {
+    options: ProcessListOptions | CommandHistoryOptions = {},
+  ): Promise<Page<ProcessInfo> | CommandHistoryPage> {
+    if (options.all === true) {
+      const context = { label: `command history ${sandboxId}` };
+      return readWithRetry(
+        (signal) =>
+          transport.request("listCommands", {
+            params: { id: sandboxId },
+            query: { limit: options.limit?.toString(), cursor: options.cursor },
+            signal,
+          }),
+        resolvePolling(defaults, options),
+        options.signal,
+        context,
+      );
+    }
     const key = options.idempotencyKey ?? generateKey();
     const context: PollContext = { label: `process list ${sandboxId}`, idempotencyKey: key };
     const deadline = new Deadline(resolvePolling(defaults, options).timeoutMs);
@@ -1931,7 +2034,11 @@ export function createCommandsApi(
     };
   }
 
-  async function tail(operationId: string, options: TailOptions = {}): Promise<CommandTail> {
+  async function tail(
+    operationId: string,
+    options: TailOptions = {},
+    commandDeadline?: Deadline,
+  ): Promise<CommandTail> {
     const context: PollContext = {
       label: `command output tail ${operationId}`,
       operationId,
@@ -1944,12 +2051,13 @@ export function createCommandsApi(
       MAX_TAIL_CHARS,
     );
     const polling = resolvePolling(defaults, options);
-    const deadline = new Deadline(polling.timeoutMs);
+    const deadline = commandDeadline ?? new Deadline(polling.timeoutMs);
     const pump = newPump(maxChars, maxChars);
-    const tailPolling = resolvePolling(defaults, {
-      ...pollingShape(options),
-      waitTimeoutMs: deadline.remaining(context),
-    });
+    const tailPolling = resolvePolling(
+      defaults,
+      pollingShape(options),
+      deadline.remaining(context),
+    );
     await poll<void>(
       async (attempt, info) => {
         const { complete, waited } = await drain(
@@ -2006,7 +2114,7 @@ export function createCommandsApi(
     run,
     script: (sandboxId, script, options) => run(sandboxId, { script }, options),
     argv: (sandboxId, argv, options) => run(sandboxId, { argv }, options),
-    start,
+    start: (sandboxId, input, options) => start(sandboxId, input, options),
     list,
     connect,
     signal: signalProcess,
@@ -2014,7 +2122,7 @@ export function createCommandsApi(
     closeStdin: (ref, options) =>
       sendProcessStdin(ref, new Uint8Array(), { ...options, eof: true }),
     stat,
-    tail,
+    tail: (operationId, options) => tail(operationId, options),
     writeStdin: (target, chunk, options) =>
       typeof target === "string"
         ? writeOperationStdin(target, chunk, options)

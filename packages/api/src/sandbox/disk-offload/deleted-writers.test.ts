@@ -95,6 +95,9 @@ const READS: Record<string, number> = {
   "packages/api/src/sandbox/terminal-tickets.ts": 1,
   // CLI shells: a destroyed state ends a connection; read.
   "packages/api/src/sandbox/connect-binding.ts": 1,
+  // Output reads and pressure exclude destroyed sandboxes. Pressure and cleanup recheck under S.
+  "packages/api/src/sandbox/command-output.ts": 5,
+  "packages/api/src/sandbox/services/operation-views.ts": 1,
   // Preview tunnels: a destroyed sandbox's tunnel is deleted, and port
   // changes skip destroyed sandboxes; reads.
   "packages/api/src/sandbox/tunnels/controller.ts": 3,

@@ -4,6 +4,7 @@ import { AGENT_TOKEN_NO_EXPIRY_BLOCKED_CODE } from "@wssp/config/agent-token-lim
 import { env } from "@wssp/env/server";
 import {
   CAPTURE_UNSUPPORTED_REASONS,
+  COMMAND_OUTPUT_EVICTED_MESSAGE,
   capacityReasonSchema,
   egressRefusalReasonSchema,
   hostCapabilitySchema,
@@ -25,6 +26,8 @@ export function mcpError(error: unknown, idempotencyKey?: string) {
       error.data && typeof error.data === "object" ? (error.data as Record<string, unknown>) : {};
     code = isSdkErrorCode(data.code) ? data.code : isSdkErrorCode(error.code) ? error.code : code;
     message = isSdkErrorCode(code) ? SDK_ERRORS[code][1] : message;
+    if (code === "OUTPUT_EXPIRED" && data.evicted === true)
+      message = COMMAND_OUTPUT_EVICTED_MESSAGE;
     const reasonSchema =
       code === "host.file_error"
         ? hostFileErrorReasonSchema

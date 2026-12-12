@@ -53,7 +53,13 @@ export async function callMcpTool(
       throw new RequestInputError(normalized.issues, { message: "Bad Request" });
     let input = normalized.input;
     // Unkeyed mutations (preview tunnels) take no key: none is invented or echoed.
-    if (tool.keyed) {
+    const history =
+      name === "process_list" &&
+      typeof input === "object" &&
+      input !== null &&
+      "all" in input &&
+      input.all === true;
+    if (tool.keyed && !history) {
       const body =
         typeof input === "object" && input !== null && !Array.isArray(input)
           ? (input as Record<string, unknown>)

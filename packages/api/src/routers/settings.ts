@@ -4,7 +4,11 @@ import { FORCE_2FA_DEFAULTS } from "@wssp/auth/two-factor-policy";
 import prisma from "@wssp/db";
 import { env } from "@wssp/env/server";
 import { isEmailConfigured } from "@wssp/mailer";
-import { OUTPUT_HEAD_BYTES, OUTPUT_RETENTION_MS, OUTPUT_TAIL_BYTES } from "@wssp/sandbox-contracts";
+import {
+  OUTPUT_HEAD_BYTES,
+  OUTPUT_TAIL_BYTES,
+  SANDBOX_OUTPUT_RETENTION_BYTES,
+} from "@wssp/sandbox-contracts";
 import { z } from "zod";
 import {
   adminOr404Procedure,
@@ -81,7 +85,7 @@ export const settingsRouter = {
         commandTimeoutDefaultMs: SANDBOX_COMMAND_TIMEOUT_DEFAULT_MS,
         commandTimeoutMaxMs: SANDBOX_COMMAND_TIMEOUT_MAX_MS,
         outputMaxBytes: OUTPUT_HEAD_BYTES + OUTPUT_TAIL_BYTES,
-        outputRetentionMs: OUTPUT_RETENTION_MS,
+        sandboxOutputMaxBytes: SANDBOX_OUTPUT_RETENTION_BYTES,
         transferMaxBytes: env.TRANSFER_MAX_BYTES,
         transferDiskBytes: env.TRANSFER_DISK_BYTES,
         transferOwnerActive: env.TRANSFER_OWNER_ACTIVE,

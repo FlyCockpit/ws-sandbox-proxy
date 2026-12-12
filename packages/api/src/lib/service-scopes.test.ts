@@ -149,6 +149,7 @@ const expected = {
   "sandboxes.connect": { scopes: ["sandboxes:connect"], requiresSandbox: true },
   "operations.getReceipt": { scopes: ["operations:read"], requiresHost: true },
   "operations.get": { scopes: ["operations:read"], requiresSandbox: true },
+  "operations.listCommands": { scopes: ["commands:read"], requiresSandbox: true },
   "operations.getCommandOutput": {
     scopes: ["operations:read", "commands:read"],
     requiresSandbox: true,
@@ -655,6 +656,7 @@ describe("independent SDK scope and service inventory", () => {
         "sandboxes.createIntent",
         "sandboxes.replayCreate",
         "operations.getReceipt",
+        "operations.listCommands",
         "files.write",
         "operations.downloadFile",
         // Template-build gates are covered by template-builds/views.test.ts.

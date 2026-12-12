@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { ORPCError } from "@orpc/server";
 import { parseRequestInput, requestInputRefusal } from "@wssp/api/lib/request-input";
-import type { ServicePrincipal } from "@wssp/api/lib/sdk-key-access";
+import { authorizeServiceAction, type ServicePrincipal } from "@wssp/api/lib/sdk-key-access";
 import { SERVICE_ACTION_REQUIREMENTS, type ServiceAction } from "@wssp/api/lib/service-scopes";
 import { MCP_TOOLS, type McpToolName } from "@wssp/api/mcp/tool-contracts";
 import {
@@ -22,6 +22,7 @@ import {
   stopSandboxInput,
   writeStdinInput,
 } from "@wssp/api/sandbox/contracts";
+import { operationNotFound } from "@wssp/api/sandbox/errors";
 import { captureSandbox } from "@wssp/api/sandbox/image-store/captures";
 import { getOperationResult } from "@wssp/api/sandbox/operation-results";
 import { withOperationWait } from "@wssp/api/sandbox/operation-waiters";
@@ -64,6 +65,7 @@ import {
 } from "@wssp/api/sandbox/services/host-files";
 import { queueHostCommand } from "@wssp/api/sandbox/services/host-queued";
 import { getHost } from "@wssp/api/sandbox/services/hosts";
+import { listCommands } from "@wssp/api/sandbox/services/operation-views";
 import {
   addPoolMember,
   createPool,
@@ -268,8 +270,10 @@ export async function dispatchMcpTool(
     }
     case "sandbox_tunnel_close":
       return closeSandboxTunnel(p, { id: parse(name, raw).id });
-    case "command_start":
-      return runCommand(p, requestInput(runCommandInput, parse(name, raw)));
+    case "command_start": {
+      const input = parse(name, raw);
+      return runCommand(p, requestInput(runCommandInput, { ...input, detached: true }));
+    }
     case "command_run": {
       const { waitMs, ...i } = parse(name, raw);
       const receipt = await runCommand(p, requestInput(runCommandInput, i));
@@ -317,6 +321,10 @@ export async function dispatchMcpTool(
     }
     case "command_cancel": {
       const i = parse(name, raw);
+      const target = await authorizeServiceAction(p, "operations.cancel", {
+        operationId: i.operationId,
+      });
+      if (target.operationKind !== "RUN_COMMAND") throw operationNotFound();
       return cancelOperationReceipt(p, { ...i, idempotencyKey: i.idempotencyKey! });
     }
     case "file_read": {
@@ -377,7 +385,15 @@ export async function dispatchMcpTool(
       return settle(p, receipt, waitMs, "operations.getRenameResult", signal);
     }
     case "process_list": {
-      const { operationId, waitMs, ...i } = parse(name, raw);
+      const { operationId, waitMs, all, ...i } = parse(name, raw);
+      if (all === true) return listCommands(p, { id: i.id, limit: i.limit, cursor: i.cursor });
+      if (operationId) {
+        const target = await authorizeServiceAction(p, "operations.getCommandResult", {
+          operationId,
+        });
+        if (target.operationKind !== "LIST_PROCESSES" || target.sandboxId !== i.id)
+          throw operationNotFound();
+      }
       const receipt = operationId
         ? { operationId }
         : await listProcesses(p, requestInput(listProcessesInput, i));

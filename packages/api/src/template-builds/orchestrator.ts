@@ -4,7 +4,6 @@ import { AccountDeletionConflictError, lockOwnerForAdmission } from "@wssp/db/ac
 import { Prisma as PrismaValue } from "@wssp/db/client";
 import { noteCapacityChanged } from "../sandbox/capacity-queue-wake";
 import type { Principal } from "../sandbox/contracts";
-import { SANDBOX_COMMAND_TIMEOUT_MAX_MS } from "../sandbox/contracts";
 import { lockOwnerPlacement } from "../sandbox/direct-placement";
 import { applyCaptureRetention, captureSandbox } from "../sandbox/image-store/captures";
 import { bindOperationChangeBuildWake } from "../sandbox/operation-waiters";
@@ -395,7 +394,7 @@ function limitsAt(now: Date): DecideLimits {
 /** A step's timeout: the build's remaining time, at most the command cap. */
 export function stepTimeoutMs(deadlineAt: Date | null, now: Date): number {
   const remaining = deadlineAt ? deadlineAt.getTime() - now.getTime() : 0;
-  return Math.max(1_000, Math.min(SANDBOX_COMMAND_TIMEOUT_MAX_MS, remaining));
+  return Math.max(1_000, Math.min(1_800_000, remaining));
 }
 
 /** COPY wire source: the recipe keeps a trailing `/` as a directory hint;

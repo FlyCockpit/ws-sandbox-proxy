@@ -103,14 +103,22 @@ export function fakeDaemon(db: PgTestDatabase) {
     },
     /** The latest command on the build VM exits with `exitCode`. */
     async command(operationId: string, exitCode: number, output?: string) {
-      await finish(operationId, { result: { exitCode, pid: 1, outputBytes: output?.length ?? 0 } });
+      const operation = await finish(operationId, {
+        result: { exitCode, pid: 1, outputBytes: output?.length ?? 0 },
+      });
       if (output !== undefined) {
         const bytes = Buffer.from(output);
         // A complete stream: the header accounts for every committed byte, as
         // the relay's writer does (a cursor at the end stays valid on a re-read).
         const end = BigInt(bytes.byteLength);
         await inspect.sandboxCommandOutput.create({
-          data: { id: operationId, attempt: 1, receivedEnd: end, totalBytes: end },
+          data: {
+            id: operationId,
+            sandboxId: operation.sandboxId,
+            attempt: 1,
+            receivedEnd: end,
+            totalBytes: end,
+          },
         });
         await inspect.sandboxCommandOutputSegment.create({
           data: {

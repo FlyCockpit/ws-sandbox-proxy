@@ -2473,11 +2473,21 @@ bytes is 400. The page also reports `state`, `exitCode`, `attempt`,
 `truncated`, `complete` and `expiresAt`. Decode UTF-8 per stream incrementally:
 a code point may be split across chunks and pages.
 
-Output content expires 24 hours after the operation completes. After that the
-route returns 410 `OUTPUT_EXPIRED` (never an empty page) while
-`GET /v1/operations/{id}` still reports status. A server retention task deletes
-expired rows every five minutes; reads are expired by the clock regardless of
-when it runs. A non-command operation returns 409 `sandbox.state_conflict`.
+Output is retained until sandbox destruction or quota eviction. After pressure
+converges, the sandbox retains at most 64 MiB plus its active command windows
+(up to 1 MiB each). Pressure reclaims the oldest commands’ output first by
+output header creation time and ID, from inactive commands among the oldest
+512 charged output headers. Ingress and result settlement each reclaim up to
+128 victims per transaction. The maintenance sweep starts when the server
+starts and runs every five minutes.
+It resumes pressure even for idle or stopped sandboxes and continues across
+ticks when a sandbox or the pressure page has more work. A sandbox reached
+by the next tick can converge within one sweep interval if one batch suffices.
+
+Evicted or previously purged output returns 410 `OUTPUT_EXPIRED`.
+`GET /v1/operations/{id}` still reports status, and the output page’s
+`expiresAt` is null. The sweep also removes output of DELETED sandboxes in
+bounded batches. A non-command operation returns 409 `sandbox.state_conflict`.
 Browser sessions read the same page through the `sandboxes.getCommandOutput`
 RPC; the dashboard's operation page is that reader and renders the bytes
 as text only (see ADR-003, "The Operations pages"). Output bytes never enter

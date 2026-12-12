@@ -132,7 +132,7 @@ async function seed() {
       : {}),
   });
   const page = (cursor?: string) =>
-    readCommandOutputPage({ ownerId: id, operationId: operation.id, cursor, now: new Date() });
+    readCommandOutputPage({ ownerId: id, operationId: operation.id, cursor });
   return { id, operation, chunk, result, page };
 }
 

@@ -13,14 +13,14 @@ import type { RunOptions } from "./commands";
 import { CommandExitError, FileSystemError, ProcessError, WsspError } from "./errors";
 import type { FetchLike } from "./transport";
 
-const zeroPolicy = vi.hoisted(() => ({ enabled: false }));
+const zeroPolicy = vi.hoisted(() => ({ enabled: true }));
 vi.mock("../../sandbox-contracts/src/command-timeout-policy", () => ({
   get commandTimeoutZeroEnabled() {
     return zeroPolicy.enabled;
   },
 }));
 afterEach(() => {
-  zeroPolicy.enabled = false;
+  zeroPolicy.enabled = true;
 });
 
 const NOW = "2026-10-28T00:00:00.000Z";
@@ -552,7 +552,7 @@ describe("checked command completion", () => {
       outputAvailability: "available",
     });
   });
-  it("uses permanent exit evidence when output expires, while check:false preserves gone", async () => {
+  it("uses permanent exit evidence when output expires, for checked and unchecked callers", async () => {
     const h = harness(receipt(), error("OUTPUT_EXPIRED"), json(status()), json(commandResult(7)));
     expect(await rejected(h.client.commands.run("sbx", "x"))).toMatchObject({
       kind: "command_exit",
@@ -562,10 +562,16 @@ describe("checked command completion", () => {
       truncated: true,
       outputAvailability: "expired",
     });
-    const unchecked = harness(receipt(), error("OUTPUT_EXPIRED"));
-    expect(
-      await rejected(unchecked.client.commands.run("sbx", "x", { check: false })),
-    ).toMatchObject({ kind: "gone", code: "OUTPUT_EXPIRED" });
+    const unchecked = harness(
+      receipt(),
+      error("OUTPUT_EXPIRED"),
+      json(status()),
+      json(commandResult(7)),
+    );
+    expect(await unchecked.client.commands.run("sbx", "x", { check: false })).toMatchObject({
+      exitCode: 7,
+      outputAvailability: "expired",
+    });
   });
   it.each(["FORBIDDEN", "sandbox.operation_not_found"] as const)(
     "output %s remains primary without exit/result preflight",
@@ -597,7 +603,7 @@ describe("identity-confirmed handles and attachment", () => {
       signal: controller.signal,
       stdin: PRIVATE,
     });
-    expect(body(h.calls[0])).toEqual({ ...input, startEvidence: "required" });
+    expect(body(h.calls[0])).toEqual({ ...input, detached: true, startEvidence: "required" });
     expect(handle.process).toEqual(REF);
     expect(Object.isFrozen(handle.process)).toBe(true);
     expect(JSON.stringify(handle)).not.toContain(PRIVATE);
@@ -1208,9 +1214,10 @@ describe("timeout roles", () => {
     ).toThrow("waitTimeoutMs");
     expect(h.calls).toHaveLength(0);
   });
-  it.each([0, -1, 1.5, 1800001])(
+  it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
     "keeps zero-command-timer off and rejects invalid command budget %s",
     async (timeoutMs) => {
+      zeroPolicy.enabled = false;
       const h = harness();
       expect(await rejected(h.client.commands.run("sbx", "x", { timeoutMs }))).toMatchObject({
         kind: "invalid_request",
@@ -1331,8 +1338,12 @@ describe("D-20 timerless command consumers", () => {
     );
   });
   it("off-state zero and wait-only zero refuse before IO", async () => {
+    zeroPolicy.enabled = false;
     const h = harness();
     expect(await rejected(h.client.commands.run("sbx", "true", { timeoutMs: 0 }))).toMatchObject({
+      kind: "invalid_request",
+    });
+    expect(await rejected(h.client.commands.start("sbx", "true"))).toMatchObject({
       kind: "invalid_request",
     });
     zeroPolicy.enabled = true;

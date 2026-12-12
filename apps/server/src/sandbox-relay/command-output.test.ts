@@ -70,17 +70,18 @@ const meta = (
 });
 const append = (m: StreamBinaryMetadata, body: Uint8Array) =>
   prisma.$transaction((tx) =>
-    appendCommandOutput(tx, { ...commandOutputChunk(m, body), operationId: "op-1" }),
+    appendCommandOutput(tx, "sbx-1", { ...commandOutputChunk(m, body), operationId: "op-1" }),
   );
 const seal = (totalBytes: number, attempt = 1) =>
-  prisma.$transaction((tx) => sealCommandOutput(tx, { operationId: "op-1", attempt, totalBytes }));
+  prisma.$transaction((tx) =>
+    sealCommandOutput(tx, { sandboxId: "sbx-1", operationId: "op-1", attempt, totalBytes }),
+  );
 const byteAt = (offset: number) => (offset * 31 + 7) & 0xff;
 
 const operation = (state: OutputPageOperation["state"] = "RUNNING"): OutputPageOperation => ({
   id: "op-1",
   kind: "RUN_COMMAND",
   state,
-  completedAt: state === "RUNNING" ? null : new Date("2026-09-26T00:00:00Z"),
   result: state === "RUNNING" ? null : { exitCode: 3, outputBytes: 0 },
 });
 
@@ -89,7 +90,6 @@ function page(
   state: OutputPageOperation["state"],
   cursor?: string,
   maxBytes?: number,
-  now = new Date("2026-09-26T01:00:00Z"),
 ): CommandOutputPageDto {
   const header = store.outputs.get("op-1") as never;
   const attempt = header ? Number((header as { attempt: number }).attempt) : 0;
@@ -105,7 +105,6 @@ function page(
     segments,
     cursor,
     maxBytes,
-    now,
   });
   // Every page satisfies the public contract, including its byte budget.
   expect(commandOutputPageSchema.parse(built)).toEqual(built);
@@ -359,22 +358,20 @@ describe("durable command output store", () => {
     expect(out).toEqual({ stdout: text, stderr: "⚠ warn" });
   });
 
-  it("expires exactly 24 hours after completion with the status still intact (fake clock)", async () => {
+  it("returns quota expiry before interpreting a saved or malformed cursor", async () => {
     await append(meta(0, 0), new Uint8Array([1]));
     await seal(1);
-    const completed = operation("SUCCEEDED").completedAt!.getTime();
-    const before = page("SUCCEEDED", undefined, undefined, new Date(completed + 86_400_000 - 1));
-    expect(before).toMatchObject({
-      exitCode: 3,
-      expiresAt: new Date(completed + 86_400_000).toISOString(),
-    });
-    let error: unknown;
-    try {
-      page("SUCCEEDED", undefined, undefined, new Date(completed + 86_400_000));
-    } catch (thrown) {
-      error = thrown;
+    const cursor = page("SUCCEEDED").nextCursor;
+    expect(page("SUCCEEDED")).toMatchObject({ exitCode: 3, expiresAt: null });
+    store.outputs.get("op-1")!.evictedAt = new Date();
+    for (const saved of [cursor, "old-cursor"]) {
+      expect(() => page("SUCCEEDED", saved)).toThrow(
+        expect.objectContaining({
+          status: 410,
+          data: { code: "OUTPUT_EXPIRED", evicted: true },
+        }),
+      );
     }
-    expect(error).toMatchObject({ status: 410, data: { code: "OUTPUT_EXPIRED" } });
   });
 
   it("an operation with no output yet reads as an empty, incomplete page", () => {
@@ -393,8 +390,10 @@ describe("durable command output store", () => {
 });
 
 describe("retention scheduling", () => {
-  // The outbox passes have their own pg coverage (outbox-retention.pg.test.ts).
+  // Pressure and outbox passes run against real PostgreSQL in their own tests.
   beforeEach(async () => {
+    const output = await import("@wssp/api/sandbox/command-output");
+    vi.spyOn(output, "sweepCommandOutputPressure").mockResolvedValue("");
     const retention = await import("@wssp/api/sandbox/outbox-retention");
     vi.spyOn(retention, "pruneDeletedSandboxOutbox").mockResolvedValue({ deleted: 0, cursor: "" });
   });
@@ -402,8 +401,8 @@ describe("retention scheduling", () => {
     vi.useFakeTimers();
     vi.spyOn(
       await import("@wssp/api/sandbox/command-output"),
-      "purgeExpiredCommandOutput",
-    ).mockResolvedValue(0);
+      "purgeDeletedSandboxOutput",
+    ).mockResolvedValue("");
     const order: string[] = [];
     vi.spyOn(
       await import("@wssp/api/sandbox/operation-results"),
@@ -421,14 +420,9 @@ describe("retention scheduling", () => {
       });
     const controller = new AbortController();
     const { startCommandOutputRetention } = await import("./command-output");
-    const dbTime = new Date("2026-09-26T00:00:00Z");
-    db.$queryRaw.mockResolvedValue([{ now: dbTime }]);
     const stop = startCommandOutputRetention(controller.signal, 100);
     try {
       await vi.advanceTimersByTimeAsync(1);
-      expect(
-        vi.mocked((await import("@wssp/api/sandbox/command-output")).purgeExpiredCommandOutput),
-      ).toHaveBeenCalledWith(dbTime, 100);
       expect(order).toEqual(["results", "prune"]);
       await vi.advanceTimersByTimeAsync(100);
       expect(prune.mock.calls.map(([options]) => options?.cursor)).toEqual(["", ">next"]);
@@ -443,11 +437,11 @@ describe("retention scheduling", () => {
     vi.useFakeTimers();
     const output = await import("@wssp/api/sandbox/command-output");
     const results = await import("@wssp/api/sandbox/operation-results");
-    let release!: (value: number) => void;
-    const blocked = new Promise<number>((resolve) => {
+    let release!: (value: string) => void;
+    const blocked = new Promise<string>((resolve) => {
       release = resolve;
     });
-    const purge = vi.spyOn(output, "purgeExpiredCommandOutput").mockReturnValue(blocked);
+    const purge = vi.spyOn(output, "purgeDeletedSandboxOutput").mockReturnValue(blocked);
     const sweep = vi.spyOn(results, "sweepOperationResults").mockResolvedValue("");
     const controller = new AbortController();
     const { startCommandOutputRetention } = await import("./command-output");
@@ -462,38 +456,40 @@ describe("retention scheduling", () => {
       });
       await Promise.resolve();
       expect(drained).toBe(false);
-      release(0);
+      release("");
       await stopping;
       expect(sweep).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1000);
       expect(purge).toHaveBeenCalledTimes(1);
     } finally {
-      release(0);
+      release("");
       await stop();
       vi.restoreAllMocks();
       vi.useRealTimers();
     }
   });
-  it("drains expired output fully in bounded batches, then sweeps result owners", async () => {
+  it("resumes bounded DELETED and pressure work with independent cursors", async () => {
     vi.useFakeTimers();
-    const purge = vi.spyOn(
-      await import("@wssp/api/sandbox/command-output"),
-      "purgeExpiredCommandOutput",
-    );
-    // 25 full batches (more than the former 10-batch cap) and a short tail.
-    for (let i = 0; i < 25; i++) purge.mockResolvedValueOnce(100);
-    purge.mockResolvedValueOnce(40);
-    const sweep = vi
-      .spyOn(await import("@wssp/api/sandbox/operation-results"), "sweepOperationResults")
-      .mockResolvedValue("last-owner");
+    const output = await import("@wssp/api/sandbox/command-output");
+    const purge = vi
+      .spyOn(output, "purgeDeletedSandboxOutput")
+      .mockResolvedValueOnce("last-sandbox")
+      .mockResolvedValue("");
+    const pressure = vi
+      .spyOn(output, "sweepCommandOutputPressure")
+      .mockResolvedValueOnce("last-over-limit")
+      .mockResolvedValue("");
+    vi.spyOn(
+      await import("@wssp/api/sandbox/operation-results"),
+      "sweepOperationResults",
+    ).mockResolvedValue("");
     const controller = new AbortController();
     const { startCommandOutputRetention } = await import("./command-output");
     const stop = startCommandOutputRetention(controller.signal, 100);
     try {
-      await vi.advanceTimersByTimeAsync(1);
-      expect(purge).toHaveBeenCalledTimes(26);
-      expect(purge.mock.calls.every(([, batch]) => batch === 100)).toBe(true);
-      expect(sweep).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(101);
+      expect(purge.mock.calls.map(([cursor]) => cursor)).toEqual(["", "last-sandbox"]);
+      expect(pressure.mock.calls.map(([cursor]) => cursor)).toEqual(["", "last-over-limit"]);
     } finally {
       controller.abort();
       await stop();
@@ -501,24 +497,49 @@ describe("retention scheduling", () => {
       vi.useRealTimers();
     }
   });
-  it("stops a tick at its time budget and resumes the backlog on the next tick", async () => {
+
+  it("continues maintenance past failures and retries pressure debt after wrapping", async () => {
     vi.useFakeTimers();
-    const purge = vi
-      .spyOn(await import("@wssp/api/sandbox/command-output"), "purgeExpiredCommandOutput")
-      .mockResolvedValue(100);
-    const sweep = vi
-      .spyOn(await import("@wssp/api/sandbox/operation-results"), "sweepOperationResults")
-      .mockResolvedValue("");
+    const output = await import("@wssp/api/sandbox/command-output");
+    vi.mocked(output.sweepCommandOutputPressure).mockRestore();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const controller = new AbortController();
+    const failure = new Error("private-maintenance-error");
+    const purge = vi.spyOn(output, "purgeDeletedSandboxOutput").mockRejectedValueOnce(failure);
+    purge.mockResolvedValue("");
+    const results = vi
+      .spyOn(await import("@wssp/api/sandbox/operation-results"), "sweepOperationResults")
+      .mockRejectedValueOnce(failure)
+      .mockResolvedValue("");
+    const outbox = await import("@wssp/api/sandbox/outbox-retention");
+    const prune = vi.mocked(outbox.pruneDeletedSandboxOutbox);
+    db.$queryRaw
+      .mockResolvedValueOnce([{ id: "early" }, { id: "failed" }, { id: "later" }])
+      .mockResolvedValueOnce([{ id: "failed" }, { id: "unvisited" }]);
+    db.$transaction
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(failure)
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(async () => controller.abort());
     const { startCommandOutputRetention } = await import("./command-output");
-    // A zero budget allows exactly one batch per tick.
-    const stop = startCommandOutputRetention(controller.signal, 100, () => new Date(), 0);
+    const stop = startCommandOutputRetention(controller.signal, 100);
     try {
       await vi.advanceTimersByTimeAsync(1);
-      expect(purge).toHaveBeenCalledTimes(1);
-      expect(sweep).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(100);
-      expect(purge).toHaveBeenCalledTimes(2);
+      expect(db.$transaction).toHaveBeenCalledTimes(3);
+      expect(results).toHaveBeenCalledTimes(1);
+      expect(prune).toHaveBeenCalledTimes(1);
+      expect(log).toHaveBeenCalledTimes(3);
+      expect(log).toHaveBeenCalledWith(
+        expect.stringContaining("output pressure visit failed"),
+        expect.objectContaining({ sandboxId: "failed" }),
+      );
+      expect(JSON.stringify(log.mock.calls)).not.toContain(failure.message);
+
+      await vi.advanceTimersByTimeAsync(300);
+      expect(db.$queryRaw.mock.calls.map(([, cursor]) => cursor)).toEqual(["", ""]);
+      expect(db.$transaction).toHaveBeenCalledTimes(4);
+      expect(results).toHaveBeenCalledTimes(1);
+      expect(prune).toHaveBeenCalledTimes(1);
     } finally {
       controller.abort();
       await stop();
@@ -532,7 +553,7 @@ it("retention logs retain no supplied error name or message", async () => {
   vi.useFakeTimers();
   const sentinel = "private-retention-data";
   const output = await import("@wssp/api/sandbox/command-output");
-  vi.spyOn(output, "purgeExpiredCommandOutput").mockRejectedValue(
+  vi.spyOn(output, "purgeDeletedSandboxOutput").mockRejectedValue(
     Object.assign(new Error(sentinel), { name: sentinel }),
   );
   const log = vi.spyOn(console, "error").mockImplementation(() => {});

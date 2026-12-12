@@ -256,7 +256,7 @@
     "waitingFinal": "El comando terminó. Leyendo su última salida…",
     "complete": "Completa: {{total}} producidos en total.",
     "unsealed": "El host nunca confirmó el final de esta salida, así que puede estar incompleta.",
-    "expired": "Esta salida se eliminó 24 horas después de que terminó el comando. Su estado y su código de salida se siguen mostrando.",
+    "expired": "Esta salida ya no se guarda: el límite de salida del sandbox la eliminó (primero los comandos terminados más antiguos), o se eliminó con la regla anterior de 24 horas. Su estado y su código de salida se siguen mostrando.",
     "notFound": "Esta salida del comando ya no está disponible. Es posible que haya expirado o se haya borrado.",
     "expiresAt": "Se conserva hasta el {{when}}",
     "truncated": "Parte de la salida se perdió o superó los límites de retención. Los rangos faltantes conocidos se marcan en el registro.",

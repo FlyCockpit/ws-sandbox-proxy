@@ -3096,7 +3096,7 @@ mod carry {
         let (state, code) = command_across_an_outage(
             sandbox_runtime::FakeRuntime::with_command_delay(Duration::from_millis(2500)),
             ",300ms,30s,,",
-            timed_command(60_000),
+            timed_command(3_600_001),
             Duration::from_millis(1200),
         );
         assert_eq!(state, OperationState::Succeeded, "{code:?}");
@@ -3111,7 +3111,7 @@ mod carry {
             sandbox_runtime::FakeRuntime::with_command_delay(Duration::from_secs(30))
                 .with_proven_command_cancel(),
             ",300ms,1s,,",
-            timed_command(60_000),
+            timed_command(0),
             Duration::from_millis(2500),
         );
         assert_eq!(state, OperationState::Failed);

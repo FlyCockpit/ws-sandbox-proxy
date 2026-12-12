@@ -357,8 +357,7 @@ export async function settleSupersededOperations(
     errorCode: "superseded",
     NOT: RECORDED_CAPTURE_WHERE,
   };
-  // A first completion owns the output-retention deadline (C26): settling a
-  // predecessor again must never push it out.
+  // Settlement preserves the first outcome timestamp used by history.
   await tx.sandboxOperation.updateMany({
     where: { ...where, completedAt: { not: null } },
     data: { state: stopped ? "CANCELLED" : "UNKNOWN_OUTCOME" },
@@ -390,10 +389,7 @@ export async function retireSupersededOperations(
     },
     data: {
       state: "CANCEL_REQUESTED",
-      // completedAt is never touched here (C26): an UNKNOWN_OUTCOME row already
-      // completed, and its first completion owns the output-retention deadline.
-      // Clearing it would let a later settle restart retention at each repeated
-      // supersession. Active rows have no completion to preserve.
+      // UNKNOWN_OUTCOME may already have a first outcome timestamp to preserve.
       errorCode: "superseded",
       errorDetail: "Sandbox authority superseded this operation.",
     },

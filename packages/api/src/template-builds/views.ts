@@ -398,9 +398,8 @@ export const cancelTemplateBuild = serviceProcedure(
 );
 
 /**
- * Owner-only (browser session): the failed step's output tail, kept beyond
- * the 24 h output retention. Not part of the build DTO
- * or any `/v1` route; a key cannot read it.
+ * Owner-only (browser session): the failed step's output tail, kept even
+ * after the build sandbox and its command output are removed.
  */
 export const getTemplateBuildFailureTail = serviceProcedure(
   { sessionOnly: true },

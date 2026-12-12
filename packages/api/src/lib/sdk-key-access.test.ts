@@ -1726,6 +1726,7 @@ describe("§5a retained-creator classification (V1)", () => {
         "operations.getReceipt",
         "operations.getRenameResult",
         "operations.getSignalResult",
+        "operations.listCommands",
         "sandboxes.capabilities",
         "sandboxes.get",
         "sandboxes.kill",

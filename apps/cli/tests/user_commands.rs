@@ -1057,7 +1057,7 @@ fn exec_server(final_page: Value, operation: Option<Value>) -> (Server, tempfile
 #[test]
 fn exec_streams_output_and_exits_with_the_guest_exit_code() {
     let last = output_page_at(6, &[("stderr", b"oops\n")], Some(3), true);
-    let (_server, tmp) = exec_server(last, None);
+    let (server, tmp) = exec_server(last, None);
     let out = wssp(
         tmp.path(),
         &["sandbox", "exec", "sbx-1", "--", "sh", "-c", "echo hello"],
@@ -1066,6 +1066,9 @@ fn exec_streams_output_and_exits_with_the_guest_exit_code() {
     assert_eq!(text(&out.stdout), "hello\n");
     assert!(text(&out.stderr).contains("oops"));
     assert!(!text(&out.stderr).contains("error:"));
+    let body = server.requests()[0].json();
+    assert!(body.get("detached").is_none());
+    assert!(body.get("timeoutMs").is_none());
 }
 
 #[test]
@@ -1711,22 +1714,333 @@ fn exec_and_files_resolve_sandbox_names_after_a_typed_refusal() {
 #[test]
 fn exec_detach_prints_the_operation_id() {
     let (server, tmp) = exec_server(json!({}), None);
+    for timeout in [
+        None,
+        Some(("0", 0)),
+        Some(("1d", 86_400_000)),
+        Some(("9007199254740991ms", 9_007_199_254_740_991_i64)),
+    ] {
+        let mut args = exec_args();
+        args.insert(3, "--detach");
+        if let Some((value, _)) = timeout {
+            args.splice(4..4, ["--timeout", value]);
+        }
+        let out = wssp(tmp.path(), &args);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), "op-1\n");
+        let request = server.requests().pop().unwrap();
+        let body = request.json();
+        assert_eq!(body["detached"], true);
+        if let Some((_, ms)) = timeout {
+            assert_eq!(body["timeoutMs"], ms);
+        } else {
+            assert!(body.get("timeoutMs").is_none());
+        }
+    }
+    let mut args = exec_args();
+    args.splice(3..3, ["--detach", "--timeout", "9007199254740992ms"]);
+    let out = wssp(tmp.path(), &args);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out.stderr).contains("command timeout exceeds 9007199254740991 ms"));
+    assert_eq!(server.requests().len(), 4);
+}
+
+#[test]
+fn stop_command_checks_kind_and_accepts_running_or_finished_commands() {
+    for (kind, initial, cancelled) in [
+        ("RUN_COMMAND", "RUNNING", Some("CANCEL_REQUESTED")),
+        ("RUN_COMMAND", "SUCCEEDED", Some("SUCCEEDED")),
+        ("RUN_COMMAND", "FAILED", Some("FAILED")),
+        ("DESTROY_SANDBOX", "RUNNING", None),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(move |index, request| {
+            if index == 0 {
+                assert!(request.is("GET", "/v1/operations/op-1"));
+                return reply(200, json!({"id":"op-1","kind":kind,"state":initial}));
+            }
+            let state = cancelled.expect("a non-command must never be cancelled");
+            assert_eq!(index, 1);
+            assert!(request.is("POST", "/v1/operations/op-1/cancel"));
+            assert!(request.header("idempotency-key").is_some());
+            assert_eq!(request.json(), json!({}));
+            reply(
+                202,
+                json!({"operationId":"receipt-1","state":state,"location":"/v1/operations/receipt-1"}),
+            )
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('L'));
+        let mut args = vec!["sandbox", "stop-command", "op-1"];
+        if initial == "FAILED" {
+            args.push("--json");
+        }
+        let out = wssp(tmp.path(), &args);
+        let Some(state) = cancelled else {
+            assert!(!out.status.success());
+            assert!(text(&out.stderr).contains("is not a sandbox command"));
+            assert_eq!(server.requests().len(), 1);
+            continue;
+        };
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        if initial == "FAILED" {
+            let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                receipt,
+                json!({"operationId":"receipt-1","state":state,"location":"/v1/operations/receipt-1"})
+            );
+        } else {
+            let stdout = text(&out.stdout);
+            assert!(stdout.contains(&format!("op-1: {state}")), "{stdout}");
+            assert!(
+                stdout.contains("wssp sandbox logs --follow -- op-1"),
+                "{stdout}"
+            );
+        }
+        assert_eq!(server.requests().len(), 2);
+    }
+}
+
+#[test]
+fn stop_command_cancels_after_forbidden_preflight_and_stops_on_not_found() {
+    for status in [403, 404] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::new(move |index, request| {
+            if index == 0 {
+                assert!(request.is("GET", "/v1/operations/op-1"));
+                return if status == 403 {
+                    api_error(
+                        403,
+                        "FORBIDDEN",
+                        "missing operation read scope",
+                        Some(json!({"missingScopes":["operations:read"]})),
+                    )
+                } else {
+                    api_error(
+                        404,
+                        "sandbox.operation_not_found",
+                        "operation not found",
+                        None,
+                    )
+                };
+            }
+            assert_eq!((status, index), (403, 1));
+            assert!(request.is("POST", "/v1/operations/op-1/cancel"));
+            assert!(request.header("idempotency-key").is_some());
+            reply(
+                202,
+                json!({"operationId":"receipt-1","state":"CANCEL_REQUESTED","location":"/v1/operations/receipt-1"}),
+            )
+        });
+        save_login(tmp.path(), &server.url, &sdk_key('L'));
+        let out = wssp(tmp.path(), &["sandbox", "stop-command", "op-1"]);
+        if status == 403 {
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            assert!(text(&out.stdout).contains("CANCEL_REQUESTED"));
+            assert_eq!(server.requests().len(), 2);
+        } else {
+            assert_eq!(out.status.code(), Some(3));
+            assert!(text(&out.stderr).contains("operation not found"));
+            assert_eq!(server.requests().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn ps_all_pages_history_by_exact_name_and_preserves_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = json!({"items":[
+        {"operationId":"op-1","state":"SUCCEEDED","argv":["echo","a\n\u{202e}b"],"argsTruncated":true,
+         "startedAt":"2026-11-18T00:00:00.000Z","endedAt":"2026-11-18T00:00:01.000Z","exitCode":3,"detached":true}
+    ],"nextCursor":"next-page"});
+    let second = json!({"items":[
+        {"operationId":"op-2","state":"QUEUED","argv":[],"argsTruncated":false,
+         "startedAt":null,"endedAt":null,"exitCode":null,"detached":null}
+    ],"nextCursor":null});
+    let expected = second.clone();
+    let server = Server::new(move |_, request| {
+        if request.is("GET", "/v1/sandboxes/my-sandbox/commands") {
+            return api_error(404, "sandbox.not_found", "unknown sandbox", None);
+        }
+        if request.is("GET", "/v1/sandboxes") {
+            return reply(
+                200,
+                json!({"items":[{"id":"sbx-1","name":"my-sandbox"}],"nextCursor":null}),
+            );
+        }
+        assert!(
+            request.is("GET", "/v1/sandboxes/sbx-1/commands"),
+            "{request:?}"
+        );
+        assert!(request.target.contains("limit=1"), "{request:?}");
+        if request.target.contains("cursor=next-page") {
+            reply(200, second.clone())
+        } else {
+            assert!(!request.target.contains("cursor="));
+            reply(200, first.clone())
+        }
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('L'));
+    let out = wssp(
+        tmp.path(),
+        &["sandbox", "ps", "--all", "my-sandbox", "--limit", "1"],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    let mut lines = stdout.lines();
+    assert_eq!(
+        lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
+        [
+            "OPERATION",
+            "STARTED",
+            "ENDED",
+            "STATE",
+            "EXIT",
+            "DETACHED",
+            "COMMAND"
+        ]
+    );
+    assert_eq!(
+        lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
+        [
+            "op-1",
+            "2026-11-18T00:00:00.000Z",
+            "2026-11-18T00:00:01.000Z",
+            "SUCCEEDED",
+            "3",
+            "yes",
+            "echo",
+            "a\\u000a\\u202eb",
+            "…"
+        ]
+    );
+    assert_eq!(
+        lines.next(),
+        Some("next page: wssp sandbox ps my-sandbox --all --limit 1 --cursor next-page")
+    );
     let out = wssp(
         tmp.path(),
         &[
             "sandbox",
-            "exec",
-            "sbx-1",
-            "--detach",
-            "--",
-            "sh",
-            "-c",
-            "echo hello",
+            "ps",
+            "my-sandbox",
+            "--all",
+            "--limit",
+            "1",
+            "--cursor",
+            "next-page",
+            "--json",
         ],
     );
     assert!(out.status.success(), "{}", text(&out.stderr));
-    assert_eq!(text(&out.stdout), "op-1\n");
-    assert_eq!(server.requests().len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        expected
+    );
+    assert_eq!(server.requests().len(), 6);
+}
+
+#[test]
+fn expired_output_keeps_exec_exit_status_and_fails_logs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, request| {
+        if request.is("POST", "/v1/sandboxes/sbx-1/commands") {
+            return reply(
+                202,
+                json!({"operationId":"op-1","state":"QUEUED","location":"/v1/operations/op-1"}),
+            );
+        }
+        if request.is("GET", "/v1/operations/op-1/output") {
+            if !request.target.contains("cursor=c1") {
+                let mut page = output_page(&[("stdout", b"before eviction\n")], None, false);
+                page["hasMore"] = true.into();
+                return reply(200, page);
+            }
+            return api_error(410, "OUTPUT_EXPIRED", "command output has expired", None);
+        }
+        assert!(!request.target.contains("waitMs="));
+        if request.is("GET", "/v1/operations/op-1") {
+            return reply(
+                200,
+                json!({"id":"op-1","kind":"RUN_COMMAND","state":"SUCCEEDED","outcome":"succeeded"}),
+            );
+        }
+        assert!(
+            request.is("GET", "/v1/operations/op-1/result"),
+            "{request:?}"
+        );
+        reply(
+            200,
+            json!({"operationId":"op-1","kind":"RUN_COMMAND","outcome":"succeeded","result":{"type":"command","exitCode":3}}),
+        )
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('L'));
+    let out = wssp(tmp.path(), &exec_args());
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    assert_eq!(out.stdout, b"before eviction\n");
+    assert!(text(&out.stderr).contains("exited with code 3 (output no longer available)"));
+    let out = wssp(tmp.path(), &exec_json_args());
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["exitCode"], 3);
+    assert_eq!(result["outputAvailable"], false);
+    assert_eq!(result["truncated"], true);
+    assert!(out.stderr.is_empty());
+    let out = wssp(
+        tmp.path(),
+        &["sandbox", "logs", "--follow", "--json", "op-1"],
+    );
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "OUTPUT_EXPIRED");
+    assert_eq!(error["error"]["status"], 410);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("output no longer available")
+    );
+    assert_eq!(server.requests().len(), 12);
+}
+
+#[test]
+fn expired_output_without_versioned_result_reports_unknown_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::new(|index, request| match index {
+        0 => {
+            assert!(request.is("POST", "/v1/sandboxes/sbx-1/commands"));
+            reply(
+                202,
+                json!({"operationId":"op-1","state":"SUCCEEDED","location":"/v1/operations/op-1"}),
+            )
+        }
+        1 => {
+            assert!(request.is("GET", "/v1/operations/op-1/output"));
+            api_error(410, "OUTPUT_EXPIRED", "command output has expired", None)
+        }
+        2 => {
+            assert!(request.is("GET", "/v1/operations/op-1"));
+            reply(
+                200,
+                json!({"id":"op-1","kind":"RUN_COMMAND","state":"SUCCEEDED","outcome":"succeeded"}),
+            )
+        }
+        3 => {
+            assert!(request.is("GET", "/v1/operations/op-1/result"));
+            api_error(
+                400,
+                "OPERATION_RESULT_UNSUPPORTED",
+                "result unavailable",
+                None,
+            )
+        }
+        _ => panic!("unexpected request {request:?}"),
+    });
+    save_login(tmp.path(), &server.url, &sdk_key('L'));
+    let out = wssp(tmp.path(), &exec_args());
+    assert_eq!(out.status.code(), Some(125));
+    assert!(text(&out.stderr).contains("output expired and the command exit status is unknown"));
+    assert_eq!(server.requests().len(), 4);
 }
 
 fn exec_args() -> Vec<&'static str> {
@@ -1830,6 +2144,27 @@ fn exec_passes_the_exit_code_through_only_for_a_succeeded_command() {
     let out = wssp(tmp.path(), &exec_args());
     assert_eq!(out.status.code(), Some(125), "{}", text(&out.stderr));
     assert!(text(&out.stderr).contains("outside 0–255"));
+}
+
+#[test]
+fn exec_reads_final_status_once_and_prints_the_reattach_hint_when_pending() {
+    let mut last = output_page_at(6, &[], None, true);
+    last["state"] = json!("FAILED");
+    let (server, tmp) = exec_server(
+        last,
+        Some(json!({"id":"op-1","kind":"RUN_COMMAND","state":"RUNNING","outcome":"pending"})),
+    );
+    let out = wssp(tmp.path(), &exec_args());
+    assert_eq!(out.status.code(), Some(125));
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("op-1"), "{stderr}");
+    assert!(
+        stderr.contains("wssp sandbox logs --follow -- op-1"),
+        "{stderr}"
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[3].target, "/v1/operations/op-1");
 }
 
 #[test]

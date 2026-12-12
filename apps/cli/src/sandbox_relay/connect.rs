@@ -4913,6 +4913,12 @@ fn handle_dispatch(
             "invalid dispatch sizing fields",
         );
     }
+    // Refuse an invalid command budget before recording any new intent.
+    if dispatch.kind == "command.run"
+        && let Err((_, message)) = sandbox_protocol::validate_command_timeout(dispatch.timeout_ms)
+    {
+        return refuse_invalid_dispatch(socket, wire, authority, journal, dispatch, &message);
+    }
     // Receipt history must be known BEFORE validation or any digest/key refusal.
     let prior = journal.lookup(&dispatch.operation_id);
     let receipt = match journal.prepare_dispatch(binding, dispatch) {
@@ -6659,7 +6665,7 @@ mod tests {
                     json!({"sandboxOwnerId":"owner",
                         "type":"operation.dispatch", "operationId":id, "sandboxId":"sbx",
                         "kind":"command.run", "resultVersion":1, "generation":1, "attempt":1,
-                        "idempotencyKey":id, "argv":["true"], "timeoutMs":1_800_001,
+                        "idempotencyKey":id, "argv":["true"], "timeoutMs":9_007_199_254_740_992_u64,
                         "processId":format!("process-{id}"), "bodyHash":"a".repeat(64),
                         "incusFingerprint":format!("sha256:{}", "a".repeat(64))
                     }),
@@ -6696,7 +6702,10 @@ mod tests {
             assert_eq!(result["operationId"], id);
             assert_eq!(result["state"], "failed");
             assert_eq!(result["error"]["code"], "protocol_error");
-            assert_eq!(result["error"]["message"], "invalid command timeout");
+            assert_eq!(
+                result["error"]["message"],
+                "command timeout exceeds 9007199254740991 ms"
+            );
         }
     }
 
@@ -7276,12 +7285,29 @@ mod tests {
     }
 
     #[test]
-    fn command_timeouts_use_current_semantics_before_journal_intent() {
+    fn command_timeouts_use_current_semantics_in_the_worker_request() {
         let mut d: OperationDispatch = serde_json::from_value(json!({"sandboxOwnerId":"owner", "operationId":"timer", "sandboxId":"sbx", "kind":"command.run", "generation":1, "attempt":1, "idempotencyKey":"timer", "argv":["true"], "resultVersion":1, "processId":"proc-timer"})).unwrap();
-        for timeout in [None, Some(0), Some(1), Some(1_800_000), Some(1_800_001)] {
+        d.incus_fingerprint = Some(format!("sha256:{}", "a".repeat(64)));
+        let request = |dispatch: &OperationDispatch| {
+            crate::sandbox_relay::supervisor::run_command_request_from_dispatch(
+                dispatch,
+                "wssp-sbx-sbx".into(),
+                &[],
+            )
+        };
+        for timeout in [
+            None,
+            Some(0),
+            Some(1),
+            Some(3_600_001),
+            Some(9_007_199_254_740_991),
+        ] {
             d.timeout_ms = timeout;
             assert!(fs_process_fields_allowed(&d));
+            assert_eq!(request(&d).unwrap().timeout_ms, timeout);
         }
+        d.timeout_ms = Some(9_007_199_254_740_992);
+        assert!(request(&d).is_err());
     }
 
     #[test]
