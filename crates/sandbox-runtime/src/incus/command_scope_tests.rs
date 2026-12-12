@@ -209,13 +209,18 @@ impl Guest {
 }
 
 /// When `cgroup.kill` receives `1`, empties the scope like the kernel.
+/// The new `cgroup.events` replaces the old one by rename: a kernel read is
+/// never empty, and the helper polls it while this thread writes, so an
+/// in-place rewrite could show it the truncated file (`unsupported`).
 fn kernel_kills(guest: &Guest) -> std::thread::JoinHandle<bool> {
     let kill = guest.scope("cgroup.kill");
     let events = guest.scope("cgroup.events");
+    let staged = guest.scope("cgroup.events.new");
     std::thread::spawn(move || {
         for _ in 0..300 {
             if std::fs::read(&kill).is_ok_and(|bytes| bytes == b"1") {
-                std::fs::write(&events, "populated 0\n").unwrap();
+                std::fs::write(&staged, "populated 0\n").unwrap();
+                std::fs::rename(&staged, &events).unwrap();
                 return true;
             }
             std::thread::sleep(Duration::from_millis(10));

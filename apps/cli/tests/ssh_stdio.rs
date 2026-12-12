@@ -1340,6 +1340,12 @@ impl Collected {
 /// `ExitOnForwardFailure=yes`), retried with new ports when one was taken
 /// meanwhile; returned once ssh listens on every port. `args` gets the
 /// ports and returns ssh's arguments (forwards and the destination).
+///
+/// ssh logs "Local forwarding listening" *before* its `bind`, so that line
+/// proves nothing: a port another test took meanwhile still fails the bind
+/// and ssh exits. Only "Entering interactive session." (the client loop,
+/// reached after every forward listens; `ExitOnForwardFailure` ends ssh
+/// first otherwise) says the ports are ssh's.
 fn forwarding(
     world: &World,
     n: usize,
@@ -1360,11 +1366,13 @@ fn forwarding(
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let text = stderr.text();
-            if ports.iter().all(|port| {
-                text.contains(&format!(
-                    "Local forwarding listening on 127.0.0.1 port {port}."
-                ))
-            }) {
+            if text.contains("Entering interactive session.")
+                && ports.iter().all(|port| {
+                    text.contains(&format!(
+                        "Local forwarding listening on 127.0.0.1 port {port}."
+                    ))
+                })
+            {
                 return (child, stderr, ports);
             }
             if child.try_wait().unwrap().is_some() {
@@ -3825,6 +3833,9 @@ fn a_control_master_with_a_jammed_forward_serves_new_sessions() {
             "sbx_1.wssp".into(),
         ]
     });
+    // The master's connection; a forwarding() attempt that lost its port
+    // connected too before it exited. Sessions must add none.
+    let connections = world.fake.upgrades.load(Ordering::SeqCst);
     wait_until(Duration::from_secs(20), "the master never listened", || {
         control.exists()
     });
@@ -3839,7 +3850,11 @@ fn a_control_master_with_a_jammed_forward_serves_new_sessions() {
         assert_eq!(text(&output.stdout), format!("still-{round}\n"));
     }
     assert!(world.window_exhausted(jam.local), "the jammed window moved");
-    assert_eq!(world.fake.upgrades.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        world.fake.upgrades.load(Ordering::SeqCst),
+        connections,
+        "a session opened its own connection"
+    );
     let _ = master.signal(rustix_signal(rustix::process::Signal::TERM));
     let _ = exit_within(&mut master, LIMIT, "the master");
 }
@@ -4563,7 +4578,15 @@ fn a_control_master_serves_more_than_128_completed_and_refused_channels() {
     require!("ssh");
     let world = World::new();
     let control = world.path("cm");
-    let closed_port = free_port();
+    // Bound and never listening for the whole test: connects are refused,
+    // and no other test's listener can take the port (a released port
+    // could become another test's service, which this test's channels
+    // would then reach).
+    let closed = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    closed
+        .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
+    let closed_port = closed.local_addr().unwrap().as_socket().unwrap().port();
     let (mut master, stderr, ports) = forwarding(&world, 1, &[], |ports| {
         vec![
             "-o".into(),
@@ -4576,6 +4599,9 @@ fn a_control_master_serves_more_than_128_completed_and_refused_channels() {
             "sbx_1.wssp".into(),
         ]
     });
+    // The master's connection; a forwarding() attempt that lost its port
+    // connected too before it exited. Sessions must add none.
+    let connections = world.fake.upgrades.load(Ordering::SeqCst);
     let deadline = Instant::now() + Duration::from_secs(20);
     while !control.exists() {
         assert!(
@@ -4607,7 +4633,11 @@ fn a_control_master_serves_more_than_128_completed_and_refused_channels() {
     let output = run(ssh, None, LIMIT);
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(text(&output.stdout), "still\n");
-    assert_eq!(world.fake.upgrades.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        world.fake.upgrades.load(Ordering::SeqCst),
+        connections,
+        "a session opened its own connection"
+    );
     let _ = master.signal(rustix_signal(rustix::process::Signal::TERM));
     let _ = exit_within(&mut master, LIMIT, "the master");
 }
@@ -4639,6 +4669,9 @@ fn a_revocation_ends_a_busy_control_master_within_the_bound() {
             "sbx_1.wssp".into(),
         ]
     });
+    // The master's connection; a forwarding() attempt that lost its port
+    // connected too before it exited. Sessions must add none.
+    let connections = world.fake.upgrades.load(Ordering::SeqCst);
     wait_until(Duration::from_secs(20), "the master never listened", || {
         control.exists()
     });
@@ -4667,7 +4700,11 @@ fn a_revocation_ends_a_busy_control_master_within_the_bound() {
     wait_until(Duration::from_secs(10), "the control socket stayed", || {
         !control.exists()
     });
-    assert_eq!(world.fake.upgrades.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        world.fake.upgrades.load(Ordering::SeqCst),
+        connections,
+        "a session opened its own connection"
+    );
 }
 
 // ------------------------------------------------------------ IDE flows
