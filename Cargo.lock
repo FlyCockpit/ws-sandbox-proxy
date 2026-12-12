@@ -1404,6 +1404,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases 0.2.2",
+ "libc",
+]
+
+[[package]]
 name = "normalize-line-endings"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2017,7 +2029,7 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
  "login-definition",
- "nix 0.31.4",
+ "nix 0.32.0",
  "portable-pty",
  "ring",
  "rustix",
@@ -3124,7 +3136,7 @@ dependencies = [
  "flate2",
  "httparse",
  "login-definition",
- "nix 0.31.4",
+ "nix 0.32.0",
  "predicates",
  "ring",
  "russh",
