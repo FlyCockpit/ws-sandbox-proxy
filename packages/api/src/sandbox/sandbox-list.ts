@@ -34,8 +34,11 @@ function sandboxListQuery(owner: Principal, raw: ListSandboxesInput) {
       JSON.stringify({
         owner: owner.ownerId,
         visibility: {
+          // Every visibility with a creator arm (`serviceResourceFilter`).
           creationKey:
-            viewer.resourceMode === "ALLOWLIST" || viewer.ownSandboxesOnly
+            viewer.resourceMode === "ALLOWLIST" ||
+            viewer.ownSandboxesOnly ||
+            viewer.allowedPoolIds !== "allUsable"
               ? recordedKeyIdOf(owner)
               : null,
           hosts: viewer.allowedHostIds === "allOwned" ? null : [...viewer.allowedHostIds].sort(),

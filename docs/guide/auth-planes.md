@@ -519,8 +519,9 @@ retained creator history and cleanup authority (reads of the sandbox, its
 operations and output; stop and destroy) after future grants disappear. Use
 (guest IO, terminals, reconnect or restore, timeouts, credential attach and
 capture) needs a current host and pool grant; new/cold placement needs current
-selection, caps and usable paths. Different
-selected keys cannot inherit history. Shared use confers no host management or
+selection, caps and usable paths. Other keys
+cannot inherit history: they reach another creator's sandbox only through
+current custody. Shared use confers no host management or
 other creator's guest IO. Share RAM/vCPU/disk caps are optional additional caps.
 
 Host terminals and share/invite/consent management stay cookie-only through

@@ -400,9 +400,9 @@ export function insufficientScope(
 /** The same exact retained-grant predicate is used by accept and dispatch.
  * An undefined pool context refuses; explicit null is a direct placement.
  *
- * The retained-creator shortcut (an ALL_OWNED key,
- * or the key of the CREATE) keeps its meaning only for
- * `RETAINED_CREATOR_ACTIONS` (history reads and cleanup). Every other action
+ * The retained-creator shortcut (only the key of the CREATE) keeps its
+ * meaning only for `RETAINED_CREATOR_ACTIONS` (history reads and cleanup).
+ * Another creator's sandbox, and every other action
  * on a stored sandbox context, and every non-cleanup dispatch, first needs
  * `currentCustodyAllowed` for the sandbox's current host and pool. */
 function storedGrantsAllowed(
@@ -416,7 +416,15 @@ function storedGrantsAllowed(
     // work; a CREATE's own dispatch launches what its acceptance placed
     // (custody governs use of an existing sandbox).
     if (context.retainedReplay || action === "createDispatch") return true;
-    if (action !== "dispatch" && RETAINED_CREATOR_ACTIONS.has(action)) return true;
+    // Retained history/cleanup survives grant loss only for a sandbox this
+    // very key created; it never widens access to another creator's sandbox
+    // (another key's or the dashboard's), which needs current custody.
+    if (
+      action !== "dispatch" &&
+      RETAINED_CREATOR_ACTIONS.has(action) &&
+      context.authorizingKeyId === principal.keyId
+    )
+      return true;
     const custody = custodies.get(context);
     // No sandbox, no custody to hold; a sandbox without one fails closed.
     if (custody === undefined) return !context.sandboxId;
@@ -1880,16 +1888,31 @@ export function serviceResourceFilter(
       ],
     };
   }
-  if (!createdOnly(key)) return owner;
+  const created = {
+    Operations: {
+      some: { kind: "CREATE_SANDBOX" as const, authorizingKeyId: key.keyId, userId: key.ownerId },
+    },
+  };
+  if (createdOnly(key)) return { ...owner, ...created };
+  if (!pools) return owner;
+  // A selected-pool ALL_OWNED key lists what `storedGrantsAllowed` admits: its
+  // own creations, or a current custody pool (`custodyOf`) that is selected or
+  // direct (null). Hostless with placements but no current one needs every
+  // placement's pool: a fail-closed stand-in for "the latest placement's".
+  const allowed = { OR: [{ originPoolId: null }, { originPoolId: pools }] };
   return {
     ...owner,
-    Operations: {
-      some: {
-        kind: "CREATE_SANDBOX",
-        authorizingKeyId: key.keyId,
-        userId: key.ownerId,
+    OR: [
+      created,
+      { sandboxHostId: { not: null }, OR: [{ usagePoolId: null }, { usagePoolId: pools }] },
+      { sandboxHostId: null, CurrentPlacement: { is: allowed } },
+      { sandboxHostId: null, currentPlacementId: null, Placements: { none: {} }, ...allowed },
+      {
+        sandboxHostId: null,
+        currentPlacementId: null,
+        Placements: { some: {}, every: allowed },
       },
-    },
+    ],
   };
 }
 
@@ -2342,10 +2365,10 @@ export async function checkAcceptedDispatchAuthority(
             : "dispatch",
       );
       if (active) {
-        // ALL_OWNED grants creator-owned retained work, including a foreign
-        // transport. The durable CREATE row proves that ownership; host/pool
-        // custody is not an extra creator grant. Selected keys still require
-        // that exact initial key. Current usability was checked above.
+        // `storedGrantsAllowed` above admitted this work (the creating key's
+        // retained work, or current custody), including a foreign transport.
+        // The durable CREATE row proves owner creation; host/pool ownership
+        // is not an extra grant. Current usability was checked above.
         const retained =
           creation != null &&
           (!createdOnly({
@@ -2394,8 +2417,8 @@ export async function checkAcceptedDispatchAuthority(
 
 /**
  * How each action treats the retained-creator
- * shortcut. `retained`: history reads and cleanup, which a creating (or
- * ALL_OWNED) key keeps after the sandbox moves off its allowlists. `custody`:
+ * shortcut. `retained`: history reads and cleanup, which the creating key
+ * keeps after the sandbox moves off its allowlists. `custody`:
  * everything else, which needs `currentCustodyAllowed` first on a stored
  * sandbox context. A new action does not compile until it is classified.
  */

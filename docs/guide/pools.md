@@ -99,9 +99,10 @@ future pool grants disappear, for history and cleanup (reads, stop and
 destroy). Other selected keys cannot inherit that work. Use (guest IO,
 terminals, reconnect or restore) needs a grant for the sandbox's current host
 and pool, and new placement and cold start require current selection, usable
-paths and resource fit. An ALL_OWNED key may access its own creator's
-retained sandbox even on a foreign host, unless its `SELECTED` pool mode
-excludes the sandbox's current pool.
+paths and resource fit. An ALL_OWNED key reaches another creator's sandbox
+(the dashboard's or another key's), even on a foreign host, only through its
+current custody: `ALL_USABLE`, a selected current pool, or a direct placement.
+Retained history and cleanup never extend to sandboxes the key did not create.
 
 Discovery uses paged `GET /v1/pools`, `GET /v1/pools/{id}` (visible member
 count), and `GET /v1/pools/{id}/members`. All require `pools:read`; member

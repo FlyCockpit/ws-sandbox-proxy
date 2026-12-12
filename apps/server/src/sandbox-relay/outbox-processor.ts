@@ -1713,6 +1713,8 @@ async function dispatchClaimedEvent(
           {
             ownerId: event.userId,
             principal: prepared.principal,
+            // Same cleanup classification as the claim (`reclaimAuthorityVerdict`).
+            cleanup: kind === "operation.cancel",
             context: {
               sandboxId: sandbox.id,
               sandboxHostId: sandbox.originHostId,
@@ -2294,6 +2296,10 @@ async function settleRefusedDispatch(input: {
           {
             ownerId: input.event.userId,
             principal,
+            // Same cleanup classification as the claim (`reclaimAuthorityVerdict`).
+            cleanup: KEY_FREE_CLEANUP_KINDS.has(
+              String((input.event.payload as Record<string, unknown>).kind),
+            ),
             operationKind: operation.kind,
             context: {
               sandboxId: sandbox.id,

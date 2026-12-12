@@ -295,7 +295,16 @@ function controlReceipt(action: "commands.writeStdin" | "operations.cancel") {
         }
         requireReplayPrincipal(prior.authorizingKeyId, owner);
         if (!prior.targetOperationId) throw idempotencyConflict();
-        await authorizeServiceAction(owner, action, { operationId: prior.targetOperationId }, tx);
+        // A cancel replay is the same key's history (recorded key checked
+        // above), like every other receipt replay; stdin keeps custody.
+        await authorizeServiceAction(
+          owner,
+          action,
+          action === "operations.cancel"
+            ? { operationId: prior.targetOperationId, retainedReplay: true }
+            : { operationId: prior.targetOperationId },
+          tx,
+        );
         // Resolve the already-authorized identity, never inspect a different
         // target's qualifiers/state to decide a same-key conflict.
         const target = await locateControlTarget(
